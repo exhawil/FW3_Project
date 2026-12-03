@@ -1,0 +1,39 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="0.9.75" Scope="perMachine"
+           UpgradeCode="1DF86C4E-8018-4A4F-AC07-2FBA605D0851">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Document Edit is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="DocEditIcon.ico" SourceFile="FW3DocEdit.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DocEditIcon.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 Document Edit">
+        <Component Id="Editor" Guid="*">
+          <File Id="DocEditGui" Source="$(var.Binaries)/FW3DocumentEdit.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuDocEdit" Name="FW3 Document Edit" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="DocEditIcon.ico" IconIndex="0" />
+          </File>
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\FW3DocumentEdit.exe"
+                         Type="string" Value="[#DocEditGui]" />
+        </Component>
+        <Component Id="Cli" Guid="*">
+          <File Id="DocEditCli" Source="$(var.Binaries)/fw3docedit.exe" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3docedit.exe"
+                         Type="string" Value="[#DocEditCli]" />
+        </Component>
+        <Component Id="LexerLicense" Guid="*">
+          <File Source="$(var.License)" Name="SCINTILLA-LEXILLA-LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="ProfileLicense" Guid="*">
+          <File Source="$(var.ProfileLicense)" Name="SCITE-LICENSE.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main">
+      <ComponentRef Id="Editor" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="LexerLicense" />
+      <ComponentRef Id="ProfileLicense" />
+    </Feature>
+  </Package>
+</Wix>

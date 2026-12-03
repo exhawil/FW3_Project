@@ -1,0 +1,59 @@
+#pragma once
+
+#include "docedit.hpp"
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+
+namespace docedit {
+
+struct BackupInfo {
+    fs::path copy;
+    fs::path original;
+    std::wstring name;
+    FILETIME updated{};
+    bool edited{};
+    bool available = true;
+};
+
+struct BackupJob {
+    BackupInfo info;
+    std::string text;
+    bool baseline{};
+    uint64_t revision{};
+};
+
+struct BackupResult {
+    BackupInfo info;
+    bool saved{};
+    uint64_t revision{};
+};
+
+fs::path new_backup_path();
+fs::path named_backup_path(const fs::path& original);
+std::vector<BackupInfo> read_history();
+BackupJob read_backup(const fs::path& copy);
+std::optional<BackupInfo> delete_backup(const fs::path& copy);
+
+class BackupWriter {
+public:
+    void submit(HWND window, UINT message, BackupJob job);
+    std::vector<BackupResult> take_results();
+    void finish();
+
+private:
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    std::deque<BackupJob> pending_;
+    std::vector<BackupResult> results_;
+    std::jthread worker_;
+
+    void run(std::stop_token stop, HWND window, UINT message);
+};
+
+} // namespace docedit

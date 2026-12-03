@@ -1,0 +1,1202 @@
+[
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 1,
+    "operation": "compress",
+    "ms": 184.2132,
+    "peakMiB": 43.3515625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 1,
+    "operation": "compress",
+    "ms": 481.5195,
+    "peakMiB": 7.53515625,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 2,
+    "operation": "compress",
+    "ms": 478.5069,
+    "peakMiB": 7.5390625,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 2,
+    "operation": "compress",
+    "ms": 149.2386,
+    "peakMiB": 43.35546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 3,
+    "operation": "compress",
+    "ms": 142.185,
+    "peakMiB": 43.32421875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 3,
+    "operation": "compress",
+    "ms": 472.6494,
+    "peakMiB": 7.55078125,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 4,
+    "operation": "compress",
+    "ms": 472.4111,
+    "peakMiB": 7.546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 4,
+    "operation": "compress",
+    "ms": 139.7157,
+    "peakMiB": 43.3359375,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 5,
+    "operation": "compress",
+    "ms": 141.5032,
+    "peakMiB": 43.38671875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 5,
+    "operation": "compress",
+    "ms": 472.0145,
+    "peakMiB": 7.54296875,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 1,
+    "operation": "extract",
+    "ms": 198.2277,
+    "peakMiB": 13.8515625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 1,
+    "operation": "extract",
+    "ms": 196.7221,
+    "peakMiB": 13.546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 2,
+    "operation": "extract",
+    "ms": 195.2518,
+    "peakMiB": 13.546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 2,
+    "operation": "extract",
+    "ms": 197.2333,
+    "peakMiB": 13.85546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 3,
+    "operation": "extract",
+    "ms": 195.6028,
+    "peakMiB": 13.8515625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 3,
+    "operation": "extract",
+    "ms": 186.6195,
+    "peakMiB": 13.55078125,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 4,
+    "operation": "extract",
+    "ms": 192.431,
+    "peakMiB": 13.55078125,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 4,
+    "operation": "extract",
+    "ms": 196.529,
+    "peakMiB": 13.85546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "candidate",
+    "run": 5,
+    "operation": "extract",
+    "ms": 196.1189,
+    "peakMiB": 13.86328125,
+    "inputBytes": 335544320,
+    "zipBytes": 7276046
+  },
+  {
+    "dataset": "large-log",
+    "version": "baseline",
+    "run": 5,
+    "operation": "extract",
+    "ms": 186.1661,
+    "peakMiB": 13.55078125,
+    "inputBytes": 335544320,
+    "zipBytes": 7181350
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 1,
+    "operation": "compress",
+    "ms": 208.641,
+    "peakMiB": 32.640625,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 1,
+    "operation": "compress",
+    "ms": 2951.7299,
+    "peakMiB": 7.5390625,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 2,
+    "operation": "compress",
+    "ms": 2851.7523,
+    "peakMiB": 7.5390625,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 2,
+    "operation": "compress",
+    "ms": 208.8397,
+    "peakMiB": 32.71484375,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 3,
+    "operation": "compress",
+    "ms": 203.5911,
+    "peakMiB": 32.69140625,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 3,
+    "operation": "compress",
+    "ms": 2975.3762,
+    "peakMiB": 7.5390625,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 4,
+    "operation": "compress",
+    "ms": 2843.8011,
+    "peakMiB": 7.53515625,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 4,
+    "operation": "compress",
+    "ms": 212.4261,
+    "peakMiB": 32.71484375,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 5,
+    "operation": "compress",
+    "ms": 198.941,
+    "peakMiB": 32.69921875,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 5,
+    "operation": "compress",
+    "ms": 3066.813,
+    "peakMiB": 7.53515625,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 1,
+    "operation": "extract",
+    "ms": 249.2721,
+    "peakMiB": 170.40234375,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 1,
+    "operation": "extract",
+    "ms": 253.1938,
+    "peakMiB": 170.33203125,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 2,
+    "operation": "extract",
+    "ms": 235.0815,
+    "peakMiB": 170.33203125,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 2,
+    "operation": "extract",
+    "ms": 236.7621,
+    "peakMiB": 170.40234375,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 3,
+    "operation": "extract",
+    "ms": 240.1201,
+    "peakMiB": 170.4140625,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 3,
+    "operation": "extract",
+    "ms": 235.5448,
+    "peakMiB": 170.3359375,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 4,
+    "operation": "extract",
+    "ms": 234.0213,
+    "peakMiB": 170.33203125,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 4,
+    "operation": "extract",
+    "ms": 240.9242,
+    "peakMiB": 170.40234375,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "candidate",
+    "run": 5,
+    "operation": "extract",
+    "ms": 241.2451,
+    "peakMiB": 170.3984375,
+    "inputBytes": 335544320,
+    "zipBytes": 171426962
+  },
+  {
+    "dataset": "large-mixed",
+    "version": "baseline",
+    "run": 5,
+    "operation": "extract",
+    "ms": 249.883,
+    "peakMiB": 170.33203125,
+    "inputBytes": 335544320,
+    "zipBytes": 171579292
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 1,
+    "operation": "compress",
+    "ms": 37.6258,
+    "peakMiB": 33.09375,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 1,
+    "operation": "compress",
+    "ms": 52.6907,
+    "peakMiB": 106.9140625,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 2,
+    "operation": "compress",
+    "ms": 36.6066,
+    "peakMiB": 107.15234375,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 2,
+    "operation": "compress",
+    "ms": 36.1068,
+    "peakMiB": 33.18359375,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 3,
+    "operation": "compress",
+    "ms": 36.4127,
+    "peakMiB": 33.09375,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 3,
+    "operation": "compress",
+    "ms": 35.9937,
+    "peakMiB": 106.90625,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 4,
+    "operation": "compress",
+    "ms": 36.2303,
+    "peakMiB": 106.921875,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 4,
+    "operation": "compress",
+    "ms": 34.5402,
+    "peakMiB": 33.11328125,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 5,
+    "operation": "compress",
+    "ms": 49.8533,
+    "peakMiB": 33.07421875,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 5,
+    "operation": "compress",
+    "ms": 36.9721,
+    "peakMiB": 107.1796875,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 1,
+    "operation": "extract",
+    "ms": 39.5857,
+    "peakMiB": 105.5703125,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 1,
+    "operation": "extract",
+    "ms": 40.0522,
+    "peakMiB": 105.32421875,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 2,
+    "operation": "extract",
+    "ms": 39.8405,
+    "peakMiB": 105.40234375,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 2,
+    "operation": "extract",
+    "ms": 39.2485,
+    "peakMiB": 105.57421875,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 3,
+    "operation": "extract",
+    "ms": 38.9541,
+    "peakMiB": 105.5859375,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 3,
+    "operation": "extract",
+    "ms": 38.9905,
+    "peakMiB": 105.35546875,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 4,
+    "operation": "extract",
+    "ms": 38.2529,
+    "peakMiB": 105.32421875,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 4,
+    "operation": "extract",
+    "ms": 39.1295,
+    "peakMiB": 105.5703125,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "candidate",
+    "run": 5,
+    "operation": "extract",
+    "ms": 39.9712,
+    "peakMiB": 105.578125,
+    "inputBytes": 100663296,
+    "zipBytes": 2183516
+  },
+  {
+    "dataset": "duplicates",
+    "version": "baseline",
+    "run": 5,
+    "operation": "extract",
+    "ms": 38.1814,
+    "peakMiB": 105.36328125,
+    "inputBytes": 100663296,
+    "zipBytes": 2182948
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 1,
+    "operation": "compress",
+    "ms": 80.4723,
+    "peakMiB": 336.31640625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 1,
+    "operation": "compress",
+    "ms": 82.779,
+    "peakMiB": 336.10546875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 2,
+    "operation": "compress",
+    "ms": 78.3207,
+    "peakMiB": 336.0859375,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 2,
+    "operation": "compress",
+    "ms": 82.5291,
+    "peakMiB": 336.44140625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 3,
+    "operation": "compress",
+    "ms": 75.0972,
+    "peakMiB": 336.328125,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 3,
+    "operation": "compress",
+    "ms": 77.2938,
+    "peakMiB": 336.0234375,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 4,
+    "operation": "compress",
+    "ms": 74.3032,
+    "peakMiB": 336.09765625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 4,
+    "operation": "compress",
+    "ms": 78.8109,
+    "peakMiB": 336.26171875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 5,
+    "operation": "compress",
+    "ms": 76.4952,
+    "peakMiB": 336.28515625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 5,
+    "operation": "compress",
+    "ms": 74.8,
+    "peakMiB": 336.109375,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 1,
+    "operation": "extract",
+    "ms": 93.9388,
+    "peakMiB": 334.41796875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 1,
+    "operation": "extract",
+    "ms": 83.114,
+    "peakMiB": 334.234375,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 2,
+    "operation": "extract",
+    "ms": 77.7506,
+    "peakMiB": 334.1953125,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 2,
+    "operation": "extract",
+    "ms": 79.1585,
+    "peakMiB": 334.41015625,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 3,
+    "operation": "extract",
+    "ms": 73.8285,
+    "peakMiB": 334.4296875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 3,
+    "operation": "extract",
+    "ms": 77.1833,
+    "peakMiB": 334.19921875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 4,
+    "operation": "extract",
+    "ms": 75.6779,
+    "peakMiB": 334.19921875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 4,
+    "operation": "extract",
+    "ms": 78.8305,
+    "peakMiB": 334.5078125,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "candidate",
+    "run": 5,
+    "operation": "extract",
+    "ms": 75.979,
+    "peakMiB": 334.45703125,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "distinct-files",
+    "version": "baseline",
+    "run": 5,
+    "operation": "extract",
+    "ms": 76.521,
+    "peakMiB": 334.1875,
+    "inputBytes": 335544320,
+    "zipBytes": 7276841
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 1,
+    "operation": "compress",
+    "ms": 52.0046,
+    "peakMiB": 9.265625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 1,
+    "operation": "compress",
+    "ms": 62.8544,
+    "peakMiB": 70.96484375,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 2,
+    "operation": "compress",
+    "ms": 61.3008,
+    "peakMiB": 70.953125,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 2,
+    "operation": "compress",
+    "ms": 64.0133,
+    "peakMiB": 9.26171875,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 3,
+    "operation": "compress",
+    "ms": 52.7309,
+    "peakMiB": 9.25390625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 3,
+    "operation": "compress",
+    "ms": 60.2185,
+    "peakMiB": 70.95703125,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 4,
+    "operation": "compress",
+    "ms": 62.0511,
+    "peakMiB": 70.95703125,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 4,
+    "operation": "compress",
+    "ms": 52.3902,
+    "peakMiB": 9.25,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 5,
+    "operation": "compress",
+    "ms": 51.619,
+    "peakMiB": 9.25390625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 5,
+    "operation": "compress",
+    "ms": 62.1894,
+    "peakMiB": 70.95703125,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 1,
+    "operation": "extract",
+    "ms": 57.6524,
+    "peakMiB": 70.875,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 1,
+    "operation": "extract",
+    "ms": 58.1187,
+    "peakMiB": 70.66015625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 2,
+    "operation": "extract",
+    "ms": 56.9429,
+    "peakMiB": 70.66015625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 2,
+    "operation": "extract",
+    "ms": 57.6365,
+    "peakMiB": 70.87890625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 3,
+    "operation": "extract",
+    "ms": 58.4563,
+    "peakMiB": 70.8984375,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 3,
+    "operation": "extract",
+    "ms": 68.9043,
+    "peakMiB": 70.66015625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 4,
+    "operation": "extract",
+    "ms": 57.6962,
+    "peakMiB": 70.66015625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 4,
+    "operation": "extract",
+    "ms": 58.9118,
+    "peakMiB": 70.87890625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "candidate",
+    "run": 5,
+    "operation": "extract",
+    "ms": 59.2583,
+    "peakMiB": 70.890625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109158
+  },
+  {
+    "dataset": "random",
+    "version": "baseline",
+    "run": 5,
+    "operation": "extract",
+    "ms": 57.0124,
+    "peakMiB": 70.66015625,
+    "inputBytes": 67108864,
+    "zipBytes": 67109174
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 1,
+    "operation": "compress",
+    "ms": 58.3856,
+    "peakMiB": 12.59765625,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 1,
+    "operation": "compress",
+    "ms": 55.7414,
+    "peakMiB": 12.3984375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 2,
+    "operation": "compress",
+    "ms": 53.6866,
+    "peakMiB": 12.21484375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 2,
+    "operation": "compress",
+    "ms": 56.2042,
+    "peakMiB": 12.52734375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 3,
+    "operation": "compress",
+    "ms": 54.7729,
+    "peakMiB": 12.65234375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 3,
+    "operation": "compress",
+    "ms": 54.0954,
+    "peakMiB": 12.3203125,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 4,
+    "operation": "compress",
+    "ms": 53.9133,
+    "peakMiB": 12.328125,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 4,
+    "operation": "compress",
+    "ms": 68.3408,
+    "peakMiB": 12.59765625,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 5,
+    "operation": "compress",
+    "ms": 54.8433,
+    "peakMiB": 12.62109375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 5,
+    "operation": "compress",
+    "ms": 54.0708,
+    "peakMiB": 12.36328125,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 1,
+    "operation": "extract",
+    "ms": 885.2332,
+    "peakMiB": 12.72265625,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 1,
+    "operation": "extract",
+    "ms": 906.0353,
+    "peakMiB": 12.3671875,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 2,
+    "operation": "extract",
+    "ms": 854.7803,
+    "peakMiB": 12.5234375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 2,
+    "operation": "extract",
+    "ms": 967.737,
+    "peakMiB": 12.60546875,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 3,
+    "operation": "extract",
+    "ms": 844.8624,
+    "peakMiB": 12.59765625,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 3,
+    "operation": "extract",
+    "ms": 832.8212,
+    "peakMiB": 12.37109375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 4,
+    "operation": "extract",
+    "ms": 845.1165,
+    "peakMiB": 12.5234375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 4,
+    "operation": "extract",
+    "ms": 812.9053,
+    "peakMiB": 12.8125,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "candidate",
+    "run": 5,
+    "operation": "extract",
+    "ms": 856.7956,
+    "peakMiB": 12.80078125,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  },
+  {
+    "dataset": "small-files",
+    "version": "baseline",
+    "run": 5,
+    "operation": "extract",
+    "ms": 845.0426,
+    "peakMiB": 12.5234375,
+    "inputBytes": 1228800,
+    "zipBytes": 1385184
+  }
+]

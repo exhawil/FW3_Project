@@ -1,0 +1,1561 @@
+#include "loader.hpp"
+#include "Fw3Ui.hpp"
+#include "Fw3Capture.hpp"
+#include "associations.hpp"
+#include "folder_view.hpp"
+#include "gpu_view.hpp"
+#include "image_save.hpp"
+#include "neural_view.hpp"
+#include "viewer.hpp"
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <windowsx.h>
+#include <gdiplus.h>
+#include <algorithm>
+#include <cmath>
+#include <cwchar>
+#include <new>
+
+namespace imageview {
+namespace {
+namespace ui = fw3::ui;
+constexpr wchar_t windowClass[] = L"FW3ImageView";
+constexpr wchar_t gpuClass[] = L"FW3ImageView.Canvas";
+constexpr int prevId = 101, nextId = 102, openId = 103, optionsId = 104, toastId = 105, saveId = 106;
+constexpr int captureId = 107, captureOptionsId = 108;
+constexpr int captureGridId = 109;
+constexpr int viewId = 110, smallerId = 111, largerId = 112, singleId = 113, folderId = 114, pickFolderId = 115;
+constexpr UINT actualId = 210, verticalId = 211, horizontalId = 212, proportionalId = 213;
+constexpr UINT nearestId = 220, spanv2Id = 225;
+constexpr UINT registerId = 230, unregisterId = 231, zoomInId = 240, zoomOutId = 241, fullscreenId = 242;
+constexpr UINT_PTR resizeTimer = 1, toastTimer = 2, navigationTimer = 3;
+constexpr UINT toastDuration = 1700;
+constexpr UINT navigationDelay = 125;
+enum class PanDrag { none, left, middle };
+constexpr UINT qualityPaintMessage = WM_APP + 2;
+constexpr UINT imageSavedMessage = WM_APP + 4;
+constexpr int barHeight = ui::metrics::toolbarRow;
+constexpr int navigationWidth = ui::metrics::toolbarButton;
+constexpr int tileButtonWidth = 2 * ui::metrics::toolbarButton;
+constexpr int viewButtonWidth = 108;
+constexpr int openWidth = ui::metrics::toolbarButton;
+constexpr int optionsWidth = 34;
+constexpr int toolbarInset = ui::space::sm;
+constexpr const wchar_t* modeNames[]{L"원래 크기", L"세로 채우기", L"가로 채우기", L"비율 채우기"};
+constexpr const wchar_t* filterNames[]{L"최근접 (픽셀 유지)", L"선형", L"고품질 큐빅", L"AMD FSR 1",
+                                        L"ArtCNN 2배", L"SPANV2 4배"};
+constexpr wchar_t viewKey[] = L"FW3 ImageView\\View";
+constexpr wchar_t captureKey[] = L"FW3 ImageView\\Capture";
+constexpr wchar_t captureGridValue[] = L"GridPercentTenths";
+constexpr wchar_t modeValue[] = L"Mode", filterValue[] = L"Filter", fullscreenValue[] = L"Fullscreen";
+
+DWORD read_view_setting(const wchar_t* key, const wchar_t* name, DWORD fallback, DWORD maximum) noexcept {
+    const auto value = ui::read_setting(key, name, fallback);
+    return value <= maximum ? value : fallback;
+}
+
+bool save_view_setting(const wchar_t* name, DWORD value, const wchar_t* subkey = viewKey) noexcept {
+    return ui::write_setting(subkey, name, value);
+}
+
+LRESULT CALLBACK canvas_procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_NCHITTEST) return HTTRANSPARENT;
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) { ValidateRect(hwnd, nullptr); return 0; }
+    return DefWindowProcW(hwnd, message, wp, lp);
+}
+
+fs::path pick_file(HWND owner) {
+    struct Apartment {
+        HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
+    const auto require = [](HRESULT result) {
+        if (FAILED(result)) throw Error{L"파일 선택 창을 열 수 없습니다."};
+    };
+    require(apartment.result);
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+    require(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)));
+    constexpr GUID stateId{0x1f96cfb0, 0x60bf, 0x4cb7, {0x9d, 0x34, 0xfe, 0x8e, 0x13, 0xeb, 0xd9, 0x28}};
+    require(dialog->SetClientGuid(stateId));
+    FILEOPENDIALOGOPTIONS options{};
+    require(dialog->GetOptions(&options));
+    require(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
+                              FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT));
+    constexpr COMDLG_FILTERSPEC types[] = {
+        {L"이미지 및 압축 파일", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.ico;"
+          L"*.jxr;*.wdp;*.webp;*.heic;*.heif;*.avif;*.zip;*.cbz;*.7z;*.rar;*.zip.*;*.7z.*;*.z??;*.z???"},
+        {L"모든 파일", L"*.*"},
+    };
+    require(dialog->SetFileTypes(static_cast<UINT>(std::size(types)), types));
+    const auto shown = dialog->Show(owner);
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    const auto selected = SUCCEEDED(shown) ? dialog->GetResult(&item) : shown;
+    dialog->ClearClientData();
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
+    require(selected);
+    PWSTR value = nullptr;
+    const auto name = item->GetDisplayName(SIGDN_FILESYSPATH, &value);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(value, CoTaskMemFree);
+    require(name);
+    return fs::path(path.get());
+}
+
+ui::Theme system_theme() {
+    DWORD light = 1, bytes = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes);
+    return light ? ui::Theme::light : ui::Theme::dark;
+}
+
+ui::SaveDialogConfig capture_profile() {
+    auto config = image_save_dialog();
+    config.settingsKey = captureKey;
+    config.title = L"캡처 저장 설정";
+    config.profileOnly = true;
+    return config;
+}
+
+fs::path pictures_folder() {
+    PWSTR folder = nullptr;
+    const auto status = SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &folder);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(folder, CoTaskMemFree);
+    return SUCCEEDED(status) ? fs::path(path.get()) : fs::path{};
+}
+
+bool recycle_file(const fs::path& path) {
+    struct Apartment {
+        HRESULT status = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ~Apartment() { if (SUCCEEDED(status)) CoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.status)) return false;
+    const auto attributes = GetFileAttributesW(long_path(path).c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IShellItem> item, parent, bin, recycled;
+    ComPtr<ITransferSource> transfer;
+    return SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+        SUCCEEDED(item->GetParent(&parent)) &&
+        SUCCEEDED(parent->BindToHandler(nullptr, BHID_Transfer, IID_PPV_ARGS(&transfer))) &&
+        SUCCEEDED(SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&bin))) &&
+        SUCCEEDED(transfer->RecycleItem(item.Get(), bin.Get(), TSF_NORMAL, &recycled)) && recycled;
+}
+
+class Window {
+    HWND hwnd, previous = nullptr, next = nullptr, openButton = nullptr, openHome = nullptr, saveButton = nullptr,
+        optionsButton = nullptr, gpuCanvas = nullptr, viewButton = nullptr, smaller = nullptr, larger = nullptr;
+    ui::Context core;
+    ui::ToolbarLayout toolbarLayout;
+    ui::RegionCapture capture;
+    Loader loader;
+    FolderView folder;
+    std::shared_ptr<ArchiveJob> job;
+    std::shared_ptr<Image> image;
+    GpuView gpu;
+    NeuralView neural;
+    ViewGeometry view;
+    ViewGeometry captureInitialView;
+    HWND toast = nullptr;
+    const wchar_t* toastCategory = L"";
+    const wchar_t* toastValue = L"";
+    wchar_t rotationText[24]{};
+    ULONGLONG toastUntil = 0;
+    SIZE toastSize{};
+    UINT toastDpi = 0;
+    WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
+    LONG_PTR windowedStyle = 0;
+    bool fullscreen = false;
+    POINT dragPoint{};
+    PanDrag panDrag = PanDrag::none;
+    bool gpuVisible = false, firstImagePaint = true;
+    HDC bitmapDc = nullptr;
+    ULONG_PTR gdiplus = 0;
+    std::wstring source, filename, nextAfterRecycle;
+    fs::path documentPath;
+    uint32_t entryIndex = 0;
+    std::thread saveThread;
+    bool captureSaving = false;
+    UINT captureGridTenths = 50;
+    const wchar_t* error = nullptr;
+    uint64_t document = 0, serial = 0;
+    size_t page = 0, shownPage = 0, count = 0;
+    ULONGLONG lastNavigation = 0, navigationUntil = 0;
+    SIZE decodeBounds{};
+    bool pending = false, catalog = false, archive = false;
+    int wheel = 0;
+
+    bool toolbar_visible() const { return !fullscreen || folder.active(); }
+    RECT viewport() const {
+        RECT rect{};
+        GetClientRect(hwnd, &rect);
+        if (toolbar_visible())
+            rect.bottom = std::max(0L, rect.bottom - core.px(barHeight * static_cast<int>(toolbarLayout.rows())));
+        return rect;
+    }
+    RECT start_panel(RECT area) const {
+        const int margin = core.px(ui::space::lg);
+        const int width = std::min(core.px(400), std::max(0, int(area.right) - 2 * margin));
+        const int height = core.px(146);
+        const int left = (area.right - width) / 2;
+        const int top = (area.bottom - height) / 2;
+        return {left, top, left + width, top + height};
+    }
+    SIZE bounds() const {
+        const auto rect = viewport();
+        return {std::max(1L, rect.right), std::max(1L, rect.bottom)};
+    }
+    void update_buttons() {
+        if ((!count || !page) && GetFocus() == previous) SetFocus(hwnd);
+        if ((!count || page + 1 >= count) && GetFocus() == next) SetFocus(hwnd);
+        EnableWindow(previous, count && page > 0);
+        EnableWindow(next, count && page + 1 < count);
+        EnableWindow(saveButton, !folder.active() && image && !saveThread.joinable());
+        if (folder.active()) {
+            if ((!folder.can_resize(-1) && GetFocus() == smaller) ||
+                (!folder.can_resize(1) && GetFocus() == larger)) SetFocus(hwnd);
+            EnableWindow(smaller, folder.can_resize(-1));
+            EnableWindow(larger, folder.can_resize(1));
+        }
+    }
+    void update_theme(UINT dpi) {
+        if (core.update_resources(dpi, system_theme())) {
+            core.set_font(previous, ui::Type::strong);
+            core.set_font(next, ui::Type::strong);
+            core.set_font(openButton, ui::Type::strong);
+            core.set_font(openHome, ui::Type::strong);
+            core.set_font(saveButton, ui::Type::strong);
+            core.set_font(optionsButton, ui::Type::strong);
+            core.release_previous_fonts();
+            for (const auto button : {previous, next, openButton, openHome, saveButton, optionsButton, viewButton, smaller, larger})
+                InvalidateRect(button, nullptr, FALSE);
+        }
+        core.apply_window_theme(hwnd);
+        folder.theme_changed();
+        if (toast) InvalidateRect(toast, nullptr, FALSE);
+    }
+    void layout_toast(bool show = false) {
+        if (!toast || (!show && !toastUntil)) return;
+        const auto area = viewport();
+        const int margin = core.px(ui::space::lg);
+        const int width = std::min(core.px(218), int(area.right) - 2 * margin);
+        const int height = core.px(55);
+        if (width <= 0 || area.bottom < height + 2 * margin) return;
+        if (toastSize.cx != width || toastSize.cy != height || toastDpi != core.dpi()) {
+            const int diameter = core.px(18);
+            const auto region = CreateRoundRectRgn(0, 0, width, height, diameter, diameter);
+            if (region && !SetWindowRgn(toast, region, FALSE)) DeleteObject(region);
+            toastSize = {width, height};
+            toastDpi = core.dpi();
+        }
+        SetWindowPos(toast, HWND_TOP, area.right - width - margin, margin, width, height,
+                     SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0));
+    }
+    void show_toast(const wchar_t* category, const wchar_t* value) {
+        if (!toast) {
+            toast = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS | SS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                                  reinterpret_cast<HMENU>(INT_PTR(toastId)), GetModuleHandleW(nullptr), nullptr);
+            if (!toast) return;
+        }
+        toastCategory = category;
+        toastValue = value;
+        const auto name = std::wstring(category) + L" · " + value;
+        SetWindowTextW(toast, name.c_str());
+        toastUntil = GetTickCount64() + toastDuration;
+        layout_toast(true);
+        InvalidateRect(toast, nullptr, FALSE);
+        SetTimer(hwnd, toastTimer, toastDuration, nullptr);
+    }
+    void draw_toast(const DRAWITEMSTRUCT& item) const {
+        const auto& c = core.colors();
+        const auto dc = item.hDC;
+        const auto r = item.rcItem;
+        const auto border = CreatePen(PS_SOLID, core.px(1), c.border);
+        const auto fill = CreateSolidBrush(c.surface);
+        if (border && fill) {
+            const auto oldPen = SelectObject(dc, border);
+            const auto oldBrush = SelectObject(dc, fill);
+            const int diameter = core.px(18);
+            RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+        } else ui::fill(dc, r, c.surface);
+        if (fill) DeleteObject(fill);
+        if (border) DeleteObject(border);
+        ui::fill(dc, {core.px(13), core.px(13), core.px(16), core.px(42)}, c.accent);
+        const int left = core.px(25), right = r.right - core.px(12);
+        core.text(dc, {left, core.px(7), right, core.px(27)}, toastCategory, ui::Type::caption, c.muted);
+        core.text(dc, {left, core.px(25), right, core.px(48)}, toastValue, ui::Type::strong, c.text);
+    }
+    void update_visibility() {
+        const bool tiles = folder.active(), toolbar = toolbar_visible();
+        const bool documentOpen = tiles || !source.empty();
+        ShowWindow(openButton, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(openHome, documentOpen ? SW_HIDE : SW_SHOWNA);
+        ShowWindow(saveButton, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(optionsButton, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(viewButton, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(previous, toolbar && documentOpen && !tiles ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(next, toolbar && documentOpen && !tiles ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(smaller, toolbar && tiles ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(larger, toolbar && tiles ? SW_SHOWNA : SW_HIDE);
+    }
+    void layout(bool placeToolbar = true) {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        constexpr int buttonTop = (barHeight - ui::metrics::toolbarButton) / 2;
+        const int right = int(client.right) - core.px(toolbarInset);
+        const int optionsLeft = right - core.px(optionsWidth);
+        const int left = core.px(ui::space::sm);
+        const int button = core.px(openWidth);
+        const int gap = core.px(ui::space::xs);
+        if (placeToolbar) {
+            if (!toolbar_visible()) toolbarLayout.place({}, {});
+            else {
+                const int rowTop = static_cast<int>(client.bottom) - core.px(barHeight);
+                const int nameWidth = std::clamp(core.dip(client.right) - 205, 112, 230);
+                const RECT row{left + 2 * button + 2 * gap, rowTop + core.px(buttonTop),
+                               optionsLeft - gap, rowTop + core.px(buttonTop + ui::metrics::toolbarButton)};
+                const auto info = ui::ToolbarLayout::Group{{nullptr, nameWidth}, {nullptr, 70}};
+                if (folder.active())
+                    toolbarLayout.place(row, {info, {{smaller, tileButtonWidth}, {larger, tileButtonWidth}},
+                                             {{viewButton, viewButtonWidth}}}, left, right, true);
+                else if (!source.empty())
+                    toolbarLayout.place(row, {info, {{previous, navigationWidth}, {next, navigationWidth}},
+                                             {{viewButton, viewButtonWidth}}}, left, right, true);
+                else toolbarLayout.place(row, {{}, {}, {{viewButton, viewButtonWidth}}}, left, right, true);
+            }
+        }
+        const auto content = viewport();
+        const int start = content.bottom + core.px(buttonTop);
+        const int bottom = content.bottom + core.px(buttonTop + ui::metrics::toolbarButton);
+        ui::place(openButton, {left, start, left + button, bottom});
+        ui::place(saveButton, {left + button + gap, start, left + 2 * button + gap, bottom});
+        ui::place(optionsButton, {optionsLeft, start, right, bottom});
+        if (gpuCanvas) ui::place(gpuCanvas, content);
+        if (folder.active()) folder.layout(content);
+        layout_toast();
+        if (source.empty() && !folder.active()) {
+            const auto panel = start_panel(content);
+            const int width = core.px(120);
+            const int panelLeft = (panel.left + panel.right - width) / 2;
+            const int top = panel.top + core.px(27);
+            ui::place(openHome, {panelLeft, top, panelLeft + width, top + core.px(38)});
+            return;
+        }
+    }
+    void submit_page(int direction, bool preview) {
+        decodeBounds = bounds();
+        pending = true;
+        loader.submit(Request{document, ++serial, decodeBounds, page, direction, {}, {}, {}, preview});
+    }
+    void request(size_t index, int direction, bool repeated = false) {
+        if (index >= count || index == page) return;
+        const auto now = GetTickCount64();
+        const bool rapid = repeated || pending || (lastNavigation && now - lastNavigation < navigationDelay);
+        lastNavigation = now;
+        if (rapid) {
+            navigationUntil = now + navigationDelay;
+            SetTimer(hwnd, navigationTimer, navigationDelay, nullptr);
+        }
+        neural.cancel();
+        view.reset_image();
+        page = index;
+        submit_page(direction, rapid);
+        update_buttons();
+    }
+    void navigate(int direction, size_t steps = 1, bool repeated = false) {
+        if (!count) return;
+        const size_t index = direction < 0 ? page - std::min(page, steps) : page + std::min(count - page - 1, steps);
+        request(index, direction, repeated || steps > 1);
+    }
+    void refresh() {
+        const auto area = bounds();
+        if (!catalog || pending || navigationUntil || !image || image->preview || IsIconic(hwnd)) return;
+        const double width = image->sourceWidth, height = image->sourceHeight;
+        const double scale = std::min({1.0, view.scale(area, *image), 8192 / width, 8192 / height,
+                                       std::sqrt(12000000.0 / (width * height))});
+        const SIZE needed{std::max(1L, std::lround(width * scale)), std::max(1L, std::lround(height * scale))};
+        if ((needed.cx > image->width * 1.12 || needed.cy > image->height * 1.12) &&
+            (needed.cx > decodeBounds.cx || needed.cy > decodeBounds.cy)) {
+            decodeBounds = needed;
+            pending = true;
+            loader.submit(Request{document, ++serial, decodeBounds, page, 0, {}, {}, {}});
+        }
+    }
+    void repaint_view() {
+        if (image && !capture.active()) view.limit(bounds(), *image);
+        SetTimer(hwnd, resizeTimer, 120, nullptr);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    void magnify(POINT point, double factor) {
+        if (!image) return;
+        const auto area = bounds();
+        double limit = 64.0;
+        if (capture.active()) {
+            const auto minimum = std::max(0.25, captureGridTenths * 0.00125);
+            limit = std::max(limit, area.cx * minimum / (view.scale(area, *image) / view.zoom));
+        }
+        view.magnify(area, *image, point, factor, !capture.active(), limit);
+        repaint_view();
+    }
+    void center_zoom(bool enlarge) {
+        const auto area = bounds();
+        magnify({area.cx / 2, area.cy / 2}, enlarge ? 1.25 : 0.8);
+    }
+    void begin_pan(POINT point, PanDrag button) {
+        const auto area = viewport();
+        if (!image || captureSaving || panDrag != PanDrag::none || GetCapture() == hwnd ||
+            !PtInRect(&area, point) || (!capture.active() && !view.can_pan(bounds(), *image))) return;
+        SetFocus(hwnd);
+        dragPoint = point;
+        panDrag = button;
+        SetCapture(hwnd);
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+    }
+    void move_pan(POINT point) {
+        if (!image || (point.x == dragPoint.x && point.y == dragPoint.y)) return;
+        view.panX += point.x - dragPoint.x;
+        view.panY += point.y - dragPoint.y;
+        dragPoint = point;
+        if (!capture.active()) view.limit(bounds(), *image);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    void end_pan() {
+        if (panDrag == PanDrag::none) return;
+        panDrag = PanDrag::none;
+        if (GetCapture() == hwnd) ReleaseCapture();
+    }
+    void rotate_image(bool clockwise) {
+        if (!image) return;
+        const int steps = GetKeyState(VK_CONTROL) < 0 ? 1 : GetKeyState(VK_SHIFT) < 0 ? 2 : 10;
+        view.rotate(clockwise ? steps : -steps);
+        repaint_view();
+        if (view.halfDegrees)
+            swprintf_s(rotationText, L"%+.1f°", view.halfDegrees / 2.0);
+        else wcscpy_s(rotationText, L"0°");
+        show_toast(L"이미지 회전", rotationText);
+    }
+    void flip_image(bool horizontal) {
+        if (!image || captureSaving) return;
+        end_pan();
+        if (capture.active()) capture.reflect_selection(capture_plane().image, horizontal);
+        auto& flip = horizontal ? view.flipX : view.flipY;
+        flip = !flip;
+        repaint_view();
+    }
+    void set_mode(FitMode mode) {
+        const bool saved = save_view_setting(modeValue, static_cast<DWORD>(mode));
+        view.mode = mode;
+        view.reset();
+        repaint_view();
+        show_toast(saved ? L"보기 모드" : L"보기 모드 · 저장 실패", modeNames[static_cast<size_t>(mode)]);
+    }
+    void set_filter(Filter filter) {
+        const bool saved = save_view_setting(filterValue, static_cast<DWORD>(filter));
+        if (view.filter != filter) neural.cancel(!neural_filter(filter));
+        view.filter = filter;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        show_toast(saved ? L"확대 보간" : L"확대 보간 · 저장 실패", filterNames[static_cast<size_t>(filter)]);
+    }
+    void fill_monitor(const RECT& monitor) {
+        SetWindowPos(hwnd, HWND_TOP, monitor.left, monitor.top, monitor.right - monitor.left,
+                     monitor.bottom - monitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
+    void toggle_fullscreen(bool save = true) {
+        const bool visible = IsWindowVisible(hwnd) != FALSE;
+        if (!fullscreen) {
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (!GetWindowPlacement(hwnd, &windowedPlacement) ||
+                !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+            windowedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if (!visible) {
+                windowedStyle |= WS_VISIBLE;
+                windowedPlacement.showCmd = SW_SHOWNORMAL;
+            }
+            fullscreen = true;
+            const auto frame = static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | (visible ? 0 : WS_VISIBLE));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, windowedStyle & ~frame);
+            fill_monitor(monitor.rcMonitor);
+        } else {
+            fullscreen = false;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, windowedStyle);
+            SetWindowPlacement(hwnd, &windowedPlacement);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        }
+        end_pan();
+        if (visible) SetFocus(hwnd);
+        update_visibility();
+        layout();
+        repaint_view();
+        if (save && !save_view_setting(fullscreenValue, fullscreen ? 1 : 0))
+            show_toast(L"전체화면 · 저장 실패", fullscreen ? L"켜짐" : L"꺼짐");
+    }
+    void file_association(bool enable) {
+        try {
+            if (!enable) {
+                unregister_associations(HKEY_CURRENT_USER);
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+                return;
+            }
+            const auto executable = viewer_executable(false);
+            const bool installed = has_installed_associations(executable);
+            if (!installed) {
+                register_associations(HKEY_CURRENT_USER, executable);
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+            }
+            const auto* settings = installed && !has_associations(HKEY_CURRENT_USER)
+                ? L"ms-settings:defaultapps?registeredAppMachine=FW3%20ImageView"
+                : L"ms-settings:defaultapps?registeredAppUser=FW3%20ImageView";
+            const auto opened = ShellExecuteW(hwnd, L"open", settings, nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(opened) <= 32)
+                ShellExecuteW(hwnd, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
+        } catch (const Error& failure) {
+            MessageBoxW(hwnd, failure.message, L"FW3 ImageView", MB_OK | MB_ICONERROR);
+        }
+    }
+    void options_menu() {
+        const auto menu = CreatePopupMenu();
+        const auto filters = CreatePopupMenu();
+        if (!menu || !filters) {
+            if (menu) DestroyMenu(menu);
+            if (filters) DestroyMenu(filters);
+            return;
+        }
+        AppendMenuW(menu, MF_STRING | (image && !saveThread.joinable() ? 0 : MF_GRAYED), captureId, L"영역 캡처\tS");
+        AppendMenuW(menu, MF_STRING, captureOptionsId, L"캡처 저장 설정…");
+        AppendMenuW(menu, MF_STRING, captureGridId, L"캡처 픽셀 격자…");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, actualId, L"원래 크기\t1");
+        AppendMenuW(menu, MF_STRING, verticalId, L"세로 채우기\t2");
+        AppendMenuW(menu, MF_STRING, horizontalId, L"가로 채우기\t3");
+        AppendMenuW(menu, MF_STRING, proportionalId, modeNames[3]);
+        CheckMenuRadioItem(menu, actualId, proportionalId, actualId + static_cast<UINT>(view.mode), MF_BYCOMMAND);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, fullscreenId, L"전체화면\tF");
+        AppendMenuW(menu, MF_STRING | (image ? 0 : MF_GRAYED), zoomInId, L"확대\t+");
+        AppendMenuW(menu, MF_STRING | (image ? 0 : MF_GRAYED), zoomOutId, L"축소\t−");
+        const auto lastFilter = static_cast<UINT>(std::size(filterNames) - 1);
+        for (UINT i = lastFilter + 1; i > 0; --i)
+            AppendMenuW(filters, MF_STRING, nearestId + i - 1, filterNames[i - 1]);
+        CheckMenuRadioItem(filters, 0, lastFilter, lastFilter - static_cast<UINT>(view.filter), MF_BYPOSITION);
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(filters), L"확대 보간\tI");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, registerId, L"Windows 파일 연결…");
+        if (has_associations(HKEY_CURRENT_USER))
+            AppendMenuW(menu, MF_STRING, unregisterId, L"사용자 파일 연결 등록 해제");
+        RECT anchor{};
+        GetWindowRect(optionsButton, &anchor);
+        const auto selected = ui::track_popup_menu(core, menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+                                                   anchor.right, anchor.top, hwnd);
+        DestroyMenu(menu);
+        if (selected == captureId) begin_capture();
+        else if (selected == captureOptionsId) capture_options();
+        else if (selected == captureGridId) capture_grid_options();
+        else if (selected >= actualId && selected <= proportionalId) set_mode(static_cast<FitMode>(selected - actualId));
+        else if (selected >= nearestId && selected <= spanv2Id) set_filter(static_cast<Filter>(selected - nearestId));
+        else if (selected == fullscreenId) toggle_fullscreen();
+        else if (selected == zoomInId || selected == zoomOutId) center_zoom(selected == zoomInId);
+        else if (selected == registerId || selected == unregisterId) file_association(selected == registerId);
+    }
+    void show_gpu(bool visible) {
+        if (!gpuCanvas || visible == gpuVisible) return;
+        gpuVisible = visible;
+        ShowWindow(gpuCanvas, visible ? SW_SHOWNA : SW_HIDE);
+        if (!visible) {
+            if (!navigationUntil && (!image || !image->preview) &&
+                view.mode == FitMode::proportional && view.zoom == 1.0)
+                gpu.release();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
+    bool paint_gpu(RECT area, DrawRegion region, ViewTransform transform, COLORREF background) {
+        if (navigationUntil || image->preview) return false;
+        if (pending && shownPage != page) return gpuVisible;
+        const bool automatic = !transform.active() && view.mode == FitMode::proportional && view.zoom == 1.0;
+        const bool first = firstImagePaint;
+        firstImagePaint = false;
+        if (automatic && view.scale({area.right, area.bottom}, *image) <= 1.0) {
+            if (neural_filter(view.filter)) neural.cancel();
+            if (!gpuVisible) gpu.release();
+            return false;
+        }
+        if (!gpu.ready()) return false;
+        if (automatic && first && !gpuCanvas) {
+            PostMessageW(hwnd, qualityPaintMessage, 0, 0);
+            return false;
+        }
+        if (!gpuCanvas) {
+            gpuCanvas = CreateWindowExW(0, gpuClass, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, area.right, area.bottom,
+                                       hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!gpuCanvas) return false;
+            SetWindowPos(gpuCanvas, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        show_gpu(true);
+        auto picture = image;
+        auto sampling = view.filter;
+        if (neural_filter(sampling)) {
+            if (const auto upscaled = neural.match(image, sampling, region)) {
+                picture = upscaled->image;
+                region = upscaled->remap(region);
+                sampling = Filter::cubic;
+            } else sampling = Filter::fsr;
+        }
+        return gpu.paint(gpuCanvas, {area.right, area.bottom}, picture, region, transform, sampling, background);
+    }
+    void update_title() {
+        std::wstring title = L"FW3 ImageView";
+        if (folder.active()) title += L" · " + folder.path().native();
+        else if (!source.empty()) title += L" · " + source;
+        SetWindowTextW(hwnd, title.c_str());
+    }
+    void stop_archive() {
+        if (job) job->cancel();
+        job.reset();
+    }
+    void choose_file() {
+        try {
+            auto path = pick_file(hwnd);
+            if (!path.empty()) {
+                open(Target{std::move(path), {}});
+                SetFocus(hwnd);
+            }
+        } catch (const Error& failure) {
+            MessageBoxW(hwnd, failure.message, L"FW3 ImageView", MB_OK | MB_ICONERROR);
+        } catch (...) {
+            MessageBoxW(hwnd, L"선택한 파일을 열 수 없습니다.", L"FW3 ImageView", MB_OK | MB_ICONERROR);
+        }
+    }
+    void open_folder(fs::path path, std::wstring initialName = {}) {
+        if (path.has_relative_path() && !path.has_filename()) path = path.parent_path();
+        end_pan();
+        capture.end();
+        stop_archive();
+        loader.cancel();
+        neural.cancel();
+        image.reset();
+        gpu.release_image();
+        show_gpu(false);
+        KillTimer(hwnd, navigationTimer);
+        KillTimer(hwnd, resizeTimer);
+        navigationUntil = 0;
+        error = nullptr;
+        folder.open(std::move(path), std::move(initialName));
+        SetWindowTextW(viewButton, L"폴더 보기");
+        update_visibility();
+        layout();
+        update_title();
+        update_buttons();
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    void choose_folder(bool browse) {
+        try {
+            if (!browse && !archive && !documentPath.empty()) {
+                auto name = filename.empty() ? documentPath.filename().wstring() : filename;
+                open_folder(documentPath.parent_path(), std::move(name));
+            } else {
+                fs::path path;
+                const auto initial = folder.active() ? folder.path() : documentPath.parent_path();
+                const auto result = ui::choose_folder(hwnd, L"이미지 폴더 열기", initial, path);
+                if (FAILED(result)) throw Error{L"폴더 선택 창을 열 수 없습니다."};
+                if (result == S_OK) open_folder(std::move(path));
+            }
+        } catch (const Error& failure) {
+            MessageBoxW(hwnd, failure.message, L"FW3 ImageView", MB_OK | MB_ICONERROR);
+        } catch (...) {
+            MessageBoxW(hwnd, L"폴더를 열 수 없습니다.", L"FW3 ImageView", MB_OK | MB_ICONERROR);
+        }
+    }
+    void open_selected_tile() {
+        auto path = folder.selected_path();
+        if (!path.empty()) open(Target{std::move(path), {}});
+    }
+    void change_tile_size(int direction) {
+        if (!folder.can_resize(direction)) return;
+        folder.set_size(folder.size_index() + direction);
+        (void)save_view_setting(L"FolderTileSize", static_cast<DWORD>(folder.size_index()));
+        update_buttons();
+    }
+    void view_menu() {
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, singleId, L"이미지 보기");
+        AppendMenuW(menu, MF_STRING, folderId, L"폴더 보기\tG");
+        CheckMenuRadioItem(menu, singleId, folderId, folder.active() ? folderId : singleId, MF_BYCOMMAND);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, pickFolderId, L"폴더 열기…");
+        RECT anchor{};
+        GetWindowRect(viewButton, &anchor);
+        const auto selected = ui::track_popup_menu(core, menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                                                   anchor.left, anchor.top, hwnd);
+        DestroyMenu(menu);
+        if (selected == singleId && folder.active()) {
+            if (folder.count()) open_selected_tile();
+            else choose_file();
+        } else if (selected == folderId && !folder.active()) choose_folder(false);
+        else if (selected == pickFolderId) choose_folder(true);
+    }
+    ImageSaveSource save_source() const {
+        return {archive ? documentPath : documentPath.parent_path() / filename,
+                archive ? filename : std::wstring{}, entryIndex};
+    }
+    void start_save(ImageSaveSource input, ui::SaveSelection selected, ui::SaveDialogConfig dialog) {
+        saveThread = std::thread([window = hwnd, input = std::move(input), dialog, selected = std::move(selected)] {
+            const wchar_t* failure = nullptr;
+            bool remembered = true;
+            try {
+                save_image(input, selected);
+                if (!input.crop) remembered = ui::remember_save_file(dialog, selected);
+            } catch (const Error& error) {
+                failure = error.message;
+            } catch (...) {
+                failure = L"이미지를 저장할 수 없습니다.";
+            }
+            PostMessageW(window, imageSavedMessage, remembered, reinterpret_cast<LPARAM>(failure));
+        });
+        update_buttons();
+    }
+    void choose_save() {
+        if (!image || saveThread.joinable() || capture.active()) return;
+        try {
+            auto input = save_source();
+            const auto stem = fs::path(filename).stem();
+            ui::SaveSelection selected;
+            auto dialog = image_save_dialog();
+            dialog.originalSize = {static_cast<LONG>(image->sourceWidth), static_cast<LONG>(image->sourceHeight)};
+            dialog.acceleratedResize = true;
+            const auto hr = ui::choose_save_file(hwnd, dialog, documentPath.parent_path(),
+                                                 stem.c_str(), selected);
+            if (hr == S_FALSE) return;
+            if (FAILED(hr)) throw Error{L"파일 저장 창을 열 수 없습니다."};
+            start_save(std::move(input), std::move(selected), dialog);
+        } catch (const Error& error) {
+            ui::show_save_error(hwnd, error.message);
+        } catch (...) {
+            ui::show_save_error(hwnd, L"이미지 저장을 시작할 수 없습니다.");
+        }
+    }
+    void recycle_image() {
+        if (!image || archive || shownPage != page || capture.active() || saveThread.joinable()) return;
+        const auto selected = documentPath.parent_path() / filename;
+        if (!ui::confirm_recycle(hwnd, filename.c_str())) return;
+        if (!recycle_file(selected)) {
+            MessageBoxW(hwnd, L"이미지를 휴지통으로 이동할 수 없습니다.", L"FW3 ImageView", MB_OK | MB_ICONERROR);
+            return;
+        }
+        folder.folder_changed(selected.parent_path());
+        if (!nextAfterRecycle.empty()) {
+            auto nextPath = selected.parent_path() / nextAfterRecycle;
+            const auto attributes = GetFileAttributesW(long_path(nextPath).c_str());
+            if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                open(Target{std::move(nextPath), {}});
+                return;
+            }
+        }
+        end_pan();
+        ++document;
+        ++serial;
+        source.clear();
+        filename.clear();
+        nextAfterRecycle.clear();
+        documentPath.clear();
+        count = page = shownPage = 0;
+        wheel = 0;
+        pending = catalog = false;
+        error = nullptr;
+        image.reset();
+        neural.cancel();
+        gpu.release();
+        if (gpuCanvas) ShowWindow(gpuCanvas, SW_HIDE);
+        gpuVisible = false;
+        view.reset_image();
+        update_title();
+        update_buttons();
+        update_visibility();
+        layout();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    ui::CapturePlane capture_plane() const {
+        const auto area = bounds();
+        const auto size = capture_extent({static_cast<LONG>(image->sourceWidth), static_cast<LONG>(image->sourceHeight)},
+                                         view.halfDegrees);
+        const auto scale = view.scale(area, *image);
+        return {viewport(), size, (area.cx - size.cx * scale) / 2 + view.panX,
+                (area.cy - size.cy * scale) / 2 + view.panY, scale, captureGridTenths};
+    }
+    void update_capture() {
+        if (!capture.active()) return;
+        if (!image || !capture.update(core, capture_plane())) end_capture();
+    }
+    void begin_capture() {
+        if (!image || shownPage != page || capture.active() || saveThread.joinable()) return;
+        end_pan();
+        if (toast) ShowWindow(toast, SW_HIDE);
+        SetFocus(hwnd);
+        captureInitialView = view;
+        if (capture.begin(hwnd) && capture.update(core, capture_plane())) return;
+        capture.end();
+        ui::show_save_error(hwnd, L"캡처 화면을 표시할 수 없습니다.");
+    }
+    void end_capture() {
+        end_pan();
+        capture.end();
+        view = captureInitialView;
+        repaint_view();
+    }
+    void capture_options() {
+        try {
+            const auto config = capture_profile();
+            auto initial = ui::read_save_profile(image_save_dialog()).path;
+            if (initial.empty()) initial = pictures_folder();
+            ui::SaveSelection chosen;
+            const auto hr = ui::choose_save_file(hwnd, config, initial, L"FW3 Capture", chosen);
+            if (hr == S_FALSE) return;
+            if (FAILED(hr) || !ui::remember_save_file(config, chosen))
+                throw Error{L"캡처 저장 설정을 기록할 수 없습니다."};
+        } catch (...) {
+            ui::show_save_error(hwnd, L"캡처 저장 설정을 기록할 수 없습니다.");
+        }
+    }
+    void capture_grid_options() {
+        auto tenths = captureGridTenths;
+        const auto status = ui::choose_capture_grid(hwnd, system_theme(), tenths);
+        if (status == S_FALSE) return;
+        if (FAILED(status) || !save_view_setting(captureGridValue, tenths, captureKey)) {
+            ui::show_save_error(hwnd, L"캡처 픽셀 격자 설정을 기록할 수 없습니다.");
+            return;
+        }
+        captureGridTenths = tenths;
+    }
+    void finish_capture() {
+        if (!capture.active() || !image || saveThread.joinable()) return;
+        const auto rect = capture.selection();
+        if (IsRectEmpty(&rect)) return;
+        try {
+            const auto config = capture_profile();
+            auto chosen = ui::read_save_profile(config);
+            if (chosen.path.empty()) chosen = ui::read_save_profile(image_save_dialog());
+            if (chosen.path.empty()) chosen.path = pictures_folder();
+            if (chosen.path.empty()) chosen.path = documentPath.parent_path();
+            const auto folderAttributes = GetFileAttributesW(long_path(chosen.path).c_str());
+            const auto format = std::find_if(config.formats.begin(), config.formats.end(),
+                [&chosen](const auto& item) { return chosen.format == item.id; });
+            if (format == config.formats.end() || folderAttributes == INVALID_FILE_ATTRIBUTES ||
+                !(folderAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                throw Error{L"캡처 저장 폴더가 없습니다. 옵션에서 저장 폴더를 다시 지정하세요."};
+
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            GUID unique{};
+            if (FAILED(CoCreateGuid(&unique))) throw Error{L"캡처 파일 이름을 만들 수 없습니다."};
+            wchar_t name[96]{};
+            swprintf_s(name, L"FW3 Capture %04u%02u%02u-%02u%02u%02u-%08lx.%ls",
+                unsigned(now.wYear), unsigned(now.wMonth), unsigned(now.wDay), unsigned(now.wHour),
+                unsigned(now.wMinute), unsigned(now.wSecond), unique.Data1, format->extension);
+            chosen.path /= name;
+            auto input = save_source();
+            input.crop = CaptureCrop{rect, view.halfDegrees, view.flipX, view.flipY};
+            start_save(std::move(input), std::move(chosen), config);
+            captureSaving = true;
+            capture.busy(true);
+            update_capture();
+        } catch (const Error& error) {
+            ui::show_save_error(hwnd, error.message);
+        } catch (...) {
+            ui::show_save_error(hwnd, L"캡처를 저장할 수 없습니다.");
+        }
+    }
+    void paint_gdi(HDC dc, RECT area, DrawRegion region, COLORREF background) {
+        if (!bitmapDc) bitmapDc = CreateCompatibleDC(dc);
+        if (!bitmapDc || !region.visible()) {
+            ui::fill(dc, area, background);
+            return;
+        }
+        const int x = static_cast<int>(std::lround(region.left)), y = static_cast<int>(std::lround(region.top));
+        const int w = std::max(1, static_cast<int>(std::lround(region.right)) - x);
+        const int h = std::max(1, static_cast<int>(std::lround(region.bottom)) - y);
+        const int sx = std::clamp(static_cast<int>(std::floor(region.sourceLeft)), 0, image->width - 1);
+        const int sy = std::clamp(static_cast<int>(std::floor(region.sourceTop)), 0, image->height - 1);
+        const int sw = std::clamp(static_cast<int>(std::ceil(region.sourceRight)) - sx, 1, image->width - sx);
+        const int sh = std::clamp(static_cast<int>(std::ceil(region.sourceBottom)) - sy, 1, image->height - sy);
+        if (image->alpha) ui::fill(dc, area, background);
+        else {
+            ui::fill(dc, {0, 0, area.right, y}, background);
+            ui::fill(dc, {0, y + h, area.right, area.bottom}, background);
+            ui::fill(dc, {0, y, x, y + h}, background);
+            ui::fill(dc, {x + w, y, area.right, y + h}, background);
+        }
+        const auto old = SelectObject(bitmapDc, image->bitmap);
+        if (image->alpha) {
+            constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            AlphaBlend(dc, x, y, w, h, bitmapDc, sx, sy, sw, sh, blend);
+        } else if (w == sw && h == sh) {
+            BitBlt(dc, x, y, w, h, bitmapDc, sx, sy, SRCCOPY);
+        } else {
+            SetStretchBltMode(dc, navigationUntil || image->preview || view.filter == Filter::nearest ?
+                                  COLORONCOLOR : HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, nullptr);
+            StretchBlt(dc, x, y, w, h, bitmapDc, sx, sy, sw, sh, SRCCOPY);
+        }
+        SelectObject(bitmapDc, old);
+    }
+    void paint_transformed_cpu(HDC dc, RECT area, DrawRegion region, ViewTransform transform, COLORREF background) {
+        using namespace Gdiplus;
+        ui::fill(dc, area, background);
+        if (!region.visible()) return;
+        if (!gdiplus) {
+            const GdiplusStartupInput options;
+            if (GdiplusStartup(&gdiplus, &options, nullptr) != Ok) return;
+        }
+        DIBSECTION dib{};
+        if (GetObjectW(image->bitmap, sizeof(dib), &dib) != sizeof(dib) || !dib.dsBm.bmBits) return;
+        Bitmap pixels(image->width, image->height, dib.dsBm.bmWidthBytes,
+                      image->alpha ? PixelFormat32bppPARGB : PixelFormat32bppRGB,
+                      static_cast<BYTE*>(dib.dsBm.bmBits));
+        Graphics graphics(dc);
+        graphics.SetInterpolationMode(view.filter == Filter::nearest ? InterpolationModeNearestNeighbor :
+            view.filter == Filter::linear ? InterpolationModeBilinear : InterpolationModeHighQualityBicubic);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+        const Matrix matrix(float(transform.m11), float(transform.m12), float(transform.m21),
+                            float(transform.m22), float(transform.x), float(transform.y));
+        graphics.SetTransform(&matrix);
+        const RectF dest(float(region.left), float(region.top), float(region.right - region.left),
+                         float(region.bottom - region.top));
+        graphics.DrawImage(&pixels, dest, float(region.sourceLeft), float(region.sourceTop),
+                           float(region.sourceRight - region.sourceLeft), float(region.sourceBottom - region.sourceTop),
+                           UnitPixel);
+    }
+    void paint() {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(hwnd, &paint);
+        const auto& palette = core.colors();
+        const auto area = viewport();
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        if (folder.active()) {
+            folder.paint(dc, paint.rcPaint);
+        } else if (image && area.right && area.bottom) {
+            const SIZE size{area.right, area.bottom};
+            const auto transform = view.transform(size);
+            const auto region = view.region(size, *image, transform);
+            if (!paint_gpu(area, region, transform, palette.canvas)) {
+                show_gpu(false);
+                if (transform.active()) paint_transformed_cpu(dc, area, region, transform, palette.canvas);
+                else paint_gdi(dc, area, region, palette.canvas);
+            }
+        } else if (source.empty()) {
+            show_gpu(false);
+            ui::fill(dc, area, palette.canvas);
+            const auto panel = start_panel(area);
+            ui::fill(dc, panel, palette.surface);
+            ui::frame(dc, panel, palette.line, core.px(1));
+            const int inset = core.px(ui::space::sm);
+            const UINT center = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+            core.text(dc, {panel.left + inset, panel.top + core.px(76), panel.right - inset, panel.top + core.px(101)},
+                      L"이미지, 압축 파일 또는 폴더를 끌어 놓으세요.", ui::Type::body, palette.text, center);
+            core.text(dc, {panel.left + inset, panel.top + core.px(103), panel.right - inset, panel.top + core.px(126)},
+                      L"Ctrl+O", ui::Type::caption, palette.muted, center);
+        } else {
+            show_gpu(false);
+            ui::fill(dc, area, palette.canvas);
+            const wchar_t* message = error ? error : pending ? L"이미지 읽는 중…" : L"";
+            RECT text = area;
+            text.left += core.px(ui::space::lg);
+            text.right -= core.px(ui::space::lg);
+            core.text(dc, text, message, ui::Type::body, error ? palette.error : palette.muted,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        if (toolbar_visible() && paint.rcPaint.bottom > area.bottom) {
+            const RECT toolbar{0, area.bottom, client.right, client.bottom};
+            ui::paint_toolbar(dc, toolbar, core, {}, true);
+            toolbarLayout.paint(dc);
+            if (folder.active()) {
+                wchar_t summary[64]{};
+                swprintf_s(summary, L"%zu개", folder.count());
+                auto name = folder.path().filename().wstring();
+                if (name.empty()) name = folder.path().native();
+                core.text(dc, toolbarLayout.item(0, 0), name.c_str(), ui::Type::body, palette.text);
+                core.text(dc, toolbarLayout.item(0, 1), summary, ui::Type::caption, palette.muted);
+            } else if (count) {
+                wchar_t index[64]{};
+                swprintf_s(index, L"%zu / %zu", shownPage + 1, count);
+                core.text(dc, toolbarLayout.item(0, 1), index, ui::Type::caption,
+                          palette.muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            if (!folder.active()) core.text(dc, toolbarLayout.item(0, 0), filename.c_str(), ui::Type::body, palette.text);
+        }
+        EndPaint(hwnd, &paint);
+        update_capture();
+    }
+
+public:
+    explicit Window(HWND window) : hwnd(window), loader(window), folder(window, core), neural(window) {}
+    ~Window() {
+        stop_archive();
+        if (saveThread.joinable()) saveThread.join();
+        if (bitmapDc) DeleteDC(bitmapDc);
+        if (gdiplus) Gdiplus::GdiplusShutdown(gdiplus);
+    }
+    int prepare_startup(int show) {
+        show = ui::restore_window_placement(hwnd, viewKey, show);
+        const auto legacy = read_view_setting(captureKey, L"GridPercent", 5, 100);
+        captureGridTenths = read_view_setting(captureKey, captureGridValue, legacy * 10, 1000);
+        view.mode = static_cast<FitMode>(read_view_setting(viewKey, modeValue, static_cast<DWORD>(view.mode),
+                                                           static_cast<DWORD>(std::size(modeNames) - 1)));
+        view.filter = static_cast<Filter>(read_view_setting(viewKey, filterValue, static_cast<DWORD>(view.filter),
+                                                            static_cast<DWORD>(std::size(filterNames) - 1)));
+        folder.set_size(static_cast<int>(read_view_setting(viewKey, L"FolderTileSize", 2, 4)));
+        const bool startFullscreen = read_view_setting(viewKey, fullscreenValue, 0, 1) != 0;
+        if (startFullscreen) {
+            toggle_fullscreen(false);
+            if (fullscreen && show == SW_SHOWMAXIMIZED) windowedPlacement.showCmd = SW_SHOWMAXIMIZED;
+        }
+        return fullscreen ? SW_SHOW : show;
+    }
+    void open(Target target) {
+        end_pan();
+        capture.end();
+        auto path = fs::absolute(target.path).lexically_normal();
+        if (target.folder) {
+            open_folder(std::move(path));
+            return;
+        }
+        const bool updateToolbar = source.empty() || folder.active();
+        if (folder.active()) {
+            folder.hide();
+            SetWindowTextW(viewButton, L"이미지 보기");
+        }
+        stop_archive();
+        ++document;
+        ++serial;
+        documentPath = path;
+        source = path.filename().wstring();
+        if (source.empty()) source = path.native();
+        filename = source;
+        nextAfterRecycle.clear();
+        count = page = shownPage = 0;
+        entryIndex = 0;
+        lastNavigation = navigationUntil = 0;
+        KillTimer(hwnd, navigationTimer);
+        wheel = 0;
+        catalog = false;
+        neural.cancel();
+        image.reset();
+        firstImagePaint = true;
+        gpu.release_image();
+        view.reset_image();
+        archive = is_archive(path);
+        error = nullptr;
+        pending = true;
+        if (archive) job = std::make_shared<ArchiveJob>();
+        if (updateToolbar) {
+            layout();
+            update_visibility();
+        }
+        decodeBounds = bounds();
+        update_title();
+        update_buttons();
+        loader.submit(Request{document, serial, decodeBounds, 0, 0, std::move(path), job, std::move(target.selection)});
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    LRESULT message(UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+        case WM_CREATE: {
+            const auto buttonStyle = WS_CHILD | WS_TABSTOP;
+            openButton = CreateWindowW(L"BUTTON", L"파일 열기", buttonStyle | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(openId)), nullptr, nullptr);
+            openHome = CreateWindowW(L"BUTTON", L"파일 열기", buttonStyle | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(openId)), nullptr, nullptr);
+            optionsButton = CreateWindowW(L"BUTTON", L"옵션", buttonStyle | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(optionsId)), nullptr, nullptr);
+            saveButton = CreateWindowW(L"BUTTON", L"다른 이름으로 저장", buttonStyle | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(saveId)), nullptr, nullptr);
+            previous = CreateWindowW(L"BUTTON", L"이전", buttonStyle, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(prevId)), nullptr, nullptr);
+            next = CreateWindowW(L"BUTTON", L"다음", buttonStyle, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(nextId)), nullptr, nullptr);
+            viewButton = CreateWindowW(L"BUTTON", L"이미지 보기", buttonStyle | WS_VISIBLE, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(viewId)), nullptr, nullptr);
+            smaller = CreateWindowW(L"BUTTON", L"작게", buttonStyle, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(smallerId)), nullptr, nullptr);
+            larger = CreateWindowW(L"BUTTON", L"크게", buttonStyle, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(largerId)), nullptr, nullptr);
+            if (!openButton || !openHome || !optionsButton || !saveButton || !previous || !next ||
+                !viewButton || !smaller || !larger ||
+                !ui::style_button(openHome, ui::Button::primary) ||
+                !ui::style_tool_button(openButton, core, ui::ToolIcon::folder, ui::ToolLabel::iconOnly) ||
+                !ui::style_tool_button(saveButton, core, ui::ToolIcon::save, ui::ToolLabel::iconOnly) ||
+                !ui::style_tool_button(optionsButton, core, ui::ToolIcon::settings, ui::ToolLabel::iconMenu) ||
+                !ui::style_tool_button(previous, core, ui::ToolIcon::previous, ui::ToolLabel::iconOnly) ||
+                !ui::style_tool_button(next, core, ui::ToolIcon::next, ui::ToolLabel::iconOnly) ||
+                !ui::style_tool_button(viewButton, core, ui::ToolIcon::tiles, ui::ToolLabel::menu) ||
+                !ui::style_tool_button(smaller, core, ui::ToolIcon::zoomOut) ||
+                !ui::style_tool_button(larger, core, ui::ToolIcon::zoomIn)) return -1;
+            update_theme(GetDpiForWindow(hwnd));
+            toolbarLayout.attach(hwnd, core, viewKey);
+            ui::add_tooltip(openButton, L"파일 열기 (Ctrl+O)");
+            ui::add_tooltip(saveButton, L"다른 이름으로 저장 (Ctrl+S)");
+            ui::add_tooltip(previous, L"이전 이미지");
+            ui::add_tooltip(next, L"다음 이미지");
+            ui::add_tooltip(optionsButton, L"옵션");
+            ui::add_tooltip(viewButton, L"이미지 보기 / 폴더 보기 (G)");
+            ui::add_tooltip(smaller, L"타일 작게");
+            ui::add_tooltip(larger, L"타일 크게");
+            update_buttons();
+            DragAcceptFiles(hwnd, TRUE);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            if (fullscreen) break;
+            auto& info = *reinterpret_cast<MINMAXINFO*>(lp);
+            info.ptMinTrackSize = {core.px(330), core.px(250)};
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            update_theme(HIWORD(wp));
+            const auto& suggested = *reinterpret_cast<const RECT*>(lp);
+            MONITORINFO info{sizeof(MONITORINFO)};
+            if (fullscreen && GetMonitorInfoW(MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST), &info))
+                fill_monitor(info.rcMonitor);
+            else ui::apply_dpi_rect(hwnd, suggested);
+            layout();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_DISPLAYCHANGE: {
+            if (!fullscreen) break;
+            MONITORINFO info{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info))
+                fill_monitor(info.rcMonitor);
+            return 0;
+        }
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+            update_theme(GetDpiForWindow(hwnd));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_SIZE:
+            layout();
+            if (wp != SIZE_MINIMIZED) repaint_view();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case ui::toolbar_rows_changed:
+            layout(false);
+            repaint_view();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_MOVE:
+            update_capture();
+            break;
+        case WM_TIMER:
+            if (wp == toastTimer) {
+                const auto now = GetTickCount64();
+                if (now < toastUntil) SetTimer(hwnd, toastTimer, static_cast<UINT>(toastUntil - now), nullptr);
+                else {
+                    KillTimer(hwnd, toastTimer);
+                    toastUntil = 0;
+                    if (toast) ShowWindow(toast, SW_HIDE);
+                }
+                return 0;
+            }
+            if (wp == navigationTimer) {
+                const auto now = GetTickCount64();
+                if (navigationUntil > now) {
+                    SetTimer(hwnd, navigationTimer, static_cast<UINT>(navigationUntil - now), nullptr);
+                    return 0;
+                }
+                KillTimer(hwnd, navigationTimer);
+                navigationUntil = 0;
+                if (!pending && image && image->preview && shownPage == page) submit_page(0, false);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp != resizeTimer) break;
+            KillTimer(hwnd, resizeTimer);
+            refresh();
+            return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: paint(); return 0;
+        case folderReadyMessage: {
+            const auto countBefore = folder.count();
+            folder.collect();
+            if (folder.active() && countBefore != folder.count()) {
+                const auto area = toolbarLayout.item(0, 1);
+                InvalidateRect(hwnd, &area, FALSE);
+            }
+            return 0;
+        }
+        case qualityPaintMessage: InvalidateRect(hwnd, nullptr, FALSE); return 0;
+        case imageSavedMessage:
+            if (saveThread.joinable()) saveThread.join();
+            update_buttons();
+            if (captureSaving) {
+                captureSaving = false;
+                if (!lp) {
+                    end_capture();
+                    show_toast(L"영역 캡처", L"저장 완료");
+                } else {
+                    capture.busy(false);
+                    update_capture();
+                }
+            }
+            if (lp) ui::show_save_error(hwnd, reinterpret_cast<const wchar_t*>(lp));
+            else if (!wp) ui::show_save_error(hwnd, L"이미지는 저장됐지만 다음 저장에 사용할 설정을 기록할 수 없습니다.");
+            return 0;
+        case neuralMessage:
+            if (neural_filter(view.filter) && neural.unavailable(view.filter))
+                show_toast(L"확대 보간", L"AI 확대 사용 불가 · FSR 1");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_DRAWITEM: {
+            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            if (item.CtlID == toastId) { draw_toast(item); return TRUE; }
+            if (ui::draw_button(core, item)) return TRUE;
+            break;
+        }
+        case WM_COMMAND:
+            if (HIWORD(wp) != BN_CLICKED) break;
+            if (capture.active()) return 0;
+            if (LOWORD(wp) == openId) { choose_file(); return 0; }
+            if (LOWORD(wp) == saveId) { choose_save(); return 0; }
+            if (LOWORD(wp) == captureId) { begin_capture(); return 0; }
+            if (LOWORD(wp) == captureOptionsId) { capture_options(); return 0; }
+            if (LOWORD(wp) == captureGridId) { capture_grid_options(); return 0; }
+            if (LOWORD(wp) == optionsId) { options_menu(); return 0; }
+            if (LOWORD(wp) == viewId) { view_menu(); return 0; }
+            if (folder.active() && (LOWORD(wp) == smallerId || LOWORD(wp) == largerId)) {
+                change_tile_size(LOWORD(wp) == largerId ? 1 : -1);
+                return 0;
+            }
+            if (LOWORD(wp) == prevId || LOWORD(wp) == nextId) {
+                SetFocus(hwnd);
+                navigate(LOWORD(wp) == prevId ? -1 : 1);
+                return 0;
+            }
+            break;
+        case WM_LBUTTONDOWN: {
+            if (panDrag != PanDrag::none) return 0;
+            SetFocus(hwnd);
+            if (folder.active()) {
+                (void)folder.pointer({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                return 0;
+            }
+            if (!image) return 0;
+            if (capture.active()) {
+                capture.press({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, core, capture_plane());
+                update_capture();
+                return 0;
+            }
+            begin_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, PanDrag::left);
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK:
+            if (folder.active() && folder.pointer({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) open_selected_tile();
+            else if (!folder.active()) return message(WM_LBUTTONDOWN, wp, lp);
+            return 0;
+        case WM_MBUTTONDOWN:
+            begin_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, PanDrag::middle);
+            return 0;
+        case WM_MOUSEMOVE:
+            if (panDrag != PanDrag::none) {
+                move_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return 0;
+            }
+            if (capture.active() && image) {
+                const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                const auto plane = capture_plane();
+                capture.move(point, core, plane);
+                (void)capture.cursor(point, core, plane);
+                update_capture();
+                return 0;
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (panDrag == PanDrag::middle) return 0;
+            if (capture.active() && image) {
+                const auto plane = capture_plane();
+                if (capture.release({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, core, plane)) finish_capture();
+                else update_capture();
+                return 0;
+            }
+            if (panDrag == PanDrag::left) {
+                move_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                end_pan();
+            }
+            return 0;
+        case WM_MBUTTONUP:
+            if (panDrag == PanDrag::middle) {
+                move_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                end_pan();
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (panDrag != PanDrag::none) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
+            if (capture.active() && image && LOWORD(lp) == HTCLIENT) {
+                POINT point{};
+                if (GetCursorPos(&point) && ScreenToClient(hwnd, &point) &&
+                    capture.cursor(point, core, capture_plane())) return TRUE;
+            }
+            break;
+        case WM_CAPTURECHANGED:
+            panDrag = PanDrag::none;
+            if (capture.active()) capture.release_pointer();
+            return 0;
+        case WM_CANCELMODE:
+            end_pan();
+            if (capture.active()) capture.release_pointer();
+            break;
+        case WM_VSCROLL:
+            if (folder.scroll_message(reinterpret_cast<HWND>(lp), LOWORD(wp))) return 0;
+            break;
+        case WM_MOUSEWHEEL: {
+            if (folder.active()) {
+                folder.wheel(GET_WHEEL_DELTA_WPARAM(wp));
+                return 0;
+            }
+            if (captureSaving) return 0;
+            if (capture.active() || (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) {
+                POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ScreenToClient(hwnd, &point);
+                const auto area = bounds();
+                if (point.y >= area.cy) point = {area.cx / 2, area.cy / 2};
+                magnify(point, std::pow(1.25, GET_WHEEL_DELTA_WPARAM(wp) / double(WHEEL_DELTA)));
+                return 0;
+            }
+            wheel += GET_WHEEL_DELTA_WPARAM(wp);
+            while (wheel >= WHEEL_DELTA) { navigate(-1); wheel -= WHEEL_DELTA; }
+            while (wheel <= -WHEEL_DELTA) { navigate(1); wheel += WHEEL_DELTA; }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            const bool repeat = (lp & (1LL << 30)) != 0;
+            if (capture.active()) {
+                if (!repeat && (wp == VK_ESCAPE || wp == 'S') && !captureSaving) end_capture();
+                else if (!repeat && wp == VK_RETURN) finish_capture();
+                else if (!repeat && (wp == VK_OEM_4 || wp == VK_OEM_6)) flip_image(wp == VK_OEM_4);
+                return 0;
+            }
+            if (wp == 'G') {
+                if (!repeat) {
+                    if (folder.active()) open_selected_tile();
+                    else choose_folder(false);
+                }
+                return 0;
+            }
+            if (folder.active()) {
+                if (wp == VK_RETURN && !repeat) open_selected_tile();
+                else if (wp == 'F' && !repeat) toggle_fullscreen();
+                else if (wp == VK_ESCAPE && !repeat) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                else if (wp == VK_ADD || wp == VK_OEM_PLUS) change_tile_size(1);
+                else if (wp == VK_SUBTRACT || wp == VK_OEM_MINUS) change_tile_size(-1);
+                else if (!folder.key(wp)) break;
+                return 0;
+            }
+            const auto steps = std::max<WORD>(1, LOWORD(lp));
+            switch (wp) {
+            case 'S': if (!repeat) begin_capture(); return 0;
+            case '0': case VK_NUMPAD0:
+                if (!repeat) set_mode(static_cast<FitMode>((static_cast<size_t>(view.mode) + 1) % std::size(modeNames)));
+                return 0;
+            case '1': case VK_NUMPAD1: if (!repeat) set_mode(FitMode::actual); return 0;
+            case '2': case VK_NUMPAD2: if (!repeat) set_mode(FitMode::vertical); return 0;
+            case '3': case VK_NUMPAD3: if (!repeat) set_mode(FitMode::horizontal); return 0;
+            case 'I':
+                if (!repeat) set_filter(static_cast<Filter>((static_cast<size_t>(view.filter) + std::size(filterNames) - 1) %
+                                                           std::size(filterNames)));
+                return 0;
+            case 'F': if (!repeat) toggle_fullscreen(); return 0;
+            case 'Q': rotate_image(false); return 0;
+            case 'W': rotate_image(true); return 0;
+            case VK_OEM_4: case VK_OEM_6:
+                if (!repeat) flip_image(wp == VK_OEM_4);
+                return 0;
+            case VK_DELETE: if (!repeat) recycle_image(); return 0;
+            case 'R':
+                if (!repeat && image) {
+                    view.reset_rotation();
+                    repaint_view();
+                    show_toast(L"이미지 회전", L"회전 초기화 · 0°");
+                }
+                return 0;
+            case VK_ADD: case VK_OEM_PLUS: center_zoom(true); return 0;
+            case VK_SUBTRACT: case VK_OEM_MINUS: center_zoom(false); return 0;
+            case VK_LEFT: case VK_UP: case VK_PRIOR: navigate(-1, steps, repeat); return 0;
+            case VK_RIGHT: case VK_DOWN: case VK_NEXT: case VK_SPACE: navigate(1, steps, repeat); return 0;
+            case VK_HOME: if (count && page) request(0, -1); return 0;
+            case VK_END: if (count && page + 1 < count) request(count - 1, 1); return 0;
+            case VK_ESCAPE:
+                if (!repeat) {
+                    if (view.zoom != 1.0 || view.panX || view.panY) {
+                        end_pan();
+                        view.reset();
+                        repaint_view();
+                    } else PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_DROPFILES: {
+            const auto drop = reinterpret_cast<HDROP>(wp);
+            const auto length = DragQueryFileW(drop, 0, nullptr, 0);
+            std::wstring path(length + 1, L'\0');
+            const auto copied = DragQueryFileW(drop, 0, path.data(), length + 1);
+            DragFinish(drop);
+            if (copied && !capture.active()) {
+                const auto attributes = GetFileAttributesW(long_path(path.c_str()).c_str());
+                open(Target{path.c_str(), {}, attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)});
+            }
+            return 0;
+        }
+        case loadedMessage: {
+            if (folder.active()) {
+                (void)loader.take();
+                return 0;
+            }
+            bool changed = false;
+            for (auto& result : loader.take()) {
+                const bool latest = result.serial == serial;
+                if (!latest) {
+                    const bool advances = (shownPage < result.page && result.page <= page) ||
+                                          (page <= result.page && result.page < shownPage);
+                    if (!navigationUntil || result.document != document || !result.navigation ||
+                        !result.image || !advances) continue;
+                } else {
+                    page = result.page;
+                    count = result.count;
+                    catalog |= result.catalog || archive;
+                    if (!result.catalog) pending = false;
+                    update_buttons();
+                }
+                const bool keepPreview = !result.image && image && image->preview && shownPage == result.page;
+                const bool receivedPreview = result.image && result.image->preview;
+                shownPage = result.page;
+                nextAfterRecycle = std::move(result.neighbor);
+                if (!result.catalog && !keepPreview) {
+                    image = std::move(result.image);
+                    entryIndex = result.entryIndex;
+                    error = result.error;
+                    filename = std::move(result.name);
+                }
+                if (image && !capture.active()) view.limit(bounds(), *image);
+                if (latest && receivedPreview && !navigationUntil)
+                    SetTimer(hwnd, navigationTimer, USER_TIMER_MINIMUM, nullptr);
+                changed = true;
+            }
+            if (!changed) return 0;
+            if (!navigationUntil && (fullscreen || view.mode != FitMode::proportional || view.zoom != 1.0 ||
+                                    view.halfDegrees))
+                SetTimer(hwnd, resizeTimer, 120, nullptr);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_DESTROY:
+            if (saveButton) ui::save_window_placement(hwnd, viewKey, fullscreen ? &windowedPlacement : nullptr);
+            capture.end();
+            stop_archive();
+            PostQuitMessage(error ? 1 : 0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+};
+
+LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        window = new (std::nothrow) Window(hwnd);
+        if (!window) return FALSE;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(window));
+    }
+    if (message == WM_NCDESTROY) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        delete window;
+        return DefWindowProcW(hwnd, message, wp, lp);
+    }
+    try { return window ? window->message(message, wp, lp) : DefWindowProcW(hwnd, message, wp, lp); }
+    catch (...) { return message == WM_CREATE ? -1 : 0; }
+}
+}
+
+int run_viewer(HINSTANCE instance, int show, Target target) {
+    (void)ui::enable_per_monitor_dpi();
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&controls);
+    WNDCLASSEXW type{};
+    type.cbSize = sizeof(type);
+    type.style = CS_DBLCLKS;
+    type.lpfnWndProc = procedure;
+    type.hInstance = instance;
+    type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    type.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    type.lpszClassName = windowClass;
+    if (!RegisterClassExW(&type)) return 1;
+    WNDCLASSEXW canvas{};
+    canvas.cbSize = sizeof(canvas);
+    canvas.lpfnWndProc = canvas_procedure;
+    canvas.hInstance = instance;
+    canvas.lpszClassName = gpuClass;
+    if (!RegisterClassExW(&canvas)) return 1;
+
+    const auto dpi = GetDpiForSystem();
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int width = std::min(ui::scale(1000, dpi), int(work.right - work.left));
+    const int height = std::min(ui::scale(720, dpi), int(work.bottom - work.top));
+    const auto hwnd = CreateWindowExW(0, windowClass, L"FW3 ImageView", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
+        width, height, nullptr, nullptr, instance, nullptr);
+    if (!hwnd) return 1;
+    auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    show = window->prepare_startup(show);
+    if (!target.path.empty()) {
+        try {
+            window->open(std::move(target));
+        } catch (...) {
+            MessageBoxW(hwnd, L"파일 경로를 열 수 없습니다.", L"FW3 ImageView", MB_OK | MB_ICONERROR);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+    }
+    ShowWindow(hwnd, show);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_KEYDOWN && (message.wParam == 'O' || message.wParam == 'S') &&
+            GetKeyState(VK_CONTROL) < 0) {
+            if (!(message.lParam & (1LL << 30)))
+                SendMessageW(hwnd, WM_COMMAND, message.wParam == 'O' ? openId : saveId, 0);
+            continue;
+        }
+        if (message.message == WM_KEYDOWN && message.wParam == VK_TAB && IsDialogMessageW(hwnd, &message)) continue;
+        if (message.message == WM_KEYDOWN && message.hwnd != hwnd &&
+            (message.wParam == VK_LEFT || message.wParam == VK_RIGHT || message.wParam == VK_UP ||
+             message.wParam == VK_DOWN || message.wParam == VK_PRIOR || message.wParam == VK_NEXT ||
+             message.wParam == VK_HOME || message.wParam == VK_END || message.wParam == VK_ESCAPE ||
+             message.wParam == VK_DELETE ||
+             message.wParam == '0' || message.wParam == '1' || message.wParam == '2' ||
+             message.wParam == '3' || message.wParam == 'F' || message.wParam == 'G' || message.wParam == 'I' ||
+             message.wParam == 'Q' || message.wParam == 'W' || message.wParam == 'R' ||
+             message.wParam == 'S' ||
+             message.wParam == VK_OEM_4 || message.wParam == VK_OEM_6 ||
+             (message.wParam >= VK_NUMPAD0 && message.wParam <= VK_NUMPAD3) ||
+             message.wParam == VK_ADD || message.wParam == VK_OEM_PLUS ||
+             message.wParam == VK_SUBTRACT || message.wParam == VK_OEM_MINUS)) {
+            SendMessageW(hwnd, message.message, message.wParam, message.lParam);
+            continue;
+        }
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return static_cast<int>(message.wParam);
+}
+}

@@ -1,0 +1,8 @@
+set(LEXILLA "${CMAKE_CURRENT_LIST_DIR}/vendor/lexilla")
+set(LEXILLA_SCINTILLA "${CMAKE_CURRENT_LIST_DIR}/vendor/scintilla")
+file(GLOB lexer_sources CONFIGURE_DEPENDS "${LEXILLA}/lexers/*.cxx" "${LEXILLA}/lexlib/*.cxx")
+add_library(lexilla STATIC ${lexer_sources} "${LEXILLA}/src/Lexilla.cxx")
+target_include_directories(lexilla SYSTEM PUBLIC "${LEXILLA}/include" "${LEXILLA_SCINTILLA}/include")
+target_include_directories(lexilla PRIVATE "${LEXILLA}/lexlib")
+target_compile_definitions(lexilla PUBLIC LEXILLA_NO_EXPORT)
+target_compile_options(lexilla PRIVATE /utf-8 /Gy /Gw)

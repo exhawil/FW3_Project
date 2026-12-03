@@ -1,0 +1,79 @@
+<?define Capabilities = "Software\FW3ImageView\Capabilities" ?>
+<?define Classes = "Software\Classes" ?>
+<?define ImageProgId = "FW3ImageView.Image" ?>
+<?define ArchiveProgId = "FW3ImageView.Archive" ?>
+<?define ViewerExecutable = "FW3ImageView.exe" ?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 ImageView" Manufacturer="FW3" Version="1.6.10" Scope="perMachine"
+           UpgradeCode="14333170-DC1B-4C36-9BCD-3617CA933442">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 ImageView is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ViewerIcon.exe" SourceFile="build/dist/Release/$(var.ViewerExecutable)" />
+    <Property Id="ARPPRODUCTICON" Value="ViewerIcon.exe" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 ImageView">
+        <Component Id="Viewer" Guid="*">
+          <File Id="ViewerExe" Source="build/dist/Release/$(var.ViewerExecutable)" KeyPath="yes">
+            <Shortcut Id="StartMenuViewer" Name="FW3 ImageView" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="ViewerIcon.exe" IconIndex="0" />
+          </File>
+        </Component>
+        <Component Id="FileAssociations" Guid="F8F1CB59-2DBC-4CB7-AA4B-A281369E2D06" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="FW3 ImageView"
+                         Type="string" Value="$(var.Capabilities)" KeyPath="yes" />
+          <RegistryKey Root="HKLM" Key="$(var.Capabilities)">
+            <RegistryValue Name="ApplicationName" Type="string" Value="FW3 ImageView" />
+            <RegistryValue Name="ApplicationDescription" Type="string" Value="이미지와 압축 파일을 여는 FW3 이미지 뷰어" />
+            <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[INSTALLFOLDER]$(var.ViewerExecutable)&quot;,0" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="$(var.Classes)\$(var.ImageProgId)">
+            <RegistryValue Type="string" Value="FW3 ImageView 이미지" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]$(var.ViewerExecutable)&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]$(var.ViewerExecutable)&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="$(var.Classes)\$(var.ArchiveProgId)">
+            <RegistryValue Type="string" Value="FW3 ImageView 압축 파일" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]$(var.ViewerExecutable)&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]$(var.ViewerExecutable)&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <!-- Keep the extension lists in sync with extensions.hpp. -->
+          <?foreach Extension in jpg;jpeg;jpe;jfif;png;bmp;dib;gif;tif;tiff;ico;jxr;wdp;webp;heic;heif;avif ?>
+            <RegistryValue Root="HKLM" Key="$(var.Capabilities)\FileAssociations" Name=".$(var.Extension)"
+                           Type="string" Value="$(var.ImageProgId)" />
+            <RegistryValue Root="HKLM" Key="$(var.Classes)\.$(var.Extension)\OpenWithProgids" Name="$(var.ImageProgId)"
+                           Type="string" Value="" />
+          <?endforeach?>
+          <?foreach Extension in zip;cbz;7z;rar;z01;z001 ?>
+            <RegistryValue Root="HKLM" Key="$(var.Capabilities)\FileAssociations" Name=".$(var.Extension)"
+                           Type="string" Value="$(var.ArchiveProgId)" />
+            <RegistryValue Root="HKLM" Key="$(var.Classes)\.$(var.Extension)\OpenWithProgids" Name="$(var.ArchiveProgId)"
+                           Type="string" Value="" />
+          <?endforeach?>
+          <RegistryValue Root="HKLM" Key="$(var.Classes)\.001\OpenWithProgids" Name="$(var.ArchiveProgId)"
+                         Type="string" Value="" />
+        </Component>
+        <Component Id="Cli" Guid="*"><File Source="build/dist/Release/fw3image.exe" KeyPath="yes" /></Component>
+        <Component Id="ArtModel" Guid="*"><File Source="build/dist/Release/ArtCNN-C4F16.onnx" KeyPath="yes" /></Component>
+        <Component Id="SpanModel" Guid="*"><File Source="build/dist/Release/SPANV2-x4.onnx" KeyPath="yes" /></Component>
+        <Component Id="ArtLicense" Guid="*"><File Source="build/dist/Release/ArtCNN-LICENSE.txt" KeyPath="yes" /></Component>
+        <Component Id="SpanLicense" Guid="*"><File Source="build/dist/Release/SPANV2-LICENSE.txt" KeyPath="yes" /></Component>
+        <Component Id="FsrLicense" Guid="*"><File Source="build/dist/Release/FSR-LICENSE.txt" KeyPath="yes" /></Component>
+        <Component Id="WebpLicense" Guid="*"><File Source="build/dist/Release/libwebp-LICENSE.txt" KeyPath="yes" /></Component>
+        <Component Id="WebpPatents" Guid="*"><File Source="build/dist/Release/libwebp-PATENTS.txt" KeyPath="yes" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="FW3 ImageView">
+      <ComponentRef Id="Viewer" />
+      <ComponentRef Id="FileAssociations" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="ArtModel" />
+      <ComponentRef Id="SpanModel" />
+      <ComponentRef Id="ArtLicense" />
+      <ComponentRef Id="SpanLicense" />
+      <ComponentRef Id="FsrLicense" />
+      <ComponentRef Id="WebpLicense" />
+      <ComponentRef Id="WebpPatents" />
+    </Feature>
+  </Package>
+</Wix>

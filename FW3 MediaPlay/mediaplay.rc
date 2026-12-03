@@ -1,0 +1,77 @@
+#pragma code_page(65001)
+#include <winres.h>
+#include <commctrl.h>
+
+1 ICON "FW3MediaPlay.ico"
+
+MEDIA_SHORTCUTS DIALOGEX 0, 0, 372, 217
+STYLE DS_MODALFRAME | DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "키보드 단축키"
+FONT 9, "MS Shell Dlg"
+BEGIN
+    GROUPBOX "재생과 화면", -1, 8, 7, 174, 96
+    LTEXT "재생 / 일시 정지", -1, 16, 21, 85, 10
+    RTEXT "Space", -1, 103, 21, 71, 10
+    LTEXT "볼륨 5% 조절", -1, 16, 34, 85, 10
+    RTEXT "↑ / ↓", -1, 103, 34, 71, 10
+    LTEXT "볼륨 1% 조절", -1, 16, 47, 85, 10
+    RTEXT "Shift+↑ / ↓", -1, 103, 47, 71, 10
+    LTEXT "음소거 / 해제", -1, 16, 60, 85, 10
+    RTEXT "M", -1, 103, 60, 71, 10
+    LTEXT "전체 화면 / 종료", -1, 16, 73, 85, 10
+    RTEXT "F / F11 / Esc", -1, 103, 73, 71, 10
+    LTEXT "전체 화면에서 재생 막대", -1, 16, 86, 90, 10
+    RTEXT "Tab", -1, 108, 86, 66, 10
+
+    GROUPBOX "이동과 반복", -1, 190, 7, 174, 96
+    LTEXT "5초 뒤로 / 앞으로", -1, 198, 21, 86, 10
+    RTEXT "← / →", -1, 286, 21, 70, 10
+    LTEXT "5초 정확히 이동", -1, 198, 34, 86, 10
+    RTEXT "Shift+← / →", -1, 286, 34, 70, 10
+    LTEXT "시각으로 이동", -1, 198, 47, 86, 10
+    RTEXT "Ctrl+G", -1, 286, 47, 70, 10
+    LTEXT "이전 / 다음 챕터", -1, 198, 60, 86, 10
+    RTEXT "Page Up / Down", -1, 286, 60, 70, 10
+    LTEXT "다음 프레임 (일시 정지)", -1, 198, 73, 95, 10
+    RTEXT ".", -1, 295, 73, 61, 10
+    LTEXT "구간 반복 A / B / 해제", -1, 198, 86, 95, 10
+    RTEXT "[ / ] / \\", -1, 295, 86, 61, 10
+
+    GROUPBOX "파일과 재생 목록", -1, 8, 109, 174, 80
+    LTEXT "미디어 열기", -1, 16, 123, 85, 10
+    RTEXT "Ctrl+O", -1, 103, 123, 71, 10
+    LTEXT "재생 목록에 추가", -1, 16, 136, 85, 10
+    RTEXT "Ctrl+Shift+O", -1, 103, 136, 71, 10
+    LTEXT "재생 목록 열기", -1, 16, 149, 85, 10
+    RTEXT "F6", -1, 103, 149, 71, 10
+    LTEXT "이전 / 다음 파일", -1, 16, 162, 79, 10
+    RTEXT "Ctrl+Page Up / Down", -1, 96, 162, 78, 10
+    LTEXT "이어서 보기", -1, 16, 175, 85, 10
+    RTEXT "Ctrl+R", -1, 103, 175, 71, 10
+
+    GROUPBOX "자막과 도구", -1, 190, 109, 174, 80
+    LTEXT "자막 열기 / 표시 전환", -1, 198, 123, 88, 10
+    RTEXT "Ctrl+L, V", -1, 288, 123, 68, 10
+    LTEXT "자막 싱크 -/+100ms / 초기화", -1, 198, 136, 98, 10
+    RTEXT "Ctrl+← / → / 0", -1, 297, 136, 59, 10
+    LTEXT "장면 북마크 추가", -1, 198, 149, 85, 10
+    RTEXT "Ctrl+B", -1, 285, 149, 71, 10
+    LTEXT "현재 화면 저장", -1, 198, 162, 85, 10
+    RTEXT "Ctrl+Shift+S", -1, 285, 162, 71, 10
+    LTEXT "재생 통계", -1, 198, 175, 85, 10
+    RTEXT "F4", -1, 285, 175, 71, 10
+    DEFPUSHBUTTON "닫기", IDCANCEL, 309, 196, 55, 15
+END
+
+MEDIA_CHAPTERS DIALOGEX 0, 0, 315, 205
+STYLE DS_MODALFRAME | DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "챕터 선택"
+FONT 9, "MS Shell Dlg"
+BEGIN
+    CONTROL "챕터 목록", 501, "SysListView32",
+        LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,
+        8, 8, 299, 170
+    DEFPUSHBUTTON "이동", IDOK, 195, 184, 54, 15
+    PUSHBUTTON "닫기", IDCANCEL, 253, 184, 54, 15
+END
+

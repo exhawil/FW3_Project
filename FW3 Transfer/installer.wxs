@@ -1,0 +1,41 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.2.1" Scope="perMachine"
+           UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="TransferIcon.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="TransferIcon.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 Transfer">
+        <Component Id="Gui" Guid="*">
+          <File Id="GuiExe" Source="$(var.GUI)" KeyPath="yes">
+            <Shortcut Id="StartMenuApp" Name="FW3 Transfer" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="TransferIcon.ico" IconIndex="0" />
+            <fw:FirewallException Id="GuiTcp" Name="FW3 Transfer (file transfer)" Port="47639"
+                                  Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiUdp" Name="FW3 Transfer (PC discovery)" Port="47639"
+                                  Protocol="udp" Scope="localSubnet" Profile="private" />
+          </File>
+        </Component>
+        <Component Id="Cli" Guid="*" Bitness="always64">
+          <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes">
+            <fw:FirewallException Id="CliTcp" Name="FW3 Transfer CLI (file transfer)" Port="47639"
+                                  Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="CliUdp" Name="FW3 Transfer CLI (PC discovery)" Port="47639"
+                                  Protocol="udp" Scope="localSubnet" Profile="private" />
+          </File>
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3lan.exe"
+                         Type="string" Value="[#CliExe]" />
+          <Environment Id="CliPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set"
+                       Part="last" System="yes" Permanent="no" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="FW3 Transfer">
+      <ComponentRef Id="Gui" />
+      <ComponentRef Id="Cli" />
+    </Feature>
+  </Package>
+</Wix>

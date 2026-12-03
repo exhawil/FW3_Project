@@ -1,0 +1,97 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?define Classes = "Software\Classes" ?>
+  <?define Capabilities = "Software\FW3MediaPlay\Capabilities" ?>
+  <?define MediaProgId = "FW3MediaPlay.Media" ?>
+  <?define PlayerApplication = "Software\Classes\Applications\FW3MediaPlay.exe" ?>
+  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.4.112" Scope="perMachine"
+           UpgradeCode="30FF4325-A8DD-4758-B3B9-4345553AD0BE">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 MediaPlay is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="MediaPlayIcon.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="MediaPlayIcon.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 MediaPlay">
+        <Component Id="Player" Guid="*">
+          <File Id="PlayerExe" Source="$(var.GUI)" KeyPath="yes">
+            <Shortcut Id="StartMenuPlayer" Name="FW3 MediaPlay" Directory="ProgramMenuFolder"
+                      Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Component Id="Cli" Guid="*">
+          <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" />
+        </Component>
+        <Component Id="AvCodec" Guid="*">
+          <File Source="$(var.Runtime)\avcodec-62.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="AvUtil" Guid="*">
+          <File Source="$(var.Runtime)\avutil-60.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="AvFormat" Guid="*">
+          <File Source="$(var.Runtime)\avformat-62.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="SwResample" Guid="*">
+          <File Source="$(var.Runtime)\swresample-6.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="LibAss" Guid="*">
+          <File Source="$(var.Runtime)\libass-9.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="FriBidi" Guid="*">
+          <File Source="$(var.Runtime)\fribidi-0.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="ThirdPartyNotices" Guid="*">
+          <File Name="THIRD-PARTY-NOTICES.txt" Source="$(var.Notices)" KeyPath="yes" />
+        </Component>
+        <Component Id="AvFormatSourcePatch" Guid="*">
+          <File Source="$(var.FfmpegPatch)" KeyPath="yes" />
+        </Component>
+        <Component Id="CliRegistration" Guid="*">
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3media.exe"
+                         Type="string" Value="[#CliExe]" KeyPath="yes" />
+        </Component>
+        <Component Id="FileAssociations" Guid="*" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="FW3 MediaPlay"
+                         Type="string" Value="$(var.Capabilities)" KeyPath="yes" />
+          <RegistryKey Root="HKLM" Key="$(var.Capabilities)">
+            <RegistryValue Name="ApplicationName" Type="string" Value="FW3 MediaPlay" />
+            <RegistryValue Name="ApplicationDescription" Type="string" Value="Local video and audio player" />
+            <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#PlayerExe]&quot;,0" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="$(var.Classes)\$(var.MediaProgId)">
+            <RegistryValue Type="string" Value="FW3 MediaPlay Media File" />
+            <RegistryValue Name="FriendlyTypeName" Type="string" Value="FW3 MediaPlay Media File" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#PlayerExe]&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#PlayerExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="$(var.PlayerApplication)">
+            <RegistryValue Name="FriendlyAppName" Type="string" Value="FW3 MediaPlay" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#PlayerExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <?foreach Extension in 3gp;3g2;aac;asf;avi;flac;m4a;m4v;mkv;mov;mp2;mp3;mp4;mpeg;mpg;m2ts;oga;ogg;ogv;opus;ts;vob;wav;webm;wma;wmv ?>
+            <RegistryValue Root="HKLM" Key="$(var.Capabilities)\FileAssociations" Name=".$(var.Extension)"
+                           Type="string" Value="$(var.MediaProgId)" />
+            <RegistryValue Root="HKLM" Key="$(var.Classes)\.$(var.Extension)\OpenWithProgids" Name="$(var.MediaProgId)"
+                           Type="string" Value="" />
+            <RegistryValue Root="HKLM" Key="$(var.PlayerApplication)\SupportedTypes" Name=".$(var.Extension)"
+                           Type="string" Value="" />
+          <?endforeach?>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="FW3 MediaPlay">
+      <ComponentRef Id="Player" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="CliRegistration" />
+      <ComponentRef Id="FileAssociations" />
+      <ComponentRef Id="AvCodec" />
+      <ComponentRef Id="AvUtil" />
+      <ComponentRef Id="AvFormat" />
+      <ComponentRef Id="SwResample" />
+      <ComponentRef Id="LibAss" />
+      <ComponentRef Id="FriBidi" />
+      <ComponentRef Id="ThirdPartyNotices" />
+      <ComponentRef Id="AvFormatSourcePatch" />
+    </Feature>
+  </Package>
+</Wix>
+

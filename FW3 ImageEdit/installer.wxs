@@ -1,0 +1,40 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 ImageEdit" Manufacturer="FW3" Version="1.0.1" Scope="perMachine"
+           UpgradeCode="92DE43F3-C474-4B35-9D83-F4E8B8111C56">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 ImageEdit is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ImageEditIcon.exe" SourceFile="$(var.Binaries)/FW3ImageEdit.exe" />
+    <Property Id="ARPPRODUCTICON" Value="ImageEditIcon.exe" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 ImageEdit">
+        <Component Id="Editor" Guid="*">
+          <File Source="$(var.Binaries)/FW3ImageEdit.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuImageEdit" Name="FW3 ImageEdit" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="ImageEditIcon.exe" IconIndex="0" />
+          </File>
+        </Component>
+        <Component Id="CLI" Guid="*">
+          <File Source="$(var.Binaries)/fw3imgedit.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="ProjectAssociation" Guid="1B07E02F-D3FE-4B1F-9ABD-75A57732BE7B" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\Classes\.fw3edit"
+                         Type="string" Value="FW3ImageEdit.Project" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\.fw3edit\OpenWithProgids"
+                         Name="FW3ImageEdit.Project" Type="string" Value="" />
+          <RegistryKey Root="HKLM" Key="Software\Classes\FW3ImageEdit.Project">
+            <RegistryValue Type="string" Value="FW3 ImageEdit Project" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string"
+                           Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main">
+      <ComponentRef Id="Editor" />
+      <ComponentRef Id="CLI" />
+      <ComponentRef Id="ProjectAssociation" />
+    </Feature>
+  </Package>
+</Wix>

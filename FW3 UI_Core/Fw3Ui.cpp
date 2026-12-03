@@ -1,0 +1,3910 @@
+#include "Fw3Ui.hpp"
+#include "Fw3Data.hpp"
+
+#include <dwmapi.h>
+#include <richedit.h>
+#include <uxtheme.h>
+#include <windowsx.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <cwchar>
+#include <iterator>
+#include <limits>
+#include <list>
+#include <memory>
+#include <new>
+#include <numeric>
+#include <string>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+namespace fw3::ui {
+bool copy_text(HWND owner, std::wstring_view text) noexcept {
+    const auto memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+    if (!memory) return false;
+    auto* destination = static_cast<wchar_t*>(GlobalLock(memory));
+    if (!destination) { GlobalFree(memory); return false; }
+    if (!text.empty()) std::memcpy(destination, text.data(), text.size() * sizeof(wchar_t));
+    destination[text.size()] = L'\0';
+    GlobalUnlock(memory);
+    bool copied = false;
+    if (OpenClipboard(owner)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(memory);
+    return copied;
+}
+
+bool confirm_recycle(HWND owner, const wchar_t* name) {
+    const auto text = std::wstring(L"이 파일을 휴지통으로 이동할까요?\n\n") + name;
+    return MessageBoxW(owner, text.c_str(), L"삭제 확인", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+namespace {
+
+constexpr COLORREF hex(unsigned rgb) noexcept {
+    return RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+}
+
+constexpr Palette light{
+    hex(0xF4F6FA), hex(0xFFFFFF), hex(0xF7F8FC), hex(0x182337), hex(0x526078),
+    hex(0xDCE2ED), hex(0x78869D), hex(0x2452CD), hex(0x1B43AE), hex(0x18378C),
+    hex(0xFFFFFF), hex(0x2452CD), hex(0xEAF0FC), hex(0xDDE7FA), hex(0x627089),
+    hex(0x1A664E), hex(0xAE2D40), hex(0xECF0F7)
+};
+
+constexpr Palette dark{
+    hex(0x111722), hex(0x1B2433), hex(0x202B3C), hex(0xEFF4FF), hex(0xB2BFD5),
+    hex(0x354259), hex(0x8292B0), hex(0xA8BFFF), hex(0xBED0FF), hex(0x90AEFF),
+    hex(0x101C43), hex(0xB4C8FF), hex(0x2A3850), hex(0x354767), hex(0xA2AFC5),
+    hex(0x8EDDCA), hex(0xFFACB8), hex(0x171F2D)
+};
+
+Palette contrast_palette() noexcept {
+    const auto window = GetSysColor(COLOR_WINDOW);
+    const auto text = GetSysColor(COLOR_WINDOWTEXT);
+    const auto highlight = GetSysColor(COLOR_HIGHLIGHT);
+    const auto highlightText = GetSysColor(COLOR_HIGHLIGHTTEXT);
+    return {window, window, GetSysColor(COLOR_BTNFACE), text, text, text, text,
+            highlight, highlight, highlight, highlightText, text,
+            window, window, GetSysColor(COLOR_GRAYTEXT), text, text, GetSysColor(COLOR_BTNFACE)};
+}
+
+constexpr UINT_PTR subclassId = 1;
+thread_local bool placingWindows = false;
+constexpr DWORD_PTR primaryFlag = 1;
+constexpr DWORD_PTR hoverFlag = 2;
+constexpr unsigned buttonIconShift = 2;
+
+void paint_group(HWND control, HDC dc, const Context& ui) noexcept {
+    RECT area{};
+    GetClientRect(control, &area);
+    wchar_t label[256]{};
+    GetWindowTextW(control, label, static_cast<int>(std::size(label)));
+    const bool hideMnemonic = (SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEACCEL) != 0;
+    const UINT flags = DT_SINGLELINE | (hideMnemonic ? DT_HIDEPREFIX : 0);
+    auto measured = area;
+    const auto font = SelectObject(dc, ui.font());
+    DrawTextW(dc, label, -1, &measured, flags | DT_CALCRECT);
+    SelectObject(dc, font);
+
+    const auto& c = ui.colors();
+    const LONG stroke = ui.px(1);
+    const LONG titleHeight = *label ? std::min(measured.bottom, area.bottom) : 0;
+    const LONG rule = titleHeight / 2;
+    const LONG start = std::min<LONG>(ui.px(8), area.right);
+    const LONG end = std::min(start + measured.right, std::max(start, area.right - ui.px(5)));
+    fill(dc, {0, 0, area.right, titleHeight}, c.surface);
+    if (*label) {
+        fill(dc, {0, rule, std::max(0L, start - ui.px(3)), rule + stroke}, c.border);
+        fill(dc, {std::min(area.right, end + ui.px(3)), rule, area.right, rule + stroke}, c.border);
+        ui.text(dc, {start, 0, end, titleHeight}, label, Type::body,
+                IsWindowEnabled(control) ? c.text : c.disabledText, flags | DT_VCENTER | DT_END_ELLIPSIS);
+    } else fill(dc, {0, rule, area.right, rule + stroke}, c.border);
+    fill(dc, {0, rule, stroke, area.bottom}, c.border);
+    fill(dc, {area.right - stroke, rule, area.right, area.bottom}, c.border);
+    fill(dc, {0, area.bottom - stroke, area.right, area.bottom}, c.border);
+}
+
+void paint_combo(HWND control, HDC dc, const Context& ui) noexcept {
+    RECT area{};
+    GetClientRect(control, &area);
+    const auto& c = ui.colors();
+    const bool enabled = IsWindowEnabled(control) != FALSE;
+    const bool open = SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    const bool focused = GetFocus() == control;
+    COMBOBOXINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetComboBoxInfo(control, &info)) return;
+    auto button = info.rcButton;
+    if (IsRectEmpty(&button)) button = {area.right - ui.px(20), 0, area.right, area.bottom};
+    const auto text = enabled ? c.text : c.disabledText;
+    fill(dc, area, enabled ? c.surface : c.subtle);
+    if (enabled && open) fill(dc, button, c.pressed);
+    frame(dc, area, enabled && (open || focused) ? c.focus : c.border, ui.px(1));
+    wchar_t selected[512]{};
+    GetWindowTextW(control, selected, static_cast<int>(std::size(selected)));
+    const bool rtl = (GetWindowLongPtrW(control, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    RECT caption{ui.px(8), 0, button.left - ui.px(4), area.bottom};
+    if (rtl) caption = {button.right + ui.px(4), 0, area.right - ui.px(8), area.bottom};
+    ui.text(dc, caption, selected, Type::body, text,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | (rtl ? DT_RIGHT | DT_RTLREADING : DT_LEFT));
+    const LONG x = (button.left + button.right) / 2, y = (button.top + button.bottom) / 2;
+    const POINT arrow[]{{x - ui.px(3), y - ui.px(1)}, {x, y + ui.px(2)}, {x + ui.px(3), y - ui.px(1)}};
+    const auto pen = SelectObject(dc, GetStockObject(DC_PEN));
+    const auto old = SetDCPenColor(dc, enabled ? c.muted : c.disabledText);
+    Polyline(dc, arrow, 3);
+    SetDCPenColor(dc, old);
+    SelectObject(dc, pen);
+}
+
+void paint_dialog_button(HWND control, HDC dc, const Context& ui) noexcept {
+    RECT area{};
+    GetClientRect(control, &area);
+    const auto& c = ui.colors();
+    const auto kind = GetWindowLongPtrW(control, GWL_STYLE) & BS_TYPEMASK;
+    const auto state = SendMessageW(control, BM_GETSTATE, 0, 0);
+    const bool enabled = IsWindowEnabled(control) != FALSE;
+    const bool toggle = kind == BS_AUTOCHECKBOX || kind == BS_CHECKBOX;
+    const bool primary = kind == BS_DEFPUSHBUTTON && enabled;
+    const bool checked = toggle && (state & BST_CHECKED);
+    const auto bg = primary ? (state & BST_PUSHED ? c.accentPressed : c.accent)
+                           : (state & BST_PUSHED ? c.pressed : c.surface);
+    const auto fg = primary ? c.onAccent : enabled ? c.text : c.disabledText;
+    fill(dc, area, bg);
+    auto label = area;
+    if (toggle) {
+        const int size = ui.px(14), left = ui.px(2), top = (area.bottom - size) / 2;
+        RECT box{left, top, left + size, top + size};
+        if (checked) {
+            fill(dc, box, enabled ? c.accent : c.line);
+            ui.text(dc, box, L"✓", Type::strong, enabled ? c.onAccent : c.disabledText,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        } else frame(dc, box, enabled ? c.border : c.line, ui.px(1));
+        label.left += left + size + ui.px(7);
+    } else if (!primary) frame(dc, area, enabled ? c.border : c.line, ui.px(1));
+    wchar_t name[256]{};
+    GetWindowTextW(control, name, static_cast<int>(std::size(name)));
+    const auto cues = SendMessageW(control, WM_QUERYUISTATE, 0, 0);
+    ui.text(dc, label, name, primary ? Type::strong : Type::body, fg,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | (toggle ? DT_LEFT : DT_CENTER) |
+            (cues & UISF_HIDEACCEL ? DT_HIDEPREFIX : 0));
+    if (enabled && (state & BST_FOCUS) && !(cues & UISF_HIDEFOCUS)) {
+        InflateRect(&area, -ui.px(2), -ui.px(2));
+        frame(dc, area, primary ? c.onAccent : c.focus, ui.px(1));
+    }
+}
+
+LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref) noexcept {
+    const auto& ui = *reinterpret_cast<const Context*>(ref);
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, dialog_control_proc, id);
+        return DefSubclassProc(hwnd, message, wp, lp);
+    }
+    if (ui.high_contrast()) return DefSubclassProc(hwnd, message, wp, lp);
+    const auto paint = id == 1 ? paint_group : id == 2 ? paint_combo : paint_dialog_button;
+    switch (message) {
+    case WM_PAINT: {
+        PAINTSTRUCT region{};
+        const auto dc = BeginPaint(hwnd, &region);
+        paint(hwnd, dc, ui);
+        EndPaint(hwnd, &region);
+        return 0;
+    }
+    case WM_PRINTCLIENT: paint(hwnd, reinterpret_cast<HDC>(wp), ui); return 0;
+    case WM_ERASEBKGND: return 1;
+    }
+    const auto result = DefSubclassProc(hwnd, message, wp, lp);
+    switch (message) {
+    case WM_ENABLE: case WM_SETTEXT: case WM_SETFOCUS: case WM_KILLFOCUS: case WM_UPDATEUISTATE:
+    case CB_SETCURSEL: case CB_RESETCONTENT: case CB_SHOWDROPDOWN:
+    case BM_SETSTYLE: case BM_SETCHECK: case BM_SETSTATE: case WM_KEYUP: case WM_LBUTTONUP:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
+    return result;
+}
+
+void theme_combo_popup(HWND combo, const Context& ui) noexcept {
+    COMBOBOXINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetComboBoxInfo(combo, &info) && info.hwndList)
+        SetWindowTheme(info.hwndList, ui.high_contrast() ? nullptr : L"", ui.high_contrast() ? nullptr : L"");
+}
+
+BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
+    const auto& ui = *reinterpret_cast<const Context*>(data);
+    ui.set_font(child);
+    wchar_t klass[40]{};
+    GetClassNameW(child, klass, static_cast<int>(std::size(klass)));
+    const auto style = GetWindowLongPtrW(child, GWL_STYLE);
+    if (lstrcmpiW(klass, WC_BUTTONW) == 0) {
+        const auto kind = style & BS_TYPEMASK;
+        if (kind == BS_GROUPBOX)
+            SetWindowSubclass(child, dialog_control_proc, 1, reinterpret_cast<DWORD_PTR>(&ui));
+        else if (kind == BS_PUSHBUTTON || kind == BS_DEFPUSHBUTTON || kind == BS_AUTOCHECKBOX || kind == BS_CHECKBOX)
+            SetWindowSubclass(child, dialog_control_proc, 3, reinterpret_cast<DWORD_PTR>(&ui));
+    } else if (lstrcmpiW(klass, WC_COMBOBOXW) == 0) {
+        if ((style & 3) == CBS_DROPDOWNLIST && !(style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)))
+            SetWindowSubclass(child, dialog_control_proc, 2, reinterpret_cast<DWORD_PTR>(&ui));
+        theme_combo_popup(child, ui);
+    }
+    return TRUE;
+}
+
+LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                              UINT_PTR id, DWORD_PTR flags) noexcept {
+    if (message == WM_GETDLGCODE && lParam) {
+        const auto& key = *reinterpret_cast<const MSG*>(lParam);
+        if (key.message == WM_KEYDOWN && key.wParam == VK_RETURN)
+            return DefSubclassProc(hwnd, message, wParam, lParam) | DLGC_WANTMESSAGE;
+    } else if (message == WM_KEYDOWN && wParam == VK_RETURN) {
+        if ((lParam & (1L << 30)) == 0) SendMessageW(hwnd, BM_CLICK, 0, 0);
+        return 0;
+    } else if (message == WM_MOUSEMOVE && !(flags & hoverFlag)) {
+        TRACKMOUSEEVENT request{sizeof(request), TME_LEAVE, hwnd, 0};
+        if (TrackMouseEvent(&request)) {
+            SetWindowSubclass(hwnd, button_proc, id, flags | hoverFlag);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if (message == WM_MOUSELEAVE) {
+        SetWindowSubclass(hwnd, button_proc, id, flags & ~hoverFlag);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, button_proc, id);
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+constexpr int iconSamples = 4;
+
+bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COLORREF color,
+                      int samples = 1) noexcept {
+    const auto scale = [&](int dip) {
+        return samples == 1 ? ui.px(dip) : MulDiv(dip, static_cast<int>(ui.dpi()) * samples, baseDpi);
+    };
+    const LOGBRUSH ink{BS_SOLID, color, 0};
+    const auto pen = samples == 1 ? CreatePen(PS_SOLID, scale(1), color) :
+        ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, scale(1), &ink, 0, nullptr);
+    if (!pen) return false;
+    const auto previousPen = SelectObject(dc, pen);
+    const auto previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    const auto point = [&](int x, int y) { return POINT{origin.x + scale(x), origin.y + scale(y)}; };
+    const auto line = [&]<size_t N>(const POINT (&points)[N], bool mirror = false) {
+        POINT scaled[N];
+        for (size_t i = 0; i < N; ++i)
+            scaled[i] = point(mirror ? 16 - points[i].x : points[i].x, points[i].y);
+        Polyline(dc, scaled, static_cast<int>(N));
+    };
+    const auto curve = [&]<size_t N>(const POINT (&points)[N], bool mirror = false) {
+        static_assert(N >= 4 && (N - 1) % 3 == 0);
+        POINT scaled[N];
+        for (size_t i = 0; i < N; ++i)
+            scaled[i] = point(mirror ? 16 - points[i].x : points[i].x, points[i].y);
+        PolyBezier(dc, scaled, static_cast<DWORD>(N));
+    };
+    const auto box = [&](int left, int top, int right, int bottom) {
+        const auto a = point(left, top), b = point(std::min(right, 15), std::min(bottom, 15));
+        const int diameter = scale(2);
+        RoundRect(dc, a.x, a.y, b.x, b.y, diameter, diameter);
+    };
+    switch (icon) {
+    case ToolIcon::none: break;
+    case ToolIcon::folder:
+        line({{2,13},{2,4}});
+        curve({{2,4},{2,3},{3,3},{4,3},{6,3},{6,5},{8,5}});
+        line({{8,5},{12,5}});
+        curve({{12,5},{13,5},{13,6},{13,7}});
+        line({{5,8},{14,8}});
+        curve({{14,8},{15,8},{15,9},{14,10}});
+        line({{14,10},{12,13}});
+        curve({{12,13},{12,14},{11,14},{10,14}});
+        line({{10,14},{3,14}});
+        curve({{3,14},{2,14},{2,13},{3,12},{4,10},{4,8},{5,8}}); break;
+    case ToolIcon::tree:
+        line({{3,2},{3,13},{8,13}}); line({{3,7},{8,7}}); box(8,5,15,9); box(8,11,15,15); break;
+    case ToolIcon::refresh: {
+        const auto a = point(2,2), b = point(14,14), start = point(13,5), end = point(13,11);
+        Arc(dc, a.x, a.y, b.x, b.y, start.x, start.y, end.x, end.y);
+        line({{14,1},{14,6},{9,6}}); break;
+    }
+    case ToolIcon::explorer:
+        line({{7,4},{2,4},{2,14},{12,14},{12,9}}); line({{8,2},{14,2},{14,8}});
+        line({{7,9},{14,2}}); break;
+    case ToolIcon::hierarchy:
+        box(6,1,11,5); box(1,11,6,15); box(10,11,15,15);
+        line({{8,5},{8,8},{3,8},{3,11}}); line({{8,8},{12,8},{12,11}}); break;
+    case ToolIcon::settings:
+        line({{2,5},{5,5}}); line({{9,5},{14,5}}); box(5,3,9,7);
+        line({{2,11},{8,11}}); line({{12,11},{14,11}}); box(8,9,12,13); break;
+    case ToolIcon::files:
+        line({{4,3},{4,1},{12,1},{15,4},{15,12},{12,12}}); box(1,4,12,15);
+        line({{4,8},{9,8}}); line({{4,11},{9,11}}); break;
+    case ToolIcon::filter:
+        line({{1,3},{15,3},{10,8},{10,13},{6,15},{6,8},{1,3}}); break;
+    case ToolIcon::history: {
+        const auto a = point(2,2), b = point(15,15), start = point(2,8), end = point(6,2);
+        Arc(dc, a.x, a.y, b.x, b.y, start.x, start.y, end.x, end.y);
+        line({{2,3},{2,8},{7,8}}); line({{9,5},{9,9},{12,11}}); break;
+    }
+    case ToolIcon::visible:
+    case ToolIcon::hide: {
+        curve({{1,8},{5,2},{11,2},{15,8},{11,14},{5,14},{1,8}});
+        if(icon==ToolIcon::hide) line({{1,15},{15,1}});
+        else {
+            const auto a=point(5,5),b=point(11,11);
+            Ellipse(dc,a.x,a.y,b.x,b.y);
+        }
+        break;
+    }
+    case ToolIcon::layerLock:
+        box(3,7,13,15);
+        curve({{5,7},{5,4},{5,2},{8,2},{11,2},{11,4},{11,7}});
+        line({{8,10},{8,12}});
+        break;
+    case ToolIcon::layerMask: {
+        box(1,3,15,13);
+        const auto a=point(5,5),b=point(12,12);
+        Ellipse(dc,a.x,a.y,b.x,b.y);
+        break;
+    }
+    case ToolIcon::alignObjects:
+        line({{3,1},{3,15}});
+        box(5,3,14,6);
+        box(5,10,11,13);
+        break;
+    case ToolIcon::maskInvert:
+        box(2,2,14,14);
+        line({{3,13},{13,3}});
+        line({{5,12},{12,5},{12,12},{5,12}});
+        line({{8,11},{11,8},{11,11},{8,11}});
+        break;
+    case ToolIcon::rasterize:
+        box(2,2,14,14);
+        line({{6,2},{6,14}});line({{10,2},{10,14}});
+        line({{2,6},{14,6}});line({{2,10},{14,10}});
+        break;
+    case ToolIcon::search: {
+        const auto a = point(1,1), b = point(12,12);
+        Ellipse(dc, a.x, a.y, b.x, b.y);
+        line({{10,10},{15,15}}); break;
+    }
+    case ToolIcon::close:
+        line({{3,3},{13,13}}); line({{13,3},{3,13}}); break;
+    case ToolIcon::apply:
+        line({{2,8},{6,12},{14,4}}); break;
+    case ToolIcon::edit:
+        line({{2,11},{11,2},{14,5},{5,14},{2,14},{2,11}});
+        line({{9,4},{12,7}}); break;
+    case ToolIcon::remove:
+        line({{2,4},{14,4}}); curve({{6,4},{6,1},{10,1},{10,4}});
+        line({{4,6},{5,12}}); line({{12,6},{11,12}});
+        curve({{5,12},{5,14},{6,14},{8,14},{10,14},{11,14},{11,12}});
+        line({{8,7},{8,11}}); break;
+    case ToolIcon::restore:
+        line({{5,3},{2,6},{5,9}}); line({{2,6},{9,6}});
+        curve({{9,6},{15,6},{15,14},{9,14}}); line({{9,14},{6,14}}); break;
+    case ToolIcon::mailReply:
+        line({{7,5},{7,2},{2,7},{7,12},{7,9}});
+        curve({{7,9},{11,9},{13,10},{15,13},{14,8},{11,5},{7,5}}); break;
+    case ToolIcon::mailReplyAll:
+        line({{5,3},{1,7},{5,11}});
+        line({{9,5},{9,2},{4,7},{9,12},{9,9}});
+        curve({{9,9},{12,9},{14,11},{15,13},{14,8},{12,5},{9,5}}); break;
+    case ToolIcon::mailForward:
+        line({{9,5},{9,2},{14,7},{9,12},{9,9}});
+        curve({{9,9},{5,9},{3,10},{1,13},{2,8},{5,5},{9,5}}); break;
+    case ToolIcon::mailSend:
+        line({{1,6},{15,2},{11,15},{7,10},{1,6}});
+        line({{7,10},{15,2}}); break;
+    case ToolIcon::mailInbox:
+        line({{1,8},{4,3},{12,3},{15,8}});
+        curve({{15,8},{15,13},{15,14},{13,14}}); line({{13,14},{3,14}});
+        curve({{3,14},{1,14},{1,13},{1,8}});
+        line({{1,8},{5,8}}); curve({{5,8},{5,12},{11,12},{11,8}});
+        line({{11,8},{15,8}}); break;
+    case ToolIcon::mailDraft:
+        line({{3,1},{10,1},{13,4},{13,7}}); line({{3,1},{3,14},{8,14}});
+        line({{10,1},{10,4},{13,4}}); line({{6,6},{10,6}}); line({{6,9},{9,9}});
+        line({{10,13},{14,9},{15,10},{11,14},{9,15},{10,13}}); break;
+    case ToolIcon::mailRead:
+        line({{2,7},{8,2},{14,7},{14,14},{2,14},{2,7}});
+        line({{2,7},{8,11},{14,7}}); break;
+    case ToolIcon::mailUnread:
+        box(1,3,15,13); line({{1,3},{8,9},{15,3}}); break;
+    case ToolIcon::mailFlag:
+        line({{3,15},{3,2},{13,2},{10,6},{13,10},{3,10}}); break;
+    case ToolIcon::mailAccount:
+        box(1,2,15,14); box(4,5,7,8);
+        line({{3,11},{8,11}}); line({{10,6},{13,6}}); line({{10,9},{13,9}}); break;
+    case ToolIcon::clock: {
+        const auto a = point(1,1), b = point(15,15);
+        Ellipse(dc,a.x,a.y,b.x,b.y);
+        line({{8,3},{8,8},{11,10}});
+        break;
+    }
+    case ToolIcon::addressBook:
+        box(3,1,14,15);
+        line({{1,4},{5,4}}); line({{1,8},{5,8}}); line({{1,12},{5,12}});
+        line({{8,6},{11,6}}); line({{7,10},{12,10}});
+        break;
+    case ToolIcon::database: {
+        const auto top = point(2,1), bottom = point(14,7);
+        Ellipse(dc,top.x,top.y,bottom.x,bottom.y);
+        line({{2,4},{2,12}}); line({{14,4},{14,12}});
+        curve({{2,8},{2,12},{14,12},{14,8}});
+        curve({{2,12},{2,16},{14,16},{14,12}}); break;
+    }
+    case ToolIcon::stop:
+        box(3,3,13,13); break;
+    case ToolIcon::play:
+        line({{5,2},{13,8},{5,14},{5,2}}); break;
+    case ToolIcon::pause:
+        line({{5,2},{5,15}}); line({{11,2},{11,15}}); break;
+    case ToolIcon::forwardFive:
+    case ToolIcon::backFive: {
+        const bool back = icon == ToolIcon::backFive;
+        curve({{13,6},{8,1},{2,4},{2,9},{2,15},{10,17},{13,12}}, back);
+        line({{13,2},{13,6},{9,6}}, back);
+        line({{10,8},{7,8},{7,10},{10,10},{10,12},{7,12}});
+        break;
+    }
+    case ToolIcon::subtitles:
+        box(1,3,15,13);
+        line({{4,8},{6,8}}); line({{8,8},{12,8}});
+        line({{4,10},{8,10}}); line({{10,10},{12,10}}); break;
+    case ToolIcon::playlist:
+        line({{2,4},{14,4}}); line({{2,8},{9,8}}); line({{2,12},{9,12}});
+        line({{11,7},{15,10},{11,13},{11,7}}); break;
+    case ToolIcon::volume:
+    case ToolIcon::volumeMuted:
+        line({{2,6},{5,6},{8,3},{8,13},{5,10},{2,10},{2,6}});
+        if (icon == ToolIcon::volumeMuted) {
+            line({{11,6},{15,10}}); line({{15,6},{11,10}});
+        } else {
+            curve({{11,5},{13,7},{13,9},{11,11}});
+            curve({{13,3},{16,6},{16,10},{13,13}});
+        }
+        break;
+    case ToolIcon::fullscreen:
+        line({{2,6},{2,2},{6,2}}); line({{10,2},{14,2},{14,6}});
+        line({{14,10},{14,14},{10,14}}); line({{6,14},{2,14},{2,10}}); break;
+    case ToolIcon::exitFullscreen:
+        line({{2,6},{6,6},{6,2}}); line({{10,2},{10,6},{14,6}});
+        line({{14,10},{10,10},{10,14}}); line({{6,14},{6,10},{2,10}}); break;
+    case ToolIcon::newFile:
+        line({{3,1},{10,1},{14,5},{14,15},{3,15},{3,1}});
+        line({{10,1},{10,5},{14,5}}); line({{6,10},{11,10}}); line({{8,8},{8,12}}); break;
+    case ToolIcon::add:
+        line({{3,8},{13,8}}); line({{8,3},{8,13}}); break;
+    case ToolIcon::redo:
+        line({{11,3},{14,6},{11,9}}); line({{14,6},{7,6}});
+        curve({{7,6},{1,6},{1,14},{7,14}}); line({{7,14},{10,14}}); break;
+    case ToolIcon::brush:
+        line({{6,9},{11,3},{13,2},{15,3},{14,5},{9,11},{6,9}});
+        curve({{6,9},{3,9},{5,12},{1,14},{5,15},{8,14},{9,11}});
+        line({{8,7},{11,9}});break;
+    case ToolIcon::cloneStamp:
+        curve({{5,9},{7,7},{5,6},{5,4},{5,1},{11,1},{11,4},{11,6},{9,7},{11,9}});
+        box(3,9,13,12);
+        line({{2,14},{14,14}});break;
+    case ToolIcon::clipboard:
+        line({{5,3},{2,3},{2,15},{14,15},{14,3},{11,3}});
+        box(5,1,12,5);
+        line({{5,8},{11,8}});line({{5,11},{10,11}});break;
+    case ToolIcon::scissors: {
+        const auto a=point(1,9),b=point(6,14),c=point(10,9),d=point(15,14);
+        Ellipse(dc,a.x,a.y,b.x,b.y);Ellipse(dc,c.x,c.y,d.x,d.y);
+        line({{5,10},{12,2}});line({{11,10},{4,2}});break;
+    }
+    case ToolIcon::imageResize:
+        box(1,1,16,16);
+        line({{4,8},{4,4},{8,4}});line({{4,4},{12,12}});
+        line({{8,12},{12,12},{12,8}});break;
+    case ToolIcon::canvasResize:
+        box(2,2,15,15);box(5,5,12,12);
+        line({{0,2},{3,2}});line({{13,14},{16,14}});
+        line({{2,0},{2,3}});line({{14,13},{14,16}});break;
+    case ToolIcon::rotateRight:case ToolIcon::rotateLeft: {
+        const bool mirror = icon == ToolIcon::rotateLeft;
+        curve({{2,10},{2,6},{5,3},{9,3},{11,3},{13,4},{14,6}},mirror);
+        line({{14,2},{14,6},{10,6}},mirror);box(5,9,12,16);break;
+    }
+    case ToolIcon::angleGuide:
+        line({{2,14},{14,14}});line({{2,14},{13,3}});curve({{8,14},{8,12},{7,11},{6,10}});break;
+    case ToolIcon::flipHorizontal:
+        line({{8,1},{8,15}});line({{6,4},{2,8},{6,12},{6,4}});
+        line({{10,4},{14,8},{10,12},{10,4}});break;
+    case ToolIcon::flipVertical:
+        line({{1,8},{15,8}});line({{4,6},{8,2},{12,6},{4,6}});
+        line({{4,10},{8,14},{12,10},{4,10}});break;
+    case ToolIcon::toneCurve:
+        line({{2,2},{2,14},{15,14}});
+        curve({{3,12},{7,12},{7,4},{14,4}});box(7,7,10,10);break;
+    case ToolIcon::histogram:
+        line({{1,14},{15,14}});box(2,10,5,14);box(6,5,9,14);box(10,2,13,14);break;
+    case ToolIcon::exposure: {
+        const auto a=point(5,5),b=point(12,12);
+        Ellipse(dc,a.x,a.y,b.x,b.y);
+        line({{8,1},{8,3}});line({{8,13},{8,15}});
+        line({{1,8},{3,8}});line({{13,8},{15,8}});
+        line({{3,3},{4,4}});line({{12,12},{13,13}});
+        line({{3,13},{4,12}});line({{12,4},{13,3}});break;
+    }
+    case ToolIcon::temperature:
+        line({{6,10},{6,3},{7,2},{9,2},{10,3},{10,10}});
+        curve({{10,10},{14,14},{9,17},{6,14},{5,13},{5,11},{6,10}});
+        line({{8,6},{8,13}});line({{12,4},{14,4}});line({{12,7},{14,7}});break;
+    case ToolIcon::tonalSplit: {
+        const auto a=point(2,2),b=point(15,15);
+        const auto brush=CreateSolidBrush(color);
+        if(brush) {
+            const auto old=SelectObject(dc,brush);
+            const auto top=point(8,2),bottom=point(8,15);
+            Chord(dc,a.x,a.y,b.x,b.y,bottom.x,bottom.y,top.x,top.y);
+            SelectObject(dc,old);
+            DeleteObject(brush);
+        }
+        Ellipse(dc,a.x,a.y,b.x,b.y);break;
+    }
+    case ToolIcon::sparkles:
+        line({{7,1},{9,6},{14,8},{9,10},{7,15}});
+        line({{7,15},{5,10},{0,8},{5,6},{7,1}});
+        line({{13,1},{13,5}});line({{11,3},{15,3}});break;
+    case ToolIcon::blur:
+        curve({{8,1},{6,5},{3,8},{3,11},{3,17},{13,17},{13,11},{13,8},{10,5},{8,1}});
+        curve({{6,9},{4,12},{7,13},{8,13}});break;
+    case ToolIcon::sharpen:
+        line({{2,14},{8,2},{14,14},{2,14}});line({{2,11},{6,8},{8,10},{14,5}});break;
+    case ToolIcon::exportFile:
+        line({{7,2},{2,2},{2,14},{13,14},{13,11}});line({{5,7},{15,7}});
+        line({{11,3},{15,7},{11,11}});break;
+    case ToolIcon::eraser:
+        line({{2,10},{9,3},{11,3},{15,7},{15,8},{9,14},{6,14},{2,10}});
+        line({{6,6},{12,11}});line({{9,14},{15,14}});break;
+    case ToolIcon::marquee:
+        for (const int offset : {2, 7, 12}) {
+            line({{offset,2},{offset+2,2}}); line({{offset,14},{offset+2,14}});
+            line({{2,offset},{2,offset+2}}); line({{14,offset},{14,offset+2}});
+        }
+        break;
+    case ToolIcon::palette: {
+        curve({{8,2},{12,2},{15,5},{15,8},{15,11},{10,8},{10,11},{10,13},{10,15},{7,14}});
+        curve({{7,14},{3,14},{1,11},{1,8},{1,4},{4,2},{8,2}});
+        const auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+        const auto paint=SetDCBrushColor(dc,color);
+        for(const auto p : {POINT{4,8},POINT{6,5},POINT{10,5}}) {
+            const auto a=point(p.x,p.y),b=point(p.x+2,p.y+2);
+            Ellipse(dc,a.x,a.y,b.x,b.y);
+        }
+        SetDCBrushColor(dc,paint);
+        SelectObject(dc,brush);
+        break;
+    }
+    case ToolIcon::strokeWidth: {
+        const auto smallStart = point(1,7), smallEnd = point(5,11);
+        const auto largeStart = point(7,4), largeEnd = point(16,13);
+        Ellipse(dc,smallStart.x,smallStart.y,smallEnd.x,smallEnd.y);
+        Ellipse(dc,largeStart.x,largeStart.y,largeEnd.x,largeEnd.y);
+        break;
+    }
+    case ToolIcon::picture: {
+        box(1,2,16,15);
+        const auto sun = point(4,4), sunEnd = point(7,7);
+        Ellipse(dc,sun.x,sun.y,sunEnd.x,sunEnd.y);
+        line({{2,12},{6,9},{9,11},{12,7},{15,10}}); break;
+    }
+    case ToolIcon::imageInsert:
+        line({{15,7},{15,2},{1,2},{1,14},{7,14}});
+        box(4,4,6,6); line({{2,11},{5,8},{8,10}});
+        line({{9,11},{15,11}}); line({{12,8},{12,14}}); break;
+    case ToolIcon::annotationArrow:
+        line({{2,14},{14,2},{14,9}});
+        line({{7,2},{14,2}}); break;
+    case ToolIcon::crop:
+        line({{4,1},{4,12},{15,12}});
+        line({{1,4},{12,4},{12,15}}); break;
+    case ToolIcon::terminal:
+        box(1,2,16,15); line({{4,6},{7,9},{4,12}}); line({{9,12},{13,12}}); break;
+    case ToolIcon::ellipseSelect: {
+        const auto a=point(1,3),b=point(16,14);
+        for(int segment=0;segment<8;++segment) {
+            const double angle=segment*0.7853981634;
+            const auto at=[&](double t) {
+                return point(int(std::lround(8+7*std::cos(t))),int(std::lround(8-5*std::sin(t))));
+            };
+            const auto start=at(angle+0.12),end=at(angle+0.52);
+            Arc(dc,a.x,a.y,b.x,b.y,start.x,start.y,end.x,end.y);
+        }
+        break;
+    }
+    case ToolIcon::lasso: {
+        curve({{5,11},{0,10},{1,5},{4,4},{7,2},{14,2},{15,6},{16,9},{12,11},{8,11}});
+        curve({{8,11},{3,10},{10,6},{9,12},{8,15},{5,15},{2,15}});break;
+    }
+    case ToolIcon::polygonLasso:
+        line({{3,4},{11,2},{15,8},{10,13},{4,11},{3,4}});
+        box(2,3,5,6); line({{4,11},{2,15},{6,15}}); break;
+    case ToolIcon::wand:
+        line({{3,14},{2,13},{9,6},{11,8},{4,15},{3,14}});
+        line({{8,7},{10,9}});line({{12,1},{13,3},{15,4},{13,5},{12,7},{11,5},{9,4},{11,3}});
+        line({{11,3},{12,1}});break;
+    case ToolIcon::eyedropper:
+        curve({{9,5},{12,0},{16,3},{14,6}});
+        line({{7,5},{11,9}});line({{9,5},{14,6},{11,9}});
+        line({{8,6},{3,11},{3,13},{2,14},{3,15},{5,14},{7,14},{11,9}});break;
+    case ToolIcon::selectionOptions:
+        box(2,2,10,10); box(6,6,15,15); break;
+    case ToolIcon::layerAdd:
+        line({{1,5},{8,2},{15,5},{8,8},{1,5}}); line({{1,8},{6,10}});
+        line({{1,11},{6,13}}); line({{8,12},{15,12}}); line({{11,9},{11,15}}); break;
+    case ToolIcon::layerMerge:
+        line({{1,5},{8,2},{15,5},{8,8},{1,5}}); line({{1,8},{5,10}}); line({{15,8},{11,10}});
+        line({{8,8},{8,15}}); line({{5,12},{8,15},{11,12}}); break;
+    case ToolIcon::down:
+        line({{8,2},{8,13}}); line({{4,9},{8,13},{12,9}}); break;
+    case ToolIcon::movePixels:
+        line({{8,1},{8,15}}); line({{1,8},{15,8}});
+        line({{5,4},{8,1},{11,4}}); line({{5,12},{8,15},{11,12}});
+        line({{4,5},{1,8},{4,11}}); line({{12,5},{15,8},{12,11}}); break;
+    case ToolIcon::dimensionWidth:
+        line({{2,3},{2,13}}); line({{14,3},{14,13}}); line({{4,8},{12,8}});
+        line({{6,6},{4,8},{6,10}}); line({{10,6},{12,8},{10,10}}); break;
+    case ToolIcon::dimensionHeight:
+        line({{3,2},{13,2}}); line({{3,14},{13,14}}); line({{8,4},{8,12}});
+        line({{6,6},{8,4},{10,6}}); line({{6,10},{8,12},{10,10}}); break;
+    case ToolIcon::pageSingle:
+        box(4,1,13,16); break;
+    case ToolIcon::pageFacing:
+        box(1,2,8,15); box(9,2,16,15); break;
+    case ToolIcon::fitPage:
+        box(5,4,12,13);
+        line({{1,5},{1,1},{5,1}}); line({{11,1},{15,1},{15,5}});
+        line({{15,11},{15,15},{11,15}}); line({{5,15},{1,15},{1,11}}); break;
+    case ToolIcon::actualSize:
+        line({{1,6},{3,4},{3,12}}); line({{13,6},{15,4},{15,12}});
+        line({{8,6},{8,7}}); line({{8,9},{8,10}}); break;
+    case ToolIcon::continuousPages:
+        box(4,1,13,8); box(4,9,13,16); break;
+    case ToolIcon::opacity:
+        curve({{8,2},{6,5},{3,8},{3,10},{3,16},{13,16},{13,10},{13,8},{10,5},{8,2}});
+        line({{4,10},{12,10}}); break;
+    case ToolIcon::dockPanel:
+        box(1,3,16,14);line({{11,3},{11,13}});line({{13,6},{14,6}});
+        line({{13,9},{14,9}});break;
+    case ToolIcon::collapsePane:
+        line({{4,10},{8,6},{12,10}});break;
+    case ToolIcon::expandPane:
+        line({{4,6},{8,10},{12,6}});break;
+    case ToolIcon::fillBucket: {
+        line({{1,7},{7,1},{13,7},{7,13},{1,7}});
+        line({{2,7},{12,7}});
+        curve({{14,9},{13,11},{12,12},{12,13},{12,16},{16,16},{16,13},
+            {16,12},{15,11},{14,9}});
+        break;
+    }
+    case ToolIcon::gradient:
+        box(1,3,16,14);
+        line({{4,5},{4,11}});line({{6,5},{6,11}});line({{9,6},{9,10}});line({{13,7},{13,9}});break;
+    case ToolIcon::grid:
+        box(1,1,16,16);
+        line({{6,2},{6,14}});line({{10,2},{10,14}});
+        line({{2,6},{14,6}});line({{2,10},{14,10}});break;
+    case ToolIcon::objectPointer:
+        line({{3,1},{13,10},{9,10},{11,14},{8,15},{6,11},{3,14},{3,1}});break;
+    case ToolIcon::textTool:
+        line({{2,5},{2,3},{14,3},{14,5}});
+        line({{8,3},{8,14}});line({{5,14},{11,14}});break;
+    case ToolIcon::textBold:
+        line({{4,2},{4,14},{5,14},{5,2}});
+        curve({{4,2},{10,2},{12,2},{12,5},{12,7},{9,8},{4,8}});
+        curve({{4,8},{11,8},{13,8},{13,11},{13,14},{10,14},{4,14}}); break;
+    case ToolIcon::textItalic:
+        line({{7,2},{13,2}}); line({{10,2},{6,14}}); line({{3,14},{9,14}}); break;
+    case ToolIcon::textUnderline:
+        curve({{4,2},{4,6},{3,11},{8,11},{13,11},{12,6},{12,2}});
+        line({{2,14},{14,14}}); break;
+    case ToolIcon::textAlignLeft:
+    case ToolIcon::textAlignCenter:
+    case ToolIcon::textAlignRight: {
+        const int start = icon == ToolIcon::textAlignLeft ? 2 : icon == ToolIcon::textAlignCenter ? 5 : 8;
+        line({{2,3},{14,3}}); line({{start,6},{start+6,6}});
+        line({{2,9},{14,9}}); line({{start,12},{start+6,12}});
+        break;
+    }
+    case ToolIcon::indentDecrease:
+    case ToolIcon::indentIncrease: {
+        line({{2,3},{14,3}}); line({{8,6},{14,6}}); line({{8,9},{14,9}}); line({{2,12},{14,12}});
+        const int tip = icon == ToolIcon::indentIncrease ? 6 : 2;
+        const int back = 8-tip;
+        line({{back,5},{tip,8},{back,11}});
+        break;
+    }
+    case ToolIcon::lineSpacing:
+        for (int y : {3,8,13}) line({{8,y},{15,y}});
+        line({{4,2},{4,14}});
+        line({{1,5},{4,2},{7,5}});
+        line({{1,11},{4,14},{7,11}});
+        break;
+    case ToolIcon::chevronDown:
+        line({{4,6},{8,10},{12,6}}); break;
+    case ToolIcon::horizontalRule:
+        line({{1,8},{15,8}}); break;
+    case ToolIcon::hyperlink:
+        curve({{7,5},{8,4},{10,1},{12,2},{15,3},{15,5},{14,6},{14,7},{12,9},{11,9}});
+        curve({{9,11},{8,12},{6,15},{4,14},{1,13},{1,11},{2,10},{2,9},{4,7},{5,7}});
+        line({{5,11},{11,5}}); break;
+    case ToolIcon::unicodeSymbol:
+        line({{2,13},{6,13}});
+        curve({{6,13},{6,11},{3,10},{3,7},{3,1},{13,1},{13,7},{13,10},{10,11},{10,13}});
+        line({{10,13},{14,13}}); break;
+    case ToolIcon::textStrikethrough:
+        curve({{12,3},{9,0},{4,1},{4,5},{4,8},{12,7},{12,11},{12,15},{6,15},{3,12}});
+        line({{2,8},{14,8}}); break;
+    case ToolIcon::textSuperscript:
+    case ToolIcon::textSubscript: {
+        line({{2,5},{9,13}});
+        line({{9,5},{2,13}});
+        const int top = icon == ToolIcon::textSuperscript ? 0 : 8;
+        line({{11,top+2},{12,top+1},{15,top+1},{15,top+3},{11,top+6},{11,top+7},{15,top+7}});
+        break;
+    }
+    case ToolIcon::bulletList:
+    case ToolIcon::numberedList:
+        for (int y : {3,8,13}) line({{7,y},{15,y}});
+        if (icon == ToolIcon::bulletList) {
+            box(2,2,4,4); box(2,7,4,9); box(2,12,4,14);
+        } else {
+            line({{2,2},{3,1},{3,5}});
+            line({{1,7},{4,7},{4,8},{1,10},{4,10}});
+            line({{1,12},{4,12},{3,13},{4,14},{1,15}});
+        }
+        break;
+    case ToolIcon::shapeTool: {
+        line({{7,11},{2,11},{2,2},{11,2},{11,7}});
+        const auto a=point(7,7),b=point(16,16);
+        Ellipse(dc,a.x,a.y,b.x,b.y);break;
+    }
+    case ToolIcon::matchCase:
+        line({{1,13},{4,4},{7,13}}); line({{2,10},{6,10}});
+        curve({{9,8},{11,6},{14,7},{14,9}});
+        line({{14,9},{14,13}});
+        curve({{14,10},{12,9},{9,10},{9,12},{9,14},{12,14},{14,12}}); break;
+    case ToolIcon::preview:
+        box(1,3,15,13); line({{8,3},{8,13}}); line({{10,6},{13,6}}); line({{10,9},{13,9}}); break;
+    case ToolIcon::extract:
+    case ToolIcon::extractSelection:
+        line({{2,10},{3,14},{13,14},{14,10}}); line({{8,2},{8,11}}); line({{5,8},{8,11},{11,8}});
+        if (icon == ToolIcon::extractSelection) box(12,2,15,5);
+        break;
+    case ToolIcon::archive:
+        line({{1,5},{8,2},{15,5},{8,8},{1,5}}); line({{1,8},{8,11},{15,8}});
+        line({{1,11},{8,14},{15,11}}); break;
+    case ToolIcon::up:
+        line({{8,14},{8,3}}); line({{4,7},{8,3},{12,7}}); break;
+    case ToolIcon::columns:
+        box(1,3,15,13); line({{1,6},{15,6}}); line({{6,6},{6,13}}); line({{10,6},{10,13}}); break;
+    case ToolIcon::tiles:
+        box(2,2,7,7); box(9,2,14,7); box(2,9,7,14); box(9,9,14,14); break;
+    case ToolIcon::previous: line({{10,3},{5,8},{10,13}}); break;
+    case ToolIcon::next: line({{6,3},{11,8},{6,13}}); break;
+    case ToolIcon::zoomIn:
+    case ToolIcon::zoomOut:
+        line({{3,8},{13,8}});
+        if (icon == ToolIcon::zoomIn) line({{8,3},{8,13}});
+        break;
+    case ToolIcon::theme: {
+        const auto a = point(1,1), b = point(15,15), top = point(8,1), bottom = point(8,15);
+        Ellipse(dc, a.x, a.y, b.x, b.y);
+        MoveToEx(dc, top.x, top.y, nullptr);
+        LineTo(dc, bottom.x, bottom.y);
+        break;
+    }
+    case ToolIcon::save:
+        line({{2,2},{12,2},{14,4},{14,14},{2,14},{2,2}});
+        box(5,2,11,7); box(5,9,12,14); break;
+    case ToolIcon::saveAs:
+        line({{6,14},{2,14},{2,2},{11,2},{13,4},{13,6}});
+        line({{5,2},{5,6},{10,6},{10,2}});
+        line({{7,12},{12,7},{15,10},{10,15},{7,15},{7,12}});
+        line({{11,8},{14,11}}); break;
+    case ToolIcon::wrap:
+        line({{2,4},{11,4}}); curve({{11,4},{16,4},{16,11},{11,11}});
+        line({{11,11},{5,11}});
+        line({{8,8},{5,11},{8,14}}); break;
+    case ToolIcon::highlight:
+        line({{4,10},{11,3},{14,6},{7,13},{4,13},{4,10}});
+        line({{2,15},{14,15}}); break;
+    }
+    SelectObject(dc, previousBrush);
+    SelectObject(dc, previousPen);
+    DeleteObject(pen);
+    return true;
+}
+
+struct ToolIconBitmap {
+    HBITMAP handle{};
+    DWORD* pixels{};
+
+    ~ToolIconBitmap() { if (handle) DeleteObject(handle); }
+
+    bool resize(int size) noexcept {
+        if (handle) DeleteObject(handle);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
+        void* bits{};
+        handle = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        pixels = static_cast<DWORD*>(bits);
+        return handle != nullptr;
+    }
+};
+
+struct ToolIconRaster {
+    HDC dc = CreateCompatibleDC(nullptr);
+    ToolIconBitmap sampled, colored;
+    UINT dpi{};
+    std::array<std::unique_ptr<BYTE[]>, static_cast<size_t>(ToolIcon::textSubscript) + 1> masks;
+
+    ~ToolIconRaster() { if (dc) DeleteDC(dc); }
+
+    const BYTE* coverage(const Context& ui, ToolIcon icon, int size) noexcept {
+        const auto index = static_cast<size_t>(icon);
+        if (!dc || index >= masks.size()) return nullptr;
+        const int stride = size * iconSamples;
+        if (dpi != ui.dpi()) {
+            if (!sampled.resize(stride) || !colored.resize(size)) { dpi = 0; return nullptr; }
+            for (auto& mask : masks) mask.reset();
+            dpi = ui.dpi();
+        }
+        auto& mask = masks[index];
+        if (mask) return mask.get();
+        auto alpha = std::unique_ptr<BYTE[]>(new (std::nothrow) BYTE[size * size]);
+        if (!alpha) return nullptr;
+
+        const auto previous = SelectObject(dc, sampled.handle);
+        if (!previous || previous == HGDI_ERROR) return nullptr;
+        std::fill_n(sampled.pixels, stride * stride, 0);
+        constexpr LONG center = iconSamples / 2;
+        const bool painted = paint_tool_shape(dc, ui, icon, {center, center}, RGB(255, 255, 255), iconSamples);
+        GdiFlush();
+        SelectObject(dc, previous);
+        if (!painted) return nullptr;
+
+        constexpr int area = iconSamples * iconSamples;
+        for (int y = 0; y < size; ++y) {
+            for (int x = 0; x < size; ++x) {
+                const auto* sample = sampled.pixels + (y * stride + x) * iconSamples;
+                unsigned sum = 0;
+                for (int sy = 0; sy < iconSamples; ++sy)
+                    for (int sx = 0; sx < iconSamples; ++sx) sum += sample[sy * stride + sx] & 0xff;
+                alpha[y * size + x] = static_cast<BYTE>((sum + area / 2) / area);
+            }
+        }
+        mask = std::move(alpha);
+        return mask.get();
+    }
+};
+
+void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COLORREF color) noexcept {
+    if (icon == ToolIcon::none) return;
+    const int size = ui.px(metrics::commandIcon);
+    if (!ui.high_contrast() && size > 0 && size <= 64) {
+        thread_local ToolIconRaster raster;
+        if (const auto* alpha = raster.coverage(ui, icon, size)) {
+            for (int i = 0; i < size * size; ++i) {
+                const DWORD a = alpha[i];
+                raster.colored.pixels[i] = (a << 24) | ((GetRValue(color) * a / 255) << 16) |
+                    ((GetGValue(color) * a / 255) << 8) | (GetBValue(color) * a / 255);
+            }
+            const auto previous = SelectObject(raster.dc, raster.colored.handle);
+            if (previous && previous != HGDI_ERROR) {
+                constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                const bool drawn = AlphaBlend(dc, origin.x, origin.y, size, size, raster.dc, 0, 0, size, size, blend);
+                SelectObject(raster.dc, previous);
+                if (drawn) return;
+            }
+        }
+    }
+    paint_tool_shape(dc, ui, icon, origin, color);
+}
+
+constexpr unsigned toolLabelBits = 4;
+constexpr wchar_t toolHotProperty[] = L"FW3.Core.ToolHot";
+constexpr wchar_t toolActiveProperty[] = L"FW3.Core.ToolActive";
+constexpr wchar_t toolSwatchProperty[] = L"FW3.Core.ToolSwatch";
+constexpr wchar_t toolFieldProperty[] = L"FW3.Core.ToolField";
+constexpr wchar_t toolButtonProperty[] = L"FW3.Core.ToolButton";
+constexpr wchar_t tooltipsProperty[] = L"FW3.Core.Tooltips";
+
+LRESULT CALLBACK tool_button_parent_proc(HWND parent, UINT message, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR) noexcept {
+    if (message == WM_NOTIFY && lp) {
+        const auto& header = *reinterpret_cast<const NMHDR*>(lp);
+        if (header.code == NM_CUSTOMDRAW && GetPropW(header.hwndFrom, toolButtonProperty)) {
+            const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(lp);
+            if (draw.dwDrawStage == CDDS_PREERASE || draw.dwDrawStage == CDDS_PREPAINT) {
+                // Native BUTTON state changes can draw synchronously outside WM_PAINT.
+                // Queue the Core painter and suppress the native background and glyph.
+                InvalidateRect(header.hwndFrom, nullptr, FALSE);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(parent, tool_button_parent_proc, id);
+    }
+    return DefSubclassProc(parent, message, wp, lp);
+}
+
+COLORREF toolbar_field_background(const Context& ui, bool active) noexcept {
+    const auto& c=ui.colors();
+    if(active) return ui.high_contrast()?c.accent:c.pressed;
+    return ui.theme()==Theme::dark?c.canvas:c.surface;
+}
+
+COLORREF toolbar_field_text(const Context& ui, bool enabled, bool active, COLORREF normal) noexcept {
+    const auto& c=ui.colors();
+    return !enabled?c.disabledText:active&&ui.high_contrast()?c.onAccent:normal;
+}
+
+void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, ToolLabel label) noexcept {
+    RECT area{};
+    GetClientRect(control, &area);
+    const auto& c = ui.colors();
+    const auto state = SendMessageW(control, BM_GETSTATE, 0, 0);
+    const bool enabled = IsWindowEnabled(control) != FALSE;
+    const bool hot = enabled && GetPropW(control, toolHotProperty);
+    const bool down = enabled && (state & BST_PUSHED);
+    const bool checked = GetPropW(control, toolActiveProperty) ||
+                         SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool field=GetPropW(control,toolFieldProperty)!=nullptr;
+    const bool focused=enabled&&GetFocus()==control;
+    const bool toggle = label == ToolLabel::toggle;
+    constexpr int toggleWidth = 23;
+    const bool swatchMenu=label==ToolLabel::colorMenu;
+    const bool chipOnly=label==ToolLabel::colorChip;
+    const bool colorIcon=label==ToolLabel::colorIcon;
+    const bool swatch=label==ToolLabel::colorSegment||swatchMenu||chipOnly;
+    const bool gridCell = label == ToolLabel::gridCell;
+    const bool segment = label == ToolLabel::segment || swatch || gridCell;
+    const bool active=enabled&&(down||(!toggle&&checked)||(field&&focused));
+    const auto foreground=toolbar_field_text(ui,enabled,field?active:checked,c.text);
+    if(field) {
+        if(hot&&!active&&!ui.high_contrast()) fill(dc,area,c.hover);
+        else paint_toolbar_field(dc,area,ui,active,false,false);
+    } else {
+        const bool outlined = label == ToolLabel::outlined;
+        fill(dc,area,checked&&enabled&&ui.high_contrast()?c.accent:active?c.pressed:hot?c.hover:
+             outlined&&enabled?c.hover:c.subtle);
+        if(((!toggle&&checked)||hot||down||segment||outlined)&&(!toggle||down))
+            frame(dc,area,checked&&enabled?c.focus:outlined&&!enabled?c.line:c.border,ui.px(1));
+    }
+
+    const bool iconOnly = label == ToolLabel::iconOnly || label == ToolLabel::iconMenu || swatchMenu || chipOnly || colorIcon || gridCell;
+    const int size = ui.px(metrics::commandIcon);
+    const bool iconMenuArrow=label==ToolLabel::iconMenu&&area.right>=size+ui.px(6);
+    const LONG x = iconOnly ? std::max(0L,(area.right-size-ui.px(iconMenuArrow?8:0))/2) :
+        ui.px(field?6:space::xs);
+    if (toggle) {
+        const int width = ui.px(toggleWidth), height = ui.px(13), dot = ui.px(7);
+        const LONG y = (area.bottom - height) / 2;
+        const auto pen=field?static_cast<HPEN>(GetStockObject(NULL_PEN)):
+            CreatePen(PS_SOLID,ui.px(1),checked&&enabled?c.accent:c.border);
+        if (pen) {
+            const auto oldPen = SelectObject(dc, pen);
+            const auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+            const bool contrastField=field&&ui.high_contrast();
+            const auto track=contrastField?(active?c.onAccent:foreground):
+                checked&&enabled?c.accent:field?c.border:c.surface;
+            const auto marker=contrastField?(active?c.accent:toolbar_field_background(ui,false)):
+                checked&&enabled?c.onAccent:enabled?c.muted:c.disabledText;
+            const auto oldColor = SetDCBrushColor(dc,track);
+            RoundRect(dc, x, y, x + width, y + height, height, height);
+            SetDCBrushColor(dc,marker);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            const LONG left = checked ? x + width - dot - ui.px(3) : x + ui.px(3);
+            const LONG top = y + (height - dot) / 2;
+            Ellipse(dc, left, top, left + dot, top + dot);
+            SetDCBrushColor(dc, oldColor);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            if(!field) DeleteObject(pen);
+        }
+    } else if(swatch) {
+        const int chip=ui.px(swatchMenu||chipOnly?14:12),top=(area.bottom-chip)/2;
+        const LONG left=chipOnly?(area.right-chip)/2:swatchMenu?ui.px(6):x+ui.px(3);
+        const LONG right=swatchMenu?std::max(left,area.right-ui.px(17)):left+chip;
+        paint_color_swatch(dc,{left,top,right,top+chip},ui,
+            DWORD(reinterpret_cast<UINT_PTR>(GetPropW(control,toolSwatchProperty))));
+    } else if (colorIcon) {
+        const LONG y = std::max(0L,(area.bottom-size-ui.px(4))/2);
+        paint_tool_icon(dc,ui,icon,{x,y},foreground);
+        if (enabled) paint_color_swatch(dc,{x,y+size,x+size,y+size+ui.px(4)},ui,
+            DWORD(reinterpret_cast<UINT_PTR>(GetPropW(control,toolSwatchProperty))));
+    } else if (!segment) paint_tool_icon(dc, ui, icon, {x, (area.bottom - size) / 2}, foreground);
+    const auto uiState = SendMessageW(control, WM_QUERYUISTATE, 0, 0);
+    if (!iconOnly) {
+        wchar_t caption[256]{};
+        GetWindowTextW(control, caption, static_cast<int>(std::size(caption)));
+        const UINT mnemonic = (uiState & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0;
+        const LONG right = area.right - ui.px(label == ToolLabel::menu ? 15 : space::xs);
+        const int graphicWidth = toggle ? toggleWidth : icon == ToolIcon::none ? 0 : metrics::commandIcon;
+        const LONG left = segment && !swatch ? ui.px(space::xs) :
+            x + (graphicWidth ? ui.px(graphicWidth) + ui.px(space::xs) : 0);
+        ui.text(dc, {left, 0, right, area.bottom}, caption, Type::body,
+                toggle && enabled && !field ? c.text : foreground,
+                mnemonic | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | (segment&&!swatch ? DT_CENTER : 0));
+    }
+    if (label == ToolLabel::menu || swatchMenu || iconMenuArrow) {
+            const LONG center=iconMenuArrow?
+                std::clamp(x+size+ui.px(2),area.right-ui.px(8),area.right-ui.px(3)):
+                area.right-ui.px(8);
+            const LONG y=area.bottom/2;
+            const int stroke = ui.px(1);
+            for (int row = 0; row < 3; ++row) {
+                const int half = ui.px(2 - row);
+                const LONG top = y + ui.px(row - 1);
+                fill(dc, {center - half, top, center + half + stroke, top + stroke}, foreground);
+            }
+    }
+    if (!field && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
+        InflateRect(&area, -ui.px(2), -ui.px(2));
+        frame(dc, area, checked && ui.high_contrast() ? c.onAccent : c.focus, ui.px(1));
+    }
+}
+
+LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
+                                   UINT_PTR id, DWORD_PTR ref) noexcept {
+    const auto& ui = *reinterpret_cast<const Context*>(ref);
+    const auto icon = static_cast<ToolIcon>(id >> toolLabelBits);
+    const auto label = static_cast<ToolLabel>(id & ((1 << toolLabelBits) - 1));
+    switch (message) {
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(hwnd, &paint);
+        RECT area{};
+        GetClientRect(hwnd,&area);
+        if(!IsRectEmpty(&area)) {
+            const auto buffer=CreateCompatibleDC(dc);
+            const auto bitmap=buffer?CreateCompatibleBitmap(dc,area.right,area.bottom):nullptr;
+            if(bitmap) {
+                const auto old=SelectObject(buffer,bitmap);
+                paint_tool_button(hwnd,buffer,ui,icon,label);
+                BitBlt(dc,0,0,area.right,area.bottom,buffer,0,0,SRCCOPY);
+                SelectObject(buffer,old);
+                DeleteObject(bitmap);
+            } else paint_tool_button(hwnd,dc,ui,icon,label);
+            if(buffer) DeleteDC(buffer);
+        }
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        paint_tool_button(hwnd, reinterpret_cast<HDC>(wp), ui, icon, label);
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_SETTEXT: case WM_SETFONT:
+    case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS:
+    case BM_SETSTATE: case BM_SETCHECK: case BM_SETSTYLE:
+    case WM_UPDATEUISTATE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: {
+        if (message == BM_SETCHECK && SendMessageW(hwnd, BM_GETCHECK, 0, 0) == LRESULT(wp)) return 0;
+        if (message == BM_SETSTATE && bool(SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED) == bool(wp))
+            return 0;
+        if (message == WM_SETTEXT) {
+            wchar_t caption[256]{};
+            const auto length = GetWindowTextW(hwnd, caption, static_cast<int>(std::size(caption)));
+            const auto* next = lp ? reinterpret_cast<const wchar_t*>(lp) : L"";
+            if (length < static_cast<int>(std::size(caption)) - 1 && std::wcscmp(caption, next) == 0)
+                return TRUE;
+        }
+        // Some state messages (including WM_ENABLE and WM_SETTEXT) have a
+        // native paint path that doesn't send NM_CUSTOMDRAW.
+        const bool suppress = IsWindowVisible(hwnd) != FALSE;
+        if (suppress) DefSubclassProc(hwnd, WM_SETREDRAW, FALSE, 0);
+        const auto result = DefSubclassProc(hwnd, message, wp, lp);
+        if (IsWindow(hwnd)) {
+            if (suppress) DefSubclassProc(hwnd, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return result;
+    }
+    case WM_GETDLGCODE:
+        if (lp) {
+            const auto& key = *reinterpret_cast<const MSG*>(lp);
+            if (key.message == WM_KEYDOWN && key.wParam == VK_RETURN)
+                return DefSubclassProc(hwnd, message, wp, lp) | DLGC_WANTMESSAGE;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) {
+            if (!(lp & (1L << 30))) SendMessageW(hwnd, BM_CLICK, 0, 0);
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (!GetPropW(hwnd, toolHotProperty)) {
+            TRACKMOUSEEVENT request{sizeof(request), TME_LEAVE, hwnd, 0};
+            if (TrackMouseEvent(&request)) SetPropW(hwnd, toolHotProperty, reinterpret_cast<HANDLE>(1));
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        RemovePropW(hwnd, toolHotProperty);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_NCDESTROY:
+        RemovePropW(hwnd, toolHotProperty);
+        RemovePropW(hwnd, toolActiveProperty);
+        RemovePropW(hwnd, toolSwatchProperty);
+        RemovePropW(hwnd, toolFieldProperty);
+        RemovePropW(hwnd, toolButtonProperty);
+        RemoveWindowSubclass(hwnd, tool_button_proc, id);
+        break;
+    }
+    const auto result = DefSubclassProc(hwnd, message, wp, lp);
+    switch (message) {
+    case WM_KEYUP: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_CAPTURECHANGED:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
+    return result;
+}
+
+LRESULT draw_header(const Context& ui, NMCUSTOMDRAW& view) noexcept {
+    const auto& c = ui.colors();
+    if (view.dwDrawStage == CDDS_PREPAINT) {
+        RECT area{};
+        GetClientRect(view.hdr.hwndFrom, &area);
+        fill(view.hdc, area, c.subtle);
+        return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+    }
+    if (view.dwDrawStage == CDDS_POSTPAINT) {
+        RECT area{};
+        GetClientRect(view.hdr.hwndFrom, &area);
+        const int count = Header_GetItemCount(view.hdr.hwndFrom);
+        const int stroke = ui.px(1), inset = ui.px(5);
+        LONG lastRight = area.left;
+        for (int i = 0; i < count; ++i) {
+            RECT column{};
+            if (!Header_GetItemRect(view.hdr.hwndFrom, i, &column) || IsRectEmpty(&column)) continue;
+            lastRight = std::max(lastRight, column.right);
+            if (column.right > area.left && column.right <= area.right)
+                fill(view.hdc, {std::max(column.left, column.right - stroke), column.top + inset,
+                                column.right, column.bottom - inset}, c.border);
+        }
+        area.left = lastRight;
+        if (area.left < area.right) {
+            fill(view.hdc, area, c.subtle);
+            fill(view.hdc, {area.left, area.bottom - ui.px(1), area.right, area.bottom}, c.line);
+        }
+        return CDRF_DODEFAULT;
+    }
+    if (view.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+
+    wchar_t name[256]{};
+    HDITEMW item{};
+    item.mask = HDI_TEXT | HDI_FORMAT;
+    item.pszText = name;
+    item.cchTextMax = static_cast<int>(sizeof(name) / sizeof(*name));
+    if (!Header_GetItem(view.hdr.hwndFrom, static_cast<int>(view.dwItemSpec), &item) ||
+        (item.fmt & (HDF_BITMAP | HDF_IMAGE | HDF_OWNERDRAW))) return CDRF_DODEFAULT;
+
+    const auto background = (view.uItemState & CDIS_SELECTED) ? c.pressed :
+                            (view.uItemState & CDIS_HOT) ? c.hover : c.subtle;
+    auto area = view.rc;
+    fill(view.hdc, area, background);
+    fill(view.hdc, {area.left, area.bottom - ui.px(1), area.right, area.bottom}, c.line);
+    area.left += ui.px(space::sm);
+    area.right -= ui.px(space::sm);
+    if (item.fmt & (HDF_SORTUP | HDF_SORTDOWN)) {
+        const bool up = (item.fmt & HDF_SORTUP) != 0;
+        const int centerX = area.right - ui.px(4);
+        const int centerY = (area.top + area.bottom) / 2;
+        const int half = ui.px(4);
+        const POINT arrow[]{{centerX - half, centerY + (up ? half / 2 : -half / 2)},
+                            {centerX + half, centerY + (up ? half / 2 : -half / 2)},
+                            {centerX, centerY + (up ? -half / 2 : half / 2)}};
+        const auto pen = SelectObject(view.hdc, GetStockObject(NULL_PEN));
+        const auto brush = SelectObject(view.hdc, GetStockObject(DC_BRUSH));
+        const auto previous = SetDCBrushColor(view.hdc, c.muted);
+        Polygon(view.hdc, arrow, 3);
+        SetDCBrushColor(view.hdc, previous);
+        SelectObject(view.hdc, brush);
+        SelectObject(view.hdc, pen);
+        area.right -= ui.px(space::lg);
+    }
+    UINT align = DT_LEFT;
+    if ((item.fmt & HDF_JUSTIFYMASK) == HDF_RIGHT) align = DT_RIGHT;
+    if ((item.fmt & HDF_JUSTIFYMASK) == HDF_CENTER) align = DT_CENTER;
+    ui.text(view.hdc, area, name, Type::strong, c.muted,
+            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    return CDRF_SKIPDEFAULT;
+}
+
+bool scrollbar_info(HWND hwnd, LONG id, SCROLLBARINFO& info) noexcept {
+    info.cbSize = sizeof(info);
+    return GetScrollBarInfo(hwnd, id, &info) && !IsRectEmpty(&info.rcScrollBar) &&
+           !(info.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN));
+}
+
+void scrollbar_arrow(HDC dc, const Context& ui, RECT area, bool vertical, bool forward, COLORREF color) noexcept {
+    const LONG x = (area.left + area.right) / 2;
+    const LONG y = (area.top + area.bottom) / 2;
+    const int width = ui.px(3), rise = ui.px(2) * (forward ? 1 : -1);
+    const POINT v[]{{x - width, y - rise}, {x, y + rise}, {x + width, y - rise}};
+    const POINT h[]{{x - rise, y - width}, {x + rise, y}, {x - rise, y + width}};
+    const auto pen = SelectObject(dc, GetStockObject(DC_PEN));
+    const auto previous = SetDCPenColor(dc, color);
+    Polyline(dc, vertical ? v : h, 3);
+    SetDCPenColor(dc, previous);
+    SelectObject(dc, pen);
+}
+
+void paint_scrollbar(HDC dc, const Context& ui, const SCROLLBARINFO& info, RECT bar,
+                     POINT pointer, bool vertical, bool tracking) noexcept {
+    const auto& c = ui.colors();
+    const bool hot = PtInRect(&bar, pointer) != FALSE;
+    fill(dc, bar, c.canvas);
+    auto first = bar, last = bar;
+    const auto button = std::clamp<LONG>(info.dxyLineButton, 0,
+        (vertical ? bar.bottom - bar.top : bar.right - bar.left) / 2);
+    if (vertical) {
+        first.bottom = bar.top + button;
+        last.top = bar.bottom - button;
+    } else {
+        first.right = bar.left + button;
+        last.left = bar.right - button;
+    }
+    const auto paintArrow = [&](RECT area, size_t part, bool forward) {
+        if (IsRectEmpty(&area)) return;
+        const auto state = info.rgstate[part];
+        const bool enabled = !(state & STATE_SYSTEM_UNAVAILABLE);
+        const bool over = enabled && PtInRect(&area, pointer);
+        if (over || (state & STATE_SYSTEM_PRESSED)) fill(dc, area, c.hover);
+        scrollbar_arrow(dc, ui, area, vertical, forward, enabled ? (over ? c.text : c.muted) : c.line);
+    };
+    paintArrow(first, 1, false);
+    paintArrow(last, 5, true);
+
+    if (info.rgstate[3] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE)) return;
+    auto thumb = bar;
+    const auto thickness = vertical ? bar.right - bar.left : bar.bottom - bar.top;
+    if (vertical) {
+        thumb.top = std::clamp<LONG>(bar.top + info.xyThumbTop, first.bottom, last.top);
+        thumb.bottom = std::clamp<LONG>(bar.top + info.xyThumbBottom, thumb.top, last.top);
+    } else {
+        thumb.left = std::clamp<LONG>(bar.left + info.xyThumbTop, first.right, last.left);
+        thumb.right = std::clamp<LONG>(bar.left + info.xyThumbBottom, thumb.left, last.left);
+    }
+    if (IsRectEmpty(&thumb)) return;
+    const auto length = vertical ? thumb.bottom - thumb.top : thumb.right - thumb.left;
+    const auto width = std::min({thickness, static_cast<LONG>(ui.px(hot || tracking ? 8 : 6)), std::max(1L, length / 2)});
+    const auto inset = (thickness - width) / 2;
+    if (vertical) {
+        thumb.left += inset;
+        thumb.right = thumb.left + width;
+    } else {
+        thumb.top += inset;
+        thumb.bottom = thumb.top + width;
+    }
+    const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    const auto previous = SetDCBrushColor(dc, tracking ? c.accent : hot ? c.muted : c.border);
+    const int curve = ui.px(6);
+    RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, curve, curve);
+    SetDCBrushColor(dc, previous);
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
+}
+
+struct ScrollbarView {
+    bool vertical;
+    const Context* ui = nullptr;
+    HWND window = nullptr;
+    RECT position{};
+    RECT bar{};
+    SCROLLBARINFO info{};
+    bool tracking = false;
+};
+
+struct ListStyle {
+    const Context* ui;
+    bool report;
+    ScrollbarView vertical{true};
+    ScrollbarView horizontal{false};
+    int pressedGroup = -1;
+    bool sizeGroupHeaders = false;
+    HIMAGELIST groupHeaderImages = nullptr;
+    bool richEdit = false;
+};
+
+void paint_view(HWND hwnd, HDC dc, const ScrollbarView& view) noexcept {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT pointer{-1, -1};
+    if (GetCursorPos(&pointer)) ScreenToClient(hwnd, &pointer);
+    fill(dc, client, view.ui->colors().canvas);
+    paint_scrollbar(dc, *view.ui, view.info, view.bar, pointer, view.vertical, view.tracking);
+}
+
+LRESULT CALLBACK scrollbar_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noexcept {
+    auto* view = reinterpret_cast<ScrollbarView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (message) {
+    case WM_NCCREATE:
+        view = static_cast<ScrollbarView*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(view));
+        return TRUE;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(hwnd, &paint);
+        if (view) paint_view(hwnd, dc, *view);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        if (view) paint_view(hwnd, reinterpret_cast<HDC>(wp), *view);
+        return 0;
+    case WM_NCDESTROY:
+        if (view) view->window = nullptr;
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wp, lp);
+}
+
+HWND create_scrollbar_view(HWND parent, ScrollbarView& view) noexcept {
+    static constexpr wchar_t name[] = L"FW3.UI.ScrollbarView";
+    const auto module = GetModuleHandleW(nullptr);
+    static const bool registered = [module] {
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = scrollbar_proc;
+        cls.hInstance = module;
+        cls.lpszClassName = name;
+        return RegisterClassW(&cls) != 0;
+    }();
+    return registered ? CreateWindowExW(WS_EX_NOINHERITLAYOUT, name, L"", WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, 0, 0, parent, nullptr, module, &view) : nullptr;
+}
+
+void update_scrollbar_view(ScrollbarView& view, HWND parent, const Context& ui,
+                           const SCROLLBARINFO* info, const SCROLLBARINFO* corner, bool tracking,
+                           bool repaint) noexcept {
+    if (!info) {
+        if (view.window && (GetWindowLongPtrW(view.window, GWL_STYLE) & WS_VISIBLE)) {
+            if (placingWindows)
+                SetWindowPos(view.window,nullptr,0,0,0,0,SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER |
+                             SWP_NOACTIVATE | SWP_NOREDRAW | SWP_HIDEWINDOW);
+            else ShowWindow(view.window,SW_HIDE);
+        }
+        return;
+    }
+    view.ui = &ui;
+    if (!view.window) view.window = create_scrollbar_view(parent, view);
+    if (!view.window) return;
+
+    RECT bounds = info->rcScrollBar;
+    if (corner) {
+        bounds.left = std::min(bounds.left, corner->rcScrollBar.left);
+        bounds.right = std::max(bounds.right, corner->rcScrollBar.right);
+    }
+    auto bar = info->rcScrollBar;
+    OffsetRect(&bar, -bounds.left, -bounds.top);
+    const bool changed = !EqualRect(&view.bar, &bar) || view.info.xyThumbTop != info->xyThumbTop ||
+        view.info.xyThumbBottom != info->xyThumbBottom || view.info.dxyLineButton != info->dxyLineButton ||
+        view.tracking != tracking || std::memcmp(view.info.rgstate, info->rgstate, sizeof(info->rgstate)) != 0;
+    view.bar = bar;
+    view.info = *info;
+    view.tracking = tracking;
+    auto position = bounds;
+    MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&position), 2);
+    const bool move = !EqualRect(&view.position, &position) || !(GetWindowLongPtrW(view.window, GWL_STYLE) & WS_VISIBLE);
+    if (move) {
+        view.position = position;
+        SetWindowPos(view.window, HWND_TOP, position.left, position.top,
+                     position.right - position.left, position.bottom - position.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS | (placingWindows ? SWP_NOREDRAW : 0));
+    }
+    if (move || changed || repaint) InvalidateRect(view.window, nullptr, FALSE);
+    if ((move || (tracking && changed)) && !placingWindows) UpdateWindow(view.window);
+}
+
+void track_thumb(HWND control,int bar,SCROLLBARINFO& thumb) noexcept {
+    SCROLLINFO range{sizeof(range),SIF_RANGE | SIF_PAGE | SIF_TRACKPOS};
+    if (!GetScrollInfo(control,bar,&range)) return;
+    const auto limit = static_cast<long long>(range.nMax) - std::max(0LL,static_cast<long long>(range.nPage) - 1);
+    const auto span = limit - range.nMin;
+    const int track = (bar == SB_VERT ? thumb.rcScrollBar.bottom-thumb.rcScrollBar.top :
+        thumb.rcScrollBar.right-thumb.rcScrollBar.left) - 2 * thumb.dxyLineButton;
+    const int size = thumb.xyThumbBottom-thumb.xyThumbTop;
+    if (span <= 0 || size <= 0 || size >= track) return;
+    const auto pos = std::clamp(static_cast<long long>(range.nTrackPos) - range.nMin,0LL,span);
+    thumb.xyThumbTop = thumb.dxyLineButton + static_cast<int>((pos * (track-size) + span/2) / span);
+    thumb.xyThumbBottom = thumb.xyThumbTop + size;
+}
+
+void update_scrollbars(HWND list, ListStyle& state, UINT thumbTracking = 0, bool repaint = false) noexcept {
+    const auto parent = GetParent(list);
+    if (!parent) return;
+    const auto style = GetWindowLongPtrW(list, GWL_STYLE);
+    const bool show = !state.ui->high_contrast() && (style & WS_VISIBLE);
+    SCROLLBARINFO v{}, h{};
+    const bool vertical = show && (style & WS_VSCROLL) && scrollbar_info(list, OBJID_VSCROLL, v);
+    const bool horizontal = show && (style & WS_HSCROLL) && scrollbar_info(list, OBJID_HSCROLL, h);
+    const bool capture = GetCapture() == list;
+    if (capture && vertical && thumbTracking == WM_VSCROLL) track_thumb(list,SB_VERT,v);
+    if (capture && horizontal && thumbTracking == WM_HSCROLL) track_thumb(list,SB_HORZ,h);
+    update_scrollbar_view(state.vertical, parent, *state.ui, vertical ? &v : nullptr, nullptr,
+                          thumbTracking == WM_VSCROLL || (capture && (v.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
+    update_scrollbar_view(state.horizontal, parent, *state.ui, horizontal ? &h : nullptr, vertical ? &v : nullptr,
+                          thumbTracking == WM_HSCROLL || (capture && (h.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
+}
+
+LRESULT CALLBACK list_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR) noexcept;
+thread_local HWINEVENTHOOK scrollbarEvents{};
+thread_local unsigned styledScrollbarCount{};
+
+void CALLBACK scrollbar_value_changed(HWINEVENTHOOK,DWORD,HWND control,LONG object,LONG child,DWORD,DWORD) noexcept {
+    if (child != CHILDID_SELF || (object != OBJID_VSCROLL && object != OBJID_HSCROLL)) return;
+    DWORD_PTR data{};
+    if (GetWindowSubclass(control,list_proc,subclassId,&data))
+        update_scrollbars(control,*reinterpret_cast<ListStyle*>(data));
+}
+
+void print_scrollbars(HWND list, HDC dc, const ListStyle& state) noexcept {
+    if (state.ui->high_contrast()) return;
+    RECT window{};
+    if (!GetWindowRect(list, &window)) return;
+    for (const auto* view : {&state.vertical, &state.horizontal}) {
+        if (!view->window || !(GetWindowLongPtrW(view->window, GWL_STYLE) & WS_VISIBLE)) continue;
+        RECT bounds{};
+        GetWindowRect(view->window, &bounds);
+        OffsetRect(&bounds, -window.left, -window.top);
+        fill(dc, bounds, state.ui->colors().canvas);
+        auto bar = view->bar;
+        OffsetRect(&bar, bounds.left, bounds.top);
+        paint_scrollbar(dc, *state.ui, view->info, bar, {-1, -1}, view->vertical, false);
+    }
+}
+
+RECT report_group_viewport(HWND list) noexcept {
+    RECT area{};
+    GetClientRect(list, &area);
+    if (const auto header = ListView_GetHeader(list); header && IsWindowVisible(header)) {
+        RECT bounds{};
+        if (GetWindowRect(header, &bounds)) {
+            MapWindowPoints(nullptr, list, reinterpret_cast<POINT*>(&bounds), 2);
+            area.top = std::max(area.top, bounds.bottom);
+        }
+    }
+    return area;
+}
+
+bool report_group_header(HWND list, int id, RECT viewport, RECT& area) noexcept {
+    if (!ListView_GetGroupRect(list, id, LVGGR_HEADER, &area) || area.top >= area.bottom) return false;
+    area.left = viewport.left;
+    area.right = viewport.right;
+    return area.bottom > viewport.top && area.top < viewport.bottom;
+}
+
+int report_group_at(HWND list, POINT pointer) noexcept {
+    if (!ListView_IsGroupViewEnabled(list)) return -1;
+    const auto viewport = report_group_viewport(list);
+    if (!PtInRect(&viewport, pointer)) return -1;
+    const int count = static_cast<int>(ListView_GetGroupCount(list));
+    for (int index = 0; index < count; ++index) {
+        LVGROUP group{};
+        group.cbSize = sizeof group;
+        group.mask = LVGF_GROUPID | LVGF_STATE;
+        group.stateMask = LVGS_COLLAPSIBLE;
+        RECT area{};
+        if (ListView_GetGroupInfoByIndex(list, index, &group) && (group.state & LVGS_COLLAPSIBLE) &&
+            report_group_header(list, group.iGroupId, viewport, area) && PtInRect(&area, pointer))
+            return group.iGroupId;
+    }
+    return -1;
+}
+
+void toggle_report_group(HWND list, int id) noexcept {
+    const bool collapsed = (ListView_GetGroupState(list, id, LVGS_COLLAPSED) & LVGS_COLLAPSED) != 0;
+    if (!collapsed) {
+        int row = -1;
+        while ((row = ListView_GetNextItem(list, row, LVNI_SELECTED)) >= 0) {
+            LVITEMW item{};
+            item.mask = LVIF_GROUPID;
+            item.iItem = row;
+            if (ListView_GetItem(list, &item) && item.iGroupId == id)
+                ListView_SetItemState(list, row, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+    }
+    ListView_SetGroupState(list, id, LVGS_COLLAPSED | LVGS_FOCUSED,
+                           LVGS_FOCUSED | (collapsed ? 0 : LVGS_COLLAPSED));
+}
+
+bool set_group_header_image(HWND list, ListStyle& state, int height) noexcept {
+    const auto images = ImageList_Create(1, height, ILC_COLOR32 | ILC_MASK, 1, 0);
+    if (!images) return false;
+    BITMAPINFO format{};
+    format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    format.bmiHeader.biWidth = 1;
+    format.bmiHeader.biHeight = height;
+    format.bmiHeader.biPlanes = 1;
+    format.bmiHeader.biBitCount = 32;
+    void* pixels = nullptr;
+    const auto bitmap = CreateDIBSection(nullptr, &format, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    int index = -1;
+    if (bitmap && pixels) {
+        std::memset(pixels, 0, static_cast<size_t>(height) * sizeof(DWORD));
+        index = ImageList_AddMasked(images, bitmap, RGB(0, 0, 0));
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (index == -1) {
+        ImageList_Destroy(images);
+        return false;
+    }
+    ListView_SetGroupHeaderImageList(list, images);
+    if (state.groupHeaderImages) ImageList_Destroy(state.groupHeaderImages);
+    state.groupHeaderImages = images;
+    return true;
+}
+
+void resize_group_headers(HWND list, ListStyle& state) noexcept {
+    if (!state.sizeGroupHeaders || !ListView_IsGroupViewEnabled(list)) return;
+    LVGROUP first{};
+    first.cbSize = sizeof(first);
+    first.mask = LVGF_GROUPID;
+    if (!ListView_GetGroupInfoByIndex(list, 0, &first)) return;
+
+    int imageWidth = 0, imageHeight = 0;
+    const auto rowImages = ListView_GetImageList(list, LVSIL_SMALL);
+    RECT row{};
+    ListView_GetItemRect(list, 0, &row, LVIR_BOUNDS);
+    int rowHeight = static_cast<int>(row.bottom - row.top);
+    if (rowImages && ImageList_GetIconSize(rowImages, &imageWidth, &imageHeight))
+        rowHeight = std::max(rowHeight, imageHeight + 1);
+    if (rowHeight <= 0) rowHeight = state.ui->px(metrics::detailsRow);
+    const int target = MulDiv(rowHeight, 110, 100);
+    RECT header{};
+    if (!ListView_GetGroupRect(list, first.iGroupId, LVGGR_HEADER, &header)) return;
+    const auto measured = header.bottom - header.top;
+    if (measured == target || (!state.groupHeaderImages && measured >= target)) return;
+
+    // A transparent title image reserves space in the native group layout.
+    // Measure the resulting header because Windows adds theme-dependent padding.
+    if (!set_group_header_image(list, state, target)) return;
+    if (ListView_GetGroupRect(list, first.iGroupId, LVGGR_HEADER, &header)) {
+        const int correction = target - static_cast<int>(header.bottom - header.top);
+        if (correction) set_group_header_image(list, state, std::max(1, target + correction));
+    }
+}
+
+LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                            UINT_PTR id, DWORD_PTR ref) noexcept {
+    auto& state = *reinterpret_cast<ListStyle*>(ref);
+    const auto& ui = *state.ui;
+    if (state.report && !ui.high_contrast()) {
+        if (message == WM_LBUTTONDOWN) {
+            const int group = report_group_at(hwnd, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (group != -1) {
+                SetFocus(hwnd);
+                state.pressedGroup = group;
+                SetCapture(hwnd);
+                return 0;
+            }
+        } else if (message == WM_LBUTTONUP && state.pressedGroup != -1) {
+            const int group = state.pressedGroup;
+            state.pressedGroup = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (group == report_group_at(hwnd, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}))
+                toggle_report_group(hwnd, group);
+            return 0;
+        } else if (message == WM_CAPTURECHANGED) {
+            state.pressedGroup = -1;
+        }
+    }
+    if (message == WM_DESTROY && state.groupHeaderImages) {
+        ListView_SetGroupHeaderImageList(hwnd, nullptr);
+        ImageList_Destroy(state.groupHeaderImages);
+        state.groupHeaderImages = nullptr;
+    }
+    if (message == WM_NOTIFY && state.report && !ui.high_contrast()) {
+        const auto* header = reinterpret_cast<const NMHDR*>(lParam);
+        if (header->code == NM_CUSTOMDRAW && header->hwndFrom == ListView_GetHeader(hwnd))
+            return draw_header(ui, *reinterpret_cast<NMCUSTOMDRAW*>(lParam));
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, list_proc, id);
+        if (!--styledScrollbarCount && scrollbarEvents) {
+            UnhookWinEvent(scrollbarEvents);
+            scrollbarEvents = nullptr;
+        }
+        if (state.vertical.window) DestroyWindow(state.vertical.window);
+        if (state.horizontal.window) DestroyWindow(state.horizontal.window);
+        delete &state;
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    if (message == WM_NCMOUSEMOVE && (wParam == HTVSCROLL || wParam == HTHSCROLL) && !ui.high_contrast()) {
+        TRACKMOUSEEVENT event{sizeof(event), TME_NONCLIENT | TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&event);
+    }
+    if (message == WM_TIMER && !state.richEdit)
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
+    if ((message == LVM_ENABLEGROUPVIEW && wParam && result != -1) ||
+        (message == LVM_SETIMAGELIST && wParam == LVSIL_SMALL))
+        resize_group_headers(hwnd, state);
+    // The opaque siblings clip native scrollbar painting while forwarding hit tests.
+    switch (message) {
+    case WM_PAINT: case WM_WINDOWPOSCHANGED: case WM_SHOWWINDOW: case WM_TIMER:
+    case WM_KEYDOWN: case WM_CHAR: case WM_SETTEXT:
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_NCMOUSEMOVE: case WM_NCMOUSELEAVE:
+    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: case WM_CAPTURECHANGED:
+    case LVM_SETITEMCOUNT: case LVM_DELETEALLITEMS: case LVM_SETGROUPINFO: case LVM_SCROLL: case LVM_ENSUREVISIBLE:
+    case TVM_DELETEITEM: case TVM_EXPAND: case TVM_SELECTITEM: case TVM_ENSUREVISIBLE:
+    case LB_SETTOPINDEX: case LB_SETCURSEL: case LB_SETCOLUMNWIDTH: case LB_RESETCONTENT:
+    case EM_SETSCROLLPOS: case EM_SCROLL: case EM_LINESCROLL: case EM_SCROLLCARET: case EM_STREAMIN:
+    case WM_VSCROLL: case WM_HSCROLL: case WM_PRINT:
+        break;
+    default:
+        return result;
+    }
+    DWORD_PTR current{};
+    if (!GetWindowSubclass(hwnd, list_proc, id, &current) || current != ref) return result;
+    const bool tracking = (message == WM_VSCROLL || message == WM_HSCROLL) && LOWORD(wParam) == SB_THUMBTRACK;
+    const bool hover = message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE;
+    update_scrollbars(hwnd, state, tracking ? message : 0, hover);
+    if (message == WM_PRINT && (lParam & PRF_NONCLIENT))
+        print_scrollbars(hwnd, reinterpret_cast<HDC>(wParam), state);
+    return result;
+}
+
+bool attach_scrollbars(const Context& ui, HWND control, bool report) noexcept {
+    DWORD_PTR data = 0;
+    if (GetWindowSubclass(control, list_proc, subclassId, &data)) {
+        auto& state = *reinterpret_cast<ListStyle*>(data);
+        state.ui = &ui;
+        update_scrollbars(control, state, 0, true);
+    } else {
+        auto* state = new (std::nothrow) ListStyle{&ui, report};
+        if (!state) return false;
+        if (!SetWindowSubclass(control, list_proc, subclassId, reinterpret_cast<DWORD_PTR>(state))) {
+            delete state;
+            return false;
+        }
+        wchar_t className[32]{};
+        GetClassNameW(control,className,static_cast<int>(std::size(className)));
+        state->richEdit = _wcsicmp(className,MSFTEDIT_CLASS) == 0 || _wcsnicmp(className,L"RichEdit",8) == 0;
+        if (!styledScrollbarCount++)
+            scrollbarEvents = SetWinEventHook(EVENT_OBJECT_VALUECHANGE,EVENT_OBJECT_VALUECHANGE,nullptr,
+                scrollbar_value_changed,GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT);
+        const auto style = GetWindowLongPtrW(control, GWL_STYLE);
+        if (!(style & WS_CLIPSIBLINGS)) {
+            SetWindowLongPtrW(control, GWL_STYLE, style | WS_CLIPSIBLINGS);
+            SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        update_scrollbars(control, *state);
+    }
+    RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    return true;
+}
+
+LRESULT CALLBACK report_selection_proc(HWND parent, UINT message, WPARAM wp, LPARAM lp,
+                                       UINT_PTR id, DWORD_PTR) noexcept {
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(parent, report_selection_proc, id);
+    const auto result = DefSubclassProc(parent, message, wp, lp);
+    if (message != WM_NOTIFY || !lp || (result & CDRF_SKIPDEFAULT)) return result;
+
+    const auto& header = *reinterpret_cast<const NMHDR*>(lp);
+    DWORD_PTR ref{};
+    if (header.code != NM_CUSTOMDRAW ||
+        !GetWindowSubclass(header.hwndFrom, list_proc, subclassId, &ref)) return result;
+    const auto& style = *reinterpret_cast<const ListStyle*>(ref);
+    const auto& ui = *style.ui;
+    if (!style.report || ui.high_contrast() || ui.theme() != Theme::dark) return result;
+
+    auto& draw = *reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+    const auto stage = draw.nmcd.dwDrawStage;
+    if (stage == CDDS_PREPAINT) return result | CDRF_NOTIFYITEMDRAW;
+    if (draw.dwItemType != LVCDI_ITEM ||
+        (stage != CDDS_ITEMPREPAINT && stage != (CDDS_ITEMPREPAINT | CDDS_SUBITEM))) return result;
+
+    const auto list = header.hwndFrom;
+    const auto row = static_cast<int>(draw.nmcd.dwItemSpec);
+    if (!(ListView_GetItemState(list, row, LVIS_SELECTED) & LVIS_SELECTED)) return result;
+    const bool focused = GetFocus() == list;
+    if (!focused && !(GetWindowLongPtrW(list, GWL_STYLE) & LVS_SHOWSELALWAYS)) return result;
+
+    // Native selection colors override clrTextBk unless the draw state is cleared.
+    // The list keeps its real selection and continues to draw text, icons and focus.
+    draw.nmcd.uItemState &= ~CDIS_SELECTED;
+    draw.clrTextBk = focused ? ui.colors().pressed : ui.colors().hover;
+    draw.clrText = ui.colors().text;
+    return stage == CDDS_ITEMPREPAINT ? result | CDRF_NOTIFYSUBITEMDRAW : result;
+}
+
+LRESULT CALLBACK header_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                              UINT_PTR id, DWORD_PTR ref) noexcept {
+    if (message == HDM_LAYOUT) {
+        const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (result && (GetWindowLongPtrW(hwnd, GWL_STYLE) & HDS_HIDDEN) == 0) {
+            const auto& ui = *reinterpret_cast<const Context*>(ref);
+            const auto& layout = *reinterpret_cast<const HDLAYOUT*>(lParam);
+            const int height = ui.px(details_header_height(ui));
+            layout.prc->top += height - layout.pwpos->cy;
+            layout.pwpos->cy = height;
+        }
+        return result;
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, header_proc, id);
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+} // namespace
+
+bool enable_per_monitor_dpi() noexcept {
+    return SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) ||
+           AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+}
+
+Context::~Context() {
+    release_previous_fonts();
+    for (const auto font : fonts_) if (font) DeleteObject(font);
+    if (surface_) DeleteObject(surface_);
+}
+
+void Context::release_previous_fonts() noexcept {
+    for (auto& font : previousFonts_) {
+        if (font) DeleteObject(font);
+        font = nullptr;
+    }
+}
+
+bool Context::update_resources(UINT dpi, Theme theme, int bodyTextSize) noexcept {
+    if (!dpi) dpi = baseDpi;
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                              (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    const auto palette = highContrast ? contrast_palette() : theme == Theme::dark ? dark : light;
+    HBRUSH surface = surface_;
+    if (!surface || palette.surface != colors_.surface) {
+        surface = CreateSolidBrush(palette.surface);
+        if (!surface) return false;
+    }
+
+    if (!fonts_[0] || dpi != dpi_ || bodyTextSize != bodyTextSize_) {
+        struct Spec { int size, weight; };
+        const Spec specs[]{{metrics::captionText, FW_NORMAL}, {bodyTextSize, FW_NORMAL},
+                           {bodyTextSize, FW_SEMIBOLD}, {metrics::titleText, FW_SEMIBOLD},
+                           {metrics::captionText - 1, FW_NORMAL}, {metrics::captionText - 2, FW_NORMAL}};
+        HFONT next[std::size(specs)]{};
+        for (size_t i = 0; i < std::size(next); ++i) {
+            LOGFONTW description{};
+            description.lfHeight = -scale(specs[i].size, dpi);
+            description.lfWeight = specs[i].weight;
+            description.lfCharSet = DEFAULT_CHARSET;
+            description.lfQuality = CLEARTYPE_QUALITY;
+            lstrcpyW(description.lfFaceName, L"Segoe UI");
+            next[i] = CreateFontIndirectW(&description);
+            if (!next[i]) {
+                for (const auto font : next) if (font) DeleteObject(font);
+                if (surface != surface_) DeleteObject(surface);
+                return false;
+            }
+        }
+        // Existing HWNDs still reference these fonts until the host reapplies them.
+        release_previous_fonts();
+        for (size_t i = 0; i < std::size(next); ++i) {
+            previousFonts_[i] = fonts_[i];
+            fonts_[i] = next[i];
+        }
+    }
+
+    if (surface_ && surface_ != surface) DeleteObject(surface_);
+    surface_ = surface;
+    dpi_ = dpi;
+    bodyTextSize_ = bodyTextSize;
+    theme_ = theme;
+    highContrast_ = highContrast;
+    colors_ = palette;
+    return true;
+}
+
+void Context::apply_window_theme(HWND window) const noexcept {
+    const BOOL darkTitle = !highContrast_ && theme_ == Theme::dark;
+    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitle, sizeof(darkTitle));
+    const COLORREF caption = darkTitle ? colors_.surface : DWMWA_COLOR_DEFAULT;
+    const COLORREF title = darkTitle ? colors_.text : DWMWA_COLOR_DEFAULT;
+    DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+    DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &title, sizeof(title));
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
+}
+
+RECT Context::rect(int left, int top, int right, int bottom) const noexcept {
+    return {px(left), px(top), px(right), px(bottom)};
+}
+
+HFONT Context::font(Type type) const noexcept {
+    return fonts_[static_cast<unsigned>(type)];
+}
+
+void Context::set_font(HWND control, Type type) const noexcept {
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font(type)), FALSE);
+}
+
+void paint_thumbnail_tile(HDC dc, HDC bitmapDc, RECT square, RECT label, const Context& ui,
+                          HBITMAP bitmap, SIZE size, bool alpha, const wchar_t* name, bool selected) noexcept {
+    const auto& palette = ui.colors();
+    fill(dc, square, palette.surface);
+    const int inset = ui.px(space::xs);
+    const auto edge = square.right - square.left - 2 * inset;
+    if (bitmap && bitmapDc && edge > 0 && size.cx > 0 && size.cy > 0) {
+        const auto largest = std::max(size.cx, size.cy);
+        const auto width = std::max(1, MulDiv(size.cx, edge, largest));
+        const auto height = std::max(1, MulDiv(size.cy, edge, largest));
+        const auto x = square.left + inset + (edge - width) / 2;
+        const auto y = square.top + inset + (edge - height) / 2;
+        const auto previous = SelectObject(bitmapDc, bitmap);
+        if (previous && previous != HGDI_ERROR) {
+            if (alpha) {
+                const BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                AlphaBlend(dc, x, y, width, height, bitmapDc, 0, 0, size.cx, size.cy, blend);
+            } else if (width == size.cx && height == size.cy) {
+                BitBlt(dc, x, y, width, height, bitmapDc, 0, 0, SRCCOPY);
+            } else {
+                const auto mode = SetStretchBltMode(dc, COLORONCOLOR);
+                StretchBlt(dc, x, y, width, height, bitmapDc, 0, 0, size.cx, size.cy, SRCCOPY);
+                SetStretchBltMode(dc, mode);
+            }
+            SelectObject(bitmapDc, previous);
+        }
+    }
+    frame(dc, square, selected ? palette.focus : palette.line, ui.px(selected ? 2 : 1));
+    if (selected) fill(dc, label, palette.hover);
+    label.left += inset;
+    label.right -= inset;
+    ui.text(dc, label, name, Type::body, palette.text,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+void Context::text(HDC dc, RECT area, const wchar_t* value, Type type, COLORREF color, UINT format) const noexcept {
+    const auto oldFont = SelectObject(dc, font(type));
+    const auto oldColor = SetTextColor(dc, color);
+    const auto oldMode = SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, value, -1, &area, format);
+    SetBkMode(dc, oldMode);
+    SetTextColor(dc, oldColor);
+    SelectObject(dc, oldFont);
+}
+
+void Context::search_icon(HDC dc, POINT origin, COLORREF color) const noexcept {
+    const auto pen = CreatePen(PS_SOLID, px(1), color);
+    if (!pen) return;
+    const auto previousPen = SelectObject(dc, pen);
+    const auto previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, origin.x + px(2), origin.y + px(2), origin.x + px(12), origin.y + px(12));
+    MoveToEx(dc, origin.x + px(10), origin.y + px(10), nullptr);
+    LineTo(dc, origin.x + px(15), origin.y + px(15));
+    SelectObject(dc, previousBrush);
+    SelectObject(dc, previousPen);
+    DeleteObject(pen);
+}
+
+COLORREF Context::status_color(Status status) const noexcept {
+    if (status == Status::positive) return colors_.positive;
+    if (status == Status::error) return colors_.error;
+    return colors_.muted;
+}
+
+void fill(HDC dc, RECT area, COLORREF color) noexcept {
+    const auto previous = SetDCBrushColor(dc, color);
+    FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, previous);
+}
+
+void frame(HDC dc, RECT r, COLORREF color, int n) noexcept {
+    if (r.right - r.left < 2 * n || r.bottom - r.top < 2 * n) return;
+    fill(dc, {r.left, r.top, r.right, r.top + n}, color);
+    fill(dc, {r.left, r.bottom - n, r.right, r.bottom}, color);
+    fill(dc, {r.left, r.top + n, r.left + n, r.bottom - n}, color);
+    fill(dc, {r.right - n, r.top + n, r.right, r.bottom - n}, color);
+}
+
+void place(HWND control, RECT area) noexcept {
+    SetWindowPos(control, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
+                 std::max(0L, area.bottom - area.top), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void place_windows(std::span<const WindowPlacement> items) noexcept {
+    constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_DEFERERASE;
+    const auto move = [&](HDWP& batch, bool defer) {
+        for (const auto& item : items) {
+            if (!item.window) continue;
+            const auto& area = item.bounds;
+            const auto style = GetWindowLongPtrW(item.window,GWL_STYLE);
+            UINT visibility{};
+            if (item.visibility > 0 && !(style & WS_VISIBLE)) visibility = SWP_SHOWWINDOW;
+            if (item.visibility < 0 && (style & WS_VISIBLE)) visibility = SWP_HIDEWINDOW;
+            RECT previous{};
+            GetWindowRect(item.window,&previous);
+            MapWindowPoints(HWND_DESKTOP,GetParent(item.window),reinterpret_cast<POINT*>(&previous),2);
+            if (!visibility && EqualRect(&previous,&area)) continue;
+            const auto width = std::max(0L,area.right - area.left);
+            const auto height = std::max(0L,area.bottom - area.top);
+            if (defer) {
+                batch = DeferWindowPos(batch,item.window,nullptr,area.left,area.top,width,height,flags | visibility);
+                if (!batch) return false;
+            } else SetWindowPos(item.window,nullptr,area.left,area.top,width,height,flags | visibility);
+        }
+        return true;
+    };
+    const bool previous = std::exchange(placingWindows,true);
+    auto batch = BeginDeferWindowPos(static_cast<int>(items.size()));
+    if (!batch || !move(batch,true) || !EndDeferWindowPos(batch)) move(batch,false);
+    placingWindows = previous;
+}
+
+void apply_dpi_rect(HWND window, const RECT& r) noexcept {
+    SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+SIZE window_size(HWND window, UINT dpi, int clientWidth, int clientHeight) noexcept {
+    RECT size{0, 0, scale(clientWidth, dpi), scale(clientHeight, dpi)};
+    AdjustWindowRectExForDpi(&size, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)),
+                            GetMenu(window) != nullptr, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)), dpi);
+    return {size.right - size.left, size.bottom - size.top};
+}
+
+bool style_button(HWND control, Button role) noexcept {
+    return SetWindowSubclass(control, button_proc, subclassId, role == Button::primary ? primaryFlag : 0) != FALSE;
+}
+
+bool style_button(HWND control, Button role, ButtonIcon icon) noexcept {
+    const auto flags = (static_cast<DWORD_PTR>(icon) << buttonIconShift) |
+                       (role == Button::primary ? primaryFlag : 0);
+    return SetWindowSubclass(control, button_proc, subclassId, flags) != FALSE;
+}
+
+bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
+    DWORD_PTR flags{};
+    if (item.CtlType != ODT_BUTTON || !GetWindowSubclass(item.hwndItem, button_proc, subclassId, &flags))
+        return false;
+
+    const auto& c = ui.colors();
+    const bool primary = (flags & primaryFlag) != 0;
+    const bool hover = (flags & hoverFlag) != 0;
+    const bool down = (item.itemState & ODS_SELECTED) != 0;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool focus = (item.itemState & ODS_FOCUS) != 0;
+    auto background = c.surface;
+    auto foreground = c.text;
+    auto outline = c.border;
+    if (disabled) {
+        background = c.subtle;
+        foreground = c.disabledText;
+        outline = c.line;
+    } else if (primary) {
+        background = down ? c.accentPressed : hover ? c.accentHover : c.accent;
+        foreground = c.onAccent;
+        outline = background;
+    } else if (down || hover) {
+        background = down ? c.pressed : c.hover;
+    }
+    fill(item.hDC, item.rcItem, background);
+    frame(item.hDC, item.rcItem, outline, ui.px(1));
+    if (focus && !disabled) {
+        auto inner = item.rcItem;
+        InflateRect(&inner, -ui.px(3), -ui.px(3));
+        frame(item.hDC, inner, primary ? foreground : c.focus, ui.px(1));
+    }
+    const auto icon = static_cast<ButtonIcon>(flags >> buttonIconShift);
+    if (icon == ButtonIcon::zoomIn || icon == ButtonIcon::zoomOut) {
+        const LONG x = (item.rcItem.left + item.rcItem.right) / 2;
+        const LONG y = (item.rcItem.top + item.rcItem.bottom) / 2;
+        const LONG arm = ui.px(metrics::commandIcon / 2 - 2);
+        const LONG stroke = std::max(1, ui.px(2));
+        const LONG half = stroke / 2;
+        fill(item.hDC, {x - arm, y - half, x + arm, y - half + stroke}, foreground);
+        if (icon == ButtonIcon::zoomIn)
+            fill(item.hDC, {x - half, y - arm, x - half + stroke, y + arm}, foreground);
+        return true;
+    }
+    wchar_t caption[256]{};
+    GetWindowTextW(item.hwndItem, caption, static_cast<int>(std::size(caption)));
+    auto label = item.rcItem;
+    InflateRect(&label, -ui.px(space::sm), 0);
+    const UINT mnemonic = (SendMessageW(item.hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0;
+    ui.text(item.hDC, label, caption, Type::strong, foreground,
+            mnemonic | DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    return true;
+}
+
+HBRUSH edit_colors(const Context& ui, HDC dc) noexcept {
+    SetTextColor(dc, ui.colors().text);
+    SetBkColor(dc, ui.colors().surface);
+    return ui.surface_brush();
+}
+
+bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel label,bool field) noexcept {
+    const auto id = (static_cast<UINT_PTR>(icon) << toolLabelBits) | static_cast<UINT_PTR>(label);
+    const auto parent = GetParent(control);
+    const auto previous = reinterpret_cast<UINT_PTR>(GetPropW(control, toolButtonProperty));
+    if (!parent || !SetWindowSubclass(parent, tool_button_parent_proc, 0, 0) ||
+        !SetWindowSubclass(control, tool_button_proc, id, reinterpret_cast<DWORD_PTR>(&ui))) return false;
+    if (!SetPropW(control, toolButtonProperty, reinterpret_cast<HANDLE>(id + 1))) {
+        if (previous != id + 1) RemoveWindowSubclass(control, tool_button_proc, id);
+        return false;
+    }
+    if (previous && previous != id + 1) RemoveWindowSubclass(control, tool_button_proc, previous - 1);
+    if(field) SetPropW(control,toolFieldProperty,reinterpret_cast<HANDLE>(1));
+    else RemovePropW(control,toolFieldProperty);
+    InvalidateRect(control, nullptr, FALSE);
+    return true;
+}
+
+void add_tooltip(HWND control, const wchar_t* text) noexcept {
+    const auto owner = GetParent(control);
+    if (!owner) return;
+    auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty));
+    if (!tooltip) {
+        tooltip = CreateWindowExW(0, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                  owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!tooltip) return;
+        if (!SetPropW(owner, tooltipsProperty, tooltip)) {
+            DestroyWindow(tooltip);
+            return;
+        }
+    }
+    TTTOOLINFOW info{sizeof(info)};
+    info.hwnd = owner;
+    info.uId = reinterpret_cast<UINT_PTR>(control);
+    info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    info.lpszText = const_cast<wchar_t*>(text);
+    SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+}
+
+void update_tooltip(HWND control, const wchar_t* text) noexcept {
+    const auto owner = GetParent(control);
+    if (!owner) return;
+    const auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty));
+    if (!tooltip) return;
+    TTTOOLINFOW info{sizeof(info)};
+    info.hwnd = owner;
+    info.uId = reinterpret_cast<UINT_PTR>(control);
+    info.uFlags = TTF_IDISHWND;
+    info.lpszText = const_cast<wchar_t*>(text);
+    SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
+}
+
+void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF color) noexcept {
+    paint_tool_icon(dc,ui,icon,origin,color);
+}
+
+bool parse_decimal_tenths(std::wstring_view text,int& result) noexcept {
+    if(text.empty()) return false;
+    const bool negative=text.front()==L'-';
+    if(negative||text.front()==L'+') text.remove_prefix(1);
+    if(text.empty()) return false;
+    long long whole=0;
+    const long long limit=std::numeric_limits<int>::max()+static_cast<long long>(negative);
+    while(!text.empty()&&text.front()>=L'0'&&text.front()<=L'9') {
+        whole=whole*10+text.front()-L'0';
+        if(whole>limit/10) return false;
+        text.remove_prefix(1);
+    }
+    int fraction=0;
+    if(!text.empty()) {
+        if(text.size()!=2||(text.front()!=L'.'&&text.front()!=L',')||text[1]<L'0'||text[1]>L'9') return false;
+        fraction=text[1]-L'0';
+    }
+    const auto scaled=whole*10+fraction;
+    if(scaled>limit) return false;
+    result=int(negative?-scaled:scaled);
+    return true;
+}
+
+namespace {
+struct DialogField {
+    const Context& ui;
+    const wchar_t* unit;
+    int minimum{}, maximum{}, wheelDelta{};
+    const wchar_t* label{};
+    bool tenths{};
+
+    int label_width(HWND edit) const noexcept {
+        if(!label) return 0;
+        const auto dc=GetDC(edit);
+        if(!dc) return 0;
+        const auto old=SelectObject(dc,ui.font());
+        SIZE size{};
+        GetTextExtentPoint32W(dc,label,lstrlenW(label),&size);
+        SelectObject(dc,old);
+        ReleaseDC(edit,dc);
+        return size.cx+ui.px(space::xs);
+    }
+
+    SIZE measure(HWND edit) const noexcept {
+        SIZE result{0,ui.px(metrics::bodyText+4)};
+        if(const auto dc=GetDC(edit)) {
+            const auto font=SelectObject(dc,ui.font());
+            TEXTMETRICW text{};
+            if(GetTextMetricsW(dc,&text)) result.cy=text.tmHeight;
+            SIZE suffix{};
+            if(unit && GetTextExtentPoint32W(dc,unit,lstrlenW(unit),&suffix))
+                result.cx=suffix.cx+ui.px(label?space::xs:8);
+            SelectObject(dc,font);
+            ReleaseDC(edit,dc);
+        }
+        return result;
+    }
+};
+
+void refresh_dialog_field(HWND edit) noexcept {
+    SetWindowPos(edit,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER|SWP_FRAMECHANGED);
+    RedrawWindow(edit,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME);
+}
+
+LRESULT CALLBACK dialog_field_proc(HWND edit,UINT message,WPARAM wp,LPARAM lp,
+                                    UINT_PTR id,DWORD_PTR data) noexcept {
+    auto* field=reinterpret_cast<DialogField*>(data);
+    const auto& ui=field->ui;
+    switch(message) {
+    case WM_MOUSEWHEEL:
+        if(field->minimum<field->maximum && IsWindowEnabled(edit) &&
+           !(GetWindowLongPtrW(edit,GWL_STYLE)&ES_READONLY)) {
+            field->wheelDelta+=GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps=field->wheelDelta/WHEEL_DELTA;
+            field->wheelDelta%=WHEEL_DELTA;
+            if(steps) {
+                BOOL valid{};
+                int value{};
+                if(field->tenths) {
+                    wchar_t text[32]{};
+                    GetWindowTextW(edit,text,int(std::size(text)));
+                    valid=parse_decimal_tenths(text,value);
+                } else value=int(GetDlgItemInt(GetParent(edit),GetDlgCtrlID(edit),&valid,TRUE));
+                const int step=field->tenths&&(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)?10:1;
+                const auto next=std::clamp(static_cast<long long>(valid?value:field->minimum)+steps*step,
+                    static_cast<long long>(field->minimum),static_cast<long long>(field->maximum));
+                if(!valid||next!=value) {
+                    if(field->tenths) {
+                        wchar_t text[32]{};
+                        swprintf_s(text,L"%ls%d.%d",next<0?L"-":L"",std::abs(int(next/10)),std::abs(int(next%10)));
+                        SetWindowTextW(edit,text);
+                    } else SetDlgItemInt(GetParent(edit),GetDlgCtrlID(edit),UINT(next),TRUE);
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_NCCALCSIZE: {
+        auto& area=wp?reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0]:*reinterpret_cast<RECT*>(lp);
+        const auto size=field->measure(edit);
+        const auto pad=ui.px(field->label?6:9);
+        const LONG width=std::max(0L,area.right-area.left);
+        const LONG height=std::max(0L,area.bottom-area.top);
+        const LONG line=std::min(height,size.cy+(field->label?0:ui.px(2)));
+        area.top+=(height-line)/2;
+        area.bottom=area.top+line;
+        area.left+=field->label?std::min<LONG>(pad+field->label_width(edit),width):std::min<LONG>(pad,width/2);
+        area.right=std::max(area.left,area.right-pad-size.cx);
+        return 0;
+    }
+    case WM_NCHITTEST:
+        return HTCLIENT;
+    case WM_NCPAINT: {
+        const auto dc=GetWindowDC(edit);
+        if(!dc) return 0;
+        RECT window{}, client{};
+        GetWindowRect(edit,&window);
+        GetClientRect(edit,&client);
+        POINT origin{};
+        ClientToScreen(edit,&origin);
+        OffsetRect(&client,origin.x-window.left,origin.y-window.top);
+        const RECT full{0,0,window.right-window.left,window.bottom-window.top};
+        ExcludeClipRect(dc,client.left,client.top,client.right,client.bottom);
+        const auto& c=ui.colors();
+        const bool enabled=IsWindowEnabled(edit)!=FALSE;
+        const bool focused=enabled&&GetFocus()==edit;
+        const auto hint=toolbar_field_text(ui,enabled,field->label&&focused,c.muted);
+        if(field->label) {
+            paint_toolbar_field(dc,full,ui,focused,false,false);
+            ui.text(dc,{ui.px(6),client.top,client.left,client.bottom},field->label,Type::body,
+                hint,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
+        } else {
+            fill(dc,full,c.surface);
+            frame(dc,full,!enabled?c.line:GetFocus()==edit?c.focus:c.border,ui.px(1));
+        }
+        if(field->unit) {
+            ui.text(dc,{client.right,field->label?client.top:0,full.right-ui.px(field->label?6:9),
+                field->label?client.bottom:full.bottom},field->unit,Type::body,
+                    hint,DT_SINGLELINE|DT_VCENTER|DT_RIGHT|DT_NOPREFIX);
+        }
+        ReleaseDC(edit,dc);
+        return 0;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(edit,dialog_field_proc,id);
+        delete field;
+        return DefSubclassProc(edit,message,wp,lp);
+    }
+    const auto result=DefSubclassProc(edit,message,wp,lp);
+    if(message==WM_SETFONT || message==WM_DPICHANGED_AFTERPARENT) refresh_dialog_field(edit);
+    if(message==WM_SETFOCUS || message==WM_KILLFOCUS || message==WM_ENABLE)
+        RedrawWindow(edit,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME);
+    return result;
+}
+
+void paint_dialog_label(HWND label,HDC dc,const Context& ui,ToolIcon icon) noexcept {
+    RECT area{};
+    GetClientRect(label,&area);
+    const auto& c=ui.colors();
+    const auto foreground=IsWindowEnabled(label)?c.text:c.disabledText;
+    wchar_t caption[128]{};
+    GetWindowTextW(label,caption,int(std::size(caption)));
+    fill(dc,area,c.surface);
+    const int glyph=ui.px(metrics::commandIcon);
+    paint_tool_icon(dc,ui,icon,{0,(area.bottom-glyph)/2},IsWindowEnabled(label)?c.muted:c.disabledText);
+    area.left=glyph+ui.px(space::sm);
+    const bool hide=(SendMessageW(label,WM_QUERYUISTATE,0,0)&UISF_HIDEACCEL)!=0;
+    ui.text(dc,area,caption,Type::body,foreground,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|(hide?DT_HIDEPREFIX:0));
+}
+
+LRESULT CALLBACK dialog_label_proc(HWND label,UINT message,WPARAM wp,LPARAM lp,
+                                    UINT_PTR id,DWORD_PTR data) noexcept {
+    const auto& ui=*reinterpret_cast<const Context*>(data);
+    const auto icon=static_cast<ToolIcon>(id);
+    switch(message) {
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc=BeginPaint(label,&paint);
+        paint_dialog_label(label,dc,ui,icon);
+        EndPaint(label,&paint);
+        return 0;
+    }
+    case WM_PRINTCLIENT: paint_dialog_label(label,reinterpret_cast<HDC>(wp),ui,icon);return 0;
+    case WM_ERASEBKGND:return 1;
+    case WM_NCDESTROY:RemoveWindowSubclass(label,dialog_label_proc,id);break;
+    }
+    return DefSubclassProc(label,message,wp,lp);
+}
+
+LRESULT paint_dialog_slider(const Context& ui,const NMCUSTOMDRAW& draw) noexcept {
+    const auto& c=ui.colors();
+    if(draw.dwDrawStage==CDDS_PREPAINT) {
+        fill(draw.hdc,draw.rc,c.surface);
+        return CDRF_NOTIFYITEMDRAW;
+    }
+    if(draw.dwDrawStage!=CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+    const auto hwnd=draw.hdr.hwndFrom;
+    const bool enabled=IsWindowEnabled(hwnd)!=FALSE;
+    RECT thumb{};
+    SendMessageW(hwnd,TBM_GETTHUMBRECT,0,reinterpret_cast<LPARAM>(&thumb));
+    const LONG x=(thumb.left+thumb.right)/2, y=(thumb.top+thumb.bottom)/2;
+    if(draw.dwItemSpec==TBCD_CHANNEL) {
+        auto track=draw.rc;
+        track.top=y-ui.px(1);
+        track.bottom=y+ui.px(2);
+        fill(draw.hdc,track,c.border);
+        track.right=std::clamp(x,track.left,track.right);
+        fill(draw.hdc,track,enabled?c.accent:c.line);
+        return CDRF_SKIPDEFAULT;
+    }
+    if(draw.dwItemSpec==TBCD_THUMB) {
+        const auto brush=GetStockObject(DC_BRUSH);
+        const auto fillColor=enabled?(draw.uItemState&CDIS_SELECTED?c.accentPressed:c.accent):c.disabledText;
+        const auto oldColor=SetDCBrushColor(draw.hdc,fillColor);
+        const auto oldBrush=SelectObject(draw.hdc,brush);
+        const auto oldPen=SelectObject(draw.hdc,GetStockObject(NULL_PEN));
+        const int radius=ui.px(GetFocus()==hwnd?6:5);
+        Ellipse(draw.hdc,x-radius,y-radius,x+radius+1,y+radius+1);
+        SelectObject(draw.hdc,oldPen);
+        SelectObject(draw.hdc,oldBrush);
+        SetDCBrushColor(draw.hdc,oldColor);
+        return CDRF_SKIPDEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+}
+
+static void attach_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum,
+                                const wchar_t* label=nullptr,bool tenths=false) noexcept {
+    if(!edit) return;
+    auto* field=new(std::nothrow) DialogField{ui,unit,minimum,maximum,0,label,tenths};
+    if(!field) return;
+    if(!SetWindowSubclass(edit,dialog_field_proc,subclassId,reinterpret_cast<DWORD_PTR>(field))) {
+        delete field;
+        return;
+    }
+    ui.set_font(edit);
+    SendMessageW(edit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
+    refresh_dialog_field(edit);
+}
+
+void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit) noexcept {
+    attach_dialog_field(edit,ui,unit,0,0);
+}
+
+void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum) noexcept {
+    attach_dialog_field(edit,ui,unit,minimum,maximum);
+}
+
+void style_toolbar_number(HWND edit,const Context& ui,const wchar_t* label,const wchar_t* unit,
+                          int minimum,int maximum,bool tenths) noexcept {
+    attach_dialog_field(edit,ui,unit,minimum,maximum,label,tenths);
+}
+
+void style_toolbar_edit(HWND edit,const Context& ui,const wchar_t* label) noexcept {
+    attach_dialog_field(edit,ui,nullptr,0,0,label);
+}
+void style_dialog_label(HWND label,const Context& ui,ToolIcon icon) noexcept {
+    if(label && SetWindowSubclass(label,dialog_label_proc,static_cast<UINT_PTR>(icon),
+                                  reinterpret_cast<DWORD_PTR>(&ui))) InvalidateRect(label,nullptr,FALSE);
+}
+
+void layout_dialog_actions(const Context& ui, RECT bounds, std::span<const HWND> leading,
+                           std::span<const HWND> trailing) noexcept {
+    const auto count = static_cast<LONG>(leading.size() + trailing.size());
+    if (!count) return;
+    const auto gap = ui.px(space::sm);
+    const auto width = std::clamp((bounds.right - bounds.left - (count - 1) * gap) / count,
+                                  0L, static_cast<LONG>(ui.px(metrics::dialogActionWidth)));
+    const auto top = bounds.bottom - ui.px(metrics::dialogActionHeight);
+    for (const auto button : leading) {
+        place(button, {bounds.left, top, bounds.left + width, bounds.bottom});
+        bounds.left += width + gap;
+    }
+    for (auto button = trailing.rbegin(); button != trailing.rend(); ++button) {
+        place(*button, {bounds.right - width, top, bounds.right, bounds.bottom});
+        bounds.right -= width + gap;
+    }
+}
+
+int details_header_height(const Context& ui) noexcept {
+    return std::max(metrics::detailsHeader, ui.body_text_size() + space::sm);
+}
+
+void paint_section_header(HDC dc, RECT bounds, const Context& ui, const wchar_t* title, bool filterBand) noexcept {
+    if (IsRectEmpty(&bounds)) return;
+    const auto& colors = ui.colors();
+    fill(dc, bounds, filterBand ? colors.filterBand : colors.subtle);
+    fill(dc, {bounds.left, bounds.bottom - ui.px(1), bounds.right, bounds.bottom}, colors.line);
+    bounds.left += ui.px(space::sm);
+    bounds.right -= ui.px(space::sm);
+    ui.text(dc, bounds, title, Type::strong, colors.muted,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+void paint_status_bar(HDC dc, RECT bounds, const Context& ui) noexcept {
+    fill(dc, bounds, ui.colors().subtle);
+    fill(dc, {bounds.left, bounds.top, bounds.right, bounds.top + ui.px(1)}, ui.colors().line);
+}
+
+HBRUSH document_edit_colors(HDC dc) noexcept {
+    SetTextColor(dc, light.text);
+    SetBkColor(dc, documentPaper);
+    return static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+}
+
+void match_dialog_combo_height(HWND combo,HWND field) noexcept {
+    RECT a{},b{};
+    if(!GetWindowRect(combo,&a) || !GetWindowRect(field,&b)) return;
+    const auto item=SendMessageW(combo,CB_GETITEMHEIGHT,WPARAM(-1),0);
+    const auto adjusted=item+(b.bottom-b.top)-(a.bottom-a.top);
+    if(item!=CB_ERR && adjusted>0 && adjusted!=item)
+        SendMessageW(combo,CB_SETITEMHEIGHT,WPARAM(-1),adjusted);
+}
+
+void align_dialog_slider(HWND slider,HWND field) noexcept {
+    RECT bounds{},target{},thumb{};
+    const auto parent=GetParent(slider);
+    if(!parent || !GetWindowRect(slider,&bounds) || !GetWindowRect(field,&target)) return;
+    SendMessageW(slider,TBM_GETTHUMBRECT,0,reinterpret_cast<LPARAM>(&thumb));
+    if(IsRectEmpty(&thumb)) return;
+    POINT center{0,(thumb.top+thumb.bottom)/2};
+    ClientToScreen(slider,&center);
+    POINT origin{bounds.left,bounds.top+(target.top+target.bottom)/2-center.y};
+    ScreenToClient(parent,&origin);
+    SetWindowPos(slider,nullptr,origin.x,origin.y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+}
+
+
+void set_tool_button_active(HWND control, bool active) noexcept {
+    if ((GetPropW(control, toolActiveProperty) != nullptr) == active) return;
+    if (active) SetPropW(control, toolActiveProperty, reinterpret_cast<HANDLE>(1));
+    else RemovePropW(control, toolActiveProperty);
+    InvalidateRect(control, nullptr, FALSE);
+}
+
+void set_tool_button_swatch(HWND control,DWORD argb) noexcept {
+    if(DWORD(reinterpret_cast<UINT_PTR>(GetPropW(control,toolSwatchProperty)))==argb) return;
+    if(argb) SetPropW(control,toolSwatchProperty,reinterpret_cast<HANDLE>(UINT_PTR(argb)));
+    else RemovePropW(control,toolSwatchProperty);
+    InvalidateRect(control,nullptr,FALSE);
+}
+
+void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept {
+    const unsigned a=argb>>24;
+    const auto mixed=[&](unsigned gray) {
+        const auto channel=[&](unsigned shift){return (((argb>>shift)&255)*a+gray*(255-a)+127)/255;};
+        return RGB(channel(16),channel(8),channel(0));
+    };
+    if(a==255) fill(dc,area,mixed(0));
+    else {
+        const int step=std::max(1,ui.px(5));
+        const COLORREF colors[]{mixed(230),mixed(151)};
+        for(int y=area.top;y<area.bottom;y+=step)
+            for(int x=area.left;x<area.right;x+=step)
+                fill(dc,{x,y,std::min(area.right,LONG(x+step)),std::min(area.bottom,LONG(y+step))},
+                    colors[(((x-area.left)/step)+((y-area.top)/step))&1]);
+    }
+    frame(dc,area,ui.colors().border,ui.px(1));
+}
+
+void unstyle_tool_button(HWND control, ToolIcon icon, ToolLabel label) noexcept {
+    const auto id = (static_cast<UINT_PTR>(icon) << toolLabelBits) | static_cast<UINT_PTR>(label);
+    if (RemoveWindowSubclass(control, tool_button_proc, id)) {
+        RemovePropW(control, toolHotProperty);
+        RemovePropW(control, toolActiveProperty);
+        RemovePropW(control, toolFieldProperty);
+        RemovePropW(control, toolButtonProperty);
+        InvalidateRect(control, nullptr, FALSE);
+    }
+}
+
+void paint_toolbar_separator(HDC dc, RECT row, const Context& ui, int x) noexcept {
+    const int size = ui.px(1);
+    const LONG center = row.top + (row.bottom - row.top) / 2;
+    for (int offset = -6; offset <= 6; offset += 3) {
+        const LONG y = center + ui.px(offset);
+        fill(dc, {x, y, x + size, y + size}, ui.colors().border);
+    }
+}
+
+RECT floating_toolbar_bounds(RECT viewport,POINT anchor,SIZE size,const Context& ui,bool followAnchor,
+                             const RECT* avoid) noexcept {
+    const int margin=ui.px(space::xs),gap=ui.px(space::md);
+    InflateRect(&viewport,-margin,-margin);
+    if(size.cx>viewport.right-viewport.left||size.cy>viewport.bottom-viewport.top) return {};
+    const auto place=[&](LONG x,LONG y) {
+        x=std::clamp(x,viewport.left,viewport.right-size.cx);
+        y=std::clamp(y,viewport.top,viewport.bottom-size.cy);
+        return RECT{x,y,x+size.cx,y+size.cy};
+    };
+    if(followAnchor&&avoid) {
+        const RECT candidates[]{
+            place(anchor.x,avoid->bottom+gap),place(anchor.x,avoid->top-gap-size.cy),
+            place(avoid->right+gap,avoid->top),place(avoid->left-gap-size.cx,avoid->top)
+        };
+        const auto overlap=[&](const RECT& panel) {
+            RECT area{};
+            return IntersectRect(&area,&panel,avoid)?int64_t(area.right-area.left)*(area.bottom-area.top):0;
+        };
+        return *std::min_element(std::begin(candidates),std::end(candidates),
+            [&](const RECT& a,const RECT& b){return overlap(a)<overlap(b);});
+    }
+    const LONG preferred=!followAnchor?anchor.y:
+        anchor.y+gap+size.cy<=viewport.bottom?anchor.y+gap:anchor.y-gap-size.cy;
+    return place(anchor.x,preferred);
+}
+
+void paint_floating_toolbar(HDC dc,RECT area,const Context& ui,const wchar_t* title,int actionsWidth) noexcept {
+    const auto& colors=ui.colors();
+    const int header=ui.px(metrics::floatingToolbarHeader);
+    fill(dc,area,colors.surface);
+    fill(dc,{area.left,area.top,area.right,area.top+header},colors.subtle);
+    fill(dc,{area.left,area.top+header-ui.px(1),area.right,area.top+header},colors.line);
+    ui.text(dc,{area.left+ui.px(space::sm),area.top,area.right-actionsWidth-ui.px(space::xs),area.top+header},
+        title,Type::strong,colors.text,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+    frame(dc,area,colors.border,ui.px(1));
+}
+
+void paint_toolbar(HDC dc, RECT area, const Context& ui, std::initializer_list<int> separators,
+                   bool bottomDocked) noexcept {
+    if (IsRectEmpty(&area)) return;
+    const auto& c = ui.colors();
+    fill(dc, area, c.subtle);
+    const LONG y = bottomDocked ? area.top : area.bottom - ui.px(1);
+    fill(dc, {area.left, y, area.right, y + ui.px(1)}, c.line);
+    for (const auto x : separators) paint_toolbar_separator(dc, area, ui, x);
+}
+
+namespace {
+class PopupAppearance {
+    struct Row {
+        HMENU menu;
+        UINT index, originalType;
+        ULONG_PTR originalData;
+        bool submenu;
+        const MenuIcon* icon;
+        DWORD swatch;
+        std::wstring label, shortcut;
+    };
+    struct Background { HMENU menu; HBRUSH previous; };
+    HWND owner_;
+    const Context& ui_;
+    HBRUSH brush_;
+    std::span<const MenuIcon> icons_;
+    std::span<const MenuSwatch> swatches_;
+    std::list<Row> rows_;
+    std::list<Background> backgrounds_;
+
+    static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                       UINT_PTR, DWORD_PTR ref) noexcept {
+        const auto& popup = *reinterpret_cast<const PopupAppearance*>(ref);
+        if (!wp && message == WM_MEASUREITEM) {
+            auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+            if (item.CtlType == ODT_MENU && item.itemData) {
+                popup.measure(item, *reinterpret_cast<const Row*>(item.itemData));
+                return TRUE;
+            }
+        }
+        if (!wp && message == WM_DRAWITEM) {
+            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            if (item.CtlType == ODT_MENU && item.itemData) {
+                popup.draw(item, *reinterpret_cast<const Row*>(item.itemData));
+                return TRUE;
+            }
+        }
+        return DefSubclassProc(window, message, wp, lp);
+    }
+
+    void measure(MEASUREITEMSTRUCT& item, const Row& row) const noexcept {
+        item.itemHeight = ui_.px(row.originalType & MFT_SEPARATOR ? 9 : 26);
+        item.itemWidth = ui_.px(92);
+        if (row.originalType & MFT_SEPARATOR) return;
+        if (const auto dc = GetDC(owner_)) {
+            const auto font = SelectObject(dc, ui_.font());
+            RECT label{}, shortcut{};
+            DrawTextW(dc, row.label.c_str(), -1, &label, DT_CALCRECT | DT_SINGLELINE);
+            DrawTextW(dc, row.shortcut.c_str(), -1, &shortcut, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            const LONG width = label.right + shortcut.right +
+                ui_.px((row.shortcut.empty() ? 36 : 58) + ((row.icon || row.swatch) ? 20 : 0));
+            item.itemWidth = static_cast<UINT>(std::max<LONG>(item.itemWidth, width));
+            SelectObject(dc, font);
+            ReleaseDC(owner_, dc);
+        }
+    }
+
+    void draw(const DRAWITEMSTRUCT& item, const Row& row) const noexcept {
+        const auto& c = ui_.colors();
+        const auto area = item.rcItem;
+        const auto dc = item.hDC;
+        const bool selected = (item.itemState & ODS_SELECTED) != 0;
+        const bool disabled = (item.itemState & (ODS_DISABLED | ODS_GRAYED)) != 0;
+        const auto color = disabled ? c.disabledText : c.text;
+        fill(dc, area, selected ? c.hover : c.surface);
+        if (row.originalType & MFT_SEPARATOR) {
+            const LONG y = (area.top + area.bottom) / 2;
+            fill(dc, {area.left + ui_.px(8), y, area.right - ui_.px(8), y + ui_.px(1)}, c.line);
+            return;
+        }
+        const auto inset = ui_.px(24);
+        const RECT text{area.left + inset + ((row.icon || row.swatch) ? ui_.px(20) : 0),
+            area.top, area.right - inset, area.bottom};
+        ui_.text(dc, text, row.label.c_str(), Type::body, color, DT_SINGLELINE | DT_VCENTER |
+                 ((item.itemState & ODS_NOACCEL) ? DT_HIDEPREFIX : 0));
+        ui_.text(dc, text, row.shortcut.c_str(), Type::body, selected ? color : disabled ? c.disabledText : c.muted,
+                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+        const LONG y = (area.top + area.bottom) / 2;
+        if (row.swatch) {
+            const auto left = area.left + inset;
+            paint_color_swatch(dc,{left,y-ui_.px(7),left+ui_.px(14),y+ui_.px(7)},ui_,row.swatch);
+        } else if (row.icon) paint_tool_icon(dc,ui_,row.icon->icon,{area.left+inset,y-ui_.px(8)},color);
+        if (item.itemState & ODS_CHECKED) {
+            ui_.text(dc, {area.left, area.top, area.left + inset, area.bottom},
+                     row.originalType & MFT_RADIOCHECK ? L"●" : L"✓", Type::body, color,
+                     DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
+        if (row.submenu && ui_.theme() == Theme::dark && !selected) {
+            // Windows paints its dark submenu glyph after WM_DRAWITEM.
+            const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+            const auto previous = SetDCBrushColor(dc, c.muted);
+            RoundRect(dc, area.right - ui_.px(17), y - ui_.px(7),
+                      area.right - ui_.px(3), y + ui_.px(7), ui_.px(4), ui_.px(4));
+            SetDCBrushColor(dc, previous);
+            SelectObject(dc, brush);
+            SelectObject(dc, pen);
+        }
+    }
+
+public:
+    PopupAppearance(HWND owner,const Context& ui,std::span<const MenuIcon> icons,
+                    std::span<const MenuSwatch> swatches) noexcept
+        : owner_(owner),ui_(ui),brush_(CreateSolidBrush(ui.colors().surface)),icons_(icons),swatches_(swatches) {}
+    ~PopupAppearance() {
+        RemoveWindowSubclass(owner_, procedure, reinterpret_cast<UINT_PTR>(this));
+        for (const auto& row : rows_) {
+            MENUITEMINFOW info{sizeof(info)};
+            info.fMask = MIIM_FTYPE | MIIM_DATA;
+            info.fType = row.originalType;
+            info.dwItemData = row.originalData;
+            SetMenuItemInfoW(row.menu, row.index, TRUE, &info);
+        }
+        for (const auto& background : backgrounds_) {
+            MENUINFO info{sizeof(info), MIM_BACKGROUND};
+            info.hbrBack = background.previous;
+            SetMenuInfo(background.menu, &info);
+        }
+        if (brush_) DeleteObject(brush_);
+    }
+    bool attach(HMENU menu) {
+        MENUINFO background{sizeof(background), MIM_BACKGROUND};
+        if (brush_ && GetMenuInfo(menu, &background)) {
+            backgrounds_.push_back({menu, background.hbrBack});
+            background.hbrBack = brush_;
+            SetMenuInfo(menu, &background);
+        }
+        const int count = GetMenuItemCount(menu);
+        for (int i = 0; i < count; ++i) {
+            wchar_t caption[512]{};
+            MENUITEMINFOW info{sizeof(info)};
+            info.fMask = MIIM_STRING | MIIM_FTYPE | MIIM_SUBMENU | MIIM_DATA | MIIM_ID;
+            info.dwTypeData = caption;
+            info.cch = static_cast<UINT>(std::size(caption));
+            if (!GetMenuItemInfoW(menu, i, TRUE, &info) || (info.fType & MFT_OWNERDRAW)) continue;
+            std::wstring label(caption), shortcut;
+            if (const auto tab = label.find(L'\t'); tab != std::wstring::npos) {
+                shortcut = label.substr(tab + 1);
+                label.resize(tab);
+            }
+            const auto icon = std::find_if(icons_.begin(), icons_.end(), [&](const MenuIcon& item) {
+                return item.command == info.wID;
+            });
+            const auto swatch = std::ranges::find(swatches_,info.wID,&MenuSwatch::command);
+            rows_.push_back({menu, static_cast<UINT>(i), info.fType, info.dwItemData,
+                             info.hSubMenu != nullptr, icon == icons_.end() ? nullptr : &*icon,
+                             swatch == swatches_.end() ? 0 : swatch->argb,
+                             std::move(label), std::move(shortcut)});
+            info.fMask = MIIM_FTYPE | MIIM_DATA;
+            info.fType |= MFT_OWNERDRAW;
+            info.dwItemData = reinterpret_cast<ULONG_PTR>(&rows_.back());
+            if (!SetMenuItemInfoW(menu, i, TRUE, &info)) return false;
+            if (info.hSubMenu && !attach(info.hSubMenu)) return false;
+        }
+        return true;
+    }
+    bool listen() noexcept {
+        return SetWindowSubclass(owner_, procedure, reinterpret_cast<UINT_PTR>(this),
+                                 reinterpret_cast<DWORD_PTR>(this)) != FALSE;
+    }
+};
+}
+
+static UINT track_menu(const Context& ui,HMENU menu,UINT flags,int x,int y,HWND owner,
+                       std::span<const MenuIcon> icons,std::span<const MenuSwatch> swatches,HWND trigger) noexcept {
+    const auto track=[&]() -> UINT {
+        if (!ui.high_contrast()) {
+            try {
+                PopupAppearance popup(owner,ui,icons,swatches);
+                if (popup.attach(menu) && popup.listen())
+                    return TrackPopupMenuEx(menu, flags | TPM_RETURNCMD, x, y, owner, nullptr);
+            } catch (...) {}
+        }
+        return TrackPopupMenuEx(menu, flags | TPM_RETURNCMD, x, y, owner, nullptr);
+    };
+    const auto selected=track();
+    if(!selected&&trigger) {
+        // Windows can replay the click that dismissed the popup back to its button.
+        MSG pending{};
+        RECT area{};
+        if(GetWindowRect(trigger,&area)&&
+           PeekMessageW(&pending,trigger,WM_LBUTTONDOWN,WM_LBUTTONDBLCLK,PM_NOREMOVE)&&
+           (pending.message==WM_LBUTTONDOWN||pending.message==WM_LBUTTONDBLCLK)&&PtInRect(&area,pending.pt))
+            PeekMessageW(&pending,trigger,pending.message,pending.message,PM_REMOVE);
+    }
+    return selected;
+}
+
+UINT track_popup_menu(const Context& ui, HMENU menu, UINT flags, int x, int y, HWND owner,
+                      std::initializer_list<MenuIcon> icons, HWND trigger) noexcept {
+    return track_menu(ui,menu,flags,x,y,owner,{icons.begin(),icons.size()},{},trigger);
+}
+
+UINT track_popup_menu_swatches(const Context& ui,HMENU menu,UINT flags,int x,int y,HWND owner,
+                               std::span<const MenuSwatch> swatches,HWND trigger) noexcept {
+    return track_menu(ui,menu,flags,x,y,owner,{},swatches,trigger);
+}
+
+DWORD read_setting(const wchar_t* key, const wchar_t* name, DWORD fallback) noexcept {
+    DWORD value{}, size = sizeof(value);
+    return data::read(key, name, &value, size) && size == sizeof(value)
+        ? value : fallback;
+}
+
+bool write_setting(const wchar_t* key, const wchar_t* name, DWORD value) noexcept {
+    return data::write(key, name, &value, sizeof(value));
+}
+
+bool read_setting_data(const wchar_t* key, const wchar_t* name, void* data, DWORD size) noexcept {
+    DWORD bytes = size;
+    return fw3::data::read(key, name, data, bytes) && bytes == size;
+}
+
+bool write_setting_data(const wchar_t* key, const wchar_t* name, const void* data, DWORD size) noexcept {
+    return fw3::data::write(key, name, data, size);
+}
+
+bool read_setting_text(const wchar_t* key, const wchar_t* name, wchar_t* value, DWORD size) noexcept {
+    return data::read(key, name, value, size) && size >= sizeof(wchar_t) && size % sizeof(wchar_t) == 0 &&
+           value[size / sizeof(wchar_t) - 1] == L'\0';
+}
+
+bool write_setting_text(const wchar_t* key, const wchar_t* name, const wchar_t* value) noexcept {
+    const auto length = wcslen(value);
+    return length < MAXDWORD / sizeof(wchar_t) &&
+           data::write(key, name, value, static_cast<DWORD>((length + 1) * sizeof(wchar_t)));
+}
+
+int restore_window_placement(HWND window, const wchar_t* key, int show) noexcept {
+    WINDOWPLACEMENT placement{};
+    if (!read_setting_data(key, L"WindowPlacement", &placement, sizeof(placement)) ||
+        placement.length != sizeof(placement) || IsRectEmpty(&placement.rcNormalPosition)) return show;
+    const auto maximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    placement.showCmd = SW_HIDE;
+    placement.flags = 0;
+    if (!SetWindowPlacement(window, &placement)) return show;
+    return maximized && (show == SW_SHOWDEFAULT || show == SW_SHOWNORMAL || show == SW_SHOW)
+        ? SW_SHOWMAXIMIZED : show;
+}
+
+void save_window_placement(HWND window, const wchar_t* key, const WINDOWPLACEMENT* windowed) noexcept {
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (windowed) placement = *windowed;
+    else if (!GetWindowPlacement(window, &placement)) return;
+    if (placement.flags & WPF_RESTORETOMAXIMIZED) placement.showCmd = SW_SHOWMAXIMIZED;
+    if (!IsRectEmpty(&placement.rcNormalPosition))
+        write_setting_data(key, L"WindowPlacement", &placement, sizeof(placement));
+}
+
+void ToolbarLayout::attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept {
+    key_ = settingsKey;
+    file_ = nullptr;
+    attach_impl(owner, ui);
+}
+
+void ToolbarLayout::attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile) noexcept {
+    file_ = settingsFile;
+    key_ = nullptr;
+    attach_impl(owner, ui);
+}
+
+void ToolbarLayout::attach_impl(HWND owner, const Context& ui) noexcept {
+    owner_ = owner;
+    ui_ = &ui;
+    Preference value;
+    bool loaded = false;
+    if (file_) {
+        const auto file = CreateFileW(file_, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD bytes = 0;
+            loaded = ReadFile(file, &value, sizeof(value), &bytes, nullptr) && bytes == sizeof(value);
+            CloseHandle(file);
+        }
+    } else {
+        loaded = read_setting_data(key_, L"ToolbarLayout", &value, sizeof(value));
+    }
+    if (loaded) {
+        unsigned seen = 0;
+        for (const auto index : value.order) if (index < capacity) seen |= 1u << index;
+        if (seen == (1u << capacity) - 1 && value.position <= 1000) layout_ = value;
+    } else if (key_) {
+        struct PreviousPreference { DWORD order[4]; DWORD position; } previous{};
+        if (read_setting_data(key_, L"ToolbarLayout", &previous, sizeof(previous))) {
+            unsigned seen = 0;
+            for (const auto index : previous.order) if (index < 4) seen |= 1u << index;
+            if (seen == 15 && previous.position <= 1000) {
+                std::copy_n(previous.order, 4, layout_.order);
+                layout_.position = previous.position;
+            }
+        }
+    }
+    SetWindowSubclass(owner_, procedure, reinterpret_cast<UINT_PTR>(this), reinterpret_cast<DWORD_PTR>(this));
+}
+
+namespace {
+constexpr int groupGrip = 13, groupPadding = 2, buttonGap = 4, groupGap = 4;
+constexpr ULONGLONG slideDuration = 140, reorderDuration = 220;
+
+RECT interpolate_rect(const RECT& from, const RECT& to, double progress) noexcept {
+    const auto interpolate = [progress](LONG a, LONG b) {
+        return static_cast<LONG>(std::lround(std::lerp(double(a), double(b), progress)));
+    };
+    return {interpolate(from.left, to.left), interpolate(from.top, to.top),
+            interpolate(from.right, to.right), interpolate(from.bottom, to.bottom)};
+}
+
+double smooth_step(double progress) noexcept {
+    return progress * progress * (3 - 2 * progress);
+}
+
+void enable_toolbar_tooltips(HWND owner, bool enabled) noexcept {
+    if (const auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty))) {
+        if (!enabled) SendMessageW(tooltip, TTM_POP, 0, 0);
+        SendMessageW(tooltip, TTM_ACTIVATE, enabled, 0);
+    }
+}
+}
+
+void ToolbarLayout::place(RECT area, std::initializer_list<Group> groups, LONG rowLeft,
+                          LONG rowRight, bool bottomDocked, unsigned groupsPerRow) noexcept {
+    if (!ui_) return;
+    const auto oldArea = occupied_area();
+    const bool wasAnimating = timer_ != 0;
+    stop_animation();
+    if (wasAnimating && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
+    area_ = area;
+    rowLeft_ = rowLeft;
+    rowRight_ = rowRight;
+    bottomDocked_ = bottomDocked;
+    groupsPerRow_ = std::min(groupsPerRow,capacity);
+    count_ = IsRectEmpty(&area_) ? 0 : static_cast<unsigned>(std::min<std::size_t>(groups.size(), capacity));
+    if (!count_) {
+        rows_ = 1;
+        if (dragging_ >= 0) {
+            layout_ = previous_;
+            dragging_ = -1;
+            if (GetCapture() == owner_) ReleaseCapture();
+            enable_toolbar_tooltips(owner_, true);
+        }
+        if (!IsRectEmpty(&oldArea)) InvalidateRect(owner_, &oldArea, TRUE);
+        return;
+    }
+    InflateRect(&area_, 0, ui_->px(groupPadding));
+    if (std::any_of(layout_.order,layout_.order+count_,[&](auto index) { return index>=count_; })) {
+        DWORD order[capacity]{};
+        const auto end=std::end(layout_.order);
+        const auto activeEnd=std::copy_if(std::begin(layout_.order),end,order,
+            [&](auto index) { return index<count_; });
+        std::copy_if(std::begin(layout_.order),end,activeEnd,[&](auto index) { return index>=count_; });
+        std::copy_n(order,capacity,layout_.order);
+    }
+    for (unsigned i = 0; i < count_; ++i) {
+        const auto group = groups.begin()[i];
+        auto& controls = controls_[i];
+        controls.count = static_cast<unsigned>(std::min<std::size_t>(group.size(), capacity));
+        for (unsigned j = 0; j < controls.count; ++j) {
+            const auto button = group.begin()[j];
+            if (button.window && button.window != controls.buttons[j].window) {
+                const auto style = GetWindowLongPtrW(button.window, GWL_STYLE);
+                SetWindowLongPtrW(button.window, GWL_STYLE, style | WS_CLIPSIBLINGS);
+            }
+            controls.buttons[j] = button;
+        }
+    }
+    calculate_targets();
+    std::copy_n(targets_, count_, positions_);
+    place_buttons(false, oldArea);
+}
+
+int ToolbarLayout::group_overhead(const Context& ui, int visibleItems) noexcept {
+    return ui.px(groupGrip) + ui.px(groupPadding) + std::max(0, visibleItems - 1) * ui.px(buttonGap);
+}
+
+int ToolbarLayout::group_width(unsigned index) const noexcept {
+    const auto& group=controls_[index];
+    int result=0,visible=0;
+    for(unsigned i=0;i<group.count;++i) {
+        if(group.buttons[i].width<=0) continue;
+        result+=ui_->px(group.buttons[i].width);
+        ++visible;
+    }
+    return result + group_overhead(*ui_, visible);
+}
+
+LONG ToolbarLayout::group_x(unsigned index,int offset) const noexcept {
+    const auto& area=positions_[index];
+    return area.left + ((groupsPerRow_ || timer_)
+        ? MulDiv(offset, area.right - area.left, group_width(index)) : offset);
+}
+
+void ToolbarLayout::calculate_targets() noexcept {
+    std::fill_n(targets_,count_,RECT{});
+    if(groupsPerRow_) {
+        rows_=std::max(1u,(count_+groupsPerRow_-1)/groupsPerRow_);
+        for(unsigned row=0;row<rows_;++row) {
+            const unsigned begin=row*groupsPerRow_,end=std::min(count_,begin+groupsPerRow_);
+            const LONG left=row?rowLeft_:area_.left, right=row?rowRight_:area_.right;
+            const int gap=std::min(ui_->px(groupGap),int(std::max(0L,right-left))/int(groupsPerRow_));
+            int preferred=0;
+            for(unsigned i=begin;i<end;++i) preferred+=group_width(layout_.order[i]);
+            const int room=std::max(0,int(right-left)-gap*std::max(0,int(end-begin)-1));
+            const int fit=std::min(preferred,room);
+            const int dy=ui_->px(int(row)*(metrics::toolbarRow)-
+                (bottomDocked_?int(rows_-1)*metrics::toolbarRow:0));
+            int offset=0;
+            for(unsigned i=begin;i<end;++i) {
+                const auto index=layout_.order[i];
+                const LONG x=left+MulDiv(offset,fit,preferred)+LONG(i-begin)*gap;
+                offset+=group_width(index);
+                targets_[index]={x,area_.top+dy,left+MulDiv(offset,fit,preferred)+LONG(i-begin)*gap,area_.bottom+dy};
+            }
+        }
+        return;
+    }
+    LONG x = area_.left;
+    if (count_ == 1) {
+        const LONG free = std::max(0L, area_.right - area_.left - group_width(0));
+        x += MulDiv(free, layout_.position, 1000);
+    }
+    rows_ = 1;
+    LONG limit = area_.right;
+    for (unsigned i = 0; i < count_; ++i) {
+        const auto index = layout_.order[i];
+        if (!controls_[index].count) continue;
+        const auto extent = group_width(index);
+        if (rowRight_ > rowLeft_ && x+extent>limit && (rows_==1||x!=rowLeft_)) {
+            ++rows_;
+            x = rowLeft_;
+            limit = rowRight_;
+        }
+        const LONG offset = ui_->px(static_cast<int>(rows_ - 1) * metrics::toolbarRow);
+        targets_[index] = {x, area_.top + offset, x + extent, area_.bottom + offset};
+        x += extent + ui_->px(groupGap);
+    }
+    if (bottomDocked_ && rows_ > 1) {
+        const int shift = ui_->px(static_cast<int>(rows_ - 1) * metrics::toolbarRow);
+        for (unsigned i = 0; i < count_; ++i)
+            if (!IsRectEmpty(&targets_[i])) OffsetRect(&targets_[i], 0, -shift);
+    }
+}
+
+void ToolbarLayout::place_buttons(bool immediate, RECT previousArea) const noexcept {
+    constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+    const int grip = ui_->px(groupGrip), padding = ui_->px(groupPadding), gap = ui_->px(buttonGap);
+    auto batch = BeginDeferWindowPos(static_cast<int>(count_ * capacity));
+    const auto move = [&](bool defer) {
+        for (unsigned i = 0; i < count_; ++i) {
+            const auto& area = positions_[i];
+            if (area.top >= area.bottom) continue;
+            const auto& controls = controls_[i];
+            int x=grip;
+            for (unsigned j = 0; j < controls.count; ++j) {
+                const auto button = controls.buttons[j];
+                if (button.width <= 0) continue;
+                const int width = ui_->px(button.width), height = area.bottom - area.top - 2 * padding;
+                if (button.window) {
+                    const int left = ui_->px(button.inset.left), top = ui_->px(button.inset.top);
+                    const auto from=group_x(i,x+left);
+                    const auto to=group_x(i,x+width-ui_->px(button.inset.right));
+                    const int innerWidth=std::max(0L,to-from);
+                    const int innerHeight = std::max(0, height - top - ui_->px(button.inset.bottom));
+                    if (defer) {
+                        batch = DeferWindowPos(batch, button.window, nullptr, from, area.top + padding + top,
+                                               innerWidth, innerHeight, flags);
+                        if (!batch) return false;
+                    } else SetWindowPos(button.window, nullptr, from, area.top + padding + top,
+                                        innerWidth, innerHeight, flags);
+                }
+                x += width + gap;
+            }
+        }
+        return true;
+    };
+    if (!batch || !move(true) || !EndDeferWindowPos(batch)) move(false);
+    redraw(immediate, previousArea);
+}
+
+RECT ToolbarLayout::occupied_area() const noexcept {
+    RECT dirty{};
+    for (unsigned i = 0; i < count_; ++i) {
+        UnionRect(&dirty, &dirty, &positions_[i]);
+        UnionRect(&dirty, &dirty, &targets_[i]);
+    }
+    return dirty;
+}
+
+void ToolbarLayout::redraw(bool immediate, RECT previousArea) const noexcept {
+    auto dirty = occupied_area();
+    UnionRect(&dirty, &dirty, &previousArea);
+    if (IsRectEmpty(&dirty)) return;
+    RedrawWindow(owner_, &dirty, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN |
+                                          (immediate ? RDW_UPDATENOW : 0));
+}
+
+void ToolbarLayout::stop_animation() noexcept {
+    if (timer_) {
+        KillTimer(owner_, timer_);
+        timer_ = 0;
+    }
+}
+
+void ToolbarLayout::start_animation(unsigned movingGroup) noexcept {
+    const auto previousRows = rows_;
+    const auto oldArea = occupied_area();
+    calculate_targets();
+    if (rows_ != previousRows) {
+        stop_animation();
+        std::copy_n(targets_, count_, positions_);
+        SendMessageW(owner_, toolbar_rows_changed, 0, 0);
+        place_buttons(true, oldArea);
+        return;
+    }
+    if (std::equal(positions_, positions_ + count_, targets_,
+                   [](const RECT& current, const RECT& target) { return EqualRect(&current, &target) != FALSE; })) {
+        stop_animation();
+        return;
+    }
+    if (animate_ && !timer_)
+        timer_ = SetTimer(owner_, reinterpret_cast<UINT_PTR>(this), USER_TIMER_MINIMUM, nullptr);
+    if (!animate_ || !timer_) {
+        stop_animation();
+        std::copy_n(targets_, count_, positions_);
+        place_buttons(true, oldArea);
+        return;
+    }
+    std::copy_n(positions_, count_, origin_);
+    if (count_ > 1) plan_animation(movingGroup);
+    started_ = GetTickCount64();
+}
+
+void ToolbarLayout::plan_animation(unsigned movingGroup) noexcept {
+    // Only groups that cross another group or change rows need to fit into a gap.
+    // Groups that keep their relative order can slide at full width.
+    bool collapse[capacity]{};
+    for (unsigned i = 0; i < count_; ++i)
+        collapse[i] = i == movingGroup || origin_[i].top != targets_[i].top;
+    const auto center = [](const RECT& area) { return std::midpoint(area.left, area.right); };
+    for (unsigned i = 0; i < count_; ++i) {
+        if (collapse[i] || origin_[i].top == origin_[i].bottom) continue;
+        for (unsigned j = 0; j < i; ++j) {
+            if (collapse[j] || origin_[j].top != origin_[i].top) continue;
+            if ((center(origin_[i]) < center(origin_[j])) != (center(targets_[i]) < center(targets_[j]))) {
+                collapse[i] = true;
+                break;
+            }
+        }
+    }
+    for (unsigned i = 0; i < count_; ++i)
+        if (!collapse[i])
+            departure_[i] = arrival_[i] = interpolate_rect(origin_[i], targets_[i], 0.5);
+
+    // The exchanging groups pass through zero width between the two phases.
+    // Both endpoints of each phase keep the same order within each row.
+    const auto gap = [&](unsigned index, const RECT* layout) {
+        const auto area = layout[index];
+        const auto x = center(area);
+        LONG first = rowLeft_ < area_.left ? rowLeft_ : area_.left;
+        LONG last = std::max(rowRight_, area_.right);
+        for (unsigned i = 0; i < count_; ++i) {
+            if (collapse[i] || layout[i].top != area.top || layout[i].top == layout[i].bottom) continue;
+            if (layout[i].right <= area.left) first = std::max(first, departure_[i].right);
+            else if (layout[i].left >= area.right) last = std::min(last, departure_[i].left);
+        }
+        const auto edge = std::clamp(x, first, std::max(first, last));
+        return RECT{edge, area.top, edge, area.bottom};
+    };
+    for (unsigned i = 0; i < count_; ++i) {
+        if (!collapse[i]) continue;
+        departure_[i] = gap(i, origin_);
+        arrival_[i] = gap(i, targets_);
+    }
+}
+
+void ToolbarLayout::animate_frame() noexcept {
+    const auto oldArea = occupied_area();
+    const auto elapsed = GetTickCount64() - started_;
+    const auto duration = count_ > 1 ? reorderDuration : slideDuration;
+    if (elapsed >= duration) {
+        stop_animation();
+        std::copy_n(targets_, count_, positions_);
+    } else if (count_ == 1) {
+        const double remaining = 1 - static_cast<double>(elapsed) / duration;
+        positions_[0] = interpolate_rect(origin_[0], targets_[0], 1 - remaining * remaining * remaining);
+    } else {
+        const double progress = static_cast<double>(elapsed) / duration;
+        const bool departing = progress < 0.5;
+        const double phase = smooth_step(departing ? progress * 2 : (progress - 0.5) * 2);
+        for (unsigned i = 0; i < count_; ++i) {
+            positions_[i] = departing ? interpolate_rect(origin_[i], departure_[i], phase)
+                                      : interpolate_rect(arrival_[i], targets_[i], phase);
+        }
+    }
+    place_buttons(true, oldArea);
+    if (!timer_ && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
+}
+
+RECT ToolbarLayout::group(unsigned index) const noexcept {
+    if (!ui_ || index >= count_ || IsRectEmpty(&area_)) return {};
+    return positions_[index];
+}
+
+RECT ToolbarLayout::item(unsigned groupIndex, unsigned itemIndex) const noexcept {
+    const auto area = group(groupIndex);
+    if (IsRectEmpty(&area) || itemIndex >= controls_[groupIndex].count) return {};
+    int x=ui_->px(groupGrip);
+    const auto& buttons = controls_[groupIndex].buttons;
+    for (unsigned i = 0; i < itemIndex; ++i)
+        if (buttons[i].width > 0) x += ui_->px(buttons[i].width) + ui_->px(buttonGap);
+    if (buttons[itemIndex].width <= 0) return {};
+    const auto pad = ui_->px(groupPadding);
+    return {group_x(groupIndex,x),area.top+pad,group_x(groupIndex,x+ui_->px(buttons[itemIndex].width)),area.bottom-pad};
+}
+
+int ToolbarLayout::hit(POINT point) const noexcept {
+    for (unsigned i = 0; i < count_; ++i) {
+        auto grip = positions_[i];
+        if (IsRectEmpty(&grip)) continue;
+        grip.right=group_x(i,ui_->px(groupGrip));
+        if (PtInRect(&grip, point)) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void ToolbarLayout::paint(HDC dc) const noexcept {
+    if (!ui_ || IsRectEmpty(&area_)) return;
+    constexpr int rows = 6, spacing = 4;
+    const int dot = ui_->px(2);
+    const int height = ui_->px((rows - 1) * spacing) + dot;
+    for (unsigned i = 0; i < count_; ++i) {
+        const auto& area = positions_[i];
+        if (IsRectEmpty(&area)) continue;
+        const LONG x=group_x(i,ui_->px(3));
+        const LONG rightColumn=group_x(i,ui_->px(3)+ui_->px(spacing));
+        const LONG y = area.top + (area.bottom - area.top - height) / 2;
+        const auto color = static_cast<int>(i) == dragging_ ? ui_->colors().focus : ui_->colors().border;
+        frame(dc, area, static_cast<int>(i) == dragging_ ? color : ui_->colors().line, ui_->px(1));
+        if (x + dot > rightColumn || rightColumn + dot > group_x(i, ui_->px(groupGrip))) continue;
+        for (int row = 0; row < rows; ++row) {
+            const LONG top = y + ui_->px(row * spacing);
+            fill(dc, {x, top, x + dot, top + dot}, color);
+            fill(dc, {rightColumn, top, rightColumn + dot, top + dot}, color);
+        }
+    }
+}
+
+void ToolbarLayout::move(POINT point) noexcept {
+    if (point.x == lastPointer_.x && point.y == lastPointer_.y) return;
+    lastPointer_ = point;
+    const auto x = point.x;
+    if (count_ == 1) {
+        const auto& group = positions_[0];
+        const LONG free = area_.right - area_.left - (group.right - group.left);
+        if (free <= 0) return;
+        const auto position = static_cast<DWORD>(MulDiv(std::clamp(x - grabOffset_ - area_.left, 0L, free), 1000, free));
+        if (position == layout_.position) return;
+        layout_.position = position;
+    } else {
+        auto* const begin = layout_.order;
+        auto* const end = begin + count_;
+        auto* const current = std::find(begin, end, static_cast<DWORD>(dragging_));
+        if (current == end) return;
+        auto* target = current;
+        for (auto* candidate = begin; candidate != end; ++candidate) {
+            const auto& slot = targets_[*candidate];
+            if (candidate == current || IsRectEmpty(&slot)) continue;
+            const bool before = point.y < slot.top ||
+                (point.y < slot.bottom && x < (slot.left + slot.right) / 2);
+            if (candidate < current && before) { target = candidate; break; }
+            if (candidate > current && !before) target = candidate;
+        }
+        if (target == current) return;
+        if (target < current) std::rotate(target, current, current + 1);
+        else std::rotate(current, current + 1, target + 1);
+    }
+    start_animation(static_cast<unsigned>(dragging_));
+}
+
+void ToolbarLayout::finish(bool save) noexcept {
+    if (dragging_ < 0) return;
+    const auto movingGroup = static_cast<unsigned>(dragging_);
+    dragging_ = -1;
+    if (GetCapture() == owner_) ReleaseCapture();
+    if (save) {
+        if (layout_.position != previous_.position || !std::equal(std::begin(layout_.order),
+                std::end(layout_.order), std::begin(previous_.order))) {
+            if (file_) {
+                const auto file = CreateFileW(file_, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    DWORD bytes = 0;
+                    WriteFile(file, &layout_, sizeof(layout_), &bytes, nullptr);
+                    CloseHandle(file);
+                }
+            } else {
+                write_setting_data(key_, L"ToolbarLayout", &layout_, sizeof(layout_));
+            }
+        }
+    } else {
+        layout_ = previous_;
+        start_animation(movingGroup);
+    }
+    redraw(true);
+    if (!timer_) enable_toolbar_tooltips(owner_, true);
+}
+
+LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) noexcept {
+    auto& bar = *reinterpret_cast<ToolbarLayout*>(ref);
+    switch (msg) {
+    case WM_SETCURSOR: {
+        POINT point{};
+        if (bar.dragging_ >= 0 || (LOWORD(lp) == HTCLIENT && GetCursorPos(&point) &&
+                ScreenToClient(hwnd, &point) && bar.hit(point) >= 0)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (const int index = bar.hit(point); index >= 0) {
+            bar.previous_ = bar.layout_;
+            bar.dragging_ = index;
+            bar.grabOffset_ = point.x - bar.positions_[index].left;
+            bar.lastPointer_ = point;
+            enable_toolbar_tooltips(hwnd, false);
+            for (unsigned i = 0; i < bar.count_; ++i)
+                for (unsigned j = 0; j < bar.controls_[i].count; ++j)
+                    RemovePropW(bar.controls_[i].buttons[j].window, toolHotProperty);
+            BOOL animate = TRUE;
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+            bar.animate_ = animate != FALSE;
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            bar.redraw(true);
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE:
+        if (bar.dragging_ >= 0) { bar.move({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); return 0; }
+        break;
+    case WM_LBUTTONUP:
+        if (bar.dragging_ >= 0) { bar.move({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); bar.finish(true); return 0; }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && bar.dragging_ >= 0) { bar.finish(false); return 0; }
+        break;
+    case WM_CAPTURECHANGED: case WM_CANCELMODE: bar.finish(false); break;
+    case WM_TIMER:
+        if (bar.timer_ && wp == bar.timer_) { bar.animate_frame(); return 0; }
+        break;
+    case WM_NCDESTROY:
+        bar.stop_animation();
+        RemoveWindowSubclass(hwnd, procedure, id);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon,bool outline) noexcept {
+    if (IsRectEmpty(&area)) return;
+    const auto& c = ui.colors();
+    fill(dc,area,outline?c.surface:toolbar_field_background(ui,focused));
+    if(outline) frame(dc,area,focused?c.focus:c.border,ui.px(focused?2:1));
+    if (searchIcon && area.right - area.left >= ui.px(space::sm) + ui.px(metrics::commandIcon))
+        ui.search_icon(dc, {area.left + ui.px(space::sm),
+            (area.top + area.bottom - ui.px(metrics::commandIcon)) / 2}, c.muted);
+}
+
+RECT toolbar_field_resize_grip(const Context& ui, RECT field) noexcept {
+    const int size = ui.px(metrics::toolbarFieldResizeGrip);
+    if (field.right - field.left < size || field.bottom - field.top < size) return {};
+    return {field.right - size, field.bottom - size, field.right, field.bottom};
+}
+
+void paint_toolbar_field_resize_grip(HDC dc, RECT grip, const Context& ui) noexcept {
+    if (IsRectEmpty(&grip)) return;
+    InflateRect(&grip, -ui.px(2), -ui.px(2));
+    const POINT points[]{{grip.right, grip.top}, {grip.right, grip.bottom}, {grip.left, grip.bottom}};
+    const auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    const auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    const auto oldColor = SetDCBrushColor(dc, ui.colors().positive);
+    Polygon(dc, points, ARRAYSIZE(points));
+    SetDCBrushColor(dc, oldColor);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+}
+
+bool HorizontalDrag::begin(HWND owner, int x) noexcept {
+    if (!owner || owner_) return false;
+    SetCapture(owner);
+    if (GetCapture() != owner) return false;
+    owner_ = owner;
+    x_ = x;
+    return true;
+}
+
+void HorizontalDrag::end() noexcept {
+    const auto owner = owner_;
+    owner_ = nullptr;
+    if (owner && GetCapture() == owner) ReleaseCapture();
+}
+
+void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active) noexcept {
+    if (IsRectEmpty(&area)) return;
+    const auto& colors = ui.colors();
+    fill(dc, area, colors.canvas);
+    const int width = std::max(1, ui.px(active ? 2 : 1));
+    const LONG x = area.left + (area.right - area.left - width) / 2;
+    fill(dc, {x,area.top,x+width,area.bottom}, active ? colors.focus : colors.line);
+    const int span = ui.px(12);
+    const LONG y = (area.top + area.bottom - span) / 2;
+    fill(dc, {x,y,x+width,y+span}, active ? colors.focus : colors.muted);
+}
+
+HIMAGELIST make_tool_images(HWND owner, const Context& ui, std::span<const ToolIcon> icons, int height,
+                            bool selectedImages) noexcept {
+    if (icons.empty()) return nullptr;
+    const auto iconSize = ui.px(metrics::commandIcon);
+    const auto width = iconSize + ui.px(space::xs);
+    const auto pixels = std::max(iconSize, ui.px(height));
+    const auto count = icons.size() * (selectedImages ? 2 : 1);
+    const auto images = ImageList_Create(width, pixels, ILC_COLOR32, static_cast<int>(count), 0);
+    if (!images) return nullptr;
+    ImageList_SetBkColor(images, CLR_NONE);
+    const auto screen = GetDC(owner);
+    const auto dc = screen ? CreateCompatibleDC(screen) : nullptr;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -pixels;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits{};
+    const auto bitmap = dc ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (screen) ReleaseDC(owner, screen);
+    bool ok = bitmap != nullptr;
+    if (bitmap) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto icon = icons[i % icons.size()];
+            const auto color = i >= icons.size() ? GetSysColor(COLOR_HIGHLIGHTTEXT) : ui.colors().text;
+            const auto old = SelectObject(dc, bitmap);
+            fill(dc, {0,0,width,pixels}, RGB(0,0,0));
+            draw_tool_icon(dc, ui, icon, {(width-iconSize)/2,(pixels-iconSize)/2}, RGB(255,255,255));
+            GdiFlush();
+            SelectObject(dc, old);
+            // ImageList_Add premultiplies 32-bit input. Keep the edge color at full intensity here.
+            const DWORD rgb = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
+            for (auto& pixel : std::span(static_cast<DWORD*>(bits), static_cast<size_t>(width) * pixels)) {
+                const DWORD alpha = pixel & 0xff;
+                pixel = alpha ? (alpha << 24) | rgb : 0;
+            }
+            if (ImageList_Add(images, bitmap, nullptr) < 0) { ok = false; break; }
+        }
+        DeleteObject(bitmap);
+    }
+    if (dc) DeleteDC(dc);
+    if (ok) return images;
+    ImageList_Destroy(images);
+    return nullptr;
+}
+
+HBRUSH toolbar_edit_colors(const Context& ui,HDC dc,HWND edit) noexcept {
+    const auto& c=ui.colors();
+    const bool enabled=IsWindowEnabled(edit)!=FALSE;
+    const bool focused=enabled&&GetFocus()==edit;
+    const auto background=toolbar_field_background(ui,focused);
+    SetTextColor(dc,toolbar_field_text(ui,enabled,focused,c.text));
+    SetBkColor(dc,background);
+    SetDCBrushColor(dc,background);
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+}
+
+bool style_scrollbars(const Context& ui, HWND control) noexcept {
+    return attach_scrollbars(ui, control, false);
+}
+
+namespace {
+LRESULT CALLBACK vertical_scrollbar_proc(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                        UINT_PTR id, DWORD_PTR ref) noexcept {
+    const auto& context = *reinterpret_cast<const Context*>(ref);
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, vertical_scrollbar_proc, id);
+    } else if (!context.high_contrast()) {
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_PAINT || message == WM_PRINTCLIENT) {
+            SCROLLBARINFO info{};
+            if (scrollbar_info(window, OBJID_CLIENT, info)) {
+                PAINTSTRUCT paint{};
+                const auto dc = message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wp);
+                RECT bar{};
+                GetClientRect(window, &bar);
+                POINT pointer{-1, -1};
+                if (GetCursorPos(&pointer)) ScreenToClient(window, &pointer);
+                paint_scrollbar(dc, context, info, bar, pointer, true, GetCapture() == window);
+                if (message == WM_PAINT) EndPaint(window, &paint);
+                return 0;
+            }
+        }
+        if (message == WM_MOUSEMOVE) {
+            TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, window, 0};
+            TrackMouseEvent(&leave);
+            InvalidateRect(window, nullptr, FALSE);
+        } else if (message == WM_MOUSELEAVE || message == WM_CAPTURECHANGED) {
+            InvalidateRect(window, nullptr, FALSE);
+        }
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
+}
+
+bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept {
+    if (!control || !SetWindowSubclass(control, vertical_scrollbar_proc, subclassId,
+                                       reinterpret_cast<DWORD_PTR>(&ui))) return false;
+    InvalidateRect(control, nullptr, FALSE);
+    return true;
+}
+
+LRESULT CALLBACK DialogAppearance::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
+                                                UINT_PTR id, DWORD_PTR ref) noexcept {
+    auto& dialog = *reinterpret_cast<DialogAppearance*>(ref);
+    switch (message) {
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, procedure, id);
+        break;
+    case WM_DPICHANGED: {
+        const auto result=DefSubclassProc(hwnd,message,wp,lp);
+        dialog.apply(hwnd,LOWORD(wp));
+        return result;
+    }
+    case WM_NOTIFY: {
+        const auto* notice=reinterpret_cast<const NMHDR*>(lp);
+        if(notice && notice->code==NM_CUSTOMDRAW && !dialog.core.high_contrast()) {
+            wchar_t name[32]{};
+            GetClassNameW(notice->hwndFrom,name,int(std::size(name)));
+            if(lstrcmpiW(name,TRACKBAR_CLASSW)==0)
+                return paint_dialog_slider(dialog.core,*reinterpret_cast<const NMCUSTOMDRAW*>(notice));
+        }
+        break;
+    }
+    case WM_CTLCOLORDLG: case WM_CTLCOLORBTN: case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: {
+        const auto dc = reinterpret_cast<HDC>(wp);
+        const auto child = reinterpret_cast<HWND>(lp);
+        const auto& c = dialog.core.colors();
+        const bool error = dialog.errorControl_ && GetDlgCtrlID(child) == dialog.errorControl_;
+        SetTextColor(dc, error ? c.error : IsWindowEnabled(child) ? c.text : c.disabledText);
+        SetBkColor(dc, c.surface);
+        return reinterpret_cast<LRESULT>(dialog.core.surface_brush());
+    }
+    case WM_COMMAND:
+        if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_DROPDOWN || HIWORD(wp) == CBN_CLOSEUP) {
+            const auto combo = reinterpret_cast<HWND>(lp);
+            DWORD_PTR data{};
+            if (combo && GetWindowSubclass(combo, dialog_control_proc, 2, &data)) InvalidateRect(combo, nullptr, FALSE);
+        }
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wp, lp);
+}
+
+void DialogAppearance::apply(HWND hwnd, UINT dpi) noexcept {
+    if (!core.update_resources(dpi, theme)) return;
+    SetWindowSubclass(hwnd, procedure, subclassId, reinterpret_cast<DWORD_PTR>(this));
+    core.apply_window_theme(hwnd);
+    EnumChildWindows(hwnd, theme_dialog_child, reinterpret_cast<LPARAM>(&core));
+    core.release_previous_fonts();
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+bool style_list(const Context& ui, HWND control) noexcept {
+    const HWND header = ListView_GetHeader(control);
+    if (header && !SetWindowSubclass(header, header_proc, subclassId, reinterpret_cast<DWORD_PTR>(&ui)))
+        return false;
+    ui.set_font(control);
+    const auto& c = ui.colors();
+    ListView_SetBkColor(control, c.surface);
+    ListView_SetTextBkColor(control, c.surface);
+    ListView_SetTextColor(control, c.text);
+    if (header) {
+        ui.set_font(header, Type::strong);
+        InvalidateRect(header, nullptr, TRUE);
+    }
+    if (!attach_scrollbars(ui, control, true)) return false;
+    const auto parent = GetParent(control);
+    return parent && SetWindowSubclass(parent, report_selection_proc, subclassId, 0);
+}
+
+bool report_column_resize(const Context& ui, HWND list, const NMHDR& notice,
+                          int* widths, size_t count) noexcept {
+    if (notice.code != HDN_ENDTRACKW || notice.hwndFrom != ListView_GetHeader(list)) return false;
+    const auto& column = reinterpret_cast<const NMHEADERW&>(notice);
+    if (column.iItem < 0 || static_cast<size_t>(column.iItem) >= count ||
+        !column.pitem || !(column.pitem->mask & HDI_WIDTH)) return false;
+    auto& width = widths[column.iItem];
+    const auto resized = std::clamp(ui.dip(column.pitem->cxy), 24, 10000);
+    if (resized == width) return false;
+    width = resized;
+    return true;
+}
+
+void insert_report_group(HWND list, int id, const wchar_t* title, bool collapsed) noexcept {
+    LVGROUP group{};
+    group.cbSize = sizeof group;
+    group.mask = LVGF_GROUPID | LVGF_HEADER | LVGF_STATE;
+    group.iGroupId = id;
+    group.pszHeader = const_cast<LPWSTR>(title);
+    group.stateMask = LVGS_COLLAPSIBLE | LVGS_COLLAPSED;
+    group.state = LVGS_COLLAPSIBLE | (collapsed ? LVGS_COLLAPSED : 0);
+    DWORD_PTR data = 0;
+    if (GetWindowSubclass(list, list_proc, subclassId, &data)) {
+        reinterpret_cast<ListStyle*>(data)->sizeGroupHeaders = true;
+        group.mask |= LVGF_TITLEIMAGE;
+        group.iTitleImage = 0;
+    }
+    ListView_InsertGroup(list, -1, &group);
+}
+
+LRESULT draw_report_groups(const Context& ui, const NMLVCUSTOMDRAW& draw) noexcept {
+    if (ui.high_contrast()) return CDRF_DODEFAULT;
+    const auto& item = draw.nmcd;
+    if (item.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYPOSTPAINT;
+    if (item.dwDrawStage != CDDS_POSTPAINT) return CDRF_DODEFAULT;
+
+    const HWND list = item.hdr.hwndFrom;
+    const auto viewport = report_group_viewport(list);
+    const auto saved = SaveDC(item.hdc);
+    if (!saved) return CDRF_DODEFAULT;
+    IntersectClipRect(item.hdc, viewport.left, viewport.top, viewport.right, viewport.bottom);
+    const auto& colors = ui.colors();
+    const int count = static_cast<int>(ListView_GetGroupCount(list));
+    for (int index = 0; index < count; ++index) {
+        wchar_t title[256]{};
+        LVGROUP group{};
+        group.cbSize = sizeof group;
+        group.mask = LVGF_GROUPID | LVGF_HEADER | LVGF_STATE;
+        group.stateMask = LVGS_COLLAPSIBLE | LVGS_COLLAPSED | LVGS_FOCUSED;
+        group.pszHeader = title;
+        group.cchHeader = static_cast<int>(std::size(title));
+        RECT area{};
+        if (!ListView_GetGroupInfoByIndex(list, index, &group) ||
+            !report_group_header(list, group.iGroupId, viewport, area) || !RectVisible(item.hdc, &area)) continue;
+        fill(item.hdc, area, colors.hover);
+        fill(item.hdc, {area.left, area.bottom - ui.px(1), area.right, area.bottom}, colors.line);
+        if ((group.state & LVGS_FOCUSED) && GetFocus() == list && !(SendMessageW(list, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+            frame(item.hdc, area, colors.focus, ui.px(1));
+        area.left += ui.px(space::sm);
+        if (group.state & LVGS_COLLAPSIBLE) {
+            const LONG x = area.left + ui.px(space::xs);
+            const LONG y = (area.top + area.bottom) / 2;
+            const LONG a = ui.px(space::xs);
+            const LONG b = ui.px(2);
+            const bool collapsed = (group.state & LVGS_COLLAPSED) != 0;
+            const POINT arrow[]{{x - a, y - (collapsed ? a : b)},
+                                {x + (collapsed ? b : 0), y + (collapsed ? 0 : b)},
+                                {x + (collapsed ? -a : a), y + (collapsed ? a : -b)}};
+            const auto pen = CreatePen(PS_SOLID, std::max(1, ui.px(1)), colors.text);
+            if (pen) {
+                const auto old = SelectObject(item.hdc, pen);
+                Polyline(item.hdc, arrow, static_cast<int>(std::size(arrow)));
+                SelectObject(item.hdc, old);
+                DeleteObject(pen);
+            }
+            area.left += ui.px(space::lg);
+        }
+        area.right -= ui.px(space::sm);
+        ui.text(item.hdc, area, title, Type::strong, colors.text);
+    }
+    RestoreDC(item.hdc, saved);
+    return CDRF_DODEFAULT;
+}
+
+bool ReportSort::click(HWND list, const NMHDR& notification) noexcept {
+    if (notification.hwndFrom != list || notification.code != LVN_COLUMNCLICK) return false;
+    const int next = reinterpret_cast<const NMLISTVIEW&>(notification).iSubItem;
+    const auto header = ListView_GetHeader(list);
+    if (next < 0 || next >= Header_GetItemCount(header)) return false;
+    ascending = next != column || !ascending;
+    column = next;
+    show(list);
+    return true;
+}
+
+LRESULT emphasize_report_row(const Context& ui, NMLVCUSTOMDRAW& draw) noexcept {
+    const auto stage = draw.nmcd.dwDrawStage;
+    if (stage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+    if (stage != (CDDS_ITEMPREPAINT | CDDS_SUBITEM) ||
+        (ListView_GetItemState(draw.nmcd.hdr.hwndFrom, static_cast<int>(draw.nmcd.dwItemSpec), LVIS_SELECTED) & LVIS_SELECTED))
+        return CDRF_DODEFAULT;
+    const auto& c = ui.colors();
+    const auto tint = [](unsigned surface, unsigned accent) { return (surface * 3 + accent) / 4; };
+    draw.clrTextBk = ui.high_contrast() ? GetSysColor(COLOR_INFOBK) :
+        RGB(tint(GetRValue(c.surface), GetRValue(c.error)), tint(GetGValue(c.surface), GetGValue(c.error)),
+            tint(GetBValue(c.surface), GetBValue(c.error)));
+    draw.clrText = ui.high_contrast() ? GetSysColor(COLOR_INFOTEXT) : c.text;
+    return CDRF_DODEFAULT;
+}
+
+void ReportSort::show(HWND list) const noexcept {
+    const auto header = ListView_GetHeader(list);
+    const int count = Header_GetItemCount(header);
+    for (int index = 0; index < count; ++index) {
+        HDITEMW item{};
+        item.mask = HDI_FORMAT;
+        if (!Header_GetItem(header, index, &item)) continue;
+        const int marker = index == column ? (ascending ? HDF_SORTUP : HDF_SORTDOWN) : 0;
+        const int format = (item.fmt & ~(HDF_SORTUP | HDF_SORTDOWN)) | marker;
+        if (item.fmt == format) continue;
+        item.fmt = format;
+        Header_SetItem(header, index, &item);
+    }
+}
+
+void set_tool_button_enabled(HWND control, bool enabled) noexcept {
+    if ((IsWindowEnabled(control) != FALSE) != enabled) EnableWindow(control, enabled);
+}
+
+namespace {
+constexpr UINT_PTR compactTreeId = 83;
+
+int tree_shift(HWND tree, HTREEITEM item, int indentPercent) noexcept {
+    int depth = 0;
+    for (; item && (item = TreeView_GetParent(tree,item)); ++depth) {}
+    return MulDiv(depth * TreeView_GetIndent(tree),100 - indentPercent,100);
+}
+
+int tree_shift_at(HWND tree, int y, int percent) noexcept {
+    TVHITTESTINFO row{{0,y}};
+    return tree_shift(tree,TreeView_HitTest(tree,&row),percent);
+}
+
+int compact_tree_x(HWND tree,int x,int y,int percent) noexcept {
+    RECT client{};
+    GetClientRect(tree,&client);
+    if (x < client.left || x >= client.right) return x;
+    return std::min<int>(client.right - 1,x + tree_shift_at(tree,y,percent));
+}
+
+LRESULT CALLBACK compact_tree_proc(HWND tree,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref) noexcept {
+    const auto percent = static_cast<int>(ref);
+    switch (message) {
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        TVHITTESTINFO hit{{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}};
+        const auto node = hit_test_tree(tree,hit);
+        SetFocus(tree);
+        if (!node) return 0;
+        if (hit.flags & TVHT_ONITEMBUTTON) {
+            if (message == WM_LBUTTONDOWN) TreeView_Expand(tree,node,TVE_TOGGLE);
+        } else if (message == WM_LBUTTONDOWN) TreeView_SelectItem(tree,node);
+        else {
+            NMHDR click{tree,static_cast<UINT_PTR>(GetDlgCtrlID(tree)),NM_DBLCLK};
+            if (!SendMessageW(GetParent(tree),WM_NOTIFY,click.idFrom,reinterpret_cast<LPARAM>(&click)))
+                TreeView_Expand(tree,node,TVE_TOGGLE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: return 0;
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: SetFocus(tree); return 0;
+    case WM_RBUTTONUP: {
+        POINT screen{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        ClientToScreen(tree,&screen);
+        return SendMessageW(GetParent(tree),WM_CONTEXTMENU,reinterpret_cast<WPARAM>(tree),MAKELPARAM(screen.x,screen.y));
+    }
+    case WM_MOUSEMOVE:
+        lp = MAKELPARAM(compact_tree_x(tree,GET_X_LPARAM(lp),GET_Y_LPARAM(lp),percent),GET_Y_LPARAM(lp));
+        break;
+    case TVM_EDITLABELW: {
+        const auto edit = reinterpret_cast<HWND>(DefSubclassProc(tree,message,wp,lp));
+        RECT bounds{};
+        if (edit && GetWindowRect(edit,&bounds)) {
+            MapWindowPoints(nullptr,tree,reinterpret_cast<POINT*>(&bounds),2);
+            SetWindowPos(edit,nullptr,bounds.left-tree_shift(tree,reinterpret_cast<HTREEITEM>(lp),percent),
+                bounds.top,0,0,SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return reinterpret_cast<LRESULT>(edit);
+    }
+    case WM_NCDESTROY: RemoveWindowSubclass(tree,compact_tree_proc,id); break;
+    }
+    return DefSubclassProc(tree,message,wp,lp);
+}
+
+LRESULT draw_compact_tree(const Context& ui, NMTVCUSTOMDRAW& draw,int percent) noexcept {
+    const auto& item = draw.nmcd;
+    if (item.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (item.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+    const auto tree = item.hdr.hwndFrom;
+    const auto node = reinterpret_cast<HTREEITEM>(item.dwItemSpec);
+    RECT label{}, area{};
+    GetClientRect(tree,&area);
+    if (!TreeView_GetItemRect(tree,node,&label,TRUE)) return CDRF_DODEFAULT;
+    area.top = label.top;
+    area.bottom = label.bottom;
+    label.left -= tree_shift(tree,node,percent);
+    label.right = area.right - ui.px(space::xs);
+    const auto editing = TreeView_GetEditControl(tree);
+    const bool selected = node == TreeView_GetSelection(tree);
+    const auto focus = GetFocus();
+    const bool focused = focus == tree || (editing && focus == editing);
+    const bool accent = selected && focused && (ui.high_contrast() || ui.theme() == Theme::light);
+    const auto& colors = ui.colors();
+    const auto foreground = accent ? colors.onAccent : colors.text;
+    fill(item.hdc,area,accent ? colors.accent : selected ? (focused ? colors.pressed : colors.hover) : colors.surface);
+    wchar_t caption[4097]{};
+    TVITEMW info{};
+    info.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_CHILDREN | TVIF_STATE;
+    info.hItem = node;
+    info.pszText = caption;
+    info.cchTextMax = static_cast<int>(std::size(caption));
+    info.stateMask = TVIS_EXPANDED;
+    if (!TreeView_GetItem(tree,&info)) return CDRF_DODEFAULT;
+    const auto images = TreeView_GetImageList(tree,TVSIL_NORMAL);
+    int w{}, h{};
+    if (images) ImageList_GetIconSize(images,&w,&h);
+    const auto glyphLeft = label.left - (w ? w + ui.px(2) : 0);
+    const auto centerY = (area.top + area.bottom) / 2;
+    if (images) {
+        const auto image = selected ? info.iSelectedImage : info.iImage;
+        if (image >= 0) ImageList_Draw(images,image,item.hdc,glyphLeft,centerY-h/2,ILD_TRANSPARENT);
+    }
+    if (info.cChildren) {
+        const auto centerX = glyphLeft - static_cast<int>(TreeView_GetIndent(tree)) / 2;
+        const auto radius = ui.px(4);
+        const auto stroke = ui.px(1);
+        frame(item.hdc,{centerX-radius,centerY-radius,centerX+radius+stroke,centerY+radius+stroke},foreground,stroke);
+        const auto arm = ui.px(2);
+        fill(item.hdc,{centerX-arm,centerY,centerX+arm+stroke,centerY+stroke},foreground);
+        if (!(info.state & TVIS_EXPANDED))
+            fill(item.hdc,{centerX,centerY-arm,centerX+stroke,centerY+arm+stroke},foreground);
+    }
+    if (!editing || !selected)
+        ui.text(item.hdc,label,caption,Type::body,foreground,DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    return CDRF_SKIPDEFAULT;
+}
+}
+
+HTREEITEM hit_test_tree(HWND control, TVHITTESTINFO& hit) noexcept {
+    DWORD_PTR percent{};
+    if (!GetWindowSubclass(control,compact_tree_proc,compactTreeId,&percent))
+        return TreeView_HitTest(control,&hit);
+    auto native = hit;
+    native.pt.x = compact_tree_x(control,hit.pt.x,hit.pt.y,static_cast<int>(percent));
+    const auto item = TreeView_HitTest(control,&native);
+    hit.flags = native.flags;
+    hit.hItem = native.hItem;
+    return item;
+}
+
+bool tree_label_rect(HWND control, HTREEITEM item, RECT& bounds) noexcept {
+    if (!TreeView_GetItemRect(control,item,&bounds,TRUE)) return false;
+    DWORD_PTR percent{};
+    if (GetWindowSubclass(control,compact_tree_proc,compactTreeId,&percent))
+        OffsetRect(&bounds,-tree_shift(control,item,static_cast<int>(percent)),0);
+    return true;
+}
+
+void style_tree(const Context& ui, HWND control, int rowHeightPercent, int indentPercent) noexcept {
+    ui.set_font(control);
+    auto rowHeight = ui.px(metrics::treeRow);
+    if (rowHeightPercent != 100) rowHeight = 2 * MulDiv(rowHeight / 2,rowHeightPercent,100);
+    TreeView_SetItemHeight(control,rowHeight);
+    if (indentPercent != 100)
+        SetWindowSubclass(control,compact_tree_proc,compactTreeId,static_cast<DWORD_PTR>(indentPercent));
+    else RemoveWindowSubclass(control,compact_tree_proc,compactTreeId);
+    TreeView_SetBkColor(control, ui.colors().surface);
+    TreeView_SetTextColor(control, ui.colors().text);
+    TreeView_SetLineColor(control, ui.colors().border);
+    (void)attach_scrollbars(ui, control, false);
+}
+
+LRESULT draw_tree_selection(const Context& ui, NMTVCUSTOMDRAW& draw) noexcept {
+    DWORD_PTR percent{};
+    if (GetWindowSubclass(draw.nmcd.hdr.hwndFrom,compact_tree_proc,compactTreeId,&percent))
+        return draw_compact_tree(ui,draw,static_cast<int>(percent));
+    if (ui.high_contrast() || ui.theme() != Theme::dark) return CDRF_DODEFAULT;
+    auto& item = draw.nmcd;
+    if (item.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (item.dwDrawStage != CDDS_ITEMPREPAINT ||
+        reinterpret_cast<HTREEITEM>(item.dwItemSpec) != TreeView_GetSelection(item.hdr.hwndFrom))
+        return CDRF_DODEFAULT;
+    item.uItemState &= ~CDIS_SELECTED;
+    draw.clrText = ui.colors().text;
+    draw.clrTextBk = GetFocus() == item.hdr.hwndFrom ? ui.colors().pressed : ui.colors().hover;
+    return CDRF_DODEFAULT;
+}
+
+LRESULT draw_report_summary(const Context& ui, const NMLVCUSTOMDRAW& draw,
+                            const wchar_t* title, const wchar_t* detail, int trailing) noexcept {
+    const auto& row = draw.nmcd;
+    RECT textArea{}, area{}, client{};
+    if (!ListView_GetItemRect(row.hdr.hwndFrom, static_cast<int>(row.dwItemSpec), &textArea, LVIR_BOUNDS) ||
+        !GetClientRect(row.hdr.hwndFrom, &client) || !IntersectRect(&area, &textArea, &client))
+        return CDRF_DODEFAULT;
+    const auto state = ListView_GetItemState(row.hdr.hwndFrom, static_cast<int>(row.dwItemSpec),
+                                            LVIS_SELECTED | LVIS_FOCUSED);
+    const bool selected = (state & LVIS_SELECTED) != 0;
+    const auto& c = ui.colors();
+    const bool contrastSelection = selected && ui.high_contrast();
+    fill(row.hdc, area, contrastSelection ? c.accent : selected ? c.pressed : c.surface);
+    if ((state & LVIS_FOCUSED) && GetFocus() == row.hdr.hwndFrom)
+        frame(row.hdc, area, c.focus, ui.px(1));
+    const LONG left = area.left + ui.px(space::sm);
+    const LONG right = area.right - ui.px(space::sm + trailing);
+    ui.text(row.hdc, {left, textArea.top + ui.px(3), right, textArea.top + ui.px(22)},
+            title, Type::body, contrastSelection ? c.onAccent : c.text);
+    ui.text(row.hdc, {left, textArea.top + ui.px(21), right, textArea.top + ui.px(38)},
+            detail, Type::caption, contrastSelection ? c.onAccent : c.muted);
+    return CDRF_SKIPDEFAULT;
+}
+
+void style_progress(const Context& ui, HWND control) noexcept {
+    SetWindowTheme(control, L"", L"");
+    SendMessageW(control, PBM_SETBKCOLOR, 0, ui.colors().line);
+    SendMessageW(control, PBM_SETBARCOLOR, 0, ui.colors().accent);
+    InvalidateRect(control, nullptr, TRUE);
+}
+
+DetailImages::~DetailImages() {
+    if (images_) ImageList_Destroy(images_);
+}
+
+bool DetailImages::reset(HWND list, UINT dpi, int row) noexcept {
+    const int icon = scale(metrics::fileIcon, dpi);
+    // A native report list adds one physical pixel to each small-image slot.
+    return reset_size(list, icon, scale(row, dpi) - 1, LVSIL_SMALL);
+}
+
+bool DetailImages::reset_icons(HWND list, UINT dpi, int iconDip) noexcept {
+    const int icon = scale(iconDip, dpi);
+    return reset_size(list, icon, icon, LVSIL_NORMAL);
+}
+
+bool DetailImages::reset_size(HWND list, int icon, int slot, int kind) noexcept {
+    if (!icon || slot < icon) return false;
+    const auto images = ImageList_Create(icon, slot, ILC_COLOR32, 0, 4);
+    if (!images) return false;
+    const auto previous = images_;
+    images_ = images;
+    icon_ = icon;
+    slot_ = slot;
+    ListView_SetImageList(list, images_, kind);
+    if (previous) ImageList_Destroy(previous);
+    return true;
+}
+
+int DetailImages::add(HICON source) const noexcept {
+    if (!images_ || !source) return -1;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = icon_;
+    info.bmiHeader.biHeight = -slot_;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* blackBits = nullptr;
+    void* whiteBits = nullptr;
+    const auto black = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &blackBits, nullptr, 0);
+    const auto white = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &whiteBits, nullptr, 0);
+    const auto dc = CreateCompatibleDC(nullptr);
+    const auto draw = [&](HBITMAP bitmap, COLORREF background) {
+        const auto old = SelectObject(dc, bitmap);
+        if (!old || old == HGDI_ERROR) return false;
+        fill(dc, {0, 0, icon_, slot_}, background);
+        const bool drawn = DrawIconEx(dc, 0, (slot_ - icon_) / 2, source, icon_, icon_, 0, nullptr, DI_NORMAL) != FALSE;
+        SelectObject(dc, old);
+        return drawn;
+    };
+    int index = -1;
+    if (black && white && dc && draw(black, RGB(0, 0, 0)) && draw(white, RGB(255, 255, 255))) {
+        // Recover premultiplied BGRA from composites over black and white.
+        GdiFlush();
+        auto* darkPixel = static_cast<unsigned char*>(blackBits);
+        const auto* lightPixel = static_cast<const unsigned char*>(whiteBits);
+        for (int i = 0; i < icon_ * slot_; ++i, darkPixel += 4, lightPixel += 4) {
+            const int transparency = std::max({0, lightPixel[0] - darkPixel[0], lightPixel[1] - darkPixel[1],
+                                               lightPixel[2] - darkPixel[2]});
+            darkPixel[3] = static_cast<unsigned char>(255 - transparency);
+        }
+        index = ImageList_Add(images_, black, nullptr);
+    }
+    if (dc) DeleteDC(dc);
+    if (white) DeleteObject(white);
+    if (black) DeleteObject(black);
+    return index;
+}
+
+} // namespace fw3::ui

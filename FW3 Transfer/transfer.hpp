@@ -1,0 +1,109 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <filesystem>
+#include <functional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace fw3::transfer {
+
+namespace fs = std::filesystem;
+inline constexpr unsigned port = 47639;
+
+class Network {
+public:
+    Network();
+    ~Network();
+    Network(const Network&) = delete;
+    Network& operator=(const Network&) = delete;
+};
+
+struct Peer {
+    std::wstring name, address;
+    std::string session;
+    bool online{true};
+};
+
+class AdvertisedName {
+public:
+    explicit AdvertisedName(std::wstring name);
+    ~AdvertisedName();
+    void set(std::wstring name);
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+    friend struct Presence;
+};
+
+enum class Action { pause, resume, stop };
+enum class TransferState { running, paused, stopped, disconnected };
+
+class Control {
+public:
+    Control();
+    ~Control();
+    void request(Action action);
+    std::stop_token token() const;
+    bool paused() const;
+    bool supports_remote() const;
+    bool wait() const;
+    void cancel();
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+    friend struct ControlLink;
+};
+
+struct Offer { std::wstring address, name; std::uint64_t size; bool directory{}; };
+struct ProgressInfo {
+    std::wstring file;
+    std::uint64_t done, total, transferred;
+    double currentRate, averageRate, elapsed;
+    bool complete{};
+};
+struct Result {
+    fs::path path;
+    std::uint64_t bytes;
+    std::uint64_t resumed;
+};
+using Progress = std::function<void(const ProgressInfo&)>;
+using ControlUpdate = std::function<void(TransferState, bool remote)>;
+struct SendOptions {
+    std::shared_ptr<Control> control;
+    ControlUpdate changed;
+    std::optional<bool> modern;
+};
+using ConnectionAlive = std::function<bool()>;
+struct Receiver {
+    std::function<void()> ready;
+    std::function<bool(const Offer&, std::stop_token, const ConnectionAlive&)> accept;
+    Progress progress;
+    std::function<void(const Result&)> completed;
+    std::function<void(std::wstring_view)> failed;
+    AdvertisedName* name{};
+    std::function<void(const Peer&)> peerChanged;
+    std::function<void(std::shared_ptr<Control>, bool)> active;
+    ControlUpdate changed;
+};
+
+struct Error { std::wstring message; bool unavailable{}; };
+
+fs::path data_folder();
+std::string utf8(std::wstring_view value);
+std::wstring wide(std::string_view value);
+inline constexpr size_t maximumPcName = 48;
+std::wstring default_pc_name();
+std::wstring read_pc_name(const fs::path& folder);
+void save_pc_name(const fs::path& folder, std::wstring_view name);
+std::wstring format_progress_bytes(double bytes);
+std::vector<Peer> discover(std::stop_token stop = {});
+Result send(std::wstring_view address, const fs::path& source,
+            std::stop_token stop = {}, const Progress& progress = {}, const SendOptions& options = {});
+void receive(const fs::path& folder, std::stop_token stop, const Receiver& callbacks);
+
+} // namespace fw3::transfer

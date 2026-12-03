@@ -1,0 +1,4 @@
+LIBRARY FW3Shell
+EXPORTS
+ DllGetClassObject PRIVATE
+ DllCanUnloadNow PRIVATE

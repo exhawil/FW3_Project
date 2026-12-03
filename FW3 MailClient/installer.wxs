@@ -1,0 +1,40 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 MailClient" Manufacturer="FW3" Version="0.9.40" Scope="perMachine"
+           UpgradeCode="4B8DF9D9-99D9-4B07-9C1A-6DFA4D15AE71">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 MailClient is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="MailIcon.ico" SourceFile="FW3MailClient.ico" />
+    <Property Id="ARPPRODUCTICON" Value="MailIcon.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 MailClient">
+        <Component Id="DesktopApp" Guid="*">
+          <File Id="MailGui" Source="$(var.GUI)" KeyPath="yes">
+            <Shortcut Id="StartMailClient" Name="FW3 MailClient" Directory="ProgramMenuFolder"
+                      Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\FW3MailClient.exe"
+                         Type="string" Value="[#MailGui]" />
+        </Component>
+        <Component Id="CommandLine" Guid="*">
+          <File Id="MailCli" Source="$(var.CLI)" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3mail.exe"
+                         Type="string" Value="[#MailCli]" />
+          <Environment Id="CommandLinePath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" />
+        </Component>
+        <Component Id="CurlLicense" Guid="*">
+          <File Source="$(var.CurlLicense)" Name="CURL-LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="JsonLicense" Guid="*">
+          <File Source="NLOHMANN-JSON-LICENSE.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main">
+      <ComponentRef Id="DesktopApp" />
+      <ComponentRef Id="CommandLine" />
+      <ComponentRef Id="CurlLicense" />
+      <ComponentRef Id="JsonLicense" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,118 @@
+#pragma once
+#include "Fw3Ui.hpp"
+#include "raster.hpp"
+#include "selection.hpp"
+#include "draw.hpp"
+#include "codec.hpp"
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+namespace edit {
+struct Ink;
+struct Document;
+struct LiveTransform {
+    const Document& document;
+    const Selection* selection;
+    Affine matrix;
+    IDWriteTextLayout* textLayout{};
+    const Ink* gradient{};
+    bool panning{};
+    uint64_t vectorGroup{};
+};
+struct TextCursor {
+    D2D1_MATRIX_3X2_F projection{};
+    std::span<const DWRITE_HIT_TEST_METRICS> selection;
+    D2D1_POINT_2F top{},bottom{};
+};
+struct TransformBox {
+    std::array<D2D1_POINT_2F,8> handles{};
+    D2D1_POINT_2F rotate{};
+};
+struct SelectionHint {
+    POINT position;
+    Combine combine;
+};
+TransformBox transform_box(const std::array<D2D1_POINT_2F,4>& corners,float rotateOffset);
+struct Overlay {
+    RECT bounds{};
+    std::span<const Edge> edges;
+    std::span<const POINT> polygon;
+    const POINT* polygonEnd{};
+    const POINT* cloneSource{};
+    std::optional<std::array<D2D1_POINT_2F,2>> line;
+    std::optional<D2D1_POINT_2F> snapPoint;
+    std::optional<SelectionHint> selectionHint;
+    bool ellipse{};
+    bool rawMask{};
+    const Ink* preview{};
+    int grid{};
+    bool pixelGrid{};
+    int ants{};
+    Affine outline=identityAffine;
+    const TransformBox* box{};
+    bool outlineOnly{};
+    bool object{};
+    bool crop{};
+    const LiveTransform* live{};
+    const TextCursor* textCursor{};
+};
+class Canvas {
+public:
+    void reset();
+    void clear_transform();
+    void refresh_vector_preview(bool textChanged);
+    void patch(RECT area);
+    bool paint(HWND window,HDC dc,const fw3::ui::Context& ui,const Image& image,
+               RECT imageRect, const Overlay& overlay);
+    bool hardware() const { return hardware_; }
+    bool animated_outline() const { return animatedOutline_; }
+private:
+    struct Tile {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        RECT dirty{};
+        bool transparent{};
+    };
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1BitmapBrush> checker_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gridBrush_;
+    std::array<Microsoft::WRL::ComPtr<ID2D1StrokeStyle>,8> dashed_;
+    std::vector<Tile> tiles_;
+    std::vector<Pixel> upload_;
+    using Bitmap=Microsoft::WRL::ComPtr<ID2D1Bitmap>;
+    std::vector<std::vector<Bitmap>> layers_;
+    std::vector<Bitmap> movingTiles_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> liveBrush_;
+    Microsoft::WRL::ComPtr<ID2D1Layer> liveLayer_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> hintFormat_;
+    int hintFontSize_{};
+    TextArtwork liveText_;
+    Bitmap panText_;
+    bool panTextAttempted_{};
+    ShapeArtwork liveShape_;
+    ShapeArtwork sampledShape_;
+    Bitmap liveSample_;
+    std::unique_ptr<Apartment> shapeSampleCom_;
+    Microsoft::WRL::ComPtr<IWICBitmap> shapeSample_;
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> shapeSampler_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> shapeSampleBrush_;
+    std::vector<Pixel> shapePixels_;
+    RECT sampleView_{},sampleImage_{};
+    RECT imageBounds_{};
+    Affine sampleMatrix_{};
+    std::optional<std::array<int64_t,7>> sampleGradient_;
+    std::vector<GradientStop> sampleGradientStops_;
+    int columns_{}, rows_{};
+    bool hardware_{},softwareOnly_{},dcOnly_{},animatedOutline_{};
+    HRESULT prepare(HWND window,HDC dc,RECT area,const fw3::ui::Context& ui);
+    HRESULT draw(const Image& image, RECT imageRect, const Overlay& overlay, const fw3::ui::Context& ui);
+    HRESULT draw_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U viewport);
+    bool draw_pan_text(const Ink& ink,RECT bounds);
+    HRESULT draw_sampled_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U viewport);
+    HRESULT sample_vector_shape(const Ink& ink,const Affine& transform,float left,float top,
+                               float stepX,float stepY,int width,int height);
+    void discard();
+};
+}

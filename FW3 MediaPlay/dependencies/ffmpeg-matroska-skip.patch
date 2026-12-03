@@ -1,0 +1,35 @@
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 344e610..7338edb 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -440,6 +440,9 @@ typedef struct MatroskaDemuxContext {
+     int bandwidth;
+ } MatroskaDemuxContext;
+ 
++static MatroskaTrack *matroska_find_track_by_num(MatroskaDemuxContext *matroska,
++                                                uint64_t num);
++
+ #define CHILD_OF(parent) { .def = { .n = parent } }
+ 
+ // The following forward declarations need their size because
+@@ -1492,6 +1495,20 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
+         res = ebml_read_ascii(pb, length, syntax->def.s, data);
+         break;
+     case EBML_BIN:
++        // Avoid allocating or reading large media payloads for discarded streams.
++        // Matroska tracks numbered 1..126 have a one-byte track number.
++        if ((pb->seekable & AVIO_SEEKABLE_NORMAL) && length >= 4 &&
++            (id == MATROSKA_ID_SIMPLEBLOCK || id == MATROSKA_ID_BLOCK)) {
++            const int first = avio_r8(pb);
++            const int number = first & 0x7f;
++            MatroskaTrack *track = NULL;
++            if ((first & 0x80) && number > 0 && number < 127)
++                track = matroska_find_track_by_num(matroska, number);
++            if (avio_seek(pb, pos_alt, SEEK_SET) < 0)
++                return AVERROR(EIO);
++            if (track && track->stream && track->stream->discard >= AVDISCARD_ALL)
++                goto skip;
++        }
+         res = ebml_read_binary(pb, length, pos_alt, data);
+         break;
+     case EBML_LEVEL1:

@@ -1,0 +1,646 @@
+#include "Fw3Ui.hpp"
+#include <shellapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cwchar>
+#include <string_view>
+
+#pragma comment(lib, "shell32.lib")
+
+namespace {
+
+namespace ui = fw3::ui;
+namespace space = fw3::ui::space;
+namespace metrics = fw3::ui::metrics;
+
+constexpr wchar_t windowClass[] = L"FW3.UI.Core.Preview";
+constexpr int initialWidth = 840, initialHeight = 560;
+constexpr int minimumWidth = 680, minimumHeight = 520;
+constexpr UINT_PTR workTimer = 1;
+constexpr int searchTop = 135, tableTop = 183;
+enum Control { themeId = 100, searchLabelId, searchId, clearId, filesId, progressId, workId,
+               focusSearchId, headingId, countId, workLabelId, workStateId };
+
+struct File {
+    const wchar_t* name;
+    const wchar_t* type;
+    const wchar_t* size;
+    unsigned kib;
+};
+
+constexpr File files[]{
+    {L"가이드.pdf", L"PDF", L"284 KB", 284},
+    {L"디자인 시안.png", L"PNG", L"1.2 MB", 1200},
+    {L"문서 백업.zip", L"ZIP", L"8.4 MB", 8400},
+    {L"변경 이력.txt", L"TXT", L"4 KB", 4},
+    {L"사진 모음.7z", L"7Z", L"42.8 MB", 42800},
+    {L"프로젝트 목록.csv", L"CSV", L"16 KB", 16},
+};
+
+struct Layout {
+    int width, height;
+    [[nodiscard]] int right() const noexcept { return width - space::page; }
+    [[nodiscard]] int work_top() const noexcept { return height - 100; }
+    [[nodiscard]] int list_bottom() const noexcept { return work_top() - space::xl; }
+    [[nodiscard]] RECT input(const ui::Context& c) const noexcept {
+        return c.rect(space::page, searchTop, right() - 104, searchTop + space::control);
+    }
+};
+
+class Preview {
+public:
+    HWND window = nullptr;
+    HWND search = nullptr;
+
+    static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) noexcept;
+    int verify() noexcept;
+
+private:
+    ui::Context core;
+    ui::Theme theme = ui::Theme::light;
+    HWND themeButton = nullptr, label = nullptr, clear = nullptr, list = nullptr;
+    HWND heading = nullptr, countLabel = nullptr, workLabel = nullptr, workState = nullptr;
+    HWND progress = nullptr, work = nullptr;
+    ui::DetailImages fileIcons;
+    UINT iconDpi = 0;
+    int sortColumn = 0;
+    int columnWidths[3]{0, 112, 114};
+    bool ascending = true;
+    bool running = false;
+    int percent = 0;
+    int visibleFiles = 0;
+    ULONGLONG started = 0;
+    const wchar_t* workStatus = L"대기 중";
+    ui::Status workTone = ui::Status::normal;
+
+    [[nodiscard]] Layout dimensions() const noexcept;
+    LRESULT message(UINT message, WPARAM wp, LPARAM lp) noexcept;
+    bool create_controls() noexcept;
+    HWND child(DWORD style, const wchar_t* klass, const wchar_t* text, Control id) const noexcept;
+    void update_style() noexcept;
+    void update_icons() noexcept;
+    void layout(Layout grid) noexcept;
+    void render(HDC dc) const noexcept;
+    void update_files() noexcept;
+    void sort_by(int column) noexcept;
+    void focus_search() const noexcept;
+    void toggle_theme() noexcept;
+    void toggle_work() noexcept;
+    void set_work(int value, const wchar_t* status, ui::Status tone) noexcept;
+    void stop_work(bool done) noexcept;
+};
+
+Layout Preview::dimensions() const noexcept {
+    RECT client{};
+    GetClientRect(window, &client);
+    return {core.dip(client.right), core.dip(client.bottom)};
+}
+
+HWND Preview::child(DWORD style, const wchar_t* klass, const wchar_t* text, Control id) const noexcept {
+    return CreateWindowExW(0, klass, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0,
+                           window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+}
+
+bool Preview::create_controls() noexcept {
+    themeButton = child(WS_TABSTOP, WC_BUTTONW, L"어두운 테마", themeId);
+    heading = child(SS_LEFT | SS_CENTERIMAGE, WC_STATICW, L"파일 작업", headingId);
+    label = child(WS_GROUP | SS_LEFT | SS_CENTERIMAGE, WC_STATICW, L"파일 이름 검색", searchLabelId);
+    search = child(WS_TABSTOP | ES_AUTOHSCROLL, WC_EDITW, L"", searchId);
+    clear = child(WS_TABSTOP | BS_OWNERDRAW, WC_BUTTONW, L"지우기", clearId);
+    list = child(WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+                 WC_LISTVIEWW, L"", filesId);
+    countLabel = child(SS_RIGHT | SS_CENTERIMAGE, WC_STATICW, L"", countId);
+    workLabel = child(SS_LEFT | SS_CENTERIMAGE, WC_STATICW, L"작업 미리보기", workLabelId);
+    workState = child(SS_LEFT | SS_CENTERIMAGE, WC_STATICW, workStatus, workStateId);
+    progress = child(PBS_SMOOTH, PROGRESS_CLASSW, L"", progressId);
+    work = child(WS_TABSTOP | BS_OWNERDRAW, WC_BUTTONW, L"작업 실행", workId);
+    if (!themeButton || !heading || !label || !search || !clear || !list || !countLabel ||
+        !workLabel || !workState || !progress || !work) return false;
+    if (!ui::style_tool_button(themeButton, core, ui::ToolIcon::theme) ||
+        !ui::style_button(clear, ui::Button::secondary) ||
+        !ui::style_button(work, ui::Button::primary)) return false;
+
+    ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    const wchar_t* names[]{L"이름", L"형식", L"크기"};
+    for (int i = 0; i < 3; ++i) {
+        LVCOLUMNW column{};
+        column.mask = LVCF_TEXT | LVCF_FMT;
+        column.pszText = const_cast<wchar_t*>(names[i]);
+        column.fmt = i == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        if (ListView_InsertColumn(list, i, &column) == -1) return false;
+    }
+    SendMessageW(search, EM_SETLIMITTEXT, 255, 0);
+    SendMessageW(progress, PBM_SETRANGE32, 0, 100);
+    update_style();
+    ascending = false;
+    sort_by(0);
+    return true;
+}
+
+void Preview::update_icons() noexcept {
+    if (iconDpi == core.dpi() || !fileIcons.reset(list, core.dpi())) return;
+    const int icon = core.px(metrics::fileIcon);
+    constexpr SHSTOCKICONID types[]{SIID_DOCNOASSOC, SIID_ZIPFILE};
+    for (const auto type : types) {
+        SHSTOCKICONINFO stock{};
+        stock.cbSize = sizeof(stock);
+        const UINT flags = SHGSI_ICON | (icon > metrics::fileIcon ? SHGSI_LARGEICON : SHGSI_SMALLICON);
+        if (FAILED(SHGetStockIconInfo(type, flags, &stock))) break;
+        const auto index = fileIcons.add(stock.hIcon);
+        DestroyIcon(stock.hIcon);
+        if (index < 0) break;
+    }
+    iconDpi = core.dpi();
+}
+
+void Preview::update_style() noexcept {
+    core.apply_window_theme(window);
+    for (const HWND control : {themeButton, search, clear, work}) core.set_font(control);
+    for (const HWND control : {label, workLabel}) core.set_font(control, ui::Type::strong);
+    for (const HWND control : {countLabel, workState}) core.set_font(control, ui::Type::caption);
+    core.set_font(heading, ui::Type::title);
+    SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    (void)ui::style_list(core, list);
+    update_icons();
+    ui::style_progress(core, progress);
+    core.release_previous_fonts();
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void Preview::layout(Layout grid) noexcept {
+    if (!work || !grid.width || !grid.height) return;
+    const int right = grid.right();
+    const int margin = space::page;
+    const int bottom = grid.list_bottom();
+    const int operation = grid.work_top();
+
+    constexpr int top = (54 - metrics::toolbarButton) / 2;
+    ui::place(themeButton, core.rect(right - 112, top, right, top + metrics::toolbarButton));
+    ui::place(heading, core.rect(margin, 70, right, 100));
+    ui::place(label, core.rect(margin, 109, margin + 240, 131));
+    ui::place(countLabel, core.rect(right - 128, 109, right, 131));
+    ui::place(search, core.rect(margin + space::md + metrics::commandIcon + space::sm, searchTop + 8,
+                               right - 104 - space::md, searchTop + space::control - 5));
+    ui::place(clear, core.rect(right - 92, searchTop, right, searchTop + space::control));
+    ui::place(list, core.rect(margin + 1, tableTop + 1, right - 1, bottom - 1));
+    ui::place(workLabel, core.rect(margin + 16, operation + 11, right - 154, operation + 34));
+    ui::place(workState, core.rect(margin + 16, operation + 35, right - 240, operation + 56));
+    ui::place(progress, core.rect(margin + space::lg, operation + 65, right - 154, operation + 72));
+    ui::place(work, core.rect(right - 132, operation + 26, right - 16, operation + 26 + space::control));
+
+    const int tableWidth = core.px(right - 1) - core.px(margin + 1);
+    const int typeWidth = core.px(columnWidths[1]), sizeWidth = core.px(columnWidths[2]);
+    const int nameWidth = columnWidths[0] ? core.px(columnWidths[0]) :
+        std::max(core.px(24), tableWidth - typeWidth - sizeWidth - core.px(3));
+    ListView_SetColumnWidth(list, 0, nameWidth);
+    ListView_SetColumnWidth(list, 1, typeWidth);
+    ListView_SetColumnWidth(list, 2, sizeWidth);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void Preview::render(HDC dc) const noexcept {
+    RECT client{};
+    GetClientRect(window, &client);
+    const auto grid = dimensions();
+    const auto& c = core.colors();
+    const int margin = space::page, right = grid.right(), y = grid.work_top();
+
+    ui::fill(dc, client, c.canvas);
+    ui::paint_toolbar(dc, core.rect(0, 0, grid.width, 54), core, {core.px(right - 120)});
+    const auto mark = core.rect(margin, 15, margin + 36, 39);
+    ui::fill(dc, mark, c.accent);
+    core.text(dc, mark, L"FW3", ui::Type::caption, c.onAccent, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    core.text(dc, core.rect(margin + 48, 15, right - 130, 39), L"UI Core", ui::Type::strong, c.text);
+
+    const auto input = grid.input(core);
+    const bool focused = GetFocus() == search;
+    ui::fill(dc, input, c.surface);
+    ui::frame(dc, input, focused ? c.focus : c.border, core.px(focused ? 2 : 1));
+    core.search_icon(dc, {core.px(margin + space::md), core.px(searchTop + (space::control - metrics::commandIcon) / 2)}, c.muted);
+    const auto table = core.rect(margin, tableTop, right, grid.list_bottom());
+    ui::fill(dc, table, c.surface);
+    ui::frame(dc, table, c.line, core.px(1));
+
+    const auto card = core.rect(margin, y, right, y + 84);
+    ui::fill(dc, card, c.surface);
+    ui::frame(dc, card, c.line, core.px(1));
+    wchar_t percentText[12]{};
+    swprintf_s(percentText, L"%d%%", percent);
+    core.text(dc, core.rect(right - 229, y + 35, right - 154, y + 56), percentText, ui::Type::caption, c.muted,
+              DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+void Preview::update_files() noexcept {
+    wchar_t query[256]{};
+    GetWindowTextW(search, query, static_cast<int>(std::size(query)));
+    EnableWindow(clear, *query != L'\0');
+    std::array<const File*, std::size(files)> matches{};
+    size_t count = 0;
+    for (const auto& file : files) {
+        if (!*query || FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+                                      file.name, -1, query, -1, nullptr, nullptr, nullptr, 0) >= 0)
+            matches[count++] = &file;
+    }
+    const auto compare = [](const wchar_t* a, const wchar_t* b) {
+        return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE, a, -1, b, -1, nullptr, nullptr, 0) - CSTR_EQUAL;
+    };
+    std::sort(matches.begin(), matches.begin() + count, [&](const File* a, const File* b) {
+        int order = 0;
+        if (sortColumn == 1) order = compare(a->type, b->type);
+        if (sortColumn == 2) order = (a->kib > b->kib) - (a->kib < b->kib);
+        if (!order) order = compare(a->name, b->name);
+        return ascending ? order < 0 : order > 0;
+    });
+    ListView_DeleteAllItems(list);
+    for (size_t i = 0; i < count; ++i) {
+        LVITEMW item{};
+        item.mask = LVIF_TEXT | LVIF_IMAGE;
+        item.iItem = static_cast<int>(i);
+        item.pszText = const_cast<wchar_t*>(matches[i]->name);
+        const std::wstring_view type = matches[i]->type;
+        item.iImage = type == L"ZIP" || type == L"7Z" ? 1 : 0;
+        const int row = ListView_InsertItem(list, &item);
+        if (row < 0) continue;
+        ListView_SetItemText(list, row, 1, const_cast<wchar_t*>(matches[i]->type));
+        ListView_SetItemText(list, row, 2, const_cast<wchar_t*>(matches[i]->size));
+    }
+    visibleFiles = ListView_GetItemCount(list);
+    wchar_t countText[32]{};
+    swprintf_s(countText, L"%d개 항목", visibleFiles);
+    SetWindowTextW(countLabel, countText);
+}
+
+void Preview::sort_by(int column) noexcept {
+    if (column < 0 || column > 2) return;
+    ascending = column == sortColumn ? !ascending : true;
+    sortColumn = column;
+    const auto header = ListView_GetHeader(list);
+    for (int i = 0; i < 3; ++i) {
+        HDITEMW item{};
+        item.mask = HDI_FORMAT;
+        if (!Header_GetItem(header, i, &item)) continue;
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == sortColumn) item.fmt |= ascending ? HDF_SORTUP : HDF_SORTDOWN;
+        Header_SetItem(header, i, &item);
+    }
+    update_files();
+}
+
+void Preview::focus_search() const noexcept {
+    SetFocus(search);
+    SendMessageW(search, EM_SETSEL, 0, -1);
+}
+
+void Preview::toggle_theme() noexcept {
+    const auto next = theme == ui::Theme::light ? ui::Theme::dark : ui::Theme::light;
+    if (!core.update_resources(core.dpi(), next)) return;
+    theme = next;
+    SetWindowTextW(themeButton, theme == ui::Theme::dark ? L"밝은 테마" : L"어두운 테마");
+    update_style();
+}
+
+void Preview::toggle_work() noexcept {
+    if (running) {
+        stop_work(false);
+    } else if (SetTimer(window, workTimer, 36, nullptr)) {
+        running = true;
+        started = GetTickCount64();
+        SetWindowTextW(work, L"취소");
+        set_work(0, L"처리 중", ui::Status::normal);
+    }
+}
+
+void Preview::set_work(int value, const wchar_t* status, ui::Status tone) noexcept {
+    percent = value;
+    workTone = tone;
+    if (std::wstring_view(workStatus) != status) {
+        workStatus = status;
+        SetWindowTextW(workState, status);
+    }
+    SendMessageW(progress, PBM_SETPOS, value, 0);
+    const auto grid = dimensions();
+    const auto area = core.rect(grid.right() - 229, grid.work_top() + 35, grid.right() - 154, grid.work_top() + 56);
+    InvalidateRect(window, &area, FALSE);
+}
+
+void Preview::stop_work(bool done) noexcept {
+    KillTimer(window, workTimer);
+    running = false;
+    SetWindowTextW(work, L"작업 실행");
+    if (done) set_work(100, L"완료", ui::Status::positive);
+    else set_work(0, L"취소됨", ui::Status::normal);
+}
+
+LRESULT Preview::message(UINT message, WPARAM wp, LPARAM lp) noexcept {
+    switch (message) {
+    case WM_CREATE:
+        return core.update_resources(GetDpiForWindow(window), theme) && create_controls() ? 0 : -1;
+    case WM_GETMINMAXINFO: {
+        const auto dpi = GetDpiForWindow(window);
+        const auto size = ui::window_size(window, dpi ? dpi : ui::baseDpi, minimumWidth, minimumHeight);
+        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {size.cx, size.cy};
+        return 0;
+    }
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) layout(dimensions());
+        return 0;
+    case WM_DPICHANGED:
+        if (core.update_resources(HIWORD(wp), theme)) update_style();
+        ui::apply_dpi_rect(window, *reinterpret_cast<const RECT*>(lp));
+        layout(dimensions());
+        return 0;
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case WM_THEMECHANGED:
+        if (work && core.update_resources(core.dpi(), theme)) {
+            // Keep child theme settings stable while handling a theme notification.
+            core.apply_window_theme(window);
+            (void)ui::style_list(core, list);
+            SendMessageW(progress, PBM_SETBKCOLOR, 0, core.colors().line);
+            SendMessageW(progress, PBM_SETBARCOLOR, 0, core.colors().accent);
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN: {
+        const auto area = dimensions().input(core);
+        const POINT cursor{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (PtInRect(&area, cursor)) { SetFocus(search); return 0; }
+        break;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window, &paint);
+        render(dc);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_DRAWITEM:
+        if (ui::draw_button(core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
+        break;
+    case WM_CTLCOLOREDIT:
+        return reinterpret_cast<LRESULT>(ui::edit_colors(core, reinterpret_cast<HDC>(wp)));
+    case WM_CTLCOLORSTATIC: {
+        const auto dc = reinterpret_cast<HDC>(wp);
+        const auto control = reinterpret_cast<HWND>(lp);
+        const auto& colors = core.colors();
+        const auto foreground = control == workState ? core.status_color(workTone) :
+                                control == countLabel ? colors.muted : colors.text;
+        const auto background = control == workLabel || control == workState ? colors.surface : colors.canvas;
+        SetTextColor(dc, foreground);
+        SetBkColor(dc, background);
+        SetDCBrushColor(dc, background);
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+    }
+    case WM_NOTIFY: {
+        const auto* note = reinterpret_cast<const NMHDR*>(lp);
+        if (ui::report_column_resize(core, list, *note, columnWidths, std::size(columnWidths))) return 0;
+        if (note->hwndFrom != list) break;
+        if (note->code == LVN_COLUMNCLICK) sort_by(reinterpret_cast<const NMLISTVIEW*>(lp)->iSubItem);
+        if (note->code == LVN_GETEMPTYMARKUP) {
+            auto& empty = *reinterpret_cast<NMLVEMPTYMARKUP*>(lp);
+            empty.dwFlags = EMF_CENTERED;
+            lstrcpynW(empty.szMarkup, L"검색 결과가 없습니다.", static_cast<int>(std::size(empty.szMarkup)));
+            return TRUE;
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case searchId:
+            if (HIWORD(wp) == EN_CHANGE) update_files();
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) {
+                const auto area = dimensions().input(core);
+                InvalidateRect(window, &area, FALSE);
+            }
+            return 0;
+        case focusSearchId: focus_search(); return 0;
+        case themeId: toggle_theme(); return 0;
+        case clearId: focus_search(); SetWindowTextW(search, L""); return 0;
+        case workId: toggle_work(); return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wp == workTimer && running) {
+            const auto elapsed = GetTickCount64() - started;
+            if (elapsed >= 2400) stop_work(true);
+            else set_work(static_cast<int>(elapsed / 24), L"처리 중", ui::Status::normal);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        KillTimer(window, workTimer);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}
+
+LRESULT CALLBACK Preview::window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noexcept {
+    if (message == WM_NCCREATE) {
+        auto* preview = static_cast<Preview*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
+        preview->window = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(preview));
+    }
+    auto* preview = reinterpret_cast<Preview*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    return preview ? preview->message(message, wp, lp) : DefWindowProcW(hwnd, message, wp, lp);
+}
+
+int Preview::verify() noexcept {
+    if (visibleFiles != static_cast<int>(std::size(files))) return 10;
+    SetWindowTextW(search, L"zip");
+    if (visibleFiles != 1 || !IsWindowEnabled(clear)) return 11;
+    SetWindowTextW(search, L"없는 파일");
+    if (visibleFiles != 0) return 12;
+    SetWindowTextW(search, L"");
+    if (visibleFiles != static_cast<int>(std::size(files)) || IsWindowEnabled(clear)) return 13;
+    sort_by(2);
+    wchar_t name[40]{};
+    ListView_GetItemText(list, 0, 0, name, static_cast<int>(std::size(name)));
+    if (std::wstring_view(name) != L"변경 이력.txt") return 14;
+    toggle_work();
+    if (!running) return 15;
+    set_work(41, L"처리 중", ui::Status::normal);
+    if (SendMessageW(progress, PBM_GETPOS, 0, 0) != 41) return 16;
+    toggle_work();
+    if (running || percent != 0) return 17;
+    SendMessageW(themeButton, BM_CLICK, 0, 0);
+    if (theme != ui::Theme::dark) return 18;
+
+    constexpr UINT dpis[]{96, 120, 144, 168, 192, 240, 288};
+    for (const auto dpi : dpis) {
+        if (!core.update_resources(dpi, theme)) return 20;
+        update_style();
+        for (const Layout grid : {Layout{minimumWidth, minimumHeight}, Layout{initialWidth, initialHeight}}) {
+            layout(grid);
+            const auto bounds = [&](HWND control) {
+                RECT r{};
+                GetWindowRect(control, &r);
+                MapWindowPoints(HWND_DESKTOP, window, reinterpret_cast<POINT*>(&r), 2);
+                return r;
+            };
+            const auto searchBounds = bounds(search);
+            const auto input = grid.input(core);
+            const auto clearBounds = bounds(clear);
+            const auto listBounds = bounds(list);
+            const auto barBounds = bounds(progress);
+            const auto buttonBounds = bounds(work);
+            const auto themeBounds = bounds(themeButton);
+            constexpr int themeTop = (54 - metrics::toolbarButton) / 2;
+            if (themeBounds.top != core.px(themeTop) ||
+                themeBounds.bottom != core.px(themeTop + metrics::toolbarButton) ||
+                themeBounds.right != core.px(grid.right())) return 27;
+            if (searchBounds.left <= input.left || searchBounds.right >= input.right ||
+                searchBounds.top <= input.top || searchBounds.bottom >= input.bottom) return 21;
+            if (clearBounds.left <= input.right || clearBounds.right != core.px(grid.right()) ||
+                listBounds.top <= clearBounds.bottom || listBounds.bottom >= barBounds.top ||
+                barBounds.right >= buttonBounds.left || buttonBounds.bottom >= core.px(grid.height)) return 22;
+        }
+        LOGFONTW font{};
+        if (!GetObjectW(core.font(), sizeof(font), &font) || font.lfHeight != -ui::scale(metrics::bodyText, dpi)) return 23;
+        RECT first{}, second{}, header{};
+        if (!ListView_GetItemRect(list, 0, &first, LVIR_BOUNDS) ||
+            !ListView_GetItemRect(list, 1, &second, LVIR_BOUNDS) ||
+            second.top - first.top != core.px(metrics::detailsRow)) return 24;
+        if (!GetWindowRect(ListView_GetHeader(list), &header) ||
+            header.bottom - header.top != core.px(metrics::detailsHeader)) return 25;
+        int icon{}, slot{};
+        if (!ImageList_GetIconSize(fileIcons.get(), &icon, &slot) || icon != core.px(metrics::fileIcon) ||
+            ImageList_GetImageCount(fileIcons.get()) != 2) return 26;
+
+        ui::ToolbarLayout toolbar;
+        const auto host = CreateWindowW(WC_STATICW, L"", WS_CHILD, 0, 0, 0, 0, window, nullptr, nullptr, nullptr);
+        if (!host) return 28;
+        toolbar.attach(host, core, L"FW3 UiPreview\\Verification");
+        const ui::ToolbarLayout::Group command{{nullptr, 100}};
+        const ui::ToolbarLayout::Group searchGroup{{nullptr, 120}, {nullptr, 28}};
+        toolbar.place(core.rect(40, 4, 180, 32), {command, command, {}, command, searchGroup},
+                      core.px(8), core.px(275));
+        const bool wrapped = toolbar.rows() == 3 && toolbar.group(1).left == core.px(8) &&
+            toolbar.item(4, 0).top == core.px(4) + core.px(72) &&
+            toolbar.group(4).right <= core.px(275);
+        toolbar.place(core.rect(40, 4, 680, 32), {command, command, {}, command, searchGroup},
+                      core.px(8), core.px(680));
+        const bool wide = toolbar.rows() == 1 && toolbar.item(4, 0).top == core.px(4);
+        toolbar.place(core.rect(40, 76, 180, 104), {command, command, {}, command, searchGroup},
+                      core.px(8), core.px(275), true);
+        const auto last = toolbar.group(4);
+        const bool bottom = toolbar.rows() == 3 && last.bottom == core.px(104) + core.px(2);
+        DestroyWindow(host);
+        if (!wrapped || !wide || !bottom) return 29;
+    }
+    return 0;
+}
+
+int verify_tool_paint() {
+    const auto host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,WC_STATICW,L"",WS_POPUP|WS_CLIPCHILDREN,
+        40,40,160,75,nullptr,nullptr,nullptr,nullptr);
+    if(!host) return 30;
+    ui::Context appearance;
+    const auto button=CreateWindowW(WC_BUTTONW,L"Toggle",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+        8,8,130,48,host,nullptr,nullptr,nullptr);
+    if(!button||!appearance.update_resources(GetDpiForWindow(host),ui::Theme::dark)||
+       !ui::style_tool_button(button,appearance,ui::ToolIcon::settings,ui::ToolLabel::toggle,true)) {
+        DestroyWindow(host);
+        return 31;
+    }
+    ShowWindow(host,SW_SHOWNOACTIVATE);
+    const auto pixels=[&] {
+        const auto dc=GetDC(button);
+        std::uint64_t hash=0;
+        if(dc) {
+            GdiFlush();
+            for(int y=3;y<45;y+=3) for(int x=3;x<127;x+=3)
+                hash=hash*1099511628211ull+GetPixel(dc,x,y);
+            ReleaseDC(button,dc);
+        }
+        return hash;
+    };
+    bool drewEarly=false;
+    const auto verify=[&](auto mutate,bool changes=true) {
+        InvalidateRect(button,nullptr,FALSE);
+        UpdateWindow(button);
+        const auto before=pixels();
+        mutate();
+        const bool deferred=before&&pixels()==before;
+        UpdateWindow(button);
+        drewEarly|=!deferred;
+        return deferred&&(!changes||pixels()!=before);
+    };
+    int result=0;
+    if(!verify([&]{SendMessageW(button,BM_SETCHECK,BST_CHECKED,0);})) result=32;
+    else if(!verify([&]{EnableWindow(button,FALSE);})) result=33;
+    else if(!verify([&]{EnableWindow(button,TRUE);})) result=34;
+    else if(!verify([&]{SendMessageW(button,BM_SETSTATE,TRUE,0);})) result=35;
+    else if(!verify([&]{SetWindowTextW(button,L"Updated");})) result=36;
+    else if(SendMessageW(button,BM_GETCHECK,0,0)!=BST_CHECKED) result=37;
+    else if(!verify([&]{SendMessageW(button,WM_THEMECHANGED,0,0);},false)) result=39;
+    else if(!verify([&]{SendMessageW(button,BM_SETSTATE,FALSE,0);})) result=40;
+    else if(!verify([&]{SendMessageW(button,BM_CLICK,0,0);})) result=41;
+    else if(SendMessageW(button,BM_GETCHECK,0,0)!=BST_UNCHECKED) result=42;
+    else if(GetUpdateRect(button,nullptr,FALSE)) result=43;
+    else {
+        SendMessageW(button,BM_SETCHECK,BST_UNCHECKED,0);
+        SendMessageW(button,BM_SETSTATE,FALSE,0);
+        SetWindowTextW(button,L"Updated");
+        if(GetUpdateRect(button,nullptr,FALSE)) result=44;
+    }
+    ShowWindow(button,SW_HIDE);
+    SetWindowTextW(button,L"Hidden");
+    EnableWindow(button,FALSE);
+    if(!result&&IsWindowVisible(button)) result=38;
+    DestroyWindow(host);
+    return result+(drewEarly?100:0);
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
+    if (!ui::enable_per_monitor_dpi()) return 1;
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
+    if (!InitCommonControlsEx(&controls)) return 2;
+    if(std::wstring_view(command)==L"--verify-tool-paint") return verify_tool_paint();
+    WNDCLASSW windowType{};
+    windowType.hInstance = instance;
+    windowType.lpszClassName = windowClass;
+    windowType.lpfnWndProc = Preview::window_proc;
+    windowType.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (!RegisterClassW(&windowType)) return 3;
+
+    Preview preview;
+    const auto window = CreateWindowExW(WS_EX_CONTROLPARENT, windowClass, L"FW3 UI Core",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 0, 0,
+        nullptr, nullptr, instance, &preview);
+    if (!window) return 4;
+    const auto size = ui::window_size(window, GetDpiForWindow(window), initialWidth, initialHeight);
+    SetWindowPos(window, nullptr, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (std::wstring_view(command) == L"--verify") {
+        const int result = preview.verify();
+        DestroyWindow(window);
+        return result;
+    }
+
+    ShowWindow(window, show);
+    SetFocus(preview.search);
+    ACCEL binding{FVIRTKEY | FCONTROL, 'F', focusSearchId};
+    const auto accelerator = CreateAcceleratorTableW(&binding, 1);
+    MSG message{};
+    int status = 0;
+    while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (message.message == WM_KEYDOWN && message.hwnd == preview.search && message.wParam == VK_ESCAPE) {
+            SetWindowTextW(preview.search, L"");
+            continue;
+        }
+        if (accelerator && TranslateAcceleratorW(window, accelerator, &message)) continue;
+        if (IsDialogMessageW(window, &message)) continue;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    if (accelerator) DestroyAcceleratorTable(accelerator);
+    if (IsWindow(window)) DestroyWindow(window);
+    return status < 0 ? 5 : static_cast<int>(message.wParam);
+}

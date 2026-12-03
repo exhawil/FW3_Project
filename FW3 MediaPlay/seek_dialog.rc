@@ -1,0 +1,15 @@
+#pragma code_page(65001)
+#include <winres.h>
+#include "seek_dialog.hpp"
+
+IDD_SEEK_TIME DIALOGEX 0, 0, 236, 79
+STYLE DS_MODALFRAME | DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "시각으로 이동"
+FONT 9, "MS Shell Dlg"
+BEGIN
+    LTEXT "재생 시각 (예: 1:23 또는 1:02:03.500)", -1, 8, 8, 220, 10
+    EDITTEXT IDC_SEEK_TIME, 8, 20, 220, 15, ES_AUTOHSCROLL
+    LTEXT "", IDC_SEEK_ERROR, 8, 40, 220, 11
+    DEFPUSHBUTTON "이동", IDOK, 120, 57, 52, 15
+    PUSHBUTTON "취소", IDCANCEL, 176, 57, 52, 15
+END

@@ -1,0 +1,7 @@
+file(GLOB_RECURSE payload LIST_DIRECTORIES false "${FOLDER}/*")
+set(total 0)
+foreach(path IN LISTS payload)
+    file(SIZE "${path}" size)
+    math(EXPR total "${total} + ${size}")
+endforeach()
+message(STATUS "FW3 ImageView distribution: ${total} bytes")

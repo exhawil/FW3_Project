@@ -1,0 +1,116 @@
+#include "find.hpp"
+
+#include <windows.h>
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace fw3::text {
+namespace {
+
+constexpr size_t stride = 128;
+
+std::wstring_view text_at(const Document& doc, bool preview, size_t row, size_t cell, std::wstring& joined) {
+    if (!preview) return doc.line(row);
+    const auto& runs = doc.preview.rows[row].cells[cell];
+    if (runs.empty()) return {};
+    if (runs.size() == 1) return runs.front().text;
+    joined.clear();
+    for (const auto& run : runs) joined.append(run.text);
+    return joined;
+}
+
+void check_stop(std::stop_token stop) {
+    if (stop.stop_requested()) throw std::runtime_error("Cancelled.");
+}
+
+} // namespace
+
+TextQuery::TextQuery(std::wstring text, bool matchCase) : text_(std::move(text)), matchCase_(matchCase) {
+    if (text_.empty() || text_.size() > 32767 || text_.find_first_of(L"\r\n") != text_.npos)
+        throw std::invalid_argument("The query must contain 1–32767 characters on one line.");
+}
+
+size_t TextQuery::next(std::wstring_view text, size_t from) const noexcept {
+    if (from >= text.size() || text.size() - from < text_.size()) return text.npos;
+    if (matchCase_) return text.find(text_, from);
+    const auto rest = text.substr(from);
+    // FindStringOrdinal leaves offsets in the original UTF-16 text.
+    const auto match = FindStringOrdinal(FIND_FROMSTART, rest.data(), static_cast<int>(rest.size()),
+                                         text_.data(), static_cast<int>(text_.size()), TRUE);
+    return match < 0 ? text.npos : from + static_cast<size_t>(match);
+}
+
+void visit_matches(const Document& doc, const TextQuery& query, bool preview,
+                   const MatchVisitor& visitor, std::stop_token stop) {
+    std::wstring joined;
+    const auto rows = preview ? doc.preview.rows.size() : doc.starts.size();
+    for (size_t row = 0; row < rows; ++row) {
+        if ((row & 127) == 0) check_stop(stop);
+        const auto columns = preview ? doc.preview.rows[row].cells.size() : 1;
+        for (size_t cell = 0; cell < columns; ++cell) {
+            const auto text = text_at(doc, preview, row, cell, joined);
+            size_t offset = 0;
+            for (size_t i = 0; (offset = query.next(text, offset)) != text.npos; ++i) {
+                if ((i & 4095) == 0) check_stop(stop);
+                visitor({static_cast<uint32_t>(row), static_cast<uint32_t>(cell), static_cast<uint32_t>(offset)});
+                offset += query.size();
+            }
+        }
+    }
+}
+
+FindIndex::FindIndex(const Document& doc, TextQuery query, bool preview, std::stop_token stop)
+    : query_(std::move(query)), preview_(preview) {
+    visit_matches(doc, query_, preview_, [&](FindMatch hit) {
+        if (groups_.empty() || groups_.back().row != hit.row || groups_.back().cell != hit.cell)
+            groups_.push_back({count_, checkpoints_.size(), hit.row, hit.cell, hit.offset});
+        const auto local = count_ - groups_.back().index;
+        if (local && local % stride == 0) checkpoints_.push_back(hit.offset);
+        ++count_;
+    }, stop);
+}
+
+size_t FindIndex::at_or_after(size_t row) const noexcept {
+    const auto group = std::lower_bound(groups_.begin(), groups_.end(), row,
+        [](const Group& group, size_t row) { return group.row < row; });
+    return group == groups_.end() ? count_ : group->index;
+}
+
+FindMatch FindIndex::match(const Document& doc, size_t index) const {
+    const auto next = std::upper_bound(groups_.begin(), groups_.end(), index,
+        [](size_t value, const Group& group) { return value < group.index; });
+    const auto& group = *std::prev(next);
+    auto steps = index - group.index;
+    auto offset = static_cast<size_t>(group.first);
+    if (const auto checkpoint = steps / stride) offset = checkpoints_[group.checkpoints + checkpoint - 1];
+    steps %= stride;
+    if (steps) {
+        std::wstring joined;
+        const auto text = text_at(doc, preview_, group.row, group.cell, joined);
+        for (size_t i = 0; i < steps; ++i) offset = query_.next(text, offset + query_.size());
+    }
+    return {group.row, group.cell, static_cast<uint32_t>(offset)};
+}
+
+void FindIndex::visit(const Document& doc, uint32_t row, uint32_t cell, size_t from, size_t to,
+                      const MatchVisitor& visitor) const {
+    if (from >= to) return;
+    const auto group = std::lower_bound(groups_.begin(), groups_.end(), std::pair{row, cell},
+        [](const Group& group, auto key) { return std::pair{group.row, group.cell} < key; });
+    if (group == groups_.end() || group->row != row || group->cell != cell || group->first >= to) return;
+    const auto next = std::next(group);
+    const auto end = next == groups_.end() ? checkpoints_.end() : checkpoints_.begin() + next->checkpoints;
+    const auto begin = checkpoints_.begin() + group->checkpoints;
+    const auto low = from >= query_.size() ? from - query_.size() + 1 : 0;
+    const auto checkpoint = std::upper_bound(begin, end, low);
+    size_t offset = checkpoint == begin ? group->first : *std::prev(checkpoint);
+    std::wstring joined;
+    const auto text = text_at(doc, preview_, row, cell, joined).substr(0, to + query_.size() - 1);
+    while (offset < to && offset != text.npos) {
+        if (offset + query_.size() > from) visitor({row, cell, static_cast<uint32_t>(offset)});
+        offset = query_.next(text, offset + query_.size());
+    }
+}
+
+} // namespace fw3::text

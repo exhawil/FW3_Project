@@ -1,0 +1,334 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <commctrl.h>
+#include <initializer_list>
+#include <span>
+#include <string_view>
+
+namespace fw3::ui {
+
+[[nodiscard]] bool confirm_recycle(HWND owner, const wchar_t* name);
+
+inline constexpr UINT baseDpi = 96;
+
+namespace space {
+inline constexpr int xs = 4;
+inline constexpr int sm = 8;
+inline constexpr int md = 12;
+inline constexpr int lg = 16;
+inline constexpr int xl = 24;
+inline constexpr int page = 32;
+inline constexpr int control = 32;
+}
+
+namespace metrics {
+inline constexpr int captionText = 12;
+inline constexpr int bodyText = 12;
+inline constexpr int titleText = 18;
+inline constexpr int commandIcon = 16;
+inline constexpr int fileIcon = 16;
+inline constexpr int detailsRow = 28;
+inline constexpr int detailsHeader = 26;
+inline constexpr int dialogActionWidth = 76;
+inline constexpr int dialogActionHeight = 28;
+inline constexpr int navigationRow = 32;
+inline constexpr int treeRow = 18;
+inline constexpr int toolbarButton = 28;
+inline constexpr int toolbarRow = 36;
+inline constexpr int toolbarFieldResizeGrip = 12;
+inline constexpr int paneDivider = 6;
+inline constexpr int compactToolbarControl = 24;
+inline constexpr int floatingToolbarHeader = 30;
+inline constexpr int floatingToolbarGap = 3;
+}
+
+enum class Theme { light, dark };
+enum class Type { caption, body, strong, title, smallCaption, fineCaption };
+enum class Button { secondary, primary };
+enum class ButtonIcon { zoomIn = 1, zoomOut };
+enum class ToolIcon {
+    folder, tree, refresh, explorer, hierarchy, settings, files, filter, preview,
+    extract, archive, extractSelection, up, columns, previous, next, zoomIn, zoomOut, theme, save, wrap, highlight,
+    search, close, matchCase, edit, remove, restore, stop, tiles, history, hide,
+    play, pause, fullscreen, newFile, redo, brush, eraser, marquee, palette, strokeWidth, picture, terminal,
+    ellipseSelect, lasso, wand, eyedropper, selectionOptions, layerAdd, layerMerge, down, movePixels, visible,
+    dimensionWidth, dimensionHeight, opacity, dockPanel, textTool, shapeTool,
+    fillBucket, gradient, collapsePane, expandPane, grid, objectPointer,
+    pageSingle, pageFacing, fitPage, actualSize, continuousPages, apply, saveAs, imageInsert, layerLock, annotationArrow, crop,
+    polygonLasso, cloneStamp, clipboard, scissors, imageResize, canvasResize, rotateRight, rotateLeft,
+    angleGuide, flipHorizontal, flipVertical, toneCurve, histogram, exposure, temperature, tonalSplit,
+    sparkles, blur, sharpen, exportFile, layerMask, alignObjects, maskInvert, rasterize,
+    textBold, textItalic, textUnderline, textStrikethrough, none, volume, volumeMuted, subtitles, playlist, exitFullscreen,
+    mailReply, mailForward, add, mailSend, mailInbox, mailDraft, mailRead, mailUnread, mailFlag, mailAccount, database, clock, addressBook,
+    textAlignLeft, textAlignCenter, textAlignRight, horizontalRule, unicodeSymbol, bulletList, numberedList, hyperlink,
+    indentDecrease, indentIncrease, lineSpacing, chevronDown, mailReplyAll, textSuperscript, textSubscript,
+    forwardFive, backFive
+};
+enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell };
+enum class Status { normal, positive, error };
+
+struct Palette {
+    COLORREF canvas, surface, subtle, text, muted, line, border;
+    COLORREF accent, accentHover, accentPressed, onAccent, focus;
+    COLORREF hover, pressed, disabledText, positive, error, filterBand;
+};
+
+// Call before creating any HWND when the application has no DPI manifest.
+[[nodiscard]] bool enable_per_monitor_dpi() noexcept;
+[[nodiscard]] constexpr int scale(int dip, UINT dpi) noexcept {
+    const auto product = static_cast<long long>(dip) * dpi;
+    return static_cast<int>((product + (product < 0 ? -48 : 48)) / baseDpi);
+}
+
+// A window owns its resources. Keep this alive until its child HWNDs are destroyed.
+class Context final {
+public:
+    Context() = default;
+    ~Context();
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+
+    // Apply new fonts to child controls before discarding the previous handles.
+    [[nodiscard]] bool update_resources(UINT dpi, Theme theme, int bodyTextSize = metrics::bodyText) noexcept;
+    void release_previous_fonts() noexcept;
+    void apply_window_theme(HWND window) const noexcept;
+    [[nodiscard]] UINT dpi() const noexcept { return dpi_; }
+    [[nodiscard]] int body_text_size() const noexcept { return bodyTextSize_; }
+    [[nodiscard]] int px(int dip) const noexcept { return scale(dip, dpi_); }
+    [[nodiscard]] int dip(int pixels) const noexcept { return MulDiv(pixels, baseDpi, dpi_); }
+    [[nodiscard]] bool high_contrast() const noexcept { return highContrast_; }
+    [[nodiscard]] Theme theme() const noexcept { return theme_; }
+    [[nodiscard]] const Palette& colors() const noexcept { return colors_; }
+    [[nodiscard]] RECT rect(int left, int top, int right, int bottom) const noexcept;
+    [[nodiscard]] HFONT font(Type type = Type::body) const noexcept;
+    [[nodiscard]] HBRUSH surface_brush() const noexcept { return surface_; }
+
+    void set_font(HWND control, Type type = Type::body) const noexcept;
+    void text(HDC dc, RECT area, const wchar_t* value, Type type, COLORREF color,
+              UINT format = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX) const noexcept;
+    void search_icon(HDC dc, POINT origin, COLORREF color) const noexcept;
+    [[nodiscard]] COLORREF status_color(Status status) const noexcept;
+
+private:
+    UINT dpi_ = baseDpi;
+    int bodyTextSize_ = metrics::bodyText;
+    Theme theme_ = Theme::light;
+    bool highContrast_ = false;
+    Palette colors_{};
+    HFONT fonts_[6]{};
+    HFONT previousFonts_[6]{};
+    HBRUSH surface_ = nullptr;
+};
+
+void fill(HDC dc, RECT area, COLORREF color) noexcept;
+bool copy_text(HWND owner, std::wstring_view text) noexcept;
+void frame(HDC dc, RECT area, COLORREF color, int thickness) noexcept;
+void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept;
+void place(HWND control, RECT area) noexcept;
+struct WindowPlacement {
+    HWND window;
+    RECT bounds;
+    int visibility{}; // 0 keeps visibility, positive shows and negative hides.
+};
+void place_windows(std::span<const WindowPlacement> items) noexcept;
+void apply_dpi_rect(HWND window, const RECT& suggested) noexcept;
+[[nodiscard]] SIZE window_size(HWND window, UINT dpi, int clientWidth, int clientHeight) noexcept;
+
+// These adapters preserve the native Windows control and its accessibility provider.
+[[nodiscard]] bool style_button(HWND control, Button role) noexcept;
+[[nodiscard]] bool style_button(HWND control, Button role, ButtonIcon icon) noexcept;
+[[nodiscard]] bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept;
+// Keeps the native button's click, checkbox, keyboard and accessibility behavior.
+[[nodiscard]] bool style_tool_button(HWND control, const Context& ui, ToolIcon icon,
+                                     ToolLabel label = ToolLabel::besideIcon, bool field = false) noexcept;
+void set_tool_button_active(HWND control, bool active) noexcept;
+void set_tool_button_enabled(HWND control, bool enabled) noexcept;
+void set_tool_button_swatch(HWND control,DWORD argb) noexcept;
+void add_tooltip(HWND control, const wchar_t* text) noexcept;
+void update_tooltip(HWND control, const wchar_t* text) noexcept;
+void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF color) noexcept;
+[[nodiscard]] HIMAGELIST make_tool_images(HWND owner, const Context& ui, std::span<const ToolIcon> icons,
+                                          int height = metrics::commandIcon, bool selectedImages = false) noexcept;
+void unstyle_tool_button(HWND control, ToolIcon icon, ToolLabel label = ToolLabel::besideIcon) noexcept;
+// Separator positions are in pixels in the same coordinate space as area.
+void paint_toolbar(HDC dc, RECT area, const Context& ui, std::initializer_list<int> separators,
+                   bool bottomDocked = false) noexcept;
+void paint_toolbar_separator(HDC dc, RECT row, const Context& ui, int x) noexcept;
+[[nodiscard]] RECT floating_toolbar_bounds(RECT viewport,POINT anchor,SIZE size,const Context& ui,
+                                          bool followAnchor=true,const RECT* avoid=nullptr) noexcept;
+void paint_floating_toolbar(HDC dc,RECT area,const Context& ui,const wchar_t* title,int actionsWidth) noexcept;
+void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon,
+                         bool outline = true) noexcept;
+[[nodiscard]] RECT toolbar_field_resize_grip(const Context& ui, RECT field) noexcept;
+void paint_toolbar_field_resize_grip(HDC dc, RECT grip, const Context& ui) noexcept;
+void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active = false) noexcept;
+class HorizontalDrag final {
+public:
+    [[nodiscard]] bool begin(HWND owner, int x) noexcept;
+    [[nodiscard]] int delta(const Context& ui, int x) const noexcept { return ui.dip(x - x_); }
+    void end() noexcept;
+private:
+    HWND owner_ = nullptr;
+    int x_ = 0;
+};
+[[nodiscard]] HBRUSH toolbar_edit_colors(const Context& ui,HDC dc,HWND edit) noexcept;
+void paint_thumbnail_tile(HDC dc, HDC bitmapDc, RECT square, RECT label, const Context& ui,
+                          HBITMAP bitmap, SIZE bitmapSize, bool alpha, const wchar_t* name, bool selected) noexcept;
+// Keeps the native menu loop, command IDs and submenus.
+struct MenuIcon { UINT command; ToolIcon icon; };
+struct MenuSwatch { UINT command; DWORD argb; };
+UINT track_popup_menu_swatches(const Context& ui, HMENU menu, UINT flags, int x, int y, HWND owner,
+                               std::span<const MenuSwatch> swatches, HWND trigger = nullptr) noexcept;
+UINT track_popup_menu(const Context& ui, HMENU menu, UINT flags, int x, int y, HWND owner,
+                      std::initializer_list<MenuIcon> icons = {}, HWND trigger = nullptr) noexcept;
+
+DWORD read_setting(const wchar_t* key, const wchar_t* name, DWORD fallback) noexcept;
+bool write_setting(const wchar_t* key, const wchar_t* name, DWORD value) noexcept;
+bool read_setting_data(const wchar_t* key, const wchar_t* name, void* data, DWORD size) noexcept;
+bool write_setting_data(const wchar_t* key, const wchar_t* name, const void* data, DWORD size) noexcept;
+bool read_setting_text(const wchar_t* key, const wchar_t* name, wchar_t* value, DWORD size) noexcept;
+bool write_setting_text(const wchar_t* key, const wchar_t* name, const wchar_t* value) noexcept;
+int restore_window_placement(HWND window, const wchar_t* key, int show) noexcept;
+void save_window_placement(HWND window, const wchar_t* key, const WINDOWPLACEMENT* windowed = nullptr) noexcept;
+
+inline constexpr UINT toolbar_rows_changed = WM_APP + 60;
+
+class ToolbarLayout final {
+public:
+    struct Button { HWND window; int width; RECT inset{}; };
+    using Group = std::initializer_list<Button>;
+
+    void attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept;
+    // The file path and its parent directory are owned by the app.
+    void attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile) noexcept;
+    // Width in pixels used by the handle, padding and gaps of a group with visible items.
+    [[nodiscard]] static int group_overhead(const Context& ui, int visibleItems) noexcept;
+    // Button widths are in DIPs. A nonzero groupsPerRow fixes row breaks and fits each row to its available width.
+    void place(RECT area, std::initializer_list<Group> groups, LONG rowLeft = 0,
+               LONG rowRight = 0, bool bottomDocked = false, unsigned groupsPerRow = 0) noexcept;
+    [[nodiscard]] RECT group(unsigned index) const noexcept;
+    [[nodiscard]] RECT item(unsigned groupIndex, unsigned itemIndex) const noexcept;
+    [[nodiscard]] unsigned rows() const noexcept { return rows_; }
+    void paint(HDC dc) const noexcept;
+private:
+    static constexpr unsigned capacity = 8;
+    struct Preference { DWORD order[capacity]{0, 1, 2, 3, 4, 5, 6, 7}; DWORD position = 1000; };
+    struct Controls { Button buttons[capacity]; unsigned count; };
+    Preference layout_, previous_;
+    Controls controls_[capacity]{};
+    HWND owner_{};
+    const Context* ui_{};
+    const wchar_t* key_{};
+    const wchar_t* file_{};
+    RECT area_{}, positions_[capacity]{}, origin_[capacity]{}, targets_[capacity]{};
+    RECT departure_[capacity]{}, arrival_[capacity]{};
+    UINT_PTR timer_{};
+    ULONGLONG started_{};
+    unsigned count_{}, rows_ = 1, groupsPerRow_{};
+    LONG rowLeft_{}, rowRight_{};
+    bool animate_ = true, bottomDocked_{};
+    int dragging_ = -1, grabOffset_{};
+    POINT lastPointer_{};
+
+    [[nodiscard]] RECT occupied_area() const noexcept;
+    [[nodiscard]] int group_width(unsigned index) const noexcept;
+    [[nodiscard]] LONG group_x(unsigned index,int offset) const noexcept;
+    [[nodiscard]] int hit(POINT point) const noexcept;
+    void calculate_targets() noexcept;
+    void place_buttons(bool immediate, RECT previousArea = {}) const noexcept;
+    void redraw(bool immediate, RECT previousArea = {}) const noexcept;
+    void stop_animation() noexcept;
+    void start_animation(unsigned movingGroup) noexcept;
+    void plan_animation(unsigned movingGroup) noexcept;
+    void animate_frame() noexcept;
+    void move(POINT point) noexcept;
+    void finish(bool save) noexcept;
+    void attach_impl(HWND owner, const Context& ui) noexcept;
+    static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR) noexcept;
+};
+[[nodiscard]] HBRUSH edit_colors(const Context& ui, HDC dc) noexcept;
+[[nodiscard]] bool style_scrollbars(const Context& ui, HWND control) noexcept;
+[[nodiscard]] bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept;
+[[nodiscard]] bool style_list(const Context& ui, HWND control) noexcept;
+// Records a user-resized report column in DIPs.
+bool report_column_resize(const Context& ui, HWND list, const NMHDR& notice,
+                          int* widths, size_t count) noexcept;
+void insert_report_group(HWND list, int id, const wchar_t* title, bool collapsed = false) noexcept;
+[[nodiscard]] LRESULT draw_report_groups(const Context& ui, const NMLVCUSTOMDRAW& draw) noexcept;
+[[nodiscard]] LRESULT emphasize_report_row(const Context& ui, NMLVCUSTOMDRAW& draw) noexcept;
+inline constexpr int summary_row_height = 42;
+[[nodiscard]] LRESULT draw_report_summary(const Context& ui, const NMLVCUSTOMDRAW& draw,
+                                        const wchar_t* title, const wchar_t* detail, int trailing = 0) noexcept;
+// Report controls own the data order. This handles column clicks and header indicators.
+class ReportSort final {
+public:
+    int column = 0;
+    bool ascending = true;
+    [[nodiscard]] bool click(HWND list, const NMHDR& notification) noexcept;
+    void show(HWND list) const noexcept;
+};
+void style_tree(const Context& ui, HWND control, int rowHeightPercent = 100, int indentPercent = 100) noexcept;
+HTREEITEM hit_test_tree(HWND control, TVHITTESTINFO& hit) noexcept;
+[[nodiscard]] bool tree_label_rect(HWND control, HTREEITEM item, RECT& bounds) noexcept;
+void style_progress(const Context& ui, HWND control) noexcept;
+
+// The edit remains a single-line Windows control. The optional unit must outlive it.
+void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit = nullptr) noexcept;
+void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum) noexcept;
+void style_toolbar_number(HWND edit,const Context& ui,const wchar_t* label,const wchar_t* unit,
+                          int minimum,int maximum,bool tenths=false) noexcept;
+bool parse_decimal_tenths(std::wstring_view text,int& result) noexcept;
+void style_toolbar_edit(HWND edit,const Context& ui,const wchar_t* label) noexcept;
+void style_dialog_label(HWND label,const Context& ui,ToolIcon icon) noexcept;
+void layout_dialog_actions(const Context& ui, RECT bounds, std::span<const HWND> leading,
+                           std::span<const HWND> trailing) noexcept;
+[[nodiscard]] int details_header_height(const Context& ui) noexcept;
+void paint_section_header(HDC dc, RECT bounds, const Context& ui, const wchar_t* title,
+                          bool filterBand = false) noexcept;
+void paint_status_bar(HDC dc, RECT bounds, const Context& ui) noexcept;
+inline constexpr COLORREF documentPaper = RGB(255,255,255);
+[[nodiscard]] HBRUSH document_edit_colors(HDC dc) noexcept;
+[[nodiscard]] LRESULT draw_tree_selection(const Context& ui, NMTVCUSTOMDRAW& draw) noexcept;
+void match_dialog_combo_height(HWND combo,HWND field) noexcept;
+void align_dialog_slider(HWND slider,HWND field) noexcept;
+
+// Keep this object alive until the dialog and its native controls are destroyed.
+class DialogAppearance final {
+public:
+    explicit DialogAppearance(Theme selected, int errorControl = 0) noexcept
+        : theme(selected), errorControl_(errorControl) {}
+    void apply(HWND dialog, UINT dpi) noexcept;
+
+    Context core;
+    Theme theme;
+private:
+    int errorControl_;
+    static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref) noexcept;
+};
+
+// An app can share these images with a native report list using LVS_SHAREIMAGELISTS.
+class DetailImages final {
+public:
+    DetailImages() = default;
+    ~DetailImages();
+    DetailImages(const DetailImages&) = delete;
+    DetailImages& operator=(const DetailImages&) = delete;
+    [[nodiscard]] bool reset(HWND list, UINT dpi, int row = metrics::detailsRow) noexcept;
+    [[nodiscard]] bool reset_icons(HWND list, UINT dpi, int iconDip = 32) noexcept;
+    [[nodiscard]] int add(HICON source) const noexcept;
+    [[nodiscard]] HIMAGELIST get() const noexcept { return images_; }
+private:
+    HIMAGELIST images_ = nullptr;
+    int icon_ = 0, slot_ = 0;
+    bool reset_size(HWND list, int icon, int slot, int kind) noexcept;
+};
+
+} // namespace fw3::ui

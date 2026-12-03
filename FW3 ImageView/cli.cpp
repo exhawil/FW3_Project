@@ -1,0 +1,279 @@
+#include "image.hpp"
+#include "image_save.hpp"
+#include "associations.hpp"
+#include "viewer.hpp"
+#include "Fw3PreviewWire.hpp"
+#include <shlobj.h>
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#include <algorithm>
+
+namespace imageview {
+namespace {
+constexpr char help[] =
+    "FW3 ImageView\n"
+    "  fw3image open FILE [--page N | --entry NAME]\n"
+    "  fw3image open FOLDER\n"
+    "  fw3image list ARCHIVE\n"
+    "  fw3image info FILE [--page N | --entry NAME]\n"
+    "  fw3image preview FILE WIDTH HEIGHT\n"
+    "  fw3image save FILE --output FILE [--page N | --entry NAME]\n"
+    "      [--scale PERCENT] [--interpolation METHOD] [--overwrite]\n"
+    "      METHOD: auto|nearest|linear|cubic|area|fsr|artcnn|spanv2\n"
+    "      JPEG/WebP: --quality 1..100     WebP: --lossless\n"
+    "      JPEG: --subsampling auto|444|422|420\n"
+    "      PNG: --interlace, --png-filter auto|none\n"
+    "      TIFF: --compression lzw|zip|none     BMP: --alpha\n"
+    "  fw3image register | unregister\n"
+    "  fw3image --help\n"
+    "list and info write UTF-8 JSON. Archive page numbers start at 1.\n"
+    "Save uses the output extension (PNG, JPEG, TIFF, BMP, WebP).\n"
+    "Scale preserves the aspect ratio. The default is 100 percent.\n";
+
+std::string utf8(std::wstring_view text) {
+    if (text.empty()) return {};
+    const auto chars = static_cast<int>(text.size());
+    const auto length = WideCharToMultiByte(CP_UTF8, 0, text.data(), chars, nullptr, 0, nullptr, nullptr);
+    std::string result(length, '\0');
+    if (length) WideCharToMultiByte(CP_UTF8, 0, text.data(), chars, result.data(), length, nullptr, nullptr);
+    return result;
+}
+
+std::string json_string(std::wstring_view text) {
+    auto bytes = utf8(text);
+    std::string json;
+    json.reserve(bytes.size() + 2);
+    json += '"';
+    for (const auto c : bytes) {
+        if (c == '"' || c == '\\') {
+            json += '\\';
+            json += c;
+        } else if (static_cast<unsigned char>(c) < 32) {
+            constexpr char hex[] = "0123456789abcdef";
+            json += "\\u00";
+            json += hex[c / 16];
+            json += hex[c % 16];
+        } else json += c;
+    }
+    json += '"';
+    return json;
+}
+
+void print_error(const wchar_t* message) {
+    const auto console = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode = 0, written = 0;
+    if (GetConsoleMode(console, &mode)) {
+        std::wstring text(message);
+        text += L"\r\n";
+        WriteConsoleW(console, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    } else std::fprintf(stderr, "%s\n", utf8(message).c_str());
+}
+
+void list(const std::vector<Item>& items) {
+    std::fputs("{\"version\":1,\"pages\":[", stdout);
+    size_t page = 0;
+    for (const auto& item : items) {
+        if (page) std::fputc(',', stdout);
+        const auto name = json_string(item.name);
+        std::printf("{\"page\":%zu,\"entry\":%s}", ++page, name.c_str());
+    }
+    std::fputs("]}\n", stdout);
+}
+
+struct ComApartment {
+    HRESULT status = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ~ComApartment() { if (SUCCEEDED(status)) CoUninitialize(); }
+};
+
+void info(const fs::path& path, Content* content, std::wstring_view name, size_t page, size_t pages) {
+    const ComApartment com;
+    if (FAILED(com.status)) throw Error{L"Windows image codecs could not be initialized."};
+    Decoder decoder;
+    const auto size = decoder.info(path, content);
+    const auto file = json_string(name);
+    std::printf("{\"version\":1,\"name\":%s,\"page\":%zu,\"pages\":%zu,"
+                "\"width\":%u,\"height\":%u,\"frames\":%u}\n",
+                file.c_str(), page, pages, size.width, size.height, size.frames);
+}
+
+DWORD positive_number(std::wstring_view text, DWORD maximum, const wchar_t* error) {
+    DWORD value = 0;
+    for (const auto character : text) {
+        if (character < L'0' || character > L'9' || value > (maximum - (character - L'0')) / 10)
+            throw UsageError{error};
+        value = value * 10 + (character - L'0');
+    }
+    if (!value) throw UsageError{error};
+    return value;
+}
+
+void image_preview(int argc, wchar_t** argv) {
+    namespace wire = fw3::preview_wire;
+    if (argc != 3) throw UsageError{L"Use fw3image preview FILE WIDTH HEIGHT."};
+    const auto width = positive_number(argv[1], wire::maxSide, L"Invalid preview width.");
+    const auto height = positive_number(argv[2], wire::maxSide, L"Invalid preview height.");
+    const auto path = fs::absolute(argv[0]).lexically_normal();
+    if (is_archive(path)) throw UsageError{L"Preview requires an image file."};
+    const ComApartment com;
+    if (FAILED(com.status)) throw Error{L"Windows image codecs could not be initialized."};
+    Decoder decoder;
+    const auto image = decoder.read(path, nullptr, {static_cast<LONG>(width), static_cast<LONG>(height)});
+    DIBSECTION dib{};
+    if (!image || GetObjectW(image->bitmap, sizeof(dib), &dib) != sizeof(dib) || !dib.dsBm.bmBits ||
+        dib.dsBm.bmWidthBytes != image->width * 4) throw Error{L"Could not create the preview bitmap."};
+    const wire::ImageHeader header{wire::imageMagic, static_cast<uint32_t>(image->width),
+                                  static_cast<uint32_t>(image->height), image->alpha ? 1u : 0u};
+    if (std::fwrite(&header, sizeof(header), 1, stdout) != 1 ||
+        std::fwrite(dib.dsBm.bmBits, 1, image->bytes(), stdout) != image->bytes() ||
+        std::fflush(stdout) != 0) throw Error{L"Could not write the preview."};
+}
+
+void save_file(int argc, wchar_t** argv) {
+    namespace ui = fw3::ui;
+    using namespace save;
+    if (!argc || !*argv[0]) throw UsageError{L"Use fw3image save FILE --output FILE."};
+    ui::SaveSelection output;
+    wchar_t* targetArguments[]{argv[0], nullptr, nullptr};
+    int targetCount = 1;
+    std::vector<std::wstring_view> seen;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view flag = argv[i];
+        if (std::find(seen.begin(), seen.end(), flag) != seen.end())
+            throw UsageError{L"Save options can only be specified once."};
+        seen.push_back(flag);
+        if (flag == L"--overwrite") { output.replace = true; continue; }
+        if (flag == L"--lossless") { output.options.push_back({webpLossless, 1}); continue; }
+        if (flag == L"--interlace") { output.options.push_back({interlace, 1}); continue; }
+        if (flag == L"--alpha") { output.options.push_back({bmpAlpha, 1}); continue; }
+        if (++i >= argc || !*argv[i] || std::wstring_view(argv[i]).starts_with(L"--"))
+            throw UsageError{L"A save option is missing its value."};
+        const std::wstring_view argument = argv[i];
+        if (flag == L"--output") output.path = argv[i];
+        else if (flag == L"--page" || flag == L"--entry") {
+            if (targetCount != 1) throw UsageError{L"Use either --page or --entry."};
+            targetArguments[1] = argv[i - 1];
+            targetArguments[2] = argv[i];
+            targetCount = 3;
+        } else if (flag == L"--scale") {
+            output.scale = positive_number(argument, 1000, L"Scale must be from 1 to 1000 percent.");
+        } else if (flag == L"--interpolation") {
+            using Method = ui::SaveInterpolation;
+            if (argument == L"auto") output.interpolation = Method::automatic;
+            else if (argument == L"nearest") output.interpolation = Method::nearest;
+            else if (argument == L"linear") output.interpolation = Method::linear;
+            else if (argument == L"cubic") output.interpolation = Method::cubic;
+            else if (argument == L"area") output.interpolation = Method::area;
+            else if (argument == L"fsr") output.interpolation = Method::fsr;
+            else if (argument == L"artcnn") output.interpolation = Method::artcnn;
+            else if (argument == L"spanv2") output.interpolation = Method::spanv2;
+            else throw UsageError{L"Unknown interpolation. Run fw3image --help."};
+        } else if (flag == L"--quality") {
+            output.options.push_back({quality, positive_number(argument, 100, L"Quality must be from 1 to 100.")});
+        } else if (flag == L"--subsampling") {
+            if (argument == L"auto") output.options.push_back({subsampling, WICJpegYCrCbSubsamplingDefault});
+            else if (argument == L"444") output.options.push_back({subsampling, WICJpegYCrCbSubsampling444});
+            else if (argument == L"422") output.options.push_back({subsampling, WICJpegYCrCbSubsampling422});
+            else if (argument == L"420") output.options.push_back({subsampling, WICJpegYCrCbSubsampling420});
+            else throw UsageError{L"Use --subsampling auto, 444, 422, or 420."};
+        } else if (flag == L"--png-filter") {
+            if (argument == L"auto") output.options.push_back({pngFilter, WICPngFilterAdaptive});
+            else if (argument == L"none") output.options.push_back({pngFilter, WICPngFilterNone});
+            else throw UsageError{L"Use --png-filter auto or none."};
+        } else if (flag == L"--compression") {
+            if (argument == L"lzw") output.options.push_back({compression, WICTiffCompressionLZW});
+            else if (argument == L"zip") output.options.push_back({compression, WICTiffCompressionZIP});
+            else if (argument == L"none") output.options.push_back({compression, WICTiffCompressionNone});
+            else throw UsageError{L"Use --compression lzw, zip, or none."};
+        } else throw UsageError{L"Unknown save option. Run fw3image --help."};
+    }
+    if (output.path.empty()) throw UsageError{L"A destination is required. Use --output FILE."};
+    auto target = parse_target(targetCount, targetArguments);
+    target.path = fs::absolute(target.path).lexically_normal();
+    output.path = fs::absolute(output.path).lexically_normal();
+    auto extension = output.path.extension().native();
+    if (_wcsicmp(extension.c_str(), L".jpeg") == 0) extension = L".jpg";
+    if (_wcsicmp(extension.c_str(), L".tiff") == 0) extension = L".tif";
+    const auto& config = image_save_dialog();
+    const auto format = std::find_if(config.formats.begin(), config.formats.end(), [&](const ui::SaveFormat& item) {
+        return extension.size() > 1 && _wcsicmp(extension.c_str() + 1, item.extension) == 0;
+    });
+    if (format == config.formats.end()) throw UsageError{L"Use a PNG, JPEG, TIFF, BMP, or WebP output extension."};
+    output.format = format->id;
+    for (const auto& choice : output.options) {
+        if (std::none_of(format->options.begin(), format->options.end(),
+                         [&](const ui::SaveOption& option) { return option.id == choice.id; }))
+            throw UsageError{L"A save option is incompatible with the output format."};
+    }
+    if (output.value(webpLossless) && output.value(quality))
+        throw UsageError{L"--quality applies to lossy WebP. Use --quality or --lossless."};
+    if (output.scale <= 100 && ui::is_upscale_method(output.interpolation))
+        throw UsageError{L"FSR, ArtCNN, and SPANV2 require --scale greater than 100."};
+    if (!output.replace && GetFileAttributesW(long_path(output.path).c_str()) != INVALID_FILE_ATTRIBUTES)
+        throw Error{L"The output already exists. Add --overwrite to replace it."};
+    save_image({target.path, {}, 0, std::move(target.selection)}, output);
+}
+}
+}
+
+int wmain(int argc, wchar_t** argv) {
+    using namespace imageview;
+    _setmode(_fileno(stdout), _O_BINARY);
+    try {
+        const std::wstring_view command = argc > 1 ? argv[1] : L"";
+        if (command.empty() || command == L"--help" || command == L"-h") {
+            std::fputs(help, stdout);
+            return std::fflush(stdout) == 0 ? 0 : 1;
+        }
+        if (command == L"register" || command == L"unregister") {
+            if (argc != 2) throw UsageError{L"Registration commands take no arguments."};
+            if (command == L"register") register_associations(HKEY_CURRENT_USER, viewer_executable(true));
+            else unregister_associations(HKEY_CURRENT_USER);
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+            return 0;
+        }
+        if (command == L"save") {
+            save_file(argc - 2, argv + 2);
+            return 0;
+        }
+        if (command == L"preview") {
+            image_preview(argc - 2, argv + 2);
+            return 0;
+        }
+        const bool listing = command == L"list", metadata = command == L"info", opening = command == L"open";
+        if (command.starts_with(L"-")) throw UsageError{L"Unknown option. Run fw3image --help."};
+        const int skip = listing || metadata || opening ? 2 : 1;
+        auto target = parse_target(argc - skip, argv + skip);
+        target.path = fs::absolute(target.path).lexically_normal();
+        const auto attributes = GetFileAttributesW(long_path(target.path).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) throw Error{L"File not found."};
+        target.folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (target.folder && (listing || metadata)) throw Error{L"File not found."};
+        if (target.folder && target.selection.specified()) throw UsageError{L"Folder view takes a path only."};
+        if (!listing && !metadata) return run_viewer(GetModuleHandleW(nullptr), SW_SHOWNORMAL, std::move(target));
+
+        if (listing && (!is_archive(target.path) || target.selection.specified()))
+            throw UsageError{L"Use fw3image list ARCHIVE."};
+        if (is_archive(target.path)) {
+            ArchiveJob job;
+            Archive archive;
+            const auto items = archive.open(job, target.path);
+            if (listing) list(items);
+            else {
+                const auto page = select_page(items, target.selection);
+                auto content = archive.read(items[page].index);
+                info({}, &content, items[page].name, page + 1, items.size());
+            }
+        } else info(target.path, nullptr, target.path.filename().native(), 1, 1);
+        return std::fflush(stdout) == 0 && !std::ferror(stdout) ? 0 : 1;
+    } catch (const UsageError& error) {
+        print_error(error.message);
+        return 2;
+    } catch (const Error& error) {
+        print_error(error.message);
+        return 1;
+    } catch (...) {
+        print_error(L"The operation could not be completed.");
+        return 1;
+    }
+}

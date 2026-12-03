@@ -1,0 +1,32 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 Search" Manufacturer="FW3" Version="1.5.19" Scope="perMachine"
+           UpgradeCode="6364EBD0-C1ED-4B9F-B3A9-26A6FA4B8ED5">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 Search is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SearchIcon.exe" SourceFile="build\FW3Search.exe" />
+    <Property Id="ARPPRODUCTICON" Value="SearchIcon.exe" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 Search">
+        <Component Id="SearchCli" Guid="*" Bitness="always64">
+          <File Id="SearchCliExe" Source="build\fw3search-cli.exe" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3search-cli.exe"
+                         Type="string" Value="[#SearchCliExe]" />
+        </Component>
+        <Component Id="SearchApplication" Guid="E528DDF4-9849-47FD-8D59-05A14DC567C2">
+          <File Id="SearchExecutable" Source="build\FW3Search.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuSearch" Name="FW3 Search" Description="FW3 Search"
+                      Directory="ProgramMenuFolder" Advertise="yes" WorkingDirectory="INSTALLFOLDER"
+                      Icon="SearchIcon.exe" IconIndex="0" />
+          </File>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="FW3 Search">
+      <ComponentRef Id="SearchApplication" />
+      <ComponentRef Id="SearchCli" />
+    </Feature>
+  </Package>
+</Wix>

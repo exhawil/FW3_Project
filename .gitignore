@@ -1,0 +1,29 @@
+# Local builds and installer outputs
+[Bb]uild/
+[Bb]uild-*/
+.vs/
+.idea/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.user
+*.suo
+*.obj
+*.pdb
+*.ilk
+*.wixpdb
+/*.msi
+
+# Local samples, app data and credentials
+/Sample_file/
+FW3 Data/
+*.pst
+*.ost
+*.fw3mail
+*.fw3mail-*
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*

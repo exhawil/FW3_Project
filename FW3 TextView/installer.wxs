@@ -1,0 +1,77 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 TextView" Manufacturer="FW3" Version="1.7.3" Scope="perMachine"
+           UpgradeCode="F6732EAA-9E5A-474F-BCF2-7661A5BB7228">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 TextView is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="TextViewIcon.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="TextViewIcon.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 TextView">
+        <Component Id="Viewer" Guid="*">
+          <File Id="ViewerExe" Source="$(var.Viewer)" KeyPath="yes">
+            <Shortcut Id="StartMenuViewer" Name="FW3 TextView" Directory="ProgramMenuFolder"
+                      Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Component Id="Cli" Guid="*"><File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" /></Component>
+        <Component Id="License" Guid="*">
+          <File Source="$(var.License)" Name="MD4C-LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="LexerLicense" Guid="*">
+          <File Source="$(var.LexerLicense)" Name="SCINTILLA-LEXILLA-LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="ProfileLicense" Guid="*">
+          <File Source="$(var.ProfileLicense)" Name="SCITE-LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="Pdfium" Guid="*">
+          <File Source="$(var.Pdfium)" Name="pdfium.dll" KeyPath="yes" />
+        </Component>
+        <Component Id="PdfiumLicense" Guid="*">
+          <File Source="$(var.PdfiumLicense)" Name="PDFIUM-LICENSES.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="Registrations" Guid="0ED1319D-A37E-4460-A93C-6C9706863282" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="FW3 TextView"
+                         Type="string" Value="Software\FW3TextView\Capabilities" KeyPath="yes" />
+          <RegistryKey Root="HKLM" Key="Software\FW3TextView\Capabilities">
+            <RegistryValue Name="ApplicationName" Type="string" Value="FW3 TextView" />
+            <RegistryValue Name="ApplicationDescription" Type="string" Value="Text, Markdown and delimited file viewer" />
+            <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#ViewerExe]&quot;,0" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="Software\Classes\FW3TextView.Document">
+            <RegistryValue Type="string" Value="FW3 TextView Document" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#ViewerExe]&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="Software\Classes\Applications\FW3TextView.exe">
+            <RegistryValue Name="FriendlyAppName" Type="string" Value="FW3 TextView" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3text.exe"
+                         Type="string" Value="[#CliExe]" />
+          <?foreach Extension in txt;md;markdown;mdown;mkd;csv;tsv;tab;psv;log;json;jsonc;jsonl;ndjson;xml;html;htm;yaml;yml;toml;ini;conf;diff;patch;py;pyw;pyi;ps1;psm1;psd1;js;mjs;ts;tsx;css;rs;go;sh;sql;srt;vtt;pdf ?>
+            <RegistryValue Root="HKLM" Key="Software\FW3TextView\Capabilities\FileAssociations" Name=".$(var.Extension)"
+                           Type="string" Value="FW3TextView.Document" />
+            <RegistryValue Root="HKLM" Key="Software\Classes\.$(var.Extension)\OpenWithProgids"
+                           Name="FW3TextView.Document" Type="string" Value="" />
+          <?endforeach?>
+        </Component>
+        <Component Id="UserSettingsCleanup" Guid="5DBC1378-B341-4974-9099-87B340534ADB" Bitness="always64">
+          <RegistryValue Root="HKCU" Key="Software\FW3TextView" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveRegistryKey Root="HKCU" Key="Software\FW3TextView" Action="removeOnUninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="FW3 TextView">
+      <ComponentRef Id="Viewer" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="LexerLicense" />
+      <ComponentRef Id="ProfileLicense" />
+      <ComponentRef Id="Pdfium" />
+      <ComponentRef Id="PdfiumLicense" />
+      <ComponentRef Id="Registrations" />
+      <ComponentRef Id="UserSettingsCleanup" />
+    </Feature>
+  </Package>
+</Wix>

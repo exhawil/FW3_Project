@@ -1,0 +1,86 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.11" Scope="perMachine"
+           UpgradeCode="BEE3D140-68CD-49F6-ABDE-BD9A0D564114">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="이미 더 최신 버전의 FW3 Compress가 설치되어 있습니다." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="CompressIcon.exe" SourceFile="$(var.Payload)\FW3Compress.exe" />
+    <Property Id="ARPPRODUCTICON" Value="CompressIcon.exe" />
+    <Launch Condition="NOT RollbackDisabled" Message="FW3 Compress를 설치하려면 Windows Installer 롤백을 사용할 수 있어야 합니다." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 Compress">
+        <Component Id="Viewer" Guid="*">
+          <File Id="ViewerExe" Source="$(var.Payload)\FW3Compress.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuCompress" Name="FW3 Compress" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="CompressIcon.exe" IconIndex="0" />
+          </File>
+          <RemoveFile Id="ReplaceViewer" Name="FW3Compress.exe" On="install" />
+          <RemoveFile Id="LegacyInstallLog" Name="install.log" On="both" />
+          <RemoveFile Id="LegacyInstallScript" Name="install.ps1" On="both" />
+          <RemoveFile Id="LegacyUninstallScript" Name="uninstall.ps1" On="both" />
+          <RemoveFolder Id="RemoveEmptyInstallFolder" On="uninstall" />
+        </Component>
+        <Component Id="Engine" Guid="*">
+          <File Source="$(var.Payload)\fw3.exe" KeyPath="yes" />
+          <RemoveFile Id="ReplaceEngine" Name="fw3.exe" On="install" />
+        </Component>
+        <Component Id="ShellDll" Guid="*">
+          <File Source="$(var.Payload)\FW3Shell.dll" KeyPath="yes" />
+          <RemoveFile Id="RemoveOldShellDll" Name="FW3Shell.dll" On="both" />
+        </Component>
+        <Component Id="SevenZip" Guid="*"><File Source="$(var.Payload)\7z.dll" KeyPath="yes" /></Component>
+        <Component Id="SevenZipLicense" Guid="*"><File Source="vendor\7zip\LICENSE.txt" Name="7-Zip-LICENSE.txt" KeyPath="yes" /></Component>
+        <Component Id="MenuPackage" Guid="*"><File Source="FW3ContextMenu.msix" KeyPath="yes" /></Component>
+        <Component Id="MenuCertificate" Guid="*"><File Source="FW3-local-dev.cer" KeyPath="yes" /></Component>
+        <Component Id="ZipIcon" Guid="*"><File Source="assets\zip.ico" KeyPath="yes" /></Component>
+        <Component Id="SevenZipIcon" Guid="*"><File Source="assets\7z.ico" KeyPath="yes" /></Component>
+        <Component Id="RarIcon" Guid="*"><File Source="assets\rar.ico" KeyPath="yes" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="FW3 Compress">
+      <ComponentRef Id="Viewer" /><ComponentRef Id="Engine" /><ComponentRef Id="ShellDll" />
+      <ComponentRef Id="SevenZip" /><ComponentRef Id="SevenZipLicense" /><ComponentRef Id="MenuPackage" />
+      <ComponentRef Id="MenuCertificate" />
+      <ComponentRef Id="ZipIcon" /><ComponentRef Id="SevenZipIcon" /><ComponentRef Id="RarIcon" />
+    </Feature>
+
+    <Binary Id="Maintenance" SourceFile="$(var.Payload)\FW3Maintenance.exe" />
+    <CustomAction Id="RefreshOwnedFiles" Property="REINSTALLMODE" Value="amus" />
+    <CustomAction Id="CloseFw3MenuHost" BinaryRef="Maintenance" ExeCommand="close-menu-host &quot;[INSTALLFOLDER].&quot;"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="RestoreOldMenu" BinaryRef="Maintenance" ExeCommand="restore &quot;[INSTALLFOLDER].&quot;"
+                  Execute="rollback" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="UnregisterMenu" BinaryRef="Maintenance" ExeCommand="unregister &quot;[INSTALLFOLDER].&quot;"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="RemoveUserSettings" BinaryRef="Maintenance" ExeCommand="uninstall &quot;[INSTALLFOLDER].&quot;"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="CheckOldShellRemoved" BinaryRef="Maintenance" ExeCommand="clear &quot;[INSTALLFOLDER].&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="UndoTrust" BinaryRef="Maintenance" ExeCommand="untrust &quot;[INSTALLFOLDER].&quot;"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="TrustMenuCertificate" BinaryRef="Maintenance" ExeCommand="trust &quot;[INSTALLFOLDER].&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="UndoNewMenu" BinaryRef="Maintenance" ExeCommand="uninstall &quot;[INSTALLFOLDER].&quot;"
+                  Execute="rollback" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="RegisterMenu" BinaryRef="Maintenance" ExeCommand="register &quot;[INSTALLFOLDER].&quot;"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="RemoveOwnedCertificate" BinaryRef="Maintenance" ExeCommand="untrust &quot;[INSTALLFOLDER].&quot;"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RefreshOwnedFiles" Before="CostFinalize" Condition="(NOT Installed OR REINSTALL) AND NOT REMOVE=&quot;ALL&quot;" />
+      <Custom Action="CloseFw3MenuHost" Before="InstallValidate" Condition="WIX_UPGRADE_DETECTED OR REINSTALL OR REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RestoreOldMenu" Sequence="3400" Condition="NOT Installed OR REINSTALL OR REMOVE=&quot;ALL&quot;" />
+      <Custom Action="UnregisterMenu" Sequence="3410" Condition="NOT Installed OR REINSTALL OR REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RemoveUserSettings" Sequence="3420" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CheckOldShellRemoved" Sequence="3510" Condition="NOT Installed OR REINSTALL OR REMOVE=&quot;ALL&quot;" />
+      <Custom Action="UndoTrust" Sequence="4050" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="TrustMenuCertificate" Sequence="4060" Condition="(NOT Installed OR REINSTALL) AND NOT REMOVE=&quot;ALL&quot;" />
+      <Custom Action="UndoNewMenu" Sequence="4070" Condition="(NOT Installed OR REINSTALL) AND NOT REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RegisterMenu" Sequence="4080" Condition="(NOT Installed OR REINSTALL) AND NOT REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RemoveOwnedCertificate" Sequence="6500" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

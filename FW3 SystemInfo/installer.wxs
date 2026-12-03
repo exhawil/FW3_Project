@@ -1,0 +1,40 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 SystemInfo" Manufacturer="FW3" Version="0.5.5" Scope="perMachine"
+           UpgradeCode="27855CD0-DA6E-4CD9-9E97-6BB916EA910B">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 SystemInfo is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SystemInfoIcon.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="SystemInfoIcon.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 SystemInfo">
+        <Component Id="Gui" Guid="*">
+          <File Id="GuiExe" Source="$(var.GUI)" KeyPath="yes">
+            <Shortcut Id="StartMenuApp" Name="FW3 SystemInfo" Directory="ProgramMenuFolder"
+                      Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Component Id="Cli" Guid="*">
+          <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" />
+        </Component>
+        <Component Id="CliRegistration" Guid="BEA14B73-47CC-4620-AE79-DE70507C46D4" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3sysinfo.exe"
+                         Type="string" Value="[#CliExe]" KeyPath="yes" />
+          <Environment Id="CliPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set"
+                       Part="last" System="yes" Permanent="no" />
+        </Component>
+        <Component Id="UserSettings" Guid="D49F98C1-1C09-4FEE-B036-9864057D327B">
+          <RegistryValue Root="HKCU" Key="Software\FW3SystemInfo" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveRegistryKey Root="HKCU" Key="Software\FW3SystemInfo" Action="removeOnUninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="FW3 SystemInfo">
+      <ComponentRef Id="Gui" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="CliRegistration" />
+      <ComponentRef Id="UserSettings" />
+    </Feature>
+  </Package>
+</Wix>
+

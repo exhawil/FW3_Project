@@ -1,0 +1,26 @@
+#include <windows.h>
+
+101 ICON "FW3ImageView.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,6,9,0
+PRODUCTVERSION 1,6,9,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "FW3"
+            VALUE "FileDescription", "FW3 ImageView"
+            VALUE "FileVersion", "1.6.9"
+            VALUE "ProductName", "FW3 ImageView"
+            VALUE "ProductVersion", "1.6.9"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
