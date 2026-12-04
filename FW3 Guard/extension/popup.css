@@ -1,0 +1,76 @@
+:root {
+  color-scheme: light dark;
+  font: 14px "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+}
+
+body {
+  box-sizing: border-box;
+  width: 290px;
+  margin: 0;
+  padding: 16px;
+  color: CanvasText;
+  background: Canvas;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 17px;
+}
+
+.control {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+  cursor: pointer;
+}
+
+small {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+input[role="switch"] {
+  appearance: none;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  padding: 2px;
+  border: 1px solid GrayText;
+  border-radius: 12px;
+  background: Canvas;
+  cursor: inherit;
+}
+
+input[role="switch"]::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: GrayText;
+}
+
+input[role="switch"]:checked {
+  background: #143744;
+  border-color: #369fa5;
+}
+
+input[role="switch"]:checked::before {
+  margin-left: auto;
+  background: #c5f7df;
+}
+
+input[role="switch"]:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+#status {
+  margin: 10px 0 0;
+  overflow-wrap: anywhere;
+}

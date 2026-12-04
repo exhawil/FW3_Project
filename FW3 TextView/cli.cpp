@@ -6,8 +6,11 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
 #include <algorithm>
 #include <cwchar>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -63,6 +66,7 @@ constexpr std::wstring_view help =
     L"  --syntax     Add the detected syntax lexer to info output.\n"
     L"  --line N     Open a file at original line N (1-based).\n"
     L"  --page N     Open a PDF at page N (1-based).\n"
+    L"  --password-stdin  Read one UTF-8 password line from redirected stdin (PDF info).\n"
     L"  --numbers    Prefix output with the original line number and a tab.\n"
     L"  --query TEXT Literal text to find. Required by find.\n"
     L"  --match-case Distinguish uppercase and lowercase in find.\n"
@@ -213,6 +217,7 @@ int wmain(int argc, wchar_t** argv) {
         size_t page = 0;
         bool numbered = false;
         bool syntax = false;
+        bool passwordStdin = false;
         bool matchCase = false;
         std::optional<std::wstring> query;
         bool options = true;
@@ -232,6 +237,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (options && arg == L"--numbers") numbered = true;
             else if (options && arg == L"--syntax") syntax = true;
+            else if (options && arg == L"--password-stdin") passwordStdin = true;
             else if (options && arg == L"--query" && i + 1 < argc) query = argv[++i];
             else if (options && arg == L"--match-case") matchCase = true;
             else if (options && arg == L"--help") { out.write(help); return 0; }
@@ -249,6 +255,8 @@ int wmain(int argc, wchar_t** argv) {
             findQuery.emplace(std::move(*query), matchCase);
         }
         const bool pdf = tv::is_pdf(path);
+        if (passwordStdin && (command != L"info" || !pdf))
+            throw std::invalid_argument("--password-stdin requires info and a PDF file path.");
         if (line && (command != L"open" || path.empty() || pdf))
             throw std::invalid_argument("--line requires open and a text file path.");
         if (page && (command != L"open" || !pdf))
@@ -260,7 +268,23 @@ int wmain(int argc, wchar_t** argv) {
             if (pdf) {
                 if (command != L"info" || syntax)
                     throw std::invalid_argument("PDF supports the open and info commands.");
-                const auto document = tv::open_pdf(path);
+                struct PasswordInput {
+                    char bytes[4096]{};
+                    ~PasswordInput() { SecureZeroMemory(bytes, sizeof(bytes)); }
+                } password;
+                if (passwordStdin) {
+                    const auto type = GetFileType(GetStdHandle(STD_INPUT_HANDLE));
+                    if (type != FILE_TYPE_PIPE && type != FILE_TYPE_DISK)
+                        throw std::invalid_argument("--password-stdin requires redirected input.");
+                    if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+                        !std::cin.getline(password.bytes, sizeof(password.bytes)))
+                        throw std::runtime_error("Could not read the PDF password from stdin.");
+                    const auto length = std::cin.gcount() - (std::cin.eof() ? 0 : 1);
+                    if (std::find(password.bytes, password.bytes + length, '\0') != password.bytes + length)
+                        throw std::invalid_argument("The PDF password contains a NUL byte.");
+                    if (length && password.bytes[length - 1] == '\r') password.bytes[length - 1] = '\0';
+                }
+                const auto document = tv::open_pdf(path, passwordStdin ? password.bytes : nullptr);
                 out.write(L"{\"format\":\"PDF\",\"pages\":" + std::to_wstring(tv::pdf_pages(*document)) + L"}\n");
                 return 0;
             }

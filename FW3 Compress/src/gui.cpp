@@ -4,20 +4,72 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include "progress.h"
 #include "ui.h"
+#include "Fw3Data.hpp"
 static std::wstring operation;
 static bool marquee=true;
 static DWORD workerExitCode=1;
 int run_viewer(HINSTANCE,int,const std::wstring&);
 static HANDLE child=nullptr, mapping=nullptr,resultFile=INVALID_HANDLE_VALUE;static SharedProgress* state=nullptr;static HWND label=nullptr,bar=nullptr,button=nullptr;
-static bool dragExtraction=false;
+static bool dragExtraction=false,verifying=false;
 static void revealResults(){if(dragExtraction)return;if(resultFile==INVALID_HANDLE_VALUE)return;LARGE_INTEGER zero{};if(!SetFilePointerEx(resultFile,zero,nullptr,FILE_BEGIN))return;DWORD n=0,count=0;if(!ReadFile(resultFile,&count,4,&n,nullptr)||n!=4||count>10000)return;const HRESULT apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);for(DWORD i=0;i<count;i++){DWORD kind=0,len=0;if(!ReadFile(resultFile,&kind,4,&n,nullptr)||n!=4||!ReadFile(resultFile,&len,4,&n,nullptr)||n!=4||len>32767)break;std::wstring path(len,L'\0');if(!ReadFile(resultFile,path.data(),len*2,&n,nullptr)||n!=len*2)break;if(kind==1)ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);else{PIDLIST_ABSOLUTE id=nullptr;if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&id,0,nullptr))){SHOpenFolderAndSelectItems(id,0,nullptr,0);CoTaskMemFree(id);}}}if(SUCCEEDED(apartment))CoUninitialize();}
 #include "command_line.h"
+
+static DWORD WINAPI recover_viewer_work(void*) {
+    try {
+        const auto root=fw3::data::directory(L"FW3 Compress");
+        if(root.empty())return 0;
+        WIN32_FIND_DATAW found{};
+        const auto scan=FindFirstFileW((root/L"Interrupted"/L"*.fw3job").c_str(),&found);
+        if(scan==INVALID_HANDLE_VALUE)return 0;
+        FindClose(scan);
+        wchar_t path[32768];
+        const auto length=GetModuleFileNameW(nullptr,path,static_cast<DWORD>(std::size(path)));
+        if(!length || length>=std::size(path))return 0;
+        const auto engine=(std::filesystem::path(path).parent_path()/L"fw3.exe").wstring();
+        auto args=quote_argument(engine)+L" cleanup-interrupted";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        if(CreateProcessW(engine.c_str(),args.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process)) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+    }catch(...){}
+    return 0;
+}
 static void cancel(){if(state){InterlockedExchange(&state->cancelled,1);SetWindowTextW(label,L"취소하는 중입니다...");EnableWindow(button,FALSE);}}
 static ui::Context progressUi;
 static ui::Theme progressTheme;
+
+static void show_progress(OperationPhase phase,LONG64 done,LONG64 total) {
+    const bool finished=phase==OperationPhase::complete;
+    const bool determinate=finished || (phase!=OperationPhase::preparing && total>0);
+    if(marquee==determinate) {
+        if(determinate)SendMessageW(bar,PBM_SETMARQUEE,FALSE,0);
+        auto style=GetWindowLongPtrW(bar,GWL_STYLE);
+        if(determinate)style&=~PBS_MARQUEE;
+        else style|=PBS_MARQUEE;
+        SetWindowLongPtrW(bar,GWL_STYLE,style);
+        if(!determinate)SendMessageW(bar,PBM_SETMARQUEE,TRUE,40);
+        marquee=!determinate;
+    }
+    const int position=finished?1000:determinate?
+        static_cast<int>(std::clamp(1000.0*static_cast<double>(done)/static_cast<double>(total),0.0,999.0)):0;
+    if(determinate)SendMessageW(bar,PBM_SETPOS,position,0);
+    std::wstring text;
+    switch(phase) {
+    case OperationPhase::preparing:text=L"준비 중…";break;
+    case OperationPhase::processing:
+        text=determinate?L"처리 중 · "+std::to_wstring(position/10)+L"%":L"처리 중…";
+        break;
+    case OperationPhase::finalizing:text=L"마무리 중…";break;
+    case OperationPhase::complete:text=L"완료 · 100%";break;
+    }
+    SetWindowTextW(label,text.c_str());
+}
 static void layoutProgress() {
     ui::place(label, progressUi.rect(24, 72, 392, 95));
     ui::place(bar, progressUi.rect(24, 103, 392, 111));
@@ -85,26 +137,23 @@ static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b) {
     case WM_COMMAND: if(LOWORD(a)==1) cancel(); return 0;
     case WM_TIMER: {
         if(!child) return 0;
-        const auto total=InterlockedCompareExchange64(&state->total,0,0);
-        const auto done=InterlockedCompareExchange64(&state->done,0,0);
-        if(total>0 && !state->cancelled) {
-            if(marquee) {
-                SendMessageW(bar,PBM_SETMARQUEE,FALSE,0);
-                SetWindowLongPtrW(bar,GWL_STYLE,GetWindowLongPtrW(bar,GWL_STYLE)&~PBS_MARQUEE);
-                marquee=false;
-            }
-            const int n=static_cast<int>(std::min(1000.0,1000.0*static_cast<double>(done)/static_cast<double>(total)));
-            SendMessageW(bar,PBM_SETPOS,n,0);
-            const auto text=L"진행률: "+std::to_wstring(n/10)+L"%";
-            SetWindowTextW(label,text.c_str());
-        }
         DWORD code=STILL_ACTIVE;
-        if(!GetExitCodeProcess(child,&code) || code!=STILL_ACTIVE) {
+        if(!GetExitCodeProcess(child,&code))code=1;
+        if(code==STILL_ACTIVE) {
+            if(!InterlockedCompareExchange(&state->cancelled,0,0)) {
+                const auto phase=static_cast<OperationPhase>(InterlockedCompareExchange(&state->phase,0,0));
+                const auto total=InterlockedCompareExchange64(&state->total,0,0);
+                const auto done=InterlockedCompareExchange64(&state->done,0,0);
+                show_progress(phase==OperationPhase::complete?OperationPhase::finalizing:phase,done,total);
+            }
+        }else {
             workerExitCode=code;
             KillTimer(w,1);
             CloseHandle(child);
             child=nullptr;
-            if(code==0) revealResults();
+            if(code==0){show_progress(OperationPhase::complete,0,0);UpdateWindow(label);UpdateWindow(bar);}
+            if(code==0 && verifying)MessageBoxW(w,L"압축 파일의 무결성 검사를 통과했습니다.",L"FW3 Compress",MB_OK|MB_ICONINFORMATION);
+            else if(code==0)revealResults();
             if(resultFile!=INVALID_HANDLE_VALUE) {
                 CloseHandle(resultFile);
                 resultFile=INVALID_HANDLE_VALUE;
@@ -263,19 +312,21 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     if(argc==2 || (argc==3 && std::wstring(argv[1])==L"view")) {
         std::wstring target=argc==2?argv[1]:argv[2];
         LocalFree(argv);
+        QueueUserWorkItem(recover_viewer_work,nullptr,WT_EXECUTEDEFAULT);
         return run_viewer(instance,show,target);
     }
     bool split=argc>=3 && std::wstring(argv[1])==L"split";
     SplitOptions options;
 for(int i=2;i<argc;++i)if(std::wstring(argv[i])==L"--drag-selection")dragExtraction=true;
-if(argc==1){LocalFree(argv);return run_viewer(instance,show,L"");}
+if(argc==1){LocalFree(argv);QueueUserWorkItem(recover_viewer_work,nullptr,WT_EXECUTEDEFAULT);return run_viewer(instance,show,L"");}
 options.load();
 bool chooseFormat=argc>=3 && std::wstring(argv[1])==L"choose-format";
 bool compressing=argc>=3 && (chooseFormat || std::wstring(argv[1])==L"compress");
 if(compressing)options.seven=false;
 if(chooseFormat && DialogBoxParamW(instance,MAKEINTRESOURCEW(518),nullptr,formatDialog,reinterpret_cast<LPARAM>(&options))!=IDOK){LocalFree(argv);return 2;}
 if(split && DialogBoxParamW(instance,MAKEINTRESOURCEW(510),nullptr,splitDialog,reinterpret_cast<LPARAM>(&options))!=IDOK){LocalFree(argv);return 2;}
-if(argc>=3)operation=std::wstring(argv[1])==L"repair"?L"분할 파일 복구 중":std::wstring(argv[1])==L"extract"?L"압축 푸는 중":(split?L"나눠 압축하는 중":options.seven?L"7z로 압축하는 중":L"ZIP으로 압축하는 중");if(argc<3){MessageBoxW(nullptr,L"사용법: FW3Compress.exe extract|compress 경로",L"FW3 Compress",MB_OK);return 1;}SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(SharedProgress),nullptr);if(!mapping)return 1;state=(SharedProgress*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedProgress));if(!state)return 1;ZeroMemory(state,sizeof(*state));wchar_t tempDir[MAX_PATH],tempName[MAX_PATH];if(!GetTempPathW(MAX_PATH,tempDir)||!GetTempFileNameW(tempDir,L"fw3",0,tempName))return 1;resultFile=CreateFileW(tempName,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);if(resultFile==INVALID_HANDLE_VALUE){DeleteFileW(tempName);return 1;}wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring exe(path);exe=exe.substr(0,exe.find_last_of(L"\\/")+1)+L"fw3.exe";std::wstring command=quote_argument(exe);if(split){command+=L" compress --volume-size "+std::to_wstring(uint64_t(options.mib)*1024*1024)+L" --output "+quote_argument(std::wstring(argv[2])+(options.seven?L".7z":L".zip"));}
+ verifying=argc>=3 && std::wstring_view(argv[1])==L"test";
+if(argc>=3)operation=std::wstring_view(argv[1])==L"update"?L"ZIP 변경 저장 중":std::wstring_view(argv[1])==L"protect"?L"ZIP 비밀번호 추가 중":verifying?L"무결성 검사 중":std::wstring(argv[1])==L"repair"?L"분할 파일 복구 중":std::wstring(argv[1])==L"extract"?L"압축 푸는 중":(split?L"나눠 압축하는 중":options.seven?L"7z로 압축하는 중":L"ZIP으로 압축하는 중");if(argc<3){MessageBoxW(nullptr,L"사용법: FW3Compress.exe extract|compress 경로",L"FW3 Compress",MB_OK);return 1;}SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(SharedProgress),nullptr);if(!mapping)return 1;state=(SharedProgress*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedProgress));if(!state)return 1;ZeroMemory(state,sizeof(*state));wchar_t tempDir[MAX_PATH],tempName[MAX_PATH];if(!GetTempPathW(MAX_PATH,tempDir)||!GetTempFileNameW(tempDir,L"fw3",0,tempName))return 1;resultFile=CreateFileW(tempName,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);if(resultFile==INVALID_HANDLE_VALUE){DeleteFileW(tempName);return 1;}wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring exe(path);exe=exe.substr(0,exe.find_last_of(L"\\/")+1)+L"fw3.exe";std::wstring command=quote_argument(exe);if(split){command+=L" compress --volume-size "+std::to_wstring(uint64_t(options.mib)*1024*1024)+L" --output "+quote_argument(std::wstring(argv[2])+(options.seven?L".7z":L".zip"));}
 if(compressing) {
     command+=L" compress";
     if(options.seven)command+=L" --output "+quote_argument(std::wstring(argv[2])+L".7z");

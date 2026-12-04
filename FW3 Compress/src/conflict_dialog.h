@@ -7,6 +7,38 @@ struct ConflictDialog {
     ui::DialogAppearance appearance{compress_ui::saved_theme()};
 };
 
+static INT_PTR CALLBACK commonInputsDialog(HWND dialog,UINT message,WPARAM key,LPARAM data) {
+    auto* options=reinterpret_cast<ConflictDialog*>(GetWindowLongPtrW(dialog,DWLP_USER));
+    switch(message) {
+    case WM_INITDIALOG:
+        options=reinterpret_cast<ConflictDialog*>(data);
+        SetWindowLongPtrW(dialog,DWLP_USER,data);
+        options->appearance.apply(dialog,GetDpiForWindow(dialog));
+        SetDlgItemTextW(dialog,301,options->message);
+        for(const auto id:{IDYES,IDNO,IDCANCEL})
+            (void)ui::style_button(GetDlgItem(dialog,id),id==IDNO?ui::Button::primary:ui::Button::secondary);
+        SendMessageW(dialog,DM_SETDEFID,IDNO,0);
+        SetFocus(GetDlgItem(dialog,IDNO));
+        SetTimer(dialog,1,150,nullptr);
+        return FALSE;
+    case WM_DRAWITEM:
+        if(options && ui::draw_button(options->appearance.core,*reinterpret_cast<DRAWITEMSTRUCT*>(data)))return TRUE;
+        break;
+    case WM_TIMER:
+        if(cancelled())EndDialog(dialog,IDCANCEL);
+        return TRUE;
+    case WM_COMMAND:
+        if(LOWORD(key)==IDYES || LOWORD(key)==IDNO || LOWORD(key)==IDCANCEL) {
+            EndDialog(dialog,LOWORD(key));
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE:EndDialog(dialog,IDCANCEL);return TRUE;
+    }
+    if(options)compress_ui::apply_dialog_dpi(options->appearance,dialog,message,key);
+    return FALSE;
+}
+
 static INT_PTR CALLBACK conflictDialog(HWND dialog, UINT message, WPARAM key, LPARAM data) {
     auto* options=reinterpret_cast<ConflictDialog*>(GetWindowLongPtrW(dialog,DWLP_USER));
     switch (message) {

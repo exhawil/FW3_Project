@@ -90,6 +90,64 @@ struct ProgramForceResult {
     std::vector<Text> errors;
 };
 
+enum class AssociationSource { extension_default, direct_extension, open_with, user_choice, application };
+enum class RegistryCleanupKind { file_association, app_paths };
+
+struct AssociationReference {
+    Text extension;
+    ProgramScope scope;
+    AssociationSource source;
+};
+
+struct RegistryCleanupEntry {
+    ProgramScope scope;
+    Text subkey, registry_path, extensions, executable;
+    DWORD type;
+    std::vector<BYTE> value;
+    Text command, registration;
+    std::vector<AssociationReference> references;
+};
+
+struct RegistryCleanupScan {
+    std::vector<RegistryCleanupEntry> entries;
+    std::vector<Text> warnings;
+};
+
+RegistryCleanupScan scan_broken_associations(std::stop_token cancellation = {});
+RegistryCleanupScan scan_broken_app_paths(std::stop_token cancellation = {});
+CleanupResult clean_registry_entries(RegistryCleanupKind kind, std::span<const RegistryCleanupEntry> entries);
+
+enum class RegistryCleanupState { pending, removed, restored, conflict };
+
+struct RegistryCleanupChange {
+    Text id;
+    RegistryCleanupEntry entry;
+    Text account;
+    ULONGLONG timestamp = 0;
+    std::optional<ULONGLONG> applied_stamp;
+    RegistryCleanupState state = RegistryCleanupState::pending;
+};
+
+struct RegistryCleanupHistory {
+    std::vector<RegistryCleanupChange> entries;
+    std::vector<Text> warnings;
+};
+
+View association_source_name(AssociationSource source);
+View registry_cleanup_state_name(RegistryCleanupState state);
+RegistryCleanupHistory registry_cleanup_history(RegistryCleanupKind kind, std::stop_token cancellation = {});
+void restore_registry_entry(RegistryCleanupKind kind, View id);
+
+// The callback runs while the administrator backup directory and its lock are held.
+void with_registry_cleanup_backups(bool create, const std::function<void(const fs::path&)>& use);
+const wchar_t* registry_cleanup_record_suffix(RegistryCleanupKind kind);
+fs::path save_registry_cleanup_export(RegistryCleanupKind kind, const fs::path& folder, View registry_file);
+Text write_registry_cleanup_record(RegistryCleanupKind kind, const fs::path& folder,
+                                   const RegistryCleanupEntry& entry, View account);
+RegistryCleanupChange read_registry_cleanup_record(RegistryCleanupKind kind, const fs::path& folder, View id);
+void mark_registry_cleanup_applied(RegistryCleanupKind kind, const fs::path& folder, View id, ULONGLONG stamp);
+void mark_registry_cleanup_restored(RegistryCleanupKind kind, const fs::path& folder, View id);
+
 Text program_id(const Program& program);
 bool is_program_id(View id);
 Text program_scope(ProgramScope scope);

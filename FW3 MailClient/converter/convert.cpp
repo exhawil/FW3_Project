@@ -2,7 +2,9 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <libpff.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -10,6 +12,33 @@
 
 namespace {
 using namespace mail;
+std::atomic_bool cancelRequested{};
+
+BOOL WINAPI conversion_control(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    cancelRequested.store(true,std::memory_order_relaxed);
+    return TRUE;
+}
+
+class ConversionCancelled {};
+
+void check_cancelled() {
+    if (cancelRequested.load(std::memory_order_relaxed)) throw ConversionCancelled{};
+}
+
+struct Progress {
+    bool enabled{};
+    ULONGLONG next{};
+
+    bool due() {
+        if (!enabled) return false;
+        const auto now = GetTickCount64();
+        if (now < next) return false;
+        next = now+1000;
+        return true;
+    }
+};
+
 class PstReadError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -160,6 +189,7 @@ void add(std::string& addresses, const std::string& value) {
 }
 
 Message read_message(libpff_item_t* item, uint32_t messageId, unsigned depth, int& references) {
+    check_cancelled();
     if (depth > 12) throw std::runtime_error("PST embedded message nesting exceeds limit");
     Error error;
     const auto field = [&](uint32_t tag) { return message_field(item, tag, messageId); };
@@ -191,6 +221,7 @@ Message read_message(libpff_item_t* item, uint32_t messageId, unsigned depth, in
         error.checked(libpff_item_get_number_of_record_sets(recipients.get(), &count, error.out()), "Could not enumerate PST recipients");
         std::string to, cc, bcc;
         for (int i = 0; i < count; ++i) {
+            check_cancelled();
             uint32_t role{};
             error.checked(libpff_recipients_get_type(recipients.get(), i, &role, error.out()), "Could not read PST recipient type");
             auto email = optional_item_field(recipients.get(), i, 0x39fe, messageId);
@@ -209,6 +240,7 @@ Message read_message(libpff_item_t* item, uint32_t messageId, unsigned depth, in
     error.checked(libpff_message_get_number_of_attachments(item, &count, error.out()), "Could not count PST attachments");
     size_t budget = maxMessageBytes;
     for (int i = 0; i < count; ++i) {
+        check_cancelled();
         raw = nullptr;
         error.checked(libpff_message_get_attachment(item, i, &raw, error.out()), "Could not read PST attachment");
         const Item part(raw);
@@ -234,6 +266,7 @@ Message read_message(libpff_item_t* item, uint32_t messageId, unsigned depth, in
             if (length > budget) throw std::runtime_error("PST attachment exceeds message size limit");
             bytes.resize(static_cast<size_t>(length));
             for (size_t pos = 0; pos < bytes.size();) {
+                check_cancelled();
                 const auto got = libpff_attachment_data_read_buffer(part.get(), reinterpret_cast<uint8_t*>(bytes.data() + pos),
                     std::min<size_t>(bytes.size() - pos, 1024 * 1024), error.out());
                 if (got <= 0) throw std::runtime_error("Could not read complete PST attachment");
@@ -259,15 +292,84 @@ Message read_message(libpff_item_t* item, uint32_t messageId, unsigned depth, in
     return result;
 }
 struct Counts { int messages{}, folders{}, skipped{}, references{}; };
+
+uint32_t ipm_root_id(libpff_file_t* file) {
+    Error error;
+    libpff_item_t* raw{};
+    if (libpff_file_get_message_store(file,&raw,error.out()) != 1) return 0;
+    const Item messageStore(raw);
+    libpff_record_set_t* rawSet{};
+    if (libpff_item_get_record_set_by_index(messageStore.get(),0,&rawSet,error.out()) != 1) return 0;
+    const auto freeSet = [](libpff_record_set_t* set) { libpff_record_set_free(&set,nullptr); };
+    const std::unique_ptr<libpff_record_set_t,decltype(freeSet)> set(rawSet,freeSet);
+    libpff_record_entry_t* rawEntry{};
+    constexpr uint32_t ipmSubtreeEntryId = 0x35e0;
+    if (libpff_record_set_get_entry_by_type(set.get(),ipmSubtreeEntryId,LIBPFF_VALUE_TYPE_BINARY_DATA,
+                                           &rawEntry,0,error.out()) != 1) return 0;
+    const auto freeEntry = [](libpff_record_entry_t* entry) { libpff_record_entry_free(&entry,nullptr); };
+    const std::unique_ptr<libpff_record_entry_t,decltype(freeEntry)> entry(rawEntry,freeEntry);
+    size_t length{};
+    std::array<uint8_t,24> entryId{};
+    if (libpff_record_entry_get_data_size(entry.get(),&length,error.out()) != 1 || length != entryId.size() ||
+        libpff_record_entry_get_data(entry.get(),entryId.data(),entryId.size(),error.out()) != 1) return 0;
+    // MS-PST 2.4.3.2: the folder NID is the final four little-endian bytes.
+    const auto nid = uint32_t(entryId[20]) | (uint32_t(entryId[21]) << 8) |
+        (uint32_t(entryId[22]) << 16) | (uint32_t(entryId[23]) << 24);
+    return (nid & 0x1f) == 2 ? nid : 0;
+}
+
+struct Subfolder { Item item; std::string name; };
+
+std::vector<Subfolder> subfolders(libpff_item_t* folder) {
+    Error error;
+    int count{};
+    error.checked(libpff_folder_get_number_of_sub_folders(folder,&count,error.out()),"Could not enumerate PST folders");
+    std::vector<Subfolder> result;
+    for (int i = 0; i < count; ++i) {
+        check_cancelled();
+        libpff_item_t* raw{};
+        error.checked(libpff_folder_get_sub_folder(folder,i,&raw,error.out()),"Could not open PST folder");
+        Item child(raw);
+        auto name = item_text(child.get(),libpff_folder_get_utf8_name_size,libpff_folder_get_utf8_name);
+        if (name.empty()) name = "[Folder " + std::to_string(i + 1) + "]";
+        result.push_back({std::move(child),std::move(name)});
+    }
+    return result;
+}
+
+libpff_item_t* promotable_subtree(const std::vector<Subfolder>& siblings,uint32_t ipmRoot) {
+    if (!ipmRoot) return nullptr;
+    Error error;
+    for (const auto& subfolder : siblings) {
+        uint32_t id{};
+        error.checked(libpff_item_get_identifier(subfolder.item.get(),&id,error.out()),"Could not identify PST folder");
+        if (id != ipmRoot) continue;
+        // Keep the original nesting if moving a folder would merge it with another branch.
+        for (const auto& child : subfolders(subfolder.item.get())) {
+            if (std::ranges::any_of(siblings,[&](const auto& sibling) {
+                return _stricmp(sibling.name.c_str(),child.name.c_str()) == 0 ||
+                    sibling.name.starts_with(child.name + '/') || child.name.starts_with(sibling.name + '/');
+            })) return nullptr;
+        }
+        return subfolder.item.get();
+    }
+    return nullptr;
+}
+
 void visit(Store& store, libpff_item_t* folder, const std::string& path, const std::string& fingerprint,
-           unsigned depth, Counts& counts) {
+           unsigned depth, Counts& counts,Progress& progress,uint32_t ipmRoot = 0,const std::string& promoteTo = {}) {
+    check_cancelled();
     if (depth > 100) throw std::runtime_error("PST folder nesting exceeds limit");
     Error error;
-    store.create_folder(path);
-    ++counts.folders;
+    bool storedFolder = promoteTo.empty();
+    if (storedFolder) {
+        store.create_folder(path);
+        ++counts.folders;
+    }
     int count{};
     error.checked(libpff_folder_get_number_of_sub_messages(folder, &count, error.out()), "Could not enumerate PST messages");
     for (int i = 0; i < count; ++i) {
+        check_cancelled();
         libpff_item_t* raw{};
         error.checked(libpff_folder_get_sub_message(folder, i, &raw, error.out()), "Could not open PST message");
         const Item item(raw);
@@ -280,19 +382,25 @@ void visit(Store& store, libpff_item_t* folder, const std::string& path, const s
         error.checked(libpff_item_get_entry_value_32bit(item.get(), 0, 0x1090, &followUp, 0, error.out()), "Could not read PST flag");
         const auto rawMessage = compose(read_message(item.get(), id, 0, counts.references), true);
         store.save(path, rawMessage, !(flags & 1), followUp == 2, "pst:" + fingerprint + ":" + std::to_string(id));
+        if (!storedFolder) {
+            ++counts.folders;
+            storedFolder = true;
+        }
         ++counts.messages;
+        if (progress.due()) {
+            fprintf(stderr,"Converting PST: %d messages, %d folders\n",counts.messages,counts.folders);
+            fflush(stderr);
+        }
     }
-    error.checked(libpff_folder_get_number_of_sub_folders(folder, &count, error.out()), "Could not enumerate PST folders");
-    for (int i = 0; i < count; ++i) {
-        libpff_item_t* raw{};
-        error.checked(libpff_folder_get_sub_folder(folder, i, &raw, error.out()), "Could not open PST folder");
-        const Item child(raw);
-        auto name = item_text(child.get(), libpff_folder_get_utf8_name_size, libpff_folder_get_utf8_name);
-        if (name.empty()) name = "[Folder " + std::to_string(i + 1) + "]";
-        visit(store, child.get(), path + '/' + name, fingerprint, depth + 1, counts);
+    const auto children = subfolders(folder);
+    const auto promote = promotable_subtree(children,ipmRoot);
+    const auto& childParent = promoteTo.empty() ? path : promoteTo;
+    for (const auto& child : children) {
+        visit(store,child.item.get(),childParent + '/' + child.name,fingerprint,depth + 1,counts,progress,0,
+            child.item.get() == promote ? path : std::string{});
     }
 }
-std::string identity(const fs::path& input) {
+std::string identity(const fs::path& input,Progress& progress) {
     BCRYPT_HASH_HANDLE raw{};
     std::array<unsigned char, 32> digest{};
     if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &raw, nullptr, 0, nullptr, 0, 0) < 0)
@@ -301,19 +409,27 @@ std::string identity(const fs::path& input) {
     std::ifstream file(input, std::ios::binary);
     if (!file) throw std::runtime_error("Could not open PST file");
     std::vector<unsigned char> chunk(1024 * 1024);
+    unsigned long long read{};
     while (file) {
+        check_cancelled();
         file.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
         if (BCryptHashData(hash.get(), chunk.data(), static_cast<ULONG>(file.gcount()), 0) < 0)
             throw std::runtime_error("Could not fingerprint PST file");
+        read += static_cast<unsigned long long>(file.gcount());
+        if (progress.due()) {
+            fprintf(stderr,"Checking PST: %llu bytes read\n",read);
+            fflush(stderr);
+        }
     }
     if (!file.eof() || file.bad() || BCryptFinishHash(hash.get(), digest.data(), static_cast<ULONG>(digest.size()), 0) < 0)
         throw std::runtime_error("Could not finish PST fingerprint");
     return base64({reinterpret_cast<const char*>(digest.data()), digest.size()});
 }
-void convert(const fs::path& source, const fs::path& output) {
+void convert(const fs::path& source, const fs::path& output,Progress& progress) {
     if (_wcsicmp(output.extension().c_str(), L".fw3mail") != 0) throw std::runtime_error("Output must end in .fw3mail");
     if (fs::exists(output)) throw std::runtime_error("Output already exists");
-    const auto fingerprint = identity(source);
+    const auto fingerprint = identity(source,progress);
+    check_cancelled();
     Error error;
     libpff_file_t* rawFile{};
     error.checked(libpff_file_initialize(&rawFile, error.out()), "Could not initialize PST");
@@ -332,13 +448,27 @@ void convert(const fs::path& source, const fs::path& output) {
     Counts counts;
     try {
         {
-            Store store(temporary);
+            Store store(temporary,false,5000,Store::CacheUse::normal,Store::OpenMode::newStagingArchive);
             store.begin();
-            visit(store, root.get(), "PST/" + utf8(source.stem().wstring()), fingerprint, 0, counts);
+            if (progress.enabled) {
+                fputs("Converting PST: folders and messages\n",stderr);
+                fflush(stderr);
+            }
+            visit(store,root.get(),"PST/" + utf8(source.stem().wstring()),fingerprint,0,counts,progress,ipm_root_id(file.get()));
+            check_cancelled();
+            store.normalize_pst_folders();
+            check_cancelled();
             store.commit();
         }
         if (fs::exists(temporary.wstring() + L"-wal"))
             throw std::runtime_error("Could not finish the converted archive");
+        const HANDLE staged = CreateFileW(temporary.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,
+                                          OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if (staged == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not open the converted archive for flushing");
+        const auto flushed = FlushFileBuffers(staged);
+        CloseHandle(staged);
+        if (!flushed) throw std::runtime_error("Could not flush the converted archive to disk");
+        check_cancelled();
         if (!MoveFileExW(temporary.c_str(), output.c_str(), MOVEFILE_WRITE_THROUGH))
             throw std::runtime_error("Could not publish converted archive (check whether it already exists)");
     } catch (...) {
@@ -353,11 +483,18 @@ void convert(const fs::path& source, const fs::path& output) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    constexpr auto usage = "Usage: fw3pstconvert [--progress] <source.pst> <output.fw3mail>\n";
     if (argc == 2 && (std::wstring_view(argv[1]) == L"--help" || std::wstring_view(argv[1]) == L"-h")) {
-        puts("Usage: fw3pstconvert <source.pst> <output.fw3mail>");
+        fputs(usage,stdout);
+        puts("--progress displays progress on stderr. Ctrl+C cancels conversion.");
         return 0;
     }
-    if (argc != 3) { fputs("Usage: fw3pstconvert <source.pst> <output.fw3mail>\n", stderr); return 2; }
-    try { convert(fs::absolute(argv[1]), fs::absolute(argv[2])); return 0; }
+    Progress progress{argc > 1 && std::wstring_view(argv[1]) == L"--progress"};
+    const int input = progress.enabled ? 2 : 1;
+    if (argc != input + 2) { fputs(usage,stderr); return 2; }
+    SetConsoleCtrlHandler(nullptr,FALSE);
+    SetConsoleCtrlHandler(conversion_control,TRUE);
+    try { convert(fs::absolute(argv[input]),fs::absolute(argv[input+1]),progress); return 0; }
+    catch (const ConversionCancelled&) { fputs("PST conversion cancelled.\n",stderr); return 130; }
     catch (const std::exception& error) { fprintf(stderr, "%s\n", error.what()); return 1; }
 }

@@ -1,5 +1,6 @@
 #include "canvas.hpp"
 #include "Fw3DocumentUi.hpp"
+#include "Fw3PasswordDialog.hpp"
 #include "source_view.hpp"
 #include "file_state.hpp"
 #include "file_watch.hpp"
@@ -80,9 +81,15 @@ struct Job {
     const tv::SyntaxProfile* syntax{};
     std::string utf8;
     std::wstring error;
+    bool passwordRequired{}, passwordRejected{};
     tv::FileState fileState;
     tv::FileWatch watch;
     std::optional<tv::RecentFiles> history;
+};
+
+struct PdfPassword {
+    char utf8[4096]{};
+    ~PdfPassword() { SecureZeroMemory(utf8, sizeof(utf8)); }
 };
 
 struct FindJob {
@@ -158,6 +165,7 @@ private:
     int preview_text_size() const noexcept;
     void update_status();
     void cancel();
+    void start_loading(std::unique_ptr<PdfPassword> password = {});
     void show_status(std::wstring status);
     void remember_position() noexcept;
     void jump_to_line(size_t line);
@@ -482,14 +490,20 @@ void Viewer::open(fs::path path, std::optional<unsigned> encoding, size_t line, 
         const auto title = path_.filename().wstring() + L" — " + appName;
         SetWindowTextW(hwnd_, title.c_str());
     }
-    show_status(reload ? L"새로고침 중…" : L"파일을 읽는 중…");
+    start_loading();
+}
+
+void Viewer::start_loading(std::unique_ptr<PdfPassword> password) {
+    show_status(reloading_ ? L"새로고침 중…" : L"파일을 읽는 중…");
     try {
         auto job = std::make_shared<Job>();
-        std::thread([job, path = path_, encoding = encoding_, reload] {
+        std::thread([job, path = path_, encoding = encoding_, reload = reloading_,
+                     password = std::move(password)]() mutable {
             try {
                 job->watch.start(path);
                 if (tv::is_pdf(path)) {
-                    job->pdf = tv::open_pdf(path);
+                    job->pdf = tv::open_pdf(path, password ? password->utf8 : nullptr);
+                    password.reset();
                 } else {
                     auto doc = tv::load(path, encoding, true, job->cancellation.get_token());
                     if (!job->cancellation.stop_requested()) {
@@ -504,12 +518,16 @@ void Viewer::open(fs::path path, std::optional<unsigned> encoding, size_t line, 
                         try { job->history = tv::remember_recent_file(path); } catch (...) {}
                     }
                 }
+            } catch (const tv::PdfPasswordError&) {
+                job->passwordRequired = true;
+                job->passwordRejected = bool(password);
             } catch (const std::exception& error) {
                 try {
                     const std::string_view message(error.what());
                     job->error.assign(message.begin(), message.end());
                 } catch (...) {}
             }
+            password.reset();
             job->ready.store(true, std::memory_order_release);
         }).detach();
         job_ = std::move(job);
@@ -522,6 +540,34 @@ void Viewer::open(fs::path path, std::optional<unsigned> encoding, size_t line, 
 void Viewer::finish_loading() {
     if (!job_ || !job_->ready.load(std::memory_order_acquire)) return;
     KillTimer(hwnd_, loadTimer);
+    if (job_->passwordRequired) {
+        const auto locked = job_;
+        // The modal dialog runs a nested message loop that can deliver a queued timer message.
+        locked->ready.store(false, std::memory_order_relaxed);
+        struct PasswordInput {
+            wchar_t text[1024]{};
+            ~PasswordInput() { SecureZeroMemory(text, sizeof(text)); }
+        } input;
+        const auto result = ui::prompt_password(hwnd_, theme_, L"PDF 암호",
+            locked->passwordRejected ? L"암호가 틀렸습니다. 다시 입력하세요." : L"문서 열기 암호를 입력하세요.",
+            input.text, static_cast<int>(std::size(input.text)));
+        if (job_ != locked) return;
+        job_.reset();
+        if (result == IDOK) {
+            auto password = std::make_unique<PdfPassword>();
+            if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.text, -1, password->utf8,
+                                    static_cast<int>(std::size(password->utf8)), nullptr, nullptr)) {
+                start_loading(std::move(password));
+                return;
+            }
+            show_status(L"PDF 암호를 읽을 수 없습니다. F5로 다시 시도하세요.");
+        } else {
+            show_status(result == IDCANCEL ? L"PDF 열기를 취소했습니다. F5로 다시 시도하세요."
+                                           : L"PDF 암호 입력 창을 열 수 없습니다.");
+        }
+        if (findOpen_ && !pdf_) find_status(L"파일을 열어 주세요");
+        return;
+    }
     auto job = std::move(job_);
     if (!job->document && !job->pdf) {
         show_status((reloading_ ? L"새로고침 실패 (F5로 재시도)  " : L"파일을 열 수 없습니다.  ") + job->error);

@@ -1,10 +1,12 @@
 #include "gmail.hpp"
 #include "Fw3MailDocument.hpp"
 #include "Fw3MailContacts.hpp"
+#include "Fw3FileNameSearch.hpp"
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <span>
@@ -12,50 +14,107 @@
 
 namespace {
 using namespace mail;
+std::stop_source& console_stop_source() {
+    static std::stop_source source;
+    return source;
+}
+
+BOOL WINAPI cancel_console_command(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    console_stop_source().request_stop();
+    return TRUE;
+}
+
+struct ConsoleCancellation {
+    std::stop_token token = console_stop_source().get_token();
+    BOOL registered = SetConsoleCtrlHandler(cancel_console_command,TRUE);
+    ~ConsoleCancellation() { if (registered) SetConsoleCtrlHandler(cancel_console_command,FALSE); }
+};
+
 constexpr std::string_view usage = R"(FW3 MailClient
 Usage: fw3mail [--store <database.fw3mail>] <command>
 
   folders
+  cache-info [--interactive]    Report this connection's SQLite cache usage and limit in bytes
+  storage-info [--disk]         Report SQLite size and reusable bytes. Include disk and WAL bytes with --disk
+  default-mailbox [connected.fw3mail]     Read or change the default mailbox
+  mailbox-read-only <connected.fw3mail> [on|off]  Read or change additional mailbox access (JSON)
+  repair-pst-folders             Promote folders from a legacy PST conversion to the mailbox root
   mkdir <folder>
   mkdir-local <Local/folder>
   rename-local <Local/old-name> <Local/new-name>
+  create-folder <path> [--include-default]
+  rename-folder <old-path> <new-path> [--include-default]
+  move-folder <path> <parent|/> [--include-default]
+  delete-folder <path> [--include-default]  Move affected mail to Trash and print the moved count
+  move-to <id> <source> <target>  Move mail between existing folders in the current mailbox
+  restore <id> [target-folder]   Restore a local message from Trash
+  restore-inbox <id> [trash-folder]  Move a server Trash message to Inbox
+  empty-trash --confirm          Permanently delete local mail only in Trash
   copy-local <id> <Local/folder>
   list <folder> [limit] [offset]
+  folder-summary <folder> [--unread]    Report daily message counts (JSON)
+  folder-unread                  Report folders that have unread mail (JSON)
+  read-folder <folder>            Mark the entire folder as read, including server mail for IMAP
+  mail-batch <read|unread|archive|trash> [folder]   Read one message ID per line from stdin
+  mail-batch restore [target-folder]              Restore local Trash messages by ID from stdin
+  mail-batch restore-inbox <trash-folder>         Restore server Trash messages by ID from stdin
+  mail-batch move <source-folder> <target-folder>  Move local messages by ID from stdin
+  mail-batch copy <source.fw3mail> <target-folder> Copy IDs from stdin into the --store mailbox
   search <folder> <text> [limit] [offset]
+  search-mailbox <text> [limit] [offset]
   search-index                   Rebuild the local full-text search index
-  compact <output.fw3mail>        Write a smaller copy of the current mailbox
+  compact <output.fw3mail> [--progress]  Write a smaller copy of the current mailbox
+  convert-storage               Upgrade the current mailbox in place and retain the original
   contacts-scan [--batch]         Resume learning contacts from the current mailbox
-  contacts-find <name-or-id>       Find addresses in the shared address book (JSON)
+  contacts-rebuild               Replace the shared address book from connected local mail headers
+  contacts-find <query> [--contains]  Find addresses by prefix or filter across contact fields (JSON)
   show <id>                       Decoded text, HTML and attachment metadata (JSON)
+  addresses <id>                  Decode From, To, Cc and Bcc without parsing the message body (JSON)
   inspect <file.eml|file.msg|->            Decode a message without importing it (JSON)
   body <id> [text|html]           Write the selected UTF-8 body
   raw <id> [file.eml]             Original RFC 5322/MIME bytes
   attachments <id>                Attachment names and sizes (JSON)
   file-history [--cached] [--images]  Sent and received file history (UTF-8 JSON Lines)
+  file-history-search [--cached] <name|-> [extensions]  Search connected mailboxes, or the explicit --store
   extract <id> <zero-based-index> <output-file|->
+  extract-all <id> <directory>  Save named attachments and print the file count
   extract-parts <id> <directory>  Read one attachment index per line, write <index>.part per file
   import <file.eml|file.msg|archive.fw3mail> [folder-for-message]
   draft <to> <subject> <body.txt|-> [--html file] [--cc address] [--bcc address]
         [--attach file]... [--inline content-id file]... [--id draft-id]
   draft-eml <file.eml|-> [draft-id]
   reply-draft <id> [all|forward] [--text file] [--html file] [--to address]
-  read <id> | unread <id> | flag <id> | unflag <id>
-  move <id> <local-folder> | archive <id> | trash <id>
+  read | unread | flag | unflag | archive | trash <id> [source-folder]
+  move <id> <local-folder>
   accounts
   accounts --senders            Default sender on the first line, then one connected address per line
   default-sender [account]        Read or update the default mail sender
   document-open <id> <view|edit|copy|reply|all|forward> [--attachment-sizes|--inline-info]  Document Edit stream
   document-html-text             Read HTML from stdin and emit display text
-  document-save <id|0> <edit|copy|reply|all|forward|new|recover> [--revision|--document]
+  document-save <id|0> <edit|copy|reply|all|forward|new|recover> [--revision|--document] [--source-store <file>]
      Read edited stream from stdin. --document returns an ID line followed by the saved document.
-  gmail-login <desktop-client.json>   Opens the browser for Google sign-in
+  gmail-login [desktop-client.json]   Opens the browser using the configured client
+  gmail-login-source              Show the source of the Google sign-in configuration (JSON)
+  gmail-use-packaged-client --confirm    Restore the installer-provided Google sign-in configuration
+  copy-google-mailbox <account> <source.fw3mail>    Copy a legacy Google cache into the explicit --store
   gmail-sync [account|-] [folder|-] [limit|--all]
+  gmail-check [account|-] [folder|-]    Test read-only Gmail access and decode one message (JSON)
+  gmail-check --idle [account|-]        Test read-only Gmail IDLE and reconnect (JSON)
+  gmail-sync-all [account]        Sync every selectable Gmail folder to the account mailbox
   server-account-add <imap|pop3> <email> <user> <receive-host> <port> <tls|starttls>
-                     <smtp-host> <port> <tls|starttls>  Reads the password from stdin
+                     <smtp-host> <port> <tls|starttls> [--keep-password]
+                                                       Reads the password from stdin unless retained
   mail-sync [account|-] [folder|-] [limit|--all]
+  mail-receive <account>         Check for new Inbox mail using the saved receive cursor
+  mail-smtp-check [account]      Authenticate to the outgoing server without sending a message (JSON)
   send <draft-id> [account] [--revision <sha256>]
   send-recover <draft-id>        Finish a server-acknowledged send locally, without SMTP
+  send-status <draft-id>         Report pending or acknowledged delivery details (JSON)
+  send-verify <draft-id>         Check the server's Sent folder and recover a matching draft (JSON)
+  send-resolve <draft-id> <attempt-token|-> <--confirmed-sent|--confirmed-not-sent>
   --help
+  --version                      Print the installed build version
 
 Lists and message metadata use UTF-8 JSON. Mutation commands that create a
 message print its numeric ID. The default Gmail sync limit is 100 messages.
@@ -118,7 +177,8 @@ std::string row_json(const Row& row) {
         ",\"unread\":" + (row.unread ? "true" : "false") + ",\"flagged\":" + (row.flagged ? "true" : "false") + '}';
 }
 std::string attachment_json(const Attachment& a) {
-    return "{\"name\":" + json_string(a.name) + ",\"type\":" + json_string(a.type) + ",\"bytes\":" + std::to_string(a.data.size()) +
+    const auto bytes = a.indexedBytes == SIZE_MAX ? a.data.size() : a.indexedBytes;
+    return "{\"name\":" + json_string(a.name) + ",\"type\":" + json_string(a.type) + ",\"bytes\":" + std::to_string(bytes) +
         ",\"contentId\":" + json_string(a.contentId) + ",\"contentLocation\":" + json_string(a.contentLocation) +
         ",\"inline\":" + (a.inlinePart ? "true" : "false") + ",\"derived\":" + (a.derived ? "true" : "false") + '}';
 } 
@@ -171,16 +231,13 @@ Attachment attachment(const fs::path& file) {
 namespace wire = fw3::maildoc;
 
 Message reply_from_store(Store& store,Id id,const Message& original,bool all,bool forward) {
-    auto own = mail_accounts();
-    auto receiving = store.row(id).account;
-    const auto sender = std::ranges::find(own,receiving) != own.end() ? receiving : mail_default_sender();
-    if (!all) return reply(original,sender,false,forward);
-    if (!receiving.empty() && receiving != sender) own.push_back(std::move(receiving));
-    return reply(original,sender,true,false,own);
+    const auto own = mail_accounts();
+    const auto receiving = store.row(id).account;
+    return reply(original,mail_default_sender(),all,forward,own,receiving,
+                 !forward && !own.empty() && store.in_sent_folder(id));
 }
 
-Message editing_message(Store& store, Id id, std::string_view mode, std::string_view raw) {
-    auto message = mode == "reply" || mode == "all" ? parse_for_reply(raw) : parse(raw);
+Message editing_message(Store& store, Id id, std::string_view mode,Message message) {
     if (mode == "view") return message;
     if (mode == "edit") {
         const auto row = store.row(id);
@@ -203,29 +260,52 @@ wire::Document document_view(const Message& message, std::string revision,bool r
     wire::Document result{message.from, message.to, message.cc, message.bcc, message.subject,
                           message.date, message.body, message.html, std::move(revision)};
     const auto embedded = inline_image_parts(message);
-    for (size_t i = 0; i < message.attachments.size(); ++i)
-        if (readableAttachments ? !embedded[i] : !message.attachments[i].derived)
-            result.attachments.push_back({static_cast<std::uint32_t>(i), message.attachments[i].name,
-                static_cast<std::uint32_t>(std::min<size_t>(message.attachments[i].data.size(),UINT32_MAX - 1)),
-                !embedded[i] ? std::string{} : message.attachments[i].contentId.empty() ?
-                    message.attachments[i].contentLocation : message.attachments[i].contentId});
+    for (size_t i = 0; i < message.attachments.size(); ++i) {
+        const auto& part = message.attachments[i];
+        if (readableAttachments ? embedded[i] : part.derived) continue;
+        const auto bytes = part.indexedBytes == SIZE_MAX ? part.data.size() : part.indexedBytes;
+        result.attachments.push_back({static_cast<std::uint32_t>(i),part.name,
+            static_cast<std::uint32_t>(std::min<size_t>(bytes,UINT32_MAX - 1)),
+            !embedded[i] ? std::string{} : part.contentId.empty() ? part.contentLocation : part.contentId});
+    }
     return result;
 }
 
-Id save_document(Store& store, Id id, std::string_view mode, wire::Document document) {
+struct PreparedDocument {
+    std::string raw, sourceRevision;
+};
+
+[[noreturn]] void draft_conflict() {
+    throw std::runtime_error("FW3_DRAFT_CONFLICT: The source mail changed. Save a separate draft to keep these edits.");
+}
+
+void require_editable_draft(const Store& store,Id id) {
+    const auto row = store.row(id);
+    if (row.folder != drafts || !row.account.empty()) draft_conflict();
+}
+
+PreparedDocument prepare_document(Store& store, Id id, std::string_view mode, wire::Document document) {
     if ((id == 0) != (mode == "new") || mode == "view") throw std::invalid_argument("Invalid mail document target");
     Message message;
+    PreparedDocument prepared;
     if (id) {
         auto original = store.raw(id);
-        const auto current = sha256(original);
-        if (current != document.revision) {
-            if (mode == "edit") throw std::runtime_error("FW3_DRAFT_CONFLICT: The source mail changed. Save a separate draft to keep these edits.");
+        prepared.sourceRevision = sha256(original);
+        if (mode == "edit") require_editable_draft(store,id);
+        if (prepared.sourceRevision != document.revision) {
+            if (mode == "edit") draft_conflict();
             if (mode != "recover") throw std::runtime_error("The source mail changed. Open it again before saving.");
             original = store.draft_version(id,document.revision);
             if (original.empty()) throw std::runtime_error("이전 초안 원본을 찾지 못했습니다. 작성 내용은 열린 창에 남아 있습니다.");
         }
-        message = editing_message(store,id,mode == "recover" ? "edit" : mode,original);
-        if (mode == "edit") store.remember_draft_version(id,current,original);
+        if (mode == "recover") {
+            if (!store.row(id).account.empty()) throw std::invalid_argument("Only a local draft can be recovered");
+            message = parse(original);
+            message.messageId.clear();
+        } else {
+            auto parsed = mode == "reply" || mode == "all" ? parse_for_reply(original) : parse(original);
+            message = editing_message(store,id,mode,std::move(parsed));
+        }
     }
     const auto sourceInline = inline_image_parts(message);
     if (!document.from.empty()) {
@@ -283,7 +363,8 @@ Id save_document(Store& store, Id id, std::string_view mode, wire::Document docu
         if (bytes > remaining) throw std::runtime_error("Mail attachments exceed the size limit");
         remaining -= bytes;
     }
-    return store.save(drafts, compose(message, true), false, false, {}, mode == "edit" ? id : 0);
+    prepared.raw = compose(message,true);
+    return prepared;
 }
 
 void print_id(Id id) { output(std::to_string(id) + '\n'); }
@@ -291,6 +372,17 @@ std::string optional(const Arguments& a, size_t i) {
     if (a.size() <= i || a[i] == "-") return {};
     return a[i];
 }
+
+void write_history_file(const HistoryFile& file,const fs::path* mailbox = nullptr) {
+    auto row = "{\"id\":" + std::to_string(file.id) + ",\"part\":" + std::to_string(file.part) +
+        ",\"name\":" + json_string(file.name) + ",\"bytes\":" + std::to_string(file.bytes) +
+        ",\"subject\":" + json_string(file.subject) + ",\"date\":" + json_string(file.date) +
+        ",\"direction\":\"" + (file.outgoing ? "sent" : "received") + "\",\"embedded\":" +
+        (file.embedded ? "true" : "false") + ",\"image\":" + (file.image ? "true" : "false");
+    if (mailbox) row += ",\"mailbox\":" + json_string(utf8(mailbox->native()));
+    output(row + "}\n");
+}
+
 int run(Arguments a) {
     fs::path file;
     if (a.size() >= 2 && a[0] == "--store") {
@@ -298,8 +390,55 @@ int run(Arguments a) {
         a.args = a.args.subspan(2);
     }
     if (!a.size() || a[0] == "--help" || a[0] == "-h") { output(usage); return 0; }
+    if (a[0] == "--version") {
+        a.count(1,1);
+        output(FW3_MAIL_VERSION "\n");
+        return 0;
+    }
     const auto command = a[0];
     a.args = a.args.subspan(1);
+    if (command == "file-history") {
+        a.count(0,2);
+        bool cached = false, images = false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i] == "--cached" && !cached) cached = true;
+            else if (a[i] == "--images" && !images) images = true;
+            else throw std::invalid_argument("Use file-history [--cached] [--images]");
+        }
+        Store store(file,cached,5000,Store::CacheUse::normal,
+            cached ? Store::OpenMode::readOnly : Store::OpenMode::durable);
+        if (!cached) store.scan_file_history();
+        store.file_history([](HistoryFile file) { write_history_file(file); },{},images);
+        return 0;
+    }
+    if (command == "file-history-search") {
+        const bool cached = a.size() && a[0] == "--cached";
+        if (cached) a.args = a.args.subspan(1);
+        a.count(1,2);
+        const auto query = fw3::file_search::query_text(wide(optional(a,0)));
+        const auto extensions = fw3::file_search::extensions(wide(optional(a,1)));
+        std::function<bool(std::wstring_view)> matches;
+        if (!query.empty() || !extensions.empty()) matches = [&](std::wstring_view name) {
+            return fw3::file_search::contains(name,query) &&
+                fw3::file_search::matches_extension(name,extensions);
+        };
+        bool failed = false;
+        const auto report = [&](std::string_view error) {
+            failed = true;
+            output(std::string(error) + "\n",stderr);
+        };
+        const auto requested = file.empty() ? std::span<const fs::path>{} : std::span(&file,1);
+        for (const auto& mailbox : file_history_mailboxes(requested,file.empty(),report)) {
+            try {
+                Store store(mailbox.path,true,5000,Store::CacheUse::normal,
+                    cached ? Store::OpenMode::readOnly : Store::OpenMode::durable);
+                if (!cached) store.scan_file_history();
+                store.search_file_history(matches,[&](const HistoryFile& row) { write_history_file(row,&mailbox.path); },
+                                          mailbox.excludedAccounts);
+            } catch (const std::exception& error) { report(error.what()); }
+        }
+        return failed ? 1 : 0;
+    }
     if (command == "accounts") {
         a.count(0,1);
         const auto accounts = mail_accounts();
@@ -313,7 +452,9 @@ int run(Arguments a) {
         return 0;
     }
     if (command == "server-account-add") {
-        a.count(9,9);
+        a.count(9,10);
+        const bool keepPassword = a.size() == 10;
+        if (keepPassword && a[9] != "--keep-password") throw std::invalid_argument("Expected --keep-password");
         const auto protocol = a[0];
         if (protocol != "imap" && protocol != "pop3") throw std::invalid_argument("Expected imap or pop3");
         const auto starttls = [](std::string_view mode) {
@@ -321,14 +462,15 @@ int run(Arguments a) {
             if (mode == "tls") return false;
             throw std::invalid_argument("Expected tls or starttls");
         };
-        auto password = read_utf8(L"-");
+        auto password = keepPassword ? std::string{} : read_utf8(L"-");
         if (password.ends_with('\n')) password.pop_back();
         if (password.ends_with('\r')) password.pop_back();
-        const ServerAccount server{a[1],a[2],std::move(password),a[3],a[6],
+        ServerAccount server{a[1],a[2],std::move(password),a[3],a[6],
             protocol == "pop3" ? ReceiveProtocol::pop3 : ReceiveProtocol::imap,
             static_cast<unsigned>(number(a[4],1,65535)),static_cast<unsigned>(number(a[7],1,65535)),
             starttls(a[5]),starttls(a[8])};
-        save_server_account(server);
+        if (keepPassword) update_server_account(std::move(server));
+        else save_server_account(server);
         return 0;
     }
     if (command == "default-sender") {
@@ -337,7 +479,29 @@ int run(Arguments a) {
         output(json_string(mail_default_sender()) + '\n');
         return 0;
     }
-    if (command == "gmail-login") { a.count(1, 1); output(json_string(gmail_login(a.path(0))) + '\n'); return 0; }
+    if (command == "gmail-login") {
+        a.count(0,1);
+        output(json_string(gmail_login(a.size() ? a.path(0) : fs::path{})) + '\n');
+        return 0;
+    }
+    if (command == "gmail-login-source") {
+        a.count(0,0);
+        auto source = "unavailable";
+        switch (gmail_login_client_source()) {
+        case GmailLoginClientSource::packaged: source = "packaged"; break;
+        case GmailLoginClientSource::custom: source = "custom"; break;
+        case GmailLoginClientSource::connectedAccount: source = "connected_account"; break;
+        case GmailLoginClientSource::unavailable: break;
+        }
+        output("{\"source\":" + json_string(source) + "}\n");
+        return 0;
+    }
+    if (command == "gmail-use-packaged-client") {
+        a.count(1,1);
+        if (a[0] != "--confirm") throw std::invalid_argument("Expected --confirm");
+        gmail_restore_login_client();
+        return 0;
+    }
     if (command == "inspect") {
         a.count(1, 1);
         const auto path = a.path(0);
@@ -346,9 +510,67 @@ int run(Arguments a) {
         show_message(parse(bytes));
         return 0;
     }
+    if (command == "contacts-rebuild") {
+        a.count(0,0);
+        std::vector<fs::path> stores;
+        const auto append = [&](const fs::path& path,bool expected) {
+            std::error_code error;
+            if (!fs::is_regular_file(path,error)) {
+                if (error && error != std::errc::no_such_file_or_directory)
+                    throw std::system_error(error,"Cannot check mailbox");
+                if (expected) throw std::runtime_error("Connected mailbox is unavailable: " + utf8(path.native()));
+                return;
+            }
+            if (std::ranges::none_of(stores,[&](const auto& item) { return same_store_path(item,path); }))
+                stores.push_back(path);
+        };
+        if (file.empty()) {
+            for (const auto& path : connected_store_paths()) append(path,true);
+            for (const auto& account : gmail_accounts()) append(google_store_path(account),false);
+        } else append(file,true);
+        if (stores.empty()) throw std::runtime_error("No readable mailbox files to rebuild the address book");
+        const ConsoleCancellation cancellation;
+        const auto& stop = cancellation.token;
+        std::vector<std::wstring> ownAddresses;
+        for (const auto& account : mail_accounts()) ownAddresses.push_back(wide(account));
+        Id messages = 0;
+        const auto count = fw3::contacts::rebuild([&](const fw3::contacts::ContactBatch& accept) {
+            std::vector<fw3::contacts::Contact> batch;
+            const auto flush = [&] {
+                if (batch.empty()) return;
+                accept(batch);
+                batch.clear();
+            };
+            for (size_t i = 0; i < stores.size() && !stop.stop_requested(); ++i) {
+                messages += Store::visit_contact_headers(stores[i],[&](std::string_view sender,std::string_view recipients) {
+                    for (const auto header : {sender,recipients}) {
+                        for (auto& contact : fw3::contacts::parse(wide(repair_korean(header))))
+                            batch.push_back(std::move(contact));
+                    }
+                    if (batch.size() >= 1024) flush();
+                },stop);
+                if (!stop.stop_requested())
+                    output("Scanned mailbox " + std::to_string(i + 1) + "/" + std::to_string(stores.size()) + "\n",stderr);
+            }
+            flush();
+        },ownAddresses,stop);
+        output("{\"contacts\":" + std::to_string(count) + ",\"mailboxes\":" + std::to_string(stores.size()) +
+               ",\"messages\":" + std::to_string(messages) + ",\"unavailable\":0}\n");
+        return 0;
+    }
     if (command == "contacts-find") {
-        a.count(1,1);
-        array(fw3::contacts::suggest(fw3::contacts::read(),wide(a[0])),[](const auto& contact) {
+        a.count(1,2);
+        const bool contains = a.size() == 2;
+        if (contains && a[1] != "--contains") throw std::invalid_argument("Expected --contains");
+        const auto query = wide(a[0]);
+        std::vector<fw3::contacts::Contact> matches;
+        if (contains) {
+            auto entries = fw3::contacts::read();
+            const auto indices = fw3::contacts::matching_indices(entries,query);
+            matches.reserve(indices.size());
+            for (const auto i : indices) matches.push_back(std::move(entries[i]));
+        } else matches = fw3::contacts::suggest(query);
+        array(matches,[](const auto& contact) {
             return "{\"name\":" + json_string(utf8(contact.name)) + ",\"englishName\":" +
                 json_string(utf8(contact.englishName)) + ",\"organization\":" + json_string(utf8(contact.organization)) +
                 ",\"email\":" + json_string(utf8(contact.email)) + ",\"company\":" + json_string(utf8(contact.company)) +
@@ -362,14 +584,190 @@ int run(Arguments a) {
         output(html_image_text(read_body(L"-"),{}),stdout,true);
         return 0;
     }
-    if (command == "compact") {
-        a.count(1,1);
-        compact_store_file(file.empty() ? default_store_path() : file,a.path(0));
+    if (command == "convert-storage") {
+        a.count(0,0);
+        const ConsoleCancellation cancellation;
+        const auto result = convert_store_storage(file.empty() ? default_store_path() : file,cancellation.token);
+        output("{\"before_bytes\":" + std::to_string(result.before) + ",\"after_bytes\":" +
+               std::to_string(result.after) + ",\"backup\":" + json_string(utf8(result.backup.native())) + "}\n");
         return 0;
     }
-    const bool existing = command == "document-open" ||
+    if (command == "compact") {
+        a.count(1,2);
+        const bool progress = a.size() == 2;
+        if (progress && a[1] != "--progress") throw std::invalid_argument("Expected --progress");
+        const ConsoleCancellation cancellation;
+        const std::function<void(CompactProgress)> reporter = progress ? +[](CompactProgress update) {
+            if (update.temporaryBytes) return;
+            if (update.completed || update.total) return;
+            switch (update.stage) {
+            case CompactStage::copying: output("Copying mailbox pages\n",stderr); break;
+            case CompactStage::compressing: output("Compressing message contents\n",stderr); break;
+            case CompactStage::rebuilding: output("Removing unused mailbox pages\n",stderr); break;
+            case CompactStage::indexing: output("Updating the mailbox search index\n",stderr); break;
+            case CompactStage::publishing: break;
+            }
+        } : nullptr;
+        compact_store_file(file.empty() ? default_store_path() : file,a.path(0),cancellation.token,reporter);
+        return 0;
+    }
+    if (command == "storage-info") {
+        a.count(0,1);
+        if (a.size() && a[0] != "--disk") throw std::invalid_argument("Expected storage-info [--disk]");
+        const auto storage = store_storage_info(file.empty() ? default_store_path() : file);
+        auto json = "{\"database_bytes\":" + std::to_string(storage.databaseBytes) +
+                    ",\"reusable_bytes\":" + std::to_string(storage.reusableBytes);
+        if (a.size()) {
+            const auto bytes = [](std::optional<Id> value) { return value ? std::to_string(*value) : "null"; };
+            json += ",\"disk_bytes\":" + bytes(storage.diskBytes) + ",\"wal_bytes\":" + bytes(storage.walBytes);
+        }
+        output(json + "}\n");
+        return 0;
+    }
+    if (command == "folder-unread") {
+        a.count(0,0);
+        const auto snapshot = Store::folder_unread_snapshot(file.empty() ? default_store_path() : file).value();
+        array(snapshot.counts,[](const FolderUnreadCount& entry) {
+            return "{\"folder\":" + json_string(entry.folder) + ",\"count\":" + std::to_string(entry.count) + "}";
+        });
+        return 0;
+    }
+    if (command == "folder-summary") {
+        a.count(1,2);
+        if (a.size() == 2 && a[1] != "--unread") throw std::invalid_argument("Expected --unread");
+        const auto result = Store::browse_summaries(file.empty() ? default_store_path() : file,
+            {a[0],{},a.size() == 2});
+        array(result.groups,[](const DayGroup& day) {
+            return "{\"day\":" + json_string(day.day) + ",\"count\":" + std::to_string(day.count) + "}";
+        });
+        return 0;
+    }
+    if (command == "default-mailbox") {
+        a.count(0,1);
+        if (a.size()) set_default_store_path(fs::absolute(a.path(0)));
+        output(json_string(utf8(default_store_path().native())) + '\n');
+        return 0;
+    }
+    if (command == "mailbox-read-only") {
+        a.count(1,2);
+        const auto path = fs::absolute(a.path(0)).lexically_normal();
+        if (a.size() == 2) {
+            if (a[1] != "on" && a[1] != "off") throw std::invalid_argument("Expected on or off");
+            set_store_read_only(path,a[1] == "on");
+        }
+        output(store_is_read_only(path) ? "{\"read_only\":true}\n" : "{\"read_only\":false}\n");
+        return 0;
+    }
+    if (command == "repair-pst-folders") {
+        a.count(0,0);
+        Store store(file.empty() ? default_store_path() : file,true);
+        output(store.normalize_pst_folders() ? "{\"changed\":true}\n" : "{\"changed\":false}\n");
+        return 0;
+    }
+    if (command == "cache-info") {
+        a.count(0,1);
+        if (a.size() && a[0] != "--interactive") throw std::invalid_argument("Expected --interactive");
+        const Store store(file,true,5000,a.size() ? Store::CacheUse::interactive : Store::CacheUse::normal);
+        output("{\"used_bytes\":" + std::to_string(store.cache_bytes()) +
+               ",\"limit_bytes\":" + std::to_string(store.cache_limit_bytes()) + "}\n");
+        return 0;
+    }
+    if (command == "mail-smtp-check") {
+        a.count(0,1);
+        smtp_check(optional(a,0));
+        output("{\"authenticated\":true}\n");
+        return 0;
+    }
+    if (command == "gmail-check") {
+        a.count(0,2);
+        if (a.size() && a[0] == "--idle") {
+            const ConsoleCancellation cancellation;
+            const auto result = gmail_idle_check(optional(a,1),cancellation.token);
+            output("{\"idle_advertised\":" + std::string(result.advertised ? "true" : "false") +
+                ",\"idle_acknowledged\":" + (result.acknowledged ? "true" : "false") +
+                ",\"connection_ms\":" + std::to_string(result.connectionMs) +
+                ",\"idle_ms\":" + std::to_string(result.idleMs) +
+                ",\"reconnect_ms\":" + std::to_string(result.reconnectMs) + "}\n");
+            return result.advertised && !result.acknowledged ? 1 : 0;
+        }
+        const auto result = gmail_check(optional(a,0),optional(a,1));
+        output("{\"folders\":" + std::to_string(result.folders) + ",\"messages\":" +
+            std::to_string(result.messages) + ",\"sample_bytes\":" + std::to_string(result.sampleBytes) +
+            ",\"attachments\":" + std::to_string(result.attachments) +
+            ",\"has_body\":" + (result.hasBody ? "true" : "false") + "}\n");
+        return 0;
+    }
+    if (command == "gmail-sync-all") {
+        a.count(0,1);
+        const auto accounts = gmail_accounts();
+        if (!a.size() && accounts.size() != 1)
+            throw std::runtime_error("Specify one connected Gmail account");
+        const auto account = a.size() ? std::string(a[0]) : accounts.front();
+        if (std::ranges::find(accounts,account) == accounts.end())
+            throw std::runtime_error("Gmail account is not connected");
+        Store target(file.empty() ? google_store_path(account) : file);
+        const ConsoleCancellation cancellation;
+        const auto result = gmail_sync_all(target,account,cancellation.token,[](size_t done,size_t total) {
+            output("Gmail folders: " + std::to_string(done) + "/" + std::to_string(total) + '\n',stderr);
+        });
+        output("{\"folders\":" + std::to_string(result.folders) + ",\"failed\":" + std::to_string(result.failed) +
+               ",\"mail_locations\":" + std::to_string(result.mailLocations) + "}\n");
+        if (result.failed) output(result.firstError + '\n',stderr);
+        return result.failed ? 1 : 0;
+    }
+    if (command == "mail-receive") {
+        a.count(1,1);
+        const auto account = std::string(a[0]);
+        const auto accounts = mail_accounts();
+        if (std::ranges::find(accounts,account) == accounts.end()) throw std::runtime_error("Mail account is not connected");
+        const auto gmail = gmail_accounts();
+        if (file.empty() && std::ranges::find(gmail,account) != gmail.end()) file = google_store_path(account);
+        Store target(file);
+        const ConsoleCancellation cancellation;
+        print_id(mail_receive(target,account,cancellation.token));
+        return 0;
+    }
+    if (command == "gmail-sync" || command == "mail-sync") {
+        a.count(0,3);
+        const bool googleOnly = command == "gmail-sync";
+        const auto accounts = googleOnly ? gmail_accounts() : mail_accounts();
+        const auto requested = optional(a,0);
+        const auto account = requested.empty() && accounts.size() == 1 ? accounts.begin() :
+            std::ranges::find_if(accounts,[&](const auto& item) { return _stricmp(item.c_str(),requested.c_str()) == 0; });
+        if (account == accounts.end()) throw std::runtime_error("Specify one connected mail account");
+        const auto google = gmail_accounts();
+        if (file.empty() && std::ranges::find(google,*account) != google.end()) file = google_store_path(*account);
+        const auto limit = a.size() < 3 ? 100 : a[2] == "--all" ? 0 : static_cast<int>(number(a[2],1,10000));
+        Store target(file);
+        const auto sync = googleOnly ? gmail_sync : mail_sync;
+        const ConsoleCancellation cancellation;
+        print_id(sync(target,*account,optional(a,1),limit,cancellation.token,{},nullptr));
+        return 0;
+    }
+    if (command == "addresses") {
+        a.count(1,1);
+        const auto fields = Store::read_mail_addresses(file.empty() ? default_store_path() : file,number(a[0]));
+        output("{\"from\":" + json_string(fields.from) + ",\"to\":" + json_string(fields.to) +
+            ",\"cc\":" + json_string(fields.cc) + ",\"bcc\":" + json_string(fields.bcc) + "}\n");
+        return 0;
+    }
+    const bool copyBatch = command == "mail-batch" && a.size() && a[0] == "copy";
+    const bool existing = command == "document-open" || command == "empty-trash" || copyBatch ||
         (command == "document-save" && a.size() >= 2 && a[1] != "new");
-    Store store(file, existing);
+    constexpr std::array<std::string_view,4> browseCommands{"folders","list","search","search-mailbox"};
+    constexpr std::array<std::string_view,8> messageReadCommands{
+        "document-open","extract-parts","extract-all","extract","show","attachments","body","raw"
+    };
+    const bool browse = std::ranges::find(browseCommands,command) != browseCommands.end();
+    bool readOnly = command == "send-status" ||
+        std::ranges::find(messageReadCommands,command) != messageReadCommands.end();
+    if (browse) {
+        if (file.empty()) file = default_store_path();
+        std::error_code error;
+        // Keep the initial empty mailbox behavior of the browse commands.
+        readOnly = fs::exists(file,error) || static_cast<bool>(error);
+    }
+    Store store(file,existing,5000,Store::CacheUse::normal,readOnly ? Store::OpenMode::readOnly : Store::OpenMode::durable);
     if (command == "document-open") {
         a.count(2, 3);
         const bool attachmentSizes = a.size() == 3;
@@ -378,46 +776,58 @@ int run(Arguments a) {
             throw std::invalid_argument("Unknown mail document option");
         const auto id = number(a[0]);
         const auto raw = store.raw(id);
-        output(wire::encode(document_view(editing_message(store,id,a[1],raw),sha256(raw),a[1] == "view"),
+        const auto mode = a[1];
+        auto parsed = mode == "reply" || mode == "all" ? parse_for_reply(raw) : parse_attachment_metadata(raw);
+        output(wire::encode(document_view(editing_message(store,id,mode,std::move(parsed)),sha256(raw),mode == "view"),
             attachmentSizes,inlineInfo),stdout,true);
     } else if (command == "document-save") {
-        a.count(2, 3);
-        const bool includeRevision = a.size() == 3 && a[2] == "--revision";
-        const bool includeDocument = a.size() == 3 && a[2] == "--document";
-        if (a.size() == 3 && !includeRevision && !includeDocument) throw std::invalid_argument("Unknown draft option");
+        a.count(2,5);
+        const bool includeRevision = a.size() >= 3 && a[2] == "--revision";
+        const bool includeDocument = a.size() >= 3 && a[2] == "--document";
+        const size_t option = includeRevision || includeDocument ? 3 : 2;
+        const auto sourceId = number(a[0],0);
+        const auto mode = a[1];
+        const bool externalSource = a.size() != option;
+        std::optional<Store> source;
+        if (externalSource) {
+            if (a.size() != option+2 || a[option] != "--source-store" ||
+                (mode != "copy" && mode != "reply" && mode != "all" && mode != "forward"))
+                throw std::invalid_argument("Unknown draft option");
+            source.emplace(a.path(option+1),true,5000,Store::CacheUse::normal,Store::OpenMode::readOnly);
+        }
         auto document = wire::decode(read_body(L"-"));
+        const auto sourceDataVersion = sourceId && !externalSource ? store.data_version() : 0;
+        if (source) source->begin_read();
+        const auto prepared = prepare_document(source ? *source : store,sourceId,mode,std::move(document));
+        source.reset();
+        const auto revision = includeRevision || includeDocument ? sha256(prepared.raw) : std::string{};
+        const auto payload = store.prepare_save(prepared.raw);
+        const auto saved = includeDocument ?
+            wire::encode(document_view(payload.indexed,revision,false),true,true) : std::string{};
         store.begin();
         try {
-            const auto id = save_document(store, number(a[0], 0), a[1], std::move(document));
-            std::string saved;
-            if (includeDocument) {
-                const auto raw = store.raw(id);
-                saved = wire::encode(document_view(editing_message(store,id,"edit",raw),sha256(raw),false),true,true);
+            if (sourceId && !externalSource) {
+                if (mode == "edit") require_editable_draft(store,sourceId);
+                // The transaction prevents subsequent writes. An intervening commit
+                // is the only reason to read and hash the unchanged source again.
+                if (store.data_version() != sourceDataVersion && sha256(store.raw(sourceId)) != prepared.sourceRevision) {
+                    if (mode == "edit") draft_conflict();
+                    throw std::runtime_error("The source mail changed. Open it again before saving.");
+                }
+                if (mode == "edit") store.remember_draft_version(sourceId,prepared.sourceRevision);
             }
-            const auto revision = includeRevision ? sha256(store.raw(id)) : std::string{};
+            const auto id = store.save_prepared(drafts,payload,false,false,{},mode == "edit" ? sourceId : 0);
             store.commit();
             if (includeDocument) output(std::to_string(id) + "\n" + saved,stdout,true);
             else if (includeRevision) output(std::to_string(id) + " " + revision + "\n");
             else print_id(id);
         } catch (...) { store.rollback(); throw; }
-    } else if (command == "file-history") {
-        a.count(0,2);
-        bool cached = false, images = false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            if (a[i] == "--cached" && !cached) cached = true;
-            else if (a[i] == "--images" && !images) images = true;
-            else throw std::invalid_argument("Use file-history [--cached] [--images]");
-        }
-        if (!cached) store.scan_file_history();
-        store.file_history([](HistoryFile file) {
-            output("{\"id\":" + std::to_string(file.id) + ",\"part\":" + std::to_string(file.part) +
-                ",\"name\":" + json_string(file.name) + ",\"bytes\":" + std::to_string(file.bytes) +
-                ",\"subject\":" + json_string(file.subject) + ",\"date\":" + json_string(file.date) +
-                ",\"direction\":\"" + (file.outgoing ? "sent" : "received") + "\",\"embedded\":" +
-                (file.embedded ? "true" : "false") + ",\"image\":" + (file.image ? "true" : "false") + "}\n");
-        },{},images);
     } else if (command == "folders") { a.count(0, 0); array(store.folders(), json_string); }
-    else if (command == "search-index") { a.count(0,0); output(std::to_string(store.rebuild_search({})) + "\n"); }
+    else if (command == "search-index") {
+        a.count(0,0);
+        const ConsoleCancellation cancellation;
+        output(std::to_string(store.rebuild_search(cancellation.token)) + "\n");
+    }
     else if (command == "contacts-scan") {
         a.count(0,1);
         if (a.size() && a[0] != "--batch") throw std::invalid_argument("Expected contacts-scan [--batch]");
@@ -425,64 +835,83 @@ int run(Arguments a) {
     }
     else if (command == "mkdir") { a.count(1, 1); store.create_folder(a[0]); }
     else if (command == "mkdir-local") { a.count(1,1); store.create_local_folder(a[0]); }
-    else if (command == "rename-local") { a.count(2,2); store.rename_local_folder(a[0],a[1]); }
+    else if (command == "rename-local") {
+        a.count(2,2);
+        const ConsoleCancellation cancellation;
+        store.rename_local_folder(a[0],a[1],cancellation.token);
+    }
+    else if (command == "create-folder" || command == "rename-folder" || command == "move-folder" || command == "delete-folder") {
+        const size_t required = command == "rename-folder" || command == "move-folder" ? 2 : 1;
+        a.count(required,required + 1);
+        const bool includeDefaultFolders = a.size() > required;
+        if (includeDefaultFolders && a[required] != "--include-default")
+            throw std::invalid_argument("Expected --include-default");
+        if (includeDefaultFolders && (file.empty() || same_store_path(fs::absolute(file),default_store_path())))
+            throw std::runtime_error("The default mailbox's standard folders are protected");
+        if (command == "create-folder") store.create_mailbox_folder(a[0],includeDefaultFolders);
+        else {
+            const ConsoleCancellation cancellation;
+            if (command == "rename-folder") store.rename_mailbox_folder(a[0],a[1],includeDefaultFolders,cancellation.token);
+            else if (command == "move-folder")
+                store.move_mailbox_folder(a[0],a[1] == "/" ? std::string_view{} : a[1],includeDefaultFolders,cancellation.token);
+            else print_id(store.delete_mailbox_folder(a[0],includeDefaultFolders,cancellation.token));
+        }
+    }
+    else if (command == "move-to") { a.count(3,3); store.move_between_folders(number(a[0]),a[1],a[2]); }
+    else if (command == "restore") {
+        a.count(1,2);
+        store.restore(number(a[0]),optional(a,1));
+    }
+    else if (command == "empty-trash") {
+        a.count(1,1);
+        if (a[0] != "--confirm") throw std::invalid_argument("Expected empty-trash --confirm");
+        const ConsoleCancellation cancellation;
+        const auto result = store.empty_local_trash(cancellation.token);
+        output("{\"deleted\":" + std::to_string(result.deleted) +
+               ",\"removed_trash_copies\":" + std::to_string(result.removedCopies) +
+               ",\"pending\":" + std::to_string(result.pending) + "}\n");
+    }
     else if (command == "copy-local") { a.count(2,2); print_id(store.copy_to_local(number(a[0]),a[1])); }
-    else if (command == "list" || command == "search") {
+    else if (command == "list" || command == "search" || command == "search-mailbox") {
+        const bool wholeMailbox = command == "search-mailbox";
         const size_t index = command == "search" ? 2 : 1;
         a.count(index, index + 2);
         const auto limit = a.size() > index ? number(a[index], 1, 10000) : 500;
         const auto offset = a.size() > index + 1 ? number(a[index + 1], 0, INT_MAX) : 0;
-        array(store.list(a[0], index == 2 ? a[1] : "", static_cast<int>(limit), static_cast<int>(offset)), row_json);
+        array(store.list(wholeMailbox ? "" : a[0], wholeMailbox ? a[0] : index == 2 ? a[1] : "",
+                         static_cast<int>(limit), static_cast<int>(offset), false, wholeMailbox), row_json);
     } else if (command == "extract-parts") {
         a.count(2,2);
         const auto directory = a.path(1);
         if (!fs::is_directory(directory)) throw std::invalid_argument("Attachment output directory does not exist");
-        const auto message = parse(store.raw(number(a[0])));
-        const auto input = read_body(L"-");
-        std::vector<std::pair<size_t,fs::path>> files;
-        std::vector<bool> selected(message.attachments.size());
-        for (std::string_view pending(input); !pending.empty();) {
-            const auto end = pending.find('\n');
-            auto line = pending.substr(0,end);
-            if (line.ends_with('\r')) line.remove_suffix(1);
-            const auto index = static_cast<size_t>(number(line,0));
-            if (index >= message.attachments.size() || selected[index])
-                throw std::invalid_argument("Invalid or duplicate attachment index");
-            auto path = directory / (std::to_wstring(index) + L".part");
-            if (fs::exists(path)) throw std::invalid_argument("Attachment output file already exists");
-            selected[index] = true;
-            files.emplace_back(index,std::move(path));
-            if (end == pending.npos) break;
-            pending.remove_prefix(end+1);
-        }
-        size_t written{};
-        try {
-            for (const auto& [index,path] : files) {
-                write_file(path,message.attachments[index].data);
-                ++written;
-            }
-        } catch (...) {
-            for (size_t i=0; i<written; ++i) {
-                std::error_code error;
-                fs::remove(files[i].second,error);
-            }
-            throw;
-        }
-    } else if (command == "show" || command == "attachments" || command == "extract") {
-        a.count(command == "extract" ? 3 : 1, command == "extract" ? 3 : 1);
         const auto id = number(a[0]);
-        const auto m = parse(store.raw(id));
+        const auto input = read_body(L"-");
+        const ConsoleCancellation cancellation;
+        save_attachment_parts(store.raw(id),input,directory,cancellation.token);
+    } else if (command == "extract-all") {
+        a.count(2,2);
+        const ConsoleCancellation cancellation;
+        const auto saved = save_attachments(store.raw(number(a[0])),a.path(1),cancellation.token);
+        if (cancellation.token.stop_requested())
+            throw std::runtime_error("첨부 저장을 취소했습니다. 이미 저장한 파일 " + std::to_string(saved) + "개.");
+        print_id(static_cast<Id>(saved));
+    } else if (command == "extract") {
+        a.count(3,3);
+        const auto path = a.path(2);
+        std::optional<ConsoleCancellation> cancellation;
+        if (path != L"-") cancellation.emplace();
+        const auto raw = store.raw(number(a[0]));
+        const auto item = parse_attachment(raw,static_cast<size_t>(number(a[1],0)));
+        if (cancellation) write_file(path,item.data,false,cancellation->token);
+        else output(item.data,stdout,true);
+    } else if (command == "show" || command == "attachments") {
+        a.count(1,1);
+        const auto id = number(a[0]);
+        const auto m = parse_attachment_metadata(store.raw(id));
         if (command == "show") {
             const auto row = store.row(id);
             show_message(m, &row);
-        } else if (command == "attachments") array(m.attachments, attachment_json);
-        else {
-            const auto index = number(a[1], 0);
-            if (static_cast<std::uint64_t>(index) >= m.attachments.size()) throw std::invalid_argument("Attachment index does not exist");
-            const auto& bytes = m.attachments[static_cast<size_t>(index)].data;
-            if (a.path(2) == L"-") output(bytes, stdout, true);
-            else write_file(a.path(2), bytes);
-        }
+        } else array(m.attachments,attachment_json);
     } else if (command == "body") {
         a.count(1, 2);
         const auto format = a.size() == 2 ? a[1] : std::string("text");
@@ -498,7 +927,8 @@ int run(Arguments a) {
         const auto path = a.path(0);
         if (_wcsicmp(path.extension().c_str(), L".fw3mail") == 0) {
             if (a.size() == 2) throw std::invalid_argument("FW3 archives keep their original folders");
-            print_id(store.import_archive(path));
+            const ConsoleCancellation cancellation;
+            print_id(store.import_archive(path,cancellation.token));
         } else {
             const auto folder = a.size() == 2 ? a[1] : std::string(inbox);
             if (path == L"-") {
@@ -580,17 +1010,79 @@ int run(Arguments a) {
         }
         if (edited) message.messageId = parse(store.raw(edited), false).messageId;
         print_id(store.save(drafts, compose(message, true), false, false, {}, edited));
+    } else if (command == "read-folder") {
+        a.count(1,1);
+        const ConsoleCancellation cancellation;
+        output(std::to_string(mark_mail_folder_read(store,a[0],cancellation.token)) + "\n");
+    } else if (command == "mail-batch") {
+        a.count(1,3);
+        constexpr std::array names{std::string_view("read"),std::string_view("unread"),std::string_view("archive"),
+            std::string_view("trash"),std::string_view("restore"),std::string_view("move"),std::string_view("restore-inbox")};
+        const auto change = std::ranges::find(names,a[0]);
+        if (change == names.end() && !copyBatch)
+            throw std::invalid_argument("Expected read, unread, archive, trash, restore, move, restore-inbox or copy");
+        if (copyBatch || *change == "move") a.count(3,3);
+        else if (*change == "restore-inbox") a.count(2,2);
+        else a.count(1,2);
+        const auto input = read_body(L"-");
+        std::vector<Id> ids;
+        for (auto lines = std::string_view(input); !lines.empty();) {
+            const auto end = lines.find('\n');
+            auto line = lines.substr(0,end);
+            if (line.ends_with('\r')) line.remove_suffix(1);
+            if (!line.empty()) ids.push_back(number(line));
+            lines.remove_prefix(end == lines.npos ? lines.size() : end + 1);
+        }
+        if (ids.empty()) throw std::invalid_argument("Provide at least one message ID on stdin");
+        std::ranges::sort(ids);
+        ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+        if (copyBatch) {
+            const ConsoleCancellation cancellation;
+            const Store source(a.path(1),true,5000,Store::CacheUse::normal,Store::OpenMode::readOnly);
+            store.copy_from_mailbox(source,ids,a[2],{},cancellation.token);
+            output("{\"changed\":" + std::to_string(ids.size()) + "}\n");
+            return 0;
+        }
+        const auto action = static_cast<MailChange>(change - names.begin());
+        const auto option = optional(a,1);
+        const auto source = action == MailChange::restore ? trash : option;
+        const auto destination = action == MailChange::restore ? option : optional(a,2);
+        const auto result = change_mail_batch(store,ids,action,source,false,{}, {}, {},destination);
+        output("{\"changed\":" + std::to_string(result.changed) + "}\n");
+        if (!result.error.empty()) { output(result.error + "\n",stderr); return 1; }
     } else if (command == "read" || command == "unread" || command == "flag" || command == "unflag" ||
-               command == "archive" || command == "trash") {
-        a.count(1, 1);
+               command == "archive" || command == "trash" || command == "restore-inbox") {
+        a.count(1, 2);
         const std::string operation = command == "read" ? "unread" : command == "unflag" ? "flag" : command;
-        change_mail(store, number(a[0]), operation, command != "read" && command != "unflag");
+        change_mail(store,number(a[0]),operation,command != "read" && command != "unflag",{},optional(a,1));
     } else if (command == "move") { a.count(2, 2); store.move(number(a[0]), a[1]); }
-    else if (command == "gmail-sync" || command == "mail-sync") {
-        a.count(0, 3);
-        const auto limit = a.size() < 3 ? 100 : a[2] == "--all" ? 0 : static_cast<int>(number(a[2], 1, 10000));
-        const auto sync = command == "mail-sync" ? mail_sync : gmail_sync;
-        print_id(sync(store, optional(a, 0), optional(a, 1), limit, {}));
+    else if (command == "copy-google-mailbox") {
+        a.count(2,2);
+        if (file.empty()) throw std::invalid_argument("Specify a destination with --store");
+        print_id(store.copy_google_mailbox(a.path(1),a[0]));
+    } else if (command == "send-status") {
+        a.count(1,1);
+        const auto id = number(a[0]);
+        const auto row = store.row(id);
+        if (!row.account.empty() || (row.folder != drafts && row.folder != sent))
+            throw std::runtime_error("Select a draft or sent message");
+        const auto attempt = store.pending_send(id);
+        const std::string status = row.folder == sent ? "sent" : !attempt ? "draft" :
+            store.has_accepted_send(id) ? "acknowledged" : "pending";
+        output("{\"status\":" + json_string(status) + ",\"sender\":" + json_string(attempt ? attempt->sender : "") +
+               ",\"sent_date\":" + json_string(attempt ? attempt->date : "") +
+               ",\"message_id\":" + json_string(attempt ? attempt->messageId : "") +
+               ",\"attempt_token\":" + json_string(attempt ? attempt->token : "") + "}\n");
+    } else if (command == "send-verify") {
+        a.count(1,1);
+        const auto result = verify_send(store,number(a[0]));
+        output(result == SendVerification::recovered ? "{\"status\":\"recovered\"}\n" :
+            result == SendVerification::notFound ? "{\"status\":\"not-found\"}\n" : "{\"status\":\"unavailable\"}\n");
+    } else if (command == "send-resolve") {
+        a.count(3,3);
+        if (a[2] != "--confirmed-sent" && a[2] != "--confirmed-not-sent")
+            throw std::invalid_argument("Expected --confirmed-sent or --confirmed-not-sent");
+        resolve_send(store,number(a[0]),a[2] == "--confirmed-sent",optional(a,1));
     } else if (command == "send-recover") {
         a.count(1,1);
         const auto id = number(a[0]);
@@ -600,12 +1092,13 @@ int run(Arguments a) {
     } else if (command == "send") {
         a.count(1,4);
         const size_t next = a.size() > 1 && a[1] != "--revision" ? 2 : 1;
-        std::string_view revision;
+        std::string revision;
         if (a.size() > next) {
-            if (a.size() != next + 2 || a[next] != "--revision" || a[next+1].size() != 64 ||
-                a[next+1].find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos)
+            if (a.size() != next + 2 || a[next] != "--revision")
                 throw std::invalid_argument("Invalid draft revision");
             revision = a[next+1];
+            if (revision.size() != 64 || revision.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+                throw std::invalid_argument("Invalid draft revision");
         }
         send_mail(store,next == 2 ? a[1] : std::string_view{},number(a[0]),{},revision);
     } else throw std::invalid_argument("Unknown command. Run fw3mail --help.");

@@ -53,7 +53,7 @@ private:
     void notify(UINT message);
     void show_menu(POINT screen,HWND trigger=nullptr);
     void size();
-    void paint();
+    void paint(HDC dc);
     void drop();
     LRESULT pane_message(UINT,WPARAM,LPARAM);
     LRESULT float_message(UINT,WPARAM,LPARAM);

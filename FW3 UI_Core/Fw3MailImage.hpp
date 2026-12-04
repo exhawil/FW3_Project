@@ -100,6 +100,41 @@ inline Bitmap decode(std::string_view data) {
     return {std::move(dib),header.width,header.height};
 }
 
+inline Bitmap decode_file(const wchar_t* path,unsigned bounds) {
+    bounds = std::min(bounds,maxImageSide);
+    if (!bounds) return {};
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT width{},height{};
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateDecoderFromFilename(path,nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder)) ||
+        FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&width,&height)) || !width || !height) return {};
+    ComPtr<IWICBitmapScaler> scaler;
+    IWICBitmapSource* source = frame.Get();
+    const auto longest = std::max(width,height);
+    if (longest > bounds) {
+        width = static_cast<UINT>(std::max<std::uint64_t>(1,std::uint64_t(width) * bounds / longest));
+        height = static_cast<UINT>(std::max<std::uint64_t>(1,std::uint64_t(height) * bounds / longest));
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(source,width,height,WICBitmapInterpolationModeFant))) return {};
+        source = scaler.Get();
+    }
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(source,GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,
+                                     WICBitmapPaletteTypeCustom))) return {};
+    const UINT stride = width * 4;
+    const UINT bytes = stride * height;
+    const ImageHeader header{preview_wire::imageMagic,width,height,1};
+    std::string raster(sizeof(header) + bytes,'\0');
+    std::memcpy(raster.data(),&header,sizeof(header));
+    if (FAILED(converter->CopyPixels(nullptr,stride,bytes,reinterpret_cast<BYTE*>(raster.data() + sizeof(header)))))
+        return {};
+    return decode(raster);
+}
+
 inline std::string resize_dib(std::string_view dibBytes,unsigned inputWidth,unsigned inputHeight,unsigned width,unsigned height) {
     if (width == inputWidth && height == inputHeight) return {};
     using Microsoft::WRL::ComPtr;

@@ -1,19 +1,32 @@
 #pragma once
 #include "usn_cache.h"
 
+struct ZipDirectory {string name;uint64_t modified;};
+struct PreviousZipMatch {vector<int> members;bool unchanged=false;};
+
 // Compare decompressed bytes to a read-locked input. This also verifies the old
 // payload before copying it, including for ZIPs produced by another application.
-static void reuse_previous_zip(const Mapping& map,mz_zip_archive& output,vector<parallel_zip::Input>& files,unsigned threads,const UsnCache& journal) {
-    ZipReader reader(map,0);
+static PreviousZipMatch compare_previous_zip(const Mapping& map,ZipReader& reader,
+    const vector<parallel_zip::Input>& files,const vector<ZipDirectory>& directories,unsigned threads,const UsnCache& journal) {
     std::map<string,int> byName;
     unsigned count=mz_zip_reader_get_num_files(&reader);
     if(count>1000000)fail("Too many ZIP entries");
+    std::map<string,uint64_t> unmatchedDirectories;
+    const bool sameCount=count==files.size()+directories.size();
+    if(sameCount)for(const auto& directory:directories)unmatchedDirectories.emplace(directory.name,directory.modified);
     for(unsigned i=0;i<count;++i) {
         if(cancelled())fail("Cancelled");
         mz_zip_archive_file_stat info{};
         if(!mz_zip_reader_file_stat(&reader,i,&info))fail("Invalid incremental base");
         if(info.m_is_encrypted)fail("Encrypted ZIP cannot be an incremental base");
-        if(info.m_is_directory)continue;
+        if(info.m_is_directory) {
+            if(sameCount && !info.m_uncomp_size &&
+                !((info.m_version_made_by>>8)==3 && ((info.m_external_attr>>16)&0170000)==0120000)) {
+                auto found=unmatchedDirectories.find(zip_filename(reader,i));
+                if(found!=unmatchedDirectories.end() && found->second==zip_modified(map,reader,info))unmatchedDirectories.erase(found);
+            }
+            continue;
+        }
         auto [it,inserted]=byName.emplace(zip_filename(reader,i),static_cast<int>(i));
         if(!inserted)it->second=-1; // Ambiguous old names are rebuilt from disk.
 
@@ -29,7 +42,7 @@ static void reuse_previous_zip(const Mapping& map,mz_zip_archive& output,vector<
         int idx=found->second;
         mz_zip_archive_file_stat info{};
         if(idx<0 || !mz_zip_reader_file_stat(&reader,idx,&info))continue;
-        if(info.m_uncomp_size==input.size &&
+        if(info.m_uncomp_size==input.size && zip_modified(map,reader,info)==input.modified &&
            ((info.m_bit_flag&0x800) || all_of(input.name.begin(),input.name.end(),[](unsigned char c){return c<128;})) &&
            !info.m_is_encrypted && !info.m_is_directory && (info.m_method==0 || info.m_method==8) &&
            !((info.m_version_made_by>>8)==3 && ((info.m_external_attr>>16)&0170000)==0120000)) {
@@ -81,31 +94,42 @@ static void reuse_previous_zip(const Mapping& map,mz_zip_archive& output,vector<
     const unsigned lanes=static_cast<unsigned>(min<uint64_t>(8,max<uint64_t>(1,(64ull<<20)/max<uint64_t>(1,directoryBytes))));
     run_file_workers(min(threads,lanes),jobs.size(),verify);
     if(error)rethrow_exception(error);
+    if(cancelled())fail("Cancelled");
+    const auto reused=count_if(matches.begin(),matches.end(),[](int member){return member>=0;});
+    if(journalMatches)wcout<<L"Journal-verified entries: "<<journalMatches<<L"\n";
+    wcout<<L"Reused ZIP entries: "<<reused<<L"\n";
+    return {move(matches),sameCount && unmatchedDirectories.empty() && static_cast<size_t>(reused)==files.size()};
+}
+
+static void reuse_previous_zip(ZipReader& reader,mz_zip_archive& output,vector<parallel_zip::Input>& files,const vector<int>& matches) {
     vector<parallel_zip::Input> changed;
-    size_t reused=0;
     for(size_t i=0;i<files.size();++i) {
         if(cancelled())fail("Cancelled");
         if(matches[i]<0)changed.push_back(move(files[i]));
         else {
             if(!mz_zip_writer_add_from_zip_reader(&output,&reader,matches[i]))fail("Cannot copy previous ZIP member");
-            advance(files[i].size);++reused;
+            advance(files[i].size);
         }
     }
     files=move(changed);
-    if(journalMatches)wcout<<L"Journal-verified entries: "<<journalMatches<<L"\n";
-    wcout<<L"Reused ZIP entries: "<<reused<<L"\n";
 }
 
 
 // Keep the previous standalone archive under a free sibling name before the
 // atomic update. A hard link avoids copying it on filesystems supporting links.
+static DWORD CALLBACK backup_progress(LARGE_INTEGER,LARGE_INTEGER,LARGE_INTEGER,LARGE_INTEGER,
+    DWORD,DWORD,HANDLE,HANDLE,LPVOID) {
+    return cancelled()?PROGRESS_CANCEL:PROGRESS_CONTINUE;
+}
+
 static void backup_previous_zip(const fs::path& dest) {
     for(unsigned suffix=1;;++suffix) {
         if(cancelled())fail("Cancelled");
         auto backup=dest.parent_path()/(dest.stem().wstring()+L"_"+to_wstring(suffix)+dest.extension().wstring());
         if(CreateHardLinkW(backup.c_str(),dest.c_str(),nullptr))return;
         if(GetLastError()==ERROR_ALREADY_EXISTS || GetLastError()==ERROR_FILE_EXISTS)continue;
-        if(CopyFileW(dest.c_str(),backup.c_str(),TRUE))return;
+        if(CopyFileExW(dest.c_str(),backup.c_str(),progress?backup_progress:nullptr,nullptr,nullptr,COPY_FILE_FAIL_IF_EXISTS))return;
+        if(cancelled())fail("Cancelled");
         DWORD code=GetLastError();
         if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS)
             throw PathError("Cannot preserve previous ZIP",L"기존 ZIP을 보관할 수 없습니다.",dest,code);

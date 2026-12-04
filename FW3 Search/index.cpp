@@ -1,4 +1,5 @@
 #include "index.hpp"
+#include "../FW3 UI_Core/Fw3FileNameSearch.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -601,9 +602,7 @@ int compareName(std::wstring_view a, std::wstring_view b) {
         static_cast<int>(b.size()), TRUE) - CSTR_EQUAL;
 }
 bool matches(std::wstring_view value, std::wstring_view query, DWORD flags = FIND_FROMSTART) {
-    return query.empty() || (value.size() >= query.size() &&
-        FindStringOrdinal(flags, value.data(), static_cast<int>(value.size()), query.data(),
-            static_cast<int>(query.size()), TRUE) >= 0);
+    return fw3::file_search::contains(value,query,flags);
 }
 
 std::wstring pathForOpen(const std::wstring& path) {
@@ -794,37 +793,16 @@ void FileTotal::merge(const FileTotal& child) {
 }
 
 std::wstring_view extensionOf(std::wstring_view name) {
-    const auto dot = name.find_last_of(L'.');
-    return dot != name.npos && dot + 1 < name.size() ? name.substr(dot) : std::wstring_view{};
+    return fw3::file_search::extension(name);
 }
 
 Filter makeFilter(std::wstring query, ItemKind kind, std::wstring_view extensionText) {
-    constexpr std::wstring_view whitespace = L" \t\r\n";
-    constexpr std::wstring_view separators = L",; \t\r\n";
-    const auto start = query.find_first_not_of(whitespace);
-    if (start == query.npos) query.clear();
-    else query = query.substr(start, query.find_last_not_of(whitespace) - start + 1);
-    std::replace(query.begin(), query.end(), L'/', L'\\');
-    Filter filter{std::move(query), kind, {}};
-    if (kind == ItemKind::Folders) return filter;
-    for (size_t pos = extensionText.find_first_not_of(separators); pos != extensionText.npos;) {
-        const auto end = extensionText.find_first_of(separators, pos);
-        auto ext = extensionText.substr(pos, end == extensionText.npos ? end : end - pos);
-        if (ext.starts_with(L"*.")) ext.remove_prefix(1);
-        if (ext.starts_with(L'.')) ext.remove_prefix(1);
-        if (!ext.empty() && ext != L"*") filter.extensions.emplace_back(ext);
-        if (end == extensionText.npos) break;
-        pos = extensionText.find_first_not_of(separators, end);
-    }
-    return filter;
+    return {fw3::file_search::query_text(query),kind,
+        kind == ItemKind::Folders ? std::vector<std::wstring>{} : fw3::file_search::extensions(extensionText)};
 }
 
 static bool matchesExtension(std::wstring_view name,const Filter& filter) {
-    if (filter.extensions.empty()) return true;
-    const auto ext = extensionOf(name);
-    return !ext.empty() && std::ranges::any_of(filter.extensions,[&](const auto& wanted) {
-        return compareName(ext.substr(1),wanted) == 0;
-    });
+    return fw3::file_search::matches_extension(name,filter.extensions);
 }
 
 bool catalogNameMatches(std::wstring_view name,const Filter& filter) {

@@ -8,7 +8,9 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <array>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -45,6 +47,7 @@ inline constexpr int toolbarRow = 36;
 inline constexpr int toolbarFieldResizeGrip = 12;
 inline constexpr int paneDivider = 6;
 inline constexpr int compactToolbarControl = 24;
+inline constexpr int controlCorner = 4;
 inline constexpr int floatingToolbarHeader = 30;
 inline constexpr int floatingToolbarGap = 3;
 }
@@ -69,7 +72,7 @@ enum class ToolIcon {
     mailReply, mailForward, add, mailSend, mailInbox, mailDraft, mailRead, mailUnread, mailFlag, mailAccount, database, clock, addressBook,
     textAlignLeft, textAlignCenter, textAlignRight, horizontalRule, unicodeSymbol, bulletList, numberedList, hyperlink,
     indentDecrease, indentIncrease, lineSpacing, chevronDown, mailReplyAll, textSuperscript, textSubscript,
-    forwardFive, backFive
+    forwardFive, backFive, shield, network
 };
 enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell };
 enum class Status { normal, positive, error };
@@ -130,6 +133,10 @@ private:
 void fill(HDC dc, RECT area, COLORREF color) noexcept;
 bool copy_text(HWND owner, std::wstring_view text) noexcept;
 void frame(HDC dc, RECT area, COLORREF color, int thickness) noexcept;
+// The caller owns the returned icon.
+[[nodiscard]] HICON copy_grayscale_icon(HICON icon) noexcept;
+void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
+                       bool selected, bool focused, bool dropTarget) noexcept;
 void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept;
 void place(HWND control, RECT area) noexcept;
 struct WindowPlacement {
@@ -144,6 +151,7 @@ void apply_dpi_rect(HWND window, const RECT& suggested) noexcept;
 // These adapters preserve the native Windows control and its accessibility provider.
 [[nodiscard]] bool style_button(HWND control, Button role) noexcept;
 [[nodiscard]] bool style_button(HWND control, Button role, ButtonIcon icon) noexcept;
+[[nodiscard]] bool style_button(HWND control, Button role, ToolIcon icon) noexcept;
 [[nodiscard]] bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept;
 // Keeps the native button's click, checkbox, keyboard and accessibility behavior.
 [[nodiscard]] bool style_tool_button(HWND control, const Context& ui, ToolIcon icon,
@@ -169,6 +177,40 @@ void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, boo
 [[nodiscard]] RECT toolbar_field_resize_grip(const Context& ui, RECT field) noexcept;
 void paint_toolbar_field_resize_grip(HDC dc, RECT grip, const Context& ui) noexcept;
 void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active = false) noexcept;
+[[nodiscard]] HWND create_pane_divider(HWND parent, const Context& ui) noexcept;
+void set_pane_divider_active(HWND divider, bool active) noexcept;
+
+class PaneFrameRequest final {
+public:
+    // While a frame is pending, keep the most recent pointer position.
+    [[nodiscard]] bool request(HWND owner, UINT message, int x) noexcept;
+    [[nodiscard]] std::optional<int> take(WPARAM token) noexcept;
+    void cancel() noexcept { token_ = 0; }
+
+private:
+    UINT_PTR token_{};
+    int x_{};
+};
+
+class PaneLayoutPaint final {
+public:
+    // Pass this to CreateWindowEx for the window that owns the live pane layout.
+    static constexpr DWORD windowExStyle = WS_EX_COMPOSITED;
+
+    explicit PaneLayoutPaint(HWND pane) noexcept;
+    ~PaneLayoutPaint();
+    PaneLayoutPaint(const PaneLayoutPaint&) = delete;
+    PaneLayoutPaint& operator=(const PaneLayoutPaint&) = delete;
+
+    void repaint(const RECT& bounds) const noexcept;
+
+private:
+    HWND owner_;
+    HWND previous_;
+    HWND pane_;
+    HDC dc_;
+};
+
 class HorizontalDrag final {
 public:
     [[nodiscard]] bool begin(HWND owner, int x) noexcept;
@@ -207,7 +249,7 @@ public:
 
     void attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept;
     // The file path and its parent directory are owned by the app.
-    void attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile) noexcept;
+    void attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile, DWORD defaultPosition = 1000) noexcept;
     // Width in pixels used by the handle, padding and gaps of a group with visible items.
     [[nodiscard]] static int group_overhead(const Context& ui, int visibleItems) noexcept;
     // Button widths are in DIPs. A nonzero groupsPerRow fixes row breaks and fits each row to its available width.
@@ -216,6 +258,7 @@ public:
     [[nodiscard]] RECT group(unsigned index) const noexcept;
     [[nodiscard]] RECT item(unsigned groupIndex, unsigned itemIndex) const noexcept;
     [[nodiscard]] unsigned rows() const noexcept { return rows_; }
+    [[nodiscard]] unsigned rows_for_width(int firstWidth,int followingWidth) const noexcept;
     void paint(HDC dc) const noexcept;
 private:
     static constexpr unsigned capacity = 8;
@@ -234,13 +277,15 @@ private:
     unsigned count_{}, rows_ = 1, groupsPerRow_{};
     LONG rowLeft_{}, rowRight_{};
     bool animate_ = true, bottomDocked_{};
-    int dragging_ = -1, grabOffset_{};
+    int dragging_ = -1, hot_ = -1, grabOffset_{};
     POINT lastPointer_{};
 
     [[nodiscard]] RECT occupied_area() const noexcept;
     [[nodiscard]] int group_width(unsigned index) const noexcept;
+    [[nodiscard]] std::array<DWORD,capacity> active_order() const noexcept;
     [[nodiscard]] LONG group_x(unsigned index,int offset) const noexcept;
     [[nodiscard]] int hit(POINT point) const noexcept;
+    [[nodiscard]] unsigned flow_groups(RECT area,LONG rowLeft,LONG rowRight,RECT* targets) const noexcept;
     void calculate_targets() noexcept;
     void place_buttons(bool immediate, RECT previousArea = {}) const noexcept;
     void redraw(bool immediate, RECT previousArea = {}) const noexcept;
@@ -248,6 +293,7 @@ private:
     void start_animation(unsigned movingGroup) noexcept;
     void plan_animation(unsigned movingGroup) noexcept;
     void animate_frame() noexcept;
+    void set_hot(int group) noexcept;
     void move(POINT point) noexcept;
     void finish(bool save) noexcept;
     void attach_impl(HWND owner, const Context& ui) noexcept;
@@ -278,6 +324,7 @@ void style_tree(const Context& ui, HWND control, int rowHeightPercent = 100, int
 HTREEITEM hit_test_tree(HWND control, TVHITTESTINFO& hit) noexcept;
 [[nodiscard]] bool tree_label_rect(HWND control, HTREEITEM item, RECT& bounds) noexcept;
 void style_progress(const Context& ui, HWND control) noexcept;
+void style_compact_progress(const Context& ui, HWND control) noexcept;
 
 // The edit remains a single-line Windows control. The optional unit must outlive it.
 void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit = nullptr) noexcept;
@@ -293,9 +340,20 @@ void layout_dialog_actions(const Context& ui, RECT bounds, std::span<const HWND>
 void paint_section_header(HDC dc, RECT bounds, const Context& ui, const wchar_t* title,
                           bool filterBand = false) noexcept;
 void paint_status_bar(HDC dc, RECT bounds, const Context& ui) noexcept;
+[[nodiscard]] HBRUSH status_bar_colors(const Context& ui,HDC dc) noexcept;
 inline constexpr COLORREF documentPaper = RGB(255,255,255);
 [[nodiscard]] HBRUSH document_edit_colors(HDC dc) noexcept;
-[[nodiscard]] LRESULT draw_tree_selection(const Context& ui, NMTVCUSTOMDRAW& draw) noexcept;
+enum class TreeRowStyle { normal, heading, dividerAbove };
+enum class TreeInsertMark { none, before, after };
+[[nodiscard]] int tree_drop_preview_width(const Context& ui,HWND tree,const wchar_t* label,int image) noexcept;
+[[nodiscard]] RECT tree_drop_preview_rect(const Context& ui,HWND tree,HTREEITEM target,
+                                          TreeInsertMark insert,int width) noexcept;
+void draw_tree_drop_preview(const Context& ui,HDC dc,HWND tree,RECT area,
+                            const wchar_t* label,int image) noexcept;
+[[nodiscard]] LRESULT draw_tree_selection(const Context& ui, NMTVCUSTOMDRAW& draw,
+                                          TreeRowStyle style = TreeRowStyle::normal,
+                                          const wchar_t* title = nullptr,const wchar_t* trailing = nullptr,
+                                          TreeInsertMark insert = TreeInsertMark::none) noexcept;
 void match_dialog_combo_height(HWND combo,HWND field) noexcept;
 void align_dialog_slider(HWND slider,HWND field) noexcept;
 

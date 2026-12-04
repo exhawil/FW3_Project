@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "145",
+  "name": "FW3 Guard",
+  "version": "0.1.0",
+  "description": "기본 광고·추적 요청 차단과 사이트별 예외를 제공합니다.",
+  "permissions": ["activeTab", "declarativeNetRequest"],
+  "action": {
+    "default_title": "FW3 Guard",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/guard-16.png",
+      "32": "icons/guard-32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/guard-16.png",
+    "32": "icons/guard-32.png",
+    "48": "icons/guard-48.png",
+    "128": "icons/guard-128.png"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      { "id": "basic", "enabled": true, "path": "rules/basic.json" }
+    ]
+  }
+}

@@ -1,5 +1,12 @@
 #include "inventory.hpp"
 #include "programs.hpp"
+#include "start_menu.hpp"
+#include "storage_cleanup.hpp"
+#include "shell_extensions.hpp"
+#include "service_advice.hpp"
+#include "task_cleanup.hpp"
+#include "file_audit.hpp"
+#include "startup_baseline.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -185,6 +192,411 @@ int force_program_command(int argc, wchar_t** argv) {
     return plan.scan.warnings.empty() ? 0 : 3;
 }
 
+template<class Scan, class Clean, class Path, class Render>
+int cleanup_command(int argc, wchar_t** argv, View path_option, View heading,
+                    Scan scan_entries, Clean clean, Path path_of, Render render) {
+    if (argc < 3) usage();
+    const View command = argv[2];
+    const bool json = argc > 3 && View(argv[argc - 1]) == L"--json";
+    const int end = argc - (json ? 1 : 0);
+    if (command == L"scan" && end == 3) {
+        const auto scan = scan_entries({});
+        if (json) out(L"[\n");
+        else out(heading);
+        bool first = true;
+        for (const auto& entry : scan.entries) {
+            if (json && !first) out(L",\n");
+            out(render(entry, json));
+            if (!json) out(L"\n");
+            first = false;
+        }
+        if (json) out(L"\n]\n");
+        warnings(scan.warnings);
+        return scan.warnings.empty() ? 0 : 3;
+    }
+    if (command == L"clean" && end >= 6 && View(argv[end - 1]) == L"--yes" && (end - 4) % 2 == 0) {
+        for (int i = 3; i < end - 1; i += 2)
+            if (View(argv[i]) != path_option) usage();
+        const auto scan = scan_entries({});
+        auto selected = decltype(scan.entries){};
+        for (int i = 4; i < end - 1; i += 2) {
+            const View path = argv[i];
+            const auto match = std::ranges::find_if(scan.entries, [&](const auto& entry) {
+                return equal(path_of(entry), path);
+            });
+            if (match == scan.entries.end()) fail(L"Path is not a current cleanup candidate: " + Text(path), ERROR_NOT_FOUND);
+            if (std::ranges::none_of(selected, [&](const auto& entry) { return equal(path_of(entry), path); }))
+                selected.push_back(*match);
+        }
+        const auto result = clean(selected);
+        if (json)
+            out(L"{\"backup\":" + escaped(result.backup.wstring(), true) + L",\"changed\":" + std::to_wstring(result.changed) +
+                L",\"error_count\":" + std::to_wstring(result.errors.size()) + L"}\n");
+        else out(escaped(result.backup.wstring(), false) + L"\t" + std::to_wstring(result.changed) + L"\n");
+        warnings(scan.warnings);
+        warnings(result.errors);
+        return result.errors.empty() && scan.warnings.empty() ? 0 : 3;
+    }
+    usage();
+}
+
+int registry_cleanup_command(RegistryCleanupKind kind, int argc, wchar_t** argv) {
+    const bool app_paths = kind == RegistryCleanupKind::app_paths;
+    if (argc >= 3 && View(argv[2]) == L"history") {
+        const bool json = argc == 4 && View(argv[3]) == L"--json";
+        if (argc != 3 && !json) usage();
+        const auto history = registry_cleanup_history(kind);
+        out(json ? L"[\n" : app_paths ? L"id\tstatus\tscope\tdate_utc\tregistration\texecutable\tregistry_path\tregistered_value\n" :
+                                       L"id\tstatus\tscope\tdate_utc\textensions\texecutable\tregistry_path\tcommand\n");
+        bool first = true;
+        for (const auto& change : history.entries) {
+            if (json && !first) out(L",\n");
+            const auto& entry = change.entry;
+            out(row({{L"id", change.id}, {L"status", registry_cleanup_state_name(change.state)},
+                {L"scope", program_scope(entry.scope)}, {L"date_utc", format_timestamp(change.timestamp, false)},
+                {app_paths ? L"registration" : L"extensions", app_paths ? entry.registration : entry.extensions},
+                {L"executable", entry.executable}, {L"registry_path", entry.registry_path},
+                {app_paths ? L"registered_value" : L"command", entry.command}}, json));
+            if (!json) out(L"\n");
+            first = false;
+        }
+        if (json) out(L"\n]\n");
+        warnings(history.warnings);
+        return history.warnings.empty() ? 0 : 3;
+    }
+    if (argc >= 3 && View(argv[2]) == L"restore") {
+        const bool json = argc == 5 && View(argv[4]) == L"--json";
+        if (argc != 4 && !json) usage();
+        restore_registry_entry(kind, argv[3]);
+        out(row({{L"id", argv[3]}, {L"status", L"restored"}}, json) + L"\n");
+        return 0;
+    }
+    return cleanup_command(argc, argv, L"--registry",
+        app_paths ? L"registration\tscope\texecutable\tregistry_path\tregistered_value\tevidence\n" :
+                    L"extensions\texecutable\tregistry_path\n",
+        app_paths ? scan_broken_app_paths : scan_broken_associations,
+        [kind](std::span<const RegistryCleanupEntry> entries) { return clean_registry_entries(kind, entries); },
+        [](const RegistryCleanupEntry& entry) -> View {
+            return entry.registry_path;
+        }, [app_paths](const RegistryCleanupEntry& entry, bool json) {
+            if (app_paths) {
+                return row({{L"registration", entry.registration}, {L"scope", program_scope(entry.scope)},
+                    {L"executable", entry.executable}, {L"registry_path", entry.registry_path},
+                    {L"registered_value", entry.command}, {L"evidence", L"default-value-missing-local-executable"}}, json);
+            }
+            auto line = row({{L"extensions", entry.extensions}, {L"executable", entry.executable},
+                             {L"registry_path", entry.registry_path}}, json);
+            if (!json) return line;
+            line.pop_back();
+            line += L"," + row({{L"prog_id", entry.registration}, {L"scope", program_scope(entry.scope)},
+                                {L"command", entry.command}}, true).substr(1);
+            line.pop_back();
+            line += L",\"evidence\":[";
+            bool first = true;
+            for (const auto& reference : entry.references) {
+                if (!first) line += L",";
+                line += row({{L"source", association_source_name(reference.source)},
+                             {L"extension", reference.extension}, {L"scope", program_scope(reference.scope)}}, true);
+                first = false;
+            }
+            return line + L"]}";
+        });
+}
+
+int start_menu_command(int argc, wchar_t** argv) {
+    return cleanup_command(argc, argv, L"--shortcut", L"scope\ttarget\tshortcut_path\n",
+        scan_start_menu, clean_start_menu, [](const BrokenStartShortcut& entry) -> View {
+            return entry.path.native();
+        }, [](const BrokenStartShortcut& entry, bool json) {
+            return row({{L"scope", entry.common ? L"all-users" : L"current-user"}, {L"target", entry.target},
+                        {L"shortcut_path", entry.path.native()}}, json);
+        });
+}
+
+int startup_audit_command(int argc, wchar_t** argv) {
+    if (argc >= 3 && View(argv[2]) == L"location") {
+        const bool json = argc == 5 && View(argv[4]) == L"--json";
+        if (argc != 4 && !json) usage();
+        const auto id = parse_id(argv[3]);
+        if (!json) out(L"id\tlocation\n");
+        out(row({{L"id", id_text(id)}, {L"location", startup_registration_location(id)}}, json) + L"\n");
+        return 0;
+    }
+    if (argc >= 3 && View(argv[2]) == L"signatures") {
+        bool json = false, attention = false;
+        std::optional<Source> source;
+        for (int i = 3; i < argc; ++i) {
+            const View option = argv[i];
+            if (option == L"--json" && !json) json = true;
+            else if (option == L"--attention" && !attention) attention = true;
+            else if (option == L"--source" && !source && i + 1 < argc) source = parse_source(argv[++i]);
+            else usage();
+        }
+        const auto inventory = scan(source);
+        const auto scanned = audit_startup_files(inventory.entries);
+        out(json ? L"[\n" : L"path\tsignature\tsignature_type\tsigner\tverification_code\terror\tregistrations\n");
+        bool first = true, incomplete = !inventory.warnings.empty();
+        for (const auto& item : scanned) {
+            const auto& file = item.file;
+            if (attention && file.status == SignatureStatus::trusted) continue;
+            if (json && !first) out(L",\n");
+            auto line = row({{L"path", file.path}, {L"signature", signature_status_name(file.status)},
+                {L"signature_type", file.signature_type}, {L"signer", file.signer},
+                {L"verification_code", file.verification_code ? number(static_cast<DWORD>(file.verification_code)) : Text{}},
+                {L"error", item.error}}, json);
+            if (json) {
+                line.pop_back();
+                line += L",\"registrations\":[";
+            }
+            else line += L"\t";
+            bool first_registration = true;
+            for (const auto& id : item.registrations) {
+                if (!first_registration) line += json ? L"," : L" / ";
+                line += escaped(id, json);
+                first_registration = false;
+            }
+            out(line + (json ? L"]}" : L"\n"));
+            incomplete |= file.status == SignatureStatus::unavailable;
+            first = false;
+        }
+        if (json) out(L"\n]\n");
+        warnings(inventory.warnings);
+        return incomplete ? 3 : 0;
+    }
+    const bool json = argc == 5 && View(argv[4]) == L"--json";
+    if (argc != 4 && !json) usage();
+    const View command = argv[2];
+    if (command != L"capture" && command != L"compare") usage();
+    const fs::path path(argv[3]);
+    if (command == L"capture") {
+        const auto snapshot = capture_startup();
+        save_startup_baseline(snapshot, path);
+        if (!json) out(L"path\tcaptured_utc\tentry_count\twarning_count\n");
+        out(row({{L"path", path.native()}, {L"captured_utc", format_timestamp(snapshot.captured, false)},
+            {L"entry_count", std::to_wstring(snapshot.entries.size())},
+            {L"warning_count", std::to_wstring(snapshot.warnings.size())}}, json) + L"\n");
+        warnings(snapshot.warnings);
+        return snapshot.warnings.empty() ? 0 : 3;
+    }
+    const auto baseline = load_startup_baseline(path);
+    const auto current = capture_startup();
+    const auto changes = compare_startup(baseline, current);
+    if (json) out(L"{\"baseline_utc\":" + escaped(format_timestamp(baseline.captured, false), true) +
+                  L",\"current_utc\":" + escaped(format_timestamp(current.captured, false), true) + L",\"changes\":[\n");
+    else out(L"change\tid\tname\tprevious_name\tcurrent_name\tprevious_command\tcurrent_command\tprevious_trigger\tcurrent_trigger\tprevious_state\tcurrent_state\tprevious_target\tcurrent_target\tprevious_health\tcurrent_health\n");
+    const Entry empty{};
+    bool first = true;
+    for (const auto& change : changes) {
+        const auto& before = change.before ? *change.before : empty;
+        const auto& after = change.after ? *change.after : empty;
+        const auto& visible = change.after ? after : before;
+        if (json && !first) out(L",\n");
+        out(row({{L"change", startup_difference_kind(change.kind)}, {L"id", id_text(visible.id)}, {L"name", visible.title},
+            {L"previous_name", before.title}, {L"current_name", after.title},
+            {L"previous_command", before.command}, {L"current_command", after.command},
+            {L"previous_trigger", before.trigger}, {L"current_trigger", after.trigger},
+            {L"previous_state", before.state}, {L"current_state", after.state},
+            {L"previous_target", before.target.path}, {L"current_target", after.target.path},
+            {L"previous_health", change.before ? health_name(before.target.health) : Text{}},
+            {L"current_health", change.after ? health_name(after.target.health) : Text{}}}, json));
+        if (!json) out(L"\n");
+        first = false;
+    }
+    if (json) out(L"\n]}\n");
+    warnings(baseline.warnings);
+    warnings(current.warnings);
+    return baseline.warnings.empty() && current.warnings.empty() ? 0 : 3;
+}
+
+int file_audit_command(int argc, wchar_t** argv) {
+    if (argc < 3) usage();
+    bool json = false, hash = false;
+    for (int i = 3; i < argc; ++i) {
+        const View option = argv[i];
+        if (option == L"--json" && !json) json = true;
+        else if (option == L"--sha256" && !hash) hash = true;
+        else usage();
+    }
+    const auto report = audit_file(argv[2], hash);
+    if (!json) out(L"path\tsignature\tsignature_type\tsigner\tverification_code\tbytes\tmodified_utc\tsha256\tfile_version\tproduct\tregistered_company\n");
+    out(row({{L"path", report.path}, {L"signature", signature_status_name(report.status)},
+        {L"signature_type", report.signature_type}, {L"signer", report.signer},
+        {L"verification_code", number(static_cast<DWORD>(report.verification_code))},
+        {L"bytes", std::to_wstring(report.bytes)}, {L"modified_utc", format_timestamp(report.last_write, false)},
+        {L"sha256", report.sha256}, {L"file_version", report.file_version}, {L"product", report.product},
+        {L"registered_company", report.registered_company}}, json) + L"\n");
+    return 0;
+}
+
+int task_cleanup_command(int argc, wchar_t** argv) {
+    if (argc < 3) usage();
+    const View command = argv[2];
+    if (command == L"disable" || command == L"restore") {
+        const bool json = argc == 6 && View(argv[5]) == L"--json";
+        if ((argc != 5 && !json) || View(argv[4]) != L"--yes") usage();
+        Text token;
+        if (command == L"disable") {
+            const auto id = parse_id(L"task:" + Text(argv[3]));
+            token = disable_broken_task(inspect_task_cleanup(id));
+        } else {
+            token = argv[3];
+            restore_broken_task(token);
+        }
+        out(row({{L"id", token}, {L"status", command == L"disable" ? L"disabled" : L"restored"}}, json) + L"\n");
+        return 0;
+    }
+    if (command != L"scan" && command != L"history") usage();
+    bool json = false, missing = false;
+    for (int i = 3; i < argc; ++i) {
+        const View option = argv[i];
+        if (option == L"--json" && !json) json = true;
+        else if (command == L"scan" && option == L"--missing" && !missing) missing = true;
+        else usage();
+    }
+    std::vector<Text> notes;
+    bool first = true;
+    const auto emit = [&](const Text& line) {
+        if (json && !first) out(L",\n");
+        out(line);
+        if (!json) out(L"\n");
+        first = false;
+    };
+    if (command == L"scan") {
+        const auto scan = scan_task_cleanup();
+        out(json ? L"[\n" : L"name\ttask\ttrigger\tcommand\ttarget\thealth\tevidence\tcan_disable\n");
+        for (const auto& entry : scan.entries) {
+            if (missing && entry.health != Health::missing) continue;
+            emit(row({{L"name", entry.name}, {L"task", entry.path}, {L"trigger", entry.trigger},
+                {L"command", entry.command}, {L"target", entry.target}, {L"health", health_name(entry.health)},
+                {L"evidence", entry.evidence}, {L"can_disable", entry.snapshot.fields.empty() ? L"no" : L"yes"}}, json));
+        }
+        notes = scan.warnings;
+    } else {
+        const auto entries = task_cleanup_history(notes);
+        out(json ? L"[\n" : L"id\tstatus\ttask\tdate_utc\n");
+        for (const auto& entry : entries) {
+            emit(row({{L"id", entry.token}, {L"status", entry.restored ? View(L"restored") : review_name(entry.review)},
+                {L"task", entry.id.name}, {L"date_utc", format_timestamp(entry.timestamp, false)}}, json));
+        }
+    }
+    if (json) out(L"\n]\n");
+    warnings(notes);
+    return notes.empty() ? 0 : 3;
+}
+
+int shell_extensions_command(int argc, wchar_t** argv) {
+    if (argc < 3 || View(argv[2]) != L"scan") usage();
+    bool json = false, missing = false;
+    for (int i = 3; i < argc; ++i) {
+        const View option = argv[i];
+        if (option == L"--json" && !json) json = true;
+        else if (option == L"--missing" && !missing) missing = true;
+        else usage();
+    }
+    const auto scan = scan_shell_extensions();
+    out(json ? L"[\n" : L"state\tscope\tfile_class\thandler\tclsid\tdll\thandler_key\tserver_key\tserver_value\n");
+    bool first = true;
+    for (const auto& item : scan.entries) {
+        if (missing && item.state != ShellExtensionState::missing_dll &&
+            item.state != ShellExtensionState::no_native_server) continue;
+        if (json && !first) out(L",\n");
+        out(row({{L"state", shell_extension_state(item.state)}, {L"scope", program_scope(item.scope)},
+                 {L"file_class", item.file_class}, {L"handler", item.handler}, {L"clsid", item.clsid}, {L"dll", item.dll},
+                 {L"handler_key", item.registry_path}, {L"server_key", item.server_registry_path},
+                 {L"server_value", item.server_value}}, json));
+        if (!json) out(L"\n");
+        first = false;
+    }
+    if (json) out(L"\n]\n");
+    warnings(scan.warnings);
+    return scan.warnings.empty() ? 0 : 3;
+}
+
+Text service_details_row(const Entry& entry, bool json) {
+    const auto& data = entry.service_details.value();
+    auto line = row({{L"id", id_text(entry.id)}, {L"display_name", entry.title}, {L"start_type", entry.trigger},
+        {L"state", entry.state}, {L"impact", service_impact_name(data.advice.impact)}, {L"note", data.advice.note},
+        {L"basis", service_advice_basis(data.advice)}, {L"source_url", data.advice.source},
+        {L"registered_description", data.description}}, json);
+    const auto dependents = data.active_dependents ? number(*data.active_dependents) : Text{};
+    if (!json) return line + L"\t" + (data.accepts_stop ? L"yes" : L"no") + L"\t" + dependents +
+        L"\t" + (data.dependent_count_complete ? L"yes" : L"no");
+    line.pop_back();
+    line += data.accepts_stop ? L",\"accepts_stop\":true" : L",\"accepts_stop\":false";
+    line += L",\"active_dependents\":" + (dependents.empty() ? L"null" : dependents);
+    line += data.dependent_count_complete ? L",\"dependent_count_complete\":true}" : L",\"dependent_count_complete\":false}";
+    return line;
+}
+
+int services_command(int argc, wchar_t** argv) {
+    if (argc < 3) usage();
+    const View command = argv[2];
+    if (command == L"dependencies") {
+        const bool json = argc == 5 && View(argv[4]) == L"--json";
+        if (argc != 4 && !json) usage();
+        const View name = argv[3];
+        const auto id = parse_id(name.starts_with(L"service:") ? Text(name) : L"service:" + Text(name));
+        const auto links = inspect_service_links(id);
+        out(json ? L"[\n" : L"relationship\tname\tdisplay_name\tstate\n");
+        bool first = true;
+        for (const auto& link : links.entries) {
+            if (json && !first) out(L",\n");
+            out(row({{L"relationship", service_link_kind(link.kind)}, {L"name", link.name},
+                {L"display_name", link.display_name}, {L"state", link.state}}, json));
+            if (!json) out(L"\n");
+            first = false;
+        }
+        if (json) out(L"\n]\n");
+        warnings(links.warnings);
+        return links.warnings.empty() ? 0 : 3;
+    }
+    if (command == L"inspect") {
+        const bool json = argc == 5 && View(argv[4]) == L"--json";
+        if (argc != 4 && !json) usage();
+        const View name = argv[3];
+        const auto id = parse_id(name.starts_with(L"service:") ? Text(name) : L"service:" + Text(name));
+        const auto service = inspect_service_details(id);
+        out(service_details_row(service, json) + L"\n");
+        return 0;
+    }
+    if (command != L"list") usage();
+    bool json = false, automatic = false;
+    for (int i = 3; i < argc; ++i) {
+        const View option = argv[i];
+        if (option == L"--json" && !json) json = true;
+        else if (option == L"--automatic" && !automatic) automatic = true;
+        else usage();
+    }
+    const auto result = scan_service_inventory(!automatic);
+    out(json ? L"[\n" : L"id\tdisplay_name\tstart_type\tstate\timpact\tnote\tbasis\tsource_url\tregistered_description"
+                         L"\taccepts_stop\tactive_dependents\tdependent_count_complete\n");
+    bool first = true;
+    for (const auto& entry : result.entries) {
+        if (json && !first) out(L",\n");
+        out(service_details_row(entry, json));
+        if (!json) out(L"\n");
+        first = false;
+    }
+    if (json) out(L"\n]\n");
+    warnings(result.warnings);
+    return result.warnings.empty() ? 0 : 3;
+}
+
+int storage_command(int argc, wchar_t** argv) {
+    return cleanup_command(argc, argv, L"--item", L"id\tcategory\tname\tlocation\tbytes\tdate_utc\n",
+        scan_storage, clean_storage, [](const StorageItem& entry) -> View { return entry.id; },
+        [](const StorageItem& entry, bool json) {
+            const auto bytes = entry.bytes ? std::to_wstring(*entry.bytes) : Text{};
+            const auto date = entry.date ? format_timestamp(entry.date, false) : Text{};
+            auto line = row({{L"id", entry.id}, {L"category", storage_kind_name(entry.kind)}, {L"name", entry.name},
+                            {L"location", entry.location}}, json);
+            if (!json) return line + L"\t" + bytes + L"\t" + date;
+            line.pop_back();
+            return line + L",\"bytes\":" + (bytes.empty() ? L"null" : bytes) +
+                   L",\"date_utc\":" + (date.empty() ? L"null" : escaped(date, true)) + L"}";
+        });
+}
+
 int programs_command(int argc, wchar_t** argv) {
     if (argc < 3) usage();
     const View command = argv[2];
@@ -309,7 +721,7 @@ int programs_command(int argc, wchar_t** argv) {
 }
 
 void help() {
-    out(LR"(FW3 SystemInfo 0.5.5
+    out(LR"(FW3 SystemInfo 0.5.14
 
 Usage:
   fw3sysinfo list [--source SOURCE] [--service-group os|ms|other] [--missing] [--processes] [--json]
@@ -327,6 +739,11 @@ Usage:
   fw3sysinfo --help
   fw3sysinfo --version
 
+Windows service impact and details:
+  fw3sysinfo services list [--automatic] [--json]
+  fw3sysinfo services inspect NAME [--json]
+  fw3sysinfo services dependencies NAME [--json]
+
 Installed desktop programs:
   fw3sysinfo programs list [--json]
   fw3sysinfo programs inspect PROGRAM_ID [--json]
@@ -340,6 +757,36 @@ Installed desktop programs:
   fw3sysinfo programs force-remove PROGRAM_ID [--json]
   fw3sysinfo programs force-remove PROGRAM_ID --all --yes [--json]
   fw3sysinfo programs force-remove PROGRAM_ID [--file PATH] [--registry PATH] --yes [--json]
+
+File association cleanup:
+  fw3sysinfo associations scan [--json]
+  fw3sysinfo associations clean --registry PATH [--registry PATH ...] --yes [--json]
+  fw3sysinfo associations history [--json]
+  fw3sysinfo associations restore BACKUP_ID [--json]
+
+App Paths cleanup:
+  fw3sysinfo app-paths scan [--json]
+  fw3sysinfo app-paths clean --registry PATH [--registry PATH ...] --yes [--json]
+  fw3sysinfo app-paths history [--json]
+  fw3sysinfo app-paths restore BACKUP_ID [--json]
+  fw3sysinfo shell-extensions scan [--missing] [--json]
+  fw3sysinfo file-audit PATH [--sha256] [--json]
+  fw3sysinfo startup-audit capture NEW_FILE [--json]
+  fw3sysinfo startup-audit compare BASELINE_FILE [--json]
+  fw3sysinfo startup-audit signatures [--source SOURCE] [--attention] [--json]
+  fw3sysinfo startup-audit location ID [--json]
+  fw3sysinfo task-cleanup scan [--missing] [--json]
+  fw3sysinfo task-cleanup disable TASK_PATH --yes [--json]
+  fw3sysinfo task-cleanup history [--json]
+  fw3sysinfo task-cleanup restore BACKUP_ID --yes [--json]
+
+Start menu shortcut cleanup:
+  fw3sysinfo start-menu scan [--json]
+  fw3sysinfo start-menu clean --shortcut PATH [--shortcut PATH ...] --yes [--json]
+
+Storage cleanup:
+  fw3sysinfo storage scan [--json]
+  fw3sysinfo storage clean --item ID [--item ID ...] --yes [--json]
 
 Sources:
   run-user, run-once-user, run-machine, run-once-machine,
@@ -382,10 +829,19 @@ int run(int argc, wchar_t** argv) {
         return 0;
     }
     if (command == L"--version" && argc == 2) {
-        out(L"0.5.5\n");
+        out(L"0.5.14\n");
         return 0;
     }
     if (command == L"programs") return programs_command(argc, argv);
+    if (command == L"services") return services_command(argc, argv);
+    if (command == L"associations") return registry_cleanup_command(RegistryCleanupKind::file_association, argc, argv);
+    if (command == L"app-paths") return registry_cleanup_command(RegistryCleanupKind::app_paths, argc, argv);
+    if (command == L"shell-extensions") return shell_extensions_command(argc, argv);
+    if (command == L"task-cleanup") return task_cleanup_command(argc, argv);
+    if (command == L"file-audit") return file_audit_command(argc, argv);
+    if (command == L"startup-audit") return startup_audit_command(argc, argv);
+    if (command == L"start-menu") return start_menu_command(argc, argv);
+    if (command == L"storage") return storage_command(argc, argv);
     if (command == L"hide" && argc == 3) {
         const View id = argv[2];
         if (is_program_id(id)) {

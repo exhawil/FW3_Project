@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3SystemInfo VERSION 0.5.5 LANGUAGES CXX RC)
+project(FW3SystemInfo VERSION 0.5.14 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,9 +10,11 @@ set(FW3_UI_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core")
 add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3DocumentUi.cpp")
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32)
-add_library(systeminfo_core STATIC inventory.cpp sources.cpp services.cpp tasks.cpp history.cpp programs.cpp visibility.cpp install_events.cpp)
+add_library(systeminfo_core STATIC inventory.cpp sources.cpp services.cpp service_advice.cpp tasks.cpp history.cpp programs.cpp visibility.cpp install_events.cpp storage_cleanup.cpp)
+target_sources(systeminfo_core PRIVATE file_audit.cpp startup_baseline.cpp)
 target_include_directories(systeminfo_core PRIVATE "${FW3_UI_CORE}")
-target_link_libraries(systeminfo_core PUBLIC advapi32 ole32 oleaut32 shell32 taskschd uuid sfc version msi tdh)
+target_link_libraries(systeminfo_core PUBLIC advapi32 ole32 oleaut32 shell32 shlwapi taskschd uuid sfc version msi tdh ktmw32)
+target_link_libraries(systeminfo_core PUBLIC wintrust crypt32 bcrypt)
 add_executable(FW3SystemInfo WIN32 window.cpp program_ui.cpp systeminfo.rc)
 target_link_libraries(FW3SystemInfo PRIVATE systeminfo_core fw3_ui)
 add_executable(fw3sysinfo cli.cpp systeminfo.rc)
@@ -22,8 +24,12 @@ foreach(target fw3_ui systeminfo_core FW3SystemInfo fw3sysinfo)
     target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy;/Gw>)
 endforeach()
 foreach(target FW3SystemInfo fw3sysinfo)
+    target_link_libraries(${target} PRIVATE delayimp)
     target_link_options(${target} PRIVATE /OPT:REF /OPT:ICF /MANIFEST:EMBED
+        /DELAYLOAD:wintrust.dll /DELAYLOAD:crypt32.dll /DELAYLOAD:bcrypt.dll
+        "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/compatibility.manifest"
         "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compatibility.manifest")
 endforeach()
 target_link_options(FW3SystemInfo PRIVATE
     "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")

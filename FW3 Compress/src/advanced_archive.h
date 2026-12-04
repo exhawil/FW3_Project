@@ -97,10 +97,30 @@ public:
 };
 
 struct UserCancelled {};
+struct StdinPassword {
+    wchar_t text[1024]{};
+    bool valid=false;
+    StdinPassword() {
+        char input[4096]{};
+        struct Clear {char (&bytes)[4096];~Clear(){SecureZeroMemory(bytes,sizeof(bytes));}} clear{input};
+        if(!cin.getline(input,sizeof(input)))return;
+        auto length=static_cast<size_t>(cin.gcount())-(cin.eof()?0:1);
+        if(memchr(input,'\0',length))return;
+        if(length && input[length-1]=='\r')--length;
+        valid=!length || MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,input,static_cast<int>(length),
+            text,static_cast<int>(size(text)-1))>0;
+    }
+    ~StdinPassword(){SecureZeroMemory(text,sizeof(text));}
+};
+
 struct Password {
     wchar_t text[1024]{};
-    bool entered=false,aborted=false,interactive=true;
+    bool entered=false,aborted=false,interactive=true,fromStdin=false,requested=false,setting=false;
     ~Password(){SecureZeroMemory(text,sizeof(text));}
+    void check_result() const {
+        if(aborted)throw UserCancelled{};
+        if(requested && !entered)fail("Cannot read a UTF-8 archive password from stdin");
+    }
     struct Prompt {
         Password& password;
         ui::DialogAppearance appearance{compress_ui::saved_theme()};
@@ -111,11 +131,20 @@ struct Password {
             auto& prompt=*reinterpret_cast<Prompt*>(b);
             prompt.appearance.apply(w,GetDpiForWindow(w));
             SendDlgItemMessageW(w,501,EM_SETLIMITTEXT,1023,0);
+            if(prompt.password.setting)SendDlgItemMessageW(w,502,EM_SETLIMITTEXT,1023,0);
             return TRUE;
         }
         auto* prompt=reinterpret_cast<Prompt*>(GetWindowLongPtrW(w,DWLP_USER));
         if(m==WM_COMMAND && LOWORD(a)==IDOK) {
-            GetDlgItemTextW(w,501,prompt->password.text,1024);EndDialog(w,IDOK);return TRUE;
+            GetDlgItemTextW(w,501,prompt->password.text,1024);
+            if(prompt->password.setting) {
+                wchar_t confirm[1024]{};
+                GetDlgItemTextW(w,502,confirm,1024);
+                const bool matches=prompt->password.text[0] && wcscmp(prompt->password.text,confirm)==0;
+                SecureZeroMemory(confirm,sizeof(confirm));
+                if(!matches){SetDlgItemTextW(w,503,L"비밀번호를 입력하고 두 칸을 일치시켜 주세요.");return TRUE;}
+            }
+            EndDialog(w,IDOK);return TRUE;
         }
         if(m==WM_CLOSE || (m==WM_COMMAND && LOWORD(a)==IDCANCEL)){EndDialog(w,IDCANCEL);return TRUE;}
         if(prompt) compress_ui::apply_dialog_dpi(prompt->appearance,w,m,a);
@@ -123,12 +152,19 @@ struct Password {
     }
     HRESULT get(BSTR* value) {
         *value=nullptr;
+        requested=true;
         if(!entered) {
-            if(!interactive){aborted=true;return E_ABORT;}
-            compress_ui::DialogDpi dpi;
-            Prompt prompt{*this};
-            if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(500),nullptr,dialog,reinterpret_cast<LPARAM>(&prompt))!=IDOK) {
-                aborted=true;if(progress)InterlockedExchange(&progress->cancelled,1);return E_ABORT;
+            if(fromStdin) {
+                static const StdinPassword shared;
+                if(!shared.valid)return E_FAIL;
+                memcpy(text,shared.text,sizeof(text));
+            }else {
+                if(!interactive){aborted=true;return E_ABORT;}
+                compress_ui::DialogDpi dpi;
+                Prompt prompt{*this};
+                if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(setting?501:500),nullptr,dialog,reinterpret_cast<LPARAM>(&prompt))!=IDOK) {
+                    aborted=true;if(progress)InterlockedExchange(&progress->cancelled,1);return E_ABORT;
+                }
             }
             entered=true;
         }
@@ -215,8 +251,9 @@ struct Reader {
     Password password;
     Microsoft::WRL::ComPtr<IInArchive> arc;
     vector<ListingRow> rows;
-    Reader(const fs::path& path,bool interactive=true):parts(path) {
+    Reader(const fs::path& path,bool interactive=true,bool passwordFromStdin=false):parts(path) {
         password.interactive=interactive;
+        password.fromStdin=passwordFromStdin;
         auto ext=lower(parts.name.base.extension().wstring());
         BYTE handler=ext==L".7z"?7:1;
         if(ext==L".rar") {
@@ -233,7 +270,7 @@ struct Reader {
         else stream.Attach(new Input(parts.paths,parts.ends));
         Microsoft::WRL::ComPtr<IArchiveOpenCallback> callback;callback.Attach(new Open(parts,password));
         if(arc->Open(stream.Get(),nullptr,callback.Get())!=S_OK) {
-            if(password.aborted)throw UserCancelled{};
+            password.check_result();
             throw PathError("Cannot open archive",password.entered?L"비밀번호가 틀렸거나 파일이 손상되었습니다.":L"압축 파일을 열 수 없습니다. 분할 파일이 모두 있는지 확인하세요.",path);
         }
         Value flags;
@@ -247,10 +284,9 @@ struct Reader {
             auto name=prop(i,kpidPath);
             if(name.vt!=VT_BSTR || !name.bstrVal || SysStringLen(name.bstrVal)!=wcslen(name.bstrVal))fail("Invalid archive path");
             auto date=prop(i,kpidMTime);
-            int64_t time=0;
-            if(date.vt==VT_FILETIME)time=static_cast<int64_t>((uint64_t(date.filetime.dwHighDateTime)<<32)|date.filetime.dwLowDateTime)/10000000-11644473600LL;
+            const auto ticks=date.vt==VT_FILETIME?file_ticks(date.filetime):0;
             auto dir=prop(i,kpidIsDir);
-            rows.push_back({name.bstrVal,number(i,kpidSize,0),dir.vt==VT_BOOL && dir.boolVal!=0,number(i,kpidPackSize,UINT64_MAX),time});
+            rows.push_back({name.bstrVal,number(i,kpidSize,0),dir.vt==VT_BOOL && dir.boolVal!=0,number(i,kpidPackSize,UINT64_MAX),ticks?unix_seconds(ticks):0,ticks});
         }
     }
     struct Value:PROPVARIANT {
@@ -274,10 +310,11 @@ struct Destination {
 
 class Output final:public ISequentialOutStream {
     HANDLE file;
+    const fs::path& destination;
     uint64_t remaining;
     bool* equal;
 public:
-    Output(HANDLE f,uint64_t size,bool* comparing=nullptr):file(f),remaining(size),equal(comparing){}
+    Output(HANDLE f,const fs::path& dest,uint64_t size,bool* comparing=nullptr):file(f),destination(dest),remaining(size),equal(comparing){}
     FW3_REFCOUNT()
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) noexcept override {
         *out=nullptr;if(id!=IID_IUnknown && id!=IID_ISequentialOutStream)return E_NOINTERFACE;
@@ -285,7 +322,6 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Write(const void* data,UInt32 size,UInt32* processed) noexcept override {
         if(processed)*processed=0;
-        DWORD n=0;
         if(cancelled())return E_ABORT;
         if(size>remaining)return E_FAIL;
         if(equal) {
@@ -297,8 +333,8 @@ public:
             }
             remaining-=size;if(processed)*processed=size;return S_OK;
         }
-        if(!WriteFile(file,data,size,&n,nullptr) || n!=size)return E_FAIL;
-        remaining-=n;if(processed)*processed=n;advance(n);return S_OK;
+        if(!write_output(file,data,size,&destination))return E_FAIL;
+        remaining-=size;if(processed)*processed=size;advance(size);return S_OK;
     }
 };
 
@@ -308,11 +344,12 @@ class Extract final:public IArchiveExtractCallback,public ICryptoGetTextPassword
     UInt32 index=0;
     Handle handle;
     unique_ptr<TemporaryOutput> temp;
+    bool testing;
 public:
     bool compareOnly=false,equal=false;
     vector<unsigned char>* identical=nullptr;
     int failure=0;
-    Extract(Reader& r,vector<Destination>& t):reader(r),targets(t){}
+    Extract(Reader& r,vector<Destination>& t,bool test=false):reader(r),targets(t),testing(test){}
     FW3_REFCOUNT()
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) noexcept override {
         *out=nullptr;
@@ -322,12 +359,16 @@ public:
         AddRef();return S_OK;
     }
     HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR* out) noexcept override{return reader.password.get(out);}
-    HRESULT STDMETHODCALLTYPE SetTotal(UInt64) noexcept override{return cancelled()?E_ABORT:S_OK;}
-    HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64*) noexcept override{return cancelled()?E_ABORT:S_OK;}
+    HRESULT STDMETHODCALLTYPE SetTotal(UInt64 total) noexcept override{if(testing)set_total(total);return cancelled()?E_ABORT:S_OK;}
+    HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64* done) noexcept override{
+        if(testing && progress && done)InterlockedExchange64(&progress->done,static_cast<LONG64>(min<uint64_t>(*done,LLONG_MAX)));
+        return cancelled()?E_ABORT:S_OK;
+    }
     HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) noexcept override{return cancelled()?E_ABORT:S_OK;}
     HRESULT STDMETHODCALLTYPE GetStream(UInt32 i,ISequentialOutStream** out,Int32 mode) noexcept override {
         *out=nullptr;
         if(cancelled())return E_ABORT;
+        if(testing){index=i;return S_OK;}
         if(i>=targets.size())return E_FAIL;
         index=i;equal=false;
         if(mode!=NArchive::NExtract::NAskMode::kExtract || targets[i].path.empty())return S_OK;
@@ -335,10 +376,10 @@ public:
             if(compareOnly) {
                 handle.h=CreateFileW(targets[i].path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
                 equal=handle.h!=INVALID_HANDLE_VALUE;
-                *out=new Output(handle.h,reader.rows[i].size,&equal);return S_OK;
+                *out=new Output(handle.h,targets[i].path,reader.rows[i].size,&equal);return S_OK;
             }
             temp=make_unique<TemporaryOutput>(targets[i].path,&handle);
-            *out=new Output(handle.h,reader.rows[i].size);return S_OK;
+            *out=new Output(handle.h,targets[i].path,reader.rows[i].size);return S_OK;
         }catch(...){return E_FAIL;}
     }
     HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 result) noexcept override {
@@ -352,26 +393,51 @@ public:
         if(temp)try {
             LARGE_INTEGER size{};
             if(!GetFileSizeEx(handle.h,&size) || uint64_t(size.QuadPart)!=reader.rows[index].size)return E_FAIL;
+            restore_modified(handle.h,reader.rows[index].modifiedTicks);
+            verify_preview_target(targets[index].path);
             temp->commit(targets[index].path,targets[index].overwrite);
             temp.reset();
         }catch(...){return E_FAIL;}
         return S_OK;
     }
+    UInt32 failed_index() const noexcept {return index;}
 };
 #include "seven_writer.h"
 #undef FW3_REFCOUNT
 
-static void unpack(Reader& reader,fs::path output,bool aggregate) {
+static size_t verify(const fs::path& path,bool passwordFromStdin) try {
+    Reader reader(path,progress!=nullptr,passwordFromStdin);
+    if(reader.rows.empty())return 0;
+    vector<Destination> noOutputs;
+    Microsoft::WRL::ComPtr<Extract> callback;
+    callback.Attach(new Extract(reader,noOutputs,true));
+    set_phase(OperationPhase::processing);
+    const auto result=reader.arc->Extract(nullptr,UInt32(-1),1,callback.Get());
+    reader.password.check_result();
+    if(cancelled())fail("Cancelled");
+    if(result!=S_OK || callback->failure) {
+        const auto index=callback->failed_index();
+        const auto item=index<reader.rows.size()?fs::path(reader.rows[index].name):path;
+        throw PathError("Archive integrity check failed",L"압축 데이터가 손상되었거나 비밀번호가 틀렸습니다.",item);
+    }
+    return reader.rows.size();
+}catch(const UserCancelled&) {
+    if(progress)throw;
+    fail("Archive password required; use --password-stdin for CLI verification");
+}
+
+static void unpack(Reader& reader,fs::path output,ExtractionSources& sources,bool aggregate) {
     const auto& base=reader.parts.name.base;
+    for(const auto& part:reader.parts.paths)sources.add(part);
     if(output.empty())output=base.parent_path();
     output=fs::absolute(output);
     vector<fs::path> paths;
-    set<wstring> names,roots;
+    PathNames names,roots;
     bool rootFile=false;
     for(UInt32 i=0;i<reader.rows.size();++i) {
         const auto& row=reader.rows[i];
         auto path=checked_archive_path(row.name);
-        if(!names.insert(lower(path.generic_wstring())).second)fail("Duplicate archive path");
+        if(!names.insert(path.generic_wstring()).second)fail("Duplicate archive path");
         auto root=path.begin();roots.insert(root->wstring());
         if(++root==path.end() && !row.directory)rootFile=true;
         auto mode=(reader.number(i,kpidPosixAttrib,0)>>12)&15;
@@ -381,16 +447,67 @@ static void unpack(Reader& reader,fs::path output,bool aggregate) {
         paths.push_back(move(path));
     }
     output=extraction_root(output,base,rootFile,roots);
-    ensure_dir(output);
+    ExtractionDirectories directories;
+    map<fs::path,uint64_t> directoryTimes;
     vector<Destination> targets(paths.size());
     vector<UInt32> indices;
     vector<unsigned char> identical(paths.size());
+    if(previewChanges) {
+        PreviewDirectories destinations;
+        vector<PreviewItem> planned;
+        vector<pair<size_t,UInt32>> existing;
+        vector<UInt32> compare;
+        map<fs::path,PreviewStamp> parts;
+        for(const auto& part:reader.parts.paths) {
+            const auto [state,stamp]=preview_destination(part);
+            if(state!=PreviewState::replaced)fail("Cannot inspect archive volume");
+            parts.emplace(part,stamp);
+        }
+        for(UInt32 i=0;i<paths.size();++i) {
+            if(cancelled())fail("Cancelled");
+            if(reader.rows[i].directory || !included(paths[i]))continue;
+            auto dest=output/paths[i];
+            auto [state,stamp]=destinations.destination(dest);
+            if(state==PreviewState::replaced && sources.contains(stamp))state=PreviewState::blocked;
+            if(state==PreviewState::replaced && stamp.size==reader.rows[i].size) {
+                targets[i]={dest,false};
+                existing.emplace_back(planned.size(),i);
+                compare.push_back(i);
+            }
+            planned.push_back({paths[i],state,stamp});
+        }
+        if(!compare.empty()) {
+            Microsoft::WRL::ComPtr<Extract> check;check.Attach(new Extract(reader,targets));
+            check->compareOnly=true;check->identical=&identical;
+            const auto hr=reader.arc->Extract(compare.data(),static_cast<UInt32>(compare.size()),0,check.Get());
+            reader.password.check_result();
+            if(hr!=S_OK || check->failure)fail("Cannot compare archive members");
+        }
+        for(const auto& [index,member]:existing) {
+            if(identical[member])planned[index].state=PreviewState::identical;
+            targets[member]={};
+        }
+        for(const auto& part:reader.parts.paths)if(!parts.contains(part)) {
+            sources.add(part);
+            const auto [state,stamp]=preview_destination(part);
+            if(state!=PreviewState::replaced)fail("Cannot inspect archive volume");
+            parts.emplace(part,stamp);
+        }
+        if(!apply_extraction_preview(output,planned))return;
+        for(const auto& part:reader.parts.paths) {
+            const auto [state,stamp]=preview_destination(part);
+            const auto found=parts.find(part);
+            if(state!=PreviewState::replaced || found==parts.end() || found->second!=stamp)
+                fail("Archive changed after preview");
+        }
+    }
+    directories.ensure(output);
     if(changedOnly) {
         vector<UInt32> compare;
         for(UInt32 i=0;i<paths.size();++i) {
             const auto& row=reader.rows[i];if(row.directory || !included(paths[i]))continue;
             auto dest=output/paths[i];
-            ensure_dir(dest.parent_path());
+            directories.ensure(dest.parent_path());
             DWORD attr=GetFileAttributesW(dest.c_str());
             if(attr==INVALID_FILE_ATTRIBUTES || attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))continue;
             if(fs::file_size(dest)==row.size){targets[i]={dest,false};compare.push_back(i);}
@@ -399,11 +516,12 @@ static void unpack(Reader& reader,fs::path output,bool aggregate) {
             Microsoft::WRL::ComPtr<Extract> check;check.Attach(new Extract(reader,targets));
             check->compareOnly=true;check->identical=&identical;
             auto hr=reader.arc->Extract(compare.data(),static_cast<UInt32>(compare.size()),0,check.Get());
-            if(reader.password.aborted)throw UserCancelled{};
+            reader.password.check_result();
             if(hr!=S_OK || check->failure)fail("Cannot compare archive members");
             for(auto i:compare)targets[i]={};
         }
     }
+    for(const auto& part:reader.parts.paths)sources.add(part);
     uint64_t total=0;
     size_t same=0,different=0;fs::path firstTarget;
     for(UInt32 i=0;i<paths.size();++i) {
@@ -411,12 +529,18 @@ static void unpack(Reader& reader,fs::path output,bool aggregate) {
         const auto& row=reader.rows[i];
         if(!included(paths[i])) {if(aggregate)advance(row.size);continue;}
         auto dest=output/paths[i];
-        if(row.directory){ensure_dir(dest);if(firstTarget.empty())firstTarget=dest;continue;}
-        ensure_dir(dest.parent_path());
+        if(row.directory) {
+            directories.ensure(dest);
+            if(row.modifiedTicks && !changedOnly)directoryTimes.emplace(dest,row.modifiedTicks);
+            if(firstTarget.empty())firstTarget=dest;
+            continue;
+        }
+        directories.ensure(dest.parent_path());
         bool overwrite=false;
-        if(GetFileAttributesW(dest.c_str())!=INVALID_FILE_ATTRIBUTES) {
-            if(GetFileAttributesW(dest.c_str())&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))fail("Unsafe output conflict");
-            for(const auto& part:reader.parts.paths)if(fs::equivalent(part,dest))fail("Cannot overwrite archive volume");
+        const DWORD attributes=GetFileAttributesW(dest.c_str());
+        if(attributes!=INVALID_FILE_ATTRIBUTES) {
+            if(attributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))fail("Unsafe output conflict");
+            if(sources.contains(dest))fail("Cannot overwrite a source archive");
             if(identical[i]){++same;if(aggregate)advance(row.size);continue;}
             overwrite=changedOnly || choose_overwrite(dest.wstring(),true);
             if(changedOnly)++different;
@@ -435,14 +559,17 @@ static void unpack(Reader& reader,fs::path output,bool aggregate) {
         }),indices.end());
     }
     if(!aggregate)set_total(total);
+    set_phase(OperationPhase::processing);
     if(!indices.empty()) {
         Microsoft::WRL::ComPtr<Extract> callback;callback.Attach(new Extract(reader,targets));
         auto hr=reader.arc->Extract(indices.data(),static_cast<UInt32>(indices.size()),0,callback.Get());
-        if(reader.password.aborted)throw UserCancelled{};
+        reader.password.check_result();
         if(cancelled())fail("Cancelled");
         if(hr!=S_OK || callback->failure)throw PathError("Extraction failed",
             reader.password.entered?L"압축을 풀지 못했습니다. 비밀번호와 파일 상태를 확인하세요.":L"압축을 풀지 못했습니다. 분할 파일의 누락 또는 손상 여부를 확인하세요.",base);
     }
+    if(!aggregate)set_phase(OperationPhase::finalizing);
+    restore_directory_times(directoryTimes);
     if(includePaths.size()==1 && fs::is_directory(output/fs::path(*includePaths.begin())))results.emplace_back(output/fs::path(*includePaths.begin()),true);
     else if(indices.size()==1)results.emplace_back(targets[indices.front()].path,false);
     else if(!indices.empty() || !firstTarget.empty() || paths.empty())

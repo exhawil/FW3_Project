@@ -105,7 +105,8 @@ extern "C"
         /*After adding a compressed file, seek back
         to local file header and set the correct sizes*/
         MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE = 0x20000,
-        MZ_ZIP_FLAG_READ_ALLOW_WRITING = 0x40000
+        MZ_ZIP_FLAG_READ_ALLOW_WRITING = 0x40000,
+        MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC = 0x80000
     } mz_zip_flags;
 
     typedef enum
@@ -386,7 +387,8 @@ extern "C"
     MINIZ_EXPORT mz_bool mz_zip_writer_add_mem(mz_zip_archive *pZip, const char *pArchive_name, const void *pBuf, size_t buf_size, mz_uint level_and_flags);
 
     /* Like mz_zip_writer_add_mem(), except you can specify a file comment field, and optionally supply the function with already compressed data. */
-    /* uncomp_size/uncomp_crc32 are only used if the MZ_ZIP_FLAG_COMPRESSED_DATA flag is specified. */
+    /* uncomp_size/uncomp_crc32 are used with MZ_ZIP_FLAG_COMPRESSED_DATA. With
+       MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC and level 0, pass a CRC and leave uncomp_size zero. */
     MINIZ_EXPORT mz_bool mz_zip_writer_add_mem_ex(mz_zip_archive *pZip, const char *pArchive_name, const void *pBuf, size_t buf_size, const void *pComment, mz_uint16 comment_size, mz_uint level_and_flags,
                                                   mz_uint64 uncomp_size, mz_uint32 uncomp_crc32);
 
@@ -398,7 +400,11 @@ extern "C"
     typedef mz_bool (*fw3_zip_emit_func)(void *opaque, mz_zip_archive *zip, mz_uint64 offset,
                                         mz_uint64 *packed_size, mz_uint32 *crc);
     MINIZ_EXPORT mz_bool fw3_zip_add_generated(mz_zip_archive *zip, const char *name, mz_uint64 size,
-                                              mz_bool deflated, fw3_zip_emit_func emit, void *opaque, const char *extra, mz_uint extra_len);
+                                              mz_bool deflated, fw3_zip_emit_func emit, void *opaque, const MZ_TIME_T *timestamp,
+                                              const char *local, mz_uint local_len, const char *central, mz_uint central_len);
+    MINIZ_EXPORT mz_bool fw3_zip_add_encrypted(mz_zip_archive *zip, const char *name, mz_uint64 size, mz_uint64 packed_limit,
+                                              fw3_zip_emit_func emit, void *opaque, const MZ_TIME_T *timestamp,
+                                              const char *extra, mz_uint extra_len);
     /* Adds the contents of a file to an archive. This function also records the disk file's modified time into the archive. */
     /* File data is supplied via a read callback function. User mz_zip_writer_add_(c)file to add a file directly.*/
     MINIZ_EXPORT mz_bool mz_zip_writer_add_read_buf_callback(mz_zip_archive *pZip, const char *pArchive_name, mz_file_read_func read_callback, void *callback_opaque, mz_uint64 max_size,

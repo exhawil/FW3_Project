@@ -21,8 +21,8 @@ Visual Studio의 **x64 Native Tools Command Prompt**에서 이 폴더로 이동�
 
 ```cmd
 mkdir build
-cl /nologo /std:c++20 /utf-8 /permissive- /EHsc /O2 /MT /W4 /WX /Gy /Gw /DUNICODE /D_UNICODE /c /Fobuild\ Fw3Ui.cpp Fw3Save.cpp Fw3Capture.cpp Fw3Preview.cpp Fw3Dock.cpp Fw3ColorPicker.cpp Fw3MediaToolbar.cpp
-lib /nologo /out:build\Fw3Ui.lib build\Fw3Ui.obj build\Fw3Save.obj build\Fw3Capture.obj build\Fw3Preview.obj build\Fw3Dock.obj build\Fw3ColorPicker.obj build\Fw3MediaToolbar.obj
+cl /nologo /std:c++20 /utf-8 /permissive- /EHsc /O2 /MT /W4 /WX /Gy /Gw /DUNICODE /D_UNICODE /c /Fobuild\ Fw3Ui.cpp Fw3Save.cpp Fw3Capture.cpp Fw3Preview.cpp Fw3Dock.cpp Fw3ColorPicker.cpp Fw3MediaToolbar.cpp Fw3Tabs.cpp
+lib /nologo /out:build\Fw3Ui.lib build\Fw3Ui.obj build\Fw3Save.obj build\Fw3Capture.obj build\Fw3Preview.obj build\Fw3Dock.obj build\Fw3ColorPicker.obj build\Fw3MediaToolbar.obj build\Fw3Tabs.obj
 cl /nologo /std:c++20 /utf-8 /permissive- /EHsc /O2 /MT /W4 /WX /Gy /Gw /DUNICODE /D_UNICODE /Fobuild\Preview.obj /Febuild\FW3UiPreview.exe Preview.cpp build\Fw3Ui.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /OPT:REF /OPT:ICF
 ```
 
@@ -51,7 +51,9 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 
 툴바는 `metrics::toolbarRow`(36 DIP)와 `metrics::toolbarButton`(28 DIP)을 기준으로 배치합니다. 앱이 네이티브 버튼과 명령 그룹을 배치하면 `style_tool_button`이 아이콘, 라벨과 버튼 상태를 그리고 `paint_toolbar`가 배경과 점 구분선을 그립니다. 툴바 입력란은 `paint_toolbar_field`로 테두리와 검색 아이콘을 그립니다. 아이콘만 표시하는 버튼에도 접근 가능한 이름으로 버튼 텍스트를 지정합니다. 메뉴를 여는 버튼에는 `ToolLabel::menu`를 지정합니다.
 
-`ToolbarLayout`에 이동 가능한 그룹과 DIP 너비를 전달하면 Core가 컨트롤 배치와 이동을 처리합니다. 후속 줄의 좌우 경계를 지정하면 공간이 부족한 그룹을 다음 줄에 배치합니다. 앱은 `rows()`를 기준으로 작업 영역을 배치하고 `toolbar_rows_changed`에서 작업 영역의 위치를 갱신합니다. `item()`은 검색 입력 테두리와 같은 그룹 안의 그리기 영역을 반환합니다. 앱의 툴바 그리기에서 `paint`를 호출하면 그룹 외곽선과 손잡이가 표시됩니다. 그룹 순서와 위치는 앱별 설정 키에 저장됩니다. `track_popup_menu`는 네이티브 팝업과 하위 메뉴를 현재 팔레트로 그립니다.
+`Fw3Tabs.hpp`의 `Tabs`는 선택 탭을 아래 강조선으로 표시합니다. `update()`에 `TabStatus::modified`를 전달하면 오른쪽 위 모서리에 빨간 직각 삼각형을, `TabStatus::saved`를 전달하면 초록 직각 삼각형을 표시합니다. 탭 선택과 키보드 포커스는 Win32 탭 컨트롤이 관리하고, 선택 탭의 닫기 버튼은 `tab_close_requested`를 보냅니다.
+
+`ToolbarLayout`에 이동 가능한 그룹과 DIP 너비를 전달하면 Core가 컨트롤 배치와 이동을 처리합니다. 후속 줄의 좌우 경계를 지정하면 공간이 부족한 그룹을 다음 줄에 배치합니다. 앱은 `rows()`를 기준으로 작업 영역을 배치하고 `toolbar_rows_changed`에서 작업 영역의 위치를 갱신합니다. `item()`은 검색 입력 테두리와 같은 그룹 안의 그리기 영역을 반환합니다. 앱의 툴바 그리기에서 `paint`를 호출하면 그룹 외곽선과 손잡이가 표시됩니다. 그룹 순서와 위치는 앱별 설정 키에 저장됩니다. 일부 그룹이 잠시 빠졌다가 돌아와도 기존 배치가 유지됩니다. `track_popup_menu`는 네이티브 팝업과 하위 메뉴를 현재 팔레트로 그립니다.
 
 `style_list`는 기본 목록 스크롤바 위에 현재 팔레트의 트랙과 손잡이를 그립니다. 목록의 부모 창은 `WS_CLIPCHILDREN`으로 자식 컨트롤의 표시 영역을 보호합니다. 스크롤 입력과 접근성은 Win32 컨트롤이 처리하고, 고대비 모드에서는 Windows 기본 스크롤바를 표시합니다.
 

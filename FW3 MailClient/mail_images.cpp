@@ -183,12 +183,16 @@ bool insert_body_image(HWND body,const PreviewImage& image,int width,UINT dpi,un
 }
 
 PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token stop,
-                                  const PreviewAttachmentsReady& attachmentsReady) {
+                                  std::string& previewSource,Id& revision,const PreviewAttachmentsReady& attachmentsReady) {
     PreviewImages result;
-    Store store(database,true);
+    Store store(database,true,500,Store::CacheUse::metadata,Store::OpenMode::readOnly);
+    if (stop.stop_requested()) return result;
+    store.begin_read();
+    revision = store.content_revision(id);
+    previewSource = store.preview(id);
     if (stop.stop_requested()) return result;
     const auto indexed = store.cached_file_history(id);
-    if (!indexed && !store.may_have_attachments(id)) return result;
+    if (!indexed && !store.may_have_mime_parts(id,true)) return result;
     std::map<std::wstring,ShellFileIcon> icons;
     const auto append = [&](size_t i,std::string_view filename,size_t bytes) {
         auto name = filename.empty() ? L"첨부 파일 " + std::to_wstring(i + 1) : wide(filename);
@@ -220,15 +224,13 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
             if (!part.embedded) append(part.part,part.name,static_cast<size_t>(part.bytes));
         }
         publish();
-        textOnly = std::ranges::none_of(*indexed,&HistoryFile::embedded);
-        if (textOnly) {
-            const auto row = store.row(id);
-            if (row.folder != drafts && !is_sent_folder(row.folder)) return result;
-        }
+        textOnly = std::ranges::none_of(*indexed,[](const auto& file) { return file.embedded || file.image; });
+        if (textOnly && !store.may_have_mime_parts(id,true)) return result;
     }
     if (stop.stop_requested()) return {};
     const auto message = [&] {
         const auto raw = store.raw(id);
+        store.commit();
         return textOnly ? parse(raw,false) : parse_preview_assets(raw);
     }();
     if (stop.stop_requested()) return {};
@@ -248,10 +250,13 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
     const auto source_body = std::string_view(message.html).substr(0,2 * 1024 * 1024);
     const bool composed = source_body.find("<!--FW3 Document Edit-->") != source_body.npos ||
         source_body.find(fw3::maildoc::editableBegin) != source_body.npos;
+    std::vector<HtmlImageReference> htmlImages;
     auto body = html_image_text(source_body,[&](std::string_view src,unsigned width,unsigned height,std::string& output) {
-        if (stop.stop_requested() || output.size() > 65536 || result.locations.size() >= 12) return;
+        if (stop.stop_requested()) return;
         const auto index = image_part_index(message,src);
+        htmlImages.push_back({static_cast<size_t>(src.data()-source_body.data()),src.size(),index});
         if (index == message.attachments.size()) return;
+        if (output.size() > 65536 || result.locations.size() >= 12) return;
         const auto* part = &message.attachments[index];
         if (part->data.empty()) return;
         if (queued[index] == SIZE_MAX) {
@@ -260,11 +265,21 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
             parts.push_back(index);
         }
         result.locations.push_back({output.size(),queued[index],width,height});
-    },composed ? &result.colors : nullptr);
+    },composed ? &result.colors : nullptr,[&](std::string_view src) {
+        if (stop.stop_requested()) return;
+        htmlImages.push_back({static_cast<size_t>(src.data()-source_body.data()),src.size(),image_part_index(message,src)});
+    });
     if (stop.stop_requested()) return {};
+    result.html = prepare_html_mail(message,source_body,std::move(htmlImages));
     const auto preserve_body = [&] {
+        if (!composed) {
+            // A supplied text part is already in the stored preview. Only improve generated text.
+            if ((message.bodyFromHtml || message.body.find_first_not_of(" \t\r\n") == message.body.npos) &&
+                body.find_first_not_of(" \t\r\n") != body.npos) result.body = std::move(body);
+            return;
+        }
         if (result.colors.empty() && result.locations.empty()) return;
-        auto plain = store.preview(id);
+        auto plain = previewSource;
         auto offsets = result.locations;
         for (size_t i = 0; i < result.colors.size(); ++i) {
             offsets.push_back({result.colors[i].start,result.locations.size()+2*i});
@@ -287,7 +302,8 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
             if (!result.locations.empty()) result.body = std::move(plain);
         } else result.body = std::move(body);
     };
-    if (parts.empty()) {
+    if (parts.empty() || !composed) {
+        if (!composed) result.locations.clear();
         preserve_body();
         return result;
     }

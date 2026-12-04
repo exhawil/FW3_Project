@@ -3,10 +3,16 @@
 #include <commctrl.h>
 
 101 ICON "FW3SystemInfo.ico"
+108 ICON "FileAssociationCleanup.ico"
+109 ICON "StartMenuCleanup.ico"
+110 ICON "StorageCleanup.ico"
+111 ICON "AppPathsCleanup.ico"
+112 ICON "ShellExtensions.ico"
+113 ICON "TaskCleanup.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,5,5,0
-PRODUCTVERSION 0,5,5,0
+FILEVERSION 0,5,14,0
+PRODUCTVERSION 0,5,14,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -16,7 +22,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FW3"
             VALUE "FileDescription", "FW3 SystemInfo"
-            VALUE "FileVersion", "0.5.5"
+            VALUE "FileVersion", "0.5.14"
             VALUE "ProductName", "FW3 SystemInfo"
         END
     END
@@ -86,5 +92,31 @@ BEGIN
     PUSHBUTTON "전체 삭제", 1116, 6, 320, 76, 16
     PUSHBUTTON "선택 삭제", 1117, 88, 320, 76, 16
     DEFPUSHBUTTON "취소", IDCANCEL, 459, 320, 59, 16
+END
+
+107 DIALOGEX 0, 0, 560, 310
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
+CAPTION "파일 연결 정리"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 1121, 6, 6, 548, 29
+    CONTROL "", 1122, "SysListView32", LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS |
+            LVS_SHAREIMAGELISTS | WS_BORDER | WS_TABSTOP, 6, 37, 548, 247
+    PUSHBUTTON "선택 정리…", 1123, 6, 288, 76, 16
+    PUSHBUTTON "정리 기록…", 1124, 85, 288, 76, 16
+    PUSHBUTTON "다시 검사", 1125, 167, 288, 61, 16
+    PUSHBUTTON "상세 보기", 1126, 234, 288, 61, 16
+    CONTROL "판정 보류 포함", 1127, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 455, 9, 95, 15
+    DEFPUSHBUTTON "닫기", IDCANCEL, 495, 288, 59, 16
+END
+
+114 DIALOGEX 0, 0, 480, 260
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
+CAPTION "상세 정보"
+FONT 9, "Segoe UI"
+BEGIN
+    EDITTEXT 1130, 6, 6, 468, 224, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "전체 복사", 1131, 6, 237, 68, 16
+    DEFPUSHBUTTON "닫기", IDCANCEL, 412, 237, 62, 16
 END
 

@@ -224,28 +224,36 @@ void DockPane::set_detail(int count) {
     InvalidateRect(window_,&area,FALSE);
 }
 
-void DockPane::paint() {
-    PAINTSTRUCT ps{};
-    const auto dc=BeginPaint(window_,&ps);
+void DockPane::paint(HDC dc) {
     RECT a{};
     GetClientRect(window_,&a);
     const auto& c=ui_.colors();
     fill(dc,a,c.surface);
     const auto top=ui_.px(header);
     paint_toolbar(dc,{0,0,a.right,top},ui_,{});
-    const int reserved=ui_.px(placement_.side==DockSide::floating || !close_?68:100);
-    if(placement_.side!=DockSide::floating) {
-        const int px=ui_.px(space::md);
-        ui_.text(dc,{px,0,a.right-reserved,top},title_,Type::strong,c.text,
-            DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-    }
-    if(count_) {
+    const bool floating=placement_.side==DockSide::floating;
+    const int controls=floating || !close_?2:3;
+    const int gap=ui_.px(space::sm);
+    const int left=ui_.px(space::md);
+    int textRight=a.right-controls*(ui_.px(metrics::toolbarButton)+ui_.px(space::xs))-gap;
+    if(count_ && textRight>left) {
         wchar_t text[16]{};
         swprintf_s(text,L"%d",count_);
-        ui_.text(dc,{ui_.px(110),0,a.right-reserved-ui_.px(6),top},text,Type::caption,c.muted,
-            DT_SINGLELINE|DT_VCENTER|DT_RIGHT|DT_NOPREFIX);
+        const auto old=SelectObject(dc,ui_.font(Type::caption));
+        SIZE extent{};
+        GetTextExtentPoint32W(dc,text,int(wcslen(text)),&extent);
+        SelectObject(dc,old);
+        if(extent.cx<=textRight-left) {
+            const int countLeft=textRight-extent.cx;
+            ui_.text(dc,{countLeft,0,textRight,top},text,Type::caption,c.muted,
+                DT_SINGLELINE|DT_VCENTER|DT_RIGHT|DT_NOPREFIX);
+            textRight=countLeft-gap;
+        }
     }
-    EndPaint(window_,&ps);
+    if(!floating && textRight>left) {
+        ui_.text(dc,{left,0,textRight,top},title_,Type::strong,c.text,
+            DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+    }
 }
 
 void DockPane::show_menu(POINT point,HWND trigger) {
@@ -277,7 +285,13 @@ void DockPane::drop() {
 LRESULT DockPane::pane_message(UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_SIZE: size();return 0;
-    case WM_PAINT: paint();return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        paint(BeginPaint(window_,&ps));
+        EndPaint(window_,&ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: paint(reinterpret_cast<HDC>(wp));return 0;
     case WM_ERASEBKGND: return 1;
     case WM_DPICHANGED_AFTERPARENT: if(!switching_) style(theme_);return 0;
     case WM_CTLCOLORLISTBOX: {

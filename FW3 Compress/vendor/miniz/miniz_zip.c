@@ -3307,6 +3307,9 @@ static int mz_stat64(const char *path, struct __stat64 *buffer)
 
         level = level_and_flags & 0xF;
         store_data_uncompressed = ((!level) || (level_and_flags & MZ_ZIP_FLAG_COMPRESSED_DATA));
+        if ((level_and_flags & MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC) &&
+            (level || (level_and_flags & MZ_ZIP_FLAG_COMPRESSED_DATA)))
+            return mz_zip_set_error(pZip, MZ_ZIP_INVALID_PARAMETER);
 
         if ((!pZip) || (!pZip->m_pState) || (pZip->m_zip_mode != MZ_ZIP_MODE_WRITING) || ((buf_size) && (!pBuf)) || (!pArchive_name) || ((comment_size) && (!pComment)) || (level > MZ_UBER_COMPRESSION))
             return mz_zip_set_error(pZip, MZ_ZIP_INVALID_PARAMETER);
@@ -3355,7 +3358,8 @@ static int mz_stat64(const char *path, struct __stat64 *buffer)
 
         if (!(level_and_flags & MZ_ZIP_FLAG_COMPRESSED_DATA))
         {
-            uncomp_crc32 = (mz_uint32)mz_crc32(MZ_CRC32_INIT, (const mz_uint8 *)pBuf, buf_size);
+            if (!(level_and_flags & MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC))
+                uncomp_crc32 = (mz_uint32)mz_crc32(MZ_CRC32_INIT, (const mz_uint8 *)pBuf, buf_size);
             uncomp_size = buf_size;
             if (uncomp_size <= 3)
             {
@@ -3566,9 +3570,9 @@ static int mz_stat64(const char *path, struct __stat64 *buffer)
     }
 
     static mz_bool mz_zip_writer_add_stream(mz_zip_archive *pZip, const char *pArchive_name, mz_file_read_func read_callback, void *callback_opaque, mz_uint64 max_size, const MZ_TIME_T *pFile_time, const void *pComment, mz_uint16 comment_size, mz_uint level_and_flags,
-                                                const char *user_extra_data, mz_uint user_extra_data_len, const char *user_extra_data_central, mz_uint user_extra_data_central_len, fw3_zip_emit_func emit)
+                                                const char *user_extra_data, mz_uint user_extra_data_len, const char *user_extra_data_central, mz_uint user_extra_data_central_len, fw3_zip_emit_func emit, mz_bool encrypt, mz_uint64 packed_limit)
     {
-        const mz_bool wide_sizes = max_size >= MZ_UINT32_MAX || (emit && max_size >= MZ_UINT32_MAX - 1048576);
+        const mz_bool wide_sizes = max_size >= MZ_UINT32_MAX || packed_limit >= MZ_UINT32_MAX || (emit && max_size >= MZ_UINT32_MAX - 1048576);
         mz_uint16 gen_flags;
         mz_uint uncomp_crc32 = MZ_CRC32_INIT, level, num_alignment_padding_bytes;
         mz_uint16 method = 0, dos_time = 0, dos_date = 0, ext_attributes = 0;
@@ -3672,6 +3676,11 @@ static int mz_stat64(const char *path, struct __stat64 *buffer)
         if (max_size && level)
         {
             method = MZ_DEFLATED;
+        }
+        if (encrypt)
+        {
+            method = 99; /* WinZip AES. The actual compression method is in the extra field. */
+            gen_flags |= 1;
         }
 
         MZ_CLEAR_ARR(local_dir_header);
@@ -3939,19 +3948,25 @@ static int mz_stat64(const char *path, struct __stat64 *buffer)
     {
         return mz_zip_writer_add_stream(pZip, pArchive_name, read_callback, callback_opaque, max_size, pFile_time,
             pComment, comment_size, level_and_flags, user_extra_data, user_extra_data_len,
-            user_extra_data_central, user_extra_data_central_len, NULL);
+            user_extra_data_central, user_extra_data_central_len, NULL, MZ_FALSE, 0);
     }
 
     mz_bool fw3_zip_add_generated(mz_zip_archive *zip, const char *name, mz_uint64 size,
-                                  mz_bool deflated, fw3_zip_emit_func emit, void *opaque, const char *extra, mz_uint extra_len)
+                                   mz_bool deflated, fw3_zip_emit_func emit, void *opaque, const MZ_TIME_T *timestamp,
+                                   const char *local, mz_uint local_len, const char *central, mz_uint central_len)
     {
-        MZ_TIME_T timestamp = 0;
-#ifndef MINIZ_NO_TIME
-        time(&timestamp);
-#endif
         if (!emit || size < 4) return MZ_FALSE;
-        return mz_zip_writer_add_stream(zip, name, NULL, opaque, size, &timestamp, NULL, 0,
-            MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE | (deflated ? 1 : 0), NULL, 0, extra, extra_len, emit);
+        return mz_zip_writer_add_stream(zip, name, NULL, opaque, size, timestamp, NULL, 0,
+            MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE | (deflated ? 1 : 0), local, local_len, central, central_len, emit, MZ_FALSE, 0);
+    }
+
+    mz_bool fw3_zip_add_encrypted(mz_zip_archive *zip, const char *name, mz_uint64 size, mz_uint64 packed_limit,
+                                   fw3_zip_emit_func emit, void *opaque, const MZ_TIME_T *timestamp,
+                                   const char *extra, mz_uint extra_len)
+    {
+        if (!emit) return MZ_FALSE;
+        return mz_zip_writer_add_stream(zip, name, NULL, opaque, size, timestamp, NULL, 0,
+            MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE, extra, extra_len, extra, extra_len, emit, MZ_TRUE, packed_limit);
     }
 #ifndef MINIZ_NO_STDIO
 

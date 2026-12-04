@@ -1,0 +1,15 @@
+#pragma once
+
+#include "html_preview.hpp"
+#include <optional>
+
+namespace mail::external_images {
+inline constexpr size_t maxImageBytes = 16 * 1024 * 1024;
+std::string message_key(const std::wstring& path,long long id,std::string_view account,std::string_view source,
+                        std::string_view html);
+enum class Permission { inherit, allow, block };
+Permission permission(std::string_view message) noexcept;
+bool set_permission(std::string_view message,Permission value) noexcept;
+std::optional<HtmlImage> load(std::string_view message,std::wstring_view url) noexcept;
+void save(std::string_view message,std::span<const std::wstring> urls,const HtmlImage& image) noexcept;
+}

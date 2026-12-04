@@ -22,8 +22,9 @@ enum class Source {
 
 enum class Health { present, missing, unknown };
 enum class Edit { command, target, enabled, start_type };
-enum class Action : DWORD { command, target, enabled, remove, stop, start_type };
+enum class Action : DWORD { command, target, enabled, remove, stop, start_type, task_cleanup };
 enum class ServiceGroup { os, microsoft, other };
+enum class ServiceImpact { low, conditional, high, critical, unverified };
 enum class Review { none, matches, differs, unavailable, superseded };
 inline constexpr View service_start_options[] = {L"automatic", L"delayed", L"manual", L"disabled"};
 
@@ -35,6 +36,32 @@ struct Id {
 struct Target {
     Text path;
     Health health = Health::unknown;
+};
+
+struct ServiceAdvice {
+    ServiceImpact impact = ServiceImpact::unverified;
+    View note, source;
+    bool reviewed = false;
+};
+
+struct ServiceDetails {
+    Text description;
+    ServiceAdvice advice;
+    bool accepts_stop = false;
+    std::optional<DWORD> active_dependents;
+    bool dependent_count_complete = false;
+};
+
+enum class ServiceLinkKind { required_service, required_group, dependent_service };
+
+struct ServiceLink {
+    ServiceLinkKind kind;
+    Text name, display_name, state;
+};
+
+struct ServiceLinks {
+    std::vector<ServiceLink> entries;
+    std::vector<Text> warnings;
 };
 
 struct Entry {
@@ -49,6 +76,7 @@ struct Entry {
     bool target_editable = true;
     ServiceGroup service_group = ServiceGroup::other;
     bool differs = false;
+    std::optional<ServiceDetails> service_details;
 };
 
 struct Inventory {
@@ -59,6 +87,12 @@ struct Inventory {
 struct Failure {
     Text message;
     DWORD code;
+};
+
+struct CleanupResult {
+    size_t changed = 0;
+    fs::path backup;
+    std::vector<Text> errors;
 };
 
 struct Snapshot {
@@ -99,6 +133,7 @@ constexpr ULONGLONG filetime_value(FILETIME time) noexcept {
 Text source_name(Source source);
 Source parse_source(View name);
 Text id_text(const Id& id);
+Text startup_registration_location(const Id& id);
 Id parse_id(View text);
 Text health_name(Health health);
 Text action_name(Action action);
@@ -114,6 +149,8 @@ std::vector<HiddenItem> hidden_items();
 std::vector<HiddenItem> set_items_hidden(std::span<const HiddenItem> items, bool hidden);
 std::vector<HiddenItem> set_item_hidden(View id, View name, bool hidden);
 Target check_path(View path);
+bool missing_local_path(const fs::path& path);
+Health local_file_health(const fs::path& path);
 Target check_command(View command);
 Text number(DWORD value);
 DWORD to_number(View value);
@@ -128,6 +165,11 @@ Text pack_bytes(const void* data, size_t size);
 std::vector<BYTE> unpack_bytes(View data);
 
 Inventory scan(std::optional<Source> source = {}, bool processes = false);
+Inventory scan_sources(std::span<const Source> sources, bool processes = false);
+Inventory scan_service_inventory(bool include_all, bool processes = false);
+Entry inspect_service_details(const Id& id);
+ServiceLinks inspect_service_links(const Id& id);
+View service_link_kind(ServiceLinkKind kind);
 Entry inspect(const Id& id, bool processes = false);
 Text edit(const Id& id, Edit edit, View value);
 bool elevated();
@@ -136,7 +178,8 @@ Text remove(const Id& id);
 Text remove_stopped(View token);
 void restore(View token);
 void migrate_system_backups();
-std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> active = {}, bool assess = false);
+std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> active = {}, bool assess = false,
+                            std::span<const Source> sources = {}, std::optional<Action> only = {});
 
 class Handle {
 public:
@@ -186,6 +229,7 @@ extern const Provider registry_provider;
 extern const Provider startup_provider;
 extern const Provider service_provider;
 extern const Provider task_provider;
+void list_services_with_details(Inventory& inventory, bool include_all);
 const Provider& provider(Source source);
 
 } // namespace sysinfo

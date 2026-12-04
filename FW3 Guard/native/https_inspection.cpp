@@ -1,0 +1,674 @@
+#include "https_inspection.hpp"
+#include "adblock_detection.hpp"
+#include "cloudflare_dns.hpp"
+#include "host_name.hpp"
+#include "youtube_player.hpp"
+
+#include <winhttp.h>
+#include <bcrypt.h>
+
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace fw3::guard {
+namespace {
+
+using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+std::atomic<std::shared_ptr<CloudflareDns>> inspectionResolver;
+std::atomic<bool> inspectionDetectorGuard = false;
+
+constexpr std::size_t maxRequestHeader = 16384;
+constexpr std::size_t maxDocumentHead = 256 * 1024;
+constexpr std::size_t maxYouTubeDocumentPrefix = 1536 * 1024;
+constexpr std::size_t maxYouTubePlayer = 2 * 1024 * 1024;
+
+// Use the page's ad-slot containers so the hidden content takes up no space.
+constexpr std::string_view naverHomeStyle = R"CSS(<style id="fw3-guard-naver">
+#ad_premium_area, #ad_timeboard, #veta_time2, #da_public_left, #da_public_right,
+[class*="Layout-module__type_ad_"],
+[class^="Layout-module__banner_area_"]:has(> iframe[src*=".veta.naver.com/"]),
+#root [class^="Layout-module__content_area_"]:has(> [id^="pc-main-ad-div-"]),
+[id^="pc-main-ad-div-"],
+#topSearchWrap a.link_headline:is([href^="https://siape.veta.naver.com/"],
+  :has(img[src^="https://ssl.pstatic.net/melona/libs/"])),
+#whale-banner, .banner_download[aria-label="웨일 브라우저 설치 안내"],
+#shortcutArea .shortcut_item:has(> a[href*=".veta.naver.com/"] > i.ico_ad) {
+  display: none !important;
+}
+#root #newsstand { margin-top: 0 !important; }
+)CSS";
+
+std::string naver_home_style(const FilterPolicy& policy) {
+    std::string style(naverHomeStyle);
+    if (policy.connect_action("shopsquare.naver.com") == ConnectAction::block) {
+        style += R"CSS(#shopping:has(> iframe[src^="https://shopsquare.naver.com/"]) { display: none !important; }
+)CSS";
+    }
+    if (policy.connect_action("recoshopping.naver.com") == ConnectAction::block) {
+        style += R"CSS([class^="Layout-module__banner_area_"]:has(> iframe[src^="https://recoshopping.naver.com/"]) { display: none !important; }
+)CSS";
+    }
+    style += "</style>";
+    return style;
+}
+
+struct Request {
+    std::string_view method;
+    std::string_view target;
+    std::string_view headers;
+    std::string_view firstBodyBytes;
+};
+
+class PlainStream {
+public:
+    explicit PlainStream(SOCKET socket) : socket_(socket) {}
+    bool read(std::string& input) const {
+        std::array<char, 16384> buffer{};
+        const auto received = recv(socket_, buffer.data(), static_cast<int>(buffer.size()), 0);
+        if (received <= 0) return false;
+        input.append(buffer.data(), static_cast<std::size_t>(received));
+        return true;
+    }
+    bool write(std::string_view bytes) const {
+        while (!bytes.empty()) {
+            const auto count = static_cast<int>(std::min<std::size_t>(bytes.size(), 32768));
+            const auto sent = send(socket_, bytes.data(), count, 0);
+            if (sent <= 0) return false;
+            bytes.remove_prefix(static_cast<std::size_t>(sent));
+        }
+        return true;
+    }
+private:
+    SOCKET socket_;
+};
+
+Request parse_request(std::string_view bytes) {
+    const auto lineEnd = bytes.find("\r\n");
+    const auto headerEnd = bytes.find("\r\n\r\n");
+    if (lineEnd == bytes.npos || headerEnd == bytes.npos || headerEnd + 4 > maxRequestHeader) return {};
+    const auto line = bytes.substr(0, lineEnd);
+    const auto firstSpace = line.find(' ');
+    if (firstSpace == line.npos) return {};
+    const auto secondSpace = line.find(' ', firstSpace + 1);
+    if (secondSpace == line.npos || line.substr(secondSpace + 1) != "HTTP/1.1") return {};
+    const auto target = line.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+    if (!target.starts_with('/') || target.starts_with("//") || target.find_first_of("#\\") != target.npos ||
+        !std::ranges::all_of(target, [](unsigned char c) { return c > 32 && c < 127; })) return {};
+    const auto method = line.substr(0, firstSpace);
+    constexpr std::array<std::string_view, 7> methods{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
+    if (std::ranges::find(methods, method) == methods.end()) return {};
+    const auto headerBytes = headerEnd == lineEnd ? 0 : headerEnd - lineEnd;
+    return {method, target, bytes.substr(lineEnd + 2, headerBytes), bytes.substr(headerEnd + 4)};
+}
+
+bool hop_header(std::string_view name) {
+    return name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
+           name == "proxy-authenticate" || name == "proxy-authorization" || name == "te" ||
+           name == "trailer" || name == "transfer-encoding" || name == "upgrade";
+}
+
+bool valid_header_line(std::string_view line, std::size_t colon) {
+    return colon != line.npos && colon != 0 &&
+        std::ranges::all_of(line.substr(0, colon), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-';
+        }) &&
+        std::ranges::all_of(line.substr(colon + 1), [](unsigned char c) { return c == '\t' || (c >= 32 && c < 127); });
+}
+
+struct RequestHeaders {
+    std::wstring forwarded;
+    DWORD bodyBytes = 0;
+    bool expectContinue = false;
+    bool acceptsDocument = false;
+    bool classicScript = false;
+};
+
+std::string_view trim_header_value(std::string_view value) {
+    const auto first = value.find_first_not_of(" \t");
+    return first == value.npos ? std::string_view{} : value.substr(first, value.find_last_not_of(" \t") - first + 1);
+}
+
+bool clean_naver_home(const ConnectRequest& connect, const Request& request) {
+    return connect.host == "www.naver.com" && request.method == "GET" &&
+           request.target.substr(0, request.target.find('?')) == "/";
+}
+
+std::optional<RequestHeaders> make_upstream_headers(std::string_view input, const ConnectRequest& connect,
+                                                    bool get, bool naverHome, YouTubePayload videoPayload) {
+    std::vector<std::pair<std::string, std::string_view>> fields;
+    std::vector<std::string> connectionHeaders;
+    RequestHeaders result;
+    bool lengthSeen = false;
+    bool hostSeen = false;
+    std::string destination;
+    std::string fetchMode;
+    bool acceptsHtml = false;
+    while (!input.empty()) {
+        const auto end = input.find("\r\n");
+        if (end == input.npos) return std::nullopt;
+        const auto line = input.substr(0, end);
+        input.remove_prefix(end + 2);
+        const auto colon = line.find(':');
+        if (!valid_header_line(line, colon)) return std::nullopt;
+        const auto name = ascii_lower(line.substr(0, colon));
+        auto value = trim_header_value(line.substr(colon + 1));
+        if (name == "transfer-encoding" || name == "upgrade") return std::nullopt;
+        if (name == "host") {
+            if (hostSeen) return std::nullopt;
+            const auto authority = ascii_lower(value);
+            if (authority != connect.host && authority != connect.host + ":" + std::to_string(connect.port)) {
+                return std::nullopt;
+            }
+            hostSeen = true;
+        } else if (name == "content-length") {
+            if (lengthSeen || value.empty()) return std::nullopt;
+            const auto [endValue, error] = std::from_chars(value.data(), value.data() + value.size(), result.bodyBytes);
+            if (error != std::errc{} || endValue != value.data() + value.size()) return std::nullopt;
+            lengthSeen = true;
+        } else if (name == "expect") {
+            if (result.expectContinue || ascii_lower(value) != "100-continue") return std::nullopt;
+            result.expectContinue = true;
+        } else if (name == "connection") {
+            while (!value.empty()) {
+                const auto separator = value.find(',');
+                connectionHeaders.push_back(ascii_lower(trim_header_value(value.substr(0, separator))));
+                if (separator == value.npos) break;
+                value.remove_prefix(separator + 1);
+            }
+        } else if (!hop_header(name) && name != "alt-used") {
+            if (name == "sec-fetch-dest") destination = ascii_lower(value);
+            if (name == "sec-fetch-mode") fetchMode = ascii_lower(value);
+            if (name == "accept") acceptsHtml = ascii_lower(value).find("text/html") != std::string::npos;
+            fields.emplace_back(name, line);
+        }
+    }
+    if (!hostSeen) return std::nullopt;
+    result.classicScript = get && destination == "script" && fetchMode == "no-cors";
+    result.acceptsDocument = get && (destination == "document" || destination == "iframe" ||
+        destination == "frame" || (destination.empty() && (acceptsHtml || naverHome ||
+                                                           videoPayload == YouTubePayload::document)));
+    const bool transform = result.acceptsDocument || videoPayload != YouTubePayload::none;
+    for (const auto& [name, line] : fields) {
+        if (std::ranges::find(connectionHeaders, name) != connectionHeaders.end()) continue;
+        if (transform && (name == "accept-encoding" || name == "if-none-match" || name == "if-modified-since")) continue;
+        result.forwarded.append(line.begin(), line.end());
+        result.forwarded += L"\r\n";
+    }
+    if (transform) result.forwarded += L"Accept-Encoding: identity\r\n";
+    return result;
+}
+
+void reply(auto& stream, std::string_view status, bool blocked = false) {
+    std::string response = "HTTP/1.1 ";
+    response.append(status);
+    response += "\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n";
+    if (blocked) response += "X-FW3-Guard: blocked\r\n";
+    response += "\r\n";
+    stream.write(response);
+}
+
+bool can_clean_response(std::string_view headers, bool json) {
+    if (!headers.starts_with("HTTP/1.1 200 ") && !headers.starts_with("HTTP/2 200 ")) return false;
+    bool expectedType = false;
+    while (!headers.empty()) {
+        const auto end = headers.find("\r\n");
+        if (end == 0 || end == headers.npos) break;
+        const auto line = headers.substr(0, end);
+        headers.remove_prefix(end + 2);
+        const auto colon = line.find(':');
+        if (colon == line.npos) continue;
+        const auto name = ascii_lower(line.substr(0, colon));
+        const auto value = ascii_lower(trim_header_value(line.substr(colon + 1)));
+        if (name == "content-type") {
+            const auto media = json ? std::string_view("application/json") : std::string_view("text/html");
+            expectedType = trim_header_value(value.substr(0, value.find(';'))) == media &&
+                (value.find("charset") == value.npos || value.find("charset=utf-8") != value.npos ||
+                 value.find("charset=\"utf-8\"") != value.npos);
+        } else if ((name == "content-encoding" && value != "identity") ||
+                   name == "content-disposition" || name == "content-range" || name == "digest" ||
+                   name == "content-digest" || name == "repr-digest" || name == "signature" || name == "content-md5") {
+            return false;
+        }
+    }
+    return expectedType;
+}
+
+std::string style_hashes(std::string_view markup) {
+    BCRYPT_ALG_HANDLE raw = nullptr;
+    if (BCryptOpenAlgorithmProvider(&raw, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) return {};
+    const auto close = [](void* handle) { BCryptCloseAlgorithmProvider(handle, 0); };
+    const std::unique_ptr<void, decltype(close)> algorithm(raw, close);
+    std::string hashes;
+    while (!markup.empty()) {
+        const auto start = markup.find('>');
+        const auto end = markup.find("</style>");
+        if (!markup.starts_with("<style ") || start == markup.npos || end == markup.npos || start >= end) return {};
+        const auto css = markup.substr(start + 1, end - start - 1);
+        std::array<BYTE, 32> hash{};
+        if (BCryptHash(algorithm.get(), nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(css.data())),
+                       static_cast<ULONG>(css.size()), hash.data(), static_cast<ULONG>(hash.size()))) return {};
+        char base64[45]{};
+        DWORD length = sizeof(base64);
+        if (!CryptBinaryToStringA(hash.data(), static_cast<DWORD>(hash.size()), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                                  base64, &length)) return {};
+        hashes += " 'sha256-";
+        hashes += base64;
+        hashes += '\'';
+        markup.remove_prefix(end + sizeof("</style>") - 1);
+    }
+    return hashes;
+}
+
+std::string allow_guard_styles(std::string_view policies, std::string_view hashes) {
+    std::string result;
+    for (;;) {
+        const auto comma = policies.find(',');
+        const auto policy = policies.substr(0, comma);
+        auto rest = policy;
+        std::optional<std::string_view> element, style, fallback;
+        while (!rest.empty()) {
+            const auto separator = rest.find(';');
+            const auto directive = trim_header_value(rest.substr(0, separator));
+            const auto split = directive.find_first_of(" \t");
+            const auto name = ascii_lower(directive.substr(0, split));
+            const auto sources = split == directive.npos ? directive.substr(directive.size()) : directive.substr(split);
+            if (name == "style-src-elem" && !element) element = sources;
+            if (name == "style-src" && !style) style = sources;
+            if (name == "default-src" && !fallback) fallback = sources;
+            if (separator == rest.npos) break;
+            rest.remove_prefix(separator + 1);
+        }
+        const auto effective = element ? element : style ? style : fallback;
+        if (effective && !(effective->find("'unsafe-inline'") != effective->npos &&
+            effective->find("'nonce-") == effective->npos && effective->find("'sha") == effective->npos)) {
+            if (element) {
+                const auto at = static_cast<std::size_t>(element->data() - policy.data()) + element->size();
+                result.append(policy.substr(0, at));
+                result.append(hashes);
+                result.append(policy.substr(at));
+            } else {
+                result.append(policy);
+                result += "; style-src-elem";
+                result.append(*effective);
+                result.append(hashes);
+            }
+        } else {
+            result.append(policy);
+        }
+        if (comma == policies.npos) return result;
+        result += ',';
+        policies.remove_prefix(comma + 1);
+    }
+}
+
+// Accept a document's prologue and real head boundary. Script data and HTML
+// comments can contain strings resembling tags.
+std::size_t head_end(std::string_view html) {
+    std::size_t cursor = 0;
+    bool opened = false;
+    while ((cursor = html.find('<', cursor)) != html.npos) {
+        if (cursor + 1 == html.size()) return html.npos;
+        if (html.substr(cursor).starts_with("<!--")) {
+            cursor = html.find("-->", cursor + 4);
+            if (cursor == html.npos) return html.npos;
+            cursor += 3;
+            continue;
+        }
+        const auto nameEnd = html.find_first_of(" \t\r\n/>", cursor + (html[cursor + 1] == '/' ? 2 : 1));
+        if (nameEnd == html.npos) return html.npos;
+        const auto tag = html.substr(cursor + 1, nameEnd - cursor - 1);
+        auto end = nameEnd;
+        char quote = 0;
+        for (; end < html.size(); ++end) {
+            const char c = html[end];
+            if (quote) {
+                if (c == quote) quote = 0;
+            } else if (c == '\'' || c == '"') quote = c;
+            else if (c == '>') break;
+        }
+        if (end == html.size()) return html.npos;
+        if (tag == "/head" && opened) return cursor;
+        if (tag == "body" || tag == "template" || tag == "noscript") return html.npos;
+        if (tag == "head") opened = true;
+        cursor = end + 1;
+        if (tag == "script" || tag == "style" || tag == "title") {
+            const std::string close = "</" + std::string(tag);
+            for (;;) {
+                cursor = html.find(close, cursor);
+                if (cursor == html.npos || cursor + close.size() >= html.size()) return html.npos;
+                if (std::string_view(" \t\r\n>").find(html[cursor + close.size()]) != html.npos) break;
+                cursor += close.size();
+            }
+        }
+    }
+    return html.npos;
+}
+
+bool relay_response(auto& stream, HINTERNET request, bool head, std::string_view pageStyle,
+                    YouTubePayload videoPayload) {
+    DWORD bytes = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                        nullptr, &bytes, WINHTTP_NO_HEADER_INDEX);
+    if (bytes < sizeof(wchar_t) || bytes > 64 * 1024 || bytes % sizeof(wchar_t)) return false;
+    std::wstring raw(bytes / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                             raw.data(), &bytes, WINHTTP_NO_HEADER_INDEX)) return false;
+    raw.resize(bytes / sizeof(wchar_t));
+    if (!std::ranges::all_of(raw, [](wchar_t c) { return c <= 255; })) return false;
+    std::string narrow;
+    narrow.reserve(raw.size());
+    for (const auto character : raw) narrow.push_back(static_cast<char>(character));
+    std::string_view headers(narrow);
+    const auto firstEnd = headers.find("\r\n");
+    const auto statusSpace = headers.substr(0, firstEnd).find(' ');
+    if (firstEnd == headers.npos || statusSpace == headers.npos) return false;
+    std::array<char, 16384> body{};
+    std::string firstBytes;
+    std::string hashes;
+    bool cleaned = false;
+    if (videoPayload == YouTubePayload::document && can_clean_response(headers, true)) {
+        videoPayload = YouTubePayload::player;
+        pageStyle = {};
+    }
+    const bool playerJson = videoPayload == YouTubePayload::player;
+    if ((!pageStyle.empty() || videoPayload != YouTubePayload::none) && can_clean_response(headers, playerJson)) {
+        const bool hasHeaderPolicy = ascii_lower(headers).find("\r\ncontent-security-policy:") != std::string::npos;
+        const auto limit = playerJson ? maxYouTubePlayer : videoPayload == YouTubePayload::document
+            ? maxYouTubeDocumentPrefix : maxDocumentHead;
+        bool complete = false;
+        std::size_t headTag = std::string::npos;
+        std::size_t markerSearch = 0;
+        std::size_t playerStart = std::string::npos;
+        while (firstBytes.size() <= limit) {
+            DWORD received = 0;
+            if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received)) return false;
+            if (!received) { complete = true; break; }
+            firstBytes.append(body.data(), received);
+            if (videoPayload == YouTubePayload::none) {
+                headTag = head_end(ascii_lower(firstBytes));
+                if (headTag != firstBytes.npos) break;
+            } else if (videoPayload == YouTubePayload::document) {
+                if (playerStart == firstBytes.npos) playerStart = firstBytes.find(initialYouTubePlayer, markerSearch);
+                if (playerStart != firstBytes.npos && firstBytes.find("</script>", playerStart) != firstBytes.npos) break;
+                markerSearch = firstBytes.size() - std::min(firstBytes.size(), initialYouTubePlayer.size() - 1);
+            }
+        }
+        if (!playerJson && !pageStyle.empty()) {
+            if (headTag == firstBytes.npos && videoPayload == YouTubePayload::document) {
+                headTag = head_end(ascii_lower(firstBytes));
+            }
+            if (headTag != firstBytes.npos &&
+                ascii_lower(std::string_view(firstBytes).substr(0, headTag)).find("content-security-policy") == firstBytes.npos) {
+                if (hasHeaderPolicy) hashes = style_hashes(pageStyle);
+                if (!hasHeaderPolicy || !hashes.empty()) {
+                    firstBytes.insert(headTag, pageStyle);
+                    cleaned = true;
+                }
+            }
+        }
+        if ((playerJson && complete) || (videoPayload == YouTubePayload::document &&
+            ascii_lower(headers).find("'sha") == std::string::npos)) {
+            cleaned = prune_youtube_ads(firstBytes, videoPayload) || cleaned;
+        }
+    }
+    std::string outgoing("HTTP/1.1");
+    outgoing.append(headers.substr(statusSpace, firstEnd - statusSpace));
+    outgoing += "\r\n";
+    headers.remove_prefix(firstEnd + 2);
+    while (!headers.empty()) {
+        const auto end = headers.find("\r\n");
+        if (end == 0 || end == headers.npos) break;
+        const auto line = headers.substr(0, end);
+        const auto colon = line.find(':');
+        if (colon == line.npos || !valid_header_line(line, colon)) return false;
+        const auto name = ascii_lower(line.substr(0, colon));
+        const bool invalidated = cleaned && (name == "content-length" || name == "etag" || name == "last-modified" ||
+                                            name == "cache-control" || name == "expires" || name == "accept-ranges");
+        if (cleaned && !hashes.empty() && name == "content-security-policy") {
+            outgoing += "Content-Security-Policy:";
+            outgoing += allow_guard_styles(line.substr(colon + 1), hashes);
+            outgoing += "\r\n";
+        } else if (!hop_header(name) && name != "alt-svc" && !invalidated) {
+            outgoing.append(line);
+            outgoing += "\r\n";
+        }
+        headers.remove_prefix(end + 2);
+    }
+    if (cleaned) outgoing += "Cache-Control: no-store\r\n";
+    outgoing += "Connection: close\r\n\r\n";
+    if (!stream.write(outgoing) || head) return true;
+    if (!firstBytes.empty() && !stream.write(firstBytes)) return true;
+    for (;;) {
+        DWORD received = 0;
+        if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received) ||
+            received == 0 || !stream.write({body.data(), received})) return true;
+    }
+}
+
+bool send_body(HINTERNET upstream, auto& stream, const Request& incoming, const RequestHeaders& headers) {
+    auto part = incoming.firstBodyBytes;
+    auto remaining = headers.bodyBytes;
+    std::string buffer;
+    while (remaining) {
+        if (part.empty()) {
+            buffer.clear();
+            if (!stream.read(buffer)) return false;
+            part = buffer;
+        }
+        if (part.size() > remaining) return false;
+        DWORD written = 0;
+        if (!WinHttpWriteData(upstream, part.data(), static_cast<DWORD>(part.size()), &written) || !written) return false;
+        part.remove_prefix(written);
+        remaining -= written;
+    }
+    return true;
+}
+
+HttpHandle make_upstream_session() {
+    HttpHandle session(WinHttpOpen(nullptr, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                                   WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
+    if (session && !WinHttpSetTimeouts(session.get(), 3000, 5000, 5000, 5000)) session.reset();
+    return session;
+}
+
+bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& incoming,
+                    const RequestHeaders& headers, const FilterPolicy& policy, YouTubePayload videoPayload, bool secure) {
+    const std::wstring host(connect.host.begin(), connect.host.end());
+    const std::wstring method(incoming.method.begin(), incoming.method.end());
+    const std::wstring target(incoming.target.begin(), incoming.target.end());
+    static const auto session = make_upstream_session();
+    if (!session) return false;
+    const auto resolver = inspectionResolver.load();
+    if (!resolver) return false;
+    auto addresses = resolver->resolve(connect.host, DnsRecordType::ipv4).addresses;
+    if (addresses.empty()) addresses = resolver->resolve(connect.host, DnsRecordType::ipv6).addresses;
+    for (const auto& address : addresses) {
+        std::wstring resolutionName(address.begin(), address.end());
+        const HttpHandle connection(WinHttpConnect(session.get(), secure ? host.c_str() : resolutionName.c_str(),
+                                                   connect.port, 0), WinHttpCloseHandle);
+        if (!connection) continue;
+        const HttpHandle request(WinHttpOpenRequest(connection.get(), method.c_str(), target.c_str(), nullptr,
+                                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                   (secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE),
+                                 WinHttpCloseHandle);
+        if (!request) return false;
+        DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
+            (secure && !WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, resolutionName.data(),
+                              static_cast<DWORD>((resolutionName.size() + 1) * sizeof(wchar_t))))) return false;
+        const auto plainHeaders = secure ? std::wstring{} : L"Host: " + host + L"\r\n" + headers.forwarded;
+        const auto& forwarding = secure ? headers.forwarded : plainHeaders;
+        if (!WinHttpSendRequest(request.get(), forwarding.c_str(), static_cast<DWORD>(forwarding.size()),
+                                nullptr, 0, headers.bodyBytes, 0)) {
+            const auto error = GetLastError();
+            if (error == ERROR_WINHTTP_CANNOT_CONNECT || (error == ERROR_WINHTTP_TIMEOUT &&
+                headers.bodyBytes == 0 && (incoming.method == "GET" || incoming.method == "HEAD"))) continue;
+            return false;
+        }
+        if (headers.expectContinue && headers.bodyBytes &&
+            !stream.write("HTTP/1.1 100 Continue\r\n\r\n")) return false;
+        if (!send_body(request.get(), stream, incoming, headers) || !WinHttpReceiveResponse(request.get(), nullptr)) return false;
+        std::string style;
+        if (headers.acceptsDocument) {
+            const auto rules = policy.element_style(connect.host);
+            if (!rules.empty()) style = "<style id=\"fw3-guard-elements\">\n" + rules + "</style>";
+            if (clean_naver_home(connect, incoming)) style += naver_home_style(policy);
+        }
+        return relay_response(stream, request.get(), incoming.method == "HEAD", style, videoPayload);
+    }
+    return false;
+}
+
+void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_view bytes,
+                       const FilterPolicy& policy, bool secure) {
+    const auto request = parse_request(bytes);
+    const auto videoPayload = secure ? youtube_payload(connect.host, request.method, request.target) : YouTubePayload::none;
+    const auto headers = request.method.empty() ? std::nullopt
+        : make_upstream_headers(request.headers, connect, request.method == "GET", clean_naver_home(connect, request),
+                                videoPayload);
+    if (!headers || request.firstBodyBytes.size() > headers->bodyBytes) {
+        reply(stream, "400 Bad Request");
+    } else if (inspectionDetectorGuard.load() && headers->classicScript && known_adblock_detector(request.target)) {
+        const auto script = adblock_detector_response();
+        auto response = "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\n"
+                        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: "
+                        + std::to_string(script.size()) + "\r\n\r\n";
+        response += script;
+        stream.write(response);
+    } else if (const auto blocked = policy.path_block(connect.host, request.target)) {
+        record_block(connect.host, blocked);
+        reply(stream, "403 Forbidden", true);
+    } else if (!relay_upstream(stream, connect, request, *headers, policy, videoPayload, secure)) {
+        reply(stream, "502 Bad Gateway");
+    }
+}
+
+} // namespace
+
+void configure_inspection_dns() {
+    const auto settings = read_network_settings();
+    inspectionResolver.store(std::make_shared<CloudflareDns>(settings.activeResolver));
+    inspectionDetectorGuard.store(settings.defuseDetectors);
+}
+
+bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& policy) {
+    const auto first = received.find(' ');
+    if (first == received.npos) return false;
+    const auto remainder = received.substr(first + 1);
+    if (!remainder.starts_with("http://")) return false;
+    const auto end = remainder.find(' ');
+    if (end == remainder.npos) return false;
+    const auto target = remainder.substr(7, end - 7);
+    const auto separator = target.find_first_of("/?");
+    const auto authority = target.substr(0, separator);
+    const auto lastBracket = authority.find(']');
+    const bool hasPort = authority.find(':', lastBracket == authority.npos ? 0 : lastBracket + 1) != authority.npos;
+    const auto connection = parse_connect_request("CONNECT " + std::string(authority) + (hasPort ? "" : ":80") +
+                                                  " HTTP/1.1\r\n\r\n");
+    PlainStream stream(socket);
+    if (connection.status != ConnectParseStatus::ready) {
+        reply(stream, "400 Bad Request");
+        return true;
+    }
+    const auto action = policy.connect_action(connection.host);
+    if (action == ConnectAction::block) {
+        record_block(connection.host, policy.host_block(connection.host));
+        reply(stream, "403 Forbidden", true);
+    }
+    else if (action == ConnectAction::inspect && connection.port == 80) {
+        auto origin = std::string(received.substr(0, first + 1));
+        if (separator == target.npos || target[separator] == '?') origin += '/';
+        if (separator != target.npos) origin += target.substr(separator);
+        origin += remainder.substr(end);
+        relay_web_request(stream, connection, origin, policy, false);
+    } else reply(stream, "501 Not Implemented");
+    return true;
+}
+
+InspectionCertificate::InspectionCertificate(std::string_view thumbprint) {
+    std::array<BYTE, 20> hash{};
+    DWORD hashBytes = static_cast<DWORD>(hash.size());
+    if (thumbprint.size() != hash.size() * 2 ||
+        !CryptStringToBinaryA(thumbprint.data(), static_cast<DWORD>(thumbprint.size()), CRYPT_STRING_HEXRAW,
+                             hash.data(), &hashBytes, nullptr, nullptr) || hashBytes != hash.size()) return;
+    store_ = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                          CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG,
+                          L"MY");
+    if (!store_) return;
+    const CRYPT_HASH_BLOB blob{hashBytes, hash.data()};
+    certificate_ = CertFindCertificateInStore(store_, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &blob, nullptr);
+    DWORD propertyBytes = 0;
+    if (certificate_ && !CertGetCertificateContextProperty(certificate_, CERT_KEY_PROV_INFO_PROP_ID,
+                                                           nullptr, &propertyBytes)) {
+        CertFreeCertificateContext(certificate_);
+        certificate_ = nullptr;
+    }
+}
+
+InspectionCertificate::~InspectionCertificate() {
+    if (certificate_) CertFreeCertificateContext(certificate_);
+    if (store_) CertCloseStore(store_, 0);
+}
+
+bool certificate_matches_host(PCCERT_CONTEXT certificate, std::string_view host) {
+    if (!certificate || CertVerifyTimeValidity(nullptr, certificate->pCertInfo) != 0) return false;
+    const auto extension = CertFindExtension(szOID_SUBJECT_ALT_NAME2, certificate->pCertInfo->cExtension,
+                                             certificate->pCertInfo->rgExtension);
+    if (!extension) return false;
+    CERT_ALT_NAME_INFO* names = nullptr;
+    DWORD bytes = 0;
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, extension->Value.pbData,
+                             extension->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, nullptr, &names, &bytes)) return false;
+    const auto hostname = normalize_host(host);
+    const std::wstring expected(hostname.begin(), hostname.end());
+    const auto matched = names->cAltEntry == 1 && names->rgAltEntry[0].dwAltNameChoice == CERT_ALT_NAME_DNS_NAME &&
+        names->rgAltEntry[0].pwszDNSName &&
+        CompareStringOrdinal(names->rgAltEntry[0].pwszDNSName, -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+    LocalFree(names);
+    return matched;
+}
+
+bool inspection_certificate_is_trusted(std::string_view id, std::string_view host) {
+    const InspectionCertificate identity(id);
+    const auto cert = identity.get();
+    if (!certificate_matches_host(cert, host)) return false;
+    PCCERT_CHAIN_CONTEXT raw = nullptr;
+    LPSTR eku = const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH);
+    CERT_CHAIN_PARA parameters{};
+    parameters.cbSize = sizeof(parameters);
+    parameters.RequestedUsage.Usage = {1, &eku};
+    if (!CertGetCertificateChain(nullptr, cert, nullptr, cert->hCertStore, &parameters,
+                                 CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, nullptr, &raw)) return false;
+    const std::unique_ptr<const CERT_CHAIN_CONTEXT, decltype(&CertFreeCertificateChain)> chain(raw, CertFreeCertificateChain);
+    const auto normalized = normalize_host(host);
+    std::wstring hostname(normalized.begin(), normalized.end());
+    SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl{};
+    ssl.cbSize = sizeof(ssl);
+    ssl.dwAuthType = AUTHTYPE_SERVER;
+    ssl.pwszServerName = hostname.data();
+    CERT_CHAIN_POLICY_PARA options{};
+    options.cbSize = sizeof(options);
+    options.pvExtraPolicyPara = &ssl;
+    CERT_CHAIN_POLICY_STATUS status{};
+    status.cbSize = sizeof(status);
+    return CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain.get(), &options, &status) &&
+           status.dwError == ERROR_SUCCESS;
+}
+
+void inspect_https(SOCKET client, const ConnectRequest& connect, std::string_view initialBytes,
+                   const FilterPolicy& policy, PCCERT_CONTEXT certificate) {
+    SecureServerStream tls(client);
+    if (!tls.handshake(certificate, initialBytes)) return;
+    std::string incoming;
+    do {
+        if (!tls.read(incoming)) return;
+    } while (incoming.size() < maxRequestHeader && incoming.find("\r\n\r\n") == incoming.npos);
+    relay_web_request(tls, connect, incoming, policy, true);
+    tls.finish();
+}
+
+} // namespace fw3::guard

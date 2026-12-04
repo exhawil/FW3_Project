@@ -8,6 +8,7 @@ FW3는 Windows x64용 C++ 데스크톱 앱 모음입니다. 각 앱은 독립적
 | --- | --- | --- |
 | [FW3 Compress](FW3%20Compress/README.md) | ZIP·7z 압축과 압축 풀기, RAR 열기, 탐색기 메뉴 연동 | `fw3` |
 | [FW3 DocEdit](FW3%20DocEdit/README.md) | 문서와 메일 편집, MailClient 연동 | `fw3docedit-cli` |
+| [FW3 Guard](FW3%20Guard/DESIGN.md) | Windows 프록시를 통한 HTTPS 광고·추적 요청 차단 | `fw3guard` |
 | [FW3 ImageEdit](FW3%20ImageEdit/README.md) | 이미지 편집, 레이어와 선택 영역 작업 | `fw3imageedit-cli` |
 | [FW3 ImageView](FW3%20ImageView/README.md) | 이미지 보기, 확대, 압축 파일 안의 이미지 열기 | `fw3image` |
 | [FW3 MailClient](FW3%20MailClient/README.md) | 로컬 사서함, Gmail·IMAP·POP3·SMTP, 메일 가져오기 | `fw3mail` |

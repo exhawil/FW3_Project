@@ -1,0 +1,5 @@
+#pragma once
+
+#define FW3_IDD_PASSWORD 700
+#define FW3_IDC_PASSWORD_LABEL 701
+#define FW3_IDC_PASSWORD_EDIT 702

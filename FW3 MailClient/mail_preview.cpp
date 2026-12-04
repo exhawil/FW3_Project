@@ -1,4 +1,5 @@
 #include "mail_preview.hpp"
+#include "Fw3MailContacts.hpp"
 #include "mail_images.hpp"
 #include "mail.hpp"
 #include "mail_quote_headers.hpp"
@@ -243,6 +244,26 @@ void PreviewDocument::load(std::string_view text,std::span<const PreviewImagePla
     }
 }
 
+bool PreviewDocument::apply_assets(std::string_view initial,const PreviewImages& images) {
+    if (images.body.empty()) return false;
+    const bool sameBody = initial == images.body;
+    // MIME extraction can expose a different quoted reply from the one already on screen.
+    if (has_quote_headers() && !sameBody) return false;
+    if (sameBody && images.locations.empty() && images.colors.empty()) return false;
+
+    PreviewDocument prepared;
+    prepared.load(images.body,images.locations,images.colors);
+    if (has_quote_headers()) {
+        if (prepared.headers_.size() != headers_.size()) return false;
+        for (size_t i = 0; i < headers_.size(); ++i) {
+            if (prepared.headers_[i].fields != headers_[i].fields) return false;
+            prepared.headers_[i].expanded = headers_[i].expanded;
+        }
+    }
+    *this = std::move(prepared);
+    return true;
+}
+
 bool PreviewDocument::toggle(size_t action) {
     const auto quote = action / labels.size(), field = action % labels.size();
     if (quote >= headers_.size() || (field != static_cast<size_t>(Field::to) && field != static_cast<size_t>(Field::cc)) ||
@@ -250,15 +271,6 @@ bool PreviewDocument::toggle(size_t action) {
     auto& value = headers_[quote].expanded[field];
     value = !value;
     return true;
-}
-
-std::vector<fw3::contacts::Contact> PreviewDocument::address_contacts() const {
-    std::vector<fw3::contacts::Contact> result;
-    for (const auto& header : headers_)
-        for (const auto field : {Field::from,Field::to,Field::cc})
-            for (auto& contact : fw3::contacts::parse(header.fields[static_cast<size_t>(field)]))
-                result.push_back(std::move(contact));
-    return result;
 }
 
 std::string PreviewDocument::rtf(HDC dc,int width,const fw3::ui::Context& paper,const PreviewImages& images) const {

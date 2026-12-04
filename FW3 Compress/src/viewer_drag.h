@@ -47,13 +47,12 @@ struct Staging {
         }
         const auto data=root/L"files",manifest=root/L"selection";
         if(!CreateDirectoryW(data.c_str(),nullptr))return HRESULT_FROM_WIN32(GetLastError());
-        std::ofstream out(manifest,std::ios::binary);
-        for(const auto& path:selected) {
-            const auto utf8=fs::path(path).u8string();
-            out.write(reinterpret_cast<const char*>(utf8.data()),static_cast<std::streamsize>(utf8.size()));
-            out.put('\n');
-        }
-        out.close();if(!out)return STG_E_WRITEFAULT;
+        HANDLE selection=CreateFileW(manifest.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(selection==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
+        struct CloseSelection {HANDLE file;~CloseSelection(){if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}} close{selection};
+        if(!write_selection_manifest(selection,selected))return STG_E_WRITEFAULT;
+        CloseHandle(selection);
+        close.file=INVALID_HANDLE_VALUE;
         auto command=quote_argument(guiExe)+L" extract "+quote_argument(archive)+L" --output "+
             quote_argument(data.wstring())+L" --drag-selection "+quote_argument(manifest.wstring());
         STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};

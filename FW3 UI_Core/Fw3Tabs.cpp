@@ -1,5 +1,6 @@
 #include "Fw3Tabs.hpp"
 
+#include <algorithm>
 #include <cwchar>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -7,10 +8,8 @@
 namespace fw3::ui {
 namespace {
 constexpr int tabWidth = 156;
-constexpr int tabCorner = 18;
-constexpr int statusGap = 6;
-constexpr int closeCornerInset = 5;
-constexpr int closeHalfSize = 3;
+constexpr int tabCorner = 12;
+constexpr int closeInset = 10;
 constexpr UINT_PTR tabSubclass = 1;
 }
 
@@ -57,7 +56,9 @@ void Tabs::update(int index, const wchar_t* title, TabStatus status) noexcept {
 }
 
 void Tabs::erase(int index) noexcept {
-    hoverClose_ = pressedClose_ = -1;
+    const bool captured = pressedClose_ >= 0 && GetCapture() == window_;
+    hoverTab_ = hoverClose_ = pressedClose_ = -1;
+    if (captured) ReleaseCapture();
     TabCtrl_DeleteItem(window_, index);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -78,9 +79,9 @@ bool Tabs::tab_rect(int index, RECT& bounds) const noexcept {
 }
 
 RECT Tabs::close_rect(RECT tab) const noexcept {
-    const int extent = ui_->px(metrics::compactToolbarControl);
+    const int extent = ui_->px(20);
     const LONG top = tab.top + (tab.bottom - tab.top - extent) / 2;
-    const LONG right = tab.right - ui_->px(space::xs);
+    const LONG right = tab.right - ui_->px(closeInset);
     return {right - extent, top, right, top + extent};
 }
 
@@ -90,27 +91,35 @@ void Tabs::paint(HDC dc) const noexcept {
     if (GetClipBox(dc, &clip) == NULLREGION) return;
     fill(dc, client, ui_->colors().canvas);
     const int active = selected(), count = TabCtrl_GetItemCount(window_);
+    const bool enabled = IsWindowEnabled(window_) != FALSE;
+    const int focused = enabled && GetFocus() == window_ && !(SendMessageW(window_,WM_QUERYUISTATE,0,0) & UISF_HIDEFOCUS)
+        ? TabCtrl_GetCurFocus(window_) : -1;
     for (int index = 0; index < count; ++index) {
         RECT bounds{};
         if (!tab_rect(index, bounds)) continue;
         if (bounds.left >= clip.right) break;
-        if (bounds.right > clip.left) paint_tab(dc, index, bounds, index == active);
+        if (bounds.right > clip.left) paint_tab(dc,index,bounds,index == active,index == focused,enabled);
     }
 }
 
-void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active) const noexcept {
+void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, bool enabled) const noexcept {
     const auto& c = ui_->colors();
-    const auto background = active ? c.accent : c.subtle;
-    const auto foreground = active ? c.onAccent : c.muted;
-    const int cut = ui_->px(tabCorner);
-    const POINT shape[]{
-        {bounds.left, bounds.top}, {bounds.right - cut, bounds.top},
-        {bounds.right, bounds.top + cut}, {bounds.right, bounds.bottom}, {bounds.left, bounds.bottom}
-    };
-    const auto previousPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    const auto previousBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    const auto previousColor = SetDCBrushColor(dc, background);
-    Polygon(dc, shape, static_cast<int>(std::size(shape)));
+    const bool contrast = ui_->high_contrast();
+    const bool over = enabled && index == hoverTab_;
+    const auto background = active && enabled ? (contrast ? c.accent : c.pressed) : over ? c.hover : c.subtle;
+    const auto foreground = !enabled ? c.disabledText : active && contrast ? c.onAccent : active || over ? c.text : c.muted;
+    const int cut=ui_->px(tabCorner);
+    const POINT shape[]{{bounds.left,bounds.top},{bounds.right-cut,bounds.top},
+        {bounds.right,bounds.top+cut},{bounds.right,bounds.bottom},{bounds.left,bounds.bottom}};
+    const auto previousPen=SelectObject(dc,GetStockObject(NULL_PEN));
+    const auto previousBrush=SelectObject(dc,GetStockObject(DC_BRUSH));
+    const auto previousColor=SetDCBrushColor(dc,background);
+    Polygon(dc,shape,static_cast<int>(std::size(shape)));
+    if (active && (!contrast || !enabled)) {
+        const int inset = ui_->px(space::xs);
+        fill(dc,{bounds.left+inset,bounds.bottom-ui_->px(2),bounds.right-inset,bounds.bottom},
+             enabled ? c.accent : c.disabledText);
+    }
     TCITEMW text{};
     text.mask = TCIF_TEXT | TCIF_PARAM;
     wchar_t caption[1024]{};
@@ -118,61 +127,75 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active) const noexcept
     text.cchTextMax = static_cast<int>(std::size(caption));
     TabCtrl_GetItem(window_, index, &text);
     const auto status = static_cast<TabStatus>(text.lParam);
-    const bool pressed = active && index == pressedClose_;
-    const bool hot = active && (pressed || index == hoverClose_);
-    if (status != TabStatus::none || hot) {
-        const int markerSize = cut - ui_->px(active ? 1 : statusGap);
-        const POINT marker[]{
-            {bounds.right - markerSize, bounds.top}, {bounds.right, bounds.top},
-            {bounds.right, bounds.top + markerSize}
-        };
-        const auto markerColor = hot ? (pressed ? c.accentPressed : c.accentHover)
-            : (status == TabStatus::modified ? c.error : c.positive);
-        SetDCBrushColor(dc, markerColor);
-        Polygon(dc, marker, static_cast<int>(std::size(marker)));
+    if (status == TabStatus::modified || status == TabStatus::saved) {
+        const bool modified = status == TabStatus::modified;
+        const auto color = !enabled ? c.disabledText : contrast ? (modified ? c.text : c.accent)
+                                                               : (modified ? c.error : c.positive);
+        const POINT corner[]{shape[1],{bounds.right,bounds.top},shape[2]};
+        SetDCBrushColor(dc,color);
+        Polygon(dc,corner,static_cast<int>(std::size(corner)));
     }
-    SetDCBrushColor(dc, previousColor);
-    SelectObject(dc, previousBrush);
-    SelectObject(dc, previousPen);
-
+    SetDCBrushColor(dc,previousColor);
+    SelectObject(dc,previousBrush);
+    SelectObject(dc,previousPen);
+    const auto close = close_rect(bounds);
     auto label = bounds;
     label.left += ui_->px(space::sm);
-    label.right -= ui_->px(space::md);
-    const auto close = close_rect(bounds);
-    if (active) label.right = close.left;
+    label.right = active ? close.left-ui_->px(space::xs) : bounds.right-ui_->px(space::md);
     ui_->text(dc, label, caption, active ? Type::strong : Type::body, foreground,
         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
         (std::wcschr(caption, L'\\') ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+    if (focused) {
+        auto focus = label;
+        InflateRect(&focus,ui_->px(2),-ui_->px(2));
+        DrawFocusRect(dc,&focus);
+    }
     if (!active) return;
 
-    const auto closeColor = hot ? c.onAccent : status == TabStatus::none ? c.text :
-        ui_->high_contrast() ? c.canvas : c.onAccent;
-    if (const auto pen = CreatePen(PS_SOLID, ui_->px(1), closeColor)) {
-        const int inset = ui_->px(closeCornerInset), half = ui_->px(closeHalfSize);
-        const LONG x = bounds.right - inset, y = bounds.top + inset;
-        const POINT down[]{{x - half, y - half}, {x + half, y + half}};
-        const POINT up[]{{x - half, y + half}, {x + half, y - half}};
-        const auto oldPen = SelectObject(dc, pen);
-        Polyline(dc, down, ARRAYSIZE(down));
-        Polyline(dc, up, ARRAYSIZE(up));
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-    }
-    if (GetFocus() == window_ && !(SendMessageW(window_, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
-        auto focus = label;
-        InflateRect(&focus, ui_->px(2), -ui_->px(2));
-        DrawFocusRect(dc, &focus);
-    }
+    const bool hot = enabled && index == hoverClose_;
+    const bool pressed = hot && index == pressedClose_;
+    const auto closeColor = !enabled ? c.disabledText : contrast ? c.onAccent
+        : pressed ? c.accentPressed : hot ? c.text : c.muted;
+    const int size = ui_->px(metrics::commandIcon);
+    draw_tool_icon(dc,*ui_,ToolIcon::close,
+        {close.left+(close.right-close.left-size)/2,close.top+(close.bottom-close.top-size)/2},closeColor);
 }
 
 int Tabs::hit_close(POINT point) const noexcept {
+    if (!IsWindowEnabled(window_)) return -1;
     const auto index = selected();
     RECT bounds{};
     if (index < 0 || !tab_rect(index, bounds) || !PtInRect(&bounds, point)) return -1;
     const auto close = close_rect(bounds);
-    const auto cut = ui_->px(tabCorner);
-    const bool inCorner = point.x - (bounds.right - cut) > point.y - bounds.top;
-    return (inCorner || PtInRect(&close, point)) ? index : -1;
+    return PtInRect(&close,point) ? index : -1;
+}
+
+void Tabs::set_tab_hover(int index) noexcept {
+    if (hoverTab_ == index) return;
+    const bool entering = hoverTab_ < 0 && index >= 0;
+    for (const auto item : {hoverTab_,index}) {
+        RECT bounds{};
+        if (item >= 0 && item != selected() && tab_rect(item,bounds)) InvalidateRect(window_,&bounds,FALSE);
+    }
+    hoverTab_ = index;
+    if (entering) {
+        TRACKMOUSEEVENT event{sizeof(event),TME_LEAVE,window_,0};
+        TrackMouseEvent(&event);
+    }
+}
+
+void Tabs::invalidate_close(int index) const noexcept {
+    RECT bounds{};
+    if (index < 0 || !tab_rect(index,bounds)) return;
+    const auto close = close_rect(bounds);
+    InvalidateRect(window_,&close,FALSE);
+}
+
+void Tabs::set_close_hover(int index) noexcept {
+    if (hoverClose_ == index) return;
+    invalidate_close(hoverClose_);
+    hoverClose_ = index;
+    invalidate_close(hoverClose_);
 }
 
 void Tabs::request_close(int index) const noexcept {
@@ -197,24 +220,33 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         tabs.paint(reinterpret_cast<HDC>(wp));
         return 0;
     case WM_MOUSEMOVE: {
-        const int hit = tabs.hit_close({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-        if (hit != tabs.hoverClose_) {
-            tabs.hoverClose_ = hit;
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        TRACKMOUSEEVENT time{sizeof(time), TME_LEAVE, hwnd, 0};
-        TrackMouseEvent(&time);
+        TCHITTESTINFO hit{{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},0};
+        const int close = tabs.hit_close(hit.pt);
+        tabs.set_tab_hover(close >= 0 ? close : TabCtrl_HitTest(hwnd,&hit));
+        tabs.set_close_hover(close);
         break;
     }
     case WM_MOUSELEAVE:
-        tabs.hoverClose_ = -1;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        tabs.set_tab_hover(-1);
+        tabs.set_close_hover(-1);
+        break;
+    case WM_ENABLE:
+        if (!wp) {
+            tabs.set_tab_hover(-1);
+            tabs.set_close_hover(-1);
+            if (tabs.pressedClose_ >= 0 && GetCapture() == hwnd) ReleaseCapture();
+        }
         break;
     case WM_LBUTTONDOWN:
         tabs.pressedClose_ = tabs.hit_close({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (tabs.pressedClose_ >= 0) {
             SetCapture(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (GetCapture() != hwnd) tabs.pressedClose_ = -1;
+            else {
+                tabs.set_tab_hover(tabs.pressedClose_);
+                tabs.set_close_hover(tabs.pressedClose_);
+                tabs.invalidate_close(tabs.pressedClose_);
+            }
             return 0;
         }
         break;
@@ -222,15 +254,18 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         if (tabs.pressedClose_ >= 0) {
             const auto pressed = tabs.pressedClose_;
             tabs.pressedClose_ = -1;
-            ReleaseCapture();
-            InvalidateRect(hwnd, nullptr, FALSE);
-            if (pressed == tabs.hit_close({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) tabs.request_close(pressed);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            tabs.invalidate_close(pressed);
+            if (pressed == tabs.hit_close({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)})) tabs.request_close(pressed);
             return 0;
         }
         break;
+    case WM_CANCELMODE:
+        if (tabs.pressedClose_ >= 0 && GetCapture() == hwnd) ReleaseCapture();
+        break;
     case WM_CAPTURECHANGED:
+        tabs.invalidate_close(tabs.pressedClose_);
         tabs.pressedClose_ = -1;
-        InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, procedure, id);
@@ -241,7 +276,7 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
     switch (message) {
     case TCM_SETCURSEL: case TCM_SETCURFOCUS:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_KEYDOWN: case WM_HSCROLL:
-    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_UPDATEUISTATE: case WM_SIZE:
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_UPDATEUISTATE: case WM_SIZE: case WM_ENABLE:
         InvalidateRect(hwnd, nullptr, FALSE);
         break;
     }

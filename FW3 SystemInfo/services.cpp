@@ -1,10 +1,14 @@
 #include "inventory.hpp"
+#include "service_advice.hpp"
 
+#include <shlobj.h>
+#include <shlwapi.h>
 #include <winsvc.h>
 #include <sfc.h>
 #include <winver.h>
 #include <algorithm>
 #include <array>
+#include <map>
 
 namespace sysinfo {
 namespace {
@@ -147,15 +151,63 @@ ServiceGroup classify_service(const Target& target) {
     return ServiceGroup::other;
 }
 
+using ServiceGroups = std::map<Text, ServiceGroup, OrdinalLess>;
+
 Entry service_entry(const Id& id, SC_HANDLE service, const QUERY_SERVICE_CONFIGW& cfg,
-                    const SERVICE_STATUS_PROCESS& status) {
+                    const SERVICE_STATUS_PROCESS& status, ServiceGroups* groups = nullptr) {
     const auto trigger = cfg.dwStartType == SERVICE_AUTO_START && delayed_start(service)
         ? L"automatic (delayed)" : start_name(cfg.dwStartType);
     const Text command = cfg.lpBinaryPathName;
     auto target = hosted_dll(id, service_command_target(command));
-    const auto group = classify_service(target);
+    auto group = ServiceGroup::other;
+    if (target.health == Health::present) {
+        if (!groups) group = classify_service(target);
+        else {
+            const auto [cached, inserted] = groups->try_emplace(target.path, ServiceGroup::other);
+            if (inserted) cached->second = classify_service(target);
+            group = cached->second;
+        }
+    }
     return {id, cfg.lpDisplayName, command, trigger, state_name(status.dwCurrentState),
             std::move(target), status.dwProcessId, {}, cfg.dwServiceType == SERVICE_WIN32_OWN_PROCESS, group};
+}
+
+Text registered_description(SC_HANDLE service) {
+    try {
+        const auto data = config2(service, SERVICE_CONFIG_DESCRIPTION);
+        const auto* description = reinterpret_cast<const SERVICE_DESCRIPTIONW*>(data.data())->lpDescription;
+        if (!description) return {};
+        const Text text(description);
+        if (!text.starts_with(L"@")) return text;
+
+        const auto resource = expand(text);
+        const auto comma = resource.rfind(L',');
+        if (comma == Text::npos) return {};
+        const auto file = resource.substr(1, comma - 1);
+        static const Text windows = known_folder(FOLDERID_Windows) + L"\\";
+        if (!equal(View(file).substr(0, windows.size()), windows) ||
+            local_file_health(fs::path(file)) != Health::present) return {};
+        wchar_t buffer[2048]{};
+        if (SUCCEEDED(SHLoadIndirectString(resource.c_str(), buffer, static_cast<UINT>(std::size(buffer)), nullptr)))
+            return Text(buffer);
+    } catch (const Failure&) {}
+    return {};
+}
+
+ServiceDetails describe_service(View name, SC_HANDLE service, const SERVICE_STATUS_PROCESS& status) {
+    return {service ? registered_description(service) : Text{}, service_advice(name, status.dwServiceType),
+            (status.dwControlsAccepted & SERVICE_ACCEPT_STOP) != 0, {}, false};
+}
+
+std::optional<DWORD> active_dependents(SC_HANDLE service) {
+    if (!service) return {};
+    DWORD bytes = 0, count = 0;
+    if (EnumDependentServicesW(service, SERVICE_ACTIVE, nullptr, 0, &bytes, &count)) return count;
+    if (GetLastError() != ERROR_MORE_DATA || !bytes) return {};
+    std::vector<BYTE> buffer(bytes);
+    if (!EnumDependentServicesW(service, SERVICE_ACTIVE, reinterpret_cast<ENUM_SERVICE_STATUSW*>(buffer.data()),
+                                 static_cast<DWORD>(buffer.size()), &bytes, &count)) return {};
+    return count;
 }
 
 Entry inspect_service(const Id& id) {
@@ -166,31 +218,18 @@ Entry inspect_service(const Id& id) {
     return service_entry(id, service.get(), get_config(data), status_of(service.get()));
 }
 
-void list_services(Source, Inventory& inventory) {
-    auto scm = manager(SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
+template<class Visit>
+void visit_services(SC_HANDLE scm, DWORD types, const Visit& visit) {
     std::vector<BYTE> buffer(64 * 1024);
     DWORD cursor = 0;
     for (;;) {
         DWORD needed = 0, count = 0;
-        const BOOL done = EnumServicesStatusExW(scm.get(), SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+        const BOOL done = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, types, SERVICE_STATE_ALL,
             buffer.data(), static_cast<DWORD>(buffer.size()), &needed, &count, &cursor, nullptr);
         const DWORD error = done ? ERROR_SUCCESS : GetLastError();
         if (!done && error != ERROR_MORE_DATA) win_fail(L"Enumerate Windows services", error);
         const auto services = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
-        for (DWORD index = 0; index < count; ++index) {
-            const auto& item = services[index];
-            Id id{Source::service, item.lpServiceName};
-            try {
-                Service service(OpenServiceW(scm.get(), id.name.c_str(), SERVICE_QUERY_CONFIG));
-                if (!service) win_fail(L"Open service");
-                const auto data = config(service.get());
-                const auto& cfg = get_config(data);
-                if (cfg.dwStartType == SERVICE_AUTO_START)
-                    inventory.entries.push_back(service_entry(id, service.get(), cfg, item.ServiceStatusProcess));
-            } catch (const Failure& problem) {
-                inventory.warnings.push_back(id_text(id) + L": " + problem.message);
-            }
-        }
+        for (DWORD index = 0; index < count; ++index) visit(services[index]);
         if (done) break;
         if (!count) {
             if (needed <= buffer.size() || needed > 256 * 1024) fail(L"Service enumeration did not advance.");
@@ -198,6 +237,51 @@ void list_services(Source, Inventory& inventory) {
         }
     }
 }
+
+void enumerate_services(Inventory& inventory, bool include_all, bool include_details) {
+    auto scm = manager(SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
+    ServiceGroups groups;
+    std::map<Text, DWORD, OrdinalLess> dependents;
+    bool complete = true;
+    visit_services(scm.get(), SERVICE_WIN32, [&](const auto& item) {
+        Id id{Source::service, item.lpServiceName};
+        const auto& status = item.ServiceStatusProcess;
+        try {
+            Service service(OpenServiceW(scm.get(), id.name.c_str(), SERVICE_QUERY_CONFIG));
+            if (!service) win_fail(L"Open service");
+            const auto data = config(service.get());
+            const auto& cfg = get_config(data);
+            if (include_details && status.dwCurrentState != SERVICE_STOPPED && cfg.lpDependencies) {
+                for (const wchar_t* name = cfg.lpDependencies; *name; name += wcslen(name) + 1)
+                    if (*name != SC_GROUP_IDENTIFIERW) ++dependents[name];
+            }
+            if (include_all || cfg.dwStartType == SERVICE_AUTO_START) {
+                auto entry = service_entry(id, service.get(), cfg, status, &groups);
+                if (include_details) entry.service_details = describe_service(id.name, service.get(), status);
+                inventory.entries.push_back(std::move(entry));
+            }
+        } catch (const Failure& problem) {
+            if (status.dwCurrentState != SERVICE_STOPPED) complete = false;
+            inventory.warnings.push_back(id_text(id) + L": " + problem.message);
+            if (include_all) {
+                Entry entry{id, item.lpDisplayName, {}, L"unknown", state_name(status.dwCurrentState), {},
+                            status.dwProcessId, {}, false};
+                if (include_details) entry.service_details = describe_service(id.name, nullptr, status);
+                inventory.entries.push_back(std::move(entry));
+            }
+        }
+    });
+    if (include_details) {
+        for (auto& entry : inventory.entries) {
+            if (!entry.service_details) continue;
+            const auto known = dependents.find(entry.id.name);
+            entry.service_details->active_dependents = known != dependents.end() ? known->second : 0;
+            entry.service_details->dependent_count_complete = complete;
+        }
+    }
+}
+
+void list_services(Source, Inventory& inventory) { enumerate_services(inventory, false, false); }
 
 constexpr SECURITY_INFORMATION security_parts =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
@@ -467,6 +551,119 @@ void apply_service(const Id& id, Action action, const std::optional<Snapshot>& v
 } // namespace
 
 const Provider service_provider{list_services, inspect_service, read_service, prepare_service, apply_service, service_running};
+
+void list_services_with_details(Inventory& inventory, bool include_all) {
+    enumerate_services(inventory, include_all, true);
+}
+
+Entry inspect_service_details(const Id& id) {
+    auto scm = manager(SC_MANAGER_CONNECT);
+    const Service service(OpenServiceW(scm.get(), id.name.c_str(), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS));
+    if (!service) win_fail(L"Open service " + id.name);
+    const auto data = config(service.get());
+    const auto status = status_of(service.get());
+    auto entry = service_entry(id, service.get(), get_config(data), status);
+    auto details = describe_service(id.name, service.get(), status);
+    const Service linked(OpenServiceW(scm.get(), id.name.c_str(), SERVICE_ENUMERATE_DEPENDENTS));
+    details.active_dependents = active_dependents(linked.get());
+    details.dependent_count_complete = details.active_dependents.has_value();
+    entry.service_details = std::move(details);
+    return entry;
+}
+
+ServiceLinks inspect_service_links(const Id& id) {
+    if (id.source != Source::service) fail(L"Service ID required.", ERROR_INVALID_PARAMETER);
+    const auto scm = manager(SC_MANAGER_CONNECT);
+    ServiceLinks result;
+    const Service own_config(OpenServiceW(scm.get(), id.name.c_str(), SERVICE_QUERY_CONFIG));
+    if (!own_config) {
+        const auto error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED) win_fail(L"Open service " + id.name, error);
+        result.warnings.emplace_back(L"Service configuration is not accessible.");
+    } else {
+        try {
+            const auto data = config(own_config.get());
+            const auto& details = get_config(data);
+            for (const wchar_t* name = details.lpDependencies; name && *name; name += wcslen(name) + 1) {
+                if (*name == SC_GROUP_IDENTIFIERW) {
+                    result.entries.push_back({ServiceLinkKind::required_group, name + 1, {}, {}});
+                    continue;
+                }
+                ServiceLink link{ServiceLinkKind::required_service, name, {}, L"unknown"};
+                DWORD chars = 0;
+                GetServiceDisplayNameW(scm.get(), name, nullptr, &chars);
+                if (chars && chars < 1024) {
+                    Text display(chars + 1, L'\0');
+                    DWORD length = static_cast<DWORD>(display.size());
+                    if (GetServiceDisplayNameW(scm.get(), name, display.data(), &length)) {
+                        display.resize(length);
+                        link.display_name = std::move(display);
+                    }
+                }
+                const Service related(OpenServiceW(scm.get(), name, SERVICE_QUERY_STATUS));
+                if (related) {
+                    try { link.state = state_name(status_of(related.get()).dwCurrentState); }
+                    catch (const Failure&) {}
+                } else if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) link.state = L"unregistered";
+                result.entries.push_back(std::move(link));
+            }
+        } catch (const Failure& error) {
+            result.warnings.push_back(error.message);
+        }
+    }
+    const Service own_links(OpenServiceW(scm.get(), id.name.c_str(), SERVICE_ENUMERATE_DEPENDENTS));
+    if (!own_links) {
+        result.warnings.emplace_back(L"Direct SCM dependent enumeration is unavailable. Results use readable service configurations.");
+        try {
+            const auto scanner = manager(SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
+            size_t inaccessible = 0;
+            visit_services(scanner.get(), SERVICE_WIN32 | SERVICE_DRIVER, [&](const auto& item) {
+                try {
+                    const Service other(OpenServiceW(scanner.get(), item.lpServiceName, SERVICE_QUERY_CONFIG));
+                    if (!other) win_fail(L"Open dependency configuration");
+                    const auto data = config(other.get());
+                    for (const wchar_t* name = get_config(data).lpDependencies; name && *name; name += wcslen(name) + 1) {
+                        if (!equal(name, id.name)) continue;
+                        result.entries.push_back({ServiceLinkKind::dependent_service, item.lpServiceName,
+                            item.lpDisplayName, state_name(item.ServiceStatusProcess.dwCurrentState)});
+                        break;
+                    }
+                } catch (const Failure&) { ++inaccessible; }
+            });
+            if (inaccessible) result.warnings.push_back(L"Configurations unavailable: " + std::to_wstring(inaccessible));
+        } catch (const Failure& error) {
+            result.warnings.push_back(error.message);
+        }
+        return result;
+    }
+    DWORD bytes = 0, count = 0;
+    std::vector<BYTE> buffer;
+    for (;;) {
+        auto* items = reinterpret_cast<ENUM_SERVICE_STATUSW*>(buffer.data());
+        if (EnumDependentServicesW(own_links.get(), SERVICE_STATE_ALL, items,
+                                   static_cast<DWORD>(buffer.size()), &bytes, &count)) {
+            for (DWORD i = 0; i < count; ++i)
+                result.entries.push_back({ServiceLinkKind::dependent_service, items[i].lpServiceName,
+                    items[i].lpDisplayName, state_name(items[i].ServiceStatus.dwCurrentState)});
+            break;
+        }
+        if (GetLastError() != ERROR_MORE_DATA || bytes <= buffer.size() || bytes > 1024 * 1024) {
+            result.warnings.emplace_back(L"Dependent services could not be enumerated.");
+            break;
+        }
+        buffer.resize(bytes);
+    }
+    return result;
+}
+
+View service_link_kind(ServiceLinkKind kind) {
+    switch (kind) {
+    case ServiceLinkKind::required_service: return L"requires-service";
+    case ServiceLinkKind::required_group: return L"requires-group";
+    case ServiceLinkKind::dependent_service: return L"depended-on-by";
+    }
+    return {};
+}
 
 } // namespace sysinfo
 

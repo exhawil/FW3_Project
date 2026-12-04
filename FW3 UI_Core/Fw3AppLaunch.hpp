@@ -43,7 +43,7 @@ inline std::wstring quote(std::wstring_view value) {
 }
 
 inline bool launch(const std::filesystem::path& application, std::span<const std::wstring> args,
-                   HANDLE inherited = nullptr) {
+                   HANDLE inherited = nullptr, HANDLE* startedProcess = nullptr) {
     if (!application.is_absolute()) return false;
     auto command = quote(application.native());
     for (const auto& arg : args) {
@@ -73,7 +73,8 @@ inline bool launch(const std::filesystem::path& application, std::span<const std
                         inherited ? EXTENDED_STARTUPINFO_PRESENT : 0,nullptr,nullptr,
                         &startup.StartupInfo,&process)) return false;
     CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
+    if (startedProcess) *startedProcess = process.hProcess;
+    else CloseHandle(process.hProcess);
     return true;
 }
 }

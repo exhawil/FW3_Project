@@ -1,82 +1,76 @@
 #pragma once
 #include "recovery.h"
 #include "solid_groups.h"
-static void compress_with_seven(const vector<fs::path>& original,fs::path dest,uint64_t limit,unsigned threads) {
+static void compress_with_seven(const vector<fs::path>& original,fs::path dest,uint64_t limit,unsigned threads,bool excludeCommon) {
     dest=fs::absolute(dest);
     auto parent=fs::weakly_canonical(dest.parent_path());
     vector<fs::path> inputs;
-    map<wstring,size_t> roots;
+    map<wstring,size_t,volumes::PathLess> roots;
     unique_ptr<libdeflate_compressor,decltype(&libdeflate_free_compressor)> probe(libdeflate_alloc_compressor(1),libdeflate_free_compressor);
     bool storeAll=limit && bool(probe);
-    auto check=[&](const fs::path& p) {
-        if(cancelled())fail("Cancelled");
-        DWORD attr=GetFileAttributesW(p.c_str());
-        if(attr==INVALID_FILE_ATTRIBUTES || (attr&FILE_ATTRIBUTE_REPARSE_POINT))
-            throw PathError("Invalid input",L"입력 항목을 읽을 수 없거나 링크입니다.",p);
-        if(attr&FILE_ATTRIBUTE_DIRECTORY)return true;
-        if(storeAll && compressionLevel) {
-            uint64_t size=fs::file_size(p);
-            if(size && size<probeMinimum)storeAll=false;
-            else if(size) {
-                Handle f;
-                f.h=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-                if(f.h==INVALID_HANDLE_VALUE)fail("Cannot read input");
-                storeAll=prefer_store_file(f.h,size,probe.get());
-            }
-        }
-        return false;
-    };
     for(const auto& item:original) {
-        auto p=fs::absolute(item).lexically_normal();
-        if(check(p)) {
-            auto source=lower(fs::weakly_canonical(p).wstring());
-            auto folder=lower(parent.wstring());
-            if(folder==source || folder.rfind(source+L"\\",0)==0)fail("Output cannot be inside input");
-            for(auto& entry:fs::recursive_directory_iterator(p))check(entry.path());
-        }
-        auto [it,added]=roots.emplace(lower(p.filename().wstring()),inputs.size());
+        auto p=normalize_compression_input(item);
+        if(p.filename().empty())fail("Invalid input name");
+        if(fs::is_directory(p) && output_inside_input(p,parent))fail("Output cannot be inside input");
+        auto [it,added]=roots.emplace(p.filename().wstring(),inputs.size());
         if(added)inputs.push_back(p);
         else if(choose_overwrite(p.wstring()))inputs[it->second]=p;
     }
     const auto originalStem=dest.stem().wstring(),ext=lower(dest.extension().wstring());
     if(ext!=L".zip" && ext!=L".7z")fail("Choose ZIP or 7z output");
+    vector<CompressionInput> collected;
+    CommonInputs common;
+    for(const auto& root:inputs)collect_compression_inputs(root,root.filename(),collected,common,excludeCommon);
+    filter_compression_inputs(collected,common,excludeCommon);
+    using advanced::WriteItem;
+    for(const auto& entry:collected) {
+        if(!storeAll || !compressionLevel)break;
+        const auto size=WriteItem{{},{},entry.info}.size();
+        if(!size)continue;
+        if(size<probeMinimum){storeAll=false;break;}
+        Handle f;
+        parallel_zip::open_input({entry.source,{},size,file_ticks(entry.info.ftLastWriteTime)},f);
+        storeAll=prefer_store_file(f.h,size,probe.get());
+    }
     // Reserve a set name and publish the first volume last.
     fs::path staging;
     for(unsigned suffix=0;;++suffix) {
         dest=parent/(originalStem+(suffix?L"_"+to_wstring(suffix):wstring())+ext);
         staging=dest;staging+=L".fw3parts";
         if(!CreateDirectoryW(staging.c_str(),nullptr)) {
-            if(GetLastError()==ERROR_ALREADY_EXISTS)continue;
-            throw PathError("Cannot create staging folder",L"압축 파일을 저장할 수 없습니다.",parent,GetLastError());
+            const auto code=GetLastError();
+            if(code==ERROR_ALREADY_EXISTS)continue;
+            throw PathError("Cannot create staging folder",L"압축 파일을 저장할 수 없습니다.",parent,code);
         }
+        try{interruptedWork.track(InterruptedWork::Kind::directory,staging);}
+        catch(...){RemoveDirectoryW(staging.c_str());throw;}
         bool occupied=recovery && fs::exists(rescue::sidecar(dest));
-        try {
-            for(const auto& entry:fs::directory_iterator(parent)) {
-                auto n=volumes::parse(entry.path());
-                if((n.numbered || n.classic || entry.path()==dest) && lower(n.base.wstring())==lower(dest.wstring())) {occupied=true;break;}
-            }
-        }catch(...){RemoveDirectoryW(staging.c_str());throw;}
+        for(const auto& entry:fs::directory_iterator(parent)) {
+            auto n=volumes::parse(entry.path());
+            if((n.numbered || n.classic || entry.path()==dest) && lower(n.base.wstring())==lower(dest.wstring())) {occupied=true;break;}
+        }
         if(!occupied)break;
-        RemoveDirectoryW(staging.c_str());
     }
-    struct Cleanup {fs::path directory;~Cleanup(){error_code ec;fs::remove_all(directory,ec);}} cleanup{staging};
     auto staged=staging/dest.filename();
-    using advanced::WriteItem;
     map<pair<fs::path,unsigned>,vector<WriteItem>> groups;
     const bool seven=ext==L".7z",grouped=seven && limit && !storeAll && compressionLevel;
-    for(const auto& root:inputs) {
-        auto collect=[&](const fs::path& source) {
-            if(cancelled())fail("Cancelled");
-            WriteItem item{source,source.lexically_relative(root.parent_path()).wstring()};
-            if(!GetFileAttributesExW(source.c_str(),GetFileExInfoStandard,&item.info) ||
-               (item.info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))fail("Cannot read archive input");
-            pair<fs::path,unsigned> key;
-            if(grouped)key={root.parent_path(),item.directory()?0:solid_bucket(source)};
-            groups[key].push_back(move(item));
-        };
-        collect(root);
-        if(fs::is_directory(root))for(const auto& entry:fs::recursive_directory_iterator(root))collect(entry.path());
+    uint64_t total=0;
+    for(auto& entry:collected) {
+        if(cancelled())fail("Cancelled");
+        pair<fs::path,unsigned> key;
+        WriteItem item{move(entry.source),entry.relative.wstring(),entry.info};
+        if(grouped) {
+            auto base=item.source;
+            for(auto it=entry.relative.begin();it!=entry.relative.end();++it)base=base.parent_path();
+            key={move(base),item.directory()?0:solid_bucket(item.source)};
+        }
+        if(UINT64_MAX-total<item.size())fail("Input size overflow");
+        total+=item.size();
+        groups[key].push_back(move(item));
     }
+    collected.clear();
+    set_total(total);
+    set_phase(OperationPhase::processing);
     advanced::Module module;
     fs::path previous;
     unsigned pass=0;
@@ -85,24 +79,26 @@ static void compress_with_seven(const vector<fs::path>& original,fs::path dest,u
         fs::path target=staged;
         if(!last) {
             auto work=staging/to_wstring(pass);
-            fs::create_directory(work);
+            if(!CreateDirectoryW(work.c_str(),nullptr))
+                throw PathError("Cannot create staging folder",L"압축 파일을 저장할 수 없습니다.",work,GetLastError());
+            try{interruptedWork.track(InterruptedWork::Kind::directory,work);}
+            catch(...){RemoveDirectoryW(work.c_str());throw;}
             target=work/dest.filename();
         }
         unique_ptr<advanced::Reader> prior;
         if(!previous.empty())prior=make_unique<advanced::Reader>(volumes::part({previous,true,false,3},1));
-        advanced::write_batch(module,seven,group.second,target,limit,storeAll?0:compressionLevel,threads,prior.get());
+        advanced::write_batch(module,seven,group.second,target,dest,limit,storeAll?0:compressionLevel,threads,prior.get());
         if(prior) {
             auto oldParts=prior->parts.paths;
             prior.reset();
-            for(const auto& path:oldParts)fs::remove(path);
-            fs::remove(previous.parent_path());
+            for(const auto& path:oldParts)interruptedWork.remove_staged(path);
         }
         previous=target;
     }
+    set_phase(OperationPhase::finalizing);
     if(!limit) {
         if(cancelled())fail("Cancelled");
-        if(!MoveFileW(staged.c_str(),dest.c_str()))
-            throw PathError("Cannot publish 7z archive",L"압축 파일을 저장할 수 없습니다.",dest,GetLastError());
+        interruptedWork.publish(staged,dest);
         results.emplace_back(dest,false);
         wcout<<L"Created: "<<dest.wstring()<<L"\n";
         return;
@@ -120,16 +116,12 @@ static void compress_with_seven(const vector<fs::path>& original,fs::path dest,u
         rescue::create(rescue::sidecar(staged),moves);
         moves.emplace_back(rescue::sidecar(staged),rescue::sidecar(dest));
     }
-    size_t published=0;
-    try {
-        for(auto it=moves.rbegin();it!=moves.rend();++it) {
-            if(cancelled())fail("Cancelled");
-            if(!MoveFileW(it->first.c_str(),it->second.c_str()))throw PathError("Cannot publish volume",L"분할 파일을 저장할 수 없습니다.",it->second,GetLastError());
-            ++published;
-        }
-    }catch(...) {
-        for(size_t i=0;i<published;++i)DeleteFileW(moves[moves.size()-1-i].second.c_str());
-        throw;
+    interruptedWork.record_first(moves.front().first);
+    for(auto it=moves.rbegin();it!=moves.rend();++it) {
+        if(cancelled())fail("Cancelled");
+        const bool first=it->first==moves.front().first;
+        interruptedWork.publish(it->first,it->second,
+            first?InterruptedWork::Kind::firstVolume:InterruptedWork::Kind::published);
     }
     results.emplace_back(moves.front().second,false);
     wcout<<L"Created: "<<moves.front().second.wstring()<<L" ("<<volumeCount<<L" volumes)\n";

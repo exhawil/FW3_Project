@@ -5,8 +5,8 @@ struct Part {uint64_t size;Digest digest;};
 static constexpr char magic[]="FW3XOR1";
 static constexpr size_t block=1u<<20;
 static void write_at(HANDLE file,uint64_t offset,const void* src,DWORD length) {
-    LARGE_INTEGER seek;seek.QuadPart=offset;DWORD n=0;
-    if(cancelled() || !SetFilePointerEx(file,seek,nullptr,FILE_BEGIN) || !WriteFile(file,src,length,&n,nullptr) || n!=length)fail("Recovery write failed");
+    LARGE_INTEGER seek;seek.QuadPart=offset;
+    if(cancelled() || !SetFilePointerEx(file,seek,nullptr,FILE_BEGIN) || !write_output(file,src,length))fail("Recovery write failed");
 }
 static void mix(HANDLE dst,uint64_t base,const unsigned char* data,uint64_t length,bool first) {
     vector<unsigned char> buf(block);
@@ -36,7 +36,7 @@ static void create(const fs::path& dest,const vector<pair<fs::path,fs::path>>& p
         write_at(file.h,sizeof(magic)+4+sizeof(p)*i,&p,sizeof(p));
         mix(file.h,start,m.data,m.size,i==0);
     }
-    tmp.commit(dest,false);
+    tmp.commit(dest,false,true);
 }
 static void repair(fs::path side) {
     side=fs::absolute(side);
@@ -51,6 +51,7 @@ static void repair(fs::path side) {
     const uint64_t span=parity.size-start;
     vector<Part> parts(count);memcpy(parts.data(),parity.data+sizeof(magic)+4,count*sizeof(Part));
     volumes::Name set{base,true,false,3};
+    set_phase(OperationPhase::processing);
     int bad=-1;
     for(unsigned i=0;i<count;++i) {
         const auto& p=parts[i];if(!p.size || p.size>span || (i+1<count && p.size!=span))fail("Invalid recovery length");
@@ -70,6 +71,7 @@ static void repair(fs::path side) {
     for(unsigned i=0;i<count;++i)if(int(i)!=bad){Mapping m(volumes::part(set,i+1));mix(file.h,0,m.data,min<uint64_t>(m.size,size),false);}
     if(parallel_zip::sha256(file.h,size)!=parts[bad].digest)fail("Recovery checksum mismatch");
     if(cancelled())fail("Cancelled");
+    set_phase(OperationPhase::finalizing);
     tmp.commit(path,exists);results.emplace_back(path,false);wcout<<L"Recovered: "<<path.wstring()<<L"\n";
 }
 }

@@ -30,7 +30,8 @@ class UsnCache {
         alignas(8) unsigned char record[4096]{};DWORD bytes=0;BY_HANDLE_FILE_INFORMATION info{};
         if(!DeviceIoControl(file.h,FSCTL_READ_FILE_USN_DATA,nullptr,0,record,sizeof(record),&bytes,nullptr) ||
            bytes<offsetof(USN_RECORD_V2,FileName) || !GetFileInformationByHandle(file.h,&info))return false;
-        if(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT) || ((uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow)!=input.size)return false;
+        if(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT) ||
+           ((uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow)!=input.size || file_ticks(info.ftLastWriteTime)!=input.modified)return false;
         auto r=reinterpret_cast<const USN_RECORD_V2*>(record);
         uint64_t id[2]{};USN usn=0;
         if(r->MajorVersion==2){id[0]=r->FileReferenceNumber;usn=r->Usn;}

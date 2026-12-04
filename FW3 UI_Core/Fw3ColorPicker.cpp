@@ -52,13 +52,15 @@ void bitmap(HDC dc,RECT rc,int width,int height,const std::uint32_t* data) {
     StretchDIBits(dc,rc.left,rc.top,rc.right-rc.left,rc.bottom-rc.top,0,0,width,height,data,&info,DIB_RGB_COLORS,SRCCOPY);
 }
 
-void marker(HDC dc,int x,int y,int radius) {
+void marker(HDC dc,const Context& ui,int x,int y,int radius) {
     const auto brush=SelectObject(dc,GetStockObject(NULL_BRUSH));
     const auto pen=SelectObject(dc,GetStockObject(DC_PEN));
+    const int stroke=ui.px(1);
+    const auto outline=[&](int r) { Ellipse(dc,x-r,y-r,x+r+1,y+r+1); };
     const auto old=SetDCPenColor(dc,RGB(8,10,16));
-    Ellipse(dc,x-radius-1,y-radius-1,x+radius+2,y+radius+2);
+    for(int i=0;i<stroke;++i) outline(radius+stroke-i);
     SetDCPenColor(dc,RGB(255,255,255));
-    Ellipse(dc,x-radius,y-radius,x+radius+1,y+radius+1);
+    for(int i=0;i<stroke;++i) outline(radius-i);
     SetDCPenColor(dc,old);SelectObject(dc,pen);SelectObject(dc,brush);
 }
 
@@ -421,35 +423,30 @@ void ColorPicker::layout() {
     InvalidateRect(window_,nullptr,FALSE);
 }
 
-void ColorPicker::paint() {
-    PAINTSTRUCT ps{};
-    const auto dc=BeginPaint(window_,&ps);
+void ColorPicker::paint(HDC dc,RECT dirty) {
     const auto& c=ui_->colors();
-    buffered(dc,ps.rcPaint,[&](HDC target) {
-        fill(target,ps.rcPaint,c.surface);
-        if(IsRectEmpty(&square_)) return;
-        RECT intersection{};
-        if(IntersectRect(&intersection,&ps.rcPaint,&square_)) {
-            render_square();
-            bitmap(target,square_,resolution,resolution,pixels_.data());
-            frame(target,square_,GetFocus()==window_?c.focus:c.border,ui_->px(1));
-        }
-        const auto point=marker_position();
-        marker(target,point.x,point.y,ui_->px(5));
-        const int top=square_.bottom+ui_->px(5),row=ui_->px(26);
-        const RECT hueLabel{square_.left,top,square_.left+ui_->px(37),top+row};
-        auto alphaLabel=hueLabel;
-        OffsetRect(&alphaLabel,0,row);
-        if(IntersectRect(&intersection,&ps.rcPaint,&hueLabel))
-            ui_->text(target,hueLabel,L"색조",Type::caption,c.muted);
-        if(alpha_ && IntersectRect(&intersection,&ps.rcPaint,&alphaLabel))
-            ui_->text(target,alphaLabel,L"알파",Type::caption,c.muted);
-        if(IntersectRect(&intersection,&ps.rcPaint,&swatch_)) {
-            if(swatches_[0]) ui_->text(target,swatch_,L"HEX",Type::caption,c.muted);
-            else paint_color_swatch(target,swatch_,*ui_,color());
-        }
-    });
-    EndPaint(window_,&ps);
+    fill(dc,dirty,c.surface);
+    if(IsRectEmpty(&square_)) return;
+    RECT intersection{};
+    if(IntersectRect(&intersection,&dirty,&square_)) {
+        render_square();
+        bitmap(dc,square_,resolution,resolution,pixels_.data());
+        frame(dc,square_,GetFocus()==window_?c.focus:c.border,ui_->px(1));
+    }
+    const auto point=marker_position();
+    marker(dc,*ui_,point.x,point.y,ui_->px(5));
+    const int top=square_.bottom+ui_->px(5),row=ui_->px(26);
+    const RECT hueLabel{square_.left,top,square_.left+ui_->px(37),top+row};
+    auto alphaLabel=hueLabel;
+    OffsetRect(&alphaLabel,0,row);
+    if(IntersectRect(&intersection,&dirty,&hueLabel))
+        ui_->text(dc,hueLabel,L"색조",Type::caption,c.muted);
+    if(alpha_ && IntersectRect(&intersection,&dirty,&alphaLabel))
+        ui_->text(dc,alphaLabel,L"알파",Type::caption,c.muted);
+    if(IntersectRect(&intersection,&dirty,&swatch_)) {
+        if(swatches_[0]) ui_->text(dc,swatch_,L"HEX",Type::caption,c.muted);
+        else paint_color_swatch(dc,swatch_,*ui_,color());
+    }
 }
 
 void ColorPicker::paint_slider(HWND control,HDC dc) {
@@ -469,7 +466,7 @@ void ColorPicker::paint_slider(HWND control,HDC dc) {
         bitmap(dc,track,96,2,stops.data());
     }
     frame(dc,track,ui_->colors().border,ui_->px(1));
-    marker(dc,(thumb.left+thumb.right)/2,mid,ui_->px(GetFocus()==control?6:5));
+    marker(dc,*ui_,(thumb.left+thumb.right)/2,mid,ui_->px(GetFocus()==control?6:5));
 }
 
 POINT ColorPicker::marker_position() const {
@@ -478,7 +475,7 @@ POINT ColorPicker::marker_position() const {
 }
 
 void ColorPicker::invalidate_marker(POINT point) {
-    const int radius=ui_->px(5)+2;
+    const int radius=ui_->px(5)+ui_->px(1)+1;
     const RECT dirty{point.x-radius,point.y-radius,point.x+radius+1,point.y+radius+1};
     InvalidateRect(window_,&dirty,FALSE);
 }
@@ -501,7 +498,19 @@ void ColorPicker::choose(POINT p,bool hueChanged) {
 LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_SIZE:layout();return 0;
-    case WM_PAINT:paint();return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        const auto dc=BeginPaint(window_,&ps);
+        buffered(dc,ps.rcPaint,[&](HDC target) { paint(target,ps.rcPaint); });
+        EndPaint(window_,&ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {
+        RECT area{};
+        GetClientRect(window_,&area);
+        paint(reinterpret_cast<HDC>(wp),area);
+        return 0;
+    }
     case WM_ERASEBKGND:return 1;
     case WM_CTLCOLOREDIT:case WM_CTLCOLORSTATIC: {
         const auto dc=reinterpret_cast<HDC>(wp);

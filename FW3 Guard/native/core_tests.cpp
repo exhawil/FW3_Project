@@ -1,0 +1,188 @@
+#include "connect_request.hpp"
+#include "filter_policy.hpp"
+#include "proxy_journal.hpp"
+#include "youtube_player.hpp"
+#include "network_settings.hpp"
+#include "adblock_detection.hpp"
+
+#include <windows.h>
+#include <wininet.h>
+
+#include <source_location>
+#include <cstdio>
+#include <cstdlib>
+
+using namespace fw3::guard;
+
+namespace {
+void require(bool condition, std::source_location source = std::source_location::current()) {
+    if (!condition) {
+        std::fprintf(stderr, "FW3 Guard core test failed at line %u\n", source.line());
+        std::exit(1);
+    }
+}
+bool has(std::string_view text, std::string_view item) { return text.find(item) != text.npos; }
+}
+
+int main() {
+    const auto endpoint = parse_https_endpoint("https://Dns.Example:8443/dns-query?profile=home");
+    require(endpoint && endpoint->host == L"dns.example" && endpoint->port == 8443 &&
+            endpoint->path == L"/dns-query?profile=home");
+    require(!parse_https_endpoint("http://dns.example/dns-query"));
+    require(!parse_https_endpoint("https://account@dns.example/dns-query"));
+    require(!parse_https_endpoint("https://dns.example:0/dns-query"));
+    require(!parse_https_endpoint("https://dns.example/dns-query#local"));
+    const auto defaults = default_network_settings();
+    require(defaults.activeResolver == cloudflareEndpoint && defaults.filters.size() == 3);
+    for (const auto& filter : filter_catalog()) require(parse_https_endpoint(filter.url).has_value());
+    for (const auto& filter : threat_catalog()) require(parse_https_endpoint(filter.url).has_value());
+    require(known_adblock_detector("/assets/blockadblock.min.js?rev=4"));
+    require(known_adblock_detector("/cdn/FuckAdBlock.js"));
+    require(!known_adblock_detector("/assets/site-blockadblock.min.js"));
+    require(!known_adblock_detector("/news?asset=/blockadblock.js"));
+    const FilterPolicy policy({"keep.doubleclick.net"}, {{"publisher.example", "/ads"}});
+    require(policy.connect_action("Sub.Doubleclick.Net.") == ConnectAction::block);
+    require(policy.connect_action("doubleclick.net.example") == ConnectAction::tunnel);
+    require(policy.connect_action("nam.veta.naver.com") == ConnectAction::block);
+    require(policy.connect_action("siape.veta.naver.com") == ConnectAction::block);
+    require(policy.connect_action("gfd-phinf.pstatic.net") == ConnectAction::block);
+    require(policy.connect_action("www.naver.com") == ConnectAction::tunnel);
+    require(policy.connect_action("ssl.pstatic.net") == ConnectAction::tunnel);
+    require(FilterPolicy({"nam.veta.naver.com"}, {}).connect_action("nam.veta.naver.com") == ConnectAction::tunnel);
+    require(policy.connect_action("keep.doubleclick.net") == ConnectAction::tunnel);
+    require(policy.connect_action("publisher.example") == ConnectAction::inspect);
+    require(policy.connect_action("login.publisher.example") == ConnectAction::tunnel);
+    require(policy.block_path("publisher.example", "/ads/banner?format=large"));
+    require(!policy.block_path("publisher.example", "/adslib.js"));
+    require(!policy.block_path("publisher.example", "/article?next=/ads/banner"));
+    require(FilterPolicy({}, {}, false).connect_action("doubleclick.net") == ConnectAction::tunnel);
+
+    const auto subscribed = std::make_shared<DownloadedRules>();
+    import_filter_feed("||delivery.example^\r\n||images.example/ads/\n"
+                       "||conditional.example^$third-party\n@@||keep.delivery.example^$document\n"
+                       "@@||images.example/ads/logo.svg\nimages.example##.advertisement", *subscribed);
+    sort_filter_rules(*subscribed);
+    const FilterPolicy usingFeed({"trusted.delivery.example"}, {{"images.example", {}}}, true, subscribed);
+    require(usingFeed.connect_action("a.delivery.example") == ConnectAction::block);
+    require(usingFeed.connect_action("delivery.example.net") == ConnectAction::tunnel);
+    require(usingFeed.connect_action("a.keep.delivery.example") == ConnectAction::tunnel);
+    require(usingFeed.connect_action("trusted.delivery.example") == ConnectAction::tunnel);
+    require(usingFeed.connect_action("conditional.example") == ConnectAction::tunnel);
+    require(usingFeed.connect_action("images.example") == ConnectAction::inspect);
+    require(usingFeed.block_path("images.example", "/ads/banner.jpg?v=7"));
+    require(!usingFeed.block_path("images.example", "/ads/logo.svg"));
+    require(!usingFeed.block_path("images.example", "/news/banner.jpg"));
+    require(!FilterPolicy({}, {}, true, subscribed).block_path("images.example", "/ads/banner.jpg"));
+
+    import_filter_feed("##.advertisement\nimages.example##.sponsored\n"
+                       "keep.images.example#@#.sponsored\n@@||generic.example^$generichide\n"
+                       "@@||plain.example^$elemhide\n"
+                       "images.example##.bad{background:url(/beacon)}\n"
+                       "images.example##+js(noop)\n"
+                       "images.example##.hero:has(> a[href^=\"https://ad.example/\"])", *subscribed);
+    sort_filter_rules(*subscribed);
+    const FilterPolicy global({"allowed.example"}, {}, true, subscribed, true);
+    require(global.connect_action("images.example") == ConnectAction::inspect);
+    require(global.connect_action("allowed.example") == ConnectAction::tunnel);
+    require(global.connect_action("server.home.arpa") == ConnectAction::tunnel);
+    require(global.connect_action("127.0.0.1") == ConnectAction::tunnel);
+    require(global.connect_action("rr1.googlevideo.com") == ConnectAction::tunnel);
+    require(global.connect_action("delivery.example") == ConnectAction::block);
+    const auto cosmetics = global.element_style("images.example");
+    require(has(cosmetics, ".advertisement") && has(cosmetics, ".sponsored") && has(cosmetics, ".hero"));
+    require(!has(cosmetics, "beacon") && !has(cosmetics, "+js"));
+    require(!has(global.element_style("keep.images.example"), ".sponsored"));
+    require(!has(global.element_style("other.example"), ".sponsored"));
+    require(global.element_style("generic.example").empty());
+    require(global.element_style("plain.example").empty());
+    require(global.element_style("allowed.example").empty());
+    import_threat_feed("# note\nphishing.example\n0.0.0.0 malware.example\n"
+                       "||another-threat.example^\nhttps://shared.example/bad?case=test#fragment\n"
+                       "0.0.0.0 localhost\n", *subscribed);
+    import_filter_feed("@@||phishing.example^", *subscribed);
+    sort_filter_rules(*subscribed);
+    require(global.connect_action("phishing.example") == ConnectAction::block);
+    require(global.connect_action("sub.malware.example") == ConnectAction::block);
+    require(global.connect_action("another-threat.example") == ConnectAction::block);
+    require(global.block_path("shared.example", "/bad?case=test"));
+    require(!global.block_path("shared.example", "/bad?case=legitimate"));
+    require(!global.block_path("shared.example", "/other"));
+    require(has(global.proxy_auto_config(31234), "fw3Danger"));
+    subscribed->sourceNames = {"Threat fixture", "Ad fixture"};
+    subscribed->origins = {{'D', "phishing.example", 0}, {'B', "delivery.example", 1},
+                           {'T', "shared.example /bad?case=test", 0}};
+    sort_filter_rules(*subscribed);
+    require(global.host_block("sub.delivery.example").source == "Ad fixture");
+    require(global.host_block("phishing.example").reason == BlockReason::threatHost);
+    require(global.path_block("shared.example", "/bad?case=test").source == "Threat fixture");
+    const auto excepted = global.with_quick_exceptions({"phishing.example"});
+    require(excepted.connect_action("phishing.example") == ConnectAction::tunnel);
+    require(excepted.connect_action("sub.phishing.example") == ConnectAction::block);
+
+    require(youtube_payload("www.youtube.com", "GET", "/watch?v=example") == YouTubePayload::document);
+    require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/player?prettyPrint=false") == YouTubePayload::player);
+    require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/next") == YouTubePayload::player);
+    require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/resolve_url") == YouTubePayload::player);
+    require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/get_watch") == YouTubePayload::player);
+    require(youtube_payload("www.youtube.com", "GET", "/playlist?list=test") == YouTubePayload::document);
+    require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/search") == YouTubePayload::none);
+    require(youtube_payload("www.youtube.com.example", "POST", "/youtubei/v1/player") == YouTubePayload::none);
+    require(youtube_payload("r1.googlevideo.com", "GET", "/videoplayback") == YouTubePayload::none);
+    const std::string metadata = R"({"adPlacements":[{"description":"an ad"}],"playabilityStatus":{"status":"OK"},"streamingData":{"url":"https://video.example/keep","value":12345678901234567890},"videoDetails":{"title":"a \"quoted\" title","adSlots":[1]},"playerAds":[{}],"adSlots":[]})";
+    const std::string wanted = R"({"playabilityStatus":{"status":"OK"},"streamingData":{"url":"https://video.example/keep","value":12345678901234567890},"videoDetails":{"title":"a \"quoted\" title","adSlots":[1]}})";
+    auto player = metadata;
+    require(prune_youtube_ads(player, YouTubePayload::player) && player == wanted);
+    auto page = "<html><script nonce=\"original\">var ytInitialPlayerResponse = " + metadata + ";</script></html>";
+    require(prune_youtube_ads(page, YouTubePayload::document));
+    require(page == "<html><script nonce=\"original\">var ytInitialPlayerResponse = " + wanted + ";</script></html>");
+    auto incomplete = metadata.substr(0, metadata.size() - 1);
+    require(!prune_youtube_ads(incomplete, YouTubePayload::player) && incomplete == metadata.substr(0, metadata.size() - 1));
+    std::string unrelated = R"({"adPlacements":[],"test":true})";
+    require(!prune_youtube_ads(unrelated, YouTubePayload::player));
+    auto watch = "{\"playerResponse\":" + metadata + ",\"nextResponse\":{\"adSlots\":[1]}}";
+    require(prune_youtube_ads(watch, YouTubePayload::player));
+    require(watch == "{\"playerResponse\":" + wanted + ",\"nextResponse\":{\"adSlots\":[1]}}");
+    const std::string navigation = "{\"endpoint\":{\"watchEndpoint\":{\"unserializedPrefetchData\":{\"playerResponse\":";
+    auto prefetched = ")]}'\n" + navigation + metadata + ",\"continuation\":\"retain\"}}}}";
+    require(prune_youtube_ads(prefetched, YouTubePayload::player));
+    require(prefetched == ")]}'\n" + navigation + wanted + ",\"continuation\":\"retain\"}}}}");
+    auto batch = "[{\"response\":{\"playerResponse\":" + metadata + "}},{" + std::string("\"adSlots\":[1]}]");
+    require(prune_youtube_ads(batch, YouTubePayload::player));
+    require(batch == "[{\"response\":{\"playerResponse\":" + wanted + "}},{\"adSlots\":[1]}]");
+    auto truncated = "[" + metadata;
+    require(!prune_youtube_ads(truncated, YouTubePayload::player) && truncated == "[" + metadata);
+
+    const std::string header = "CONNECT Googleads.g.Doubleclick.Net:443 HTTP/1.1\r\nHost: googleads.g.doubleclick.net:443\r\n\r\n";
+    require(parse_connect_request(std::string_view(header).substr(0, header.size() - 1)).status ==
+            ConnectParseStatus::incomplete);
+    const auto connect = parse_connect_request(header + "TLS bytes");
+    require(connect.status == ConnectParseStatus::ready && connect.port == 443 &&
+            connect.host == "googleads.g.doubleclick.net" && connect.headerBytes == header.size());
+    require(policy.connect_action(connect.host) == ConnectAction::block);
+    require(parse_connect_request("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n\r\n").host == "2001:db8::1");
+    require(parse_connect_request("CONNECT a.example:65536 HTTP/1.1\r\n\r\n").status == ConnectParseStatus::invalid);
+    require(parse_connect_request("CONNECT a@b.example:443 HTTP/1.1\r\n\r\n").status == ConnectParseStatus::invalid);
+    require(parse_connect_request("CONNECT a.example:443 HTTP/1.1\r\nContent-Length: 1\r\n\r\n").status == ConnectParseStatus::invalid);
+    require(parse_connect_request("CONNECT a.example:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").status == ConnectParseStatus::invalid);
+    require(parse_connect_request(std::string(16384, 'x')).status == ConnectParseStatus::invalid);
+    require(parse_connect_request("GET http://a.example/ HTTP/1.1\r\n\r\n").status == ConnectParseStatus::otherMethod);
+
+    const WindowsProxy previous{PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT, L"disabled:3128", L"<local>", L""};
+    const auto installed = with_guard_pac(previous, L"http://127.0.0.1:32123/fw3guard.pac");
+    require(installed.has_auto_config() && !installed.has_auto_detection());
+    require(restore_guard_pac(installed, installed, previous) == previous);
+    auto refreshed = installed;
+    refreshed.autoConfigUrl += L"?v=12345";
+    require(restore_guard_pac(refreshed, installed, previous) == previous);
+    refreshed.autoConfigUrl += L"&other=yes";
+    require(!restore_guard_pac(refreshed, installed, previous));
+    auto externallyChanged = installed;
+    externallyChanged.autoConfigUrl = L"https://configured.example/proxy.pac";
+    require(!restore_guard_pac(externallyChanged, installed, previous));
+    externallyChanged = installed;
+    externallyChanged.proxyServer = L"newproxy:3128";
+    externallyChanged.flags |= PROXY_TYPE_PROXY;
+    const auto restored = restore_guard_pac(externallyChanged, installed, previous);
+    require(restored && restored->has_manual_proxy() && !restored->has_auto_config() &&
+            restored->autoConfigUrl.empty() && restored->proxyServer == L"newproxy:3128");
+}

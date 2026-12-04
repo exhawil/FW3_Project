@@ -163,7 +163,11 @@ bool is_pdf(const std::filesystem::path& path) {
     return _wcsicmp(path.extension().c_str(), L".pdf") == 0;
 }
 
-std::shared_ptr<const PdfDocument> open_pdf(const std::filesystem::path& path) {
+PdfPasswordError::PdfPasswordError(bool supplied)
+    : std::runtime_error(supplied ? "Incorrect PDF password."
+                                 : "This PDF requires a password. For info, use --password-stdin.") {}
+
+std::shared_ptr<const PdfDocument> open_pdf(const std::filesystem::path& path, const char* password) {
     auto result = std::make_shared<PdfDocument>();
     result->file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -176,9 +180,9 @@ std::shared_ptr<const PdfDocument> open_pdf(const std::filesystem::path& path) {
     if (!result->bytes) throw std::runtime_error("Could not read the PDF file.");
     auto& engine = pdfium();
     const std::lock_guard lock(engine.mutex);
-    result->document = engine.loadDocument(result->bytes, static_cast<size_t>(size.QuadPart), nullptr);
+    result->document = engine.loadDocument(result->bytes, static_cast<size_t>(size.QuadPart), password);
     if (!result->document) {
-        if (engine.lastError() == FPDF_ERR_PASSWORD) throw std::runtime_error("This PDF requires a password.");
+        if (engine.lastError() == FPDF_ERR_PASSWORD) throw PdfPasswordError(password != nullptr);
         throw std::runtime_error("The PDF engine could not open this file.");
     }
     const auto pages = engine.countPages(result->document);

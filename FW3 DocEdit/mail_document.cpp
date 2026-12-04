@@ -7,6 +7,7 @@
 #include "Fw3MailImage.hpp"
 #include "Fw3MailRecipients.hpp"
 #include "Fw3ColorPicker.hpp"
+#include "Fw3Data.hpp"
 #include "Fw3Save.hpp"
 #include <commdlg.h>
 #include <imm.h>
@@ -25,6 +26,7 @@
 #include <charconv>
 #include <cmath>
 #include <cwctype>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,10 +38,12 @@ namespace {
 namespace ui = fw3::ui;
 namespace wire = fw3::maildoc;
 constexpr auto className = L"FW3DocEditMailDocument";
-constexpr auto windowTitle = L"메일 — FW3 Document Edit";
+constexpr auto windowTitle = L"메일 작성";
 constexpr UINT finished = WM_APP + 41;
 constexpr UINT fontWheel = WM_APP + 42;
 constexpr UINT confirmPendingSend = WM_APP + 43;
+constexpr UINT suggestionsReady = WM_APP + 44;
+constexpr UINT fitComposeBody = WM_APP + 45;
 constexpr UINT_PTR suggestionTimer = 51;
 constexpr UINT_PTR draftTimer = 52;
 constexpr UINT draftInterval = 3*60*1000;
@@ -55,7 +59,7 @@ enum Command { saveDraft = 301, sendMail, attach, removeFile, extract, format, b
     openAttachment, clearTextFormat, restoreInlineImage, pastePlainText, mailSignature, insertSignature, editSignature,
     findBody, replaceBody, searchBody, composeSettings, rememberComposeFormat, resetComposeFormat, tableBorder,
     checkSpelling, chooseSender, pasteTableData, toggleOriginalQuote, recoverDraft, editImageDescription, spellingOptions,
-    rememberReplyFormat, resetReplyFormat };
+    rememberReplyFormat, resetReplyFormat, composeStatus };
 HACCEL create_compose_accelerators() {
     ACCEL keys[]{{FVIRTKEY|FCONTROL,'S',saveDraft},{FVIRTKEY|FCONTROL,VK_RETURN,sendMail}};
     return CreateAcceleratorTableW(keys,static_cast<int>(std::size(keys)));
@@ -1623,11 +1627,11 @@ std::wstring write_rich_body(HWND edit,std::span<const BodyImage> images,std::sp
     return std::wstring(richOpen) + html + std::wstring(richClose);
 }
 
-std::string command(const fs::path& cli, const fs::path& store, std::initializer_list<std::wstring> arguments,
+std::string command(const fs::path& cli, const fs::path& store, std::span<const std::wstring> arguments,
                     size_t limit, std::string_view input = {}) {
     std::vector<std::wstring> args;
     if (!store.empty()) { args.push_back(L"--store"); args.push_back(store.native()); }
-    args.insert(args.end(), arguments);
+    args.insert(args.end(),arguments.begin(),arguments.end());
     std::string out, errors;
     if (run_command(cli, args, [&](std::string_view chunk) {
             if (chunk.size() > limit - out.size()) throw Error(L"메일 문서가 크기 제한을 초과합니다.");
@@ -1635,6 +1639,11 @@ std::string command(const fs::path& cli, const fs::path& store, std::initializer
         }, errors, input))
         throw Error(errors.empty() ? L"MailClient가 메일 문서를 처리하지 못했습니다." : from_utf8(errors));
     return out;
+}
+
+std::string command(const fs::path& cli,const fs::path& store,std::initializer_list<std::wstring> arguments,
+                    size_t limit,std::string_view input = {}) {
+    return command(cli,store,std::span(arguments.begin(),arguments.size()),limit,input);
 }
 
 struct SenderAccounts {
@@ -1654,6 +1663,24 @@ SenderAccounts sender_accounts(const fs::path& cli) {
         start = end+1;
     }
     return result;
+}
+
+enum class DeliveryState { draft, pending, acknowledged, sent, unknown };
+
+DeliveryState read_delivery_state(const fs::path& cli,const fs::path& store,const std::wstring& id) {
+    try {
+        const auto json = command(cli,store,{L"send-status",id},8192);
+        constexpr std::string_view prefix = "{\"status\":\"";
+        if (!json.starts_with(prefix)) return DeliveryState::unknown;
+        const auto name = std::string_view(json).substr(prefix.size());
+        const auto state = name.substr(0,name.find('"'));
+        if (state == "draft") return DeliveryState::draft;
+        if (state == "pending") return DeliveryState::pending;
+        if (state == "acknowledged") return DeliveryState::acknowledged;
+        if (state == "sent") return DeliveryState::sent;
+    } catch (const Error&) {}
+    catch (const std::exception&) {}
+    return DeliveryState::unknown;
 }
 
 std::wstring attachment_name(const wire::Attachment& part) {
@@ -1768,10 +1795,19 @@ fs::path image_cli() {
 }
 
 fw3::mailimage::Bitmap decode_image(const fs::path& cli,const fs::path& path,int bounds) {
-    if (cli.empty()) throw Error(L"본문에 그림을 표시하려면 FW3 ImageView를 설치하세요.");
-    const auto dim = std::to_wstring(bounds);
-    auto bitmap = fw3::mailimage::decode(command(cli,{}, {L"preview",path.native(),dim,dim},
-        sizeof(fw3::preview_wire::ImageHeader) + size_t(bounds) * bounds * 4));
+    if (bounds <= 0) throw Error(L"그림 미리 보기를 만들 수 없습니다.");
+    fw3::mailimage::Bitmap bitmap;
+    if (cli.empty()) {
+        const auto initialized = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
+            throw Error(L"Windows 그림 디코더를 초기화할 수 없습니다.");
+        struct Com { HRESULT status; ~Com() { if (SUCCEEDED(status)) CoUninitialize(); } } com{initialized};
+        bitmap = fw3::mailimage::decode_file(path.c_str(),static_cast<unsigned>(bounds));
+    } else {
+        const auto dim = std::to_wstring(bounds);
+        bitmap = fw3::mailimage::decode(command(cli,{}, {L"preview",path.native(),dim,dim},
+            sizeof(fw3::preview_wire::ImageHeader) + size_t(bounds) * bounds * 4));
+    }
     if (!bitmap.width) throw Error(L"그림 미리 보기를 만들 수 없습니다.");
     return bitmap;
 }
@@ -1798,7 +1834,6 @@ std::vector<BodyImage> load_body_images(const fs::path& cli,const fs::path& stor
     std::erase_if(referenced,[](const auto& item) { return !item.second; });
     if (referenced.empty()) return {};
     const auto decoder = image_cli();
-    if (decoder.empty()) return {};
     GUID guid{};
     wchar_t name[40]{};
     if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,name,40)) return {};
@@ -1869,7 +1904,10 @@ HWND control(HWND parent, const wchar_t* kind, const wchar_t* name, DWORD flags,
 }
 
 struct Signature { std::wstring body; bool newMail{}, replies{}; };
-constexpr auto signatureSettings = L"FW3 Document Edit";
+constexpr auto mailSettings = L"FW3 MailClient";
+constexpr auto colorSettings = L"FW3 MailClient\\MailColors";
+constexpr auto toolbarSettings = L"FW3 MailClient\\MailToolbar";
+constexpr auto formattingSettings = L"FW3 MailClient\\MailFormattingToolbar";
 constexpr size_t signatureLimit = 4096;
 
 struct ComposeFormat {
@@ -1897,15 +1935,37 @@ struct ComposeFormat {
         return format;
     }
 };
-constexpr auto composeSettingsKey = L"FW3 Document Edit";
 constexpr auto composeFormatKey = L"MailComposeFormat";
 constexpr auto newComposeFormatKey = L"MailNewComposeFormat";
 constexpr auto replyComposeFormatKey = L"MailReplyComposeFormat";
 constexpr auto composeSpellingKey = L"MailCheckSpellingBeforeSend";
 
+void migrate_mail_settings() {
+    const auto copy = [](const wchar_t* oldGroup,const wchar_t* group,std::initializer_list<const wchar_t*> names) {
+        const auto source = fw3::data::directory(oldGroup);
+        const auto target = fw3::data::directory(group);
+        if (source.empty() || target.empty()) return;
+        std::error_code error;
+        if (!fs::is_directory(source,error)) return;
+        for (const auto name : names) {
+            const auto file = std::wstring(name) + L".bin";
+            const auto from = source / file;
+            const auto to = target / file;
+            if (fs::exists(to,error) || !fs::is_regular_file(from,error)) continue;
+            fs::create_directories(target,error);
+            if (!error) CopyFileW(from.c_str(),to.c_str(),TRUE);
+        }
+    };
+    copy(L"FW3 Document Edit",mailSettings,
+         {L"MailSignature",composeFormatKey,newComposeFormatKey,replyComposeFormatKey,composeSpellingKey});
+    copy(L"FW3 Document Edit\\MailColors",colorSettings,{L"Text",L"Highlight",L"Recent"});
+    copy(L"FW3 Document Edit\\MailToolbar",toolbarSettings,{L"ToolbarLayout"});
+    copy(L"FW3 Document Edit\\MailFormattingToolbar",formattingSettings,{L"ToolbarLayout"});
+}
+
 bool check_spelling_before_send() {
     DWORD enabled{};
-    return ui::read_setting_data(composeSettingsKey,composeSpellingKey,&enabled,sizeof(enabled)) && enabled == 1;
+    return ui::read_setting_data(mailSettings,composeSpellingKey,&enabled,sizeof(enabled)) && enabled == 1;
 }
 
 std::optional<bool> choose_spelling_options(HWND owner,ui::Theme theme) {
@@ -1977,20 +2037,20 @@ std::optional<bool> choose_spelling_options(HWND owner,ui::Theme theme) {
 
 ComposeFormat read_compose_format(bool reply = false) {
     ComposeFormat value;
-    if (ui::read_setting_data(composeSettingsKey,reply ? replyComposeFormatKey : newComposeFormatKey,&value,sizeof(value)))
+    if (ui::read_setting_data(mailSettings,reply ? replyComposeFormatKey : newComposeFormatKey,&value,sizeof(value)))
         return value;
-    if (!ui::read_setting_data(composeSettingsKey,composeFormatKey,&value,sizeof(value))) return {};
+    if (!ui::read_setting_data(mailSettings,composeFormatKey,&value,sizeof(value))) return {};
     return value;
 }
 
 bool write_compose_format(bool reply,const ComposeFormat& value) {
-    return ui::write_setting_data(composeSettingsKey,reply ? replyComposeFormatKey : newComposeFormatKey,
+    return ui::write_setting_data(mailSettings,reply ? replyComposeFormatKey : newComposeFormatKey,
         &value,sizeof(value));
 }
 
 Signature read_signature() {
     std::array<wchar_t,signatureLimit+4> saved{};
-    if (!ui::read_setting_text(signatureSettings,L"MailSignature",saved.data(),sizeof(saved)) ||
+    if (!ui::read_setting_text(mailSettings,L"MailSignature",saved.data(),sizeof(saved)) ||
         saved[2] != L'\n') return {};
     return {std::wstring(saved.data()+3),saved[0] == L'1',saved[1] == L'1'};
 }
@@ -2627,7 +2687,6 @@ struct TextColorDialog {
     COLORREF value;
     std::array<std::uint32_t,7> recent{};
 };
-constexpr auto colorSettings = L"FW3 Document Edit\\MailColors";
 constexpr int automaticColorButton = 503;
 
 DWORD color_argb(COLORREF color) {
@@ -2946,7 +3005,7 @@ struct Editor {
         HICON icon{};
         size_t part{};
     };
-    fs::path cli, store;
+    fs::path cli, store, sourceStore;
     std::wstring id = L"0", mode = L"new";
     wire::Document document;
     HWND window{}, sendButton{}, attachButton{}, removeButton{}, extractButton{}, formatBox{}, addressButton{}, imageButton{};
@@ -2974,7 +3033,7 @@ struct Editor {
     HWND spellingField{};
     HWND outdentButton{}, indentButton{}, spacingButton{};
     HWND cellBackgroundButton{}, cellPaddingButton{}, tableBorderButton{};
-    RECT formattingBand{};
+    RECT formattingBand{}, statusBand{};
     bool syncingSize{}, sizeEdited{}, tableToolsVisible{}, rulePresent{};
     enum class TableEdge { column, row };
     struct WidthTarget { LONG row; unsigned column; bool balance; };
@@ -2990,6 +3049,7 @@ struct Editor {
     int wheelRemainder{};
     HWND suggestions{};
     std::array<HWND,4> labels{}, fields{};
+    int headingWidth{82};
     ui::Context core, paper;
     ui::ToolbarLayout toolbar, formatting;
     bool loading{}, dirty{}, html{}, bodyChanged{}, plainEdited{}, htmlEdited{};
@@ -2998,8 +3058,21 @@ struct Editor {
     HWND suggestionEdit{};
     int pressedSuggestion{-1};
     RecipientToken suggestionToken{};
+    std::wstring suggestionValue;
+    DWORD suggestionCaret{};
     std::vector<fw3::contacts::Contact> matches;
-    std::optional<std::vector<fw3::contacts::Contact>> contactCache;
+    struct SuggestionRequest {
+        HWND edit{};
+        RecipientToken token{};
+        size_t sequence{};
+        DWORD caret{};
+        std::wstring value;
+        std::vector<fw3::contacts::Contact> excluded;
+    };
+    std::optional<SuggestionRequest> queuedSuggestions;
+    std::pair<SuggestionRequest,std::vector<fw3::contacts::Contact>> receivedSuggestions;
+    size_t suggestionSequence{};
+    std::jthread suggestionWorker;
     std::vector<AttachmentTile> tiles;
     std::map<std::wstring,std::shared_ptr<std::remove_pointer_t<HICON>>,std::less<>> fileIcons;
     std::wstring completedId, failure;
@@ -3039,11 +3112,15 @@ struct Editor {
     bool sending{}, sent{}, opening{}, preparingBody{}, sourceChanged{}, closingAfterSave{};
     bool autoSaving{}, editedWhileSaving{}, closeRequested{};
     bool manualDraftSave{}, draftSaveRequested{}, draftConflict{}, sendRequested{};
-    size_t savingAttachmentCount{};
+    DeliveryState deliveryState{DeliveryState::draft}, receivedDeliveryState{DeliveryState::draft};
+    std::vector<std::optional<size_t>> savingAttachmentOrder;
+    std::vector<std::wstring> savingAttachmentNames;
+    std::vector<bool> removedWhileSaving;
     std::string preparedText;
     std::jthread worker;
 
     void mark_dirty(bool changedBody = false) {
+        if (deliveryState != DeliveryState::draft) return;
         if (window && !dirty) {
             SetTimer(window,draftTimer,draftInterval,nullptr);
             if (status) {
@@ -3059,11 +3136,31 @@ struct Editor {
 
     void hide_suggestions() {
         KillTimer(window,suggestionTimer);
+        ++suggestionSequence;
+        if (suggestionWorker.joinable()) suggestionWorker.request_stop();
+        queuedSuggestions.reset();
         pressedSuggestion = -1;
         if (suggestions && GetCapture() == suggestions) ReleaseCapture();
         ShowWindow(suggestions,SW_HIDE);
         suggestionEdit = nullptr;
+        suggestionValue.clear();
         matches.clear();
+    }
+    void start_suggestion_lookup() {
+        if (suggestionWorker.joinable() || !queuedSuggestions) return;
+        auto request = std::move(*queuedSuggestions);
+        queuedSuggestions.reset();
+        suggestionWorker = std::jthread([this,request=std::move(request)](std::stop_token stop) mutable {
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+            std::vector<fw3::contacts::Contact> result;
+            try {
+                const auto prefix = std::wstring_view(request.value).substr(request.token.first,
+                    request.caret - request.token.first);
+                result = fw3::contacts::suggest(prefix,8,request.excluded,stop);
+            } catch (const std::exception&) {}
+            receivedSuggestions = {std::move(request),std::move(result)};
+            PostMessageW(window,suggestionsReady,0,0);
+        });
     }
     void suggest_addresses() {
         hide_suggestions();
@@ -3077,22 +3174,38 @@ struct Editor {
         if (last <= token.first) return;
         const auto prefix = std::wstring_view(value).substr(token.first,last - token.first);
         if (prefix.find_first_of(L"<>\"") != prefix.npos) return;
-        try {
-            if (!contactCache) contactCache = fw3::contacts::read();
-            std::vector<fw3::contacts::Contact> existing;
-            for (size_t i = 0; i < 3; ++i) {
-                const auto list = i == recipientField ? value.substr(0,token.first)+value.substr(token.last) :
-                    text(fields[i]);
-                auto contacts = fw3::contacts::parse(list);
-                existing.insert(existing.end(),std::make_move_iterator(contacts.begin()),
-                    std::make_move_iterator(contacts.end()));
-            }
-            matches = fw3::contacts::suggest(*contactCache,prefix,8,existing);
+        SuggestionRequest request{edit,token,suggestionSequence,last,value};
+        for (size_t i = 0; i < 3; ++i) {
+            const auto list = i == recipientField ? value.substr(0,token.first)+value.substr(token.last) : text(fields[i]);
+            auto existing = fw3::contacts::parse(list);
+            request.excluded.insert(request.excluded.end(),std::make_move_iterator(existing.begin()),
+                std::make_move_iterator(existing.end()));
         }
-        catch (const std::exception&) { return; }
-        if (matches.empty()) return;
+        queuedSuggestions = std::move(request);
+        start_suggestion_lookup();
+    }
+    void finish_suggestion_lookup() {
+        if (!suggestionWorker.joinable()) return;
+        suggestionWorker.join();
+        auto [request,results] = std::move(receivedSuggestions);
+        const auto edit = request.edit;
+        if (request.sequence == suggestionSequence) {
+            DWORD first{},last{};
+            if (GetFocus() == edit && !worker.joinable() && !results.empty() && text(edit) == request.value) {
+                SendMessageW(edit,EM_GETSEL,reinterpret_cast<WPARAM>(&first),reinterpret_cast<LPARAM>(&last));
+                if (first == last && last == request.caret)
+                    show_suggestions(edit,request.token,request.caret,std::move(request.value),std::move(results));
+            }
+        }
+        start_suggestion_lookup();
+    }
+    void show_suggestions(HWND edit,RecipientToken token,DWORD caretIndex,std::wstring value,
+                          std::vector<fw3::contacts::Contact> results) {
         suggestionEdit = edit;
         suggestionToken = token;
+        suggestionCaret = caretIndex;
+        suggestionValue = std::move(value);
+        matches = std::move(results);
         SendMessageW(suggestions,LB_RESETCONTENT,0,0);
         int width = paper.px(148);
         const auto dc = GetDC(edit);
@@ -3141,6 +3254,12 @@ struct Editor {
         const auto index = SendMessageW(suggestions,LB_GETCURSEL,0,0);
         if (!suggestionEdit || index < 0 || static_cast<size_t>(index) >= matches.size()) return;
         const auto edit = suggestionEdit;
+        DWORD first{},last{};
+        SendMessageW(edit,EM_GETSEL,reinterpret_cast<WPARAM>(&first),reinterpret_cast<LPARAM>(&last));
+        if (first != last || last != suggestionCaret || text(edit) != suggestionValue) {
+            hide_suggestions();
+            return;
+        }
         auto token = suggestionToken;
         auto address = fw3::contacts::mailbox(matches[index]);
         hide_suggestions();
@@ -3892,25 +4011,27 @@ struct Editor {
         layout();
     }
     void update() {
-        const auto index = SendMessageW(attachments, LB_GETCURSEL, 0, 0);
+        const auto index = static_cast<int>(SendMessageW(attachments,LB_GETCURSEL,0,0));
         const bool selected = index >= 0 && static_cast<size_t>(index) < tiles.size();
-        const bool editable = !worker.joinable();
+        const bool review = deliveryState != DeliveryState::draft;
+        const bool editable = !worker.joinable() && !review;
         update_edit_buttons();
-        ui::set_tool_button_enabled(sendButton,(editable || autoSaving) && !sendRequested);
+        ui::set_tool_button_enabled(sendButton,(editable || autoSaving || review) && !sendRequested);
         ui::set_tool_button_enabled(senderButton, editable);
+        ui::set_tool_button_enabled(addressButton,!review);
         ui::set_tool_button_enabled(attachButton,can_attach_files());
         ui::set_tool_button_enabled(imageButton,editable);
         ui::set_tool_button_enabled(signatureButton,editable);
         ui::set_tool_button_enabled(composeSettingsButton,editable);
-        ui::set_tool_button_enabled(removeButton, editable && selected);
-        ui::set_tool_button_enabled(extractButton, selected);
+        ui::set_tool_button_enabled(removeButton,can_attach_files() && selected);
+        ui::set_tool_button_enabled(extractButton,can_use_attachment(index));
         for (auto field : fields) SendMessageW(field, EM_SETREADONLY, !editable && !autoSaving, 0);
         SendMessageW(bodyEdit, EM_SETREADONLY, !editable && !autoSaving, 0);
-        EnableWindow(formatBox, !worker.joinable());
+        EnableWindow(formatBox,editable);
     }
     void update_history_buttons() {
         const auto target = focusedTextEdit ? focusedTextEdit : bodyEdit;
-        const bool editable = !worker.joinable() || autoSaving;
+        const bool editable = deliveryState == DeliveryState::draft && (!worker.joinable() || autoSaving);
         ui::set_tool_button_enabled(undoButton,editable && SendMessageW(target,EM_CANUNDO,0,0));
         ui::set_tool_button_enabled(redoButton,editable && SendMessageW(target,EM_CANREDO,0,0));
     }
@@ -3922,7 +4043,7 @@ struct Editor {
         update_history_buttons();
     }
     void update_edit_buttons() {
-        const bool editable = !worker.joinable();
+        const bool editable = !worker.joinable() && deliveryState == DeliveryState::draft;
         if (!editable || html) cancel_format_copy();
         update_history_buttons();
         CHARFORMAT2W selection{sizeof(selection)};
@@ -5430,18 +5551,64 @@ struct Editor {
         mark_dirty(true);
         update_edit_buttons();
     }
+    static constexpr int composePadding = ui::space::md, fieldPitch = 30, statusHeight = 31;
+    static constexpr int bodyGap = 3, bodyMargin = 5, minimumBodyHeight = 96, quoteHeader = 24;
+
+    int attachment_room(int width) const {
+        return std::max(1,core.px(width-2*composePadding-headingWidth-ui::space::xs));
+    }
+
+    int attachment_height(int room,int tileWidth) const {
+        const bool scrolling = tiles.size() > static_cast<size_t>(room/tileWidth);
+        return ui::mailAttachmentTileHeight +
+            (scrolling ? core.dip(GetSystemMetricsForDpi(SM_CYHSCROLL,core.dpi())) : 0);
+    }
+
+    int minimum_window_height(int proposedWidth) const {
+        RECT frame{};
+        AdjustWindowRectExForDpi(&frame,static_cast<DWORD>(GetWindowLongPtrW(window,GWL_STYLE)),FALSE,
+            static_cast<DWORD>(GetWindowLongPtrW(window,GWL_EXSTYLE)),core.dpi());
+        const int width = core.dip(std::max(1,proposedWidth-static_cast<int>(frame.right-frame.left)));
+        const int formattingWidth = core.px(width-composePadding)-core.px(composePadding);
+        const int toolbarWidth = core.px(width-composePadding-ui::metrics::toolbarButton-ui::space::xs)-core.px(composePadding);
+        const auto toolRows = toolbar.rows_for_width(toolbarWidth,toolbarWidth) +
+            formatting.rows_for_width(formattingWidth,formattingWidth);
+        const auto room = attachment_room(width);
+        const int attach = tiles.empty() ? 0 : attachment_height(room,std::min(room,core.px(ui::mailAttachmentTileWidth))) + bodyMargin;
+        const int quoteSpace = quote && !html ? quoteHeader + bodyMargin : 0;
+        const int clientHeight = core.px(composePadding + static_cast<int>(toolRows)*ui::metrics::toolbarRow +
+            static_cast<int>(fields.size())*fieldPitch + attach + bodyGap + minimumBodyHeight + quoteSpace + bodyMargin + statusHeight);
+        const int required = std::max(core.px(470),clientHeight+static_cast<int>(frame.bottom-frame.top)+1);
+        MONITORINFO monitor{sizeof(monitor)};
+        return GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor)
+            ? std::min(required,static_cast<int>(monitor.rcWork.bottom-monitor.rcWork.top)) : required;
+    }
+
+    void give_body_room() const {
+        if (IsIconic(window) || IsZoomed(window)) return;
+        RECT bounds{};
+        if (!GetWindowRect(window,&bounds)) return;
+        const int width = bounds.right-bounds.left;
+        const int height = minimum_window_height(width);
+        if (height <= bounds.bottom-bounds.top) return;
+        MONITORINFO monitor{sizeof(monitor)};
+        const int top = GetMonitorInfoW(MonitorFromRect(&bounds,MONITOR_DEFAULTTONEAREST),&monitor)
+            ? std::clamp(bounds.top,monitor.rcWork.top,std::max(monitor.rcWork.top,monitor.rcWork.bottom-height)) : bounds.top;
+        SetWindowPos(window,nullptr,bounds.left,top,width,height,SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     void layout() {
         if (!status) return;
         RECT area{};
         GetClientRect(window, &area);
-        const int width = core.dip(area.right), height = core.dip(area.bottom);
-        constexpr int pad = ui::space::md, row = ui::metrics::toolbarRow, button = ui::metrics::toolbarButton;
+        const int width = core.dip(area.right);
+        constexpr int pad = composePadding, row = ui::metrics::toolbarRow, button = ui::metrics::toolbarButton;
         const int y = (row - button) / 2;
         const int movableRight = width-pad-button-ui::space::xs;
         ui::place(composeSettingsButton,core.rect(width-pad-button,y,width-pad,y+button));
         toolbar.place(core.rect(pad, y, movableRight, y+button),
             {{{formatBox,136,{0,1,0,0}}},
-             {{sendButton,76},{senderButton,document.from.empty() ? 104 : 215}},
+             {{sendButton,deliveryState == DeliveryState::draft ? 76 : 104},{senderButton,document.from.empty() ? 104 : 215}},
              {{undoButton,button},{redoButton,button}},
              {{attachButton,74},{removeButton,button},{extractButton,button}},
              {{addressButton,76},{signatureButton,73}},
@@ -5449,26 +5616,27 @@ struct Editor {
              core.px(pad), core.px(movableRight));
         toolbarHeight = static_cast<int>(toolbar.rows()) * row;
         int top = toolbarHeight + pad;
+        constexpr int fieldHeight = 25;
+        const int labelRight = pad + headingWidth;
+        const int fieldLeft = labelRight + ui::space::xs;
+        std::array<ui::WindowPlacement,2 * std::tuple_size_v<decltype(fields)> + 2> headings{};
+        auto* nextHeading = headings.data();
         for (size_t i = 0; i < fields.size(); ++i) {
             if (i == 3) {
-                const int available = std::max(1,core.px(width-pad-96));
+                const int available = attachment_room(width);
                 const int tileWidth = std::min(core.px(ui::mailAttachmentTileWidth),available);
-                const bool scrolling = tiles.size() > static_cast<size_t>(available / tileWidth);
-                const int attachmentHeight = ui::mailAttachmentTileHeight +
-                    (scrolling ? core.dip(GetSystemMetricsForDpi(SM_CYHSCROLL,core.dpi())) : 0);
+                const int attachmentHeight = attachment_height(available,tileWidth);
                 SendMessageW(attachments,LB_SETCOLUMNWIDTH,tileWidth,0);
-                ShowWindow(attachmentLabel,tiles.empty() ? SW_HIDE : SW_SHOWNA);
-                ShowWindow(attachments,tiles.empty() ? SW_HIDE : SW_SHOWNA);
-                if (!tiles.empty()) {
-                    ui::place(attachmentLabel,core.rect(pad,top+10,94,top+34));
-                    ui::place(attachments,core.rect(96,top,width-pad,top+attachmentHeight));
-                    top += attachmentHeight + 5;
-                }
+                const int show = tiles.empty() ? -1 : 1;
+                *nextHeading++ = {attachmentLabel,core.rect(pad,top,labelRight,top+ui::mailAttachmentTileHeight),show};
+                *nextHeading++ = {attachments,core.rect(fieldLeft,top,width-pad,top+attachmentHeight),show};
+                if (show > 0) top += attachmentHeight + bodyMargin;
             }
-            ui::place(labels[i],core.rect(pad,top,94,top+25));
-            ui::place(fields[i],core.rect(96,top,width-pad,top+25));
-            top += 30;
+            *nextHeading++ = {labels[i],core.rect(pad,top,labelRight,top+fieldHeight)};
+            *nextHeading++ = {fields[i],core.rect(fieldLeft,top,width-pad,top+fieldHeight)};
+            top += fieldPitch;
         }
+        ui::place_windows(headings);
         const int toolsTop = top;
         formatting.place(core.rect(pad,top+y,width-pad,top+y+button),
             {{{sizeButton,button},{fontSize,34,{2,3,2,1}},{spinSize,17,{0,2,0,0}},
@@ -5487,19 +5655,28 @@ struct Editor {
             core.px(pad),core.px(width-pad));
         top += static_cast<int>(formatting.rows())*row;
         formattingBand = core.rect(pad,toolsTop,width-pad,top);
-        const int bottom = height - 31;
-        const bool hasQuote = quote && !html;
-        constexpr int quoteHeader = 24;
-        const int quoteHeight = hasQuote && quoteExpanded ? std::clamp((bottom-top)/3,0,200) : 0;
-        const int quoteTop = std::max(top+4,bottom-5-(hasQuote ? quoteHeader+quoteHeight : 0));
-        ShowWindow(quoteLabel,hasQuote ? SW_SHOWNA : SW_HIDE);
-        ShowWindow(quoteEdit,hasQuote && quoteHeight ? SW_SHOWNA : SW_HIDE);
-        if (hasQuote) {
-            ui::place(quoteLabel,core.rect(pad,quoteTop,width-pad,quoteTop+quoteHeader));
-            ui::place(quoteEdit,core.rect(pad,quoteTop+quoteHeader,width-pad,quoteTop+quoteHeader+quoteHeight));
-        }
-        ui::place(bodyEdit,core.rect(pad,top+3,width-pad,std::max(top+4,quoteTop-(hasQuote ? 5 : 0))));
-        ui::place(status,core.rect(pad,bottom+4,width-pad,height-3));
+        statusBand = {0,std::max(0L,area.bottom-core.px(statusHeight)),area.right,area.bottom};
+        const int bottom = core.dip(statusBand.top);
+        const int bodyTop = std::min(top+bodyGap,bottom);
+        const int bodyLimit = std::max(bodyTop,bottom-bodyMargin);
+        const int availableHeight = bodyLimit-bodyTop;
+        const int spareForQuote = availableHeight - minimumBodyHeight - bodyMargin;
+        const bool hasQuote = quote && !html && spareForQuote >= quoteHeader;
+        const int quoteHeight = hasQuote && quoteExpanded ?
+            std::min({availableHeight/3,200,spareForQuote-quoteHeader}) : 0;
+        const int quoteTop = bodyLimit-(hasQuote ? quoteHeader+quoteHeight : 0);
+        const int quoteBottom = quoteTop+(hasQuote ? quoteHeader : 0);
+        const auto inset = core.px(pad);
+        // Resize the adjacent child windows together without copying their old window pixels.
+        ui::place_windows(std::array{
+            ui::WindowPlacement{bodyEdit,core.rect(pad,bodyTop,width-pad,quoteTop-(hasQuote ? bodyMargin : 0))},
+            ui::WindowPlacement{quoteLabel,core.rect(pad,quoteTop,width-pad,quoteBottom),hasQuote ? 1 : -1},
+            ui::WindowPlacement{quoteEdit,core.rect(pad,quoteBottom,width-pad,quoteBottom+quoteHeight),
+                hasQuote && quoteHeight ? 1 : -1},
+            ui::WindowPlacement{status,{inset,statusBand.top+core.px(1),area.right-inset,statusBand.bottom}}
+        });
+        if ((availableHeight < minimumBodyHeight || (quote && !html && !hasQuote)) && !IsIconic(window) && !IsZoomed(window))
+            PostMessageW(window,fitComposeBody,0,0);
         InvalidateRect(window,nullptr,FALSE);
     }
     void update_quote_button() {
@@ -5521,7 +5698,23 @@ struct Editor {
         for (const auto item : {attachments,formatBox,status,suggestions,fontSize}) core.set_font(item);
         SendMessageW(suggestions,LB_SETITEMHEIGHT,0,paper.px(paper.body_text_size() + 7));
         SendMessageW(attachments,LB_SETITEMHEIGHT,0,paper.px(ui::mailAttachmentTileHeight));
-        for (auto label : labels) core.set_font(label);
+        if (const auto dc = GetDC(window)) {
+            const auto font = SelectObject(dc,paper.font());
+            int textWidth = 0;
+            const auto measure = [&](HWND label) {
+                const auto caption = text(label);
+                SIZE size{};
+                if (GetTextExtentPoint32W(dc,caption.c_str(),static_cast<int>(caption.size()),&size))
+                    textWidth = std::max(textWidth,static_cast<int>(size.cx));
+            };
+            for (const auto label : labels) measure(label);
+            measure(attachmentLabel);
+            headingWidth = std::max(82,core.dip(textWidth)+ui::metrics::commandIcon+2*ui::space::sm);
+            SelectObject(dc,font);
+            ReleaseDC(window,dc);
+        }
+        for (const auto label : labels) paper.set_font(label);
+        paper.set_font(attachmentLabel);
         for (const auto field : fields) paper.set_font(field);
         paper.set_font(bodyEdit);
         if (!html && initialBodyFormat.valid()) {
@@ -5650,7 +5843,7 @@ struct Editor {
         SendMessageW(formatBox,CB_SETMINVISIBLE,2,0);
         const wchar_t* names[]{L"받는 사람",L"참조",L"숨은 참조",L"제목"};
         for (size_t i = 0; i < fields.size(); ++i) {
-            labels[i] = control(window,WC_STATICW,names[i],SS_NOPREFIX);
+            labels[i] = control(window,WC_STATICW,names[i],SS_NOPREFIX | SS_CENTERIMAGE);
             fields[i] = control(window,MSFTEDIT_CLASS,L"",
                 WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,to+static_cast<int>(i));
             SendMessageW(fields[i],EM_SETEVENTMASK,0,ENM_CHANGE);
@@ -5676,13 +5869,13 @@ struct Editor {
         attachments = control(window,WC_LISTBOXW,L"첨부 파일",
             WS_TABSTOP | WS_HSCROLL | LBS_MULTICOLUMN | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
             LBS_HASSTRINGS | LBS_OWNERDRAWFIXED,files);
-        status = control(window,WC_STATICW,L"",SS_NOPREFIX|SS_ENDELLIPSIS|SS_CENTERIMAGE);
+        status = control(window,WC_STATICW,L"",SS_NOPREFIX|SS_ENDELLIPSIS|SS_CENTERIMAGE,composeStatus);
         suggestions = control(window,WC_LISTBOXW,L"주소록 추천",
             WS_BORDER | WS_CLIPSIBLINGS | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT | WS_VSCROLL,
             contactSuggestions);
         ShowWindow(suggestions,SW_HIDE);
-        toolbar.attach(window,core,L"FW3 Document Edit\\MailToolbar");
-        formatting.attach(window,core,L"FW3 Document Edit\\MailFormattingToolbar");
+        toolbar.attach(window,core,toolbarSettings);
+        formatting.attach(window,core,formattingSettings);
         DragAcceptFiles(window,TRUE);
         for (const auto edit : {bodyEdit,fields[0],fields[1],fields[2],fields[3]}) {
             ComPtr<FileDropCallback> callback;
@@ -5961,7 +6154,7 @@ struct Editor {
             if (const auto change = choose_signature(window,core.theme(),std::move(signature))) {
                 const auto value = std::wstring{change->newMail ? L'1' : L'0',change->replies ? L'1' : L'0',L'\n'}+
                     change->body;
-                if (!ui::write_setting_text(signatureSettings,L"MailSignature",value.c_str()))
+                if (!ui::write_setting_text(mailSettings,L"MailSignature",value.c_str()))
                     throw Error(L"메일 서명 설정을 저장하지 못했습니다.");
             }
         }
@@ -5980,11 +6173,17 @@ struct Editor {
         opening = true;
         worker = std::jthread([this] {
             try {
-                savedDocument = load_mail(cli,store,id,mode);
+                const auto& source = sourceStore.empty() ? store : sourceStore;
+                savedDocument = load_mail(cli,source,id,mode);
+                if (mode == L"edit") {
+                    const auto state = read_delivery_state(cli,store,id);
+                    if (state == DeliveryState::pending || state == DeliveryState::acknowledged)
+                        receivedDeliveryState = state;
+                }
                 if (!replyExcerpt.empty()) keep_reply_excerpt(*savedDocument,replyExcerpt);
                 if (mode == L"reply" || mode == L"all" || mode == L"forward")
                     prepare_original_quote(*savedDocument);
-                openedImages = load_body_images(cli,store,id,*savedDocument);
+                openedImages = load_body_images(cli,source,id,*savedDocument);
             }
             catch (const Error& e) { failure=e.message; }
             catch (const std::exception& e) { failure=from_utf8(e.what()); }
@@ -6044,7 +6243,7 @@ struct Editor {
         }
     }
     void persist(bool sendAfter,bool closeAfter = false,bool automatic = false,bool recover = false) {
-        if (worker.joinable()) return;
+        if (worker.joinable() || deliveryState != DeliveryState::draft) return;
         if (draftConflict && !recover) {
             SetWindowTextW(status,L"다른 창에서 초안이 변경되었습니다. 옵션에서 새 초안에 저장할 수 있습니다.");
             return;
@@ -6096,7 +6295,20 @@ struct Editor {
             }
         }
         auto payload = document;
-        savingAttachmentCount = payload.attachments.size();
+        if (automatic) {
+            savingAttachmentOrder.clear();
+            savingAttachmentOrder.reserve(payload.attachments.size());
+            savingAttachmentNames.clear();
+            for (const auto& part : payload.attachments) {
+                if (part.index == wire::newInlineImage || !part.contentId.empty())
+                    savingAttachmentOrder.push_back(std::nullopt);
+                else {
+                    savingAttachmentOrder.push_back(savingAttachmentNames.size());
+                    savingAttachmentNames.push_back(attachment_name(part));
+                }
+            }
+            removedWhileSaving.assign(savingAttachmentNames.size(),false);
+        }
         if (sendAfter) payload.from = sender;
         if (plainEdited && !htmlEdited) payload.html.clear();
         if (htmlEdited && !plainEdited && !payload.html.empty()) payload.text.clear();
@@ -6105,43 +6317,48 @@ struct Editor {
         savedDocument.reset();
         sending = sendAfter;
         sent = false;
-        worker = std::jthread([this, needsSave, sendAfter, closeAfter, automatic, saveMode=recover ? L"recover" : mode,
+        receivedDeliveryState = DeliveryState::draft;
+        worker = std::jthread([this, needsSave, sendAfter, closeAfter, saveMode=recover ? L"recover" : mode,
                               sender=std::move(sender),payload=std::move(payload)] {
+            auto draftId = id;
+            bool attempted = false;
             try {
-                auto draftId = id;
                 auto revision = payload.revision;
                 if (needsSave) {
                     const auto bytes = wire::encode(payload);
-                    if (automatic) {
-                        const auto response = command(cli,store,{L"document-save",id,saveMode,L"--document"},wire::limit+32,bytes);
+                    std::vector<std::wstring> args{L"document-save",id,saveMode};
+                    if (!closeAfter) args.push_back(L"--document");
+                    if (!sourceStore.empty()) args.insert(args.end(),{L"--source-store",sourceStore.native()});
+                    if (!closeAfter) {
+                        const auto response = command(cli,store,args,wire::limit+32,bytes);
                         const auto end = response.find('\n');
                         const auto savedId = std::string_view(response).substr(0,end);
                         if (end == response.npos || savedId.empty() || savedId.find_first_not_of("0123456789") != savedId.npos)
                             throw Error(L"저장된 메일 ID를 받지 못했습니다.");
                         savedDocument = wire::decode(std::string_view(response).substr(end+1),true,true);
-                        completedId = from_utf8(savedId);
-                        PostMessageW(window,finished,0,0);
-                        return;
+                        draftId = completedId = from_utf8(savedId);
+                        revision = savedDocument->revision;
+                    } else {
+                        auto value = command(cli,store,args,64,bytes);
+                        if (const auto end = value.find_first_of("\r\n"); end != value.npos) value.resize(end);
+                        if (value.empty() || value.find_first_not_of("0123456789") != value.npos)
+                            throw Error(L"저장된 메일 ID를 받지 못했습니다.");
+                        completedId = from_utf8(value);
                     }
-                    auto value = sendAfter ? command(cli,store,{L"document-save",id,saveMode,L"--revision"},96,bytes) :
-                        command(cli,store,{L"document-save",id,saveMode},64,bytes);
-                    if (const auto end=value.find_first_of("\r\n"); end != value.npos) value.resize(end);
-                    if (const auto split=value.find(' '); sendAfter && split != value.npos) {
-                        revision = value.substr(split+1);
-                        value.resize(split);
-                    }
-                    if (value.empty() || value.find_first_not_of("0123456789") != value.npos)
-                        throw Error(L"저장된 메일 ID를 받지 못했습니다.");
-                    draftId = completedId = from_utf8(value);
-                    if (!sendAfter && !closeAfter) savedDocument = load_mail(cli,store,draftId,L"edit");
                 }
                 if (sendAfter) {
+                    attempted = true;
                     (void)command(cli,store,{L"send",draftId,from_utf8(sender),L"--revision",from_utf8(revision)},64);
                     sent = true;
                 }
             } catch (const Error& e) { failure=e.message; }
             catch (const std::exception& e) { failure=from_utf8(e.what()); }
-            if (sendAfter && !sent && !completedId.empty()) {
+            if (attempted && !sent) {
+                receivedDeliveryState = read_delivery_state(cli,store,draftId);
+                sent = receivedDeliveryState == DeliveryState::sent;
+                if (receivedDeliveryState != DeliveryState::draft && !sent) completedId = draftId;
+            }
+            if (sendAfter && !sent && !savedDocument && !completedId.empty()) {
                 try { savedDocument = load_mail(cli,store,completedId,L"edit"); }
                 catch (const std::exception&) {}
             }
@@ -6168,9 +6385,19 @@ struct Editor {
         try { persist(false,false,true); }
         catch (const std::exception&) { SetWindowTextW(status,L"초안을 자동 저장하지 못했습니다."); }
     }
+    void offer_conflict_recovery() {
+        if (MessageBoxW(window,L"다른 창에서 이 초안이 변경되었습니다.\r\n현재 작성 내용을 새 초안으로 저장할까요?",
+                        windowTitle,MB_YESNO | MB_DEFBUTTON1 | MB_ICONQUESTION) != IDYES) return;
+        persist(false,false,true,true);
+        manualDraftSave = autoSaving;
+    }
     void save_draft_now() {
         if (worker.joinable()) {
             if (autoSaving) draftSaveRequested = true;
+            return;
+        }
+        if (draftConflict) {
+            offer_conflict_recovery();
             return;
         }
         if (mode == L"edit" && !dirty) {
@@ -6182,6 +6409,10 @@ struct Editor {
     }
     void request_send() {
         if (closeRequested || !IsWindowEnabled(window)) return;
+        if (deliveryState != DeliveryState::draft) {
+            open_delivery_review();
+            return;
+        }
         if (autoSaving) {
             if (sendRequested) return;
             sendRequested = true;
@@ -6191,17 +6422,68 @@ struct Editor {
         }
         if (worker.joinable()) return;
         if (std::exchange(sendRequested,false)) update();
+        if (draftConflict) {
+            offer_conflict_recovery();
+            return;
+        }
         persist(true);
+    }
+    void show_delivery_review() {
+        SetWindowTextW(sendButton,L"발송 확인");
+        ui::update_tooltip(sendButton,L"MailClient에서 발송 확인 (Ctrl+Enter)");
+        SetWindowTextW(status,deliveryState == DeliveryState::acknowledged ?
+            L"발송 완료 · MailClient에서 보낸 편지함 복구" : L"발송 확인 대기 · MailClient에서 확인");
+        hide_suggestions();
+        layout();
+        update();
+    }
+    void open_delivery_review() {
+        std::wstring prompt = deliveryState == DeliveryState::acknowledged ?
+            L"서버가 메일을 받았습니다. MailClient에서 보낸 편지함을 복구할 수 있습니다." :
+            L"이 메일의 발송 결과를 확인해야 합니다. MailClient에서 보낸 편지함을 확인할 수 있습니다.";
+        prompt += L"\r\n\r\nMailClient에서 이 초안을 여시겠습니까?";
+        if (MessageBoxW(window,prompt.c_str(),L"메일 발송 확인",MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION) != IDYES)
+            return;
+        std::vector<std::wstring> args;
+        if (!store.empty()) args = {L"--store",store.native()};
+        args.insert(args.end(),{L"--draft",id});
+        if (!fw3::app::launch(companion(L"FW3MailClient.exe"),args))
+            throw Error(L"MailClient를 열지 못했습니다. 초안 폴더에서 이 메일을 확인하세요.");
+        DestroyWindow(window);
+    }
+    bool merge_saved_attachments() {
+        bool matched = true;
+        if (std::ranges::any_of(removedWhileSaving,[](bool removed) { return removed; })) {
+            std::vector<std::wstring> names;
+            for (const auto& part : savedDocument->attachments)
+                if (part.contentId.empty()) names.push_back(attachment_name(part));
+            matched = names == savingAttachmentNames;
+            if (matched) {
+                size_t regular{};
+                std::erase_if(savedDocument->attachments,[&](const auto& part) {
+                    return part.contentId.empty() && removedWhileSaving[regular++];
+                });
+            }
+        }
+        // The remaining snapshot parts occupy the prefix. Later additions still use local paths.
+        for (auto i = savingAttachmentOrder.size(); i < document.attachments.size(); ++i)
+            savedDocument->attachments.push_back(std::move(document.attachments[i]));
+        document.attachments = std::move(savedDocument->attachments);
+        return matched;
     }
     void completed() {
         worker.join();
         if (failure.starts_with(L"FW3_DRAFT_CONFLICT:")) {
+            const bool closing = closeRequested || closingAfterSave;
+            const bool interactive = manualDraftSave || draftSaveRequested || sending || sendRequested;
             draftConflict = true;
             autoSaving = manualDraftSave = draftSaveRequested = editedWhileSaving = closeRequested =
                 closingAfterSave = sendRequested = false;
             KillTimer(window,draftTimer);
-            SetWindowTextW(status,L"다른 창에서 초안이 변경되었습니다. 옵션에서 새 초안에 저장할 수 있습니다.");
+            SetWindowTextW(status,L"다른 창에서 초안이 변경되었습니다. Ctrl+S로 새 초안에 저장할 수 있습니다.");
             update();
+            if (closing) PostMessageW(window,WM_CLOSE,0,0);
+            else if (interactive) offer_conflict_recovery();
             return;
         }
         if (std::exchange(autoSaving,false)) {
@@ -6209,17 +6491,16 @@ struct Editor {
             const bool requested = std::exchange(draftSaveRequested,false);
             const bool newerEdits = std::exchange(editedWhileSaving,false);
             const bool saved = savedDocument && !completedId.empty();
+            bool attachmentsMatched = true;
             if (saved) {
                 draftConflict = false;
                 id = completedId;
                 mode = L"edit";
+                sourceStore.clear();
                 if (newerEdits) {
                     document.date = std::move(savedDocument->date);
                     document.revision = std::move(savedDocument->revision);
-                    // Attachments added during the save still refer to their local files.
-                    for (auto i = savingAttachmentCount; i < document.attachments.size(); ++i)
-                        savedDocument->attachments.push_back(std::move(document.attachments[i]));
-                    document.attachments = std::move(savedDocument->attachments);
+                    attachmentsMatched = merge_saved_attachments();
                 } else {
                     document = std::move(*savedDocument);
                     dirty = plainEdited = htmlEdited = sourceChanged = false;
@@ -6235,7 +6516,12 @@ struct Editor {
                 SetWindowTextW(status,manual ? L"초안을 저장하지 못했습니다." : L"초안을 자동 저장하지 못했습니다.");
                 update();
             }
-            if (requested && ((saved && dirty) || (!saved && !manual))) {
+            if (!attachmentsMatched) {
+                sendRequested = false;
+                update();
+                SetWindowTextW(status,L"저장 중 첨부 구성이 바뀌었습니다. 목록에서 제거할 파일을 다시 선택하세요.");
+            }
+            if (attachmentsMatched && requested && ((saved && dirty) || (!saved && !manual))) {
                 save_draft_now();
                 if (autoSaving) return;
             }
@@ -6279,6 +6565,7 @@ struct Editor {
             document = std::move(*savedDocument);
             bodyImages = std::move(openedImages);
             savedDocument.reset();
+            deliveryState = receivedDeliveryState;
             sheet();
             if (mode == L"reply" || mode == L"all" || mode == L"forward") insert_default_signature(read_signature());
             SetWindowTextW(status,L"");
@@ -6286,15 +6573,28 @@ struct Editor {
             if (mode == L"reply" || mode == L"all") SendMessageW(bodyEdit,EM_SETSEL,0,0);
             if (mode == L"reply" || mode == L"all" || mode == L"forward")
                 set_initial_compose_format(read_compose_format(true));
+            if (deliveryState != DeliveryState::draft) show_delivery_review();
             return;
         }
         if (sent) { dirty = false; DestroyWindow(window); return; }
         if (!completedId.empty()) {
             id = completedId;
             mode = L"edit";
+            sourceStore.clear();
             dirty = plainEdited = htmlEdited = false;
             sourceChanged = false;
             KillTimer(window,draftTimer);
+        }
+        if (sending && receivedDeliveryState != DeliveryState::draft) {
+            deliveryState = receivedDeliveryState;
+            if (savedDocument) {
+                document = std::move(*savedDocument);
+                savedDocument.reset();
+                rebuild_attachments();
+            }
+            show_delivery_review();
+            open_delivery_review();
+            return;
         }
         if (!savedDocument) {
             if (!completedId.empty()) {
@@ -6311,7 +6611,24 @@ struct Editor {
         SetWindowTextW(status,sending ? L"메일을 보내지 못했습니다. 초안에 저장했습니다." : L"초안에 저장했습니다.");
         if (!failure.empty()) throw Error(failure);
     }
-    bool can_attach_files() const { return !worker.joinable() || autoSaving; }
+    bool can_attach_files() const { return deliveryState == DeliveryState::draft && (!worker.joinable() || autoSaving); }
+    bool can_use_attachment(int index) const {
+        return index >= 0 && static_cast<size_t>(index) < tiles.size() &&
+            (!worker.joinable() || new_attachment(document.attachments[tiles[index].part]));
+    }
+    void remove_selected_file() {
+        if (!can_attach_files()) return;
+        const auto i = SendMessageW(attachments,LB_GETCURSEL,0,0);
+        if (i < 0 || static_cast<size_t>(i) >= tiles.size()) return;
+        const auto part = tiles[i].part;
+        if (autoSaving && part < savingAttachmentOrder.size()) {
+            if (const auto ordinal = savingAttachmentOrder[part]) removedWhileSaving[*ordinal] = true;
+            savingAttachmentOrder.erase(savingAttachmentOrder.begin()+part);
+        }
+        document.attachments.erase(document.attachments.begin()+part);
+        mark_dirty();
+        rebuild_attachments();
+    }
     void add_files() {
         std::vector<fs::path> paths;
         const auto result=ui::choose_open_files(window,attachDialog,paths,L"첨부 파일 선택",L"모든 파일",L"*.*");
@@ -6370,8 +6687,8 @@ struct Editor {
         return true;
     }
     void use_attachment(bool open) {
-        const auto i = SendMessageW(attachments,LB_GETCURSEL,0,0);
-        if (i < 0 || static_cast<size_t>(i) >= tiles.size()) return;
+        const auto i = static_cast<int>(SendMessageW(attachments,LB_GETCURSEL,0,0));
+        if (!can_use_attachment(i)) return;
         const auto part = document.attachments[tiles[i].part];
         const bool local = new_attachment(part);
         auto source = local ? fs::path(from_utf8(attachment_path(part))) : fs::path{};
@@ -6418,9 +6735,11 @@ struct Editor {
     HMENU attachment_commands() const {
         const auto menu = CreatePopupMenu();
         if (!menu) return nullptr;
-        AppendMenuW(menu,MF_STRING,openAttachment,L"열기");
-        AppendMenuW(menu,MF_STRING,extract,L"저장");
-        AppendMenuW(menu,MF_STRING | (worker.joinable() ? MF_GRAYED : 0),removeFile,L"첨부 제거\tDelete");
+        const auto i = static_cast<int>(SendMessageW(attachments,LB_GETCURSEL,0,0));
+        const auto useFlags = MF_STRING | (can_use_attachment(i) ? 0 : MF_GRAYED);
+        AppendMenuW(menu,useFlags,openAttachment,L"열기");
+        AppendMenuW(menu,useFlags,extract,L"저장");
+        AppendMenuW(menu,MF_STRING | (can_attach_files() ? 0 : MF_GRAYED),removeFile,L"첨부 제거\tDelete");
         return menu;
     }
     void attachment_menu(LPARAM coordinates) {
@@ -6536,6 +6855,9 @@ struct Editor {
         SetWindowTextW(status,L"본문에 이미지를 삽입했습니다.");
     }
     void click(int action, int state) {
+        if (deliveryState != DeliveryState::draft && action != sendMail && action != extract &&
+            action != openAttachment && action != files && action != searchBody && action != findBody &&
+            action != toggleOriginalQuote && action != copyText && action != selectText) return;
         if (action == sizeField) {
             if (state == EN_CHANGE && !syncingSize && GetFocus() == fontSize) sizeEdited = true;
             if (state == EN_KILLFOCUS && sizeEdited) {
@@ -6575,7 +6897,6 @@ struct Editor {
             if (worker.joinable()) (void)ui::show_address_book(window,core.theme(),false);
             else {
                 const auto picked = ui::pick_mail_recipients(window,core.theme(),initial);
-                contactCache.reset();
                 std::array<std::wstring,3> results;
                 for (size_t i=0; i<picked.size(); ++i) {
                     if (picked[i].empty()) continue;
@@ -6603,7 +6924,6 @@ struct Editor {
                 hide_suggestions();
                 update_history_buttons();
             }
-            contactCache.reset();
         }
         if (action == files && state == LBN_SELCHANGE) update();
         if (action == extract) use_attachment(false);
@@ -6642,6 +6962,10 @@ struct Editor {
             if (can_attach_files()) add_files();
             return;
         }
+        if (action == removeFile) {
+            remove_selected_file();
+            return;
+        }
         if (action == pasteText && autoSaving && paste_file_list()) return;
         if (worker.joinable()) return;
         if (action == mailSignature) signature_menu();
@@ -6653,7 +6977,7 @@ struct Editor {
         if (action == spellingOptions) {
             if (const auto enabled = choose_spelling_options(window,core.theme())) {
                 const DWORD value = *enabled;
-                if (!ui::write_setting_data(composeSettingsKey,composeSpellingKey,&value,sizeof(value)))
+                if (!ui::write_setting_data(mailSettings,composeSpellingKey,&value,sizeof(value)))
                     throw Error(L"맞춤법 옵션을 저장하지 못했습니다.");
             }
             return;
@@ -6716,14 +7040,6 @@ struct Editor {
             }
         }
         if (action == insertImage) insert_image();
-        if (action == removeFile) {
-            const auto i = SendMessageW(attachments,LB_GETCURSEL,0,0);
-            if (i >= 0 && static_cast<size_t>(i) < tiles.size()) {
-                document.attachments.erase(document.attachments.begin()+tiles[i].part);
-                mark_dirty();
-                rebuild_attachments();
-            }
-        }
     }
 };
 
@@ -6742,7 +7058,22 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         }
         switch (message) {
         case WM_CREATE: editor->create(); return 0;
-        case WM_SIZE: case ui::toolbar_rows_changed: editor->hide_suggestions(); editor->layout(); return 0;
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) return 0;
+            [[fallthrough]];
+        case ui::toolbar_rows_changed: editor->hide_suggestions(); editor->layout(); return 0;
+        case fitComposeBody: editor->give_body_room(); return 0;
+        case WM_SIZING:
+            if (editor->status) {
+                auto& bounds = *reinterpret_cast<RECT*>(lp);
+                const auto height = editor->minimum_window_height(bounds.right-bounds.left);
+                if (bounds.bottom-bounds.top < height) {
+                    if (wp == WMSZ_TOP || wp == WMSZ_TOPLEFT || wp == WMSZ_TOPRIGHT) bounds.top = bounds.bottom-height;
+                    else bounds.bottom = bounds.top+height;
+                }
+                return TRUE;
+            }
+            break;
         case WM_GETMINMAXINFO:
             reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={editor->core.px(490),editor->core.px(470)};
             return 0;
@@ -6798,7 +7129,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 CHARRANGE range{};
                 SendMessageW(edit,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&range));
                 const auto state = [&](bool enabled) { return enabled ? MF_STRING : MF_STRING | MF_GRAYED; };
-                const bool editable = !editor->worker.joinable();
+                const bool editable = !editor->worker.joinable() && editor->deliveryState == DeliveryState::draft;
                 const bool selection = range.cpMin != range.cpMax;
                 AppendMenuW(menu,state(editable && SendMessageW(edit,EM_CANUNDO,0,0)),undoEdit,L"실행 취소");
                 AppendMenuW(menu,state(editable && SendMessageW(edit,EM_CANREDO,0,0)),redoEdit,L"다시 실행");
@@ -6854,6 +7185,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             if (wp == draftTimer) editor->auto_save();
             return 0;
         case finished: editor->completed(); return 0;
+        case suggestionsReady: editor->finish_suggestion_lookup(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT paint{};
@@ -6862,8 +7194,8 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             GetClientRect(hwnd,&area);
             ui::fill(dc,paint.rcPaint,editor->core.colors().canvas);
             const auto toolbarBottom=editor->core.px(editor->toolbarHeight);
-            const auto contentBottom=editor->core.px(editor->core.dip(area.bottom)-31);
-            ui::fill(dc,{area.left,toolbarBottom,area.right,contentBottom},ui::documentPaper);
+            ui::fill(dc,{area.left,toolbarBottom,area.right,editor->statusBand.top},ui::documentPaper);
+            ui::paint_status_bar(dc,editor->statusBand,editor->core);
             area.bottom=toolbarBottom;
             ui::paint_toolbar(dc,area,editor->core,{});
             editor->toolbar.paint(dc);
@@ -6877,6 +7209,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: case WM_CTLCOLORSTATIC: {
             const auto dc=reinterpret_cast<HDC>(wp);
             const auto item=reinterpret_cast<HWND>(lp);
+            if (item == editor->status) return reinterpret_cast<LRESULT>(ui::status_bar_colors(editor->core,dc));
             const bool onPaper = item == editor->bodyEdit || item == editor->attachments || item == editor->suggestions ||
                 std::ranges::find(editor->fields,item) != editor->fields.end() ||
                 std::ranges::find(editor->labels,item) != editor->labels.end() || item == editor->attachmentLabel ||
@@ -6901,6 +7234,10 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             if (const auto dialog = editor->findDialog.window()) SendMessageW(dialog,WM_CLOSE,0,0);
+            if (editor->suggestionWorker.joinable()) {
+                editor->suggestionWorker.request_stop();
+                editor->suggestionWorker.join();
+            }
             PostQuitMessage(0);
             return 0;
         }
@@ -6935,6 +7272,8 @@ int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show) {
         if (i+1 >= args.size()) throw Error(L"메일 문서 옵션이 올바르지 않습니다.");
         const auto option = std::wstring_view(args[i]);
         if (option == L"--store" && editor.store.empty()) editor.store=fs::absolute(args[i+1]);
+        else if (option == L"--source-store" && editor.sourceStore.empty() && editor.mode != L"new" &&
+                 editor.mode != L"edit" && editor.mode != L"view") editor.sourceStore=fs::absolute(args[i+1]);
         else if (option == L"--quote-handle" && editor.replyExcerpt.empty() &&
             (editor.mode == L"reply" || editor.mode == L"all"))
             editor.replyExcerpt = read_reply_excerpt(args[i+1]);
@@ -6953,12 +7292,16 @@ int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show) {
     struct RichEditModule { HMODULE value; ~RichEditModule() { FreeLibrary(value); } } richEdit{rich};
     editor.cli=companion(L"fw3mail.exe");
     if (editor.cli.empty()) throw Error(L"FW3 MailClient를 설치한 뒤 메일 문서를 여세요.");
+    migrate_mail_settings();
     (void)ui::enable_per_monitor_dpi();
     WNDCLASSEXW cls{sizeof(cls)};
+    cls.style=CS_HREDRAW | CS_VREDRAW;
     cls.lpfnWndProc=procedure;
     cls.hInstance=instance;
     cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
+    cls.hIconSm=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED));
     cls.lpszClassName=className;
     if (!RegisterClassExW(&cls)) throw Error(L"메일 문서 창을 초기화할 수 없습니다.");
     const UINT dpi=GetDpiForSystem();

@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 MailClient" Manufacturer="FW3" Version="0.9.40" Scope="perMachine"
+  <Package Name="FW3 MailClient" Manufacturer="FW3" Version="$(var.Version)" Scope="perMachine"
            UpgradeCode="4B8DF9D9-99D9-4B07-9C1A-6DFA4D15AE71">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 MailClient is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -10,7 +10,7 @@
         <Component Id="DesktopApp" Guid="*">
           <File Id="MailGui" Source="$(var.GUI)" KeyPath="yes">
             <Shortcut Id="StartMailClient" Name="FW3 MailClient" Directory="ProgramMenuFolder"
-                      Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="MailIcon.ico" IconIndex="0" />
           </File>
           <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\FW3MailClient.exe"
                          Type="string" Value="[#MailGui]" />
@@ -27,6 +27,9 @@
         <Component Id="JsonLicense" Guid="*">
           <File Source="NLOHMANN-JSON-LICENSE.txt" KeyPath="yes" />
         </Component>
+        <Component Id="WebView2License" Guid="*">
+          <File Source="$(var.WebView2License)" Name="WEBVIEW2-LICENSE.txt" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -35,6 +38,7 @@
       <ComponentRef Id="CommandLine" />
       <ComponentRef Id="CurlLicense" />
       <ComponentRef Id="JsonLicense" />
+      <ComponentRef Id="WebView2License" />
     </Feature>
   </Package>
 </Wix>

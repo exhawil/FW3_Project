@@ -1,4 +1,7 @@
 #include "inventory.hpp"
+#include "programs.hpp"
+#include "start_menu.hpp"
+#include "task_cleanup.hpp"
 #include "Fw3Data.hpp"
 
 #include <sddl.h>
@@ -33,7 +36,7 @@ bool machine_backup(Source source) {
 
 bool watched(Action action) {
     return action == Action::remove || action == Action::stop || action == Action::start_type ||
-           action == Action::enabled;
+           action == Action::enabled || action == Action::task_cleanup;
 }
 
 struct BackupStorage {
@@ -227,6 +230,7 @@ size_t fields_for(Source source, Action action) {
         break;
     case Source::task:
         if (action == Action::enabled || action == Action::stop) return 2;
+        if (action == Action::task_cleanup) return 4;
         if (action == Action::remove || action == Action::target) return 4;
         break;
     case Source::startup_user:
@@ -260,6 +264,17 @@ Change decode(const fs::path& file, const Text& token) {
     if (!record.empty() || !before || before->fields.size() != fields ||
         (unregistered ? after.has_value() : (!after || after->fields.size() != fields)))
         fail(L"Invalid backup record fields.");
+    if (action == Action::task_cleanup) {
+        const auto applied = file.parent_path() / (token + L".applied");
+        if (marker_exists(applied)) {
+            const auto checkpoint = unpack_bytes(read_bytes(applied, 20 * sizeof(wchar_t)));
+            if (checkpoint.empty() || checkpoint.size() % sizeof(wchar_t)) fail(L"Invalid task change checkpoint.");
+            auto& stamp = after->fields[3];
+            stamp.resize(checkpoint.size() / sizeof(wchar_t));
+            memcpy(stamp.data(), checkpoint.data(), checkpoint.size());
+            if (stamp.find_first_not_of(L"0123456789") != Text::npos) fail(L"Invalid task change checkpoint.");
+        }
+    }
     return {token, id, action, std::move(*before), std::move(after),
             marker_exists(file.parent_path() / (token + L".done"))};
 }
@@ -299,6 +314,127 @@ Text change_item(const Id& original, Action action, View value) {
 } // namespace
 
 
+void with_registry_cleanup_backups(bool create, const std::function<void(const fs::path&)>& use) {
+    const auto root = storage(true, create);
+    if (root.path.empty()) {
+        use({});
+        return;
+    }
+    const auto lock = lock_storage(root.path);
+    use(root.path);
+}
+
+const wchar_t* registry_cleanup_record_suffix(RegistryCleanupKind kind) {
+    return kind == RegistryCleanupKind::app_paths ? L".apppath" : L".assoc";
+}
+
+namespace {
+
+constexpr View registry_cleanup_header(RegistryCleanupKind kind) {
+    return kind == RegistryCleanupKind::app_paths ? L"FW3 App Paths v1" : L"FW3 File Association v1";
+}
+
+fs::path registry_cleanup_record_path(RegistryCleanupKind kind, const fs::path& folder, View id) {
+    return folder / (Text(id) + registry_cleanup_record_suffix(kind));
+}
+
+} // namespace
+
+fs::path save_registry_cleanup_export(RegistryCleanupKind kind, const fs::path& folder, View registry_file) {
+    const auto* prefix = kind == RegistryCleanupKind::app_paths ? L"app-paths-" : L"file-associations-";
+    const auto file = folder / (prefix + new_token(true) + L".reg");
+    write_new(file, pack_bytes(registry_file.data(), registry_file.size() * sizeof(wchar_t)));
+    return file;
+}
+
+Text write_registry_cleanup_record(RegistryCleanupKind kind, const fs::path& folder,
+                                   const RegistryCleanupEntry& entry, View account) {
+    const auto id = new_token(true);
+    Text record(registry_cleanup_header(kind));
+    encode_field(record, program_scope(entry.scope));
+    encode_field(record, account);
+    encode_field(record, entry.subkey);
+    encode_field(record, entry.extensions);
+    encode_field(record, entry.executable);
+    record.push_back(static_cast<wchar_t>(entry.type));
+    encode_field(record, pack_bytes(entry.value.data(), entry.value.size()));
+    write_new(registry_cleanup_record_path(kind, folder, id), pack_bytes(record.data(), record.size() * sizeof(wchar_t)));
+    return id;
+}
+
+RegistryCleanupChange read_registry_cleanup_record(RegistryCleanupKind kind, const fs::path& folder, View id) {
+    if (!token_machine(id)) fail(L"Invalid registry cleanup backup ID.", ERROR_INVALID_PARAMETER);
+    const auto path = registry_cleanup_record_path(kind, folder, id);
+    const auto data = unpack_bytes(read_bytes(path, 1024 * 1024));
+    if (data.size() % sizeof(wchar_t)) fail(L"Invalid registry cleanup backup encoding.");
+    Text text(data.size() / sizeof(wchar_t), L'\0');
+    if (!data.empty()) memcpy(text.data(), data.data(), data.size());
+    const auto header = registry_cleanup_header(kind);
+    if (!text.starts_with(header)) fail(L"Unknown registry cleanup backup format.");
+    Record record(View(text).substr(header.size()));
+    RegistryCleanupChange change{};
+    change.id = id;
+    auto& entry = change.entry;
+    const auto scope = record.field();
+    if (scope == L"user") entry.scope = ProgramScope::user;
+    else if (scope == L"machine64") entry.scope = ProgramScope::machine64;
+    else fail(L"Invalid registry cleanup backup scope.");
+    change.account = record.field();
+    if ((entry.scope == ProgramScope::user && change.account.empty()) ||
+        (entry.scope != ProgramScope::user && !change.account.empty()))
+        fail(L"Invalid registry cleanup backup account.");
+    entry.subkey = record.field();
+    entry.extensions = record.field();
+    entry.executable = record.field();
+    entry.type = record.word();
+    entry.value = unpack_bytes(record.field());
+    if (!record.empty() || (entry.type != REG_SZ && entry.type != REG_EXPAND_SZ) ||
+        entry.value.size() < sizeof(wchar_t) || entry.value.size() > 65536 ||
+        entry.value.size() % sizeof(wchar_t))
+        fail(L"Invalid saved registry value.");
+    entry.command.resize(entry.value.size() / sizeof(wchar_t));
+    memcpy(entry.command.data(), entry.value.data(), entry.value.size());
+    if (entry.command.find(L'\0') != entry.command.size() - 1)
+        fail(L"Invalid saved registry value.");
+    entry.command.pop_back();
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) win_fail(L"Read registry backup date");
+    change.timestamp = filetime_value(info.ftCreationTime);
+    const auto applied = suffix(path, L"-applied");
+    if (marker_exists(applied)) {
+        const auto stamp = unpack_bytes(read_bytes(applied, sizeof(ULONGLONG)));
+        if (stamp.size() != sizeof(ULONGLONG)) fail(L"Invalid registry cleanup apply record.");
+        ULONGLONG value{};
+        memcpy(&value, stamp.data(), sizeof(value));
+        change.applied_stamp = value;
+        change.state = marker_exists(suffix(path, L"-restored")) ?
+            RegistryCleanupState::restored : RegistryCleanupState::removed;
+    }
+    return change;
+}
+
+void mark_registry_cleanup_applied(RegistryCleanupKind kind, const fs::path& folder, View id, ULONGLONG stamp) {
+    write_new(suffix(registry_cleanup_record_path(kind, folder, id), L"-applied"), pack_bytes(&stamp, sizeof(stamp)));
+}
+
+void mark_registry_cleanup_restored(RegistryCleanupKind kind, const fs::path& folder, View id) {
+    write_new(suffix(registry_cleanup_record_path(kind, folder, id), L"-restored"), pack_bytes(nullptr, 0));
+}
+
+fs::path save_start_menu_backup(std::span<const StartShortcutBackup> entries) {
+    const auto root = storage(true, true);
+    const auto folder = root.path / (L"start-menu-" + new_token(true));
+    if (!CreateDirectoryW(folder.c_str(), nullptr)) win_fail(L"Create Start menu backup folder");
+    for (const auto& entry : entries) {
+        const auto path = folder / entry.relative_path;
+        std::error_code error;
+        fs::create_directories(path.parent_path(), error);
+        if (error) fail(L"Create Start menu backup subfolder: " + path.parent_path().wstring(), error.value());
+        write_new(path, entry.contents);
+    }
+    return folder;
+}
+
 Text edit(const Id& id, Edit kind, View value) {
     return change_item(id, kind == Edit::command ? Action::command :
                           kind == Edit::target ? Action::target :
@@ -306,6 +442,34 @@ Text edit(const Id& id, Edit kind, View value) {
 }
 
 Text stop(const Id& id) { return change_item(id, Action::stop, {}); }
+
+Text disable_broken_task(const TaskCleanupEntry& entry) {
+    const auto id = parse_id(L"task:" + entry.path);
+    if (!entry.enabled || entry.health != Health::missing || entry.snapshot.fields.size() != 4)
+        fail(L"The task has no confirmed missing target or cannot be changed safely.", ERROR_NOT_SUPPORTED);
+    if (!elevated()) fail(L"Open an elevated terminal to disable scheduled tasks.", ERROR_ELEVATION_REQUIRED);
+    const auto root = storage(true, true);
+    const auto lock = lock_storage(root.path);
+    const auto token = new_token(true);
+    const auto base = root.path / token;
+    auto after = entry.snapshot;
+    after.fields[0] = L"0";
+    after.fields[3].clear();
+    write_new(suffix(base, L".txn"), encode({token, id, Action::task_cleanup, entry.snapshot, after}));
+    try {
+        const auto observed = set_task_cleanup_state(id, entry.snapshot, false);
+        const auto& stamp = observed.fields[3];
+        try {
+            write_new(suffix(base, L".applied"), pack_bytes(stamp.data(), stamp.size() * sizeof(wchar_t)));
+        } catch (const Failure&) {
+            (void)set_task_cleanup_state(id, observed, true);
+            throw;
+        }
+    } catch (const Failure& error) {
+        fail(error.message + L"\nBackup ID: " + token, error.code);
+    }
+    return token;
+}
 
 Text remove(const Id& id) {
     if (!elevated())
@@ -336,7 +500,7 @@ Text remove_stopped(View token) {
     return change_item_locked(backup.id, Action::remove, {}, root.path, system, &backup.after);
 }
 
-void restore(View token) {
+static void restore_change(View token, bool task_cleanup_only) {
     const bool system = token_machine(token);
     if (system && !elevated()) fail(L"Open an elevated terminal or launch FW3 SystemInfo as administrator.", ERROR_ELEVATION_REQUIRED);
     const auto root = storage(system, false);
@@ -344,10 +508,19 @@ void restore(View token) {
     const auto lock = lock_storage(root.path);
     const auto base = root.path / token;
     const auto backup = decode(suffix(base, L".txn"), Text(token));
+    if (task_cleanup_only && backup.action != Action::task_cleanup)
+        fail(L"This backup is not a scheduled task cleanup record.", ERROR_INVALID_PARAMETER);
     if (backup.restored) fail(L"Backup has already been restored.", ERROR_ALREADY_EXISTS);
     if (!system && backup.id.source == Source::task)
         fail(L"This task backup was created in a standard session. Manage the task in Task Scheduler.", ERROR_ACCESS_DENIED);
     const auto& source = provider(backup.id.source);
+    if (backup.action == Action::task_cleanup) {
+        if (backup.after->fields[3].empty())
+            fail(L"The task was not confirmed disabled by this cleanup.", ERROR_REVISION_MISMATCH);
+        (void)set_task_cleanup_state(backup.id, *backup.after, true);
+        write_new(suffix(base, L".done"), pack_bytes(nullptr, 0));
+        return;
+    }
     const auto current = source.read(backup.id, backup.action);
     if (current != backup.before) {
         if (current != backup.after)
@@ -357,6 +530,9 @@ void restore(View token) {
     }
     write_new(suffix(base, L".done"), pack_bytes(nullptr, 0));
 }
+
+void restore(View token) { restore_change(token, false); }
+void restore_broken_task(View token) { restore_change(token, true); }
 
 void migrate_system_backups() {
     const auto legacy = fs::path(known_folder(FOLDERID_ProgramFiles)) / L"FW3 SystemInfo Backups";
@@ -419,6 +595,14 @@ Text condition(const Change& change, const Snapshot& snapshot) {
 
 void compare_current(Change& summary, const Change& backup) {
     const auto& source = provider(backup.id.source);
+    if (backup.action == Action::task_cleanup) {
+        const auto current = source.read(backup.id, backup.action);
+        summary.expected = L"disabled";
+        summary.observed = current ? condition(backup, *current) : L"unregistered";
+        if (backup.after->fields[3].empty()) summary.review = Review::none;
+        else summary.review = current == backup.after ? Review::matches : Review::differs;
+        return;
+    }
     if (!backup.after) {
         summary.expected = L"unregistered";
         const bool exists = source.exists ? source.exists(backup.id) : source.read(backup.id, Action::command).has_value();
@@ -452,7 +636,8 @@ bool active_change(const Change& change, Action action) {
 
 } // namespace
 
-std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> active, bool assess) {
+std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> active, bool assess,
+                            std::span<const Source> sources, std::optional<Action> only) {
     std::vector<HistoryRecord> records;
     assess = assess || active.has_value();
     BackupStorage stores[2];
@@ -475,6 +660,8 @@ std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> a
                 try {
                     const auto record = path / file.cFileName;
                     auto change = decode(record, token);
+                    if (only && change.action != *only) continue;
+                    if (!sources.empty() && std::ranges::find(sources, change.id.source) == sources.end()) continue;
                     const auto base = path / token;
                     change.timestamp = filetime_value(file.ftCreationTime);
                     WIN32_FILE_ATTRIBUTE_DATA promotion{};
@@ -509,7 +696,8 @@ std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> a
     for (auto& item : records) {
         auto& change = item.change;
         if (assess && !change.restored && watched(change.action)) {
-            const auto id = id_text(change.id);
+            auto id = id_text(change.id);
+            if (change.action == Action::task_cleanup) id += L"\ncleanup";
             if (reviewed.contains(id)) {
                 change.review = Review::superseded;
             } else {
@@ -526,6 +714,10 @@ std::vector<Change> history(std::vector<Text>& warnings, std::optional<Action> a
         if (!active || active_change(change, *active)) result.push_back(std::move(change));
     }
     return result;
+}
+
+std::vector<Change> task_cleanup_history(std::vector<Text>& warnings) {
+    return history(warnings, {}, true, {}, Action::task_cleanup);
 }
 
 } // namespace sysinfo

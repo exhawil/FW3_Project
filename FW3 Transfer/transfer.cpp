@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <bcrypt.h>
+#include <dpapi.h>
 #include <mstcpip.h>
 #include <shlobj.h>
 
@@ -18,7 +19,9 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <set>
 #include <thread>
+#include <unordered_map>
 
 namespace fw3::transfer {
 namespace {
@@ -33,8 +36,16 @@ constexpr std::string_view presenceProbe = "FW3Transfer/2?";
 constexpr std::string_view presenceHello = "FW3Transfer/2+";
 constexpr std::string_view presenceReply = "FW3Transfer/2=";
 constexpr std::string_view presenceBye = "FW3Transfer/2-";
+constexpr std::string_view deviceProbe = "FW3Transfer/3?";
+constexpr std::string_view extendedBatchProbe = "FW3Transfer/3*";
+constexpr std::string_view deviceHello = "FW3Transfer/3+";
+constexpr std::string_view deviceReply = "FW3Transfer/3=";
+constexpr std::string_view deviceBye = "FW3Transfer/3-";
 constexpr std::string_view controlledFile = "FW3FILE2";
 constexpr std::string_view controlledTree = "FW3TREE2";
+constexpr std::string_view plannedFile = "FW3FILE3";
+constexpr std::string_view plannedTree = "FW3TREE3";
+constexpr std::string_view planSignature = "FW3PLAN1";
 constexpr std::string_view controlSignature = "FW3CTRL1";
 using Session = std::array<char, 16>;
 constexpr std::string_view signature = "FW3FILE1";
@@ -47,6 +58,7 @@ constexpr auto resumeTime = 10min;
 constexpr size_t blockSize = 1024 * 1024;
 constexpr size_t maximumNameBytes = 1020;
 using Digest = std::array<char, 32>;
+constexpr size_t deviceIdSize = Digest{}.size() * 2;
 
 [[noreturn]] void fail(const wchar_t* message) { throw Error{message}; }
 [[noreturn]] void system_error(const wchar_t* message, DWORD code) {
@@ -212,7 +224,7 @@ public:
             } else {
                 const auto error = WSAGetLastError();
                 if (sent != SOCKET_ERROR || error != WSAEWOULDBLOCK)
-                    system_error(L"전송 연결이 끊겼습니다.", error);
+                    throw Error{L"전송 연결이 끊겼습니다. (" + std::to_wstring(error) + L")", false, true};
                 wait(true, stalled);
             }
         }
@@ -223,9 +235,10 @@ public:
             check_stop(stop_);
             const int count = recv(socket_, bytes.data(), static_cast<int>(bytes.size()), 0);
             if (count > 0) return static_cast<size_t>(count);
-            if (count == 0) fail(L"상대 PC가 연결을 닫았습니다.");
+            if (count == 0) throw Error{L"상대 PC가 연결을 닫았습니다.", false, true};
             const auto error = WSAGetLastError();
-            if (error != WSAEWOULDBLOCK) system_error(L"전송 연결이 끊겼습니다.", error);
+            if (error != WSAEWOULDBLOCK)
+                throw Error{L"전송 연결이 끊겼습니다. (" + std::to_wstring(error) + L")", false, true};
             wait(false, timeout);
         }
     }
@@ -256,7 +269,7 @@ private:
         if (!control_) {
             if (ready(socket_, writing, Clock::now() + timeout, stop_)) return;
             check_stop(stop_);
-            fail(L"상대 PC의 응답 시간이 초과되었습니다.");
+            throw Error{L"상대 PC의 응답 시간이 초과되었습니다.", false, true};
         }
         auto deadline = Clock::now() + timeout;
         do {
@@ -265,7 +278,7 @@ private:
             check_stop(stop_);
         } while (Clock::now() < deadline || (control_ && control_->paused()));
         check_stop(stop_);
-        fail(L"상대 PC의 응답 시간이 초과되었습니다.");
+        throw Error{L"상대 PC의 응답 시간이 초과되었습니다.", false, true};
     }
     SOCKET socket_;
     std::stop_token stop_;
@@ -350,15 +363,23 @@ std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remo
         if (!valid_pc_name(name)) return {};
         return Peer{name, address_text(remote), {}, true};
     }
-    const bool leaving = wire.starts_with(presenceBye);
-    if (!leaving && !wire.starts_with(presenceHello) && !wire.starts_with(presenceReply)) return {};
+    const bool identified = wire.starts_with(deviceHello) || wire.starts_with(deviceReply) || wire.starts_with(deviceBye);
+    const bool leaving = wire.starts_with(presenceBye) || wire.starts_with(deviceBye);
+    if (!identified && !leaving && !wire.starts_with(presenceHello) && !wire.starts_with(presenceReply)) return {};
     if (wire.size() < presenceHello.size() + Session{}.size()) return {};
     wire.remove_prefix(presenceHello.size());
     const std::string session(wire.substr(0, Session{}.size()));
     wire.remove_prefix(Session{}.size());
+    std::string deviceId;
+    if (identified) {
+        if (wire.size() < deviceIdSize) return {};
+        deviceId = wire.substr(0, deviceIdSize);
+        if (deviceId.find_first_not_of("0123456789abcdef") != deviceId.npos) return {};
+        wire.remove_prefix(deviceIdSize);
+    }
     auto name = wide(wire);
     if (leaving ? !wire.empty() : !valid_pc_name(name)) return {};
-    return Peer{std::move(name), address_text(remote), session, !leaving};
+    return Peer{std::move(name), address_text(remote), session, !leaving, std::move(deviceId)};
 }
 
 } // namespace
@@ -391,7 +412,8 @@ struct AddressChange {
 
 struct Presence {
     static void run(SOCKET socket, std::stop_token stop, AdvertisedName& identity,
-                    const std::function<void(const Peer&)>& changed) {
+                    const std::function<void(const Peer&)>& changed, std::string_view deviceId,
+                    const std::function<void()>& started) {
         Incoming incoming(socket, FD_READ);
         const auto id = new_session();
         const std::string session(id.begin(), id.end());
@@ -406,15 +428,20 @@ struct Presence {
         std::string display = snapshot();
         auto networks = subnets();
         auto refreshed = Clock::now();
-        broadcast(socket, std::string(presenceHello) + session + display, networks);
+        const auto announce = [&] {
+            broadcast(socket, std::string(presenceHello) + session + display, networks);
+            if (!deviceId.empty()) broadcast(socket, std::string(deviceHello) + session + std::string(deviceId) + display, networks);
+        };
+        announce();
         // One startup query also finds running versions that predate presence announcements.
         if (changed) broadcast(socket, probe, networks);
+        if (started) started();
         while (const auto event = incoming.next_event(stop, name.changed.value)) {
             if (event == 2) {
                 display = snapshot();
                 networks = subnets();
                 refreshed = Clock::now();
-                broadcast(socket, std::string(presenceHello) + session + display, networks);
+                announce();
                 continue;
             }
             std::array<char, 512> buffer{};
@@ -435,14 +462,21 @@ struct Presence {
                 udp_write(socket, std::string(presenceReply) + session + display, remote);
                 continue;
             }
+            if ((message == deviceProbe || message == extendedBatchProbe) && !deviceId.empty()) {
+                udp_write(socket, std::string(deviceReply) + session + std::string(deviceId) + display, remote);
+                continue;
+            }
             if (!other_pc(remote, networks) || ntohs(remote.sin_port) != port) continue;
             const auto peer = presence_peer(message, remote);
             if (!peer || peer->session == session) continue;
             if (message.starts_with(presenceHello))
                 udp_write(socket, std::string(presenceReply) + session + display, remote);
+            if (message.starts_with(deviceHello) && !deviceId.empty())
+                udp_write(socket, std::string(deviceReply) + session + std::string(deviceId) + display, remote);
             if (changed) changed(*peer);
         }
         broadcast(socket, std::string(presenceBye) + session, subnets());
+        if (!deviceId.empty()) broadcast(socket, std::string(deviceBye) + session + std::string(deviceId), subnets());
     }
 };
 
@@ -495,7 +529,7 @@ struct ControlLink {
                 run(stop, authority, changed);
             } catch (const Error&) {
                 if (!stop.stop_requested() && !state.stop.stop_requested()) {
-                    control_ref().cancel();
+                    if (state.paused) control_ref().cancel();
                     if (changed) changed(TransferState::disconnected, true);
                 }
             }
@@ -641,6 +675,208 @@ private:
     BCRYPT_HASH_HANDLE hash_{};
 };
 
+using PublicKey = std::array<char, sizeof(BCRYPT_ECCKEY_BLOB) + 64>;
+using PrivateKey = std::array<char, sizeof(BCRYPT_ECCKEY_BLOB) + 96>;
+using Proof = std::array<char, 64>;
+
+std::string hex_id(Data bytes) {
+    constexpr std::string_view alphabet = "0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2);
+    for (const unsigned char byte : bytes) {
+        result.push_back(alphabet[byte >> 4]);
+        result.push_back(alphabet[byte & 15]);
+    }
+    return result;
+}
+
+Digest digest_of(std::initializer_list<Data> fields) {
+    Hash hash;
+    for (const auto field : fields) hash.add(field);
+    return hash.digest();
+}
+
+class DeviceKey {
+public:
+    explicit DeviceKey(const fs::path& folder) {
+        if (BCryptOpenAlgorithmProvider(&algorithm_, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) < 0)
+            fail(L"PC 인증 키를 초기화할 수 없습니다.");
+        try {
+            const auto keyPath = folder / L"device-key.bin";
+            if (!load(keyPath)) {
+                if (BCryptGenerateKeyPair(algorithm_, &key_, 256, 0) < 0 || BCryptFinalizeKeyPair(key_, 0) < 0)
+                    fail(L"PC 인증 키를 생성할 수 없습니다.");
+                save(keyPath);
+            }
+            ULONG written{};
+            if (BCryptExportKey(key_, nullptr, BCRYPT_ECCPUBLIC_BLOB, bytes(public_), sizeof(public_), &written, 0) < 0 ||
+                written != public_.size()) fail(L"PC 공개 키를 읽을 수 없습니다.");
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~DeviceKey() { release(); }
+    DeviceKey(const DeviceKey&) = delete;
+    DeviceKey& operator=(const DeviceKey&) = delete;
+    const PublicKey& public_key() const { return public_; }
+    Proof sign(Digest digest) const {
+        Proof result{};
+        ULONG written{};
+        if (BCryptSignHash(key_, nullptr, bytes(digest), sizeof(digest), bytes(result), sizeof(result),
+                           &written, 0) < 0 || written != result.size()) fail(L"전송 인증에 실패했습니다.");
+        return result;
+    }
+    bool verify(PublicKey key, Digest digest, Proof proof) const {
+        BCRYPT_KEY_HANDLE imported{};
+        if (BCryptImportKeyPair(algorithm_, nullptr, BCRYPT_ECCPUBLIC_BLOB, &imported, bytes(key), sizeof(key), 0) < 0)
+            return false;
+        const bool valid = BCryptVerifySignature(imported, nullptr, bytes(digest), sizeof(digest),
+                                                 bytes(proof), sizeof(proof), 0) >= 0;
+        BCryptDestroyKey(imported);
+        return valid;
+    }
+private:
+    template<class Buffer> static PUCHAR bytes(Buffer& buffer) { return reinterpret_cast<PUCHAR>(buffer.data()); }
+    void release() noexcept {
+        if (key_) BCryptDestroyKey(key_);
+        if (algorithm_) BCryptCloseAlgorithmProvider(algorithm_, 0);
+    }
+    bool load(const fs::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            std::error_code error;
+            if (!fs::exists(path, error) && !error) return false;
+            fail(L"저장된 PC 인증 키를 열 수 없습니다.");
+        }
+        std::array<unsigned char, 4096> buffer{};
+        input.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
+        if (!input.eof() || input.gcount() <= 0) fail(L"저장된 PC 인증 키가 올바르지 않습니다.");
+        DATA_BLOB encrypted{static_cast<DWORD>(input.gcount()), buffer.data()}, clear{};
+        if (!CryptUnprotectData(&encrypted, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear))
+            fail(L"저장된 PC 인증 키를 복호화할 수 없습니다.");
+        const bool loaded = clear.cbData == sizeof(PrivateKey) &&
+            BCryptImportKeyPair(algorithm_, nullptr, BCRYPT_ECCPRIVATE_BLOB, &key_, clear.pbData, clear.cbData, 0) >= 0;
+        SecureZeroMemory(clear.pbData, clear.cbData);
+        LocalFree(clear.pbData);
+        if (!loaded) fail(L"저장된 PC 인증 키가 올바르지 않습니다.");
+        return true;
+    }
+    void save(const fs::path& path) {
+        PrivateKey buffer{};
+        ULONG written{};
+        if (BCryptExportKey(key_, nullptr, BCRYPT_ECCPRIVATE_BLOB, bytes(buffer), sizeof(buffer), &written, 0) < 0 ||
+            written != buffer.size()) fail(L"PC 인증 키를 내보낼 수 없습니다.");
+        DATA_BLOB clear{written, bytes(buffer)}, encrypted{};
+        const bool protectedKey = CryptProtectData(&clear, L"FW3 Transfer", nullptr, nullptr, nullptr,
+                                                   CRYPTPROTECT_UI_FORBIDDEN, &encrypted) != FALSE;
+        SecureZeroMemory(buffer.data(), buffer.size());
+        if (!protectedKey) fail(L"PC 인증 키를 암호화할 수 없습니다.");
+        std::error_code error;
+        fs::create_directories(path.parent_path(), error);
+        const auto temporary = path.parent_path() / (wide(hex_id(new_session())) + L".tmp");
+        std::ofstream output(temporary, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(encrypted.pbData), encrypted.cbData);
+        output.close();
+        LocalFree(encrypted.pbData);
+        if (output && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        fs::remove(temporary, error);
+        BCryptDestroyKey(key_);
+        key_ = nullptr;
+        if (!load(path)) fail(L"PC 인증 키를 저장할 수 없습니다.");
+    }
+    BCRYPT_ALG_HANDLE algorithm_{};
+    BCRYPT_KEY_HANDLE key_{};
+    PublicKey public_{};
+};
+
+std::string fingerprint(const PublicKey& key) { return hex_id(digest_of({key})); }
+
+struct Authentication {
+    PublicKey client{}, server{};
+    Session clientNonce{}, serverNonce{};
+
+    Digest signed_data(std::string_view role, std::string_view payload = {}) const {
+        return digest_of({role, client, server, clientNonce, serverNonce, payload});
+    }
+};
+
+Authentication request_auth(Stream& stream, const DeviceKey& key, std::string_view expected, std::string_view payload) {
+    Authentication auth;
+    auth.client = key.public_key();
+    auth.clientNonce = new_session();
+    stream.write(auth.client);
+    stream.write(auth.clientNonce);
+    stream.read(auth.server);
+    stream.read(auth.serverNonce);
+    Proof proof{};
+    stream.read(proof);
+    if ((!expected.empty() && fingerprint(auth.server) != expected) ||
+        !key.verify(auth.server, auth.signed_data("FW3 server"), proof))
+        fail(L"받는 PC의 인증 키가 일치하지 않습니다.");
+    stream.write_number(payload.size());
+    stream.write(payload);
+    stream.write(key.sign(auth.signed_data("FW3 request", payload)));
+    return auth;
+}
+
+struct AuthRequest {
+    Authentication auth;
+    std::string payload;
+};
+
+AuthRequest read_auth(Stream& stream, const DeviceKey& key, size_t limit) {
+    AuthRequest request;
+    auto& auth = request.auth;
+    stream.read(auth.client);
+    stream.read(auth.clientNonce);
+    auth.server = key.public_key();
+    auth.serverNonce = new_session();
+    stream.write(auth.server);
+    stream.write(auth.serverNonce);
+    stream.write(key.sign(auth.signed_data("FW3 server")));
+    const auto size = stream.read_number();
+    if (size > limit) fail(L"전송 요청 정보가 너무 큽니다.");
+    // Grow the buffer only as the peer delivers the authenticated request.
+    std::array<char, 32 * 1024> chunk;
+    for (auto remaining = static_cast<size_t>(size); remaining;) {
+        const auto length = std::min(remaining, chunk.size());
+        stream.read({chunk.data(), length});
+        request.payload.append(chunk.data(), length);
+        remaining -= length;
+    }
+    Proof proof{};
+    stream.read(proof);
+    if (!key.verify(auth.client, auth.signed_data("FW3 request", request.payload), proof))
+        fail(L"보내는 PC를 인증할 수 없습니다.");
+    return request;
+}
+
+void reply_auth(Stream& stream, const DeviceKey& key, const Authentication& auth, std::string_view decision) {
+    stream.write(decision);
+    stream.write(key.sign(auth.signed_data("FW3 response", decision)));
+}
+
+void finish_response(Stream& stream) {
+    stream.finish_writing();
+    stream.wait_for_peer_close();
+}
+
+void finish_authenticated_response(Stream& stream) {
+    if (stream.get(4s) != 'A') fail(L"상대 PC가 수신 응답을 확인하지 않았습니다.");
+    finish_response(stream);
+}
+
+std::string read_reply(Stream& stream, const DeviceKey& key, const Authentication& auth, size_t length) {
+    std::string replyData(length, '\0');
+    stream.read(replyData, approvalTime + 5s);
+    Proof proof{};
+    stream.read(proof);
+    if (!key.verify(auth.server, auth.signed_data("FW3 response", replyData), proof))
+        fail(L"받는 PC의 응답을 인증할 수 없습니다.");
+    return replyData;
+}
+
 using FileIdentity = std::array<DWORD, 9>;
 
 FileIdentity file_identity(const BY_HANDLE_FILE_INFORMATION& info) {
@@ -735,7 +971,7 @@ fs::path publish(HANDLE file, const fs::path& folder, const fs::path& name, bool
     for (unsigned number = 0; number < 10000; ++number) {
         std::wstring filename = name.native();
         if (number) {
-            const auto suffix = L" (" + std::to_wstring(number) + L")";
+            const auto suffix = tree ? L" (" + std::to_wstring(number) + L")" : L"_" + std::to_wstring(number + 1);
             const auto extension = tree ? std::wstring{} : name.extension().native();
             const auto stem = tree ? name.native() : name.stem().native();
             const auto available = 255 - suffix.size();
@@ -1017,7 +1253,8 @@ std::uint64_t receive_payload(Stream& stream, const File& file, std::uint64_t to
 }
 
 std::uint64_t send_payload(Stream& stream, const File& file, std::uint64_t total, Bytes buffer,
-                           std::stop_token stop, Meter& meter, std::uint64_t previous) {
+                           std::stop_token stop, Meter& meter, std::uint64_t previous,
+                           std::uint64_t bytesPerSecond) {
     auto offset = stream.read_number();
     if (offset > total) fail(L"상대 PC가 잘못된 이어받기 위치를 보냈습니다.");
     if (offset) {
@@ -1035,11 +1272,22 @@ std::uint64_t send_payload(Stream& stream, const File& file, std::uint64_t total
     }
     auto done = offset;
     meter.update(previous + done);
+    const auto block = bytesPerSecond ? std::clamp<std::uint64_t>(bytesPerSecond / 8, 1, buffer.size()) : buffer.size();
+    std::mutex rateMutex;
+    std::optional<std::condition_variable_any> rateClock;
+    if (bytesPerSecond) rateClock.emplace();
     while (done < total) {
         check_stop(stop);
-        const auto size = static_cast<size_t>(std::min<std::uint64_t>(total - done, buffer.size()));
+        const auto size = static_cast<size_t>(std::min<std::uint64_t>(total - done, block));
+        const auto started = Clock::now();
         const auto count = read_file(file, buffer.first(size));
         if (!count) fail(L"보내는 중에 원본 파일의 길이가 변경되었습니다.");
+        if (bytesPerSecond) {
+            const auto delay = std::chrono::duration<double>(static_cast<double>(count) / static_cast<double>(bytesPerSecond));
+            std::unique_lock lock(rateMutex);
+            rateClock->wait_until(lock, stop, started + std::chrono::ceil<Clock::duration>(delay), [] { return false; });
+            check_stop(stop);
+        }
         stream.write(buffer.first(count));
         done += count;
         meter.update(previous + done, count);
@@ -1110,7 +1358,7 @@ Result receive_file(Stream& stream, const fs::path& folder, const std::wstring& 
     const auto offset = receive_payload(stream, file, total, {buffer.get(), blockSize}, stop, meter, 0);
     const auto published = publish(file, folder, name);
     meter.update(total, 0, true);
-    return {published, total, offset};
+    return {published, total, offset, published.filename().native() != name};
 }
 
 bool unavailable_error(int error) {
@@ -1141,21 +1389,29 @@ std::unique_ptr<Socket> connect_peer(const sockaddr_in& target, std::stop_token 
     return socket;
 }
 
-bool modern_peer(const sockaddr_in& target, std::stop_token stop) {
+std::optional<Peer> query_peer(const sockaddr_in& target, std::stop_token stop, std::string_view probeMessage) {
     Socket query(SOCK_DGRAM);
     nonblocking(query);
-    udp_write(query, presenceProbe, target);
-    const auto deadline = Clock::now() + 250ms;
-    while (ready(query, false, deadline, stop)) {
-        sockaddr_in remote{};
-        std::array<char, 512> buffer{};
-        const auto count = udp_read(query, buffer, remote);
-        if (count <= 0 || remote.sin_addr.s_addr != target.sin_addr.s_addr || remote.sin_port != target.sin_port)
-            continue;
-        const std::string_view message(buffer.data(), count);
-        if (message.starts_with(presenceReply) && presence_peer(message, remote)) return true;
+    const bool queryDevice = probeMessage != presenceProbe;
+    const auto prefix = queryDevice ? deviceReply : presenceReply;
+    const int probes = queryDevice ? 3 : 1;
+    for (int attempt = 0; attempt < probes; ++attempt) {
+        check_stop(stop);
+        udp_write(query, probeMessage, target);
+        const auto deadline = Clock::now() + 250ms;
+        while (ready(query, false, deadline, stop)) {
+            sockaddr_in remote{};
+            std::array<char, 512> buffer{};
+            const auto count = udp_read(query, buffer, remote);
+            if (count <= 0 || remote.sin_addr.s_addr != target.sin_addr.s_addr || remote.sin_port != target.sin_port)
+                continue;
+            const std::string_view message(buffer.data(), count);
+            if (message.starts_with(prefix)) {
+                if (auto peer = presence_peer(message, remote)) return peer;
+            }
+        }
     }
-    return false;
+    return {};
 }
 
 using Header = std::array<char, signature.size()>;
@@ -1210,16 +1466,199 @@ std::unique_ptr<Socket> accept_control(SOCKET listener, const sockaddr_in& remot
     fail(L"전송 제어 채널에 연결할 수 없습니다.");
 }
 
+constexpr size_t originalProtocolBatchLimit = 256;
+constexpr size_t planItemHeaderSize = Digest{}.size() + 1 + Number{}.size() * 2;
+
+struct PlannedItem {
+    Digest id{};
+    std::wstring name;
+    std::uint64_t size{};
+    bool directory{}, completed{};
+};
+
+struct TransferPermit {
+    Digest requestDigest;
+    std::string deviceId, selection;
+    std::wstring sender;
+    Clock::time_point expires;
+    std::vector<PlannedItem> items;
+};
+using TransferPermits = std::unordered_map<std::string, TransferPermit>;
+
+struct PermitActivity {
+    TransferPermit* permit{};
+    ~PermitActivity() {
+        if (permit) permit->expires = Clock::now() + 30min;
+    }
+};
+
+std::string_view take_field(std::string_view& payload, size_t count) {
+    if (count > payload.size()) fail(L"전송 요청 정보가 잘못되었습니다.");
+    const auto field = payload.substr(0, count);
+    payload.remove_prefix(count);
+    return field;
+}
+
+std::uint64_t staged_bytes(const fs::path& path) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    return (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+}
+
+std::uint64_t remaining_bytes(const fs::path& folder, const Offer& offer, const Digest& id) {
+    const auto staging = extended_path(folder / staging_name(id, offer.directory));
+    if (!offer.directory) return offer.size - std::min(offer.size, staged_bytes(staging));
+    const auto root = GetFileAttributesW(staging.c_str());
+    if (root == INVALID_FILE_ATTRIBUTES || (root & FILE_ATTRIBUTE_REPARSE_POINT)) return offer.size;
+    std::uint64_t remaining = offer.size;
+    std::error_code error;
+    fs::recursive_directory_iterator item(staging, fs::directory_options::skip_permission_denied, error), end;
+    while (!error && item != end && remaining) {
+        const auto attributes = GetFileAttributesW(item->path().c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            item.disable_recursion_pending();
+        else if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+            remaining -= std::min(remaining, staged_bytes(item->path()));
+        item.increment(error);
+    }
+    return remaining;
+}
+
+bool has_space(const fs::path& folder, std::uint64_t required) {
+    ULARGE_INTEGER available{};
+    if (!GetDiskFreeSpaceExW(extended_path(folder).c_str(), &available, nullptr, nullptr))
+        system_error(L"받은 폴더의 여유 공간을 확인할 수 없습니다.", GetLastError());
+    return available.QuadPart >= required;
+}
+
+void receive_plan(Stream& stream, const fs::path& folder, const sockaddr_in& remote, std::stop_token stop,
+                  const Receiver& callbacks, const DeviceKey& device, TransferPermits& permits) {
+    const auto request = read_auth(stream, device, maximumManifestBytes);
+    std::string_view entries(request.payload);
+    const std::string token(take_field(entries, Session{}.size()));
+    const auto senderSize = decode_number(take_field(entries, Number{}.size()));
+    if (!senderSize || senderSize > maximumPcName * 4) fail(L"보내는 PC 이름이 올바르지 않습니다.");
+    const auto sender = wide(take_field(entries, static_cast<size_t>(senderSize)));
+    if (!valid_pc_name(sender)) fail(L"보내는 PC 이름이 올바르지 않습니다.");
+    const auto count = decode_number(take_field(entries, Number{}.size()));
+    if (!count || count > entries.size() / (planItemHeaderSize + 1)) fail(L"전송 항목 수가 잘못되었습니다.");
+    const auto requestDigest = digest_of({request.payload});
+    const auto deviceId = fingerprint(request.auth.client);
+    std::erase_if(permits, [](const auto& permit) { return Clock::now() >= permit.second.expires; });
+    if (const auto previous = permits.find(token); previous != permits.end()) {
+        if (previous->second.deviceId != deviceId || previous->second.requestDigest != requestDigest)
+            fail(L"기존 전송 요청과 일치하지 않습니다.");
+        reply_auth(stream, device, request.auth, previous->second.selection);
+        finish_authenticated_response(stream);
+        return;
+    }
+    if (permits.size() >= 64) {
+        auto oldest = permits.end();
+        for (auto it = permits.begin(); it != permits.end(); ++it) {
+            const auto& permit = it->second;
+            bool done = true;
+            for (size_t index = 0; index < permit.items.size(); ++index) {
+                if (permit.selection[index] == 'Y' && !permit.items[index].completed) done = false;
+            }
+            if (done && (oldest == permits.end() || permit.expires < oldest->second.expires)) oldest = it;
+        }
+        if (oldest == permits.end()) fail(L"수신 대기 중인 전송이 너무 많습니다.");
+        permits.erase(oldest);
+    }
+    std::vector<Offer> offers;
+    std::vector<PlannedItem> items;
+    offers.reserve(static_cast<size_t>(count));
+    items.reserve(static_cast<size_t>(count));
+    const auto address = address_text(remote);
+    for (size_t index = 0; index < count; ++index) {
+        PlannedItem item;
+        const auto id = take_field(entries, item.id.size());
+        std::copy(id.begin(), id.end(), item.id.begin());
+        const auto kind = take_field(entries, 1)[0];
+        const auto size = decode_number(take_field(entries, Number{}.size()));
+        const auto nameSize = decode_number(take_field(entries, Number{}.size()));
+        if ((kind != 'F' && kind != 'T') || size > INT64_MAX || !nameSize || nameSize > maximumNameBytes)
+            fail(L"전송 요청에 잘못된 항목이 있습니다.");
+        auto name = wide(take_field(entries, static_cast<size_t>(nameSize)));
+        if (!valid_name(name)) fail(L"받을 수 없는 Windows 이름입니다.");
+        item.name = std::move(name);
+        item.size = size;
+        item.directory = kind == 'T';
+        offers.push_back({address, item.name, size, item.directory, deviceId, sender});
+        items.push_back(std::move(item));
+    }
+    if (!entries.empty()) fail(L"전송 요청 정보가 잘못되었습니다.");
+    const auto connected = [&] { return stream.connected(); };
+    std::vector<bool> accepted;
+    if (callbacks.acceptBatch) accepted = callbacks.acceptBatch(offers, stop, connected);
+    else {
+        for (const auto& offer : offers) {
+            if (!connected() || stop.stop_requested()) break;
+            accepted.push_back(callbacks.accept(offer, stop, connected));
+        }
+    }
+    check_stop(stop);
+    std::string selection(offers.size(), 'N');
+    std::uint64_t required = 0;
+    std::set<Digest> checked;
+    for (size_t index = 0; index < std::min(accepted.size(), offers.size()); ++index) {
+        if (!accepted[index]) continue;
+        const auto bytes = checked.insert(items[index].id).second ?
+            remaining_bytes(folder, offers[index], items[index].id) : offers[index].size;
+        if (required > UINT64_MAX - bytes) required = UINT64_MAX;
+        else required += bytes;
+        selection[index] = 'Y';
+    }
+    const bool insufficient = required && !has_space(folder, required);
+    if (insufficient) std::ranges::replace(selection, 'Y', 'Z');
+    if (!connected()) return;
+    const auto lifetime = selection.find('Y') == selection.npos ? 2min : 30min;
+    permits.emplace(token, TransferPermit{requestDigest, deviceId, selection, sender, Clock::now() + lifetime,
+                                          std::move(items)});
+    reply_auth(stream, device, request.auth, selection);
+    finish_authenticated_response(stream);
+    if (insufficient && callbacks.failed) callbacks.failed(L"받은 폴더의 저장 공간이 부족합니다.");
+}
+
 void receive_one(Stream& stream, SOCKET listener, const fs::path& folder, const WaitingConnection& connection,
-                 const std::shared_ptr<Control>& control, const Receiver& callbacks, WaitingConnections& waiting) {
+                 const std::shared_ptr<Control>& control, const Receiver& callbacks, WaitingConnections& waiting,
+                 const DeviceKey* device, TransferPermits& permits) {
     auto magic = connection.header.value_or(Header{});
     if (!connection.header) stream.read(magic);
     const auto& remote = connection.remote;
     const std::string_view version(magic.data(), magic.size());
     const auto stop = control->token();
-    const bool tree = version == treeSignature || version == controlledTree;
-    const bool modern = version == controlledFile || version == controlledTree;
+    if (version == planSignature && device) {
+        receive_plan(stream, folder, remote, stop, callbacks, *device, permits);
+        return;
+    }
+    const bool planned = version == plannedFile || version == plannedTree;
+    const bool tree = version == treeSignature || version == controlledTree || version == plannedTree;
+    const bool modern = version == controlledFile || version == controlledTree || planned;
     if (!tree && !modern && version != signature) fail(L"지원하지 않는 전송 형식입니다.");
+    PlannedItem* item = nullptr;
+    PermitActivity activity;
+    if (planned) {
+        if (!device) fail(L"PC 인증 키를 사용할 수 없습니다.");
+        const auto request = read_auth(stream, *device, Session{}.size() + Number{}.size());
+        std::string_view selection(request.payload);
+        const std::string token(take_field(selection, Session{}.size()));
+        const auto index = decode_number(take_field(selection, Number{}.size()));
+        const auto permit = permits.find(token);
+        if (permit == permits.end() || permit->second.expires <= Clock::now() ||
+            permit->second.deviceId != fingerprint(request.auth.client) || index >= permit->second.items.size() ||
+            permit->second.selection[static_cast<size_t>(index)] != 'Y') {
+            reply_auth(stream, *device, request.auth, "N");
+            finish_authenticated_response(stream);
+            return;
+        }
+        activity.permit = &permit->second;
+        item = &activity.permit->items[static_cast<size_t>(index)];
+        if (item->directory != tree) fail(L"승인된 전송 유형과 일치하지 않습니다.");
+        reply_auth(stream, *device, request.auth, item->completed ? "D" : "Y");
+        if (item->completed) { finish_authenticated_response(stream); return; }
+    }
     std::unique_ptr<ControlLink> controls;
     if (modern) {
         Session key{};
@@ -1239,19 +1678,35 @@ void receive_one(Stream& stream, SOCKET listener, const fs::path& folder, const 
     stream.read(encodedName);
     const auto name = wide(encodedName);
     if (!valid_name(name)) fail(L"받을 수 없는 Windows 이름입니다.");
-    if (!callbacks.accept({address_text(remote), name, total, tree}, stop, [&] { return stream.connected(); })) {
-        if (!stop.stop_requested() && stream.connected()) stream.put('N');
+    const auto address = address_text(remote);
+    const Offer offer{address, name, total, tree, activity.permit ? activity.permit->deviceId : std::string{},
+                      activity.permit ? activity.permit->sender : address};
+    if (item && (item->id != id || item->name != name || item->size != total))
+        fail(L"승인된 파일 정보와 일치하지 않습니다.");
+    if (!has_space(folder, remaining_bytes(folder, offer, id))) {
+        stream.put('Z');
+        finish_response(stream);
+        if (callbacks.failed) callbacks.failed(L"받은 폴더의 저장 공간이 부족합니다.");
+        return;
+    }
+    if (!item && !callbacks.accept(offer, stop, [&] { return stream.connected(); })) {
+        if (!stop.stop_requested() && stream.connected()) {
+            stream.put('N');
+            finish_response(stream);
+        }
         return;
     }
     stream.put('Y');
+    if (callbacks.started) callbacks.started(offer);
     if (modern) stream.apply_control(control.get());
     if (callbacks.active) callbacks.active(control, modern);
     const auto result = tree ? receive_tree(stream, folder, name, id, total, stop, callbacks.progress)
                              : receive_file(stream, folder, name, id, total, stop, callbacks.progress);
+    if (item) item->completed = true;
     try {
         stream.put('D');
-        stream.finish_writing();
-        stream.wait_for_peer_close();
+        if (planned && stream.get(8s) != 'A') fail(L"보내는 PC가 저장 완료를 확인하지 않았습니다.");
+        finish_response(stream);
     } catch (const Error& problem) {
         if (!stop.stop_requested() && callbacks.failed) callbacks.failed(problem.message);
     }
@@ -1337,16 +1792,51 @@ std::wstring format_progress_bytes(double bytes) {
     return std::wstring(number) + L" " + std::wstring(units[unit]);
 }
 
-std::vector<Peer> discover(std::stop_token stop) {
+std::optional<unsigned> parse_rate_limit(std::wstring_view value) noexcept {
+    unsigned rate = 0;
+    if (value.empty() || value.size() > 7) return {};
+    for (const auto digit : value) {
+        if (digit < L'0' || digit > L'9') return {};
+        rate = rate * 10 + static_cast<unsigned>(digit - L'0');
+    }
+    if (rate < 64 || rate > 1048576) return {};
+    return rate;
+}
+
+std::vector<Peer> discover(std::stop_token stop, std::span<const Peer> known) {
     Socket socket(SOCK_DGRAM);
     nonblocking(socket);
     allow_broadcast(socket);
     const auto networks = subnets();
+    broadcast(socket, deviceProbe, networks);
     broadcast(socket, presenceProbe, networks);
     broadcast(socket, probe, networks);
+    std::set<ULONG> targets;
+    for (const auto& peer : known) {
+        auto target = endpoint(INADDR_ANY);
+        if (InetPtonW(AF_INET, peer.address.c_str(), &target.sin_addr) == 1 && other_pc(target, networks))
+            targets.insert(target.sin_addr.s_addr);
+    }
+    const auto queryKnown = [&] {
+        for (const auto address : targets) {
+            const auto target = endpoint(address);
+            udp_write(socket, deviceProbe, target);
+            udp_write(socket, presenceProbe, target);
+            udp_write(socket, probe, target);
+        }
+    };
+    queryKnown();
     std::vector<Peer> peers;
-    const auto deadline = Clock::now() + 650ms;
-    while (ready(socket, false, deadline, stop)) {
+    const auto start = Clock::now();
+    const auto deadline = start + 650ms;
+    bool retryKnown = !targets.empty();
+    for (;;) {
+        if (!ready(socket, false, retryKnown ? start + 300ms : deadline, stop)) {
+            if (!retryKnown || stop.stop_requested()) break;
+            retryKnown = false;
+            queryKnown();
+            continue;
+        }
         sockaddr_in remote{};
         std::array<char, 512> buffer{};
         const auto count = udp_read(socket, buffer, remote);
@@ -1355,7 +1845,7 @@ std::vector<Peer> discover(std::stop_token stop) {
         if (!peer || !peer->online) continue;
         const auto existing = std::ranges::find(peers, peer->address, &Peer::address);
         if (existing == peers.end()) peers.push_back(std::move(*peer));
-        else if (!peer->session.empty()) *existing = std::move(*peer);
+        else if (!peer->deviceId.empty() || (existing->deviceId.empty() && !peer->session.empty())) *existing = std::move(*peer);
     }
     std::ranges::sort(peers, [](const Peer& a, const Peer& b) {
         return a.name == b.name ? a.address < b.address : a.name < b.name;
@@ -1363,17 +1853,29 @@ std::vector<Peer> discover(std::stop_token stop) {
     return peers;
 }
 
-Result send(std::wstring_view address, const fs::path& source, std::stop_token outer,
-            const Progress& progress, const SendOptions& options) {
-    const auto control = options.control ? options.control : std::make_shared<Control>();
-    std::stop_callback cancel(outer, [&] { control->cancel(); });
-    const auto stop = control->token();
-    if (source.empty()) fail(L"보낼 파일 또는 폴더의 경로를 입력하세요.");
+namespace {
+sockaddr_in send_target(std::wstring_view address) {
     sockaddr_in target = endpoint(INADDR_ANY);
     if (InetPtonW(AF_INET, std::wstring(address).c_str(), &target.sin_addr) != 1)
         fail(L"올바른 IPv4 주소를 입력하세요.");
     if (!is_nearby(target.sin_addr.s_addr, subnets()))
         throw Error{L"같은 IPv4 서브넷의 PC로만 보낼 수 있습니다.", true};
+    return target;
+}
+
+struct PreparedSource {
+    fs::path path;
+    std::wstring filename;
+    std::string name;
+    bool tree{};
+    Tree listing;
+    std::unique_ptr<File> file;
+    std::uint64_t total{};
+    Digest id{};
+};
+
+PreparedSource prepare_source(const fs::path& source, std::stop_token stop) {
+    if (source.empty()) fail(L"보낼 파일 또는 폴더의 경로를 입력하세요.");
     std::error_code pathError;
     auto absoluteSource = fs::absolute(source, pathError).lexically_normal();
     if (pathError) system_error(L"보낼 파일 또는 폴더의 경로를 확인할 수 없습니다.", pathError.value());
@@ -1387,19 +1889,49 @@ Result send(std::wstring_view address, const fs::path& source, std::stop_token o
     const auto attributes = GetFileAttributesW(sourcePath.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) system_error(L"보낼 파일 또는 폴더를 열 수 없습니다.", GetLastError());
     const bool tree = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    const auto listing = tree ? scan_tree(sourcePath, stop) : Tree{};
-    const File file(tree ? INVALID_HANDLE_VALUE
-                         : CreateFileW(sourcePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                       FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-    const auto info = tree ? BY_HANDLE_FILE_INFORMATION{} : source_info(file, false);
+    auto listing = tree ? scan_tree(sourcePath, stop) : Tree{};
+    auto file = std::make_unique<File>(tree ? INVALID_HANDLE_VALUE
+        : CreateFileW(sourcePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    const auto info = tree ? BY_HANDLE_FILE_INFORMATION{} : source_info(*file, false);
     const auto total = tree ? listing.size : source_size(info);
-    const auto id = tree ? tree_id(name, listing.manifest) : transfer_id(file, source, info);
+    const auto id = tree ? tree_id(name, listing.manifest) : transfer_id(*file, source, info);
+    return {sourcePath, filename, name, tree, std::move(listing), std::move(file), total, id};
+}
 
-    const bool modern = options.modern ? *options.modern : modern_peer(target, stop);
+struct Authorization {
+    const DeviceKey& key;
+    std::string_view expected;
+    std::string request;
+    Digest id;
+};
+
+Result send_item(const sockaddr_in& target, const fs::path& source, std::stop_token stop,
+                 const Progress& progress, const SendOptions& options, const std::shared_ptr<Control>& control,
+                 const Authorization* authorization = nullptr) {
+    auto prepared = prepare_source(source, stop);
+    const auto& [sourcePath, filename, name, tree, listing, file, total, id] = prepared;
+    if (authorization && id != authorization->id) fail(L"승인 후 원본이 바뀌었습니다. 항목을 다시 보내세요.");
+    const bool modern = authorization || (options.modern ? *options.modern : query_peer(target, stop, presenceProbe).has_value());
     const auto socket = connect_peer(target, stop, true);
     Stream stream(*socket, stop);
     std::unique_ptr<ControlLink> controls;
-    stream.write(modern ? (tree ? controlledTree : controlledFile) : (tree ? treeSignature : signature));
+    stream.write(authorization ? (tree ? plannedTree : plannedFile) :
+                                  modern ? (tree ? controlledTree : controlledFile) : (tree ? treeSignature : signature));
+    if (authorization) {
+        const auto auth = request_auth(stream, authorization->key, authorization->expected, authorization->request);
+        const auto status = read_reply(stream, authorization->key, auth, 1)[0];
+        if (status == 'D') {
+            stream.put('A');
+            stream.finish_writing();
+            if (progress) progress({filename, total, total, 0, 0., 0., 0., true});
+            return {source, total, total};
+        }
+        if (status != 'Y') {
+            stream.put('A');
+            stream.finish_writing();
+            fail(L"상대 PC에서 이전 수신 승인을 찾을 수 없습니다.");
+        }
+    }
     if (modern) {
         const auto key = new_session();
         stream.write(key);
@@ -1423,7 +1955,11 @@ Result send(std::wstring_view address, const fs::path& source, std::stop_token o
     stream.write_number(name.size());
     stream.write(name);
     const char approval = stream.get(approvalTime + 5s);
-    if (approval != 'Y') fail(L"상대 PC가 수신을 거절했습니다.");
+    if (approval != 'Y') {
+        stream.finish_writing();
+        if (approval == 'Z') fail(L"받는 PC의 저장 공간이 부족합니다.");
+        fail(L"상대 PC가 수신을 거절했습니다.");
+    }
     if (modern) stream.apply_control(control.get());
     auto buffer = std::make_unique_for_overwrite<char[]>(blockSize);
     Meter meter{progress, total, filename};
@@ -1445,16 +1981,136 @@ Result send(std::wstring_view address, const fs::path& source, std::stop_token o
             if (file_identity(source_info(entry, true)) != item.identity)
                 fail(L"전송 중 원본 폴더의 파일이 바뀌었습니다. 폴더를 다시 보내세요.");
             meter.file = item.path.native();
-            resumed += send_payload(stream, entry, item.size, {buffer.get(), blockSize}, stop, meter, done);
+            resumed += send_payload(stream, entry, item.size, {buffer.get(), blockSize}, stop, meter, done,
+                                    options.bytesPerSecond);
             done += item.size;
         }
     } else {
-        resumed = send_payload(stream, file, total, {buffer.get(), blockSize}, stop, meter, 0);
+        resumed = send_payload(stream, *file, total, {buffer.get(), blockSize}, stop, meter, 0, options.bytesPerSecond);
     }
-    if (stream.get(resumeTime) != 'D') fail(L"상대 PC가 전송 항목의 저장을 완료하지 못했습니다.");
+    if (stream.get(authorization ? 30s : resumeTime) != 'D')
+        fail(L"상대 PC가 전송 항목의 저장을 완료하지 못했습니다.");
+    if (authorization) stream.put('A');
     stream.finish_writing();
     meter.update(total, 0, true);
     return {source, total, resumed};
+}
+
+void append_number(std::string& output, std::uint64_t value) {
+    const auto number = encode_number(value);
+    output.append(number.begin(), number.end());
+}
+
+void wait_retry(std::stop_token stop, unsigned attempt) {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::unique_lock lock(mutex);
+    changed.wait_for(lock, stop, 1s * attempt, [] { return false; });
+    check_stop(stop);
+}
+} // namespace
+
+Result send(std::wstring_view address, const fs::path& source, std::stop_token outer,
+            const Progress& progress, const SendOptions& options) {
+    const auto control = options.control ? options.control : std::make_shared<Control>();
+    std::stop_callback cancel(outer, [&] { control->cancel(); });
+    return send_item(send_target(address), source, control->token(), progress, options, control);
+}
+
+void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, std::stop_token outer,
+                const Progress& progress, const SendOptions& options, const BatchStarted& started,
+                const BatchResult& completed) {
+    if (paths.empty()) fail(L"보낼 파일 또는 폴더의 경로를 입력하세요.");
+    auto target = send_target(address);
+    const auto control = options.control ? options.control : std::make_shared<Control>();
+    std::stop_callback cancel(outer, [&] { control->cancel(); });
+    const auto stop = control->token();
+    const bool extended = paths.size() > originalProtocolBatchLimit;
+    const auto peer = extended ? query_peer(target, stop, extendedBatchProbe) :
+                      options.expectedDevice.empty() ? query_peer(target, stop, deviceProbe) : std::optional<Peer>{};
+    if (extended && !peer)
+        fail(L"256개를 넘는 항목을 한 번에 보내려면 받는 PC에 FW3 Transfer 1.3.1 이상이 필요합니다.");
+    if (options.expectedDevice.empty() && !peer) {
+        for (size_t index = 0; index < paths.size(); ++index) {
+            if (started) started(index);
+            const auto result = send_item(target, paths[index], stop, progress, options, control);
+            if (completed) completed(index, result);
+        }
+        return;
+    }
+    const auto identityFolder = options.identityFolder.empty() ? data_folder() : options.identityFolder;
+    const DeviceKey key(identityFolder);
+    const auto expected = options.expectedDevice.empty() ? peer->deviceId : options.expectedDevice;
+    const auto session = new_session();
+    const std::string token(session.begin(), session.end());
+    std::string payload = token;
+    auto sender = options.senderName.empty() ? read_pc_name(identityFolder) : options.senderName;
+    if (sender.empty()) sender = default_pc_name();
+    if (!valid_pc_name(sender)) fail(L"보내는 PC 이름이 올바르지 않습니다.");
+    const auto senderName = utf8(sender);
+    append_number(payload, senderName.size());
+    payload += senderName;
+    std::vector<Digest> itemIds;
+    itemIds.reserve(paths.size());
+    append_number(payload, paths.size());
+    for (size_t index = 0; index < paths.size(); ++index) {
+        try {
+            const auto prepared = prepare_source(paths[index], stop);
+            if (planItemHeaderSize + prepared.name.size() > maximumManifestBytes - payload.size())
+                fail(L"전송 항목 목록을 처리할 수 있는 크기를 초과했습니다.");
+            itemIds.push_back(prepared.id);
+            payload.append(prepared.id.begin(), prepared.id.end());
+            payload.push_back(prepared.tree ? 'T' : 'F');
+            append_number(payload, prepared.total);
+            append_number(payload, prepared.name.size());
+            payload += prepared.name;
+        } catch (Error& error) {
+            error.item = index;
+            throw;
+        }
+    }
+    const auto approvePlan = [&] {
+        const auto socket = connect_peer(target, stop, false);
+        Stream stream(*socket, stop);
+        stream.write(planSignature);
+        const auto auth = request_auth(stream, key, expected, payload);
+        auto decision = read_reply(stream, key, auth, paths.size());
+        stream.put('A');
+        stream.finish_writing();
+        return decision;
+    };
+    const auto reconnect = [&](const auto& operation) {
+        unsigned retries = 0;
+        for (;;) {
+            try {
+                return operation();
+            } catch (const Error& error) {
+                if (stop.stop_requested() || (!error.interrupted && !error.unavailable) ||
+                    retries >= options.reconnectAttempts) throw;
+                if (options.retrying) options.retrying(++retries);
+                else ++retries;
+                wait_retry(stop, retries);
+                if (!query_peer(target, stop, deviceProbe)) {
+                    const auto nearby = discover(stop);
+                    const auto relocated = std::ranges::find(nearby, expected, &Peer::deviceId);
+                    if (relocated != nearby.end()) target = send_target(relocated->address);
+                }
+            }
+        }
+    };
+    const auto selected = reconnect(approvePlan);
+    if (selected.find('Z') != selected.npos) fail(L"받는 PC의 저장 공간이 부족합니다.");
+    if (selected.find('Y') == selected.npos) fail(L"상대 PC가 수신을 거절했습니다.");
+    for (size_t index = 0; index < paths.size(); ++index) {
+        if (selected[index] != 'Y') continue;
+        if (started) started(index);
+        Authorization authorization{key, expected, token, itemIds[index]};
+        append_number(authorization.request, index);
+        const auto result = reconnect([&] {
+            return send_item(target, paths[index], stop, progress, options, control, &authorization);
+        });
+        if (completed) completed(index, result);
+    }
 }
 
 void receive(const fs::path& destination, std::stop_token stop, const Receiver& callbacks) {
@@ -1473,16 +2129,19 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
     std::unique_ptr<AdvertisedName> fallback;
     if (!callbacks.name) fallback = std::make_unique<AdvertisedName>(read_pc_name(data_folder()));
     auto& advertised = callbacks.name ? *callbacks.name : *fallback;
+    const DeviceKey device(callbacks.identityFolder.empty() ? data_folder() : callbacks.identityFolder);
+    const auto deviceId = fingerprint(device.public_key());
     std::jthread announcer([&](std::stop_token token) {
         try {
-            Presence::run(discovery, token, advertised, callbacks.peerChanged);
+            Presence::run(discovery, token, advertised, callbacks.peerChanged, deviceId, callbacks.ready);
         } catch (const Error& problem) {
-            if (callbacks.failed) callbacks.failed(problem.message);
+            if (callbacks.discoveryFailed) callbacks.discoveryFailed(problem.message);
+            else if (callbacks.failed) callbacks.failed(problem.message);
         }
     });
     std::stop_callback stopDiscovery(stop, [&] { announcer.request_stop(); });
-    if (callbacks.ready) callbacks.ready();
     WaitingConnections waiting;
+    TransferPermits permits;
     while (!stop.stop_requested()) {
         WaitingConnection connection;
         if (waiting.empty()) {
@@ -1501,7 +2160,7 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
             const auto control = std::make_shared<Control>();
             std::stop_callback cancel(stop, [&] { control->cancel(); });
             Stream stream(socket, control->token());
-            receive_one(stream, listener, folder, connection, control, callbacks, waiting);
+            receive_one(stream, listener, folder, connection, control, callbacks, waiting, &device, permits);
         } catch (const Error& problem) {
             if (!stop.stop_requested() && callbacks.failed) callbacks.failed(problem.message);
         }

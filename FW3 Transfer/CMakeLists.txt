@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.2.1 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.3.2 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,11 +8,11 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(FW3_UI_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core")
 add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3DocumentUi.cpp"
-    "${FW3_UI_CORE}/Fw3Save.cpp")
+    "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Toast.cpp")
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32 comdlg32)
-add_library(transfer STATIC transfer.cpp)
-target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt shell32 ole32)
+add_library(transfer STATIC transfer.cpp transfer_records.cpp)
+target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 shell32 ole32)
 add_executable(FW3Transfer WIN32 window.cpp transfer.rc)
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
 add_executable(fw3lan cli.cpp transfer.rc)

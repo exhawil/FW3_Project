@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FW3 Guard</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <h1>FW3 Guard</h1>
+  <label class="control">
+    <span>광고 및 추적 차단</span>
+    <input id="protection" type="checkbox" role="switch" disabled>
+  </label>
+  <label class="control">
+    <span>이 사이트 허용<small id="site"></small></span>
+    <input id="exception" type="checkbox" role="switch" aria-describedby="site" disabled>
+  </label>
+  <p id="status" role="status"></p>
+</body>
+</html>

@@ -1,4 +1,5 @@
 #include "mail.hpp"
+#include "mail_quote_headers.hpp"
 #include "Fw3MailDocument.hpp"
 #include "Fw3MailRecipients.hpp"
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace mail {
@@ -145,7 +147,7 @@ Headers read_headers(std::string_view& bytes) {
         const auto line = bytes.substr(0, next);
         bytes.remove_prefix(next == bytes.npos ? bytes.size() : next + 1);
         total += line.size() + 1;
-        if (total > 256 * 1024) throw std::runtime_error("Mail header exceeds size limit");
+        if (total > maxMailHeaderBytes) throw std::runtime_error("Mail header exceeds size limit");
         if (line.empty() || line == "\r") break;
         if (line[0] == ' ' || line[0] == '\t') {
             if (!name.empty()) out[name] += " " + std::string(trim(line));
@@ -212,7 +214,7 @@ struct ContentType {
     }
 };
 
-struct ImageAttributes { std::string_view source; unsigned width{}, height{}; };
+struct ImageAttributes { std::string_view source, sourceSet, alternative; unsigned width{}, height{}; };
 
 ImageAttributes image_attributes(std::string_view attributes) {
     ImageAttributes result;
@@ -239,6 +241,7 @@ ImageAttributes image_attributes(std::string_view attributes) {
             if (!quoted && stop == attributes.npos && result.source.ends_with('/'))
                 result.source.remove_suffix(1);
         }
+        if (name == "srcset" && result.sourceSet.empty()) result.sourceSet = value;
         if (name == "width" || name == "height") {
             auto& dimension = name == "width" ? result.width : result.height;
             auto digits = value;
@@ -249,19 +252,53 @@ ImageAttributes image_attributes(std::string_view attributes) {
                 if (!dimension && parsed.ec == std::errc{} && parsed.ptr == digits.data()+digits.size()) dimension = pixels;
             }
         }
+        if (name == "alt") result.alternative = value;
         if (stop == attributes.npos) break;
         attributes.remove_prefix(stop + (quoted ? 1 : 0));
     }
     return result;
 }
 
+void visit_image_candidates(std::string_view value,const std::function<void(std::string_view)>& visit) {
+    constexpr std::string_view whitespace = " \t\r\n\f";
+    while (!value.empty()) {
+        const auto start = value.find_first_not_of(" ,\t\r\n\f");
+        if (start == value.npos) break;
+        value.remove_prefix(start);
+        auto url = value.substr(0,value.find_first_of(whitespace));
+        value.remove_prefix(url.size());
+        if (url.ends_with(',')) {
+            url = url.substr(0,url.find_last_not_of(',')+1);
+            visit(url);
+            continue;
+        }
+        // Commas inside a URL (including data: URLs) or a parenthesized descriptor are not separators.
+        visit(url);
+        bool parenthesized = false;
+        size_t end = 0;
+        for (; end < value.size(); ++end) {
+            const auto ch = value[end];
+            if (ch == '(') parenthesized = true;
+            else if (ch == ')') parenthesized = false;
+            else if (ch == ',' && !parenthesized) break;
+        }
+        value.remove_prefix(std::min(end+1,value.size()));
+    }
+}
+
 std::string html_text(std::string_view html,
                       const std::function<void(std::string_view,unsigned,unsigned,std::string&)>& image = {},
-                      std::vector<HtmlColorSpan>* colors = nullptr) {
+                      std::vector<HtmlColorSpan>* colors = nullptr,
+                      const std::function<void(std::string_view)>& imageCandidate = {},
+                      const std::function<void(size_t,size_t,std::string_view)>& headerBlock = {}) {
     std::string out;
     std::string skip;
+    bool preformatted = false;
     HtmlColorSpan active{};
     std::vector<HtmlColorSpan> spans;
+    struct Block { bool paragraph; size_t begin, text, revision; };
+    std::vector<Block> blocks;
+    size_t layoutRevision = 0;
     const auto finish_color = [&] {
         const auto end = out.size();
         if (colors && colors->size() < 256 && end <= 65536 && end > active.start &&
@@ -271,8 +308,17 @@ std::string html_text(std::string_view html,
         }
         active.start = out.size();
     };
+    const auto paragraph = [&] {
+        if (!out.empty() && out.back() != '\n') out += '\n';
+    };
     for (size_t i = 0; i < html.size();) {
         if (html[i] == '<') {
+            if (html.substr(i).starts_with("<!--")) {
+                const auto close = html.find("-->",i + 4);
+                if (close == html.npos) break;
+                i = close + 3;
+                continue;
+            }
             auto end = html.find_first_of(">\"'", i + 1);
             while (end != html.npos && html[end] != '>') {
                 end = html.find(html[end],end + 1);
@@ -282,8 +328,16 @@ std::string html_text(std::string_view html,
             const auto fullTag = trim(html.substr(i + 1, end - i - 1));
             const auto tag = fullTag.substr(0, fullTag.find_first_of(" /\\\t\r\n", fullTag.starts_with('/') ? 1 : 0));
             const auto name = lower(tag);
-            if (name == "script" || name == "style" || name == "head") skip = name;
-            if (!skip.empty() && name == "/" + skip) skip.clear();
+            if (!skip.empty()) {
+                if (name == "/" + skip) skip.clear();
+                i = end + 1;
+                continue;
+            }
+            if (name == "script" || name == "style" || name == "head" || name == "title") {
+                skip = name;
+                i = end + 1;
+                continue;
+            }
             if (colors && skip.empty() && name == "span" && spans.size() < 64) {
                 finish_color();
                 spans.push_back(active);
@@ -305,11 +359,48 @@ std::string html_text(std::string_view html,
                 active.start = out.size();
                 spans.pop_back();
             }
-            if (skip.empty() && (name == "br" || name == "/p" || name == "/div" || name == "/tr" || name == "/li"))
-                out += '\n';
-            if (skip.empty() && image && name == "img") {
+            if (name == "pre") preformatted = true;
+            if (name == "/pre") preformatted = false;
+            if (headerBlock) {
+                if (name == "img" || name == "svg" || name == "picture" || name == "table" ||
+                    name == "video" || name == "object" || name == "iframe" || name == "v:shape" ||
+                    name == "v:imagedata" || name == "input" || name == "hr" ||
+                    ((name == "p" || name == "div") && fullTag.find("background") != fullTag.npos))
+                    ++layoutRevision;
+                if (name == "p" || name == "div") {
+                    if (blocks.size() < 64) blocks.push_back({name == "p",i,out.size(),layoutRevision});
+                    else { blocks.clear(); ++layoutRevision; }
+                } else if (!blocks.empty() && (name == "/p" || name == "/div")) {
+                    const auto block = blocks.back();
+                    blocks.pop_back();
+                    if (block.paragraph != (name == "/p")) blocks.clear();
+                    else if (block.revision == layoutRevision && out.size() - block.text <= 32768)
+                        headerBlock(block.begin,end+1,std::string_view(out).substr(block.text));
+                }
+            }
+            if (name == "br") {
+                if (!out.empty() && !out.ends_with("\n\n")) out += '\n';
+            } else if (name == "p" || name == "/p" || name == "div" || name == "/div" ||
+                       name == "tr" || name == "/tr" || name == "li" || name == "/li" || name == "hr" ||
+                       name == "blockquote" || name == "/blockquote" || name == "pre" || name == "/pre" ||
+                       (name.size() == 3 && name.starts_with("/h") && name.back() >= '1' && name.back() <= '6')) {
+                paragraph();
+            } else if ((name == "/td" || name == "/th") && !out.empty() &&
+                       std::string_view(" \t\r\n").find(out.back()) == std::string_view::npos) {
+                out += ' ';
+            }
+            if (name == "img" || (imageCandidate && name == "source")) {
                 const auto attributes = image_attributes(fullTag.substr(tag.size()));
-                if (!attributes.source.empty()) image(attributes.source,attributes.width,attributes.height,out);
+                if (imageCandidate && !attributes.sourceSet.empty()) visit_image_candidates(attributes.sourceSet,imageCandidate);
+                if (name == "img" && image && !attributes.source.empty())
+                    image(attributes.source,attributes.width,attributes.height,out);
+                if (name == "img" && !attributes.alternative.empty() &&
+                    (attributes.source.starts_with("https://") || attributes.source.starts_with("http://")) &&
+                    attributes.width != 1 && attributes.height != 1) {
+                    if (!out.empty() && out.back() != '\n' && out.back() != ' ') out += ' ';
+                    out += attributes.alternative;
+                    out += ' ';
+                }
             }
             i = end + 1;
             continue;
@@ -341,7 +432,7 @@ std::string html_text(std::string_view html,
             continue;
         }
         const char c = html[i++];
-        if (c != '\r' && c != '\n' && c != '\t') out += c;
+        if (preformatted || (c != '\r' && c != '\n' && c != '\t' && c != ' ')) out += c;
         else if (!out.empty() && out.back() != ' ' && out.back() != '\n') out += ' ';
     }
     finish_color();
@@ -588,9 +679,35 @@ void append_body(std::string& body, std::string value) {
     body += value;
 }
 
-enum class AttachmentRead { omit, metadata, contents, replyImages, previewAssets };
+enum class AttachmentRead { omit, metadata, contents, replyImages, previewAssets, deferred };
 
-void read_part(Message& out, const Headers& h, std::string_view bytes, unsigned depth, AttachmentRead read,
+struct EncodedAttachment {
+    std::string_view bytes;
+    std::string transfer;
+    bool deferred{};
+};
+struct ParsedParts : Message {
+    std::vector<EncodedAttachment> encoded;
+};
+
+std::string decode_transfer(std::string_view bytes,std::string_view transfer) {
+    if (transfer == "quoted-printable") return dequote(bytes);
+    if (transfer == "base64") {
+        try { return unbase64(bytes); }
+        catch (const std::runtime_error&) {}
+    }
+    return std::string(bytes);
+}
+
+std::string_view attachment_payload(const ParsedParts& parts,size_t index,std::string& decoded) {
+    const auto& encoded = parts.encoded[index];
+    if (!encoded.deferred) return parts.attachments[index].data;
+    if (encoded.transfer != "base64" && encoded.transfer != "quoted-printable") return encoded.bytes;
+    decoded = decode_transfer(encoded.bytes,encoded.transfer);
+    return decoded;
+}
+
+void read_part(ParsedParts& out, const Headers& h, std::string_view bytes, unsigned depth, AttachmentRead read,
                bool relatedResource = false) {
     if (depth > 24) return;
     const bool attachments = read != AttachmentRead::omit;
@@ -599,22 +716,28 @@ void read_part(Message& out, const Headers& h, std::string_view bytes, unsigned 
     if (media.starts_with("multipart/") && !relatedResource && disposition.value != "attachment") {
         const auto parts = multipart(bytes, type.parameter("boundary"));
         if (media == "multipart/alternative") {
-            Message selected;
+            ParsedParts selected;
             bool rich = false;
             for (const auto& part : parts) {
-                Message candidate;
+                ParsedParts candidate;
                 read_part(candidate, part.headers, part.content, depth + 1, read);
                 if (!candidate.body.empty()) selected.body = std::move(candidate.body);
                 if (!candidate.html.empty()) {
                     selected.html = std::move(candidate.html);
                     rich = true;
                     selected.attachments = std::move(candidate.attachments);
-                } else if (!rich && !candidate.attachments.empty()) selected.attachments = std::move(candidate.attachments);
+                    selected.encoded = std::move(candidate.encoded);
+                } else if (!rich && !candidate.attachments.empty()) {
+                    selected.attachments = std::move(candidate.attachments);
+                    selected.encoded = std::move(candidate.encoded);
+                }
             }
             append_body(out.body, std::move(selected.body));
             append_body(out.html, std::move(selected.html));
             out.attachments.insert(out.attachments.end(), std::make_move_iterator(selected.attachments.begin()),
                                    std::make_move_iterator(selected.attachments.end()));
+            out.encoded.insert(out.encoded.end(),std::make_move_iterator(selected.encoded.begin()),
+                               std::make_move_iterator(selected.encoded.end()));
         } else if (media == "multipart/related" && !parts.empty()) {
             const auto id = strip_id(type.parameter("start"));
             auto root = id.empty() ? parts.begin() : std::ranges::find_if(parts, [&](const Part& part) {
@@ -645,6 +768,7 @@ void read_part(Message& out, const Headers& h, std::string_view bytes, unsigned 
     const auto transfer = lower(header(h, "content-transfer-encoding"));
     const bool metadata = attached && !tnef && (read == AttachmentRead::metadata ||
         (read == AttachmentRead::previewAssets && !imageCandidate));
+    const bool deferred = attached && !tnef && read == AttachmentRead::deferred;
     size_t indexedBytes = SIZE_MAX;
     std::string decoded;
     if (metadata) {
@@ -655,11 +779,7 @@ void read_part(Message& out, const Headers& h, std::string_view bytes, unsigned 
             if (CryptStringToBinaryA(bytes.data(),static_cast<DWORD>(bytes.size()),CRYPT_STRING_BASE64,
                 nullptr,&size,nullptr,nullptr)) indexedBytes = size;
         }
-    } else if (transfer == "quoted-printable") decoded = dequote(bytes);
-    else if (transfer == "base64") {
-        try { decoded = unbase64(bytes); }
-        catch (const std::runtime_error&) { decoded = bytes; }
-    } else decoded = bytes;
+    } else if (!deferred) decoded = decode_transfer(bytes,transfer);
     bool tnefContainsFiles = false;
     if (tnef) {
         // Preserve the original container so richer properties remain available.
@@ -677,6 +797,10 @@ void read_part(Message& out, const Headers& h, std::string_view bytes, unsigned 
                                    clean(header(h, "content-location")),
                                    disposition.value == "inline" || (relatedResource && disposition.value != "attachment"),
                                    false,indexedBytes,tnefContainsFiles ? Attachment::Tnef::containerWithFiles : Attachment::Tnef::none});
+        if (read == AttachmentRead::deferred) {
+            out.encoded.resize(out.attachments.size());
+            if (deferred) out.encoded.back() = {bytes,transfer,true};
+        }
     } else {
         const auto encoding = type.parameter("charset");
         if (media == "text/html") append_body(out.html, decode_html(decoded, encoding));
@@ -781,12 +905,75 @@ std::string canonical_newlines(std::string_view body) {
 
 std::string html_image_text(std::string_view html,
     const std::function<void(std::string_view,unsigned,unsigned,std::string&)>& insert,
-    std::vector<HtmlColorSpan>* colors) {
-    return html_text(html,insert,colors);
+    std::vector<HtmlColorSpan>* colors,
+    const std::function<void(std::string_view)>& imageCandidate) {
+    return html_text(html,insert,colors,imageCandidate);
+}
+
+std::string organized_html_mail(std::string_view html) {
+    struct Replacement { size_t begin, end; std::string html; };
+    std::vector<Replacement> replacements;
+    const auto escape = [](std::wstring_view value) {
+        std::string escaped;
+        for (const auto ch : utf8(value)) {
+            switch (ch) {
+            case '&': escaped += "&amp;"; break;
+            case '<': escaped += "&lt;"; break;
+            case '>': escaped += "&gt;"; break;
+            default: escaped += ch;
+            }
+        }
+        return escaped;
+    };
+    html_text(html,{},{},{},[&](size_t begin,size_t end,std::string_view text) {
+        // Replace only a complete header block. Leave neighboring body markup and its styles intact.
+        if (!replacements.empty() && begin < replacements.back().end) return;
+        const auto decoded = wide(trim(text));
+        const auto lines = quote::split_lines(decoded);
+        if (lines.size() < 3) return;
+        quote::Header fields;
+        const auto headerEnd = quote::read_header(lines,0,fields);
+        if (headerEnd != lines.size()) return;
+        std::string organized = "<table class=\"fw3-quote-headers\" aria-label=\"인용 메일 정보\" style=\"width:100%;"
+            "border-collapse:collapse;outline:1px solid #8492a9;outline-offset:-1px;"
+            "margin:0.5em 0;table-layout:auto;font:inherit;font-size:.9em;color:inherit\"><tbody>";
+        constexpr std::array labels{"보낸 사람","보낸 시간","수신인","참조인","제목"};
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const auto& value = fields[i];
+            if (value.empty()) continue;
+            organized += "<tr><th scope=\"row\" style=\"white-space:nowrap;width:1%;text-align:left;"
+                "vertical-align:top;border:1px solid #d2dbea;background:#e8effa;color:#172740;padding:.25em .5em\">";
+            organized += labels[i];
+            organized += "</th><td style=\"border:1px solid #d2dbea;padding:.25em .5em;overflow-wrap:anywhere\">";
+            if ((i == static_cast<size_t>(quote::Field::to) || i == static_cast<size_t>(quote::Field::cc)) &&
+                value.size() > 120) {
+                auto cut = value.find_last_of(L",; ",110);
+                if (cut == value.npos || cut < 40) cut = 110;
+                if (value[cut] >= 0xdc00 && value[cut] <= 0xdfff) --cut;
+                organized += "<details class=\"fw3-quote-recipients\"><summary><span class=\"fw3-quote-short\">" +
+                    escape(std::wstring_view(value).substr(0,cut)) + "… </span>"
+                    "<span class=\"fw3-quote-expand\">펼치기</span><span class=\"fw3-quote-collapse\">접기</span></summary>" +
+                    escape(value) + "</details>";
+            } else organized += escape(value);
+            organized += "</td></tr>";
+        }
+        organized += "</tbody></table>";
+        replacements.push_back({begin,end,std::move(organized)});
+    });
+    if (replacements.empty()) return {};
+    std::string result;
+    size_t copied = 0;
+    for (const auto& replacement : replacements) {
+        result.append(html.substr(copied,replacement.begin-copied));
+        result += replacement.html;
+        copied = replacement.end;
+    }
+    result.append(html.substr(copied));
+    return result;
 }
 
 size_t image_part_index(const Message& message, std::string_view source) {
-    std::string key(source);
+    std::string key(trim(source));
     for (size_t pos = 0; (pos = key.find("&amp;",pos)) != key.npos; ++pos) key.replace(pos,5,"&");
     const bool cid = key.size() >= 4 && _strnicmp(key.c_str(),"cid:",4) == 0;
     if (cid) {
@@ -825,10 +1012,13 @@ std::vector<bool> inline_image_parts(const Message& message) {
         checkReferences |= !part.inlinePart;
     }
     if (checkReferences && !message.html.empty()) {
-        html_image_text(message.html,[&](std::string_view source,unsigned,unsigned,std::string&) {
+        const auto mark = [&](std::string_view source) {
             const auto index = image_part_index(message,source);
             if (index < embedded.size()) embedded[index] = true;
-        });
+        };
+        html_image_text(message.html,[&](std::string_view source,unsigned,unsigned,std::string&) {
+            mark(source);
+        },nullptr,mark);
     }
     return embedded;
 }
@@ -836,17 +1026,20 @@ std::vector<bool> inline_image_parts(const Message& message) {
 std::vector<bool> referenced_image_parts(const Message& message) {
     std::vector<bool> referenced(message.attachments.size());
     if (!referenced.empty() && !message.html.empty()) {
-        html_image_text(message.html,[&](std::string_view source,unsigned,unsigned,std::string&) {
+        const auto mark = [&](std::string_view source) {
             const auto index = image_part_index(message,source);
             if (index < referenced.size()) referenced[index] = true;
-        });
+        };
+        html_image_text(message.html,[&](std::string_view source,unsigned,unsigned,std::string&) {
+            mark(source);
+        },nullptr,mark);
     }
     return referenced;
 }
 
 static Message parse_message(std::string_view bytes,AttachmentRead attachments) {
     const auto h = read_headers(bytes);
-    Message out;
+    ParsedParts out;
     out.subject = decode_words(header(h, "subject"));
     out.from = decode_address(header(h, "from"));
     out.to = decode_address(header(h, "to"));
@@ -858,15 +1051,120 @@ static Message parse_message(std::string_view bytes,AttachmentRead attachments) 
     out.inReplyTo = header(h, "in-reply-to");
     out.references = header(h, "references");
     read_part(out, h, bytes, 0, attachments);
-    if (out.body.empty() && !out.html.empty()) out.body = html_text(out.html);
+    if (out.body.empty() && !out.html.empty()) {
+        out.body = html_text(out.html);
+        out.bodyFromHtml = true;
+    }
     for (auto* value : {&out.subject,&out.from,&out.to,&out.cc,&out.bcc,&out.replyTo,&out.body,&out.html})
         *value = repair_korean(*value);
     for (auto& part : out.attachments) part.name = repair_korean(part.name);
-    return out;
+    return std::move(static_cast<Message&>(out));
 }
 
 Message parse(std::string_view bytes,bool attachments) {
     return parse_message(bytes,attachments ? AttachmentRead::contents : AttachmentRead::omit);
+}
+
+MailAddresses parse_mail_addresses(std::string_view bytes) {
+    const auto fields = read_headers(bytes);
+    const auto address = [&](std::string_view name) {
+        return repair_korean(decode_address(header(fields,name)));
+    };
+    return {address("from"),address("to"),address("cc"),address("bcc")};
+}
+
+Attachment parse_attachment(std::string_view bytes,size_t index) {
+    const auto headers = read_headers(bytes);
+    ParsedParts parts;
+    read_part(parts,headers,bytes,0,AttachmentRead::deferred);
+    if (index >= parts.attachments.size()) throw std::invalid_argument("Attachment index does not exist");
+    auto item = std::move(parts.attachments[index]);
+    const auto& encoded = parts.encoded[index];
+    if (encoded.deferred) item.data = decode_transfer(encoded.bytes,encoded.transfer);
+    item.name = repair_korean(item.name);
+    return item;
+}
+
+void save_attachment_parts(std::string_view bytes,std::string_view indexLines,const fs::path& directory,
+                           std::stop_token stop) {
+    if (indexLines.empty()) return;
+    ParsedParts parts;
+    read_part(parts,read_headers(bytes),bytes,0,AttachmentRead::deferred);
+    std::vector<std::pair<size_t,fs::path>> files;
+    std::vector<bool> selected(parts.attachments.size());
+    while (!indexLines.empty()) {
+        const auto end = indexLines.find('\n');
+        auto line = indexLines.substr(0,end);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        Id parsed{};
+        const auto result = std::from_chars(line.data(),line.data()+line.size(),parsed);
+        if (result.ec != std::errc{} || result.ptr != line.data()+line.size() || parsed < 0)
+            throw std::invalid_argument("Invalid numeric argument");
+        const auto index = static_cast<size_t>(parsed);
+        if (index >= parts.attachments.size() || selected[index])
+            throw std::invalid_argument("Invalid or duplicate attachment index");
+        auto path = directory / (std::to_wstring(index) + L".part");
+        if (fs::exists(path)) throw std::invalid_argument("Attachment output file already exists");
+        selected[index] = true;
+        files.emplace_back(index,std::move(path));
+        if (end == indexLines.npos) break;
+        indexLines.remove_prefix(end+1);
+    }
+    size_t written{};
+    try {
+        for (const auto& [index,path] : files) {
+            if (stop.stop_requested()) throw std::runtime_error("첨부 저장을 취소했습니다.");
+            std::string decoded;
+            write_file(path,attachment_payload(parts,index,decoded),false,stop);
+            ++written;
+        }
+    } catch (...) {
+        for (size_t i = 0; i < written; ++i) {
+            std::error_code error;
+            fs::remove(files[i].second,error);
+        }
+        throw;
+    }
+}
+
+size_t save_attachments(std::string_view bytes,const fs::path& directory,std::stop_token stop) {
+    if (!fs::is_directory(directory)) throw std::invalid_argument("Attachment output directory does not exist");
+    ParsedParts parts;
+    read_part(parts,read_headers(bytes),bytes,0,AttachmentRead::deferred);
+    const auto embedded = inline_image_parts(parts);
+    std::map<fs::path,size_t> nextCopies;
+    size_t saved{};
+    for (size_t index = 0; index < parts.attachments.size() && !stop.stop_requested(); ++index) {
+        if (embedded[index]) continue;
+        auto& item = parts.attachments[index];
+        const auto name = fs::path(safe_filename(wide(repair_korean(item.name)),L"attachment"));
+        try {
+            std::string decoded;
+            const auto data = attachment_payload(parts,index,decoded);
+            if (stop.stop_requested()) break;
+            auto& copy = nextCopies.try_emplace(name,1).first->second;
+            for (;; ++copy) {
+                const auto path = directory / (copy == 1 ? name : fs::path(
+                    name.stem().native() + L" (" + std::to_wstring(copy) + L")" + name.extension().native()));
+                if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    try {
+                        write_file(path,data,false,stop);
+                        ++copy;
+                        break;
+                    } catch (const std::system_error& error) {
+                        if (error.code().value() != ERROR_ALREADY_EXISTS && error.code().value() != ERROR_FILE_EXISTS) throw;
+                    }
+                }
+                if (stop.stop_requested()) return saved;
+            }
+            ++saved;
+            item.data = std::string{};
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) return saved;
+            throw std::runtime_error(utf8(name.native()) + " / " + std::to_string(saved) + " saved. " + error.what());
+        }
+    }
+    return saved;
 }
 
 Message parse_preview_assets(std::string_view bytes) {
@@ -886,13 +1184,15 @@ Message parse_attachment_metadata(std::string_view bytes) {
     return message;
 }
 
-std::string compose(const Message& m, bool includeBcc) {
+std::string compose(const Message& m,bool includeBcc,BccHeaderRange* bccHeader) {
     std::string out;
     const auto add = [&](std::string_view field, const std::string& value) {
         if (!value.empty()) out += std::string(field) + ": " + value + "\r\n";
     };
     add("From", encode_address(m.from)); add("To", encode_address(m.to)); add("Cc", encode_address(m.cc));
+    const auto bccStart = out.size();
     if (includeBcc) add("Bcc", encode_address(m.bcc));
+    if (bccHeader) *bccHeader = {bccStart,out.size()-bccStart};
     add("Subject", encoded_word(clean(m.subject)));
     add("Date", m.date.empty() ? now_date() : clean(m.date));
     add("Message-ID", m.messageId.empty() ? "<" + random_hex(16) + "@fw3mail.local>" : clean(m.messageId));
@@ -1004,6 +1304,40 @@ void visit_mailboxes(std::string_view headerValue,Visit visit) {
         start = i + 1;
     }
 }
+
+std::string_view connected_account(std::string_view address,std::span<const std::string> accounts) {
+    if (address.empty()) return {};
+    for (const auto& candidate : accounts)
+        if (candidate.size() == address.size() && _strnicmp(candidate.data(),address.data(),address.size()) == 0)
+            return candidate;
+    return {};
+}
+
+std::string_view sent_author(std::string_view from,std::span<const std::string> accounts) {
+    std::string_view author;
+    size_t addresses{};
+    visit_mailboxes(from,[&](std::string_view,std::string_view address) {
+        ++addresses;
+        author = connected_account(address,accounts);
+    });
+    return addresses == 1 ? author : std::string_view{};
+}
+
+std::string_view reply_sender(const Message& original,std::string_view defaultSender,bool forward,
+    std::span<const std::string> ownAddresses,std::string_view receivingAccount) {
+    if (const auto account = connected_account(receivingAccount,ownAddresses); !account.empty()) return account;
+    if (forward) return defaultSender;
+    std::string_view addressed;
+    bool ambiguous = false;
+    for (const auto header : {std::string_view(original.to),std::string_view(original.cc),std::string_view(original.bcc)})
+        visit_mailboxes(header,[&](std::string_view,std::string_view address) {
+            const auto account = connected_account(address,ownAddresses);
+            if (account.empty()) return;
+            if (addressed.empty()) addressed = account;
+            else if (addressed != account) ambiguous = true;
+        });
+    return addressed.empty() || ambiguous ? defaultSender : addressed;
+}
 }
 
 std::vector<std::string> recipients(std::string_view headerValue) {
@@ -1065,10 +1399,12 @@ void prepend_html_text(std::string& html,std::string_view text) {
     if (!html.empty() && !text.empty()) insert_html_prefix(html,html_plain_text(text)+"<br><br>");
 }
 
-Message reply(const Message& original,std::string_view self,bool all,bool forward,
-              std::span<const std::string> ownAddresses) {
+Message reply(const Message& original,std::string_view defaultSender,bool all,bool forward,
+              std::span<const std::string> ownAddresses,std::string_view receivingAccount,bool inSentFolder) {
     Message out;
-    out.from = self;
+    const auto author = inSentFolder && !forward ? sent_author(original.from,ownAddresses) : std::string_view{};
+    const bool sentByUser = !author.empty();
+    out.from = sentByUser ? author : reply_sender(original,defaultSender,forward,ownAddresses,receivingAccount);
     const std::string prefix = forward ? "Fwd: " : "Re: ";
     out.subject = lower(original.subject).starts_with(lower(prefix.substr(0, prefix.size() - 1)))
         ? original.subject : prefix + original.subject;
@@ -1093,7 +1429,7 @@ Message reply(const Message& original,std::string_view self,bool all,bool forwar
         }
     }
     else {
-        out.to = original.replyTo.empty() ? original.from : original.replyTo;
+        if (!sentByUser) out.to = original.replyTo.empty() ? original.from : original.replyTo;
         out.inReplyTo = original.messageId;
         out.references = original.references;
         if (!original.messageId.empty()) out.references += (out.references.empty() ? "" : " ") + original.messageId;
@@ -1110,23 +1446,26 @@ Message reply(const Message& original,std::string_view self,bool all,bool forwar
                 } else part.derived = true;
             }
         }
-        if (all) {
-            std::set<std::string> seen{lower(self)};
+        if (all || sentByUser) {
+            std::set<std::string> seen{lower(out.from),lower(receivingAccount)};
             for (const auto& address : ownAddresses) seen.insert(lower(address));
-            const auto add = [&](std::string_view header,std::string& destination) {
+            const auto add = [&](std::string_view header,std::string& destination,bool firstOnly = false) {
                 bool found = false;
                 visit_mailboxes(header,[&](std::string_view mailbox,std::string_view address) {
                     found = true;
+                    if (firstOnly && !destination.empty()) return;
                     if (!seen.insert(lower(address)).second) return;
                     if (!destination.empty()) destination += ", ";
                     destination += mailbox;
                 });
                 return found;
             };
-            const auto primary = std::exchange(out.to,{});
-            if (!add(primary,out.to) && !original.replyTo.empty()) add(original.from,out.to);
-            add(original.to,out.to);
-            add(original.cc,out.cc);
+            if (!sentByUser) {
+                const auto primary = std::exchange(out.to,{});
+                if (!add(primary,out.to) && !original.replyTo.empty()) add(original.from,out.to);
+            }
+            add(original.to,out.to,!all);
+            if (all) add(original.cc,out.cc);
         }
     }
     out.body = "\r\n\r\n";

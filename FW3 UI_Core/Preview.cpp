@@ -165,7 +165,7 @@ void Preview::update_style() noexcept {
     SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     (void)ui::style_list(core, list);
     update_icons();
-    ui::style_progress(core, progress);
+    ui::style_compact_progress(core,progress);
     core.release_previous_fonts();
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -182,7 +182,7 @@ void Preview::layout(Layout grid) noexcept {
     ui::place(heading, core.rect(margin, 70, right, 100));
     ui::place(label, core.rect(margin, 109, margin + 240, 131));
     ui::place(countLabel, core.rect(right - 128, 109, right, 131));
-    ui::place(search, core.rect(margin + space::md + metrics::commandIcon + space::sm, searchTop + 8,
+    ui::place(search, core.rect(margin + space::sm + metrics::commandIcon + space::xs, searchTop + 8,
                                right - 104 - space::md, searchTop + space::control - 5));
     ui::place(clear, core.rect(right - 92, searchTop, right, searchTop + space::control));
     ui::place(list, core.rect(margin + 1, tableTop + 1, right - 1, bottom - 1));
@@ -217,9 +217,7 @@ void Preview::render(HDC dc) const noexcept {
 
     const auto input = grid.input(core);
     const bool focused = GetFocus() == search;
-    ui::fill(dc, input, c.surface);
-    ui::frame(dc, input, focused ? c.focus : c.border, core.px(focused ? 2 : 1));
-    core.search_icon(dc, {core.px(margin + space::md), core.px(searchTop + (space::control - metrics::commandIcon) / 2)}, c.muted);
+    ui::paint_toolbar_field(dc,input,core,focused,true);
     const auto table = core.rect(margin, tableTop, right, grid.list_bottom());
     ui::fill(dc, table, c.surface);
     ui::frame(dc, table, c.line, core.px(1));
@@ -359,8 +357,7 @@ LRESULT Preview::message(UINT message, WPARAM wp, LPARAM lp) noexcept {
             // Keep child theme settings stable while handling a theme notification.
             core.apply_window_theme(window);
             (void)ui::style_list(core, list);
-            SendMessageW(progress, PBM_SETBKCOLOR, 0, core.colors().line);
-            SendMessageW(progress, PBM_SETBARCOLOR, 0, core.colors().accent);
+
             RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
         return 0;
@@ -533,7 +530,45 @@ int Preview::verify() noexcept {
         DestroyWindow(host);
         if (!wrapped || !wide || !bottom) return 29;
     }
-    return 0;
+    wchar_t tempPath[MAX_PATH]{};
+    struct PreferenceFile {
+        wchar_t path[MAX_PATH]{};
+        ~PreferenceFile() { if (path[0]) DeleteFileW(path); }
+    } preference;
+    const auto length = GetTempPathW(MAX_PATH,tempPath);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(tempPath,L"fw3",0,preference.path)) return 42;
+    const auto file = CreateFileW(preference.path,GENERIC_WRITE,0,nullptr,TRUNCATE_EXISTING,0,nullptr);
+    if (file == INVALID_HANDLE_VALUE) return 42;
+    const DWORD saved[]{3,0,1,2,4,5,6,7,1000};
+    DWORD written{};
+    const bool seeded = WriteFile(file,saved,sizeof(saved),&written,nullptr) && written == sizeof(saved);
+    CloseHandle(file);
+    if (!seeded) return 42;
+
+    ui::ToolbarLayout toolbar;
+    const auto host = CreateWindowW(WC_STATICW,L"",WS_CHILD,0,0,0,0,window,nullptr,nullptr,nullptr);
+    if (!host) return 43;
+    toolbar.attach_file(host,core,preference.path);
+    const auto area = core.rect(8,4,440,32);
+    const ui::ToolbarLayout::Group command{{nullptr,80}};
+    toolbar.place(area,{command,command,command,command});
+    const bool restored = toolbar.group(3).left < toolbar.group(0).left;
+    toolbar.place(area,{command,command});
+    const auto hidden = toolbar.group(3);
+    const bool visibleOrder = toolbar.group(0).left < toolbar.group(1).left && IsRectEmpty(&hidden);
+    toolbar.place(area,{command,command,command,command});
+    const bool preserved = toolbar.group(3).left < toolbar.group(0).left;
+    toolbar.place(area,{command,command});
+    const auto first = toolbar.group(0);
+    const auto second = toolbar.group(1);
+    const auto y = (first.top + first.bottom) / 2;
+    SendMessageW(host,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(first.left + core.px(3),y));
+    SendMessageW(host,WM_LBUTTONUP,0,MAKELPARAM(second.right - 1,y));
+    toolbar.place(area,{command,command,command,command});
+    const bool reordered = toolbar.group(3).left < toolbar.group(1).left &&
+        toolbar.group(1).left < toolbar.group(0).left;
+    DestroyWindow(host);
+    return restored && visibleOrder && preserved && reordered ? 0 : 44;
 }
 
 int verify_tool_paint() {

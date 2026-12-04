@@ -12,7 +12,7 @@ set(core "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core")
 add_library(fw3_ui STATIC "${core}/Fw3Ui.cpp" "${core}/Fw3DocumentUi.cpp" "${core}/Fw3Save.cpp" "${core}/Fw3Tabs.cpp"
     "${core}/Fw3AddressBook.cpp" "${core}/Fw3MailContacts.cpp" "${core}/Fw3ColorPicker.cpp")
 target_include_directories(fw3_ui PUBLIC "${core}")
-target_link_libraries(fw3_ui PUBLIC comctl32 ole32 oleaut32 shell32 shlwapi advapi32 uxtheme dwmapi windowscodecs)
+target_link_libraries(fw3_ui PUBLIC comctl32 ole32 oleaut32 shell32 shlwapi advapi32 uxtheme dwmapi windowscodecs winsqlite3)
 
 set(textview "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 TextView")
 set(scintilla "${textview}/vendor/scintilla")

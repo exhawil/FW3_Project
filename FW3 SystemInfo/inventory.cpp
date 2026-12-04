@@ -47,6 +47,13 @@ void correlate(std::vector<Entry>& entries, std::vector<Text>& warnings) {
     } while (Process32NextW(snapshot.get(), &process));
 }
 
+void sort_inventory(Inventory& inventory) {
+    std::ranges::sort(inventory.entries, [](const Entry& a, const Entry& b) {
+        if (a.id.source != b.id.source) return a.id.source < b.id.source;
+        return OrdinalLess{}(a.title, b.title);
+    });
+}
+
 } // namespace
 
 void fail(Text message, DWORD code) { throw Failure{std::move(message), code}; }
@@ -121,6 +128,7 @@ Text action_name(Action action) {
     case Action::remove: return L"delete";
     case Action::stop: return L"stop";
     case Action::start_type: return L"edit-start";
+    case Action::task_cleanup: return L"task-cleanup";
     }
     fail(L"Invalid change action.");
 }
@@ -205,31 +213,9 @@ Text absolute_target(View value) {
 
 Target check_path(View candidate) {
     Target result{expand(path_argument(candidate))};
-    auto& path = result.path;
-    if (path.size() < 3 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') ||
-        path.find_first_of(L"%\"*?<>|") != Text::npos ||
-        path.find(L':', 2) != Text::npos || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED)
-        return result;
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES) {
-        result.health = (attrs & FILE_ATTRIBUTE_DIRECTORY) ? Health::unknown : Health::present;
-        return result;
-    }
-    if (absent(GetLastError())) {
-        // A junction, symbolic link or cloud placeholder can be unavailable temporarily.
-        auto parent = fs::path(path).parent_path();
-        while (!parent.empty()) {
-            const DWORD ancestor = GetFileAttributesW(parent.c_str());
-            if (ancestor != INVALID_FILE_ATTRIBUTES && (ancestor & FILE_ATTRIBUTE_REPARSE_POINT))
-                return result;
-            if (ancestor == INVALID_FILE_ATTRIBUTES && !absent(GetLastError())) return result;
-            auto next = parent.parent_path();
-            if (next == parent) break;
-            parent = std::move(next);
-        }
-        result.health = Health::missing;
-    }
+    if (result.path.size() >= 3 && result.path[1] == L':' && (result.path[2] == L'/' || result.path[2] == L'\\'))
+        std::replace(result.path.begin(), result.path.end(), L'/', L'\\');
+    result.health = local_file_health(fs::path(result.path));
     return result;
 }
 
@@ -252,6 +238,36 @@ Target check_command(View command) {
     // An unquoted token ending in .exe can still be a directory in a longer path.
     if (end != View::npos && result.health == Health::missing) result.health = Health::unknown;
     return result;
+}
+
+Health local_file_health(const fs::path& path) {
+    const auto& value = path.native();
+    if (value.size() < 4 || value[1] != L':' || value[2] != L'\\' ||
+        value.find_first_of(L"\"%*?<>|/") != Text::npos || value.find(L':', 2) != Text::npos ||
+        std::ranges::any_of(value, [](wchar_t ch) { return ch < L' '; }))
+        return Health::unknown;
+    auto current = path.root_path();
+    if (GetDriveTypeW(current.c_str()) != DRIVE_FIXED) return Health::unknown;
+    const auto relative = path.relative_path();
+    for (const auto& component : relative) {
+        const auto& name = component.native();
+        if (name.empty() || name.back() == L'.' || name.back() == L' ') return Health::unknown;
+    }
+    // Walk parents first to avoid probing unavailable junctions, mounts or cloud placeholders.
+    for (const auto& component : relative) {
+        current /= component;
+        const DWORD attributes = GetFileAttributesW((L"\\\\?\\" + current.wstring()).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES)
+            return absent(GetLastError()) ? Health::missing : Health::unknown;
+        if (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)) return Health::unknown;
+        if (current == path) return attributes & FILE_ATTRIBUTE_DIRECTORY ? Health::unknown : Health::present;
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return Health::unknown;
+    }
+    return Health::unknown;
+}
+
+bool missing_local_path(const fs::path& path) {
+    return local_file_health(path) == Health::missing;
 }
 
 Text pack_bytes(const void* data, size_t size) {
@@ -330,20 +346,30 @@ const Provider& provider(Source source) {
 }
 
 Inventory scan(std::optional<Source> source, bool processes) {
+    return scan_sources(source ? std::span<const Source>(&*source, 1) : std::span<const Source>{}, processes);
+}
+
+Inventory scan_sources(std::span<const Source> requested, bool processes) {
     Inventory result;
     for (size_t i = 0; i < std::size(sources); ++i) {
         const auto selected = static_cast<Source>(i);
-        if (source && *source != selected) continue;
+        if (!requested.empty() && std::ranges::find(requested, selected) == requested.end()) continue;
         try {
             provider(selected).list(selected, result);
         } catch (const Failure& error) {
             result.warnings.push_back(source_name(selected) + L": " + error.message);
         }
     }
-    std::ranges::sort(result.entries, [](const Entry& a, const Entry& b) {
-        if (a.id.source != b.id.source) return a.id.source < b.id.source;
-        return CompareStringOrdinal(a.title.c_str(), -1, b.title.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-    });
+    sort_inventory(result);
+    if (processes) correlate(result.entries, result.warnings);
+    return result;
+}
+
+Inventory scan_service_inventory(bool include_all, bool processes) {
+    Inventory result;
+    try { list_services_with_details(result, include_all); }
+    catch (const Failure& error) { result.warnings.push_back(source_name(Source::service) + L": " + error.message); }
+    sort_inventory(result);
     if (processes) correlate(result.entries, result.warnings);
     return result;
 }

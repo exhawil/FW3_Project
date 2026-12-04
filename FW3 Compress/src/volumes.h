@@ -1,10 +1,24 @@
 #pragma once
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <cwctype>
+#include <windows.h>
 
 namespace volumes {
 namespace fs=std::filesystem;
+inline int compare_paths(std::wstring_view a,std::wstring_view b) noexcept {
+    if(a.empty() || b.empty())return int(!a.empty())-int(!b.empty());
+    const int order=CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE);
+    return order?order-CSTR_EQUAL:a.compare(b);
+}
+struct PathLess {
+    using is_transparent=void;
+    bool operator()(std::wstring_view a,std::wstring_view b) const noexcept {return compare_paths(a,b)<0;}
+};
+inline bool path_starts_with(std::wstring_view path,std::wstring_view prefix) noexcept {
+    return path.size()>=prefix.size() && compare_paths(path.substr(0,prefix.size()),prefix)==0;
+}
 inline std::wstring lower(std::wstring text) {
     for(auto& c:text) c=static_cast<wchar_t>(towlower(c));
     return text;

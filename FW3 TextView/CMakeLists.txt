@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3TextView VERSION 1.7.3 LANGUAGES C CXX RC)
+project(FW3TextView VERSION 1.7.4 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,7 +35,8 @@ target_include_directories(textview_core PUBLIC "${FW3_UI_CORE}")
 target_include_directories(textview_core SYSTEM PRIVATE "${PDFIUM}")
 target_link_libraries(textview_core PRIVATE md4c)
 add_executable(FW3TextView WIN32 viewer.cpp source_syntax.cpp canvas.cpp canvas_wrap.cpp canvas_selection.cpp
-    source_view.cpp pdf_view.cpp pdf_ocr.cpp file_state.cpp file_watch.cpp textview.rc)
+    source_view.cpp pdf_view.cpp pdf_ocr.cpp file_state.cpp file_watch.cpp textview.rc
+    "${FW3_UI_CORE}/Fw3PasswordDialog.rc")
 target_link_libraries(FW3TextView PRIVATE textview_core fw3_ui scintilla lexilla uxtheme)
 add_executable(fw3text cli.cpp textview.rc)
 target_link_libraries(fw3text PRIVATE textview_core shell32)

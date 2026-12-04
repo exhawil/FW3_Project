@@ -1,8 +1,11 @@
 #include "Fw3Ui.hpp"
 #include "inventory.hpp"
 #include "program_ui.hpp"
+#include "service_advice.hpp"
 
+#include <shellapi.h>
 #include <algorithm>
+#include <array>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -21,8 +24,11 @@ constexpr UINT selection_message = WM_APP + 2;
 constexpr UINT batch_progress_message = WM_APP + 3;
 constexpr UINT uninstall_wait_message = WM_APP + 4;
 constexpr UINT install_wait_message = WM_APP + 5;
+constexpr UINT_PTR startup_search_timer = 321;
 constexpr int icon_resource = 101, editor_resource = 102, task_editor_resource = 103;
 constexpr int service_editor_resource = 104;
+constexpr int file_association_icon = 108, start_menu_icon = 109, storage_icon = 110, app_paths_icon = 111, shell_icon = 112;
+constexpr int task_cleanup_icon = 113;
 constexpr int edit_label = 1001, edit_field = 1002, enabled_field = 1003, service_mode_field = 1004;
 constexpr int date_column = 7;
 enum Command { view_button = 1010, edit_button, delete_button, restore_button, refresh_button, settings_button, stop_button,
@@ -30,8 +36,29 @@ enum Command { view_button = 1010, edit_button, delete_button, restore_button, r
                light_theme, dark_theme, task_target, task_state, service_mode, service_command, history_button,
                install_button, uninstall_button, program_scan_button, program_force_button,
                program_batch_button = program_force_button + 2, hide_button, hidden_view, program_detail_button,
-               program_trace_button };
+               program_trace_button, system_cleanup_view, cleanup_grid, all_services_button, service_source_button,
+               file_audit_button, target_filter_button, target_all, target_missing, target_unknown,
+               startup_audit_button, startup_capture, startup_compare, startup_search_edit, startup_search_focus,
+               service_links_button, file_audit_selected, file_audit_listing, file_reveal, startup_registration };
 enum class SearchMode { basic, detailed, forced };
+
+constexpr wchar_t system_cleanup_title[] = L"시스템 정리";
+constexpr int cleanup_icon_dip = 256;
+
+struct CleanupTool {
+    const wchar_t* title;
+    int icon;
+    void (*open)(HWND, ui::Theme);
+};
+
+constexpr CleanupTool cleanup_tools[]{
+    {L"파일 연결 정리", file_association_icon, show_association_cleanup},
+    {L"App Paths 정리", app_paths_icon, show_app_paths_cleanup},
+    {L"탐색기 셸 확장 진단", shell_icon, show_shell_extension_diagnostics},
+    {L"끊어진 예약 작업 진단", task_cleanup_icon, show_task_cleanup},
+    {L"시작 메뉴 바로가기 정리", start_menu_icon, show_start_menu_cleanup},
+    {L"저장 공간 정리", storage_icon, show_storage_cleanup},
+};
 
 struct Response {
     Inventory inventory;
@@ -55,6 +82,10 @@ struct App {
     HWND window{}, list{}, detail{}, status{}, view{}, edit{}, stop{}, remove{}, restore{}, refresh{}, settings{};
     HWND history_menu{}, hide{};
     HWND install{}, uninstall{}, program_scan{}, program_force{}, program_batch{}, program_detail{}, program_trace{};
+    HWND cleanup{};
+    HWND all_services{}, service_source{}, service_links{};
+    HWND file_audit{}, target_filter{}, startup_audit{}, startup_search{};
+    std::unique_ptr<std::remove_pointer_t<HIMAGELIST>, decltype(&ImageList_Destroy)> cleanup_images{nullptr, ImageList_Destroy};
     ui::Context ui;
     ui::ToolbarLayout toolbar;
     ui::DetailImages rows;
@@ -63,8 +94,9 @@ struct App {
     ui::ReportSort program_sort;
     int column_widths[8]{190, 118, 126, 132, 92, 64, 350, 168};
     int program_widths[8]{220, 146, 101, 114, 92, 104, 300, 104};
+    int service_impact_width = 100;
     ui::Theme theme = ui::Theme::light;
-    Inventory inventory;
+    std::array<std::optional<Inventory>, task_view - run_view + 1> startup_inventories;
     std::vector<Change> backups;
     std::vector<Text> history_warnings;
     ProgramList programs;
@@ -85,8 +117,10 @@ struct App {
     bool trace_running = false;
     SearchMode active_search = SearchMode::basic;
     bool updating = false;
-    bool inventory_loaded = false;
     bool selection_pending = false;
+    bool show_all_services = false;
+    std::optional<Health> target_health_filter;
+    Text startup_query;
     LONG detail_height = -1;
     Text detail_text;
 };
@@ -107,6 +141,35 @@ constexpr const wchar_t* program_columns[] = {L"이름", L"게시자", L"버전"
                                              L"등록 용량", L"설치 위치", L"스캔 용량"};
 
 bool in_history(const App& app) { return (app.page >= stopped_view && app.page <= backup_view) || app.page == hidden_view; }
+bool startup_page(int page) { return page >= run_view && page <= task_view; }
+
+std::span<const Source> startup_sources(int page) {
+    static constexpr Source run[]{Source::run_user, Source::once_user, Source::run_machine,
+                                  Source::once_machine, Source::run_machine32, Source::once_machine32};
+    static constexpr Source services[]{Source::service};
+    static constexpr Source folders[]{Source::startup_user, Source::startup_common};
+    static constexpr Source tasks[]{Source::task};
+    switch (page) {
+    case run_view: return run;
+    case service_view: return services;
+    case folder_view: return folders;
+    case task_view: return tasks;
+    default: return {};
+    }
+}
+
+const Inventory& startup_inventory(const App& app) {
+    static const Inventory empty;
+    if (!startup_page(app.page)) return empty;
+    const auto& inventory = app.startup_inventories[app.page - run_view];
+    return inventory ? *inventory : empty;
+}
+
+void invalidate_startup_inventories(App& app) {
+    for (int page = run_view; page <= task_view; ++page)
+        if (page != app.page) app.startup_inventories[page - run_view].reset();
+}
+
 ui::ReportSort& sort_for(App& app) {
     if (app.page == program_view) return app.program_sort;
     return in_history(app) ? app.history_sort : app.sort;
@@ -116,7 +179,7 @@ bool busy(const App& app) { return app.worker.joinable(); }
 const std::vector<Text>& warnings_of(const App& app) {
     if (app.page == hidden_view) return app.visibility_warnings;
     if (app.page == program_view) return app.programs.warnings;
-    return in_history(app) ? app.history_warnings : app.inventory.warnings;
+    return in_history(app) ? app.history_warnings : startup_inventory(app).warnings;
 }
 
 Text source_label(Source source) {
@@ -153,6 +216,7 @@ Text local_state(View value) {
         {L"automatic (delayed)", L"자동 (지연)"}, {L"delayed", L"자동 (지연)"}, {L"manual", L"수동"},
         {L"unregistered", L"등록 없음"}, {L"startup condition changed", L"시작 조건 변경됨"},
         {L"edit-command", L"명령 수정"}, {L"edit-target", L"바로가기 수정"},
+        {L"task-cleanup", L"누락 예약 작업 비활성화"},
         {L"edit-enabled", L"사용 상태 수정"}, {L"edit-start", L"시작 유형 변경"}, {L"delete", L"삭제"}, {L"stop", L"정지"}
     };
     for (const auto& [key, label] : labels)
@@ -173,9 +237,10 @@ int single_selection(const App& app) {
 }
 
 const Entry* entry_at(const App& app, int row) {
-    if (in_history(app) || app.page == program_view || row < 0 || static_cast<size_t>(row) >= app.visible.size()) return nullptr;
+    if (!startup_page(app.page) || row < 0 || static_cast<size_t>(row) >= app.visible.size()) return nullptr;
     const auto index = app.visible[row];
-    return index < app.inventory.entries.size() ? &app.inventory.entries[index] : nullptr;
+    const auto& entries = startup_inventory(app).entries;
+    return index < entries.size() ? &entries[index] : nullptr;
 }
 
 const Program* program_at(const App& app, int row) {
@@ -269,6 +334,9 @@ Text cell(const App& app, int row, int column) {
         case 4: return health_label(entry->target.health);
         case 5: return displayed_pids(*entry);
         case 6: return entry->command;
+        case date_column:
+            if (entry->service_details) return Text(service_impact_label(entry->service_details->advice.impact));
+            break;
         }
     } else if (const auto* change = backup_at(app, row)) {
         switch (column) {
@@ -312,6 +380,13 @@ void enable_commands(App& app) {
     ui::set_tool_button_enabled(app.view, available);
     ui::set_tool_button_enabled(app.refresh, available);
     ui::set_tool_button_enabled(app.history_menu, available);
+    ui::set_tool_button_enabled(app.all_services, available && app.page == service_view);
+    ui::set_tool_button_enabled(app.service_source, available && entry && entry->service_details &&
+                                 !entry->service_details->advice.source.empty());
+    ui::set_tool_button_enabled(app.service_links, available && entry && app.page == service_view);
+    ui::set_tool_button_enabled(app.file_audit, available && startup_page(app.page) && !app.visible.empty());
+    ui::set_tool_button_enabled(app.target_filter, available && startup_page(app.page));
+    ui::set_tool_button_enabled(app.startup_audit, available && startup_page(app.page));
     ui::set_tool_button_enabled(app.edit, available && entry && can_edit(*entry));
     ui::set_tool_button_enabled(app.stop, available && entry &&
         (entry->id.source != Source::task || entry->state != L"disabled") &&
@@ -333,6 +408,18 @@ void enable_commands(App& app) {
 }
 
 void layout_content(App& app, bool resized);
+bool create_cleanup_grid(App& app);
+
+Text service_control_status(const Entry& entry, const ServiceDetails& data) {
+    Text text;
+    if (entry.state == L"stopped") text = L"이미 중지됨";
+    else text = data.accepts_stop ? L"중지 요청 수락" : L"현재 중지 요청을 받지 않음";
+    if (data.active_dependents && (data.dependent_count_complete || *data.active_dependents > 0)) {
+        text += L"   ·   활성 직접 종속 서비스 " + number(*data.active_dependents) + L"개";
+        if (!data.dependent_count_complete) text += L" 이상";
+    } else text += L"   ·   활성 직접 종속 서비스 확인 불가";
+    return text;
+}
 
 void show_details(App& app) {
     Text text;
@@ -361,6 +448,14 @@ void show_details(App& app) {
         if (!entry->matching_processes.empty() && !entry->pid)
             text += L"\r\n동일 실행 파일 PID   " + displayed_pids(*entry);
         if (entry->differs) text += L"\r\nSystemInfo에 저장된 상태와 다릅니다. 해당 백업 기록에서 비교할 수 있습니다.";
+        if (entry->service_details) {
+            const auto& data = *entry->service_details;
+            text += L"\r\n중지 영향   " + Text(service_impact_label(data.advice.impact)) + L" · " + Text(data.advice.note);
+            if (!data.description.empty()) text += L"\r\n등록 설명   " + data.description;
+            text += L"\r\nSCM 상태   " + service_control_status(*entry, data);
+            if (!data.advice.source.empty()) text += L"\r\n근거   공식 문서 · 출처 열기";
+            else if (data.advice.reviewed) text += L"\r\n근거   로컬에 등록된 설명";
+        }
     } else if (const auto* backup = backup_at(app, row)) {
         text = L"백업 ID   " + backup->token + L"\r\n항목 ID   " + id_text(backup->id) +
                L"\r\n작업   " + local_state(action_name(backup->action)) +
@@ -384,16 +479,6 @@ void show_details(App& app) {
         layout_content(app, false);
     }
     enable_commands(app);
-}
-
-bool shown(const App& app, const Entry& entry) {
-    switch (app.page) {
-    case run_view: return entry.id.source <= Source::once_machine32;
-    case service_view: return entry.id.source == Source::service;
-    case folder_view: return entry.id.source == Source::startup_user || entry.id.source == Source::startup_common;
-    case task_view: return entry.id.source == Source::task;
-    default: return false;
-    }
 }
 
 int section(const App& app, const Entry& entry) {
@@ -430,6 +515,18 @@ unsigned& collapsed_for(App& app, int page) {
 
 bool hidden_id(const App& app, View id) {
     return std::ranges::any_of(app.hidden_items, [&](const HiddenItem& item) { return equal(item.id, id); });
+}
+
+bool matches_startup_query(const Entry& entry, View query) {
+    if (query.empty()) return true;
+    const auto contains = [&](View text) {
+        return text.size() >= query.size() &&
+            FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, text.data(),
+                            static_cast<int>(text.size()), query.data(), static_cast<int>(query.size()),
+                            nullptr, nullptr, nullptr, 0) >= 0;
+    };
+    return contains(entry.title) || contains(entry.id.name) || contains(entry.command) ||
+        contains(entry.target.path) || contains(entry.trigger) || contains(entry.state);
 }
 
 int history_section(Source source) {
@@ -580,11 +677,15 @@ void fill_list(App& app) {
     app.visible.clear();
     app.row_ids.clear();
     if (changing_page) show_columns(app);
+    const auto& startup = startup_inventory(app).entries;
     const size_t count = installed ? app.programs.entries.size() : hidden ? app.hidden_items.size() :
-        saved ? app.backups.size() : app.inventory.entries.size();
+        saved ? app.backups.size() : startup.size();
     for (size_t i = 0; i < count; ++i) {
+        if (startup_page(app.page) && app.target_health_filter && startup[i].target.health != *app.target_health_filter)
+            continue;
+        if (startup_page(app.page) && !matches_startup_query(startup[i], app.startup_query)) continue;
         if (saved || (installed ? app.hidden_items.empty() || !hidden_id(app, program_id(app.programs.entries[i])) :
-            shown(app, app.inventory.entries[i]) && (app.hidden_items.empty() || !hidden_id(app, id_text(app.inventory.entries[i].id)))))
+            app.hidden_items.empty() || !hidden_id(app, id_text(startup[i].id))))
             app.visible.push_back(i);
     }
 
@@ -608,6 +709,9 @@ void fill_list(App& app) {
             const DWORD pid = entry->pid ? entry->pid :
                 entry->matching_processes.empty() ? 0 : entry->matching_processes.front();
             if (pid) numeric = pid;
+        } else if (entry && column == date_column && entry->service_details &&
+                   entry->service_details->advice.impact != ServiceImpact::unverified) {
+            numeric = static_cast<unsigned>(entry->service_details->advice.impact);
         }
         const int group = hidden ? hidden_section(app.hidden_items[app.visible[row]].id) :
             saved ? history_section(app.backups[app.visible[row]].id.source) :
@@ -681,14 +785,27 @@ void layout(App& app) {
     ui::place(app.refresh, {refresh_left, top, refresh_left + button, top + button});
     const bool programs = app.page == program_view;
     const bool hidden = app.page == hidden_view;
+    const bool cleanup = app.page == system_cleanup_view;
+    const bool services = app.page == service_view;
     for (const auto control : {app.edit, app.stop, app.remove, app.restore})
-        ShowWindow(control, programs || hidden ? SW_HIDE : SW_SHOWNA);
+        ShowWindow(control, programs || hidden || cleanup ? SW_HIDE : SW_SHOWNA);
     for (const auto control : {app.install, app.uninstall, app.program_scan, app.program_force, app.program_batch,
                                app.program_detail, app.program_trace})
         ShowWindow(control, programs ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(app.hide, !in_history(app) || hidden ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(app.hide, !cleanup && (!in_history(app) || hidden) ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(app.refresh, cleanup ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(app.all_services, services ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(app.service_source, services ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(app.service_links, services ? SW_SHOWNA : SW_HIDE);
+    for (const auto control : {app.file_audit, app.target_filter, app.startup_audit, app.startup_search})
+        ShowWindow(control, startup_page(app.page) ? SW_SHOWNA : SW_HIDE);
+    for (const auto control : {app.list, app.detail, app.status})
+        ShowWindow(control, cleanup ? SW_HIDE : SW_SHOWNA);
+    if (app.cleanup) ShowWindow(app.cleanup, cleanup ? SW_SHOWNA : SW_HIDE);
     const RECT commands{pad, top, refresh_left - gap, top + button};
-    if (programs) {
+    if (cleanup) {
+        app.toolbar.place({pad, top, history_left - gap, top + button}, {{{app.view, 151}}}, pad, right);
+    } else if (programs) {
         app.toolbar.place(commands, {{{app.view, 151}},
             {{app.install, 72}, {app.program_trace, 97}, {app.uninstall, 70}, {app.program_force, 88}},
             {{app.program_scan, 97}, {app.program_detail, 97}, {app.program_batch, 97}}, {{app.hide, 82}}},
@@ -697,12 +814,51 @@ void layout(App& app) {
         app.toolbar.place(commands, {{{app.view, 151}}, {{app.hide, 91}}}, pad, right);
     } else if (in_history(app)) {
         app.toolbar.place(commands, {{{app.view, 151}}, {{app.edit, 64}, {app.stop, 64}, {app.remove, 64}, {app.restore, 64}}}, pad, right);
+    } else if (services) {
+        app.toolbar.place(commands, {{{app.view, 151}}, {{app.edit, 64}, {app.stop, 64}, {app.remove, 64}, {app.restore, 64}},
+                                      {{app.all_services, 114}, {app.service_source, 88}, {app.service_links, 91}}, {{app.hide, 82}},
+                                      {{app.target_filter, 110}, {app.file_audit, 91}}, {{app.startup_audit, 106}},
+                                      {{app.startup_search, 176, {26, 4, 6, 4}}}}, pad, right);
     } else {
-        app.toolbar.place(commands, {{{app.view, 151}}, {{app.edit, 64}, {app.stop, 64}, {app.remove, 64}, {app.restore, 64}}, {{app.hide, 82}}},
+        app.toolbar.place(commands, {{{app.view, 151}}, {{app.edit, 64}, {app.stop, 64}, {app.remove, 64}, {app.restore, 64}},
+                          {{app.hide, 82}}, {{app.target_filter, 110}, {app.file_audit, 91}}, {{app.startup_audit, 106}},
+                          {{app.startup_search, 176, {26, 4, 6, 4}}}},
                           pad, right);
     }
     layout_content(app, true);
     InvalidateRect(app.window, nullptr, FALSE);
+}
+
+void layout_cleanup_grid(App& app, RECT client, LONG top) {
+    const auto& core = app.ui;
+    const int pad = core.px(ui::space::lg);
+    ui::place(app.cleanup, {pad, top + pad, std::max<LONG>(pad, client.right - pad),
+                           std::max<LONG>(top + pad, client.bottom - pad)});
+    const int available = core.dip(std::min(client.right - 2 * pad, client.bottom - top - 2 * pad));
+    const int size = core.px(std::clamp((available - 48) / 32 * 32, 64, cleanup_icon_dip));
+    int previous = 0, height = 0;
+    if (app.cleanup_images) ImageList_GetIconSize(app.cleanup_images.get(), &previous, &height);
+    if (size != previous) {
+        const auto images = ImageList_Create(size, size, ILC_COLOR32, static_cast<int>(std::size(cleanup_tools)), 0);
+        if (images) {
+            for (int i = 0; i < static_cast<int>(std::size(cleanup_tools)); ++i) {
+                const auto icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+                    MAKEINTRESOURCEW(cleanup_tools[i].icon), IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+                LVITEMW item{};
+                item.mask = LVIF_IMAGE;
+                item.iItem = i;
+                const int image = icon ? ImageList_AddIcon(images, icon) : -1;
+                item.iImage = image >= 0 ? image : I_IMAGENONE;
+                if (icon) DestroyIcon(icon);
+                ListView_SetItem(app.cleanup, &item);
+            }
+            ListView_SetImageList(app.cleanup, images, LVSIL_NORMAL);
+            app.cleanup_images.reset(images);
+        }
+    }
+    const auto spacing = core.px(44);
+    ListView_SetIconSpacing(app.cleanup, size + spacing, size + spacing);
+    ListView_Arrange(app.cleanup, LVA_DEFAULT);
 }
 
 void layout_content(App& app, bool resized) {
@@ -712,6 +868,10 @@ void layout_content(App& app, bool resized) {
     const int pad = ui.px(ui::space::sm);
     const int gap = ui.px(ui::space::xs);
     const LONG list_top = app.toolbar.rows() * ui.px(ui::metrics::toolbarRow);
+    if (app.page == system_cleanup_view) {
+        if (resized && app.cleanup) layout_cleanup_grid(app, client, list_top);
+        return;
+    }
     const LONG status_top = std::max(list_top, client.bottom - ui.px(ui::space::xl));
     const LONG right = std::max<LONG>(pad, client.right - pad);
     LONG height = 0;
@@ -738,17 +898,23 @@ void layout_content(App& app, bool resized) {
 void show_columns(App& app) {
     const bool saved = in_history(app);
     const bool installed = app.page == program_view;
+    const bool services = app.page == service_view;
     int inventory_order[]{0, 1, 2, 3, 4, 5, 6, date_column};
     int history_order[]{0, 1, 2, 3, date_column, 4, 5, 6};
-    ListView_SetColumnOrderArray(app.list, static_cast<int>(std::size(columns)), saved ? history_order : inventory_order);
+    int service_order[]{0, 1, 2, 3, date_column, 4, 5, 6};
+    ListView_SetColumnOrderArray(app.list, static_cast<int>(std::size(columns)),
+                                saved ? history_order : services ? service_order : inventory_order);
     for (int i = 0; i < static_cast<int>(std::size(app.column_widths)); ++i) {
         LVCOLUMNW label{};
         label.mask = LVCF_TEXT;
-        label.pszText = const_cast<LPWSTR>(installed ? program_columns[i] :
+        label.pszText = const_cast<LPWSTR>(installed ? program_columns[i] : services && i == date_column ? L"중지 영향" :
             app.page == hidden_view && i == date_column ? L"숨긴 날짜" : app.page == hidden_view && i == 6 ? L"항목 ID" : columns[i]);
         ListView_SetColumn(app.list, i, &label);
-        const bool hidden = !installed && (saved ? i == 4 || i == 5 || (app.page == hidden_view && i == 2) : i == date_column);
-        ListView_SetColumnWidth(app.list, i, hidden ? 0 : app.ui.px(installed ? app.program_widths[i] : app.column_widths[i]));
+        const bool hidden = !installed && (saved ? i == 4 || i == 5 || (app.page == hidden_view && i == 2) :
+                                           !services && i == date_column);
+        const int width = installed ? app.program_widths[i] :
+                          services && i == date_column ? app.service_impact_width : app.column_widths[i];
+        ListView_SetColumnWidth(app.list, i, hidden ? 0 : app.ui.px(width));
     }
     sort_for(app).show(app.list);
 }
@@ -759,8 +925,10 @@ void appearance(App& app, UINT dpi) {
     for (HWND child : {app.list, app.detail, app.status, app.view, app.edit, app.stop, app.remove,
                        app.restore, app.refresh, app.history_menu, app.settings, app.install, app.uninstall,
                        app.program_scan, app.program_force, app.program_batch, app.program_detail, app.program_trace,
-                       app.hide}) app.ui.set_font(child);
+                       app.hide, app.all_services, app.service_source, app.service_links, app.file_audit, app.target_filter, app.startup_audit,
+                       app.startup_search}) app.ui.set_font(child);
     (void)ui::style_list(app.ui, app.list);
+    if (app.cleanup) (void)ui::style_list(app.ui, app.cleanup);
     (void)app.rows.reset(app.list, dpi);
     (void)ui::style_tool_button(app.view, app.ui, ui::ToolIcon::columns, ui::ToolLabel::menu);
     (void)ui::style_tool_button(app.edit, app.ui, ui::ToolIcon::edit);
@@ -775,6 +943,12 @@ void appearance(App& app, UINT dpi) {
     (void)ui::style_tool_button(app.program_trace, app.ui, ui::ToolIcon::history);
     (void)ui::style_tool_button(app.hide, app.ui, app.page == hidden_view ? ui::ToolIcon::preview : ui::ToolIcon::hide);
     (void)ui::style_tool_button(app.program_force, app.ui, ui::ToolIcon::remove);
+    (void)ui::style_tool_button(app.all_services, app.ui, ui::ToolIcon::files, ui::ToolLabel::toggle);
+    (void)ui::style_tool_button(app.service_source, app.ui, ui::ToolIcon::hyperlink);
+    (void)ui::style_tool_button(app.service_links, app.ui, ui::ToolIcon::hierarchy);
+    (void)ui::style_tool_button(app.file_audit, app.ui, ui::ToolIcon::search, ui::ToolLabel::menu);
+    (void)ui::style_tool_button(app.target_filter, app.ui, ui::ToolIcon::filter, ui::ToolLabel::menu);
+    (void)ui::style_tool_button(app.startup_audit, app.ui, ui::ToolIcon::history, ui::ToolLabel::menu);
     (void)ui::style_tool_button(app.history_menu, app.ui, ui::ToolIcon::history, ui::ToolLabel::iconOnly);
     (void)ui::style_tool_button(app.refresh, app.ui, ui::ToolIcon::refresh, ui::ToolLabel::iconOnly);
     (void)ui::style_tool_button(app.settings, app.ui, ui::ToolIcon::settings, ui::ToolLabel::iconOnly);
@@ -793,9 +967,10 @@ void status_text(App& app, View message = {}) {
     SetWindowTextW(app.status, text.c_str());
 }
 
-Inventory scan_with_history() {
-    auto inventory = scan({}, true);
-    for (const auto& change : history(inventory.warnings, {}, true)) {
+Inventory scan_with_history(std::span<const Source> sources, bool include_all_services) {
+    auto inventory = sources.size() == 1 && sources.front() == Source::service ?
+                     scan_service_inventory(include_all_services, true) : scan_sources(sources, true);
+    for (const auto& change : history(inventory.warnings, {}, true, sources)) {
         const bool differs = change.review == Review::differs;
         const bool tracked_service = change.action == Action::start_type && !change.restored &&
             change.review != Review::none && change.review != Review::superseded;
@@ -807,7 +982,7 @@ Inventory scan_with_history() {
             existing->differs = differs;
         } else if (change.id.source == Source::service && change.observed != L"unregistered") {
             try {
-                auto service = inspect(change.id);
+                auto service = inspect_service_details(change.id);
                 service.differs = differs;
                 inventory.entries.push_back(std::move(service));
             } catch (const Failure& error) {
@@ -830,12 +1005,14 @@ void run_job(App& app, std::function<Text()> mutation = {}, std::optional<Progra
     const bool saved = in_history(app);
     const bool hidden = app.page == hidden_view;
     const bool installed = app.page == program_view;
+    const auto sources = startup_sources(app.page);
+    const bool all_services = app.show_all_services;
     const std::optional<Action> filter = app.page == stopped_view ? std::optional(Action::stop) :
         app.page == deleted_view ? std::optional(Action::remove) : std::nullopt;
-    if (mutation && !installed) app.inventory_loaded = false;
+    if (mutation) invalidate_startup_inventories(app);
     SetWindowTextW(app.status, scan_target ? search == SearchMode::basic ? L"연결 파일과 레지스트리 스캔 중…" :
         L"파일과 레지스트리 상세 검색 중…" : mutation ? L"변경 적용 중…" : L"조회 중…");
-    app.worker = std::jthread([&app, window, saved, hidden, installed, filter, search, scan_target = std::move(scan_target),
+    app.worker = std::jthread([&app, window, saved, hidden, installed, sources, all_services, filter, search, scan_target = std::move(scan_target),
         mutation = std::move(mutation), result = std::move(result)](std::stop_token cancellation) mutable {
         try {
             if (mutation) result->message = mutation();
@@ -858,7 +1035,7 @@ void run_job(App& app, std::function<Text()> mutation = {}, std::optional<Progra
             } else if (installed) result->programs = list_programs(true);
             else if (saved && !hidden) result->backups = history(result->inventory.warnings, filter, true);
             else if (!saved) {
-                auto inventory = scan_with_history();
+                auto inventory = scan_with_history(sources, all_services);
                 for (auto& warning : result->inventory.warnings) inventory.warnings.push_back(std::move(warning));
                 result->inventory = std::move(inventory);
             }
@@ -1016,9 +1193,14 @@ void stop_selected(App& app) {
     if (!entry || !IsWindowEnabled(app.stop) || busy(app)) return;
     const auto id = entry->id;
     const bool runtime = id.source == Source::service || id.source == Source::task;
-    const Text question = id_text(id) + (runtime ?
+    Text question = id_text(id) + (runtime ?
         L"\n\n자동 시작을 끄고 실행 중인 항목에 정지를 요청하시겠습니까?" :
         L"\n\n이 항목의 다음 자동 시작을 정지하시겠습니까?");
+    if (entry->service_details) {
+        const auto& data = *entry->service_details;
+        question += L"\n\n중지 영향   " + Text(service_impact_label(data.advice.impact)) + L"\n" + Text(data.advice.note);
+        question += L"\nSCM 상태   " + service_control_status(*entry, data);
+    }
     if (MessageBoxW(app.window, question.c_str(), L"시작 항목 정지", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
         return;
     run_job(app, [id] { return L"정지 적용   " + sysinfo::stop(id); });
@@ -1089,17 +1271,24 @@ UINT popup(App& app, HWND button, std::initializer_list<std::pair<UINT, const wc
 
 void select_view(App& app, int page) {
     if (busy(app) || !page || page == app.page) return;
+    if (page == system_cleanup_view && !app.cleanup && !create_cleanup_grid(app)) {
+        MessageBoxW(app.window, L"정리 도구 화면을 열 수 없습니다.", system_cleanup_title, MB_OK | MB_ICONERROR);
+        return;
+    }
     app.visible.clear();
     app.page = page;
     SetWindowTextW(app.hide, page == hidden_view ? L"다시 표시" : L"숨기기");
     (void)ui::style_tool_button(app.hide, app.ui, page == hidden_view ? ui::ToolIcon::preview : ui::ToolIcon::hide);
     if (!in_history(app)) {
         app.inventory_page = page;
-        SetWindowTextW(app.view, titles[page - run_view]);
+        SetWindowTextW(app.view, page == system_cleanup_view ? system_cleanup_title : titles[page - run_view]);
     }
     ui::set_tool_button_active(app.view, !in_history(app));
     ui::set_tool_button_active(app.history_menu, in_history(app));
-    if (page == hidden_view) {
+    if (page == system_cleanup_view) {
+        layout(app);
+        SetFocus(app.cleanup);
+    } else if (page == hidden_view) {
         fill_list(app);
         layout(app);
         run_job(app);
@@ -1109,10 +1298,9 @@ void select_view(App& app, int page) {
         fill_list(app);
         layout(app);
         run_job(app);
-    } else if (in_history(app) || !app.inventory_loaded) {
+    } else if (in_history(app) || !app.startup_inventories[page - run_view]) {
         app.backups.clear();
         app.history_warnings.clear();
-        if (!in_history(app)) app.inventory = {};
         fill_list(app);
         layout(app);
         run_job(app);
@@ -1127,7 +1315,7 @@ void change_view(App& app) {
     if (busy(app)) return;
     const int page = popup(app, app.view,
         {{run_view, titles[0]}, {service_view, titles[1]}, {folder_view, titles[2]}, {task_view, titles[3]},
-         {program_view, titles[program_view - run_view]}},
+         {program_view, titles[program_view - run_view]}, {system_cleanup_view, system_cleanup_title}},
         in_history(app) ? 0 : app.inventory_page);
     select_view(app, page);
 }
@@ -1165,6 +1353,7 @@ void settings(App& app) {
 
 void review_uninstall(App& app, Program program, std::optional<ProgramForcePlan> baseline = {}) {
     if (busy(app)) return;
+    invalidate_startup_inventories(app);
     SetWindowTextW(app.status, baseline ? L"제거 후 남은 연결 확인 중…" : L"제거 전 파일과 레지스트리 스캔 중…");
     app.worker = std::jthread([&app, window = app.window, program = std::move(program), baseline = std::move(baseline)]
         (std::stop_token cancellation) mutable {
@@ -1221,6 +1410,7 @@ void review_uninstall(App& app, Program program, std::optional<ProgramForcePlan>
 
 void trace_install(App& app, fs::path installer) {
     if (busy(app)) return;
+    invalidate_startup_inventories(app);
     SetWindowTextW(app.status, L"실시간 설치 추적 준비 중…");
     app.worker = std::jthread([&app, window = app.window, installer = std::move(installer)](std::stop_token finish) {
         auto result = std::make_unique<Response>();
@@ -1285,6 +1475,7 @@ void program_action(App& app, int command) {
             if (command == program_trace_button) trace_install(app, std::move(file));
             else {
                 install_program(app.window, file);
+                invalidate_startup_inventories(app);
                 status_text(app, L"설치 프로그램 시작됨");
             }
         } else if (selected_program && command == uninstall_button && selected_program->removable) {
@@ -1342,6 +1533,29 @@ HWND child(App& app, const wchar_t* class_name, const wchar_t* text, DWORD style
                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
 }
 
+bool create_cleanup_grid(App& app) {
+    app.cleanup = CreateWindowExW(0, WC_LISTVIEWW, system_cleanup_title,
+        WS_CHILD | WS_TABSTOP | LVS_ICON | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS,
+        0, 0, 0, 0, app.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(cleanup_grid)),
+        GetModuleHandleW(nullptr), nullptr);
+    if (!app.cleanup) return false;
+    (void)ui::style_list(app.ui, app.cleanup);
+    ListView_SetExtendedListViewStyle(app.cleanup, LVS_EX_DOUBLEBUFFER | LVS_EX_ONECLICKACTIVATE);
+    for (int i = 0; i < static_cast<int>(std::size(cleanup_tools)); ++i) {
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = i;
+        item.pszText = const_cast<wchar_t*>(cleanup_tools[i].title);
+        if (ListView_InsertItem(app.cleanup, &item) < 0) {
+            DestroyWindow(app.cleanup);
+            app.cleanup = nullptr;
+            return false;
+        }
+    }
+    ListView_SetItemState(app.cleanup, 0, LVIS_FOCUSED, LVIS_FOCUSED);
+    return true;
+}
+
 bool create_children(App& app) {
     app.view = child(app, WC_BUTTONW, titles[0], WS_TABSTOP, view_button);
     app.edit = child(app, WC_BUTTONW, L"수정", WS_TABSTOP, edit_button);
@@ -1356,6 +1570,13 @@ bool create_children(App& app) {
     app.program_detail = child(app, WC_BUTTONW, L"상세 검색", WS_TABSTOP, program_detail_button);
     app.program_trace = child(app, WC_BUTTONW, L"설치 추적", WS_TABSTOP, program_trace_button);
     app.program_force = child(app, WC_BUTTONW, L"강제 제거", WS_TABSTOP, program_force_button);
+    app.all_services = child(app, WC_BUTTONW, L"전체 서비스", WS_TABSTOP | BS_AUTOCHECKBOX, all_services_button);
+    app.service_source = child(app, WC_BUTTONW, L"출처 열기", WS_TABSTOP, service_source_button);
+    app.service_links = child(app, WC_BUTTONW, L"종속 관계", WS_TABSTOP, service_links_button);
+    app.file_audit = child(app, WC_BUTTONW, L"파일 검사", WS_TABSTOP, file_audit_button);
+    app.target_filter = child(app, WC_BUTTONW, L"대상 전체", WS_TABSTOP, target_filter_button);
+    app.startup_audit = child(app, WC_BUTTONW, L"변경 비교", WS_TABSTOP, startup_audit_button);
+    app.startup_search = child(app, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, startup_search_edit);
     app.history_menu = child(app, WC_BUTTONW, L"히스토리", WS_TABSTOP, history_button);
     app.refresh = child(app, WC_BUTTONW, L"새로 고침", WS_TABSTOP, refresh_button);
     app.settings = child(app, WC_BUTTONW, L"설정", WS_TABSTOP, settings_button);
@@ -1365,7 +1586,9 @@ bool create_children(App& app) {
     app.status = child(app, WC_STATICW, L"", SS_ENDELLIPSIS | SS_CENTERIMAGE);
     if (!app.view || !app.edit || !app.stop || !app.remove || !app.restore || !app.refresh || !app.settings ||
         !app.list || !app.detail || !app.status || !app.history_menu || !app.install || !app.hide ||
-        !app.uninstall || !app.program_scan || !app.program_force || !app.program_batch || !app.program_detail || !app.program_trace)
+        !app.uninstall || !app.program_scan || !app.program_force || !app.program_batch || !app.program_detail ||
+        !app.program_trace || !app.all_services || !app.service_source || !app.service_links || !app.file_audit || !app.target_filter ||
+        !app.startup_audit || !app.startup_search)
         return false;
     ListView_SetExtendedListViewStyle(app.list, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP);
     int saved[std::size(columns)]{};
@@ -1376,6 +1599,8 @@ bool create_children(App& app) {
     if (ui::read_setting_data(settings_key, L"ProgramColumnWidths", saved, sizeof(saved)))
         for (size_t i = 0; i < std::size(saved); ++i)
             if (saved[i] >= 24 && saved[i] <= 10000) app.program_widths[i] = saved[i];
+    const DWORD impact_width = ui::read_setting(settings_key, L"ServiceImpactWidth", 100);
+    if (impact_width >= 24 && impact_width <= 10000) app.service_impact_width = static_cast<int>(impact_width);
     for (int i = 0; i < static_cast<int>(std::size(columns)); ++i) {
         LVCOLUMNW column{};
         column.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -1399,6 +1624,15 @@ bool create_children(App& app) {
     ui::add_tooltip(app.program_detail, L"MSI 파일, 레지스트리 참조, 바로가기와 설치 추적 기록 검색");
     ui::add_tooltip(app.program_trace, L"설치 파일을 선택하고 실시간으로 기록 · 기록 완료를 누르면 지금까지의 기록 저장");
     ui::add_tooltip(app.program_force, L"연결 스캔 후 전체 또는 선택 삭제");
+    ui::add_tooltip(app.all_services, L"수동 시작 및 사용 안 함 서비스까지 표시");
+    ui::add_tooltip(app.service_source, L"선택한 서비스의 평가 근거 문서를 브라우저에서 열기");
+    ui::add_tooltip(app.service_links, L"선택한 서비스에 필요한 항목과 이 서비스에 의존하는 항목 조회");
+    ui::add_tooltip(app.file_audit, L"선택한 파일 또는 현재 목록의 파일 서명 검사");
+    ui::add_tooltip(app.target_filter, L"실행 대상의 확인 상태로 현재 목록 필터링");
+    ui::add_tooltip(app.startup_audit, L"시작 항목 기준 저장 및 현재 등록과 비교");
+    SendMessageW(app.startup_search, EM_SETLIMITTEXT, 1024, 0);
+    SendMessageW(app.startup_search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"시작 항목 검색"));
+    ui::add_tooltip(app.startup_search, L"이름, 실행 명령 또는 경로 검색 (Ctrl+F)");
     enable_commands(app);
     return true;
 }
@@ -1432,6 +1666,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case startup_search_focus:
+            if (startup_page(app->page)) {
+                SetFocus(app->startup_search);
+                SendMessageW(app->startup_search, EM_SETSEL, 0, -1);
+            }
+            return 0;
+        case startup_search_edit:
+            if (HIWORD(wp) == EN_CHANGE) SetTimer(window, startup_search_timer, 120, nullptr);
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateRect(window, nullptr, FALSE);
+            return 0;
         case view_button: change_view(*app); return 0;
         case history_button: change_history_view(*app); return 0;
         case stopped_view: case deleted_view: case backup_view:
@@ -1443,10 +1687,85 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case restore_button: restore_selected(*app); return 0;
         case hide_button: change_visibility(*app); return 0;
         case refresh_button:
-            if (in_history(*app) && app->page != hidden_view) app->inventory_loaded = false;
+            if (app->page == system_cleanup_view) return 0;
+            if (startup_page(app->page) || (in_history(*app) && app->page != hidden_view))
+                invalidate_startup_inventories(*app);
             run_job(*app);
             return 0;
         case settings_button: settings(*app); return 0;
+        case all_services_button:
+            if (!busy(*app) && app->page == service_view) {
+                app->show_all_services = SendMessageW(app->all_services, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                run_job(*app);
+            }
+            return 0;
+        case file_audit_button:
+            if (!busy(*app) && startup_page(app->page) && !app->visible.empty()) {
+                const auto* entry = entry_at(*app, single_selection(*app));
+                UINT command;
+                if (entry && entry->target.health == Health::present)
+                    command = popup(*app, app->file_audit,
+                        {{file_audit_selected, L"선택 파일 서명 및 SHA-256"}, {file_audit_listing, L"현재 목록의 파일 서명 검사"},
+                         {file_reveal, L"대상 파일 위치 열기"}, {startup_registration, L"등록 위치 보기"}},
+                        0, {});
+                else if (entry) command = popup(*app, app->file_audit,
+                    {{file_audit_listing, L"현재 목록의 파일 서명 검사"}, {startup_registration, L"등록 위치 보기"}}, 0, {});
+                else command = popup(*app, app->file_audit, {{file_audit_listing, L"현재 목록의 파일 서명 검사"}}, 0, {});
+                if (command == file_audit_selected) show_file_audit(window, app->theme, entry->target.path);
+                if (command == file_reveal) reveal_startup_target(window, entry->target.path);
+                if (command == startup_registration) show_startup_registration(window, app->theme, entry->id);
+                if (command == file_audit_listing) {
+                    std::vector<Entry> entries;
+                    entries.reserve(app->visible.size());
+                    for (const auto index : app->visible) entries.push_back(startup_inventory(*app).entries[index]);
+                    show_startup_file_audit(window, app->theme, std::move(entries));
+                }
+            }
+            return 0;
+        case startup_audit_button:
+            if (!busy(*app) && startup_page(app->page)) {
+                const auto command = popup(*app, app->startup_audit,
+                    {{startup_capture, L"현재 항목을 기준으로 저장…"}, {startup_compare, L"저장된 기준과 비교"}}, 0, {});
+                if (command == startup_compare) show_startup_audit(window, app->theme, false);
+                if (command == startup_capture &&
+                    MessageBoxW(window, L"현재 시작 항목을 새 비교 기준으로 저장하시겠습니까? 이전 기준은 교체됩니다.",
+                        L"시작 항목 변경 비교", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES)
+                    show_startup_audit(window, app->theme, true);
+            }
+            return 0;
+        case target_filter_button:
+            if (!busy(*app) && startup_page(app->page)) {
+                const auto active = !app->target_health_filter ? target_all :
+                    *app->target_health_filter == Health::missing ? target_missing : target_unknown;
+                const auto filter = popup(*app, app->target_filter,
+                    {{target_all, L"대상 전체"}, {target_missing, L"누락된 대상"}, {target_unknown, L"판정 보류"}},
+                    active, {});
+                if (filter) {
+                    if (filter == target_all) app->target_health_filter.reset();
+                    else app->target_health_filter = filter == target_missing ? Health::missing : Health::unknown;
+                    SetWindowTextW(app->target_filter, filter == target_all ? L"대상 전체" :
+                        filter == target_missing ? L"대상 누락" : L"판정 보류");
+                    fill_list(*app);
+                    status_text(*app);
+                }
+            }
+            return 0;
+        case service_source_button:
+            if (!busy(*app) && app->page == service_view) {
+                const auto* entry = entry_at(*app, single_selection(*app));
+                if (entry && entry->service_details && !entry->service_details->advice.source.empty()) {
+                    const Text source(entry->service_details->advice.source);
+                    if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", source.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                        MessageBoxW(window, L"근거 문서를 열 수 없습니다.", L"서비스 정보", MB_OK | MB_ICONERROR);
+                }
+            }
+            return 0;
+        case service_links_button:
+            if (!busy(*app) && app->page == service_view) {
+                const auto* entry = entry_at(*app, single_selection(*app));
+                if (entry) show_service_links(window, app->theme, entry->id);
+            }
+            return 0;
         case program_batch_button: batch_scan(*app); return 0;
         case install_button: case uninstall_button: case program_scan_button: case program_force_button:
         case program_detail_button: case program_trace_button:
@@ -1456,7 +1775,29 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_NOTIFY: {
         const auto* hdr = reinterpret_cast<NMHDR*>(lp);
+        if (hdr->hwndFrom == app->cleanup && app->page == system_cleanup_view) {
+            if (hdr->code == LVN_ITEMACTIVATE) {
+                const int item = reinterpret_cast<const NMITEMACTIVATE*>(lp)->iItem;
+                if (item >= 0 && static_cast<size_t>(item) < std::size(cleanup_tools)) {
+                    const auto& tool = cleanup_tools[item];
+                    tool.open(window, app->theme);
+                    if (tool.icon == task_cleanup_icon) app->startup_inventories[task_view - run_view].reset();
+                }
+            }
+            return 0;
+        }
+        if (app->page == system_cleanup_view) break;
         const bool programs = app->page == program_view;
+        if (app->page == service_view && hdr->code == HDN_ENDTRACKW && hdr->hwndFrom == ListView_GetHeader(app->list) &&
+            reinterpret_cast<const NMHEADERW*>(lp)->iItem == date_column) {
+            int widths[std::size(columns)]{};
+            widths[date_column] = app->service_impact_width;
+            if (ui::report_column_resize(app->ui, app->list, *hdr, widths, std::size(widths))) {
+                app->service_impact_width = widths[date_column];
+                (void)ui::write_setting(settings_key, L"ServiceImpactWidth", static_cast<DWORD>(app->service_impact_width));
+            }
+            return 0;
+        }
         auto& widths = programs ? app->program_widths : app->column_widths;
         if (ui::report_column_resize(app->ui, app->list, *hdr, widths, std::size(widths))) {
             ui::write_setting_data(settings_key, programs ? L"ProgramColumnWidths" : L"ColumnWidths", widths, sizeof(widths));
@@ -1489,8 +1830,25 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     }
     case selection_message:
         app->selection_pending = false;
-        show_details(*app);
+        if (app->page != system_cleanup_view) show_details(*app);
         return 0;
+    case WM_TIMER:
+        if (wp == startup_search_timer) {
+            KillTimer(window, startup_search_timer);
+            wchar_t query[1025]{};
+            GetWindowTextW(app->startup_search, query, static_cast<int>(std::size(query)));
+            app->startup_query = query;
+            if (startup_page(app->page) && !busy(*app)) {
+                fill_list(*app);
+                status_text(*app);
+            }
+            return 0;
+        }
+        break;
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == app->startup_search)
+            return reinterpret_cast<LRESULT>(ui::edit_colors(app->ui, reinterpret_cast<HDC>(wp)));
+        break;
     case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(wp);
         const auto control = reinterpret_cast<HWND>(lp);
@@ -1511,6 +1869,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             ui::paint_toolbar(dc, {0, top, client.right, top + row}, app->ui, {});
         }
         app->toolbar.paint(dc);
+        if (startup_page(app->page) && IsWindowVisible(app->startup_search)) {
+            RECT field{};
+            GetWindowRect(app->startup_search, &field);
+            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&field), 2);
+            field.left -= app->ui.px(26);
+            field.right += app->ui.px(6);
+            field.top -= app->ui.px(4);
+            field.bottom += app->ui.px(4);
+            ui::paint_toolbar_field(dc, field, app->ui, GetFocus() == app->startup_search, true);
+        }
         EndPaint(window, &paint);
         return 0;
     }
@@ -1587,9 +1955,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         } else if (in_history(*app)) {
             app->backups = std::move(result->backups);
             app->history_warnings = std::move(result->inventory.warnings);
-        } else {
-            app->inventory = std::move(result->inventory);
-            app->inventory_loaded = true;
+        } else if (startup_page(app->page)) {
+            app->startup_inventories[app->page - run_view] = std::move(result->inventory);
         }
         fill_list(*app);
         if (result->return_to_list) SetFocus(app->list);
@@ -1668,8 +2035,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ShowWindow(window, ui::restore_window_placement(window, settings_key, show));
     SetFocus(app.list);
     run_job(app);
-    const ACCEL key{FVIRTKEY, VK_F5, refresh_button};
-    const HACCEL accelerator = CreateAcceleratorTableW(const_cast<LPACCEL>(&key), 1);
+    ACCEL keys[]{{FVIRTKEY, VK_F5, refresh_button}, {FVIRTKEY | FCONTROL, 'F', startup_search_focus}};
+    const HACCEL accelerator = CreateAcceleratorTableW(keys, static_cast<int>(std::size(keys)));
     MSG message{};
     int result = 0;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {

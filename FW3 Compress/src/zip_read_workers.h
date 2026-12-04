@@ -66,8 +66,7 @@ static bool extract_indexed(const Mapping& m,const mz_zip_archive& zip,const Ent
            actual!=out.size() || consumed!=size)fail("Invalid ZIP restart group");
     },[&](size_t,size_t j) {
         auto& out=blocks[j];
-        DWORD written=0;
-        if(!WriteFile(file.h,out.data(),static_cast<DWORD>(out.size()),&written,nullptr) || written!=out.size())fail("Cannot write indexed output");
+        if(!write_output(file.h,out.data(),static_cast<DWORD>(out.size()),&dest))fail("Cannot write indexed output");
         crc=libdeflate_crc32(crc,out.data(),out.size());
         advance(out.size());
     });

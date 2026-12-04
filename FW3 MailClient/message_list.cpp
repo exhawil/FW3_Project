@@ -1,8 +1,10 @@
 #include "message_list.hpp"
+#include "Fw3ListInputProfile.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <windowsx.h>
 
 namespace mail {
@@ -34,13 +36,22 @@ HWND MessageList::create(HWND owner,const ui::Context& core,int id,std::function
     const auto window = CreateWindowExW(0,windowClass,L"메일 목록",WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_CLIPSIBLINGS,
         0,0,0,0,owner,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,this);
     if (window) ui::add_tooltip(window,L"");
+    if (window) ui::profile_list_input(window,"messages",[](HWND list) noexcept {
+        const auto* model = reinterpret_cast<const MessageList*>(GetWindowLongPtrW(list,GWLP_USERDATA));
+        return model ? model->selected() : -1;
+    });
     return window;
+}
+
+void MessageList::measure_rows() {
+    const int baseHeight = std::max(48,2 * (core_->body_text_size() + 4) + messageLineGap + 12);
+    const int folderHeight = showFolders_ ? core_->body_text_size() + 4 + messageLineGap : 0;
+    rowHeight_ = core_->px(MulDiv(baseHeight,115,100) + folderHeight);
 }
 
 void MessageList::appearance() {
     const auto first = hit(scrollTop_);
-    const int baseHeight = std::max(48,2 * (core_->body_text_size() + 4) + messageLineGap + 12);
-    rowHeight_ = core_->px(MulDiv(baseHeight,115,100));
+    measure_rows();
     groupHeight_ = core_->px(ui::details_header_height(*core_));
     recalculate();
     if (first.section >= 0) scroll_to(row_top(first));
@@ -48,7 +59,29 @@ void MessageList::appearance() {
     InvalidateRect(window_,nullptr,FALSE);
 }
 
-void MessageList::replace(std::vector<MessageListDay> days,int selected,bool sameFolder,bool preserveScroll) {
+MessageListAnchor MessageList::viewport_anchor() const {
+    if (!scrollTop_) return {};
+    const auto item = hit(scrollTop_);
+    if (item.section < 0) return {};
+    const auto offset = static_cast<int>(scrollTop_ - row_top(item));
+    if (item.row >= 0) return {item.row,offset,{}};
+    return {-1,offset,sections_[item.section].day.key};
+}
+
+std::optional<MessageListGroup> MessageList::group_at(int row) const {
+    const auto item = locate(row);
+    if (item.section < 0) return std::nullopt;
+    const auto& section = sections_[item.section];
+    return MessageListGroup{section.day.key,section.first};
+}
+
+void MessageList::replace(std::vector<MessageListDay> days,int selected,bool sameFolder,bool preserveScroll,
+                          bool revealSelection,const MessageListAnchor& anchor,int fallback,bool showFolders) {
+    ++selectionVersion_;
+    if (showFolders_ != showFolders) {
+        showFolders_ = showFolders;
+        measure_rows();
+    }
     if (!sameFolder) collapsed_.clear();
     if (!preserveScroll) {
         scrollTop_ = 0;
@@ -62,27 +95,38 @@ void MessageList::replace(std::vector<MessageListDay> days,int selected,bool sam
         sections_.push_back({std::move(day),first});
         first += count;
     }
-    selected_ = selected;
+    const bool useFallback = selected < 0 && fallback >= 0;
+    selected_ = useFallback ? nearest_visible_row(fallback) : selected;
+    selection_.clear();
+    selectionCount_ = selected_ >= 0 ? 1 : 0;
+    selectionAnchor_ = selected_;
+    if (selectionCount_) selection_.push_back({selected_,selected_ + 1});
     focus_ = locate(selected_);
     pressed_ = {};
     pressedAction_ = ui::ToolIcon::none;
     hover_ = {};
     hoverAction_ = ui::ToolIcon::none;
     ui::update_tooltip(window_,L"");
-    if (selected < 0) SetWindowTextW(window_,L"메일 목록");
-    recalculate();
-    ensure_visible(focus_);
+    recalculate(anchor);
+    if (!preserveScroll || revealSelection || useFallback) ensure_visible(focus_);
+    announce_selection();
     InvalidateRect(window_,nullptr,FALSE);
 }
 
 bool MessageList::collapsed(const Section& item) const { return collapsed_.contains(item.day.key); }
 
-void MessageList::recalculate() {
+void MessageList::recalculate(const MessageListAnchor& anchor) {
     contentHeight_ = 0;
     for (auto& section : sections_) {
         section.top = contentHeight_;
         contentHeight_ += groupHeight_;
         if (!collapsed(section)) contentHeight_ += std::int64_t(section.day.count) * rowHeight_;
+    }
+    if (const auto item = locate(anchor.row); item.row >= 0)
+        scrollTop_ = row_top(item) + (collapsed(sections_[item.section]) ? 0 : anchor.offset);
+    else if (anchor.group) {
+        const auto group = std::ranges::find_if(sections_,[&](const Section& section) { return section.day.key == *anchor.group; });
+        if (group != sections_.end()) scrollTop_ = group->top + anchor.offset;
     }
     sync_scrollbar();
 }
@@ -129,6 +173,21 @@ MessageList::Hit MessageList::locate(int row) const {
     return row - found->first < found->day.count ? Hit{static_cast<int>(found - sections_.begin()),row} : Hit{};
 }
 
+int MessageList::nearest_visible_row(int row) const {
+    if (sections_.empty()) return -1;
+    const auto& last = sections_.back();
+    const auto current = locate(std::min(row,last.first+last.day.count-1));
+    if (current.section < 0) return -1;
+    if (!collapsed(sections_[current.section])) return current.row;
+    for (auto i = static_cast<size_t>(current.section)+1; i < sections_.size(); ++i)
+        if (!collapsed(sections_[i])) return sections_[i].first;
+    for (auto i = current.section; i > 0; --i) {
+        const auto& section = sections_[i-1];
+        if (!collapsed(section)) return section.first+section.day.count-1;
+    }
+    return -1;
+}
+
 std::int64_t MessageList::row_top(Hit item) const {
     const auto& section = sections_[item.section];
     return item.row < 0 || collapsed(section) ? section.top :
@@ -144,33 +203,127 @@ void MessageList::ensure_visible(Hit item) {
 }
 
 void MessageList::toggle(int section) {
-    const auto& key = sections_[section].day.key;
-    if (!collapsed_.erase(key)) collapsed_.insert(key);
+    const auto& group = sections_[section];
+    const auto& key = group.day.key;
+    if (!collapsed_.erase(key)) {
+        collapsed_.insert(key);
+        remove_range(group.first,group.first + group.day.count);
+        if (!is_selected(selectionAnchor_)) selectionAnchor_ = -1;
+        update_selection({section,-1},false);
+    }
     focus_ = {section,-1};
     recalculate();
     ensure_visible(focus_);
     InvalidateRect(window_,nullptr,FALSE);
 }
 
-void MessageList::choose(Hit item, bool reveal) {
-    if (item.section < 0) return;
-    const auto previous = focus_;
-    const auto oldSelection = locate(selected_);
-    focus_ = item;
-    if (reveal) ensure_visible(item);
-    const bool changed = item.row >= 0 && item.row != selected_;
-    if (changed) {
-        selected_ = item.row;
-        const auto* row = read_(item.row);
-        if (row) SetWindowTextW(window_,(L"메일 목록 · " + row->party + L" · " + row->subject).c_str());
-        NotifyWinEvent(EVENT_OBJECT_FOCUS,window_,OBJID_CLIENT,CHILDID_SELF);
+bool MessageList::is_selected(int row) const {
+    const auto span = std::ranges::upper_bound(selection_,row,{},&MessageRange::first);
+    return span != selection_.begin() && row < std::prev(span)->end;
+}
+
+void MessageList::select_range(int first,int end) {
+    selection_.clear();
+    auto section = locate(first).section;
+    if (section < 0) return;
+    for (; section < static_cast<int>(sections_.size()) && sections_[section].first < end; ++section) {
+        const auto& group = sections_[section];
+        if (collapsed(group)) continue;
+        const MessageRange span{std::max(first,group.first),std::min(end,group.first+group.day.count)};
+        if (!selection_.empty() && selection_.back().end == span.first) selection_.back().end = span.end;
+        else selection_.push_back(span);
     }
-    if (previous != item) {
+}
+
+void MessageList::remove_range(int first,int end) {
+    auto span = std::ranges::lower_bound(selection_,first+1,{},&MessageRange::end);
+    while (span != selection_.end() && span->first < end) {
+        if (span->first < first && span->end > end) {
+            const int tail = span->end;
+            span->end = first;
+            selection_.insert(std::next(span),{end,tail});
+            return;
+        }
+        if (span->first < first) { span->end = first; ++span; }
+        else if (span->end > end) { span->first = end; break; }
+        else span = selection_.erase(span);
+    }
+}
+
+void MessageList::update_selection(Hit item,bool reveal) {
+    ++selectionVersion_;
+    const auto previous = focus_;
+    const auto oldRow = selected_;
+    const auto oldCount = selectionCount_;
+    focus_ = item;
+    if (is_selected(item.row)) selected_ = item.row;
+    else if (!is_selected(selected_)) selected_ = selection_.empty() ? -1 : selection_.front().first;
+    selectionCount_ = 0;
+    for (const auto& span : selection_) selectionCount_ += span.end - span.first;
+    if (reveal) ensure_visible(item);
+    if (oldCount > 1 || selectionCount_ > 1) InvalidateRect(window_,nullptr,FALSE);
+    else {
         invalidate_row(previous);
         invalidate_row(item);
+        if (oldRow != previous.row) invalidate_row(locate(oldRow));
     }
-    if (changed && oldSelection != previous) invalidate_row(oldSelection);
-    if (changed) action(MessageListAction::selection);
+    if (oldRow != selected_ || oldCount != selectionCount_) {
+        announce_selection();
+        action(MessageListAction::selection);
+    }
+}
+
+void MessageList::choose(Hit item,bool reveal,bool extend,bool flip) {
+    if (item.section < 0) return;
+    if (item.row >= 0) {
+        if (extend && selectionAnchor_ >= 0) {
+            select_range(std::min(item.row,selectionAnchor_),std::max(item.row,selectionAnchor_) + 1);
+        } else if (flip) {
+            if (is_selected(item.row)) remove_range(item.row,item.row + 1);
+            else {
+                const auto at = std::ranges::lower_bound(selection_,item.row,{},&MessageRange::first);
+                selection_.insert(at,{item.row,item.row + 1});
+            }
+            selectionAnchor_ = item.row;
+        } else {
+            selection_.assign(1,{item.row,item.row + 1});
+            selectionAnchor_ = item.row;
+        }
+    }
+    update_selection(item,reveal);
+}
+
+void MessageList::announce_selection(bool selectionChanged) {
+    if (selectionCount_ > 1) {
+        const auto label = L"메일 목록 · " + std::to_wstring(selectionCount_) + L"통 선택";
+        SetWindowTextW(window_,label.c_str());
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,window_,OBJID_CLIENT,CHILDID_SELF);
+        return;
+    }
+    const auto* row = selected_ < 0 ? nullptr : read_(selected_);
+    auto label = row ? L"메일 목록 · " + row->party + L" · " + row->subject : std::wstring(L"메일 목록");
+    if (row && !row->folder.empty()) label += L" · " + row->folder;
+    if (row && row->unread) label += L" · 읽지 않음";
+    if (row && row->flagged) label += L" · 중요 표시";
+    SetWindowTextW(window_,label.c_str());
+    if (GetFocus() == window_)
+        NotifyWinEvent(selectionChanged ? EVENT_OBJECT_FOCUS : EVENT_OBJECT_NAMECHANGE,window_,OBJID_CLIENT,CHILDID_SELF);
+}
+
+void MessageList::selected_status_changed() {
+    invalidate_row(locate(selected_));
+    announce_selection(false);
+}
+
+void MessageList::select_first_visible() {
+    const auto row = nearest_visible_row(0);
+    if (row >= 0) choose(locate(row),true);
+}
+
+void MessageList::set_waiting(bool waiting) {
+    if (waiting_ == waiting) return;
+    waiting_ = waiting;
+    if (sections_.empty()) InvalidateRect(window_,nullptr,FALSE);
 }
 
 void MessageList::invalidate_row(Hit item) const {
@@ -189,10 +342,11 @@ void MessageList::action(MessageListAction value) {
     SendMessageW(GetParent(window_),messageListAction,static_cast<WPARAM>(value),0);
 }
 
-RECT MessageList::row_action(RECT row) const {
+RECT MessageList::row_action(RECT row,ui::ToolIcon icon) const {
     const int size = core_->px(ui::metrics::compactToolbarControl);
     const LONG right = row.right - core_->px(ui::space::xs);
-    const LONG top = row.top + (row.bottom - row.top - size) / 2;
+    const LONG middle = row.top + (row.bottom - row.top) / 2;
+    const LONG top = icon == ui::ToolIcon::mailFlag ? middle - size : middle;
     return {right - size,top,right,top + size};
 }
 
@@ -202,8 +356,15 @@ ui::ToolIcon MessageList::hit_action(int x,int y,Hit item) const {
     GetClientRect(window_,&row);
     row.top = static_cast<LONG>(row_top(item) - scrollTop_);
     row.bottom = row.top + rowHeight_;
-    const auto trash = row_action(row);
-    return PtInRect(&trash,{x,y}) ? ui::ToolIcon::remove : ui::ToolIcon::none;
+    for (const auto icon : {ui::ToolIcon::mailFlag,ui::ToolIcon::remove}) {
+        const auto bounds = row_action(row,icon);
+        if (!PtInRect(&bounds,{x,y})) continue;
+        const auto* message = read_(item.row);
+        if (!message || message->readOnly || (icon == ui::ToolIcon::remove && message->inTrash))
+            return ui::ToolIcon::none;
+        return icon;
+    }
+    return ui::ToolIcon::none;
 }
 
 void MessageList::draw(HDC dc,RECT dirty) {
@@ -217,7 +378,8 @@ void MessageList::draw(HDC dc,RECT dirty) {
         text.left += c.px(ui::space::lg);
         text.top += c.px(ui::space::sm);
         text.bottom = text.top + groupHeight_;
-        c.text(dc,text,L"표시할 메일이 없습니다",ui::Type::body,colors.muted,textFlags);
+        c.text(dc,text,waiting_ ? L"메일 목록을 불러오는 중…" : L"표시할 메일이 없습니다",
+            ui::Type::body,colors.muted,textFlags);
         return;
     }
     const auto start = hit(scrollTop_ + dirty.top);
@@ -250,27 +412,38 @@ void MessageList::draw(HDC dc,RECT dirty) {
             const auto* item = read_(row);
             if (!item) continue;
             const RECT area{0,static_cast<LONG>(top),client.right,static_cast<LONG>(top) + rowHeight_};
-            const bool selected = row == selected_;
-            const bool actions = selected || row == hover_.row;
-            if (actions) ui::fill(dc,area,selected ? colors.pressed : colors.hover);
+            const bool selected = is_selected(row);
+            const bool actions = !item->readOnly && selectionCount_ <= 1 && (selected || row == hover_.row);
+            if (selected || row == hover_.row) ui::fill(dc,area,selected ? colors.pressed : colors.hover);
             ui::fill(dc,{0,area.bottom - c.px(1),area.right,area.bottom},colors.line);
             if (item->unread || selected) ui::fill(dc,{0,area.top,c.px(3),area.bottom - c.px(1)},colors.accent);
-            if (focused && focus_.row == row && selected) ui::frame(dc,area,colors.focus,c.px(1));
+            if (focused && focus_.row == row) ui::frame(dc,area,colors.focus,c.px(1));
             const auto right = area.right - pad - c.px(ui::metrics::compactToolbarControl);
             const auto timeWidth = item->time.empty() ? 0L : std::clamp<LONG>((right - pad) / 2,0,c.px(82));
             const auto innerGap = c.px(messageLineGap);
-            const auto textStart = area.top + (rowHeight_ - line * 2 - innerGap) / 2;
+            const auto folderHeight = showFolders_ ? line + innerGap : 0;
+            const auto textStart = area.top + (rowHeight_ - line * 2 - innerGap - folderHeight) / 2;
             const auto partyEnd = std::max<LONG>(pad,right - timeWidth);
             c.text(dc,{pad,textStart,partyEnd,textStart + line},item->party.c_str(),
                 ui::Type::body,colors.text,textFlags);
             c.text(dc,{partyEnd,textStart,right,textStart + line},item->time.c_str(),
                 ui::Type::smallCaption,colors.muted,(textFlags & ~DT_LEFT) | DT_RIGHT);
             c.text(dc,{pad,textStart + line + innerGap,right,textStart + line * 2 + innerGap},item->subject.c_str(),
-                ui::Type::strong,colors.text,textFlags);
-            if (actions) {
-                const auto trash = row_action(area);
-                ui::draw_tool_icon(dc,c,ui::ToolIcon::remove,{(trash.left + trash.right - icon) / 2,
-                    (trash.top + trash.bottom - icon) / 2},colors.muted);
+                item->unread ? ui::Type::strong : ui::Type::body,colors.text,textFlags);
+            if (showFolders_) {
+                const auto folderTop = textStart + 2 * (line + innerGap);
+                c.text(dc,{pad,folderTop,right,folderTop + line},item->folder.c_str(),
+                    ui::Type::smallCaption,colors.muted,textFlags);
+            }
+            for (const auto command : {ui::ToolIcon::mailFlag,ui::ToolIcon::remove}) {
+                const bool flag = command == ui::ToolIcon::mailFlag;
+                if (!flag && item->inTrash) continue;
+                if (!actions && !(flag && item->flagged)) continue;
+                const auto bounds = row_action(area,command);
+                const bool hovered = row == hover_.row && command == hoverAction_;
+                if (hovered) ui::fill(dc,bounds,colors.hover);
+                ui::draw_tool_icon(dc,c,command,{(bounds.left + bounds.right - icon) / 2,
+                    (bounds.top + bounds.bottom - icon) / 2},flag && item->flagged ? colors.accent : colors.muted);
             }
         }
     }
@@ -278,7 +451,35 @@ void MessageList::draw(HDC dc,RECT dirty) {
 
 void MessageList::keyboard(WPARAM key) {
     if (sections_.empty()) return;
-    if (key == VK_RETURN && focus_.row >= 0) { action(MessageListAction::open); return; }
+    const bool control = GetKeyState(VK_CONTROL) < 0;
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    if (key == 'A' && control && !shift && GetKeyState(VK_MENU) >= 0) {
+        const auto& last = sections_.back();
+        select_range(0,last.first + last.day.count);
+        if (!selection_.empty()) {
+            if (!is_selected(selectionAnchor_)) selectionAnchor_ = selection_.front().first;
+            update_selection(locate(is_selected(focus_.row) ? focus_.row : selectionAnchor_),false);
+        }
+        return;
+    }
+    if (key == VK_SPACE && control && focus_.row >= 0) { choose(focus_,true,false,true); return; }
+    if (key == VK_ESCAPE && selectionCount_ > 1) { choose(locate(selected_),true); return; }
+    if (selected_ >= 0 && (key == 'Q' || key == 'U') && control && !shift && GetKeyState(VK_MENU) >= 0) {
+        action(key == 'Q' ? MessageListAction::markRead : MessageListAction::markUnread);
+        return;
+    }
+    if (key == VK_DELETE && selected_ >= 0 && !shift && !control) {
+        const auto* message = selectionCount_ == 1 ? read_(selected_) : nullptr;
+        if (selectionCount_ > 1 || (message && !message->inTrash)) action(MessageListAction::trash);
+        return;
+    }
+    if (key == VK_RETURN && focus_.row >= 0) {
+        if (selectionCount_ <= 1) {
+            if (focus_.row != selected_) choose(focus_,true);
+            action(MessageListAction::open);
+        }
+        return;
+    }
     if ((key == VK_SPACE || key == VK_RETURN) && focus_.section >= 0 && focus_.row < 0) {
         toggle(focus_.section);
         return;
@@ -288,12 +489,32 @@ void MessageList::keyboard(WPARAM key) {
         return;
     }
     if (key != VK_UP && key != VK_DOWN && key != VK_PRIOR && key != VK_NEXT && key != VK_HOME && key != VK_END) return;
+    const auto navigate = [&](Hit target) {
+        if (shift && target.section >= 0 && target.row < 0) {
+            const bool forward = key != VK_UP && key != VK_PRIOR && key != VK_END;
+            for (int i = target.section; i >= 0 && i < static_cast<int>(sections_.size()); i += forward ? 1 : -1) {
+                const auto& group = sections_[i];
+                if (collapsed(group) || (!forward && i == target.section && key != VK_END)) continue;
+                target = {i,forward ? group.first : group.first + group.day.count - 1};
+                break;
+            }
+        }
+        if (control && !shift && target.section >= 0) {
+            const auto previous = focus_;
+            focus_ = target;
+            ensure_visible(focus_);
+            invalidate_row(previous);
+            invalidate_row(focus_);
+            return;
+        }
+        choose(target,true,shift);
+    };
     const auto end = contentHeight_ - 1;
     if (key == VK_HOME || key == VK_END || focus_.section < 0) {
         auto target = hit(key == VK_END ? end : 0);
         if (key != VK_END && target.section >= 0 && !collapsed(sections_[target.section]))
             target.row = sections_[target.section].first;
-        choose(target,true);
+        navigate(target);
         return;
     }
     const auto top = row_top(focus_);
@@ -301,7 +522,7 @@ void MessageList::keyboard(WPARAM key) {
     const auto height = focus_.row < 0 || collapsed(section) ? groupHeight_ : rowHeight_;
     const auto position = key == VK_UP ? top - 1 : key == VK_DOWN ? top + height :
         top + (key == VK_PRIOR ? -1 : 1) * std::max(rowHeight_,pageHeight_ - rowHeight_);
-    choose(hit(std::clamp<std::int64_t>(position,0,end)),true);
+    navigate(hit(std::clamp<std::int64_t>(position,0,end)));
 }
 
 LRESULT CALLBACK MessageList::procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) {
@@ -358,41 +579,60 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
     case WM_SETFOCUS: case WM_KILLFOCUS:
         invalidate_row(focus_);
         break;
-    case WM_GETDLGCODE: return DLGC_WANTARROWS | DLGC_WANTCHARS | (wp == VK_RETURN ? DLGC_WANTMESSAGE : 0);
-    case WM_KEYDOWN: keyboard(wp); return 0;
+    case WM_GETDLGCODE: return DLGC_WANTARROWS | DLGC_WANTCHARS |
+        (wp == VK_RETURN || wp == VK_ESCAPE ? DLGC_WANTMESSAGE : 0);
+    case WM_KEYDOWN:
+        if ((wp != VK_DELETE && wp != 'Q' && wp != 'U') || !(lp & (LONG_PTR{1} << 30))) keyboard(wp);
+        return 0;
     case WM_LBUTTONDOWN: {
         SetFocus(window_);
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
         pressed_ = item;
+        pressedPreviewVersion_.reset();
         if (item.section < 0) return 0;
         if (item.row < 0) toggle(item.section);
         else {
-            pressedAction_ = (item.row == hover_.row || item.row == selected_) ?
-                hit_action(x,y,item) : ui::ToolIcon::none;
+            const bool extend = (wp & MK_SHIFT) != 0;
+            const bool flip = (wp & MK_CONTROL) != 0;
+            const auto command = selectionCount_ <= 1 && !extend && !flip ? hit_action(x,y,item) : ui::ToolIcon::none;
+            const auto* row = command == ui::ToolIcon::mailFlag ? read_(item.row) : nullptr;
+            if (item.row == hover_.row || item.row == selected_ || (row && row->flagged))
+                pressedAction_ = command;
             if (pressedAction_ != ui::ToolIcon::none) SetCapture(window_);
-            choose(item);
+            choose(item,false,extend,flip);
+            if (!extend && !flip && pressedAction_ == ui::ToolIcon::none)
+                pressedPreviewVersion_ = selectionVersion_;
         }
         return 0;
     }
     case WM_LBUTTONUP: {
-        if (pressedAction_ == ui::ToolIcon::none) return 0;
         const int y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
+        if (pressedAction_ == ui::ToolIcon::none) {
+            if (const auto version = std::exchange(pressedPreviewVersion_,{}); version && *version == selectionVersion_ &&
+                !(wp & (MK_SHIFT | MK_CONTROL)) && item == pressed_ && item.row >= 0 && item.row == selected_ &&
+                selectionCount_ == 1)
+                action(MessageListAction::previewClick);
+            return 0;
+        }
         const auto command = item == pressed_ && hit_action(GET_X_LPARAM(lp),y,item) == pressedAction_ ?
             pressedAction_ : ui::ToolIcon::none;
         pressedAction_ = ui::ToolIcon::none;
         if (GetCapture() == window_) ReleaseCapture();
         if (command == ui::ToolIcon::remove) action(MessageListAction::trash);
+        else if (command == ui::ToolIcon::mailFlag) action(MessageListAction::flag);
         return 0;
     }
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
         pressedAction_ = ui::ToolIcon::none;
+        pressedPreviewVersion_.reset();
         break;
     case WM_LBUTTONDBLCLK: {
         const int y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
-        if (item.row >= 0 && item == pressed_ && hit_action(GET_X_LPARAM(lp),y,item) == ui::ToolIcon::none) {
+        if (!(wp & (MK_SHIFT | MK_CONTROL)) && item.row >= 0 && item == pressed_ &&
+            hit_action(GET_X_LPARAM(lp),y,item) == ui::ToolIcon::none) {
             choose(item);
             action(MessageListAction::open);
         }
@@ -410,7 +650,7 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
             ScreenToClient(window_,&client);
             const auto item = hit(scrollTop_ + client.y);
             if (item.row < 0) return 0;
-            choose(item);
+            if (!is_selected(item.row)) choose(item);
         }
         SendMessageW(GetParent(window_),messageListAction,static_cast<WPARAM>(MessageListAction::contextMenu),
                      MAKELPARAM(point.x,point.y));
@@ -419,12 +659,13 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
-        const auto command = hit_action(x,y,item);
+        const auto command = selectionCount_ <= 1 ? hit_action(x,y,item) : ui::ToolIcon::none;
         if (item != hover_ || command != hoverAction_) {
             if (hover_ != item) invalidate_row(hover_);
             hover_ = item;
             hoverAction_ = command;
-            ui::update_tooltip(window_,command == ui::ToolIcon::remove ? L"휴지통으로 이동" : L"");
+            ui::update_tooltip(window_,command == ui::ToolIcon::remove ? L"휴지통으로 이동" :
+                command == ui::ToolIcon::mailFlag ? L"중요 표시 전환" : L"");
             TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,window_};
             TrackMouseEvent(&tracking);
             invalidate_row(item);

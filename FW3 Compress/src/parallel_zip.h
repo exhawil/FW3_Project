@@ -7,7 +7,11 @@ extern "C" size_t LIBDEFLATEAPI fw3_deflate_chunk(libdeflate_compressor*,const v
 
 namespace parallel_zip {
 constexpr size_t chunkBytes=2u<<20, historyBytes=32768;
-struct Input {fs::path path; string name; uint64_t size;};
+struct Input {fs::path path; string name; uint64_t size; uint64_t modified;};
+
+static uint64_t buffered_bytes(size_t bytes) {
+    return max<size_t>(bytes,1)+(compressionLevel && bytes?libdeflate_deflate_compress_bound(nullptr,bytes):0);
+}
 
 static void read_at(HANDLE file,uint64_t offset,void* data,DWORD size) {
     LARGE_INTEGER pos;pos.QuadPart=offset;
@@ -22,7 +26,7 @@ static void open_input(const Input& input,Handle& f) {
     BY_HANDLE_FILE_INFORMATION info{};
     if(f.h==INVALID_HANDLE_VALUE || GetFileType(f.h)!=FILE_TYPE_DISK || !GetFileInformationByHandle(f.h,&info)
         || (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
-        || ((uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow)!=input.size)
+        || ((uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow)!=input.size || file_ticks(info.ftLastWriteTime)!=input.modified)
         throw PathError("Input changed",L"입력 파일을 확인할 수 없습니다.",input.path);
 }
 using Digest=array<unsigned char,32>;
@@ -54,22 +58,30 @@ struct Sink {
 // miniz owns the local header, ZIP64 descriptor and central directory.
 template<class Emit>
 static Payload add(mz_zip_archive& zip,const Input& input,bool deflate,Emit emit, vector<uint32_t>* index=nullptr) {
-    struct Context {Emit& emit;Payload payload;exception_ptr error;};
-    Context context{emit};
+    ZipTimestamp date(input.modified);
+    vector<uint32_t> central;
+    if(index) {
+        central.assign(date.extra.begin(),date.extra.end());
+        central.resize(central.size()+index->size());
+    }
+    struct Context {Emit& emit;const vector<uint32_t>* index;vector<uint32_t>& central;Payload payload;exception_ptr error;};
+    Context context{emit,index,central};
     auto callback=[](void* opaque,mz_zip_archive* archive,mz_uint64 offset,mz_uint64* bytes,mz_uint32* crc)->mz_bool {
         auto& ctx=*static_cast<Context*>(opaque);
         try {
             ctx.payload.offset=offset;
             Sink sink{*archive,ctx.payload};
             ctx.emit(sink);
+            if(ctx.index)copy(ctx.index->begin(),ctx.index->end(),ctx.central.end()-ctx.index->size());
             *bytes=ctx.payload.size;*crc=ctx.payload.crc;
             return MZ_TRUE;
         } catch(...) {ctx.error=current_exception();return MZ_FALSE;}
     };
     // Reserve ZIP64 sizes even if stored-block overhead takes a near-4-GiB
     // entry across the 32-bit boundary (handled by the generated writer).
-    if(!fw3_zip_add_generated(&zip,input.name.c_str(),input.size,deflate,callback,&context,
-        index?reinterpret_cast<const char*>(index->data()):nullptr,index?static_cast<unsigned>(index->size()*4):0)) {
+    if(!fw3_zip_add_generated(&zip,input.name.c_str(),input.size,deflate,callback,&context,&date.dos,
+        date.bytes(),date.size,index?reinterpret_cast<const char*>(central.data()):date.bytes(),
+        index?static_cast<unsigned>(central.size()*sizeof(uint32_t)):date.size)) {
         if(context.error)rethrow_exception(context.error);
         fail("Cannot write ZIP member");
     }
@@ -97,7 +109,7 @@ static Codec codec(unsigned level) {
     if(!c)fail("Cannot allocate compressor");
     return c;
 }
-static Payload encode(mz_zip_archive& zip,const Input& input,HANDLE file,unsigned threads) {
+static Payload encode(mz_zip_archive& zip,const Input& input,HANDLE file,unsigned threads,uint64_t budget) {
     const size_t count=static_cast<size_t>((input.size-1)/chunkBytes+1);
     vector<unsigned char> stored(count,compressionLevel==0);
     auto probe=codec(1);
@@ -122,7 +134,8 @@ static Payload encode(mz_zip_archive& zip,const Input& input,HANDLE file,unsigne
     }
     uint64_t groupStart=0;
     return add(zip,input,!allStored,[&](Sink& sink){
-        const size_t lanes=allStored?1:min<size_t>({count,threads,8});
+        const size_t laneBytes=chunkBytes+historyBytes+libdeflate_deflate_compress_bound(nullptr,chunkBytes)+8;
+        const size_t lanes=allStored?1:min<size_t>({count,threads,8,static_cast<size_t>(budget/laneBytes)});
         vector<Chunk> batch(lanes);
         vector<Codec> codecs;
         if(!allStored)for(size_t j=0;j<lanes;j++)codecs.push_back(codec(compressionLevel));
@@ -174,7 +187,7 @@ static void reuse(mz_zip_archive& zip,ZipOutput& writer,const Input& input,const
     advance(input.size);
 }
 
-static void process(vector<Input>& files,mz_zip_archive& zip,ZipOutput& writer,unsigned threads) {
+static void process(vector<Input>& files,mz_zip_archive& zip,ZipOutput& writer,unsigned threads,uint64_t budget) {
     constexpr uint64_t parallelMinimum=32ull<<20,duplicateMinimum=1ull<<20;
     map<uint64_t,unsigned> sizes;
     for(auto& f:files)if(f.size>=duplicateMinimum)++sizes[f.size];
@@ -203,7 +216,9 @@ static void process(vector<Input>& files,mz_zip_archive& zip,ZipOutput& writer,u
         if(files[i].size>=parallelMinimum && files[i].size<=mediumLimit && !duplicate(i))++independent;
     const bool parallelFiles=threads>1 && independent>=4;
     for(size_t i=0;i<files.size();i++) {
-        const bool chunked=files[i].size>=parallelMinimum && (!parallelFiles || files[i].size>mediumLimit);
+        const auto size=files[i].size;
+        const bool chunked=size>mediumLimit || (size>=parallelMinimum && !parallelFiles) ||
+            buffered_bytes(static_cast<size_t>(size))>budget;
         if(chunked || duplicate(i))todo.push_back(i);
         else remaining.push_back(move(files[i]));
     }
@@ -237,8 +252,8 @@ static void process(vector<Input>& files,mz_zip_archive& zip,ZipOutput& writer,u
                 auto key=make_pair(f.size,digests[j]);
                 auto found=encoded.find(key);
                 if(found!=encoded.end()){reuse(zip,writer,f,found->second);continue;}
-                encoded.emplace(key,encode(zip,f,handles[j].h,threads));
-            }else encode(zip,f,handles[j].h,threads);
+                encoded.emplace(key,encode(zip,f,handles[j].h,threads,budget));
+            }else encode(zip,f,handles[j].h,threads,budget);
         }
     }
     files=move(remaining);

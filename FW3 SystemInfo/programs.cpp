@@ -1,4 +1,5 @@
 #include "programs.hpp"
+#include "shell_extensions.hpp"
 #include "install_events.hpp"
 
 
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <sddl.h>
+#include <ktmw32.h>
 #include <iomanip>
 #include <sstream>
 #include <set>
@@ -1362,15 +1364,15 @@ Text installer_product(const fs::path& path) {
 
 Text account_sid() {
     HANDLE raw = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) win_fail(L"Read the installation account");
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) win_fail(L"Read the current account");
     const Handle token(raw);
     DWORD size = 0;
     GetTokenInformation(token.get(), TokenUser, nullptr, 0, &size);
     std::vector<BYTE> info(size);
-    if (!GetTokenInformation(token.get(), TokenUser, info.data(), size, &size)) win_fail(L"Read the installation account");
+    if (!GetTokenInformation(token.get(), TokenUser, info.data(), size, &size)) win_fail(L"Read the current account");
     PWSTR text = nullptr;
     if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(info.data())->User.Sid, &text))
-        win_fail(L"Format the installation account");
+        win_fail(L"Format the current account");
     const std::unique_ptr<wchar_t, decltype(&LocalFree)> holder(text, LocalFree);
     return Text(text);
 }
@@ -1952,6 +1954,727 @@ ProgramForceResult force_remove_program(const ProgramForcePlan& plan, const Prog
             ++result.changed;
         } catch (const Failure& error) { result.errors.push_back(entry.path + L": " + error.message); }
     }
+    return result;
+}
+
+namespace {
+
+constexpr wchar_t classes_key[] = L"Software\\Classes";
+constexpr wchar_t explorer_file_exts[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts";
+constexpr wchar_t open_verb[] = L"\\shell\\open";
+constexpr wchar_t open_command[] = L"\\shell\\open\\command";
+constexpr ProgramScope association_scopes[]{ProgramScope::user, ProgramScope::machine64};
+
+bool registry_cleanup_name(View name) {
+    return !name.empty() && name != L"." && name != L".." &&
+           name.find_first_of(L"\\/\r\n[]") == View::npos;
+}
+
+Text association_path(ProgramScope scope, View subkey) {
+    return Text(location(scope).label) + L"\\" + Text(subkey);
+}
+
+Text registry_cleanup_path(RegistryCleanupKind kind, ProgramScope scope, View subkey) {
+    if (kind == RegistryCleanupKind::app_paths && scope == ProgramScope::machine64)
+        return L"HKLM\\" + Text(subkey);
+    return association_path(scope, subkey);
+}
+
+using RegistryHandle = std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)>;
+
+bool registry_value_absent(HKEY key, const wchar_t* name) {
+    DWORD size = 0;
+    return RegQueryValueExW(key, name, nullptr, nullptr, nullptr, &size) == ERROR_FILE_NOT_FOUND;
+}
+
+Text association_class(ProgramScope scope, View path) {
+    constexpr View prefix = L"Software\\Classes\\";
+    constexpr View applications = L"Applications\\";
+    if ((scope != ProgramScope::user && scope != ProgramScope::machine64) ||
+        !path.starts_with(prefix) || !path.ends_with(open_command) ||
+        path.size() <= prefix.size() + View(open_command).size() ||
+        path.find(L'\0') != View::npos)
+        fail(L"Invalid file association registry path.", ERROR_INVALID_PARAMETER);
+    const auto parent = path.substr(0, path.size() - View(open_command).size());
+    const auto id = parent.substr(prefix.size());
+    if (!registry_cleanup_name(id) &&
+        !(id.starts_with(applications) && registry_cleanup_name(id.substr(applications.size()))))
+        fail(L"Invalid file association identifier.", ERROR_INVALID_PARAMETER);
+    return Text(parent);
+}
+
+bool executable_registration_name(View name) {
+    if (name.size() <= 4 || !registry_cleanup_name(name) || name.find(L'\0') != View::npos) return false;
+    const auto extension = name.substr(name.size() - 4);
+    return equal(extension, L".exe") || equal(extension, L".com");
+}
+
+Text registry_cleanup_registration(RegistryCleanupKind kind, ProgramScope scope, View subkey) {
+    if (kind == RegistryCleanupKind::file_association)
+        return association_class(scope, subkey).substr(View(L"Software\\Classes\\").size());
+
+    const auto prefix_size = View(app_paths).size();
+    if ((scope != ProgramScope::user && scope != ProgramScope::machine64) ||
+        subkey.size() <= prefix_size + 1 || subkey[prefix_size] != L'\\' ||
+        !equal(subkey.substr(0, prefix_size), app_paths) ||
+        !executable_registration_name(subkey.substr(prefix_size + 1)))
+        fail(L"Invalid App Paths registry path.", ERROR_INVALID_PARAMETER);
+    return Text(subkey.substr(prefix_size + 1));
+}
+
+void check_registry_cleanup_status(LSTATUS status, const wchar_t* action) {
+    if (status == ERROR_SUCCESS) return;
+    if (status == ERROR_TRANSACTIONAL_CONFLICT || status == ERROR_TRANSACTION_NOT_ACTIVE ||
+        status == ERROR_TRANSACTION_ALREADY_ABORTED || status == ERROR_KEY_DELETED)
+        fail(L"The registry entry changed during the operation.", ERROR_REVISION_MISMATCH);
+    win_fail(action, status);
+}
+
+struct RegistryCleanupTransaction {
+    Handle transaction{CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr)};
+    RegistryHandle key{nullptr, RegCloseKey};
+
+    RegistryCleanupTransaction(HKEY opened, ProgramScope scope) {
+        if (!transaction) win_fail(L"Start registry cleanup transaction");
+        HKEY transacted{};
+        // Reopen the already verified key itself so a changed or linked parent cannot redirect the write.
+        const auto status = RegOpenKeyTransactedW(opened, L"", 0, KEY_QUERY_VALUE | KEY_SET_VALUE | location(scope).view,
+                                                  &transacted, transaction.get(), nullptr);
+        check_registry_cleanup_status(status, L"Open registry cleanup transaction key");
+        key.reset(transacted);
+    }
+
+    void commit() {
+        if (!CommitTransaction(transaction.get()))
+            check_registry_cleanup_status(GetLastError(), L"Commit registry cleanup transaction");
+    }
+};
+
+ULONGLONG registry_key_stamp(HKEY key) {
+    FILETIME last_write{};
+    check_registry_cleanup_status(RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, &last_write), L"Read registry key revision");
+    return filetime_value(last_write);
+}
+
+RegistryHandle open_registry_component(HKEY parent, const Text& name, REGSAM access) {
+    HKEY raw{};
+    const auto code = RegOpenKeyExW(parent, name.c_str(), REG_OPTION_OPEN_LINK, access, &raw);
+    if (absent(code)) return {nullptr, RegCloseKey};
+    if (code != ERROR_SUCCESS) win_fail(L"Open registry key", code);
+    RegistryHandle key(raw, RegCloseKey);
+    DWORD type = 0, size = 0;
+    const auto link = RegQueryValueExW(raw, L"SymbolicLinkValue", nullptr, &type, nullptr, &size);
+    if (link == ERROR_SUCCESS && type == REG_LINK) return {nullptr, RegCloseKey};
+    if (link != ERROR_SUCCESS && !absent(link)) win_fail(L"Inspect registry key", link);
+    return key;
+}
+
+RegistryHandle open_registry_cleanup_key(ProgramScope scope, View path, REGSAM final_access = 0) {
+    const auto where = location(scope);
+    HKEY root = where.root;
+    Text user_path;
+    constexpr View classes_prefix = L"Software\\Classes\\";
+    if (scope == ProgramScope::user && (path == classes_key || path.starts_with(classes_prefix))) {
+        // HKCU\Software\Classes is Windows' link to the account's classes hive.
+        static const Text user_classes = account_sid() + L"_Classes";
+        user_path = user_classes;
+        if (path.size() >= classes_prefix.size()) user_path += L"\\" + Text(path.substr(classes_prefix.size()));
+        root = HKEY_USERS;
+        path = user_path;
+    }
+    RegistryHandle parent(nullptr, RegCloseKey);
+    while (!path.empty()) {
+        const auto slash = path.find(L'\\');
+        const Text name(path.substr(0, slash));
+        auto child = open_registry_component(parent ? parent.get() : root, name,
+            KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | where.view | (slash == View::npos ? final_access : 0));
+        if (!child) return child;
+        parent = std::move(child);
+        if (slash == View::npos) break;
+        path.remove_prefix(slash + 1);
+    }
+    return parent;
+}
+
+Text missing_association_executable(View value, ProgramScope scope) {
+    const auto start = value.find_first_not_of(L" \t");
+    if (start == View::npos) return {};
+    const auto command = value.substr(start);
+    View executable;
+    if (command.front() == L'"') {
+        const auto end = command.find(L'"', 1);
+        if (end == View::npos || (end + 1 < command.size() && command[end + 1] != L' ' && command[end + 1] != L'\t'))
+            return {};
+        executable = command.substr(1, end - 1);
+    } else {
+        for (size_t end = command.find_first_of(L" \t");; end = command.find_first_of(L" \t", end + 1)) {
+            const auto part = command.substr(0, end);
+            if (part.size() >= 4 && (equal(part.substr(part.size() - 4), L".exe") ||
+                                    equal(part.substr(part.size() - 4), L".com"))) {
+                if (!executable.empty()) return {};
+                executable = part;
+            }
+            if (end == View::npos || command[end + 1] == L'"') break;
+        }
+    }
+    if (executable.empty() || (scope != ProgramScope::user && executable.find(L'%') != View::npos)) return {};
+    auto path = expand(executable);
+    if (path.size() < 8 || path[1] != L':' || path[2] != L'\\' ||
+        path.find_first_of(L"\"%*?<>|/\r\n\t") != Text::npos || path.find(L':', 2) != Text::npos ||
+        (!equal(View(path).substr(path.size() - 4), L".exe") && !equal(View(path).substr(path.size() - 4), L".com")))
+        return {};
+    const fs::path file(path);
+    if (!missing_local_path(file)) return {};
+    if (command.front() != L'"') {
+        if (executable.find(L'%') != View::npos && path.find(L' ') != Text::npos) return {};
+        for (auto space = path.find(L' '); space != Text::npos; space = path.find(L' ', space + 1)) {
+            const Text prefix = path.substr(0, space);
+            if (!missing_local_path(prefix) || !missing_local_path(prefix + L".exe")) return {};
+        }
+    }
+    return path;
+}
+
+std::optional<std::pair<DWORD, Text>> registry_default_string(HKEY command) {
+    DWORD type = 0, size = 0;
+    auto status = RegQueryValueExW(command, nullptr, nullptr, &type, nullptr, &size);
+    if (absent(status)) return {};
+    check_registry_cleanup_status(status, L"Read default registry value");
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || size < sizeof(wchar_t) ||
+        size > 65536 || size % sizeof(wchar_t)) return {};
+    Text value(size / sizeof(wchar_t), L'\0');
+    status = RegQueryValueExW(command, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(value.data()), &size);
+    if (absent(status) || status == ERROR_MORE_DATA) return {};
+    check_registry_cleanup_status(status, L"Read default registry value");
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || size != value.size() * sizeof(wchar_t) ||
+        value.back() != L'\0' || value.find(L'\0') != value.size() - 1) return {};
+    return std::pair(type, std::move(value));
+}
+
+std::optional<RegistryCleanupEntry> inspect_association(ProgramScope scope, View class_key, HKEY command) {
+    DWORD values = 0;
+    check_registry_cleanup_status(RegQueryInfoKeyW(command, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &values, nullptr, nullptr, nullptr, nullptr), L"Inspect file association command");
+    // Advertised MSI and DelegateExecute handlers carry additional values in this key.
+    if (values != 1) return {};
+    const auto raw = registry_default_string(command);
+    if (!raw) return {};
+    const auto& [type, value] = *raw;
+    auto executable = missing_association_executable(View(value).substr(0, value.size() - 1), scope);
+    if (executable.empty()) return {};
+    const auto* bytes = reinterpret_cast<const BYTE*>(value.data());
+    const auto subkey = Text(class_key) + open_command;
+    // A verb can be merged across HKCU and HKLM. Leave alternate activation methods in place.
+    for (const auto layer : association_scopes) {
+        const auto registered = open_registry_cleanup_key(layer, class_key);
+        if (!registered) continue;
+        if (!registry_value_absent(registered.get(), L"URL Protocol")) return {};
+        const auto verb = Text(class_key) + open_verb;
+        for (const auto* child : {L"\\ddeexec", L"\\DropTarget"})
+            if (open_registry_cleanup_key(layer, verb + child)) return {};
+        const auto layer_command = open_registry_cleanup_key(layer, subkey);
+        if (layer_command) {
+            for (const auto* name : {L"DelegateExecute", L"command"})
+                if (!registry_value_absent(layer_command.get(), name)) return {};
+        }
+    }
+    return RegistryCleanupEntry{scope, subkey, association_path(scope, subkey), {}, std::move(executable), type,
+        std::vector<BYTE>(bytes, bytes + value.size() * sizeof(wchar_t)), value.substr(0, value.size() - 1),
+        Text(class_key.substr(View(L"Software\\Classes\\").size())), {}};
+}
+
+std::optional<RegistryCleanupEntry> inspect_app_path(ProgramScope scope, const Text& subkey, HKEY key) {
+    const auto raw = registry_default_string(key);
+    if (!raw) return {};
+    const auto& [type, value] = *raw;
+    const auto command = View(value).substr(0, value.size() - 1);
+    auto target = path_argument(command);
+    if (target.find(L'%') != Text::npos) {
+        // The machine registration is shared by users and by both process architectures.
+        if (scope != ProgramScope::user || type != REG_EXPAND_SZ) return {};
+        target = expand(target);
+    }
+    constexpr auto kind = RegistryCleanupKind::app_paths;
+    const fs::path file(target);
+    if (!executable_registration_name(file.filename().native()) || !missing_local_path(file)) return {};
+    const auto* bytes = reinterpret_cast<const BYTE*>(value.data());
+    return RegistryCleanupEntry{scope, subkey, registry_cleanup_path(kind, scope, subkey), {}, std::move(target), type,
+        std::vector<BYTE>(bytes, bytes + value.size() * sizeof(wchar_t)), Text(command),
+        registry_cleanup_registration(kind, scope, subkey), {}};
+}
+
+void append_registry_cleanup_backup(Text& backup, const RegistryCleanupEntry& entry) {
+    backup += entry.scope == ProgramScope::user ? L"[HKEY_CURRENT_USER\\" : L"[HKEY_LOCAL_MACHINE\\";
+    backup += entry.subkey + (entry.type == REG_SZ ? L"]\r\n@=hex(1):" : L"]\r\n@=hex(2):");
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    for (size_t i = 0; i < entry.value.size(); ++i) {
+        if (i) backup += i % 20 ? L"," : L",\\\r\n  ";
+        backup += hex[entry.value[i] >> 4];
+        backup += hex[entry.value[i] & 15];
+    }
+    backup += L"\r\n\r\n";
+}
+
+} // namespace
+
+View association_source_name(AssociationSource source) {
+    switch (source) {
+    case AssociationSource::extension_default: return L"extension-default";
+    case AssociationSource::direct_extension: return L"extension-command";
+    case AssociationSource::open_with: return L"open-with";
+    case AssociationSource::user_choice: return L"user-choice";
+    case AssociationSource::application: return L"application-registration";
+    }
+    return {};
+}
+
+View registry_cleanup_state_name(RegistryCleanupState state) {
+    switch (state) {
+    case RegistryCleanupState::pending: return L"pending";
+    case RegistryCleanupState::removed: return L"removed";
+    case RegistryCleanupState::restored: return L"restored";
+    case RegistryCleanupState::conflict: return L"conflict";
+    }
+    return {};
+}
+
+RegistryCleanupScan scan_broken_associations(std::stop_token cancellation) {
+    RegistryCleanupScan result;
+    std::map<Text, std::vector<AssociationReference>, OrdinalLess> classes;
+    const auto record = [&](const Text& id, const Text& extension, ProgramScope scope, AssociationSource source) {
+        if (registry_cleanup_name(id) || (id.size() > 13 && equal(View(id).substr(0, 13), L"Applications\\") &&
+                                    registry_cleanup_name(View(id).substr(13))))
+            classes[id].push_back({extension, scope, source});
+    };
+    const auto scan_keys = [&](ProgramScope scope, const wchar_t* base, const auto& callback) {
+        try {
+            subkeys(scope, base, [&](HKEY, const Text& name) {
+                check_cancelled(cancellation);
+                if (!registry_cleanup_name(name)) return;
+                try { callback(name); }
+                catch (const Failure& error) {
+                    result.warnings.push_back(association_path(scope, Text(base) + L"\\" + name) + L": " + error.message);
+                }
+            });
+        } catch (const Failure& error) {
+            if (error.code == ERROR_CANCELLED) throw;
+            result.warnings.push_back(association_path(scope, base) + L": " + error.message);
+        }
+    };
+    for (const auto scope : association_scopes) {
+        scan_keys(scope, classes_key, [&](const Text& extension) {
+            if (extension.front() != L'.') return;
+            const auto path = Text(classes_key) + L"\\" + extension;
+            const auto key = open_registry_cleanup_key(scope, path);
+            if (!key) return;
+            record(extension, extension, scope, AssociationSource::direct_extension);
+            record(string_value(key.get(), nullptr), extension, scope, AssociationSource::extension_default);
+            const auto alternatives = open_registry_cleanup_key(scope, path + L"\\OpenWithProgids");
+            if (!alternatives) return;
+            Text name(16384, L'\0');
+            for (DWORD i = 0;; ++i) {
+                DWORD length = static_cast<DWORD>(name.size());
+                const auto status = RegEnumValueW(alternatives.get(), i, name.data(), &length, nullptr, nullptr, nullptr, nullptr);
+                if (status == ERROR_NO_MORE_ITEMS) break;
+                if (status != ERROR_SUCCESS) win_fail(L"Read alternate file associations", status);
+                record(Text(name.data(), length), extension, scope, AssociationSource::open_with);
+            }
+        });
+        scan_keys(scope, L"Software\\Classes\\Applications", [&](const Text& name) {
+            record(L"Applications\\" + name, {}, scope, AssociationSource::application);
+        });
+    }
+    scan_keys(ProgramScope::user, explorer_file_exts, [&](const Text& extension) {
+        if (extension.front() != L'.') return;
+        const auto choice = open_registry_cleanup_key(ProgramScope::user, Text(explorer_file_exts) + L"\\" + extension + L"\\UserChoice");
+        if (choice) record(string_value(choice.get(), L"ProgId"), extension, ProgramScope::user, AssociationSource::user_choice);
+    });
+    for (const auto& [id, references] : classes) {
+        check_cancelled(cancellation);
+        const auto class_key = Text(classes_key) + L"\\" + id;
+        const auto subkey = class_key + open_command;
+        for (const auto scope : association_scopes) {
+            try {
+                const auto key = open_registry_cleanup_key(scope, subkey);
+                if (!key) continue;
+                auto entry = inspect_association(scope, class_key, key.get());
+                if (!entry) continue;
+                std::set<Text, OrdinalLess> extensions;
+                for (const auto& reference : references) {
+                    if (reference.source == AssociationSource::application && reference.scope != scope) continue;
+                    if (!reference.extension.empty()) extensions.insert(reference.extension);
+                    entry->references.push_back(reference);
+                }
+                for (const auto& extension : extensions) {
+                    if (!entry->extensions.empty()) entry->extensions += L", ";
+                    entry->extensions += extension;
+                }
+                result.entries.push_back(std::move(*entry));
+            } catch (const Failure& error) {
+                result.warnings.push_back(association_path(scope, subkey) + L": " + error.message);
+            }
+        }
+    }
+    return result;
+}
+
+RegistryCleanupScan scan_broken_app_paths(std::stop_token cancellation) {
+    RegistryCleanupScan result;
+    constexpr auto kind = RegistryCleanupKind::app_paths;
+    // On supported Windows versions, HKLM App Paths is shared between native and WOW64 callers.
+    for (const auto scope : association_scopes) {
+        check_cancelled(cancellation);
+        try {
+            const auto root = open_registry_cleanup_key(scope, app_paths);
+            if (!root) continue;
+            wchar_t name[256]{};
+            for (DWORD index = 0;; ++index) {
+                check_cancelled(cancellation);
+                DWORD length = static_cast<DWORD>(std::size(name));
+                const auto status = RegEnumKeyExW(root.get(), index, name, &length, nullptr, nullptr, nullptr, nullptr);
+                if (status == ERROR_NO_MORE_ITEMS) break;
+                check_registry_cleanup_status(status, L"Enumerate App Paths registrations");
+                const View alias(name, length);
+                if (!executable_registration_name(alias)) continue;
+                const auto subkey = Text(app_paths) + L"\\" + Text(alias);
+                try {
+                    const auto key = open_registry_cleanup_key(scope, subkey);
+                    if (!key) continue;
+                    if (auto entry = inspect_app_path(scope, subkey, key.get()))
+                        result.entries.push_back(std::move(*entry));
+                } catch (const Failure& error) {
+                    result.warnings.push_back(registry_cleanup_path(kind, scope, subkey) + L": " + error.message);
+                }
+            }
+        } catch (const Failure& error) {
+            if (error.code == ERROR_CANCELLED) throw;
+            result.warnings.push_back(registry_cleanup_path(kind, scope, app_paths) + L": " + error.message);
+        }
+    }
+    std::ranges::sort(result.entries, [](const auto& a, const auto& b) {
+        return OrdinalLess{}(a.registry_path, b.registry_path);
+    });
+    return result;
+}
+
+CleanupResult clean_registry_entries(RegistryCleanupKind kind, std::span<const RegistryCleanupEntry> entries) {
+    CleanupResult result;
+    if (entries.empty()) return result;
+    if (!elevated()) fail(L"Registry cleanup requires an administrator session.", ERROR_ELEVATION_REQUIRED);
+    with_registry_cleanup_backups(true, [&](const fs::path& folder) {
+        Text backup = L"\ufeffWindows Registry Editor Version 5.00\r\n\r\n";
+        struct Pending {
+            const RegistryCleanupEntry& entry;
+            RegistryHandle key;
+        };
+        std::vector<Pending> pending;
+        const auto verify = [kind](const RegistryCleanupEntry& entry, HKEY key) {
+            std::optional<RegistryCleanupEntry> current;
+            if (key) {
+                if (kind == RegistryCleanupKind::app_paths) current = inspect_app_path(entry.scope, entry.subkey, key);
+                else current = inspect_association(entry.scope, association_class(entry.scope, entry.subkey), key);
+            }
+            if (!current || current->type != entry.type || current->value != entry.value ||
+                !equal(current->executable, entry.executable))
+                fail(L"The registry value or its target changed since the scan.", ERROR_REVISION_MISMATCH);
+        };
+        for (const auto& entry : entries) {
+            try {
+                (void)registry_cleanup_registration(kind, entry.scope, entry.subkey);
+                auto key = open_registry_cleanup_key(entry.scope, entry.subkey, KEY_SET_VALUE);
+                verify(entry, key.get());
+                append_registry_cleanup_backup(backup, entry);
+                pending.push_back({entry, std::move(key)});
+            } catch (const Failure& error) {
+                result.errors.push_back(entry.registry_path + L": " + error.message);
+            }
+        }
+        if (pending.empty()) return;
+        const auto account = account_sid();
+        result.backup = save_registry_cleanup_export(kind, folder, backup);
+        for (const auto& [entry, key] : pending) {
+            Text id;
+            try {
+                verify(entry, key.get());
+                const auto before = registry_key_stamp(key.get());
+                id = write_registry_cleanup_record(kind, folder, entry,
+                    entry.scope == ProgramScope::user ? View(account) : View{});
+                RegistryCleanupTransaction update(key.get(), entry.scope);
+                const auto command = registry_default_string(update.key.get());
+                if (registry_key_stamp(update.key.get()) != before || !command || command->first != entry.type ||
+                    View(command->second).substr(0, command->second.size() - 1) != entry.command ||
+                    !missing_local_path(fs::path(entry.executable)))
+                    fail(L"The registry value or its target changed since the scan.", ERROR_REVISION_MISMATCH);
+                check_registry_cleanup_status(RegDeleteValueW(update.key.get(), L""), L"Remove obsolete registry value");
+                if (registry_key_stamp(key.get()) != before)
+                    fail(L"The registry entry changed during cleanup.", ERROR_REVISION_MISMATCH);
+                update.commit();
+                ++result.changed;
+                // Use the timestamp of the committed key. A value written by an installer still blocks restoration.
+                mark_registry_cleanup_applied(kind, folder, id, registry_key_stamp(key.get()));
+            } catch (const Failure& error) {
+                auto detail = entry.registry_path + L": " + error.message;
+                if (!id.empty()) detail += L" [" + id + L"]";
+                result.errors.push_back(std::move(detail));
+            }
+        }
+    });
+    if (result.changed && kind == RegistryCleanupKind::file_association)
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return result;
+}
+
+namespace {
+
+bool can_restore_registry_entry(const RegistryCleanupChange& change, HKEY key) {
+    return key && change.applied_stamp && registry_value_absent(key, L"") &&
+           registry_key_stamp(key) == *change.applied_stamp;
+}
+
+RegistryHandle open_saved_registry_entry(const RegistryCleanupChange& change, View account, REGSAM access = 0) {
+    const auto& entry = change.entry;
+    if (entry.scope == ProgramScope::user && !equal(change.account, account))
+        return {nullptr, RegCloseKey};
+    return open_registry_cleanup_key(entry.scope, entry.subkey, access);
+}
+
+} // namespace
+
+RegistryCleanupHistory registry_cleanup_history(RegistryCleanupKind kind, std::stop_token cancellation) {
+    RegistryCleanupHistory result;
+    with_registry_cleanup_backups(false, [&](const fs::path& folder) {
+        if (folder.empty()) return;
+        WIN32_FIND_DATAW item{};
+        const auto search = FindFirstFileW((folder / (Text(L"*") + registry_cleanup_record_suffix(kind))).c_str(), &item);
+        if (search == INVALID_HANDLE_VALUE) {
+            const auto code = GetLastError();
+            if (!absent(code)) win_fail(L"Find registry cleanup records", code);
+            return;
+        }
+        struct SearchGuard { HANDLE handle; ~SearchGuard() { FindClose(handle); } } guard{search};
+        const auto account = account_sid();
+        do {
+            check_cancelled(cancellation);
+            if (item.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            const auto id = fs::path(item.cFileName).stem().wstring();
+            try {
+                auto change = read_registry_cleanup_record(kind, folder, id);
+                if (change.entry.scope == ProgramScope::user && !equal(change.account, account)) continue;
+                change.entry.registration = registry_cleanup_registration(kind, change.entry.scope, change.entry.subkey);
+                change.entry.registry_path = registry_cleanup_path(kind, change.entry.scope, change.entry.subkey);
+                if (change.state == RegistryCleanupState::removed) {
+                    try {
+                        const auto key = open_saved_registry_entry(change, account);
+                        if (!can_restore_registry_entry(change, key.get())) change.state = RegistryCleanupState::conflict;
+                    } catch (const Failure& error) {
+                        change.state = RegistryCleanupState::conflict;
+                        result.warnings.push_back(id + L": " + error.message);
+                    }
+                }
+                result.entries.push_back(std::move(change));
+            } catch (const Failure& error) {
+                result.warnings.push_back(id + L": " + error.message);
+            }
+        } while (FindNextFileW(search, &item));
+        if (GetLastError() != ERROR_NO_MORE_FILES) win_fail(L"Read registry cleanup records");
+    });
+    std::ranges::sort(result.entries, [](const auto& left, const auto& right) {
+        if (left.timestamp != right.timestamp) return left.timestamp > right.timestamp;
+        return left.id < right.id;
+    });
+    return result;
+}
+
+void restore_registry_entry(RegistryCleanupKind kind, View id) {
+    with_registry_cleanup_backups(false, [&](const fs::path& folder) {
+        if (folder.empty()) fail(L"Registry cleanup backup does not exist.", ERROR_NOT_FOUND);
+        const auto change = read_registry_cleanup_record(kind, folder, id);
+        (void)registry_cleanup_registration(kind, change.entry.scope, change.entry.subkey);
+        if (change.state == RegistryCleanupState::restored)
+            fail(L"Registry cleanup backup has already been restored.", ERROR_ALREADY_EXISTS);
+        if (change.state != RegistryCleanupState::removed)
+            fail(L"Removal was not confirmed in this backup record.", ERROR_REVISION_MISMATCH);
+        const auto key = open_saved_registry_entry(change, account_sid(), KEY_SET_VALUE);
+        const auto conflict = [] {
+            fail(L"The registry entry changed since cleanup. Restoring would overwrite a newer registration.",
+                 ERROR_REVISION_MISMATCH);
+        };
+        if (!can_restore_registry_entry(change, key.get())) conflict();
+        RegistryCleanupTransaction update(key.get(), change.entry.scope);
+        if (!can_restore_registry_entry(change, update.key.get())) conflict();
+        check_registry_cleanup_status(RegSetValueExW(update.key.get(), nullptr, 0, change.entry.type,
+            change.entry.value.data(), static_cast<DWORD>(change.entry.value.size())), L"Restore registry value");
+        // The transacted read can predate a competing write. Check committed state after staging our write.
+        if (!can_restore_registry_entry(change, key.get())) conflict();
+        update.commit();
+        if (kind == RegistryCleanupKind::file_association)
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        mark_registry_cleanup_restored(kind, folder, id);
+    });
+}
+
+namespace {
+
+constexpr wchar_t context_handlers[] = L"shellex\\ContextMenuHandlers";
+
+template<class Visit>
+void visit_registry_children(HKEY parent, std::stop_token cancellation, Visit visit) {
+    wchar_t name[256]{};
+    for (DWORD index = 0;; ++index) {
+        check_cancelled(cancellation);
+        DWORD length = static_cast<DWORD>(std::size(name));
+        const auto status = RegEnumKeyExW(parent, index, name, &length, nullptr, nullptr, nullptr, nullptr);
+        if (status == ERROR_NO_MORE_ITEMS) return;
+        check_registry_cleanup_status(status, L"Enumerate registry subkeys");
+        visit(Text(name, length));
+    }
+}
+
+Text shell_handler_id(HKEY key, const Text& name) {
+    const auto stored = registry_default_string(key);
+    Text candidate;
+    if (stored) candidate = stored->second.substr(0, stored->second.size() - 1);
+    if (candidate.empty()) {
+        if (!registry_value_absent(key, nullptr) && !stored) return {};
+        candidate = name;
+    }
+    if (!product_code(candidate)) return {};
+    GUID clsid{};
+    if (FAILED(IIDFromString(candidate.c_str(), &clsid))) return {};
+    wchar_t normalized[39]{};
+    if (!StringFromGUID2(clsid, normalized, static_cast<int>(std::size(normalized)))) return {};
+    return Text(normalized);
+}
+
+struct NativeShellServer {
+    Text path, value, dll;
+    ShellExtensionState state = ShellExtensionState::no_native_server;
+};
+
+NativeShellServer native_shell_server(const Text& id) {
+    NativeShellServer result;
+    const auto class_path = Text(classes_key) + L"\\CLSID\\" + id;
+    // Inspect the native Explorer view. Do not instantiate the handler or start its server.
+    for (const auto scope : association_scopes) {
+        const auto registered = open_registry_cleanup_key(scope, class_path);
+        if (!registered) continue;
+        const auto access = KEY_QUERY_VALUE | location(scope).view;
+        if (open_registry_component(registered.get(), L"TreatAs", access) ||
+            open_registry_component(registered.get(), L"AutoTreatAs", access)) {
+            result.path = association_path(scope, class_path);
+            result.state = ShellExtensionState::unresolved;
+            return result;
+        }
+        const auto server = open_registry_component(registered.get(), L"InprocServer32", access);
+        if (!server) continue;
+        result.path = association_path(scope, class_path + L"\\InprocServer32");
+        result.state = ShellExtensionState::unresolved;
+        const auto raw = registry_default_string(server.get());
+        if (!raw) return result;
+        result.value = raw->second.substr(0, raw->second.size() - 1);
+        result.dll = path_argument(result.value);
+        if (result.dll.find(L'%') != Text::npos && raw->first == REG_EXPAND_SZ) {
+            if (scope == ProgramScope::user) result.dll = expand(result.dll);
+            else {
+                for (const View variable : {View(L"%SystemRoot%"), View(L"%windir%")}) {
+                    if (equal(View(result.dll).substr(0, variable.size()), variable)) {
+                        result.dll = known_folder(FOLDERID_Windows) + result.dll.substr(variable.size());
+                        break;
+                    }
+                }
+            }
+        }
+        if (!equal(fs::path(result.dll).extension().native(), L".dll")) return result;
+        const auto health = local_file_health(fs::path(result.dll));
+        if (health == Health::present) result.state = ShellExtensionState::present;
+        else if (health == Health::missing) result.state = ShellExtensionState::missing_dll;
+        return result;
+    }
+    return result;
+}
+
+} // namespace
+
+View shell_extension_state(ShellExtensionState state) {
+    switch (state) {
+    case ShellExtensionState::missing_dll: return L"missing-dll";
+    case ShellExtensionState::no_native_server: return L"no-native-server";
+    case ShellExtensionState::unresolved: return L"unresolved";
+    case ShellExtensionState::present: return L"present";
+    }
+    return {};
+}
+
+ShellExtensionScan scan_shell_extensions(std::stop_token cancellation) {
+    ShellExtensionScan result;
+    std::map<Text, NativeShellServer, OrdinalLess> servers;
+    for (const auto scope : association_scopes) {
+        const REGSAM access = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | location(scope).view;
+        // A class name and its subkeys are opened separately to avoid following registry links.
+        const auto scan_class = [&](HKEY class_key, const Text& file_class) {
+            const auto shell = open_registry_component(class_key, L"shellex", access);
+            if (!shell) return;
+            const auto handlers = open_registry_component(shell.get(), L"ContextMenuHandlers", access);
+            if (!handlers) return;
+            visit_registry_children(handlers.get(), cancellation, [&](const Text& name) {
+                if (!registry_cleanup_name(name)) return;
+                ShellExtension item{scope, file_class, name, {},
+                    association_path(scope, Text(classes_key) + L"\\" + file_class + L"\\" + context_handlers + L"\\" + name),
+                    {}, {}, {}};
+                try {
+                    const auto key = open_registry_component(handlers.get(), name, access);
+                    if (!key) return;
+                    item.clsid = shell_handler_id(key.get(), name);
+                    if (!item.clsid.empty()) {
+                        auto found = servers.find(item.clsid);
+                        if (found == servers.end())
+                            found = servers.emplace(item.clsid, native_shell_server(item.clsid)).first;
+                        item.server_registry_path = found->second.path;
+                        item.server_value = found->second.value;
+                        item.dll = found->second.dll;
+                        item.state = found->second.state;
+                    }
+                } catch (const Failure& error) {
+                    result.warnings.push_back(item.registry_path + L": " + error.message);
+                }
+                result.entries.push_back(std::move(item));
+            });
+        };
+        try {
+            const auto root = open_registry_cleanup_key(scope, classes_key);
+            if (!root) continue;
+            visit_registry_children(root.get(), cancellation, [&](const Text& name) {
+                if (!registry_cleanup_name(name)) return;
+                try {
+                    const auto key = open_registry_component(root.get(), name, access);
+                    if (!key) return;
+                    scan_class(key.get(), name);
+                    if (equal(name, L"Directory") || equal(name, L"LibraryFolder")) {
+                        if (const auto background = open_registry_component(key.get(), L"Background", access))
+                            scan_class(background.get(), name + L"\\Background");
+                    } else if (equal(name, L"SystemFileAssociations")) {
+                        visit_registry_children(key.get(), cancellation, [&](const Text& category) {
+                            if (!registry_cleanup_name(category)) return;
+                            if (const auto item = open_registry_component(key.get(), category, access))
+                                scan_class(item.get(), name + L"\\" + category);
+                        });
+                    }
+                } catch (const Failure& error) {
+                    if (error.code == ERROR_CANCELLED) throw;
+                    result.warnings.push_back(association_path(scope, Text(classes_key) + L"\\" + name) + L": " + error.message);
+                }
+            });
+        } catch (const Failure& error) {
+            if (error.code == ERROR_CANCELLED) throw;
+            result.warnings.push_back(association_path(scope, classes_key) + L": " + error.message);
+        }
+    }
+    std::ranges::sort(result.entries, [](const ShellExtension& a, const ShellExtension& b) {
+        if (a.state != b.state) return a.state < b.state;
+        return OrdinalLess{}(a.registry_path, b.registry_path);
+    });
     return result;
 }
 

@@ -1,4 +1,5 @@
 #include "inventory.hpp"
+#include "start_menu.hpp"
 
 #include <shlobj.h>
 #include <wrl/client.h>
@@ -339,6 +340,237 @@ void apply_startup(const Id& id, Action action, const std::optional<Snapshot>& v
 
 const Provider registry_provider{list_run, inspect_run, read_run, prepare_run, apply_run};
 const Provider startup_provider{list_startup, inspect_startup, read_startup, prepare_startup, apply_startup};
+
+Text startup_registration_location(const Id& id) {
+    switch (id.source) {
+    case Source::startup_user:
+    case Source::startup_common: return startup_path(id).native();
+    case Source::service: return L"HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\" + id.name;
+    case Source::task: return id.name;
+    default: {
+        const auto registration = run_location(id.source);
+        if (registration.root == HKEY_CURRENT_USER) return Text(L"HKEY_CURRENT_USER\\") + registration.key;
+        if (registration.view == KEY_WOW64_32KEY) {
+            constexpr View prefix = L"Software";
+            return Text(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node") +
+                Text(View(registration.key).substr(prefix.size()));
+        }
+        return Text(L"HKEY_LOCAL_MACHINE\\") + registration.key;
+    }
+    }
+}
+
+namespace {
+
+struct MenuRoot {
+    fs::path path, startup;
+    bool common;
+};
+
+bool menu_descendant(View path, View root) {
+    return !root.empty() && path.size() > root.size() && path[root.size()] == L'\\' &&
+           equal(path.substr(0, root.size()), root);
+}
+
+bool plain_local_directory(const fs::path& directory) {
+    auto path = directory.root_path();
+    const auto& root = path.native();
+    if (root.size() != 3 || root[1] != L':' || root[2] != L'\\' ||
+        GetDriveTypeW(path.c_str()) != DRIVE_FIXED) return false;
+    for (const auto& part : directory.relative_path()) {
+        if (part.empty() || part == L"." || part == L"..") return false;
+        path /= part;
+        const DWORD attributes = GetFileAttributesW((L"\\\\?\\" + path.wstring()).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return false;
+    }
+    return true;
+}
+
+MenuRoot start_menu_root(bool common) {
+    const auto path = fs::path(known_folder(common ? FOLDERID_CommonStartMenu : FOLDERID_StartMenu)).lexically_normal();
+    const auto startup = fs::path(known_folder(common ? FOLDERID_CommonStartup : FOLDERID_Startup)).lexically_normal();
+    if (path == path.root_path()) fail(L"Start menu folder is unavailable.", ERROR_INVALID_DATA);
+    return {path, startup, common};
+}
+
+bool in_start_menu(const fs::path& path, const MenuRoot& root) {
+    if (!menu_descendant(path.native(), root.path.native()) ||
+        menu_descendant(path.native(), root.startup.native()) ||
+        !equal(path.extension().native(), L".lnk") || path != path.lexically_normal()) return false;
+    const fs::path relative(path.native().substr(root.path.native().size() + 1));
+    return std::ranges::all_of(relative, [](const auto& part) {
+        const auto& name = part.native();
+        return !name.empty() && name.back() != L'.' && name.back() != L' ' &&
+               name.find(L':') == Text::npos;
+    });
+}
+
+Handle open_menu_shortcut(const fs::path& path, DWORD access) {
+    const Text extended = L"\\\\?\\" + path.wstring();
+    Handle file(CreateFileW(extended.c_str(), GENERIC_READ | access, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) win_fail(L"Open Start menu shortcut");
+    Text actual(extended.size() + 1, L'\0');
+    const DWORD length = GetFinalPathNameByHandleW(file.get(), actual.data(), static_cast<DWORD>(actual.size()), 0);
+    if (!length) win_fail(L"Verify Start menu shortcut path");
+    if (length >= actual.size() || !equal(View(actual.data(), length), extended))
+        fail(L"Start menu shortcut is reached through a redirected path.", ERROR_INVALID_DATA);
+    return file;
+}
+
+Text missing_shortcut_target(std::span<const BYTE> bytes, bool common) {
+    ComPtr<IStream> stream;
+    check_hresult(CreateStreamOnHGlobal(nullptr, TRUE, &stream), L"Create shortcut input stream");
+    check_hresult(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr), L"Read shortcut bytes");
+    check_hresult(stream->Seek({}, STREAM_SEEK_SET, nullptr), L"Rewind shortcut input stream");
+    ComPtr<IShellLinkW> link;
+    check_hresult(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)),
+                  L"Open Windows shortcut handler");
+    ComPtr<IPersistStream> reader;
+    check_hresult(link.As(&reader), L"Read Windows shortcut stream");
+    check_hresult(reader->Load(stream.Get()), L"Load Start menu shortcut");
+    if (advertised(link.Get())) return {};
+    Text target(32768, L'\0');
+    if (link->GetPath(target.data(), static_cast<int>(target.size()), nullptr, SLGP_RAWPATH) != S_OK || !target.front())
+        return {};
+    target.resize(wcslen(target.c_str()));
+    if (common && target.find(L'%') != Text::npos) return {};
+    target = expand(target);
+    return missing_local_path(fs::path(target)) ? std::move(target) : Text{};
+}
+
+std::optional<BrokenStartShortcut> inspect_menu_shortcut(const fs::path& path, HANDLE file, bool common,
+                                                       std::vector<BYTE>& bytes) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info)) win_fail(L"Inspect Start menu shortcut");
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)) ||
+        !info.nFileSizeLow || info.nFileSizeHigh || info.nFileSizeLow > 1024 * 1024) return {};
+    bytes.resize(info.nFileSizeLow);
+    DWORD read = 0;
+    if (!ReadFile(file, bytes.data(), info.nFileSizeLow, &read, nullptr)) win_fail(L"Read Start menu shortcut");
+    if (read != info.nFileSizeLow) fail(L"Start menu shortcut changed while reading.", ERROR_RETRY);
+    auto target = missing_shortcut_target(bytes, common);
+    if (target.empty()) return {};
+    return BrokenStartShortcut{path, std::move(target), common, info.dwVolumeSerialNumber,
+        (static_cast<ULONGLONG>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+        filetime_value(info.ftLastWriteTime), info.nFileSizeLow};
+}
+
+void scan_menu_root(const MenuRoot& root, StartMenuScan& result, std::stop_token cancellation) {
+    std::vector<fs::path> pending{root.path};
+    std::vector<BYTE> bytes;
+    while (!pending.empty()) {
+        auto path = std::move(pending.back());
+        pending.pop_back();
+        if (!plain_local_directory(path)) {
+            result.warnings.push_back(path.wstring() + L": Cannot inspect the local Start menu directory.");
+            continue;
+        }
+        WIN32_FIND_DATAW data{};
+        const HANDLE search = FindFirstFileW((L"\\\\?\\" + (path / L"*").wstring()).c_str(), &data);
+        if (search == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            if (!absent(code)) result.warnings.push_back(path.wstring() + L": " + number(code));
+            continue;
+        }
+        struct SearchGuard { HANDLE handle; ~SearchGuard() { FindClose(handle); } } guard{search};
+        do {
+            if (cancellation.stop_requested()) fail(L"Start menu scan cancelled.", ERROR_CANCELLED);
+            const View name(data.cFileName);
+            if (name == L"." || name == L".." ||
+                (data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) continue;
+            auto child = path / name;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!equal(child.native(), root.startup.native())) pending.push_back(std::move(child));
+            } else if (in_start_menu(child, root)) {
+                try {
+                    const auto file = open_menu_shortcut(child, 0);
+                    if (auto entry = inspect_menu_shortcut(child, file.get(), root.common, bytes))
+                        result.entries.push_back(std::move(*entry));
+                } catch (const Failure& error) {
+                    if (!absent(error.code)) result.warnings.push_back(child.wstring() + L": " + error.message);
+                }
+            }
+        } while (FindNextFileW(search, &data));
+        const DWORD code = GetLastError();
+        if (code != ERROR_NO_MORE_FILES) result.warnings.push_back(path.wstring() + L": " + number(code));
+    }
+}
+
+} // namespace
+
+StartMenuScan scan_start_menu(std::stop_token cancellation) {
+    StartMenuScan result;
+    std::optional<MenuRoot> common;
+    Com com;
+    for (const bool shared : {true, false}) {
+        if (cancellation.stop_requested()) fail(L"Start menu scan cancelled.", ERROR_CANCELLED);
+        try {
+            const auto root = start_menu_root(shared);
+            if (!common || !equal(root.path.native(), common->path.native()))
+                scan_menu_root(root, result, cancellation);
+            if (shared) common = root;
+        } catch (const Failure& error) {
+            if (error.code == ERROR_CANCELLED) throw;
+            result.warnings.push_back(Text(shared ? L"All users: " : L"Current user: ") + error.message);
+        }
+    }
+    std::ranges::sort(result.entries, [](const auto& left, const auto& right) {
+        return OrdinalLess{}(left.path.native(), right.path.native());
+    });
+    return result;
+}
+
+CleanupResult clean_start_menu(std::span<const BrokenStartShortcut> selection) {
+    CleanupResult result;
+    if (selection.empty()) return result;
+    Com com;
+    struct Pending {
+        const BrokenStartShortcut& entry;
+        Handle file;
+    };
+    std::vector<Pending> pending;
+    std::vector<StartShortcutBackup> backup;
+    std::vector<BYTE> bytes;
+    std::array<std::optional<MenuRoot>, 2> roots;
+    for (const auto& entry : selection) {
+        try {
+            auto& root = roots[entry.common];
+            if (!root) root = start_menu_root(entry.common);
+            if (!in_start_menu(entry.path, *root) || !plain_local_directory(entry.path.parent_path()))
+                fail(L"The shortcut is outside the supported Start menu folders.", ERROR_INVALID_DATA);
+            auto file = open_menu_shortcut(entry.path, DELETE);
+            const auto current = inspect_menu_shortcut(entry.path, file.get(), entry.common, bytes);
+            if (!current || !equal(current->target, entry.target) || current->volume != entry.volume ||
+                current->file_id != entry.file_id || current->modified != entry.modified || current->size != entry.size)
+                fail(L"The shortcut or its target changed since the scan.", ERROR_RETRY);
+            const auto relative = entry.path.native().substr(root->path.native().size() + 1);
+            backup.push_back({fs::path(entry.common ? L"AllUsers" : L"CurrentUser") / relative,
+                              pack_bytes(bytes.data(), bytes.size())});
+            pending.push_back({entry, std::move(file)});
+        } catch (const Failure& error) {
+            result.errors.push_back(entry.path.wstring() + L": " + error.message);
+        }
+    }
+    if (pending.empty()) return result;
+    result.backup = save_start_menu_backup(backup);
+    for (auto& [entry, file] : pending) {
+        try {
+            if (!missing_local_path(fs::path(entry.target)))
+                fail(L"The shortcut target changed during the backup.", ERROR_RETRY);
+            FILE_DISPOSITION_INFO deletion{TRUE};
+            if (!SetFileInformationByHandle(file.get(), FileDispositionInfo, &deletion, sizeof(deletion)))
+                win_fail(L"Delete Start menu shortcut");
+            file = Handle{};
+            ++result.changed;
+            SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, entry.path.c_str(), nullptr);
+        } catch (const Failure& error) {
+            result.errors.push_back(entry.path.wstring() + L": " + error.message);
+        }
+    }
+    return result;
+}
 
 } // namespace sysinfo
 

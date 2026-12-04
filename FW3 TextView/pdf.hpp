@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -58,7 +59,12 @@ struct PdfBitmap {
 class TextQuery;
 
 bool is_pdf(const std::filesystem::path& path);
-std::shared_ptr<const PdfDocument> open_pdf(const std::filesystem::path& path);
+class PdfPasswordError : public std::runtime_error {
+public:
+    explicit PdfPasswordError(bool supplied);
+};
+
+std::shared_ptr<const PdfDocument> open_pdf(const std::filesystem::path& path, const char* password = nullptr);
 uint32_t pdf_pages(const PdfDocument& pdf) noexcept;
 bool pdf_copy_allowed(const PdfDocument& pdf) noexcept;
 bool has_pdf_outline(const PdfDocument& pdf) noexcept;

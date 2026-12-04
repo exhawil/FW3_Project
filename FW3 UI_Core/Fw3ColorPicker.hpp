@@ -55,7 +55,7 @@ private:
 
     void render_square();
     void layout();
-    void paint();
+    void paint(HDC dc,RECT dirty);
     void choose(POINT p,bool hueChanged=false);
     void set_sv(int saturation,int value,bool hueChanged=false);
     POINT marker_position() const;
