@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.3.2" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.29" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -8,6 +8,9 @@
     <Property Id="ARPPRODUCTICON" Value="TransferIcon.ico" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="FW3 Transfer">
+        <Component Id="AndroidToolsScript" Guid="*" Bitness="always64">
+          <File Source="$(var.AndroidToolsScript)" KeyPath="yes" />
+        </Component>
         <Component Id="Gui" Guid="*">
           <File Id="GuiExe" Source="$(var.GUI)" KeyPath="yes">
             <Shortcut Id="StartMenuApp" Name="FW3 Transfer" Directory="ProgramMenuFolder"
@@ -16,12 +19,20 @@
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiUdp" Name="FW3 Transfer (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
+            <?if $(var.Remote) = ON ?>
+              <fw:FirewallException Id="GuiRemoteTcp" Name="FW3 Transfer (remote control)" Port="47640"
+                                    Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <?endif?>
           </File>
         </Component>
         <Component Id="Cli" Guid="*" Bitness="always64">
           <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes">
             <fw:FirewallException Id="CliTcp" Name="FW3 Transfer CLI (file transfer)" Port="47639"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <?if $(var.Remote) = ON ?>
+              <fw:FirewallException Id="CliRemoteTcp" Name="FW3 Transfer CLI (remote control)" Port="47640"
+                                    Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <?endif?>
             <fw:FirewallException Id="CliUdp" Name="FW3 Transfer CLI (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
           </File>
@@ -30,12 +41,34 @@
           <Environment Id="CliPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set"
                        Part="last" System="yes" Permanent="no" />
         </Component>
+        <?if $(var.Remote) = ON ?>
+          <Directory Id="RemoteDisplayFolder" Name="RemoteDisplay">
+            <Component Id="RemoteDisplayDriver" Guid="354B9F2C-2980-4F21-84A3-BC82F7B71C93">
+              <File Id="VirtualDisplayInf" Source="$(var.VddDir)/MttVDD.inf" KeyPath="yes" />
+              <File Source="$(var.VddDir)/MttVDD.cat" />
+              <File Source="$(var.VddDir)/MttVDD.dll" />
+              <File Source="$(var.VddDir)/vdd_settings.xml" />
+              <File Source="$(var.VddDir)/Virtual-Display-Driver-LICENSE.txt" />
+            </Component>
+          </Directory>
+        <?endif?>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <Feature Id="Main" Title="FW3 Transfer">
       <ComponentRef Id="Gui" />
       <ComponentRef Id="Cli" />
+      <ComponentRef Id="AndroidToolsScript" />
+      <?if $(var.Remote) = ON ?>
+        <ComponentRef Id="RemoteDisplayDriver" />
+      <?endif?>
     </Feature>
+    <?if $(var.Remote) = ON ?>
+      <CustomAction Id="RemoveRemoteDisplay" FileRef="CliExe" ExeCommand="remote-display remove"
+                    Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+      <InstallExecuteSequence>
+        <Custom Action="RemoveRemoteDisplay" Before="RemoveFiles" Condition='Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      </InstallExecuteSequence>
+    <?endif?>
   </Package>
 </Wix>

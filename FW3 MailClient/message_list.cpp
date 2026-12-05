@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 #include <windowsx.h>
@@ -77,6 +78,7 @@ std::optional<MessageListGroup> MessageList::group_at(int row) const {
 
 void MessageList::replace(std::vector<MessageListDay> days,int selected,bool sameFolder,bool preserveScroll,
                           bool revealSelection,const MessageListAnchor& anchor,int fallback,bool showFolders) {
+    cancel_drag();
     ++selectionVersion_;
     if (showFolders_ != showFolders) {
         showFolders_ = showFolders;
@@ -111,6 +113,19 @@ void MessageList::replace(std::vector<MessageListDay> days,int selected,bool sam
     if (!preserveScroll || revealSelection || useFallback) ensure_visible(focus_);
     announce_selection();
     InvalidateRect(window_,nullptr,FALSE);
+}
+
+void MessageList::cancel_drag() {
+    const bool captured = dragOrigin_.has_value() || dragging_;
+    dragOrigin_.reset();
+    deferSelection_ = false;
+    if (std::exchange(dragging_,false)) action(MessageListAction::dragCancel);
+    if (captured && GetCapture() == window_) ReleaseCapture();
+}
+
+void MessageList::send_drag_point(MessageListAction value,POINT point) {
+    ClientToScreen(window_,&point);
+    SendMessageW(GetParent(window_),messageListAction,static_cast<WPARAM>(value),MAKELPARAM(point.x,point.y));
 }
 
 bool MessageList::collapsed(const Section& item) const { return collapsed_.contains(item.day.key); }
@@ -582,6 +597,12 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
     case WM_GETDLGCODE: return DLGC_WANTARROWS | DLGC_WANTCHARS |
         (wp == VK_RETURN || wp == VK_ESCAPE ? DLGC_WANTMESSAGE : 0);
     case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && (dragOrigin_ || dragging_)) {
+            pressedPreviewVersion_.reset();
+            pressed_ = {};
+            cancel_drag();
+            return 0;
+        }
         if ((wp != VK_DELETE && wp != 'Q' && wp != 'U') || !(lp & (LONG_PTR{1} << 30))) keyboard(wp);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -600,7 +621,13 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
             if (item.row == hover_.row || item.row == selected_ || (row && row->flagged))
                 pressedAction_ = command;
             if (pressedAction_ != ui::ToolIcon::none) SetCapture(window_);
-            choose(item,false,extend,flip);
+            const bool allowDrag = !extend && !flip && pressedAction_ == ui::ToolIcon::none && !waiting_;
+            deferSelection_ = allowDrag && selectionCount_ > 1 && is_selected(item.row);
+            if (!deferSelection_) choose(item,false,extend,flip);
+            if (allowDrag) {
+                SetCapture(window_);
+                if (GetCapture() == window_) dragOrigin_ = POINT{x,y};
+            }
             if (!extend && !flip && pressedAction_ == ui::ToolIcon::none)
                 pressedPreviewVersion_ = selectionVersion_;
         }
@@ -610,10 +637,24 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         const int y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
         if (pressedAction_ == ui::ToolIcon::none) {
-            if (const auto version = std::exchange(pressedPreviewVersion_,{}); version && *version == selectionVersion_ &&
-                !(wp & (MK_SHIFT | MK_CONTROL)) && item == pressed_ && item.row >= 0 && item.row == selected_ &&
-                selectionCount_ == 1)
-                action(MessageListAction::previewClick);
+            const POINT point{GET_X_LPARAM(lp),y};
+            const auto version = std::exchange(pressedPreviewVersion_,{});
+            const bool deferred = deferSelection_;
+            if (std::exchange(dragging_,false)) {
+                deferSelection_ = false;
+                if (GetCapture() == window_) ReleaseCapture();
+                send_drag_point(MessageListAction::dragDrop,point);
+                return 0;
+            }
+            cancel_drag();
+            RECT bounds{};
+            GetClientRect(window_,&bounds);
+            if (version && *version == selectionVersion_ && !(wp & (MK_SHIFT | MK_CONTROL)) &&
+                PtInRect(&bounds,point) && item == pressed_ && item.row >= 0) {
+                if (deferred) choose(item);
+                if (item.row == selected_ && selectionCount_ == 1)
+                    action(MessageListAction::previewClick);
+            }
             return 0;
         }
         const auto command = item == pressed_ && hit_action(GET_X_LPARAM(lp),y,item) == pressedAction_ ?
@@ -627,8 +668,10 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
         pressedAction_ = ui::ToolIcon::none;
         pressedPreviewVersion_.reset();
+        cancel_drag();
         break;
     case WM_LBUTTONDBLCLK: {
+        if (pressed_.section < 0) return handle(WM_LBUTTONDOWN,wp,lp);
         const int y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
         if (!(wp & (MK_SHIFT | MK_CONTROL)) && item.row >= 0 && item == pressed_ &&
@@ -658,6 +701,20 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
     }
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        if (dragOrigin_ && (wp & MK_LBUTTON) &&
+            (std::abs(x-dragOrigin_->x) >= GetSystemMetricsForDpi(SM_CXDRAG,core_->dpi()) ||
+             std::abs(y-dragOrigin_->y) >= GetSystemMetricsForDpi(SM_CYDRAG,core_->dpi()))) {
+            dragOrigin_.reset();
+            deferSelection_ = false;
+            pressedPreviewVersion_.reset();
+            pressed_ = {};
+            dragging_ = SendMessageW(GetParent(window_),messageListAction,static_cast<WPARAM>(MessageListAction::dragStart),0) != 0;
+            if (!dragging_ && GetCapture() == window_) ReleaseCapture();
+        }
+        if (dragging_) {
+            send_drag_point(MessageListAction::dragMove,{x,y});
+            return 0;
+        }
         const auto item = hit(scrollTop_ + y);
         const auto command = selectionCount_ <= 1 ? hit_action(x,y,item) : ui::ToolIcon::none;
         if (item != hover_ || command != hoverAction_) {

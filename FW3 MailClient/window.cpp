@@ -110,6 +110,7 @@ constexpr UINT_PTR readerFindTimer = 33;
 constexpr UINT_PTR previewLoadTimer = 34;
 constexpr UINT_PTR backgroundRowsTimer = 35;
 constexpr UINT_PTR conversionReadCloseTimer = 36;
+constexpr UINT_PTR mailDragTimer = 37;
 constexpr UINT backgroundRowsDelay = 150;
 constexpr UINT receiveInterval = 5 * 60 * 1000, receiveRetry = 15 * 60 * 1000;
 constexpr int pageSize = 128;
@@ -158,7 +159,7 @@ constexpr int minLeft = 128, minMiddle = 184, minRight = 224, minSearch = 116, m
 enum class FolderKind { folder, inbox, draft, sent, archive, trash, account, database };
 constexpr std::array folderGlyphs{ToolIcon::folder, ToolIcon::mailInbox, ToolIcon::mailDraft, ToolIcon::mailSend,
     ToolIcon::archive, ToolIcon::remove, ToolIcon::mailAccount, ToolIcon::database};
-enum class ResizeTarget { none, navigation, reading, search };
+enum class ResizeTarget { none, navigation, reading, search, additional };
 
 FolderKind folder_kind(std::string_view path) {
     if (path == "PST") return FolderKind::database;
@@ -323,6 +324,19 @@ struct MailboxFolders {
     bool operator==(const MailboxFolders&) const = default;
 };
 
+enum class MailDropMode { none, move, moveRemote, restore, trash, copy };
+struct MailSelectionDrag {
+    const Store* store{};
+    Id revision{};
+    std::uint64_t selection{};
+    std::string origin;
+    bool local{}, remote{};
+    HWND tree{};
+    HTREEITEM hovered{};
+    ULONGLONG hoverStarted{};
+    MailDropMode mode{};
+};
+
 struct StartupFolders {
     fs::path primary, active;
     bool named{};
@@ -478,6 +492,7 @@ struct App {
     std::optional<FolderUnreadSnapshot> receivedFolderUnread;
     std::jthread folderUnreadWorker;
     HTREEITEM primaryHeading{}, additionalHeading{};
+    std::optional<MailSelectionDrag> mailDrag;
     bool folderLayoutQueued{};
     HWND folderDragTree{};
     FolderKey draggedFolder;
@@ -542,6 +557,7 @@ struct App {
     int dateLineHeight{}, dateTextWidth{}, bodyWheelRemainder{}, metadataLines{}, metadataMeasureWidth{-1};
     unsigned ignoredReadButtons{};
     int preferredLeft = 190, preferredRight = 450, preferredSearch = 166;
+    int preferredAdditionalHeight{}, displayedAdditionalHeight{};
     int displayedLeft{}, displayedRight{}, displayedSearch{};
     int resizeStart{}, resizeOriginal{};
     HWND navigationBar{}, readingBar{};
@@ -1187,8 +1203,16 @@ void layout_folder_trees(App& a) {
         const LONG primarySpace = primaryRows * TreeView_GetItemHeight(a.folders);
         const LONG rowsAvailable = std::max(1L,(available - primarySpace) / row);
         const LONG rows = visible_folder_rows(a.additionalFolders,a.additionalHeading,rowsAvailable);
-        split -= std::min(available,rows * row);
+        const bool expanded = (TreeView_GetItemState(a.additionalFolders,a.additionalHeading,TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+        const LONG minimumPrimary = std::min(available-row,2L*TreeView_GetItemHeight(a.folders));
+        const LONG minimumAdditional = std::min(2*row,std::max(row,available-minimumPrimary));
+        const LONG height = expanded && a.preferredAdditionalHeight
+            ? std::clamp<LONG>(a.core.px(a.preferredAdditionalHeight),minimumAdditional,
+                               std::max(minimumAdditional,available-minimumPrimary))
+            : rows * row;
+        split -= std::min(available,height);
     }
+    a.displayedAdditionalHeight = a.core.dip(bottom-split);
     const ui::WindowPlacement trees[]{
         {a.folders,{0,top,width,split}},
         {a.additionalFolders,{0,split,width,bottom}}
@@ -2303,6 +2327,7 @@ void select_folder_node(App& a,const FolderNode& target,bool reveal = true) {
 }
 
 void cancel_folder_drag(App& a);
+void cancel_mail_drag(App& a);
 
 Id unread_in(const std::vector<FolderUnreadCount>& counts,std::string_view folder) {
     const auto found = std::lower_bound(counts.begin(),counts.end(),folder,[](const auto& count,auto name) {
@@ -2681,6 +2706,7 @@ void refresh_folders(App& a,bool reloadConnected = false,bool rebuildTree = fals
     a.loading = true;
     if (rebuildTree || pathChange || snapshots != a.mailboxFolders) {
         cancel_folder_drag(a);
+        cancel_mail_drag(a);
         const auto heading_open = [](HWND tree,HTREEITEM heading) {
             return !heading || (TreeView_GetItemState(tree,heading,TVIS_EXPANDED) & TVIS_EXPANDED);
         };
@@ -3045,8 +3071,35 @@ void cancel_folder_drag(App& a) {
     SetCursor(LoadCursorW(nullptr,IDC_ARROW));
 }
 
-LRESULT CALLBACK folder_drag_proc(HWND tree,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR) {
+bool additional_header_grip(const App& a,HWND tree,HTREEITEM node,UINT hit) {
+    return tree == a.additionalFolders && a.additionalHeading && node == a.additionalHeading &&
+        (hit & (TVHT_ONITEMLABEL | TVHT_ONITEMRIGHT)) &&
+        (TreeView_GetItemState(tree,node,TVIS_EXPANDED) & TVIS_EXPANDED);
+}
+
+LRESULT CALLBACK folder_drag_proc(HWND tree,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
+    const auto& a = *reinterpret_cast<App*>(data);
+    if (tree == a.additionalFolders && message == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
+        TVHITTESTINFO hit{};
+        if (GetCursorPos(&hit.pt) && ScreenToClient(tree,&hit.pt)) {
+            const auto node = ui::hit_test_tree(tree,hit);
+            if (additional_header_grip(a,tree,node,hit.flags)) {
+                SetCursor(LoadCursorW(nullptr,IDC_SIZENS));
+                return TRUE;
+            }
+        }
+    }
     if (message == WM_LBUTTONDOWN) {
+        if (tree == a.additionalFolders && a.additionalHeading) {
+            TVHITTESTINFO hit{{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}};
+            const auto node = ui::hit_test_tree(tree,hit);
+            if (additional_header_grip(a,tree,node,hit.flags) ||
+                (node && TreeView_GetParent(tree,node) == a.additionalHeading &&
+                 (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT)))) {
+                if (SendMessageW(GetParent(tree),folderDragPress,reinterpret_cast<WPARAM>(tree),lp)) return 0;
+                return DefSubclassProc(tree,message,wp,lp);
+            }
+        }
         const auto result = DefSubclassProc(tree,message,wp,lp);
         SendMessageW(GetParent(tree),folderDragPress,reinterpret_cast<WPARAM>(tree),lp);
         return result;
@@ -3070,6 +3123,11 @@ struct FolderDrop {
     FolderDropPosition position{FolderDropPosition::into};
 };
 
+bool additional_mailbox_root(const App& a,HWND tree,HTREEITEM node,const FolderKey& key) {
+    return !a.namedMailbox && tree == a.additionalFolders && a.additionalHeading && node &&
+        !key.first.empty() && key.second.empty() && TreeView_GetParent(tree,node) == a.additionalHeading;
+}
+
 FolderDrop folder_drop_target(App& a,POINT point) {
     if (a.worker.joinable()) return {};
     const auto tree = a.folderDragTree;
@@ -3079,6 +3137,12 @@ FolderDrop folder_drop_target(App& a,POINT point) {
     const auto origin = a.folderItems.find(a.draggedFolder);
     if (origin == a.folderItems.end() || node == origin->second.item) return {};
     auto target = tree_folder(a,tree,node);
+    if (additional_mailbox_root(a,tree,origin->second.item,a.draggedFolder)) {
+        RECT row{};
+        if (!additional_mailbox_root(a,tree,node,target) || !TreeView_GetItemRect(tree,node,&row,FALSE)) return {};
+        return {node,std::move(target),point.y < row.top+(row.bottom-row.top)/2
+            ? FolderDropPosition::before : FolderDropPosition::after};
+    }
     if (!same_store_path(a.draggedFolder.first,target.first)) return {};
     const bool canNest = !is_google_store(a,a.draggedFolder.first) &&
         is_managed_mailbox_folder(a.draggedFolder.second,!same_store_path(a.draggedFolder.first,a.primaryDatabase));
@@ -3151,8 +3215,14 @@ void update_folder_drag(App& a,POINT point,bool fromTimer = false) {
         }
     }
     const auto drop = folder_drop_target(a,point);
-    const bool after = drop.position == FolderDropPosition::after;
-    const auto marker = drop.position == FolderDropPosition::into ? nullptr : drop.node;
+    bool after = drop.position == FolderDropPosition::after;
+    auto marker = drop.position == FolderDropPosition::into ? nullptr : drop.node;
+    if (after && additional_mailbox_root(a,tree,drop.node,drop.key)) {
+        if (const auto next = TreeView_GetNextSibling(tree,drop.node)) {
+            marker = next;
+            after = false;
+        } else if (const auto last = TreeView_GetLastVisible(tree)) marker = last;
+    }
     set_folder_insert_mark(a,marker,after);
     const auto node = marker ? nullptr : drop.node;
     const auto now = GetTickCount64();
@@ -3166,11 +3236,30 @@ void update_folder_drag(App& a,POINT point,bool fromTimer = false) {
     }
     const auto insert = marker ? (after ? ui::TreeInsertMark::after : ui::TreeInsertMark::before) :
         ui::TreeInsertMark::none;
-    set_folder_drop_preview(a,ui::tree_drop_preview_rect(a.core,tree,drop.node,insert,a.folderDragWidth));
+    set_folder_drop_preview(a,ui::tree_drop_preview_rect(a.core,tree,marker ? marker : drop.node,insert,a.folderDragWidth));
     SetCursor(LoadCursorW(nullptr,drop.node ? IDC_ARROW : IDC_NO));
 }
 
 void relocate_folder(App& a,const FolderKey& item,std::string destination,bool rename);
+
+void reorder_additional_mailbox(App& a,const fs::path& source,const fs::path& target,bool after) {
+    {
+        const MailboxSettingsLock lock;
+        auto paths = connected_store_paths();
+        const auto locate = [&](const fs::path& path) {
+            return std::ranges::find_if(paths,[&](const auto& item) { return same_store_path(item,path); });
+        };
+        const auto from = locate(source), to = locate(target);
+        if (from == paths.end() || to == paths.end() || from == paths.begin() || to == paths.begin() || from == to) return;
+        const auto destination = to + (after ? 1 : 0);
+        if (destination == from || destination == from+1) return;
+        if (from < destination) std::rotate(from,from+1,destination);
+        else std::rotate(destination,from,from+1);
+        save_connected_store_paths(paths);
+    }
+    refresh_file_history_sources(a);
+    refresh_folders(a,true);
+}
 
 void move_dragged_folder(App& a,POINT point) {
     const auto [node,target,position] = folder_drop_target(a,point);
@@ -3178,10 +3267,12 @@ void move_dragged_folder(App& a,POINT point) {
     const auto origin = a.folderItems.find(a.draggedFolder);
     const auto sourceNode = origin == a.folderItems.end() ? nullptr : origin->second.item;
     const auto tree = a.folderDragTree;
+    const bool mailbox = additional_mailbox_root(a,tree,sourceNode,{database,source});
     cancel_folder_drag(a);
     if (!node || a.worker.joinable() || a.afterLocalMessageStates) return;
     if (position != FolderDropPosition::into) {
-        reorder_folder(a,tree,sourceNode,node,position == FolderDropPosition::after);
+        if (mailbox) reorder_additional_mailbox(a,database,target.first,position == FolderDropPosition::after);
+        else reorder_folder(a,tree,sourceNode,node,position == FolderDropPosition::after);
         return;
     }
     relocate_folder(a,{database,source},target.second,false);
@@ -5096,9 +5187,10 @@ void run_batch_action(App& a,std::variant<MailChange,CopyTarget> operation,std::
         if (ids.size() != selected) ids.clear();
     }
     const ActionFocus focus{0,ranges.front().first,folderAtSelection,selectionVersion};
-    launch(a,!change ? L"다른 사서함에 메일을 복사하는 중…" :
+    launch(a,!change ? L"선택한 메일을 복사하는 중…" :
             (change == MailChange::restore || change == MailChange::restoreInbox) ? L"선택한 메일을 복원하는 중…" :
-            change == MailChange::move ? L"선택한 메일을 이동하는 중…" : L"선택한 메일을 처리하는 중…",
+            (change == MailChange::move || change == MailChange::moveRemote) ? L"선택한 메일을 이동하는 중…" :
+            L"선택한 메일을 처리하는 중…",
         [&a,database=a.database,folder=a.listFolder,unread=a.listUnread,ascending=a.listAscending,order=a.listOrder,
          wholeMailbox=a.listWholeMailbox,revision,selected,ranges,ids=std::move(ids),change,
          destination=std::move(destination),focus,operation=std::move(operation)](std::stop_token stop) mutable {
@@ -5112,17 +5204,35 @@ void run_batch_action(App& a,std::variant<MailChange,CopyTarget> operation,std::
                     ids.insert(ids.end(),matches.ids.begin()+range.first,matches.ids.begin()+range.end);
             }
             Store store(database,true);
-            const auto report = [&a,copying=!change,last=GetTickCount64()](size_t done,size_t total) mutable {
+            auto report = [&a,copying=!change,last=GetTickCount64()](size_t done,size_t total) mutable {
                 const auto now = GetTickCount64();
                 if (done != total && done && now - last < 180) return;
                 last = now;
-                const auto label = copying ? L"다른 사서함에 메일을 복사하는 중 (" : L"선택한 서버 메일 처리 중 (";
+                const auto label = copying ? L"선택한 메일을 복사하는 중 (" : L"선택한 서버 메일 처리 중 (";
                 post_job_progress(a,label + std::to_wstring(done) + L"/" + std::to_wstring(total) + L")");
             };
             if (const auto* copy = std::get_if<CopyTarget>(&operation)) {
-                Store target(copy->database,true);
-                target.copy_from_mailbox(store,ids,copy->folder,revision,stop,report);
-                JobResult result{L"메일 " + std::to_wstring(ids.size()) + L"통을 다른 사서함에 복사했습니다."};
+                const bool same = same_store_path(database,copy->database);
+                if (same) {
+                    store.begin();
+                    try {
+                        if (store.view_revision() != revision)
+                            throw std::runtime_error("메일 목록이 바뀌었습니다. 다시 선택하세요.");
+                        for (size_t index = 0; index < ids.size(); ++index) {
+                            if (stop.stop_requested()) throw std::runtime_error("메일 복사를 취소했습니다.");
+                            store.copy_to_local(ids[index],copy->folder);
+                            report(index+1,ids.size());
+                        }
+                        store.commit();
+                    } catch (...) {
+                        store.rollback();
+                        throw;
+                    }
+                } else {
+                    Store target(copy->database,true);
+                    target.copy_from_mailbox(store,ids,copy->folder,revision,stop,report);
+                }
+                JobResult result{L"메일 " + std::to_wstring(ids.size()) + L"통을 선택한 폴더에 복사했습니다."};
                 result.destinationDatabase = copy->database;
                 result.actionFocus = focus;
                 return result;
@@ -5137,7 +5247,7 @@ void run_batch_action(App& a,std::variant<MailChange,CopyTarget> operation,std::
                 job.status = L"선택한 메일 " + std::to_wstring(result.changed) + L"통을 복원했습니다.";
             else if (change == MailChange::restoreInbox)
                 job.status = L"메일 " + std::to_wstring(result.changed) + L"통을 받은 편지함으로 복원했습니다.";
-            else if (change == MailChange::move)
+            else if (change == MailChange::move || change == MailChange::moveRemote)
                 job.status = L"선택한 메일 " + std::to_wstring(result.changed) + L"통을 이동했습니다.";
             else if (result.trashRevision) {
                 job.status = L"메일 " + std::to_wstring(result.changed) + L"통을 휴지통으로 이동했습니다.";
@@ -5253,6 +5363,129 @@ void run_action(App& a, std::string operation, bool value = true) {
         });
     }
 }
+bool valid_mail_drag(const App& a) {
+    return a.mailDrag && a.mailDrag->store == a.store.get() && a.mailDrag->revision == a.version &&
+        a.mailDrag->selection == a.messageList.selection_version() && !a.worker.joinable() &&
+        !a.pendingMailboxOpen && !a.afterLocalMessageStates && !a.closeAfterPreviewReads && !a.closeAfterLocalMessageState;
+}
+
+bool begin_mail_drag(App& a) {
+    if (a.reader || a.worker.joinable() || a.pendingMailboxOpen || a.afterLocalMessageStates ||
+        a.closeAfterLocalMessageState || a.version == unavailableMailboxRevision || a.listFolder != a.folder) return false;
+    const auto count = a.messageList.selection_count();
+    const auto* row = a.selected();
+    if (count < 1 || (count == 1 && !row)) return false;
+    const auto origin = count == 1 ? row->folder : a.listFolder;
+    a.mailDrag = MailSelectionDrag{a.store.get(),a.version,a.messageList.selection_version(),origin,
+        is_mailbox_folder(origin) && (count == 1 ? row->local_mail_state() : !a.listWholeMailbox),
+        !a.listWholeMailbox && row && !row->local_mail_state()};
+    SetTimer(a.window,mailDragTimer,120,nullptr);
+    return true;
+}
+
+void cancel_mail_drag(App& a) {
+    if (!a.mailDrag) return;
+    const auto tree = a.mailDrag->tree;
+    a.mailDrag.reset();
+    KillTimer(a.window,mailDragTimer);
+    if (tree) TreeView_SelectDropTarget(tree,nullptr);
+    SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+    update_folder_status(a);
+}
+
+MailDropMode mail_drop_mode(App& a,const FolderKey& target) {
+    if (target.first.empty() || target.second.empty() || store_is_read_only(target.first))
+        return MailDropMode::none;
+    const auto mailbox = std::ranges::find(a.mailboxFolders,target.first,&MailboxFolders::path);
+    if (mailbox == a.mailboxFolders.end() ||
+        std::ranges::find(mailbox->names,target.second) == mailbox->names.end()) return MailDropMode::none;
+    const auto& source = *a.mailDrag;
+    const bool same = same_store_path(a.database,target.first);
+    const auto account = account_folder_root(target.second);
+    if (!account.empty() && target.second.size() > account.size()+1 && same && source.remote &&
+        account == account_folder_root(source.origin) && source.origin != target.second && !a.store->is_read_only()) {
+        if (remote_trash_folder(target.second))
+            return remote_trash_folder(source.origin) ? MailDropMode::none : MailDropMode::trash;
+        return MailDropMode::moveRemote;
+    }
+    if (!is_mailbox_folder(target.second) || !mailbox->googleAccount.empty()) return MailDropMode::none;
+    if (!same)
+        return target.second == drafts || target.second == trash ? MailDropMode::none : MailDropMode::copy;
+    if (a.store->is_read_only() || source.origin == target.second) return MailDropMode::none;
+    if (!source.local)
+        return !is_mailbox_folder(source.origin) && own_folder(target.second) ? MailDropMode::copy : MailDropMode::none;
+    if (!is_mailbox_folder(source.origin)) return MailDropMode::none;
+    if (source.origin == trash) return MailDropMode::restore;
+    if (target.second == trash && !a.listWholeMailbox) return MailDropMode::trash;
+    return target.second == trash ? MailDropMode::none : MailDropMode::move;
+}
+
+void update_mail_drag(App& a,POINT screen,bool tick = false) {
+    if (!valid_mail_drag(a)) {
+        cancel_mail_drag(a);
+        SetCursor(LoadCursorW(nullptr,IDC_NO));
+        return;
+    }
+    auto& drag = *a.mailDrag;
+    auto tree = WindowFromPoint(screen);
+    if (tree != a.folders && tree != a.additionalFolders) tree = nullptr;
+    HTREEITEM item{};
+    if (tree) {
+        TVHITTESTINFO hit{screen};
+        ScreenToClient(tree,&hit.pt);
+        if (tick) {
+            RECT bounds{};
+            GetClientRect(tree,&bounds);
+            const auto edge = TreeView_GetItemHeight(tree) / 2;
+            if (hit.pt.y < edge || hit.pt.y >= bounds.bottom-edge)
+                SendMessageW(tree,WM_VSCROLL,hit.pt.y < edge ? SB_LINEUP : SB_LINEDOWN,0);
+        }
+        item = ui::hit_test_tree(tree,hit);
+        if (!(hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMBUTTON))) item = nullptr;
+    }
+    const auto now = GetTickCount64();
+    if (tree != drag.tree || item != drag.hovered) {
+        if (drag.tree) TreeView_SelectDropTarget(drag.tree,nullptr);
+        drag.tree = tree;
+        drag.hovered = item;
+        drag.hoverStarted = now;
+        drag.mode = item ? mail_drop_mode(a,tree_folder(a,tree,item)) : MailDropMode::none;
+        if (drag.mode != MailDropMode::none) TreeView_SelectDropTarget(tree,item);
+        if (drag.mode == MailDropMode::none) update_folder_status(a);
+        else SetWindowTextW(a.status,drag.mode == MailDropMode::copy ? L"놓으면 이 폴더에 복사합니다." :
+            drag.mode == MailDropMode::restore ? L"놓으면 이 폴더로 복원합니다." : L"놓으면 이 폴더로 이동합니다.");
+    } else if (tick && item && now-drag.hoverStarted >= 650 && TreeView_GetChild(tree,item) &&
+               !(TreeView_GetItemState(tree,item,TVIS_EXPANDED) & TVIS_EXPANDED)) {
+        TreeView_Expand(tree,item,TVE_EXPAND);
+        drag.hoverStarted = now;
+    }
+    SetCursor(LoadCursorW(nullptr,drag.mode == MailDropMode::none ? IDC_NO : IDC_ARROW));
+}
+
+void drop_mail_selection(App& a,POINT screen) {
+    if (!a.mailDrag) { SetCursor(LoadCursorW(nullptr,IDC_ARROW)); return; }
+    update_mail_drag(a,screen);
+    if (!a.mailDrag) return;
+    const auto tree = a.mailDrag->tree;
+    const auto item = a.mailDrag->hovered;
+    auto target = item ? tree_folder(a,tree,item) : FolderKey{};
+    const auto mode = mail_drop_mode(a,target);
+    cancel_mail_drag(a);
+    if (mode == MailDropMode::none) return;
+    if (mode == MailDropMode::copy) {
+        run_batch_action(a,CopyTarget{std::move(target.first),std::move(target.second)});
+    } else if (mode == MailDropMode::trash) {
+        run_batch_action(a,MailChange::trash);
+    } else if (mode == MailDropMode::moveRemote) {
+        run_batch_action(a,MailChange::moveRemote,std::move(target.second));
+    } else {
+        const auto change = mode == MailDropMode::restore ? MailChange::restore : MailChange::move;
+        if (a.messageList.selection_count() == 1) {
+            if (const auto* row = a.selected()) change_selected_folder(a,*row,change,std::move(target.second));
+        } else run_batch_action(a,change,std::move(target.second));
+    }
+}
+
 std::optional<std::string> choose_mail_destination(App& a,const std::vector<std::string>& candidates,
                                                    std::string_view origin,bool local,bool normalizedPst,
                                                    const POINT* context) {
@@ -6550,12 +6783,13 @@ void create(App& a) {
     ShowWindow(a.undoButton,SW_HIDE);
     ui::add_tooltip(a.undoButton,L"휴지통 이동 실행 취소 (Ctrl+Z)");
     a.preferredLeft = static_cast<int>(std::clamp(ui::read_setting(appName,L"NavigationWidth",190),128ul,4000ul));
+    a.preferredAdditionalHeight = static_cast<int>(std::min(ui::read_setting(appName,L"AdditionalMailboxHeight",0),8000ul));
     a.preferredRight = static_cast<int>(std::clamp(ui::read_setting(appName,L"ReadingWidth",450),224ul,7000ul));
     a.preferredSearch = static_cast<int>(std::clamp(ui::read_setting(appName,L"SearchWidth",166),116ul,640ul));
     a.toolbar.attach(a.window, a.core, L"FW3 MailClient\\Toolbar");
     appearance(a, GetDpiForWindow(a.window));
-    if (!SetWindowSubclass(a.folders,folder_drag_proc,1,0) ||
-        !SetWindowSubclass(a.additionalFolders,folder_drag_proc,1,0))
+    if (!SetWindowSubclass(a.folders,folder_drag_proc,1,reinterpret_cast<DWORD_PTR>(&a)) ||
+        !SetWindowSubclass(a.additionalFolders,folder_drag_proc,1,reinterpret_cast<DWORD_PTR>(&a)))
         throw std::runtime_error("폴더 끌어 놓기를 초기화할 수 없습니다.");
     a.hiddenWebFolders = read_hidden_web_folders();
     const bool normalized = a.store->has_normalized_pst_folders();
@@ -6923,25 +7157,39 @@ ResizeTarget resize_target(const App& a, POINT point) {
     const auto grip = ui::toolbar_field_resize_grip(a.core,a.toolbar.item(fieldGroup,0));
     return PtInRect(&grip,point) ? ResizeTarget::search : ResizeTarget::none;
 }
-int& preferred_width(App& a, ResizeTarget target) {
+int& preferred_size(App& a, ResizeTarget target) {
     if (target == ResizeTarget::navigation) return a.preferredLeft;
     if (target == ResizeTarget::reading) return a.preferredRight;
+    if (target == ResizeTarget::additional) return a.preferredAdditionalHeight;
     return a.preferredSearch;
 }
-bool begin_resize(App& a, POINT point) {
-    const auto target = resize_target(a,point);
-    if (target == ResizeTarget::none || !a.horizontalDrag.begin(a.window,point.x)) return false;
+bool begin_resize(App& a,POINT point,ResizeTarget target = ResizeTarget::none) {
+    if (target == ResizeTarget::none) target = resize_target(a,point);
+    const bool vertical = target == ResizeTarget::additional;
+    if (target == ResizeTarget::none || !a.horizontalDrag.begin(a.window,vertical ? point.y : point.x)) return false;
     a.resizing = target;
-    a.resizeOriginal = preferred_width(a,target);
+    a.resizeOriginal = preferred_size(a,target);
     a.resizeStart = target == ResizeTarget::navigation ? a.displayedLeft :
-        target == ResizeTarget::reading ? a.displayedRight : a.displayedSearch;
-    SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));
+        target == ResizeTarget::reading ? a.displayedRight : vertical ? a.displayedAdditionalHeight : a.displayedSearch;
+    SetCursor(LoadCursorW(nullptr,vertical ? IDC_SIZENS : IDC_SIZEWE));
     if (target == ResizeTarget::navigation) ui::set_pane_divider_active(a.navigationBar,a.resizing == target);
     if (target == ResizeTarget::reading) ui::set_pane_divider_active(a.readingBar,a.resizing == target);
     return true;
 }
-void drag_resize(App& a, int x) {
-    const auto delta = a.horizontalDrag.delta(a.core,x);
+void drag_resize(App& a,int coordinate) {
+    const auto delta = a.horizontalDrag.delta(a.core,coordinate);
+    if (a.resizing == ResizeTarget::additional) {
+        const auto row = a.core.dip(TreeView_GetItemHeight(a.additionalFolders));
+        const auto available = a.core.dip(a.statusArea.top-a.navigationHeader.bottom);
+        const auto primaryMinimum = a.core.dip(2*TreeView_GetItemHeight(a.folders));
+        const auto maximum = std::max(row,available-primaryMinimum);
+        const auto height = delta ? std::clamp(a.resizeStart-delta,std::min(2*row,maximum),maximum) : a.resizeOriginal;
+        if (a.preferredAdditionalHeight != height) {
+            a.preferredAdditionalHeight = height;
+            layout_folder_trees(a);
+        }
+        return;
+    }
     RECT area{};
     GetClientRect(a.window,&area);
     const auto width = a.core.dip(area.right);
@@ -6954,7 +7202,7 @@ void drag_resize(App& a, int x) {
             desired = std::clamp(a.resizeStart-delta,minRight,std::max(minRight,width-a.displayedLeft-minMiddle-gaps));
         else desired = std::clamp(a.resizeStart+delta,minSearch,maxSearch);
     }
-    auto& current = preferred_width(a,a.resizing);
+    auto& current = preferred_size(a,a.resizing);
     if (current != desired) {
         current = desired;
         layout(a,a.resizing != ResizeTarget::search);
@@ -6964,14 +7212,16 @@ void finish_resize(App& a, bool save) {
     const auto target = a.resizing;
     if (target == ResizeTarget::none) return;
     a.paneFrame.cancel();
-    auto& value = preferred_width(a,target);
+    auto& value = preferred_size(a,target);
     if (save) {
         const auto key = target == ResizeTarget::navigation ? L"NavigationWidth" :
-            target == ResizeTarget::reading ? L"ReadingWidth" : L"SearchWidth";
+            target == ResizeTarget::reading ? L"ReadingWidth" :
+            target == ResizeTarget::additional ? L"AdditionalMailboxHeight" : L"SearchWidth";
         if (value != a.resizeOriginal) ui::write_setting(appName,key,static_cast<DWORD>(value));
     } else if (value != a.resizeOriginal) {
         value = a.resizeOriginal;
-        layout(a,target != ResizeTarget::search);
+        if (target == ResizeTarget::additional) layout_folder_trees(a);
+        else layout(a,target != ResizeTarget::search);
     }
     a.resizing = ResizeTarget::none;
     a.horizontalDrag.end();
@@ -7080,7 +7330,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             POINT point{};
             if (a->resizing != ResizeTarget::none || (LOWORD(lp) == HTCLIENT && GetCursorPos(&point)
                 && ScreenToClient(window,&point) && resize_target(*a,point) != ResizeTarget::none)) {
-                SetCursor(LoadCursorW(nullptr,IDC_SIZEWE)); return TRUE;
+                SetCursor(LoadCursorW(nullptr,a->resizing == ResizeTarget::additional ? IDC_SIZENS : IDC_SIZEWE)); return TRUE;
             }
             break;
         }
@@ -7092,13 +7342,18 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             break;
         }
         case folderDragPress: {
-            if (a->worker.joinable() || a->closeAfterPreviewReads) return 0;
             const auto tree = reinterpret_cast<HWND>(wp);
             TVHITTESTINFO hit{{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}};
             const auto node = ui::hit_test_tree(tree,hit);
+            if (additional_header_grip(*a,tree,node,hit.flags)) {
+                MapWindowPoints(tree,window,&hit.pt,1);
+                return begin_resize(*a,hit.pt,ResizeTarget::additional);
+            }
+            if (a->worker.joinable() || a->closeAfterPreviewReads) return 0;
             if (!(hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT))) return 0;
             auto source = tree_folder(*a,tree,node);
-            if (!orderable_folder(source) || store_is_read_only(source.first)) return 0;
+            if (!additional_mailbox_root(*a,tree,node,source) &&
+                (!orderable_folder(source) || store_is_read_only(source.first))) return 0;
             SetCapture(window);
             if (GetCapture() == window) {
                 wchar_t label[4097]{};
@@ -7113,6 +7368,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 a->folderDragTree = tree;
                 a->draggedFolder = std::move(source);
                 a->folderDragOrigin = hit.pt;
+                return TRUE;
             }
             return 0;
         }
@@ -7141,7 +7397,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             }
             if (a->resizing != ResizeTarget::none) {
                 const int x = GET_X_LPARAM(lp);
-                if (a->resizing == ResizeTarget::search || !a->paneFrame.request(window,paneFrameReady,x))
+                if (a->resizing == ResizeTarget::additional) drag_resize(*a,GET_Y_LPARAM(lp));
+                else if (a->resizing == ResizeTarget::search || !a->paneFrame.request(window,paneFrameReady,x))
                     drag_resize(*a,x);
                 return 0;
             }
@@ -7151,13 +7408,28 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONUP:
             if (!a->draggedFolder.first.empty()) {
-                if (a->folderDragOrigin) { cancel_folder_drag(*a); return 0; }
+                if (a->folderDragOrigin) {
+                    const auto tree = a->folderDragTree;
+                    const auto source = a->folderItems.find(a->draggedFolder);
+                    const auto node = source == a->folderItems.end() ? nullptr : source->second.item;
+                    const bool select = additional_mailbox_root(*a,tree,node,a->draggedFolder);
+                    cancel_folder_drag(*a);
+                    if (select) {
+                        SetFocus(tree);
+                        TreeView_SelectItem(tree,node);
+                    }
+                    return 0;
+                }
                 POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
                 MapWindowPoints(window,a->folderDragTree,&point,1);
                 move_dragged_folder(*a,point);
                 return 0;
             }
-            if (a->resizing != ResizeTarget::none) { drag_resize(*a,GET_X_LPARAM(lp)); finish_resize(*a,true); return 0; }
+            if (a->resizing != ResizeTarget::none) {
+                drag_resize(*a,a->resizing == ResizeTarget::additional ? GET_Y_LPARAM(lp) : GET_X_LPARAM(lp));
+                finish_resize(*a,true);
+                return 0;
+            }
             break;
         case WM_CAPTURECHANGED: case WM_CANCELMODE:
             cancel_folder_drag(*a);
@@ -7341,7 +7613,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 render_preview(*a,true);
             return 0;
         case messageListAction:
-            if (a->closeAfterPreviewReads && wp != static_cast<WPARAM>(MessageListAction::selection)) return 0;
+            if (a->closeAfterPreviewReads && wp != static_cast<WPARAM>(MessageListAction::selection) &&
+                wp != static_cast<WPARAM>(MessageListAction::dragCancel)) return 0;
             switch (static_cast<MessageListAction>(wp)) {
             case MessageListAction::selection:
                 a->startupSelection.reset();
@@ -7357,6 +7630,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             case MessageListAction::markRead: run_action(*a,"unread",false); break;
             case MessageListAction::markUnread: run_action(*a,"unread",true); break;
             case MessageListAction::previewClick: mark_preview_clicked(*a); break;
+            case MessageListAction::dragStart: return begin_mail_drag(*a);
+            case MessageListAction::dragMove: update_mail_drag(*a,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}); break;
+            case MessageListAction::dragDrop: drop_mail_selection(*a,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}); break;
+            case MessageListAction::dragCancel: cancel_mail_drag(*a); break;
             case MessageListAction::contextMenu: {
                 const POINT where{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
                 message_menu(*a,&where);
@@ -7365,6 +7642,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
+            if (wp == mailDragTimer) {
+                POINT point{};
+                if (GetCursorPos(&point)) update_mail_drag(*a,point,true);
+                return 0;
+            }
             if (wp == conversionReadCloseTimer) {
                 KillTimer(window,conversionReadCloseTimer);
                 if (a->closeAfterPreviewReads) PostMessageW(window,WM_CLOSE,0,0);

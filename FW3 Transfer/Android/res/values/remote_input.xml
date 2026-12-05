@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remote_input_description">화면 공유 중 등록한 PC의 클릭과 드래그를 폰의 터치로 전달합니다.</string>
+</resources>

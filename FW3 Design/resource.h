@@ -1,0 +1,12 @@
+#pragma once
+#define IDI_DESIGN 1
+#define IDD_GUIDES 101
+#define IDD_ROUND 102
+#define IDD_COLOR 103
+#define IDC_HORIZONTAL 110
+#define IDC_VERTICAL 111
+#define IDC_RADIUS 112
+#define IDC_ERROR 113
+#define IDC_CLEAR 114
+#define IDC_PICKER 115
+#define IDC_DEFAULT_COLOR 116

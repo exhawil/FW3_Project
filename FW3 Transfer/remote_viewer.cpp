@@ -1,0 +1,1207 @@
+#include "remote_viewer.hpp"
+
+#include "remote_audio.hpp"
+#include "remote_capture.hpp"
+#include "remote_decoder.hpp"
+#include "remote_input.hpp"
+#include "remote_presenter.hpp"
+#include "transfer.hpp"
+
+#include <windowsx.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <imm.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace fw3::transfer::remote {
+namespace {
+
+using namespace std::chrono_literals;
+constexpr wchar_t viewerClass[] = L"FW3TransferRemoteViewer";
+constexpr wchar_t toolbarClass[] = L"FW3TransferRemoteToolbar";
+constexpr UINT finished = WM_APP + 1;
+constexpr UINT codecChanged = WM_APP + 2;
+constexpr UINT cursorChanged = WM_APP + 3;
+constexpr UINT videoRateInitialized = WM_APP + 4;
+constexpr UINT videoRateChanged = WM_APP + 5;
+constexpr UINT videoInitialized = WM_APP + 6;
+constexpr UINT_PTR toolbarTimer = 1;
+constexpr UINT_PTR fpsTimer = 2;
+constexpr int toolbarRow = (ui::metrics::toolbarRow * 4 + 2) / 5;
+constexpr int viewWidth = 72;
+constexpr int positionScale = 10000;
+constexpr int slideDuration = 150;
+constexpr ULONGLONG hideDelay = 550;
+constexpr DWORD windowedStyle = WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX;
+constexpr DWORD fullscreenStyle = WS_POPUP | WS_MINIMIZEBOX;
+enum Command { showViews = 100, showCurrent, showExtended, toggleFullscreen, disconnect, toggleRemoteShortcuts,
+               toggleFps, useHevc, useH264, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
+               minimizeViewer };
+
+struct ViewerPreferences {
+    View view{View::current};
+    Codec codec{Codec::hevc};
+    bool shortcuts{}, fps{}, audio{true}, fullscreen{true};
+
+    static ViewerPreferences load(const std::filesystem::path& file) {
+        std::ifstream input(file);
+        unsigned version{};
+        std::string view, codec;
+        ViewerPreferences saved;
+        if (!(input >> version >> view >> codec >> saved.shortcuts >> saved.fps >> saved.audio >> saved.fullscreen) ||
+            version != 1 || (view != "current" && view != "extended") || (codec != "hevc" && codec != "h264"))
+            return {};
+        saved.view = view == "extended" ? View::extended : View::current;
+        saved.codec = codec == "h264" ? Codec::h264 : Codec::hevc;
+        return saved;
+    }
+};
+
+struct Outgoing {
+    Message type;
+    std::array<char, 4> payload{};
+    std::size_t size{};
+};
+
+std::wstring bitrate_label(unsigned rate, DisplaySize encoded) {
+    const auto tenths = (video_bitrate(rate, encoded.width, encoded.height) + 50'000) / 100'000;
+    auto label = std::to_wstring(tenths / 10);
+    if (tenths % 10) label += L"." + std::to_wstring(tenths % 10);
+    return label + L" Mbps";
+}
+
+} // namespace
+
+struct Viewer::State {
+    HWND window{}, owner{};
+    HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
+    HWND fpsWindow{};
+    std::atomic<unsigned> frames{};
+    ULONGLONG fpsTick{};
+    std::wstring fpsLabel;
+    ui::Context appearance;
+    ui::Theme theme{ui::Theme::light};
+    Mode mode{};
+    std::wstring name, address;
+    bool androidHost{};
+    std::string id;
+    std::filesystem::path identity;
+    std::filesystem::path preferencesPath;
+    ViewerPreferences preferences;
+    std::jthread worker;
+    std::mutex lock;
+    std::condition_variable_any changed;
+    std::deque<Outgoing> outgoing;
+    std::wstring error;
+    bool disconnectedWithError{};
+    bool fullscreen{true};
+    bool rememberConnectedMode{};
+    std::optional<Mode> requestedMode;
+    std::optional<Codec> requestedCodec;
+    DisplaySize rateResolution{};
+    bool lowerRatesAvailable{};
+    unsigned activeRate{defaultVideoRate};
+    unsigned pendingRate{};
+    std::atomic<bool> videoReady{};
+    std::atomic<bool> minimized{};
+    std::atomic<bool> audioEnabled{true};
+    std::atomic<bool> audioSupported{};
+    std::atomic<AudioState> playbackState{AudioState::starting};
+    std::atomic<AudioState> hostAudioState{AudioState::starting};
+    std::atomic<bool> codecSwitchAvailable{};
+    POINT toolbarPosition{positionScale, 0};
+    struct ToolbarDrag { POINT offset, origin; };
+    std::optional<ToolbarDrag> toolbarDrag;
+    bool toolbarMenuOpen{};
+    bool animations{true};
+    int revealAmount{};
+    SIZE capsuleRegion{};
+    UINT timerPeriod{};
+    ULONGLONG animationTick{}, hideAfter{};
+    HHOOK keyboardHook{};
+    unsigned shortcutModifiers{};
+    unsigned consumedShortcut{};
+    std::bitset<5> capturedButtons;
+    CursorShape cursorShape{CursorShape::arrow};
+    static inline thread_local State* keyboardOwner{};
+
+    static bool is_modifier(DWORD key) {
+        return key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU || (key >= VK_LSHIFT && key <= VK_RMENU);
+    }
+    static bool is_shift(DWORD key) {
+        return key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT;
+    }
+
+    static LRESULT CALLBACK keyboard_proc(int code, WPARAM message, LPARAM data) {
+        auto* state = keyboardOwner;
+        if (code != HC_ACTION || !state || GetForegroundWindow() != state->window || state->toolbarMenuOpen)
+            return CallNextHookEx(nullptr, code, message, data);
+        const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+        if (key.dwExtraInfo == forwardedInput)
+            return CallNextHookEx(nullptr, code, message, data);
+        const bool down = (key.flags & LLKHF_UP) == 0;
+        if (const auto ime = korean_ime_scan(key.vkCode, static_cast<unsigned char>(key.scanCode), GetKeyboardLayout(0))) {
+            if (down) state->queue(Message::key, key_event(ime, true, true));
+            return 1;
+        }
+        if (is_shift(key.vkCode)) {
+            const auto event = shift_event(key.vkCode, static_cast<unsigned char>(key.scanCode), down);
+            const auto modifier = event[0] == 0x36 ? 8u : 4u;
+            if (down) state->shortcutModifiers |= modifier;
+            else state->shortcutModifiers &= ~modifier;
+            state->queue(Message::key, event);
+            return CallNextHookEx(nullptr, code, message, data);
+        }
+        const auto mapped = key.scanCode ? key.scanCode : MapVirtualKeyW(key.vkCode, MAPVK_VK_TO_VSC_EX);
+        if (!(mapped & 0xff) || (mapped > 0xff && (mapped & 0xff00) != 0xe000))
+            return CallNextHookEx(nullptr, code, message, data);
+        const bool extended = (key.flags & LLKHF_EXTENDED) != 0 || (mapped & 0xff00) == 0xe000;
+        const auto scan = static_cast<unsigned char>(mapped & 0xff);
+        unsigned modifier{};
+        if (key.vkCode == VK_CONTROL || key.vkCode == VK_LCONTROL || key.vkCode == VK_RCONTROL)
+            modifier = extended || key.vkCode == VK_RCONTROL ? 2 : 1;
+        if (is_modifier(key.vkCode)) {
+            if (down) state->shortcutModifiers |= modifier;
+            else state->shortcutModifiers &= ~modifier;
+            state->queue(Message::key, key_event(scan, extended, down));
+            return CallNextHookEx(nullptr, code, message, data);
+        }
+        if (state->consumedShortcut == key.vkCode) {
+            if (!down) state->consumedShortcut = 0;
+            return 1;
+        }
+        if (down && (state->shortcutModifiers & 3) && (state->shortcutModifiers & 12)) {
+            if (key.vkCode == VK_F12 || key.vkCode == VK_F10) {
+                state->consumedShortcut = key.vkCode;
+                state->queue(Message::release);
+                state->shortcutModifiers = 0;
+                PostMessageW(state->window, key.vkCode == VK_F12 ? WM_CLOSE : WM_COMMAND, showViews, 0);
+                return 1;
+            }
+        }
+        state->queue(Message::key, key_event(scan, extended, down));
+        return 1;
+    }
+
+    void install_keyboard_hook(HINSTANCE instance) {
+        if (keyboardOwner) return;
+        keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, instance, 0);
+        if (keyboardHook) keyboardOwner = this;
+    }
+
+    void uninstall_keyboard_hook() {
+        if (!keyboardHook) return;
+        UnhookWindowsHookEx(keyboardHook);
+        keyboardHook = nullptr;
+        keyboardOwner = nullptr;
+        shortcutModifiers = 0;
+        consumedShortcut = 0;
+    }
+
+    void start() {
+        {
+            std::lock_guard hold(lock);
+            outgoing.clear();
+            error.clear();
+        }
+        frames.store(0, std::memory_order_relaxed);
+        videoReady.store(false);
+        audioSupported.store(false);
+        playbackState.store(AudioState::starting);
+        hostAudioState.store(AudioState::starting);
+        codecSwitchAvailable.store(false);
+        requestedCodec.reset();
+        rateResolution = {};
+        lowerRatesAvailable = false;
+        activeRate = defaultVideoRate;
+        pendingRate = 0;
+        cursorShape = CursorShape::arrow;
+        worker = std::jthread([this, target = window, initialMode = mode](auto stop) { run(target, initialMode, stop); });
+    }
+
+    std::filesystem::path rate_file(DisplaySize encoded) const {
+        return identity / (L"remote-rate-" + wide(id) + L"-" + std::to_wstring(encoded.width) +
+                           L"x" + std::to_wstring(encoded.height) + L".txt");
+    }
+
+    void save_preferences() const {
+        const auto view = preferences.view == View::current ? "current" : "extended";
+        const auto codec = preferences.codec == Codec::hevc ? "hevc" : "h264";
+        try {
+            write_durable_setting(preferencesPath, std::string("1 ") + view + ' ' + codec + ' ' +
+                std::to_string(preferences.shortcuts) + ' ' + std::to_string(preferences.fps) + ' ' +
+                std::to_string(preferences.audio) + ' ' + std::to_string(preferences.fullscreen) + '\n');
+        } catch (...) {
+            MessageBoxW(window, L"원격 화면 설정을 저장하지 못했습니다.", L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    bool save_rate(unsigned rate) const {
+        const auto path = rate_file(rateResolution);
+        auto temporary = path;
+        temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        std::ofstream output(temporary, std::ios::trunc);
+        output << rate << '\n';
+        output.close();
+        return output && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    }
+
+    void update_toolbar() {
+        if (!toolbar) return;
+        (void)appearance.update_resources(GetDpiForWindow(window), theme);
+        const auto caption = mode.view == View::current ? L"현재 화면" : L"확장 화면";
+        const auto fullLabel = fullscreen ? L"창으로 보기" : L"전체 화면";
+        SetWindowTextW(viewButton, caption);
+        SetWindowTextW(fullscreenButton, fullLabel);
+        (void)ui::style_tool_button(viewButton, appearance, ui::ToolIcon::none, ui::ToolLabel::menu);
+        (void)ui::style_tool_button(fullscreenButton, appearance,
+               fullscreen ? ui::ToolIcon::exitFullscreen : ui::ToolIcon::fullscreen, ui::ToolLabel::iconOnly);
+        (void)ui::style_tool_button(minimizeButton, appearance, ui::ToolIcon::minimize, ui::ToolLabel::iconOnly);
+        (void)ui::style_tool_button(closeButton, appearance, ui::ToolIcon::close, ui::ToolLabel::iconOnly);
+        ui::update_tooltip(fullscreenButton, fullLabel);
+        ui::update_tooltip(viewButton, mode.codec == Codec::hevc
+            ? L"HEVC 4:4:4 · 화면, 코덱 및 단축키 설정" : L"H.264 4:2:0 · 화면, 코덱 및 단축키 설정");
+        appearance.release_previous_fonts();
+        layout_toolbar();
+        layout_fps();
+        InvalidateRect(toolbar, nullptr, FALSE);
+    }
+
+    void layout_fps() {
+        if (!fpsWindow) return;
+        if (!IsWindowVisible(window) || IsIconic(window)) { ShowWindow(fpsWindow, SW_HIDE); return; }
+        RECT client{};
+        GetClientRect(window, &client);
+        const auto edge = appearance.px(ui::space::sm);
+        const auto height = appearance.px(ui::metrics::compactToolbarControl);
+        POINT location{edge, std::max(0L, client.bottom - height - edge)};
+        ClientToScreen(window, &location);
+        SetWindowPos(fpsWindow, nullptr, location.x, location.y, appearance.px(64), height,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    void sample_fps() {
+        const auto now = GetTickCount64();
+        const auto count = frames.exchange(0, std::memory_order_relaxed);
+        const auto elapsed = std::max<ULONGLONG>(1, now - fpsTick);
+        fpsTick = now;
+        const auto label = std::to_wstring((count * 1000ull + elapsed / 2) / elapsed) + L" FPS";
+        if (label != fpsLabel) {
+            fpsLabel = label;
+            InvalidateRect(fpsWindow, nullptr, FALSE);
+        }
+    }
+
+    void toggle_fps() {
+        if (fpsWindow) {
+            KillTimer(window, fpsTimer);
+            DestroyWindow(fpsWindow);
+            return;
+        }
+        const auto popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            toolbarClass, L"프레임률", WS_POPUP, 0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), this);
+        if (!popup) return;
+        fpsWindow = popup;
+        SetLayeredWindowAttributes(popup, 0, 178, LWA_ALPHA);
+        frames.store(0, std::memory_order_relaxed);
+        fpsTick = GetTickCount64();
+        fpsLabel = L"— FPS";
+        SetTimer(window, fpsTimer, 1000, nullptr);
+        layout_fps();
+    }
+
+    SIZE toolbar_size() const noexcept {
+        return {ui::ToolbarLayout::grip_width(appearance) + appearance.px(viewWidth) +
+                    3 * appearance.px(ui::metrics::compactToolbarControl) + 3 * appearance.px(ui::metrics::floatingToolbarGap),
+                appearance.px(toolbarRow)};
+    }
+
+    RECT toolbar_travel() const noexcept {
+        RECT client{};
+        GetClientRect(window, &client);
+        POINT origin{client.left, client.top};
+        ClientToScreen(window, &origin);
+        const auto size = toolbar_size();
+        const auto gap = appearance.px(ui::space::sm);
+        const auto width = std::max(0L, client.right - size.cx);
+        const auto height = std::max(0L, client.bottom - size.cy);
+        const auto left = std::min<LONG>(gap, width / 2);
+        const auto top = std::min<LONG>(gap, height / 2);
+        return {origin.x + left, origin.y + top, origin.x + width - left, origin.y + height - top};
+    }
+
+    void set_toolbar_timer(UINT period) {
+        if (period == timerPeriod) return;
+        if (period) {
+            if (SetTimer(toolbar, toolbarTimer, period, nullptr)) timerPeriod = period;
+        } else {
+            KillTimer(toolbar, toolbarTimer);
+            timerPeriod = 0;
+            animationTick = 0;
+        }
+    }
+
+    void layout_toolbar() {
+        if (!toolbar || !window) return;
+        if (IsIconic(window) || !IsWindowVisible(window)) {
+            ShowWindow(toolbar, SW_HIDE);
+            set_toolbar_timer(0);
+            revealAmount = 0;
+            return;
+        }
+        const auto travel = toolbar_travel();
+        const auto size = toolbar_size();
+        const POINT origin = toolbarDrag ? toolbarDrag->origin : POINT{
+            travel.left + MulDiv(travel.right - travel.left, toolbarPosition.x, positionScale),
+            travel.top + MulDiv(travel.bottom - travel.top, toolbarPosition.y, positionScale)};
+        const auto tab = appearance.px(ui::space::xs);
+        const auto visible = tab + MulDiv(size.cy - tab, revealAmount, positionScale);
+        const bool collapsed = revealAmount == 0;
+        const auto width = collapsed ? appearance.px(ui::metrics::floatingToolbarHeader) : size.cx;
+        const auto button = appearance.px(ui::metrics::compactToolbarControl);
+        const auto gap = appearance.px(ui::metrics::floatingToolbarGap);
+        const auto view = appearance.px(viewWidth);
+        const auto grip = ui::ToolbarLayout::grip_width(appearance);
+        const auto top = (size.cy - button) / 2 + visible - size.cy;
+        const auto controls = SWP_NOZORDER | SWP_NOACTIVATE | (collapsed ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
+        SetWindowPos(viewButton, nullptr, grip, top, view, button, controls);
+        SetWindowPos(fullscreenButton, nullptr, grip + view + gap, top, button, button, controls);
+        SetWindowPos(minimizeButton, nullptr, grip + view + 2 * gap + button, top, button, button, controls);
+        SetWindowPos(closeButton, nullptr, grip + view + 3 * gap + 2 * button, top, button, button, controls);
+        if (collapsed && (capsuleRegion.cx != width || capsuleRegion.cy != visible)) {
+            if (const auto region = CreateRoundRectRgn(0, 0, width + 1, visible + 1, visible, visible)) {
+                if (SetWindowRgn(toolbar, region, FALSE)) capsuleRegion = {width, visible};
+                else DeleteObject(region);
+            }
+        } else if (!collapsed && capsuleRegion.cx) {
+            if (SetWindowRgn(toolbar, nullptr, FALSE)) capsuleRegion = {};
+        }
+        SetWindowPos(toolbar, nullptr, std::clamp(origin.x, travel.left, travel.right) + (size.cx - width) / 2,
+                     std::clamp(origin.y, travel.top, travel.bottom), width, visible,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(toolbar, nullptr, FALSE);
+    }
+
+    void reveal_toolbar(bool immediate = false) {
+        if (!toolbar) return;
+        const auto now = GetTickCount64();
+        hideAfter = now + hideDelay;
+        if (!timerPeriod) animationTick = now;
+        if (immediate || !animations) {
+            revealAmount = positionScale;
+            layout_toolbar();
+        }
+        set_toolbar_timer(revealAmount == positionScale ? 72 : 16);
+    }
+
+    void animate_toolbar() {
+        const auto now = GetTickCount64();
+        POINT cursor{};
+        RECT frame{};
+        if (toolbarDrag || toolbarMenuOpen ||
+            (GetCursorPos(&cursor) && GetWindowRect(toolbar, &frame) && PtInRect(&frame, cursor)))
+            hideAfter = now + hideDelay;
+        const auto show = now < hideAfter;
+        const auto previous = revealAmount;
+        const auto delta = animations
+            ? MulDiv(static_cast<int>(std::min<ULONGLONG>(now - animationTick, slideDuration)), positionScale, slideDuration)
+            : positionScale;
+        animationTick = now;
+        revealAmount = std::clamp(revealAmount + (show ? delta : -delta), 0, positionScale);
+        if (revealAmount != previous) layout_toolbar();
+        set_toolbar_timer(revealAmount == positionScale ? 72 : (revealAmount || show ? 16 : 0));
+    }
+
+    void move_toolbar(POINT cursor) {
+        if (!toolbarDrag) return;
+        toolbarDrag->origin = {cursor.x - toolbarDrag->offset.x, cursor.y - toolbarDrag->offset.y};
+        layout_toolbar();
+    }
+
+    void finish_toolbar_drag(bool save) {
+        if (!toolbarDrag) return;
+        if (save) {
+            const auto travel = toolbar_travel();
+            const auto normalized = [](LONG value, LONG begin, LONG end, LONG previous) -> LONG {
+                return begin == end ? previous : MulDiv(std::clamp(value, begin, end) - begin, positionScale, end - begin);
+            };
+            const POINT position{normalized(toolbarDrag->origin.x, travel.left, travel.right, toolbarPosition.x),
+                                 normalized(toolbarDrag->origin.y, travel.top, travel.bottom, toolbarPosition.y)};
+            if (position.x != toolbarPosition.x || position.y != toolbarPosition.y) {
+                toolbarPosition = position;
+                const auto path = identity / L"remote-toolbar.txt";
+                const auto temporary = identity / (L"remote-toolbar-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+                std::ofstream output(temporary, std::ios::trunc);
+                output << position.x << ' ' << position.y << '\n';
+                output.close();
+                if (!output || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+                    DeleteFileW(temporary.c_str());
+            }
+        }
+        toolbarDrag.reset();
+        if (GetCapture() == toolbar) ReleaseCapture();
+        reveal_toolbar(true);
+    }
+
+    void show_view_menu() {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        toolbarMenuOpen = true;
+        reveal_toolbar(true);
+        AppendMenuW(menu, MF_STRING, showCurrent, L"현재 화면");
+        if (!androidHost) AppendMenuW(menu, MF_STRING, showExtended, L"확장 화면");
+        CheckMenuRadioItem(menu, showCurrent, showExtended,
+                           mode.view == View::current ? showCurrent : showExtended, MF_BYCOMMAND);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (!androidHost) AppendMenuW(menu, MF_STRING, useHevc, L"HEVC 4:4:4");
+        AppendMenuW(menu, MF_STRING, useH264, L"H.264 4:2:0");
+        CheckMenuRadioItem(menu, useHevc, useH264, mode.codec == Codec::hevc ? useHevc : useH264, MF_BYCOMMAND);
+        if (requestedCodec || !videoReady.load()) {
+            EnableMenuItem(menu, useHevc, MF_BYCOMMAND | MF_GRAYED);
+            EnableMenuItem(menu, useH264, MF_BYCOMMAND | MF_GRAYED);
+        }
+        if (rateResolution.width) {
+            if (const auto rates = CreatePopupMenu()) {
+                const auto options = video_rate_options(lowerRatesAvailable);
+                const auto start = static_cast<unsigned>(options.data() - videoRates.data());
+                for (unsigned i = start; i < videoRates.size(); ++i) {
+                    const auto label = bitrate_label(videoRates[i], rateResolution);
+                    AppendMenuW(rates, MF_STRING, rateLowest + i, label.c_str());
+                }
+                const auto selectedRate = std::ranges::find(videoRates, activeRate);
+                if (selectedRate != videoRates.end())
+                    CheckMenuRadioItem(rates, rateLowest + start, rateHighest,
+                                       rateLowest + static_cast<unsigned>(selectedRate - videoRates.begin()), MF_BYCOMMAND);
+                if (!AppendMenuW(menu, MF_POPUP | (pendingRate ? MF_GRAYED : 0),
+                                 reinterpret_cast<UINT_PTR>(rates), L"영상 비트레이트")) DestroyMenu(rates);
+            }
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (!androidHost)
+            AppendMenuW(menu, MF_STRING | (keyboardHook ? MF_CHECKED : 0),
+                        toggleRemoteShortcuts, L"시스템 단축키를 원격으로 보내기");
+        AppendMenuW(menu, MF_STRING | (fpsWindow ? MF_CHECKED : 0), toggleFps, L"프레임률 표시");
+        const auto soundUnavailable = playbackState.load() == AudioState::unavailable ||
+                                      hostAudioState.load() == AudioState::unavailable;
+        if (!androidHost)
+            AppendMenuW(menu, MF_STRING | (audioEnabled.load() ? MF_CHECKED : 0) |
+                        (audioSupported.load() && !soundUnavailable ? 0 : MF_GRAYED), toggleAudio,
+                        soundUnavailable ? L"원격 소리를 사용할 수 없음" : L"원격 소리 듣기");
+        RECT anchor{};
+        GetWindowRect(viewButton, &anchor);
+        const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD, anchor.left, anchor.bottom, window);
+        DestroyMenu(menu);
+        toolbarMenuOpen = false;
+        reveal_toolbar();
+        if (choice) SendMessageW(toolbar, WM_COMMAND, choice, 0);
+    }
+
+    void apply_view_command(UINT choice) {
+        if (choice >= rateLowest && choice <= rateHighest) {
+            if (!rateResolution.width || pendingRate || !videoReady.load()) return;
+            const auto selected = videoRates[choice - rateLowest];
+            if (!valid_video_rate(selected, lowerRatesAvailable)) return;
+            if (!save_rate(selected))
+                MessageBoxW(window, L"영상 비트레이트를 저장하지 못했습니다.", L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
+            if (selected == activeRate) return;
+            pendingRate = selected;
+            const char parameter = static_cast<char>(selected);
+            queue(Message::videoRate, {&parameter, 1});
+            return;
+        }
+        if (choice == toggleAudio) {
+            preferences.audio = !audioEnabled.load();
+            audioEnabled.store(preferences.audio);
+            changed.notify_one();
+            save_preferences();
+            return;
+        }
+        if (choice == toggleFps) {
+            toggle_fps();
+            preferences.fps = fpsWindow != nullptr;
+            save_preferences();
+            return;
+        }
+        if (choice == toggleRemoteShortcuts) {
+            queue(Message::release);
+            if (keyboardHook) uninstall_keyboard_hook();
+            else {
+                install_keyboard_hook(GetModuleHandleW(nullptr));
+                if (!keyboardHook) {
+                    MessageBoxW(window, L"시스템 단축키 전달을 켤 수 없습니다.", L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
+                    return;
+                }
+            }
+            preferences.shortcuts = keyboardHook != nullptr;
+            save_preferences();
+            return;
+        }
+        auto selected = mode;
+        switch (choice) {
+        case showCurrent: selected.view = View::current; break;
+        case showExtended: selected.view = View::extended; break;
+        case useHevc: selected.codec = Codec::hevc; break;
+        case useH264: selected.codec = Codec::h264; break;
+        default: return;
+        }
+        if (selected == mode) return;
+        if (selected.view == mode.view) {
+            if (requestedCodec || !videoReady.load()) return;
+            if (codecSwitchAvailable.load()) {
+                requestedCodec = selected.codec;
+                const char codec = static_cast<char>(selected.codec);
+                queue(Message::switchCodec, {&codec, 1});
+                return;
+            }
+        }
+        requestedMode = selected;
+        rememberConnectedMode = true;
+        worker.request_stop();
+    }
+
+    bool apply_window_layout() {
+        MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        RECT placement = monitor.rcMonitor;
+        if (!fullscreen) {
+            const auto work = monitor.rcWork;
+            const auto available = DisplaySize{static_cast<std::uint32_t>((work.right - work.left) * 3 / 4),
+                                               static_cast<std::uint32_t>((work.bottom - work.top) * 3 / 4)};
+            const auto target = fit_picture({mode.width, mode.height}, available);
+            const auto dpi = GetDpiForWindow(window);
+            RECT frame{0, 0, static_cast<LONG>(target.width), static_cast<LONG>(target.height)};
+            AdjustWindowRectExForDpi(&frame, windowedStyle, FALSE, WS_EX_APPWINDOW, dpi);
+            const auto width = frame.right - frame.left, height = frame.bottom - frame.top;
+            placement.left = work.left + (work.right - work.left - width) / 2;
+            placement.top = work.top + (work.bottom - work.top - height) / 2;
+            placement.right = placement.left + width;
+            placement.bottom = placement.top + height;
+        }
+        SetWindowLongPtrW(window, GWL_STYLE, (fullscreen ? fullscreenStyle : windowedStyle) |
+                          (IsWindowVisible(window) ? WS_VISIBLE : 0));
+        SetWindowPos(window, nullptr, placement.left, placement.top, placement.right - placement.left,
+                     placement.bottom - placement.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        update_toolbar();
+        return true;
+    }
+
+    void switch_fullscreen() {
+        fullscreen = !fullscreen;
+        if (!apply_window_layout()) {
+            fullscreen = !fullscreen;
+            return;
+        }
+        preferences.fullscreen = fullscreen;
+        save_preferences();
+    }
+
+    void preserve_window_ratio(WPARAM edge, RECT& proposed) const {
+        RECT frame{};
+        AdjustWindowRectExForDpi(&frame, windowedStyle, FALSE, WS_EX_APPWINDOW, GetDpiForWindow(window));
+        const auto borderWidth = frame.right - frame.left;
+        const auto borderHeight = frame.bottom - frame.top;
+        if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
+            const auto height = (std::max)(1L, proposed.bottom - proposed.top - borderHeight);
+            proposed.right = proposed.left + MulDiv(height, mode.width, mode.height) + borderWidth;
+        } else {
+            const auto width = (std::max)(1L, proposed.right - proposed.left - borderWidth);
+            const auto height = MulDiv(width, mode.height, mode.width) + borderHeight;
+            if (edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) proposed.top = proposed.bottom - height;
+            else proposed.bottom = proposed.top + height;
+        }
+    }
+
+    static LRESULT CALLBACK toolbar_proc(HWND overlay, UINT message, WPARAM w, LPARAM l) {
+        if (message == WM_NCCREATE) {
+            const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
+            SetWindowLongPtrW(overlay, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(overlay, GWLP_USERDATA));
+        if (!state) return DefWindowProcW(overlay, message, w, l);
+        if (overlay == state->fpsWindow) {
+            switch (message) {
+            case WM_NCHITTEST: return HTTRANSPARENT;
+            case WM_ERASEBKGND: return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT paint{};
+                const auto dc = BeginPaint(overlay, &paint);
+                RECT area{};
+                GetClientRect(overlay, &area);
+                ui::paint_toolbar(dc, area, state->appearance, {});
+                state->appearance.text(dc, area, state->fpsLabel.c_str(), ui::Type::body,
+                    state->appearance.colors().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                EndPaint(overlay, &paint);
+                return 0;
+            }
+            case WM_NCDESTROY: state->fpsWindow = nullptr; break;
+            }
+            return DefWindowProcW(overlay, message, w, l);
+        }
+        switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_SETCURSOR: {
+            POINT point{};
+            if (state->toolbarDrag || (state->revealAmount == positionScale && GetCursorPos(&point) &&
+                ScreenToClient(overlay, &point) && point.x >= 0 && point.x < ui::ToolbarLayout::grip_width(state->appearance))) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE:
+            if (state->toolbarDrag) {
+                POINT cursor{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                ClientToScreen(overlay, &cursor);
+                state->move_toolbar(cursor);
+            } else if (!state->timerPeriod || state->revealAmount < positionScale) {
+                state->reveal_toolbar();
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (state->revealAmount == positionScale && GET_X_LPARAM(l) >= 0 &&
+                GET_X_LPARAM(l) < ui::ToolbarLayout::grip_width(state->appearance)) {
+                RECT frame{};
+                GetWindowRect(overlay, &frame);
+                SetCapture(overlay);
+                if (GetCapture() == overlay)
+                    state->toolbarDrag = ToolbarDrag{{GET_X_LPARAM(l), GET_Y_LPARAM(l)}, {frame.left, frame.top}};
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (state->toolbarDrag) {
+                POINT cursor{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                ClientToScreen(overlay, &cursor);
+                state->move_toolbar(cursor);
+                state->finish_toolbar_drag(true);
+            }
+            return 0;
+        case WM_CAPTURECHANGED: case WM_CANCELMODE:
+            if (state->toolbarDrag) state->finish_toolbar_drag(false);
+            return 0;
+        case WM_TIMER:
+            if (w == toolbarTimer) { state->animate_toolbar(); return 0; }
+            break;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            const auto dc = BeginPaint(overlay, &paint);
+            RECT area{};
+            GetClientRect(overlay, &area);
+            const auto height = state->toolbar_size().cy;
+            const RECT body{0, area.bottom - height, area.right, area.bottom};
+            if (state->revealAmount == 0) {
+                const auto color = state->appearance.colors().muted;
+                const auto previous = SetDCBrushColor(dc, color);
+                FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                SetDCBrushColor(dc, previous);
+            } else {
+                ui::paint_toolbar(dc, body, state->appearance, {});
+                const RECT grip{0, body.top, ui::ToolbarLayout::grip_width(state->appearance), body.bottom};
+                ui::ToolbarLayout::paint_grip(dc, grip, state->appearance, state->appearance.colors().muted);
+            }
+            EndPaint(overlay, &paint);
+            return 0;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(w)) {
+            case showViews: state->show_view_menu(); return 0;
+            case toggleFullscreen: state->switch_fullscreen(); return 0;
+            case minimizeViewer: ShowWindow(state->window, SW_MINIMIZE); return 0;
+            case disconnect: PostMessageW(state->window, WM_CLOSE, 0, 0); return 0;
+            case showCurrent: case showExtended: case toggleRemoteShortcuts: case toggleFps:
+            case useHevc: case useH264: case toggleAudio:
+                state->apply_view_command(LOWORD(w));
+                return 0;
+            }
+            if (LOWORD(w) >= rateLowest && LOWORD(w) <= rateHighest) {
+                state->apply_view_command(LOWORD(w));
+                return 0;
+            }
+            break;
+        case WM_NCDESTROY: state->toolbar = nullptr; break;
+        }
+        return DefWindowProcW(overlay, message, w, l);
+    }
+
+    void create_toolbar(HINSTANCE instance) {
+        WNDCLASSW klass{};
+        klass.hInstance = instance;
+        klass.lpszClassName = toolbarClass;
+        klass.lpfnWndProc = toolbar_proc;
+        klass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        if (!RegisterClassW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            throw Error{L"원격 제어 툴바를 등록할 수 없습니다."};
+        toolbar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, toolbarClass, L"원격 화면 제어",
+                  WS_POPUP, 0, 0, 0, 0, window, nullptr, instance, this);
+        if (!toolbar) throw Error{L"원격 제어 툴바를 열 수 없습니다."};
+        const auto button = [&](int command, const wchar_t* label) {
+            const auto control = CreateWindowExW(0, L"Button", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0, 0, 0, 0, toolbar, reinterpret_cast<HMENU>(static_cast<INT_PTR>(command)), instance, nullptr);
+            if (!control) throw Error{L"원격 제어 버튼을 만들 수 없습니다."};
+            ui::add_tooltip(control, label);
+            return control;
+        };
+        viewButton = button(showViews, L"보는 화면과 시스템 단축키 설정");
+        fullscreenButton = button(toggleFullscreen, L"창으로 보기");
+        minimizeButton = button(minimizeViewer, L"최소화");
+        closeButton = button(disconnect, L"연결 끊기 (Ctrl+Shift+F12)");
+        update_toolbar();
+    }
+
+    void run(HWND target, Mode initialMode, std::stop_token stop) {
+        try {
+            auto channel = remote::connect(address, id, identity, initialMode, stop);
+            std::vector<char> payload;
+            const auto encodedMode = channel->receive_ready(initialMode);
+            const bool adjustableRate = channel->can_change_video_rate();
+            const bool lowerRates = channel->supports_4k_low_rates(encodedMode.width, encodedMode.height);
+            if (adjustableRate) {
+                unsigned saved{};
+                std::ifstream preference(rate_file({encodedMode.width, encodedMode.height}));
+                const auto wanted = (preference >> saved) && valid_video_rate(saved, lowerRates) ? saved : defaultVideoRate;
+                const char parameter = static_cast<char>(wanted);
+                channel->send(Message::videoRate, {&parameter, 1});
+                const auto response = channel->receive(payload);
+                if (response == Message::status) throw Error{wide({payload.data(), payload.size()})};
+                if (response != Message::videoRate || payload.size() != 1 || payload[0] != parameter)
+                    throw Error{L"상대 PC에서 초기 영상 비트레이트를 적용하지 못했습니다."};
+                PostMessageW(target, videoRateInitialized, MAKEWPARAM(encodedMode.width, encodedMode.height),
+                             MAKELPARAM(wanted, lowerRates));
+            }
+            const DisplaySize output{initialMode.width, initialMode.height};
+            DisplayPresenter player(target, output);
+            const auto makeDecoder = [&](Codec codec) {
+                return std::make_unique<VideoDecoder>(player.device(), encodedMode.width, encodedMode.height, codec);
+            };
+            auto activeCodec = initialMode.codec;
+            auto decoder = makeDecoder(activeCodec);
+            auto presenter = std::make_unique<FramePresenter>(player.device(), decoder->planes(), output);
+            AudioBuffer playback;
+            std::jthread audioWorker;
+            const bool streamAudio = !androidHost && channel->can_stream_audio();
+            audioSupported.store(streamAudio);
+            if (streamAudio) {
+                audioWorker = std::jthread([&](std::stop_token audioStop) {
+                    play_remote_audio(audioStop, playback, audioEnabled, playbackState, [&] { changed.notify_one(); });
+                });
+            }
+            codecSwitchAvailable.store(channel->can_switch_codec());
+            videoReady.store(true);
+            PostMessageW(target, videoInitialized, 0, 0);
+            std::jthread writer([&](std::stop_token token) {
+                try {
+                    const auto wantsAudio = [&] {
+                        return streamAudio && audioEnabled.load() && playbackState.load() == AudioState::ready;
+                    };
+                    bool requestedAudio{};
+                    while (!token.stop_requested()) {
+                        if (const auto wanted = wantsAudio(); wanted != requestedAudio) {
+                            const char value = wanted ? 1 : 0;
+                            channel->send(Message::audioControl, {&value, 1});
+                            requestedAudio = wanted;
+                        }
+                        Outgoing message{Message::keepAlive};
+                        {
+                            std::unique_lock hold(lock);
+                            changed.wait_for(hold, token, 2s, [&] {
+                                return !outgoing.empty() || wantsAudio() != requestedAudio;
+                            });
+                            if (token.stop_requested()) break;
+                            if (!outgoing.empty()) {
+                                message = outgoing.front();
+                                outgoing.pop_front();
+                            } else if (wantsAudio() != requestedAudio) continue;
+                        }
+                        channel->send(message.type, std::span(message.payload).first(message.size));
+                    }
+                } catch (...) { channel->stop(); }
+            });
+            struct StopWriter {
+                Channel& channel;
+                std::jthread& writer;
+                ~StopWriter() { writer.request_stop(); channel.stop(); }
+            } close{*channel, writer};
+            bool restoringCodec{};
+            while (!stop.stop_requested()) {
+                switch (channel->receive(payload)) {
+                case Message::frame:
+                    if (!restoringCodec && decoder->decode(std::as_bytes(std::span(payload))) &&
+                        !minimized.load(std::memory_order_relaxed) && player.show(*presenter))
+                        frames.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case Message::switchCodec: {
+                    if (!channel->can_switch_codec() || payload.size() != 1 ||
+                        (payload[0] != static_cast<char>(Codec::hevc) && payload[0] != static_cast<char>(Codec::h264)))
+                        throw Error{L"상대 PC가 올바르지 않은 코덱 응답을 보냈습니다."};
+                    const auto codec = static_cast<Codec>(payload[0]);
+                    if (restoringCodec) {
+                        if (codec != activeCodec) throw Error{L"이전 영상 코덱을 복구할 수 없습니다."};
+                        restoringCodec = false;
+                    }
+                    if (codec != activeCodec) {
+                        try {
+                            auto nextDecoder = makeDecoder(codec);
+                            auto nextPresenter = std::make_unique<FramePresenter>(player.device(), nextDecoder->planes(), output);
+                            presenter = std::move(nextPresenter);
+                            decoder = std::move(nextDecoder);
+                            activeCodec = codec;
+                        } catch (const std::exception&) {
+                            // The host sends an IDR when it switches back. Skip the other format until its acknowledgment.
+                            {
+                                std::lock_guard hold(lock);
+                                outgoing.push_front({Message::switchCodec, {static_cast<char>(activeCodec)}, 1});
+                            }
+                            restoringCodec = true;
+                            changed.notify_one();
+                            break;
+                        }
+                    }
+                    PostMessageW(target, codecChanged, static_cast<WPARAM>(activeCodec), 0);
+                    break;
+                }
+                case Message::keepAlive: break;
+                case Message::videoRate:
+                    if (!adjustableRate || payload.size() != 1 ||
+                        !valid_video_rate(static_cast<unsigned char>(payload[0]), lowerRates))
+                        throw Error{L"상대 PC가 올바르지 않은 영상 비트레이트를 보냈습니다."};
+                    PostMessageW(target, videoRateChanged, static_cast<unsigned char>(payload[0]), 0);
+                    break;
+                case Message::audioStatus:
+                    if (!streamAudio || payload.size() != 1 ||
+                        static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(AudioState::unavailable))
+                        throw Error{L"상대 PC가 올바르지 않은 오디오 상태를 보냈습니다."};
+                    hostAudioState.store(static_cast<AudioState>(payload[0]));
+                    break;
+                case Message::audioSamples:
+                    if (!streamAudio || payload.empty() || (payload.size() % audioFrameBytes))
+                        throw Error{L"상대 PC가 올바르지 않은 오디오 데이터를 보냈습니다."};
+                    if (audioEnabled.load() && playbackState.load() == AudioState::ready) playback.write(payload);
+                    break;
+                case Message::cursorShape:
+                    if (!channel->can_receive_cursor() || payload.size() != 1 ||
+                        static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(CursorShape::hidden))
+                        throw Error{L"상대 PC가 올바르지 않은 포인터 모양을 보냈습니다."};
+                    PostMessageW(target, cursorChanged, static_cast<unsigned char>(payload[0]), 0);
+                    break;
+                case Message::status: throw Error{wide({payload.data(), payload.size()})};
+                default: throw Error{L"상대 PC가 올바르지 않은 원격 화면 메시지를 보냈습니다."};
+                }
+            }
+        } catch (const Error& failure) {
+            if (!stop.stop_requested()) { std::lock_guard hold(lock); error = failure.message; }
+        } catch (const std::exception& failure) {
+            if (!stop.stop_requested()) { std::lock_guard hold(lock); error = wide(failure.what()); }
+        }
+        videoReady.store(false);
+        PostMessageW(target, finished, 0, 0);
+    }
+
+    void queue(Message type, std::span<const char> payload = {}) {
+        if (!worker.joinable() || worker.get_stop_token().stop_requested()) return;
+        std::lock_guard hold(lock);
+        Outgoing message{type, {}, payload.size()};
+        std::ranges::copy(payload, message.payload.begin());
+        if (type == Message::pointer && !outgoing.empty() && outgoing.back().type == Message::pointer)
+            outgoing.back() = message;
+        else if (outgoing.size() < 256)
+            outgoing.push_back(message);
+        else {
+            worker.request_stop();
+            return;
+        }
+        changed.notify_one();
+    }
+
+    void point(LPARAM value) {
+        RECT client{};
+        if (!GetClientRect(window, &client) || !client.right || !client.bottom) return;
+        const auto x = std::clamp(MulDiv(GET_X_LPARAM(value), mode.width, client.right), 0, static_cast<int>(mode.width) - 1);
+        const auto y = std::clamp(MulDiv(GET_Y_LPARAM(value), mode.height, client.bottom), 0, static_cast<int>(mode.height) - 1);
+        queue(Message::pointer, pointer_event(static_cast<std::uint16_t>(x), static_cast<std::uint16_t>(y)));
+    }
+
+    void release_pointer() {
+        for (unsigned button = 0; button < capturedButtons.size(); ++button) {
+            if (capturedButtons[button]) queue(Message::button, button_event(static_cast<MouseButton>(button), false));
+        }
+        capturedButtons.reset();
+    }
+
+    static LRESULT CALLBACK proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+        if (message == WM_NCCREATE) {
+            const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!state) return DefWindowProcW(window, message, w, l);
+        switch (message) {
+        case WM_SETCURSOR:
+            if (reinterpret_cast<HWND>(w) == window && LOWORD(l) == HTCLIENT) {
+                SetCursor(cursor_handle(state->cursorShape));
+                return TRUE;
+            }
+            break;
+        case cursorChanged: {
+            state->cursorShape = static_cast<CursorShape>(w);
+            POINT point{};
+            if (GetCapture() == window ||
+                (GetCursorPos(&point) && WindowFromPoint(point) == window && GetForegroundWindow() == window))
+                SetCursor(cursor_handle(state->cursorShape));
+            return 0;
+        }
+        case WM_SIZE:
+            state->minimized.store(w == SIZE_MINIMIZED, std::memory_order_relaxed);
+            [[fallthrough]];
+        case WM_MOVE: case WM_SHOWWINDOW:
+            state->layout_toolbar();
+            state->layout_fps();
+            break;
+        case WM_TIMER:
+            if (w == fpsTimer && state->fpsWindow) { state->sample_fps(); return 0; }
+            break;
+        case WM_SIZING:
+            if (!state->fullscreen) state->preserve_window_ratio(w, *reinterpret_cast<RECT*>(l));
+            return TRUE;
+        case WM_DPICHANGED:
+            if (!state->fullscreen) ui::apply_dpi_rect(window, *reinterpret_cast<const RECT*>(l));
+            state->update_toolbar();
+            return 0;
+        case WM_MOUSEMOVE: state->point(l); return 0;
+        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: {
+            const bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
+                              message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN;
+            MouseButton button = MouseButton::left;
+            if (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) button = MouseButton::right;
+            if (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP) button = MouseButton::middle;
+            if (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP)
+                button = GET_XBUTTON_WPARAM(w) == XBUTTON1 ? MouseButton::back : MouseButton::forward;
+            state->point(l);
+            state->queue(Message::button, button_event(button, down));
+            state->capturedButtons.set(static_cast<unsigned>(button), down);
+            if (down) SetCapture(window);
+            else if (state->capturedButtons.none() && GetCapture() == window)
+                ReleaseCapture();
+            return message == WM_XBUTTONDOWN || message == WM_XBUTTONUP ? TRUE : 0;
+        }
+        case WM_CAPTURECHANGED:
+            state->release_pointer();
+            return 0;
+        case WM_CANCELMODE:
+            state->release_pointer();
+            if (GetCapture() == window) ReleaseCapture();
+            return 0;
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+            POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ScreenToClient(window, &point);
+            state->point(MAKELPARAM(point.x, point.y));
+            state->queue(Message::wheel, wheel_event(GET_WHEEL_DELTA_WPARAM(w), message == WM_MOUSEHWHEEL));
+            return 0;
+        }
+        case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
+            if (GetMessageExtraInfo() == static_cast<LPARAM>(forwardedInput) ||
+                (state->keyboardHook && is_modifier(static_cast<DWORD>(w)))) return 0;
+            const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            if (down && w == VK_F12 && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            if (down && w == VK_F10 && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                state->show_view_menu();
+                return 0;
+            }
+            const auto scan = static_cast<unsigned char>((static_cast<ULONG_PTR>(l) >> 16) & 0xff);
+            if (const auto ime = korean_ime_scan(static_cast<DWORD>(w), scan, GetKeyboardLayout(0))) {
+                if (down && !(l & (1LL << 30))) state->queue(Message::key, key_event(ime, true, true));
+                return 0;
+            }
+            if (is_shift(static_cast<DWORD>(w))) state->queue(Message::key, shift_event(static_cast<DWORD>(w), scan, down));
+            else if (scan) state->queue(Message::key, key_event(scan, (l & (1 << 24)) != 0, down));
+            return 0;
+        }
+        case WM_KILLFOCUS:
+            state->shortcutModifiers = 0;
+            state->consumedShortcut = 0;
+            state->capturedButtons.reset();
+            state->queue(Message::release);
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(w) == showViews) { state->show_view_menu(); return 0; }
+            break;
+        case WM_DISPLAYCHANGE: {
+            MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
+            if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) &&
+                monitor.rcMonitor.right - monitor.rcMonitor.left == state->mode.width &&
+                monitor.rcMonitor.bottom - monitor.rcMonitor.top == state->mode.height) return 0;
+            state->worker.request_stop();
+            return 0;
+        }
+        case WM_CLOSE:
+            state->requestedMode.reset();
+            state->worker.request_stop();
+            return 0;
+        case videoInitialized:
+            if (state->rememberConnectedMode && !state->requestedMode &&
+                !state->worker.get_stop_token().stop_requested()) {
+                state->rememberConnectedMode = false;
+                if (state->preferences.view != state->mode.view || state->preferences.codec != state->mode.codec) {
+                    state->preferences.view = state->mode.view;
+                    state->preferences.codec = state->mode.codec;
+                    state->save_preferences();
+                }
+            }
+            return 0;
+        case videoRateInitialized:
+            state->rateResolution = {LOWORD(w), HIWORD(w)};
+            state->activeRate = LOWORD(l);
+            state->lowerRatesAvailable = HIWORD(l) != 0;
+            return 0;
+        case videoRateChanged: {
+            const auto requested = std::exchange(state->pendingRate, 0u);
+            state->activeRate = static_cast<unsigned>(w);
+            if (requested && requested != state->activeRate && !state->worker.get_stop_token().stop_requested())
+                MessageBoxW(window, L"인코더가 비트레이트 변경을 적용하지 못했습니다. 저장된 값은 다음 연결에서 다시 적용합니다.",
+                            L"FW3 Transfer 원격 제어", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        case codecChanged: {
+            const auto codec = static_cast<Codec>(w);
+            const auto requested = std::exchange(state->requestedCodec, std::nullopt);
+            state->mode.codec = codec;
+            state->update_toolbar();
+            if (requested && *requested == codec && state->preferences.codec != codec) {
+                state->preferences.codec = codec;
+                state->save_preferences();
+            }
+            if (requested && *requested != codec && !state->worker.get_stop_token().stop_requested())
+                MessageBoxW(window, L"선택한 코덱을 사용할 수 없어 기존 영상 설정을 유지합니다.",
+                            L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+        case finished: {
+            if (state->worker.joinable()) state->worker.join();
+            if (const auto selected = state->requestedMode) {
+                state->requestedMode.reset();
+                state->mode = *selected;
+                state->update_toolbar();
+                try { state->start(); return 0; }
+                catch (const std::exception& failure) { state->error = wide(failure.what()); }
+            }
+            std::wstring failure;
+            {
+                std::lock_guard hold(state->lock);
+                failure = state->error;
+            }
+            const auto owner = state->owner;
+            state->disconnectedWithError = !failure.empty();
+            DestroyWindow(window);
+            if (!failure.empty()) MessageBoxW(owner, failure.c_str(), L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
+            if (!owner) PostQuitMessage(state->disconnectedWithError ? 1 : 0);
+            return 0;
+        }
+        case WM_NCDESTROY:
+            state->uninstall_keyboard_hook();
+            if (state->toolbar) DestroyWindow(state->toolbar);
+            if (state->fpsWindow) DestroyWindow(state->fpsWindow);
+            state->window = nullptr;
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            break;
+        }
+        return DefWindowProcW(window, message, w, l);
+    }
+};
+
+Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string id, std::filesystem::path identity,
+               std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android)
+    : state_(std::make_unique<State>()) {
+    auto& state = *state_;
+    state.owner = owner;
+    state.name = std::move(name);
+    state.androidHost = android;
+    state.address = std::move(address);
+    state.id = std::move(id);
+    state.identity = std::move(identity);
+    state.theme = theme;
+    if (!valid_device_id(state.id)) throw Error{L"접속할 PC의 인증 키가 필요합니다."};
+    state.preferencesPath = state.identity / (L"remote-view-" + wide(state.id) + L".txt");
+    state.preferences = ViewerPreferences::load(state.preferencesPath);
+    state.fullscreen = state.preferences.fullscreen;
+    state.audioEnabled.store(state.preferences.audio);
+    state.rememberConnectedMode = owner != nullptr;
+    std::ifstream position(state.identity / L"remote-toolbar.txt");
+    POINT saved{};
+    if (position >> saved.x >> saved.y; position && saved.x >= 0 && saved.x <= positionScale &&
+        saved.y >= 0 && saved.y <= positionScale) state.toolbarPosition = saved;
+    BOOL animations = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+    state.animations = animations != FALSE;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const auto monitor = owner ? MonitorFromWindow(owner, MONITOR_DEFAULTTOPRIMARY)
+                               : MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    const auto size = active_display_size(monitor);
+    if (size.width > 3840 || size.height > 2160) throw Error{L"원격 제어는 최대 3840 × 2160 화면을 지원합니다."};
+    state.mode = {static_cast<std::uint16_t>(size.width), static_cast<std::uint16_t>(size.height),
+                  view.value_or(state.preferences.view), codec.value_or(state.preferences.codec)};
+    if (!state.mode.valid()) throw Error{L"이 모니터의 해상도를 원격 제어에서 지원하지 않습니다."};
+    MONITORINFO monitorInfo{sizeof(monitorInfo), {}, {}, 0};
+    if (!GetMonitorInfoW(monitor, &monitorInfo)) throw Error{L"원격 화면을 표시할 모니터를 확인할 수 없습니다."};
+    const auto instance = GetModuleHandleW(nullptr);
+    WNDCLASSW klass{};
+    klass.hInstance = instance;
+    klass.lpszClassName = viewerClass;
+    klass.lpfnWndProc = State::proc;
+    klass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    klass.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    if (!RegisterClassW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        throw Error{L"원격 제어 창을 등록할 수 없습니다."};
+    const auto caption = state.name + L" | FW3 Transfer (Ctrl+Shift+F12)";
+    const auto& rect = monitorInfo.rcMonitor;
+    const auto window = CreateWindowExW(WS_EX_APPWINDOW, viewerClass, caption.c_str(), fullscreenStyle,
+        rect.left, rect.top, state.mode.width, state.mode.height, nullptr, nullptr, instance, &state);
+    if (!window) throw Error{L"원격 제어 창을 열 수 없습니다."};
+    state.window = window;
+    ImmAssociateContextEx(window, nullptr, 0);
+    try {
+        if (!state.fullscreen && !state.apply_window_layout()) state.fullscreen = true;
+        state.create_toolbar(instance);
+        if (state.preferences.fps) state.toggle_fps();
+        if (state.preferences.shortcuts) state.install_keyboard_hook(instance);
+        state.start();
+    }
+    catch (...) { DestroyWindow(window); throw; }
+    ShowWindow(window, SW_SHOW);
+    state.layout_toolbar();
+    state.layout_fps();
+    SetForegroundWindow(window);
+}
+
+Viewer::~Viewer() {
+    state_->worker.request_stop();
+    if (state_->worker.joinable()) state_->worker.join();
+    if (state_->window) DestroyWindow(state_->window);
+}
+
+bool Viewer::open() const noexcept { return state_->window != nullptr; }
+bool Viewer::failed() const noexcept { return state_->disconnectedWithError; }
+void Viewer::activate() const {
+    if (!state_->window) return;
+    if (IsIconic(state_->window)) ShowWindow(state_->window, SW_RESTORE);
+    SetForegroundWindow(state_->window);
+}
+
+} // namespace fw3::transfer::remote

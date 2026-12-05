@@ -1,0 +1,29 @@
+#pragma once
+
+#include <windows.h>
+
+#include <array>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace fw3::transfer::remote {
+
+struct HostControl {
+    enum Event { stop, disconnect, active, changed, driverMissing, count };
+    std::wstring name;
+    std::array<std::shared_ptr<void>, count> events;
+
+    static HostControl create();
+    static HostControl open(std::wstring name);
+    [[nodiscard]] HANDLE operator[](Event event) const { return events[event].get(); }
+    [[nodiscard]] explicit operator bool() const;
+};
+
+inline constexpr std::wstring_view missingDriverNotice =
+    L"원격 접속을 시도하고 있습니다. 옵션에서 원격 제어 가상 모니터 드라이버를 설치하세요.";
+
+int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> allowed);
+
+} // namespace fw3::transfer::remote

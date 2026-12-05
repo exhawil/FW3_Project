@@ -1,0 +1,31 @@
+#pragma once
+#include "remote_channel.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+
+struct ID3D11Device;
+struct ID3D11Texture2D;
+
+namespace fw3::transfer::remote {
+
+class VideoDecoder {
+public:
+    VideoDecoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height, Codec codec = Codec::hevc);
+    ~VideoDecoder();
+    VideoDecoder(const VideoDecoder&) = delete;
+    VideoDecoder& operator=(const VideoDecoder&) = delete;
+
+    // The caller serializes rendering and decoding on the supplied D3D11 device.
+    [[nodiscard]] bool decode(std::span<const std::byte> accessUnit);
+    [[nodiscard]] std::array<ID3D11Texture2D*, 3> planes() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+} // namespace fw3::transfer::remote

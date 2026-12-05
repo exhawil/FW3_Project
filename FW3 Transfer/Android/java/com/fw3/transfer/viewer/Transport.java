@@ -1,0 +1,226 @@
+package com.fw3.transfer.viewer;
+
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.security.AlgorithmParameters;
+import java.security.KeyFactory;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
+import java.security.spec.ECPublicKeySpec;
+import java.util.Arrays;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+final class Transport {
+    private static final String ALIAS = "FW3 Viewer device";
+    private static final String HOST_TLS_ALIAS = "FW3 Android host TLS";
+    private static final byte[] PREFIX = {'E', 'C', 'S', '1', 32, 0, 0, 0};
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private final KeyStore.PrivateKeyEntry identity;
+    private volatile Socket connection;
+    private volatile boolean cancelled;
+    private InputStream input;
+    private OutputStream output;
+    private byte[] binding;
+
+    Transport(KeyStore.PrivateKeyEntry identity) { this.identity = identity; }
+
+    static KeyStore.PrivateKeyEntry identity() throws Exception {
+        return loadIdentity(ALIAS, KeyProperties.DIGEST_SHA256);
+    }
+
+    static KeyStore.PrivateKeyEntry hostTlsIdentity() throws Exception {
+        // TLS signs a digest supplied by the TLS provider. Device proofs use SHA-256 internally.
+        return loadIdentity(HOST_TLS_ALIAS, KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256,
+            KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512);
+    }
+
+    private static synchronized KeyStore.PrivateKeyEntry loadIdentity(String alias, String... digests) throws Exception {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (!store.containsAlias(alias)) {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            generator.initialize(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setDigests(digests).build());
+            generator.generateKeyPair();
+        }
+        return (KeyStore.PrivateKeyEntry) store.getEntry(alias, null);
+    }
+
+    static InetAddress lanAddress(String host) throws Exception {
+        if (!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))
+            throw new IllegalArgumentException("PC의 IPv4 주소를 입력하세요.");
+        InetAddress address = InetAddress.getByName(host);
+        if (!address.isSiteLocalAddress() && !address.isLinkLocalAddress())
+            throw new IllegalArgumentException("사내망의 IPv4 주소를 입력하세요.");
+        return address;
+    }
+
+    synchronized void replaceSocket(Socket socket) throws Exception {
+        if (cancelled) {
+            socket.close();
+            throw new java.io.IOException("연결을 닫았습니다.");
+        }
+        connection = socket;
+    }
+
+    void open(InetAddress address, int port) throws Exception {
+        Socket plain = new Socket();
+        replaceSocket(plain);
+        plain.connect(new InetSocketAddress(address, port), 5000);
+        plain.setTcpNoDelay(true);
+        plain.setSoTimeout(8000);
+        SSLContext context = SSLContext.getInstance("TLS");
+        // The desktop uses a temporary self-signed certificate. Native FW3 authentication
+        // verifies the pinned host key and the signature over this certificate's SHA-256.
+        context.init(null, new TrustManager[]{new X509TrustManager() {
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+            public void checkClientTrusted(X509Certificate[] chain, String type)
+                throws java.security.cert.CertificateException {
+                throw new java.security.cert.CertificateException("Unexpected client certificate");
+            }
+            public void checkServerTrusted(X509Certificate[] chain, String type)
+                throws java.security.cert.CertificateException {
+                if (chain == null || chain.length != 1)
+                    throw new java.security.cert.CertificateException("Expected FW3 host certificate");
+                chain[0].checkValidity();
+                try { chain[0].verify(chain[0].getPublicKey()); }
+                catch (Exception error) { throw new java.security.cert.CertificateException(error); }
+            }
+        }}, RANDOM);
+        SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(
+            plain, address.getHostAddress(), port, true);
+        replaceSocket(tls);
+        tls.setEnabledProtocols(new String[]{"TLSv1.2"});
+        tls.startHandshake();
+        binding = hash(tls.getSession().getPeerCertificates()[0].getEncoded());
+        input = tls.getInputStream();
+        output = tls.getOutputStream();
+    }
+
+    void close() {
+        Socket socket;
+        synchronized (this) {
+            cancelled = true;
+            socket = connection;
+            connection = null;
+        }
+        if (socket == null) return;
+        // Conscrypt may send a TLS close alert, which belongs on a worker thread.
+        new Thread(() -> {
+            try { socket.close(); }
+            catch (java.io.IOException ignored) {}
+        }, "FW3 socket close").start();
+    }
+
+    void sessionStarted() throws Exception { connection.setSoTimeout(20000); }
+    void useFileSocket(Socket socket) throws Exception {
+        replaceSocket(socket);
+        socket.setTcpNoDelay(true);
+        socket.setSoTimeout(8000);
+    }
+    void acceptHostSocket(SSLSocket socket) throws Exception {
+        replaceSocket(socket);
+        socket.setUseClientMode(false);
+        socket.setEnabledProtocols(new String[]{"TLSv1.2"});
+        socket.setSoTimeout(8000);
+        socket.setTcpNoDelay(true);
+        socket.startHandshake();
+        binding = hash(socket.getSession().getLocalCertificates()[0].getEncoded());
+        openFileStreams();
+    }
+    void openFileStreams() throws Exception {
+        input = connection.getInputStream();
+        output = connection.getOutputStream();
+    }
+    void fileTimeout(int milliseconds) throws Exception { connection.setSoTimeout(milliseconds); }
+    void finishFileWrite() throws Exception { connection.shutdownOutput(); }
+    int readFileCommand() throws Exception { return input.read(); }
+    void writeFileCommand(int command) throws Exception { output.write(command); }
+    void closeFileSocket() {
+        try { if (connection != null) connection.close(); }
+        catch (java.io.IOException ignored) {}
+    }
+    byte[] binding() { return binding; }
+    static byte[] nonce() { byte[] result = new byte[16]; RANDOM.nextBytes(result); return result; }
+    static byte[] hash(byte[] bytes) throws Exception { return MessageDigest.getInstance("SHA-256").digest(bytes); }
+    int read(byte[] data, int offset, int size) throws Exception { return input.read(data, offset, size); }
+    void write(byte[] data, int size) throws Exception { output.write(data, 0, size); }
+
+    static byte[] publicKey(KeyStore.PrivateKeyEntry identity) {
+        ECPublicKey key = (ECPublicKey) identity.getCertificate().getPublicKey();
+        byte[] result = Arrays.copyOf(PREFIX, 72);
+        fixed(key.getW().getAffineX().toByteArray(), result, 8);
+        fixed(key.getW().getAffineY().toByteArray(), result, 40);
+        return result;
+    }
+    byte[] publicKey() { return publicKey(identity); }
+
+    byte[] sign(byte[] transcript) throws Exception {
+        Signature signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(identity.getPrivateKey());
+        signer.update(transcript);
+        byte[] der = signer.sign();
+        if (der.length < 8 || der[0] != 0x30 || der[2] != 2) throw new java.security.SignatureException();
+        int rLength = der[3] & 0xff;
+        int s = 4 + rLength;
+        if (s + 2 >= der.length || der[s] != 2 || s + 2 + (der[s+1] & 0xff) != der.length)
+            throw new java.security.SignatureException();
+        byte[] result = new byte[64];
+        fixed(Arrays.copyOfRange(der, 4, s), result, 0);
+        fixed(Arrays.copyOfRange(der, s + 2, der.length), result, 32);
+        return result;
+    }
+
+    static boolean verify(byte[] key, byte[] transcript, byte[] raw) throws Exception {
+        if (key.length != 72 || raw.length != 64 || !Arrays.equals(PREFIX, Arrays.copyOf(key, 8))) return false;
+        AlgorithmParameters curve = AlgorithmParameters.getInstance("EC");
+        curve.init(new ECGenParameterSpec("secp256r1"));
+        ECPoint publicPoint = new ECPoint(integer(key, 8), integer(key, 40));
+        ECPublicKeySpec spec = new ECPublicKeySpec(publicPoint, curve.getParameterSpec(ECParameterSpec.class));
+        Signature verifier = Signature.getInstance("SHA256withECDSA");
+        verifier.initVerify(KeyFactory.getInstance("EC").generatePublic(spec));
+        verifier.update(transcript);
+        byte[] r = integer(raw, 0).toByteArray(), s = integer(raw, 32).toByteArray();
+        byte[] signature = new byte[r.length + s.length + 6];
+        signature[0] = 0x30;
+        signature[1] = (byte)(signature.length - 2);
+        signature[2] = signature[4 + r.length] = 2;
+        signature[3] = (byte)r.length;
+        signature[5 + r.length] = (byte)s.length;
+        System.arraycopy(r, 0, signature, 4, r.length);
+        System.arraycopy(s, 0, signature, 6 + r.length, s.length);
+        return verifier.verify(signature);
+    }
+
+    private static BigInteger integer(byte[] bytes, int offset) {
+        return new BigInteger(1, Arrays.copyOfRange(bytes, offset, offset + 32));
+    }
+    private static void fixed(byte[] input, byte[] output, int offset) {
+        int length = Math.min(32, input.length);
+        System.arraycopy(input, input.length - length, output, offset + 32 - length, length);
+    }
+    static String hex(byte[] bytes) {
+        StringBuilder value = new StringBuilder(bytes.length * 2);
+        for (byte item : bytes) value.append(Character.forDigit((item & 0xff) >> 4, 16))
+            .append(Character.forDigit(item & 15, 16));
+        return value.toString();
+    }
+}

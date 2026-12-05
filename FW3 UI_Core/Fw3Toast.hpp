@@ -16,6 +16,7 @@ struct CompletionNotice {
         struct Count {
             std::uint64_t total;
             std::wstring suffix;
+            std::wstring (*format)(std::uint64_t){};
         };
         std::wstring label;
         std::wstring value;

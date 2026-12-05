@@ -1,0 +1,198 @@
+#include "remote_capture.hpp"
+
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <roapi.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <chrono>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
+namespace fw3::transfer::remote {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using namespace winrt::Windows::Graphics::Capture;
+using winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
+using winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+using ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+void check(HRESULT result, const char* message) {
+    if (FAILED(result)) throw std::runtime_error(message);
+}
+
+struct Apartment {
+    HRESULT status;
+    Apartment() : status(initialize()) {
+        if (status != RPC_E_CHANGED_MODE) check(status, "Cannot initialize Windows graphics capture");
+    }
+    ~Apartment() { if (SUCCEEDED(status)) RoUninitialize(); }
+
+    static HRESULT initialize() {
+        // Keep the MTA available between captures on the host listener thread.
+        struct MtaUsage {
+            CO_MTA_USAGE_COOKIE cookie{};
+            MtaUsage() { check(CoIncrementMTAUsage(&cookie), "Cannot keep the graphics capture runtime available"); }
+            ~MtaUsage() { CoDecrementMTAUsage(cookie); }
+        };
+        static const MtaUsage usage;
+        return RoInitialize(RO_INIT_MULTITHREADED);
+    }
+};
+
+struct FrameSignal {
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::atomic<bool> closed{};
+    FrameSignal() {
+        if (!event) throw std::runtime_error("Cannot allocate screen capture event");
+    }
+    ~FrameSignal() { CloseHandle(event); }
+};
+
+} // namespace
+
+FrameBounds fit_picture(DisplaySize source, DisplaySize target) {
+    if (!source.width || !source.height || !target.width || !target.height)
+        throw std::invalid_argument("Cannot fit an empty remote display");
+    const auto byWidth = static_cast<std::uint64_t>(target.width) * source.height;
+    const auto byHeight = static_cast<std::uint64_t>(target.height) * source.width;
+    if (byWidth <= byHeight) {
+        const auto height = (std::max)(1u, static_cast<std::uint32_t>(byWidth / source.width));
+        return {0, (target.height - height) / 2, target.width, height};
+    }
+    const auto width = (std::max)(1u, static_cast<std::uint32_t>(byHeight / source.height));
+    return {(target.width - width) / 2, 0, width, target.height};
+}
+
+DisplaySize active_display_size(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!GetMonitorInfoW(monitor, &info) || !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+        throw std::runtime_error("Cannot read the display's active pixel dimensions");
+    return {mode.dmPelsWidth, mode.dmPelsHeight};
+}
+
+struct DesktopCapture::State {
+    Apartment apartment;
+    ComPtr<ID3D11Device> device;
+    GraphicsCaptureItem item{nullptr};
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession capture{nullptr};
+    GraphicsCaptureItem::Closed_revoker closed;
+    Direct3D11CaptureFramePool::FrameArrived_revoker arrived;
+    std::shared_ptr<FrameSignal> signal = std::make_shared<FrameSignal>();
+    DisplaySize size;
+    winrt::Windows::Foundation::TimeSpan interval{}, nextFrame{};
+
+    ~State() {
+        try {
+            arrived.revoke();
+            closed.revoke();
+            if (capture) capture.Close();
+            if (pool) pool.Close();
+        } catch (...) {}
+    }
+};
+
+void create_video_device(ID3D11Device** device) {
+    ComPtr<IDXGIFactory1> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Cannot enumerate DXGI display adapters");
+    for (UINT index = 0;; ++index) {
+        ComPtr<IDXGIAdapter1> adapter;
+        const auto status = factory->EnumAdapters1(index, &adapter);
+        if (status == DXGI_ERROR_NOT_FOUND) break;
+        check(status, "Cannot enumerate DXGI display adapter");
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10de &&
+            SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, device, nullptr, nullptr)))
+            return;
+    }
+    throw std::runtime_error("No NVIDIA GPU is available for remote video");
+}
+
+DesktopCapture::DesktopCapture(HMONITOR monitor, unsigned maxFramesPerSecond) try : state_(std::make_unique<State>()) {
+    auto& state = *state_;
+    if (maxFramesPerSecond)
+        state.interval = std::chrono::duration_cast<decltype(state.interval)>(std::chrono::seconds(1)) / maxFramesPerSecond;
+    state.size = active_display_size(monitor);
+    create_video_device(state.device.GetAddressOf());
+    if (!GraphicsCaptureSession::IsSupported()) throw std::runtime_error("Windows screen capture is unavailable");
+    const auto interop = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+    winrt::check_hresult(interop->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
+                                                   winrt::put_abi(state.item)));
+    const auto size = state.item.Size();
+    if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height))
+        throw std::runtime_error("Windows capture size does not match the active display");
+    ComPtr<IDXGIDevice> dxgi;
+    check(state.device.As(&dxgi), "Cannot obtain the capture GPU interface");
+    winrt::com_ptr<::IInspectable> directX;
+    winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), directX.put()));
+    state.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(directX.as<IDirect3DDevice>(),
+                     DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+    state.capture = state.pool.CreateCaptureSession(state.item);
+    state.closed = state.item.Closed(winrt::auto_revoke, [signal = state.signal](auto&&, auto&&) {
+        signal->closed.store(true);
+        SetEvent(signal->event);
+    });
+    state.arrived = state.pool.FrameArrived(winrt::auto_revoke, [signal = state.signal](auto&&, auto&&) {
+        SetEvent(signal->event);
+    });
+    // The viewer already renders its own pointer with local latency.
+    try { state.capture.IsCursorCaptureEnabled(false); } catch (const winrt::hresult_no_interface&) {}
+    if (maxFramesPerSecond) {
+        // Capture timestamps already pace the encoder. Avoid applying a second 60 Hz gate in Windows.
+        try { state.capture.MinUpdateInterval(std::chrono::milliseconds(4)); }
+        catch (const winrt::hresult_error&) {}
+    }
+    state.capture.StartCapture();
+} catch (const winrt::hresult_error& error) {
+    throw std::system_error(error.code().value, std::system_category(), "Cannot start Windows graphics capture");
+}
+
+DesktopCapture::~DesktopCapture() = default;
+
+ID3D11Device& DesktopCapture::device() const { return *state_->device.Get(); }
+DisplaySize DesktopCapture::size() const { return state_->size; }
+
+bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const std::function<void(ID3D11Texture2D&)>& consume) try {
+    auto& state = *state_;
+    const auto ready = WaitForSingleObject(state.signal->event, timeoutMs);
+    if (state.signal->closed) throw std::runtime_error("The controlled display was disconnected");
+    if (ready == WAIT_TIMEOUT) return false;
+    if (ready != WAIT_OBJECT_0) throw std::runtime_error("Cannot wait for the controlled display");
+    auto frame = state.pool.TryGetNextFrame();
+    if (!frame) return false;
+    if (auto newer = state.pool.TryGetNextFrame()) frame = std::move(newer);
+    if (state.interval.count()) {
+        const auto timestamp = frame.SystemRelativeTime();
+        // Match capture timestamps to the stream cadence. A small tolerance prevents a
+        // 59.94 Hz source or capture jitter from dropping every other 60 Hz frame.
+        constexpr auto tolerance = std::chrono::microseconds(750);
+        if (timestamp + tolerance < state.nextFrame) return false;
+        if (timestamp > state.nextFrame + state.interval) state.nextFrame = timestamp;
+        state.nextFrame += state.interval;
+    }
+    const auto size = frame.ContentSize();
+    if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height))
+        throw std::runtime_error("The controlled display resolution changed");
+    winrt::com_ptr<ID3D11Texture2D> texture;
+    winrt::check_hresult(frame.Surface().as<IDirect3DDxgiInterfaceAccess>()->GetInterface(
+        __uuidof(ID3D11Texture2D), texture.put_void()));
+    consume(*texture.get());
+    return true;
+} catch (const winrt::hresult_error& error) {
+    throw std::runtime_error("Cannot read the controlled display (" + std::to_string(error.code().value) + ")");
+}
+
+} // namespace fw3::transfer::remote

@@ -1554,7 +1554,8 @@ std::string moved_imap_source(const std::vector<ImapResponse>& responses,std::st
     return {};
 }
 
-void change_server(Store& store,const Row& row,std::string_view operation,bool value,ImapActionSession& session) {
+void change_server(Store& store,const Row& row,std::string_view operation,bool value,ImapActionSession& session,
+                   std::string_view destination = {}) {
     const auto& account = *session.settings;
     if (account.protocol != ReceiveProtocol::imap || !std::string_view(row.folder).starts_with(row.account+'/'))
         throw std::runtime_error("현재 계정 설정으로는 이 메일의 서버 상태를 변경할 수 없습니다.");
@@ -1571,14 +1572,15 @@ void change_server(Store& store,const Row& row,std::string_view operation,bool v
         imap.command("UID STORE " + uid + (set ? " +FLAGS.SILENT (" : " -FLAGS.SILENT (") +
                      (operation == "flag" ? "\\Flagged)" : "\\Seen)"));
         if (operation == "flag") store.flag(row.id,value); else store.mark(row.id,value);
-    } else if (operation == "archive" || operation == "trash" || operation == "restore-inbox") {
+    } else if (operation == "archive" || operation == "trash" || operation == "restore-inbox" || operation == "move") {
         if (operation == "restore-inbox" && folder.flags.find("\\trash") == folder.flags.npos)
             throw std::runtime_error("서버의 휴지통에서 복원할 메일을 선택하세요.");
         const auto flag = operation == "archive" ? "\\archive" : "\\trash";
         const auto target = std::ranges::find_if(folders,[&](const Folder& f) {
+            if (operation == "move") return destination == account.address + '/' + f.name;
             return operation == "restore-inbox" ? lower(f.wire) == "inbox" : f.flags.find(flag) != f.flags.npos;
         });
-        if (target == folders.end()) throw std::runtime_error("서버가 보관함 또는 휴지통을 제공하지 않습니다.");
+        if (target == folders.end()) throw std::runtime_error("메일 서버에 대상 폴더가 없습니다.");
         if (target->wire == folder.wire) return;
         const auto replies = imap.command("UID MOVE " + uid + ' ' + imap_quote(target->wire),false,true);
         const auto source = moved_imap_source(replies,uid,account,*target);
@@ -1691,8 +1693,9 @@ void watch_gmail_inbox(const fs::path& database,std::string_view requested,std::
 }
 
 namespace {
-void change_remote(Store& store,const Row& row,std::string_view operation,bool value,ImapActionSession& session) {
-    if (session.settings) { change_server(store,row,operation,value,session); return; }
+void change_remote(Store& store,const Row& row,std::string_view operation,bool value,ImapActionSession& session,
+                   std::string_view target = {}) {
+    if (session.settings) { change_server(store,row,operation,value,session,target); return; }
     if (row.remoteId.empty() || row.remoteId.find_first_not_of("0123456789") != row.remoteId.npos)
         throw std::runtime_error("Invalid Gmail message ID");
     auto& imap = session.open();
@@ -1714,12 +1717,14 @@ void change_remote(Store& store,const Row& row,std::string_view operation,bool v
         imap.command("UID STORE " + uid + (set ? " +FLAGS.SILENT (" : " -FLAGS.SILENT (") +
                      (operation == "flag" ? "\\Flagged)" : "\\Seen)"));
         if (operation == "flag") store.flag(row.id,value); else store.mark(row.id,value);
-    } else if (operation == "archive" || operation == "trash" || operation == "restore-inbox") {
+    } else if (operation == "archive" || operation == "trash" || operation == "restore-inbox" || operation == "move") {
         const auto destination = std::ranges::find_if(folders, [&](const Folder& f) {
+            if (operation == "move") return target == row.account + '/' + f.name;
             if (operation == "restore-inbox") return lower(f.wire) == "inbox";
             return f.flags.find(operation == "trash" ? "\\trash" : "\\all") != f.flags.npos;
         });
         if (destination == folders.end()) throw std::runtime_error("Gmail destination folder is unavailable");
+        if (origin == destination) return;
         if (operation == "archive")
             imap.command("UID STORE " + uid + " -X-GM-LABELS.SILENT (\\Inbox)");
         else imap.command("UID MOVE " + uid + ' ' + imap_quote(destination->wire));
@@ -1757,10 +1762,16 @@ MailBatchResult change_mail_batch(Store& store,std::span<const Id> ids,MailChang
         if (folder == trash) throw std::invalid_argument("Use restore to move messages out of Trash");
         if (folder == destination) return {};
     }
+    const bool movingRemote = change == MailChange::moveRemote;
+    if (movingRemote && (wholeMailbox || folder == destination || folder.find('/') == folder.npos ||
+        destination.find('/') == destination.npos ||
+        folder.substr(0,folder.find('/')) != destination.substr(0,destination.find('/'))))
+        throw std::invalid_argument("같은 서버 계정의 대상 폴더를 선택하세요.");
     const bool marking = change == MailChange::read || change == MailChange::unread;
     const bool unread = change == MailChange::unread;
     const bool restoreInbox = change == MailChange::restoreInbox;
-    const auto operation = marking ? "unread" : restoreInbox ? "restore-inbox" : change == MailChange::archive ? "archive" : "trash";
+    const auto operation = movingRemote ? "move" : marking ? "unread" : restoreInbox ? "restore-inbox" :
+        change == MailChange::archive ? "archive" : "trash";
     const auto target = change == MailChange::archive ? archive : trash;
     const auto skip = [&](const Row& row) {
         return marking ? row.unread == unread : !restoreInbox && (row.folder == target || row.folder == trash);
@@ -1785,6 +1796,7 @@ MailBatchResult change_mail_batch(Store& store,std::span<const Id> ids,MailChang
                 continue;
             }
             const auto row = store.row(id,folder,wholeMailbox);
+            if (movingRemote && row.local_mail_state()) throw std::runtime_error("IMAP 메일만 서버 폴더로 이동할 수 있습니다.");
             if (skip(row)) continue;
             if (!row.local_mail_state()) remote.push_back({id,row.folder,row.account});
             else {
@@ -1816,7 +1828,7 @@ MailBatchResult change_mail_batch(Store& store,std::span<const Id> ids,MailChang
             const auto row = store.row(id,origin);
             if (row.account != account) throw std::runtime_error("서버 메일의 계정이 변경되었습니다.");
             if (!skip(row)) {
-                change_remote(store,row,operation,unread,*session);
+                change_remote(store,row,operation,unread,*session,destination);
                 ++result.changed;
             }
         } catch (const std::exception& error) {

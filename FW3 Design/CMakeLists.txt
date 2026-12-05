@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.20)
+project(FW3Design LANGUAGES CXX RC)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>
+    $<$<COMPILE_LANGUAGE:CXX>:/permissive-> $<$<COMPILE_LANGUAGE:CXX>:/Gy> $<$<COMPILE_LANGUAGE:CXX>:/Gw>)
+
+set(core "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core")
+add_library(fw3_ui STATIC "${core}/Fw3Ui.cpp" "${core}/Fw3Save.cpp" "${core}/Fw3ColorPicker.cpp")
+target_include_directories(fw3_ui PUBLIC "${core}")
+target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 shlwapi uxtheme dwmapi)
+
+add_library(design_model STATIC design.cpp merge.cpp)
+target_link_libraries(design_model PUBLIC windowsapp ole32 d2d1 delayimp)
+target_link_options(design_model INTERFACE /DELAYLOAD:d2d1.dll)
+
+add_executable(FW3DesignApp WIN32 window.cpp canvas.cpp design.rc)
+set_target_properties(FW3DesignApp PROPERTIES OUTPUT_NAME FW3Design)
+target_link_libraries(FW3DesignApp PRIVATE design_model fw3_ui gdiplus)
+add_executable(FW3DesignCli cli.cpp design.rc)
+set_target_properties(FW3DesignCli PROPERTIES OUTPUT_NAME fw3design-cli)
+target_link_libraries(FW3DesignCli PRIVATE design_model)
+
+foreach(target FW3DesignApp FW3DesignCli)
+    target_link_options(${target} PRIVATE /OPT:REF /OPT:ICF /MANIFEST:EMBED
+        "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/design.manifest")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/design.manifest")
+endforeach()
+
+find_program(FW3_WIX NAMES wix HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 Compress/build/wix-tools")
+add_custom_target(DesignRelease
+    COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>" "-DWIX=${FW3_WIX}"
+        "-DBIN=$<TARGET_FILE_DIR:FW3DesignApp>" "-DSTAGING=${CMAKE_CURRENT_BINARY_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/package.cmake"
+    DEPENDS FW3DesignApp FW3DesignCli VERBATIM)

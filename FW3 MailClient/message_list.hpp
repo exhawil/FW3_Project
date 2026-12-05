@@ -40,7 +40,8 @@ struct MessageRange {
     friend bool operator==(MessageRange,MessageRange) = default;
 };
 
-enum class MessageListAction : UINT { selection = 1, open, trash, contextMenu, flag, markRead, markUnread, previewClick };
+enum class MessageListAction : UINT { selection = 1, open, trash, contextMenu, flag, markRead, markUnread, previewClick,
+    dragStart, dragMove, dragDrop, dragCancel };
 inline constexpr UINT messageListAction = WM_APP + 154;
 
 class MessageList final {
@@ -92,6 +93,8 @@ private:
     void announce_selection(bool selectionChanged = true);
     void invalidate_row(Hit item) const;
     void action(MessageListAction action);
+    void cancel_drag();
+    void send_drag_point(MessageListAction action,POINT point);
     void keyboard(WPARAM key);
     [[nodiscard]] bool collapsed(const Section& item) const;
     [[nodiscard]] Hit hit(std::int64_t y) const;
@@ -110,6 +113,8 @@ private:
     std::unordered_set<std::string> collapsed_;
     Hit focus_, hover_;
     Hit pressed_;
+    std::optional<POINT> dragOrigin_;
+    bool dragging_{}, deferSelection_{};
     std::optional<std::uint64_t> pressedPreviewVersion_;
     fw3::ui::ToolIcon pressedAction_{fw3::ui::ToolIcon::none};
     fw3::ui::ToolIcon hoverAction_{fw3::ui::ToolIcon::none};

@@ -72,7 +72,8 @@ enum class ToolIcon {
     mailReply, mailForward, add, mailSend, mailInbox, mailDraft, mailRead, mailUnread, mailFlag, mailAccount, database, clock, addressBook,
     textAlignLeft, textAlignCenter, textAlignRight, horizontalRule, unicodeSymbol, bulletList, numberedList, hyperlink,
     indentDecrease, indentIncrease, lineSpacing, chevronDown, mailReplyAll, textSuperscript, textSubscript,
-    forwardFive, backFive, shield, network
+    forwardFive, backFive, shield, network, minimize,
+    shapeLine, shapeTriangle, shapeSquare, shapeCircle
 };
 enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell };
 enum class Status { normal, positive, error };
@@ -136,6 +137,9 @@ void frame(HDC dc, RECT area, COLORREF color, int thickness) noexcept;
 // The caller owns the returned icon.
 [[nodiscard]] HICON copy_grayscale_icon(HICON icon) noexcept;
 void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
+                       bool selected, bool focused, bool dropTarget) noexcept;
+enum class DeviceKind { computer, phone };
+void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
                        bool selected, bool focused, bool dropTarget) noexcept;
 void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept;
 void place(HWND control, RECT area) noexcept;
@@ -252,6 +256,8 @@ public:
     void attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile, DWORD defaultPosition = 1000) noexcept;
     // Width in pixels used by the handle, padding and gaps of a group with visible items.
     [[nodiscard]] static int group_overhead(const Context& ui, int visibleItems) noexcept;
+    [[nodiscard]] static int grip_width(const Context& ui) noexcept;
+    static void paint_grip(HDC dc, RECT area, const Context& ui, COLORREF color) noexcept;
     // Button widths are in DIPs. A nonzero groupsPerRow fixes row breaks and fits each row to its available width.
     void place(RECT area, std::initializer_list<Group> groups, LONG rowLeft = 0,
                LONG rowRight = 0, bool bottomDocked = false, unsigned groupsPerRow = 0) noexcept;

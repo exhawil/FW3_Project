@@ -29,6 +29,7 @@ struct Peer {
     std::string session;
     bool online{true};
     std::string deviceId;
+    bool android{};
 };
 
 class AdvertisedName {
@@ -121,6 +122,7 @@ struct Error {
 fs::path data_folder();
 std::string utf8(std::wstring_view value);
 std::wstring wide(std::string_view value);
+void write_durable_setting(const fs::path& path, std::string_view contents);
 inline constexpr size_t maximumPcName = 48;
 std::wstring default_pc_name();
 std::wstring read_pc_name(const fs::path& folder);

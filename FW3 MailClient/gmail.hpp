@@ -67,7 +67,7 @@ void watch_gmail_inbox(const fs::path& database,std::string_view account,std::st
                       const GmailInboxNotice& notice,const MailSyncProgress& progress = {});
 void change_mail(Store& store, Id id, std::string_view operation, bool value, std::stop_token stop = {},
                  std::string_view folder = {});
-enum class MailChange { read, unread, archive, trash, restore, move, restoreInbox };
+enum class MailChange { read, unread, archive, trash, restore, move, restoreInbox, moveRemote };
 struct MailBatchResult {
     size_t changed{};
     bool cancelled{};

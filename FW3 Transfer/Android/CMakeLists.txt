@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.21)
+project(FW3AndroidViewer LANGUAGES CXX)
+add_library(fw3viewer SHARED viewer.cpp file_transfer.cpp remote_host.cpp)
+target_compile_features(fw3viewer PRIVATE cxx_std_20)
+target_compile_options(fw3viewer PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(fw3viewer PRIVATE android mediandk log)

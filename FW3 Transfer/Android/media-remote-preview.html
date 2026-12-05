@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c161a">
+<title>FW3 Transfer · 멀티미디어 리모컨</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font: 15px/1.45 "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+    color: #effaf6;
+    background: #0c161a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main {
+    max-width: 664px;
+    min-height: 100svh;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: max(22px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right))
+      max(22px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  }
+  button {
+    min-width: 48px;
+    min-height: 48px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid #2c494d;
+    padding: 0;
+    color: #c5f7df;
+    background: #172b30;
+    cursor: pointer;
+    font: inherit;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button:focus-visible { outline: 2px solid #a7f0d5; outline-offset: 3px; }
+  button:active:not(:disabled) { filter: brightness(1.24); transform: scale(.96); }
+  button:disabled { opacity: .45; cursor: default; }
+  svg { display: block; width: 24px; height: 24px; fill: currentColor; }
+  .symbols { position: absolute; width: 0; height: 0; }
+  .header { display: flex; align-items: center; gap: 12px; }
+  .identity { min-width: 0; flex: 1; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 27px; line-height: 1.2; font-weight: 720; }
+  .connection {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 7px;
+    font-size: 13px;
+    color: #aecac3;
+  }
+  .connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #6bd6c3; }
+  .disconnected::before { background: #7e9894; }
+  .close { border-radius: 16px; }
+  .layout { display: grid; gap: 12px; margin-top: 18px; }
+  .card {
+    min-width: 0;
+    border-radius: 25px;
+    border: 1px solid #274448;
+    background: #122126;
+    padding: 14px 16px 17px;
+  }
+  .playback {
+    background: radial-gradient(ellipse at 50% 55%, #1b4847 0, #152e33 54%, #122126 100%);
+  }
+  .card-heading { display: flex; align-items: center; justify-content: space-between; min-height: 48px; }
+  h2 { font-size: 15px; font-weight: 650; color: #d2ece5; }
+  .stop { border-radius: 14px; padding: 0 10px; color: #c2dcd6; font-size: 12px; }
+  .stop svg { width: 17px; height: 17px; }
+  .transport { display: flex; align-items: center; justify-content: center; gap: clamp(9px, 3vw, 16px); padding: 14px 0 6px; }
+  .track { width: 58px; height: 58px; border-radius: 50%; background: #183238; }
+  .primary {
+    width: 100px;
+    height: 100px;
+    border-radius: 50%;
+    background: linear-gradient(145deg, #cef9e5, #76dcc8);
+    border-color: #c5f7df;
+    color: #143744;
+    box-shadow: 0 0 22px #6bd6c333;
+  }
+  .primary svg { width: 39px; height: 39px; }
+  .volume { display: flex; flex-direction: column; align-items: stretch; }
+  .jog {
+    position: relative;
+    align-self: center;
+    width: 126px;
+    height: 170px;
+    margin-top: 6px;
+    border-radius: 25px;
+    touch-action: none;
+    user-select: none;
+    cursor: ns-resize;
+  }
+  .jog::before {
+    content: ""; position: absolute; inset: 46px auto 46px calc(50% - 2px);
+    width: 4px; border-radius: 4px; background: #304f53;
+  }
+  .jog svg { position: absolute; left: calc(50% - 12px); width: 24px; height: 24px; }
+  .jog svg:first-child { top: 15px; }
+  .jog svg:last-child { bottom: 15px; }
+  .grip {
+    display: grid; place-content: center; gap: 3px;
+    position: absolute; top: 50%; left: 50%;
+    width: 48px; height: 48px; border-radius: 50%;
+    background: #82dac8;
+    transform: translate(-50%, calc(-50% + var(--travel, 0px)));
+  }
+  .grip i { display: block; width: 16px; height: 2px; border-radius: 2px; background: #32746c; }
+  .jog:active:not(:disabled) { transform: none; }
+  .jog:active:not(:disabled) .grip { background: #c5f7df; }
+  .mute { align-self: center; width: 112px; margin-top: 12px; border-radius: 14px; color: #b8ded5; font-size: 12px; }
+  .mute svg { width: 18px; height: 18px; }
+  .sr-only { position: absolute; height: 1px; width: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  @media (orientation: landscape) and (min-width: 560px) {
+    .layout { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: stretch; }
+    .jog { height: 144px; }
+  }
+  @media (min-width: 600px) and (min-height: 590px) {
+    main {
+      max-width: none; justify-content: flex-start;
+      padding-inline: max(28px, env(safe-area-inset-left), env(safe-area-inset-right));
+    }
+    .layout { flex: 1; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: stretch; }
+    .card { min-height: 380px; display: flex; flex-direction: column; }
+    .transport { flex: 1; gap: 13px; padding: 25px 0 12px; }
+    .track { width: 66px; height: 66px; }
+    .track svg { width: 30px; height: 30px; }
+    .primary { width: 112px; height: 112px; }
+    .primary svg { width: 50px; height: 50px; }
+    .jog { flex: 1; height: auto; min-height: 160px; }
+  }
+  @media (min-width: 660px) and (min-height: 590px) {
+    .transport { gap: 17px; }
+    .track { width: 72px; height: 72px; }
+    .primary { width: 128px; height: 128px; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button { transition: transform 100ms ease, filter 100ms ease; }
+  }
+</style>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6.7 5.3 5.3 5.3 5.3-5.3 1.4 1.4-5.3 5.3 5.3 5.3-1.4 1.4-5.3-5.3-5.3 5.3-1.4-1.4 5.3-5.3-5.3-5.3z"/></symbol>
+  <symbol id="previous" viewBox="0 0 24 24"><path d="M5 5h2v14H5zm14 0v14L8 12z"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="M4 5v14l9-7zm11 0h2v14h-2zm4 0h2v14h-2z"/></symbol>
+  <symbol id="next" viewBox="0 0 24 24"><path d="M5 5v14l11-7zm12 0h2v14h-2z"/></symbol>
+  <symbol id="stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+  <symbol id="minus" viewBox="0 0 24 24"><path d="M5 11h14v2H5z"/></symbol>
+  <symbol id="mute" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13-1 3 3 3-3 1 1-3 3 3 3-1 1-3-3-3 3-1-1 3-3-3-3z"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></symbol>
+</svg>
+<main>
+  <header class="header">
+    <div class="identity">
+      <h1>멀티미디어</h1>
+      <p class="connection" id="connection">진수 업무용 노트북 · 연결됨</p>
+    </div>
+    <button class="close" id="close-demo" aria-label="연결 끊기"><svg aria-hidden="true"><use href="#close"/></svg></button>
+  </header>
+  <div class="layout">
+    <section class="card playback" aria-labelledby="playback">
+      <div class="card-heading">
+        <h2 id="playback">재생</h2>
+        <button class="stop" data-key aria-label="정지"><svg aria-hidden="true"><use href="#stop"/></svg>정지</button>
+      </div>
+      <div class="transport">
+        <button class="track" data-key aria-label="이전 트랙"><svg aria-hidden="true"><use href="#previous"/></svg></button>
+        <button class="primary" data-key aria-label="재생 또는 일시정지"><svg aria-hidden="true"><use href="#play"/></svg></button>
+        <button class="track" data-key aria-label="다음 트랙"><svg aria-hidden="true"><use href="#next"/></svg></button>
+      </div>
+    </section>
+    <section class="card volume" aria-labelledby="volume">
+      <div class="card-heading"><h2 id="volume">PC 볼륨</h2></div>
+      <button class="jog" id="jog" data-key aria-label="볼륨 조그. 위쪽과 아래쪽 화살표로 조절">
+        <svg aria-hidden="true"><use href="#plus"/></svg>
+        <span class="grip" aria-hidden="true"><i></i><i></i><i></i></span>
+        <svg aria-hidden="true"><use href="#minus"/></svg>
+      </button>
+      <button class="mute" data-key aria-label="음소거"><svg aria-hidden="true"><use href="#mute"/></svg>음소거</button>
+    </section>
+  </div>
+  <p class="sr-only" id="feedback" aria-live="polite"></p>
+</main>
+<script>
+  const keys = document.querySelectorAll("[data-key]");
+  const connection = document.querySelector("#connection");
+  const close = document.querySelector("#close-demo");
+  const feedback = document.querySelector("#feedback");
+  const jog = document.querySelector("#jog");
+  let audio, lastClick = -Infinity;
+  function tick() {
+    if (!window.AudioContext || performance.now() - lastClick < 65) return;
+    audio ??= new AudioContext();
+    if (audio.state === "suspended") audio.resume().catch(() => {});
+    lastClick = performance.now();
+    const start = audio.currentTime;
+    const oscillator = audio.createOscillator(), envelope = audio.createGain();
+    oscillator.frequency.value = 940;
+    envelope.gain.setValueAtTime(.001, start);
+    envelope.gain.linearRampToValueAtTime(.11, start + .0015);
+    envelope.gain.exponentialRampToValueAtTime(.001, start + .029);
+    oscillator.connect(envelope).connect(audio.destination);
+    oscillator.start(start);
+    oscillator.stop(start + .031);
+  }
+  function signal(label) { feedback.textContent = label; tick(); }
+  keys.forEach(key => {
+    if (key !== jog) key.addEventListener("click", () => signal(key.getAttribute("aria-label")));
+  });
+  const change = up => signal(up ? "볼륨 높이기" : "볼륨 낮추기");
+  let active;
+  function repeat() {
+    if (!active || !active.direction || jog.disabled) return;
+    active.repeated = true;
+    change(active.direction > 0);
+    active.timer = setTimeout(repeat, 150);
+  }
+  jog.addEventListener("pointerdown", event => {
+    if (active || event.button !== 0 || jog.disabled) return;
+    jog.setPointerCapture(event.pointerId);
+    const bounds = jog.getBoundingClientRect();
+    const y = event.clientY - bounds.top - bounds.height / 2;
+    const zone = Math.abs(y) <= 30 ? 0 : Math.sign(-y);
+    active = {pointer: event.pointerId, start: event.clientY, last: event.clientY, holdPosition: event.clientY,
+      distance: 0, zone, direction: zone, moved: false, repeated: false};
+    if (zone) active.timer = setTimeout(repeat, 360);
+  });
+  jog.addEventListener("pointermove", event => {
+    if (active?.pointer !== event.pointerId) return;
+    let travel = event.clientY - active.start;
+    if (!active.moved && Math.abs(travel) < 7) return;
+    const firstMove = !active.moved;
+    active.moved = true;
+    const direction = Math.abs(travel) <= 22 ? 0 : Math.sign(-travel);
+    if (firstMove || direction !== active.direction || Math.abs(event.clientY - active.holdPosition) >= 4) {
+      clearTimeout(active.timer);
+      active.direction = direction;
+      active.holdPosition = event.clientY;
+      if (direction) active.timer = setTimeout(repeat, 240);
+    }
+    active.distance += active.last - event.clientY;
+    active.last = event.clientY;
+    const tolerance = Math.max(0, jog.clientHeight / 2 - 54);
+    travel = Math.max(-tolerance, Math.min(tolerance, travel));
+    jog.style.setProperty("--travel", travel + "px");
+    if (Math.abs(active.distance) >= 18) {
+      change(active.distance > 0);
+      active.distance %= 18;
+    }
+  });
+  function end(event, tap) {
+    if (active?.pointer !== event.pointerId) return;
+    clearTimeout(active.timer);
+    if (tap && !active.moved && !active.repeated && active.zone) change(active.zone > 0);
+    active = undefined;
+    jog.style.removeProperty("--travel");
+  }
+  jog.addEventListener("pointerup", event => end(event, true));
+  jog.addEventListener("pointercancel", event => end(event, false));
+  jog.addEventListener("keydown", event => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    change(event.key === "ArrowUp");
+  });
+  close.addEventListener("click", () => {
+    const reconnect = connection.classList.toggle("disconnected");
+    connection.textContent = "진수 업무용 노트북 · " + (reconnect ? "연결 끊김" : "연결됨");
+    close.setAttribute("aria-label", reconnect ? "다시 연결" : "연결 끊기");
+    keys.forEach(key => { key.disabled = reconnect; });
+  });
+</script>
+</html>

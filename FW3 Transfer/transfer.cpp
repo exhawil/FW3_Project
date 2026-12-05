@@ -7,6 +7,8 @@
 #include <shlobj.h>
 
 #include "transfer.hpp"
+#include "remote_channel.hpp"
+#include "remote_tls.hpp"
 
 #include <algorithm>
 #include <array>
@@ -199,6 +201,16 @@ std::uint64_t decode_number(std::string_view encoded) {
     return value;
 }
 
+struct StreamTimeout : Error {
+    StreamTimeout() : Error{L"상대 PC의 응답 시간이 초과되었습니다.", false, true} {}
+};
+
+Clock::duration time_left(Clock::time_point deadline) {
+    const auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero()) throw StreamTimeout{};
+    return remaining;
+}
+
 class Stream {
 public:
     Stream(SOCKET socket, std::stop_token stop) : socket_(socket), stop_(stop) {}
@@ -214,10 +226,11 @@ public:
         const int count = recv(socket_, &byte, 1, MSG_PEEK);
         return count > 0 || (count == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
     }
-    void write(Data bytes) {
+    void write(Data bytes, std::optional<Clock::time_point> deadline = std::nullopt) {
         while (!bytes.empty()) {
             if (control_) control_->wait();
             check_stop(stop_);
+            if (deadline) (void)time_left(*deadline);
             const int sent = ::send(socket_, bytes.data(), static_cast<int>(bytes.size()), 0);
             if (sent > 0) {
                 bytes = bytes.subspan(sent);
@@ -225,7 +238,7 @@ public:
                 const auto error = WSAGetLastError();
                 if (sent != SOCKET_ERROR || error != WSAEWOULDBLOCK)
                     throw Error{L"전송 연결이 끊겼습니다. (" + std::to_wstring(error) + L")", false, true};
-                wait(true, stalled);
+                wait(true, deadline ? time_left(*deadline) : stalled);
             }
         }
     }
@@ -244,6 +257,9 @@ public:
     }
     void read(Bytes bytes, Clock::duration timeout = stalled) {
         while (!bytes.empty()) bytes = bytes.subspan(read_some(bytes, timeout));
+    }
+    void read_until(Bytes bytes, Clock::time_point deadline) {
+        while (!bytes.empty()) bytes = bytes.subspan(read_some(bytes, time_left(deadline)));
     }
     void finish_writing() const noexcept { shutdown(socket_, SD_SEND); }
     void wait_for_peer_close() const {
@@ -269,7 +285,7 @@ private:
         if (!control_) {
             if (ready(socket_, writing, Clock::now() + timeout, stop_)) return;
             check_stop(stop_);
-            throw Error{L"상대 PC의 응답 시간이 초과되었습니다.", false, true};
+            throw StreamTimeout{};
         }
         auto deadline = Clock::now() + timeout;
         do {
@@ -278,7 +294,7 @@ private:
             check_stop(stop_);
         } while (Clock::now() < deadline || (control_ && control_->paused()));
         check_stop(stop_);
-        throw Error{L"상대 PC의 응답 시간이 초과되었습니다.", false, true};
+        throw StreamTimeout{};
     }
     SOCKET socket_;
     std::stop_token stop_;
@@ -377,9 +393,13 @@ std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remo
         if (deviceId.find_first_not_of("0123456789abcdef") != deviceId.npos) return {};
         wire.remove_prefix(deviceIdSize);
     }
+    // Android's optional suffix keeps the friendly name compatible with older peers.
+    constexpr std::string_view androidSuffix = "\xe2\x81\xa3";
+    const bool mobile = identified && !leaving && (wire == "FW3 Android" || wire.ends_with(androidSuffix));
+    if (mobile && wire.ends_with(androidSuffix)) wire.remove_suffix(androidSuffix.size());
     auto name = wide(wire);
     if (leaving ? !wire.empty() : !valid_pc_name(name)) return {};
-    return Peer{std::move(name), address_text(remote), session, !leaving, std::move(deviceId)};
+    return Peer{std::move(name), address_text(remote), session, !leaving, std::move(deviceId), mobile};
 }
 
 } // namespace
@@ -828,25 +848,29 @@ struct AuthRequest {
 AuthRequest read_auth(Stream& stream, const DeviceKey& key, size_t limit) {
     AuthRequest request;
     auto& auth = request.auth;
-    stream.read(auth.client);
-    stream.read(auth.clientNonce);
+    const auto helloDeadline = Clock::now() + 8s;
+    stream.read_until(auth.client, helloDeadline);
+    stream.read_until(auth.clientNonce, helloDeadline);
     auth.server = key.public_key();
     auth.serverNonce = new_session();
-    stream.write(auth.server);
-    stream.write(auth.serverNonce);
-    stream.write(key.sign(auth.signed_data("FW3 server")));
-    const auto size = stream.read_number();
+    stream.write(auth.server, helloDeadline);
+    stream.write(auth.serverNonce, helloDeadline);
+    stream.write(key.sign(auth.signed_data("FW3 server")), helloDeadline);
+    Number sizeBytes{};
+    stream.read_until(sizeBytes, helloDeadline);
+    const auto size = decode_number({sizeBytes.data(), sizeBytes.size()});
     if (size > limit) fail(L"전송 요청 정보가 너무 큽니다.");
+    const auto requestDeadline = Clock::now() + 15s + std::chrono::seconds(size / blockSize);
     // Grow the buffer only as the peer delivers the authenticated request.
     std::array<char, 32 * 1024> chunk;
     for (auto remaining = static_cast<size_t>(size); remaining;) {
         const auto length = std::min(remaining, chunk.size());
-        stream.read({chunk.data(), length});
+        stream.read_until({chunk.data(), length}, requestDeadline);
         request.payload.append(chunk.data(), length);
         remaining -= length;
     }
     Proof proof{};
-    stream.read(proof);
+    stream.read_until(proof, requestDeadline);
     if (!key.verify(auth.client, auth.signed_data("FW3 request", request.payload), proof))
         fail(L"보내는 PC를 인증할 수 없습니다.");
     return request;
@@ -1751,6 +1775,26 @@ std::wstring wide(std::string_view value) {
 
 std::wstring default_pc_name() { return computer_name(); }
 
+void write_durable_setting(const fs::path& path, std::string_view contents) {
+    if (contents.size() > MAXDWORD) fail(L"저장할 설정이 너무 큽니다.");
+    const auto temporary = path.parent_path() / (wide(hex_id(new_session())) + L".tmp");
+    File file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) system_error(L"임시 설정 파일을 열 수 없습니다.", GetLastError());
+    DWORD written{};
+    auto failure = ERROR_SUCCESS;
+    if (!WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr))
+        failure = GetLastError();
+    else if (written != contents.size()) failure = ERROR_WRITE_FAULT;
+    else if (!FlushFileBuffers(file)) failure = GetLastError();
+    file.close();
+    if (!failure && !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        failure = GetLastError();
+    if (failure) {
+        DeleteFileW(temporary.c_str());
+        system_error(L"설정을 안전하게 저장할 수 없습니다.", failure);
+    }
+}
+
 std::wstring read_pc_name(const fs::path& folder) {
     std::ifstream stream(folder / L"pc-name.txt", std::ios::binary);
     std::array<char, maximumPcName * 4 + 1> buffer{};
@@ -2167,4 +2211,347 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
     }
 }
 
+namespace remote {
+namespace {
+
+constexpr auto remoteHandshakeTimeout = 8s;
+constexpr std::array protocols{
+    std::string_view("FW3 Remote 1"), std::string_view("FW3 Remote 2"),
+    std::string_view("FW3 Remote 3"), std::string_view("FW3 Remote 4"),
+    std::string_view("FW3 Remote 5"), std::string_view("FW3 Remote 6"),
+    std::string_view("FW3 Remote 7"), std::string_view("FW3 Remote 8"),
+    std::string_view("FW3 Remote A"), std::string_view("FW3 Remote B"),
+    std::string_view("FW3 Remote C"), std::string_view("FW3 Remote D"),
+    std::string_view("FW3 Remote E"), std::string_view("FW3 Remote F"),
+    std::string_view("FW3 Remote G"), std::string_view("FW3 Remote H"),
+    std::string_view("FW3 Remote I"), std::string_view("FW3 Remote J"),
+    std::string_view("FW3 Remote K"), std::string_view("FW3 Remote L"),
+    std::string_view("FW3 Remote M"), std::string_view("FW3 Remote N"),
+    std::string_view("FW3 Remote O"), std::string_view("FW3 Remote P"),
+    std::string_view("FW3 Remote Q"), std::string_view("FW3 Remote R"),
+    std::string_view("FW3 Remote S"), std::string_view("FW3 Remote T"),
+    std::string_view("FW3 Remote U"), std::string_view("FW3 Remote V"),
+    std::string_view("FW3 Remote W"), std::string_view("FW3 Remote X")};
+
+constexpr unsigned codecSwitchProtocol = 4, cursorProtocol = 8, audioProtocol = 12, nativeVideoProtocol = 16;
+constexpr unsigned videoRateProtocol = 20, lowRateProtocol = 24, frameMetricsProtocol = 28;
+constexpr std::string_view controlProtocol = "FW3 Remote Y";
+static_assert(controlProtocol.size() == protocols.front().size());
+struct UnsupportedRemoteProtocol {};
+
+std::array<char, 4> mode_bytes(Mode mode) {
+    return {static_cast<char>(mode.width & 0xff), static_cast<char>(mode.width >> 8),
+            static_cast<char>(mode.height & 0xff), static_cast<char>(mode.height >> 8)};
+}
+
+Mode read_mode(const std::array<char, 4>& bytes) {
+    return {static_cast<std::uint16_t>(decode_number({bytes.data(), 2})),
+            static_cast<std::uint16_t>(decode_number({bytes.data() + 2, 2}))};
+}
+
+Digest remote_proof(std::string_view version, std::string_view role, const TlsStream& tls,
+                    const Authentication& auth, Data mode) {
+    return digest_of({version, role, tls.binding(), auth.client, auth.server, auth.clientNonce,
+                      auth.serverNonce, mode});
+}
+
+void authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::string_view expectedId,
+                         Mode mode, unsigned protocol) {
+    Authentication auth;
+    auth.client = key.public_key();
+    auth.clientNonce = new_session();
+    const auto dimensions = mode_bytes(mode);
+    const auto version = mode.view == View::control ? controlProtocol : protocols[protocol +
+        (mode.codec == Codec::h264 ? 2 : 0) + (mode.view == View::current ? 1 : 0)];
+    try {
+        tls.write(version);
+        tls.write(auth.client);
+        tls.write(auth.clientNonce);
+        tls.write(dimensions);
+        tls.read(auth.server);
+    }
+    catch (const StreamTimeout&) { throw; }
+    catch (const Error& error) {
+        if (protocol && error.interrupted) throw UnsupportedRemoteProtocol{};
+        throw;
+    }
+    tls.read(auth.serverNonce);
+    Proof proof{};
+    tls.read(proof);
+    const auto id = fingerprint(auth.server);
+    if (id != expectedId || !key.verify(auth.server, remote_proof(version, "host", tls, auth, dimensions), proof))
+        fail(L"등록한 원격 PC의 인증 키가 일치하지 않습니다.");
+    tls.write(key.sign(remote_proof(version, "viewer", tls, auth, dimensions)));
+}
+
+struct RemotePeer {
+    std::string id;
+    Mode mode;
+    unsigned protocol;
+};
+
+RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
+    std::array<char, protocols.front().size()> versionBytes{};
+    tls.read(versionBytes);
+    const std::string_view version(versionBytes.data(), versionBytes.size());
+    const auto selected = std::ranges::find(protocols, version);
+    const bool control = version == controlProtocol;
+    if (!control && selected == protocols.end()) fail(L"지원하지 않는 원격 접속 버전입니다.");
+    Authentication auth;
+    tls.read(auth.client);
+    tls.read(auth.clientNonce);
+    std::array<char, 4> dimensions{};
+    tls.read(dimensions);
+    auto mode = read_mode(dimensions);
+    const auto preset = control ? 0 : selected - protocols.begin();
+    if (control) mode.view = View::control;
+    else if (preset & 1) mode.view = View::current;
+    if (preset & 2) mode.codec = Codec::h264;
+    if (!mode.valid()) fail(L"지원하지 않는 원격 화면 해상도입니다.");
+    auth.server = key.public_key();
+    auth.serverNonce = new_session();
+    tls.write(auth.server);
+    tls.write(auth.serverNonce);
+    tls.write(key.sign(remote_proof(version, "host", tls, auth, dimensions)));
+    Proof proof{};
+    tls.read(proof);
+    if (!key.verify(auth.client, remote_proof(version, "viewer", tls, auth, dimensions), proof))
+        fail(L"원격 접속을 요청한 PC를 인증할 수 없습니다.");
+    return {fingerprint(auth.client), mode, static_cast<unsigned>(preset) & ~3u};
+}
+
+std::size_t payload_limit(Message type, bool fromHost) {
+    switch (type) {
+    case Message::frame: if (fromHost) return maximumFrame; break;
+    case Message::measuredFrame: if (fromHost) return maximumFrame + sizeof(FrameMeasurements); break;
+    case Message::audioSamples: if (fromHost) return audioPacketBytes; break;
+    case Message::status: if (fromHost) return 1024; break;
+    case Message::switchCodec:
+    case Message::videoRate: return 1;
+    case Message::audioControl: if (!fromHost) return 1; break;
+    case Message::audioStatus:
+    case Message::cursorShape: if (fromHost) return 1; break;
+    case Message::pointer: if (!fromHost) return 4; break;
+    case Message::mediaKey: if (!fromHost) return 1; break;
+    case Message::button: if (!fromHost) return 2; break;
+    case Message::wheel:
+    case Message::key: if (!fromHost) return 3; break;
+    case Message::ready: if (fromHost) return 4; break;
+    case Message::denied: if (fromHost) return 0; break;
+    case Message::release: if (!fromHost) return 0; break;
+    case Message::keepAlive: return 0;
+    default: break;
+    }
+    fail(L"지원하지 않는 원격 접속 메시지입니다.");
+}
+
+struct MessageDeadline {
+    std::optional<Clock::time_point>& deadline;
+    MessageDeadline(std::optional<Clock::time_point>& value, Clock::duration timeout) : deadline(value) {
+        deadline = Clock::now() + timeout;
+    }
+    ~MessageDeadline() { deadline.reset(); }
+};
+
+} // namespace
+
+struct Channel::State {
+    std::unique_ptr<Socket> socket;
+    std::stop_source cancel;
+    std::stop_callback<std::function<void()>> owner;
+    Stream stream;
+    std::optional<Clock::time_point> handshakeEnd{Clock::now() + remoteHandshakeTimeout};
+    std::optional<Clock::time_point> receiveEnd, sendEnd;
+    bool server;
+    unsigned protocol{};
+    TlsStream tls;
+
+    State(std::unique_ptr<Socket> connection, std::stop_token stop, bool inbound)
+        : socket(std::move(connection)), owner(stop, [this] { disconnect(); }), stream(*socket, cancel.get_token()),
+          server(inbound),
+          tls([this](Bytes target) { return stream.read_some(target, read_timeout()); },
+              [this](Data bytes) { stream.write(bytes, handshakeEnd ? handshakeEnd : sendEnd); }, inbound) {}
+
+    Clock::duration read_timeout() const {
+        if (handshakeEnd) return time_left(*handshakeEnd);
+        return receiveEnd ? time_left(*receiveEnd) : stalled;
+    }
+    void disconnect() noexcept {
+        cancel.request_stop();
+        shutdown(*socket, SD_BOTH);
+    }
+};
+
+bool Mode::valid() const noexcept {
+    if (view == View::control) return width == 0 && height == 0;
+    return width >= 320 && height >= 200 && !(width % 2) && !(height % 2) && width <= 3840 && height <= 2160;
+}
+
+bool valid_device_id(std::string_view id) {
+    return id.size() == deviceIdSize && id.find_first_not_of("0123456789abcdef") == id.npos;
+}
+
+std::string device_id(const fs::path& identityFolder) {
+    return fingerprint(DeviceKey(identityFolder).public_key());
+}
+
+Channel::Channel(std::unique_ptr<State> state) : state_(std::move(state)) {}
+Channel::~Channel() = default;
+void Channel::stop() noexcept { state_->disconnect(); }
+bool Channel::can_switch_codec() const noexcept { return state_->protocol >= codecSwitchProtocol; }
+bool Channel::can_receive_cursor() const noexcept { return state_->protocol >= cursorProtocol; }
+bool Channel::can_stream_audio() const noexcept { return state_->protocol >= audioProtocol; }
+bool Channel::can_receive_native_video() const noexcept { return state_->protocol >= nativeVideoProtocol; }
+bool Channel::can_change_video_rate() const noexcept { return state_->protocol >= videoRateProtocol; }
+bool Channel::measures_frames() const noexcept { return state_->protocol >= frameMetricsProtocol; }
+bool Channel::supports_4k_low_rates(unsigned width, unsigned height) const noexcept {
+    return state_->protocol >= lowRateProtocol && width == 3840 && height == 2160;
+}
+
+void Channel::send(Message type, std::span<const char> payload) {
+    if (payload.size() > payload_limit(type, state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
+    const MessageDeadline deadline(state_->sendEnd, type == Message::frame ? 5s : stalled);
+    const auto size = encode_number(payload.size());
+    const std::array<char, 5> header{static_cast<char>(type), size[0], size[1], size[2], size[3]};
+    const auto sendRecord = [&](auto& record) {
+        std::ranges::copy(header, record.begin());
+        std::ranges::copy(payload, record.begin() + header.size());
+        state_->tls.write(std::span(record).first(header.size() + payload.size()));
+    };
+    if (payload.size() <= 8) {
+        std::array<char, 13> record;
+        sendRecord(record);
+    } else if (type == Message::audioSamples) {
+        std::array<char, 5 + audioPacketBytes> record;
+        sendRecord(record);
+    } else {
+        state_->tls.write(header);
+        state_->tls.write(payload);
+    }
+}
+
+void Channel::send_measured_frame(std::span<const char> payload, const FrameMeasurements& measurements) {
+    if (!state_->server || !measures_frames() || payload.empty() || payload.size() > maximumFrame)
+        fail(L"원격 영상 측정 데이터를 보낼 수 없습니다.");
+    const MessageDeadline deadline(state_->sendEnd, 5s);
+    const auto size = encode_number(payload.size() + sizeof(measurements));
+    std::array<char, 5 + sizeof(FrameMeasurements)> header{static_cast<char>(Message::measuredFrame),
+        size[0], size[1], size[2], size[3]};
+    std::memcpy(header.data() + 5, measurements.data(), sizeof(measurements));
+    state_->tls.write(header);
+    state_->tls.write(payload);
+}
+
+Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* bodyRead) {
+    const MessageDeadline deadline(state_->receiveEnd, stalled);
+    std::array<char, 5> header{};
+    state_->tls.read(header);
+    const auto length = decode_number({header.data() + 1, 4});
+    const auto type = static_cast<Message>(static_cast<unsigned char>(header[0]));
+    if (type == Message::measuredFrame && (!measures_frames() || length <= sizeof(FrameMeasurements)))
+        fail(L"원격 영상 측정 데이터가 올바르지 않습니다.");
+    if (length > payload_limit(type, !state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
+    const auto begin = bodyRead ? Clock::now() : Clock::time_point{};
+    payload.resize(static_cast<std::size_t>(length));
+    state_->tls.read(payload);
+    if (bodyRead) *bodyRead = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin);
+    return type;
+}
+
+Mode Channel::receive_ready(Mode requested) {
+    std::vector<char> payload;
+    const auto message = receive(payload);
+    if (message == Message::denied) fail(L"상대 PC에서 이 기기의 원격 제어를 허용하세요.");
+    if (message == Message::status) throw Error{wide({payload.data(), payload.size()})};
+    if (message != Message::ready) fail(L"원격 화면을 시작할 수 없습니다.");
+    if (!can_receive_native_video()) return requested;
+    if (payload.size() != 4) fail(L"상대 PC가 원격 영상 해상도를 보내지 않았습니다.");
+    const auto dimension = [&](unsigned offset) {
+        return static_cast<std::uint16_t>(static_cast<unsigned char>(payload[offset]) |
+            (static_cast<unsigned>(static_cast<unsigned char>(payload[offset + 1])) << 8));
+    };
+    const Mode encoded{dimension(0), dimension(2), requested.view, requested.codec};
+    if (!encoded.valid() || encoded.width > requested.width || encoded.height > requested.height)
+        fail(L"상대 PC가 올바르지 않은 원격 영상 해상도를 보냈습니다.");
+    return encoded;
+}
+
+std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view expectedId,
+                                 const fs::path& identityFolder, Mode mode, std::stop_token stop, bool measure) {
+    if (!mode.valid()) fail(L"지원하지 않는 모니터 해상도입니다.");
+    if (!valid_device_id(expectedId)) fail(L"접속할 PC의 인증 키가 필요합니다.");
+    auto target = send_target(address);
+    target.sin_port = htons(port);
+    const DeviceKey key(identityFolder);
+    const auto open = [&](unsigned protocol) {
+        auto state = std::make_unique<Channel::State>(connect_peer(target, stop, false), stop, false);
+        authenticate_viewer(state->tls, key, expectedId, mode, protocol);
+        state->handshakeEnd.reset();
+        state->protocol = protocol;
+        return std::unique_ptr<Channel>(new Channel(std::move(state)));
+    };
+    if (mode.view == View::control) return open(0);
+    if (measure) {
+        try { return open(frameMetricsProtocol); }
+        catch (const UnsupportedRemoteProtocol&) {
+            if (stop.stop_requested()) fail(L"원격 접속을 취소했습니다.");
+        }
+    }
+    for (const auto protocol : {lowRateProtocol, videoRateProtocol, nativeVideoProtocol, audioProtocol,
+                               cursorProtocol, codecSwitchProtocol}) {
+        try { return open(protocol); }
+        catch (const UnsupportedRemoteProtocol&) {
+            if (stop.stop_requested()) fail(L"원격 접속을 취소했습니다.");
+        }
+    }
+    return open(0);
+}
+
+void listen(const fs::path& identityFolder, std::stop_token stop, const HostCallbacks& callbacks) {
+    if (!callbacks.allowed || !callbacks.session) return;
+    const DeviceKey key(identityFolder);
+    Socket listener(SOCK_STREAM);
+    const BOOL enabled = TRUE;
+    if (setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled),
+                   sizeof(enabled)) != 0)
+        system_error(L"원격 접속 수신 포트를 설정할 수 없습니다.", WSAGetLastError());
+    const auto local = endpoint(INADDR_ANY, port);
+    if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0 || ::listen(listener, 4) != 0)
+        system_error(L"원격 접속 수신 포트 47640을 열 수 없습니다.", WSAGetLastError());
+    Incoming connections(listener, FD_ACCEPT);
+    while (!stop.stop_requested()) {
+        sockaddr_in peer{};
+        int addressSize = sizeof(peer);
+        const auto accepted = accept(listener, reinterpret_cast<sockaddr*>(&peer), &addressSize);
+        if (accepted == INVALID_SOCKET) {
+            if (WSAGetLastError() != WSAEWOULDBLOCK) system_error(L"원격 접속 수신에 실패했습니다.", WSAGetLastError());
+            if (!connections.next(stop)) break;
+            continue;
+        }
+        auto socket = std::make_unique<Socket>(accepted);
+        if (!is_nearby(peer.sin_addr.s_addr, subnets())) continue;
+        bool authorized = false;
+        try {
+            nonblocking(accepted);
+            setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+            auto state = std::make_unique<Channel::State>(std::move(socket), stop, true);
+            const auto [id, mode, protocol] = authenticate_host(state->tls, key);
+            state->handshakeEnd.reset();
+            state->protocol = protocol;
+            Channel channel(std::move(state));
+            if (!callbacks.allowed(id)) {
+                channel.send(Message::denied);
+                continue;
+            }
+            authorized = true;
+            callbacks.session(channel, mode, id);
+        } catch (const Error& error) {
+            if (authorized && !stop.stop_requested() && callbacks.failed) callbacks.failed(error.message);
+        } catch (const std::exception& error) {
+            if (authorized && !stop.stop_requested() && callbacks.failed) callbacks.failed(wide(error.what()));
+        }
+    }
+}
+
+} // namespace remote
 } // namespace fw3::transfer

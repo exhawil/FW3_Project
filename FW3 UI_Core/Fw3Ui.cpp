@@ -476,6 +476,8 @@ bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, CO
     }
     case ToolIcon::close:
         line({{3,3},{13,13}}); line({{13,3},{3,13}}); break;
+    case ToolIcon::minimize:
+        line({{3,11},{13,11}}); break;
     case ToolIcon::apply:
         line({{2,8},{6,12},{14,4}}); break;
     case ToolIcon::edit:
@@ -865,6 +867,16 @@ bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, CO
             line({{1,12},{4,12},{3,13},{4,14},{1,15}});
         }
         break;
+    case ToolIcon::shapeLine:
+        line({{2,13},{14,3}}); break;
+    case ToolIcon::shapeTriangle:
+        line({{8,2},{14,13},{2,13},{8,2}}); break;
+    case ToolIcon::shapeSquare:
+        box(2,2,14,14); break;
+    case ToolIcon::shapeCircle: {
+        const auto a=point(2,2), b=point(15,15);
+        Ellipse(dc,a.x,a.y,b.x,b.y); break;
+    }
     case ToolIcon::shapeTool: {
         line({{7,11},{2,11},{2,2},{11,2},{11,7}});
         const auto a=point(7,7),b=point(16,16);
@@ -2669,6 +2681,49 @@ void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
                          icon, size, size, 0, nullptr, DI_NORMAL);
 }
 
+void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
+                       bool selected, bool focused, bool dropTarget) noexcept {
+    paint_framed_icon(dc, area, ui, nullptr, selected, focused, dropTarget);
+    const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 80, 100);
+    if (size < 8) return;
+    const int x = (area.left + area.right - size) / 2;
+    const int y = (area.top + area.bottom - size) / 2;
+    const auto rect = [&](int left, int top, int right, int bottom) -> RECT {
+        return {x + MulDiv(left, size, 100), y + MulDiv(top, size, 100),
+                x + MulDiv(right, size, 100), y + MulDiv(bottom, size, 100)};
+    };
+    const auto& colors = ui.colors();
+    const auto body = ui.high_contrast() ? colors.text : online ? RGB(20, 55, 68) : colors.muted;
+    const auto screen = ui.high_contrast() ? colors.surface : online ? RGB(54, 159, 165) : colors.line;
+    const auto shine = ui.high_contrast() ? colors.text : online ? RGB(107, 214, 195) : colors.border;
+    const auto detail = ui.high_contrast() ? colors.surface : online ? RGB(197, 247, 223) : colors.surface;
+    const auto round_body = [&](RECT bounds, int radius) {
+        const auto brush = CreateSolidBrush(body);
+        if (!brush) return;
+        const auto previous = SelectObject(dc, brush);
+        const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        const int corner = std::max(2, MulDiv(radius, size, 100));
+        RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom, corner, corner);
+        SelectObject(dc, pen);
+        SelectObject(dc, previous);
+        DeleteObject(brush);
+    };
+    if (device == DeviceKind::phone) {
+        round_body(rect(20, 0, 80, 100), 14);
+        fill(dc, rect(25, 11, 75, 85), screen);
+        fill(dc, rect(25, 11, 75, 38), shine);
+        fill(dc, rect(43, 5, 57, 7), detail);
+        fill(dc, rect(40, 91, 60, 94), detail);
+    } else {
+        round_body(rect(0, 8, 100, 79), 10);
+        fill(dc, rect(5, 13, 95, 68), screen);
+        fill(dc, rect(5, 13, 95, 32), shine);
+        fill(dc, rect(48, 73, 52, 76), detail);
+        fill(dc, rect(45, 79, 55, 89), body);
+        round_body(rect(29, 89, 71, 95), 4);
+    }
+}
+
 void paint_status_bar(HDC dc, RECT bounds, const Context& ui) noexcept {
     fill(dc, bounds, ui.colors().subtle);
     fill(dc, {bounds.left, bounds.top, bounds.right, bounds.top + ui.px(1)}, ui.colors().line);
@@ -3511,17 +3566,35 @@ int ToolbarLayout::hit(POINT point) const noexcept {
     return -1;
 }
 
+int ToolbarLayout::grip_width(const Context& ui) noexcept { return ui.px(groupGrip); }
+
+void ToolbarLayout::paint_grip(HDC dc, RECT area, const Context& ui, COLORREF color) noexcept {
+    constexpr int spacing = 4;
+    const auto dot = ui.px(2);
+    const auto x = area.left + ui.px(3);
+    const auto rightColumn = x + ui.px(spacing);
+    if (x + dot > rightColumn || rightColumn + dot > area.right) return;
+
+    constexpr int maxRows = 6;
+    const auto dots_height = [&](int rows) { return ui.px((rows - 1) * spacing) + dot; };
+    const auto available = area.bottom - area.top - 2 * ui.px(space::xs);
+    int rows = maxRows;
+    while (rows > 0 && dots_height(rows) > available) --rows;
+    if (!rows) return;
+    const auto y = area.top + (area.bottom - area.top - dots_height(rows)) / 2;
+    for (int row = 0; row < rows; ++row) {
+        const auto top = y + ui.px(row * spacing);
+        fill(dc, {x, top, x + dot, top + dot}, color);
+        fill(dc, {rightColumn, top, rightColumn + dot, top + dot}, color);
+    }
+}
+
 void ToolbarLayout::paint(HDC dc) const noexcept {
     if (!ui_ || IsRectEmpty(&area_)) return;
-    constexpr int rows = 6, spacing = 4;
-    const int dot = ui_->px(2);
-    const int height = ui_->px((rows - 1) * spacing) + dot;
     for (unsigned i = 0; i < count_; ++i) {
         const auto& area = positions_[i];
         if (IsRectEmpty(&area)) continue;
-        const LONG x=group_x(i,ui_->px(3));
-        const LONG rightColumn=group_x(i,ui_->px(3)+ui_->px(spacing));
-        const LONG y = area.top + (area.bottom - area.top - height) / 2;
+        const RECT grip{area.left, area.top, group_x(i, grip_width(*ui_)), area.bottom};
         const auto& colors = ui_->colors();
         const bool dragging = static_cast<int>(i) == dragging_;
         const bool hot = static_cast<int>(i) == hot_;
@@ -3540,12 +3613,7 @@ void ToolbarLayout::paint(HDC dc) const noexcept {
                 fill(dc,{area.right-stroke,area.top+inset,area.right,area.bottom-inset},
                      soft_outline(*ui_,colors.subtle,colors.line,72));
         }
-        if (x + dot > rightColumn || rightColumn + dot > group_x(i, ui_->px(groupGrip))) continue;
-        for (int row = 0; row < rows; ++row) {
-            const LONG top = y + ui_->px(row * spacing);
-            fill(dc, {x, top, x + dot, top + dot}, color);
-            fill(dc, {rightColumn, top, rightColumn + dot, top + dot}, color);
-        }
+        paint_grip(dc, grip, *ui_, color);
     }
 }
 

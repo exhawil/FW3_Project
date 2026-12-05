@@ -1,0 +1,27 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 Design" Manufacturer="FW3" Version="0.1.4" Scope="perMachine"
+           UpgradeCode="33C28FC0-1B7A-48E8-BB49-57C430CBC2C7">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 Design is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="DesignIcon.exe" SourceFile="$(var.Binaries)/FW3Design.exe" />
+    <Property Id="ARPPRODUCTICON" Value="DesignIcon.exe" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 Design">
+        <Component Id="App" Guid="*">
+          <File Source="$(var.Binaries)/FW3Design.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuDesign" Name="FW3 Design" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="DesignIcon.exe" IconIndex="0" />
+          </File>
+        </Component>
+        <Component Id="CLI" Guid="*">
+          <File Source="$(var.Binaries)/fw3design-cli.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="CLI" />
+    </Feature>
+  </Package>
+</Wix>

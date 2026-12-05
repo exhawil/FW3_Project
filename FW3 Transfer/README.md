@@ -16,6 +16,23 @@
 - 전송이 끊기면 같은 원본 파일이나 폴더를 다시 보냅니다. 기존 임시 데이터와 원본의 해당 구간을 SHA-256으로 확인한 뒤 나머지 바이트를 보냅니다. 임시 데이터가 다른 파일은 처음부터 다시 보냅니다. 같은 이름의 파일이 있으면 새 파일의 확장자 앞에 `_2`, `_3` 순으로 붙이고 완료 알림에 이름 변경을 안내합니다. 같은 이름의 폴더가 있으면 새 폴더에 번호를 붙입니다.
 - 설치본은 Windows 방화벽 **개인** 프로필에 로컬 서브넷 전용 TCP/UDP 47639 규칙을 등록합니다. 전송은 암호화되지 않은 TCP를 사용하므로 신뢰하는 LAN에서 사용합니다.
 
+## 원격 제어
+
+- 두 PC에 FW3 Transfer 1.4.3 이상을 설치합니다. **확장 화면**을 사용할 PC에서는 설정의 **원격 제어용 가상 모니터 설치**를 한 번 실행합니다. 드라이버 설치에는 Windows 관리자 승인이 필요합니다.
+- 제어받을 PC의 주변 PC 목록에서 접속할 기기를 우클릭해 **이 PC의 원격 제어 허용**을 선택합니다. 서로 처음 등록할 때는 상대 PC의 트레이 메뉴 **내 원격 접속 키**와 표시된 키를 대조합니다.
+- 접속하는 PC에서 상대 PC를 우클릭해 **원격 제어 · 현재 화면** 또는 **원격 제어 · 확장 화면**을 선택합니다. 현재 화면은 상대 PC에서 활성 창이 있는 모니터를 보여 줍니다. 양쪽이 1.4.11 이상이면 현재 화면을 확대할 때 원본 크기로 인코딩하고 뷰어에서 확대합니다. 축소할 때는 호스트에서 해상도를 먼저 줄입니다. 두 경우 모두 화면 비율을 유지합니다.
+- 확장 화면은 독립된 가상 모니터를 임시 주 모니터로 사용합니다. 연결을 끊으면 가상 출력이 해제되고 물리 모니터가 주 화면으로 돌아갑니다. 호스트가 비정상 종료되면 Transfer가 저장된 배치 정보로 복구를 시도합니다. 기본 드라이버는 1920×1080, 2560×1440, 3840×2160의 60Hz 모드를 제공합니다.
+- 가상 화면은 Windows의 확장 모니터입니다. 기존 화면에 열려 있던 창을 가상 화면으로 옮기려면 창을 활성화한 뒤 **Win+Shift+←/→**를 사용합니다.
+- 화면은 NVIDIA GPU에서 최대 60fps까지 처리합니다. 기본 코덱은 HEVC 4:4:4이며 원격 툴바의 화면 메뉴에서 H.264 4:2:0으로 전환할 수 있습니다. H.264 연결은 양쪽 PC에 1.4.5 이상이 필요합니다. 원격 제어 연결은 TCP 47640, TLS, 등록한 기기 키 인증을 사용합니다.
+- 화면 오른쪽 위의 얇은 표시 위에 마우스를 올리면 툴바가 펼쳐집니다. 왼쪽 손잡이로 툴바를 옮길 수 있습니다. **최소화**는 연결을 유지한 채 창을 작업 표시줄로 내립니다. 툴바의 화면 모드, 코덱, 시스템 단축키, 프레임률, 소리, 전체 화면 설정은 접속하는 PC에 상대 기기별로 저장됩니다. 상대를 우클릭해 **원격 제어**를 선택하면 저장한 화면 모드로 접속합니다. **현재 화면**과 **확장 화면** 항목은 화면 모드를 직접 지정합니다. 시스템 단축키 전달이 꺼져 있으면 Alt+Tab은 접속 중인 PC에서 동작합니다.
+- **연결 끊기** 또는 **Ctrl+Shift+F12**로 종료합니다. 제어받는 PC에서도 트레이 메뉴 **원격 제어 끊기**로 종료할 수 있습니다. 잠금이 풀린 Windows 세션에서 동작합니다.
+- 시작 메뉴에서 Transfer를 열면 탐색기에서 상대 PC로 파일을 끌어놓을 수 있습니다. 원격 제어를 허용한 PC가 있으면 시작할 때 원격 제어 프로세스의 관리자 권한을 요청합니다. 이 요청을 승인하면 등록한 PC에서 작업 관리자 창도 조작할 수 있습니다. 양쪽 PC가 1.4.7 이상이면 원격 연결을 유지하면서 코덱을 바꿀 수 있습니다.
+- 양쪽 PC가 1.4.9 이상이면 원격 Windows의 기본 포인터 모양이 뷰어에 표시됩니다. 예를 들어 창 모서리에 대면 크기 조절 화살표가 나타납니다.
+- 양쪽 PC가 1.4.10 이상이고 호스트가 Windows 빌드 20348 이상이면 앱 재생음을 뷰어로 보냅니다. 원격 툴바의 **원격 소리 듣기**로 뷰어 재생을 끌 수 있습니다. 원격 연결 중 호스트 출력은 음소거되며 연결이 끝나면 원래 음소거 상태로 돌아갑니다.
+- 양쪽 PC가 1.4.12 이상이면 원격 툴바의 **영상 비트레이트**에서 연결을 유지한 채 비트레이트를 바꿀 수 있습니다. 4K는 32·48·64·72·80 Mbps를 제공하며, 양쪽이 1.4.13 이상이면 8·12·16·24 Mbps도 선택할 수 있습니다. 1080p는 8·12·16·18·20 Mbps를 제공합니다. 선택값은 접속하는 PC에 상대 기기와 인코딩 해상도별로 저장되며 재접속의 첫 프레임부터 적용됩니다.
+- 전송이 밀릴 때는 인코딩 대기 프레임을 건너뛰어 화면 지연이 쌓이는 것을 줄입니다. 이미 인코딩한 프레임은 순서대로 보냅니다.
+- 1.4.19 뷰어는 짧은 수신 간격 변동을 줄이기 위해 일찍 디코딩된 프레임의 표시를 최대 6ms 뒤에 예약합니다. 첫 프레임과 이미 늦게 도착한 프레임에는 이 대기를 적용하지 않습니다.
+
 ## CLI
 
 ```powershell
@@ -29,19 +46,67 @@ fw3lan send 192.168.1.25 "C:\파일\보고서.pdf"
 fw3lan send --progress 192.168.1.25 "C:\파일\프로젝트"
 fw3lan send --retry --limit-kib 2048 192.168.1.25 "C:\파일\프로젝트"
 fw3lan history
+fw3lan remote-id
+fw3lan remote-display status
+fw3lan remote-display layout
+fw3lan remote-display install
+fw3lan remote-recover
+fw3lan remote-host <viewer-key>
+fw3lan remote-connect <IPv4> <host-key> [--extend] [--h264]
+fw3lan remote-probe <IPv4> <host-key> [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]
 ```
 
 `receive`는 실행한 동안 요청을 자동으로 받습니다. `--items`로 받을 항목의 번호를 지정할 수 있으며, 번호는 1부터 시작합니다. `name`은 다음 실행에 사용할 이름을 설정하며, `name --reset`은 Windows 컴퓨터 이름을 복원합니다. `--progress`는 파일별 진행 상황과 속도를 표준 오류에 출력합니다. 같은 PC에서 GUI와 CLI 수신을 전환하려면 트레이 메뉴에서 GUI를 종료합니다. `--once`는 승인한 파일이나 폴더 하나를 받으면 종료합니다. `send`는 선택한 파일과 폴더를 순서대로 전송합니다. `--retry`를 주면 1.3 이상의 상대 PC와 끊긴 연결을 최대 세 차례 재시도합니다. `--limit-kib`는 발신 상한을 KiB/s 단위로 지정합니다.
 
 표준 출력의 각 줄은 탭으로 구분됩니다. `peers`의 열은 IPv4 주소와 PC 이름입니다. `send`와 `receive`의 열은 동작, 총 바이트, 이어받은 바이트, 경로입니다. `history`의 열은 시간, 방향, 결과, 상대 PC, 바이트, 소요 초, 경로, 상태 메시지입니다. 리디렉션 시 UTF-8을 사용하며 오류는 표준 오류에 출력합니다.
 
+`remote-recover`는 남아 있는 가상 화면과 호스트 소리 복구를 다시 시도합니다. 복구가 필요 없는 항목이나 복구된 항목은 `ready`로 표시합니다. 활성 원격 세션이 사용 중이거나 장치 연결이 필요해 남은 항목은 `pending`으로 표시하고 종료 코드 1을 반환합니다.
+
+`remote-display layout`은 현재 Windows 세션의 화면 배치를 읽습니다. TSV 열은 화면 대상 ID, Windows 화면 이름, FW3 가상 화면 여부, 주 화면 여부, X, Y, 너비, 높이입니다. 대상 ID는 같은 Windows 부팅에서 비교하는 값입니다. 화면을 복제하면 해당 출력들은 위치와 주 화면 상태를 공유할 수 있습니다. [Windows DisplayConfig 화면 배치](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/desktop-layout)
+
+`remote-probe`는 등록된 PC의 현재 화면에 1080p로 접속해 10초 동안 영상을 디코딩합니다. 다른 원격 연결과 마찬가지로, 접속 중 호스트 소리는 음소거될 수 있습니다. `--4k`는 최대 4K를 요청하고, `--extend`는 호스트에 가상 화면을 엽니다. `--mbps`는 협상된 인코딩 해상도에서 지원하는 비트레이트를 지정합니다. `--show`를 지정하면 GUI와 같은 표시 경로를 사용하는 측정 창을 엽니다. `--details`는 양쪽이 1.4.18 이상일 때 호스트 캡처 간격 수, 송신 대기로 건너뛴 수, 스케일링·인코딩, 송신 대기, TLS 소켓 쓰기를 함께 기록합니다.
+
+출력은 항목 이름과 값으로 이루어진 TSV입니다. `auth_ms`와 `first_decoded_ms`는 접속 시작부터 인증 완료 및 첫 디코딩까지의 시간입니다. `sample_ms`는 뷰어 측정 길이이고 `host_sample_us`는 첫 측정 프레임부터 마지막 측정 프레임까지 호스트 캡처 시각의 차이입니다. `receive_body_p95_us`는 영상 메시지 헤더를 읽은 뒤 본문 수신까지, `receive_gap_p95_us`는 완료된 수신 사이의 간격입니다. `present_p95_us`와 `present_gap_p95_us`는 표시 API 경로를 측정합니다. 호스트 송신·수신 시계는 별개이며 입력 왕복과 실제 패널 표시 시각은 계산 범위 밖입니다.
+
+코덱을 비교할 때는 호스트에서 같은 60fps 영상을 반복 재생하고 각 해상도에서 H.264와 HEVC를 번갈아 측정합니다. `width`와 `height`로 실제 인코딩 해상도를 확인합니다. `host_captured_steps`는 60Hz 제한을 거쳐 캡처 경로에서 전달된 프레임 간격 수이고, `host_skipped_steps`는 그 구간에서 송신 대기가 차 있어 인코딩을 생략한 횟수입니다. `host_send_p95_us`는 송신 호출이 끝날 때까지 걸린 시간으로 반대편에 도착하기까지의 시간은 포함하지 않습니다.
+
+`--trace <tsv>`는 프레임별 호스트 캡처 시각, 인코딩과 송신 대기 시간, 뷰어의 수신·디코딩·표시 시각을 저장합니다. 파일은 측정이 끝난 다음 한 번에 기록합니다. 호스트와 뷰어의 시계는 각각 같은 PC에서 연속 프레임 간격을 비교할 때 사용합니다.
+
+## 원격 전송 구조
+
+- RustDesk는 오디오·영상·입력·클립보드를 각각 서비스로 구성하며, Windows 서비스가 사용자 세션의 프로세스도 실행합니다. FW3는 트레이와 파일 드롭을 일반 권한 GUI에서 처리하고, 관리자 창 제어에 별도의 승인된 호스트 프로세스를 사용합니다. [RustDesk 서버](https://github.com/rustdesk/rustdesk/blob/master/src/server.rs), [Windows 프로세스 구현](https://github.com/rustdesk/rustdesk/blob/master/src/platform/windows.rs)
+- Sunshine은 영상·오디오·제어를 분리합니다. Moonlight의 UDP 영상 수신은 패킷 순서와 손실을 추적하고, 복구가 끝나지 않은 프레임을 버리며, 수신 및 디코딩 대기 시각을 분리합니다. FW3는 기기 인증된 TLS 연결에서 인코딩 전 프레임 건너뛰기와 송신 시간 한도를 적용합니다. 전송 정체의 원인을 볼 때 `remote-probe`로 수신과 디코딩 수치를 나눠 확인할 수 있습니다. [Sunshine 전송 코드](https://github.com/LizardByte/Sunshine/blob/master/src/stream.cpp), [Moonlight 영상 큐](https://github.com/moonlight-stream/moonlight-common-c/blob/master/src/RtpVideoQueue.c), [Moonlight 프레임 시각](https://github.com/moonlight-stream/moonlight-common-c/blob/master/src/Limelight.h)
+
+## 관리자 승인 후 검증
+
+| 확인할 상황 | 통과 기준 |
+| --- | --- |
+| 양쪽 PC에서 MSI 업데이트 후 개인 네트워크로 연결 | 기존 기기 키와 승인 설정이 유지되고 파일 전송과 원격 연결이 동작합니다. 종료 후 제거까지 검증하는 테스트 PC에서는 MSI가 등록한 방화벽 규칙도 정리됩니다. |
+| 일반 탐색기에서 Transfer로 끌어놓고, 등록된 PC에서 관리자 작업 관리자 조작 | 일반 탐색기의 파일 드롭이 수락되고 승인받은 원격 제어에서 클릭, 제목 표시줄 이동, 모서리 크기 조절이 동작합니다. |
+| 설정에서 가상 모니터 설치, 4K 확장 접속, 정상 종료와 강제 종료 | 임시 주 화면에서 앱을 열 수 있고, 뷰어 종료·네트워크 단절·호스트 종료 후 물리 주 화면과 작업 표시줄이 돌아옵니다. 다음 시작 시 `fw3lan remote-recover`의 `display`가 `ready`입니다. |
+| 관리자 호스트에서 재생 장치를 바꾼 뒤 강제 종료 | 연결 중 호스트에 소리가 나지 않고 뷰어에서만 재생됩니다. 복구 후 연결 전의 호스트 음소거 상태가 돌아옵니다. 장치가 분리된 상태에서 `audio`가 `pending`이면 다시 꽂고 복구를 실행할 때 `ready`가 됩니다. |
+
+4K 복구 검증에서는 호스트에서 연결 전·중·후에 각각 `fw3lan remote-display layout`을 실행합니다. 연결 중에는 `virtual` 행에 `primary`와 `3840 × 2160`이 표시되어야 합니다. 연결 후에는 `virtual` 행이 사라지고, 연결 전의 물리 화면 대상 ID·주 화면·좌표·해상도가 돌아와야 합니다. 작업 표시줄이 원래 화면으로 돌아오는지도 함께 확인합니다. 자동 복구를 판정할 때는 이 비교를 먼저 하고, 복구가 남으면 `fw3lan remote-recover`로 수동 복구를 확인합니다.
+
+## Android PC 리모컨
+
+Android 0.1.13과 Windows 1.4.29부터 폰에서 승인된 PC를 누르고 **PC 리모컨 · 멀티미디어**를 열 수 있습니다. Windows의 폰 메뉴에서 **이 PC의 원격 제어 허용**을 켜면, 미디어 재생·이전·다음·정지와 PC 볼륨·음소거를 제어할 수 있습니다. 리모컨 연결은 영상과 음성을 전송하지 않습니다. 명령줄에서는 `fw3lan remote-media`를 사용합니다.
+
+## Android ADB 연결 도구
+
+Windows 앱의 **설정 → 안드로이드 연결 도구 설치**에서 설치합니다. 도구가 없는 PC에서 USB 또는 무선 ADB 연결을 시작해도 다운로드 여부를 묻습니다. 설치가 완료되면 요청한 연결을 이어갑니다.
+
+`Install-AndroidTools.ps1`을 PowerShell에서 직접 실행할 수도 있습니다. 공식 scrcpy Windows x64 패키지의 SHA-256을 확인하고, 번들 ADB와 함께 Windows 문서의 `FW3 Data\FW3 Transfer\Android Tools`에 설치합니다. 스마트폰의 ADB 승인 절차는 계속 필요합니다.
+
+폰에서 **무선 디버깅 → 페어링 코드로 기기 페어링**을 연 다음, Windows에서 안드로이드 기기 또는 트레이 아이콘을 우클릭해 **무선 ADB 페어링**을 선택하세요. 폰의 페어링 팝업에 나온 주소와 코드를 넣으면 페어링, 연결 주소 검색, 가상 화면 실행을 이어서 합니다. 자동 검색이 되지 않으면 무선 디버깅 메인 화면의 별도 연결 주소를 같은 창에 입력할 수 있습니다.
+
 ## 빌드
 
-Visual Studio 2022 C++ Build Tools, CMake, WiX 4.0.6이 필요합니다.
+Visual Studio 2022 C++ Build Tools, Windows SDK, CMake, WiX 4.0.6이 필요합니다. 1.4 설치본을 빌드하려면 [nv-codec-headers 13.0.19.0](https://github.com/FFmpeg/nv-codec-headers/tree/n13.0.19.0/include/ffnvcodec)과 [Virtual Display Driver 26.12.3의 서명된 x64 드라이버 패키지](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3)를 준비합니다. 드라이버 폴더에는 릴리스와 같은 태그의 [라이선스](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/26.12.3/LICENSE)를 `Virtual-Display-Driver-LICENSE.txt` 이름으로 둡니다.
 
 ```powershell
 wix extension add -g WixToolset.Firewall.wixext/4.0.6
-cmake -S "FW3 Transfer" -B "FW3 Transfer/build" -A x64
+cmake -S "FW3 Transfer" -B "FW3 Transfer/build" -A x64 -DFW3_NVENC_INCLUDE_DIR="<nv-codec-headers의 ffnvcodec 폴더>" -DFW3_VDD_DIR="<압축을 푼 드라이버 폴더>"
 cmake --build "FW3 Transfer/build" --config Release --target FW3TransferMsi
 ```
 

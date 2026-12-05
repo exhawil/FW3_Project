@@ -29,7 +29,9 @@ std::wstring accessible_title(const CompletionNotice& notice) {
 }
 
 void format_count(CompletionNotice::Metric& metric) {
-    if (metric.count) metric.value = std::to_wstring(metric.count->total) + metric.count->suffix;
+    if (!metric.count) return;
+    const auto& count = *metric.count;
+    metric.value = count.format ? count.format(count.total) : std::to_wstring(count.total) + count.suffix;
 }
 
 void rounded_box(HDC dc, RECT bounds, int corner, COLORREF background, COLORREF outline, int stroke) noexcept {
@@ -58,19 +60,24 @@ void CompletionToasts::push(HWND anchor, Theme theme, CompletionNotice notice) {
     if (!notice.group.empty()) {
         const auto pending = std::ranges::find(notices_,notice.group,&CompletionNotice::group);
         if (pending != notices_.end()) {
+            bool updated{};
             for (size_t i = 0; i < notice.metrics.size(); ++i) {
                 auto& metric = pending->metrics[i];
                 const auto& incoming = notice.metrics[i].count;
-                if (metric.count && incoming && metric.count->suffix == incoming->suffix) {
+                if (metric.count && incoming && metric.count->suffix == incoming->suffix &&
+                    metric.count->format == incoming->format) {
                     metric.count->total += incoming->total;
                     format_count(metric);
+                    updated = true;
                 }
             }
-            if (window_ && pending == notices_.begin()) {
+            if (updated && !notice.detail.empty()) pending->detail = std::move(notice.detail);
+            if (updated && window_ && pending == notices_.begin()) {
                 const auto title = accessible_title(*pending);
                 SetWindowTextW(window_,title.c_str());
                 InvalidateRect(window_,nullptr,FALSE);
                 NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,window_,OBJID_WINDOW,CHILDID_SELF);
+                if (pending->autoDismiss) SetTimer(window_, timeout, displayTime, nullptr);
             }
             return;
         }
