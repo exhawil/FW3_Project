@@ -1,0 +1,32 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 Wallpaper" Manufacturer="FW3" Version="$(var.Version)" Scope="perMachine"
+           UpgradeCode="7D1D0894-F891-4E19-85C2-CF1DF7B45B5F">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Wallpaper is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="FW3WallpaperShortcutIcon.exe" SourceFile="$(var.ShortcutIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="FW3WallpaperShortcutIcon.exe" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 Wallpaper">
+        <Component Id="Wallpaper">
+          <File Id="WallpaperExe" Source="$(var.GUI)" KeyPath="yes">
+            <Shortcut Id="StartMenuWallpaper" Name="FW3 Wallpaper" Directory="ProgramMenuFolder"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER"
+                      Icon="FW3WallpaperShortcutIcon.exe" IconIndex="0" />
+          </File>
+        </Component>
+        <Component Id="WallpaperCli">
+          <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" />
+        </Component>
+        <Component Id="CliRegistration" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3wall.exe"
+                         Type="string" Value="[#CliExe]" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="FW3 Wallpaper" Level="1">
+      <ComponentRef Id="Wallpaper" />
+      <ComponentRef Id="WallpaperCli" />
+      <ComponentRef Id="CliRegistration" />
+    </Feature>
+  </Package>
+</Wix>
