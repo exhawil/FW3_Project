@@ -75,8 +75,8 @@ unsigned ime_key(unsigned id, HKL layout) {
     return 0;
 }
 
-void press_ime_key(unsigned key, HKL layout) {
-    INPUT events[2]{};
+std::array<INPUT, 2> ime_events(unsigned key, HKL layout) {
+    std::array<INPUT, 2> events{};
     for (auto& event : events) {
         event.type = INPUT_KEYBOARD;
         event.ki.dwExtraInfo = forwardedInput;
@@ -90,13 +90,24 @@ void press_ime_key(unsigned key, HKL layout) {
     }
     // Dedicated Korean keys may report only a press. Always deliver a complete tap.
     events[1].ki.dwFlags |= KEYEVENTF_KEYUP;
-    SendInput(2, events, sizeof(INPUT));
+    return events;
 }
 
 LONG normalize(LONG position, LONG offset, LONG size) {
     // Use the center of the target pixel in Win32's 0–65535 virtual-desktop coordinates.
     const auto scaled = (2LL * (position - offset) + 1) * 65536 / (2LL * size);
     return static_cast<LONG>(std::clamp(scaled, 0LL, 65535LL));
+}
+
+bool on_input_desktop() noexcept {
+    const auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) return false;
+    wchar_t active[256]{}, thread[256]{};
+    const auto matches = GetUserObjectInformationW(desktop, UOI_NAME, active, sizeof(active), nullptr) &&
+        GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, thread, sizeof(thread), nullptr) &&
+        _wcsicmp(active, thread) == 0;
+    CloseDesktop(desktop);
+    return matches;
 }
 
 void position_mouse(INPUT& input, POINT position) {
@@ -107,6 +118,17 @@ void position_mouse(INPUT& input, POINT position) {
 }
 
 } // namespace
+
+bool process_is_elevated() noexcept {
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size{};
+    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+                          elevation.TokenIsElevated;
+    CloseHandle(token);
+    return elevated;
+}
 
 void apply_media_key(std::span<const char> payload) {
     constexpr WORD keys[]{VK_MEDIA_PREV_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_STOP,
@@ -197,7 +219,7 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
     pointerPosition_ = {normalize(screenX, GetSystemMetrics(SM_XVIRTUALSCREEN), width),
                         normalize(screenY, GetSystemMetrics(SM_YVIRTUALSCREEN), height)};
     position_mouse(input, pointerPosition_);
-    SendInput(1, &input, sizeof(input));
+    inject({&input, 1}, false);
 }
 
 void InputTarget::button(unsigned id, bool down) {
@@ -205,7 +227,7 @@ void InputTarget::button(unsigned id, bool down) {
     if (buttons_[id] == down) return;
     auto input = mouse_button(id, down);
     position_mouse(input, pointerPosition_);
-    if (SendInput(1, &input, sizeof(input)) == 1) buttons_.set(id, down);
+    if (inject({&input, 1}, true)) buttons_.set(id, down);
 }
 
 void InputTarget::key(unsigned id, bool down) {
@@ -213,12 +235,13 @@ void InputTarget::key(unsigned id, bool down) {
     if (!keys_[id] && (id == 0x138 || id == 0x11d || (id & 0xff) == hangulScan || (id & 0xff) == hanjaScan)) {
         const auto layout = foreground_layout();
         if (const auto ime = ime_key(id, layout)) {
-            press_ime_key(ime, layout);
+            auto events = ime_events(ime, layout);
+            inject(events, true);
             return;
         }
     }
     auto input = keyboard(id, down);
-    if (SendInput(1, &input, sizeof(input)) == 1) keys_.set(id, down);
+    if (inject({&input, 1}, true)) keys_.set(id, down);
 }
 
 void InputTarget::release() noexcept {
@@ -230,10 +253,40 @@ void InputTarget::release() noexcept {
     for (unsigned id = 0; id < buttons_.size(); ++id) {
         if (buttons_[id]) pending[count++] = mouse_button(id, false);
     }
-    if (count) SendInput(count, pending.data(), sizeof(INPUT));
+    releasePending_ = count && SendInput(count, pending.data(), sizeof(INPUT)) != count;
+    pointerInside_ = false;
+    if (releasePending_) {
+        rejected();
+        return;
+    }
     keys_.reset();
     buttons_.reset();
-    pointerInside_ = false;
+}
+
+void InputTarget::rejected() noexcept {
+    const auto now = GetTickCount64();
+    if (status_ == InputStatus::available || now - lastBlockCheck_ >= 250) {
+        lastBlockCheck_ = now;
+        status_ = !on_input_desktop() ? InputStatus::desktopUnavailable :
+                  elevated_ ? InputStatus::rejected : InputStatus::hostNeedsElevation;
+    }
+}
+
+bool InputTarget::inject(std::span<INPUT> events, bool confirm) {
+    if (releasePending_) {
+        const bool inside = pointerInside_;
+        release();
+        pointerInside_ = inside;
+        if (releasePending_) return false;
+    }
+    const auto count = static_cast<UINT>(events.size());
+    if (SendInput(count, events.data(), sizeof(INPUT)) != count) {
+        releasePending_ = keys_.any() || buttons_.any();
+        rejected();
+        return false;
+    }
+    if (confirm) status_ = InputStatus::available;
+    return true;
 }
 
 void InputTarget::apply(Message message, std::span<const char> data) {
@@ -258,7 +311,7 @@ void InputTarget::apply(Message message, std::span<const char> data) {
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = data[2] ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
             input.mi.mouseData = static_cast<DWORD>(std::bit_cast<std::int16_t>(at(data, 0)));
-            SendInput(1, &input, sizeof(input));
+            inject({&input, 1}, true);
             return;
         }
         break;

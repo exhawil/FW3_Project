@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.29 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.32 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +22,7 @@ set(FW3_NVENC_INCLUDE_DIR "" CACHE PATH "Directory containing nv-codec-headers 1
 set(FW3_VDD_DIR "" CACHE PATH "Directory containing the signed x64 Virtual Display Driver and its license")
 if(FW3_NVENC_INCLUDE_DIR)
     add_library(transfer_remote_video STATIC remote_audio.cpp remote_capture.cpp remote_encoder.cpp remote_decoder.cpp
-        remote_display.cpp remote_driver.cpp remote_input.cpp remote_presenter.cpp remote_session.cpp)
+        remote_display.cpp remote_driver.cpp remote_input.cpp remote_presenter.cpp remote_session.cpp remote_clipboard.cpp)
     target_include_directories(transfer_remote_video PRIVATE "${FW3_NVENC_INCLUDE_DIR}")
     target_link_libraries(transfer_remote_video PUBLIC transfer advapi32 cfgmgr32 d3d11 d3dcompiler dxgi newdev
         mmdevapi runtimeobject setupapi windowsapp)

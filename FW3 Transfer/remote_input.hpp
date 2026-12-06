@@ -7,6 +7,7 @@
 
 #include <array>
 #include <bitset>
+#include <span>
 
 namespace fw3::transfer::remote {
 
@@ -21,6 +22,7 @@ inline constexpr ULONG_PTR forwardedInput = 0x46573352;
 [[nodiscard]] unsigned char korean_ime_scan(DWORD key, unsigned char scan, HKL layout);
 [[nodiscard]] CursorShape current_cursor_shape();
 [[nodiscard]] HCURSOR cursor_handle(CursorShape shape);
+[[nodiscard]] bool process_is_elevated() noexcept;
 
 class InputTarget {
 public:
@@ -31,6 +33,7 @@ public:
 
     void apply(Message message, std::span<const char> data);
     void release() noexcept;
+    [[nodiscard]] InputStatus status() const noexcept { return status_; }
 
 private:
     HMONITOR monitor_;
@@ -41,6 +44,12 @@ private:
     POINT pointerPosition_{};
     std::bitset<512> keys_;
     std::bitset<5> buttons_;
+    const bool elevated_{process_is_elevated()};
+    InputStatus status_{InputStatus::available};
+    ULONGLONG lastBlockCheck_{};
+    bool releasePending_{};
+    bool inject(std::span<INPUT> events, bool confirm);
+    void rejected() noexcept;
     void move(std::uint16_t x, std::uint16_t y);
     void button(unsigned id, bool down);
     void key(unsigned id, bool down);

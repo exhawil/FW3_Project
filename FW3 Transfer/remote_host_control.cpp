@@ -1,6 +1,7 @@
 #include "remote_host_control.hpp"
 
 #include "remote_driver.hpp"
+#include "remote_input.hpp"
 #include "remote_session.hpp"
 #include "transfer.hpp"
 
@@ -15,20 +16,10 @@ namespace fw3::transfer::remote {
 namespace {
 
 constexpr std::wstring_view prefix = L"Local\\FW3TransferManagedHost-";
-constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver"};
+constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver", L"-ready"};
 
 std::shared_ptr<void> owned(HANDLE handle) {
     return {handle, [](void* value) { if (value) CloseHandle(value); }};
-}
-
-bool is_elevated() {
-    HANDLE token{};
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    const auto close = owned(token);
-    TOKEN_ELEVATION elevation{};
-    DWORD size{};
-    return GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
-        elevation.TokenIsElevated;
 }
 
 std::vector<BYTE> process_user(HANDLE process) {
@@ -53,7 +44,7 @@ HostControl HostControl::create() {
     result.name = std::wstring(prefix) + text;
     for (unsigned i = 0; i < count; ++i) {
         const auto eventName = result.name + suffixes[i];
-        const auto handle = CreateEventW(nullptr, i == stop || i == active, FALSE, eventName.c_str());
+        const auto handle = CreateEventW(nullptr, i == stop || i == active || i == ready, FALSE, eventName.c_str());
         const auto error = GetLastError();
         result.events[i] = owned(handle);
         if (!handle || error == ERROR_ALREADY_EXISTS) return {};
@@ -80,10 +71,14 @@ HostControl::operator bool() const {
 
 int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> permitted) {
     using Event = HostControl;
-    if (!is_elevated()) return 1;
+    if (!process_is_elevated()) return 1;
     const auto owner = owned(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent));
     const auto events = HostControl::open(std::move(name));
-    if (!owner || !events) return 1;
+    DWORD ownerSession{}, hostSession{};
+    if (!owner || !events ||
+        !ProcessIdToSessionId(parent, &ownerSession) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &hostSession) || ownerSession != hostSession)
+        return 1;
     const auto parentUser = process_user(owner.get());
     const auto workerUser = process_user(GetCurrentProcess());
     if (parentUser.empty() || workerUser.empty() ||
@@ -108,6 +103,7 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
     });
     const Network network;
     HostCallbacks callbacks;
+    callbacks.ready = [&] { SetEvent(events[Event::ready]); };
     callbacks.allowed = [&](std::string_view key) { return allowed.contains(key); };
     callbacks.session = [&](Channel& channel, Mode mode, std::string_view) {
         bool missing{};
@@ -136,6 +132,7 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
         SetEvent(events[Event::changed]);
     };
     listen(data_folder(), host.get_token(), callbacks);
+    ResetEvent(events[Event::ready]);
     return 0;
 }
 

@@ -17,17 +17,16 @@ BEGIN
     COMBOBOX 3003, 81, 34, 177, 47, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT "주변 PC 보기", -1, 10, 56, 64, 12
     COMBOBOX 3005, 81, 54, 177, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    CONTROL "전송 속도 제한", 3006, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 72, 92, 16
-    EDITTEXT 3007, 111, 73, 71, 15, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "KiB/s", -1, 189, 75, 65, 12
+    CONTROL "전송 속도 제한", 3006, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 72, 69, 16
+    EDITTEXT 3007, 81, 72, 177, 16, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
 #ifdef FW3_REMOTE_CONTROL
-    PUSHBUTTON "원격 제어용 가상 모니터 설치", 3008, 81, 90, 177, 17
-    PUSHBUTTON "안드로이드 연결 도구 설치", 3009, 81, 111, 177, 17
+    CONTROL "원격 제어용 가상 모니터 설치", 3008, "Button", BS_OWNERDRAW | WS_TABSTOP, 81, 90, 177, 17
+    CONTROL "안드로이드 연결 도구 설치", 3009, "Button", BS_OWNERDRAW | WS_TABSTOP, 81, 111, 177, 17
     LTEXT "", 3004, 10, 135, 248, 13
     DEFPUSHBUTTON "저장", IDOK, 151, 155, 51, 15
     PUSHBUTTON "취소", IDCANCEL, 207, 155, 51, 15
 #else
-    PUSHBUTTON "안드로이드 연결 도구 설치", 3009, 81, 90, 177, 17
+    CONTROL "안드로이드 연결 도구 설치", 3009, "Button", BS_OWNERDRAW | WS_TABSTOP, 81, 90, 177, 17
     LTEXT "", 3004, 10, 114, 248, 13
     DEFPUSHBUTTON "저장", IDOK, 151, 134, 51, 15
     PUSHBUTTON "취소", IDCANCEL, 207, 134, 51, 15
@@ -79,8 +78,8 @@ END
 101 ICON "FW3Transfer.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,4,29,0
-PRODUCTVERSION 1,4,29,0
+FILEVERSION 1,4,32,0
+PRODUCTVERSION 1,4,32,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -90,8 +89,8 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FW3"
             VALUE "FileDescription", "FW3 Transfer"
-            VALUE "FileVersion", "1.4.29"
-            VALUE "ProductVersion", "1.4.29"
+            VALUE "FileVersion", "1.4.32"
+            VALUE "ProductVersion", "1.4.32"
             VALUE "ProductName", "FW3 Transfer"
         END
     END

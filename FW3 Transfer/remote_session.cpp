@@ -1,4 +1,5 @@
 #include "remote_session.hpp"
+#include "remote_clipboard.hpp"
 
 #include "remote_audio.hpp"
 #include "remote_capture.hpp"
@@ -56,11 +57,18 @@ public:
 
     void control(Message message, char value) {
         std::lock_guard hold(mutex_);
-        if (message == Message::cursorShape && !pending_.empty() && pending_.back().type == message) {
+        if ((message == Message::cursorShape || message == Message::inputStatus) &&
+            !pending_.empty() && pending_.back().type == message) {
             pending_.back().value = value;
             return;
         }
         queue({message, value});
+    }
+
+    void clipboard(Clipboard& value) { clipboard_ = &value; }
+    void wake_clipboard() {
+        std::lock_guard hold(mutex_);
+        changed_.notify_one();
     }
 
     void wake_audio() {
@@ -117,7 +125,8 @@ private:
             {
                 std::unique_lock hold(mutex_);
                 changed_.wait_until(hold, stop, keepAlive, [&] {
-                    return failure_ || !pending_.empty() || (audioReady && audioEnabled_.load() && audioPending_);
+                    return failure_ || !pending_.empty() || (clipboard_ && clipboard_->ready()) ||
+                           (audioReady && audioEnabled_.load() && audioPending_);
                 });
                 if (stop.stop_requested()) return;
                 if (failure_) {
@@ -167,9 +176,14 @@ private:
                 channel_.send(Message::keepAlive);
                 keepAlive = Clock::now() + 2s;
             }
+            if (clipboard_ && clipboard_->ready()) {
+                const auto packet = clipboard_->next();
+                if (!packet.empty()) channel_.send(Message::clipboard, packet);
+            }
         }
     }
 
+    Clipboard* clipboard_{};
     Channel& channel_;
     AudioBuffer& audio_;
     const std::atomic<bool>& audioEnabled_;
@@ -248,6 +262,11 @@ void stream_desktop(Channel& channel, Mode mode) {
     std::atomic<AudioState> audioState{AudioState::starting};
     AudioBuffer audio;
     DesktopOutput output(channel, audio, sendAudio, viewerClosed);
+    std::unique_ptr<Clipboard> clipboard;
+    if (channel.shares_clipboard()) {
+        clipboard = std::make_unique<Clipboard>(data_folder() / L"Clipboard", [&] { output.wake_clipboard(); });
+        output.clipboard(*clipboard);
+    }
     std::jthread audioWorker;
     if (channel.can_stream_audio()) {
         const auto folder = data_folder();
@@ -259,9 +278,13 @@ void stream_desktop(Channel& channel, Mode mode) {
     std::atomic<unsigned> requestedRate{};
     std::exception_ptr inputFailure;
     std::jthread writer([&](std::stop_token stop) { output.run(stop); });
+    const auto hostDesktop = GetThreadDesktop(GetCurrentThreadId());
     std::jthread readInput([&] {
+        // Anchor input to the same user desktop the host is streaming.
+        if (hostDesktop) SetThreadDesktop(hostDesktop);
         try {
             std::vector<char> payload;
+            InputStatus reportedInput = InputStatus::available;
             while (!viewerClosed.load()) {
                 const auto type = channel.receive(payload);
                 try {
@@ -276,7 +299,14 @@ void stream_desktop(Channel& channel, Mode mode) {
                         sendAudio.store(payload[0] != 0);
                         if (!payload[0]) audio.clear();
                         output.wake_audio();
-                    } else input.apply(type, payload);
+                    } else if (type == Message::clipboard && clipboard) clipboard->accept(payload);
+                    else {
+                        input.apply(type, payload);
+                        if (channel.reports_input_status() && input.status() != reportedInput) {
+                            reportedInput = input.status();
+                            output.control(Message::inputStatus, static_cast<char>(reportedInput));
+                        }
+                    }
                 }
                 catch (...) { inputFailure = std::current_exception(); break; }
             }

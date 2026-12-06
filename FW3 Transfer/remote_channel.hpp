@@ -52,8 +52,10 @@ struct Mode {
 
 enum class Message : unsigned char {
     ready = 1, denied, frame, pointer, button, wheel, key, release, keepAlive, status, switchCodec, cursorShape,
-    audioControl, audioSamples, audioStatus, videoRate, measuredFrame, mediaKey
+    audioControl, audioSamples, audioStatus, videoRate, measuredFrame, mediaKey, clipboard, inputStatus
 };
+
+enum class InputStatus : unsigned char { available, desktopUnavailable, hostNeedsElevation, rejected };
 
 // Little-endian fields carried only by diagnostic sessions.
 using FrameMeasurements = std::array<std::uint32_t, 6>;
@@ -78,6 +80,8 @@ public:
     [[nodiscard]] bool can_receive_native_video() const noexcept;
     [[nodiscard]] bool can_change_video_rate() const noexcept;
     [[nodiscard]] bool measures_frames() const noexcept;
+    [[nodiscard]] bool shares_clipboard() const noexcept;
+    [[nodiscard]] bool reports_input_status() const noexcept;
     [[nodiscard]] bool supports_4k_low_rates(unsigned width, unsigned height) const noexcept;
 
 private:
@@ -90,6 +94,7 @@ private:
 };
 
 struct HostCallbacks {
+    std::function<void()> ready;
     std::function<bool(std::string_view)> allowed;
     std::function<void(Channel&, Mode, std::string_view)> session;
     std::function<void(std::wstring_view)> failed;

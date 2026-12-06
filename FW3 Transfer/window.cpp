@@ -10,6 +10,7 @@
 #include "remote_display.hpp"
 #include "remote_driver.hpp"
 #include "remote_host_control.hpp"
+#include "remote_input.hpp"
 #include "remote_session.hpp"
 #include "remote_viewer.hpp"
 #endif
@@ -50,12 +51,12 @@ constexpr UINT dispatch = WM_APP + 1, trayEvent = WM_APP + 2, reopen = WM_APP + 
 enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, declineFile,
                trayOpen, trayExit, sendFile = 110, sendFolder,
                pauseSend, resumeSend, stopReceive, pauseReceive, resumeReceive, transferHistory, sendQueue,
-               peerFavorite, peerAutomatic, refreshPeers, remoteConnect, remoteAllow, remoteStop, remoteIdentity,
+               peerFavorite, peerAutomatic, refreshPeers, remoteConnectAndroid, remoteAllow, remoteStop, remoteIdentity,
                remoteConnectExtended, remoteAdmin, remoteConnectCurrent, androidUsb, androidUsbVirtual, androidWifiVirtual,
                androidWifiPair };
 constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
-constexpr int androidToolsButton = 3009;
+constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009;
 
 constexpr int peerNameCharacters = 10;
 constexpr int peerHeadingHeight = ui::metrics::detailsHeader;
@@ -207,6 +208,7 @@ struct PreferencesDialog {
     std::function<void(HWND)> setupAndroidTools;
     HWND* activeDialog{};
     bool androidToolsReady{}, androidToolsInstalling{};
+    bool remoteDisplayReady{}, remoteDisplayInstalling{};
 };
 
 struct AndroidPairDialog {
@@ -297,9 +299,18 @@ INT_PTR CALLBACK android_pair_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
     return FALSE;
 }
 
+void update_remote_display_button(HWND dialog, bool ready, bool installing) {
+    if (const auto button = GetDlgItem(dialog, remoteDisplayButton)) {
+        SetWindowTextW(button, ready ? L"원격 제어용 가상 모니터 설치됨"
+                                    : installing ? L"원격 제어용 가상 모니터 설치 중…"
+                                                 : L"원격 제어용 가상 모니터 설치");
+        EnableWindow(button, !ready && !installing);
+    }
+}
+
 INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
     constexpr int nameField = 3001, themeField = 3003, errorLabel = 3004, peerViewField = 3005;
-    constexpr int limitToggle = 3006, limitField = 3007, remoteDisplayButton = 3008;
+    constexpr int limitToggle = 3006, limitField = 3007;
     auto* input = reinterpret_cast<PreferencesDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (message == WM_INITDIALOG) {
         input = reinterpret_cast<PreferencesDialog*>(lp);
@@ -326,13 +337,17 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
         const HWND rate = GetDlgItem(dialog, limitField);
         SendMessageW(rate, EM_SETLIMITTEXT, 7, 0);
         EnableWindow(rate, input->rateEnabled);
-        ui::style_dialog_field(rate, input->appearance.core);
+        ui::style_dialog_field(rate, input->appearance.core, L"KiB/s");
         (void)ui::style_button(GetDlgItem(dialog, IDOK), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
-        if (const auto install = GetDlgItem(dialog, remoteDisplayButton))
-            (void)ui::style_button(install, ui::Button::secondary, ui::ToolIcon::settings);
+        if (const auto install = GetDlgItem(dialog, remoteDisplayButton)) {
+            (void)ui::style_button(install, ui::Button::secondary, ui::ToolIcon::dockPanel,
+                                   ui::ButtonIconPlacement::leading);
+            update_remote_display_button(dialog, input->remoteDisplayReady, input->remoteDisplayInstalling);
+        }
         const auto androidInstall = GetDlgItem(dialog, androidToolsButton);
-        (void)ui::style_button(androidInstall, ui::Button::secondary, ui::ToolIcon::network);
+        (void)ui::style_button(androidInstall, ui::Button::secondary, ui::ToolIcon::network,
+                               ui::ButtonIconPlacement::leading);
         if (input->androidToolsReady || input->androidToolsInstalling) {
             SetWindowTextW(androidInstall, input->androidToolsReady ? L"안드로이드 연결 도구 설치됨" : L"안드로이드 연결 도구 설치 중…");
             EnableWindow(androidInstall, FALSE);
@@ -340,6 +355,8 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
         ui::style_dialog_field(edit, input->appearance.core);
         return TRUE;
     }
+    if (message == WM_DRAWITEM && input)
+        return ui::draw_button(input->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
     if (message != WM_COMMAND || !input) return FALSE;
     if (LOWORD(wp) == androidToolsButton && input->setupAndroidTools) {
         input->setupAndroidTools(dialog);
@@ -434,7 +451,7 @@ struct App {
     HICON pcImage{}, phoneImage{};
     std::array<HANDLE, 3> androidUsbProcesses{};
     HANDLE androidToolsProcess{};
-    HWND androidToolsDialog{};
+    HWND settingsDialog{};
     UINT androidConnectionAfterInstall{};
     std::array<std::unique_ptr<lan::AndroidToolbar>, 3> androidToolbars;
     int pcIcon = -1;
@@ -463,7 +480,7 @@ struct App {
     std::jthread receiver, sender, peerSearch;
 #ifdef FW3_REMOTE_CONTROL
     std::set<std::string> remoteAllowed, remoteTrusted;
-    std::atomic<bool> remoteActive{};
+    std::atomic<bool> remoteActive{}, remoteReady{}, remoteElevated{};
     std::unique_ptr<remote::Viewer> remoteViewer;
     std::jthread remoteHost, remoteInstaller;
     remote::HostControl remoteControl;
@@ -471,11 +488,18 @@ struct App {
     std::jthread remoteAdminWorker;
     bool remoteSetupRunning{};
 
+    const wchar_t* remote_tip(bool active) const {
+        if (active) return remoteElevated.load() ? L"FW3 Transfer · 관리자 원격 제어 중"
+                                                : L"FW3 Transfer · 일반 권한 원격 제어 중";
+        if (remoteReady.load()) return remoteElevated.load() ? L"FW3 Transfer · 관리자 원격 제어 준비됨"
+                                                             : L"FW3 Transfer · 일반 권한 원격 제어 준비됨";
+        return title;
+    }
     void remote_notice(std::wstring_view message, bool active) {
         if (!trayInstalled) return;
         auto item = notification();
         item.uFlags = NIF_TIP | NIF_SHOWTIP;
-        wcscpy_s(item.szTip, active ? L"FW3 Transfer · 원격 제어 중" : title);
+        wcscpy_s(item.szTip, remote_tip(active));
         if (!message.empty()) {
             item.uFlags |= NIF_INFO;
             item.dwInfoFlags = NIIF_INFO;
@@ -514,12 +538,21 @@ struct App {
         remoteHost.request_stop();
         if (remoteHost.joinable()) remoteHost.join();
         if (remoteAllowed.empty()) return;
-        if (offerElevation && start_managed_host()) return;
-        remoteHost = std::jthread([this, allowed = remoteAllowed](std::stop_token stop) {
+        remoteReady.store(false);
+        remoteElevated.store(false);
+        remote_notice({}, false);
+        const bool elevated = remote::process_is_elevated();
+        if (!elevated && offerElevation && start_managed_host()) return;
+        remoteHost = std::jthread([this, elevated, allowed = remoteAllowed](std::stop_token stop) {
             const auto failed = [this](std::wstring_view error) {
                 post([this, message = std::wstring(error)] { remote_notice(message, false); });
             };
             remote::HostCallbacks callbacks;
+            callbacks.ready = [this, elevated] {
+                remoteElevated.store(elevated);
+                remoteReady.store(true);
+                post([this] { remote_notice({}, remoteActive.load()); });
+            };
             callbacks.allowed = [&allowed](std::string_view id) { return allowed.contains(std::string(id)); };
             callbacks.session = [this](remote::Channel& channel, remote::Mode mode, std::string_view) {
                 bool missing = false;
@@ -541,6 +574,8 @@ struct App {
             try { remote::listen(data, stop, callbacks); }
             catch (const lan::Error& error) { if (!stop.stop_requested()) failed(error.message); }
             catch (const std::exception& error) { if (!stop.stop_requested()) failed(lan::wide(error.what())); }
+            remoteReady.store(false);
+            remoteElevated.store(false);
         });
     }
 
@@ -569,11 +604,20 @@ struct App {
         remoteControl = control;
         remoteAdminProcess = {setup.hProcess, [](void* handle) { CloseHandle(handle); }};
         remoteAdminWorker = std::jthread([this, control, process = remoteAdminProcess](std::stop_token stop) {
-            const HANDLE wait[]{process.get(), control[Event::changed], control[Event::driverMissing]};
+            const HANDLE wait[]{process.get(), control[Event::changed], control[Event::driverMissing], control[Event::ready]};
+            bool ready = false;
             while (!stop.stop_requested()) {
-                const auto signal = WaitForMultipleObjects(3, wait, FALSE, 150);
+                const auto signal = WaitForMultipleObjects(ready ? 3 : 4, wait, FALSE, 150);
                 if (signal == WAIT_TIMEOUT) continue;
-                if (signal == WAIT_OBJECT_0 + 1) {
+                if (signal == WAIT_OBJECT_0 + 3) {
+                    ready = true;
+                    post([this, control] {
+                        if (remoteControl.name != control.name || exiting) return;
+                        remoteElevated.store(true);
+                        remoteReady.store(true);
+                        remote_notice({}, remoteActive.load());
+                    });
+                } else if (signal == WAIT_OBJECT_0 + 1) {
                     const bool active = WaitForSingleObject(control[Event::active], 0) == WAIT_OBJECT_0;
                     post([this, control, active] {
                         if (remoteControl.name != control.name) return;
@@ -583,12 +627,13 @@ struct App {
                 } else if (signal == WAIT_OBJECT_0 + 2) {
                     post([this, control] { if (remoteControl.name == control.name) missing_remote_driver(); });
                 } else {
-                    post([this, control] {
+                    post([this, control, ready] {
                         if (remoteControl.name != control.name || exiting) return;
                         remote::restore_remote_display(data);
                         remote::restore_audio_outputs(data);
-                        remote_notice(L"관리자 원격 제어가 종료되었습니다.", false);
                         start_remote_host(false);
+                        remote_notice(ready ? L"관리자 호스트가 종료되어 일반 권한으로 다시 시작했습니다."
+                                            : L"관리자 호스트가 준비되지 않아 일반 권한으로 시작했습니다.", false);
                     });
                     return;
                 }
@@ -654,8 +699,13 @@ struct App {
         catch (const lan::Error& error) { MessageBoxW(window, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
     }
 
+    static bool remote_display_installed() noexcept {
+        try { return remote::driver_status() != L"absent"; }
+        catch (...) { return false; }
+    }
+
     void setup_remote_display(HWND promptOwner) {
-        if (remoteSetupRunning) return;
+        if (remoteSetupRunning || remote_display_installed()) return;
         std::wstring location(32768, L'\0');
         const auto length = GetModuleFileNameW(nullptr, location.data(), static_cast<DWORD>(location.size()));
         if (!length || length >= location.size()) return;
@@ -674,6 +724,7 @@ struct App {
             return;
         }
         remoteSetupRunning = true;
+        update_remote_display_button(promptOwner, false, true);
         remoteInstaller = std::jthread([this, process = setup.hProcess](std::stop_token stop) {
             DWORD waited = WAIT_TIMEOUT, code = 1;
             while (!stop.stop_requested() && waited == WAIT_TIMEOUT) waited = WaitForSingleObject(process, 200);
@@ -682,7 +733,9 @@ struct App {
             if (stop.stop_requested()) return;
             post([this, code] {
                 remoteSetupRunning = false;
-                MessageBoxW(window, code == 0 ? L"원격 제어용 가상 모니터가 준비되었습니다."
+                if (settingsDialog) update_remote_display_button(settingsDialog,
+                    code == 0 || remote_display_installed(), false);
+                MessageBoxW(settingsDialog ? settingsDialog : window, code == 0 ? L"원격 제어용 가상 모니터가 준비되었습니다."
                     : L"가상 모니터 설치에 실패했습니다. 관리자 터미널에서 fw3lan remote-display install을 실행해 원인을 확인하세요.",
                     title, MB_OK | (code == 0 ? MB_ICONINFORMATION : MB_ICONERROR));
             });
@@ -897,7 +950,7 @@ struct App {
         item.uCallbackMessage = trayEvent;
         item.hIcon = icon;
 #ifdef FW3_REMOTE_CONTROL
-        wcscpy_s(item.szTip, remoteActive.load() ? L"FW3 Transfer · 원격 제어 중" : title);
+        wcscpy_s(item.szTip, remote_tip(remoteActive.load()));
 #else
         wcscpy_s(item.szTip, title);
 #endif
@@ -935,7 +988,7 @@ struct App {
             androidToolsProcess = lan::install_android_tools();
             androidConnectionAfterInstall = connectAfter;
             if (owner != window) {
-                androidToolsDialog = owner;
+                settingsDialog = owner;
                 const auto button = GetDlgItem(owner, androidToolsButton);
                 SetWindowTextW(button, L"안드로이드 연결 도구 설치 중…");
                 EnableWindow(button, FALSE);
@@ -959,18 +1012,18 @@ struct App {
         CloseHandle(androidToolsProcess);
         androidToolsProcess = nullptr;
         const auto connectAfter = std::exchange(androidConnectionAfterInstall, 0);
-        if (androidToolsDialog) {
-            const auto button = GetDlgItem(androidToolsDialog, androidToolsButton);
+        if (settingsDialog) {
+            const auto button = GetDlgItem(settingsDialog, androidToolsButton);
             SetWindowTextW(button, succeeded ? L"안드로이드 연결 도구 설치됨" : L"안드로이드 연결 도구 설치");
             EnableWindow(button, !succeeded);
         }
         if (!succeeded) {
-            MessageBoxW(androidToolsDialog ? androidToolsDialog : window,
+            MessageBoxW(settingsDialog ? settingsDialog : window,
                         L"연결 도구를 설치하지 못했습니다. 네트워크를 확인한 뒤 다시 시도하세요.",
                         L"안드로이드 연결 도구", MB_OK | MB_ICONWARNING);
         } else if (connectAfter) {
             PostMessageW(window, WM_COMMAND, connectAfter, 0);
-        } else if (!androidToolsDialog) {
+        } else if (!settingsDialog) {
             ui::CompletionNotice notice;
             notice.title = L"안드로이드 연결 도구";
             notice.message = L"설치가 완료됐습니다.";
@@ -1084,14 +1137,16 @@ struct App {
     void show_settings() {
         if (!IsWindowEnabled(window)) return;
         PreferencesDialog dialog{ui::DialogAppearance(theme, 3004), data, pcName, icons, rateEnabled, rateLimit, {},
-            [this](HWND owner) { setup_android_tools(owner); }, &androidToolsDialog,
+            [this](HWND owner) { setup_android_tools(owner); }, &settingsDialog,
             lan::managed_android_tools_available(), androidToolsProcess != nullptr};
 #ifdef FW3_REMOTE_CONTROL
         dialog.setupRemoteDisplay = [this](HWND promptOwner) { setup_remote_display(promptOwner); };
+        dialog.remoteDisplayInstalling = remoteSetupRunning;
+        dialog.remoteDisplayReady = !remoteSetupRunning && remote_display_installed();
 #endif
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), window, settings_proc,
                                            reinterpret_cast<LPARAM>(&dialog));
-        androidToolsDialog = nullptr;
+        settingsDialog = nullptr;
         if (result != IDOK) return;
         pcName = std::move(dialog.name);
         advertised.set(pcName);
@@ -1157,12 +1212,7 @@ struct App {
         ui::paint_device_tile(item.hdc, frame, context, peer.android ? ui::DeviceKind::phone : ui::DeviceKind::computer,
                              peer.online, (state & LVIS_SELECTED) != 0,
                              (state & LVIS_FOCUSED) != 0 && GetFocus() == peerList,
-                             (state & LVIS_DROPHILITED) != 0);
-        if (favorites.contains(peer_choice(peer))) {
-            context.text(item.hdc, {frame.right - context.px(ui::space::xl), frame.top + context.px(ui::space::xs),
-                                    frame.right - context.px(ui::space::xs), frame.top + context.px(ui::space::xl)},
-                         L"★", ui::Type::body, peer.online ? colors.accent : colors.muted);
-        }
+                             (state & LVIS_DROPHILITED) != 0, favorites.contains(peer_choice(peer)));
         RECT caption{frame.left - context.px(ui::space::sm), frame.bottom + context.px(2),
                      frame.right + context.px(ui::space::sm), frame.bottom + context.px(ui::metrics::bodyText + ui::space::sm)};
         const auto label = peer_tile_name(peer.name);
@@ -1263,8 +1313,8 @@ struct App {
 #ifdef FW3_REMOTE_CONTROL
         if (remote::valid_device_id(peer.deviceId)) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING | (peer.online ? 0 : MF_GRAYED), remoteConnect, L"원격 제어");
             if (peer.android) {
+                AppendMenuW(menu, MF_STRING | (peer.online ? 0 : MF_GRAYED), remoteConnectAndroid, L"안드로이드 원격 화면");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, androidUsb, L"안드로이드 USB 연결");
                 AppendMenuW(menu, MF_STRING, androidUsbVirtual, L"USB · PC 해상도 가상 화면");
@@ -1277,13 +1327,13 @@ struct App {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING | (remoteAllowed.contains(peer.deviceId) ? MF_CHECKED : 0),
                         remoteAllow, L"이 PC의 원격 제어 허용");
-            if (remoteAllowed.contains(peer.deviceId) && !remoteControl)
+            if (remoteAllowed.contains(peer.deviceId) && !remoteControl && !remoteElevated.load())
                 AppendMenuW(menu, MF_STRING | (remoteActive.load() ? MF_GRAYED : 0), remoteAdmin, L"관리자 원격 제어 켜기");
         }
 #endif
         const auto command = ui::track_popup_menu(context, menu, TPM_RETURNCMD, point.x, point.y, window,
-            {{peerFavorite, ui::ToolIcon::sparkles}, {peerAutomatic, ui::ToolIcon::apply},
-             {remoteConnect, ui::ToolIcon::fullscreen}, {remoteConnectCurrent, ui::ToolIcon::preview},
+            {{peerAutomatic, ui::ToolIcon::apply},
+             {remoteConnectAndroid, ui::ToolIcon::fullscreen}, {remoteConnectCurrent, ui::ToolIcon::preview},
              {remoteConnectExtended, ui::ToolIcon::dockPanel}, {androidUsb, ui::ToolIcon::fullscreen},
              {androidUsbVirtual, ui::ToolIcon::dockPanel}, {androidWifiVirtual, ui::ToolIcon::network},
              {androidWifiPair, ui::ToolIcon::network},
@@ -1295,7 +1345,7 @@ struct App {
             return;
         }
 #ifdef FW3_REMOTE_CONTROL
-        if (command == remoteConnect || command == remoteConnectCurrent || command == remoteConnectExtended) {
+        if (command == remoteConnectAndroid || command == remoteConnectCurrent || command == remoteConnectExtended) {
             std::optional<remote::View> view;
             if (command == remoteConnectCurrent) view = remote::View::current;
             if (command == remoteConnectExtended) view = remote::View::extended;
@@ -1532,8 +1582,7 @@ struct App {
             item.mask = LVIF_TEXT | LVIF_IMAGE;
             item.iItem = row;
             item.iImage = peer.android ? phoneIcon : pcIcon;
-            auto caption = !icons && favorites.contains(peer_choice(peer)) ? L"★ " + peer.name : peer.name;
-            item.pszText = caption.data();
+            item.pszText = peer.name.data();
             ListView_InsertItem(peerList, &item);
             ListView_SetItemText(peerList, row, 1, peer.address.data());
             ListView_SetItemText(peerList, row, 2, const_cast<wchar_t*>(peer.online ? L"연결됨" : L"꺼짐"));

@@ -8,6 +8,7 @@
 
 #include "transfer.hpp"
 #include "remote_channel.hpp"
+#include "remote_clipboard.hpp"
 #include "remote_tls.hpp"
 
 #include <algorithm>
@@ -2231,10 +2232,15 @@ constexpr std::array protocols{
     std::string_view("FW3 Remote Q"), std::string_view("FW3 Remote R"),
     std::string_view("FW3 Remote S"), std::string_view("FW3 Remote T"),
     std::string_view("FW3 Remote U"), std::string_view("FW3 Remote V"),
-    std::string_view("FW3 Remote W"), std::string_view("FW3 Remote X")};
+    std::string_view("FW3 Remote W"), std::string_view("FW3 Remote X"),
+    std::string_view("FW3 Remote Z"), std::string_view("FW3 Remote a"),
+    std::string_view("FW3 Remote b"), std::string_view("FW3 Remote c"),
+    std::string_view("FW3 Remote d"), std::string_view("FW3 Remote e"),
+    std::string_view("FW3 Remote f"), std::string_view("FW3 Remote g")};
 
 constexpr unsigned codecSwitchProtocol = 4, cursorProtocol = 8, audioProtocol = 12, nativeVideoProtocol = 16;
 constexpr unsigned videoRateProtocol = 20, lowRateProtocol = 24, frameMetricsProtocol = 28;
+constexpr unsigned clipboardProtocol = 32, inputStatusProtocol = 36;
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
 static_assert(controlProtocol.size() == protocols.front().size());
 struct UnsupportedRemoteProtocol {};
@@ -2340,6 +2346,8 @@ std::size_t payload_limit(Message type, bool fromHost) {
     case Message::denied: if (fromHost) return 0; break;
     case Message::release: if (!fromHost) return 0; break;
     case Message::keepAlive: return 0;
+    case Message::clipboard: return clipboardPacket;
+    case Message::inputStatus: if (fromHost) return 1; break;
     default: break;
     }
     fail(L"지원하지 않는 원격 접속 메시지입니다.");
@@ -2403,13 +2411,17 @@ bool Channel::can_receive_cursor() const noexcept { return state_->protocol >= c
 bool Channel::can_stream_audio() const noexcept { return state_->protocol >= audioProtocol; }
 bool Channel::can_receive_native_video() const noexcept { return state_->protocol >= nativeVideoProtocol; }
 bool Channel::can_change_video_rate() const noexcept { return state_->protocol >= videoRateProtocol; }
-bool Channel::measures_frames() const noexcept { return state_->protocol >= frameMetricsProtocol; }
+bool Channel::shares_clipboard() const noexcept { return state_->protocol >= clipboardProtocol; }
+bool Channel::reports_input_status() const noexcept { return state_->protocol >= inputStatusProtocol; }
+bool Channel::measures_frames() const noexcept { return state_->protocol == frameMetricsProtocol; }
 bool Channel::supports_4k_low_rates(unsigned width, unsigned height) const noexcept {
     return state_->protocol >= lowRateProtocol && width == 3840 && height == 2160;
 }
 
 void Channel::send(Message type, std::span<const char> payload) {
-    if (payload.size() > payload_limit(type, state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
+    if ((type == Message::clipboard && !shares_clipboard()) ||
+        (type == Message::inputStatus && !reports_input_status()) ||
+        payload.size() > payload_limit(type, state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
     const MessageDeadline deadline(state_->sendEnd, type == Message::frame ? 5s : stalled);
     const auto size = encode_number(payload.size());
     const std::array<char, 5> header{static_cast<char>(type), size[0], size[1], size[2], size[3]};
@@ -2450,7 +2462,9 @@ Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* 
     const auto type = static_cast<Message>(static_cast<unsigned char>(header[0]));
     if (type == Message::measuredFrame && (!measures_frames() || length <= sizeof(FrameMeasurements)))
         fail(L"원격 영상 측정 데이터가 올바르지 않습니다.");
-    if (length > payload_limit(type, !state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
+    if ((type == Message::clipboard && !shares_clipboard()) ||
+        (type == Message::inputStatus && !reports_input_status()) ||
+        length > payload_limit(type, !state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
     const auto begin = bodyRead ? Clock::now() : Clock::time_point{};
     payload.resize(static_cast<std::size_t>(length));
     state_->tls.read(payload);
@@ -2497,7 +2511,7 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
             if (stop.stop_requested()) fail(L"원격 접속을 취소했습니다.");
         }
     }
-    for (const auto protocol : {lowRateProtocol, videoRateProtocol, nativeVideoProtocol, audioProtocol,
+    for (const auto protocol : {inputStatusProtocol, clipboardProtocol, lowRateProtocol, videoRateProtocol, nativeVideoProtocol, audioProtocol,
                                cursorProtocol, codecSwitchProtocol}) {
         try { return open(protocol); }
         catch (const UnsupportedRemoteProtocol&) {
@@ -2519,6 +2533,7 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
     if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0 || ::listen(listener, 4) != 0)
         system_error(L"원격 접속 수신 포트 47640을 열 수 없습니다.", WSAGetLastError());
     Incoming connections(listener, FD_ACCEPT);
+    if (callbacks.ready) callbacks.ready();
     while (!stop.stop_requested()) {
         sockaddr_in peer{};
         int addressSize = sizeof(peer);
