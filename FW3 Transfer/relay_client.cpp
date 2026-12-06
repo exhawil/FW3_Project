@@ -1,6 +1,7 @@
 #include "relay_client.hpp"
 #include "relay_websocket.hpp"
 #include "transfer.hpp"
+#include "wait_stop.hpp"
 
 #include <windows.h>
 #include <mstcpip.h>
@@ -53,6 +54,19 @@ bool ready(SOCKET socket, bool writing, Clock::time_point expires, std::stop_tok
         if (count != 0) return count > 0;
     }
     return false;
+}
+
+bool wait_for_registration_reply(SOCKET socket, Clock::time_point expires, std::stop_token stop) {
+    const StopEvent cancelled(stop);
+    const std::unique_ptr<void, decltype(&WSACloseEvent)> readable(WSACreateEvent(), WSACloseEvent);
+    if (!cancelled || !readable || WSAEventSelect(socket, readable.get(), FD_READ | FD_CLOSE))
+        return ready(socket, false, expires, stop);
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(expires - Clock::now());
+    const auto timeout = static_cast<DWORD>(std::clamp(remaining.count(), 0LL, static_cast<long long>(INFINITE - 1)));
+    const HANDLE events[]{cancelled.get(), readable.get()};
+    const auto event = WaitForMultipleObjects(2, events, FALSE, timeout);
+    WSAEventSelect(socket, nullptr, 0);
+    return event == WAIT_OBJECT_0 + 1 && !stop.stop_requested();
 }
 
 bool exchange(SOCKET socket, std::span<char> bytes, std::span<const char> output,
@@ -371,16 +385,19 @@ void save_settings(const std::filesystem::path& directory, const Settings& setti
     SecureZeroMemory(copy.data(), copy.size());
     if (!protectedKey) fail(L"중계 키를 Windows 사용자 계정에 저장할 수 없습니다.");
     const std::unique_ptr<void, decltype(&LocalFree)> owned(encoded.pbData, LocalFree);
-    const auto temporary = directory / (L"relay-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    output << settingsVersion << '\n' << utf8(settings.host) << '\n' << settings.port << '\n';
-    output.write(reinterpret_cast<const char*>(encoded.pbData), encoded.cbData);
-    output.close();
-    if (!output || !MoveFileExW(temporary.c_str(), (directory / settingsFile).c_str(),
-                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temporary.c_str());
-        fail(L"중계 설정을 저장할 수 없습니다.");
+    auto contents = std::string(settingsVersion) + '\n' + utf8(settings.host) + '\n' +
+                    std::to_string(settings.port) + '\n';
+    contents.append(reinterpret_cast<const char*>(encoded.pbData), encoded.cbData);
+    write_durable_setting(directory / settingsFile, contents, true);
+}
+
+void ensure_settings(const std::filesystem::path& directory, const Settings& settings) {
+    try {
+        if (read_settings(directory) == settings) return;
+    } catch (const Error&) {
+        // The hosted relay can reconstruct its local settings from its member key.
     }
+    save_settings(directory, settings);
 }
 
 void clear_settings(const std::filesystem::path& directory) {
@@ -432,7 +449,12 @@ Connection open(const Settings& settings, std::string_view identity, Role role, 
         return status;
     };
     auto status = read_reply(deadline);
-    if (role == Role::wait && status == Reply::waiting) status = read_reply(Clock::now() + wait);
+    if (role == Role::wait && status == Reply::waiting) {
+        const auto expires = Clock::now() + wait;
+        if (!wait_for_registration_reply(connection.socket, expires, stop))
+            throw Error{L"중계 서버의 응답을 받기 전에 연결이 끊겼습니다.", false, true};
+        status = read_reply(expires);
+    }
     for (unsigned attempt = 0; status == Reply::trial && supports_direct(request) &&
                               attempt < (supports_simultaneous(request) ? 2u : 1u); ++attempt) {
         const auto expires = Clock::now() + 4s;

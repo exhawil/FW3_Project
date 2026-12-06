@@ -1,6 +1,7 @@
 #include "relay_websocket.hpp"
 #include "relay_client.hpp"
 #include "transfer.hpp"
+#include "wait_stop.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -175,7 +176,60 @@ bool upgrade(SOCKET socket) {
         "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ") + accepted + "\r\n\r\n");
 }
 
-bool send_frame(SOCKET socket, std::mutex& guard, unsigned type, std::span<const char> bytes) {
+class BridgeIo {
+public:
+    explicit BridgeIo(std::stop_token stop) : cancelled_(stop) {
+        if (!cancelled_ || !completed_) throw Error{L"중계 스트림 대기를 설정할 수 없습니다."};
+    }
+
+    DWORD receive(SOCKET socket, std::span<char> bytes) {
+        return transfer(socket, bytes.data(), static_cast<ULONG>(bytes.size()), false);
+    }
+
+    bool read_exact(SOCKET socket, std::span<char> bytes) {
+        while (!bytes.empty()) {
+            const auto count = receive(socket, bytes);
+            if (!count) return false;
+            bytes = bytes.subspan(count);
+        }
+        return true;
+    }
+
+    bool send_all(SOCKET socket, std::span<const char> bytes) {
+        while (!bytes.empty()) {
+            const auto count = transfer(socket, const_cast<char*>(bytes.data()), static_cast<ULONG>(bytes.size()), true);
+            if (!count) return false;
+            bytes = bytes.subspan(count);
+        }
+        return true;
+    }
+
+private:
+    StopEvent cancelled_;
+    Handle completed_{CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle};
+
+    DWORD transfer(SOCKET socket, char* bytes, ULONG length, bool sending) {
+        if (WaitForSingleObject(cancelled_.get(), 0) != WAIT_TIMEOUT) return 0;
+        ResetEvent(completed_.get());
+        OVERLAPPED operation{};
+        operation.hEvent = completed_.get();
+        WSABUF buffer{length, bytes};
+        DWORD size{}, flags{};
+        const int result = sending ? WSASend(socket, &buffer, 1, &size, 0, &operation, nullptr)
+                                   : WSARecv(socket, &buffer, 1, &size, &flags, &operation, nullptr);
+        if (result == 0) return size;
+        if (WSAGetLastError() != WSA_IO_PENDING) return 0;
+        const HANDLE events[]{cancelled_.get(), completed_.get()};
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) {
+            CancelIoEx(reinterpret_cast<HANDLE>(socket), &operation);
+            WSAGetOverlappedResult(socket, &operation, &size, TRUE, &flags);
+            return 0;
+        }
+        return WSAGetOverlappedResult(socket, &operation, &size, FALSE, &flags) ? size : 0;
+    }
+};
+
+bool send_frame(BridgeIo& io, SOCKET socket, std::mutex& guard, unsigned type, std::span<const char> bytes) {
     std::array<char, 4> header{static_cast<char>(0x80 | type), static_cast<char>(bytes.size())};
     size_t length = 2;
     if (bytes.size() >= 126) {
@@ -185,7 +239,7 @@ bool send_frame(SOCKET socket, std::mutex& guard, unsigned type, std::span<const
         length = 4;
     }
     std::lock_guard hold(guard);
-    return write(socket, std::span(header).first(length)) && write(socket, bytes);
+    return io.send_all(socket, std::span(header).first(length)) && io.send_all(socket, bytes);
 }
 
 void bridge(SOCKET websocket, unsigned relayPort, std::stop_token stop) {
@@ -201,23 +255,22 @@ void bridge(SOCKET websocket, unsigned relayPort, std::stop_token stop) {
         reinterpret_cast<const sockaddr*>(&target), sizeof(target)) != 0) return;
     low_latency(websocket);
     low_latency(relay.socket);
-    const auto close = [&] {
-        shutdown(relay.socket, SD_BOTH);
-        shutdown(websocket, SD_BOTH);
-    };
+    std::stop_source bridgeStop;
+    std::stop_callback cancelBridge(stop, [&] { bridgeStop.request_stop(); });
+    BridgeIo inbound(bridgeStop.get_token()), outboundIo(bridgeStop.get_token());
     std::mutex guard;
     std::jthread outbound([&] {
         std::array<char, 32 * 1024> buffer{};
-        for (int size; (size = recv(relay.socket, buffer.data(), static_cast<int>(buffer.size()), 0)) > 0;) {
-            if (!send_frame(websocket, guard, 2, std::span(buffer).first(size))) break;
+        while (const auto size = outboundIo.receive(relay.socket, buffer)) {
+            if (!send_frame(outboundIo, websocket, guard, 2, std::span(buffer).first(size))) break;
         }
-        close();
+        bridgeStop.request_stop();
     });
     std::array<char, 32 * 1024> buffer{};
     bool fragmented{};
-    while (!stop.stop_requested()) {
+    while (!bridgeStop.stop_requested()) {
         std::array<char, 2> header{};
-        if (!read(websocket, header)) break;
+        if (!inbound.read_exact(websocket, header)) break;
         const unsigned flags = static_cast<unsigned char>(header[0]), meta = static_cast<unsigned char>(header[1]);
         const unsigned op = flags & 15;
         const bool control = op >= 8;
@@ -228,7 +281,7 @@ void bridge(SOCKET websocket, unsigned relayPort, std::stop_token stop) {
         if (size >= 126) {
             std::array<char, 8> extended{};
             const auto length = size == 126 ? 2u : 8u;
-            if (!read(websocket, std::span(extended).first(length))) break;
+            if (!inbound.read_exact(websocket, std::span(extended).first(length))) break;
             size = 0;
             for (auto byte : std::span(extended).first(length)) {
                 size = (size << 8) | static_cast<unsigned char>(byte);
@@ -237,21 +290,21 @@ void bridge(SOCKET websocket, unsigned relayPort, std::stop_token stop) {
             if (size > frameLimit) break;
         }
         std::array<char, 4> mask{};
-        if (!read(websocket, mask)) break;
+        if (!inbound.read_exact(websocket, mask)) break;
         if (op == 8) break;
         if (!control) fragmented = !(flags & 128);
         bool complete = true;
         for (size_t offset = 0; offset < size;) {
             auto chunk = std::span(buffer).first(std::min(buffer.size(), size - offset));
-            if (!read(websocket, chunk)) { complete = false; break; }
+            if (!inbound.read_exact(websocket, chunk)) { complete = false; break; }
             for (size_t i = 0; i < chunk.size(); ++i) chunk[i] ^= mask[(offset + i) % mask.size()];
-            if ((!control && !write(relay.socket, chunk)) ||
-                (op == 9 && !send_frame(websocket, guard, 10, chunk))) { complete = false; break; }
+            if ((!control && !inbound.send_all(relay.socket, chunk)) ||
+                (op == 9 && !send_frame(inbound, websocket, guard, 10, chunk))) { complete = false; break; }
             offset += chunk.size();
         }
-        if (!complete || (op == 9 && size == 0 && !send_frame(websocket, guard, 10, {}))) break;
+        if (!complete || (op == 9 && size == 0 && !send_frame(inbound, websocket, guard, 10, {}))) break;
     }
-    close();
+    bridgeStop.request_stop();
 }
 
 std::wstring http_upgrade(std::wstring_view hostname, Http& session, Http& server, AsyncHttp& websocket,
@@ -390,29 +443,44 @@ void serve(unsigned relayPort, std::stop_token stop, const std::function<void()>
         setsockopt(listener.socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) ||
         bind(listener.socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) ||
         listen(listener.socket, SOMAXCONN)) throw Error{L"Cloudflare 터널의 로컬 포트를 열 수 없습니다."};
+    StopEvent cancelled(stop);
+    const std::unique_ptr<void, decltype(&WSACloseEvent)> incoming(WSACreateEvent(), WSACloseEvent);
+    const Handle finished(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    if (!cancelled || !incoming || !finished || WSAEventSelect(listener.socket, incoming.get(), FD_ACCEPT))
+        throw Error{L"Cloudflare 터널의 수신 대기를 설정할 수 없습니다."};
     if (ready) ready();
     struct Worker {
         std::shared_ptr<std::atomic_bool> done;
         std::jthread task;
     };
     std::list<Worker> workers;
+    const HANDLE events[]{cancelled.get(), finished.get(), incoming.get()};
     while (!stop.stop_requested()) {
-        fd_set readers{};
-        FD_SET(listener.socket, &readers);
-        timeval delay{0, 200000};
-        const int available = select(0, &readers, nullptr, nullptr, &delay);
+        const auto event = WaitForMultipleObjects(3, events, FALSE, INFINITE);
+        if (event == WAIT_OBJECT_0 || stop.stop_requested()) break;
+        if (event != WAIT_OBJECT_0 + 1 && event != WAIT_OBJECT_0 + 2)
+            throw Error{L"Cloudflare 터널의 수신 대기에 실패했습니다."};
         workers.remove_if([](const auto& worker) { return worker.done->load(); });
-        if (available <= 0) continue;
+        if (event == WAIT_OBJECT_0 + 1) continue;
+        WSANETWORKEVENTS network{};
+        if (WSAEnumNetworkEvents(listener.socket, incoming.get(), &network))
+            throw Error{L"Cloudflare 터널의 수신 이벤트를 읽을 수 없습니다."};
         Tcp connection;
         connection.socket = accept(listener.socket, nullptr, nullptr);
         if (connection.socket == INVALID_SOCKET || workers.size() >= 128) continue;
+        u_long blocking = 0;
+        if (WSAEventSelect(connection.socket, nullptr, 0) || ioctlsocket(connection.socket, FIONBIO, &blocking))
+            continue;
         auto done = std::make_shared<std::atomic_bool>(false);
-        workers.push_back({done, std::jthread([connection = std::move(connection), relayPort, stop, done] {
-            try { bridge(connection.socket, relayPort, stop); }
+        workers.push_back({done, std::jthread([connection = std::move(connection), relayPort, done,
+                                              wake = finished.get()](std::stop_token workerStop) {
+            try { bridge(connection.socket, relayPort, workerStop); }
             catch (...) { /* An interrupted connection must not stop the origin listener. */ }
             done->store(true);
+            SetEvent(wake);
         })});
     }
+    for (auto& worker : workers) worker.task.request_stop();
 }
 
 void run_cloudflare(const std::filesystem::path& directory, std::stop_token stop,
@@ -429,6 +497,8 @@ void run_cloudflare(const std::filesystem::path& directory, std::stop_token stop
     if ((!quick && (!valid_host(host) || !std::filesystem::is_regular_file(token))) ||
         !std::filesystem::is_regular_file(binary))
         throw Error{L"Cloudflare 중계 연결 파일 또는 cloudflared가 없습니다."};
+    StopEvent cancelled(stop);
+    if (!cancelled) throw Error{L"Cloudflare 터널의 종료 이벤트를 만들 수 없습니다."};
     while (!stop.stop_requested()) {
         std::error_code ignored;
         std::filesystem::remove(logPath, ignored);
@@ -454,8 +524,8 @@ void run_cloudflare(const std::filesystem::path& directory, std::stop_token stop
         std::wstring endpoint = quick ? L"" : host;
         bool announced{};
         const auto deadline = std::chrono::steady_clock::now() + 45s;
-        while (!stop.stop_requested() && WaitForSingleObject(running.get(), announced ? 500 : 200) == WAIT_TIMEOUT) {
-            if (announced) continue;
+        const HANDLE events[]{cancelled.get(), running.get()};
+        while (WaitForMultipleObjects(2, events, FALSE, announced ? INFINITE : 200) == WAIT_TIMEOUT) {
             if (std::chrono::steady_clock::now() > deadline) break;
             std::ifstream log(logPath, std::ios::binary);
             bool registered{};
@@ -480,7 +550,7 @@ void run_cloudflare(const std::filesystem::path& directory, std::stop_token stop
         job.reset();
         WaitForSingleObject(running.get(), 5000);
         if (announced) ready({});
-        for (int i = 0; i < 20 && !stop.stop_requested(); ++i) std::this_thread::sleep_for(250ms);
+        WaitForSingleObject(cancelled.get(), 5000);
     }
 }
 }

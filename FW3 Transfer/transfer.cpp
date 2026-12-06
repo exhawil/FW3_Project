@@ -1917,10 +1917,22 @@ std::wstring wide(std::string_view value) {
 
 std::wstring default_pc_name() { return computer_name(); }
 
-void write_durable_setting(const fs::path& path, std::string_view contents) {
+void write_durable_setting(const fs::path& path, std::string_view contents, bool replaceWhileRead) {
     if (contents.size() > MAXDWORD) fail(L"저장할 설정이 너무 큽니다.");
+    std::vector<std::byte> renameBuffer;
+    if (replaceWhileRead) {
+        const auto destination = fs::absolute(path).native();
+        const auto bytes = destination.size() * sizeof(wchar_t);
+        renameBuffer.resize(sizeof(FILE_RENAME_INFO) + bytes);
+        auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(renameBuffer.data());
+        rename->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        rename->FileNameLength = static_cast<DWORD>(bytes);
+        std::memcpy(rename->FileName, destination.data(), bytes);
+    }
     const auto temporary = path.parent_path() / (wide(hex_id(new_session())) + L".tmp");
-    File file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const DWORD access = GENERIC_WRITE | (replaceWhileRead ? DELETE : 0);
+    const DWORD sharing = replaceWhileRead ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0;
+    File file(CreateFileW(temporary.c_str(), access, sharing, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (file.value == INVALID_HANDLE_VALUE) system_error(L"임시 설정 파일을 열 수 없습니다.", GetLastError());
     DWORD written{};
     auto failure = ERROR_SUCCESS;
@@ -1928,8 +1940,11 @@ void write_durable_setting(const fs::path& path, std::string_view contents) {
         failure = GetLastError();
     else if (written != contents.size()) failure = ERROR_WRITE_FAULT;
     else if (!FlushFileBuffers(file)) failure = GetLastError();
+    const bool replaced = !failure && replaceWhileRead &&
+        SetFileInformationByHandle(file, FileRenameInfoEx, renameBuffer.data(), static_cast<DWORD>(renameBuffer.size()));
     file.close();
-    if (!failure && !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!failure && !replaced &&
+        !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         failure = GetLastError();
     if (failure) {
         DeleteFileW(temporary.c_str());

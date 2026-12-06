@@ -17,6 +17,7 @@
 #include "remote_input.hpp"
 #include "remote_session.hpp"
 #include "remote_viewer.hpp"
+#include "wait_stop.hpp"
 #endif
 
 #include <ole2.h>
@@ -1152,17 +1153,20 @@ struct App {
         using Event = remote::HostControl;
         const auto control = Event::create();
         if (!control) return false;
+        const std::shared_ptr<void> wake(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        if (!wake) return false;
         const auto process = remote::request_managed_host(control.name, remoteAllowed);
         if (!process) return false;
         remoteControl = control;
         remoteAdminProcess = {process, [](void* handle) { CloseHandle(handle); }};
-        remoteAdminWorker = std::jthread([this, control, process = remoteAdminProcess](std::stop_token stop) {
-            const HANDLE wait[]{process.get(), control[Event::changed], control[Event::driverMissing], control[Event::ready]};
+        remoteAdminWorker = std::jthread([this, control, wake, process = remoteAdminProcess](std::stop_token stop) {
+            std::stop_callback cancel(stop, [&] { SetEvent(wake.get()); });
+            const HANDLE wait[]{wake.get(), process.get(), control[Event::changed], control[Event::driverMissing], control[Event::ready]};
             bool ready = false;
             while (!stop.stop_requested()) {
-                const auto signal = WaitForMultipleObjects(ready ? 3 : 4, wait, FALSE, 150);
-                if (signal == WAIT_TIMEOUT) continue;
-                if (signal == WAIT_OBJECT_0 + 3) {
+                const auto signal = WaitForMultipleObjects(ready ? 4 : 5, wait, FALSE, INFINITE);
+                if (signal == WAIT_OBJECT_0 || stop.stop_requested()) return;
+                if (signal == WAIT_OBJECT_0 + 4) {
                     ready = true;
                     post([this, control] {
                         if (remoteControl.name != control.name || exiting) return;
@@ -1170,14 +1174,14 @@ struct App {
                         remoteReady.store(true);
                         remote_notice({}, remoteActive.load());
                     });
-                } else if (signal == WAIT_OBJECT_0 + 1) {
+                } else if (signal == WAIT_OBJECT_0 + 2) {
                     const bool active = WaitForSingleObject(control[Event::active], 0) == WAIT_OBJECT_0;
                     post([this, control, active] {
                         if (remoteControl.name != control.name) return;
                         remoteActive.store(active);
                         remote_notice(active ? L"등록한 PC에서 원격 제어를 시작했습니다." : L"", active);
                     });
-                } else if (signal == WAIT_OBJECT_0 + 2) {
+                } else if (signal == WAIT_OBJECT_0 + 3) {
                     post([this, control] { if (remoteControl.name == control.name) missing_remote_driver(); });
                 } else {
                     post([this, control, ready] {
@@ -1270,10 +1274,12 @@ struct App {
         }
         auto process = std::shared_ptr<void>(setup.hProcess, [](void* handle) { CloseHandle(handle); });
         remotePermissionWorker = std::jthread([this, process, peer, approve, removePeer, deletePeer](std::stop_token stop) {
-            while (!stop.stop_requested() && WaitForSingleObject(process.get(), 150) == WAIT_TIMEOUT) {}
+            lan::StopEvent wake(stop);
+            const HANDLE events[]{wake.get(), process.get()};
+            const auto result = wake ? WaitForMultipleObjects(2, events, FALSE, INFINITE) : WAIT_FAILED;
             if (stop.stop_requested()) return;
             DWORD exitCode{};
-            const bool succeeded = GetExitCodeProcess(process.get(), &exitCode) && exitCode == 0;
+            const bool succeeded = result == WAIT_OBJECT_0 + 1 && GetExitCodeProcess(process.get(), &exitCode) && exitCode == 0;
             post([this, peer, approve, removePeer, deletePeer, succeeded] {
                 remotePermissionWorker.request_stop();
                 if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
@@ -1353,11 +1359,13 @@ struct App {
         }
         remoteSetupRunning = true;
         update_remote_display_button(promptOwner, false, true);
-        remoteInstaller = std::jthread([this, process = setup.hProcess](std::stop_token stop) {
-            DWORD waited = WAIT_TIMEOUT, code = 1;
-            while (!stop.stop_requested() && waited == WAIT_TIMEOUT) waited = WaitForSingleObject(process, 200);
-            if (waited == WAIT_OBJECT_0) GetExitCodeProcess(process, &code);
-            CloseHandle(process);
+        auto process = std::shared_ptr<void>(setup.hProcess, CloseHandle);
+        remoteInstaller = std::jthread([this, process](std::stop_token stop) {
+            lan::StopEvent wake(stop);
+            const HANDLE events[]{wake.get(), process.get()};
+            DWORD code = 1;
+            if (wake && WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+                GetExitCodeProcess(process.get(), &code);
             if (stop.stop_requested()) return;
             post([this, code] {
                 remoteSetupRunning = false;
@@ -1845,7 +1853,7 @@ struct App {
             };
             try {
                 fw3::relay::serve(cloudflare ? "127.0.0.1" : "::", "47641", data / L"managed-relay-members.txt", stop, [&] {
-                    lan::tunnel::save_settings(data, local);
+                    lan::tunnel::ensure_settings(data, local);
                     post([this] { refresh_relay_presence(); });
                     if (!cloudflare) {
                         localRelayReady = true;

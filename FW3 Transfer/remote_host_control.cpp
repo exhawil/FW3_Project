@@ -179,13 +179,13 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
     if (allowed.empty()) return 1;
 
     std::stop_source host;
-    const HANDLE shutdown[]{owner.get(), events[Event::stop]};
+    const auto listenerDone = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    const auto sessionDone = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!listenerDone || !sessionDone) return 1;
     std::jthread lifetime([&](std::stop_token done) {
-        while (!done.stop_requested()) {
-            if (WaitForMultipleObjects(2, shutdown, FALSE, 150) == WAIT_TIMEOUT) continue;
-            host.request_stop();
-            return;
-        }
+        std::stop_callback wake(done, [&] { SetEvent(listenerDone.get()); });
+        const HANDLE signals[]{listenerDone.get(), owner.get(), events[Event::stop]};
+        if (WaitForMultipleObjects(3, signals, FALSE, INFINITE) != WAIT_OBJECT_0) host.request_stop();
     });
     const Network network;
     HostCallbacks callbacks;
@@ -203,14 +203,13 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
             }
         }
         ResetEvent(events[Event::disconnect]);
+        ResetEvent(sessionDone.get());
         SetEvent(events[Event::active]);
         SetEvent(events[Event::changed]);
         std::jthread endSession([&](std::stop_token done) {
-            while (!done.stop_requested()) {
-                if (WaitForSingleObject(events[Event::disconnect], 150) == WAIT_TIMEOUT) continue;
-                channel.stop();
-                return;
-            }
+            std::stop_callback wake(done, [&] { SetEvent(sessionDone.get()); });
+            const HANDLE signals[]{sessionDone.get(), events[Event::disconnect]};
+            if (WaitForMultipleObjects(2, signals, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) channel.stop();
         });
         host_session(channel, mode);
         endSession.request_stop();

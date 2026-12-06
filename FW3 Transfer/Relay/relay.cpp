@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <mstcpip.h>
 #include <ws2tcpip.h>
+#include "../wait_stop.hpp"
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -31,9 +32,11 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -168,8 +171,25 @@ Socket bind_listener(const char* address, const char* port) {
 
 using Members = std::map<std::string, Key, std::less<>>;
 Members read_members(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not open the member file");
+    const std::unique_ptr<void, decltype(&CloseHandle)> file(handle, CloseHandle);
+    std::string contents;
+    std::array<char, 4096> buffer{};
+    for (;;) {
+        DWORD count{};
+        if (!ReadFile(file.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr))
+            throw std::runtime_error("Could not read the member file");
+        if (!count) break;
+        contents.append(buffer.data(), count);
+    }
+    std::istringstream input(std::move(contents));
+#else
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Could not open the member file");
+#endif
     Members result;
     std::set<Key> used;
     std::string device, token;
@@ -401,6 +421,32 @@ private:
                 !watcher->contacts.try_emplace(std::string(id)).second) return;
         }
         keep_presence_alive(socket);
+#ifdef _WIN32
+        struct SocketSignal {
+            std::mutex& mutex;
+            std::condition_variable_any& changed;
+            bool ready{};
+        } signal{mutex_, presenceChanged_};
+        const std::unique_ptr<void, decltype(&WSACloseEvent)> readable(WSACreateEvent(), WSACloseEvent);
+        bool eventDriven{};
+        const auto closeWait = [&](PTP_WAIT wait) {
+            SetThreadpoolWait(wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            if (eventDriven) WSAEventSelect(socket, nullptr, 0);
+            CloseThreadpoolWait(wait);
+        };
+        const std::unique_ptr<std::remove_pointer_t<PTP_WAIT>, decltype(closeWait)> socketWait(
+            CreateThreadpoolWait([](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+                auto& pending = *static_cast<SocketSignal*>(context);
+                {
+                    std::lock_guard hold(pending.mutex);
+                    pending.ready = true;
+                }
+                pending.changed.notify_all();
+            }, &signal, nullptr), closeWait);
+        eventDriven = readable && socketWait && WSAEventSelect(socket, readable.get(), FD_READ | FD_CLOSE) == 0;
+        if (eventDriven) SetThreadpoolWait(socketWait.get(), readable.get(), nullptr);
+#endif
         std::unique_lock lock(mutex_);
         if (!authorized(*connection) || (presences_.size() >= presenceLimit && !presences_.contains(device))) return;
         presences_.insert_or_assign(device, watcher);
@@ -431,16 +477,28 @@ private:
                 }
             }
             lock.unlock();
-            char unsolicited{};
-            const auto received = recv(socket, &unsolicited, 1, MSG_PEEK);
-            const bool alive = received < 0 && transient() && std::ranges::all_of(notices, [&](const auto& notice) {
+            const auto socketIdle = [&] {
+#ifdef _WIN32
+                if (eventDriven) return true;
+#endif
+                char unsolicited{};
+                return recv(socket, &unsolicited, 1, MSG_PEEK) < 0 && transient();
+            };
+            const bool alive = socketIdle() && std::ranges::all_of(notices, [&](const auto& notice) {
                 const auto expiry = Clock::now() + handshakeLimit;
                 return presence_proof(connection->secret, 'N', connection->challenge, connection->raw, notice, mac) &&
                        write_exact(socket, notice, expiry, stop) && write_exact(socket, mac, expiry, stop);
             });
             lock.lock();
             if (!alive) break;
-            // Peek checks the local socket for EOF. TCP keepalive detects a silent network loss.
+#ifdef _WIN32
+            if (eventDriven) {
+                presenceChanged_.wait(lock, stop, [&] { return signal.ready || presenceRevision_ != observed; });
+                if (signal.ready) break;
+                continue;
+            }
+#endif
+            // Platforms without a socket notification check for EOF on a bounded wait.
             presenceChanged_.wait_for(lock, stop, 250ms, [&] { return presenceRevision_ != observed; });
         }
         if (registered()) {
@@ -577,20 +635,15 @@ void watch_members(const std::filesystem::path& file, std::filesystem::file_time
                    Relay& relay, std::stop_token stop) {
     std::optional<std::filesystem::file_time_type> applied = initialStamp;
     std::optional<std::filesystem::file_time_type> rejected;
-    std::condition_variable_any changed;
-    std::mutex mutex;
-    std::unique_lock lock(mutex);
-    while (!stop.stop_requested()) {
-        changed.wait_for(lock, stop, 1s, [] { return false; });
-        if (stop.stop_requested()) return;
+    const auto update = [&] {
         std::error_code error;
         const auto stamp = std::filesystem::last_write_time(file, error);
         if (error) {
             applied.reset();
             rejected.reset();
-            continue;
+            return;
         }
-        if (stamp == applied) continue;
+        if (stamp == applied) return;
         try {
             relay.update_members(read_members(file));
             applied = stamp;
@@ -601,6 +654,31 @@ void watch_members(const std::filesystem::path& file, std::filesystem::file_time
                 rejected = stamp;
             }
         }
+    };
+#ifdef _WIN32
+    const auto directory = file.parent_path().empty() ? std::filesystem::path(L".") : file.parent_path();
+    const auto notification = FindFirstChangeNotificationW(directory.c_str(), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    if (notification != INVALID_HANDLE_VALUE) {
+        const std::unique_ptr<void, decltype(&FindCloseChangeNotification)> changed(notification, FindCloseChangeNotification);
+        const fw3::transfer::StopEvent cancelled(stop);
+        if (cancelled) {
+            const HANDLE events[]{cancelled.get(), changed.get()};
+            update();
+            while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+                if (!FindNextChangeNotification(changed.get())) break;
+                update();
+            }
+            if (stop.stop_requested()) return;
+        }
+    }
+#endif
+    std::condition_variable_any changed;
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    while (!stop.stop_requested()) {
+        changed.wait_for(lock, stop, 1s, [] { return false; });
+        if (!stop.stop_requested()) update();
     }
 }
 
@@ -612,19 +690,44 @@ void fw3::relay::serve(const char* address, const char* port, const std::filesys
     const auto initialStamp = std::filesystem::last_write_time(file);
     Relay relay(read_members(file));
     const auto listener = bind_listener(address, port);
+#ifdef _WIN32
+    const fw3::transfer::StopEvent cancelled(stop);
+    const std::unique_ptr<void, decltype(&WSACloseEvent)> incoming(WSACreateEvent(), WSACloseEvent);
+    const std::unique_ptr<void, decltype(&CloseHandle)> finished(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    const bool eventDriven = stop.stop_possible() && cancelled && incoming && finished &&
+                             WSAEventSelect(listener.value, incoming.get(), FD_ACCEPT) == 0;
+    const HANDLE events[]{cancelled.get(), finished.get(), incoming.get()};
+#endif
     std::jthread membership([&](std::stop_token stop) { watch_members(file, initialStamp, relay, stop); });
     std::vector<Worker> workers;
     workers.reserve(workerLimit);
     if (ready) ready();
     while (!quitting && !stop.stop_requested()) {
         std::erase_if(workers, [](const Worker& worker) { return worker.done->load(); });
+#ifdef _WIN32
+        if (eventDriven) {
+            const auto event = WaitForMultipleObjects(3, events, FALSE, INFINITE);
+            if (event == WAIT_OBJECT_0 + 1) continue;
+            if (event == WAIT_OBJECT_0) break;
+            WSANETWORKEVENTS acceptedEvents{};
+            if (event != WAIT_OBJECT_0 + 2 || WSAEnumNetworkEvents(listener.value, incoming.get(), &acceptedEvents))
+                throw std::runtime_error("Could not wait for relay connections");
+        } else
+#endif
         if (!wait_socket(listener.value, POLLIN, Clock::now() + 100ms, stop)) continue;
         Socket client(accept(listener.value, nullptr, nullptr));
-        if (!client || workers.size() >= workerLimit || !nonblocking(client.value)) continue;
+        if (!client || workers.size() >= workerLimit) continue;
+#ifdef _WIN32
+        if (eventDriven && WSAEventSelect(client.value, nullptr, 0)) continue;
+#endif
+        if (!nonblocking(client.value)) continue;
         auto done = std::make_shared<std::atomic_bool>();
         workers.push_back({done, std::jthread([&, done, client = std::move(client)](std::stop_token stop) mutable {
             try { relay.handle(std::move(client), stop); } catch (const std::exception&) {}
             done->store(true);
+#ifdef _WIN32
+            if (eventDriven) SetEvent(finished.get());
+#endif
         })});
     }
     for (auto& worker : workers) worker.thread.request_stop();
