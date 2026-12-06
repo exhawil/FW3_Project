@@ -317,7 +317,7 @@ void ColorPicker::load_color(std::uint32_t argb) {
 }
 
 void ColorPicker::write_hex() {
-    if(!hex_) return;
+    if(!hex_||writing_) return;
     wchar_t value[12]{};
     if(a_==255) swprintf_s(value,L"#%06X",rgb_);
     else swprintf_s(value,L"#%08X",(std::uint32_t(a_)<<24)|rgb_);
@@ -335,21 +335,41 @@ void ColorPicker::write_hex() {
     writing_=false;
 }
 
-bool ColorPicker::read_hex() {
+bool ColorPicker::has_valid_hex() const {
+    return parse_hex().has_value();
+}
+
+std::optional<std::uint32_t> ColorPicker::parse_hex() const {
     wchar_t text[11]{};
     const int count=GetWindowTextW(hex_,text,int(std::size(text)));
     const int start=text[0]==L'#'?1:0,length=count-start;
-    if(length!=6 && (length!=8 || !alpha_)) return false;
+    if(length!=6 && (length!=8 || !alpha_)) return {};
     std::uint32_t value{};
     for(int i=start;i<count;++i) {
         const auto c=text[i];
         const int digit=c>=L'0'&&c<=L'9'?c-L'0':c>=L'a'&&c<=L'f'?c-L'a'+10:c>=L'A'&&c<=L'F'?c-L'A'+10:-1;
-        if(digit<0) return false;
+        if(digit<0) return {};
         value=(value<<4)|unsigned(digit);
     }
     if(length==6) value|=std::uint32_t(a_)<<24;
-    if(value==color()) write_hex();
-    else set_color(value);
+    return value;
+}
+
+bool ColorPicker::read_hex(bool normalize) {
+    const auto parsed=parse_hex();
+    if(!parsed) return false;
+    const auto value=*parsed;
+    if(normalize) {
+        if(value==color()) write_hex();
+        else set_color(value);
+    } else if(value!=color()) {
+        writing_=true;
+        load_color(value);
+        writing_=false;
+        publish();
+    } else {
+        SendMessageW(notification_,color_picker_changed,WPARAM(id_),LPARAM(value));
+    }
     return true;
 }
 
@@ -391,15 +411,21 @@ void ColorPicker::render_square() {
     renderedHue_=h_;
 }
 
+void ColorPicker::set_compact(bool enabled) {
+    compact_=enabled;
+    layout();
+}
+
 void ColorPicker::layout() {
     if(!hex_) return;
     RECT area{};
     GetClientRect(window_,&area);
     const auto px=[&](int n){return ui_->px(n);};
-    const int left=px(12),right=std::max(left+1,int(area.right)-left);
+    const int left=px(compact_?8:12),right=std::max(left+1,int(area.right)-left);
     const bool dual=swatches_[0]!=nullptr;
     const int quickTop=left+(dual?px(36):0);
-    const int squareTop=quickTop+(quickColors_[0]?px(30):0)+(quickColors_[std::size(quickPalette)]?px(26):0);
+    const int squareTop=quickTop+(quickColors_[0]?px(compact_?26:30):0)+
+        (quickColors_[std::size(quickPalette)]?px(26):0);
     for(unsigned i=0;i<quickColors_.size();++i) if(quickColors_[i]) {
         const auto x=left+px(static_cast<int>(i%std::size(quickPalette))*26);
         const auto y=quickTop+(i>=std::size(quickPalette)?px(26):0);
@@ -411,15 +437,24 @@ void ColorPicker::layout() {
         ui::place(swatches_[1],{middle+px(2),top,right,bottom});
     }
     const int bottom=std::min(int(area.bottom),px(316)+(squareTop-left));
+    const int row=px(compact_?22:26),gap=px(compact_?3:5),footerHeight=px(compact_?22:26);
+    const int reserved=compact_?row+2*gap+footerHeight+px(6):px(alpha_?90:64);
     const int squareHeight=std::max(px(24),std::min({px(200),right-left,
-        bottom-squareTop-px(alpha_?90:64)}));
+        bottom-squareTop-reserved}));
     square_={left,squareTop,right,squareTop+squareHeight};
-    const int y=square_.bottom+px(5),label=left+px(35),row=px(26);
-    ui::place(hue_,{label,y,right,y+row});
-    if(alpha_) ui::place(alpha_,{label,y+row,right,y+2*row});
-    const int footer=y+(alpha_?2:1)*row+px(5);
-    swatch_={left,footer,left+px(31),footer+px(26)};
-    ui::place(hex_,{left+px(43),footer,right,footer+px(26)});
+    const int y=square_.bottom+gap,labelWidth=px(compact_?30:35);
+    const bool sharedRow=compact_&&alpha_;
+    const int sliderWidth=std::max(0,right-left-2*labelWidth-px(6));
+    const int hueRight=sharedRow?left+labelWidth+sliderWidth*2/3:right;
+    const int alphaLeft=sharedRow?hueRight+px(6):left;
+    const int alphaTop=sharedRow?y:y+row;
+    hueLabel_={left,y,left+labelWidth,y+row};
+    alphaLabel_={alphaLeft,alphaTop,alphaLeft+labelWidth,alphaTop+row};
+    ui::place(hue_,{hueLabel_.right,y,std::max(int(hueLabel_.right),hueRight),y+row});
+    if(alpha_) ui::place(alpha_,{alphaLabel_.right,alphaTop,std::max(int(alphaLabel_.right),right),alphaTop+row});
+    const int footer=y+(alpha_&&!sharedRow?2:1)*row+gap;
+    swatch_={left,footer,left+px(31),footer+footerHeight};
+    ui::place(hex_,{left+px(43),footer,right,footer+footerHeight});
     InvalidateRect(window_,nullptr,FALSE);
 }
 
@@ -435,14 +470,10 @@ void ColorPicker::paint(HDC dc,RECT dirty) {
     }
     const auto point=marker_position();
     marker(dc,*ui_,point.x,point.y,ui_->px(5));
-    const int top=square_.bottom+ui_->px(5),row=ui_->px(26);
-    const RECT hueLabel{square_.left,top,square_.left+ui_->px(37),top+row};
-    auto alphaLabel=hueLabel;
-    OffsetRect(&alphaLabel,0,row);
-    if(IntersectRect(&intersection,&dirty,&hueLabel))
-        ui_->text(dc,hueLabel,L"색조",Type::caption,c.muted);
-    if(alpha_ && IntersectRect(&intersection,&dirty,&alphaLabel))
-        ui_->text(dc,alphaLabel,L"알파",Type::caption,c.muted);
+    if(IntersectRect(&intersection,&dirty,&hueLabel_))
+        ui_->text(dc,hueLabel_,L"색조",Type::caption,c.muted);
+    if(alpha_ && IntersectRect(&intersection,&dirty,&alphaLabel_))
+        ui_->text(dc,alphaLabel_,L"알파",Type::caption,c.muted);
     if(IntersectRect(&intersection,&dirty,&swatch_)) {
         if(swatches_[0]) ui_->text(dc,swatch_,L"HEX",Type::caption,c.muted);
         else paint_color_swatch(dc,swatch_,*ui_,color());
@@ -537,7 +568,10 @@ LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     case WM_COMMAND:
         if(HIWORD(wp)==BN_CLICKED && LOWORD(wp)>=quickColorId && LOWORD(wp)<quickColorId+quickColors_.size()) {
-            set_color(quickValues_[LOWORD(wp)-quickColorId]);
+            const auto value=quickValues_[LOWORD(wp)-quickColorId];
+            if(liveInput_ && color()==value)
+                SendMessageW(notification_,color_picker_changed,WPARAM(id_),LPARAM(value));
+            else set_color(value);
             return 0;
         }
         if(HIWORD(wp)==BN_CLICKED && LOWORD(wp)>=slotId && LOWORD(wp)<slotId+swatches_.size()) {
@@ -546,7 +580,10 @@ LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
             if(slotMenus_) SendMessageW(notification_,color_picker_slot_menu,index,reinterpret_cast<LPARAM>(swatches_[index]));
             return 0;
         }
-        if(LOWORD(wp)==hexId && HIWORD(wp)==EN_KILLFOCUS && !writing_ && !read_hex()) write_hex();
+        if(LOWORD(wp)==hexId && !writing_) {
+            if(HIWORD(wp)==EN_KILLFOCUS && !read_hex() && !liveInput_) write_hex();
+            if(liveInput_ && HIWORD(wp)==EN_CHANGE) read_hex(false);
+        }
         return 0;
     case WM_RBUTTONDOWN:case WM_LBUTTONDOWN: {
         const POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};

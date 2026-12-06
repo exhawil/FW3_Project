@@ -87,6 +87,7 @@ constexpr DWORD_PTR primaryFlag = 1;
 constexpr DWORD_PTR hoverFlag = 2;
 constexpr unsigned buttonIconShift = 2;
 constexpr DWORD_PTR buttonToolIconFlag = DWORD_PTR(1) << 16;
+constexpr DWORD_PTR buttonIconLeadingFlag = DWORD_PTR(1) << 17;
 
 COLORREF soft_outline(const Context& ui, COLORREF body, COLORREF edge, unsigned strength) noexcept {
     if (ui.high_contrast()) return edge;
@@ -353,11 +354,10 @@ LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
 }
 
 constexpr int iconSamples = 4;
-
-bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COLORREF color,
-                      int samples = 1) noexcept {
+bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF color,
+                      int samples = 1, bool interiorOnly = false) noexcept {
     const auto scale = [&](int dip) {
-        return samples == 1 ? ui.px(dip) : MulDiv(dip, static_cast<int>(ui.dpi()) * samples, baseDpi);
+        return samples == 1 ? ui::scale(dip, dpi) : MulDiv(dip, static_cast<int>(dpi) * samples, baseDpi);
     };
     const LOGBRUSH ink{BS_SOLID, color, 0};
     const auto pen = samples == 1 ? CreatePen(PS_SOLID, scale(1), color) :
@@ -385,7 +385,60 @@ bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, CO
         RoundRect(dc, a.x, a.y, b.x, b.y, diameter, diameter);
     };
     switch (icon) {
-    case ToolIcon::none: break;
+    case ToolIcon::none: case ToolIcon::count: break;
+    case ToolIcon::home:
+        line({{1,8},{8,2},{15,8}}); line({{3,7},{3,14},{6,14},{6,10},{10,10},{10,14},{13,14},{13,7}}); break;
+    case ToolIcon::person: {
+        const auto a = point(5,2), b = point(11,8);
+        Ellipse(dc, a.x, a.y, b.x, b.y);
+        curve({{2,14},{2,7},{14,7},{14,14}}); line({{2,14},{14,14}}); break;
+    }
+    case ToolIcon::star:
+        line({{8,1},{10,6},{15,6},{11,9},{13,14},{8,11},{3,14},{5,9},{1,6},{6,6},{8,1}}); break;
+    case ToolIcon::heart:
+        curve({{8,14},{5,11},{1,8},{1,5},{1,1},{6,1},{8,5},{10,1},{15,1},{15,5},{15,8},{11,11},{8,14}}); break;
+    case ToolIcon::pin: {
+        curve({{8,15},{4,11},{3,8},{3,6},{3,0},{13,0},{13,6},{13,8},{12,11},{8,15}});
+        const auto a = point(6,4), b = point(10,8);
+        Ellipse(dc, a.x, a.y, b.x, b.y); break;
+    }
+    case ToolIcon::download: case ToolIcon::upload:
+        line({{2,10},{2,14},{14,14},{14,10}});
+        if (icon == ToolIcon::download) {
+            line({{8,2},{8,10}}); line({{5,7},{8,10},{11,7}});
+        } else {
+            line({{8,10},{8,2}}); line({{5,5},{8,2},{11,5}});
+        }
+        break;
+    case ToolIcon::bell:
+        curve({{3,11},{5,9},{3,3},{8,3},{13,3},{11,9},{13,11}});
+        line({{3,11},{13,11}}); curve({{6,13},{7,15},{9,15},{10,13}}); break;
+    case ToolIcon::help: case ToolIcon::info: {
+        const auto a = point(1,1), b = point(15,15);
+        Ellipse(dc, a.x, a.y, b.x, b.y);
+        if (icon == ToolIcon::help) {
+            curve({{6,6},{6,3},{12,4},{9,7},{8,8},{8,8},{8,9}});
+            line({{8,11},{8,12}});
+        } else {
+            line({{8,4},{8,5}}); line({{8,7},{8,12}});
+        }
+        break;
+    }
+    case ToolIcon::lock: case ToolIcon::unlock:
+        box(3,7,13,14);
+        curve({{5,7},{5,0},{11,0},{11,icon == ToolIcon::lock ? 7 : 4}});
+        line({{8,9},{8,12}}); break;
+    case ToolIcon::menu:
+        line({{2,4},{14,4}}); line({{2,8},{14,8}}); line({{2,12},{14,12}}); break;
+    case ToolIcon::more:
+        for (const int x : {3, 8, 13}) {
+            const auto a = point(x - 1,7), b = point(x + 1,9);
+            Ellipse(dc, a.x, a.y, b.x, b.y);
+        }
+        break;
+    case ToolIcon::externalLink:
+        line({{7,3},{2,3},{2,14},{13,14},{13,9}});
+        line({{9,2},{14,2},{14,7}}); line({{14,2},{7,9}}); break;
     case ToolIcon::shield:
         line({{8,1},{14,4},{14,8},{12,12},{8,15},{4,12},{2,8},{2,4},{8,1}});
         line({{5,8},{7,10},{11,6}});
@@ -652,7 +705,8 @@ bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, CO
             SelectObject(dc,old);
             DeleteObject(brush);
         }
-        Ellipse(dc,a.x,a.y,b.x,b.y);break;
+        if (!interiorOnly) Ellipse(dc,a.x,a.y,b.x,b.y);
+        break;
     }
     case ToolIcon::sparkles:
         line({{7,1},{9,6},{14,8},{9,10},{7,15}});
@@ -676,8 +730,10 @@ bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, CO
         }
         break;
     case ToolIcon::palette: {
-        curve({{8,2},{12,2},{15,5},{15,8},{15,11},{10,8},{10,11},{10,13},{10,15},{7,14}});
-        curve({{7,14},{3,14},{1,11},{1,8},{1,4},{4,2},{8,2}});
+        if (!interiorOnly) {
+            curve({{8,2},{12,2},{15,5},{15,8},{15,11},{10,8},{10,11},{10,13},{10,15},{7,14}});
+            curve({{7,14},{3,14},{1,11},{1,8},{1,4},{4,2},{8,2}});
+        }
         const auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
         const auto paint=SetDCBrushColor(dc,color);
         for(const auto p : {POINT{4,8},POINT{6,5},POINT{10,5}}) {
@@ -742,6 +798,20 @@ bool paint_tool_shape(HDC dc, const Context& ui, ToolIcon icon, POINT origin, CO
         line({{8,6},{3,11},{3,13},{2,14},{3,15},{5,14},{7,14},{11,9}});break;
     case ToolIcon::selectionOptions:
         box(2,2,10,10); box(6,6,15,15); break;
+    case ToolIcon::groupObjects:
+        box(4,4,8,8); box(9,9,13,13);
+        line({{2,5},{2,2},{5,2}}); line({{12,2},{15,2},{15,5}});
+        line({{15,12},{15,15},{12,15}}); line({{5,15},{2,15},{2,12}}); break;
+    case ToolIcon::outlineWidth:
+        line({{2,3},{14,3}});
+        box(2,6,14,7);
+        box(2,10,14,13); line({{2,11},{14,11}}); line({{2,12},{14,12}}); break;
+    case ToolIcon::elbowArrow:
+        line({{2,13},{2,5},{14,5}}); line({{10,1},{14,5},{10,9}}); break;
+    case ToolIcon::ungroupObjects:
+        box(2,2,7,7); box(10,10,15,15);
+        line({{6,11},{2,15},{2,11}}); line({{2,15},{6,15}});
+        line({{11,6},{15,2},{11,2}}); line({{15,2},{15,6}}); break;
     case ToolIcon::layerAdd:
         line({{1,5},{8,2},{15,5},{8,8},{1,5}}); line({{1,8},{6,10}});
         line({{1,11},{6,13}}); line({{8,12},{15,12}}); line({{11,9},{11,15}}); break;
@@ -960,18 +1030,18 @@ struct ToolIconRaster {
     HDC dc = CreateCompatibleDC(nullptr);
     ToolIconBitmap sampled, colored;
     UINT dpi{};
-    std::array<std::unique_ptr<BYTE[]>, static_cast<size_t>(ToolIcon::textSubscript) + 1> masks;
+    std::array<std::unique_ptr<BYTE[]>, static_cast<size_t>(ToolIcon::count)> masks;
 
     ~ToolIconRaster() { if (dc) DeleteDC(dc); }
 
-    const BYTE* coverage(const Context& ui, ToolIcon icon, int size) noexcept {
+    const BYTE* coverage(UINT targetDpi, ToolIcon icon, int size) noexcept {
         const auto index = static_cast<size_t>(icon);
         if (!dc || index >= masks.size()) return nullptr;
         const int stride = size * iconSamples;
-        if (dpi != ui.dpi()) {
+        if (dpi != targetDpi) {
             if (!sampled.resize(stride) || !colored.resize(size)) { dpi = 0; return nullptr; }
             for (auto& mask : masks) mask.reset();
-            dpi = ui.dpi();
+            dpi = targetDpi;
         }
         auto& mask = masks[index];
         if (mask) return mask.get();
@@ -982,7 +1052,7 @@ struct ToolIconRaster {
         if (!previous || previous == HGDI_ERROR) return nullptr;
         std::fill_n(sampled.pixels, stride * stride, 0);
         constexpr LONG center = iconSamples / 2;
-        const bool painted = paint_tool_shape(dc, ui, icon, {center, center}, RGB(255, 255, 255), iconSamples);
+        const bool painted = paint_tool_shape(dc, dpi, icon, {center, center}, RGB(255, 255, 255), iconSamples);
         GdiFlush();
         SelectObject(dc, previous);
         if (!painted) return nullptr;
@@ -1007,7 +1077,7 @@ void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COL
     const int size = ui.px(metrics::commandIcon);
     if (!ui.high_contrast() && size > 0 && size <= 64) {
         thread_local ToolIconRaster raster;
-        if (const auto* alpha = raster.coverage(ui, icon, size)) {
+        if (const auto* alpha = raster.coverage(ui.dpi(), icon, size)) {
             for (int i = 0; i < size * size; ++i) {
                 const DWORD a = alpha[i];
                 raster.colored.pixels[i] = (a << 24) | ((GetRValue(color) * a / 255) << 16) |
@@ -1022,7 +1092,7 @@ void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COL
             }
         }
     }
-    paint_tool_shape(dc, ui, icon, origin, color);
+    paint_tool_shape(dc, ui.dpi(), icon, origin, color);
 }
 
 constexpr unsigned toolLabelBits = 4;
@@ -2147,8 +2217,9 @@ bool style_button(HWND control, Button role, ButtonIcon icon) noexcept {
     return SetWindowSubclass(control, button_proc, subclassId, flags) != FALSE;
 }
 
-bool style_button(HWND control, Button role, ToolIcon icon) noexcept {
+bool style_button(HWND control, Button role, ToolIcon icon, ButtonIconPlacement placement) noexcept {
     const auto flags = buttonToolIconFlag | (static_cast<DWORD_PTR>(icon) << buttonIconShift) |
+                       (placement == ButtonIconPlacement::leading ? buttonIconLeadingFlag : 0) |
                        (role == Button::primary ? primaryFlag : 0);
     const bool styled = SetWindowSubclass(control, button_proc, subclassId, flags) != FALSE;
     if (styled) InvalidateRect(control, nullptr, FALSE);
@@ -2211,8 +2282,10 @@ bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
         SIZE measured{};
         GetTextExtentPoint32W(item.hDC, caption, static_cast<int>(wcslen(caption)), &measured);
         SelectObject(item.hDC, oldFont);
-        const LONG x = std::max(label.left, (label.left + label.right - measured.cx - size - gap) / 2);
-        paint_tool_icon(item.hDC, ui, static_cast<ToolIcon>((flags & ~buttonToolIconFlag) >> buttonIconShift),
+        const LONG x = (flags & buttonIconLeadingFlag) ? label.left :
+            std::max(label.left, (label.left + label.right - measured.cx - size - gap) / 2);
+        paint_tool_icon(item.hDC, ui, static_cast<ToolIcon>(
+                           (flags & ~(buttonToolIconFlag | buttonIconLeadingFlag)) >> buttonIconShift),
                         {x, (label.top + label.bottom - size) / 2}, foreground);
         label.left = x + size + gap;
         ui.text(item.hDC, label, caption, Type::strong, foreground,
@@ -2284,6 +2357,16 @@ void update_tooltip(HWND control, const wchar_t* text) noexcept {
 
 void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF color) noexcept {
     paint_tool_icon(dc,ui,icon,origin,color);
+}
+
+bool trace_tool_icon_path(HDC dc, ToolIcon icon, bool interior) noexcept {
+    if (icon == ToolIcon::none || icon == ToolIcon::count ||
+        (interior && icon != ToolIcon::palette && icon != ToolIcon::tonalSplit) || !BeginPath(dc)) return false;
+    constexpr UINT dpi = baseDpi * toolIconPathSize / metrics::commandIcon;
+    if (paint_tool_shape(dc, dpi, icon, {}, RGB(0, 0, 0), 1, interior) &&
+        EndPath(dc)) return true;
+    AbortPath(dc);
+    return false;
 }
 
 bool parse_decimal_tenths(std::wstring_view text,int& result) noexcept {
@@ -2659,11 +2742,16 @@ HICON copy_grayscale_icon(HICON icon) noexcept {
     return result;
 }
 
-void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
-                       bool selected, bool focused, bool dropTarget) noexcept {
+static void paint_icon_frame(HDC dc, RECT area, const Context& ui,
+                             bool selected, bool focused, bool dropTarget, bool favorite = false) noexcept {
     const auto& colors = ui.colors();
     const auto outline = dropTarget || focused ? colors.focus : selected ? colors.accent : colors.border;
-    const auto background = dropTarget ? colors.hover : selected ? colors.pressed : colors.subtle;
+    auto background = dropTarget ? colors.hover : selected ? colors.pressed : colors.subtle;
+    if (favorite && !dropTarget && !ui.high_contrast()) {
+        background = ui.theme() == Theme::dark
+            ? (selected ? RGB(82, 124, 102) : RGB(69, 106, 88))
+            : (selected ? RGB(213, 241, 224) : RGB(228, 247, 236));
+    }
     const auto pen = CreatePen(PS_SOLID, ui.px(1), outline);
     const auto brush = CreateSolidBrush(background);
     if (pen && brush) {
@@ -2676,14 +2764,19 @@ void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
     }
     if (brush) DeleteObject(brush);
     if (pen) DeleteObject(pen);
+}
+
+void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
+                       bool selected, bool focused, bool dropTarget) noexcept {
+    paint_icon_frame(dc, area, ui, selected, focused, dropTarget);
     const int size = ui.px(metrics::fileIcon * 2);
     if (icon) DrawIconEx(dc, (area.left + area.right - size) / 2, (area.top + area.bottom - size) / 2,
                          icon, size, size, 0, nullptr, DI_NORMAL);
 }
 
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget) noexcept {
-    paint_framed_icon(dc, area, ui, nullptr, selected, focused, dropTarget);
+                       bool selected, bool focused, bool dropTarget, bool favorite) noexcept {
+    paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite);
     const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 80, 100);
     if (size < 8) return;
     const int x = (area.left + area.right - size) / 2;

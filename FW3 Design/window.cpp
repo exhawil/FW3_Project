@@ -1,13 +1,22 @@
 #include "canvas.hpp"
+#include "canvas_navigation.hpp"
+#include "connectors.hpp"
+#include "icon_picker.hpp"
+#include "icons.hpp"
+#include "history.hpp"
+#include "layer_picker.hpp"
+#include "preview.hpp"
+#include "shape_image.hpp"
 #include "Fw3ColorPicker.hpp"
 #include "Fw3Save.hpp"
 #include "resource.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <deque>
+#include <iterator>
+#include <numeric>
 #include <sstream>
-#include <variant>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -25,12 +34,27 @@ using design::CoordinateMode;
 using design::Kind;
 using design::Point;
 using design::Shape;
+using design::BatchUndo;
+using design::Edit;
+using design::MoveUndo;
+using design::ShapeAction;
+using design::ShapeUndo;
+using design::StackUndo;
 using Icon = ui::ToolIcon;
 
 constexpr wchar_t windowClass[] = L"FW3Design.Window";
 constexpr wchar_t canvasClass[] = L"FW3Design.Canvas";
 constexpr COMDLG_FILTERSPEC files[]{{L"FW3 Design JSON (*.json)", L"*.json"}, {L"모든 파일", L"*.*"}};
+constexpr COMDLG_FILTERSPEC imageFiles[]{{L"이미지 파일", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff"}};
 constexpr ui::SaveFormat saveFormats[]{{1, L"FW3 Design JSON", L"*.json", L"json"}};
+constexpr DWORD previewBackground = 1, previewScale = 2;
+constexpr ui::SaveChoice previewBackgrounds[]{{0, L"현재 테마 배경"}, {1, L"투명 배경"}};
+constexpr ui::SaveChoice previewScales[]{{1, L"1배"}, {2, L"2배"}, {3, L"3배"}, {4, L"4배"}};
+constexpr ui::SaveOption previewOptions[]{
+    {previewBackground, L"배경", previewBackgrounds, 0},
+    {previewScale, L"출력 배율 (최대 3072px)", previewScales, 2}
+};
+constexpr ui::SaveFormat previewFormats[]{{1, L"PNG 이미지", L"*.png", L"png", previewOptions}};
 
 enum Command { open = 200, save, insertLine, insertTriangle, insertSquare, insertCircle,
                transform, roundCorners, setGuides, copyJson, settings,
@@ -38,7 +62,20 @@ enum Command { open = 200, save, insertLine, insertTriangle, insertSquare, inser
                absoluteCoordinates, normalizedCoordinates, selectFill, selectStroke,
                copyShape, cutShape, pasteShape, undo, taller, shorter, narrower, wider,
                zoomOutButton, zoomResetButton, zoomInButton, mergeSelection,
-               toggleHorizontalGuides, toggleVerticalGuides, multiLime, multiCyan, multiYellow, multiPink };
+               toggleHorizontalGuides, toggleVerticalGuides, multiLime, multiCyan, multiYellow, multiPink,
+               objects, editObject, editIntent, fitView, selectAll, selectNext, selectPrevious,
+               nudgeLeft, nudgeRight, nudgeUp, nudgeDown, nudgeLeftFast, nudgeRightFast, nudgeUpFast, nudgeDownFast,
+               insertButton, insertField, insertCard, insertBadge, insertHeading, insertDivider, insertIcon,
+               handoffMenu, copyPrompt, savePreview, editArtboard, arrangeMenu,
+               alignLeft, alignCenter, alignRight, alignTop, alignMiddle, alignBottom, distributeX, distributeY,
+               boardLeft, boardCenter, boardRight, boardTop, boardMiddle, boardBottom,
+               stackFront, stackForward, stackBackward, stackBack, layerList, showHistory, redo,
+               componentMenu, ungroupComponent, guideTransparency, rotateMenu, rotateRight, rotateHalf, rotateLeft,
+               strokeWidth, groupObjects, duplicateSelection, dismissFloating, freeRotate, rotateFineLeft,
+               rotateFineRight, flipHorizontal, flipVertical, insertConnector, imageFillMenu, insertShapeImage,
+               clearShapeImage, neonEffect, fullscreenView, toggleObjectLock, insertComponent = 400 };
+
+constexpr const wchar_t* objectNames[]{L"기본 버튼", L"입력란", L"카드", L"상태 배지", L"제목", L"구분선"};
 
 constexpr ui::MenuSwatch multiSwatches[]{{multiLime, design::defaultMultiSelectionArgb},
     {multiCyan, 0xff00ffff}, {multiYellow, 0xfffff200}, {multiPink, 0xffff39b5}};
@@ -49,26 +86,79 @@ struct Tool {
     Command command;
     const wchar_t* label;
     Icon icon;
-    int width;
     bool menu = false;
 };
 
 constexpr Tool tools[] = {
-    {open, L"열기", Icon::folder, 28}, {save, L"저장", Icon::save, 28},
-    {insertLine, L"직선", Icon::shapeLine, 28}, {insertTriangle, L"정삼각형", Icon::shapeTriangle, 28},
-    {insertSquare, L"정사각형", Icon::shapeSquare, 28}, {insertCircle, L"원", Icon::shapeCircle, 28},
-    {transform, L"형태 변환", Icon::shapeTool, 100, true},
-    {roundCorners, L"둥글기", Icon::angleGuide, 78},
-    {mergeSelection, L"도형 합치기", Icon::layerMerge, 109},
-    {setGuides, L"가이드 설정", Icon::grid, 102},
-    {selectFill, L"채우기 색", Icon::fillBucket, 86},
-    {selectStroke, L"외곽선 색", Icon::palette, 86},
-    {copyJson, L"JSON 복사", Icon::clipboard, 100},
-    {settings, L"설정", Icon::settings, 28},
-    {zoomOutButton, L"화면 축소", Icon::zoomOut, 28},
-    {zoomResetButton, L"100%", Icon::none, 58},
-    {zoomInButton, L"화면 확대", Icon::zoomIn, 28}
+    {open, L"열기", Icon::folder}, {save, L"저장", Icon::save},
+    {insertLine, L"직선", Icon::shapeLine}, {insertTriangle, L"정삼각형", Icon::shapeTriangle},
+    {insertSquare, L"정사각형", Icon::shapeSquare}, {insertCircle, L"원", Icon::shapeCircle},
+    {insertConnector, L"직각 화살표 (Alt+C)", Icon::elbowArrow},
+    {objects, L"UI 객체", Icon::tiles, true},
+    {insertIcon, L"공용 아이콘", Icon::star},
+    {editObject, L"객체 편집", Icon::edit},
+    {transform, L"형태 변환", Icon::shapeTool, true},
+    {rotateMenu, L"회전", Icon::rotateRight, true},
+    {roundCorners, L"둥글기", Icon::angleGuide},
+    {mergeSelection, L"도형 합치기", Icon::layerMerge},
+    {setGuides, L"가이드 설정", Icon::grid},
+    {selectFill, L"채우기 색", Icon::fillBucket},
+    {selectStroke, L"외곽선 색", Icon::palette},
+    {strokeWidth, L"외곽선 굵기", Icon::outlineWidth},
+    {imageFillMenu, L"도형 이미지", Icon::imageInsert, true},
+    {neonEffect, L"네온 효과", Icon::sparkles},
+    {copyJson, L"JSON 복사", Icon::clipboard},
+    {editIntent, L"배치 의도", Icon::textTool},
+    {fullscreenView, L"전체 화면 보기 (F11)", Icon::fullscreen},
+    {handoffMenu, L"LLM 전달", Icon::exportFile, true},
+    {editArtboard, L"아트보드", Icon::canvasResize},
+    {arrangeMenu, L"배치", Icon::alignObjects, true},
+    {componentMenu, L"FW3 컴포넌트", Icon::layerAdd, true},
+    {layerList, L"레이어 목록", Icon::hierarchy},
+    {groupObjects, L"객체 묶기", Icon::groupObjects},
+    {ungroupComponent, L"객체 묶기 해제", Icon::ungroupObjects},
+    {settings, L"설정", Icon::settings},
+    {showHistory, L"편집 기록", Icon::history},
+    {zoomOutButton, L"화면 축소", Icon::zoomOut},
+    {zoomResetButton, L"100%", Icon::none},
+    {zoomInButton, L"화면 확대", Icon::zoomIn},
+    {fitView, L"전체 보기", Icon::fitPage}
 };
+
+constexpr Tool floatingTools[] = {
+    {editObject, L"객체 편집", Icon::edit},
+    {selectFill, L"채우기 색", Icon::fillBucket},
+    {selectStroke, L"외곽선 색", Icon::palette},
+    {strokeWidth, L"외곽선 굵기", Icon::outlineWidth},
+    {roundCorners, L"둥글기", Icon::angleGuide},
+    {neonEffect, L"네온 효과", Icon::sparkles},
+    {rotateMenu, L"회전", Icon::rotateRight, true},
+    {duplicateSelection, L"복제", Icon::files},
+    {erase, L"삭제", Icon::remove},
+    {toggleObjectLock, L"객체 잠그기", Icon::lock},
+    {dismissFloating, L"플로팅 메뉴 닫기", Icon::close}
+};
+constexpr int floatingLeft = 82;
+constexpr const wchar_t* arrowheadNames[]{L"없음", L"삼각형", L"열린 화살촉", L"스텔스형", L"마름모", L"타원"};
+static_assert(std::size(arrowheadNames) == design::arrowheadKeys.size());
+
+bool uses_floating_options(Command action) {
+    return action == editObject || action == selectFill || action == selectStroke ||
+           action == strokeWidth || action == roundCorners || action == neonEffect;
+}
+
+bool same_options(const Shape& a, const Shape& b) {
+    return a.label == b.label && a.text == b.text && a.textPlacement == b.textPlacement && a.wrapText == b.wrapText &&
+           a.points == b.points && a.icon == b.icon &&
+           a.radius == b.radius && a.fillColor == b.fillColor && a.strokeColor == b.strokeColor &&
+           a.strokeWidth == b.strokeWidth && a.image == b.image && a.neon == b.neon && (a.connector == b.connector ||
+              (a.connector && b.connector && *a.connector == *b.connector));
+}
+
+std::uint32_t opaque_argb(COLORREF ink) {
+    return 0xff000000u | (static_cast<unsigned>(GetRValue(ink)) << 16) |
+        (static_cast<unsigned>(GetGValue(ink)) << 8) | GetBValue(ink);
+}
 
 constexpr double minZoom = .2, maxZoom = 5.0, wheelZoom = 1.15;
 
@@ -85,6 +175,301 @@ struct ColorOptions {
     std::uint32_t initial;
     std::optional<std::uint32_t> result;
 };
+
+struct StrokeWidthOptions {
+    ui::DialogAppearance appearance;
+    std::optional<int> width;
+};
+
+INT_PTR CALLBACK stroke_width_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    auto* input = reinterpret_cast<StrokeWidthOptions*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        input = reinterpret_cast<StrokeWidthOptions*>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        input->appearance.apply(hwnd, GetDpiForWindow(hwnd));
+        SendDlgItemMessageW(hwnd, IDC_STROKE_WIDTH, EM_SETLIMITTEXT, 2, 0);
+        if (input->width) SetDlgItemInt(hwnd, IDC_STROKE_WIDTH, *input->width, FALSE);
+        return TRUE;
+    }
+    if (message != WM_COMMAND || !input) return FALSE;
+    switch (LOWORD(wp)) {
+    case IDOK: {
+        BOOL translated{};
+        const auto width = GetDlgItemInt(hwnd, IDC_STROKE_WIDTH, &translated, FALSE);
+        if (!translated || width < 1 || width > design::maxStrokeWidth) {
+            SetDlgItemTextW(hwnd, IDC_ERROR, L"1~64 사이의 정수를 입력하세요.");
+            SetFocus(GetDlgItem(hwnd, IDC_STROKE_WIDTH));
+            return TRUE;
+        }
+        input->width = static_cast<int>(width);
+        EndDialog(hwnd, IDOK);
+        return TRUE;
+    }
+    case IDC_CLEAR:
+        input->width.reset();
+        EndDialog(hwnd, IDOK);
+        return TRUE;
+    case IDCANCEL:
+        EndDialog(hwnd, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+struct Annotation {
+    ui::DialogAppearance appearance;
+    std::wstring value, text;
+    bool intent, noText;
+    std::optional<Shape> shape;
+};
+
+std::wstring control_text(HWND dialog, int id) {
+    const auto edit = GetDlgItem(dialog, id);
+    const int length = GetWindowTextLengthW(edit);
+    std::wstring text(length + 1, L'\0');
+    text.resize(GetWindowTextW(edit, text.data(), length + 1));
+    return text;
+}
+
+void populate_text_options(HWND parent, const Shape& shape) {
+    const auto text = GetDlgItem(parent, IDC_OBJECT_TEXT);
+    SendMessageW(text, EM_SETLIMITTEXT, 2 * design::maxTextLength, 0);
+    SetWindowTextW(text, design::with_line_breaks(shape.text, L"\r\n").c_str());
+    const auto alignment = GetDlgItem(parent, IDC_TEXT_PLACEMENT);
+    for (const auto title : {L"가운데", L"왼쪽", L"왼쪽 위"})
+        SendMessageW(alignment, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title));
+    SendMessageW(alignment, CB_SETCURSEL, static_cast<WPARAM>(shape.textPlacement), 0);
+    CheckDlgButton(parent, IDC_WRAP_TEXT, shape.wrapText ? BST_CHECKED : BST_UNCHECKED);
+}
+
+std::wstring read_display_text(HWND parent, const std::wstring& original) {
+    auto text = design::with_line_breaks(control_text(parent, IDC_OBJECT_TEXT), L"\n");
+    if (text == design::with_line_breaks(original, L"\n")) return original;
+    return text;
+}
+
+void read_text_options(HWND parent, Shape& shape) {
+    const auto alignment = SendDlgItemMessageW(parent, IDC_TEXT_PLACEMENT, CB_GETCURSEL, 0, 0);
+    if (alignment >= 0 && alignment < static_cast<LRESULT>(design::textPlacementKeys.size()))
+        shape.textPlacement = static_cast<design::TextPlacement>(alignment);
+    shape.wrapText = IsDlgButtonChecked(parent, IDC_WRAP_TEXT) == BST_CHECKED;
+}
+
+constexpr int geometryFields[]{IDC_OBJECT_X, IDC_OBJECT_Y, IDC_OBJECT_WIDTH, IDC_OBJECT_HEIGHT};
+
+std::optional<double> control_number(HWND dialog, int id) {
+    const auto text = control_text(dialog, id);
+    if (text.empty() || !std::ranges::all_of(text, [](wchar_t c) { return c >= 32 && c < 127; })) return {};
+    const auto numeric = winrt::to_string(text);
+    double value{};
+    const auto result = std::from_chars(numeric.data(), numeric.data() + numeric.size(), value);
+    if (result.ec != std::errc{} || result.ptr != numeric.data() + numeric.size() || !std::isfinite(value)) return {};
+    return value;
+}
+
+double displayed_dip(double value) {
+    constexpr double precision = 1000;
+    const auto rounded = std::round(value * precision);
+    return rounded == 0 ? 0 : rounded / precision;
+}
+
+void set_control_number(HWND dialog, int id, double value) {
+    char buffer[64]{};
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), displayed_dip(value), std::chars_format::fixed);
+    const auto field = GetDlgItem(dialog, id);
+    SetWindowTextW(field, winrt::to_hstring(std::string_view(buffer, result.ptr)).c_str());
+    SendMessageW(field, EM_SETLIMITTEXT, sizeof(buffer) - 1, 0);
+}
+
+using GeometryFields = std::array<double, 4>;
+
+GeometryFields geometry_values(design::Bounds b) {
+    return {b.left, b.top, b.right - b.left, b.bottom - b.top};
+}
+
+std::optional<GeometryFields> read_geometry_fields(HWND parent, const GeometryFields& previous) {
+    std::array<double, 4> values{};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto value = control_number(parent, geometryFields[i]);
+        if (!value) return {};
+        values[i] = *value == displayed_dip(previous[i]) ? previous[i] : *value;
+    }
+    return values;
+}
+
+const wchar_t* read_object_geometry(HWND parent, Shape& shape) {
+    const auto previous = geometry_values(design::frame_bounds(shape));
+    const auto values = read_geometry_fields(parent, previous);
+    if (!values) return L"위치와 크기를 숫자로 입력하세요.";
+    const auto [x, y, width, height] = *values;
+    if (*values != previous && !design::set_bounds(shape, {x, y}, {width, height}))
+        return L"이 도형에 적용할 수 있는 위치와 크기를 입력하세요.";
+    return nullptr;
+}
+
+struct ArtboardOptions {
+    ui::DialogAppearance appearance;
+    std::optional<design::Bounds> board;
+};
+
+struct GuideTransparencyOptions {
+    ui::DialogAppearance appearance;
+    unsigned value;
+};
+
+INT_PTR CALLBACK guide_transparency_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    auto* options = reinterpret_cast<GuideTransparencyOptions*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        options = reinterpret_cast<GuideTransparencyOptions*>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        options->appearance.apply(hwnd, GetDpiForWindow(hwnd));
+        SendDlgItemMessageW(hwnd, IDC_GUIDE_SLIDER, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendDlgItemMessageW(hwnd, IDC_GUIDE_SLIDER, TBM_SETPOS, TRUE, options->value);
+    } else if (!options) {
+        return FALSE;
+    }
+    if (message == WM_INITDIALOG || message == WM_HSCROLL) {
+        const auto value = SendDlgItemMessageW(hwnd, IDC_GUIDE_SLIDER, TBM_GETPOS, 0, 0);
+        SetDlgItemTextW(hwnd, IDC_GUIDE_PERCENT, (std::to_wstring(value) + L"%").c_str());
+        return TRUE;
+    }
+    if (message == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        options->value = static_cast<unsigned>(SendDlgItemMessageW(hwnd, IDC_GUIDE_SLIDER, TBM_GETPOS, 0, 0));
+        EndDialog(hwnd, LOWORD(wp));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+constexpr struct { const wchar_t* label; int width, height; } boardPresets[]{
+    {L"사용자 지정", 0, 0}, {L"모바일 390 × 844", 390, 844},
+    {L"태블릿 768 × 1024", 768, 1024}, {L"데스크톱 1440 × 900", 1440, 900}
+};
+
+INT_PTR CALLBACK artboard_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* options = reinterpret_cast<ArtboardOptions*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        options = reinterpret_cast<ArtboardOptions*>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        options->appearance.apply(hwnd, GetDpiForWindow(hwnd));
+        const auto b = options->board.value_or(design::Bounds{0, 0, 1440, 900});
+        const double values[]{b.left, b.top, b.right - b.left, b.bottom - b.top};
+        int selected = 0;
+        for (int i = 0; i < static_cast<int>(std::size(boardPresets)); ++i) {
+            const auto& preset = boardPresets[i];
+            SendDlgItemMessageW(hwnd, IDC_BOARD_PRESET, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.label));
+            if (values[2] == preset.width && values[3] == preset.height) selected = i;
+        }
+        for (std::size_t i = 0; i < std::size(values); ++i) set_control_number(hwnd, geometryFields[i], values[i]);
+        SendDlgItemMessageW(hwnd, IDC_BOARD_PRESET, CB_SETCURSEL, selected, 0);
+        EnableWindow(GetDlgItem(hwnd, IDC_CLEAR), options->board.has_value());
+        return TRUE;
+    }
+    if (msg != WM_COMMAND || !options) return FALSE;
+    switch (LOWORD(wp)) {
+    case IDC_BOARD_PRESET:
+        if (HIWORD(wp) == CBN_SELCHANGE) {
+            const auto index = SendDlgItemMessageW(hwnd, IDC_BOARD_PRESET, CB_GETCURSEL, 0, 0);
+            if (index > 0 && index < static_cast<LRESULT>(std::size(boardPresets))) {
+                set_control_number(hwnd, IDC_OBJECT_WIDTH, boardPresets[index].width);
+                set_control_number(hwnd, IDC_OBJECT_HEIGHT, boardPresets[index].height);
+                SendDlgItemMessageW(hwnd, IDC_BOARD_PRESET, CB_SETCURSEL, index, 0);
+            }
+        }
+        return TRUE;
+    case IDC_OBJECT_WIDTH: case IDC_OBJECT_HEIGHT:
+        if (HIWORD(wp) == EN_CHANGE) SendDlgItemMessageW(hwnd, IDC_BOARD_PRESET, CB_SETCURSEL, 0, 0);
+        return TRUE;
+    case IDC_CLEAR:
+        options->board.reset();
+        EndDialog(hwnd, IDOK);
+        return TRUE;
+    case IDCANCEL: EndDialog(hwnd, IDCANCEL); return TRUE;
+    case IDOK: {
+        const auto original = geometry_values(options->board.value_or(design::Bounds{0, 0, 1440, 900}));
+        const auto values = read_geometry_fields(hwnd, original);
+        Document candidate;
+        if (options->board && values == original) {
+            EndDialog(hwnd, IDOK);
+            return TRUE;
+        }
+        if (!values || !design::set_artboard(candidate, {(*values)[0], (*values)[1]}, {(*values)[2], (*values)[3]})) {
+            SetDlgItemTextW(hwnd, IDC_ERROR, L"좌표 범위 내에서 너비와 높이를 2 DIP 이상 입력하세요.");
+            return TRUE;
+        }
+        options->board = candidate.artboard;
+        EndDialog(hwnd, IDOK);
+        return TRUE;
+    }
+    default: return FALSE;
+    }
+}
+
+INT_PTR CALLBACK annotation_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* annotation = reinterpret_cast<Annotation*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        annotation = reinterpret_cast<Annotation*>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        annotation->appearance.apply(hwnd, GetDpiForWindow(hwnd));
+        const auto field = GetDlgItem(hwnd, IDC_ANNOTATION);
+        SendMessageW(field, EM_SETLIMITTEXT, annotation->intent ? design::maxIntentLength : design::maxLabelLength, 0);
+        SetWindowTextW(field, annotation->value.c_str());
+        if (!annotation->intent) {
+            const auto text = GetDlgItem(hwnd, IDC_OBJECT_TEXT);
+            const auto change = GetDlgItem(hwnd, IDC_ICON_CHANGE);
+            ShowWindow(change, annotation->shape->kind == Kind::icon ? SW_SHOW : SW_HIDE);
+            populate_text_options(hwnd, *annotation->shape);
+            ui::add_tooltip(GetDlgItem(hwnd, IDC_TEXT_PLACEMENT), L"문구 정렬");
+            EnableWindow(text, !annotation->noText);
+            EnableWindow(GetDlgItem(hwnd, IDC_OBJECT_TEXT_LABEL), !annotation->noText);
+            EnableWindow(GetDlgItem(hwnd, IDC_TEXT_PLACEMENT), !annotation->noText);
+            EnableWindow(GetDlgItem(hwnd, IDC_WRAP_TEXT), !annotation->noText);
+            const auto b = design::frame_bounds(*annotation->shape);
+            const double values[]{b.left, b.top, b.right - b.left, b.bottom - b.top};
+            for (std::size_t i = 0; i < std::size(geometryFields); ++i) {
+                const auto geometry = GetDlgItem(hwnd, geometryFields[i]);
+                set_control_number(hwnd, geometryFields[i], values[i]);
+                if (i >= 2 && values[i] == 0) EnableWindow(geometry, FALSE);
+            }
+            SetFocus(annotation->noText || annotation->text.empty() ? field : text);
+            SendMessageW(GetFocus(), EM_SETSEL, 0, -1);
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (msg != WM_COMMAND || !annotation) return FALSE;
+    if (LOWORD(wp) == IDC_ICON_CHANGE && annotation->shape && annotation->shape->kind == Kind::icon) {
+        const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+        if (const auto icon = design::pick_icon(instance, hwnd, annotation->appearance.theme, annotation->shape->icon))
+            annotation->shape->icon = *icon;
+        return TRUE;
+    }
+    if (LOWORD(wp) == IDOK) {
+        auto value = control_text(hwnd, IDC_ANNOTATION);
+        auto text = annotation->intent ? std::wstring{} : read_display_text(hwnd, annotation->text);
+        if (!design::valid_annotation(value, annotation->intent ? design::maxIntentLength : design::maxLabelLength) ||
+            !design::valid_annotation(text, design::maxTextLength)) {
+            MessageBeep(MB_ICONWARNING);
+            return TRUE;
+        }
+        if (annotation->shape) {
+            if (const auto error = read_object_geometry(hwnd, *annotation->shape)) {
+                SetDlgItemTextW(hwnd, IDC_ERROR, error);
+                return TRUE;
+            }
+            read_text_options(hwnd, *annotation->shape);
+        }
+        annotation->value = std::move(value);
+        annotation->text = std::move(text);
+        EndDialog(hwnd, IDOK);
+        return TRUE;
+    }
+    if (LOWORD(wp) == IDCANCEL) {
+        EndDialog(hwnd, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
 
 INT_PTR CALLBACK color_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* options = reinterpret_cast<ColorOptions*>(GetWindowLongPtrW(hwnd, DWLP_USER));
@@ -197,15 +582,19 @@ class Window {
 public:
     explicit Window(HINSTANCE instance) : instance(instance) {}
     bool create(int show, const fs::path& initial);
+    bool floating_key(const MSG& msg);
+    bool fullscreen_key(const MSG& msg);
+    bool geometry_key(const MSG& msg);
+    bool floating_focus() const;
+    void scroll_to_floating_focus();
     HWND hwnd{};
 
 private:
-    enum class Drag { none, shape, handle, pan };
-    enum class ShapeAction { inserted, removed, edited };
-    struct ShapeUndo { ShapeAction action; int index; Shape shape; };
-    struct BatchUndo { std::vector<std::pair<int, Shape>> removed; int merged = -1; };
-    using Edit = std::variant<ShapeUndo, std::optional<design::Guides>, CoordinateMode, BatchUndo>;
-    struct UndoEntry { Edit before; int selection; std::vector<int> additional; std::uint64_t revision; };
+    enum class Drag { none, shape, handle, pan, group, marquee, rotate, connector };
+    enum class KeyPress { none, initial, repeat };
+    std::optional<Command> heldGeometryEdit;
+    std::optional<WINDOWPLACEMENT> windowedPlacement;
+    LONG_PTR windowedStyle{};
 
     HINSTANCE instance;
     HWND canvas{}, status{};
@@ -215,27 +604,58 @@ private:
     design::GuideVisibility guideVisibility;
     unsigned multiSelectionColor{};
     std::array<HWND, std::size(tools)> buttons{};
+    HWND floatingPane{};
+    HWND floatingBody{};
+    std::array<HWND, std::size(floatingTools)> floatingButtons{};
+    std::unique_ptr<ui::ColorPicker> floatingPicker;
+    std::optional<Command> floatingOption;
+    std::optional<Command> suspendedFloatingOption;
+    BatchUndo floatingBefore;
+    bool floatingChanged{};
+    int floatingInvalidField{};
+    std::shared_ptr<const design::ShapeImage> floatingImage;
+    bool floatingNeonAuto{}, updatingNeonPicker{};
+    Icon floatingIcon = Icon::none;
+    std::array<design::Arrowhead, 2> editedHeads{};
+    std::optional<Point> rotationPivot;
+    std::vector<std::pair<int, Shape>> rotationStart;
+    int rotationDelta{};
+    RECT floatingBounds{};
+    int floatingActionsWidth{};
+    bool floatingDismissed{};
     fs::path settingsFolder, docPath;
+    std::optional<design::FileRevision> docRevision;
     std::wstring toolbarPath;
     Document doc;
+    design::CanvasResources canvasResources;
+    design::CanvasNavigation navigation;
+    design::CanvasNavigation::ViewChange viewChange = design::CanvasNavigation::ViewChange::immediate;
+    bool lastIconSelection{};
     int toolbarHeight{}, selected = -1, handle = -1, hovered = -1;
     int copySource = -1;
     int preCopySelection = -1;
+    std::optional<std::pair<int, int>> shiftRange;
     bool copyMoved{};
     std::vector<int> additional, preCopyAdditional;
     int horizontalGap = 24, verticalGap = 32;
-    std::deque<UndoEntry> history;
-    std::uint64_t revision{}, savedRevision{}, nextRevision{};
+    design::History history;
     double zoom = 1.0;
     bool trackingMouse{};
+    bool connectorTool{}, connectorDragMoved{};
+    int connectorDraft = -1, magnetPreview = -1;
+    design::ConnectorRoute connectorDragRoute;
     Point offset{}, start{}, panOrigin{};
     Drag drag = Drag::none;
     design::DragAxis dragAxis = design::DragAxis::free;
     Shape original;
+    MoveUndo groupOrigin;
+    design::Bounds groupBounds{};
+    Point marqueeEnd{};
     std::optional<Point> snapped;
 
     static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK canvas_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK floating_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
     LRESULT window_message(UINT msg, WPARAM wp, LPARAM lp);
     LRESULT canvas_message(UINT msg, WPARAM wp, LPARAM lp);
     HWND button(Command command) const;
@@ -243,34 +663,94 @@ private:
     void controls();
     void apply_theme(UINT dpi);
     void layout();
-    void update(const wchar_t* notice = nullptr);
+    void layout_floating();
+    void toggle_floating_option(Command action);
+    void focus_floating_option();
+    void close_floating_option(bool commit = true);
+    void suspend_floating_option();
+    void resume_floating_option();
+    bool floating_option_available(Command action) const;
+    void layout_floating_body();
+    void scroll_floating_body(int position);
+    int floating_body_height() const;
+    LRESULT floating_body_message(UINT msg, WPARAM wp, LPARAM lp);
+    void apply_floating_option(int action);
+    void preview_floating_option(int action);
+    void choose_arrowhead(int end);
+    void update_arrowhead_button(int end);
+    void update(const wchar_t* notice = nullptr, bool sceneChanged = true);
+    void update_zoom_controls();
     void remember(Edit before, int selectionBefore, std::span<const int> additionalBefore = {});
-    void undo_edit();
+    void step_history(bool redoEdit);
+    void choose_history();
     void reset_view();
-    void command(Command action);
+    void command(Command action, HWND source = nullptr, KeyPress key = KeyPress::none);
     void insert(Kind kind);
-    void resize_selection(Command action);
+    Point insertion_point() const;
+    void append_shape(Shape shape);
+    void append_shapes(std::vector<Shape> shapes);
+    void choose_object();
+    void choose_component();
+    void insert_component(design::Component component);
+    void ungroup_components();
+    void group_objects();
+    void choose_handoff();
+    void choose_artboard();
+    void choose_arrangement();
+    void choose_layer();
+    void arrange_selection(Command action);
+    void stack_selection(Command action);
+    void save_preview_file();
+    void annotate(bool intent);
+    bool nudge(Command action, bool extend);
+    void select_shapes(Command action);
+    bool selected_locked() const;
+    void toggle_selection_lock();
+    bool transform_selection(Command action, bool extend);
+    void orient_selection(Command action);
+    RECT rotation_handle(Point viewOffset) const;
+    void paint_rotation_handle(HDC dc, Point viewOffset) const;
+    void paint_magnets(HDC dc, Point viewOffset) const;
+    void place_connector_end(Shape& arrow, int end, Point point);
+    void replace_selection(std::span<const int> indices, std::vector<Shape> shapes);
     void convert(Command action);
     void choose_transform();
+    void choose_rotation(HWND source);
+    void choose_stroke_width();
     void choose_settings();
+    void choose_guide_transparency();
+    void apply_style(std::span<const int> indices, const design::StylePatch& patch);
     void options(bool guide);
     void choose_color(bool fill);
+    std::uint32_t selection_color(std::span<const int> indices, bool fill) const;
+    const Shape& primary_neon_shape(std::span<const int> indices) const;
+    void apply_object(Shape shape);
     bool copy_selection();
     void paste_selection();
+    void duplicate_selection();
     void remove_selection();
+    void track_group_drag();
     std::vector<int> selection_indices() const;
     void toggle_selection(int index);
     void merge_selected();
     bool confirm_changes();
     void open_file(const fs::path& path);
+    void drop_file(HDROP drop);
     void choose_file();
-    bool save_file(bool as);
+    std::shared_ptr<const design::ShapeImage> pick_shape_image();
+    void choose_image_fill();
+    void change_image_fill(bool clear);
+    bool save_file(bool as, bool saveCopy = false);
     double view_scale() const;
     Point at(LPARAM lp) const;
     void wheel(WPARAM wp, LPARAM lp);
     void zoom_to(double factor, POINT pivot);
-    void invalidate_shape(const Shape& shape) const;
-    int hit_at(Point point, int ignored = -1, bool insideOnly = false) const;
+    void fit_view(bool sceneChanged = false);
+    void toggle_fullscreen();
+    void size_fullscreen();
+    void invalidate_canvas(const RECT* rect = nullptr);
+    void invalidate_shape(const Shape& shape, bool sceneChanged = true);
+    int hit_at(Point point, int ignored = -1, bool insideOnly = false, bool includeLocked = false);
     int hit_handle(const Shape& shape, Point point) const;
     void set_hover(int index);
     void hover_at(LPARAM lp);
@@ -292,6 +772,7 @@ bool Window::create(int show, const fs::path& initial) {
     drawing.lpfnWndProc = canvas_proc;
     drawing.hIcon = nullptr;
     drawing.lpszClassName = canvasClass;
+    drawing.style = CS_DBLCLKS;
     if (!RegisterClassExW(&frame) || !RegisterClassExW(&drawing)) return false;
     settingsFolder = settings_folder();
     if (!settingsFolder.empty()) {
@@ -301,6 +782,8 @@ bool Window::create(int show, const fs::path& initial) {
             theme = ui::Theme::dark;
         guideVisibility.horizontal = GetPrivateProfileIntW(L"View", L"HorizontalGuides", 1, settingsPath.c_str()) != 0;
         guideVisibility.vertical = GetPrivateProfileIntW(L"View", L"VerticalGuides", 1, settingsPath.c_str()) != 0;
+        guideVisibility.transparency = std::min(100u, GetPrivateProfileIntW(L"View", L"GuideTransparency", 50,
+                                                                            settingsPath.c_str()));
         const auto savedColor = GetPrivateProfileIntW(L"View", L"MultiSelectionColor", 0, settingsPath.c_str());
         if (savedColor < std::size(multiSwatches)) multiSelectionColor = savedColor;
     }
@@ -309,6 +792,7 @@ bool Window::create(int show, const fs::path& initial) {
                            CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(1050, dpi), ui::scale(710, dpi),
                            nullptr, nullptr, instance, this);
     if (!hwnd) return false;
+    DragAcceptFiles(hwnd, TRUE);
     ShowWindow(hwnd, show);
     if (!initial.empty()) open_file(initial);
     return true;
@@ -334,12 +818,51 @@ LRESULT CALLBACK Window::canvas_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp
     return self ? self->canvas_message(msg, wp, lp) : DefWindowProcW(window, msg, wp, lp);
 }
 
+LRESULT CALLBACK Window::floating_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
+    auto& self = *reinterpret_cast<Window*>(ref);
+    if (window == self.floatingBody && msg != WM_NCDESTROY)
+        return self.floating_body_message(msg, wp, lp);
+    switch (msg) {
+    case WM_COMMAND:
+        if (HIWORD(wp) == BN_CLICKED) {
+            const auto action = static_cast<Command>(LOWORD(wp));
+            if (uses_floating_options(action) || action == rotateMenu)
+                self.toggle_floating_option(action);
+            else self.command(action, reinterpret_cast<HWND>(lp));
+        }
+        return 0;
+    case WM_DRAWITEM:
+        if (ui::draw_button(self.appearance, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
+        break;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window, &paint);
+        RECT area{};
+        GetClientRect(window, &area);
+        ui::paint_floating_toolbar(dc, area, self.appearance, L"선택 개체", self.floatingActionsWidth);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(window, floating_proc, id);
+        if (window == self.floatingBody) self.floatingBody = nullptr;
+        else self.floatingPane = nullptr;
+        break;
+    }
+    return DefSubclassProc(window, msg, wp, lp);
+}
+
 HWND Window::button(Command action) const {
     const auto tool = std::ranges::find(tools, action, &Tool::command);
     return buttons[tool - std::begin(tools)];
 }
 
-int Window::width(Command action) const { return std::ranges::find(tools, action, &Tool::command)->width; }
+int Window::width(Command action) const {
+    const auto& tool = *std::ranges::find(tools, action, &Tool::command);
+    if (tool.icon == Icon::none) return 58;
+    return ui::metrics::toolbarButton + (tool.menu ? ui::space::sm : 0);
+}
 
 void Window::controls() {
     for (std::size_t i = 0; i < std::size(tools); ++i) {
@@ -349,8 +872,23 @@ void Window::controls() {
                                      instance, nullptr);
         ui::add_tooltip(buttons[i], tool.command == zoomResetButton ? L"배율을 100%로 재설정" : tool.label);
     }
-    canvas = CreateWindowExW(0, canvasClass, L"도형 캔버스", WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+    canvas = CreateWindowExW(WS_EX_CONTROLPARENT, canvasClass, L"도형 캔버스",
+                             WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_CLIPCHILDREN,
                              0, 0, 0, 0, hwnd, nullptr, instance, this);
+    floatingPane = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"선택 개체 메뉴",
+        WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, canvas, nullptr, instance, nullptr);
+    if (floatingPane && !SetWindowSubclass(floatingPane, floating_proc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+        DestroyWindow(floatingPane);
+        floatingPane = nullptr;
+    }
+    if (floatingPane) {
+        for (std::size_t i = 0; i < std::size(floatingTools); ++i) {
+            const auto& tool = floatingTools[i];
+            floatingButtons[i] = CreateWindowExW(0, L"BUTTON", tool.label, WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                0, 0, 0, 0, floatingPane, reinterpret_cast<HMENU>(static_cast<INT_PTR>(tool.command)), instance, nullptr);
+            ui::add_tooltip(floatingButtons[i], tool.label);
+        }
+    }
     status = CreateWindowExW(0, L"STATIC", L"", WS_VISIBLE | WS_CHILD | SS_CENTERIMAGE | SS_NOPREFIX,
                              0, 0, 0, 0, hwnd, nullptr, instance, nullptr);
     toolbar.attach_file(hwnd, appearance, toolbarPath.empty() ? nullptr : toolbarPath.c_str());
@@ -363,64 +901,881 @@ void Window::apply_theme(UINT dpi) {
     appearance.apply_window_theme(hwnd);
     for (std::size_t i = 0; i < std::size(tools); ++i) {
         const auto& tool = tools[i];
-        const auto form = tool.menu ? ui::ToolLabel::menu
-                                    : tool.width == 28 ? ui::ToolLabel::iconOnly : ui::ToolLabel::besideIcon;
+        const auto form = tool.menu ? ui::ToolLabel::iconMenu :
+            tool.icon == Icon::none ? ui::ToolLabel::besideIcon : ui::ToolLabel::iconOnly;
         (void)ui::style_tool_button(buttons[i], appearance, tool.icon, form);
     }
+    const int side = appearance.px(ui::metrics::compactToolbarControl);
+    const int gap = appearance.px(ui::metrics::floatingToolbarGap);
+    const int top = (appearance.px(ui::metrics::floatingToolbarHeader) - side) / 2;
+    const int pad = appearance.px(ui::space::xs);
+    floatingActionsWidth = pad;
+    for (std::size_t i = 0; i < std::size(floatingTools); ++i)
+        floatingActionsWidth += side + gap + (floatingTools[i].menu ? pad : 0);
+    int left = appearance.px(floatingLeft) + gap;
+    for (std::size_t i = 0; i < std::size(floatingTools); ++i) {
+        if (!floatingButtons[i]) continue;
+        const auto& tool = floatingTools[i];
+        const int width = side + (tool.menu ? pad : 0);
+        (void)ui::style_tool_button(floatingButtons[i], appearance, tool.icon,
+            tool.menu ? ui::ToolLabel::iconMenu : ui::ToolLabel::iconOnly, true);
+        ui::place(floatingButtons[i], {left, top, left + width, top + side});
+        left += width + gap;
+    }
     appearance.set_font(status);
+    if (floatingBody) {
+        for (HWND child = GetWindow(floatingBody, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+            appearance.set_font(child);
+        if (floatingPicker) floatingPicker->refresh_style();
+        SetScrollPos(floatingBody, SB_VERT, 0, FALSE);
+    }
     appearance.release_previous_fonts();
     layout();
     InvalidateRect(hwnd, nullptr, FALSE);
-    InvalidateRect(canvas, nullptr, FALSE);
+    invalidate_canvas();
 }
 
 void Window::layout() {
     if (!status) return;
     RECT r{};
     GetClientRect(hwnd, &r);
+    if (windowedPlacement) {
+        ui::place(canvas, r);
+        return;
+    }
     const auto px = [this](int dip) { return appearance.px(dip); };
     const int top = px(ui::space::xs), margin = px(ui::space::sm);
     const int row = px(ui::metrics::toolbarRow), side = px(ui::metrics::toolbarButton);
     ui::place(button(open), {margin, top, margin + side, top + side});
     ui::place(button(save), {margin + side, top, margin + 2 * side, top + side});
     ui::place(button(settings), {r.right - margin - side, top, r.right - margin, top + side});
+    ui::place(button(showHistory), {r.right - margin - 2 * side, top, r.right - margin - side, top + side});
     const auto item = [this](Command id) { return ui::ToolbarLayout::Button{button(id), width(id)}; };
-    toolbar.place({margin + 2 * side + top, top, r.right - margin - side - top, top + side},
-                  {{item(insertLine), item(insertTriangle), item(insertSquare), item(insertCircle)},
-                   {item(transform), item(roundCorners), item(mergeSelection)}, {item(selectFill), item(selectStroke)},
-                   {item(setGuides)}, {item(copyJson)}},
+    toolbar.place({margin + 2 * side + top, top, r.right - margin - 2 * side - top, top + side},
+                  {{item(insertLine), item(insertTriangle), item(insertSquare), item(insertCircle), item(insertConnector)},
+                   {item(transform), item(rotateMenu), item(roundCorners), item(mergeSelection)},
+                   {item(selectFill), item(selectStroke), item(strokeWidth), item(imageFillMenu), item(neonEffect)},
+                   {item(setGuides), item(editArtboard)}, {item(fullscreenView), item(handoffMenu), item(copyJson), item(editIntent)},
+                   {item(objects), item(editObject), item(arrangeMenu), item(componentMenu)},
+                   {item(insertIcon), item(layerList)}, {item(groupObjects), item(ungroupComponent)}},
                   margin, r.right - margin);
     toolbarHeight = static_cast<int>(toolbar.rows()) * row;
     const LONG statusTop = std::max<LONG>(toolbarHeight, r.bottom - row);
-    const LONG statusRight = r.right - margin - 2 * side - px(width(zoomResetButton));
+    const LONG statusRight = r.right - margin - 3 * side - px(width(zoomResetButton));
     ui::place(canvas, {0, toolbarHeight, r.right, statusTop});
     ui::place(status, {margin, statusTop + 1, statusRight - margin, r.bottom - 1});
     const LONG controlsTop = statusTop + (row - side) / 2;
     const auto zoomRect = [&](LONG left, int width) { return RECT{left, controlsTop, left + width, controlsTop + side}; };
-    ui::place(button(zoomOutButton), zoomRect(statusRight, side));
-    ui::place(button(zoomResetButton), zoomRect(statusRight + side, px(width(zoomResetButton))));
+    ui::place(button(fitView), zoomRect(statusRight, side));
+    ui::place(button(zoomOutButton), zoomRect(statusRight + side, side));
+    ui::place(button(zoomResetButton), zoomRect(statusRight + 2 * side, px(width(zoomResetButton))));
     ui::place(button(zoomInButton), zoomRect(r.right - margin - side, side));
+    layout_floating();
     InvalidateRect(hwnd, nullptr, FALSE);
-    InvalidateRect(canvas, nullptr, FALSE);
+    invalidate_canvas();
 }
 
-void Window::update(const wchar_t* notice) {
+void Window::layout_floating() {
+    if (!floatingPane) return;
+    RECT placement{};
+    if (selected >= 0 && drag == Drag::none && !floatingDismissed) {
+        RECT viewport{};
+        GetClientRect(canvas, &viewport);
+        const auto b = design::selection_bounds(doc, selection_indices());
+        const auto scale = view_scale();
+        RECT object{
+            static_cast<LONG>(std::floor((b.left + offset.x) * scale)),
+            static_cast<LONG>(std::floor((b.top + offset.y) * scale)),
+            static_cast<LONG>(std::ceil((b.right + offset.x) * scale)),
+            static_cast<LONG>(std::ceil((b.bottom + offset.y) * scale))
+        };
+        InflateRect(&object, appearance.px(ui::space::xs), appearance.px(ui::space::xs));
+        RECT visible{};
+        const bool onScreen = IntersectRect(&visible, &viewport, &object);
+        if (onScreen || floatingOption) {
+            const auto header = appearance.px(ui::metrics::floatingToolbarHeader + 1);
+            const auto margin = appearance.px(ui::space::xs);
+            const auto gap = appearance.px(ui::space::md);
+            SIZE size{appearance.px(floatingLeft) + floatingActionsWidth,
+                std::min(viewport.bottom - 2L * margin,
+                         static_cast<LONG>(header + appearance.px(floating_body_height())))};
+            POINT anchor{viewport.left, viewport.top};
+            if (onScreen) {
+                const auto below = viewport.bottom - margin - visible.bottom - gap;
+                const auto above = visible.top - gap - viewport.top - margin;
+                const bool placeAbove = below < size.cy && above > below;
+                const auto available = placeAbove ? above : below;
+                if (available >= header + appearance.px(64)) size.cy = std::min(size.cy, available);
+                anchor = {visible.left, placeAbove ? visible.top - gap - size.cy : visible.bottom + gap};
+            }
+            if (size.cy >= header)
+                placement = ui::floating_toolbar_bounds(viewport, anchor, size, appearance, false);
+        }
+    }
+    if (EqualRect(&floatingBounds, &placement)) {
+        if (!IsRectEmpty(&placement)) layout_floating_body();
+        return;
+    }
+    const bool hidden = IsRectEmpty(&floatingBounds);
+    floatingBounds = placement;
+    if (IsRectEmpty(&placement)) {
+        if (IsChild(floatingPane, GetFocus())) SetFocus(canvas);
+        ShowWindow(floatingPane, SW_HIDE);
+    } else {
+        ui::place(floatingPane, placement);
+        layout_floating_body();
+        if (hidden) ShowWindow(floatingPane, SW_SHOWNA);
+    }
+}
+
+constexpr int floatingNeonPickerTop = 30;
+constexpr int floatingFooterHeight = 32;
+constexpr auto floatingHexError = L"색상은 #RRGGBB 또는 #AARRGGBB로 입력하세요.";
+
+int Window::floating_body_height() const {
+    if (!floatingOption) return 0;
+    if (*floatingOption == selectFill || *floatingOption == selectStroke)
+        return ui::ColorPicker::compactHeight + 16 + floatingFooterHeight;
+    if (*floatingOption == neonEffect)
+        return floatingNeonPickerTop + ui::ColorPicker::compactHeight + 16 + floatingFooterHeight;
+    if (*floatingOption == editObject) {
+        if (doc.shapes[selected].connector) return 136;
+        return design::has_fill(doc.shapes[selected].kind) ? 250 : 164;
+    }
+    return *floatingOption == rotateMenu ? 104 : 82;
+}
+
+void Window::close_floating_option(bool commit) {
+    if (!floatingOption) return;
+    if (floating_focus()) SetFocus(canvas);
+    if (floatingChanged) {
+        if (commit) remember(std::move(floatingBefore), selected, additional);
+        else for (auto& [index, shape] : floatingBefore.insert) doc.shapes[index] = std::move(shape);
+    }
+    floatingBefore = {};
+    floatingChanged = false;
+    floatingInvalidField = 0;
+    const auto tool = std::ranges::find(floatingTools, *floatingOption, &Tool::command);
+    ui::set_tool_button_active(floatingButtons[tool - std::begin(floatingTools)], false);
+    floatingPicker.reset();
+    floatingImage.reset();
+    if (floatingBody) DestroyWindow(floatingBody);
+    floatingBody = nullptr;
+    floatingOption.reset();
+    rotationPivot.reset();
+    invalidate_canvas();
+}
+
+void Window::suspend_floating_option() {
+    if (!floatingOption) return;
+    suspendedFloatingOption = floatingOption;
+    close_floating_option();
+}
+
+void Window::resume_floating_option() {
+    if (suspendedFloatingOption && floating_option_available(*suspendedFloatingOption))
+        toggle_floating_option(*suspendedFloatingOption);
+}
+
+bool Window::floating_option_available(Command action) const {
+    if (selected < 0 || selected_locked()) return false;
+    if (action == editObject) return additional.empty();
+    if (action != selectFill && action != roundCorners && action != neonEffect && action != imageFillMenu) return true;
+    const auto supports = action == roundCorners ? design::has_rounding :
+        action == neonEffect ? design::supports_neon : design::has_fill;
+    return supports(doc.shapes[selected].kind) || std::ranges::any_of(additional, [&](int i) {
+        return supports(doc.shapes[i].kind);
+    });
+}
+
+void Window::toggle_floating_option(Command action) {
+    if (!floating_option_available(action)) return;
+    suspendedFloatingOption.reset();
+    const bool same = floatingOption == action;
+    close_floating_option();
+    if (same) {
+        layout_floating();
+        return;
+    }
+    floatingBody = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"선택 개체 옵션",
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL, 0, 0, 0, 0,
+        floatingPane, nullptr, instance, nullptr);
+    if (!floatingBody) { layout_floating(); return; }
+    floatingOption = action;
+    if (!SetWindowSubclass(floatingBody, floating_proc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+        close_floating_option();
+        layout_floating();
+        return;
+    }
+    const auto make = [&](const wchar_t* klass, const wchar_t* label, DWORD style, int id) {
+        const auto control = CreateWindowExW(0, klass, label, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0,
+            floatingBody, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+        appearance.set_font(control);
+        return control;
+    };
+    const auto button = [&](int id, const wchar_t* label, Icon icon = Icon::none) {
+        const auto control = make(L"BUTTON", label, WS_TABSTOP | BS_NOTIFY, id);
+        (void)ui::style_tool_button(control, appearance, icon, ui::ToolLabel::besideIcon, true);
+    };
+    const auto edit = [&](int id, const wchar_t* label, DWORD extra = 0) {
+        const auto field = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | extra, id);
+        ui::style_toolbar_edit(field, appearance, label);
+        ui::add_tooltip(field, label);
+        return field;
+    };
+    if (action == rotateMenu) {
+        const auto b = design::selection_bounds(doc, selection_indices());
+        rotationPivot = Point{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
+        button(rotateFineLeft, L"왼쪽 15°", Icon::rotateLeft);
+        button(rotateFineRight, L"오른쪽 15°", Icon::rotateRight);
+        button(rotateHalf, L"180°");
+        button(rotateLeft, L"왼쪽 90°", Icon::rotateLeft);
+        button(rotateRight, L"오른쪽 90°", Icon::rotateRight);
+        button(flipHorizontal, L"좌우 반전", Icon::flipHorizontal);
+        button(flipVertical, L"상하 반전", Icon::flipVertical);
+    } else {
+        const auto& shape = doc.shapes[selected];
+        if (action == selectFill || action == selectStroke || action == neonEffect) {
+            if (action == neonEffect) {
+                const auto indices = selection_indices();
+                const auto& target = primary_neon_shape(indices);
+                const auto effect = target.neon.value_or(design::NeonEffect{});
+                floatingNeonAuto = !effect.color;
+                const auto enable = make(L"BUTTON", L"네온", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_NEON_ENABLE);
+                (void)ui::style_tool_button(enable, appearance, Icon::none, ui::ToolLabel::toggle, true);
+                SendMessageW(enable, BM_SETCHECK, target.neon ? BST_CHECKED : BST_UNCHECKED, 0);
+                const auto radius = edit(IDC_NEON_RADIUS, L"반경 (DIP)", ES_NUMBER);
+                const auto strength = edit(IDC_NEON_INTENSITY, L"강도 (%)", ES_NUMBER);
+                SendMessageW(radius, EM_SETLIMITTEXT, 3, 0);
+                SendMessageW(strength, EM_SETLIMITTEXT, 3, 0);
+                SetDlgItemInt(floatingBody, IDC_NEON_RADIUS, effect.radius, FALSE);
+                SetDlgItemInt(floatingBody, IDC_NEON_INTENSITY, effect.intensity, FALSE);
+            }
+            floatingPicker = std::make_unique<ui::ColorPicker>();
+            if (!floatingPicker->create(floatingBody, floatingBody, appearance, IDC_PICKER)) {
+                close_floating_option();
+                layout_floating();
+                return;
+            }
+            floatingPicker->set_compact(true);
+            floatingPicker->add_quick_colors();
+            const auto color = selection_color(selection_indices(), action != selectStroke);
+            if (action == neonEffect) {
+                const auto indices = selection_indices();
+                const auto& target = primary_neon_shape(indices);
+                floatingPicker->set_color(target.neon && target.neon->color ? *target.neon->color :
+                    canvasResources.neon_color(target, opaque_argb(appearance.colors().text)));
+                button(IDC_DEFAULT_COLOR, L"자동 색상");
+                ui::set_tool_button_active(GetDlgItem(floatingBody, IDC_DEFAULT_COLOR), floatingNeonAuto);
+            } else {
+                floatingPicker->set_color(color);
+                button(IDC_DEFAULT_COLOR, L"기본값");
+            }
+            floatingPicker->set_live_input(true);
+        } else if (action == editObject) {
+            const auto name = edit(IDC_ANNOTATION, L"이름");
+            SendMessageW(name, EM_SETLIMITTEXT, design::maxLabelLength, 0);
+            SetWindowTextW(name, shape.label.c_str());
+            floatingIcon = shape.icon;
+            floatingImage = shape.image;
+            if (shape.connector) {
+                editedHeads = shape.connector->heads;
+                for (int end = 0; end < 2; ++end) {
+                    const auto control = make(L"BUTTON", L"", WS_TABSTOP | BS_NOTIFY, end ? IDC_ARROW_END : IDC_ARROW_START);
+                    (void)ui::style_tool_button(control, appearance, Icon::none, ui::ToolLabel::menu, true);
+                    update_arrowhead_button(end);
+                }
+                const auto bends = edit(IDC_ARROW_BENDS, L"꺾임 횟수 (자동 또는 0~32)");
+                SendMessageW(bends, EM_SETLIMITTEXT, 4, 0);
+                const auto value = shape.connector->bends < 0 ? std::wstring(L"자동") : std::to_wstring(shape.connector->bends);
+                SetWindowTextW(bends, value.c_str());
+            } else {
+                if (shape.kind == Kind::icon) button(IDC_ICON_CHANGE, L"아이콘 바꾸기", Icon::star);
+                else if (design::has_fill(shape.kind)) {
+                    make(L"STATIC", L"표시 문구", SS_CENTERIMAGE, IDC_OBJECT_TEXT_LABEL);
+                    const auto alignment = make(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                        IDC_TEXT_PLACEMENT);
+                    ui::add_tooltip(alignment, L"문구 정렬");
+                    const auto wrap = make(L"BUTTON", L"자동 줄바꿈", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_WRAP_TEXT);
+                    (void)ui::style_tool_button(wrap, appearance, Icon::none, ui::ToolLabel::toggle, true);
+                    make(L"EDIT", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL |
+                        ES_WANTRETURN, IDC_OBJECT_TEXT);
+                    populate_text_options(floatingBody, shape);
+                }
+                const auto b = design::frame_bounds(shape);
+                constexpr const wchar_t* labels[]{L"X (DIP)", L"Y (DIP)", L"너비 (DIP)", L"높이 (DIP)"};
+                const double values[]{b.left, b.top, b.right - b.left, b.bottom - b.top};
+                for (std::size_t i = 0; i < std::size(geometryFields); ++i) {
+                    const auto field = edit(geometryFields[i], labels[i]);
+                    set_control_number(floatingBody, geometryFields[i], values[i]);
+                    EnableWindow(field, i < 2 || values[i] != 0);
+                }
+                if (design::has_fill(shape.kind)) {
+                    button(IDC_SHAPE_IMAGE, floatingImage ? L"이미지 바꾸기" : L"이미지 넣기", Icon::imageInsert);
+                    button(IDC_CLEAR_IMAGE, L"이미지 제거", Icon::remove);
+                    EnableWindow(GetDlgItem(floatingBody, IDC_CLEAR_IMAGE), bool(floatingImage));
+                }
+            }
+        } else {
+            const bool radius = action == roundCorners;
+            const auto field = edit(radius ? IDC_RADIUS : IDC_STROKE_WIDTH,
+                radius ? L"둥글기 (0~10000 DIP)" : L"외곽선 굵기 (1~64 DIP)", ES_NUMBER);
+            SendMessageW(field, EM_SETLIMITTEXT, radius ? 5 : 2, 0);
+            auto indices = selection_indices();
+            if (radius) std::erase_if(indices, [&](int i) { return !design::has_rounding(doc.shapes[i].kind); });
+            if (!indices.empty()) {
+                const auto value = [&](int i) { return radius ? doc.shapes[i].radius : doc.shapes[i].strokeWidth.value_or(2); };
+                if (std::ranges::all_of(indices, [&](int i) { return value(i) == value(indices.front()); }))
+                    SetWindowTextW(field, std::to_wstring(value(indices.front())).c_str());
+            }
+            if (!radius) button(IDC_CLEAR, L"기본값");
+        }
+        make(L"STATIC", L"", SS_CENTERIMAGE | SS_NOPREFIX, IDC_ERROR);
+        button(IDOK, L"완료");
+        button(IDCANCEL, L"취소");
+        floatingBefore.erase = selection_indices();
+        floatingBefore.insert.reserve(floatingBefore.erase.size());
+        for (const int i : floatingBefore.erase) floatingBefore.insert.emplace_back(i, doc.shapes[i]);
+    }
+    const auto tool = std::ranges::find(floatingTools, action, &Tool::command);
+    ui::set_tool_button_active(floatingButtons[tool - std::begin(floatingTools)], true);
+    layout_floating();
+    if (action == rotateMenu)
+        update(L"가운데 회전 아이콘을 좌우로 끌면 15°씩 회전합니다. Alt를 누르면 1°씩 조절합니다.");
+}
+
+void Window::layout_floating_body() {
+    if (!floatingBody) return;
+    RECT area{};
+    GetClientRect(floatingPane, &area);
+    const auto px = [this](int dip) { return appearance.px(dip); };
+    const auto header = px(ui::metrics::floatingToolbarHeader);
+    ui::place(floatingBody, {px(1), header, area.right - px(1), area.bottom - px(1)});
+    GetClientRect(floatingBody, &area);
+    SCROLLINFO scroll{sizeof(scroll), SIF_RANGE | SIF_PAGE, 0, px(floating_body_height()) - 1,
+                      static_cast<UINT>(area.bottom)};
+    const auto scrollY = SetScrollInfo(floatingBody, SB_VERT, &scroll, TRUE);
+    GetClientRect(floatingBody, &area);
+    const int left = px(8), right = area.right - left, gap = px(5);
+    const auto place = [&](int id, int x, int width, int top, int height = 24) {
+        if (const auto control = GetDlgItem(floatingBody, id))
+            ui::place(control, {x, px(top) - scrollY, x + width, px(top + height) - scrollY});
+    };
+    if (*floatingOption == rotateMenu) {
+        const int cell = (right - left - 2 * gap) / 3;
+        place(rotateFineLeft, left, cell, 8, 26);
+        place(rotateFineRight, left + cell + gap, cell, 8, 26);
+        place(rotateHalf, left + 2 * (cell + gap), right - left - 2 * (cell + gap), 8, 26);
+        const int column = (right - left - gap) / 2;
+        place(rotateLeft, left, column, 39, 26);
+        place(rotateRight, left + column + gap, right - left - column - gap, 39, 26);
+        place(flipHorizontal, left, column, 70, 26);
+        place(flipVertical, left + column + gap, right - left - column - gap, 70, 26);
+        return;
+    }
+    const auto footer = floating_body_height() - floatingFooterHeight;
+    if (floatingPicker) {
+        const bool neon = *floatingOption == neonEffect;
+        const int pickerTop = neon ? floatingNeonPickerTop : 0;
+        if (neon) {
+            const int enableWidth = px(76), radiusLeft = left + enableWidth + gap;
+            const int radiusWidth = (right - radiusLeft - gap) / 2;
+            const int intensityLeft = radiusLeft + radiusWidth + gap;
+            place(IDC_NEON_ENABLE, left, enableWidth, 4);
+            place(IDC_NEON_RADIUS, radiusLeft, radiusWidth, 4);
+            place(IDC_NEON_INTENSITY, intensityLeft, right - intensityLeft, 4);
+        }
+        floatingPicker->place({0, px(pickerTop) - scrollY, area.right,
+            px(pickerTop + ui::ColorPicker::compactHeight) - scrollY});
+        place(IDC_DEFAULT_COLOR, left, px(neon ? 85 : 62), footer);
+    } else if (*floatingOption == editObject) {
+        const auto mid = left + (right - left - gap) / 2;
+        place(IDC_ANNOTATION, left, right - left, 8);
+        place(IDC_ARROW_START, left, mid - left, 36);
+        place(IDC_ARROW_END, mid + gap, right - mid - gap, 36);
+        place(IDC_ARROW_BENDS, left, right - left, 64);
+        const bool hasText = design::has_fill(doc.shapes[selected].kind);
+        const int geometryTop = hasText ? 122 : 64;
+        const int wrapLeft = right - px(108), alignmentLeft = wrapLeft - gap - px(100);
+        place(IDC_OBJECT_TEXT_LABEL, left, alignmentLeft - left - gap, 36);
+        place(IDC_TEXT_PLACEMENT, alignmentLeft, px(100), 36, 106);
+        place(IDC_WRAP_TEXT, wrapLeft, px(108), 36);
+        place(IDC_OBJECT_TEXT, left, right - left, 64, 52);
+        place(IDC_ICON_CHANGE, left, px(124), 36);
+        place(IDC_OBJECT_X, left, mid - left, geometryTop);
+        place(IDC_OBJECT_Y, mid + gap, right - mid - gap, geometryTop);
+        place(IDC_OBJECT_WIDTH, left, mid - left, geometryTop + 28);
+        place(IDC_OBJECT_HEIGHT, mid + gap, right - mid - gap, geometryTop + 28);
+        place(IDC_SHAPE_IMAGE, left, mid - left, geometryTop + 56);
+        place(IDC_CLEAR_IMAGE, mid + gap, right - mid - gap, geometryTop + 56);
+    } else {
+        place(IDC_RADIUS, left, right - left, 8);
+        place(IDC_STROKE_WIDTH, left, right - left, 8);
+        place(IDC_CLEAR, left, px(62), 50);
+    }
+    place(IDC_ERROR, left, right - left, footer - 16, 16);
+    place(IDOK, right - px(112) - gap, px(56), footer);
+    place(IDCANCEL, right - px(56), px(56), footer);
+}
+
+void Window::scroll_floating_body(int position) {
+    SCROLLINFO info{sizeof(info), SIF_POS};
+    info.nPos = position;
+    SetScrollInfo(floatingBody, SB_VERT, &info, TRUE);
+    layout_floating_body();
+}
+
+LRESULT Window::floating_body_message(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_COMMAND:
+        if (HIWORD(wp) == BN_CLICKED) apply_floating_option(LOWORD(wp));
+        if (HIWORD(wp) == EN_CHANGE) preview_floating_option(IDOK);
+        if (LOWORD(wp) == IDC_TEXT_PLACEMENT && (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_CLOSEUP))
+            preview_floating_option(IDOK);
+        return 0;
+    case ui::color_picker_changed:
+        if (wp == IDC_PICKER && !updatingNeonPicker && !floatingBefore.insert.empty()) {
+            if (floatingOption == neonEffect) {
+                floatingNeonAuto = false;
+                CheckDlgButton(floatingBody, IDC_NEON_ENABLE, BST_CHECKED);
+                ui::set_tool_button_active(GetDlgItem(floatingBody, IDC_DEFAULT_COLOR), false);
+            }
+            preview_floating_option(IDOK);
+        }
+        return 0;
+    case WM_DRAWITEM:
+        if (ui::draw_button(appearance, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
+        break;
+    case WM_CTLCOLOREDIT:
+        return reinterpret_cast<LRESULT>(ui::toolbar_edit_colors(appearance, reinterpret_cast<HDC>(wp),
+                                                                reinterpret_cast<HWND>(lp)));
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORSTATIC:
+        SetTextColor(reinterpret_cast<HDC>(wp), appearance.colors().text);
+        SetBkColor(reinterpret_cast<HDC>(wp), appearance.colors().surface);
+        return reinterpret_cast<LRESULT>(appearance.surface_brush());
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(floatingBody, &paint);
+        RECT area{};
+        GetClientRect(floatingBody, &area);
+        FillRect(dc, &area, appearance.surface_brush());
+        EndPaint(floatingBody, &paint);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        scroll_floating_body(GetScrollPos(floatingBody, SB_VERT) -
+                            GET_WHEEL_DELTA_WPARAM(wp) * appearance.px(42) / WHEEL_DELTA);
+        return 0;
+    case WM_VSCROLL: {
+        SCROLLINFO info{sizeof(info), SIF_ALL};
+        if (!GetScrollInfo(floatingBody, SB_VERT, &info)) return 0;
+        switch (LOWORD(wp)) {
+        case SB_LINEUP: info.nPos -= appearance.px(24); break;
+        case SB_LINEDOWN: info.nPos += appearance.px(24); break;
+        case SB_PAGEUP: info.nPos -= static_cast<int>(info.nPage); break;
+        case SB_PAGEDOWN: info.nPos += static_cast<int>(info.nPage); break;
+        case SB_THUMBTRACK: case SB_THUMBPOSITION: info.nPos = info.nTrackPos; break;
+        case SB_TOP: info.nPos = info.nMin; break;
+        case SB_BOTTOM: info.nPos = info.nMax; break;
+        default: return 0;
+        }
+        scroll_floating_body(info.nPos);
+        return 0;
+    }
+    }
+    return DefSubclassProc(floatingBody, msg, wp, lp);
+}
+
+bool Window::floating_focus() const {
+    return floatingBody && IsChild(floatingBody, GetFocus());
+}
+
+void Window::scroll_to_floating_focus() {
+    if (!floating_focus()) return;
+    RECT target{}, area{};
+    GetClientRect(floatingBody, &area);
+    GetWindowRect(GetFocus(), &target);
+    MapWindowPoints(nullptr, floatingBody, reinterpret_cast<POINT*>(&target), 2);
+    const int scrollY = GetScrollPos(floatingBody, SB_VERT);
+    if (target.top < 0) scroll_floating_body(scrollY + target.top);
+    else if (target.bottom > area.bottom) scroll_floating_body(scrollY + target.bottom - area.bottom);
+}
+
+void Window::focus_floating_option() {
+    if (!floatingBody || !IsWindowVisible(floatingBody)) return;
+    const auto field = floatingPicker && floatingOption != neonEffect ? floatingPicker->window()
+        : GetNextDlgTabItem(floatingBody, nullptr, FALSE);
+    if (!field) return;
+    SetFocus(field);
+    wchar_t type[16]{};
+    GetClassNameW(field, type, ARRAYSIZE(type));
+    if (lstrcmpiW(type, L"Edit") == 0) SendMessageW(field, EM_SETSEL, 0, -1);
+    scroll_to_floating_focus();
+}
+
+bool Window::floating_key(const MSG& msg) {
+    if (msg.message != WM_KEYDOWN || drag != Drag::none) return false;
+    const auto focus = GetFocus();
+    const bool onFloating = floatingPane && IsChild(floatingPane, focus);
+    const bool onHeader = onFloating && !floating_focus();
+    const bool plain = GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0;
+    if (msg.wParam == VK_F6 && plain) {
+        const HWND regions[]{canvas, floatingPane && IsWindowVisible(floatingPane)
+            ? GetNextDlgTabItem(floatingPane, nullptr, FALSE) : nullptr, button(open)};
+        const int current = onFloating ? 1 : focus == canvas ? 0 : 2;
+        const int direction = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
+        for (int step = 1; step <= 3; ++step) {
+            const auto target = regions[(current + direction * step + 3) % 3];
+            if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) continue;
+            SetFocus(target);
+            break;
+        }
+        return true;
+    }
+    if (msg.wParam == VK_F2 && plain && GetKeyState(VK_SHIFT) >= 0) {
+        if (floating_option_available(editObject)) {
+            if (floatingOption != editObject) command(editObject);
+            focus_floating_option();
+        }
+        return true;
+    }
+    if (focus && msg.wParam == VK_RETURN && plain && (onHeader || std::ranges::find(buttons, focus) != buttons.end())) {
+        SendMessageW(focus, BM_CLICK, 0, 0);
+        focus_floating_option();
+        return true;
+    }
+    if (msg.wParam == VK_ESCAPE && ((floatingOption && focus == canvas) || onFloating)) {
+        if (SendDlgItemMessageW(floatingBody, IDC_TEXT_PLACEMENT, CB_GETDROPPEDSTATE, 0, 0)) return false;
+        if (floatingOption) {
+            close_floating_option(false);
+            update();
+        }
+        SetFocus(canvas);
+        return true;
+    }
+    if (!floatingOption) return false;
+    if (floating_focus() && msg.wParam == VK_RETURN && GetKeyState(VK_CONTROL) < 0 &&
+        GetDlgItem(floatingBody, IDOK) &&
+        !SendDlgItemMessageW(floatingBody, IDC_TEXT_PLACEMENT, CB_GETDROPPEDSTATE, 0, 0)) {
+        apply_floating_option(IDOK);
+        return true;
+    }
+    if (floating_focus() && (msg.wParam == VK_RETURN || msg.wParam == 'A')) {
+        wchar_t type[16]{};
+        GetClassNameW(GetFocus(), type, ARRAYSIZE(type));
+        if (msg.wParam == 'A') {
+            if (lstrcmpiW(type, L"Edit") != 0 || GetKeyState(VK_CONTROL) >= 0) return false;
+            SendMessageW(GetFocus(), EM_SETSEL, 0, -1);
+            return true;
+        }
+        if (lstrcmpiW(type, L"Edit") == 0) {
+            if (GetDlgCtrlID(GetFocus()) == IDC_OBJECT_TEXT && GetKeyState(VK_CONTROL) >= 0) return false;
+            apply_floating_option(IDOK);
+            return true;
+        }
+        if (lstrcmpiW(type, L"Button") == 0) {
+            SendMessageW(GetFocus(), BM_CLICK, 0, 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Window::geometry_key(const MSG& msg) {
+    if (msg.message != WM_KEYDOWN && msg.message != WM_KEYUP && msg.message != WM_SYSKEYDOWN &&
+        msg.message != WM_SYSKEYUP) return false;
+    const bool control = GetKeyState(VK_CONTROL) < 0;
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    if (msg.message != WM_KEYDOWN || msg.wParam < VK_LEFT || msg.wParam > VK_DOWN ||
+        floating_focus() || GetKeyState(VK_MENU) < 0 || (control && shift)) {
+        heldGeometryEdit.reset();
+        return false;
+    }
+    // Virtual-key order is left, up, right, down.
+    constexpr Command moves[]{nudgeLeft, nudgeUp, nudgeRight, nudgeDown};
+    constexpr Command fastMoves[]{nudgeLeftFast, nudgeUpFast, nudgeRightFast, nudgeDownFast};
+    constexpr Command sizes[]{narrower, taller, wider, shorter};
+    const auto index = msg.wParam - VK_LEFT;
+    const auto action = shift ? sizes[index] : control ? fastMoves[index] : moves[index];
+    const bool repeat = (msg.lParam & (1L << 30)) != 0;
+    command(action, nullptr, repeat ? KeyPress::repeat : KeyPress::initial);
+    return true;
+}
+
+void Window::apply_floating_option(int action) {
+    if (!floatingOption || selected < 0) return;
+    const auto option = *floatingOption;
+    if (action == IDCANCEL) {
+        close_floating_option(false);
+        update();
+        return;
+    }
+    if (option == rotateMenu) {
+        if ((action >= rotateRight && action <= rotateLeft) ||
+            (action >= rotateFineLeft && action <= flipVertical))
+            orient_selection(static_cast<Command>(action));
+        return;
+    }
+    if (action == IDC_ICON_CHANGE) {
+        if (const auto icon = design::pick_icon(instance, hwnd, theme, floatingIcon)) {
+            floatingIcon = *icon;
+            preview_floating_option(IDOK);
+        }
+        return;
+    }
+    if (action == IDC_SHAPE_IMAGE || action == IDC_CLEAR_IMAGE) {
+        auto image = action == IDC_SHAPE_IMAGE ? pick_shape_image() : nullptr;
+        if (action == IDC_SHAPE_IMAGE && !image) return;
+        if (!design::image_fill_fits(doc, floatingBefore.erase, image)) {
+            SetDlgItemTextW(floatingBody, IDC_ERROR, L"문서에 더 넣을 이미지 공간이 부족합니다.");
+            return;
+        }
+        floatingImage = std::move(image);
+        SetDlgItemTextW(floatingBody, IDC_SHAPE_IMAGE, floatingImage ? L"이미지 바꾸기" : L"이미지 넣기");
+        EnableWindow(GetDlgItem(floatingBody, IDC_CLEAR_IMAGE), bool(floatingImage));
+        preview_floating_option(IDOK);
+        return;
+    }
+    if (option == neonEffect && (action == IDC_NEON_ENABLE || action == IDC_DEFAULT_COLOR)) {
+        if (action == IDC_DEFAULT_COLOR) {
+            floatingNeonAuto = true;
+            updatingNeonPicker = true;
+            const auto& shape = primary_neon_shape(floatingBefore.erase);
+            floatingPicker->set_color(canvasResources.neon_color(shape, opaque_argb(appearance.colors().text)));
+            updatingNeonPicker = false;
+            ui::set_tool_button_active(GetDlgItem(floatingBody, IDC_DEFAULT_COLOR), true);
+        }
+        preview_floating_option(IDOK);
+        return;
+    }
+    if (action == IDC_ARROW_START || action == IDC_ARROW_END) {
+        choose_arrowhead(action == IDC_ARROW_END ? 1 : 0);
+        return;
+    }
+    if (action == IDC_WRAP_TEXT) {
+        preview_floating_option(IDOK);
+        return;
+    }
+    if (action == IDOK) {
+        if (floatingPicker) {
+            if (!floatingPicker->has_valid_hex()) {
+                SetDlgItemTextW(floatingBody, IDC_ERROR, floatingHexError);
+                SetFocus(floatingPicker->text_field());
+                scroll_to_floating_focus();
+                return;
+            }
+            if (control_text(floatingBody, IDC_ERROR) == floatingHexError)
+                preview_floating_option(IDOK);
+        }
+        if (floatingInvalidField) {
+            SetFocus(GetDlgItem(floatingBody, floatingInvalidField));
+            scroll_to_floating_focus();
+            return;
+        }
+        close_floating_option();
+        update();
+    } else if (action == IDC_CLEAR || action == IDC_DEFAULT_COLOR) {
+        preview_floating_option(action);
+        if (action == IDC_CLEAR) SetDlgItemTextW(floatingBody, IDC_STROKE_WIDTH, L"");
+    }
+}
+
+void Window::preview_floating_option(int action) {
+    if (!floatingOption || floatingBefore.insert.empty()) return;
+    const auto option = *floatingOption;
+    floatingInvalidField = 0;
+    const auto invalid = [&](int field, const wchar_t* message) {
+        floatingInvalidField = field;
+        SetDlgItemTextW(floatingBody, IDC_ERROR, message);
+    };
+    SetDlgItemTextW(floatingBody, IDC_ERROR, L"");
+    if (option == editObject) {
+        auto shape = floatingBefore.insert.front().second;
+        shape.label = control_text(floatingBody, IDC_ANNOTATION);
+        if (design::has_fill(shape.kind)) {
+            shape.text = read_display_text(floatingBody, shape.text);
+            read_text_options(floatingBody, shape);
+        }
+        shape.icon = floatingIcon;
+        shape.image = floatingImage;
+        if (!design::valid_annotation(shape.label, design::maxLabelLength)) {
+            invalid(IDC_ANNOTATION, L"이름을 확인하세요.");
+            return;
+        }
+        if (!design::valid_annotation(shape.text, design::maxTextLength)) {
+            invalid(IDC_OBJECT_TEXT, L"표시 문구를 확인하세요.");
+            return;
+        }
+        if (shape.connector) {
+            auto options = *shape.connector;
+            options.heads = editedHeads;
+            const auto bends = control_text(floatingBody, IDC_ARROW_BENDS);
+            if (bends.empty() || bends == L"자동") design::set_connector_bends(options, -1);
+            else {
+                const auto count = read_integer(floatingBody, IDC_ARROW_BENDS);
+                if (!count || *count > design::maxConnectorBends) {
+                    invalid(IDC_ARROW_BENDS, L"자동 또는 0~32 사이의 정수를 입력하세요.");
+                    return;
+                }
+                design::set_connector_bends(options, *count);
+            }
+            shape.connector = std::make_shared<const design::Connector>(std::move(options));
+        } else if (const auto error = read_object_geometry(floatingBody, shape)) {
+            const auto field = std::ranges::find_if(geometryFields, [&](int id) {
+                return !control_number(floatingBody, id);
+            });
+            invalid(field == std::end(geometryFields) ? IDC_OBJECT_WIDTH : *field, error);
+            return;
+        }
+        doc.shapes[selected] = std::move(shape);
+    } else {
+        design::StylePatch patch;
+        if (option == neonEffect) {
+            if (IsDlgButtonChecked(floatingBody, IDC_NEON_ENABLE) != BST_CHECKED) patch.neon.emplace(std::nullopt);
+            else {
+                const auto radius = read_integer(floatingBody, IDC_NEON_RADIUS);
+                const auto intensity = read_integer(floatingBody, IDC_NEON_INTENSITY);
+                if (!radius || *radius < 1 || *radius > design::maxNeonRadius) {
+                    invalid(IDC_NEON_RADIUS, L"반경은 1~128 DIP로 입력하세요.");
+                    return;
+                }
+                if (!intensity || *intensity < 1 || *intensity > 100) {
+                    invalid(IDC_NEON_INTENSITY, L"강도는 1~100%로 입력하세요.");
+                    return;
+                }
+                patch.neon.emplace(design::NeonEffect{*radius, *intensity,
+                    floatingNeonAuto ? std::nullopt : std::optional{floatingPicker->color()}});
+            }
+        } else if (floatingPicker) {
+            auto& color = option == selectFill ? patch.fill : patch.stroke;
+            if (action == IDC_DEFAULT_COLOR) color.emplace(std::nullopt);
+            else color.emplace(floatingPicker->color());
+        } else if (action == IDC_CLEAR) {
+            patch.strokeWidth.emplace(std::nullopt);
+        } else {
+            const bool radius = option == roundCorners;
+            const auto field = radius ? IDC_RADIUS : IDC_STROKE_WIDTH;
+            if (GetWindowTextLengthW(GetDlgItem(floatingBody, field)) == 0) return;
+            const auto amount = read_integer(floatingBody, field);
+            if (!amount || (!radius && (*amount < 1 || *amount > design::maxStrokeWidth))) {
+                invalid(field, radius ? L"0~10000 사이의 정수를 입력하세요." :
+                                        L"1~64 사이의 정수를 입력하세요.");
+                return;
+            }
+            if (radius) patch.radius = *amount;
+            else patch.strokeWidth.emplace(*amount);
+        }
+        for (const int i : floatingBefore.erase) design::apply_style(doc.shapes[i], patch);
+    }
+    floatingChanged = std::ranges::any_of(floatingBefore.insert, [&](const auto& entry) {
+        return !same_options(doc.shapes[entry.first], entry.second);
+    });
+    const auto& shape = doc.shapes[selected];
+    if (option == editObject && shape.connector && shape.connector->bends >= 0) {
+        const auto route = design::route_connector(shape, design::ConnectorTargets(doc));
+        if (static_cast<int>(route.points.size()) - 2 != shape.connector->bends) {
+            update(L"현재 끝점에서 가능한 꺾임을 표시합니다.");
+            return;
+        }
+    }
+    update();
+}
+
+void Window::update_arrowhead_button(int end) {
+    const auto control = GetDlgItem(floatingBody, end ? IDC_ARROW_END : IDC_ARROW_START);
+    const auto label = std::wstring(end ? L"끝 · " : L"시작 · ") + arrowheadNames[static_cast<int>(editedHeads[end])];
+    SetWindowTextW(control, label.c_str());
+    InvalidateRect(control, nullptr, FALSE);
+}
+
+void Window::choose_arrowhead(int end) {
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    for (UINT i = 0; i < std::size(arrowheadNames); ++i)
+        AppendMenuW(menu, MF_STRING, i + 1, arrowheadNames[i]);
+    CheckMenuRadioItem(menu, 1, static_cast<UINT>(std::size(arrowheadNames)), static_cast<UINT>(editedHeads[end]) + 1,
+                       MF_BYCOMMAND);
+    const auto control = GetDlgItem(floatingBody, end ? IDC_ARROW_END : IDC_ARROW_START);
+    RECT anchor{};
+    GetWindowRect(control, &anchor);
+    const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
+                                             anchor.left, anchor.bottom, hwnd, {}, control);
+    DestroyMenu(menu);
+    if (choice) {
+        editedHeads[end] = static_cast<design::Arrowhead>(choice - 1);
+        update_arrowhead_button(end);
+        preview_floating_option(IDOK);
+    }
+}
+
+void Window::update(const wchar_t* notice, bool sceneChanged) {
     const auto filename = docPath.empty() ? std::wstring(L"제목 없음") : docPath.filename().wstring();
-    SetWindowTextW(hwnd, (filename + (revision != savedRevision ? L" *" : L"") + L" — FW3 Design").c_str());
+    SetWindowTextW(hwnd, (filename + (history.dirty() || floatingChanged ? L" *" : L"") + L" — FW3 Design").c_str());
     const auto kind = selected >= 0 ? std::optional{doc.shapes[selected].kind} : std::nullopt;
-    ui::set_tool_button_enabled(button(transform), additional.empty() && kind &&
-                               *kind != Kind::line && *kind != Kind::compound);
-    ui::set_tool_button_enabled(button(roundCorners), additional.empty() && kind && design::is_polygon(*kind));
-    ui::set_tool_button_enabled(button(setGuides), additional.empty() && (doc.guides || kind == Kind::quadrilateral));
-    ui::set_tool_button_enabled(button(selectFill), additional.empty() && kind && kind != Kind::line);
-    ui::set_tool_button_enabled(button(selectStroke), additional.empty() && kind.has_value());
-    ui::set_tool_button_enabled(button(mergeSelection), !additional.empty() &&
+    const bool locked = selected_locked();
+    ui::set_tool_button_enabled(button(editObject), floating_option_available(editObject));
+    ui::set_tool_button_enabled(button(arrangeMenu), selected >= 0 && !locked);
+    ui::set_tool_button_enabled(button(layerList), !doc.shapes.empty());
+    ui::set_tool_button_enabled(button(showHistory), history.can_undo() || history.can_redo());
+    ui::set_tool_button_enabled(button(fitView), !doc.shapes.empty() || doc.guides || doc.artboard);
+    ui::set_tool_button_enabled(button(handoffMenu), !doc.shapes.empty() || doc.artboard);
+    ui::set_tool_button_enabled(button(transform), !locked && additional.empty() && kind &&
+                               *kind != Kind::line && *kind != Kind::compound && *kind != Kind::icon && *kind != Kind::connector);
+    ui::set_tool_button_active(button(insertConnector), connectorTool);
+    ui::set_tool_button_enabled(button(roundCorners), floating_option_available(roundCorners));
+    ui::set_tool_button_enabled(button(setGuides), !locked && additional.empty() && (doc.guides || kind == Kind::quadrilateral));
+    ui::set_tool_button_enabled(button(selectFill), floating_option_available(selectFill));
+    ui::set_tool_button_enabled(button(imageFillMenu), floating_option_available(imageFillMenu));
+    ui::set_tool_button_enabled(button(neonEffect), floating_option_available(neonEffect));
+    const bool iconsOnly = kind == Kind::icon && std::ranges::all_of(additional, [&](int index) {
+        return doc.shapes[index].kind == Kind::icon;
+    });
+    if (iconsOnly != lastIconSelection) {
+        lastIconSelection = iconsOnly;
+        const auto label = lastIconSelection ? L"아이콘 색" : L"외곽선 색";
+        SetWindowTextW(button(selectStroke), label);
+        ui::update_tooltip(button(selectStroke), label);
+        if (const auto outline = GetDlgItem(floatingPane, selectStroke)) {
+            SetWindowTextW(outline, label);
+            ui::update_tooltip(outline, label);
+        }
+    }
+    ui::set_tool_button_enabled(button(selectStroke), kind.has_value() && !locked);
+    ui::set_tool_button_enabled(button(strokeWidth), kind.has_value() && !locked);
+    ui::set_tool_button_enabled(button(rotateMenu), kind.has_value() && !locked);
+    const auto selectedGroup = selected >= 0 ? doc.shapes[selected].component.get() : nullptr;
+    ui::set_tool_button_enabled(button(groupObjects), !locked && !additional.empty() &&
+        (!selectedGroup || std::ranges::any_of(additional, [&](int i) { return doc.shapes[i].component.get() != selectedGroup; })));
+    ui::set_tool_button_enabled(button(ungroupComponent), !locked && (selectedGroup ||
+        std::ranges::any_of(additional, [&](int i) { return bool(doc.shapes[i].component); })));
+    ui::set_tool_button_enabled(button(mergeSelection), !locked && !additional.empty() &&
                                design::can_merge(doc.shapes[selected]) && std::ranges::all_of(additional, [&](int index) {
                                    return design::can_merge(doc.shapes[index]);
                                }));
-    ui::set_tool_button_enabled(button(zoomOutButton), zoom > minZoom);
-    ui::set_tool_button_enabled(button(zoomInButton), zoom < maxZoom);
-    SetWindowTextW(button(zoomResetButton), (std::to_wstring(std::lround(zoom * 100)) + L"%").c_str());
+    if (floatingPane) {
+        for (std::size_t i = 0; i < std::size(floatingTools); ++i) {
+            const auto action = floatingTools[i].command;
+            const bool enabled = action == toggleObjectLock ? selected >= 0 : action == dismissFloating ||
+                (!locked && (action == duplicateSelection ? doc.shapes.size() < design::maxShapes
+                 : action == erase || IsWindowEnabled(button(action))));
+            ui::set_tool_button_enabled(floatingButtons[i], enabled);
+            if (action == toggleObjectLock) {
+                const auto control = floatingButtons[i];
+                const auto label = locked ? L"객체 잠금 풀기" : L"객체 잠그기";
+                wchar_t current[32]{};
+                GetWindowTextW(control, current, ARRAYSIZE(current));
+                if (std::wstring_view(current) != label) {
+                    SetWindowTextW(control, label);
+                    ui::update_tooltip(control, label);
+                }
+                ui::set_tool_button_active(control, locked);
+            }
+        }
+        layout_floating();
+    }
+    update_zoom_controls();
     if (notice) {
         SetWindowTextW(status, notice);
     } else {
@@ -429,87 +1784,490 @@ void Window::update(const wchar_t* notice) {
             line += L"   ·   가로선 " + std::to_wstring(doc.guides->horizontalGap);
             line += L"   /   세로선 " + std::to_wstring(doc.guides->verticalGap);
         }
-        if (!additional.empty()) line += L"   ·   " + std::to_wstring(additional.size() + 1) + L"개 선택";
-        else if (kind) line += L"   ·   Ctrl+클릭: 다중 선택   /   Ctrl+드래그: 복제";
+        if (!additional.empty()) {
+            const auto group = doc.shapes[selected].component;
+            if (group && std::ranges::all_of(additional, [&](int index) { return doc.shapes[index].component == group; })) {
+                line += L"   ·   ";
+                line += design::component_info(*group).title;
+            }
+            line += L"   ·   " + std::to_wstring(additional.size() + 1) + L"개 선택";
+        }
+        else if (kind) {
+            line += L"   ·   ";
+            line += design::layer_title(doc.shapes[selected]);
+            line += locked ? L"   ·   잠김" : L"   ·   F2 편집";
+        }
         SetWindowTextW(status, line.c_str());
     }
-    InvalidateRect(canvas, nullptr, FALSE);
+    if (sceneChanged) invalidate_canvas();
+    else InvalidateRect(canvas, nullptr, FALSE);
+}
+
+void Window::update_zoom_controls() {
+    ui::set_tool_button_enabled(button(zoomOutButton), zoom > minZoom);
+    ui::set_tool_button_enabled(button(zoomInButton), zoom < maxZoom);
+    SetWindowTextW(button(zoomResetButton), zoom < .01 ? L"<1%" : (std::to_wstring(std::lround(zoom * 100)) + L"%").c_str());
 }
 
 void Window::remember(Edit before, int selectionBefore, std::span<const int> additionalBefore) {
-    constexpr std::size_t historyLimit = 128;
-    history.push_back({std::move(before), selectionBefore,
-                       {additionalBefore.begin(), additionalBefore.end()}, revision});
-    if (history.size() > historyLimit) history.pop_front();
-    revision = ++nextRevision;
+    heldGeometryEdit.reset();
+    history.remember(std::move(before), selectionBefore, additionalBefore);
 }
 
-void Window::undo_edit() {
-    if (history.empty()) return;
-    auto entry = std::move(history.back());
-    history.pop_back();
-    if (const auto* step = std::get_if<ShapeUndo>(&entry.before)) {
-        auto where = doc.shapes.begin() + step->index;
-        switch (step->action) {
-        case ShapeAction::inserted: doc.shapes.erase(where); break;
-        case ShapeAction::removed: doc.shapes.insert(where, step->shape); break;
-        case ShapeAction::edited: *where = step->shape; break;
-        }
-    } else if (const auto* guides = std::get_if<std::optional<design::Guides>>(&entry.before)) {
-        doc.guides = *guides;
-    } else if (auto* batch = std::get_if<BatchUndo>(&entry.before)) {
-        if (batch->merged >= 0) doc.shapes.erase(doc.shapes.begin() + batch->merged);
-        for (auto& [index, shape] : batch->removed)
-            doc.shapes.insert(doc.shapes.begin() + index, std::move(shape));
-    } else {
-        doc.coordinates = std::get<CoordinateMode>(entry.before);
-    }
-    revision = entry.revision;
-    selected = entry.selection;
-    additional = std::move(entry.additional);
+void Window::step_history(bool redoEdit) {
+    if (!history.step(doc, redoEdit, selected, additional)) return;
     hovered = -1;
     update();
 }
 
+void Window::choose_history() {
+    if (!history.can_undo() && !history.can_redo()) return;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (history.can_undo() ? 0 : MF_GRAYED), undo, L"실행 취소\tCtrl+Z");
+    AppendMenuW(menu, MF_STRING | (history.can_redo() ? 0 : MF_GRAYED), redo, L"다시 실행\tCtrl+Y");
+    RECT anchor{};
+    GetWindowRect(button(showHistory), &anchor);
+    const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
+        anchor.right, anchor.bottom, hwnd, {{redo, Icon::redo}}, button(showHistory));
+    DestroyMenu(menu);
+    if (action) command(static_cast<Command>(action));
+}
+
 void Window::reset_view() {
+    heldGeometryEdit.reset();
+    suspendedFloatingOption.reset();
+    connectorTool = false;
+    magnetPreview = -1;
+    floatingDismissed = false;
     selected = -1;
     additional.clear();
     hovered = -1;
     offset = {};
     zoom = 1.0;
     history.clear();
-    revision = savedRevision = nextRevision = 0;
     horizontalGap = doc.guides ? doc.guides->horizontalGap : 24;
     verticalGap = doc.guides ? doc.guides->verticalGap : 32;
     update();
 }
 
-void Window::insert(Kind kind) {
-    if (doc.shapes.size() >= design::maxShapes) return;
+Point Window::insertion_point() const {
     RECT r{};
     GetClientRect(canvas, &r);
     const double width = r.right / view_scale(), height = r.bottom / view_scale();
     const double stagger = static_cast<double>(doc.shapes.size() % 6) * 19;
-    const Point p{std::max(20.0, width / 2 - 83 + stagger) - offset.x,
-                  std::max(20.0, height / 2 - 83 + stagger) - offset.y};
-    auto shape = design::make_shape(kind, p);
+    return {std::clamp(width / 2 - 83 + stagger - offset.x, -999700.0, 999700.0),
+            std::clamp(height / 2 - 83 + stagger - offset.y, -999700.0, 999700.0)};
+}
+
+void Window::insert(Kind kind) { append_shape(design::make_shape(kind, insertion_point())); }
+
+void Window::append_shape(Shape shape) {
+    if (doc.shapes.size() >= design::maxShapes) {
+        update(L"도형을 더 추가할 수 없습니다.");
+        return;
+    }
     if (!design::valid(shape)) return;
     remember(ShapeUndo{ShapeAction::inserted, static_cast<int>(doc.shapes.size()), {}}, selected, additional);
-    doc.shapes.push_back(shape);
+    doc.shapes.push_back(std::move(shape));
     selected = static_cast<int>(doc.shapes.size()) - 1;
     additional.clear();
     SetFocus(canvas);
     update();
 }
 
-void Window::resize_selection(Command action) {
-    if (selected < 0 || !additional.empty()) return;
-    auto& shape = doc.shapes[selected];
-    const auto before = shape;
-    if (design::resize(shape, action == taller || action == shorter, action == taller || action == wider ? 1 : -1)) {
-        remember(ShapeUndo{ShapeAction::edited, selected, before}, selected);
-        update();
+void Window::append_shapes(std::vector<Shape> shapes) {
+    if (shapes.empty()) return;
+    if (shapes.size() > design::maxShapes - doc.shapes.size()) {
+        update(L"추가할 도형이 문서의 도형 수 제한을 넘습니다.");
+        return;
     }
+    const auto first = static_cast<int>(doc.shapes.size());
+    std::vector<int> inserted(shapes.size());
+    std::iota(inserted.begin(), inserted.end(), first);
+    remember(BatchUndo{{}, std::move(inserted)}, selected, additional);
+    doc.shapes.insert(doc.shapes.end(), std::make_move_iterator(shapes.begin()), std::make_move_iterator(shapes.end()));
+    selected = static_cast<int>(doc.shapes.size()) - 1;
+    additional.clear();
+    for (int i = first; i < selected; ++i) additional.push_back(i);
+    SetFocus(canvas);
+    update();
+}
+
+void Window::choose_component() {
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto components = design::component_catalog();
+    const wchar_t* categories[]{L"스크롤바·탐색", L"입력·선택", L"상태·알림", L"FW3 앱 화면"};
+    for (UINT category = 0; category < std::size(categories); ++category) {
+        const auto submenu = CreatePopupMenu();
+        if (!submenu) continue;
+        for (UINT i = 0; i < components.size(); ++i) {
+            if (components[i].category == static_cast<design::ComponentCategory>(category))
+                AppendMenuW(submenu, MF_STRING, insertComponent + i, components[i].title);
+        }
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu), categories[category]))
+            DestroyMenu(submenu);
+    }
+    RECT anchor{};
+    GetWindowRect(button(componentMenu), &anchor);
+    const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
+        anchor.left, anchor.bottom, hwnd, {}, button(componentMenu));
+    DestroyMenu(menu);
+    if (action) command(static_cast<Command>(action));
+}
+
+void Window::insert_component(design::Component component) {
+    auto shapes = design::make_component(component, {});
+    if (shapes.empty()) return;
+    RECT area{};
+    GetClientRect(canvas, &area);
+    const auto frame = design::bounds(shapes.front());
+    const Point origin{area.right / (2 * view_scale()) - offset.x - (frame.right - frame.left) / 2,
+                       area.bottom / (2 * view_scale()) - offset.y - (frame.bottom - frame.top) / 2};
+    for (auto& shape : shapes) design::move(shape, origin);
+    if (!std::ranges::all_of(shapes, design::valid)) {
+        update(L"이 위치에 컴포넌트를 삽입할 수 없습니다.");
+        return;
+    }
+    append_shapes(std::move(shapes));
+}
+
+void Window::ungroup_components() {
+    std::vector<std::shared_ptr<const design::Component>> groups;
+    for (const int index : selection_indices()) {
+        const auto& group = doc.shapes[index].component;
+        if (group && std::ranges::find(groups, group) == groups.end()) groups.push_back(group);
+    }
+    if (groups.empty()) return;
+    if (std::ranges::any_of(doc.shapes, [&](const Shape& shape) {
+        return shape.locked && std::ranges::find(groups, shape.component) != groups.end();
+    })) return;
+    BatchUndo before;
+    for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
+        if (std::ranges::find(groups, doc.shapes[i].component) == groups.end()) continue;
+        before.insert.emplace_back(i, doc.shapes[i]);
+        before.erase.push_back(i);
+        doc.shapes[i].component.reset();
+    }
+    remember(std::move(before), selected, additional);
+    update(L"선택한 객체 묶음을 해제했습니다.");
+}
+
+void Window::group_objects() {
+    const auto members = design::group_members(doc, selection_indices());
+    if (members.empty() || std::ranges::any_of(members, [&](int i) { return doc.shapes[i].locked; })) return;
+    const auto group = std::make_shared<const design::Component>(design::Component::custom);
+    std::vector<Shape> shapes;
+    shapes.reserve(members.size());
+    for (const int i : members) {
+        auto& shape = shapes.emplace_back(doc.shapes[i]);
+        shape.component = group;
+    }
+    replace_selection(members, std::move(shapes));
+    additional = members;
+    std::erase(additional, selected);
+    update(L"선택한 객체를 묶었습니다.");
+}
+
+void Window::choose_object() {
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    for (UINT i = 0; i < std::size(objectNames); ++i)
+        AppendMenuW(menu, MF_STRING, insertButton + i, objectNames[i]);
+    const std::initializer_list<ui::MenuIcon> icons{{insertButton, Icon::shapeSquare}, {insertField, Icon::edit},
+        {insertCard, Icon::dockPanel}, {insertBadge, Icon::shapeCircle}, {insertHeading, Icon::textTool},
+        {insertDivider, Icon::shapeLine}};
+    RECT r{};
+    GetWindowRect(button(objects), &r);
+    const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
+                                             r.left, r.bottom, hwnd, icons, button(objects));
+    DestroyMenu(menu);
+    if (action) command(static_cast<Command>(action));
+}
+
+void Window::choose_handoff() {
+    if (doc.shapes.empty() && !doc.artboard) return;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, copyPrompt, L"LLM 프롬프트 복사\tCtrl+Shift+L");
+    AppendMenuW(menu, MF_STRING, savePreview, L"미리보기 PNG 저장");
+    RECT anchor{};
+    GetWindowRect(button(handoffMenu), &anchor);
+    const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
+        anchor.left, anchor.bottom, hwnd, {{copyPrompt, Icon::clipboard}, {savePreview, Icon::picture}}, button(handoffMenu));
+    DestroyMenu(menu);
+    if (action) command(static_cast<Command>(action));
+}
+
+void Window::choose_artboard() {
+    ArtboardOptions options{ui::DialogAppearance(theme, IDC_ERROR), doc.artboard};
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_ARTBOARD), hwnd, artboard_proc,
+                        reinterpret_cast<LPARAM>(&options)) != IDOK || options.board == doc.artboard) return;
+    remember(doc.artboard, selected, additional);
+    doc.artboard = options.board;
+    if (doc.artboard) fit_view(true);
+    else update();
+}
+
+void Window::choose_arrangement() {
+    if (selected < 0) return;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr const wchar_t* labels[]{L"왼쪽", L"가로 가운데", L"오른쪽", L"위쪽", L"세로 가운데", L"아래쪽"};
+    const auto add_alignment = [&](UINT first, const wchar_t* label, bool enabled) {
+        const auto submenu = CreatePopupMenu();
+        if (!submenu) return;
+        for (UINT i = 0; i < std::size(labels); ++i) AppendMenuW(submenu, MF_STRING, first + i, labels[i]);
+        if (!AppendMenuW(menu, MF_POPUP | (enabled ? 0 : MF_GRAYED), reinterpret_cast<UINT_PTR>(submenu), label))
+            DestroyMenu(submenu);
+    };
+    const auto indices = selection_indices();
+    const auto units = design::arrangement_unit_count(doc, indices);
+    add_alignment(alignLeft, L"선택 영역에 정렬", units >= 2);
+    add_alignment(boardLeft, L"아트보드에 정렬", design::arrangement_unit_count(doc, indices, true) != 0);
+    const auto spacingFlags = MF_STRING | (units >= 3 ? 0 : MF_GRAYED);
+    AppendMenuW(menu, spacingFlags, distributeX, L"가로 간격 균등 배치");
+    AppendMenuW(menu, spacingFlags, distributeY, L"세로 간격 균등 배치");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const auto stackingFlags = MF_STRING | (additional.size() + 1 < doc.shapes.size() ? 0 : MF_GRAYED);
+    AppendMenuW(menu, stackingFlags, stackFront, L"맨 앞으로");
+    AppendMenuW(menu, stackingFlags, stackForward, L"한 단계 앞으로");
+    AppendMenuW(menu, stackingFlags, stackBackward, L"한 단계 뒤로");
+    AppendMenuW(menu, stackingFlags, stackBack, L"맨 뒤로");
+    RECT anchor{};
+    GetWindowRect(button(arrangeMenu), &anchor);
+    const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
+        anchor.left, anchor.bottom, hwnd, {{distributeX, Icon::dimensionWidth}, {distributeY, Icon::dimensionHeight},
+        {stackFront, Icon::up}, {stackForward, Icon::up}, {stackBackward, Icon::down}, {stackBack, Icon::down}},
+        button(arrangeMenu));
+    DestroyMenu(menu);
+    if (action) command(static_cast<Command>(action));
+}
+
+void Window::choose_layer() {
+    if (doc.shapes.empty()) return;
+    auto choice = design::pick_layers(instance, hwnd, theme, doc, selected, selection_indices());
+    if (!choice) {
+        resume_floating_option();
+        return;
+    }
+    selected = choice->primary;
+    additional = std::move(choice->additional);
+    if (selected >= 0 && doc.shapes[selected].locked) additional.clear();
+    else std::erase_if(additional, [&](int i) { return doc.shapes[i].locked; });
+    hovered = -1;
+    if (selected < 0) {
+        SetFocus(canvas);
+        update();
+        return;
+    }
+    const auto& shape = doc.shapes[selected];
+    const auto b = design::bounds(shape);
+    Point center{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
+    if (shape.connector) {
+        const auto route = design::route_connector(shape, design::ConnectorTargets(doc));
+        double longest = -1;
+        for (std::size_t i = 1; i < route.points.size(); ++i) {
+            const auto from = route.points[i - 1], to = route.points[i];
+            const auto length = std::abs(to.x - from.x) + std::abs(to.y - from.y);
+            if (length <= longest) continue;
+            longest = length;
+            center = {(from.x + to.x) / 2, (from.y + to.y) / 2};
+        }
+    }
+    const double scale = view_scale();
+    RECT area{};
+    GetClientRect(canvas, &area);
+    if ((center.x + offset.x) * scale < 0 || (center.x + offset.x) * scale >= area.right ||
+        (center.y + offset.y) * scale < 0 || (center.y + offset.y) * scale >= area.bottom)
+        offset = {area.right / (2 * scale) - center.x, area.bottom / (2 * scale) - center.y};
+    SetFocus(canvas);
+    update();
+    if (choice->edit) command(editObject);
+    else resume_floating_option();
+}
+
+void Window::arrange_selection(Command action) {
+    const bool onBoard = action >= boardLeft && action <= boardBottom;
+    const auto arrangement = static_cast<design::Arrangement>(action - (onBoard ? boardLeft : alignLeft));
+    const auto indices = selection_indices();
+    MoveUndo previous;
+    previous.points.reserve(indices.size());
+    for (const int index : indices) previous.points.emplace_back(index, doc.shapes[index].points);
+    switch (design::arrange_shapes(doc, indices, arrangement, onBoard)) {
+    case design::ArrangeResult::changed:
+        remember(std::move(previous), selected, additional);
+        hovered = -1;
+        update(onBoard ? L"선택 영역을 아트보드에 정렬했습니다." : L"선택 영역의 배치를 변경했습니다.");
+        break;
+    case design::ArrangeResult::unchanged: update(L"이미 같은 배치입니다."); break;
+    case design::ArrangeResult::invalidSelection: update(L"정렬할 도형이나 묶음 수와 아트보드 설정을 확인하세요."); break;
+    case design::ArrangeResult::tooCrowded: update(L"겹치지 않게 간격을 맞출 공간이 부족합니다."); break;
+    case design::ArrangeResult::outsideCanvas: update(L"정렬 후 위치가 캔버스 좌표 범위를 벗어납니다."); break;
+    }
+}
+
+void Window::stack_selection(Command action) {
+    const auto order = design::stack_order(doc, selection_indices(), static_cast<design::StackMove>(action - stackFront));
+    if (order.empty()) return;
+    auto inverse = design::inverse_stack_order(order);
+    const int nextSelection = inverse[selected];
+    auto nextAdditional = additional;
+    for (int& index : nextAdditional) index = inverse[index];
+    design::apply_stack_order(doc, order);
+    remember(StackUndo{std::move(inverse)}, selected, additional);
+    selected = nextSelection;
+    additional = std::move(nextAdditional);
+    hovered = -1;
+    update(L"선택한 객체의 앞뒤 순서를 변경했습니다.");
+}
+
+void Window::save_preview_file() {
+    if (doc.shapes.empty() && !doc.artboard) return;
+    ui::SaveSelection selection;
+    const ui::SaveDialogConfig config{previewFormats, nullptr, L"레이아웃 미리보기 저장"};
+    const auto name = docPath.empty() ? std::wstring(L"디자인 미리보기") : docPath.stem().wstring() + L" 미리보기";
+    const auto result = ui::choose_save_file(hwnd, config, docPath.parent_path(), name.c_str(), selection);
+    if (result == S_FALSE) return;
+    const design::PreviewOptions options{theme, selection.value(previewScale, 2),
+                                        selection.value(previewBackground) == 1};
+    if (FAILED(result) || FAILED(design::save_preview(selection, doc, canvasResources, options))) {
+        ui::show_save_error(hwnd, L"레이아웃 미리보기를 저장할 수 없습니다.");
+        return;
+    }
+    update(L"레이아웃 미리보기 PNG를 저장했습니다.");
+}
+
+void Window::annotate(bool intent) {
+    if (!intent && (selected < 0 || !additional.empty())) return;
+    auto* shape = intent ? nullptr : &doc.shapes[selected];
+    Annotation annotation{ui::DialogAppearance(theme, intent ? 0 : IDC_ERROR), intent ? doc.intent : shape->label,
+                          intent ? std::wstring{} : shape->text, intent,
+                          shape && !design::has_fill(shape->kind),
+                          shape ? std::optional{*shape} : std::nullopt};
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(intent ? IDD_INTENT : IDD_LABEL), hwnd, annotation_proc,
+                        reinterpret_cast<LPARAM>(&annotation)) != IDOK) return;
+    if (intent) {
+        if (annotation.value == doc.intent) return;
+        remember(std::move(doc.intent), selected, additional);
+        doc.intent = std::move(annotation.value);
+    } else {
+        annotation.shape->label = std::move(annotation.value);
+        annotation.shape->text = std::move(annotation.text);
+        apply_object(std::move(*annotation.shape));
+        return;
+    }
+    update();
+}
+
+void Window::apply_object(Shape shape) {
+    auto& current = doc.shapes[selected];
+    if (same_options(current, shape)) return;
+    remember(ShapeUndo{ShapeAction::edited, selected, std::exchange(current, std::move(shape))}, selected);
+    if (current.connector && current.connector->bends >= 0) {
+        const auto route = design::route_connector(current, design::ConnectorTargets(doc));
+        if (static_cast<int>(route.points.size()) - 2 != current.connector->bends) {
+            update(L"두 끝점의 정렬을 유지하는 경로를 표시했습니다. 끝점 위치를 바꾸면 지정한 꺾임을 적용합니다.");
+            return;
+        }
+    }
+    update();
+}
+
+void Window::replace_selection(std::span<const int> indices, std::vector<Shape> shapes) {
+    BatchUndo before;
+    before.erase.assign(indices.begin(), indices.end());
+    before.insert.reserve(indices.size());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        auto& shape = doc.shapes[indices[i]];
+        before.insert.emplace_back(indices[i], std::exchange(shape, std::move(shapes[i])));
+    }
+    remember(std::move(before), selected, additional);
+}
+
+bool Window::transform_selection(Command action, bool extend) {
+    if (selected < 0) return false;
+    const auto indices = selection_indices();
+    const auto b = design::selection_bounds(doc, indices);
+    const Point center{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
+    const bool vertical = action == taller || action == shorter;
+    const double factor = action == taller || action == wider ? 1.1 : .9;
+    if (vertical ? b.top == b.bottom : b.left == b.right) return false;
+    std::vector<Shape> shapes;
+    shapes.reserve(indices.size());
+    for (const int i : indices) {
+        auto& next = shapes.emplace_back(doc.shapes[i]);
+        if (!design::scale_about(next, vertical, vertical ? center.y : center.x, factor)) {
+            update(L"선택 영역이 편집 가능한 크기 또는 좌표 범위를 벗어납니다.");
+            return false;
+        }
+    }
+    if (extend && history.extend_last()) {
+        for (std::size_t i = 0; i < indices.size(); ++i)
+            doc.shapes[indices[i]] = std::move(shapes[i]);
+    } else replace_selection(indices, std::move(shapes));
+    update();
+    return true;
+}
+
+void Window::orient_selection(Command action) {
+    if (selected < 0) return;
+    const auto indices = selection_indices();
+    const auto b = design::selection_bounds(doc, indices);
+    const auto center = rotationPivot.value_or(Point{(b.left + b.right) / 2, (b.top + b.bottom) / 2});
+    const bool flip = action == flipHorizontal || action == flipVertical;
+    const int degrees = action == rotateFineLeft ? -15 : action == rotateFineRight ? 15 :
+                        action == rotateLeft ? -90 : action == rotateRight ? 90 : 180;
+    std::vector<Shape> shapes;
+    shapes.reserve(indices.size());
+    for (const int i : indices) {
+        auto& shape = shapes.emplace_back(doc.shapes[i]);
+        const bool valid = flip ? design::flip_about(shape, center, action == flipHorizontal)
+                                : design::rotate_about(shape, center, degrees);
+        if (!valid) {
+            update(L"변환한 개체가 편집 가능한 좌표 범위를 벗어납니다.");
+            return;
+        }
+    }
+    replace_selection(indices, std::move(shapes));
+    update();
+}
+
+void Window::choose_rotation(HWND source) {
+    if (selected < 0) return;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, rotateRight, L"오른쪽으로 90°");
+    AppendMenuW(menu, MF_STRING, rotateLeft, L"왼쪽으로 90°");
+    AppendMenuW(menu, MF_STRING, rotateHalf, L"180° 회전");
+    AppendMenuW(menu, MF_STRING, freeRotate, L"자유 회전");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, flipHorizontal, L"좌우 반전");
+    AppendMenuW(menu, MF_STRING, flipVertical, L"상하 반전");
+    RECT anchor{};
+    if (!source) source = button(rotateMenu);
+    GetWindowRect(source, &anchor);
+    const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
+        anchor.left, anchor.bottom, hwnd, {{rotateRight, Icon::rotateRight}, {rotateLeft, Icon::rotateLeft},
+        {freeRotate, Icon::rotateRight}, {flipHorizontal, Icon::flipHorizontal}, {flipVertical, Icon::flipVertical}},
+        source);
+    DestroyMenu(menu);
+    if (action) command(static_cast<Command>(action));
+}
+
+void Window::choose_stroke_width() {
+    if (selected < 0) return;
+    const auto indices = selection_indices();
+    const auto width = doc.shapes[selected].strokeWidth;
+    const bool same = std::ranges::all_of(indices, [&](int i) { return doc.shapes[i].strokeWidth == width; });
+    StrokeWidthOptions input{ui::DialogAppearance(theme, IDC_ERROR),
+                            same ? std::optional<int>{width.value_or(2)} : std::nullopt};
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_STROKE_WIDTH), hwnd, stroke_width_proc,
+                        reinterpret_cast<LPARAM>(&input)) != IDOK) return;
+    design::StylePatch patch;
+    patch.strokeWidth.emplace(input.width);
+    apply_style(indices, patch);
 }
 
 void Window::convert(Command action) {
@@ -519,10 +2277,7 @@ void Window::convert(Command action) {
     const auto width = std::max(2.0, b.right - b.left), height = std::max(2.0, b.bottom - b.top);
     Shape result = s;
     if (action == resetShape) {
-        result = design::make_shape(s.kind, {b.left, b.top}, width);
-        result.radius = s.radius;
-        result.fillColor = s.fillColor;
-        result.strokeColor = s.strokeColor;
+        result.points = design::make_shape(s.kind, {b.left, b.top}, width).points;
     } else if (action == rightTriangle && s.kind == Kind::triangle) {
         result.points = {Point{b.left, b.top}, Point{b.left + width, b.top + height}, Point{b.left, b.top + height}};
     } else if (action == rectangle && s.kind == Kind::quadrilateral) {
@@ -539,7 +2294,7 @@ void Window::convert(Command action) {
 void Window::choose_transform() {
     if (selected < 0) return;
     const auto kind = doc.shapes[selected].kind;
-    if (kind == Kind::line || kind == Kind::compound) return;
+    if (kind == Kind::line || kind == Kind::compound || kind == Kind::icon) return;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     if (kind == Kind::triangle) AppendMenuW(menu, MF_STRING, rightTriangle, L"직삼각형으로");
@@ -567,6 +2322,8 @@ void Window::choose_settings() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (guideVisibility.horizontal ? MF_CHECKED : 0), toggleHorizontalGuides, L"가로 가이드 표시\tZ");
     AppendMenuW(menu, MF_STRING | (guideVisibility.vertical ? MF_CHECKED : 0), toggleVerticalGuides, L"세로 가이드 표시\tX");
+    const auto transparency = L"가이드 투명도 (" + std::to_wstring(guideVisibility.transparency) + L"%)…";
+    AppendMenuW(menu, MF_STRING, guideTransparency, transparency.c_str());
     if (const auto palette = CreatePopupMenu()) {
         for (std::size_t i = 0; i < std::size(multiSwatches); ++i)
             AppendMenuW(palette, MF_STRING, multiSwatches[i].command, multiNames[i]);
@@ -585,9 +2342,25 @@ void Window::choose_settings() {
     if (action) command(static_cast<Command>(action));
 }
 
+void Window::choose_guide_transparency() {
+    GuideTransparencyOptions options{ui::DialogAppearance(theme), guideVisibility.transparency};
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_GUIDE_TRANSPARENCY), hwnd, guide_transparency_proc,
+                        reinterpret_cast<LPARAM>(&options)) != IDOK) return;
+    guideVisibility.transparency = options.value;
+    if (!settingsFolder.empty())
+        WritePrivateProfileStringW(L"View", L"GuideTransparency", std::to_wstring(options.value).c_str(),
+                                   (settingsFolder / L"settings.ini").c_str());
+    update();
+}
+
 void Window::options(bool guide) {
     Shape* shape = selected < 0 ? nullptr : &doc.shapes[selected];
-    if (!guide && (!shape || !design::is_polygon(shape->kind))) return;
+    auto indices = guide ? std::vector<int>{} : selection_indices();
+    if (!guide) {
+        std::erase_if(indices, [&](int index) { return !design::has_rounding(doc.shapes[index].kind); });
+        if (indices.empty()) return;
+        if (!shape || !design::has_rounding(shape->kind)) shape = &doc.shapes[indices.front()];
+    }
     Options input{ui::DialogAppearance(theme, IDC_ERROR), guide, shape && shape->kind == Kind::quadrilateral,
                   doc.guides.has_value(), guide ? horizontalGap : shape->radius, verticalGap};
     const auto result = DialogBoxParamW(instance, MAKEINTRESOURCEW(guide ? IDD_GUIDES : IDD_ROUND), hwnd,
@@ -604,9 +2377,8 @@ void Window::options(bool guide) {
             horizontalGap = input.first;
             verticalGap = input.second;
         } else {
-            if (shape->radius == input.first) return;
-            remember(ShapeUndo{ShapeAction::edited, selected, *shape}, selected);
-            shape->radius = input.first;
+            apply_style(indices, {.radius = input.first});
+            return;
         }
     } else {
         return;
@@ -617,18 +2389,56 @@ void Window::options(bool guide) {
 
 void Window::choose_color(bool fill) {
     if (selected < 0) return;
-    auto& shape = doc.shapes[selected];
-    if (fill && shape.kind == Kind::line) return;
-    auto& current = fill ? shape.fillColor : shape.strokeColor;
-    const auto ink = appearance.colors().text;
-    const auto fallback = 0xff000000u | (static_cast<unsigned>(GetRValue(ink)) << 16) |
-        (static_cast<unsigned>(GetGValue(ink)) << 8) | GetBValue(ink);
-    ColorOptions options{ui::DialogAppearance(theme), {}, fill ? L"채우기 색" : L"외곽선 색",
-                         current.value_or(fallback), {}};
+    auto indices = selection_indices();
+    if (fill) std::erase_if(indices, [&](int index) {
+        const auto kind = doc.shapes[index].kind;
+        return !design::has_fill(kind);
+    });
+    if (indices.empty()) return;
+    ColorOptions options{ui::DialogAppearance(theme), {},
+                         lastIconSelection ? L"아이콘 색" : fill ? L"채우기 색" : L"외곽선 색",
+                         selection_color(indices, fill), {}};
     if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_COLOR), hwnd, color_proc,
-                        reinterpret_cast<LPARAM>(&options)) != IDOK || options.result == current) return;
-    remember(ShapeUndo{ShapeAction::edited, selected, shape}, selected);
-    current = options.result;
+                        reinterpret_cast<LPARAM>(&options)) != IDOK) return;
+    design::StylePatch patch;
+    (fill ? patch.fill : patch.stroke).emplace(options.result);
+    apply_style(indices, patch);
+}
+
+std::uint32_t Window::selection_color(std::span<const int> indices, bool fill) const {
+    const auto accepts = [&](int index) {
+        const auto kind = doc.shapes[index].kind;
+        return !fill || design::has_fill(kind);
+    };
+    const auto eligible = std::ranges::find_if(indices, accepts);
+    const int index = accepts(selected) || eligible == indices.end() ? selected : *eligible;
+    const auto& shape = doc.shapes[index];
+    const auto& current = fill ? shape.fillColor : shape.strokeColor;
+    if (current) return *current;
+    const auto ink = shape.kind == Kind::icon ? design::default_icon_color(doc, index, appearance) :
+                                               appearance.colors().text;
+    return opaque_argb(ink);
+}
+
+const Shape& Window::primary_neon_shape(std::span<const int> indices) const {
+    const auto& shape = doc.shapes[selected];
+    if (design::supports_neon(shape.kind)) return shape;
+    const auto found = std::ranges::find_if(indices, [&](int i) { return design::supports_neon(doc.shapes[i].kind); });
+    return doc.shapes[*found];
+}
+
+void Window::apply_style(std::span<const int> indices, const design::StylePatch& patch) {
+    BatchUndo before;
+    for (const int index : indices) {
+        auto& shape = doc.shapes[index];
+        auto updated = shape;
+        if (!design::apply_style(updated, patch)) continue;
+        before.insert.emplace_back(index, std::move(shape));
+        before.erase.push_back(index);
+        shape = std::move(updated);
+    }
+    if (before.erase.empty()) return;
+    remember(std::move(before), selected, additional);
     update();
 }
 
@@ -636,13 +2446,24 @@ bool Window::copy_selection() {
     if (selected < 0) return false;
     Document fragment;
     fragment.coordinates = doc.coordinates;
-    if (!additional.empty()) {
-        update(L"복사하거나 잘라낼 도형 하나를 선택하세요.");
+    const auto indices = design::expand_groups(doc, selection_indices());
+    fragment.shapes.reserve(indices.size());
+    std::optional<design::ConnectorTargets> targets;
+    for (const int index : indices) {
+        auto& copy = fragment.shapes.emplace_back(doc.shapes[index]);
+        if (copy.connector) {
+            if (!targets) targets.emplace(doc);
+            const auto ends = design::connector_endpoints(copy, *targets);
+            std::copy(ends.begin(), ends.end(), copy.points.begin());
+        }
+    }
+    const auto json = design::json(fragment);
+    if (json.size() > design::maxFileBytes) {
+        update(L"선택한 도형의 JSON이 너무 큽니다.");
         return false;
     }
-    fragment.shapes.push_back(doc.shapes[selected]);
-    const bool copied = ui::copy_text(hwnd, winrt::to_hstring(design::json(fragment)));
-    if (!copied) update(L"클립보드를 사용할 수 없습니다.");
+    const bool copied = ui::copy_text(hwnd, winrt::to_hstring(json));
+    update(copied ? L"선택한 도형을 복사했습니다." : L"클립보드를 사용할 수 없습니다.");
     return copied;
 }
 
@@ -654,7 +2475,7 @@ void Window::paste_selection() {
     }
     std::wstring clipboard;
     const auto data = GetClipboardData(CF_UNICODETEXT);
-    if (data && GlobalSize(data) <= 4 * 1024 * 1024 * sizeof(wchar_t)) {
+    if (data && GlobalSize(data) <= (design::maxFileBytes + 1) * sizeof(wchar_t)) {
         const auto text = static_cast<const wchar_t*>(GlobalLock(data));
         if (text) {
             const auto end = text + GlobalSize(data) / sizeof(wchar_t);
@@ -664,33 +2485,55 @@ void Window::paste_selection() {
         }
     }
     CloseClipboard();
-    if (clipboard.empty()) return;
     Document fragment;
-    std::istringstream in(winrt::to_string(clipboard));
-    if (!design::read(in, fragment) || fragment.shapes.size() != 1) {
+    if (clipboard.empty() || !design::valid_annotation(clipboard, design::maxFileBytes)) {
         update(L"클립보드에 붙여넣을 FW3 Design 도형이 없습니다.");
         return;
     }
-    auto shape = fragment.shapes.front();
-    design::move(shape, {16, 16});
-    if (!design::valid(shape)) shape = fragment.shapes.front();
-    remember(ShapeUndo{ShapeAction::inserted, static_cast<int>(doc.shapes.size()), {}}, selected, additional);
-    doc.shapes.push_back(shape);
-    selected = static_cast<int>(doc.shapes.size()) - 1;
-    additional.clear();
-    SetFocus(canvas);
-    update();
+    std::istringstream in(winrt::to_string(clipboard));
+    if (!design::read(in, fragment) || fragment.shapes.empty()) {
+        update(L"클립보드에 붙여넣을 FW3 Design 도형이 없습니다.");
+        return;
+    }
+    if (fragment.shapes.size() > design::maxShapes - doc.shapes.size()) {
+        update(L"붙여넣을 도형이 문서의 도형 수 제한을 넘습니다.");
+        return;
+    }
+    if (!design::image_fill_fits(doc, {}, {}, fragment.shapes)) {
+        update(L"붙여넣을 이미지가 문서의 용량 제한을 넘습니다.");
+        return;
+    }
+    auto shifted = fragment.shapes;
+    for (auto& shape : shifted) design::move(shape, {16, 16});
+    if (std::ranges::all_of(shifted, design::valid)) fragment.shapes.swap(shifted);
+    append_shapes(std::move(fragment.shapes));
+}
+
+void Window::duplicate_selection() {
+    if (selected < 0) return;
+    const auto indices = design::expand_groups(doc, selection_indices());
+    if (std::ranges::any_of(indices, [&](int i) { return doc.shapes[i].locked; })) return;
+    if (indices.size() > design::maxShapes - doc.shapes.size()) {
+        update(L"복제할 도형이 문서의 도형 수 제한을 넘습니다.");
+        return;
+    }
+    auto copies = design::duplicate_shapes(doc, indices, {16, 16});
+    if (copies.empty()) copies = design::duplicate_shapes(doc, indices, {});
+    append_shapes(std::move(copies));
 }
 
 void Window::remove_selection() {
     if (selected < 0) return;
-    if (additional.empty()) {
+    const auto indices = design::expand_groups(doc, selection_indices());
+    if (std::ranges::any_of(indices, [&](int i) { return doc.shapes[i].locked; })) return;
+    design::sync_connector_positions(doc);
+    if (indices.size() == 1) {
         remember(ShapeUndo{ShapeAction::removed, selected, doc.shapes[selected]}, selected);
         doc.shapes.erase(doc.shapes.begin() + selected);
     } else {
-        const auto indices = selection_indices();
         BatchUndo previous;
-        for (const int index : indices) previous.removed.emplace_back(index, doc.shapes[index]);
+        previous.insert.reserve(indices.size());
+        for (const int index : indices) previous.insert.emplace_back(index, doc.shapes[index]);
         remember(std::move(previous), selected, additional);
         for (auto i = indices.rbegin(); i != indices.rend(); ++i) doc.shapes.erase(doc.shapes.begin() + *i);
     }
@@ -705,6 +2548,77 @@ std::vector<int> Window::selection_indices() const {
     if (selected >= 0) indices.push_back(selected);
     std::ranges::sort(indices);
     return indices;
+}
+
+void Window::select_shapes(Command action) {
+    if (doc.shapes.empty()) return;
+    floatingDismissed = false;
+    const int count = static_cast<int>(doc.shapes.size());
+    additional.clear();
+    if (action == selectAll) {
+        selected = -1;
+        for (int i = 0; i < count; ++i) {
+            if (doc.shapes[i].locked) continue;
+            if (selected >= 0) additional.push_back(selected);
+            selected = i;
+        }
+    } else {
+        const int step = action == selectNext ? -1 : 1;
+        int candidate = selected < 0 ? (step < 0 ? 0 : count - 1) : selected;
+        selected = -1;
+        for (int i = 0; i < count; ++i) {
+            candidate = (candidate + count + step) % count;
+            if (!doc.shapes[candidate].locked) { selected = candidate; break; }
+        }
+    }
+    SetFocus(canvas);
+    update();
+    resume_floating_option();
+}
+
+bool Window::selected_locked() const {
+    return selected >= 0 && (doc.shapes[selected].locked ||
+        std::ranges::any_of(additional, [&](int i) { return doc.shapes[i].locked; }));
+}
+
+void Window::toggle_selection_lock() {
+    if (selected < 0) return;
+    const bool lock = !selected_locked();
+    const auto indices = design::expand_groups(doc, selection_indices());
+    std::vector<Shape> shapes;
+    shapes.reserve(indices.size());
+    for (const int index : indices) shapes.emplace_back(doc.shapes[index]).locked = lock;
+    replace_selection(indices, std::move(shapes));
+    if (lock) {
+        selected = -1;
+        additional.clear();
+    }
+    hovered = -1;
+    SetFocus(canvas);
+    update(lock ? L"객체를 잠갔습니다. 오른쪽 클릭으로 잠금을 풀 수 있습니다." : L"객체 잠금을 풀었습니다.");
+}
+
+bool Window::nudge(Command action, bool extend) {
+    if (selected < 0) return false;
+    constexpr Point directions[]{{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+    const auto delta = directions[(action - nudgeLeft) % 4];
+    const double step = action >= nudgeLeftFast ? 10 : 1;
+    const auto indices = selection_indices();
+    const Point displacement{delta.x * step, delta.y * step};
+    for (const int index : indices) {
+        auto moved = doc.shapes[index];
+        design::move(moved, displacement);
+        if (!design::valid(moved)) return false;
+    }
+    if (!extend || !history.extend_last()) {
+        MoveUndo previous;
+        previous.points.reserve(indices.size());
+        for (const int index : indices) previous.points.emplace_back(index, doc.shapes[index].points);
+        remember(std::move(previous), selected, additional);
+    }
+    for (const int index : indices) design::move(doc.shapes[index], displacement);
+    update();
+    return true;
 }
 
 void Window::toggle_selection(int index) {
@@ -723,8 +2637,9 @@ void Window::merge_selected() {
     const auto indices = selection_indices();
     if (indices.size() < 2) return;
     BatchUndo previous;
-    for (const int index : indices) previous.removed.emplace_back(index, doc.shapes[index]);
-    previous.merged = indices.back() - static_cast<int>(indices.size()) + 1;
+    for (const int index : indices) previous.insert.emplace_back(index, doc.shapes[index]);
+    const int merged = indices.back() - static_cast<int>(indices.size()) + 1;
+    previous.erase.push_back(merged);
     switch (design::merge_shapes(doc, indices)) {
     case design::MergeResult::unsupported:
         update(L"삼각형, 사각형, 이미 합친 도형을 선택하세요.");
@@ -737,7 +2652,6 @@ void Window::merge_selected() {
         return;
     case design::MergeResult::success: break;
     }
-    const int merged = previous.merged;
     remember(std::move(previous), selected, additional);
     selected = merged;
     additional.clear();
@@ -747,30 +2661,57 @@ void Window::merge_selected() {
 }
 
 bool Window::confirm_changes() {
-    if (revision == savedRevision) return true;
+    if (!history.dirty()) return true;
     const auto answer = MessageBoxW(hwnd, L"현재 디자인의 변경 내용을 저장할까요?", L"FW3 Design",
                                     MB_YESNOCANCEL | MB_ICONQUESTION);
     return answer == IDNO || (answer == IDYES && save_file(false));
 }
 
-void Window::open_file(const fs::path& path) {
+void Window::open_file(const fs::path& source) {
+    std::error_code error;
+    const auto path = fs::absolute(source, error);
     Document loaded;
-    if (!design::load(path, loaded)) {
+    design::FileRevision revision;
+    if (error || !design::load(path, loaded, &revision)) {
         ui::show_save_error(hwnd, L"FW3 Design JSON 파일을 열 수 없습니다.");
         return;
     }
-    doc = std::move(loaded);
+    if (drag != Drag::none) end_drag(false);
+    close_floating_option();
+    const bool wasDirty = history.dirty();
+    if (!confirm_changes()) {
+        update();
+        return;
+    }
+    // Saving while opening the same file has already updated both the document and disk.
+    if (!(wasDirty && !history.dirty() && fs::equivalent(path, docPath, error))) {
+        doc = std::move(loaded);
+        docRevision = revision;
+    }
     docPath = path;
     reset_view();
+    fit_view(true);
+}
+
+void Window::drop_file(HDROP drop) {
+    const auto count = DragQueryFileW(drop, UINT_MAX, nullptr, 0);
+    std::wstring path;
+    if (count == 1) {
+        const auto length = DragQueryFileW(drop, 0, nullptr, 0);
+        path.resize(length + 1);
+        path.resize(DragQueryFileW(drop, 0, path.data(), length + 1));
+    }
+    DragFinish(drop);
+    if (!path.empty()) open_file(path);
+    else if (count > 1) SetWindowTextW(status, L"디자인 파일을 한 번에 하나씩 놓아 주세요.");
 }
 
 void Window::choose_file() {
-    if (!confirm_changes()) return;
     winrt::com_ptr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(dialog.put())))) return;
     dialog->SetFileTypes(ARRAYSIZE(files), files);
-    dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
+    dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR);
     if (FAILED(dialog->Show(hwnd))) return;
     winrt::com_ptr<IShellItem> item;
     if (FAILED(dialog->GetResult(item.put()))) return;
@@ -782,13 +2723,68 @@ void Window::choose_file() {
     }
 }
 
-bool Window::save_file(bool as) {
+std::shared_ptr<const design::ShapeImage> Window::pick_shape_image() {
+    winrt::com_ptr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.put())))) return {};
+    dialog->SetTitle(L"도형에 넣을 이미지 선택");
+    dialog->SetFileTypes(ARRAYSIZE(imageFiles), imageFiles);
+    dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+    if (FAILED(dialog->Show(hwnd))) return {};
+    winrt::com_ptr<IShellItem> item;
+    PWSTR path{};
+    if (FAILED(dialog->GetResult(item.put())) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
+    const fs::path source(path);
+    CoTaskMemFree(path);
+    auto image = design::load_shape_image(source);
+    if (!image) {
+        constexpr auto message = L"24 MiB 이하의 PNG, JPEG, BMP, GIF 또는 TIFF 이미지를 선택하세요.";
+        if (floatingBody) SetDlgItemTextW(floatingBody, IDC_ERROR, message);
+        else update(message);
+    }
+    return image;
+}
+
+void Window::choose_image_fill() {
+    if (!floating_option_available(imageFillMenu)) return;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto indices = selection_indices();
+    const bool hasImage = std::ranges::any_of(indices, [&](int i) { return bool(doc.shapes[i].image); });
+    AppendMenuW(menu, MF_STRING, insertShapeImage, L"이미지 넣기 또는 바꾸기");
+    AppendMenuW(menu, MF_STRING | (hasImage ? 0 : MF_GRAYED), clearShapeImage, L"이미지 제거");
+    const auto control = button(imageFillMenu);
+    RECT anchor{};
+    GetWindowRect(control, &anchor);
+    const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN, anchor.left, anchor.bottom,
+        hwnd, {{insertShapeImage, Icon::imageInsert}, {clearShapeImage, Icon::remove}}, control);
+    DestroyMenu(menu);
+    if (choice) change_image_fill(choice == clearShapeImage);
+}
+
+void Window::change_image_fill(bool clear) {
+    auto indices = selection_indices();
+    std::erase_if(indices, [&](int i) { return !design::has_fill(doc.shapes[i].kind); });
+    if (indices.empty()) return;
+    auto image = clear ? nullptr : pick_shape_image();
+    if (!clear && !image) return;
+    if (!design::image_fill_fits(doc, indices, image)) {
+        update(L"문서에 더 넣을 이미지 공간이 부족합니다.");
+        return;
+    }
+    design::StylePatch patch;
+    patch.image.emplace(std::move(image));
+    apply_style(indices, patch);
+}
+
+bool Window::save_file(bool as, bool saveCopy) {
     auto path = docPath;
+    design::SaveOptions options;
     if (as || path.empty()) {
         ui::SaveSelection selection;
         const ui::SaveDialogConfig config{saveFormats, nullptr};
         const auto folder = path.empty() ? fs::path{} : path.parent_path();
-        const auto filename = path.empty() ? std::wstring(L"디자인") : path.stem().wstring();
+        auto filename = path.empty() ? std::wstring(L"디자인") : path.stem().wstring();
+        if (saveCopy) filename += L" - 복사본";
         const auto result = ui::choose_save_file(hwnd, config, folder, filename.c_str(), selection);
         if (result == S_FALSE) return false;
         if (FAILED(result)) {
@@ -796,18 +2792,61 @@ bool Window::save_file(bool as) {
             return false;
         }
         path = selection.path;
-    }
-    if (!design::save(path, doc)) {
+        options.replace = selection.replace;
+    } else options.expected = docRevision;
+    design::FileRevision revision;
+    switch (design::save_with_options(path, doc, options, &revision)) {
+    case design::SaveResult::saved: break;
+    case design::SaveResult::conflict:
+        if (MessageBoxW(hwnd, L"파일이 다른 곳에서 변경되었거나 이동되었습니다. 현재 편집 내용을 다른 이름으로 저장할까요?",
+                        L"FW3 Design", MB_YESNO | MB_ICONWARNING) == IDYES)
+            return save_file(true, true);
+        return false;
+    case design::SaveResult::busy:
+        ui::show_save_error(hwnd, L"다른 창에서 이 파일을 저장 중입니다. 잠시 뒤 다시 저장하세요.");
+        return false;
+    case design::SaveResult::failed:
         ui::show_save_error(hwnd, L"디자인 파일을 저장할 수 없습니다.");
         return false;
     }
     docPath = std::move(path);
-    savedRevision = revision;
+    docRevision = revision;
+    history.mark_saved();
     update(L"JSON 파일을 저장했습니다.");
     return true;
 }
 
-void Window::command(Command action) {
+void Window::command(Command action, HWND source, KeyPress key) {
+    if (windowedPlacement && action != fullscreenView) return;
+    if (selected_locked() &&
+        (uses_floating_options(action) || (action >= alignLeft && action <= boardBottom) ||
+         (action >= nudgeLeft && action <= nudgeDownFast) || (action >= taller && action <= wider) ||
+         (action >= rotateFineLeft && action <= flipVertical) || (action >= rotateRight && action <= rotateLeft) ||
+         (action >= stackFront && action <= stackBack) || action == erase || action == duplicateSelection ||
+         action == cutShape || action == transform || action == rightTriangle || action == rectangle ||
+         action == resetShape || action == mergeSelection || action == setGuides || action == arrangeMenu ||
+         action == freeRotate || action == rotateMenu || action == groupObjects || action == ungroupComponent ||
+         action == imageFillMenu || action == insertShapeImage || action == clearShapeImage)) return;
+    const bool extend = key == KeyPress::repeat && heldGeometryEdit == action && drag == Drag::none && !floatingOption;
+    heldGeometryEdit.reset();
+    if (drag != Drag::none) end_drag(false);
+    if (floatingPane && uses_floating_options(action)) {
+        if (floating_option_available(action)) {
+            floatingDismissed = false;
+            toggle_floating_option(action);
+        }
+        return;
+    }
+    if (action == selectAll || action == selectNext || action == selectPrevious || action == layerList) {
+        suspend_floating_option();
+        layout_floating();
+    } else {
+        suspendedFloatingOption.reset();
+    }
+    if (floatingOption) {
+        close_floating_option();
+        layout_floating();
+    }
     if (action == toggleHorizontalGuides || action == toggleVerticalGuides) {
         const bool horizontal = action == toggleHorizontalGuides;
         auto& visible = horizontal ? guideVisibility.horizontal : guideVisibility.vertical;
@@ -819,24 +2858,87 @@ void Window::command(Command action) {
                           : (visible ? L"세로 가이드 표시" : L"세로 가이드 숨김"));
         return;
     }
-    if (drag != Drag::none) end_drag(false);
+    if (action >= insertComponent && static_cast<std::size_t>(action - insertComponent) < design::component_catalog().size()) {
+        insert_component(static_cast<design::Component>(action - insertComponent));
+        return;
+    }
     switch (action) {
     case open: choose_file(); break;
     case save: case saveAs: (void)save_file(action == saveAs); break;
     case insertLine: case insertTriangle: case insertSquare: case insertCircle:
+        connectorTool = false;
+        magnetPreview = -1;
         insert(static_cast<Kind>(action - insertLine)); break;
+    case insertConnector:
+        connectorTool = !connectorTool;
+        magnetPreview = -1;
+        SetFocus(canvas);
+        update(connectorTool ? L"화살표를 그리려면 캔버스에서 끄세요. 표시된 자석점에 끝을 놓으면 연결됩니다." : nullptr);
+        break;
+    case objects: choose_object(); break;
+    case componentMenu: choose_component(); break;
+    case ungroupComponent: ungroup_components(); break;
+    case groupObjects: group_objects(); break;
+    case fullscreenView: toggle_fullscreen(); break;
+    case handoffMenu: choose_handoff(); break;
+    case editArtboard: choose_artboard(); break;
+    case arrangeMenu: choose_arrangement(); break;
+    case layerList: choose_layer(); break;
+    case alignLeft: case alignCenter: case alignRight: case alignTop: case alignMiddle: case alignBottom:
+    case distributeX: case distributeY: case boardLeft: case boardCenter: case boardRight:
+    case boardTop: case boardMiddle: case boardBottom: arrange_selection(action); break;
+    case stackFront: case stackForward: case stackBackward: case stackBack: stack_selection(action); break;
+    case savePreview: save_preview_file(); break;
+    case insertIcon:
+        if (const auto icon = design::pick_icon(instance, hwnd, theme))
+            append_shape(design::make_icon(*icon, insertion_point()));
+        break;
+    case insertButton: case insertField: case insertCard: case insertBadge: case insertHeading: case insertDivider:
+        append_shape(design::make_ui_object(static_cast<design::UiObject>(action - insertButton), insertion_point())); break;
+    case editObject:
+        if (selected >= 0 && additional.empty() && doc.shapes[selected].connector) {
+            floatingDismissed = false;
+            toggle_floating_option(editObject);
+        } else annotate(false);
+        break;
+    case editIntent: annotate(true); break;
+    case fitView: fit_view(); break;
+    case selectAll: case selectNext: case selectPrevious: select_shapes(action); break;
+    case nudgeLeft: case nudgeRight: case nudgeUp: case nudgeDown:
+    case nudgeLeftFast: case nudgeRightFast: case nudgeUpFast: case nudgeDownFast:
+        if (nudge(action, extend) && key != KeyPress::none) heldGeometryEdit = action;
+        break;
     case transform: choose_transform(); break;
+    case rotateMenu: choose_rotation(source); break;
+    case freeRotate:
+        if (selected >= 0) {
+            floatingDismissed = false;
+            toggle_floating_option(rotateMenu);
+        }
+        break;
+    case rotateRight: case rotateHalf: case rotateLeft: case flipHorizontal: case flipVertical:
+        orient_selection(action);
+        break;
+    case strokeWidth: choose_stroke_width(); break;
     case rightTriangle: case rectangle: case resetShape: convert(action); break;
     case roundCorners: options(false); break;
     case setGuides: options(true); break;
     case mergeSelection: merge_selected(); break;
     case selectFill: case selectStroke: choose_color(action == selectFill); break;
-    case copyJson: {
-        const auto copied = ui::copy_text(hwnd, winrt::to_hstring(design::json(doc)));
-        update(copied ? L"디자인 JSON을 클립보드에 복사했습니다." : L"클립보드를 사용할 수 없습니다.");
+    case imageFillMenu: choose_image_fill(); break;
+    case copyJson: case copyPrompt: {
+        if (action == copyPrompt && doc.shapes.empty() && !doc.artboard) {
+            update(L"먼저 전달할 객체를 배치하거나 아트보드를 설정하세요.");
+            break;
+        }
+        const auto contents = action == copyPrompt ? design::handoff_prompt(doc) : design::json(doc);
+        const auto copied = ui::copy_text(hwnd, winrt::to_hstring(contents));
+        update(!copied ? L"클립보드를 사용할 수 없습니다." : action == copyPrompt
+            ? L"LLM 프롬프트를 클립보드에 복사했습니다." : L"디자인 JSON을 클립보드에 복사했습니다.");
         break;
     }
     case settings: choose_settings(); break;
+    case guideTransparency: choose_guide_transparency(); break;
     case multiLime: case multiCyan: case multiYellow: case multiPink:
         multiSelectionColor = static_cast<unsigned>(action - multiLime);
         if (!settingsFolder.empty())
@@ -860,11 +2962,20 @@ void Window::command(Command action) {
         apply_theme(appearance.dpi());
         break;
     case erase: remove_selection(); break;
+    case duplicateSelection: duplicate_selection(); break;
+    case toggleObjectLock: toggle_selection_lock(); break;
+    case dismissFloating:
+        floatingDismissed = true;
+        layout_floating();
+        break;
     case copyShape: (void)copy_selection(); break;
     case cutShape: if (copy_selection()) remove_selection(); break;
     case pasteShape: paste_selection(); break;
-    case undo: undo_edit(); break;
-    case taller: case shorter: case narrower: case wider: resize_selection(action); break;
+    case showHistory: choose_history(); break;
+    case undo: case redo: step_history(action == redo); break;
+    case taller: case shorter: case narrower: case wider:
+        if (transform_selection(action, extend) && key != KeyPress::none) heldGeometryEdit = action;
+        break;
     case zoomOutButton: case zoomResetButton: case zoomInButton: {
         RECT area{};
         GetClientRect(canvas, &area);
@@ -877,6 +2988,7 @@ void Window::command(Command action) {
         if (confirm_changes()) {
             doc = {};
             docPath.clear();
+            docRevision.reset();
             reset_view();
         }
         break;
@@ -885,6 +2997,54 @@ void Window::command(Command action) {
 }
 
 double Window::view_scale() const { return appearance.dpi() * zoom / ui::baseDpi; }
+
+void Window::size_fullscreen() {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    const auto& rect = monitor.rcMonitor;
+    SetWindowPos(hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+}
+
+void Window::toggle_fullscreen() {
+    if (!windowedPlacement) {
+        WINDOWPLACEMENT placement{sizeof(placement)};
+        if (!GetWindowPlacement(hwnd, &placement)) return;
+        windowedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        windowedPlacement = placement;
+        SetFocus(canvas);
+        toolbar.place({}, {});
+        ShowWindow(floatingPane, SW_HIDE);
+        for (const auto control : buttons) ShowWindow(control, SW_HIDE);
+        ShowWindow(status, SW_HIDE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, windowedStyle & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE));
+        size_fullscreen();
+    } else {
+        const auto placement = *windowedPlacement;
+        windowedPlacement.reset();
+        SetWindowLongPtrW(hwnd, GWL_STYLE, windowedStyle);
+        SetWindowPlacement(hwnd, &placement);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        for (const auto control : buttons) ShowWindow(control, SW_SHOWNA);
+        ShowWindow(status, SW_SHOWNA);
+        floatingBounds = {};
+        SetFocus(canvas);
+    }
+    layout();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    invalidate_canvas();
+}
+
+bool Window::fullscreen_key(const MSG& msg) {
+    if (msg.message == WM_KEYDOWN &&
+        (msg.wParam == VK_F11 || (windowedPlacement && msg.wParam == VK_ESCAPE))) {
+        if ((msg.lParam & (1L << 30)) == 0)
+            command(fullscreenView);
+        return true;
+    }
+    return windowedPlacement && msg.message == WM_KEYDOWN;
+}
 
 Point Window::at(LPARAM lp) const {
     const double scale = view_scale();
@@ -903,52 +3063,113 @@ void Window::wheel(WPARAM wp, LPARAM lp) {
 }
 
 void Window::zoom_to(double factor, POINT pivot) {
-    const double next = std::clamp(factor, minZoom, maxZoom);
+    const double next = std::clamp(factor, std::min(minZoom, zoom), maxZoom);
     if (next == zoom) return;
     const double before = view_scale();
     zoom = next;
     const double after = view_scale();
     offset.x += pivot.x / after - pivot.x / before;
     offset.y += pivot.y / after - pivot.y / before;
-    update();
+    viewChange = design::CanvasNavigation::ViewChange::zoom;
+    update_zoom_controls();
+    layout_floating();
+    InvalidateRect(canvas, nullptr, FALSE);
 }
 
-void Window::invalidate_shape(const Shape& shape) const {
+void Window::fit_view(bool sceneChanged) {
+    const auto b = doc.artboard ? doc.artboard : design::content_bounds(doc);
+    if (!b) return;
+    RECT area{};
+    GetClientRect(canvas, &area);
+    if (area.right <= 0 || area.bottom <= 0) return;
+    const auto dpiScale = appearance.dpi() / static_cast<double>(ui::baseDpi);
+    const double padding = appearance.px(24);
+    const double width = std::max(1.0, area.right - 2 * padding) / dpiScale;
+    const double height = std::max(1.0, area.bottom - 2 * padding) / dpiScale;
+    zoom = std::min({1.0, width / std::max(1.0, b->right - b->left), height / std::max(1.0, b->bottom - b->top)});
+    offset = {area.right / (2 * view_scale()) - (b->left + b->right) / 2,
+              area.bottom / (2 * view_scale()) - (b->top + b->bottom) / 2};
+    hovered = -1;
+    if (!sceneChanged) viewChange = design::CanvasNavigation::ViewChange::zoom;
+    update(nullptr, sceneChanged);
+}
+
+void Window::invalidate_canvas(const RECT* rect) {
+    navigation.invalidate();
+    viewChange = design::CanvasNavigation::ViewChange::immediate;
+    InvalidateRect(canvas, rect, FALSE);
+}
+
+void Window::invalidate_shape(const Shape& shape, bool sceneChanged) {
+    const auto redraw = [&](const RECT* rect) {
+        if (sceneChanged) invalidate_canvas(rect);
+        else InvalidateRect(canvas, rect, FALSE);
+    };
+    if (shape.connector || shape.connectionTarget) {
+        redraw(nullptr);
+        return;
+    }
     const auto b = design::bounds(shape);
     const auto scale = view_scale();
-    const int bleed = appearance.px(10);
+    const auto outlineAndGlow = shape.neon
+        ? shape.neon->radius + design::visible_outline_width(shape) * (shape.strokeWidth ? .5 : 5.)
+        : shape.strokeWidth.value_or(0) / 2.0;
+    const int bleed = appearance.px(10) + static_cast<int>(std::ceil(outlineAndGlow * scale));
     const RECT rect{static_cast<LONG>(std::floor((b.left + offset.x) * scale)) - bleed,
                     static_cast<LONG>(std::floor((b.top + offset.y) * scale)) - bleed,
                     static_cast<LONG>(std::ceil((b.right + offset.x) * scale)) + bleed,
                     static_cast<LONG>(std::ceil((b.bottom + offset.y) * scale)) + bleed};
-    InvalidateRect(canvas, &rect, FALSE);
+    redraw(&rect);
 }
 
-int Window::hit_at(Point point, int ignored, bool insideOnly) const {
-    for (int i = static_cast<int>(doc.shapes.size()) - 1; i >= 0; --i)
-        if (i != ignored && design::hit_shape(doc.shapes[i], point, zoom, insideOnly)) return i;
-    return -1;
+int Window::hit_at(Point point, int ignored, bool insideOnly, bool includeLocked) {
+    std::shared_ptr<const std::vector<design::ConnectorDrawing>> drawings;
+    int nearbyConnector = -1;
+    for (int i = static_cast<int>(doc.shapes.size()) - 1; i >= 0; --i) {
+        if (i == ignored) continue;
+        const auto& shape = doc.shapes[i];
+        if (shape.locked && !includeLocked) continue;
+        if (shape.connector) {
+            if (insideOnly) continue;
+            if (!drawings) drawings = canvasResources.connector_drawings(doc);
+            const auto hit = design::hit_connector(shape, (*drawings)[i], point, zoom, nearbyConnector < 0);
+            if (hit == design::ConnectorHit::stroke) return i;
+            if (hit == design::ConnectorHit::nearby) nearbyConnector = i;
+        } else if (design::hit_shape(shape, point, zoom, insideOnly)) return i;
+    }
+    return nearbyConnector;
 }
 
 int Window::hit_handle(const Shape& shape, Point point) const {
-    for (int i = 0; i < design::anchor_count(shape.kind); ++i) {
-        const auto p = design::anchor(shape, i);
-        if (std::abs(p.x - point.x) <= 6 / zoom && std::abs(p.y - point.y) <= 6 / zoom) return i;
+    int closest = -1;
+    double best = HUGE_VAL;
+    const auto route = shape.connector ? design::route_connector(shape, design::ConnectorTargets(doc)) : design::ConnectorRoute{};
+    const auto count = shape.connector ? static_cast<int>(route.points.size()) : design::anchor_count(shape.kind);
+    for (int i = 0; i < count; ++i) {
+        const auto p = shape.connector ? (i == 0 ? route.points.front() : i == 1 ? route.points.back() : route.points[i - 1])
+                                       : design::anchor(shape, i);
+        const double dx = p.x - point.x, dy = p.y - point.y;
+        const double distance = dx * dx + dy * dy;
+        if (std::abs(dx) <= 6 / zoom && std::abs(dy) <= 6 / zoom && distance < best) {
+            closest = i;
+            best = distance;
+        }
     }
-    return -1;
+    return closest;
 }
 
 void Window::set_hover(int index) {
     if (index == hovered) return;
-    if (hovered >= 0) invalidate_shape(doc.shapes[hovered]);
+    if (hovered >= 0) invalidate_shape(doc.shapes[hovered], false);
     hovered = index;
-    if (hovered >= 0) invalidate_shape(doc.shapes[hovered]);
+    if (hovered >= 0) invalidate_shape(doc.shapes[hovered], false);
 }
 
 void Window::hover_at(LPARAM lp) {
     RECT area{};
     GetClientRect(canvas, &area);
-    if (drag == Drag::pan || !PtInRect(&area, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) {
+    if (drag == Drag::pan || drag == Drag::group || drag == Drag::marquee || drag == Drag::rotate ||
+        !PtInRect(&area, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) {
         set_hover(-1);
         return;
     }
@@ -956,29 +3177,171 @@ void Window::hover_at(LPARAM lp) {
         TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, canvas, 0};
         trackingMouse = TrackMouseEvent(&tracking) != FALSE;
     }
-    set_hover(hit_at(at(lp), drag == Drag::none ? -1 : selected, true));
+    const auto point = at(lp);
+    const int hit = hit_at(point, drag == Drag::none ? -1 : selected, true);
+    if (connectorTool || (drag == Drag::connector && handle < 2)) {
+        const auto snap = design::nearest_magnet(doc, point, 10 / zoom);
+        const int preview = snap ? snap->index : hit;
+        if (preview != magnetPreview) {
+            magnetPreview = preview;
+            invalidate_canvas();
+        }
+    }
+    set_hover(hit);
+}
+
+void Window::paint_magnets(HDC dc, Point viewOffset) const {
+    if (magnetPreview < 0 || static_cast<std::size_t>(magnetPreview) >= doc.shapes.size() ||
+        (!connectorTool && drag != Drag::connector)) return;
+    const auto& shape = doc.shapes[magnetPreview];
+    if (!design::can_attach(shape.kind)) return;
+    const auto scale = view_scale();
+    const int radius = appearance.px(4);
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const auto previous = SetDCBrushColor(dc, appearance.colors().canvas);
+    for (std::size_t i = 0; i < design::magnetKeys.size(); ++i) {
+        const auto point = design::magnet_point(shape, static_cast<design::Magnet>(i));
+        const auto x = static_cast<LONG>(std::lround((point.x + viewOffset.x) * scale));
+        const auto y = static_cast<LONG>(std::lround((point.y + viewOffset.y) * scale));
+        const RECT rect{x - radius, y - radius, x + radius + 1, y + radius + 1};
+        SetDCBrushColor(dc, appearance.colors().canvas);
+        FillRect(dc, &rect, brush);
+        SetDCBrushColor(dc, appearance.colors().focus);
+        FrameRect(dc, &rect, brush);
+    }
+    SetDCBrushColor(dc, previous);
+}
+
+void Window::place_connector_end(Shape& arrow, int end, Point point) {
+    const auto magnet = design::nearest_magnet(doc, point, 10 / zoom);
+    const auto guide = magnet ? std::nullopt : design::snap_to_guides(doc.guides, {}, point,
+        design::DragAxis::free, 10 / zoom, doc.artboard);
+    auto next = arrow;
+    if (magnet) design::set_connector_end(next, end, point, &doc.shapes[magnet->index], magnet->magnet);
+    else design::set_connector_end(next, end, guide.value_or(point));
+    if (!design::valid(next)) return;
+    arrow = std::move(next);
+    snapped = magnet ? std::optional{magnet->point} : guide;
+}
+
+RECT Window::rotation_handle(Point viewOffset) const {
+    if (!rotationPivot) return {};
+    const auto scale = view_scale();
+    const auto x = static_cast<LONG>(std::lround((rotationPivot->x + viewOffset.x) * scale));
+    const auto y = static_cast<LONG>(std::lround((rotationPivot->y + viewOffset.y) * scale));
+    const int radius = appearance.px(ui::metrics::toolbarButton) / 2;
+    return {x - radius, y - radius, x + radius, y + radius};
+}
+
+void Window::paint_rotation_handle(HDC dc, Point viewOffset) const {
+    if (!rotationPivot) return;
+    const auto rect = rotation_handle(viewOffset);
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const auto previous = SetDCBrushColor(dc, appearance.colors().surface);
+    FillRect(dc, &rect, brush);
+    SetDCBrushColor(dc, appearance.colors().accent);
+    FrameRect(dc, &rect, brush);
+    const int icon = appearance.px(ui::metrics::commandIcon);
+    ui::draw_tool_icon(dc, appearance, Icon::rotateRight, {(rect.left + rect.right - icon) / 2,
+                        (rect.top + rect.bottom - icon) / 2}, appearance.colors().text);
+    SetDCBrushColor(dc, previous);
 }
 
 void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
+    heldGeometryEdit.reset();
     if (drag != Drag::none) return;
     SetFocus(canvas);
     start = at(lp);
     if (pan) {
         drag = Drag::pan;
         panOrigin = offset;
+        set_hover(-1);
+        layout_floating();
+        SetCapture(canvas);
+        InvalidateRect(canvas, nullptr, FALSE);
+        return;
+    }
+    const auto rotationHandle = rotation_handle(offset);
+    if (!(keys & MK_CONTROL) && PtInRect(&rotationHandle, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) {
+        rotationStart.clear();
+        for (const int i : selection_indices()) rotationStart.emplace_back(i, doc.shapes[i]);
+        rotationDelta = 0;
+        drag = Drag::rotate;
+        layout_floating();
         SetCapture(canvas);
         return;
     }
-    handle = selected < 0 ? -1 : hit_handle(doc.shapes[selected], start);
+    suspend_floating_option();
+    floatingDismissed = false;
+    if (selected_locked()) {
+        selected = -1;
+        additional.clear();
+        update();
+    }
+    if (connectorTool) {
+        if (doc.shapes.size() >= design::maxShapes) {
+            update(L"화살표를 더 추가할 수 없습니다.");
+            return;
+        }
+        connectorDraft = static_cast<int>(doc.shapes.size());
+        auto& arrow = doc.shapes.emplace_back(design::make_connector(start, start));
+        place_connector_end(arrow, 0, start);
+        arrow.points[1] = arrow.points[0];
+        connectorDragMoved = false;
+        handle = 1;
+        drag = Drag::connector;
+        layout_floating();
+        SetCapture(canvas);
+        invalidate_canvas();
+        return;
+    }
+    handle = selected < 0 || !additional.empty() ? -1 : hit_handle(doc.shapes[selected], start);
     const bool duplicate = (keys & MK_CONTROL) != 0;
+    const bool individual = GetKeyState(VK_MENU) < 0;
     const int hit = handle >= 0 ? selected : hit_at(start);
+    if (!duplicate && handle >= 0 && doc.shapes[selected].connector) {
+        original = doc.shapes[selected];
+        if (handle >= 2) connectorDragRoute = design::route_connector(original, design::ConnectorTargets(doc));
+        connectorDragMoved = false;
+        drag = Drag::connector;
+        layout_floating();
+        SetCapture(canvas);
+        return;
+    }
+    if (!duplicate && !individual && (keys & MK_SHIFT) && selected >= 0 && hit >= 0 && hit != selected)
+        shiftRange.emplace(selected, hit);
     if (duplicate) {
-        if (hit < 0) return;
+        if (hit < 0) {
+            resume_floating_option();
+            return;
+        }
         copySource = hit;
         copyMoved = false;
         preCopySelection = selected;
         preCopyAdditional = additional;
     } else {
+        if (hit < 0) {
+            marqueeEnd = start;
+            drag = Drag::marquee;
+            layout_floating();
+            SetCapture(canvas);
+            return;
+        }
+        const bool withinSelection = hit == selected || std::ranges::find(additional, hit) != additional.end();
+        if (!individual && !withinSelection && doc.shapes[hit].component) {
+            selected = hit;
+            additional.clear();
+            const auto& group = doc.shapes[hit].component;
+            for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i)
+                if (i != hit && doc.shapes[i].component == group && !doc.shapes[i].locked) additional.push_back(i);
+            update();
+        }
+        if (!individual && !additional.empty() && (hit == selected || std::ranges::find(additional, hit) != additional.end())) {
+            track_group_drag();
+            layout_floating();
+            SetCapture(canvas);
+            return;
+        }
         selected = hit;
         additional.clear();
         update();
@@ -988,35 +3351,102 @@ void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
     drag = handle >= 0 && !duplicate && !(keys & MK_SHIFT) ? Drag::handle : Drag::shape;
     dragAxis = design::DragAxis::free;
     if (drag == Drag::handle && GetKeyState(VK_MENU) < 0) {
-        dragAxis = original.kind != Kind::ellipse ? design::DragAxis::undecided
+        const bool cardinal = original.kind == Kind::ellipse ||
+                             (original.kind == Kind::icon && handle < design::iconFirstCorner);
+        dragAxis = !cardinal ? design::DragAxis::undecided
                  : handle % 2 == 0 ? design::DragAxis::horizontal : design::DragAxis::vertical;
     }
-    if (handle < 0) {
-        double nearest = HUGE_VAL;
-        for (int i = 0; i < design::anchor_count(original.kind); ++i) {
-            const auto a = design::anchor(original, i);
-            const double distance = std::hypot(a.x - start.x, a.y - start.y);
-            if (distance < nearest) {
-                nearest = distance;
-                handle = i;
-            }
-        }
-    }
+    layout_floating();
     SetCapture(canvas);
+}
+
+void Window::track_group_drag() {
+    const auto indices = selection_indices();
+    groupBounds = design::selection_bounds(doc, indices);
+    groupOrigin.points.clear();
+    groupOrigin.points.reserve(indices.size());
+    for (const int i : indices) groupOrigin.points.emplace_back(i, doc.shapes[i].points);
+    drag = Drag::group;
 }
 
 void Window::move_drag(LPARAM lp) {
     if (drag == Drag::none) return;
     const auto point = at(lp);
-    if (drag == Drag::pan) {
-        offset.x = std::clamp(offset.x + point.x - start.x, -1000000.0, 1000000.0);
-        offset.y = std::clamp(offset.y + point.y - start.y, -1000000.0, 1000000.0);
-        InvalidateRect(canvas, nullptr, FALSE);
-    } else {
-        if (copySource >= 0 && !copyMoved) {
-            if (std::hypot(point.x - start.x, point.y - start.y) * zoom < 4) return;
-            copyMoved = true;
+    if (drag == Drag::connector) {
+        if (!connectorDragMoved && std::hypot(point.x - start.x, point.y - start.y) * zoom < 3) return;
+        connectorDragMoved = true;
+        auto& arrow = doc.shapes[connectorDraft >= 0 ? connectorDraft : selected];
+        if (handle < 2) {
+            place_connector_end(arrow, handle, point);
+        } else {
+            const auto vertex = static_cast<std::size_t>(handle - 1);
+            const auto bend = connectorDragRoute.points[vertex];
+            const Point target{bend.x + point.x - start.x, bend.y + point.y - start.y};
+            const auto guide = design::snap_to_guides(doc.guides, {}, target, design::DragAxis::free, 8 / zoom, doc.artboard);
+            auto next = original;
+            snapped = design::move_connector_bend(next, connectorDragRoute, vertex, guide.value_or(target)) ? guide : std::nullopt;
+            arrow = std::move(next);
+        }
+        invalidate_canvas();
+        return;
+    }
+    if (drag == Drag::rotate) {
+        const double distance = (point.x - start.x) * zoom;
+        const int step = GetKeyState(VK_MENU) < 0 ? 1 : 15;
+        const int angle = static_cast<int>(std::lround(distance * 15 / (16 * step))) * step % 360;
+        if (angle == rotationDelta) return;
+        std::vector<Shape> shapes;
+        shapes.reserve(rotationStart.size());
+        for (const auto& [index, shape] : rotationStart)
+            if (!design::rotate_about(shapes.emplace_back(shape), *rotationPivot, angle)) return;
+        for (std::size_t i = 0; i < shapes.size(); ++i)
+            doc.shapes[rotationStart[i].first] = std::move(shapes[i]);
+        rotationDelta = angle;
+        SetWindowTextW(status, (std::wstring(L"회전 ") + std::to_wstring(angle) + L"°").c_str());
+        invalidate_canvas();
+        return;
+    }
+    if (shiftRange) {
+        if (std::hypot(point.x - start.x, point.y - start.y) * zoom < 4) return;
+        shiftRange.reset();
+    }
+    if (drag == Drag::marquee) {
+        marqueeEnd = point;
+        invalidate_canvas();
+        return;
+    }
+    if (copySource >= 0 && !copyMoved) {
+        if (std::hypot(point.x - start.x, point.y - start.y) * zoom < 4) return;
+        copyMoved = true;
+        const bool copySelection = !preCopyAdditional.empty() &&
+            (copySource == preCopySelection || std::ranges::find(preCopyAdditional, copySource) != preCopyAdditional.end());
+        if (copySelection || doc.shapes[copySource].component ||
+            doc.shapes[copySource].connector || doc.shapes[copySource].connectionTarget) {
+            const auto indices = copySelection ? design::expand_groups(doc, selection_indices())
+                : design::expand_groups(doc, std::span{&copySource, 1});
+            if (std::ranges::any_of(indices, [&](int i) { return doc.shapes[i].locked; })) {
+                copyMoved = false;
+                end_drag(true);
+                return;
+            }
+            auto copies = design::duplicate_shapes(doc, indices, {});
+            if (copies.empty()) {
+                copyMoved = false;
+                end_drag(true);
+                update(L"복제할 도형이 문서의 도형 수 제한을 넘습니다.");
+                return;
+            }
+            const auto first = static_cast<int>(doc.shapes.size());
+            doc.shapes.insert(doc.shapes.end(), std::make_move_iterator(copies.begin()),
+                              std::make_move_iterator(copies.end()));
+            selected = static_cast<int>(doc.shapes.size()) - 1;
+            additional.resize(copies.size() - 1);
+            std::iota(additional.begin(), additional.end(), first);
+            track_group_drag();
+            update();
+        } else {
             if (doc.shapes.size() >= design::maxShapes) {
+                copyMoved = false;
                 end_drag(true);
                 update(L"도형을 더 추가할 수 없습니다.");
                 return;
@@ -1025,11 +3455,46 @@ void Window::move_drag(LPARAM lp) {
             additional.clear();
             update();
         }
+    }
+    if (drag == Drag::group) {
+        Point delta{point.x - start.x, point.y - start.y};
+        std::optional<Point> nextSnap;
+        if (delta.x || delta.y) {
+            if (const auto snap = design::snap_move(groupBounds, delta, doc.guides, {}, 10 / zoom, doc.artboard)) {
+                delta = snap->offset;
+                nextSnap = snap->marker;
+            }
+        }
+        const auto moved = [&](int index, const std::array<Point, 4>& points) {
+            auto shape = doc.shapes[index];
+            shape.points = points;
+            design::move(shape, delta);
+            return shape;
+        };
+        for (const auto& [index, points] : groupOrigin.points)
+            if (!design::valid(moved(index, points))) return;
+        for (const auto& [index, points] : groupOrigin.points) doc.shapes[index].points = moved(index, points).points;
+        snapped = nextSnap;
+        invalidate_canvas();
+        return;
+    }
+    if (drag == Drag::pan) {
+        const auto scale = view_scale();
+        const Point next{std::clamp(GET_X_LPARAM(lp) / scale - start.x, -1000000.0, 1000000.0),
+                         std::clamp(GET_Y_LPARAM(lp) / scale - start.y, -1000000.0, 1000000.0)};
+        if (next != offset) {
+            offset = next;
+            InvalidateRect(canvas, nullptr, FALSE);
+        }
+    } else {
         const auto delta = design::constrain_drag({point.x - start.x, point.y - start.y}, dragAxis);
-        const auto a = design::anchor(original, handle);
+        const auto b = design::bounds(original);
+        const auto a = handle >= 0 ? design::anchor(original, handle) :
+            Point{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
         const Point target{a.x + delta.x, a.y + delta.y};
         const auto internal = hovered >= 0 ? std::optional{design::bounds(doc.shapes[hovered])} : std::nullopt;
-        const bool canSnap = (doc.guides || internal) && (delta.x || delta.y);
+        const bool moving = delta.x || delta.y;
+        const bool canSnap = moving && (doc.guides || internal || doc.artboard);
         auto next = original;
         std::optional<Point> nextSnap;
         const auto closer = [](Point from, Point first, Point second) {
@@ -1039,30 +3504,58 @@ void Window::move_drag(LPARAM lp) {
             design::move_handle(next, handle, target);
             const auto free = next;
             const auto p = design::anchor(free, handle);
-            if (canSnap) nextSnap = design::snap_handle(next, handle, doc.guides, dragAxis, 10 / zoom, internal);
-            if ((delta.x || delta.y) && original.kind != Kind::ellipse && original.kind != Kind::compound) {
+            if (canSnap) nextSnap = design::snap_handle(next, handle, doc.guides, dragAxis, 10 / zoom, internal, doc.artboard);
+            if (moving && original.kind != Kind::ellipse && original.kind != Kind::compound &&
+                (original.kind != Kind::icon || handle >= design::iconFirstCorner)) {
                 const auto vertex = design::snap_to_vertex(doc.shapes, selected, p, dragAxis, 10 / zoom);
                 const auto guided = design::anchor(next, handle);
                 if (vertex && (guided == p || closer(p, *vertex, guided))) {
-                    next = free;
-                    design::move_handle(next, handle, *vertex);
-                    nextSnap = vertex;
+                    auto adjusted = free;
+                    design::move_handle(adjusted, handle, *vertex);
+                    if (design::anchor(adjusted, handle) == *vertex) {
+                        next = std::move(adjusted);
+                        nextSnap = vertex;
+                    }
                 }
             }
         } else {
-            if (canSnap) nextSnap = design::snap_to_guides(doc.guides, internal, target, dragAxis, 10 / zoom);
-            if (delta.x || delta.y) {
-                const auto vertex = design::snap_to_vertex(doc.shapes, selected, target, dragAxis, 10 / zoom);
-                if (vertex && (!nextSnap || closer(target, *vertex, *nextSnap))) nextSnap = vertex;
+            Point displacement = delta;
+            if (canSnap) {
+                const auto reference = handle >= 0 ? design::Bounds{a.x, a.y, a.x, a.y} : b;
+                if (const auto snap = design::snap_move(reference, delta, doc.guides, internal, 10 / zoom, doc.artboard)) {
+                    displacement = snap->offset;
+                    nextSnap = snap->marker;
+                }
             }
-            const auto destination = nextSnap.value_or(target);
-            design::move(next, {destination.x - a.x, destination.y - a.y});
+            if (moving) {
+                const auto test_vertex = [&](Point anchor) {
+                    const Point movedAnchor{anchor.x + delta.x, anchor.y + delta.y};
+                    const auto vertex = design::snap_to_vertex(doc.shapes, selected, movedAnchor, dragAxis, 10 / zoom);
+                    const Point guided{anchor.x + displacement.x, anchor.y + displacement.y};
+                    if (vertex && (!nextSnap || closer(movedAnchor, *vertex, guided))) {
+                        displacement = {vertex->x - anchor.x, vertex->y - anchor.y};
+                        nextSnap = vertex;
+                    }
+                };
+                Point nearest = a;
+                if (handle < 0) {
+                    double distance = HUGE_VAL;
+                    for (int i = 0; i < design::anchor_count(original.kind); ++i) {
+                        const auto p = design::anchor(original, i);
+                        const double nextDistance = std::hypot(p.x - start.x, p.y - start.y);
+                        if (nextDistance < distance) { distance = nextDistance; nearest = p; }
+                    }
+                }
+                test_vertex(nearest);
+            }
+            design::move(next, displacement);
         }
         auto& current = doc.shapes[selected];
         if (!design::valid(next)) {
             next = current;
             nextSnap.reset();
         }
+        if (copySource >= 0) next.component.reset();
         if (copySource >= 0 && selected == copySource && next.points != original.points) {
             invalidate_shape(current);
             doc.shapes.push_back(next);
@@ -1080,8 +3573,75 @@ void Window::move_drag(LPARAM lp) {
 
 void Window::end_drag(bool cancel) {
     if (drag == Drag::none) return;
-    if (drag == Drag::pan) {
+    const bool wasPanning = drag == Drag::pan;
+    if (drag == Drag::connector) {
+        if (connectorDraft >= 0) {
+            const auto& draft = doc.shapes[connectorDraft];
+            if (cancel || !connectorDragMoved || draft.points[0] == draft.points[1]) {
+                doc.shapes.pop_back();
+            } else {
+                remember(ShapeUndo{ShapeAction::inserted, connectorDraft, {}}, selected, additional);
+                selected = connectorDraft;
+                additional.clear();
+                connectorTool = false;
+            }
+            connectorDraft = -1;
+        } else {
+            auto& arrow = doc.shapes[selected];
+            if (cancel) arrow = original;
+            else if (arrow.points != original.points || *arrow.connector != *original.connector)
+                remember(ShapeUndo{ShapeAction::edited, selected, original}, selected);
+        }
+        magnetPreview = -1;
+        connectorDragRoute.points.clear();
+    } else if (drag == Drag::rotate) {
+        if (cancel) {
+            for (auto& [index, shape] : rotationStart) doc.shapes[index] = std::move(shape);
+        } else if (rotationDelta) {
+            remember(BatchUndo{std::move(rotationStart), selection_indices()}, selected, additional);
+        }
+        rotationStart.clear();
+    } else if (drag == Drag::pan) {
         if (cancel) offset = panOrigin;
+        viewChange = design::CanvasNavigation::ViewChange::settledPan;
+    } else if (drag == Drag::marquee) {
+        if (!cancel) {
+            const double left = std::min(start.x, marqueeEnd.x), right = std::max(start.x, marqueeEnd.x);
+            const double top = std::min(start.y, marqueeEnd.y), bottom = std::max(start.y, marqueeEnd.y);
+            selected = -1;
+            additional.clear();
+            if ((right - left) * zoom >= 3 && (bottom - top) * zoom >= 3) {
+                for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
+                    if (doc.shapes[i].locked) continue;
+                    const auto b = design::bounds(doc.shapes[i]);
+                    if (b.left < left || b.right > right || b.top < top || b.bottom > bottom) continue;
+                    if (selected >= 0) additional.push_back(selected);
+                    selected = i;
+                }
+            }
+        }
+    } else if (drag == Drag::group) {
+        const bool changed = std::ranges::any_of(groupOrigin.points, [&](const auto& entry) {
+            return doc.shapes[entry.first].points != entry.second;
+        });
+        if (copySource >= 0) {
+            if (cancel || !changed) {
+                const auto first = groupOrigin.points.front().first;
+                doc.shapes.resize(first);
+                if (hovered >= first) hovered = -1;
+                selected = preCopySelection;
+                additional = std::move(preCopyAdditional);
+            } else {
+                remember(BatchUndo{{}, selection_indices()}, preCopySelection, preCopyAdditional);
+            }
+            copySource = -1;
+            preCopyAdditional.clear();
+        } else if (cancel) {
+            for (const auto& [index, points] : groupOrigin.points) doc.shapes[index].points = points;
+        } else if (changed) {
+            remember(std::move(groupOrigin), selected, additional);
+        }
+        groupOrigin.points.clear();
     } else if (copySource >= 0) {
         if (!copyMoved) {
             if (!cancel) toggle_selection(copySource);
@@ -1105,33 +3665,53 @@ void Window::end_drag(bool cancel) {
     } else if (doc.shapes[selected].points != original.points) {
         remember(ShapeUndo{ShapeAction::edited, selected, original}, selected);
     }
+    if (shiftRange && !cancel) {
+        const auto [first, last] = std::minmax(shiftRange->first, shiftRange->second);
+        selected = shiftRange->second;
+        additional.clear();
+        for (int i = first; i <= last; ++i)
+            if (i != selected && !doc.shapes[i].locked) additional.push_back(i);
+    }
+    shiftRange.reset();
     drag = Drag::none;
     snapped.reset();
     if (GetCapture() == canvas) ReleaseCapture();
-    update();
+    update(nullptr, !wasPanning);
+    resume_floating_option();
 }
 
 LRESULT Window::window_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: controls(); return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) heldGeometryEdit.reset();
+        break;
     case WM_SIZE: case ui::toolbar_rows_changed: layout(); return 0;
     case WM_GETMINMAXINFO: {
         auto& info = *reinterpret_cast<MINMAXINFO*>(lp);
         const auto dpi = GetDpiForWindow(hwnd);
-        info.ptMinTrackSize = {ui::scale(390, dpi), ui::scale(270, dpi)};
+        info.ptMinTrackSize = {ui::scale(420, dpi), ui::scale(270, dpi)};
         return 0;
     }
     case WM_DPICHANGED:
         apply_theme(HIWORD(wp));
-        ui::apply_dpi_rect(hwnd, *reinterpret_cast<const RECT*>(lp));
+        if (windowedPlacement) size_fullscreen();
+        else ui::apply_dpi_rect(hwnd, *reinterpret_cast<const RECT*>(lp));
         return 0;
+    case WM_DISPLAYCHANGE:
+        if (windowedPlacement) size_fullscreen();
+        break;
     case WM_SETTINGCHANGE: case WM_THEMECHANGED:
         apply_theme(GetDpiForWindow(hwnd));
         return 0;
     case WM_COMMAND:
         if (!HIWORD(wp) || HIWORD(wp) == 1) command(static_cast<Command>(LOWORD(wp)));
         return 0;
-    case WM_MOUSEWHEEL: wheel(wp, lp); return 0;
+    case WM_DROPFILES:
+        if (windowedPlacement) DragFinish(reinterpret_cast<HDROP>(wp));
+        else drop_file(reinterpret_cast<HDROP>(wp));
+        return 0;
+    case WM_MOUSEWHEEL: if (!windowedPlacement) wheel(wp, lp); return 0;
     case WM_DRAWITEM:
         if (ui::draw_button(appearance, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
         break;
@@ -1146,14 +3726,18 @@ LRESULT Window::window_message(UINT msg, WPARAM wp, LPARAM lp) {
         RECT r{};
         GetClientRect(hwnd, &r);
         ui::paint_toolbar(dc, {0, 0, r.right, toolbarHeight}, appearance, {});
-        toolbar.paint(dc);
-        ui::paint_toolbar(dc, {0, r.bottom - appearance.px(ui::metrics::toolbarRow), r.right, r.bottom},
-                          appearance, {}, true);
+        if (!windowedPlacement) {
+            toolbar.paint(dc);
+            ui::paint_toolbar(dc, {0, r.bottom - appearance.px(ui::metrics::toolbarRow), r.right, r.bottom},
+                              appearance, {}, true);
+        }
         EndPaint(hwnd, &p);
         return 0;
     }
     case WM_CLOSE:
         end_drag(false);
+        close_floating_option();
+        update();
         if (confirm_changes()) DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -1162,30 +3746,139 @@ LRESULT Window::window_message(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
+    if (windowedPlacement && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return 0;
+    if (windowedPlacement && msg == WM_SETCURSOR) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+    }
     switch (msg) {
+    case design::CanvasNavigation::frameReady: InvalidateRect(canvas, nullptr, FALSE); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT p{};
         const HDC dc = BeginPaint(canvas, &p);
         RECT area{};
         GetClientRect(canvas, &area);
+        if (IsRectEmpty(&p.rcPaint)) {
+            EndPaint(canvas, &p);
+            return 0;
+        }
+        const bool locked = selected_locked();
+        const auto selection = locked ? std::span<const int>{} : std::span<const int>{additional};
+        const int active = locked ? -1 : selected;
+        const auto selectionColor = multiSwatches[multiSelectionColor].argb;
         HDC bufferDc = nullptr;
         const auto buffer = BeginBufferedPaint(dc, &p.rcPaint, BPBF_TOPDOWNDIB, nullptr, &bufferDc);
-        design::paint_canvas(buffer ? bufferDc : dc, area, p.rcPaint, appearance, doc, selected,
-                             hovered, offset, zoom, snapped, additional, guideVisibility,
-                             multiSwatches[multiSelectionColor].argb);
+        const auto target = buffer ? bufferDc : dc;
+        if (!windowedPlacement && (drag == Drag::none || drag == Drag::pan) &&
+            (!doc.shapes.empty() || doc.guides || doc.artboard)) {
+            using Result = design::CanvasNavigation::PaintResult;
+            const auto result = navigation.paint(canvas, target, area, p.rcPaint, appearance, doc,
+                canvasResources, offset, zoom, drag == Drag::pan ? design::CanvasNavigation::ViewChange::pan : viewChange);
+            if (result != Result::fallback) {
+                if (result == Result::painted) {
+                    design::paint_canvas_annotations(target, area, p.rcPaint, appearance, doc, canvasResources,
+                        active, hovered, offset, zoom, snapped, selection, guideVisibility, selectionColor);
+                    paint_rotation_handle(target, offset);
+                    paint_magnets(target, offset);
+                }
+                if (buffer) EndBufferedPaint(buffer, result == Result::painted);
+                EndPaint(canvas, &p);
+                return 0;
+            }
+        }
+        if (windowedPlacement) {
+            const auto frame = doc.artboard ? doc.artboard : design::content_bounds(doc, false);
+            if (frame && area.right > 0 && area.bottom > 0) {
+                const auto margin = doc.artboard ? 0 : appearance.px(24);
+                const double scale = std::min(std::max(1, int(area.right) - 2 * margin) / std::max(1., frame->right - frame->left),
+                    std::max(1, int(area.bottom) - 2 * margin) / std::max(1., frame->bottom - frame->top));
+                const Point origin{area.right / (2 * scale) - (frame->left + frame->right) / 2,
+                                   area.bottom / (2 * scale) - (frame->top + frame->bottom) / 2};
+                design::paint_canvas(target, area, p.rcPaint, appearance, doc, canvasResources, -1, -1, origin,
+                    scale * ui::baseDpi / appearance.dpi(), {}, {}, {false, false}, design::defaultMultiSelectionArgb, false);
+            } else ui::fill(target, p.rcPaint, appearance.colors().canvas);
+            if (buffer) EndBufferedPaint(buffer, TRUE);
+            EndPaint(canvas, &p);
+            return 0;
+        }
+        design::paint_canvas(target, area, p.rcPaint, appearance, doc, canvasResources, active,
+                             hovered, offset, zoom, snapped, selection, guideVisibility, selectionColor);
+        paint_rotation_handle(target, offset);
+        paint_magnets(target, offset);
+        if (drag == Drag::marquee) {
+            const auto x = [&](double v) { return static_cast<LONG>(std::lround((v + offset.x) * view_scale())); };
+            const auto y = [&](double v) { return static_cast<LONG>(std::lround((v + offset.y) * view_scale())); };
+            const RECT marquee{x(std::min(start.x, marqueeEnd.x)), y(std::min(start.y, marqueeEnd.y)),
+                                 x(std::max(start.x, marqueeEnd.x)), y(std::max(start.y, marqueeEnd.y))};
+            const auto old = SetDCBrushColor(target, appearance.colors().accent);
+            FrameRect(target, &marquee, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            SetDCBrushColor(target, old);
+        }
         if (buffer) EndBufferedPaint(buffer, TRUE);
         EndPaint(canvas, &p);
         return 0;
     }
     case WM_LBUTTONDOWN: begin_drag(lp, false, wp); return 0;
+    case WM_RBUTTONUP: {
+        if (drag != Drag::none) return 0;
+        const int hit = hit_at(at(lp), -1, false, true);
+        if (hit < 0 || !doc.shapes[hit].locked) return 0;
+        close_floating_option();
+        suspendedFloatingOption.reset();
+        selected = hit;
+        additional.clear();
+        hovered = -1;
+        floatingDismissed = false;
+        SetFocus(canvas);
+        update(L"잠긴 객체입니다. 자물쇠를 누르면 잠금이 풀립니다.");
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && (connectorTool || drag == Drag::connector)) {
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+        }
+        if (LOWORD(lp) == HTCLIENT && rotationPivot) {
+            POINT point{};
+            GetCursorPos(&point);
+            ScreenToClient(canvas, &point);
+            const auto rect = rotation_handle(offset);
+            if (drag == Drag::rotate || PtInRect(&rect, point)) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONDBLCLK: {
+        if (connectorTool) { begin_drag(lp, false, wp); return 0; }
+        const int hit = hit_at(at(lp));
+        if (!(wp & MK_CONTROL) && hit >= 0 && (doc.shapes[hit].component || (additional.empty() && hit == selected))) {
+            if (hit != selected || !additional.empty()) suspend_floating_option();
+            selected = hit;
+            additional.clear();
+            update();
+            if (floatingOption != editObject) command(editObject);
+        } else begin_drag(lp, false, wp);
+        return 0;
+    }
     case WM_MBUTTONDOWN: begin_drag(lp, true); return 0;
     case WM_MOUSEWHEEL: wheel(wp, lp); return 0;
-    case WM_MOUSEMOVE: hover_at(lp); move_drag(lp); return 0;
-    case WM_MOUSELEAVE: trackingMouse = false; set_hover(-1); return 0;
+    case WM_MOUSEMOVE:
+        if (drag != Drag::pan) hover_at(lp);
+        move_drag(lp);
+        return 0;
+    case WM_MOUSELEAVE:
+        trackingMouse = false;
+        set_hover(-1);
+        if (magnetPreview >= 0) {
+            magnetPreview = -1;
+            invalidate_canvas();
+        }
+        return 0;
     case WM_LBUTTONUP: case WM_MBUTTONUP:
         if ((msg == WM_MBUTTONUP && drag == Drag::pan) ||
-            (msg == WM_LBUTTONUP && (drag == Drag::shape || drag == Drag::handle))) {
+            (msg == WM_LBUTTONUP && drag != Drag::none && drag != Drag::pan)) {
             hover_at(lp);
             move_drag(lp);
             end_drag(false);
@@ -1195,6 +3888,14 @@ LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CAPTURECHANGED: end_drag(false); return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE && drag != Drag::none) { end_drag(true); return 0; }
+        if (wp == VK_ESCAPE && connectorTool) { command(insertConnector); return 0; }
+        if (wp == VK_ESCAPE && selected >= 0) {
+            suspendedFloatingOption.reset();
+            selected = -1;
+            additional.clear();
+            update();
+            return 0;
+        }
         break;
     }
     return DefWindowProcW(canvas, msg, wp, lp);
@@ -1203,7 +3904,7 @@ LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
-    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
+    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&common);
     BufferedPaintInit();
     Gdiplus::GdiplusStartupInput startup;
@@ -1224,18 +3925,45 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             ACCEL shortcuts[]{{FVIRTKEY | FCONTROL, 'N', newDoc}, {FVIRTKEY | FCONTROL, 'O', open},
                 {FVIRTKEY | FCONTROL, 'S', save}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveAs},
                 {FVIRTKEY | FCONTROL | FSHIFT, 'C', copyJson}, {FVIRTKEY | FCONTROL, 'C', copyShape},
+                {FVIRTKEY | FCONTROL | FSHIFT, 'L', copyPrompt},
+                {FVIRTKEY | FCONTROL | FSHIFT, 'B', editArtboard},
+                {FVIRTKEY | FCONTROL | FSHIFT, 'A', arrangeMenu},
                 {FVIRTKEY | FCONTROL, 'X', cutShape}, {FVIRTKEY | FCONTROL, 'V', pasteShape},
-                {FVIRTKEY | FCONTROL, 'Z', undo}, {FVIRTKEY, VK_DELETE, erase},
+                {FVIRTKEY | FCONTROL, 'Z', undo}, {FVIRTKEY | FCONTROL, 'Y', redo},
+                {FVIRTKEY | FCONTROL | FSHIFT, 'Z', redo}, {FVIRTKEY, VK_DELETE, erase},
                 {FVIRTKEY | FCONTROL, 'G', mergeSelection},
-                {FVIRTKEY, 'Z', toggleHorizontalGuides}, {FVIRTKEY, 'X', toggleVerticalGuides},
-                {FVIRTKEY | FSHIFT, VK_UP, taller}, {FVIRTKEY | FSHIFT, VK_DOWN, shorter},
-                {FVIRTKEY | FSHIFT, VK_LEFT, narrower}, {FVIRTKEY | FSHIFT, VK_RIGHT, wider}};
+                {FVIRTKEY | FCONTROL | FSHIFT, 'G', ungroupComponent},
+                {FVIRTKEY | FCONTROL | FALT, 'G', groupObjects},
+                {FVIRTKEY | FALT | FSHIFT, 'I', componentMenu},
+                {FVIRTKEY | FALT, 'I', objects},
+                {FVIRTKEY | FALT, 'C', insertConnector},
+                {FVIRTKEY, VK_F4, layerList},
+                {FVIRTKEY | FCONTROL | FSHIFT, 'I', insertIcon},
+                {FVIRTKEY | FCONTROL, '0', fitView}, {FVIRTKEY | FCONTROL, 'A', selectAll},
+                {FVIRTKEY, VK_NEXT, selectNext}, {FVIRTKEY, VK_PRIOR, selectPrevious},
+                {FVIRTKEY, 'Z', toggleHorizontalGuides}, {FVIRTKEY, 'X', toggleVerticalGuides}};
             const auto accel = CreateAcceleratorTableW(shortcuts, ARRAYSIZE(shortcuts));
             MSG msg{};
             BOOL result;
             while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
-                if (TranslateAcceleratorW(window.hwnd, accel, &msg)) continue;
-                if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && IsDialogMessageW(window.hwnd, &msg)) continue;
+                if (window.fullscreen_key(msg)) continue;
+                if (window.geometry_key(msg)) continue;
+                if (window.floating_key(msg)) continue;
+                const bool floatingFocus = window.floating_focus();
+                bool documentShortcut = false;
+                if (floatingFocus && msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL) < 0) {
+                    documentShortcut = msg.wParam == 'S' || msg.wParam == 'O' || msg.wParam == 'N';
+                    if (msg.wParam == 'Z' || msg.wParam == 'Y') {
+                        wchar_t type[16]{};
+                        GetClassNameW(GetFocus(), type, ARRAYSIZE(type));
+                        documentShortcut = lstrcmpiW(type, L"Edit") != 0;
+                    }
+                }
+                if ((!floatingFocus || documentShortcut) && TranslateAcceleratorW(window.hwnd, accel, &msg)) continue;
+                if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && IsDialogMessageW(window.hwnd, &msg)) {
+                    window.scroll_to_floating_focus();
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

@@ -12,16 +12,21 @@ add_library(fw3_ui STATIC "${core}/Fw3Ui.cpp" "${core}/Fw3Save.cpp" "${core}/Fw3
 target_include_directories(fw3_ui PUBLIC "${core}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 shlwapi uxtheme dwmapi)
 
-add_library(design_model STATIC design.cpp merge.cpp)
-target_link_libraries(design_model PUBLIC windowsapp ole32 d2d1 delayimp)
+add_library(design_model STATIC design.cpp connectors.cpp components.cpp history.cpp icons.cpp merge.cpp shape_image.cpp)
+target_include_directories(design_model PUBLIC "${core}")
+target_link_libraries(design_model PUBLIC windowsapp ole32 d2d1 delayimp windowscodecs crypt32)
 target_link_options(design_model INTERFACE /DELAYLOAD:d2d1.dll)
 
-add_executable(FW3DesignApp WIN32 window.cpp canvas.cpp design.rc)
+add_library(design_canvas STATIC canvas.cpp neon.cpp preview.cpp)
+target_link_libraries(design_canvas PUBLIC design_model fw3_ui gdiplus)
+
+add_executable(FW3DesignApp WIN32 window.cpp canvas_navigation.cpp icon_picker.cpp layer_picker.cpp design.rc)
 set_target_properties(FW3DesignApp PROPERTIES OUTPUT_NAME FW3Design)
-target_link_libraries(FW3DesignApp PRIVATE design_model fw3_ui gdiplus)
+target_link_libraries(FW3DesignApp PRIVATE design_canvas)
 add_executable(FW3DesignCli cli.cpp design.rc)
 set_target_properties(FW3DesignCli PROPERTIES OUTPUT_NAME fw3design-cli)
-target_link_libraries(FW3DesignCli PRIVATE design_model)
+target_link_libraries(FW3DesignCli PRIVATE design_canvas)
+target_link_options(FW3DesignCli PRIVATE /DELAYLOAD:gdiplus.dll)
 
 foreach(target FW3DesignApp FW3DesignCli)
     target_link_options(${target} PRIVATE /OPT:REF /OPT:ICF /MANIFEST:EMBED

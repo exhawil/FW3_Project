@@ -1,4 +1,5 @@
 #include "design.hpp"
+#include "connectors.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,8 @@ void visit_vertices(const Shape& shape, Visitor visit) {
     if (shape.kind == Kind::compound) {
         for (const auto& contour : *shape.contours)
             for (const auto p : contour) visit(contour_point(shape, p));
+    } else if (shape.kind == Kind::icon) {
+        for (int i = iconFirstCorner; i < anchor_count(shape.kind); ++i) visit(anchor(shape, i));
     } else if (shape.kind != Kind::ellipse) {
         for (int i = 0; i < point_count(shape.kind); ++i) visit(shape.points[i]);
     }
@@ -201,7 +204,21 @@ MergeResult merge_shapes(Document& doc, std::span<const int> indices) {
     auto shape = unite(doc, indices);
     if (!shape) return MergeResult::geometryError;
     shape->fillColor = doc.shapes[indices.back()].fillColor;
+    shape->image = doc.shapes[indices.back()].image;
+    shape->neon = doc.shapes[indices.back()].neon;
     shape->strokeColor = doc.shapes[indices.back()].strokeColor;
+    shape->strokeWidth = doc.shapes[indices.back()].strokeWidth;
+    shape->label = doc.shapes[indices.back()].label;
+    shape->text = doc.shapes[indices.back()].text;
+    shape->textPlacement = doc.shapes[indices.back()].textPlacement;
+    shape->wrapText = doc.shapes[indices.back()].wrapText;
+    shape->rotationDegrees = doc.shapes[indices.back()].rotationDegrees;
+    shape->flipX = doc.shapes[indices.back()].flipX;
+    shape->flipY = doc.shapes[indices.back()].flipY;
+    const auto group = doc.shapes[indices.back()].component;
+    if (group && std::ranges::all_of(indices, [&](int index) { return doc.shapes[index].component == group; }))
+        shape->component = group;
+    sync_connector_positions(doc);
     const auto insertion = indices.back() - static_cast<int>(indices.size()) + 1;
     for (auto i = indices.rbegin(); i != indices.rend(); ++i) doc.shapes.erase(doc.shapes.begin() + *i);
     doc.shapes.insert(doc.shapes.begin() + insertion, std::move(*shape));

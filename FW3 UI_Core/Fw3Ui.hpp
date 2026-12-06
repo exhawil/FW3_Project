@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Fw3ToolIcon.hpp"
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -56,25 +58,7 @@ enum class Theme { light, dark };
 enum class Type { caption, body, strong, title, smallCaption, fineCaption };
 enum class Button { secondary, primary };
 enum class ButtonIcon { zoomIn = 1, zoomOut };
-enum class ToolIcon {
-    folder, tree, refresh, explorer, hierarchy, settings, files, filter, preview,
-    extract, archive, extractSelection, up, columns, previous, next, zoomIn, zoomOut, theme, save, wrap, highlight,
-    search, close, matchCase, edit, remove, restore, stop, tiles, history, hide,
-    play, pause, fullscreen, newFile, redo, brush, eraser, marquee, palette, strokeWidth, picture, terminal,
-    ellipseSelect, lasso, wand, eyedropper, selectionOptions, layerAdd, layerMerge, down, movePixels, visible,
-    dimensionWidth, dimensionHeight, opacity, dockPanel, textTool, shapeTool,
-    fillBucket, gradient, collapsePane, expandPane, grid, objectPointer,
-    pageSingle, pageFacing, fitPage, actualSize, continuousPages, apply, saveAs, imageInsert, layerLock, annotationArrow, crop,
-    polygonLasso, cloneStamp, clipboard, scissors, imageResize, canvasResize, rotateRight, rotateLeft,
-    angleGuide, flipHorizontal, flipVertical, toneCurve, histogram, exposure, temperature, tonalSplit,
-    sparkles, blur, sharpen, exportFile, layerMask, alignObjects, maskInvert, rasterize,
-    textBold, textItalic, textUnderline, textStrikethrough, none, volume, volumeMuted, subtitles, playlist, exitFullscreen,
-    mailReply, mailForward, add, mailSend, mailInbox, mailDraft, mailRead, mailUnread, mailFlag, mailAccount, database, clock, addressBook,
-    textAlignLeft, textAlignCenter, textAlignRight, horizontalRule, unicodeSymbol, bulletList, numberedList, hyperlink,
-    indentDecrease, indentIncrease, lineSpacing, chevronDown, mailReplyAll, textSuperscript, textSubscript,
-    forwardFive, backFive, shield, network, minimize,
-    shapeLine, shapeTriangle, shapeSquare, shapeCircle
-};
+enum class ButtonIconPlacement { centered, leading };
 enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell };
 enum class Status { normal, positive, error };
 
@@ -140,7 +124,7 @@ void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
                        bool selected, bool focused, bool dropTarget) noexcept;
 enum class DeviceKind { computer, phone };
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget) noexcept;
+                       bool selected, bool focused, bool dropTarget, bool favorite = false) noexcept;
 void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept;
 void place(HWND control, RECT area) noexcept;
 struct WindowPlacement {
@@ -155,7 +139,8 @@ void apply_dpi_rect(HWND window, const RECT& suggested) noexcept;
 // These adapters preserve the native Windows control and its accessibility provider.
 [[nodiscard]] bool style_button(HWND control, Button role) noexcept;
 [[nodiscard]] bool style_button(HWND control, Button role, ButtonIcon icon) noexcept;
-[[nodiscard]] bool style_button(HWND control, Button role, ToolIcon icon) noexcept;
+[[nodiscard]] bool style_button(HWND control, Button role, ToolIcon icon,
+                                ButtonIconPlacement placement = ButtonIconPlacement::centered) noexcept;
 [[nodiscard]] bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept;
 // Keeps the native button's click, checkbox, keyboard and accessibility behavior.
 [[nodiscard]] bool style_tool_button(HWND control, const Context& ui, ToolIcon icon,
@@ -166,6 +151,9 @@ void set_tool_button_swatch(HWND control,DWORD argb) noexcept;
 void add_tooltip(HWND control, const wchar_t* text) noexcept;
 void update_tooltip(HWND control, const wchar_t* text) noexcept;
 void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF color) noexcept;
+inline constexpr int toolIconPathSize = 256;
+// Records a GDI path at toolIconPathSize. GetPath retrieves its curves without flattening them.
+[[nodiscard]] bool trace_tool_icon_path(HDC dc, ToolIcon icon, bool interior = false) noexcept;
 [[nodiscard]] HIMAGELIST make_tool_images(HWND owner, const Context& ui, std::span<const ToolIcon> icons,
                                           int height = metrics::commandIcon, bool selectedImages = false) noexcept;
 void unstyle_tool_button(HWND control, ToolIcon icon, ToolLabel label = ToolLabel::besideIcon) noexcept;

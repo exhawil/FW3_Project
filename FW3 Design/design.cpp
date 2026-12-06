@@ -1,12 +1,21 @@
 #include "design.hpp"
+#include "connectors.hpp"
+#include "shape_image.hpp"
+#include "icons.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <fstream>
+#include <cstring>
+#include <istream>
 #include <iomanip>
 #include <locale>
+#include <numeric>
+#include <numbers>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <windows.h>
 #include <objbase.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -17,10 +26,30 @@ namespace {
 constexpr double maxCoordinate = 1000000;
 constexpr double minExtent = 2;
 constexpr double coordinateTolerance = 1e-9;
-constexpr unsigned maxFileBytes = 4 * 1024 * 1024;
-constexpr std::array<std::string_view, 5> names{"line", "triangle", "quadrilateral", "ellipse", "compound"};
+constexpr std::array<std::string_view, 7> names{"line", "triangle", "quadrilateral", "ellipse", "compound", "icon", "connector"};
 
 bool coordinate(double value) { return std::abs(value) <= maxCoordinate; }
+
+int normalize_angle(int degrees) { return (degrees % 360 + 360) % 360; }
+
+Point rotation_terms(int degrees) {
+    switch (normalize_angle(degrees)) {
+    case 0: return {1, 0};
+    case 90: return {0, 1};
+    case 180: return {-1, 0};
+    case 270: return {0, -1};
+    default:
+        const auto radians = degrees * std::numbers::pi / 180;
+        return {std::cos(radians), std::sin(radians)};
+    }
+}
+
+Point rotate_point(Point point, Point pivot, Point terms) {
+    const double x = point.x - pivot.x, y = point.y - pivot.y;
+    return {pivot.x + x * terms.x - y * terms.y, pivot.y + x * terms.y + y * terms.x};
+}
+
+Point midpoint(Bounds b) { return {(b.left + b.right) / 2, (b.top + b.bottom) / 2}; }
 bool gap_valid(int value) { return value >= 0 && value <= maxGap; }
 bool has_extent(Bounds b) {
     return b.right - b.left >= minExtent - coordinateTolerance &&
@@ -44,15 +73,27 @@ void write_bounds(std::ostream& out, Bounds bounds) {
 }
 
 Bounds normalization_frame(const Document& doc) {
-    if (doc.shapes.empty() && !doc.guides) return {0, 0, 1, 1};
-    auto frame = doc.guides ? doc.guides->reference : bounds(doc.shapes.front());
+    std::optional<Bounds> contents;
+    const auto include = [&](Bounds b) {
+        if (contents) {
+            *contents = {std::min(contents->left, b.left), std::min(contents->top, b.top),
+                         std::max(contents->right, b.right), std::max(contents->bottom, b.bottom)};
+        } else contents = b;
+    };
+    if (doc.artboard) include(*doc.artboard);
+    if (doc.guides) include(doc.guides->reference);
+    std::optional<ConnectorTargets> targets;
     for (const auto& shape : doc.shapes) {
-        const auto b = bounds(shape);
-        frame.left = std::min(frame.left, b.left);
-        frame.top = std::min(frame.top, b.top);
-        frame.right = std::max(frame.right, b.right);
-        frame.bottom = std::max(frame.bottom, b.bottom);
+        if (shape.connector) {
+            if (!targets) targets.emplace(doc);
+            for (const auto p : connector_endpoints(shape, *targets))
+                include({p.x, p.y, p.x, p.y});
+        } else {
+            include(bounds(shape));
+            if (shape.frameDegrees) include(frame_bounds(shape));
+        }
     }
+    auto frame = contents.value_or(Bounds{0, 0, 1, 1});
     // Integer frame edges are stable when normalized values are read and saved again.
     frame = {std::floor(frame.left), std::floor(frame.top), std::ceil(frame.right), std::ceil(frame.bottom)};
     if (frame.left == frame.right) {
@@ -79,9 +120,189 @@ std::string color_text(std::uint32_t argb) {
     for (auto i = hex.size() - 1; i > 0; --i, value >>= 4) hex[i] = "0123456789ABCDEF"[value & 15];
     return hex;
 }
+
+void write_string(std::ostream& out, std::wstring_view text) {
+    out.put('"');
+    for (const unsigned char c : winrt::to_string(text)) {
+        if (c == '"' || c == '\\') {
+            out.put('\\').put(static_cast<char>(c));
+        } else if (c < 32) {
+            constexpr char digits[] = "0123456789abcdef";
+            out << "\\u00" << digits[c >> 4] << digits[c & 15];
+        } else {
+            out.put(static_cast<char>(c));
+        }
+    }
+    out.put('"');
+}
+}
+
+std::optional<Bounds> content_bounds(const Document& doc, bool includeGuides) {
+    const bool useGuide = includeGuides && doc.guides.has_value();
+    if (doc.shapes.empty() && !useGuide && !doc.artboard) return {};
+    const ConnectorTargets targets(doc);
+    const auto extent = [&](const Shape& shape) {
+        return shape.connector ? route_connector(shape, targets).bounds() : bounds(shape);
+    };
+    auto frame = useGuide ? doc.guides->reference : doc.artboard ? *doc.artboard : extent(doc.shapes.front());
+    const auto include = [&](Bounds b) {
+        frame.left = std::min(frame.left, b.left);
+        frame.top = std::min(frame.top, b.top);
+        frame.right = std::max(frame.right, b.right);
+        frame.bottom = std::max(frame.bottom, b.bottom);
+    };
+    if (doc.artboard) include(*doc.artboard);
+    for (const auto& shape : doc.shapes) {
+        auto b = extent(shape);
+        if (shape.neon) {
+            const auto margin = shape.neon->radius + visible_outline_width(shape) / 2;
+            b = {b.left - margin, b.top - margin, b.right + margin, b.bottom + margin};
+        }
+        include(b);
+    }
+    return frame;
+}
+
+std::optional<UiObject> parse_ui_object(std::wstring_view value) {
+    constexpr std::wstring_view objects[]{L"button", L"field", L"card", L"badge", L"heading", L"divider"};
+    const auto found = std::ranges::find(objects, value);
+    if (found == std::end(objects)) return {};
+    return static_cast<UiObject>(found - std::begin(objects));
+}
+
+Shape make_ui_object(UiObject object, Point position) {
+    const auto box = [&](double width, double height, int radius, std::uint32_t fill, std::uint32_t stroke,
+                         const wchar_t* label, const wchar_t* text, TextPlacement placement = TextPlacement::center) {
+        Shape shape{Kind::quadrilateral};
+        const auto [x, y] = position;
+        shape.points = {position, Point{x + width, y}, Point{x + width, y + height}, Point{x, y + height}};
+        shape.radius = radius;
+        shape.fillColor = fill;
+        if (stroke) shape.strokeColor = stroke;
+        shape.label = label;
+        shape.text = text;
+        shape.textPlacement = placement;
+        return shape;
+    };
+    switch (object) {
+    case UiObject::button: return box(132, 40, 9, 0xff176b5b, 0, L"기본 버튼", L"계속");
+    case UiObject::field: return box(220, 40, 8, 0xfff8fafc, 0xff8392a6, L"입력란", L"내용을 입력하세요", TextPlacement::left);
+    case UiObject::card: return box(224, 136, 16, 0xffedf4ff, 0xffa5bce4, L"카드", L"카드 제목", TextPlacement::topLeft);
+    case UiObject::badge: return box(88, 28, 14, 0xffe9defa, 0, L"상태 배지", L"진행 중");
+    case UiObject::heading: return box(220, 42, 0, 0x00000000, 0, L"제목", L"섹션 제목", TextPlacement::left);
+    case UiObject::divider: {
+        Shape shape{Kind::line};
+        shape.points = {position, Point{position.x + 220, position.y}};
+        shape.strokeColor = 0xff8392a6;
+        shape.label = L"구분선";
+        return shape;
+    }
+    }
+    return {};
+}
+
+bool valid_annotation(std::wstring_view text, std::size_t limit) {
+    return text.size() <= limit && text.find(L'\0') == std::wstring_view::npos &&
+           (text.empty() || WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                                               static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr) > 0);
+}
+
+std::wstring with_line_breaks(std::wstring_view text, std::wstring_view lineBreak) {
+    std::wstring result;
+    result.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\r' || text[i] == L'\n') {
+            result += lineBreak;
+            if (text[i] == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+        } else result += text[i];
+    }
+    return result;
 }
 
 std::string_view name(Kind kind) { return names[static_cast<int>(kind)]; }
+
+std::wstring_view layer_kind_name(Kind kind) {
+    constexpr std::wstring_view types[]{L"직선", L"삼각형", L"사각형", L"타원", L"합친 도형", L"아이콘", L"직각 화살표"};
+    return types[static_cast<int>(kind)];
+}
+
+std::wstring_view layer_title(const Shape& shape) {
+    if (!shape.label.empty()) return shape.label;
+    if (!shape.text.empty()) return shape.text;
+    if (shape.kind == Kind::icon) return icon_info(shape.icon).label;
+    return layer_kind_name(shape.kind);
+}
+
+std::vector<int> find_layers(const Document& doc, std::wstring_view query) {
+    constexpr std::wstring_view whitespace = L" \t\r\n";
+    std::vector<std::wstring_view> terms;
+    for (auto start = query.find_first_not_of(whitespace); start != std::wstring_view::npos;) {
+        const auto end = query.find_first_of(whitespace, start);
+        terms.push_back(query.substr(start, end - start));
+        start = query.find_first_not_of(whitespace, end);
+    }
+    const auto contains = [](std::wstring_view value, std::wstring_view term) {
+        return !value.empty() && FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE,
+                 value.data(), static_cast<int>(value.size()), term.data(), static_cast<int>(term.size()),
+                 nullptr, nullptr, nullptr, 0) >= 0;
+    };
+    static const auto typeKeys = [] {
+        std::array<std::wstring, names.size()> keys;
+        std::ranges::transform(names, keys.begin(), [](std::string_view name) {
+            return std::wstring(name.begin(), name.end());
+        });
+        return keys;
+    }();
+    std::vector<int> found;
+    found.reserve(doc.shapes.size());
+    for (int index = static_cast<int>(doc.shapes.size()) - 1; index >= 0; --index) {
+        const auto& shape = doc.shapes[index];
+        const auto matches = [&](std::wstring_view term) {
+            if (term.front() == L'#') return term.substr(1) == std::to_wstring(index + 1);
+            if (contains(shape.label, term) || contains(shape.text, term) ||
+                contains(layer_kind_name(shape.kind), term) || contains(typeKeys[static_cast<int>(shape.kind)], term))
+                return true;
+            if (shape.component) {
+                const auto& component = component_info(*shape.component);
+                if (contains(component.key, term) || contains(component.title, term)) return true;
+            }
+            if (shape.kind == Kind::icon) {
+                const auto& icon = icon_info(shape.icon);
+                return contains(icon.key, term) || contains(icon.label, term);
+            }
+            return false;
+        };
+        if (std::ranges::all_of(terms, matches)) found.push_back(index);
+    }
+    return found;
+}
+
+void write_layers(std::ostream& out, const Document& doc, std::wstring_view query) {
+    const auto layers = find_layers(doc, query);
+    out << '[';
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const int index = layers[i];
+        const auto& shape = doc.shapes[index];
+        out << (i ? ",\n" : "\n") << "  {\"index\": " << index + 1 << ", \"type\": \"" << name(shape.kind)
+            << "\", \"name\": ";
+        write_string(out, layer_title(shape));
+        if (!shape.text.empty()) {
+            out << ", \"text\": ";
+            write_string(out, shape.text);
+        }
+        if (shape.kind == Kind::icon) {
+            out << ", \"icon\": ";
+            write_string(out, icon_info(shape.icon).key);
+        }
+        if (shape.component) {
+            out << ", \"component\": ";
+            write_string(out, component_info(*shape.component).key);
+        }
+        out << '}';
+    }
+    if (!layers.empty()) out << '\n';
+    out << "]\n";
+}
 
 std::optional<Kind> parse_kind(std::string_view value) {
     const auto found = std::find(names.begin(), names.end(), value);
@@ -105,20 +326,26 @@ int point_count(Kind kind) {
     }
 }
 
-int anchor_count(Kind kind) { return kind == Kind::ellipse || kind == Kind::compound ? 4 : point_count(kind); }
-
-Point anchor(const Shape& shape, int index) {
-    if (shape.kind == Kind::compound) {
-        const auto a = shape.points[0], b = shape.points[1];
-        return std::array<Point, 4>{{a, {b.x, a.y}, b, {a.x, b.y}}}[index];
-    }
-    if (shape.kind != Kind::ellipse) return shape.points[index];
-    const auto b = bounds(shape);
-    const double x = (b.left + b.right) / 2, y = (b.top + b.bottom) / 2;
-    return std::array<Point, 4>{{{b.left, y}, {x, b.top}, {b.right, y}, {x, b.bottom}}}[index];
+int anchor_count(Kind kind) {
+    if (kind == Kind::icon) return iconFirstCorner + 4;
+    return kind == Kind::ellipse || kind == Kind::compound ? 4 : point_count(kind);
 }
 
-Bounds bounds(const Shape& shape) {
+Point anchor(const Shape& shape, int index) {
+    if (shape.kind == Kind::compound || (shape.kind == Kind::icon && index >= iconFirstCorner)) {
+        if (shape.kind == Kind::icon) index -= iconFirstCorner;
+        const auto a = shape.points[0], b = shape.points[1];
+        const auto p = std::array<Point, 4>{{a, {b.x, a.y}, b, {a.x, b.y}}}[index];
+        return shape.frameDegrees ? rotate_point(p, midpoint(frame_bounds(shape)), rotation_terms(shape.frameDegrees)) : p;
+    }
+    if (shape.kind != Kind::ellipse && shape.kind != Kind::icon) return shape.points[index];
+    const auto b = frame_bounds(shape);
+    const double x = (b.left + b.right) / 2, y = (b.top + b.bottom) / 2;
+    const auto p = std::array<Point, 4>{{{b.left, y}, {x, b.top}, {b.right, y}, {x, b.bottom}}}[index];
+    return shape.frameDegrees ? rotate_point(p, {x, y}, rotation_terms(shape.frameDegrees)) : p;
+}
+
+Bounds frame_bounds(const Shape& shape) {
     const auto first = shape.points.front();
     Bounds result{first.x, first.y, first.x, first.y};
     for (int i = 1; i < point_count(shape.kind); ++i) {
@@ -129,6 +356,19 @@ Bounds bounds(const Shape& shape) {
         result.bottom = std::max(result.bottom, p.y);
     }
     return result;
+}
+
+Bounds bounds(const Shape& shape) {
+    const auto frame = frame_bounds(shape);
+    if (!shape.frameDegrees) return frame;
+    const auto center = midpoint(frame);
+    const auto angle = rotation_terms(shape.frameDegrees);
+    const auto x = (frame.right - frame.left) / 2, y = (frame.bottom - frame.top) / 2;
+    const auto u = shape.kind == Kind::ellipse ? std::hypot(x * angle.x, y * angle.y)
+                                               : std::abs(x * angle.x) + std::abs(y * angle.y);
+    const auto v = shape.kind == Kind::ellipse ? std::hypot(x * angle.y, y * angle.x)
+                                               : std::abs(x * angle.y) + std::abs(y * angle.x);
+    return {center.x - u, center.y - v, center.x + u, center.y + v};
 }
 
 Shape make_shape(Kind kind, Point p, double size) {
@@ -145,11 +385,19 @@ Shape make_shape(Kind kind, Point p, double size) {
     case Kind::quadrilateral:
         result.points = {p, Point{right, p.y}, Point{right, bottom}, Point{p.x, bottom}};
         break;
-    case Kind::ellipse: case Kind::compound:
+    case Kind::connector:
+        return make_connector(p, {right, p.y});
+    case Kind::ellipse: case Kind::compound: case Kind::icon:
         result.points = {p, Point{right, bottom}};
         break;
     }
     return result;
+}
+
+Shape make_icon(ui::ToolIcon icon, Point position, double size) {
+    auto shape = make_shape(Kind::icon, position, size);
+    shape.icon = icon;
+    return shape;
 }
 
 std::optional<Shape> make_compound(Contours outline) {
@@ -184,14 +432,78 @@ Point contour_point(const Shape& shape, Point point) {
 
 bool is_polygon(Kind kind) { return kind == Kind::triangle || kind == Kind::quadrilateral; }
 
+bool apply_style(Shape& shape, const StylePatch& patch) {
+    bool changed = false;
+    if (patch.fill && has_fill(shape.kind) && shape.fillColor != *patch.fill) {
+        shape.fillColor = *patch.fill;
+        changed = true;
+    }
+    if (patch.stroke && shape.strokeColor != *patch.stroke) {
+        shape.strokeColor = *patch.stroke;
+        changed = true;
+    }
+    if (patch.radius && has_rounding(shape.kind) && shape.radius != *patch.radius) {
+        shape.radius = *patch.radius;
+        changed = true;
+    }
+    if (patch.strokeWidth && shape.strokeWidth != *patch.strokeWidth) {
+        shape.strokeWidth = *patch.strokeWidth;
+        changed = true;
+    }
+    if (patch.image && has_fill(shape.kind) && shape.image != *patch.image) {
+        shape.image = *patch.image;
+        changed = true;
+    }
+    if (patch.neon && supports_neon(shape.kind) && shape.neon != *patch.neon) {
+        shape.neon = *patch.neon;
+        changed = true;
+    }
+    return changed;
+}
+
+double visible_outline_width(const Shape& shape) {
+    if (shape.strokeColor) return *shape.strokeColor >> 24 ? shape.strokeWidth.value_or(2) : 0;
+    return shape.strokeWidth.value_or(shape.kind == Kind::line || shape.kind == Kind::connector ? 2 : 0);
+}
+
+std::uint32_t automatic_neon_color(std::uint32_t fill) {
+    const auto r = (fill >> 16) & 255u, g = (fill >> 8) & 255u, b = fill & 255u;
+    const auto peak = std::max({r, g, b});
+    if (!peak) return 0xffdedede;
+    const auto lift = [peak](unsigned channel) { return (channel * std::max(235u, peak) + peak / 2) / peak; };
+    return 0xff000000u | (lift(r) << 16) | (lift(g) << 8) | lift(b);
+}
+
 bool valid(const Shape& shape) {
-    if (!gap_valid(shape.radius) || (shape.radius && !is_polygon(shape.kind)) ||
-        (shape.kind == Kind::line && shape.fillColor)) return false;
+    if ((shape.image || shape.wrapText) && !has_fill(shape.kind)) return false;
+    if (shape.neon && (!supports_neon(shape.kind) || shape.neon->radius < 1 || shape.neon->radius > maxNeonRadius ||
+                       shape.neon->intensity < 1 || shape.neon->intensity > 100)) return false;
+    if ((shape.kind == Kind::connector) != bool(shape.connector)) return false;
+    if (shape.connector && (shape.connector->bends < -1 || shape.connector->bends > maxConnectorBends ||
+                            !shape.text.empty() || shape.connectionTarget)) return false;
+    if (shape.connector && shape.connector->lanes) {
+        const auto& lanes = *shape.connector->lanes;
+        if (shape.connector->bends < 1 || lanes.offsets.size() != static_cast<std::size_t>(shape.connector->bends - 1) ||
+            std::ranges::any_of(lanes.offsets, [](double offset) { return !(std::abs(offset) <= 2 * maxCoordinate); }))
+            return false;
+    }
+    if (shape.strokeWidth && (*shape.strokeWidth < 1 || *shape.strokeWidth > maxStrokeWidth)) return false;
+    if (shape.rotationDegrees < 0 || shape.rotationDegrees >= 360 || shape.frameDegrees < 0 || shape.frameDegrees >= 360 ||
+        ((shape.rotationDegrees || shape.flipX || shape.flipY) && (shape.kind == Kind::line || shape.connector))) return false;
+    if (shape.frameDegrees) {
+        if (shape.kind != Kind::icon && shape.kind != Kind::ellipse) return false;
+        const auto b = bounds(shape);
+        if (!coordinate(b.left) || !coordinate(b.top) || !coordinate(b.right) || !coordinate(b.bottom)) return false;
+    }
+    if (!gap_valid(shape.radius) || (shape.radius && !has_rounding(shape.kind)) ||
+        (!has_fill(shape.kind) && shape.fillColor)) return false;
     for (int i = 0; i < point_count(shape.kind); ++i)
         if (!coordinate(shape.points[i].x) || !coordinate(shape.points[i].y)) return false;
     if (shape.kind == Kind::compound)
         return shape.contours && shape.points[0].x < shape.points[1].x && shape.points[0].y < shape.points[1].y;
-    if (shape.kind != Kind::ellipse) return true;
+    if (shape.kind == Kind::icon && (shape.icon < ui::ToolIcon::folder || shape.icon >= ui::ToolIcon::count ||
+        shape.icon == ui::ToolIcon::none || shape.fillColor || !shape.text.empty())) return false;
+    if (shape.kind != Kind::ellipse && shape.kind != Kind::icon) return true;
     return has_extent({shape.points[0].x, shape.points[0].y, shape.points[1].x, shape.points[1].y});
 }
 
@@ -203,6 +515,13 @@ bool set_guides(Document& doc, const Shape& shape, int horizontalGap, int vertic
     return true;
 }
 
+bool set_artboard(Document& doc, Point origin, Point size) {
+    const Bounds frame{origin.x, origin.y, origin.x + size.x, origin.y + size.y};
+    if (!valid_reference(frame)) return false;
+    doc.artboard = frame;
+    return true;
+}
+
 void move(Shape& shape, Point delta) {
     for (int i = 0; i < point_count(shape.kind); ++i) {
         shape.points[i].x += delta.x;
@@ -210,13 +529,199 @@ void move(Shape& shape, Point delta) {
     }
 }
 
+namespace {
+bool valid_indices(const Document& doc, std::span<const int> indices) {
+    int previous = -1;
+    for (const int index : indices) {
+        if (index <= previous || static_cast<std::size_t>(index) >= doc.shapes.size()) return false;
+        previous = index;
+    }
+    return !indices.empty();
+}
+
+std::vector<std::vector<int>> arrangement_units(const Document& doc, std::span<const int> indices,
+                                                const ConnectorTargets& targets, bool onArtboard) {
+    std::vector<std::vector<int>> units;
+    units.reserve(onArtboard ? 1 : indices.size());
+    std::vector<int> unitOfShape(doc.shapes.size(), -1);
+    if (onArtboard) {
+        units.emplace_back(indices.begin(), indices.end());
+        for (const int index : indices) unitOfShape[index] = 0;
+    } else {
+        struct GroupCount { std::size_t selected{}, total{}; int unit = -1; };
+        std::unordered_map<const Component*, GroupCount> groups;
+        for (const int index : indices)
+            if (const auto& group = doc.shapes[index].component) ++groups[group.get()].selected;
+        if (!groups.empty())
+            for (const auto& shape : doc.shapes)
+                if (const auto group = groups.find(shape.component.get()); group != groups.end()) ++group->second.total;
+        for (const int index : indices) {
+            const auto group = groups.find(doc.shapes[index].component.get());
+            const bool wholeGroup = group != groups.end() && group->second.selected == group->second.total;
+            auto unit = wholeGroup ? group->second.unit : -1;
+            if (unit < 0) {
+                unit = static_cast<int>(units.size());
+                units.emplace_back();
+                if (wholeGroup) group->second.unit = unit;
+            }
+            units[unit].push_back(index);
+            unitOfShape[index] = unit;
+        }
+    }
+
+    for (auto& unit : units) {
+        std::erase_if(unit, [&](int index) {
+            const auto& shape = doc.shapes[index];
+            if (!shape.connector) return false;
+            return std::ranges::any_of(shape.connector->links, [&](const ConnectorLink& link) {
+                const auto target = targets.find(link);
+                return target && unitOfShape[target - doc.shapes.data()] != unitOfShape[index];
+            });
+        });
+    }
+    std::erase_if(units, [](const auto& unit) { return unit.empty(); });
+    return units;
+}
+}
+
+std::size_t arrangement_unit_count(const Document& doc, std::span<const int> indices, bool onArtboard) {
+    if (!valid_indices(doc, indices) || (onArtboard && !doc.artboard)) return 0;
+    return arrangement_units(doc, indices, ConnectorTargets(doc), onArtboard).size();
+}
+
+ArrangeResult arrange_shapes(Document& doc, std::span<const int> indices, Arrangement arrangement, bool onArtboard) {
+    const bool distribute = arrangement == Arrangement::distributeX || arrangement == Arrangement::distributeY;
+    if (!valid_indices(doc, indices) || (onArtboard && (!doc.artboard || distribute)))
+        return ArrangeResult::invalidSelection;
+    const ConnectorTargets targets(doc);
+    const auto units = arrangement_units(doc, indices, targets, onArtboard);
+    if (units.size() < (onArtboard ? 1u : distribute ? 3u : 2u)) return ArrangeResult::invalidSelection;
+
+    const bool vertical = arrangement == Arrangement::top || arrangement == Arrangement::middle ||
+                          arrangement == Arrangement::bottom || arrangement == Arrangement::distributeY;
+    const auto firstEdge = vertical ? &Bounds::top : &Bounds::left;
+    const auto lastEdge = vertical ? &Bounds::bottom : &Bounds::right;
+    struct Element { std::span<const int> members; double first, last, shift = 0; };
+    std::vector<Element> elements;
+    elements.reserve(units.size());
+    double first = maxCoordinate, last = -maxCoordinate;
+    for (const auto& unit : units) {
+        Element element{unit, maxCoordinate, -maxCoordinate};
+        for (const int index : unit) {
+            const auto& shape = doc.shapes[index];
+            const auto b = shape.connector ? route_connector(shape, targets).bounds() : bounds(shape);
+            element.first = std::min(element.first, b.*firstEdge);
+            element.last = std::max(element.last, b.*lastEdge);
+        }
+        first = std::min(first, element.first);
+        last = std::max(last, element.last);
+        elements.push_back(element);
+    }
+
+    if (distribute) {
+        std::ranges::stable_sort(elements, {}, &Element::first);
+        double occupied{};
+        for (const auto& element : elements) occupied += element.last - element.first;
+        const double available = last - first - occupied;
+        if (available < -coordinateTolerance) return ArrangeResult::tooCrowded;
+        const double gap = std::max(0.0, available) / (elements.size() - 1);
+        double next = first;
+        for (auto& element : elements) {
+            element.shift = next - element.first;
+            next += element.last - element.first + gap;
+        }
+        elements.back().shift = last - elements.back().last;
+    } else {
+        const auto anchor = [&](double low, double high) {
+            if (arrangement == Arrangement::left || arrangement == Arrangement::top) return low;
+            if (arrangement == Arrangement::right || arrangement == Arrangement::bottom) return high;
+            return (low + high) / 2;
+        };
+        const double target = onArtboard ? anchor((*doc.artboard).*firstEdge, (*doc.artboard).*lastEdge) : anchor(first, last);
+        for (auto& element : elements)
+            element.shift = target - anchor(element.first, element.last);
+    }
+
+    const auto delta = [vertical](double shift) { return vertical ? Point{0, shift} : Point{shift, 0}; };
+    std::vector<std::pair<int, std::array<Point, 4>>> updates;
+    for (const auto& element : elements) {
+        if (std::abs(element.shift) <= coordinateTolerance) continue;
+        for (const int index : element.members) {
+            auto candidate = doc.shapes[index];
+            if (candidate.connector) {
+                const auto endpoints = connector_endpoints(candidate, targets);
+                std::ranges::copy(endpoints, candidate.points.begin());
+            }
+            move(candidate, delta(element.shift));
+            if (!valid(candidate)) return ArrangeResult::outsideCanvas;
+            updates.emplace_back(index, candidate.points);
+        }
+    }
+    if (updates.empty()) return ArrangeResult::unchanged;
+    for (const auto& [index, points] : updates) doc.shapes[index].points = points;
+    return ArrangeResult::changed;
+}
+
+std::vector<int> stack_order(const Document& doc, std::span<const int> indices, StackMove direction) {
+    if (!valid_indices(doc, indices)) return {};
+    const auto count = static_cast<int>(doc.shapes.size());
+    std::vector<bool> selected(count);
+    for (const int index : indices) selected[index] = true;
+    std::vector<int> order(count);
+    std::iota(order.begin(), order.end(), 0);
+    if (direction == StackMove::front || direction == StackMove::back) {
+        std::ranges::stable_partition(order, [&](int i) { return selected[i] == (direction == StackMove::back); });
+    } else {
+        const int step = direction == StackMove::forward ? 1 : -1;
+        for (int i = step > 0 ? count - 2 : 1; i >= 0 && i < count; i -= step) {
+            const int next = i + step;
+            if (selected[order[i]] && !selected[order[next]]) std::swap(order[i], order[next]);
+        }
+    }
+    for (int i = 0; i < count; ++i)
+        if (order[i] != i) return order;
+    return {};
+}
+
+std::vector<int> inverse_stack_order(std::span<const int> order) {
+    std::vector<int> inverse(order.size());
+    for (int i = 0; i < static_cast<int>(order.size()); ++i) inverse[order[i]] = i;
+    return inverse;
+}
+
+void apply_stack_order(Document& doc, std::span<const int> order) {
+    std::vector<Shape> sorted;
+    sorted.reserve(order.size());
+    for (const int index : order) sorted.push_back(std::move(doc.shapes[index]));
+    doc.shapes.swap(sorted);
+}
+
+bool set_bounds(Shape& shape, Point topLeft, Point size) {
+    const auto b = frame_bounds(shape);
+    const double width = b.right - b.left, height = b.bottom - b.top;
+    if (!coordinate(topLeft.x) || !coordinate(topLeft.y) ||
+        !coordinate(topLeft.x + size.x) || !coordinate(topLeft.y + size.y) ||
+        size.x < 0 || size.y < 0 || (width == 0 && size.x > 0) || (height == 0 && size.y > 0)) return false;
+    auto next = shape;
+    for (int i = 0; i < point_count(shape.kind); ++i) {
+        const auto p = shape.points[i];
+        next.points[i] = {
+            width > 0 ? std::lerp(topLeft.x, topLeft.x + size.x, (p.x - b.left) / width) : topLeft.x,
+            height > 0 ? std::lerp(topLeft.y, topLeft.y + size.y, (p.y - b.top) / height) : topLeft.y
+        };
+    }
+    if (!valid(next)) return false;
+    shape.points = next.points;
+    return true;
+}
+
 bool resize(Shape& shape, bool vertical, double change) {
     const auto axis = vertical ? &Point::y : &Point::x;
-    const auto b = bounds(shape);
+    const auto b = frame_bounds(shape);
     const double start = vertical ? b.top : b.left;
     const double span = (vertical ? b.bottom : b.right) - start;
     double nextSpan = span + change;
-    const double minimum = shape.kind == Kind::ellipse ? minExtent
+    const double minimum = shape.kind == Kind::ellipse || shape.kind == Kind::icon ? minExtent
                          : is_polygon(shape.kind) || shape.kind == Kind::compound ? 1 : 0;
     if (!change || !std::isfinite(nextSpan) || nextSpan < minimum - coordinateTolerance) return false;
     if (nextSpan < minimum) nextSpan = minimum;
@@ -238,18 +743,203 @@ bool resize(Shape& shape, bool vertical, double change) {
     return true;
 }
 
-void move_handle(Shape& shape, int index, Point to) {
+Bounds selection_bounds(const Document& doc, std::span<const int> indices) {
+    std::optional<ConnectorTargets> targets;
+    const auto extent = [&](const Shape& shape) {
+        if (!shape.connector) return bounds(shape);
+        if (!targets) targets.emplace(doc);
+        return route_connector(shape, *targets).bounds();
+    };
+    auto result = extent(doc.shapes[indices.front()]);
+    for (const int index : indices.subspan(1)) {
+        const auto b = extent(doc.shapes[index]);
+        result = {std::min(result.left, b.left), std::min(result.top, b.top),
+                  std::max(result.right, b.right), std::max(result.bottom, b.bottom)};
+    }
+    return result;
+}
+
+bool scale_about(Shape& shape, bool vertical, double pivot, double factor) {
+    if (!std::isfinite(factor) || factor <= 0) return false;
+    auto next = shape;
+    const auto axis = vertical ? &Point::y : &Point::x;
+    for (int i = 0; i < point_count(shape.kind); ++i)
+        next.points[i].*axis = pivot + (shape.points[i].*axis - pivot) * factor;
+    if (!valid(next)) return false;
+    shape.points = next.points;
+    return true;
+}
+
+bool rotate_about(Shape& shape, Point pivot, int degrees) {
+    degrees = normalize_angle(degrees);
+    if (!degrees) return true;
+    const auto terms = rotation_terms(degrees);
+    auto next = shape;
+    if ((shape.kind == Kind::ellipse || shape.kind == Kind::icon) && degrees % 90) {
+        const auto center = midpoint(frame_bounds(shape));
+        const auto target = rotate_point(center, pivot, terms);
+        move(next, {target.x - center.x, target.y - center.y});
+        next.frameDegrees = normalize_angle(next.frameDegrees + degrees);
+    } else if (shape.kind == Kind::compound && degrees % 90) {
+        auto contours = *shape.contours;
+        for (auto& contour : contours)
+            for (auto& p : contour) p = rotate_point(contour_point(shape, p), pivot, terms);
+        auto outline = make_compound(std::move(contours));
+        if (!outline) return false;
+        next.points = outline->points;
+        next.contours = std::move(outline->contours);
+    } else {
+        for (int i = 0; i < point_count(shape.kind); ++i)
+            next.points[i] = rotate_point(shape.points[i], pivot, terms);
+        if (shape.kind == Kind::ellipse || shape.kind == Kind::icon || shape.kind == Kind::compound) {
+            const auto b = frame_bounds(next);
+            next.points[0] = {b.left, b.top};
+            next.points[1] = {b.right, b.bottom};
+        }
+        if (shape.kind == Kind::compound) {
+            auto contours = std::make_shared<Contours>(*shape.contours);
+            for (auto& contour : *contours)
+                for (auto& p : contour) p = rotate_point(p, {.5, .5}, terms);
+            next.contours = std::move(contours);
+        }
+    }
+    if (shape.kind != Kind::line && !shape.connector)
+        next.rotationDegrees = normalize_angle(next.rotationDegrees + degrees);
+    if (shape.connector && shape.connector->lanes && degrees % 90 == 0) {
+        auto data = *shape.connector;
+        const bool swapsAxes = degrees != 180;
+        bool horizontal = !data.lanes->startsHorizontal;
+        for (auto& offset : data.lanes->offsets) {
+            if (degrees == 180 || (degrees == 90 && horizontal) || (degrees == 270 && !horizontal))
+                offset = -offset;
+            horizontal = !horizontal;
+        }
+        if (swapsAxes) data.lanes->startsHorizontal = !data.lanes->startsHorizontal;
+        next.connector = std::make_shared<const Connector>(std::move(data));
+    }
+    if (!valid(next)) return false;
+    shape = std::move(next);
+    return true;
+}
+
+bool flip_about(Shape& shape, Point pivot, bool horizontal) {
+    const auto axis = horizontal ? &Point::x : &Point::y;
+    auto next = shape;
+    for (int i = 0; i < point_count(shape.kind); ++i)
+        next.points[i].*axis = 2 * (pivot.*axis) - shape.points[i].*axis;
+    if (shape.kind == Kind::ellipse || shape.kind == Kind::icon || shape.kind == Kind::compound)
+        std::swap(next.points[0].*axis, next.points[1].*axis);
     if (shape.kind == Kind::compound) {
+        auto contours = std::make_shared<Contours>(*shape.contours);
+        for (auto& contour : *contours)
+            for (auto& p : contour) p.*axis = 1 - p.*axis;
+        next.contours = std::move(contours);
+    }
+    if (shape.kind != Kind::line && !shape.connector) {
+        next.rotationDegrees = normalize_angle(-next.rotationDegrees);
+        next.frameDegrees = normalize_angle(-next.frameDegrees);
+        (horizontal ? next.flipX : next.flipY) ^= true;
+    }
+    if (shape.connector && shape.connector->lanes) {
+        auto data = *shape.connector;
+        bool horizontalLane = !data.lanes->startsHorizontal;
+        for (auto& offset : data.lanes->offsets) {
+            if (horizontalLane != horizontal) offset = -offset;
+            horizontalLane = !horizontalLane;
+        }
+        next.connector = std::make_shared<const Connector>(std::move(data));
+    }
+    if (!valid(next)) return false;
+    shape = std::move(next);
+    return true;
+}
+
+std::vector<int> group_members(const Document& doc, std::span<const int> indices) {
+    if (indices.size() < 2 || !valid_indices(doc, indices)) return {};
+    const auto first = doc.shapes[indices.front()].component;
+    if (first && std::ranges::all_of(indices, [&](int i) { return doc.shapes[i].component == first; })) return {};
+    return expand_groups(doc, indices);
+}
+
+std::vector<int> expand_groups(const Document& doc, std::span<const int> indices) {
+    if (indices.size() == doc.shapes.size()) return {indices.begin(), indices.end()};
+    std::unordered_set<const Component*> groups;
+    for (const int i : indices)
+        if (const auto& group = doc.shapes[i].component) groups.insert(group.get());
+    if (groups.empty()) return {indices.begin(), indices.end()};
+    std::vector<int> members;
+    members.reserve(indices.size());
+    auto selected = indices.begin();
+    for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
+        if (selected != indices.end() && *selected == i) {
+            ++selected;
+            members.push_back(i);
+        } else if (groups.contains(doc.shapes[i].component.get())) {
+            members.push_back(i);
+        }
+    }
+    return members;
+}
+
+std::vector<Shape> duplicate_shapes(const Document& doc, std::span<const int> indices, Point delta) {
+    if (indices.size() > maxShapes - doc.shapes.size()) return {};
+    std::unordered_map<const Component*, std::shared_ptr<const Component>> copies;
+    std::unordered_map<const ConnectionTarget*, std::shared_ptr<const ConnectionTarget>> copiedTargets;
+    for (const int i : indices)
+        if (const auto& target = doc.shapes[i].connectionTarget)
+            copiedTargets.emplace(target.get(), std::make_shared<const ConnectionTarget>());
+    std::optional<ConnectorTargets> targets;
+    std::vector<Shape> shapes;
+    shapes.reserve(indices.size());
+    for (const int i : indices) {
+        auto& copy = shapes.emplace_back(doc.shapes[i]);
+        if (copy.connectionTarget) copy.connectionTarget = copiedTargets.at(copy.connectionTarget.get());
+        if (copy.connector) {
+            if (!targets) targets.emplace(doc);
+            const auto ends = connector_endpoints(copy, *targets);
+            std::copy(ends.begin(), ends.end(), copy.points.begin());
+            auto connector = *copy.connector;
+            for (auto& link : connector.links) {
+                const auto found = copiedTargets.find(link.target.get());
+                link.target = found != copiedTargets.end() ? found->second : nullptr;
+            }
+            copy.connector = std::make_shared<const Connector>(std::move(connector));
+        }
+        move(copy, delta);
+        if (!valid(copy)) return {};
+        if (copy.component) {
+            auto [entry, inserted] = copies.try_emplace(copy.component.get());
+            if (inserted) entry->second = std::make_shared<const Component>(*copy.component);
+            copy.component = entry->second;
+        }
+    }
+    return shapes;
+}
+
+void move_handle(Shape& shape, int index, Point to) {
+    if (shape.frameDegrees) {
+        const auto center = midpoint(frame_bounds(shape));
+        const int angle = std::exchange(shape.frameDegrees, 0);
+        move_handle(shape, index, rotate_point(to, center, rotation_terms(-angle)));
+        const auto local = midpoint(frame_bounds(shape));
+        const auto world = rotate_point(local, center, rotation_terms(angle));
+        move(shape, {world.x - local.x, world.y - local.y});
+        shape.frameDegrees = angle;
+        return;
+    }
+    if (shape.kind == Kind::compound || (shape.kind == Kind::icon && index >= iconFirstCorner)) {
+        const double minimum = shape.kind == Kind::icon ? minExtent : 1.0;
+        if (shape.kind == Kind::icon) index -= iconFirstCorner;
         auto& a = shape.points[0];
         auto& b = shape.points[1];
-        const auto minWidth = std::min(b.x - a.x, 1.0), minHeight = std::min(b.y - a.y, 1.0);
+        const auto minWidth = std::min(b.x - a.x, minimum), minHeight = std::min(b.y - a.y, minimum);
         if (index == 0 || index == 3) a.x = std::min(to.x, b.x - minWidth);
         else b.x = std::max(to.x, a.x + minWidth);
         if (index == 0 || index == 1) a.y = std::min(to.y, b.y - minHeight);
         else b.y = std::max(to.y, a.y + minHeight);
         return;
     }
-    if (shape.kind != Kind::ellipse) {
+    if (shape.kind != Kind::ellipse && shape.kind != Kind::icon) {
         shape.points[index] = to;
         return;
     }
@@ -294,41 +984,23 @@ std::optional<Point> snap(const Guides& guides, Point point, double tolerance) {
 }
 
 std::optional<Point> snap_to_guides(const std::optional<Guides>& guides, std::optional<Bounds> internal,
-                                   Point point, DragAxis axis, double tolerance) {
-    std::optional<Point> nearest;
-    double distance = HUGE_VAL;
-    const auto consider = [&](Point candidate) {
-        if (axis == DragAxis::horizontal) candidate.y = point.y;
-        if (axis == DragAxis::vertical) candidate.x = point.x;
-        const auto dx = std::abs(candidate.x - point.x), dy = std::abs(candidate.y - point.y);
-        const double squared = dx * dx + dy * dy;
-        if (dx <= tolerance && dy <= tolerance && squared < distance) {
-            nearest = candidate;
-            distance = squared;
-        }
-    };
-    if (guides) {
-        const auto b = guides->reference;
-        consider({nearest_guide(point.x, b.left, b.right - b.left, guides->verticalGap),
-                  nearest_guide(point.y, b.top, b.bottom - b.top, guides->horizontalGap)});
-    }
-    if (internal) {
-        const auto b = *internal;
-        const Point center{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
-        const bool nearVertical = axis != DragAxis::vertical && point.y >= b.top && point.y <= b.bottom &&
-                                  std::abs(point.x - center.x) <= tolerance;
-        const bool nearHorizontal = axis != DragAxis::horizontal && point.x >= b.left && point.x <= b.right &&
-                                    std::abs(point.y - center.y) <= tolerance;
-        if (nearVertical || nearHorizontal)
-            consider({nearVertical ? center.x : point.x, nearHorizontal ? center.y : point.y});
-    }
-    return nearest;
+                                   Point point, DragAxis axis, double tolerance, std::optional<Bounds> artboard) {
+    const auto result = snap_move({point.x, point.y, point.x, point.y}, {}, guides, internal, tolerance, artboard, axis);
+    return result ? std::optional{result->marker} : std::nullopt;
 }
 
 std::optional<Point> snap_handle(Shape& shape, int index, const std::optional<Guides>& guides,
-                                 DragAxis axis, double tolerance, std::optional<Bounds> internal) {
+                                 DragAxis axis, double tolerance, std::optional<Bounds> internal,
+                                 std::optional<Bounds> artboard) {
+    if (shape.kind == Kind::icon && index < iconFirstCorner) {
+        const auto permitted = index % 2 == 0 ? DragAxis::horizontal : DragAxis::vertical;
+        if (axis != DragAxis::free && axis != permitted) return {};
+        axis = permitted;
+    }
+    if (shape.kind == Kind::ellipse && axis == DragAxis::free)
+        axis = index % 2 == 0 ? DragAxis::horizontal : DragAxis::vertical;
     const auto current = anchor(shape, index);
-    const auto target = snap_to_guides(guides, internal, current, axis, tolerance);
+    const auto target = snap_to_guides(guides, internal, current, axis, tolerance, artboard);
     if (!target) return {};
 
     constexpr double roundingTolerance = 1e-7;
@@ -341,14 +1013,56 @@ std::optional<Point> snap_handle(Shape& shape, int index, const std::optional<Gu
         shape = std::move(adjusted);
         return true;
     };
-    if (!apply(*target)) {
-        if (!internal || shape.kind != Kind::ellipse || axis != DragAxis::free) return {};
-        // A cardinal ellipse handle can use the reachable centerline when it cannot reach the crossing.
-        const auto permitted = index % 2 == 0 ? DragAxis::horizontal : DragAxis::vertical;
-        const auto projected = snap_to_guides({}, internal, current, permitted, tolerance);
-        if (!projected || !apply(*projected)) return {};
-    }
-    return snap_to_guides(guides, internal, anchor(shape, index), DragAxis::free, roundingTolerance);
+    if (!apply(*target)) return {};
+    return anchor(shape, index);
+}
+
+std::optional<MoveSnap> snap_move(Bounds b, Point delta, const std::optional<Guides>& guides,
+                                 std::optional<Bounds> internal, double tolerance, std::optional<Bounds> artboard,
+                                 DragAxis direction) {
+    if (!guides && !internal && !artboard) return {};
+    b.left += delta.x;
+    b.right += delta.x;
+    b.top += delta.y;
+    b.bottom += delta.y;
+    struct AxisSnap {
+        double marker, correction{};
+        bool found{};
+        void consider(double from, double target, double tolerance) {
+            const double change = target - from;
+            if (!(std::abs(change) <= tolerance) || (found && std::abs(change) >= std::abs(correction))) return;
+            marker = target;
+            correction = change;
+            found = true;
+        }
+    };
+    AxisSnap x{std::midpoint(b.left, b.right)}, y{std::midpoint(b.top, b.bottom)};
+    const auto snap_axis = [&](AxisSnap& axis, double low, double high, bool nearInternal, bool nearArtboard,
+                               double Bounds::* first, double Bounds::* last, int Guides::* gap) {
+        for (const double source : {axis.marker, low, high}) {
+            if (guides) {
+                const auto& reference = guides->reference;
+                const double start = reference.*first;
+                axis.consider(source, nearest_guide(source, start, reference.*last - start, (*guides).*gap), tolerance);
+            }
+            if (nearInternal)
+                axis.consider(source, std::midpoint((*internal).*first, (*internal).*last), tolerance);
+            if (nearArtboard) {
+                axis.consider(source, (*artboard).*first, tolerance);
+                axis.consider(source, (*artboard).*last, tolerance);
+            }
+        }
+    };
+    const bool overlapsY = internal && b.top <= internal->bottom && b.bottom >= internal->top;
+    const bool overlapsX = internal && b.left <= internal->right && b.right >= internal->left;
+    const bool boardY = artboard && b.top <= artboard->bottom + tolerance && b.bottom >= artboard->top - tolerance;
+    const bool boardX = artboard && b.left <= artboard->right + tolerance && b.right >= artboard->left - tolerance;
+    if (direction != DragAxis::vertical)
+        snap_axis(x, b.left, b.right, overlapsY, boardY, &Bounds::left, &Bounds::right, &Guides::verticalGap);
+    if (direction != DragAxis::horizontal)
+        snap_axis(y, b.top, b.bottom, overlapsX, boardX, &Bounds::top, &Bounds::bottom, &Guides::horizontalGap);
+    if (!x.found && !y.found) return {};
+    return MoveSnap{{delta.x + x.correction, delta.y + y.correction}, {x.marker, y.marker}};
 }
 
 std::string json(const Document& doc) {
@@ -356,6 +1070,8 @@ std::string json(const Document& doc) {
     out.imbue(std::locale::classic());
     const bool normalized = doc.coordinates == CoordinateMode::normalized;
     const bool compound = std::ranges::any_of(doc.shapes, [](const auto& shape) { return shape.kind == Kind::compound; });
+    const bool icons = std::ranges::any_of(doc.shapes, [](const auto& shape) { return shape.kind == Kind::icon; });
+    const bool connectors = std::ranges::any_of(doc.shapes, [](const auto& shape) { return bool(shape.connector); });
     const bool styled = !normalized && !compound && std::ranges::any_of(doc.shapes, [](const auto& shape) {
         return shape.fillColor.has_value() || shape.strokeColor.has_value();
     });
@@ -365,7 +1081,28 @@ std::string json(const Document& doc) {
         return Point{(p.x - frame.left) / (frame.right - frame.left),
                      (p.y - frame.top) / (frame.bottom - frame.top)};
     };
-    const auto version = compound ? 3 : normalized || styled ? 2 : 1;
+    const bool components = std::ranges::any_of(doc.shapes, [](const auto& shape) { return bool(shape.component); });
+    const bool extended = std::ranges::any_of(doc.shapes, [](const auto& shape) {
+        return shape.strokeWidth || shape.rotationDegrees || (shape.component && *shape.component == Component::custom);
+    });
+    const bool oriented = std::ranges::any_of(doc.shapes, [](const auto& shape) {
+        return shape.rotationDegrees % 90 || shape.frameDegrees || shape.flipX || shape.flipY;
+    });
+    const bool manualRoutes = std::ranges::any_of(doc.shapes, [](const auto& shape) {
+        return shape.connector && shape.connector->lanes.has_value();
+    });
+    std::unordered_map<const ShapeImage*, std::size_t> imageIds;
+    std::vector<const ShapeImage*> images;
+    for (const auto& shape : doc.shapes) {
+        if (!shape.image) continue;
+        if (imageIds.try_emplace(shape.image.get(), images.size() + 1).second) images.push_back(shape.image.get());
+    }
+    const bool neon = std::ranges::any_of(doc.shapes, [](const auto& shape) { return shape.neon.has_value(); });
+    const bool wrappedText = std::ranges::any_of(doc.shapes, &Shape::wrapText);
+    const bool lockedObjects = std::ranges::any_of(doc.shapes, &Shape::locked);
+    const auto version = lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
+                                  : extended ? 7 : components ? 6 : doc.artboard ? 5
+                                  : icons ? 4 : compound ? 3 : normalized || styled ? 2 : 1;
     out << std::setprecision(17) << "{\n  \"format\": \"FW3 Design\",\n  \"version\": " << version
         << ",\n  \"coordinates\": {";
     if (normalized) {
@@ -376,12 +1113,94 @@ std::string json(const Document& doc) {
         out << "\"mode\": \"absolute\", \"unit\": \"DIP (1/96 inch)\", \"origin\": \"canvas top left\"";
     }
     out << ", \"positiveX\": \"right\", \"positiveY\": \"down\"},"
-           "\n  \"stackingOrder\": \"back to front\",\n  \"shapes\": [";
+           "\n  \"stackingOrder\": \"back to front\",";
+    if (!doc.intent.empty()) {
+        out << "\n  \"intent\": ";
+        write_string(out, doc.intent);
+        out.put(',');
+    }
+    if (doc.artboard) {
+        out << "\n  \"artboard\": {\"boundsDip\": ";
+        write_bounds(out, *doc.artboard);
+        out << ", \"clip\": true},";
+    }
+    if (!images.empty()) {
+        out << "\n  \"images\": [";
+        bool first = true;
+        for (const auto image : images) {
+            out << (first ? "\n    \"" : ",\n    \"") << encode_shape_image(*image) << '"';
+            first = false;
+        }
+        out << "\n  ],";
+    }
+    out << "\n  \"shapes\": [";
+    std::unordered_map<const Component*, std::size_t> componentIds;
+    std::unordered_map<const ConnectionTarget*, std::size_t> targetIds;
+    std::optional<ConnectorTargets> targets;
+    if (connectors) {
+        targets.emplace(doc);
+        for (std::size_t i = 0; i < doc.shapes.size(); ++i)
+            if (const auto& target = doc.shapes[i].connectionTarget) targetIds.emplace(target.get(), i + 1);
+    }
     for (std::size_t i = 0; i < doc.shapes.size(); ++i) {
         const auto& shape = doc.shapes[i];
         out << (i ? ",\n" : "\n") << "    {\"type\": \"" << name(shape.kind) << "\"";
+        if (shape.image) out << ", \"imageId\": " << imageIds.at(shape.image.get());
+        if (shape.neon) {
+            out << ", \"neon\": {\"radius\": " << shape.neon->radius << ", \"intensity\": " << shape.neon->intensity;
+            if (shape.neon->color) out << ", \"color\": \"" << color_text(*shape.neon->color) << '"';
+            out << '}';
+        }
+        if (const auto it = targetIds.find(shape.connectionTarget.get()); it != targetIds.end())
+            out << ", \"connectionId\": " << it->second;
+        if (shape.component) {
+            const auto id = componentIds.try_emplace(shape.component.get(), componentIds.size() + 1).first->second;
+            out << ", \"componentId\": " << id << ", \"component\": ";
+            write_string(out, component_info(*shape.component).key);
+        }
+        if (!shape.label.empty()) {
+            out << ", \"label\": ";
+            write_string(out, shape.label);
+        }
+        if (!shape.text.empty()) {
+            out << ", \"text\": ";
+            write_string(out, shape.text);
+        }
+        if (shape.textPlacement != TextPlacement::center) {
+            out << ", \"textPlacement\": ";
+            write_string(out, textPlacementKeys[static_cast<int>(shape.textPlacement)]);
+        }
+        if (shape.wrapText) out << ", \"wrapText\": true";
+        if (shape.locked) out << ", \"locked\": true";
         if (shape.fillColor) out << ", \"fillColor\": \"" << color_text(*shape.fillColor) << "\"";
         if (shape.strokeColor) out << ", \"strokeColor\": \"" << color_text(*shape.strokeColor) << "\"";
+        if (shape.strokeWidth) out << ", \"strokeWidth\": " << *shape.strokeWidth;
+        if (shape.rotationDegrees) out << ", \"rotationDegrees\": " << shape.rotationDegrees;
+        if (shape.frameDegrees) out << ", \"frameRotationDegrees\": " << shape.frameDegrees;
+        if (shape.flipX) out << ", \"flipX\": true";
+        if (shape.flipY) out << ", \"flipY\": true";
+        if (shape.connector) {
+            const auto& data = *shape.connector;
+            out << ", \"headStart\": \"" << arrowheadKeys[static_cast<int>(data.heads[0])]
+                << "\", \"headEnd\": \"" << arrowheadKeys[static_cast<int>(data.heads[1])]
+                << "\", \"bends\": " << data.bends << ", \"cornerRounding\": " << shape.radius;
+            if (data.lanes) {
+                out << ", \"route\": {\"startsHorizontal\": " << (data.lanes->startsHorizontal ? "true" : "false")
+                    << ", \"laneOffsetsDip\": [";
+                for (std::size_t lane = 0; lane < data.lanes->offsets.size(); ++lane)
+                    out << (lane ? ", " : "") << data.lanes->offsets[lane];
+                out << "]}";
+            }
+            const char* fields[]{"startLink", "endLink"};
+            for (int j = 0; j < 2; ++j)
+                if (const auto it = targetIds.find(data.links[j].target.get()); it != targetIds.end())
+                    out << ", \"" << fields[j] << "\": {\"target\": " << it->second
+                        << ", \"magnet\": \"" << magnetKeys[static_cast<int>(data.links[j].magnet)] << "\"}";
+            const auto ends = connector_endpoints(shape, *targets);
+            const auto a = encode(ends[0]), b = encode(ends[1]);
+            out << ", \"endpoints\": [[" << a.x << ", " << a.y << "], [" << b.x << ", " << b.y << "]]}";
+            continue;
+        }
         if (shape.kind == Kind::compound) {
             out << ", \"fillRule\": \"even-odd\", \"contours\": [";
             bool firstContour = true;
@@ -399,9 +1218,13 @@ std::string json(const Document& doc) {
             out << "]}";
             continue;
         }
-        if (shape.kind == Kind::ellipse) {
+        if (shape.kind == Kind::ellipse || shape.kind == Kind::icon) {
+            if (shape.kind == Kind::icon) {
+                out << ", \"icon\": ";
+                write_string(out, icon_info(shape.icon).key);
+            }
             out << ", \"bounds\": ";
-            write_bounds(out, transform_bounds(bounds(shape), encode));
+            write_bounds(out, transform_bounds(frame_bounds(shape), encode));
             out << "}";
             continue;
         }
@@ -428,22 +1251,27 @@ std::string json(const Document& doc) {
     return out.str() + "\n}\n";
 }
 
-bool load(const std::filesystem::path& path, Document& doc) {
-    std::ifstream in(path, std::ios::binary);
-    return in && read(in, doc);
+std::string handoff_prompt(const Document& doc) {
+    return "아래 FW3 Design 설계를 바탕으로 화면 레이아웃을 구현해 주세요.\n"
+           "- `intent`가 있으면 화면의 목적과 배치 조건으로 사용하세요.\n"
+           "- `label`은 객체의 역할이고, `text`는 화면에 표시할 문구입니다. `textPlacement`와 `wrapText`를 문구 배치에 적용하세요.\n"
+           "- `coordinates`의 단위와 기준 영역을 적용하고, `shapes`는 뒤에서 앞으로 배치하세요.\n"
+           "- `artboard`가 있으면 그 크기와 여백을 유지하고, 화면 밖으로 나간 부분은 잘라 주세요.\n"
+           "- `icon`은 해당 역할의 벡터 기호를 사용하고, `guides`는 정렬 기준으로만 사용하세요.\n"
+           "- 같은 `componentId`를 가진 도형은 하나의 묶음입니다. `strokeWidth`는 DIP 단위입니다.\n"
+           "- `frameRotationDegrees`가 있으면 경계 상자를 중심으로 시계 방향 회전하세요. `rotationDegrees`는 기호와 표시 문구의 시계 방향 각도이며, `flipX`와 `flipY`는 그 기호와 문구의 로컬 축 반전입니다.\n"
+           "- `connector`는 직각 화살표입니다. 연결점은 대상의 `connectionId`를 참조하며 `bends`가 -1이면 자동입니다. 수동 경로의 `laneOffsetsDip`는 양끝 중점에서 각 내부 선분의 수직축까지의 오프셋입니다.\n"
+           "- `imageId`는 1부터 시작하는 `images` 배열의 내장 이미지 번호입니다. 이미지 중앙을 도형 중심에 맞추고 비율을 유지한 채 도형 경계 밖을 잘라 주세요.\n"
+           "- `neon`은 도형 외부에서 번지는 빛입니다. 반경은 DIP이고 색이 생략되면 도형 내부 색 또는 선 색을 사용합니다.\n"
+           "- PNG를 함께 첨부한 경우 외형을 참고하고, 위치와 크기는 아래 JSON 기준으로 맞추세요.\n\n"
+           "```json\n" + json(doc) + "```\n";
 }
 
-bool read(std::istream& input, Document& doc) {
+namespace {
+
+bool parse_document(std::string_view contents, Document& doc) {
     using namespace winrt::Windows::Data::Json;
-    std::string contents;
-    char chunk[8192];
-    do {
-        input.read(chunk, sizeof(chunk));
-        contents.append(chunk, static_cast<std::size_t>(input.gcount()));
-        if (contents.size() > maxFileBytes) return false;
-    } while (input);
-    if (input.bad() || !input.eof() || contents.empty()) return false;
-    if (contents.starts_with("\xEF\xBB\xBF")) contents.erase(0, 3);
+    if (contents.starts_with("\xEF\xBB\xBF")) contents.remove_prefix(3);
     try {
         const auto read_bounds = [](JsonObject b) {
             return Bounds{b.GetNamedNumber(L"left"), b.GetNamedNumber(L"top"),
@@ -457,7 +1285,8 @@ bool read(std::istream& input, Document& doc) {
         };
         const auto root = JsonObject::Parse(winrt::to_hstring(contents));
         const auto version = root.GetNamedNumber(L"version");
-        if (root.GetNamedString(L"format") != L"FW3 Design" || (version != 1 && version != 2 && version != 3)) return false;
+        if (root.GetNamedString(L"format") != L"FW3 Design" ||
+            (version < 1 || version > 13 || version != std::floor(version))) return false;
         const auto coordinates = version >= 2 ? root.GetNamedObject(L"coordinates")
                                               : root.GetNamedObject(L"coordinates", JsonObject{});
         const auto mode = coordinates.GetNamedString(L"mode", L"absolute");
@@ -476,17 +1305,118 @@ bool read(std::istream& input, Document& doc) {
             return Point{std::lerp(frame.left, frame.right, p.x), std::lerp(frame.top, frame.bottom, p.y)};
         };
         Document loaded;
+        if (root.HasKey(L"artboard")) {
+            if (version < 5) return false;
+            const auto board = root.GetNamedObject(L"artboard");
+            const auto boardBounds = read_bounds(board.GetNamedObject(L"boundsDip"));
+            if (!valid_reference(boardBounds) || !board.GetNamedBoolean(L"clip", true)) return false;
+            loaded.artboard = boardBounds;
+        }
+        loaded.intent = root.GetNamedString(L"intent", L"");
+        if (!valid_annotation(loaded.intent, maxIntentLength)) return false;
         loaded.coordinates = normalized ? CoordinateMode::normalized : CoordinateMode::absolute;
+        std::vector<std::shared_ptr<const ShapeImage>> images;
+        if (root.HasKey(L"images")) {
+            if (version < 11) return false;
+            const auto sources = root.GetNamedArray(L"images");
+            if (sources.Size() > maxShapes) return false;
+            images.reserve(sources.Size());
+            for (const auto& source : sources) {
+                const auto encoded = source.GetString();
+                auto image = read_shape_image(std::wstring_view(encoded));
+                if (!image) return false;
+                images.push_back(std::move(image));
+            }
+        }
         const auto shapes = root.GetNamedArray(L"shapes");
         if (shapes.Size() > maxShapes) return false;
         loaded.shapes.reserve(shapes.Size());
+        std::unordered_map<int, std::shared_ptr<const Component>> components;
+        std::unordered_map<int, std::shared_ptr<const ConnectionTarget>> nodes;
+        std::unordered_set<int> definedNodes;
+        const auto parseId = [](double id) {
+            if (!(id >= 1 && id <= maxShapes && id == std::floor(id))) throw winrt::hresult_invalid_argument();
+            return static_cast<int>(id);
+        };
+        const auto node = [&](int id) {
+            auto& token = nodes[id];
+            if (!token) token = std::make_shared<const ConnectionTarget>();
+            return token;
+        };
         for (const auto& entry : shapes) {
             const auto item = entry.GetObject();
             const auto kind = parse_kind(winrt::to_string(item.GetNamedString(L"type")));
             if (!kind) return false;
             Shape shape{*kind};
+            if (item.HasKey(L"imageId")) {
+                const auto id = item.GetNamedNumber(L"imageId");
+                if (!has_fill(*kind) || !(id >= 1 && id <= images.size() && id == std::floor(id)))
+                    return false;
+                shape.image = images[static_cast<std::size_t>(id) - 1];
+            }
+            if (item.HasKey(L"neon")) {
+                if (version < 11 || !supports_neon(*kind)) return false;
+                const auto effect = item.GetNamedObject(L"neon");
+                const auto radius = parse_gap(effect.GetNamedNumber(L"radius"));
+                const auto intensity = parse_gap(effect.GetNamedNumber(L"intensity"));
+                shape.neon = NeonEffect{radius, intensity, read_color(effect, L"color")};
+            }
+            if (item.HasKey(L"connectionId")) {
+                if (version < 9 || !can_attach(*kind)) return false;
+                const auto id = parseId(item.GetNamedNumber(L"connectionId"));
+                if (!definedNodes.insert(id).second) return false;
+                shape.connectionTarget = node(id);
+            }
+            if (*kind == Kind::connector) {
+                if (version < 9) return false;
+                Connector connector;
+                const auto bends = item.GetNamedNumber(L"bends", -1);
+                if (!(bends >= -1 && bends <= maxConnectorBends && bends == std::floor(bends))) return false;
+                connector.bends = static_cast<int>(bends);
+                if (item.HasKey(L"route")) {
+                    if (version < 10 || connector.bends < 1) return false;
+                    const auto route = item.GetNamedObject(L"route");
+                    const auto offsets = route.GetNamedArray(L"laneOffsetsDip");
+                    if (offsets.Size() != static_cast<unsigned>(connector.bends - 1)) return false;
+                    auto& lanes = connector.lanes.emplace();
+                    lanes.startsHorizontal = route.GetNamedBoolean(L"startsHorizontal");
+                    lanes.offsets.reserve(offsets.Size());
+                    for (const auto& offset : offsets) lanes.offsets.push_back(offset.GetNumber());
+                }
+                const auto head = [&](const wchar_t* field) {
+                    const auto value = winrt::to_string(item.GetNamedString(field));
+                    const auto found = std::ranges::find(arrowheadKeys, value);
+                    if (found == arrowheadKeys.end()) throw winrt::hresult_invalid_argument();
+                    return static_cast<Arrowhead>(found - arrowheadKeys.begin());
+                };
+                connector.heads = {head(L"headStart"), head(L"headEnd")};
+                const wchar_t* fields[]{L"startLink", L"endLink"};
+                for (int i = 0; i < 2; ++i) {
+                    if (!item.HasKey(fields[i])) continue;
+                    const auto link = item.GetNamedObject(fields[i]);
+                    const auto magnet = winrt::to_string(link.GetNamedString(L"magnet"));
+                    const auto found = std::ranges::find(magnetKeys, magnet);
+                    if (found == magnetKeys.end()) return false;
+                    connector.links[i] = {node(parseId(link.GetNamedNumber(L"target"))),
+                                          static_cast<Magnet>(found - magnetKeys.begin())};
+                }
+                shape.connector = std::make_shared<const Connector>(std::move(connector));
+            }
+            if (item.HasKey(L"componentId") || item.HasKey(L"component")) {
+                if (version < 6) return false;
+                const double id = item.GetNamedNumber(L"componentId");
+                if (!(id >= 1 && id <= maxShapes && id == std::floor(id))) return false;
+                const auto component = item.GetNamedString(L"component");
+                const auto key = version >= 7 && component == L"custom"
+                    ? std::optional{Component::custom} : parse_component(std::wstring_view(component));
+                if (!key) return false;
+                auto& group = components[static_cast<int>(id)];
+                if (!group) group = std::make_shared<const Component>(*key);
+                if (*group != *key) return false;
+                shape.component = group;
+            }
             if (*kind == Kind::compound) {
-                if (version != 3 || item.GetNamedString(L"fillRule", L"even-odd") != L"even-odd") return false;
+                if (version < 3 || item.GetNamedString(L"fillRule", L"even-odd") != L"even-odd") return false;
                 Contours outline;
                 std::size_t total = 0;
                 for (const auto& figure : item.GetNamedArray(L"contours")) {
@@ -503,13 +1433,20 @@ bool read(std::istream& input, Document& doc) {
                 }
                 auto merged = make_compound(std::move(outline));
                 if (!merged) return false;
-                shape = std::move(*merged);
-            } else if (*kind == Kind::ellipse) {
+                shape.points = merged->points;
+                shape.contours = std::move(merged->contours);
+            } else if (*kind == Kind::ellipse || *kind == Kind::icon) {
+                if (*kind == Kind::icon) {
+                    if (version < 4) return false;
+                    const auto icon = find_icon(std::wstring_view(item.GetNamedString(L"icon")));
+                    if (!icon) return false;
+                    shape.icon = icon->icon;
+                }
                 const auto b = transform_bounds(read_bounds(item.GetNamedObject(L"bounds")), decode);
                 shape.points = {Point{b.left, b.top}, Point{b.right, b.bottom}};
             } else {
                 const bool polygon = is_polygon(*kind);
-                if (polygon) shape.radius = parse_gap(item.GetNamedNumber(L"cornerRounding", 0));
+                if (has_rounding(*kind)) shape.radius = parse_gap(item.GetNamedNumber(L"cornerRounding", 0));
                 const auto points = item.GetNamedArray(polygon ? L"vertices" : L"endpoints");
                 if (points.Size() != static_cast<unsigned>(point_count(*kind))) return false;
                 for (unsigned i = 0; i < points.Size(); ++i) {
@@ -520,9 +1457,48 @@ bool read(std::istream& input, Document& doc) {
             }
             shape.fillColor = read_color(item, L"fillColor");
             shape.strokeColor = read_color(item, L"strokeColor");
+            if (item.HasKey(L"strokeWidth")) {
+                const auto width = item.GetNamedNumber(L"strokeWidth");
+                if (version < 7 || !(width >= 1 && width <= maxStrokeWidth) || width != std::floor(width))
+                    return false;
+                shape.strokeWidth = static_cast<int>(width);
+            }
+            if (item.HasKey(L"rotationDegrees")) {
+                const auto angle = item.GetNamedNumber(L"rotationDegrees");
+                if (version < 7 || !(angle >= 1 && angle < 360 && angle == std::floor(angle)) ||
+                    (version < 8 && static_cast<int>(angle) % 90))
+                    return false;
+                shape.rotationDegrees = static_cast<int>(angle);
+            }
+            if (item.HasKey(L"frameRotationDegrees")) {
+                const auto angle = item.GetNamedNumber(L"frameRotationDegrees");
+                if (version < 8 || !(angle >= 1 && angle < 360 && angle == std::floor(angle))) return false;
+                shape.frameDegrees = static_cast<int>(angle);
+            }
+            if (version < 8 && (item.HasKey(L"flipX") || item.HasKey(L"flipY"))) return false;
+            shape.flipX = item.GetNamedBoolean(L"flipX", false);
+            shape.flipY = item.GetNamedBoolean(L"flipY", false);
+            shape.label = item.GetNamedString(L"label", L"");
+            if (!valid_annotation(shape.label, maxLabelLength)) return false;
+            shape.text = item.GetNamedString(L"text", L"");
+            if (!valid_annotation(shape.text, maxTextLength) || (shape.kind == Kind::line && !shape.text.empty()))
+                return false;
+            const auto placement = item.GetNamedString(L"textPlacement", L"center");
+            const auto found = std::ranges::find(textPlacementKeys, std::wstring_view(placement));
+            if (found == textPlacementKeys.end()) return false;
+            shape.textPlacement = static_cast<TextPlacement>(found - textPlacementKeys.begin());
+            if (item.HasKey(L"wrapText")) {
+                if (version < 12 || !has_fill(shape.kind)) return false;
+                shape.wrapText = item.GetNamedBoolean(L"wrapText");
+            }
+            if (item.HasKey(L"locked")) {
+                if (version < 13) return false;
+                shape.locked = item.GetNamedBoolean(L"locked");
+            }
             if (!valid(shape)) return false;
             loaded.shapes.push_back(shape);
         }
+        if (nodes.size() != definedNodes.size()) return false;
         const auto guides = root.GetNamedValue(L"guides", JsonValue::CreateNullValue());
         if (guides.ValueType() != JsonValueType::Null) {
             const auto g = guides.GetObject();
@@ -538,22 +1514,145 @@ bool read(std::istream& input, Document& doc) {
     }
 }
 
-bool save(const std::filesystem::path& path, const Document& doc) {
+std::optional<FileRevision> file_revision(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    FileRevision revision{};
+    revision.volume = info.dwVolumeSerialNumber;
+    revision.size = (std::uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
+    revision.written = static_cast<std::int64_t>((std::uint64_t{info.ftLastWriteTime.dwHighDateTime} << 32) |
+                                                info.ftLastWriteTime.dwLowDateTime);
+    FILE_ID_INFO id{};
+    if (GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id))) {
+        revision.volume = id.VolumeSerialNumber;
+        std::memcpy(revision.fileId.data(), id.FileId.Identifier, revision.fileId.size());
+    } else {
+        const auto index = (std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow;
+        std::memcpy(revision.fileId.data(), &index, sizeof(index));
+    }
+    FILE_BASIC_INFO basic{};
+    if (GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        revision.written = basic.LastWriteTime.QuadPart;
+        revision.changed = basic.ChangeTime.QuadPart;
+    }
+    return revision;
+}
+
+std::optional<FileRevision> file_revision(const std::filesystem::path& path) {
+    const winrt::file_handle file{CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    return file ? file_revision(file.get()) : std::nullopt;
+}
+
+bool same_file(const FileRevision& a, const FileRevision& b) {
+    return a.volume == b.volume && a.fileId == b.fileId;
+}
+
+// Editors that opened the same file revision share the lock even when they used different paths.
+winrt::handle save_mutex(const FileRevision& revision) {
+    wchar_t name[80]{};
+    const auto length = swprintf_s(name, L"Local\\FW3Design-%016llx", static_cast<unsigned long long>(revision.volume));
+    if (length < 0) return {};
+    constexpr wchar_t digits[]{L"0123456789abcdef"};
+    for (std::size_t i = 0; i < revision.fileId.size(); ++i) {
+        name[length + 2 * i] = digits[revision.fileId[i] >> 4];
+        name[length + 2 * i + 1] = digits[revision.fileId[i] & 15];
+    }
+    return winrt::handle{CreateMutexW(nullptr, FALSE, name)};
+}
+
+} // namespace
+
+bool read(std::istream& input, Document& doc) {
+    std::string contents;
+    char chunk[8192];
+    do {
+        input.read(chunk, sizeof(chunk));
+        contents.append(chunk, static_cast<std::size_t>(input.gcount()));
+        if (contents.size() > maxFileBytes) return false;
+    } while (input);
+    return !input.bad() && input.eof() && !contents.empty() && parse_document(contents, doc);
+}
+
+bool load(const std::filesystem::path& path, Document& doc, FileRevision* revision) {
+    winrt::file_handle file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (!file || GetFileType(file.get()) != FILE_TYPE_DISK) return false;
+    LARGE_INTEGER length{};
+    if (!GetFileSizeEx(file.get(), &length) || length.QuadPart <= 0 || length.QuadPart > maxFileBytes) return false;
+    std::optional<FileRevision> before;
+    if (revision) {
+        before = file_revision(file.get());
+        if (!before) return false;
+    }
+    const auto size = static_cast<DWORD>(length.QuadPart);
+    std::string contents(size, '\0');
+    DWORD received{};
+    if (!ReadFile(file.get(), contents.data(), size, &received, nullptr) || received != size) return false;
+    file.close();
+    if (!parse_document(contents, doc)) return false;
+    if (revision) *revision = *before;
+    return true;
+}
+
+SaveResult save_with_options(const std::filesystem::path& path, const Document& doc,
+                             SaveOptions options, FileRevision* revision) {
     const auto contents = json(doc);
-    if (contents.size() > maxFileBytes) return false;
+    if (contents.size() > maxFileBytes) return SaveResult::failed;
     GUID guid{};
-    if (FAILED(CoCreateGuid(&guid))) return false;
+    if (FAILED(CoCreateGuid(&guid))) return SaveResult::failed;
     wchar_t name[40]{};
     StringFromGUID2(guid, name, ARRAYSIZE(name));
     const auto temp = path.parent_path() / (std::wstring(name) + L".tmp");
-    const HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    winrt::file_handle file{CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (!file) return SaveResult::failed;
+    struct TemporaryFile {
+        const std::filesystem::path& path;
+        bool keep{};
+        ~TemporaryFile() { if (!keep) DeleteFileW(path.c_str()); }
+    } pending{temp};
     DWORD written = 0;
     const auto size = static_cast<DWORD>(contents.size());
-    const bool ok = WriteFile(file, contents.data(), size, &written, nullptr) && written == size && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
-    DeleteFileW(temp.c_str());
-    return false;
+    const bool ok = WriteFile(file.get(), contents.data(), size, &written, nullptr) && written == size &&
+        FlushFileBuffers(file.get());
+    file.close();
+    if (!ok) return SaveResult::failed;
+    const auto prepared = revision ? file_revision(temp) : std::nullopt;
+    if (revision && !prepared) return SaveResult::failed;
+
+    struct SaveLock {
+        winrt::handle mutex;
+        bool held{};
+        ~SaveLock() { if (held) ReleaseMutex(mutex.get()); }
+    } lock;
+    if (options.expected) {
+        lock.mutex = save_mutex(*options.expected);
+        if (!lock.mutex) return SaveResult::failed;
+        const auto wait = WaitForSingleObject(lock.mutex.get(), 0);
+        if (wait == WAIT_TIMEOUT) return SaveResult::busy;
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return SaveResult::failed;
+        lock.held = true;
+        if (file_revision(path) != options.expected) return SaveResult::conflict;
+    }
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (options.replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!MoveFileExW(temp.c_str(), path.c_str(), flags)) {
+        const auto error = GetLastError();
+        if (!options.replace && (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS))
+            return SaveResult::conflict;
+        return SaveResult::failed;
+    }
+    pending.keep = true;
+    if (revision) {
+        const auto current = file_revision(path);
+        if (!current || !same_file(*prepared, *current) ||
+            prepared->size != current->size || prepared->written != current->written) return SaveResult::conflict;
+        *revision = *current;
+    }
+    return SaveResult::saved;
+}
+
+bool save(const std::filesystem::path& path, const Document& doc) {
+    return save_with_options(path, doc, {}) == SaveResult::saved;
 }
 } // namespace fw3::design

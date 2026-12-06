@@ -20,6 +20,7 @@ PaletteChoice choose_palette(HWND owner,HWND anchor,const Context& ui,const wcha
 
 class ColorPicker final {
 public:
+    static constexpr int compactHeight = 132;
     ~ColorPicker();
     bool create(HWND parent,HWND notificationTarget,const Context& ui,int id,
                 const wchar_t* primary=nullptr,const wchar_t* secondary=nullptr,bool slotMenus=false,
@@ -28,6 +29,9 @@ public:
     void add_quick_colors(std::span<const std::uint32_t> recent = {});
     void refresh_style();
     void set_color(std::uint32_t argb);
+    void set_compact(bool enabled);
+    void set_live_input(bool enabled) noexcept { liveInput_ = enabled; }
+    bool has_valid_hex() const;
     std::uint32_t color() const;
     std::uint32_t color(ColorSlot slot) const { return colors_[unsigned(slot)]; }
     void select_slot(ColorSlot slot);
@@ -44,10 +48,12 @@ private:
     std::array<int,2> slotHues_{168,210};
     ColorSlot active_{};
     const Context* ui_{};
-    RECT square_{},swatch_{};
+    RECT square_{},swatch_{},hueLabel_{},alphaLabel_{};
     int id_{},h_{168},s_{82},v_{48},a_{255},renderedHue_{-1};
     UINT dragButton_{};
     bool writing_{};
+    bool liveInput_{};
+    bool compact_{};
     bool slotMenus_{};
     std::uint32_t rgb_{0x167b72};
     std::array<std::uint32_t,128*128> pixels_{};
@@ -65,7 +71,8 @@ private:
     void load_color(std::uint32_t argb);
     void sync_swatches();
     void write_hex();
-    bool read_hex();
+    std::optional<std::uint32_t> parse_hex() const;
+    bool read_hex(bool normalize = true);
     void paint_slider(HWND control,HDC dc);
     LRESULT message(UINT,WPARAM,LPARAM);
     static LRESULT CALLBACK procedure(HWND,UINT,WPARAM,LPARAM);
