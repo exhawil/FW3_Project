@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.39 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.49 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,9 +12,9 @@ add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Document
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32 comdlg32)
 add_library(transfer STATIC transfer.cpp transfer_records.cpp remote_tls.cpp android_usb.cpp
-    relay_client.cpp Relay/relay_wire.cpp Relay/relay.cpp)
+    relay_client.cpp relay_websocket.cpp Relay/relay_wire.cpp Relay/relay.cpp)
 set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_RELAY_EMBEDDED)
-target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32)
+target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp)
 add_executable(FW3Transfer WIN32 window.cpp android_toolbar.cpp transfer.rc)
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
 add_executable(fw3lan cli.cpp android_toolbar.cpp transfer.rc)

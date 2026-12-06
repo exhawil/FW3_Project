@@ -126,14 +126,14 @@ void configure_transfer(SOCKET socket) {
     setsockopt(socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buffer), sizeof(buffer));
     setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
 }
-void bind_port(SOCKET socket) {
+void bind_port(SOCKET socket, unsigned short listenPort = port) {
     const BOOL enabled = TRUE;
     if (setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                    reinterpret_cast<const char*>(&enabled), sizeof(enabled)) != 0)
         system_error(L"수신 포트를 설정할 수 없습니다.", WSAGetLastError());
-    const auto address = endpoint(INADDR_ANY);
+    const auto address = endpoint(INADDR_ANY, listenPort);
     if (bind(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0)
-        system_error(L"수신 포트 47639를 열 수 없습니다. 다른 FW3 Transfer가 수신 중인지 확인하세요.", WSAGetLastError());
+        system_error((L"수신 포트 " + std::to_wstring(listenPort) + L"를 열 수 없습니다.").c_str(), WSAGetLastError());
 }
 
 bool ready(SOCKET socket, bool writing, Clock::time_point deadline, std::stop_token stop) {
@@ -980,15 +980,27 @@ struct FileChannel {
 };
 
 FileChannel open_relay_file(const RelayFileRoute& route, std::stop_token stop, bool waiting = false) {
-    auto connection = tunnel::open(route.settings, route.local, waiting ? relay::Role::wait : relay::Role::dial,
-                                   relay::Service::files, route.peer, stop, 6s);
-    if (connection.status != relay::Reply::paired)
-        throw Error{L"상대 기기가 중계 서버에서 파일을 받을 준비가 되지 않았습니다.", true};
-    auto socket = std::make_unique<Socket>(connection.socket);
-    connection.release();
-    auto stream = std::make_unique<Stream>(*socket, stop);
-    stream->protect(waiting, route.peer, connection.direct);
-    return {std::move(socket), std::move(stream)};
+    const auto deadline = Clock::now() + 5s;
+    std::mutex mutex;
+    std::condition_variable_any retry;
+    for (;;) {
+        auto connection = tunnel::open(route.settings, route.local, waiting ? relay::Role::wait : relay::Role::dial,
+                                       relay::Service::files, route.peer, stop, 6s);
+        if (connection.status == relay::Reply::paired) {
+            auto socket = std::make_unique<Socket>(connection.socket);
+            connection.release();
+            auto stream = std::make_unique<Stream>(*socket, stop);
+            stream->protect(waiting, route.peer, connection.direct);
+            return {std::move(socket), std::move(stream)};
+        }
+        if (waiting || connection.status != relay::Reply::unavailable || Clock::now() >= deadline)
+            throw Error{L"상대 기기가 중계 서버에서 파일을 받을 준비가 되지 않았습니다.", true};
+        // The other device opens its next relay socket after acknowledging the current phase.
+        // Wait for that registration before restarting the file or control protocol.
+        std::unique_lock lock(mutex);
+        retry.wait_until(lock, stop, std::min(deadline, Clock::now() + 200ms), [] { return false; });
+        check_stop(stop);
+    }
 }
 
 FileChannel open_relay_control(const RelayFileRoute& route, std::stop_token stop, bool waiting,
@@ -2395,6 +2407,92 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
     }
 }
 
+namespace {
+constexpr unsigned short invitationPort = 47642;
+
+std::optional<RelayInvitation> parse_invitation(std::string_view payload) {
+    const auto first = payload.find('\n');
+    const auto second = first == payload.npos ? first : payload.find('\n', first + 1);
+    const auto third = second == payload.npos ? second : payload.find('\n', second + 1);
+    if (first != 1 || second == payload.npos || third == payload.npos ||
+        (payload.front() != 'H' && payload.front() != 'P' && payload.front() != 'A')) return {};
+    RelayInvitation invitation;
+    invitation.hosted = payload.front() == 'H';
+    invitation.android = payload.front() == 'A';
+    invitation.server = wide(payload.substr(first + 1, second - first - 1));
+    const auto portText = payload.substr(second + 1, third - second - 1);
+    if (portText.empty() || portText.size() > 5 || portText.find_first_not_of("0123456789") != portText.npos)
+        return {};
+    for (char digit : portText) invitation.port = invitation.port * 10 + static_cast<unsigned>(digit - '0');
+    invitation.name = wide(payload.substr(third + 1));
+    if (!tunnel::valid_endpoint(invitation.server, invitation.port) || !valid_pc_name(invitation.name)) return {};
+    return invitation;
+}
+} // namespace
+
+bool invite_relay_peer(const fs::path& identity, const RelayInvitation& offer, std::stop_token stop,
+                       const std::function<std::string()>& issueKey) {
+    if (!remote::valid_device_id(offer.peer) || !tunnel::valid_endpoint(offer.server, offer.port) ||
+        !valid_pc_name(offer.name)) return false;
+    auto target = send_target(offer.address);
+    target.sin_port = htons(invitationPort);
+    const auto socket = connect_peer(target, stop, false);
+    const DeviceKey key(identity);
+    Stream stream(*socket, stop);
+    stream.protect(false, {}, false);
+    const auto payload = std::string(offer.hosted ? "H\n" : "P\n") + utf8(offer.server) + '\n' +
+                         std::to_string(offer.port) + '\n' + utf8(offer.name);
+    const auto auth = request_auth(stream, key, offer.peer, payload);
+    if (read_reply(stream, key, auth, 1) != "Y") return false;
+    auto credential = offer.hosted ? issueKey() : std::string{};
+    relay::Key decoded{};
+    if (offer.hosted && !relay::decode_key(credential, decoded)) return false;
+    stream.write_number(credential.size());
+    stream.write(credential);
+    SecureZeroMemory(credential.data(), credential.size());
+    return read_reply(stream, key, auth, 1) == "D";
+}
+
+void listen_relay_invitations(const fs::path& identity, std::stop_token stop,
+                              const RelayInvitationApproval& approve, const RelayInvitationApply& apply) {
+    const DeviceKey key(identity);
+    Socket listener(SOCK_STREAM);
+    bind_port(listener, invitationPort);
+    if (listen(listener, 4) != 0)
+        system_error(L"외부망 등록 요청을 받을 수 없습니다.", WSAGetLastError());
+    Incoming connections(listener, FD_ACCEPT);
+    while (connections.next(stop)) {
+        auto connection = take_connection(listener);
+        if (!connection.socket || !is_nearby(connection.remote.sin_addr.s_addr, subnets())) continue;
+        try {
+            nonblocking(connection.socket->value);
+            Stream stream(*connection.socket, stop);
+            stream.protect(true, {}, false);
+            const auto request = read_auth(stream, key, 512);
+            auto invitation = parse_invitation(request.payload);
+            if (!invitation) continue;
+            invitation->peer = fingerprint(request.auth.client);
+            if (request.auth.client == key.public_key()) continue;
+            invitation->address = address_text(connection.remote);
+            if (!approve(*invitation, stop, [&] { return stream.connected(); })) {
+                reply_auth(stream, key, request.auth, "N");
+                continue;
+            }
+            reply_auth(stream, key, request.auth, "Y");
+            const auto size = stream.read_number();
+            if (size != (invitation->hosted ? 64 : 0)) continue;
+            std::string credential(static_cast<size_t>(size), '\0');
+            if (size) stream.read(credential, 8s);
+            relay::Key decoded{};
+            const bool applied = (!size || relay::decode_key(credential, decoded)) && apply(*invitation, credential, stop);
+            SecureZeroMemory(credential.data(), credential.size());
+            reply_auth(stream, key, request.auth, applied ? "D" : "N");
+        } catch (const Error&) {
+            if (stop.stop_requested()) break;
+        } catch (const std::exception&) {}
+    }
+}
+
 namespace remote {
 namespace {
 
@@ -2701,7 +2799,8 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
             }
         }
         const auto local = fingerprint(key.public_key());
-        for (unsigned attempt = 0; ; ++attempt) {
+        const auto deadline = Clock::now() + (protocolRetry ? 750ms : 1800ms);
+        for (;;) {
             auto route = tunnel::open(*settings, local, relay::Role::dial, relay::Service::remote, expectedId, stop);
             if (route.status == relay::Reply::paired) {
                 path = route.direct ? ConnectionPath::direct : ConnectionPath::relay;
@@ -2709,12 +2808,13 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
                 route.release();
                 return socket;
             }
-            if (!protocolRetry || attempt == 2 || stop.stop_requested())
+            if ((route.status != relay::Reply::unavailable && route.status != relay::Reply::expired) ||
+                Clock::now() >= deadline || stop.stop_requested())
                 throw Error{L"상대 기기가 중계 서버에 접속해 있지 않습니다.", true};
             std::mutex mutex;
             std::condition_variable_any retry;
             std::unique_lock lock(mutex);
-            retry.wait_for(lock, stop, 150ms, [] { return false; });
+            retry.wait_until(lock, stop, std::min(deadline, Clock::now() + 180ms), [] { return false; });
         }
     };
     const auto open = [&](unsigned protocol) {

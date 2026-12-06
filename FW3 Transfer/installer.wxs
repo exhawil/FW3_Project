@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.39" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.49" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -29,6 +29,8 @@
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiRelayTcp" Name="FW3 Transfer (hosted relay)" Port="47641"
                                   Protocol="tcp" Scope="any" Profile="private" />
+            <fw:FirewallException Id="GuiRelayEnrollment" Name="FW3 Transfer (relay invitations)" Port="47642"
+                                  Protocol="tcp" Scope="localSubnet" Profile="private" />
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="GuiRemoteTcp" Name="FW3 Transfer (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />

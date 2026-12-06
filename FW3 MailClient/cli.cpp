@@ -61,6 +61,8 @@ Usage: fw3mail [--store <database.fw3mail>] <command>
   mail-batch restore-inbox <trash-folder>         Restore server Trash messages by ID from stdin
   mail-batch move <source-folder> <target-folder>  Move local messages by ID from stdin
   mail-batch copy <source.fw3mail> <target-folder> Copy IDs from stdin into the --store mailbox
+  mail-batch move-to <source.fw3mail> <target-folder> [source-folder]
+                                  Move IDs from stdin into the --store mailbox
   search <folder> <text> [limit] [offset]
   search-mailbox <text> [limit] [offset]
   search-index                   Rebuild the local full-text search index
@@ -752,7 +754,8 @@ int run(Arguments a) {
         return 0;
     }
     const bool copyBatch = command == "mail-batch" && a.size() && a[0] == "copy";
-    const bool existing = command == "document-open" || command == "empty-trash" || copyBatch ||
+    const bool transferBatch = command == "mail-batch" && a.size() && a[0] == "move-to";
+    const bool existing = command == "document-open" || command == "empty-trash" || copyBatch || transferBatch ||
         (command == "document-save" && a.size() >= 2 && a[1] != "new");
     constexpr std::array<std::string_view,4> browseCommands{"folders","list","search","search-mailbox"};
     constexpr std::array<std::string_view,8> messageReadCommands{
@@ -1015,13 +1018,14 @@ int run(Arguments a) {
         const ConsoleCancellation cancellation;
         output(std::to_string(mark_mail_folder_read(store,a[0],cancellation.token)) + "\n");
     } else if (command == "mail-batch") {
-        a.count(1,3);
+        a.count(1,4);
         constexpr std::array names{std::string_view("read"),std::string_view("unread"),std::string_view("archive"),
             std::string_view("trash"),std::string_view("restore"),std::string_view("move"),std::string_view("restore-inbox")};
         const auto change = std::ranges::find(names,a[0]);
-        if (change == names.end() && !copyBatch)
-            throw std::invalid_argument("Expected read, unread, archive, trash, restore, move, restore-inbox or copy");
-        if (copyBatch || *change == "move") a.count(3,3);
+        if (change == names.end() && !copyBatch && !transferBatch)
+            throw std::invalid_argument("Expected read, unread, archive, trash, restore, move, restore-inbox, copy or move-to");
+        if (transferBatch) a.count(3,4);
+        else if (copyBatch || *change == "move") a.count(3,3);
         else if (*change == "restore-inbox") a.count(2,2);
         else a.count(1,2);
         const auto input = read_body(L"-");
@@ -1036,6 +1040,14 @@ int run(Arguments a) {
         if (ids.empty()) throw std::invalid_argument("Provide at least one message ID on stdin");
         std::ranges::sort(ids);
         ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+        if (transferBatch) {
+            const ConsoleCancellation cancellation;
+            Store source(a.path(1),true);
+            const auto result = move_to_mailbox(source,store,ids,optional(a,3),a[2],false,{},cancellation.token);
+            output("{\"saved\":" + std::to_string(ids.size()) + ",\"changed\":" + std::to_string(result.changed) + "}\n");
+            if (!result.error.empty()) output(result.error + "\n",stderr);
+            return result.changed == ids.size() && !result.cancelled && result.error.empty() ? 0 : 1;
+        }
         if (copyBatch) {
             const ConsoleCancellation cancellation;
             const Store source(a.path(1),true,5000,Store::CacheUse::normal,Store::OpenMode::readOnly);

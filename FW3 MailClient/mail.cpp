@@ -3556,7 +3556,7 @@ Id Store::copy_to_local(Id id,std::string_view folder,const Store* source) {
 
 void Store::copy_from_mailbox(const Store& source,std::span<const Id> ids,std::string_view folder,
                               std::optional<Id> expectedRevision,std::stop_token stop,
-                              const std::function<void(size_t,size_t)>& progress) {
+                              const std::function<void(size_t,size_t)>& progress,bool forMove) {
     const fs::path originPath(wide(sqlite3_db_filename(source.db_,"main")));
     const fs::path targetPath(wide(sqlite3_db_filename(db_,"main")));
     if (same_store_path(originPath,targetPath) || fs::equivalent(originPath,targetPath))
@@ -3577,6 +3577,8 @@ void Store::copy_from_mailbox(const Store& source,std::span<const Id> ids,std::s
         ? "SELECT m.unread,m.flagged,m.sort_date,c.raw,c.raw_size FROM messages m JOIN contents c ON c.id=m.id WHERE m.id=?1"
         : "SELECT m.unread,m.flagged,m.sort_date,c.raw,0 FROM messages m JOIN contents c ON c.id=m.id WHERE m.id=?1");
     Query date(db_,"UPDATE messages SET sort_date=?1 WHERE id=?2 AND sort_date<>?1");
+    Query findTransfer(db_,"SELECT m.id FROM messages m JOIN locations l ON l.id=m.id "
+                           "WHERE m.account='' AND m.source>=?1 AND m.source<?1||';' AND l.folder=?2");
     size_t done{};
     if (progress) progress(done,ids.size());
     for (const auto id : ids) {
@@ -3586,11 +3588,28 @@ void Store::copy_from_mailbox(const Store& source,std::span<const Id> ids,std::s
         const auto stored = original.blob_view(3);
         const auto size = original.number(4);
         const auto unpacked = size ? unpack_mail(stored,size) : std::string{};
+        const auto raw = size ? std::string_view(unpacked) : stored;
+        auto transferKey = forMove ? "transfer:" + sha256(utf8(originPath.native()) + '\n' +
+            std::to_string(id) + '\n' + std::string(folder) + '\n' + sha256(raw)) : std::string{};
+        if (forMove) {
+            findTransfer.text(1,transferKey);
+            findTransfer.text(2,folder);
+            const bool exists = findTransfer.next();
+            findTransfer.reset();
+            if (exists) {
+                original.reset();
+                if (progress) progress(++done,ids.size());
+                continue;
+            }
+            Query displaced(db_,"SELECT 1 FROM messages WHERE account='' AND source=?1");
+            displaced.text(1,transferKey);
+            if (displaced.next()) transferKey += ":" + random_hex(8);
+        }
         const bool reusePacked = packedContents_ && size > 0;
         // Inspect the decoded MIME for the destination indexes while retaining its validated compressed bytes.
-        auto prepared = prepare_save(size ? std::string_view(unpacked) : stored,!reusePacked);
+        auto prepared = prepare_save(raw,!reusePacked);
         if (reusePacked) prepared.packed.emplace(stored);
-        const auto copied = save_prepared(folder,prepared,original.number(0) != 0,original.number(1) != 0);
+        const auto copied = save_prepared(folder,prepared,original.number(0) != 0,original.number(1) != 0,transferKey);
         date.text(1,original.text_view(2)); date.number(2,copied); date.next();
         date.reset();
         original.reset();

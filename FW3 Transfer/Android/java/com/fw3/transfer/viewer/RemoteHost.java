@@ -37,6 +37,7 @@ import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -44,7 +45,6 @@ import javax.net.ssl.X509ExtendedKeyManager;
 
 public final class RemoteHost extends Service {
     private static final int PORT = 47640;
-    private static final long IDLE_TIMEOUT_MS = 5 * 60 * 1000;
     private static final String CHANNEL = "fw3_screen_share";
     static final String STOP = "com.fw3.transfer.viewer.STOP_SCREEN_SHARE";
     static final String STATE_CHANGED = "com.fw3.transfer.viewer.SCREEN_SHARE_CHANGED";
@@ -58,12 +58,13 @@ public final class RemoteHost extends Service {
     private native static byte[] receiveMessage(Transport transport) throws IOException;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object output = new Object();
+    private final ReentrantLock screenSession = new ReentrantLock();
     private volatile SSLServerSocket listener;
-    private volatile Socket client;
+    private volatile Socket lanClient, relayClient;
     private final AtomicReference<Socket> relayWaiting = new AtomicReference<>();
     private volatile boolean stopped;
     private MediaProjection projection;
-    // Owned by the host worker for the lifetime of the approved projection.
+    // Shared by sequential sessions for the lifetime of the approved projection.
     private VirtualDisplay display;
     private volatile int screenWidth, screenHeight;
 
@@ -104,7 +105,8 @@ public final class RemoteHost extends Service {
                     intent.removeExtra("relayKey");
                 }
             }
-            InetAddress expected = route == null ? Transport.lanAddress(intent.getStringExtra("host")) : null;
+            String address = intent.getStringExtra("host");
+            InetAddress expected = address == null && route != null ? null : Transport.lanAddress(address);
             String key = intent.getStringExtra("key");
             if (key == null || !key.matches("[0-9a-f]{64}") || screenWidth < 1 || screenHeight < 1 || density < 1)
                 throw new IOException("이 기기의 화면과 등록한 PC 설정을 확인하세요.");
@@ -170,8 +172,18 @@ public final class RemoteHost extends Service {
         try {
             var identity = Transport.identity();
             var tlsContext = tls(Transport.hostTlsIdentity());
-            if (route == null) hostLan(expected, key, density, identity, tlsContext);
-            else hostRelay(key, density, identity, tlsContext, route);
+            if (route == null) {
+                hostLan(expected, key, density, identity, tlsContext);
+            } else {
+                var relayWorker = new Thread(() -> {
+                    try { hostRelay(key, density, identity, tlsContext, route); }
+                    catch (Exception error) { if (!stopped) showError(error); }
+                }, "FW3 Android screen relay");
+                relayWorker.start();
+                try { hostLan(null, key, density, identity, tlsContext); }
+                catch (Exception error) { if (!stopped) Log.i("FW3Host", "LAN screen listener: " + error.getMessage()); }
+                finally { relayWorker.join(); }
+            }
         } catch (Exception error) {
             if (!stopped) showError(error);
         } finally {
@@ -187,21 +199,13 @@ public final class RemoteHost extends Service {
             server.setReuseAddress(true);
             server.setEnabledProtocols(new String[]{"TLSv1.2"});
             server.bind(new InetSocketAddress(PORT), 4);
-            long deadline = SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS;
             while (!stopped) {
-                long remaining = deadline - SystemClock.elapsedRealtime();
-                if (remaining <= 0) return;
-                server.setSoTimeout((int) remaining);
-                SSLSocket connected;
-                try { connected = (SSLSocket) server.accept(); }
-                catch (java.net.SocketTimeoutException idle) { return; }
-                try (var socket = connected) {
-                    if (!expected.equals(socket.getInetAddress())) continue;
-                    client = socket;
+                try (var socket = (SSLSocket) server.accept()) {
+                    if (!isLanPeer(expected, socket.getInetAddress())) continue;
+                    lanClient = socket;
                     if (stopped) return;
-                    if (serve(socket, key, density, identity))
-                        deadline = SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS;
-                } finally { client = null; }
+                    serveAvailable(socket, key, density, identity);
+                } finally { lanClient = null; }
             }
         }
     }
@@ -209,27 +213,23 @@ public final class RemoteHost extends Service {
     private void hostRelay(String key, int density, KeyStore.PrivateKeyEntry identity, SSLContext tlsContext,
                            RelayRoute route) throws Exception {
         String local = Transport.hex(Transport.hash(Transport.publicKey(identity)));
-        long deadline = SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS;
         while (!stopped) {
-            long remaining = deadline - SystemClock.elapsedRealtime();
-            if (remaining <= 0) return;
-            try (var plain = route.connectLobby((int) Math.min(5000, remaining), candidate -> {
-                client = candidate;
+            try (var plain = route.connectLobby(5000, candidate -> {
+                relayClient = candidate;
                 relayWaiting.set(candidate);
                 if (stopped) throw new IOException("화면 공유가 종료되었습니다.");
             })) {
                 Socket match;
                 try {
-                    match = route.waitForPeer(plain, local, key, (int) Math.min(50_000, remaining));
+                    match = route.waitForPeer(plain, local, key, 50_000);
                 } finally { relayWaiting.compareAndSet(plain, null); }
                 try (Socket paired = match) {
                     if (paired != null) {
-                        client = paired;
+                        relayClient = paired;
                         if (stopped) return;
                         try (var socket = (SSLSocket) tlsContext.getSocketFactory()
-                                .createSocket(paired, route.host(), route.port(), true)) {
-                            if (serve(socket, key, density, identity))
-                                deadline = SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS;
+                                .createSocket(paired, Transport.relayTlsHost(route.host()), route.port(), true)) {
+                            serveAvailable(socket, key, density, identity);
                         }
                         continue;
                     }
@@ -239,13 +239,30 @@ public final class RemoteHost extends Service {
                 Log.i("FW3Host", "Relay connection: " + problem.getMessage());
             } finally {
                 relayWaiting.set(null);
-                client = null;
+                relayClient = null;
             }
             if (!stopped) Thread.sleep(500);
         }
     }
 
-    private boolean serve(SSLSocket socket, String key, int density, KeyStore.PrivateKeyEntry identity)
+    private static boolean isLanPeer(InetAddress expected, InetAddress address) {
+        if (expected != null) return expected.equals(address);
+        var service = DeviceService.current;
+        var peers = service == null ? null : service.peers;
+        return peers != null && peers.belongsToLan(address);
+    }
+
+    private void serveAvailable(SSLSocket socket, String key, int density, KeyStore.PrivateKeyEntry identity)
+            throws Exception {
+        if (!screenSession.tryLock()) return;
+        try {
+            if (!stopped) serve(socket, key, density, identity);
+        } finally {
+            screenSession.unlock();
+        }
+    }
+
+    private void serve(SSLSocket socket, String key, int density, KeyStore.PrivateKeyEntry identity)
             throws Exception {
         var transport = new Transport(identity);
         int[] requested;
@@ -254,11 +271,11 @@ public final class RemoteHost extends Service {
             requested = authenticate(transport, key);
         } catch (IOException rejected) {
             if (!stopped) Log.i("FW3Host", "Remote negotiation: " + rejected.getMessage());
-            return false;
+            return;
         }
         if (requested[2] == 0) {
             status(transport, "안드로이드 화면 공유는 H.264로 접속하세요.");
-            return false;
+            return;
         }
         try { stream(transport, socket, requested, density); }
         catch (Exception problem) {
@@ -271,9 +288,8 @@ public final class RemoteHost extends Service {
         if (!stopped) {
             Log.i("FW3Host", "Waiting for reconnect");
             getSystemService(NotificationManager.class).notify(47640,
-                notification("PC 연결 종료 · 5분간 재접속 대기 중"));
+                notification("화면 공유 중 · 등록한 PC의 재접속 대기 중"));
         }
-        return true;
     }
 
     private void send(Transport transport, int type, byte[] payload) throws IOException {
@@ -442,8 +458,11 @@ public final class RemoteHost extends Service {
         if (relayHost == this) relayHost = null;
         publishState();
         close(listener);
-        final Socket connected = client;
-        if (connected != null) new Thread(() -> close(connected), "FW3 host close").start();
+        final Socket lan = lanClient, relay = relayClient;
+        if (lan != null || relay != null) new Thread(() -> {
+            close(lan);
+            close(relay);
+        }, "FW3 host close").start();
         if (projection != null) projection.stop();
         super.onDestroy();
     }

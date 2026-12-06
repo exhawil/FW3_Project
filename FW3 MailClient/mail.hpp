@@ -335,7 +335,7 @@ public:
     Id copy_to_local(Id id,std::string_view folder,const Store* source = nullptr);
     void copy_from_mailbox(const Store& source,std::span<const Id> ids,std::string_view folder,
                            std::optional<Id> expectedRevision = {},std::stop_token stop = {},
-                           const std::function<void(size_t,size_t)>& progress = {});
+                           const std::function<void(size_t,size_t)>& progress = {},bool forMove = false);
     void relocate_remote(Id id, std::string_view origin, std::string_view destination, bool removeAll,
                          std::string_view destinationSource = {});
     void claim_send(Id id,const Message& message,std::string_view original,Id sourceDataVersion);

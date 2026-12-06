@@ -80,6 +80,9 @@ MailBatchResult change_mail_batch(Store& store,std::span<const Id> ids,MailChang
                                  std::optional<Id> expectedRevision = {},std::stop_token stop = {},
                                  const std::function<void(size_t,size_t)>& progress = {},
                                  std::string_view destination = {},bool captureUndo = false);
+MailBatchResult move_to_mailbox(Store& source,Store& target,std::span<const Id> ids,std::string_view folder,
+                               std::string_view destination,bool wholeMailbox,std::optional<Id> revision,
+                               std::stop_token stop,const std::function<void(size_t,size_t)>& progress = {});
 Id mark_mail_folder_read(Store& store, std::string_view path, std::stop_token stop = {});
 void smtp_check(std::string_view account,std::stop_token stop = {});
 void send_mail(Store& store, std::string_view account, Id draft, std::stop_token stop = {},

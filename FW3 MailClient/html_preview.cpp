@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cwchar>
@@ -23,6 +24,42 @@ namespace {
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 constexpr std::wstring_view previewOrigin = L"https://fw3-mail.invalid/";
+
+struct PendingImageSave {
+    // Leave room for the disk queue's single reader, record metadata and streaming buffer.
+    static constexpr size_t byteLimit = 47 * 1024 * 1024;
+    static constexpr size_t jobLimit = 15;
+    static inline std::atomic_size_t bytes{}, jobs{};
+
+    std::string key, type;
+    std::vector<std::wstring> urls;
+    std::unique_ptr<char[]> payload;
+    size_t capacity{}, size{};
+
+    bool reserve(size_t amount) noexcept {
+        if (!amount || amount > external_images::maxImageBytes) return false;
+        if (jobs.fetch_add(1,std::memory_order_relaxed) >= jobLimit) {
+            jobs.fetch_sub(1,std::memory_order_relaxed);
+            return false;
+        }
+        auto used = bytes.load(std::memory_order_relaxed);
+        while (amount <= byteLimit-used) {
+            if (bytes.compare_exchange_weak(used,used+amount,std::memory_order_relaxed)) {
+                capacity = amount;
+                return true;
+            }
+        }
+        jobs.fetch_sub(1,std::memory_order_relaxed);
+        return false;
+    }
+
+    ~PendingImageSave() {
+        if (!capacity) return;
+        payload.reset();
+        bytes.fetch_sub(capacity,std::memory_order_relaxed);
+        jobs.fetch_sub(1,std::memory_order_relaxed);
+    }
+};
 
 std::string fit_media(std::string_view html) {
     constexpr std::string_view styles =
@@ -189,7 +226,6 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
         std::string messageKey;
         std::wstring url;
     };
-    struct ImageSave { std::string messageKey; std::vector<std::wstring> urls; HtmlImage image; };
     std::shared_ptr<ImagePipe> imagePipe = std::make_shared<ImagePipe>();
     std::map<size_t,ImageRequest> requests;
     std::deque<size_t> queuedImages;
@@ -210,8 +246,12 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
     }
 
     static void CALLBACK save_image(PTP_CALLBACK_INSTANCE,void* context) {
-        const std::unique_ptr<ImageSave> save(static_cast<ImageSave*>(context));
-        external_images::save(save->messageKey,save->urls,save->image);
+        const std::unique_ptr<std::shared_ptr<PendingImageSave>> owner(
+            static_cast<std::shared_ptr<PendingImageSave>*>(context));
+        const auto& save = **owner;
+        const std::string_view bytes(save.payload.get(),save.size);
+        if (!external_images::save(save.key,save.urls,save.type,bytes))
+            external_images::defer_save(save.key,save.urls,save.type,bytes);
     }
 
     void allow_remote(std::wstring_view url) {
@@ -330,26 +370,56 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
         for (auto& ch : type) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch+'a'-'A');
         if (!type.starts_with("image/") || type.size() <= 6 || type.size() > 80 ||
             type.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.+-",6) != type.npos) return S_OK;
-        const auto length = header(L"Content-Length");
-        if (length && std::wcstoull(length.get(),nullptr,10) > external_images::maxImageBytes) return S_OK;
+        size_t capacity = external_images::maxImageBytes;
+        const auto encoding = header(L"Content-Encoding");
+        if (!encoding || !*encoding || _wcsicmp(encoding.get(),L"identity") == 0) {
+            if (const auto length = header(L"Content-Length")) {
+                wchar_t* end{};
+                const auto declared = std::wcstoull(length.get(),&end,10);
+                if (end != length.get() && !*end) {
+                    if (!declared || declared > capacity) return S_OK;
+                    capacity = std::min(capacity,static_cast<size_t>(declared)+1);
+                }
+            }
+        }
+        auto pending = std::make_shared<PendingImageSave>();
+        pending->reserve(capacity);
+        pending->key = messageKey;
+        pending->urls = std::move(aliases);
+        pending->type = std::move(type);
         return response->GetContent(Callback<ICoreWebView2WebResourceResponseViewGetContentCompletedHandler>(
-            [key=messageKey,aliases=std::move(aliases),type=std::move(type)]
+            [pending=std::move(pending)]
             (HRESULT hr,IStream* stream) mutable -> HRESULT {
-                // The response was approved for this message before the read began.
-                // Store the completed image under that key if the reader has since moved on.
-                if (FAILED(hr) || !stream) return S_OK;
+                auto save = std::move(pending);
+                if (!save || FAILED(hr) || !stream) return S_OK;
+                if (!save->capacity) {
+                    external_images::defer_save(save->key,save->urls,save->type,{},stream);
+                    return S_OK;
+                }
                 try {
-                    std::string data;
-                    std::array<char,32768> buffer;
+                    save->payload = std::make_unique_for_overwrite<char[]>(save->capacity);
                     for (;;) {
+                        const auto remaining = save->capacity-save->size;
+                        if (!remaining && save->capacity != external_images::maxImageBytes) {
+                            external_images::defer_save(save->key,save->urls,save->type,
+                                {save->payload.get(),save->size},stream);
+                            return S_OK;
+                        }
+                        char probe{};
+                        auto* buffer = remaining ? save->payload.get()+save->size : &probe;
+                        const auto chunk = static_cast<ULONG>(remaining ? std::min<size_t>(remaining,32768) : 1);
                         ULONG read{};
-                        if (FAILED(stream->Read(buffer.data(),static_cast<ULONG>(buffer.size()),&read))) return S_OK;
+                        if (FAILED(stream->Read(buffer,chunk,&read)) || read > remaining) return S_OK;
                         if (!read) break;
-                        if (read > external_images::maxImageBytes-data.size()) return S_OK;
-                        data.append(buffer.data(),read);
+                        save->size += read;
                     }
-                    auto saved = std::make_unique<ImageSave>(ImageSave{key,std::move(aliases),{std::move(type),std::move(data)}});
-                    if (TrySubmitThreadpoolCallback(save_image,saved.get(),nullptr)) (void)saved.release();
+                    if (!save->size) return S_OK;
+                    auto job = std::make_unique<std::shared_ptr<PendingImageSave>>(std::move(save));
+                    if (TrySubmitThreadpoolCallback(save_image,job.get(),nullptr)) (void)job.release();
+                    else {
+                        const auto& failed = **job;
+                        external_images::defer_save(failed.key,failed.urls,failed.type,{failed.payload.get(),failed.size});
+                    }
                 } catch (...) {}
                 return S_OK;
             }).Get());

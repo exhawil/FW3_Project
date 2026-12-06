@@ -1841,6 +1841,30 @@ MailBatchResult change_mail_batch(Store& store,std::span<const Id> ids,MailChang
     return result;
 }
 
+MailBatchResult move_to_mailbox(Store& source,Store& target,std::span<const Id> ids,std::string_view folder,
+                               std::string_view destination,bool wholeMailbox,std::optional<Id> revision,
+                               std::stop_token stop,const std::function<void(size_t,size_t)>& progress) {
+    if (source.is_read_only() || target.is_read_only())
+        throw std::runtime_error("읽기 전용 사서함은 변경할 수 없습니다.");
+    if (!revision) {
+        if (!source.try_enable_view_revision())
+            throw std::runtime_error("사서함의 변경 상태를 확인할 수 없습니다. 잠시 후 다시 시도하세요.");
+        revision = source.view_revision();
+    }
+    for (const auto id : ids) {
+        cancelled(stop);
+        const auto row = source.row(id,folder,wholeMailbox);
+        if (row.folder == trash || (row.folder == drafts && source.pending_send(id)))
+            throw std::runtime_error("휴지통에 있거나 발송 처리 중인 메일은 이동할 수 없습니다.");
+    }
+    target.copy_from_mailbox(source,ids,destination,revision,stop,progress,true);
+    try {
+        return change_mail_batch(source,ids,MailChange::trash,folder,wholeMailbox,revision,stop);
+    } catch (const std::exception& error) {
+        return {0,stop.stop_requested(),error.what()};
+    }
+}
+
 Id mark_mail_folder_read(Store& store,std::string_view path,std::stop_token stop) {
     if (store.is_read_only()) throw std::runtime_error("읽기 전용 사서함은 변경할 수 없습니다.");
     if (!store.has_folder(path)) throw std::runtime_error("메일 폴더를 찾을 수 없습니다.");
