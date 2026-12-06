@@ -121,3 +121,7 @@ For split 7z with compressible inputs, the writer groups files using a 4 KiB con
 Drag selected rows from the file list, or drag a folder from the tree, onto a folder in Windows Explorer. Explorer receives the selected items under their own names, including subfolders and empty directories. The viewer supplies standard Windows virtual files, extracts their content on demand using the existing engine, and retains temporary files until the last transfer stream is released. The Shell virtual-file descriptor limits the relative name inside a dragged selection to 259 UTF-16 code units. For deeper paths use the selected-extraction toolbar command.
 
 When an automatic output folder would collide with a same-named file inside a single-file archive (for example `song.opus.zip` beside `song.opus`), extraction uses the existing file conflict policy. For a different regular file blocking a multi-entry wrapper, FW3 picks a numbered folder.
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. 설치 버전은 installer.wxs에서 올립니다.

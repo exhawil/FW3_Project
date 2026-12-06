@@ -35,3 +35,7 @@ Windows 10/11 x64용 C++20 / Win32 앱입니다. 설치하려면 `FW3Search-Setu
 ## 빌드
 
 Visual Studio 2022 Build Tools의 C++ 데스크톱 개발 도구와 Windows SDK가 필요합니다. `FW3 UI_Core`, `FW3 ImageView`, `FW3 Compress`를 `FW3 Search`와 같은 상위 폴더에 두세요. Search 폴더에서 `build.cmd`를 실행하면 UI Core가 포함된 `build\FW3Search.exe`가 생성됩니다. WiX 4 CLI를 설치한 환경에서 `build-installer.cmd`를 실행하면 상위 `FW3 Project` 폴더에 있는 `FW3Search-Setup.msi`가 최신 설치본으로 교체됩니다.
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs와 FW3Search.rc의 버전을 함께 올립니다.

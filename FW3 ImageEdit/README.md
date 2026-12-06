@@ -1,4 +1,4 @@
-# FW3 ImageEdit 1.0.1
+# FW3 ImageEdit 1.0.2
 
 앱을 닫기 전의 창 위치·크기와 최대화 상태를 다음 실행에서 복원합니다.
 
@@ -321,3 +321,7 @@ pwsh -NoProfile -File .\tests\layers-cli.ps1
 ```
 
 ImageEditRelease는 설치 파일 합계와 MSI가 각각 10,000,000바이트 이하인지 확인한 뒤 프로젝트 루트의 FW3ImageEdit-Setup.msi를 교체합니다.
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs의 버전을 올리고 CLI 도움말과 이 문서 첫 줄의 버전 표기를 맞춥니다.

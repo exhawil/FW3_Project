@@ -10,7 +10,7 @@ namespace {
 using namespace edit;
 void help() {
     std::cout <<
-        "FW3 ImageEdit 1.0.1\n"
+        "FW3 ImageEdit 1.0.2\n"
         "  fw3imgedit info INPUT | layers INPUT | selections INPUT\n"
         "  fw3imgedit frame INPUT NUMBER OUTPUT (1 = first frame)\n"
         "  fw3imgedit fonts\n"

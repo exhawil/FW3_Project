@@ -192,3 +192,7 @@ cmake --build 'FW3 SystemInfo/build' --config Release --target FW3SystemInfoMsi
 
 설치본과 설치 파일의 합계를 각각 검사한 뒤 프로젝트 루트의 `FW3SystemInfo-Setup.msi`를 교체합니다.
 
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs, CMakeLists.txt, systeminfo.rc와 CLI의 버전 표기를 맞춥니다.

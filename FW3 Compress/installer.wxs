@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.16" Scope="perMachine"
+  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.17" Scope="perMachine"
            UpgradeCode="BEE3D140-68CD-49F6-ABDE-BD9A0D564114">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="이미 더 최신 버전의 FW3 Compress가 설치되어 있습니다." />
     <MediaTemplate EmbedCab="yes" />

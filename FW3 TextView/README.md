@@ -77,3 +77,7 @@ cmake --build build --config Release --target FW3TextViewMsi
 Markdown 파서는 MIT 라이선스의 MD4C 0.5.3을 정적 링크합니다. 포함된 소스의 UTF-16 문자열 리터럴을 수정하고 수평 구분선과 코드 블록의 원본 줄 번호에 필요한 오프셋을 추가했습니다. [MD4C 0.5.3](https://github.com/mity/md4c/releases/tag/release-0.5.3)
 
 원본 구문 보기는 Scintilla 5.6.9와 Lexilla 5.5.5를 정적 링크합니다. SciTE의 파일 패턴과 키워드에서 생성한 `syntax_catalog.inc`를 사용합니다. 카탈로그는 `py make-syntax-catalog.py <SciTE src 폴더> syntax_catalog.inc`로 다시 생성할 수 있습니다. [Scintilla·SciTE](https://www.scintilla.org/SciTEDownload.html) · [Lexilla](https://www.scintilla.org/Lexilla.html)
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs, CMakeLists.txt와 textview.rc의 버전을 맞춥니다.

@@ -47,3 +47,7 @@ cmake --build build --config Release --target FW3DocEditMsi
 ```
 
 설치 파일 및 MSI 용량을 검사한 뒤 프로젝트 루트의 `FW3DocEdit-Setup.msi`를 교체합니다. 소스 편집 컨트롤은 TextView와 같은 Scintilla 소스를 사용합니다.
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs와 CMakeLists.txt의 버전을 함께 올립니다.

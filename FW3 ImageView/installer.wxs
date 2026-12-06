@@ -4,7 +4,7 @@
 <?define ArchiveProgId = "FW3ImageView.Archive" ?>
 <?define ViewerExecutable = "FW3ImageView.exe" ?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 ImageView" Manufacturer="FW3" Version="1.6.10" Scope="perMachine"
+  <Package Name="FW3 ImageView" Manufacturer="FW3" Version="1.6.11" Scope="perMachine"
            UpgradeCode="14333170-DC1B-4C36-9BCD-3617CA933442">
     <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 ImageView is already installed." />
     <MediaTemplate EmbedCab="yes" />

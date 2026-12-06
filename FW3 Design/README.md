@@ -169,3 +169,7 @@ cmake --build "FW3 Design/build" --config Release --target DesignRelease
 ```
 
 WiX 4로 프로젝트 루트에 `FW3Design-Setup.msi`를 생성합니다.
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. 설치 버전은 installer.wxs에서 올립니다.

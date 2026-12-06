@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 SystemInfo" Manufacturer="FW3" Version="0.5.14" Scope="perMachine"
+  <Package Name="FW3 SystemInfo" Manufacturer="FW3" Version="0.5.15" Scope="perMachine"
            UpgradeCode="27855CD0-DA6E-4CD9-9E97-6BB916EA910B">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 SystemInfo is already installed." />
     <MediaTemplate EmbedCab="yes" />

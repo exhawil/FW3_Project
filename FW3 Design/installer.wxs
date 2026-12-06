@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Design" Manufacturer="FW3" Version="0.2.39" Scope="perMachine"
+  <Package Name="FW3 Design" Manufacturer="FW3" Version="0.2.40" Scope="perMachine"
            UpgradeCode="33C28FC0-1B7A-48E8-BB49-57C430CBC2C7">
     <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 Design is already installed." />
     <MediaTemplate EmbedCab="yes" />

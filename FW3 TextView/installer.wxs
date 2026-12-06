@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 TextView" Manufacturer="FW3" Version="1.7.4" Scope="perMachine"
+  <Package Name="FW3 TextView" Manufacturer="FW3" Version="1.7.5" Scope="perMachine"
            UpgradeCode="F6732EAA-9E5A-474F-BCF2-7661A5BB7228">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 TextView is already installed." />
     <MediaTemplate EmbedCab="yes" />

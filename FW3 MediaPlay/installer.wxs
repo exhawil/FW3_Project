@@ -3,7 +3,7 @@
   <?define Capabilities = "Software\FW3MediaPlay\Capabilities" ?>
   <?define MediaProgId = "FW3MediaPlay.Media" ?>
   <?define PlayerApplication = "Software\Classes\Applications\FW3MediaPlay.exe" ?>
-  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.4.112" Scope="perMachine"
+  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.4.113" Scope="perMachine"
            UpgradeCode="30FF4325-A8DD-4758-B3B9-4345553AD0BE">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 MediaPlay is installed." />
     <MediaTemplate EmbedCab="yes" />

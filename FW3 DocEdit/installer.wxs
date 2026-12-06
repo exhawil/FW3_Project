@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="0.9.75" Scope="perMachine"
+  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="0.9.76" Scope="perMachine"
            UpgradeCode="1DF86C4E-8018-4A4F-AC07-2FBA605D0851">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Document Edit is already installed." />
     <MediaTemplate EmbedCab="yes" />

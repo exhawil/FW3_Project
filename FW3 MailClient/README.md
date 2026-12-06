@@ -201,3 +201,7 @@ Windows Sandbox가 켜진 PC에서는 같은 검증을 격리해서 실행할 �
 메일 수신과 발신은 Windows 앱에서 Google 서버로 직접 연결합니다. 갱신 토큰은 Windows DPAPI로 보호하고, 메일 원문과 검색용 데이터는 `FW3 Data\FW3 MailClient\Google Mail` 아래의 로컬 사서함에 저장합니다. HTML 메일의 외부 이미지는 사용자가 허용하면 해당 이미지 서버에 요청합니다. 공개 검토용 시연에서는 Google 승인 화면, 폴더 동기화, 메일 읽기·이동과 발송을 연결해 각 범위의 실제 사용을 보여줍니다.
 
 공개 게시와 검토 제출에는 소유권이 확인된 도메인의 공개 앱 홈페이지와 개인정보처리방침 등 브랜딩 설정이 필요합니다. 홈페이지와 Google 동의 화면에는 같은 개인정보처리방침을 연결합니다. [브랜딩 요건](https://support.google.com/cloud/answer/15549049) · [검토 제출 절차](https://support.google.com/cloud/answer/13461325)
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. MSI 버전을 전달하는 CMakeLists.txt의 프로젝트 버전을 올립니다.

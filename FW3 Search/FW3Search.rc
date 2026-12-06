@@ -71,8 +71,8 @@ BEGIN
 END
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,5,20,0
- PRODUCTVERSION 1,5,20,0
+ FILEVERSION 1,5,21,0
+ PRODUCTVERSION 1,5,21,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -83,11 +83,11 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "FW3\0"
    VALUE "FileDescription", "FW3 Search\0"
-   VALUE "FileVersion", "1.5.20\0"
+   VALUE "FileVersion", "1.5.21\0"
    VALUE "InternalName", "FW3Search\0"
    VALUE "OriginalFilename", "FW3Search.exe\0"
    VALUE "ProductName", "FW3 Search\0"
-   VALUE "ProductVersion", "1.5.20\0"
+   VALUE "ProductVersion", "1.5.21\0"
   END
  END
  BLOCK "VarFileInfo"

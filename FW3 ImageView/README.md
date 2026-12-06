@@ -92,3 +92,7 @@ cmake --build build --config Release
 WiX 4 CLI가 PATH에 있으면 `build-installer.cmd`가 상위 `FW3 Project` 폴더의 `FW3ImageView-Setup.msi`를 최신 설치본으로 교체합니다.
 
 배포 파일은 `build/dist/Release`에 생성됩니다. 빌드 마지막에 전체 배포 크기를 출력합니다. 두 실행 파일은 FP16 ONNX 모델 파일을 한 벌만 공유합니다. WebP 읽기와 저장에는 `vendor/libwebp`의 libwebp 1.6.0을 정적 링크합니다. 압축 이미지는 기본적으로 `Program Files\FW3 Compress`에 설치된 FW3 Compress를 사용합니다. 개발 중에는 프로세스 환경 변수 `FW3_COMPRESS_CLI`에 호환되는 `fw3.exe`의 절대 경로를 지정할 수 있습니다.
+
+## MSI 업데이트
+
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs와 imageview.rc의 버전을 함께 올립니다.
