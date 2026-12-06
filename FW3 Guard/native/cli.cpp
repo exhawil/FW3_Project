@@ -2,6 +2,7 @@
 #include "app_ports.hpp"
 #include "filter_policy.hpp"
 #include "gui_messages.hpp"
+#include "host_name.hpp"
 #include "inspection_identity.hpp"
 #include "loopback_proxy.hpp"
 #include "preferences.hpp"
@@ -27,8 +28,11 @@ void help(std::ostream& output) {
               "  fw3guard filters catalog|list|add URL|remove URL|reset\n"
               "  fw3guard threats catalog|list|add URL|remove URL|update|reset\n"
               "  fw3guard detection status|on|off\n"
+              "  fw3guard allowlist list|status|on|off\n"
               "  fw3guard history\n"
               "  fw3guard exceptions list|add HOST|remove HOST\n"
+              "  fw3guard exceptions add-domain DOMAIN|remove-domain DOMAIN\n"
+              "    Domain exceptions cover the domain and all subdomains; list marks them with *.\n"
               "  fw3guard ports list [--all]\n"
               "  fw3guard ports block|unblock TCP|UDP PORT EXE_PATH (elevated)\n"
               "  fw3guard ports clear (elevated if any rules exist)\n"
@@ -185,9 +189,32 @@ int main(int argc, char* argv[]) {
             for (const auto& host : quick_exceptions()) std::cout << host << '\n';
             return 0;
         }
-        if (argc == 4 && (operation == "add" || operation == "remove")) {
-            if (!set_quick_exception(argv[3], operation == "add")) {
+        const bool domain = operation == "add-domain" || operation == "remove-domain";
+        if (argc == 4 && (domain || operation == "add" || operation == "remove")) {
+            const std::string_view input(argv[3]);
+            const auto exception = domain && !input.starts_with(domainExceptionPrefix) ?
+                std::string(domainExceptionPrefix) + argv[3] : std::string(argv[3]);
+            if (!set_quick_exception(exception, operation == "add" || operation == "add-domain")) {
                 std::cerr << "Could not save the site exception. Use a hostname and check that the exception list is not full.\n";
+                return 1;
+            }
+            notify_filter_cache();
+            return 0;
+        }
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "allowlist") {
+        const std::string_view action(argv[2]);
+        if (action == "list") {
+            for (const auto& site : default_allowed_sites()) std::cout << site.domain << '\n';
+            return 0;
+        }
+        if (action == "status") {
+            std::cout << (read_network_settings().defaultAllowedSites ? "on" : "off") << '\n';
+            return 0;
+        }
+        if (action == "on" || action == "off") {
+            if (!set_default_allowed_sites(action == "on")) {
+                std::cerr << "Could not save the default allowlist setting.\n";
                 return 1;
             }
             notify_filter_cache();

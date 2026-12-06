@@ -19,6 +19,18 @@ inline std::string normalize_host(std::string_view host) {
     return ascii_lower(host);
 }
 
+inline bool domain_matches(std::string_view host, std::string_view domain) {
+    return host == domain ||
+        (host.size() > domain.size() && host.ends_with(domain) && host[host.size() - domain.size() - 1] == '.');
+}
+
+inline constexpr std::string_view domainExceptionPrefix = "*.";
+
+inline bool site_exception_matches(std::string_view host, std::string_view exception) {
+    if (!exception.starts_with(domainExceptionPrefix)) return host == exception;
+    return domain_matches(host, exception.substr(domainExceptionPrefix.size()));
+}
+
 inline bool valid_hostname(std::string_view host) {
     if (host.empty() || host.size() > 253) return false;
     for (;;) {

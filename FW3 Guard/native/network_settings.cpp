@@ -49,6 +49,7 @@ bool write_network_settings(const NetworkSettings& settings) {
     for (const auto& value : settings.threats) output << "threat=" << value << '\n';
     for (const auto& value : settings.resolvers) output << "dns=" << value << '\n';
     output << "active=" << settings.activeResolver << "\ndefuse-detectors=" << (settings.defuseDetectors ? '1' : '0') << '\n';
+    if (!settings.defaultAllowedSites) output << "default-allowed-sites=0\n";
     output.close();
     if (output && MoveFileExW(pending.c_str(), (directory / L"network.txt").c_str(),
                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
@@ -115,6 +116,10 @@ NetworkSettings read_network_settings() {
             result.defuseDetectors = url == "1";
             continue;
         }
+        if (key == "default-allowed-sites" && (url == "0" || url == "1")) {
+            result.defaultAllowedSites = url == "1";
+            continue;
+        }
         if ((key != "filter" && key != "threat" && key != "dns") || !parse_https_endpoint(url)) return default_network_settings();
         auto& entries = key == "filter" ? result.filters : key == "threat" ? result.threats : result.resolvers;
         if (entries.size() >= maxEntries || std::ranges::find(entries, url) != entries.end()) return default_network_settings();
@@ -175,7 +180,9 @@ NetworkResult change_network_settings(NetworkList list, NetworkChange change, st
     return write_network_settings(settings) ? NetworkResult::ok : NetworkResult::saveFailed;
 }
 
-bool set_adblock_detection_guard(bool enabled) {
+namespace {
+
+bool set_network_flag(bool NetworkSettings::*flag, bool enabled) {
     const std::unique_ptr<void, decltype(&CloseHandle)> lock(CreateMutexW(nullptr, FALSE, L"Local\\FW3GuardNetworkSettings"),
                                                             CloseHandle);
     if (!lock) return false;
@@ -183,8 +190,18 @@ bool set_adblock_detection_guard(bool enabled) {
     if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) return false;
     const std::unique_ptr<void, decltype(&ReleaseMutex)> held(lock.get(), ReleaseMutex);
     auto settings = read_network_settings();
-    settings.defuseDetectors = enabled;
+    settings.*flag = enabled;
     return write_network_settings(settings);
+}
+
+} // namespace
+
+bool set_adblock_detection_guard(bool enabled) {
+    return set_network_flag(&NetworkSettings::defuseDetectors, enabled);
+}
+
+bool set_default_allowed_sites(bool enabled) {
+    return set_network_flag(&NetworkSettings::defaultAllowedSites, enabled);
 }
 
 } // namespace fw3::guard

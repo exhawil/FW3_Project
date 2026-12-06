@@ -24,6 +24,7 @@ struct NetworkSettings {
     std::vector<std::string> resolvers;
     std::string activeResolver;
     bool defuseDetectors = false;
+    bool defaultAllowedSites = true;
 };
 
 struct FilterPreset {
@@ -45,5 +46,6 @@ enum class NetworkResult { ok, invalid, duplicate, missing, limit, saveFailed, u
 [[nodiscard]] std::span<const FilterPreset> filter_catalog();
 [[nodiscard]] std::span<const FilterPreset> threat_catalog();
 [[nodiscard]] bool set_adblock_detection_guard(bool enabled);
+[[nodiscard]] bool set_default_allowed_sites(bool enabled);
 
 } // namespace fw3::guard

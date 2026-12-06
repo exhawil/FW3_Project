@@ -403,7 +403,7 @@ NetworkResult compile_subscriptions(const NetworkSettings& feeds,
         if (rules->dangerHosts.size() + rules->dangerUrls.size() == count) return NetworkResult::invalid;
     }
     sort_filter_rules(*rules);
-    if (FilterPolicy({}, {}, true, rules).proxy_auto_config(65535).size() >= maxPacBytes - 16384) return NetworkResult::tooLarge;
+    if (FilterPolicy({}, {}, true, rules, true).proxy_auto_config(65535).size() >= maxPacBytes - 16384) return NetworkResult::tooLarge;
     return NetworkResult::ok;
 }
 } // namespace

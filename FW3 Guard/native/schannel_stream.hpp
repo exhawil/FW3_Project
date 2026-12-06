@@ -10,6 +10,8 @@
 
 namespace fw3::guard {
 
+enum class HandshakeResult { established, noHandshake, failed };
+
 // The caller owns the connected socket and the server certificate.
 class SecureServerStream {
 public:
@@ -18,7 +20,7 @@ public:
     SecureServerStream(const SecureServerStream&) = delete;
     SecureServerStream& operator=(const SecureServerStream&) = delete;
 
-    bool handshake(PCCERT_CONTEXT certificate, std::string_view initialBytes);
+    HandshakeResult handshake(PCCERT_CONTEXT certificate, std::string_view initialBytes);
     bool read(std::string& plaintext);
     bool write(std::string_view plaintext);
     void finish();

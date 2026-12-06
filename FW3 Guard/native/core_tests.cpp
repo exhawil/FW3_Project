@@ -1,5 +1,6 @@
 #include "connect_request.hpp"
 #include "filter_policy.hpp"
+#include "host_name.hpp"
 #include "proxy_journal.hpp"
 #include "youtube_player.hpp"
 #include "network_settings.hpp"
@@ -82,12 +83,41 @@ int main() {
                        "images.example##.hero:has(> a[href^=\"https://ad.example/\"])", *subscribed);
     sort_filter_rules(*subscribed);
     const FilterPolicy global({"allowed.example"}, {}, true, subscribed, true);
+    require(default_network_settings().defaultAllowedSites);
+    for (const auto& site : default_allowed_sites()) {
+        require(valid_hostname(site.domain) && !site.service.empty());
+        require(global.connect_action(site.domain) == ConnectAction::tunnel);
+        require(global.connect_action("deep.sub." + std::string(site.domain)) == ConnectAction::tunnel);
+    }
+    require(global.connect_action("CHATGPT.COM.") == ConnectAction::tunnel);
+    require(global.connect_action("fakechatgpt.com") == ConnectAction::inspect);
+    require(global.connect_action("chatgpt.com.example") == ConnectAction::inspect);
+    require(global.connect_action("www.youtube.com") == ConnectAction::inspect);
+    require(global.connect_action("www.naver.com") == ConnectAction::inspect);
+    require(global.connect_action("nam.veta.naver.com") == ConnectAction::block);
+    require(global.with_default_allowed_sites(false).connect_action("namu.wiki") == ConnectAction::inspect);
+    require(FilterPolicy({}, {{"namu.wiki", "/ads"}}, true, {}, true).block_path("namu.wiki", "/ads"));
+    const auto compatibilityRules = std::make_shared<DownloadedRules>();
+    import_threat_feed("danger.chatgpt.com\nhttps://files.oaiusercontent.com/bad?x=1\n", *compatibilityRules);
+    import_filter_feed("||blocked.chatgpt.com^\n", *compatibilityRules);
+    sort_filter_rules(*compatibilityRules);
+    const auto compatibility = global.with_downloaded(compatibilityRules);
+    require(compatibility.connect_action("sub.danger.chatgpt.com") == ConnectAction::block);
+    require(compatibility.connect_action("blocked.chatgpt.com") == ConnectAction::block);
+    require(compatibility.connect_action("files.oaiusercontent.com") == ConnectAction::inspect);
+    require(compatibility.block_path("files.oaiusercontent.com", "/bad?x=1"));
+    require(!compatibility.block_path("files.oaiusercontent.com", "/good"));
+    require(compatibility.connect_action("sub.files.oaiusercontent.com") == ConnectAction::tunnel);
+    require(has(compatibility.proxy_auto_config(31234), "fw3Matches(fw3DangerUrlHosts, reversed, true)"));
     require(global.connect_action("images.example") == ConnectAction::inspect);
     require(global.connect_action("allowed.example") == ConnectAction::tunnel);
     require(global.connect_action("server.home.arpa") == ConnectAction::tunnel);
     require(global.connect_action("127.0.0.1") == ConnectAction::tunnel);
     require(global.connect_action("rr1.googlevideo.com") == ConnectAction::tunnel);
     require(global.connect_action("delivery.example") == ConnectAction::block);
+    require(global.block_path("cdn.images.example", "/ads/banner.jpg?v=7"));
+    require(!global.block_path("cdn.images.example", "/ads/logo.svg"));
+    require(!global.block_path("otherimages.example", "/ads/banner.jpg"));
     const auto cosmetics = global.element_style("images.example");
     require(has(cosmetics, ".advertisement") && has(cosmetics, ".sponsored") && has(cosmetics, ".hero"));
     require(!has(cosmetics, "beacon") && !has(cosmetics, "+js"));
@@ -99,7 +129,7 @@ int main() {
     import_threat_feed("# note\nphishing.example\n0.0.0.0 malware.example\n"
                        "||another-threat.example^\nhttps://shared.example/bad?case=test#fragment\n"
                        "0.0.0.0 localhost\n", *subscribed);
-    import_filter_feed("@@||phishing.example^", *subscribed);
+    import_filter_feed("@@||phishing.example^\n||sub.images.example/ads/banner.jpg", *subscribed);
     sort_filter_rules(*subscribed);
     require(global.connect_action("phishing.example") == ConnectAction::block);
     require(global.connect_action("sub.malware.example") == ConnectAction::block);
@@ -110,14 +140,27 @@ int main() {
     require(has(global.proxy_auto_config(31234), "fw3Danger"));
     subscribed->sourceNames = {"Threat fixture", "Ad fixture"};
     subscribed->origins = {{'D', "phishing.example", 0}, {'B', "delivery.example", 1},
+                           {'P', "images.example /ads/", 1}, {'P', "sub.images.example /ads/banner.jpg", 0},
                            {'T', "shared.example /bad?case=test", 0}};
     sort_filter_rules(*subscribed);
     require(global.host_block("sub.delivery.example").source == "Ad fixture");
     require(global.host_block("phishing.example").reason == BlockReason::threatHost);
     require(global.path_block("shared.example", "/bad?case=test").source == "Threat fixture");
+    require(global.path_block("sub.images.example", "/ads/banner.jpg").source == "Ad fixture");
     const auto excepted = global.with_quick_exceptions({"phishing.example"});
     require(excepted.connect_action("phishing.example") == ConnectAction::tunnel);
     require(excepted.connect_action("sub.phishing.example") == ConnectAction::block);
+    const auto domainExceptions = global.with_quick_exceptions({"*.phishing.example", "*.images.example", "delivery.example"});
+    require(domainExceptions.connect_action("phishing.example") == ConnectAction::tunnel);
+    require(domainExceptions.connect_action("Deep.Sub.PHISHING.EXAMPLE.") == ConnectAction::tunnel);
+    require(domainExceptions.connect_action("otherphishing.example") == ConnectAction::inspect);
+    require(domainExceptions.connect_action("phishing.example.other") == ConnectAction::inspect);
+    require(domainExceptions.connect_action("delivery.example") == ConnectAction::tunnel);
+    require(domainExceptions.connect_action("sub.delivery.example") == ConnectAction::block);
+    require(!domainExceptions.block_path("cdn.images.example", "/ads/banner.jpg"));
+    const auto exceptionPac = domainExceptions.proxy_auto_config(31234);
+    require(has(exceptionPac, "host === 'phishing.example' || dnsDomainIs(host, '.phishing.example')"));
+    require(has(exceptionPac, "if (host === 'delivery.example') return 'DIRECT';"));
 
     require(youtube_payload("www.youtube.com", "GET", "/watch?v=example") == YouTubePayload::document);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/player?prettyPrint=false") == YouTubePayload::player);

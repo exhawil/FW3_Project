@@ -50,8 +50,10 @@ bool SecureServerStream::send_ciphertext(std::string_view bytes) const {
     return true;
 }
 
-bool SecureServerStream::handshake(PCCERT_CONTEXT certificate, std::string_view initialBytes) {
-    if (!certificate || initialBytes.size() > maxBufferedCiphertext) return false;
+HandshakeResult SecureServerStream::handshake(PCCERT_CONTEXT certificate, std::string_view initialBytes) {
+    if (!certificate || initialBytes.size() > maxBufferedCiphertext) return HandshakeResult::failed;
+    ciphertext_.assign(initialBytes);
+    if (ciphertext_.empty() && !read_ciphertext()) return HandshakeResult::noHandshake;
     SCH_CREDENTIALS settings{};
     settings.dwVersion = SCH_CREDENTIALS_VERSION;
     settings.cCreds = 1;
@@ -63,10 +65,9 @@ bool SecureServerStream::handshake(PCCERT_CONTEXT certificate, std::string_view 
     settings.pTlsParameters = &protocols;
     const auto acquired = AcquireCredentialsHandleW(nullptr, const_cast<wchar_t*>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
                                                     nullptr, &settings, nullptr, nullptr, &credentials_, nullptr);
-    if (acquired != SEC_E_OK) return false;
-    ciphertext_.assign(initialBytes);
+    if (acquired != SEC_E_OK) return HandshakeResult::failed;
     for (;;) {
-        if (ciphertext_.empty() && !read_ciphertext()) return false;
+        if (ciphertext_.empty() && !read_ciphertext()) return HandshakeResult::failed;
         SecBuffer input[]{{static_cast<ULONG>(ciphertext_.size()), SECBUFFER_TOKEN, ciphertext_.data()},
                           {0, SECBUFFER_EMPTY, nullptr}};
         auto inputMessage = describe(input, 2);
@@ -79,19 +80,19 @@ bool SecureServerStream::handshake(PCCERT_CONTEXT certificate, std::string_view 
         if (output.pvBuffer) {
             const bool sent = send_ciphertext({static_cast<const char*>(output.pvBuffer), output.cbBuffer});
             FreeContextBuffer(output.pvBuffer);
-            if (!sent) return false;
+            if (!sent) return HandshakeResult::failed;
         }
         if (status == SEC_E_INCOMPLETE_MESSAGE) {
-            if (!read_ciphertext()) return false;
+            if (!read_ciphertext()) return HandshakeResult::failed;
             continue;
         }
-        if (status != SEC_I_CONTINUE_NEEDED && status != SEC_E_OK) return false;
+        if (status != SEC_I_CONTINUE_NEEDED && status != SEC_E_OK) return HandshakeResult::failed;
         const auto extra = input[1].BufferType == SECBUFFER_EXTRA ? input[1].cbBuffer : 0;
-        if (extra > ciphertext_.size()) return false;
+        if (extra > ciphertext_.size()) return HandshakeResult::failed;
         ciphertext_.erase(0, ciphertext_.size() - extra);
         if (status == SEC_E_OK) {
             return QueryContextAttributesW(&context_, SECPKG_ATTR_STREAM_SIZES, &sizes_) == SEC_E_OK &&
-                   sizes_.cbMaximumMessage != 0;
+                   sizes_.cbMaximumMessage != 0 ? HandshakeResult::established : HandshakeResult::failed;
         }
     }
 }

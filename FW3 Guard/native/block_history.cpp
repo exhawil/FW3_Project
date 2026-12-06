@@ -78,6 +78,14 @@ std::filesystem::path exceptions_path() {
     const auto folder = guard_data_path();
     return folder.empty() ? std::filesystem::path{} : folder / L"site-exceptions.txt";
 }
+
+bool valid_site_exception(std::string_view value) {
+    if (value.starts_with(domainExceptionPrefix)) {
+        value.remove_prefix(domainExceptionPrefix.size());
+        if (value.find('.') == value.npos || value.ends_with(".local")) return false;
+    }
+    return valid_hostname(value);
+}
 } // namespace
 
 BlockHistorySession::BlockHistorySession() noexcept {
@@ -135,7 +143,8 @@ void record_block(std::string_view host, BlockDecision decision) noexcept {
     if (data->count < capacity) ++data->count;
 }
 
-std::vector<BlockEntry> recent_blocks() {
+namespace {
+std::optional<std::vector<BlockEntry>> read_recent_blocks(DWORD wait) {
     const auto prefix = object_prefix();
     if (prefix.empty()) return {};
     const Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (prefix + L".lock").c_str()), CloseHandle);
@@ -146,8 +155,9 @@ std::vector<BlockEntry> recent_blocks() {
     if (!data) return {};
     SharedHistory copy{};
     {
-        const Lock lock(mutex.get(), 100);
-        if (!lock || data->signature != signature || data->count > capacity || data->next >= capacity) return {};
+        const Lock lock(mutex.get(), wait);
+        if (!lock) return std::nullopt;
+        if (data->signature != signature || data->count > capacity || data->next >= capacity) return {};
         copy = *data;
     }
     std::vector<BlockEntry> entries;
@@ -155,10 +165,19 @@ std::vector<BlockEntry> recent_blocks() {
     for (unsigned i = 0; i < copy.count; ++i) {
         const auto& row = copy.records[(copy.next + capacity - 1 - i) % capacity];
         const auto host = stored(row.host);
-        if (!valid_hostname(host) || row.reason < BlockReason::builtIn || row.reason > BlockReason::threatUrl) continue;
+        if (!valid_hostname(host) || row.reason < BlockReason::builtIn || row.reason > BlockReason::siteDenied) continue;
         entries.push_back({row.time, row.hits, row.reason, std::string(host), std::string(stored(row.source))});
     }
     return entries;
+}
+} // namespace
+
+std::vector<BlockEntry> recent_blocks() {
+    return read_recent_blocks(100).value_or(std::vector<BlockEntry>{});
+}
+
+std::optional<std::vector<BlockEntry>> try_recent_blocks() {
+    return read_recent_blocks(0);
 }
 
 std::vector<std::string> quick_exceptions() {
@@ -170,15 +189,16 @@ std::vector<std::string> quick_exceptions() {
     std::string line;
     std::size_t bytes = 0;
     while (std::getline(file, line)) {
-        if (!valid_hostname(line) || result.size() >= maxExceptions || (bytes += line.size() + 1) > maxExceptionBytes) return {};
+        if (!valid_site_exception(line) || result.size() >= maxExceptions || (bytes += line.size() + 1) > maxExceptionBytes) return {};
         result.push_back(std::move(line));
     }
     return result;
 }
 
-bool set_quick_exception(std::string_view value, bool enabled) {
+namespace {
+bool update_quick_exception(std::string_view value, bool enabled, std::string_view previous = {}) {
     const auto host = normalize_host(value);
-    if (!valid_hostname(host) || host.find('.') == host.npos || host.ends_with(".local")) return false;
+    if (!valid_site_exception(host) || host.find('.') == host.npos || host.ends_with(".local")) return false;
     const auto prefix = object_prefix();
     if (prefix.empty()) return false;
     const Handle mutex(CreateMutexW(nullptr, FALSE, (prefix + L".exceptions").c_str()), CloseHandle);
@@ -187,7 +207,13 @@ bool set_quick_exception(std::string_view value, bool enabled) {
     if (!lock) return false;
     auto list = quick_exceptions();
     const auto found = std::ranges::find(list, host);
-    if (enabled) {
+    if (!previous.empty()) {
+        const auto old = std::ranges::find(list, previous);
+        if (old == list.end()) return false;
+        if (found == old) return true;
+        if (found != list.end()) return false;
+        *old = host;
+    } else if (enabled) {
         if (found != list.end()) return true;
         if (list.size() >= maxExceptions) return false;
         list.push_back(host);
@@ -211,5 +237,15 @@ bool set_quick_exception(std::string_view value, bool enabled) {
     if (file && MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     std::filesystem::remove(pending, error);
     return false;
+}
+} // namespace
+
+bool set_quick_exception(std::string_view value, bool enabled) {
+    return update_quick_exception(value, enabled);
+}
+
+bool replace_quick_exception(std::string_view previous, std::string_view replacement) {
+    const auto old = normalize_host(previous);
+    return !old.empty() && update_quick_exception(replacement, true, old);
 }
 } // namespace fw3::guard

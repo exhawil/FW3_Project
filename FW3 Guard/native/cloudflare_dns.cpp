@@ -16,6 +16,8 @@ namespace fw3::guard {
 namespace {
 
 using HttpRequest = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+constexpr std::size_t maxCachedAnswers = 128;
+constexpr DWORD maxCacheSeconds = 60;
 
 void free_dns_records(DNS_RECORDW* records) {
     DnsRecordListFree(records, DnsFreeRecordList);
@@ -30,7 +32,7 @@ std::wstring normalized_name(const wchar_t* name) {
     return normalized;
 }
 
-DnsResult decode_response(DNS_MESSAGE_BUFFER* response, WORD bytes, WORD type, std::wstring name) {
+DnsResult decode_response(DNS_MESSAGE_BUFFER* response, WORD bytes, WORD type, std::wstring name, DWORD& ttl) {
     auto& header = response->MessageHead;
     if (bytes < sizeof(DNS_HEADER) || !header.IsResponse || header.Truncation || header.Xid != 0) return {};
     DNS_BYTE_FLIP_HEADER_COUNTS(&header);
@@ -48,19 +50,22 @@ DnsResult decode_response(DNS_MESSAGE_BUFFER* response, WORD bytes, WORD type, s
     DnsResult result{DnsStatus::noAddress, {}};
     while (visited.size() < 16 && visited.insert(name).second) {
         std::wstring alias;
+        DWORD aliasTtl = 0;
         for (const auto* record = records.get(); record; record = record->pNext) {
             if (record->Flags.S.Section != DnsSectionAnswer || !record->pName ||
                 normalized_name(record->pName) != name) continue;
             if (record->wType == DNS_TYPE_CNAME && record->Data.CNAME.pNameHost) {
                 alias = normalized_name(record->Data.CNAME.pNameHost);
+                aliasTtl = record->dwTtl;
             }
             if (record->wType != type) continue;
             std::array<char, INET6_ADDRSTRLEN> address{};
             const auto* converted = type == DNS_TYPE_A
                 ? InetNtopA(AF_INET, &record->Data.A.IpAddress, address.data(), address.size())
                 : InetNtopA(AF_INET6, &record->Data.AAAA.Ip6Address, address.data(), address.size());
-            if (converted && std::ranges::find(result.addresses, converted) == result.addresses.end()) {
-                result.addresses.emplace_back(converted);
+            if (converted) {
+                ttl = std::min(ttl, record->dwTtl);
+                if (std::ranges::find(result.addresses, converted) == result.addresses.end()) result.addresses.emplace_back(converted);
             }
         }
         if (!result.addresses.empty()) {
@@ -68,6 +73,7 @@ DnsResult decode_response(DNS_MESSAGE_BUFFER* response, WORD bytes, WORD type, s
             return result;
         }
         if (alias.empty()) return result;
+        ttl = std::min(ttl, aliasTtl);
         name = std::move(alias);
     }
     return {};
@@ -94,8 +100,16 @@ CloudflareDns::~CloudflareDns() {
 }
 
 DnsResult CloudflareDns::resolve(std::string_view hostname, DnsRecordType type) const {
-    const auto domain = normalize_host(hostname);
+    const auto key = std::pair{normalize_host(hostname), type};
+    const auto& domain = key.first;
     if (!connection_ || !valid_hostname(domain) || domain.find('.') == domain.npos) return {};
+    const auto started = std::chrono::steady_clock::now();
+    {
+        const std::lock_guard lock(cacheMutex_);
+        if (const auto cached = cache_.find(key); cached != cache_.end() && cached->second.expires > started) {
+            return cached->second.result;
+        }
+    }
     const std::wstring queryName(domain.begin(), domain.end());
     const WORD recordType = type == DnsRecordType::ipv4 ? DNS_TYPE_A : DNS_TYPE_AAAA;
     // RFC 8484 recommends transaction ID zero. Set RD and QDCOUNT to one.
@@ -143,8 +157,23 @@ DnsResult CloudflareDns::resolve(std::string_view hostname, DnsRecordType type) 
         DWORD read = 0;
         if (!WinHttpReadData(request.get(), response.data() + size,
                              static_cast<DWORD>(response.size() - size), &read)) return {};
-        if (read == 0) return decode_response(reinterpret_cast<DNS_MESSAGE_BUFFER*>(response.data()),
-                                             static_cast<WORD>(size), recordType, queryName);
+        if (read == 0) {
+            DWORD ttl = maxCacheSeconds;
+            auto result = decode_response(reinterpret_cast<DNS_MESSAGE_BUFFER*>(response.data()),
+                                          static_cast<WORD>(size), recordType, queryName, ttl);
+            const auto expiry = started + std::chrono::seconds(ttl);
+            if (result.status == DnsStatus::resolved && expiry > std::chrono::steady_clock::now()) {
+                const std::lock_guard lock(cacheMutex_);
+                const auto cached = cache_.find(key);
+                if (cached == cache_.end() && cache_.size() >= maxCachedAnswers) {
+                    cache_.erase(std::ranges::min_element(cache_, {}, [](const auto& entry) { return entry.second.expires; }));
+                }
+                if (cached == cache_.end() || cached->second.expires <= started) {
+                    cache_.insert_or_assign(key, CachedAnswer{result, expiry});
+                }
+            }
+            return result;
+        }
         size += read;
     }
     return {};

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "network_settings.hpp"
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -24,9 +27,16 @@ public:
     [[nodiscard]] DnsResult resolve(std::string_view hostname, DnsRecordType type) const;
 
 private:
+    struct CachedAnswer {
+        DnsResult result;
+        std::chrono::steady_clock::time_point expires;
+    };
+
     void* session_ = nullptr;
     void* connection_ = nullptr;
     std::wstring path_;
+    mutable std::mutex cacheMutex_;
+    mutable std::map<std::pair<std::string, DnsRecordType>, CachedAnswer> cache_;
 };
 
 } // namespace fw3::guard

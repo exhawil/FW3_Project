@@ -4,6 +4,7 @@
 #include "host_name.hpp"
 #include "https_inspection.hpp"
 #include "inspection_identity.hpp"
+#include "network_settings.hpp"
 
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -155,10 +156,15 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
                 ? connection->state.authority->certificate_for(request.host) : nullptr;
             const auto certificate = leaf ? leaf.get() : connection->state.certificate;
             if (certificate_matches_host(certificate, request.host)) {
+                if (is_naver_resource_host(request.host)) {
+                    const BOOL noDelay = TRUE;
+                    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+                }
                 send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
                 inspect_https(client, request, std::string_view(bytes).substr(request.headerBytes),
                               rules->policy, certificate);
             } else {
+                record_block(request.host, {BlockReason::inspectionFailure, "FW3 Guard"});
                 respond(client, "502 Bad Gateway");
             }
         } else {
@@ -198,7 +204,10 @@ bool listen_loopback(std::uint16_t port, const FilterPolicy& policy, PCCERT_CONT
     InitializeThreadpoolEnvironment(&environment);
     SetThreadpoolCallbackCleanupGroup(&environment, group, nullptr);
     const auto actualPort = ntohs(address.sin_port);
-    const auto initialPolicy = refresh ? policy.with_quick_exceptions(quick_exceptions()) : policy;
+    const auto startupSettings = read_network_settings();
+    if (certificate) configure_inspection_dns(startupSettings);
+    const auto configuredPolicy = policy.with_default_allowed_sites(startupSettings.defaultAllowedSites);
+    const auto initialPolicy = refresh ? configuredPolicy.with_quick_exceptions(quick_exceptions()) : configuredPolicy;
     auto pac = initialPolicy.proxy_auto_config(actualPort);
     const std::shared_ptr<const LivePolicy> initial = pac.size() < maxPacBytes
         ? std::make_shared<LivePolicy>(LivePolicy{initialPolicy, std::move(pac)})
@@ -214,15 +223,17 @@ bool listen_loopback(std::uint16_t port, const FilterPolicy& policy, PCCERT_CONT
         if (signal == WAIT_OBJECT_0) break;
         if (signal == WAIT_OBJECT_0 + 2) {
             ResetEvent(refresh);
-            if (certificate) configure_inspection_dns();
+            const auto settings = read_network_settings();
+            if (certificate) configure_inspection_dns(settings);
             const auto previous = state.rules.load();
             const auto replacement = read_filter_cache().rules;
             const auto oldRules = previous->policy.downloaded();
             const auto exceptions = quick_exceptions();
             const bool changed = replacement && (!oldRules || *replacement != *oldRules);
-            if (!changed && exceptions == previous->policy.quick_hosts()) continue;
+            if (!changed && exceptions == previous->policy.quick_hosts() &&
+                settings.defaultAllowedSites == previous->policy.uses_default_allowed_sites()) continue;
             auto updated = previous->policy.with_downloaded(changed ? replacement : oldRules)
-                .with_quick_exceptions(exceptions);
+                .with_quick_exceptions(exceptions).with_default_allowed_sites(settings.defaultAllowedSites);
             auto newPac = updated.proxy_auto_config(actualPort);
             if (newPac.size() >= maxPacBytes) continue;
             if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) break;
@@ -262,7 +273,6 @@ bool run_loopback_proxy(HANDLE stop, std::uint16_t port, const FilterPolicy& pol
                         HANDLE refresh, const std::function<bool()>& refreshBrowser) {
     const InspectionCertificate certificate(inspectionThumbprint);
     if (!inspectionThumbprint.empty() && !certificate.get()) return false;
-    if (certificate.get()) configure_inspection_dns();
     std::unique_ptr<InspectionAuthority> authority;
     if (policy.inspects_all()) {
         authority = std::make_unique<InspectionAuthority>(certificate.get());
