@@ -1,4 +1,5 @@
 #include "relay_client.hpp"
+#include "relay_websocket.hpp"
 #include "transfer.hpp"
 
 #include <windows.h>
@@ -226,6 +227,13 @@ struct ProbeFailures {
 ProbeFailures failedProbes;
 
 Connection dial(const Settings& settings, std::stop_token stop) {
+    if (settings.host.starts_with(web_relay::endpointPrefix)) {
+        if (stop.stop_requested()) fail(L"중계 연결을 취소했습니다.");
+        Connection connection;
+        connection.socket = web_relay::connect(std::wstring_view(settings.host).substr(web_relay::endpointPrefix.size()), stop);
+        if (!set_nonblocking(connection.socket)) fail(L"터널 연결을 준비할 수 없습니다.");
+        return connection;
+    }
     ADDRINFOW hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -298,6 +306,8 @@ void verify_settings(const Settings& settings) {
 } // namespace
 
 bool valid_endpoint(std::wstring_view host, unsigned endpointPort) noexcept {
+    if (host.starts_with(web_relay::endpointPrefix))
+        return endpointPort == 443 && web_relay::valid_host(host.substr(web_relay::endpointPrefix.size()));
     return valid_host(host) && valid_port(endpointPort);
 }
 
@@ -387,9 +397,11 @@ Connection open(const Settings& settings, std::string_view identity, Role role, 
     std::ranges::copy(peer, request.peer.begin());
     if (!random_bytes(request.nonce)) fail(L"중계 인증 난수를 생성할 수 없습니다.");
     auto connection = dial(settings, stop);
-    auto listener = role == Role::wait ? listen_direct(connection.socket) : Connection{};
+    const bool directCapable = !settings.host.starts_with(web_relay::endpointPrefix);
+    auto listener = directCapable && role == Role::wait ? listen_direct(connection.socket) : Connection{};
     const auto candidatePort = listener_port(listener.socket);
-    if ((role == Role::wait && candidatePort >= minimumDirectPort) || (role == Role::dial && failedProbes.allowed(peer)))
+    if (directCapable && ((role == Role::wait && candidatePort >= minimumDirectPort) ||
+                         (role == Role::dial && failedProbes.allowed(peer))))
         offer_direct(request, candidatePort, reuses_port(connection.socket));
     const auto body = encode(request);
     const auto deadline = Clock::now() + 5s;

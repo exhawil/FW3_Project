@@ -110,6 +110,18 @@ struct SendOptions {
 using BatchResult = std::function<void(size_t, const Result&)>;
 using BatchStarted = std::function<void(size_t)>;
 using ConnectionAlive = std::function<bool()>;
+struct RelayInvitation {
+    std::string peer;
+    std::wstring name, address, server;
+    unsigned port{};
+    bool hosted{}, android{};
+};
+using RelayInvitationApproval = std::function<bool(const RelayInvitation&, std::stop_token, const ConnectionAlive&)>;
+using RelayInvitationApply = std::function<bool(const RelayInvitation&, std::string_view, std::stop_token)>;
+void listen_relay_invitations(const fs::path& identity, std::stop_token stop,
+                              const RelayInvitationApproval& approve, const RelayInvitationApply& apply);
+bool invite_relay_peer(const fs::path& identity, const RelayInvitation& offer, std::stop_token stop,
+                       const std::function<std::string()>& issueKey);
 struct Receiver {
     std::function<void()> ready;
     std::function<bool(const Offer&, std::stop_token, const ConnectionAlive&)> accept;

@@ -49,6 +49,7 @@ final class RelayRoute {
     String host() { return host; }
     int port() { return port; }
     byte[] keyBytes() { return secret.getEncoded(); }
+    boolean sameKey(RelayRoute other) { return secret.equals(other.secret); }
 
     static RelayRoute parse(String host, int port, String encodedKey) {
         if (encodedKey == null || !encodedKey.matches("[a-fA-F0-9]{64}"))
@@ -62,7 +63,7 @@ final class RelayRoute {
     }
 
     static RelayRoute fromKey(String host, int port, byte[] key) {
-        if (host == null || !host.matches("[a-zA-Z0-9.:-]{1,253}") || port < 1 || port > 65535)
+        if (!RelayWebSocket.validEndpoint(host, port))
             throw new IllegalArgumentException("중계 서버 주소와 포트를 확인하세요.");
         int present = 0;
         for (byte value : key) present |= value;
@@ -86,8 +87,15 @@ final class RelayRoute {
     }
 
     Socket connectLobby(int timeout, SocketOwner owner) throws IOException {
+        boolean websocket = host.startsWith(RelayWebSocket.PREFIX);
+        String hostname = websocket ? host.substring(RelayWebSocket.PREFIX.length()) : host;
+        Socket socket = connectTcp(hostname, timeout, owner);
+        return websocket ? RelayWebSocket.connect(hostname, socket, timeout, owner) : socket;
+    }
+
+    private Socket connectTcp(String hostname, int timeout, SocketOwner owner) throws IOException {
         long generation = NETWORK_GENERATION.get();
-        var addresses = InetAddress.getAllByName(host);
+        var addresses = InetAddress.getAllByName(hostname);
         var last = preferred;
         if (last != null && last.generation() == generation && last.expires() - System.nanoTime() > 0) {
             for (int index = 1; index < addresses.length; ++index) {
@@ -200,10 +208,11 @@ final class RelayRoute {
         var input = new DataInputStream(socket.getInputStream());
         var output = socket.getOutputStream();
         byte[] challenge = new byte[32], nonce = new byte[32], peer = remote.getBytes(StandardCharsets.US_ASCII);
-        try (ServerSocket listener = wait ? directListener(socket) : null) {
+        boolean allowDirect = !host.startsWith(RelayWebSocket.PREFIX);
+        try (ServerSocket listener = wait && allowDirect ? directListener(socket) : null) {
             input.readFully(challenge);
             RANDOM.nextBytes(nonce);
-            boolean directEnabled = wait ? listener != null : canProbe(remote);
+            boolean directEnabled = allowDirect && (wait ? listener != null : canProbe(remote));
             boolean simultaneous = socket.getReuseAddress();
             if (directEnabled) {
                 byte[] capabilities = simultaneous ? SIMULTANEOUS : DIRECT;

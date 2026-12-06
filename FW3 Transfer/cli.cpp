@@ -1,4 +1,5 @@
 #include "relay_client.hpp"
+#include "relay_websocket.hpp"
 #include "Relay/relay_server.hpp"
 #include <windows.h>
 #include <shellapi.h>
@@ -66,6 +67,7 @@ void help(DWORD channel) {
                    L"  fw3lan android-pair <IP:port> [connection-IP:port]   Read the pairing code from stdin and connect\n"
                    L"  fw3lan android-connect <IP:port>     Connect an already paired wireless ADB device\n"
                    L"  fw3lan relay-configure <host> <port> <key-file>\n"
+                   L"  fw3lan cloudflare-configure <.fw3tunnel>   Enable PC relay at next start\n"
                    L"  fw3lan relay-serve <bind-address> <port> <members-file>\n"
                    L"  fw3lan relay-clear                    Remove saved relay settings\n"
                    L"  fw3lan remote-id                     Show this PC's pairing fingerprint\n"
@@ -506,6 +508,16 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         if (command == L"relay-clear" && argc == 2) {
             transfer::tunnel::clear_settings(transfer::data_folder());
+            return 0;
+        }
+        if (command == L"cloudflare-configure" && argc == 3) {
+            std::ifstream input(transfer::fs::path(argv[2]), std::ios::binary);
+            std::array<char, 4608> content{};
+            input.read(content.data(), content.size());
+            if (!input.eof() || input.bad()) throw transfer::Error{L"Cloudflare 연결 파일을 읽을 수 없습니다."};
+            auto config = transfer::wide(std::string_view(content.data(), static_cast<size_t>(input.gcount())));
+            std::erase(config, L'\r');
+            transfer::web_relay::save_cloudflare_configuration(transfer::data_folder(), config);
             return 0;
         }
         if (command == L"relay-serve" && argc == 5) {

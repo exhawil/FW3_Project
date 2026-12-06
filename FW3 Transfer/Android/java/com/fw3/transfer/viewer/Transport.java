@@ -111,6 +111,14 @@ final class Transport {
         openTls(paired, route.host(), route.port());
     }
 
+    void openEnrollment(InetAddress address, int port) throws Exception {
+        var socket = new Socket();
+        replaceSocket(socket);
+        socket.connect(new InetSocketAddress(address, port), 4000);
+        socket.setTcpNoDelay(true);
+        openTls(socket, address.getHostAddress(), port);
+    }
+
     void openFileRelay(RelayRoute route, String peer, Socket established, boolean incoming,
                        boolean establishedDirect) throws Exception {
         Socket plain = established;
@@ -137,7 +145,7 @@ final class Transport {
         }
         if (incoming) {
             var tls = (SSLSocket) RemoteHost.tls(hostTlsIdentity()).getSocketFactory()
-                .createSocket(plain, route.host(), route.port(), true);
+                .createSocket(plain, relayTlsHost(route.host()), route.port(), true);
             acceptHostSocket(tls);
         } else openTls(plain, route.host(), route.port());
     }
@@ -163,13 +171,17 @@ final class Transport {
             }
         }}, RANDOM);
         SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(
-            plain, host, port, true);
+            plain, relayTlsHost(host), port, true);
         replaceSocket(tls);
         tls.setEnabledProtocols(new String[]{"TLSv1.2"});
         tls.startHandshake();
         binding = hash(tls.getSession().getPeerCertificates()[0].getEncoded());
         input = tls.getInputStream();
         output = tls.getOutputStream();
+    }
+
+    static String relayTlsHost(String host) {
+        return host.startsWith(RelayWebSocket.PREFIX) ? host.substring(RelayWebSocket.PREFIX.length()) : host;
     }
 
     void close() {

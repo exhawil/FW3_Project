@@ -5,6 +5,8 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.SystemClock;
 import org.json.JSONObject;
 
@@ -13,17 +15,20 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.Socket;
+import java.net.StandardProtocolFamily;
 import java.net.StandardSocketOptions;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -34,7 +39,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 final class PeerDirectory implements AutoCloseable {
     static final int PORT = 47639;
+    private static final InetSocketAddress BROADCAST = new InetSocketAddress("255.255.255.255", PORT);
     private static final String QUERY = "FW3Transfer/3?";
+    private static final byte[] QUERY_BYTES = QUERY.getBytes(StandardCharsets.US_ASCII);
     private static final String HELLO = "FW3Transfer/3+", REPLY = "FW3Transfer/3=", BYE = "FW3Transfer/3-";
     static final String DEFAULT_NAME = "FW3 Android";
     private static final String ANDROID_SUFFIX = "\u2063";
@@ -64,15 +71,22 @@ final class PeerDirectory implements AutoCloseable {
                 onNetworkPathChanged();
         }
     };
+    private final ConnectivityManager.NetworkCallback lanEvents = new ConnectivityManager.NetworkCallback() {
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties link) { refreshLanPaths(); }
+        @Override public void onLost(Network network) { refreshLanPaths(); }
+    };
     private boolean watchingNetworks;
+    private boolean watchingLan;
     private RelayRoute relayRoute;
     private RelayPresence relayPresence;
     private final Map<String, Boolean> relayStates = new ConcurrentHashMap<>();
 
     private record Announcement(byte[] hello, byte[] reply) {}
     private record LanPeer(Device device, String session) {}
-    private record Subnet(InetAddress local, InetAddress broadcast) {}
+    private record Subnet(InetAddress local, InetAddress broadcast, int prefix) {}
     private record NetworkPath(Network network, Set<LinkAddress> addresses) {}
+    private record LanPath(Network network, Subnet subnet) {}
+    private record QueryTarget(DatagramChannel channel, InetAddress address) {}
 
     record Device(String key, String name, String address, long seen, boolean android) {
         Device(String key, String name, String address, long seen) {
@@ -292,6 +306,11 @@ final class PeerDirectory implements AutoCloseable {
         routeChanged.run();
     }
 
+    private void refreshLanPaths() {
+        networkChanged.set(true);
+        wake();
+    }
+
     synchronized void start() {
         if (connectivity != null) {
             try {
@@ -300,6 +319,10 @@ final class PeerDirectory implements AutoCloseable {
                 if (link != null) defaultPath.set(new NetworkPath(network, new HashSet<>(link.getLinkAddresses())));
                 connectivity.registerDefaultNetworkCallback(networkEvents);
                 watchingNetworks = true;
+                connectivity.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET).build(), lanEvents);
+                watchingLan = true;
             } catch (RuntimeException unavailable) {
                 android.util.Log.w("FW3Peers", "Network change notifications are unavailable", unavailable);
             }
@@ -308,20 +331,24 @@ final class PeerDirectory implements AutoCloseable {
     }
 
     private void discover() {
-        try (var udp = DatagramChannel.open(); var events = Selector.open()) {
+        try (var udp = DatagramChannel.open(StandardProtocolFamily.INET); var events = Selector.open()) {
             udp.setOption(StandardSocketOptions.SO_BROADCAST, true);
-            udp.bind(new InetSocketAddress(PORT));
+            udp.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[4]), PORT));
             udp.configureBlocking(false);
             udp.register(events, SelectionKey.OP_READ);
             socket = udp;
             selector = events;
             var buffer = ByteBuffer.allocate(512);
             Set<Subnet> subnets = Set.of();
+            var probes = new LinkedHashMap<LanPath, DatagramChannel>();
+            var pendingQueries = new ArrayDeque<QueryTarget>();
+            long started = 0, nextQuery = 0;
             NetworkPath lastPath = defaultPath.get();
             try {
                 while (!closed) {
                     boolean announce = refreshRequested.getAndSet(false);
                     if (networkChanged.getAndSet(false)) {
+                        announce |= updateProbes(events, probes);
                         var current = subnets();
                         var path = defaultPath.get();
                         if (!current.equals(subnets) || !Objects.equals(path, lastPath)) {
@@ -334,16 +361,51 @@ final class PeerDirectory implements AutoCloseable {
                             announce = true;
                         }
                     }
-                    if (announce) broadcast(udp, subnets, announcement.hello(), true);
-                    events.select();
+                    if (announce) {
+                        broadcast(udp, subnets, announcement.hello(), true);
+                        probes.forEach((path, probe) -> query(probe, path.subnet().broadcast()));
+                        started = SystemClock.elapsedRealtimeNanos();
+                        nextQuery = SystemClock.elapsedRealtime() + 500;
+                        pendingQueries.clear();
+                    }
+                    if (nextQuery != 0 && SystemClock.elapsedRealtime() >= nextQuery) {
+                        if (started != 0) {
+                            final long since = started;
+                            started = 0;
+                            if (nearby.values().stream().noneMatch(peer -> peer.device().seen() >= since)) {
+                                // Some access points drop broadcasts. Try one bounded IPv4 pass for this search.
+                                if (probes.isEmpty()) {
+                                    for (var subnet : subnets) addUnicastTargets(pendingQueries, udp, subnet);
+                                } else {
+                                    probes.forEach((path, probe) -> addUnicastTargets(pendingQueries, probe, path.subnet()));
+                                }
+                            }
+                        }
+                        for (int i = 0; i < 16 && !pendingQueries.isEmpty(); i++) {
+                            var target = pendingQueries.removeFirst();
+                            query(target.channel(), target.address());
+                        }
+                        nextQuery = pendingQueries.isEmpty() ? 0 : SystemClock.elapsedRealtime() + 35;
+                    }
+                    if (nextQuery == 0) events.select();
+                    else events.select(Math.max(1, nextQuery - SystemClock.elapsedRealtime()));
                     if (closed || events.selectedKeys().isEmpty()) continue;
-                    events.selectedKeys().clear();
-                    buffer.clear();
-                    if (!(udp.receive(buffer) instanceof InetSocketAddress sender)) continue;
-                    try { handle(udp, sender, buffer.array(), buffer.position()); }
-                    catch (Exception invalid) { /* Ignore malformed or unreachable peers. */ }
+                    for (Iterator<SelectionKey> ready = events.selectedKeys().iterator(); ready.hasNext();) {
+                        var key = ready.next();
+                        ready.remove();
+                        if (!key.isValid()) continue;
+                        var source = (DatagramChannel) key.channel();
+                        try {
+                            buffer.clear();
+                            if (source.receive(buffer) instanceof InetSocketAddress sender)
+                                handle(udp, sender, buffer.array(), buffer.position());
+                        } catch (Exception invalid) { /* Ignore malformed or unreachable peers. */ }
+                    }
                 }
-            } finally { broadcast(udp, subnets, bye, false); }
+            } finally {
+                broadcast(udp, subnets, bye, false);
+                for (var channel : probes.values()) closeProbe(channel);
+            }
         } catch (Exception problem) {
             if (!closed) android.util.Log.w("FW3Peers", "Nearby discovery is unavailable", problem);
         } finally {
@@ -352,35 +414,115 @@ final class PeerDirectory implements AutoCloseable {
         }
     }
 
-    private static Set<Subnet> subnets() {
+    private boolean updateProbes(Selector events, Map<LanPath, DatagramChannel> probes) {
+        if (connectivity == null) return false;
+        var paths = new HashSet<LanPath>();
+        for (Network network : connectivity.getAllNetworks()) {
+            var capabilities = connectivity.getNetworkCapabilities(network);
+            var link = connectivity.getLinkProperties(network);
+            if (link == null || capabilities == null || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                || !(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                  || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) continue;
+            for (var address : link.getLinkAddresses()) {
+                var subnet = subnet(address);
+                if (subnet != null) paths.add(new LanPath(network, subnet));
+            }
+        }
+        boolean changed = probes.entrySet().removeIf(entry -> {
+            if (paths.contains(entry.getKey())) return false;
+            closeProbe(entry.getValue());
+            return true;
+        });
+        for (var path : paths) {
+            if (probes.containsKey(path)) continue;
+            DatagramChannel probe = null;
+            try {
+                probe = DatagramChannel.open(StandardProtocolFamily.INET);
+                path.network().bindSocket(probe.socket());
+                probe.setOption(StandardSocketOptions.SO_BROADCAST, true);
+                probe.bind(new InetSocketAddress(path.subnet().local(), 0));
+                probe.configureBlocking(false);
+                probe.register(events, SelectionKey.OP_READ);
+                probes.put(path, probe);
+                changed = true;
+            } catch (Exception unavailable) { if (probe != null) closeProbe(probe); }
+        }
+        return changed;
+    }
+
+    private static void query(DatagramChannel probe, InetAddress broadcast) {
+        try { send(probe, QUERY_BYTES, broadcast, PORT); }
+        catch (Exception unreachable) { /* The local interface may have just changed. */ }
+    }
+
+    private static void closeProbe(DatagramChannel probe) {
+        try { probe.close(); } catch (java.io.IOException ignored) {}
+    }
+
+    private static Subnet subnet(LinkAddress link) {
+        var local = link.getAddress();
+        int prefix = link.getPrefixLength();
+        if (!(local instanceof Inet4Address) || !lanAddress(local) || prefix <= 0 || prefix >= 32) return null;
+        byte[] address = local.getAddress();
+        int mask = -1 >>> prefix;
+        for (int i = 0; i < address.length; i++) address[i] |= (byte)(mask >>> (8 * (address.length - 1 - i)));
+        try { return new Subnet(local, InetAddress.getByAddress(address), prefix); }
+        catch (java.net.UnknownHostException impossible) { return null; }
+    }
+
+    private Set<Subnet> subnets() {
         var result = new HashSet<Subnet>();
+        var path = defaultPath.get();
+        if (path != null) {
+            for (var link : path.addresses()) {
+                var subnet = subnet(link);
+                if (subnet != null) result.add(subnet);
+            }
+        }
         try {
             for (var adapter : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!adapter.isUp() || adapter.isLoopback()) continue;
                 for (var network : adapter.getInterfaceAddresses()) {
                     InetAddress address = network.getBroadcast();
                     InetAddress local = network.getAddress();
-                    if (address != null && (local.isSiteLocalAddress() || local.isLinkLocalAddress()))
-                        result.add(new Subnet(local, address));
+                    int prefix = network.getNetworkPrefixLength();
+                    if (address != null && local instanceof Inet4Address && lanAddress(local) && prefix > 0 && prefix < 32)
+                        result.add(new Subnet(local, address, prefix));
                 }
             }
         } catch (Exception ignored) {}
         return result;
     }
 
+    private static void addUnicastTargets(ArrayDeque<QueryTarget> targets, DatagramChannel channel, Subnet subnet) {
+        int local = ByteBuffer.wrap(subnet.local().getAddress()).getInt();
+        int hostMask = -1 >>> Math.max(subnet.prefix(), 24);
+        int first = local & ~hostMask;
+        for (int offset = 1; offset < hostMask; offset++) {
+            int address = first | offset;
+            if (address == local || targets.size() >= 254) continue;
+            try {
+                targets.add(new QueryTarget(channel, InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(address).array())));
+            } catch (java.net.UnknownHostException impossible) { return; }
+        }
+    }
+
     private void broadcast(DatagramChannel udp, Set<Subnet> subnets, byte[] presence, boolean probe) {
-        byte[] query = QUERY.getBytes(StandardCharsets.US_ASCII);
+        try {
+            udp.send(ByteBuffer.wrap(presence), BROADCAST);
+            if (probe) udp.send(ByteBuffer.wrap(QUERY_BYTES), BROADCAST);
+        } catch (java.io.IOException ignored) {}
         for (var subnet : subnets) {
             try {
                 send(udp, presence, subnet.broadcast(), PORT);
-                if (probe) send(udp, query, subnet.broadcast(), PORT);
+                if (probe) send(udp, QUERY_BYTES, subnet.broadcast(), PORT);
             } catch (Exception ignored) {}
         }
         for (Device peer : devices()) {
             try {
                 InetAddress address = Transport.lanAddress(peer.address());
                 send(udp, presence, address, PORT);
-                if (probe && paired(peer.key())) send(udp, query, address, PORT);
+                if (probe && paired(peer.key())) send(udp, QUERY_BYTES, address, PORT);
             }
             catch (Exception ignored) {}
         }
@@ -388,12 +530,14 @@ final class PeerDirectory implements AutoCloseable {
 
     private void handle(DatagramChannel udp, InetSocketAddress sender, byte[] data, int size) throws Exception {
         InetAddress address = sender.getAddress();
-        if (!(address instanceof Inet4Address) || (!address.isSiteLocalAddress() && !address.isLinkLocalAddress()))
-            return;
+        if (!(address instanceof Inet4Address) || !lanAddress(address)) return;
         if (size < QUERY.length()) return;
         String command = new String(data, 0, QUERY.length(), StandardCharsets.US_ASCII);
         if (command.equals(QUERY) && size == QUERY.length()) {
             send(udp, announcement.reply(), address, sender.getPort());
+            if (sender.getPort() != PORT && nearby.values().stream()
+                    .noneMatch(peer -> peer.device().address().equals(address.getHostAddress())))
+                query(udp, address);
             return;
         }
         if (size < NAME_OFFSET || (!command.equals(HELLO) && !command.equals(REPLY) && !command.equals(BYE))) return;
@@ -425,11 +569,25 @@ final class PeerDirectory implements AutoCloseable {
         socket.send(ByteBuffer.wrap(data), new InetSocketAddress(address, port));
     }
 
+    private static boolean lanAddress(InetAddress address) {
+        return address.isSiteLocalAddress() || address.isLinkLocalAddress();
+    }
+
+    boolean belongsToLan(InetAddress address) {
+        if (!(address instanceof Inet4Address) || !lanAddress(address)) return false;
+        int value = ByteBuffer.wrap(address.getAddress()).getInt();
+        for (var subnet : subnets()) {
+            int local = ByteBuffer.wrap(subnet.local().getAddress()).getInt();
+            if (((value ^ local) >>> (32 - subnet.prefix())) == 0) return true;
+        }
+        return false;
+    }
+
     void announce(InetAddress peer) throws Exception {
         DatagramChannel udp = socket;
         if (udp == null) throw new java.io.IOException("기기 검색이 아직 준비되지 않았습니다.");
         send(udp, announcement.hello(), peer, PORT);
-        send(udp, QUERY.getBytes(StandardCharsets.US_ASCII), peer, PORT);
+        send(udp, QUERY_BYTES, peer, PORT);
     }
 
     @Override public synchronized void close() {
@@ -438,6 +596,10 @@ final class PeerDirectory implements AutoCloseable {
         if (watchingNetworks) {
             connectivity.unregisterNetworkCallback(networkEvents);
             watchingNetworks = false;
+        }
+        if (watchingLan) {
+            connectivity.unregisterNetworkCallback(lanEvents);
+            watchingLan = false;
         }
         if (relayPresence != null) relayPresence.stop();
         relayPresence = null;

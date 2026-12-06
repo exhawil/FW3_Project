@@ -68,6 +68,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private FileTransfer fileTransfer;
     private static final int PICK_FILE = 21, SHARE_SCREEN = 22, PICK_FOLDER = 23, PICK_SEND_FOLDER = 24;
     private static final int OPEN_DEVICE_FILE = 25, SAVE_DEVICE_FILE = 26, OPEN_RELAY_FILE = 27;
+    private static final int NOTIFICATION_PERMISSION = 28;
+    private static final String NOTIFICATION_PERMISSION_ANSWERED = "fileNotificationPermissionAnswered";
+    private boolean askingNotificationPermission;
     private Button shareScreen;
     private TransferControls outgoingControls, incomingControls;
     private String shareHost, shareKey, pendingFileKey;
@@ -240,6 +243,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         peerSettings.addView(actionButton("원격 터치 설정", R.drawable.ic_remote_touch, () -> startActivity(
             new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))));
         section(peerSettings, "받은 파일");
+        var automaticFiles = new android.widget.Switch(this);
+        automaticFiles.setText("승인한 모든 기기의 파일 자동 승인");
+        automaticFiles.setChecked(DeviceService.automaticFiles(this));
+        automaticFiles.setOnCheckedChangeListener((view, enabled) -> DeviceService.setAutomaticFiles(this, enabled));
+        peerSettings.addView(automaticFiles, new LinearLayout.LayoutParams(-1, -2));
         folderSummary = text(DownloadFolder.DEFAULT_LABEL, 14);
         peerSettings.addView(folderSummary);
         LinearLayout folders = new LinearLayout(this);
@@ -495,8 +503,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 .setIcon(R.drawable.ic_trust);
         }
         if (approved) {
+            boolean allAutomatic = DeviceService.automaticFiles(this);
             menu.getMenu().add(0, 4, 3, "이 기기에서 자동 수신").setIcon(R.drawable.ic_receive_file)
-                .setCheckable(true).setChecked(peers.automatic(peer.key()));
+                .setCheckable(true).setChecked(allAutomatic || peers.automatic(peer.key())).setEnabled(!allAutomatic);
             menu.getMenu().add(0, 5, 4, "기기 승인 해제").setIcon(R.drawable.ic_trust);
         } else {
             menu.getMenu().add(0, 6, 3, "기기 승인").setIcon(R.drawable.ic_trust);
@@ -713,9 +722,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 } finally {
                     if (relayKey != null) java.util.Arrays.fill(relayKey, (byte) 0);
                 }
-                hint.setText(route == null ? "화면 공유 대기 중 · PC에서 FW3 Android에 원격 연결하세요." :
-                    "화면 공유 대기 중 · PC에서 중계 서버로 연결하세요.");
-                if (route == null) sendAnnouncementSilently(shareHost);
+                hint.setText("화면 공유 대기 중 · PC에서 이 폰의 원격 화면을 여세요.");
+                if (shareHost != null) sendAnnouncementSilently(shareHost);
             } catch (Exception problem) { error("폰 화면 공유", problem); }
         }
     }
@@ -726,9 +734,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             return;
         }
         try {
-            RelayRoute route = peer.online() ? null : savedRelay(peer);
-            transferAddress(peer, route);
-            requestScreenShare(route == null ? peer.address() : null, peer.key(), route);
+            RelayRoute route = savedRelay(peer);
+            var direct = transferAddress(peer, route);
+            requestScreenShare(direct == null ? null : peer.address(), peer.key(), route);
         } catch (Exception problem) { error("폰 화면 공유", problem); }
     }
 
@@ -1333,6 +1341,18 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         foreground = true;
         DeviceService.showIn(this);
         startOnSurface();
+        if (Build.VERSION.SDK_INT >= 33 && !askingNotificationPermission &&
+            !getPreferences(MODE_PRIVATE).getBoolean(NOTIFICATION_PERMISSION_ANSWERED, false) &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            askingNotificationPermission = true;
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+        }
+    }
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == NOTIFICATION_PERMISSION && results.length != 0) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean(NOTIFICATION_PERMISSION_ANSWERED, true).apply();
+        }
     }
     @Override protected void onPause() {
         foreground = false;

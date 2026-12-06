@@ -2148,50 +2148,25 @@ void place(HWND control, RECT area) noexcept {
 
 void place_windows(std::span<const WindowPlacement> items) noexcept {
     constexpr UINT placementFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_DEFERERASE;
-    const auto move = [&](HDWP& batch, bool defer) {
-        for (const auto& item : items) {
-            if (!item.window) continue;
-            const auto& area = item.bounds;
-            const auto style = GetWindowLongPtrW(item.window,GWL_STYLE);
-            UINT visibility{};
-            if (item.visibility > 0 && !(style & WS_VISIBLE)) visibility = SWP_SHOWWINDOW;
-            if (item.visibility < 0 && (style & WS_VISIBLE)) visibility = SWP_HIDEWINDOW;
-            RECT previous{};
-            GetWindowRect(item.window,&previous);
-            const auto parent = GetParent(item.window);
-            MapWindowPoints(HWND_DESKTOP,parent,reinterpret_cast<POINT*>(&previous),2);
-            const auto flags = placementFlags | (parent && parent == paneLayoutOwner ? SWP_NOREDRAW : 0);
-            if (!visibility && EqualRect(&previous,&area)) continue;
-            const auto width = std::max(0L,area.right - area.left);
-            const auto height = std::max(0L,area.bottom - area.top);
-            if (defer) {
-                batch = DeferWindowPos(batch,item.window,nullptr,area.left,area.top,width,height,flags | visibility);
-                if (!batch) return false;
-                // For width-only pane resizing the vertical bar keeps its size and moves
-                // with the corresponding outer edge. Stage both HWNDs in the same batch.
-                DWORD_PTR ref{};
-                if (parent && parent == paneLayoutOwner && !visibility && previous.top == area.top &&
-                    previous.bottom == area.bottom && !(style & WS_HSCROLL) &&
-                    GetWindowSubclass(item.window,list_proc,subclassId,&ref)) {
-                    const auto& vertical = reinterpret_cast<const ListStyle*>(ref)->vertical;
-                    if (vertical.window && IsWindowVisible(vertical.window)) {
-                        const bool onLeft = (GetWindowLongPtrW(item.window,GWL_EXSTYLE) & WS_EX_LEFTSCROLLBAR) != 0;
-                        const LONG delta = onLeft ? area.left - previous.left : area.right - previous.right;
-                        if (delta) {
-                            const auto& bar = vertical.position;
-                            batch = DeferWindowPos(batch,vertical.window,nullptr,bar.left + delta,bar.top,0,0,
-                                                   flags | SWP_NOSIZE);
-                            if (!batch) return false;
-                        }
-                    }
-                }
-            } else SetWindowPos(item.window,nullptr,area.left,area.top,width,height,flags | visibility);
-        }
-        return true;
-    };
+    // SWP_DEFERERASE works with SetWindowPos. DeferWindowPos rejects it and can leave the batch's USER object allocated.
     const bool previous = std::exchange(placingWindows,true);
-    auto batch = BeginDeferWindowPos(static_cast<int>(items.size()));
-    if (!batch || !move(batch,true) || !EndDeferWindowPos(batch)) move(batch,false);
+    for (const auto& item : items) {
+        if (!item.window) continue;
+        const auto& area = item.bounds;
+        const auto style = GetWindowLongPtrW(item.window, GWL_STYLE);
+        UINT visibility{};
+        if (item.visibility > 0 && !(style & WS_VISIBLE)) visibility = SWP_SHOWWINDOW;
+        if (item.visibility < 0 && (style & WS_VISIBLE)) visibility = SWP_HIDEWINDOW;
+        RECT current{};
+        GetWindowRect(item.window, &current);
+        const auto parent = GetParent(item.window);
+        MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&current), 2);
+        if (!visibility && EqualRect(&current, &area)) continue;
+        const bool resizingPane = parent && parent == paneLayoutOwner;
+        const auto flags = placementFlags | (resizingPane ? SWP_NOREDRAW : 0);
+        SetWindowPos(item.window, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
+                     std::max(0L, area.bottom - area.top), flags | visibility);
+    }
     placingWindows = previous;
 }
 
@@ -2320,6 +2295,32 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
     return true;
 }
 
+namespace {
+LRESULT CALLBACK tooltip_owner_proc(HWND owner, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) noexcept {
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(owner, tooltip_owner_proc, id);
+        if (const auto tooltip = reinterpret_cast<HWND>(RemovePropW(owner, tooltipsProperty)))
+            DestroyWindow(tooltip);
+    }
+    return DefSubclassProc(owner, message, wp, lp);
+}
+
+LRESULT CALLBACK tooltip_control_proc(HWND control, UINT message, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref) noexcept {
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(control, tooltip_control_proc, id);
+        const auto owner = reinterpret_cast<HWND>(ref);
+        if (const auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty))) {
+            TTTOOLINFOW info{sizeof(info)};
+            info.hwnd = owner;
+            info.uId = reinterpret_cast<UINT_PTR>(control);
+            SendMessageW(tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+        }
+    }
+    return DefSubclassProc(control, message, wp, lp);
+}
+}
+
 void add_tooltip(HWND control, const wchar_t* text) noexcept {
     const auto owner = GetParent(control);
     if (!owner) return;
@@ -2329,7 +2330,8 @@ void add_tooltip(HWND control, const wchar_t* text) noexcept {
                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                                   owner, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!tooltip) return;
-        if (!SetPropW(owner, tooltipsProperty, tooltip)) {
+        if (!SetWindowSubclass(owner, tooltip_owner_proc, 0, 0) || !SetPropW(owner, tooltipsProperty, tooltip)) {
+            RemoveWindowSubclass(owner, tooltip_owner_proc, 0);
             DestroyWindow(tooltip);
             return;
         }
@@ -2339,7 +2341,13 @@ void add_tooltip(HWND control, const wchar_t* text) noexcept {
     info.uId = reinterpret_cast<UINT_PTR>(control);
     info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
     info.lpszText = const_cast<wchar_t*>(text);
-    SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+    DWORD_PTR ref{};
+    if (GetWindowSubclass(control, tooltip_control_proc, 0, &ref)) {
+        SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
+    } else if (SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info)) &&
+               !SetWindowSubclass(control, tooltip_control_proc, 0, reinterpret_cast<DWORD_PTR>(owner))) {
+        SendMessageW(tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+    }
 }
 
 void update_tooltip(HWND control, const wchar_t* text) noexcept {
@@ -3466,50 +3474,40 @@ unsigned ToolbarLayout::flow_groups(RECT area,LONG rowLeft,LONG rowRight,RECT* t
 void ToolbarLayout::place_buttons(bool immediate, RECT previousArea) const noexcept {
     constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
     const int grip = ui_->px(groupGrip), padding = ui_->px(groupPadding), gap = ui_->px(buttonGap);
-    HDWP batch{};
-    const auto move = [&](bool defer) {
-        for (unsigned i = 0; i < count_; ++i) {
-            const auto& area = positions_[i];
-            if (area.top >= area.bottom) continue;
-            const auto& controls = controls_[i];
-            const int naturalWidth = groupsPerRow_ || timer_ ? group_width(i) : 0;
-            const auto position = [&](int offset) {
-                return area.left + (naturalWidth ? MulDiv(offset,area.right - area.left,naturalWidth) : offset);
-            };
-            int x=grip;
-            for (unsigned j = 0; j < controls.count; ++j) {
-                const auto button = controls.buttons[j];
-                if (button.width <= 0) continue;
-                const int width = ui_->px(button.width), height = area.bottom - area.top - 2 * padding;
-                if (button.window) {
-                    const int left = ui_->px(button.inset.left), top = ui_->px(button.inset.top);
-                    const auto from = position(x+left);
-                    const auto to = position(x+width-ui_->px(button.inset.right));
-                    const int innerWidth = std::max(0L,to-from);
-                    const int innerHeight = std::max(0, height - top - ui_->px(button.inset.bottom));
-                    const LONG y = area.top + padding + top;
-                    RECT previous{};
-                    if (GetWindowRect(button.window,&previous)) {
-                        MapWindowPoints(HWND_DESKTOP,GetParent(button.window),reinterpret_cast<POINT*>(&previous),2);
-                        const RECT destination{from,y,from+innerWidth,y+innerHeight};
-                        if (EqualRect(&previous,&destination)) {
-                            x += width + gap;
-                            continue;
-                        }
+    for (unsigned i = 0; i < count_; ++i) {
+        const auto& area = positions_[i];
+        if (area.top >= area.bottom) continue;
+        const auto& controls = controls_[i];
+        const int naturalWidth = groupsPerRow_ || timer_ ? group_width(i) : 0;
+        const auto position = [&](int offset) {
+            return area.left + (naturalWidth ? MulDiv(offset,area.right - area.left,naturalWidth) : offset);
+        };
+        int x=grip;
+        for (unsigned j = 0; j < controls.count; ++j) {
+            const auto button = controls.buttons[j];
+            if (button.width <= 0) continue;
+            const int width = ui_->px(button.width), height = area.bottom - area.top - 2 * padding;
+            if (button.window) {
+                const int left = ui_->px(button.inset.left), top = ui_->px(button.inset.top);
+                const auto from = position(x+left);
+                const auto to = position(x+width-ui_->px(button.inset.right));
+                const int innerWidth = std::max(0L,to-from);
+                const int innerHeight = std::max(0, height - top - ui_->px(button.inset.bottom));
+                const LONG y = area.top + padding + top;
+                RECT previous{};
+                if (GetWindowRect(button.window,&previous)) {
+                    MapWindowPoints(HWND_DESKTOP,GetParent(button.window),reinterpret_cast<POINT*>(&previous),2);
+                    const RECT destination{from,y,from+innerWidth,y+innerHeight};
+                    if (EqualRect(&previous,&destination)) {
+                        x += width + gap;
+                        continue;
                     }
-                    if (defer) {
-                        if (!batch) batch = BeginDeferWindowPos(static_cast<int>(count_ * capacity));
-                        if (!batch) return false;
-                        batch = DeferWindowPos(batch,button.window,nullptr,from,y,innerWidth,innerHeight,flags);
-                        if (!batch) return false;
-                    } else SetWindowPos(button.window,nullptr,from,y,innerWidth,innerHeight,flags);
                 }
-                x += width + gap;
+                SetWindowPos(button.window,nullptr,from,y,innerWidth,innerHeight,flags);
             }
+            x += width + gap;
         }
-        return true;
-    };
-    if (!move(true) || (batch && !EndDeferWindowPos(batch))) move(false);
+    }
     redraw(immediate, previousArea);
 }
 

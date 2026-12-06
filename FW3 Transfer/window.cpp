@@ -1,4 +1,5 @@
 #include "relay_client.hpp"
+#include "relay_websocket.hpp"
 #include "Relay/relay_server.hpp"
 #include "transfer.hpp"
 #include "android_usb.hpp"
@@ -55,15 +56,18 @@ constexpr wchar_t title[] = L"FW3 Transfer";
 constexpr wchar_t className[] = L"FW3TransferWindow";
 constexpr UINT dispatch = WM_APP + 1, trayEvent = WM_APP + 2, reopen = WM_APP + 3;
 constexpr UINT settingsLayoutChanged = WM_APP + 5;
+constexpr UINT remoteSettingsChanged = WM_APP + 6;
 enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, declineFile,
                trayOpen, trayExit, sendFile = 110, sendFolder,
                pauseSend, resumeSend, stopReceive, pauseReceive, resumeReceive, transferHistory, sendQueue,
-               peerFavorite, peerAutomatic, refreshPeers, remoteConnectAndroid, remoteAllow, remoteStop, remoteIdentity,
-               remoteConnectExtended, remoteAdmin, remoteConnectCurrent, androidUsb, androidUsbVirtual, androidWifiVirtual,
-               androidWifiPair, peerRegister, peerForget };
+               peerFavorite, peerAutomatic, refreshPeers, remoteConnectAndroid, remoteStop, remoteSettings,
+               remoteConnectExtended, remoteConnectCurrent, androidUsb, androidUsbVirtual, androidWifiVirtual,
+               androidWifiPair, peerDelete, relaySettings, connectionTools };
 constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
-constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009, relayServerButton = 3010, relayPeerButton = 3011;
+constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009, relayPeerButton = 3011;
+constexpr int relaySettingsButton = 3012, relayEnabledToggle = 3013, connectionToolsButton = 3014;
+constexpr int wirelessAdbButton = 4610;
 
 constexpr int peerNameCharacters = 10;
 constexpr int peerHeadingHeight = ui::metrics::detailsHeader;
@@ -205,7 +209,7 @@ struct TransferSummary {
 };
 
 struct PreferencesLayout {
-    static constexpr size_t controlCount = 11;
+    static constexpr size_t controlCount = 9;
     struct Control {
         int id, left, right;
         bool bottom{}, combo{};
@@ -214,8 +218,8 @@ struct PreferencesLayout {
     };
     std::array<Control, controlCount> controls{
         Control{3001, 0, 2}, Control{3003, 0, 2, false, true}, Control{3005, 0, 2, false, true},
-        Control{3007, 0, 2}, Control{remoteDisplayButton, 0, 2}, Control{androidToolsButton, 0, 2},
-        Control{relayServerButton, 0, 1}, Control{relayPeerButton, 1, 2}, Control{3004, 0, 2, true},
+        Control{3007, 0, 2}, Control{relaySettingsButton, 0, 1}, Control{connectionToolsButton, 1, 2},
+        Control{3004, 0, 2, true},
         Control{IDOK, 2, 2, true}, Control{IDCANCEL, 2, 2, true}
     };
     SIZE original{};
@@ -271,23 +275,39 @@ struct PreferencesDialog {
     bool icons;
     bool rateEnabled;
     unsigned rateLimit;
-    std::function<void(HWND)> setupRemoteDisplay;
-    std::function<void(HWND)> setupAndroidTools;
+    bool relayEnabled;
+    std::function<void(HWND)> openRelaySettings;
+    std::function<void(HWND)> openConnectionTools;
     HWND* activeDialog{};
-    bool androidToolsReady{}, androidToolsInstalling{};
-    bool remoteDisplayReady{}, remoteDisplayInstalling{};
-    std::function<void(HWND)> setupRelay, registerRelayPeer;
     lan::fs::path placementFolder;
     PreferencesLayout layout;
 };
+
+struct RemoteSettingsDialog {
+    App& app;
+    ui::DialogAppearance appearance;
+    lan::Peer device;
+};
+
+struct ConnectionToolsDialog {
+    App& app;
+    ui::DialogAppearance appearance;
+};
+
+INT_PTR CALLBACK remote_settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
+INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
 
 struct RelayServerDialog {
     ui::DialogAppearance appearance;
     const lan::fs::path& directory;
     std::optional<lan::tunnel::Settings> saved;
     bool unreadable{};
-    std::function<void(HWND, std::wstring, unsigned)> toggleHost;
-    bool hosting{};
+    std::function<std::wstring(HWND)> configurePublicEndpoint;
+    const std::atomic_bool& hosting;
+    std::function<void(HWND, std::wstring_view)> importCloudflare;
+    std::function<std::wstring()> hostStatus;
+    std::function<std::wstring(HWND)> exportSettings;
+    HWND& activeDialog;
     std::string importedPeer;
     std::wstring importedName;
 };
@@ -309,6 +329,7 @@ struct RelayPeerDialog {
     std::string id;
     bool android{};
     std::function<bool(HWND, std::string_view)> exportSetup;
+    bool exportOnly{};
 };
 
 bool relay_peer_key(std::string_view id) {
@@ -331,7 +352,7 @@ std::optional<std::wstring> open_relay_file(HWND window, const wchar_t* label, c
     if (result == S_FALSE || result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
     if (FAILED(result)) throw lan::Error{L"설정 파일을 열 수 없습니다."};
     std::ifstream input(file, std::ios::binary);
-    std::array<char, 1025> buffer{};
+    std::array<char, 4608> buffer{};
     input.read(buffer.data(), buffer.size());
     if (!input.eof() || input.bad()) throw lan::Error{L"설정 파일을 읽을 수 없거나 내용이 너무 큽니다."};
     const std::string_view bytes(buffer.data(), static_cast<size_t>(input.gcount()));
@@ -341,18 +362,28 @@ std::optional<std::wstring> open_relay_file(HWND window, const wchar_t* label, c
     return text;
 }
 
-bool save_relay_file(HWND window, std::string data, const wchar_t* label, const wchar_t* pattern,
-                     const wchar_t* extension, const wchar_t* initialName) {
+bool save_relay_file(HWND window, const wchar_t* label, const wchar_t* pattern, const wchar_t* extension,
+                     const wchar_t* initialName, const std::function<std::string()>& contents) {
     const ui::SaveFormat format{1, label, pattern, extension};
     const ui::SaveDialogConfig config{std::span{&format, 1}, nullptr, label};
     ui::SaveSelection selected;
     const auto result = ui::choose_save_file(window, config, {}, initialName, selected);
     if (result == S_FALSE || result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return false;
-    if (FAILED(result) || FAILED(ui::write_save_file(selected, [](IStream* stream, void* source) -> HRESULT {
+    if (FAILED(result)) throw lan::Error{L"설정 파일을 저장할 위치를 선택할 수 없습니다."};
+    auto data = contents();
+    if (FAILED(ui::write_save_file(selected, [](IStream* stream, void* source) -> HRESULT {
         const auto& bytes = *static_cast<const std::string*>(source);
         return stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr);
     }, &data))) throw lan::Error{L"설정 파일을 저장할 수 없습니다."};
     return true;
+}
+
+bool save_device_card(HWND owner, const lan::fs::path& directory, const std::wstring& name) {
+    return save_relay_file(owner, L"내 기기 파일 저장", L"*.fw3device", L"fw3device", L"FW3-device", [&] {
+        const auto card = std::wstring(deviceCardHeader) + L"\nwindows\n" +
+                          lan::wide(lan::remote::device_id(directory)) + L"\n" + name;
+        return lan::utf8(card);
+    });
 }
 
 std::string relay_hex(const fw3::relay::Key& key) {
@@ -370,13 +401,84 @@ void style_relay_dialog(HWND dialog) {
     (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
 }
 
+struct RelayEndpointDialog {
+    ui::DialogAppearance appearance;
+    std::wstring address;
+    unsigned port;
+};
+
+INT_PTR CALLBACK relay_endpoint_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    constexpr int host = 4800, port = 4801, status = 4802;
+    auto* state = reinterpret_cast<RelayEndpointDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<RelayEndpointDialog*>(lp);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        state->appearance.apply(dialog, GetDpiForWindow(dialog));
+        style_relay_dialog(dialog);
+        ui::style_dialog_label(GetDlgItem(dialog, 4803), state->appearance.core, ui::ToolIcon::network);
+        for (const auto& [id, limit] : {std::pair{host, 253}, {port, 5}}) {
+            const auto field = GetDlgItem(dialog, id);
+            SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
+            ui::style_dialog_field(field, state->appearance.core);
+        }
+        SetDlgItemTextW(dialog, host, state->address.c_str());
+        SetDlgItemInt(dialog, port, state->port, FALSE);
+        return TRUE;
+    }
+    if (!state || message != WM_COMMAND) return FALSE;
+    if (LOWORD(wp) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (LOWORD(wp) != IDOK) return FALSE;
+    BOOL translated{};
+    const auto endpointPort = GetDlgItemInt(dialog, port, &translated, FALSE);
+    wchar_t address[254]{};
+    GetDlgItemTextW(dialog, host, address, static_cast<int>(std::size(address)));
+    if (!translated || !lan::tunnel::valid_endpoint(address, endpointPort)) {
+        SetDlgItemTextW(dialog, status, L"공개 주소와 포트(1~65535)를 확인하세요.");
+        return TRUE;
+    }
+    state->address = address;
+    state->port = endpointPort;
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
+struct RemoteIdentityDialog {
+    ui::DialogAppearance appearance;
+    std::wstring id;
+};
+
+INT_PTR CALLBACK remote_identity_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    constexpr int field = 4700, status = 4701;
+    auto* state = reinterpret_cast<RemoteIdentityDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<RemoteIdentityDialog*>(lp);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        state->appearance.apply(dialog, GetDpiForWindow(dialog));
+        style_relay_dialog(dialog);
+        const auto edit = GetDlgItem(dialog, field);
+        ui::style_dialog_field(edit, state->appearance.core);
+        SetWindowTextW(edit, state->id.c_str());
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+        return FALSE;
+    }
+    if (!state || message != WM_COMMAND) return FALSE;
+    if (LOWORD(wp) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (LOWORD(wp) != IDOK) return FALSE;
+    SetDlgItemTextW(dialog, status, ui::copy_text(dialog, state->id) ? L"접속 키를 복사했습니다."
+                                                                  : L"클립보드를 열 수 없습니다.");
+    return TRUE;
+}
+
 INT_PTR CALLBACK relay_server_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
-    constexpr int host = 4400, port = 4401, secret = 4402, status = 4403, copy = 4404, clear = 4405,
-                  importSettings = 4406, toggleHost = 4407;
+    constexpr int host = 4400, port = 4401, secret = 4402, status = 4403, clear = 4405,
+                  importSettings = 4406, publicEndpoint = 4407, importCloudflare = 4408, exportSettings = 4409,
+                  keyHelp = 4410;
     auto* state = reinterpret_cast<RelayServerDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (message == WM_INITDIALOG) {
         state = reinterpret_cast<RelayServerDialog*>(lp);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        state->activeDialog = dialog;
         state->appearance.apply(dialog, GetDpiForWindow(dialog));
         style_relay_dialog(dialog);
         for (const auto [id, limit] : {std::pair{host, 253}, {port, 5}, {secret, 64}}) {
@@ -384,36 +486,64 @@ INT_PTR CALLBACK relay_server_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
             ui::style_dialog_field(field, state->appearance.core);
         }
-        (void)ui::style_button(GetDlgItem(dialog, copy), ui::Button::secondary);
-        (void)ui::style_button(GetDlgItem(dialog, clear), ui::Button::secondary);
-        (void)ui::style_button(GetDlgItem(dialog, importSettings), ui::Button::secondary);
-        (void)ui::style_button(GetDlgItem(dialog, toggleHost), ui::Button::secondary);
-        SetDlgItemTextW(dialog, toggleHost, state->hosting ? L"이 PC의 중계 중지" : L"이 PC에서 중계 시작");
+        ui::style_dialog_label(GetDlgItem(dialog, 4412), state->appearance.core, ui::ToolIcon::network);
+        ui::style_dialog_label(GetDlgItem(dialog, 4413), state->appearance.core, ui::ToolIcon::lock);
+        for (const auto& [id, icon] : {std::pair{clear, ui::ToolIcon::remove}, {importSettings, ui::ToolIcon::folder},
+                                      {exportSettings, ui::ToolIcon::exportFile}, {publicEndpoint, ui::ToolIcon::externalLink},
+                                      {importCloudflare, ui::ToolIcon::network}})
+            (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
         SetDlgItemInt(dialog, port, state->saved ? state->saved->port : 47641, FALSE);
         if (state->saved) {
             SetDlgItemTextW(dialog, host, state->saved->host.c_str());
             SendDlgItemMessageW(dialog, secret, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"저장된 키 사용"));
             SetDlgItemTextW(dialog, status, L"중계 서버 설정됨");
         }
-        if (state->unreadable) SetDlgItemTextW(dialog, status, L"저장된 설정을 읽을 수 없습니다. 키를 다시 입력하세요.");
-        if (state->hosting) SetDlgItemTextW(dialog, status, L"이 PC의 중계가 실행 중입니다.");
-        EnableWindow(GetDlgItem(dialog, clear), state->saved.has_value() || state->unreadable);
-        return TRUE;
+        if (state->unreadable)
+            SetDlgItemTextW(dialog, status, L"저장된 설정을 읽을 수 없습니다. 중계 연결 파일을 다시 여세요.");
     }
     if (!state) return FALSE;
+    if (message == WM_DESTROY) {
+        state->activeDialog = nullptr;
+        return FALSE;
+    }
+    if (message == WM_INITDIALOG || message == remoteSettingsChanged) {
+        const bool hosting = state->hosting.load();
+        for (int id : {host, port, secret, importSettings, importCloudflare, publicEndpoint, IDOK})
+            EnableWindow(GetDlgItem(dialog, id), !hosting);
+        EnableWindow(GetDlgItem(dialog, clear), !hosting && (state->saved.has_value() || state->unreadable));
+        SetDlgItemTextW(dialog, keyHelp, hosting ? L"중계 주소와 키는 앱이 관리합니다. 켜고 끄는 위치는 메인 설정의 ‘중계 서버’입니다."
+            : L"연결 파일을 열면 주소와 인증 키를 채웁니다. 이 PC의 중계는 메인 설정에서 켭니다.");
+        if (hosting) SetDlgItemTextW(dialog, status, state->hostStatus().c_str());
+        else if (message == remoteSettingsChanged) SetDlgItemTextW(dialog, status, L"이 PC의 중계가 중지됐습니다.");
+        if (message == WM_INITDIALOG && hosting) {
+            SetFocus(GetDlgItem(dialog, exportSettings));
+            return FALSE;
+        }
+        return TRUE;
+    }
     if (message == WM_DRAWITEM) return ui::draw_button(state->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
     if (message != WM_COMMAND) return FALSE;
     const auto command = LOWORD(wp);
     if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (state->hosting && (command == importSettings || command == importCloudflare ||
+                           command == publicEndpoint || command == clear || command == IDOK))
+        return TRUE;
     try {
-        if (command == toggleHost && state->toggleHost) {
-            wchar_t name[254]{};
-            GetDlgItemTextW(dialog, host, name, static_cast<int>(std::size(name)));
-            BOOL translated{};
-            const auto endpointPort = GetDlgItemInt(dialog, port, &translated, FALSE);
-            if (!state->hosting && (!translated || !endpointPort || endpointPort > 65535))
-                throw lan::Error{L"포트는 1~65535 사이의 숫자로 입력하세요."};
-            state->toggleHost(dialog, name, endpointPort);
+        if (command == exportSettings && state->exportSettings) {
+            const auto result = state->exportSettings(dialog);
+            if (!result.empty()) SetDlgItemTextW(dialog, status, result.c_str());
+            return TRUE;
+        }
+        if (command == importCloudflare && state->importCloudflare) {
+            if (auto text = open_relay_file(dialog, L"Cloudflare 연결 파일 열기", L"*.fw3tunnel")) {
+                state->importCloudflare(dialog, *text);
+                SetDlgItemTextW(dialog, status, L"Cloudflare 설정을 저장했습니다. 메인 설정에서 중계를 켜세요.");
+            }
+            return TRUE;
+        }
+        if (command == publicEndpoint && state->configurePublicEndpoint) {
+            const auto result = state->configurePublicEndpoint(dialog);
+            if (!result.empty()) SetDlgItemTextW(dialog, status, result.c_str());
             return TRUE;
         }
         if (command == importSettings) {
@@ -437,13 +567,7 @@ INT_PTR CALLBACK relay_server_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             SetDlgItemTextW(dialog, host, address.c_str());
             SetDlgItemTextW(dialog, port, portText.c_str());
             SetDlgItemTextW(dialog, secret, keyText.c_str());
-            SetDlgItemTextW(dialog, status, L"중계 연결 파일을 읽었습니다. 서버 주소를 확인한 뒤 저장하세요.");
-            return TRUE;
-        }
-        if (command == copy) {
-            const auto id = lan::wide(lan::remote::device_id(state->directory));
-            SetDlgItemTextW(dialog, status, ui::copy_text(dialog, id) ? L"내 기기 키를 복사했습니다." :
-                                                                         L"클립보드를 열 수 없습니다.");
+            SetDlgItemTextW(dialog, status, L"주소, 포트, 중계 인증 키를 채웠습니다. 저장을 누르세요.");
             return TRUE;
         }
         if (command == clear) {
@@ -471,7 +595,7 @@ INT_PTR CALLBACK relay_server_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             const bool valid = reuse || fw3::relay::decode_key(encoded, settings.key);
             SecureZeroMemory(encoded.data(), encoded.size());
             if (!valid) {
-                SetDlgItemTextW(dialog, status, L"이 서버에서 발급한 기기별 중계 키 64자를 입력하세요.");
+                SetDlgItemTextW(dialog, status, L"중계 연결 파일을 열거나 서버에서 발급한 16진수 키 64자를 입력하세요.");
                 SetFocus(GetDlgItem(dialog, secret));
                 return TRUE;
             }
@@ -503,6 +627,12 @@ INT_PTR CALLBACK relay_peer_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
         (void)ui::style_button(GetDlgItem(dialog, openCard), ui::Button::secondary);
         (void)ui::style_button(GetDlgItem(dialog, exportSetup), ui::Button::secondary);
         EnableWindow(GetDlgItem(dialog, exportSetup), static_cast<bool>(state->exportSetup));
+        if (state->exportOnly) {
+            ShowWindow(GetDlgItem(dialog, exportSetup), SW_HIDE);
+            SetWindowTextW(dialog, L"FW3 Transfer 중계 연결 파일 내보내기");
+            SetDlgItemTextW(dialog, IDOK, L"내보내기…");
+            SetDlgItemTextW(dialog, status, L"상대 기기 파일을 열어 기기를 지정하세요.");
+        }
         for (const auto [id, limit] : {std::pair{name, static_cast<int>(lan::maximumPcName)}, {key, 64}}) {
             const auto field = GetDlgItem(dialog, id);
             SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
@@ -521,9 +651,7 @@ INT_PTR CALLBACK relay_peer_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
     if (LOWORD(wp) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
     if (LOWORD(wp) == exportCard) {
         try {
-            const auto card = std::wstring(deviceCardHeader) + L"\nwindows\n" +
-                              lan::wide(lan::remote::device_id(state->directory)) + L"\n" + state->localName;
-            if (save_relay_file(dialog, lan::utf8(card), L"내 기기 파일 저장", L"*.fw3device", L"fw3device", L"FW3-device"))
+            if (save_device_card(dialog, state->directory, state->localName))
                 SetDlgItemTextW(dialog, status, L"내 기기 파일을 저장했습니다.");
         } catch (const lan::Error& error) { SetDlgItemTextW(dialog, status, error.message.c_str()); }
         return TRUE;
@@ -545,7 +673,8 @@ INT_PTR CALLBACK relay_peer_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
         SetDlgItemTextW(dialog, name, caption.c_str());
         SetDlgItemTextW(dialog, key, id.c_str());
         SendDlgItemMessageW(dialog, kind, CB_SETCURSEL, platform == L"android", 0);
-        SetDlgItemTextW(dialog, status, L"확인한 상대 기기라면 등록을 누르세요.");
+        SetDlgItemTextW(dialog, status, state->exportOnly ? L"상대 기기를 확인한 뒤 내보내기를 누르세요."
+                                                         : L"확인한 상대 기기라면 등록을 누르세요.");
         } catch (const lan::Error& error) { SetDlgItemTextW(dialog, status, error.message.c_str()); }
         return TRUE;
     }
@@ -565,7 +694,7 @@ INT_PTR CALLBACK relay_peer_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
         SetFocus(GetDlgItem(dialog, key));
         return TRUE;
     }
-    if (command == exportSetup) {
+    if (command == exportSetup || state->exportOnly) {
         try { if (!state->exportSetup || !state->exportSetup(dialog, id)) return TRUE; }
         catch (const lan::Error& error) { SetDlgItemTextW(dialog, status, error.message.c_str()); return TRUE; }
     }
@@ -582,6 +711,7 @@ struct AndroidPairDialog {
     std::future<lan::AndroidPairingResult> pending;
     bool paired{};
     std::wstring serial;
+    bool openViewer = true;
 };
 
 INT_PTR CALLBACK android_pair_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
@@ -600,6 +730,7 @@ INT_PTR CALLBACK android_pair_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             SendDlgItemMessageW(dialog, id, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"IP:포트"));
         (void)ui::style_button(GetDlgItem(dialog, IDOK), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
+        if (!state->openViewer) SetDlgItemTextW(dialog, IDOK, L"페어링");
         return TRUE;
     }
     if (!state) return FALSE;
@@ -666,9 +797,9 @@ INT_PTR CALLBACK android_pair_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
 
 void update_remote_display_button(HWND dialog, bool ready, bool installing) {
     if (const auto button = GetDlgItem(dialog, remoteDisplayButton)) {
-        SetWindowTextW(button, ready ? L"원격 제어용 가상 모니터 설치됨"
-                                    : installing ? L"원격 제어용 가상 모니터 설치 중…"
-                                                 : L"원격 제어용 가상 모니터 설치");
+        SetWindowTextW(button, ready ? L"가상 모니터 설치됨"
+                                    : installing ? L"가상 모니터 설치 중…"
+                                                 : L"가상 모니터 설치");
         EnableWindow(button, !ready && !installing);
     }
 }
@@ -698,6 +829,9 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
         const HWND limiter = GetDlgItem(dialog, limitToggle);
         SendMessageW(limiter, BM_SETCHECK, input->rateEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
         (void)ui::style_tool_button(limiter, input->appearance.core, ui::ToolIcon::none, ui::ToolLabel::toggle);
+        const HWND relay = GetDlgItem(dialog, relayEnabledToggle);
+        SendMessageW(relay, BM_SETCHECK, input->relayEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        (void)ui::style_tool_button(relay, input->appearance.core, ui::ToolIcon::none, ui::ToolLabel::toggle);
         SetDlgItemInt(dialog, limitField, input->rateLimit, FALSE);
         const HWND rate = GetDlgItem(dialog, limitField);
         SendMessageW(rate, EM_SETLIMITTEXT, 7, 0);
@@ -705,22 +839,13 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
         ui::style_dialog_field(rate, input->appearance.core, L"KiB/s");
         (void)ui::style_button(GetDlgItem(dialog, IDOK), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
-        if (const auto install = GetDlgItem(dialog, remoteDisplayButton)) {
-            (void)ui::style_button(install, ui::Button::secondary, ui::ToolIcon::dockPanel,
-                                   ui::ButtonIconPlacement::leading);
-            update_remote_display_button(dialog, input->remoteDisplayReady, input->remoteDisplayInstalling);
-        }
-        const auto androidInstall = GetDlgItem(dialog, androidToolsButton);
-        (void)ui::style_button(androidInstall, ui::Button::secondary, ui::ToolIcon::network,
-                               ui::ButtonIconPlacement::leading);
-        if (input->androidToolsReady || input->androidToolsInstalling) {
-            SetWindowTextW(androidInstall, input->androidToolsReady ? L"안드로이드 연결 도구 설치됨" : L"안드로이드 연결 도구 설치 중…");
-            EnableWindow(androidInstall, FALSE);
-        }
-        (void)ui::style_button(GetDlgItem(dialog, relayServerButton), ui::Button::secondary,
+        ui::style_dialog_label(GetDlgItem(dialog, 3015), input->appearance.core, ui::ToolIcon::person);
+        ui::style_dialog_label(GetDlgItem(dialog, 3016), input->appearance.core, ui::ToolIcon::theme);
+        ui::style_dialog_label(GetDlgItem(dialog, 3017), input->appearance.core, ui::ToolIcon::tiles);
+        (void)ui::style_button(GetDlgItem(dialog, relaySettingsButton), ui::Button::secondary,
                                ui::ToolIcon::network, ui::ButtonIconPlacement::leading);
-        (void)ui::style_button(GetDlgItem(dialog, relayPeerButton), ui::Button::secondary,
-                               ui::ToolIcon::network, ui::ButtonIconPlacement::leading);
+        (void)ui::style_button(GetDlgItem(dialog, connectionToolsButton), ui::Button::secondary,
+                               ui::ToolIcon::settings, ui::ButtonIconPlacement::leading);
         ui::style_dialog_field(edit, input->appearance.core);
         input->layout.capture(dialog);
         (void)ui::restore_window_placement(dialog, input->placementFolder.c_str(), SW_SHOWNORMAL);
@@ -749,20 +874,12 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
     if (message == WM_DRAWITEM)
         return ui::draw_button(input->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
     if (message != WM_COMMAND) return FALSE;
-    if (LOWORD(wp) == relayServerButton && input->setupRelay) {
-        input->setupRelay(dialog);
+    if (LOWORD(wp) == relaySettingsButton) {
+        input->openRelaySettings(dialog);
         return TRUE;
     }
-    if (LOWORD(wp) == relayPeerButton && input->registerRelayPeer) {
-        input->registerRelayPeer(dialog);
-        return TRUE;
-    }
-    if (LOWORD(wp) == androidToolsButton && input->setupAndroidTools) {
-        input->setupAndroidTools(dialog);
-        return TRUE;
-    }
-    if (LOWORD(wp) == remoteDisplayButton && input->setupRemoteDisplay) {
-        input->setupRemoteDisplay(dialog);
+    if (LOWORD(wp) == connectionToolsButton) {
+        input->openConnectionTools(dialog);
         return TRUE;
     }
     if (LOWORD(wp) == limitToggle) {
@@ -794,6 +911,7 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
     input->name = buffer;
     input->icons = SendDlgItemMessageW(dialog, peerViewField, CB_GETCURSEL, 0, 0) == 1;
     input->rateEnabled = rateEnabled;
+    input->relayEnabled = IsDlgButtonChecked(dialog, relayEnabledToggle) == BST_CHECKED;
     if (rate) input->rateLimit = *rate;
     input->appearance.theme = SendDlgItemMessageW(dialog, themeField, CB_GETCURSEL, 0, 0) == 1
         ? ui::Theme::dark : ui::Theme::light;
@@ -835,7 +953,6 @@ struct App {
                     peers.push_back({name, relay_address(id), {}, false, id, android});
             } catch (const lan::Error&) {}
         }
-        sort_peers();
 #ifdef FW3_REMOTE_CONTROL
         std::ifstream remoteOptions(data / L"remote-peers.txt");
         while (remoteOptions >> choice >> id) {
@@ -843,9 +960,19 @@ struct App {
             if (choice == "allow") remoteAllowed.insert(id);
             else if (choice == "trust") remoteTrusted.insert(id);
         }
+        for (const auto& allowedId : remoteAllowed) {
+            if (!relayPeers.contains(allowedId))
+                peers.push_back({L"오프라인 기기 · " + lan::wide(allowedId.substr(0, 12)),
+                                 relay_address(allowedId), {}, false, allowedId});
+        }
 #endif
+        sort_peers();
     }
     ~App() {
+        relayInviter.request_stop();
+        relayInviteListener.request_stop();
+        if (relayInviter.joinable()) relayInviter.join();
+        if (relayInviteListener.joinable()) relayInviteListener.join();
         localRelay.request_stop();
         if (localRelay.joinable()) localRelay.join();
 #ifdef FW3_REMOTE_CONTROL
@@ -873,7 +1000,8 @@ struct App {
     HICON pcImage{}, phoneImage{};
     std::array<HANDLE, 3> androidUsbProcesses{};
     HANDLE androidToolsProcess{};
-    HWND settingsDialog{};
+    HWND settingsDialog{}, remoteSettingsDialog{}, relayServerDialog{};
+    HWND connectionToolsDialog{};
     UINT androidConnectionAfterInstall{};
     std::array<std::unique_ptr<lan::AndroidToolbar>, 3> androidToolbars;
     int pcIcon = -1;
@@ -899,7 +1027,7 @@ struct App {
     std::vector<std::string> presenceContacts;
     std::uint64_t presenceGeneration{};
     std::vector<HWND> peerToggles;
-    std::set<std::string> favorites, automaticPeers;
+    std::set<std::string> favorites, automaticPeers, removedDevices;
     std::mutex automaticMutex;
     std::deque<SendJob> queued;
     std::uint64_t nextJobId{};
@@ -908,6 +1036,10 @@ struct App {
     std::vector<std::function<void()>> mailbox;
     std::jthread receiver, sender, peerSearch, relayPresence;
     std::jthread localRelay;
+    std::jthread relayInviteListener, relayInviter;
+    std::mutex localRelayMembersMutex;
+    std::set<std::string> relayInvitationsSent, relayInvitationsShown;
+    std::string relayInvitationTarget;
     std::atomic_bool localRelayRunning{};
     std::atomic_bool localRelayReady{};
     std::wstring localRelayPublicAddress;
@@ -916,6 +1048,7 @@ struct App {
     std::set<std::string> remoteAllowed, remoteTrusted;
     std::atomic<bool> remoteActive{}, remoteReady{}, remoteElevated{};
     std::unique_ptr<remote::Viewer> remoteViewer;
+    std::string remoteViewerDevice;
     std::jthread remoteHost, remoteInstaller;
     remote::HostControl remoteControl;
     std::shared_ptr<void> remoteAdminProcess;
@@ -931,6 +1064,7 @@ struct App {
         return title;
     }
     void remote_notice(std::wstring_view message, bool active) {
+        if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
         if (!trayInstalled) return;
         auto item = notification();
         item.uFlags = NIF_TIP | NIF_SHOWTIP;
@@ -1069,9 +1203,12 @@ struct App {
     bool confirm_remote_identity(const lan::Peer& peer, bool grant) {
         const auto label = grant ? L"이 PC에 원격 제어를 허용하시겠습니까?" : L"이 PC의 원격 접속 키를 등록하시겠습니까?";
         const auto details = peer.name + L"  (" + peer.address + L")\n\n" +
-            L"상대 PC에서 트레이 메뉴의 ‘내 원격 접속 키’를 열고 아래 키와 일치하는지 확인하세요.\n\n" +
+            (peer.android ? L"상대 기기의 Transfer에서 표시한 기기 키와 일치하는지 확인하세요.\n\n"
+                          : L"상대 PC의 ‘연결 도구 → 내 원격 접속 키’에서 아래 키와 일치하는지 확인하세요.\n\n") +
             lan::wide(peer.deviceId) + L"\n\n" + label;
-        return MessageBoxW(window, details.c_str(), title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES;
+        const auto owner = remoteSettingsDialog ? remoteSettingsDialog : (settingsDialog ? settingsDialog : window);
+        return MessageBoxW(owner, details.c_str(), title,
+                           MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES;
     }
 
     void save_remote_peers() {
@@ -1100,7 +1237,7 @@ struct App {
         start_remote_host();
     }
 
-    void toggle_remote_admin(const lan::Peer& peer, bool removePeer = false) {
+    void toggle_remote_admin(const lan::Peer& peer, bool removePeer = false, bool deletePeer = false) {
         const bool approve = !removePeer && !remote::managed_host_peer_approved(peer.deviceId);
         if (remotePermissionWorker.joinable()) {
             if (!remotePermissionWorker.get_stop_token().stop_requested()) return;
@@ -1109,7 +1246,8 @@ struct App {
         const auto prompt = removePeer ? L"이 기기의 원격 제어와 관리자 창 제어 승인을 함께 해제할까요?" :
                             approve ? L"이 기기에서 관리자 창을 원격으로 제어하도록 승인할까요?" :
                                       L"이 기기의 관리자 창 원격 제어 승인을 해제할까요?";
-        if (MessageBoxW(window, prompt, title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
+        const auto owner = remoteSettingsDialog ? remoteSettingsDialog : window;
+        if (!deletePeer && MessageBoxW(owner, prompt, title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
         std::wstring executable(32768, L'\0');
         const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
         if (!length || length >= executable.size()) return;
@@ -1118,24 +1256,39 @@ struct App {
                                lan::wide(peer.deviceId);
         SHELLEXECUTEINFOW setup{sizeof(setup)};
         setup.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-        setup.hwnd = window;
+        setup.hwnd = owner;
         setup.lpVerb = L"runas";
         setup.lpFile = executable.c_str();
         setup.lpParameters = arguments.c_str();
         setup.nShow = SW_HIDE;
-        if (!ShellExecuteExW(&setup) || !setup.hProcess) return;
+        if (!ShellExecuteExW(&setup) || !setup.hProcess) {
+            const auto error = GetLastError();
+            MessageBoxW(owner, error == ERROR_CANCELLED ? L"Windows 관리자 승인이 취소되었습니다."
+                                                       : L"관리자 승인 창을 열 수 없습니다.",
+                        L"관리자 창 제어", MB_OK | MB_ICONWARNING);
+            return;
+        }
         auto process = std::shared_ptr<void>(setup.hProcess, [](void* handle) { CloseHandle(handle); });
-        remotePermissionWorker = std::jthread([this, process, id = peer.deviceId, approve, removePeer](std::stop_token stop) {
+        remotePermissionWorker = std::jthread([this, process, peer, approve, removePeer, deletePeer](std::stop_token stop) {
             while (!stop.stop_requested() && WaitForSingleObject(process.get(), 150) == WAIT_TIMEOUT) {}
             if (stop.stop_requested()) return;
-            post([this, id, approve, removePeer] {
+            DWORD exitCode{};
+            const bool succeeded = GetExitCodeProcess(process.get(), &exitCode) && exitCode == 0;
+            post([this, peer, approve, removePeer, deletePeer, succeeded] {
                 remotePermissionWorker.request_stop();
-                if (remote::managed_host_peer_approved(id) != approve) {
-                    remote_notice(L"관리자 창 원격 제어 승인을 저장하지 못했습니다.", false);
+                if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
+                if (!succeeded || remote::managed_host_peer_approved(peer.deviceId) != approve) {
+                    MessageBoxW(remoteSettingsDialog ? remoteSettingsDialog : window,
+                                L"현재 Windows 계정의 관리자 창 제어 승인을 변경하지 못했습니다.",
+                                L"관리자 창 제어", MB_OK | MB_ICONWARNING);
+                    return;
+                }
+                if (deletePeer) {
+                    erase_device(peer);
                     return;
                 }
                 if (removePeer) {
-                    remoteAllowed.erase(id);
+                    remoteAllowed.erase(peer.deviceId);
                     save_remote_peers();
                 }
                 start_remote_host();
@@ -1155,15 +1308,23 @@ struct App {
         const bool android = peer.android;
         if (android) view = remote::View::current;
         const auto codec = android ? std::optional{remote::Codec::h264} : std::nullopt;
-        try { remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, relayed ? L"relay" : peer.address, peer.deviceId, data,
-                                                               view, theme, codec, android); }
-        catch (const lan::Error& error) { MessageBoxW(window, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
-        catch (const std::exception& error) { MessageBoxW(window, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR); }
+        const auto owner = settingsDialog ? settingsDialog : window;
+        try {
+            remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, relayed ? L"relay" : peer.address,
+                                                            peer.deviceId, data, view, theme, codec, android);
+            remoteViewerDevice = peer.deviceId;
+        }
+        catch (const lan::Error& error) { MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
+        catch (const std::exception& error) { MessageBoxW(owner, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR); }
     }
 
-    void show_remote_identity() {
-        try { MessageBoxW(window, lan::wide(remote::device_id(data)).c_str(), L"내 원격 접속 키", MB_OK); }
-        catch (const lan::Error& error) { MessageBoxW(window, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
+    void show_remote_identity(HWND owner) {
+        try {
+            RemoteIdentityDialog dialog{ui::DialogAppearance(theme), lan::wide(remote::device_id(data))};
+            DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(110), owner, remote_identity_proc,
+                            reinterpret_cast<LPARAM>(&dialog));
+        }
+        catch (const lan::Error& error) { MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
     }
 
     static bool remote_display_installed() noexcept {
@@ -1200,9 +1361,9 @@ struct App {
             if (stop.stop_requested()) return;
             post([this, code] {
                 remoteSetupRunning = false;
-                if (settingsDialog) update_remote_display_button(settingsDialog,
+                if (connectionToolsDialog) update_remote_display_button(connectionToolsDialog,
                     code == 0 || remote_display_installed(), false);
-                MessageBoxW(settingsDialog ? settingsDialog : window, code == 0 ? L"원격 제어용 가상 모니터가 준비되었습니다."
+                MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window, code == 0 ? L"원격 제어용 가상 모니터가 준비되었습니다."
                     : L"가상 모니터 설치에 실패했습니다. 관리자 터미널에서 fw3lan remote-display install을 실행해 원인을 확인하세요.",
                     title, MB_OK | (code == 0 ? MB_ICONINFORMATION : MB_ICONERROR));
             });
@@ -1462,10 +1623,9 @@ struct App {
         try {
             androidToolsProcess = lan::install_android_tools();
             androidConnectionAfterInstall = connectAfter;
-            if (owner != window) {
-                settingsDialog = owner;
+            if (owner == connectionToolsDialog) {
                 const auto button = GetDlgItem(owner, androidToolsButton);
-                SetWindowTextW(button, L"안드로이드 연결 도구 설치 중…");
+                SetWindowTextW(button, L"ADB 도구 설치 중…");
                 EnableWindow(button, FALSE);
             } else {
                 ui::CompletionNotice notice;
@@ -1487,40 +1647,46 @@ struct App {
         CloseHandle(androidToolsProcess);
         androidToolsProcess = nullptr;
         const auto connectAfter = std::exchange(androidConnectionAfterInstall, 0);
-        if (settingsDialog) {
-            const auto button = GetDlgItem(settingsDialog, androidToolsButton);
-            SetWindowTextW(button, succeeded ? L"안드로이드 연결 도구 설치됨" : L"안드로이드 연결 도구 설치");
-            EnableWindow(button, !succeeded);
+        if (connectionToolsDialog) {
+            const auto button = GetDlgItem(connectionToolsDialog, androidToolsButton);
+            const bool available = succeeded || lan::android_tools_available();
+            SetWindowTextW(button, available ? L"ADB 도구 설치됨" : L"ADB 도구 설치");
+            EnableWindow(button, !available);
+            EnableWindow(GetDlgItem(connectionToolsDialog, wirelessAdbButton), lan::android_pairing_available());
         }
         if (!succeeded) {
-            MessageBoxW(settingsDialog ? settingsDialog : window,
+            MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window,
                         L"연결 도구를 설치하지 못했습니다. 네트워크를 확인한 뒤 다시 시도하세요.",
                         L"안드로이드 연결 도구", MB_OK | MB_ICONWARNING);
         } else if (connectAfter) {
             PostMessageW(window, WM_COMMAND, connectAfter, 0);
-        } else if (!settingsDialog) {
+        } else if (!connectionToolsDialog) {
             ui::CompletionNotice notice;
             notice.title = L"안드로이드 연결 도구";
             notice.message = L"설치가 완료됐습니다.";
             toasts.push(window, theme, std::move(notice));
         }
     }
-    void show_android_pairing() {
-        if (!IsWindowEnabled(window)) return;
+    void show_android_pairing(HWND owner = nullptr, bool openViewer = true) {
+        if (!owner) owner = window;
+        if (!IsWindowEnabled(owner)) return;
         const auto viewer = androidUsbProcesses[static_cast<size_t>(lan::AndroidDisplay::wifiVirtual)];
         if (viewer && WaitForSingleObject(viewer, 0) == WAIT_TIMEOUT) {
-            MessageBoxW(window, L"열려 있는 무선 ADB 화면을 닫은 뒤 페어링을 시작하세요.",
+            MessageBoxW(owner, L"열려 있는 무선 ADB 화면을 닫은 뒤 페어링을 시작하세요.",
                         L"무선 ADB 페어링", MB_OK | MB_ICONINFORMATION);
             return;
         }
         if (!lan::android_pairing_available()) {
-            setup_android_tools(window, androidWifiPair);
+            setup_android_tools(owner, openViewer ? androidWifiPair : 0);
             return;
         }
         AndroidPairDialog dialog{ui::DialogAppearance(theme, 4303)};
-        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(106), window, android_pair_proc,
-                           reinterpret_cast<LPARAM>(&dialog)) == IDOK)
-            connect_android_display(androidWifiVirtual, dialog.serial);
+        dialog.openViewer = openViewer;
+        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(106), owner, android_pair_proc,
+                           reinterpret_cast<LPARAM>(&dialog)) == IDOK) {
+            if (openViewer) connect_android_display(androidWifiVirtual, dialog.serial);
+            else MessageBoxW(owner, L"무선 ADB 페어링이 완료됐습니다.", L"무선 ADB 설정", MB_OK | MB_ICONINFORMATION);
+        }
     }
     void connect_android_display(UINT command, std::wstring_view serial = {}) {
         const auto display = command == androidWifiVirtual ? lan::AndroidDisplay::wifiVirtual :
@@ -1587,12 +1753,9 @@ struct App {
     void tray_menu(POINT point) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, trayOpen, L"열기");
-        AppendMenuW(menu, MF_STRING, androidUsb, L"안드로이드 USB 연결");
-        AppendMenuW(menu, MF_STRING, androidUsbVirtual, L"안드로이드 USB · PC 해상도 가상 화면");
-        AppendMenuW(menu, MF_STRING, androidWifiVirtual, L"안드로이드 무선 ADB · PC 해상도 가상 화면");
-        AppendMenuW(menu, MF_STRING, androidWifiPair, L"안드로이드 무선 ADB 페어링…");
+        AppendMenuW(menu, MF_STRING, relaySettings, L"중계 서버 설정…");
+        AppendMenuW(menu, MF_STRING, connectionTools, L"연결 도구…");
 #ifdef FW3_REMOTE_CONTROL
-        AppendMenuW(menu, MF_STRING, remoteIdentity, L"내 원격 접속 키");
         if (remoteActive.load()) AppendMenuW(menu, MF_STRING, remoteStop, L"원격 제어 끊기");
 #endif
         AppendMenuW(menu, MF_STRING, trayExit, L"종료");
@@ -1600,10 +1763,8 @@ struct App {
         // The menu needs a foreground owner even when the main window is hidden.
         SetForegroundWindow(window);
         const auto command = ui::track_popup_menu(context, menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            point.x, point.y, window, {{trayOpen, ui::ToolIcon::explorer}, {androidUsb, ui::ToolIcon::fullscreen},
-                                      {androidUsbVirtual, ui::ToolIcon::dockPanel}, {androidWifiVirtual, ui::ToolIcon::network},
-                                      {androidWifiPair, ui::ToolIcon::network},
-                                      {remoteIdentity, ui::ToolIcon::shield},
+            point.x, point.y, window, {{trayOpen, ui::ToolIcon::explorer}, {relaySettings, ui::ToolIcon::network},
+                                      {connectionTools, ui::ToolIcon::settings},
                                       {remoteStop, ui::ToolIcon::stop}, {trayExit, ui::ToolIcon::close}});
         DestroyMenu(menu);
         PostMessageW(window, WM_NULL, 0, 0);
@@ -1627,54 +1788,98 @@ struct App {
         lan::write_durable_setting(data / L"managed-relay-members.txt", contents);
     }
 
-    void toggle_local_relay(HWND dialog, std::wstring address, unsigned endpointPort = 47641) {
-        if (localRelayRunning) {
-            std::error_code error;
-            lan::fs::remove(data / L"managed-relay-enabled", error);
-            if (error) throw lan::Error{L"중계 자동 시작 설정을 지울 수 없습니다."};
+    bool local_relay_enabled() const {
+        return std::ifstream(data / L"managed-relay-enabled").get() == '1';
+    }
+
+    std::pair<std::wstring, unsigned> local_relay_endpoint() const {
+        std::ifstream saved(data / L"managed-relay-address.txt", std::ios::binary);
+        std::string line;
+        std::wstring address;
+        unsigned port = 47641, savedPort{};
+        if (std::getline(saved, line)) address = lan::wide(line);
+        if (saved >> savedPort && savedPort > 0 && savedPort <= 65535) port = savedPort;
+        if (address.empty()) {
+            wchar_t hostname[MAX_COMPUTERNAME_LENGTH + 1]{};
+            DWORD size = static_cast<DWORD>(std::size(hostname));
+            if (GetComputerNameW(hostname, &size)) address.assign(hostname, size);
+        }
+        return {std::move(address), port};
+    }
+
+    std::wstring configure_local_relay_endpoint(HWND owner) {
+        if (lan::fs::is_regular_file(data / L"cloudflare-host.txt"))
+            return L"Cloudflare 연결 파일에 지정된 공개 주소를 사용합니다.";
+        auto [address, port] = local_relay_endpoint();
+        RelayEndpointDialog dialog{ui::DialogAppearance(theme, 4802), std::move(address), port};
+        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(111), owner, relay_endpoint_proc,
+                            reinterpret_cast<LPARAM>(&dialog)) != IDOK) return {};
+        lan::write_durable_setting(data / L"managed-relay-address.txt",
+                                   lan::utf8(dialog.address) + '\n' + std::to_string(dialog.port));
+        return L"공개 주소를 저장했습니다. 메인 설정에서 중계를 켜세요.";
+    }
+
+    void set_local_relay_enabled(bool enabled) {
+        if (!enabled) {
+            lan::write_durable_setting(data / L"managed-relay-enabled", "0");
             localRelay.request_stop();
-            if (dialog) EndDialog(dialog, IDCANCEL);
             return;
         }
+        if (localRelayRunning && !localRelay.get_stop_token().stop_requested()) return;
         if (localRelay.joinable()) localRelay.join();
-        if (address.empty() || address == L"127.0.0.1" || address == L"localhost") {
-            if (localRelayPublicAddress.empty()) {
-                std::ifstream saved(data / L"managed-relay-address.txt", std::ios::binary);
-                std::string line;
-                unsigned savedPort{};
-                if (std::getline(saved, line)) localRelayPublicAddress = lan::wide(line);
-                if (saved >> savedPort && savedPort > 0 && savedPort <= 65535) localRelayPublicPort = savedPort;
-            }
-            address = localRelayPublicAddress;
-            endpointPort = localRelayPublicPort;
-            if (address.empty()) {
-                wchar_t hostname[MAX_COMPUTERNAME_LENGTH + 1]{};
-                DWORD size = static_cast<DWORD>(std::size(hostname));
-                if (GetComputerNameW(hostname, &size)) address.assign(hostname, size);
-            }
-        }
-        if (!lan::tunnel::valid_endpoint(address, endpointPort))
+        const bool cloudflare = lan::fs::is_regular_file(data / L"cloudflare-host.txt");
+        auto [address, endpointPort] = cloudflare ? std::pair{std::wstring{}, 443u} : local_relay_endpoint();
+        if (!cloudflare && !lan::tunnel::valid_endpoint(address, endpointPort))
             throw lan::Error{L"다른 기기에서 접속할 이 PC의 주소와 포트를 확인하세요."};
         const auto own = lan::remote::device_id(data);
-        auto keys = local_relay_members();
-        auto& key = keys[own];
         lan::tunnel::Settings local{L"127.0.0.1", 47641};
-        if (!fw3::relay::decode_key(key, local.key)) {
-            if (!fw3::relay::random_bytes(local.key)) throw lan::Error{L"중계 키를 만들 수 없습니다."};
-            key = relay_hex(local.key);
-        }
-        save_local_relay_members(keys);
-        lan::write_durable_setting(data / L"managed-relay-address.txt", lan::utf8(address) + '\n' + std::to_string(endpointPort));
+        if (!fw3::relay::decode_key(local_relay_key(own), local.key))
+            throw lan::Error{L"중계 키를 만들 수 없습니다."};
         lan::write_durable_setting(data / L"managed-relay-enabled", "1");
         localRelayPublicAddress = std::move(address);
         localRelayPublicPort = endpointPort;
-        localRelayRunning = true;
-        localRelay = std::jthread([this, local](std::stop_token stop) {
+        const auto runRelay = [this, local, cloudflare](std::stop_token stop) {
+            std::jthread origin, connector;
+            const auto report = [this](const std::wstring& message) {
+                post([this, message] { set_status(inbound, message.c_str(), ui::Status::error); });
+            };
             try {
-                fw3::relay::serve("::", "47641", data / L"managed-relay-members.txt", stop, [&] {
+                fw3::relay::serve(cloudflare ? "127.0.0.1" : "::", "47641", data / L"managed-relay-members.txt", stop, [&] {
                     lan::tunnel::save_settings(data, local);
-                    localRelayReady = true;
                     post([this] { refresh_relay_presence(); });
+                    if (!cloudflare) {
+                        localRelayReady = true;
+                        post([this] {
+                            invite_discovered_peer();
+                            if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
+                            if (relayServerDialog) PostMessageW(relayServerDialog, remoteSettingsChanged, 0, 0);
+                        });
+                        return;
+                    }
+                    origin = std::jthread([&, this](std::stop_token originStop) {
+                        try {
+                            lan::web_relay::serve(local.port, originStop, [&] {
+                                connector = std::jthread([&, this](std::stop_token connectorStop) {
+                                    try {
+                                        lan::web_relay::run_cloudflare(data, connectorStop, [this, stop](std::wstring endpoint) {
+                                            post([this, stop, endpoint = std::move(endpoint)] {
+                                                if (exiting || stop.stop_requested() || !localRelayRunning) return;
+                                                localRelayPublicAddress = endpoint;
+                                                localRelayReady = !endpoint.empty();
+                                                if (localRelayReady) invite_discovered_peer();
+                                                if (remoteSettingsDialog)
+                                                    PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
+                                                if (relayServerDialog)
+                                                    PostMessageW(relayServerDialog, remoteSettingsChanged, 0, 0);
+                                            });
+                                        });
+                                    } catch (const lan::Error& error) { report(error.message); }
+                                    catch (const std::exception& error) { report(lan::wide(error.what())); }
+                                });
+                            });
+                        } catch (const lan::Error& error) { report(error.message); }
+                        catch (const std::exception& error) { report(lan::wide(error.what())); }
+                    });
                 });
             } catch (const lan::Error& error) {
                 post([this, message = error.message] { MessageBoxW(window, message.c_str(), title, MB_ICONERROR); });
@@ -1684,46 +1889,193 @@ struct App {
                     MessageBoxW(window, text.c_str(), title, MB_ICONERROR);
                 });
             }
+            origin.request_stop();
+            if (origin.joinable()) origin.join();
+            connector.request_stop();
+            if (connector.joinable()) connector.join();
             localRelayReady = false;
             localRelayRunning = false;
-        });
-        if (dialog) EndDialog(dialog, IDCANCEL);
+            post([this] {
+                if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
+                if (relayServerDialog) PostMessageW(relayServerDialog, remoteSettingsChanged, 0, 0);
+            });
+        };
+        localRelayRunning = true;
+        try {
+            localRelay = std::jthread(runRelay);
+        } catch (...) {
+            localRelayRunning = false;
+            throw;
+        }
     }
 
-    std::string prepare_local_relay_setup(std::string_view target) {
-        if (!localRelayReady) throw lan::Error{L"먼저 중계 서버 설정에서 이 PC의 중계를 시작하세요."};
-        const auto own = lan::remote::device_id(data);
-        if (target == own || !relay_peer_key(target)) throw lan::Error{L"상대 기기 파일을 여세요."};
+    std::string local_relay_key(std::string_view target, std::stop_token stop = {}) {
+        std::lock_guard guard(localRelayMembersMutex);
+        if (stop.stop_requested()) return {};
         auto keys = local_relay_members();
         auto& key = keys[std::string(target)];
         if (key.empty()) {
             fw3::relay::Key newKey{};
             if (!fw3::relay::random_bytes(newKey)) throw lan::Error{L"상대 기기의 중계 키를 만들 수 없습니다."};
             key = relay_hex(newKey);
+            save_local_relay_members(keys);
         }
-        save_local_relay_members(keys);
+        return key;
+    }
+
+    std::string prepare_local_relay_setup(std::string_view target) {
+        if (!localRelayReady) throw lan::Error{L"먼저 메인 설정에서 ‘중계 서버’를 켜세요."};
+        const auto own = lan::remote::device_id(data);
+        if (target == own || !relay_peer_key(target)) throw lan::Error{L"상대 기기 파일을 여세요."};
         return std::string("FW3-RELAY/1\n") + std::string(target) + '\n' +
             lan::utf8(localRelayPublicAddress) + '\n' + std::to_string(localRelayPublicPort) + '\n' +
-            key + '\n' + own + '\n' + lan::utf8(pcName.empty() ? lan::default_pc_name() : pcName);
+            local_relay_key(target) + '\n' + own + '\n' + lan::utf8(pcName.empty() ? lan::default_pc_name() : pcName);
     }
 
     bool export_local_relay_setup(HWND owner, std::string_view target) {
-        const auto setup = prepare_local_relay_setup(target);
-        return save_relay_file(owner, setup, L"중계 연결 파일 저장", L"*.fw3relay", L"fw3relay", L"FW3-connection");
+        return save_relay_file(owner, L"중계 연결 파일 내보내기", L"*.fw3relay", L"fw3relay", L"FW3-connection",
+                               [&] { return prepare_local_relay_setup(target); });
     }
 
     void show_relay_server(HWND owner) {
-        RelayServerDialog dialog{ui::DialogAppearance(theme, 4403), data, {}, false,
-            [this](HWND window, std::wstring address, unsigned endpointPort) {
-                toggle_local_relay(window, std::move(address), endpointPort);
+        if (relayServerDialog || !IsWindowEnabled(owner)) return;
+        RelayServerDialog dialog{ui::DialogAppearance(theme), data, {}, false,
+            [this](HWND window) { return configure_local_relay_endpoint(window); },
+            localRelayRunning, [this](HWND, std::wstring_view contents) {
+                if (!lan::fs::is_regular_file(data / L"cloudflared.exe"))
+                    throw lan::Error{L"Transfer 데이터 폴더에 cloudflared.exe를 추가하세요."};
+                lan::web_relay::save_cloudflare_configuration(data, contents, false);
+            }, [this]() -> std::wstring {
+                if (!localRelayReady) return L"중계가 준비되는 중입니다.";
+                return localRelayPublicPort == 443 && localRelayPublicAddress.starts_with(L"wss://")
+                    ? L"Cloudflare 연결됨 · " + localRelayPublicAddress.substr(6) : L"이 PC의 중계가 실행 중입니다.";
             },
-            localRelayRunning};
+            [this](HWND window) -> std::wstring {
+                if (!localRelayReady)
+                    return localRelayRunning ? L"중계 연결이 준비된 뒤 다시 시도하세요."
+                                             : L"메인 설정에서 ‘중계 서버’를 켠 뒤 내보낼 수 있습니다.";
+                return register_relay_peer(window, nullptr, true)
+                    ? L"상대 기기용 중계 연결 파일을 저장했습니다." : L"";
+            }, relayServerDialog};
         try { dialog.saved = lan::tunnel::read_settings(data); }
         catch (const lan::Error&) { dialog.unreadable = true; }
         if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(107), owner, relay_server_proc,
                            reinterpret_cast<LPARAM>(&dialog)) != IDOK) return;
         if (!dialog.importedPeer.empty()) remember_relay_peer(owner, dialog.importedPeer, {dialog.importedName, false});
         else refresh_relay_presence();
+        invite_discovered_peer();
+    }
+
+    void invite_discovered_peer() {
+        if (exiting || !relayInvitationTarget.empty()) return;
+        if (localRelayRunning && !localRelayReady) return;
+        try {
+            const auto route = lan::tunnel::read_settings(data);
+            const bool hosting = localRelayReady;
+            if (!route && !hosting) return;
+            const auto own = lan::remote::device_id(data);
+            const auto peer = std::ranges::find_if(peers, [&](const auto& candidate) {
+                return candidate.online && relay_peer_key(candidate.deviceId) && candidate.deviceId != own &&
+                    (hosting || own < candidate.deviceId) && !relayPeers.contains(candidate.deviceId) &&
+                    !relayInvitationsSent.contains(candidate.deviceId);
+            });
+            if (peer == peers.end()) return;
+            lan::RelayInvitation invitation{peer->deviceId, pcName.empty() ? lan::default_pc_name() : pcName,
+                peer->address, hosting ? localRelayPublicAddress : route->host,
+                hosting ? localRelayPublicPort : route->port, hosting};
+            const RelayContact contact{peer->name, peer->android};
+            relayInvitationsSent.insert(invitation.peer);
+            relayInvitationTarget = invitation.peer;
+            relayInviter = std::jthread([this, invitation, contact](std::stop_token stop) {
+                bool accepted{};
+                try {
+                    accepted = lan::invite_relay_peer(data, invitation, stop, [&] {
+                        return localRelayReady ? local_relay_key(invitation.peer, stop) : std::string{};
+                    });
+                } catch (const lan::Error&) {} catch (const std::exception&) {}
+                post([this, id = invitation.peer, contact, accepted] {
+                    relayInvitationTarget.clear();
+                    if (exiting) return;
+                    if (accepted && !removedDevices.contains(id)) remember_relay_peer(window, id, contact);
+                    invite_discovered_peer();
+                });
+            });
+        } catch (const lan::Error&) {} catch (const std::exception&) { relayInvitationTarget.clear(); }
+    }
+
+    bool relay_invitation_on_ui(std::function<bool(std::atomic_bool&)> action,
+                                std::stop_token stop, const lan::ConnectionAlive& connected = {}) {
+        struct Result {
+            std::promise<bool> promise;
+            std::atomic_bool cancelled{};
+        };
+        auto result = std::make_shared<Result>();
+        auto value = result->promise.get_future();
+        post([this, action = std::move(action), result] {
+            bool accepted{};
+            if (!exiting && !result->cancelled) {
+                try { accepted = action(result->cancelled); }
+                catch (const lan::Error&) {} catch (const std::exception&) {}
+            }
+            result->promise.set_value(accepted);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(75);
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline && (!connected || connected())) {
+            if (value.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready) return value.get();
+        }
+        result->cancelled = true;
+        return false;
+    }
+
+    bool compatible_relay_invitation(const lan::RelayInvitation& invitation) const {
+        if (removedDevices.contains(invitation.peer)) return false;
+        if (localRelayRunning && invitation.hosted) return false;
+        const auto configured = lan::tunnel::read_settings(data);
+        if (!configured) return invitation.hosted;
+        return _wcsicmp(configured->host.c_str(), invitation.server.c_str()) == 0 &&
+               configured->port == invitation.port;
+    }
+
+    bool approve_relay_invitation(const lan::RelayInvitation& invitation, std::stop_token stop,
+                                  const lan::ConnectionAlive& connected) {
+        return relay_invitation_on_ui([this, invitation](std::atomic_bool& cancelled) {
+            if (!compatible_relay_invitation(invitation)) return false;
+            if (!invitation.hosted && relayPeers.contains(invitation.peer)) return true;
+            if (relayInvitationsShown.size() >= 64) return false;
+            if (!relayInvitationsShown.insert(invitation.peer).second) return false;
+            const auto main = invitation.name + L"을(를) 외부망 기기로 등록할까요?";
+            const auto content = invitation.server + L":" + std::to_wstring(invitation.port) +
+                                 L"\n기기 키 " + lan::wide(invitation.peer.substr(0, 12));
+            TASKDIALOGCONFIG dialog{sizeof(dialog)};
+            dialog.hwndParent = IsWindowVisible(window) ? window : nullptr;
+            dialog.dwFlags = TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION;
+            dialog.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON;
+            dialog.pszWindowTitle = title;
+            dialog.pszMainInstruction = main.c_str();
+            dialog.pszContent = content.c_str();
+            dialog.nDefaultButton = IDNO;
+            dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(&cancelled);
+            dialog.pfCallback = [](HWND dialog, UINT message, WPARAM, LPARAM, LONG_PTR state) -> HRESULT {
+                if (message == TDN_TIMER && *reinterpret_cast<std::atomic_bool*>(state))
+                    SendMessageW(dialog, TDM_CLICK_BUTTON, IDNO, 0);
+                return S_OK;
+            };
+            int response{};
+            return SUCCEEDED(TaskDialogIndirect(&dialog, &response, nullptr, nullptr)) && response == IDYES && !cancelled;
+        }, stop, connected);
+    }
+
+    bool apply_relay_invitation(const lan::RelayInvitation& invitation, std::string_view credential, std::stop_token stop) {
+        return relay_invitation_on_ui([this, invitation, secret = std::string(credential)](std::atomic_bool&) {
+            if (!compatible_relay_invitation(invitation)) return false;
+            if (invitation.hosted) {
+                lan::tunnel::Settings route{invitation.server, invitation.port};
+                if (!fw3::relay::decode_key(secret, route.key)) return false;
+                if (lan::tunnel::read_settings(data) != route) lan::tunnel::save_settings(data, route);
+            }
+            remember_relay_peer(window, invitation.peer, {invitation.name, invitation.android});
+            return relayPeers.contains(invitation.peer);
+        }, stop);
     }
 
     bool relay_online(const lan::Peer& peer) const {
@@ -1740,6 +2092,7 @@ struct App {
         const auto previous = row >= 0 ? peers[row].address : std::wstring{};
         sort_peers();
         populate_peers(previous);
+        if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
     }
 
     void refresh_relay_presence() {
@@ -1800,32 +2153,34 @@ struct App {
         return false;
     }
 
-    void register_relay_peer(HWND owner, const lan::Peer* selectedPeer = nullptr) {
+    bool register_relay_peer(HWND owner, const lan::Peer* selectedPeer = nullptr, bool exportOnly = false) {
         RelayPeerDialog dialog{ui::DialogAppearance(theme, 4503), data, pcName.empty() ? lan::default_pc_name() : pcName,
                                selectedPeer ? selectedPeer->name : std::wstring{},
-                               selectedPeer ? selectedPeer->deviceId : std::string{}, selectedPeer && selectedPeer->android};
+                               selectedPeer ? selectedPeer->deviceId : std::string{}, selectedPeer && selectedPeer->android,
+                               {}, exportOnly};
         if (localRelayReady) dialog.exportSetup = [this](HWND owner, std::string_view id) {
             return export_local_relay_setup(owner, id);
         };
         if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(108), owner, relay_peer_proc,
-                            reinterpret_cast<LPARAM>(&dialog)) != IDOK) return;
+                            reinterpret_cast<LPARAM>(&dialog)) != IDOK) return false;
         try {
             if (dialog.id == lan::remote::device_id(data)) {
                 MessageBoxW(owner, L"이 PC의 기기 키는 외부망 기기로 등록할 수 없습니다.", title, MB_OK | MB_ICONERROR);
-                return;
+                return false;
             }
         } catch (const lan::Error& error) {
             MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR);
-            return;
+            return false;
         }
-        remember_relay_peer(owner, dialog.id, {dialog.name, dialog.android});
+        return remember_relay_peer(owner, dialog.id, {dialog.name, dialog.android});
     }
 
-    void remember_relay_peer(HWND owner, const std::string& id, const RelayContact& contact) {
+    bool remember_relay_peer(HWND owner, const std::string& id, const RelayContact& contact) {
         auto draft = relayPeers;
         draft.insert_or_assign(id, contact);
-        if (!save_relay_contacts(draft, owner)) return;
+        if (!save_relay_contacts(draft, owner)) return false;
         relayPeers.swap(draft);
+        removedDevices.erase(id);
         auto existing = std::ranges::find(peers, id, &lan::Peer::deviceId);
         std::wstring address;
         if (existing == peers.end()) {
@@ -1840,31 +2195,97 @@ struct App {
         populate_peers(address);
         update_commands();
         refresh_relay_presence();
+        return true;
     }
 
-    void forget_relay_peer(const lan::Peer& peer) {
+    bool forget_relay_peer(const lan::Peer& peer, HWND owner) {
+        if (relay_peer_key(peer.deviceId)) {
+            try {
+                std::lock_guard guard(localRelayMembersMutex);
+                auto keys = local_relay_members();
+                if (keys.erase(peer.deviceId)) save_local_relay_members(keys);
+            } catch (const lan::Error& error) {
+                MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR);
+                return false;
+            }
+        }
         auto draft = relayPeers;
-        if (!draft.erase(peer.deviceId) || !save_relay_contacts(draft, window)) return;
+        if (!draft.erase(peer.deviceId)) return true;
+        if (!save_relay_contacts(draft, owner)) return false;
         relayPeers.swap(draft);
-        if (!peer.online) std::erase_if(peers, [&](const auto& item) { return item.deviceId == peer.deviceId; });
+        bool keepPeer = peer.online;
+#ifdef FW3_REMOTE_CONTROL
+        keepPeer |= remoteAllowed.contains(peer.deviceId);
+#endif
+        if (!keepPeer) std::erase_if(peers, [&](const auto& item) { return item.deviceId == peer.deviceId; });
         populate_peers(peer.online ? peer.address : std::wstring{});
         update_commands();
         refresh_relay_presence();
+        return true;
+    }
+
+    void erase_device(const lan::Peer& peer) {
+        if (relayInvitationTarget == peer.deviceId) relayInviter.request_stop();
+        if (!forget_relay_peer(peer, window)) return;
+        const auto choice = peer_choice(peer);
+        removedDevices.insert(choice);
+        favorites.erase(choice);
+        {
+            std::lock_guard lock(automaticMutex);
+            automaticPeers.erase(peer.deviceId);
+        }
+        relayInvitationsSent.erase(peer.deviceId);
+        relayInvitationsShown.erase(peer.deviceId);
+        save_peer_choices();
+#ifdef FW3_REMOTE_CONTROL
+        const bool wasAllowed = remoteAllowed.erase(peer.deviceId) != 0;
+        const bool wasTrusted = remoteTrusted.erase(peer.deviceId) != 0;
+        if (wasAllowed || wasTrusted) save_remote_peers();
+        if (remoteViewerDevice == peer.deviceId) {
+            remoteViewer.reset();
+            remoteViewerDevice.clear();
+        }
+        if (wasAllowed) start_remote_host();
+#endif
+        std::erase_if(peers, [&](const auto& entry) { return peer_choice(entry) == choice; });
+        std::erase_if(peersSeenDuringScan, [&](const auto& entry) { return peer_choice(entry) == choice; });
+        populate_peers({});
+        update_commands();
+    }
+
+    void delete_device(const lan::Peer& peer) {
+        const auto prompt = peer.name + L"을(를) 삭제할까요?\n\n"
+            L"이 기기의 등록, 즐겨찾기와 승인이 해제됩니다. 온라인 기기는 다음 검색에 다시 나타날 수 있습니다.";
+        if (MessageBoxW(window, prompt.c_str(), title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
+#ifdef FW3_REMOTE_CONTROL
+        if (remote::valid_device_id(peer.deviceId) && remote::managed_host_peer_approved(peer.deviceId)) {
+            toggle_remote_admin(peer, true, true);
+            return;
+        }
+#endif
+        erase_device(peer);
+    }
+
+    void show_remote_settings(HWND owner, const lan::Peer& peer) {
+        if (remoteSettingsDialog || !IsWindowEnabled(owner)) return;
+        RemoteSettingsDialog dialog{*this, ui::DialogAppearance(theme), peer};
+        DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(109), owner,
+                        remote_settings_proc, reinterpret_cast<LPARAM>(&dialog));
+    }
+
+    void show_connection_tools(HWND owner) {
+        if (connectionToolsDialog || !IsWindowEnabled(owner)) return;
+        ConnectionToolsDialog dialog{*this, ui::DialogAppearance(theme)};
+        DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(112), owner,
+                        connection_tools_proc, reinterpret_cast<LPARAM>(&dialog));
     }
 
     void show_settings() {
         if (!IsWindowEnabled(window)) return;
-        PreferencesDialog dialog{ui::DialogAppearance(theme, 3004), data, pcName, icons, rateEnabled, rateLimit, {},
-            [this](HWND owner) { setup_android_tools(owner); }, &settingsDialog,
-            lan::managed_android_tools_available(), androidToolsProcess != nullptr};
-#ifdef FW3_REMOTE_CONTROL
-        dialog.setupRemoteDisplay = [this](HWND promptOwner) { setup_remote_display(promptOwner); };
-        dialog.remoteDisplayInstalling = remoteSetupRunning;
-        dialog.remoteDisplayReady = !remoteSetupRunning && remote_display_installed();
-#endif
-        dialog.setupRelay = [this](HWND owner) { show_relay_server(owner); };
-        dialog.registerRelayPeer = [this](HWND owner) { register_relay_peer(owner); };
-        dialog.placementFolder = data / L"Options";
+        const bool relayEnabled = local_relay_enabled();
+        PreferencesDialog dialog{ui::DialogAppearance(theme, 3004), data, pcName, icons, rateEnabled, rateLimit,
+            relayEnabled, [this](HWND owner) { show_relay_server(owner); },
+            [this](HWND owner) { show_connection_tools(owner); }, &settingsDialog, data / L"Options"};
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), window, settings_proc,
                                            reinterpret_cast<LPARAM>(&dialog));
         settingsDialog = nullptr;
@@ -1883,6 +2304,15 @@ struct App {
         }
         if (icons != dialog.icons) set_peer_view(dialog.icons);
         else if (themeChanged) apply_theme(GetDpiForWindow(window));
+        if (dialog.relayEnabled != relayEnabled) {
+            try {
+                set_local_relay_enabled(dialog.relayEnabled);
+            } catch (const lan::Error& error) {
+                MessageBoxW(window, error.message.c_str(), title, MB_OK | MB_ICONERROR);
+            } catch (const std::exception& error) {
+                MessageBoxW(window, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR);
+            }
+        }
     }
     void set_pc_icon() {
         // Measure ten full-width letters in the tile's font at the current DPI.
@@ -2036,47 +2466,37 @@ struct App {
         AppendMenuW(menu, MF_STRING, peerFavorite, favorites.contains(choice) ? L"즐겨찾기 해제" : L"즐겨찾기에 고정");
         if (!peer.deviceId.empty())
             AppendMenuW(menu, MF_STRING | (approved_device(peer.deviceId) ? MF_CHECKED : 0),
-                        peerAutomatic, L"자동 승인");
-        if (relay_peer_key(peer.deviceId)) {
-            AppendMenuW(menu, MF_STRING, peerRegister, relayPeers.contains(peer.deviceId) ?
-                L"외부망 기기 편집" : L"외부망 기기로 등록");
-            if (relayPeers.contains(peer.deviceId))
-                AppendMenuW(menu, MF_STRING, peerForget, L"외부망 등록 해제");
-        }
+                        peerAutomatic, L"파일 수신 자동 승인");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 #ifdef FW3_REMOTE_CONTROL
         if (remote::valid_device_id(peer.deviceId)) {
             const bool connectable = peer.online || has_relay();
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             if (peer.android) {
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectAndroid, L"안드로이드 원격 화면");
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, androidUsb, L"안드로이드 USB 연결");
-                AppendMenuW(menu, MF_STRING, androidUsbVirtual, L"USB · PC 해상도 가상 화면");
-                AppendMenuW(menu, MF_STRING, androidWifiVirtual, L"무선 ADB · PC 해상도 가상 화면");
-                AppendMenuW(menu, MF_STRING, androidWifiPair, L"무선 ADB 페어링…");
             } else {
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectCurrent, L"원격 제어 · 현재 화면");
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectExtended, L"원격 제어 · 확장 화면");
             }
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING | (remoteAllowed.contains(peer.deviceId) ? MF_CHECKED : 0),
-                        remoteAllow, L"이 PC의 원격 제어 허용");
-            if (remoteAllowed.contains(peer.deviceId))
-                AppendMenuW(menu, MF_STRING | (remoteActive.load() ? MF_GRAYED : 0), remoteAdmin,
-                    remote::managed_host_peer_approved(peer.deviceId) ? L"관리자 창 제어 승인 해제" : L"관리자 창 제어 승인");
         }
 #endif
+        if (relay_peer_key(peer.deviceId)) AppendMenuW(menu, MF_STRING, remoteSettings, L"기기 설정…");
+        if (peer.android) {
+            if (const auto adb = CreatePopupMenu()) {
+                AppendMenuW(adb, MF_STRING, androidUsb, L"USB 화면 보기");
+                AppendMenuW(adb, MF_STRING, androidUsbVirtual, L"USB · PC 해상도 가상 화면");
+                AppendMenuW(adb, MF_STRING, androidWifiVirtual, L"무선 ADB · PC 해상도 가상 화면");
+                if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(adb), L"USB · 무선 ADB"))
+                    DestroyMenu(adb);
+            }
+        }
+        AppendMenuW(menu, MF_STRING, peerDelete, L"기기 삭제…");
         const auto command = ui::track_popup_menu(context, menu, TPM_RETURNCMD, point.x, point.y, window,
-            {{peerAutomatic, ui::ToolIcon::apply}, {peerRegister, ui::ToolIcon::network},
+            {{peerAutomatic, ui::ToolIcon::apply}, {remoteSettings, ui::ToolIcon::settings},
              {remoteConnectAndroid, ui::ToolIcon::fullscreen}, {remoteConnectCurrent, ui::ToolIcon::preview},
-             {remoteConnectExtended, ui::ToolIcon::dockPanel}, {androidUsb, ui::ToolIcon::fullscreen},
-             {androidUsbVirtual, ui::ToolIcon::dockPanel}, {androidWifiVirtual, ui::ToolIcon::network},
-             {androidWifiPair, ui::ToolIcon::network},
-             {remoteAllow, ui::ToolIcon::shield}, {remoteAdmin, ui::ToolIcon::terminal}});
+             {remoteConnectExtended, ui::ToolIcon::dockPanel}, {peerDelete, ui::ToolIcon::close}});
         DestroyMenu(menu);
-        if (command == peerRegister) { register_relay_peer(window, &peer); return; }
-        if (command == peerForget) { forget_relay_peer(peer); return; }
-        if (command == androidWifiPair) { show_android_pairing(); return; }
+        if (command == remoteSettings) { show_remote_settings(window, peer); return; }
+        if (command == peerDelete) { delete_device(peer); return; }
         if (command == androidUsb || command == androidUsbVirtual || command == androidWifiVirtual) {
             connect_android_display(command);
             return;
@@ -2089,8 +2509,6 @@ struct App {
             connect_remote(peer, view);
             return;
         }
-        if (command == remoteAllow) { toggle_remote_allow(peer); return; }
-        if (command == remoteAdmin && !remoteActive.load()) { toggle_remote_admin(peer); return; }
 #endif
         if (command == peerFavorite) {
             if (!favorites.erase(choice)) favorites.insert(choice);
@@ -2108,7 +2526,9 @@ struct App {
         hit.pt = {screen.x, screen.y};
         ScreenToClient(peerList, &hit.pt);
         const auto row = ListView_HitTest(peerList, &hit);
-        if (row < 0 || static_cast<size_t>(row) >= peers.size() || !peers[row].online) return -1;
+        if (row < 0 || static_cast<size_t>(row) >= peers.size()) return -1;
+        const auto& peer = peers[row];
+        if (!peer.online && !relay_online(peer)) return -1;
         if (!icons) return (hit.flags & LVHT_ONITEM) ? row : -1;
         RECT frame{};
         return peer_frame(row, frame) && PtInRect(&frame, hit.pt) ? row : -1;
@@ -2220,6 +2640,7 @@ struct App {
         return index >= 0 && static_cast<size_t>(index) < peers.size() ? peers[index].address : std::wstring{};
     }
     bool merge_peer(const lan::Peer& event, std::wstring& selectedAddress) {
+        if (removedDevices.contains(peer_choice(event))) return false;
         const auto matches = [&](const auto& peer) { return same_peer(event, peer); };
         const auto existing = std::ranges::find_if(peers, matches);
         const auto saved = relayPeers.find(event.deviceId);
@@ -2254,7 +2675,9 @@ struct App {
         if (merge_peer(event, selection)) {
             sort_peers();
             populate_peers(selection);
+            if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
         }
+        if (event.online) invite_discovered_peer();
     }
     void set_peer_heading(const wchar_t* label) const {
         SetWindowTextW(peerLabel, label);
@@ -2291,9 +2714,11 @@ struct App {
         }
         peersSeenDuringScan.clear();
         update_commands();
+        invite_discovered_peer();
     }
     void refresh_peers() {
         if (scanningPeers || exiting) return;
+        removedDevices.clear();
         scanningPeers = true;
         peersSeenDuringScan.clear();
         set_peer_heading(L"기기 · LAN 확인 중");
@@ -2602,11 +3027,23 @@ struct App {
         }
     }
     void start_network() {
-        if (std::ifstream(data / L"managed-relay-enabled").get() == '1') {
-            try { toggle_local_relay(nullptr, {}); }
+        if (local_relay_enabled()) {
+            try { set_local_relay_enabled(true); }
             catch (const lan::Error& error) { set_status(inbound, error.message.c_str(), ui::Status::error); }
+            catch (const std::exception& error) { set_status(inbound, lan::wide(error.what()).c_str(), ui::Status::error); }
         }
         refresh_relay_presence();
+        relayInviteListener = std::jthread([this](std::stop_token stop) {
+            try {
+                lan::listen_relay_invitations(data, stop,
+                    [this](const auto& invitation, auto token, const auto& connected) {
+                        return approve_relay_invitation(invitation, token, connected);
+                    },
+                    [this](const auto& invitation, auto credential, auto token) {
+                        return apply_relay_invitation(invitation, credential, token);
+                    });
+            } catch (const lan::Error&) {} catch (const std::exception&) {}
+        });
 #ifdef FW3_REMOTE_CONTROL
         remote::restore_remote_display(data);
         remote::restore_audio_outputs(data);
@@ -2746,9 +3183,140 @@ struct App {
         receiver.request_stop();
         peerSearch.request_stop();
         relayPresence.request_stop();
+        relayInviteListener.request_stop();
+        relayInviter.request_stop();
     }
 
 };
+
+INT_PTR CALLBACK remote_settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    constexpr int name = 4600, status = 4601, allow = 4605, admin = 4606, key = 4607, forget = 4609;
+    auto* input = reinterpret_cast<RemoteSettingsDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        input = reinterpret_cast<RemoteSettingsDialog*>(lp);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(input));
+        input->app.remoteSettingsDialog = dialog;
+        input->appearance.apply(dialog, GetDpiForWindow(dialog));
+        input->appearance.core.set_font(GetDlgItem(dialog, name), ui::Type::strong);
+        ui::style_dialog_label(GetDlgItem(dialog, 4614), input->appearance.core, ui::ToolIcon::shield);
+        for (const auto& [id, icon] : {std::pair{key, ui::ToolIcon::clipboard}, {relayPeerButton, ui::ToolIcon::network},
+                                      {forget, ui::ToolIcon::remove}})
+            (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
+        (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::primary);
+        for (int id : {allow, admin})
+            (void)ui::style_tool_button(GetDlgItem(dialog, id), input->appearance.core, ui::ToolIcon::none, ui::ToolLabel::toggle);
+    }
+    if (!input) return FALSE;
+    auto& app = input->app;
+    if (message == WM_DESTROY) {
+        app.remoteSettingsDialog = nullptr;
+        return FALSE;
+    }
+    if (message == WM_DRAWITEM)
+        return ui::draw_button(input->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+    if (message != WM_INITDIALOG && message != remoteSettingsChanged && message != WM_COMMAND) return FALSE;
+
+    if (message == WM_INITDIALOG || message == remoteSettingsChanged) {
+        const auto found = std::ranges::find(app.peers, input->device.deviceId, &lan::Peer::deviceId);
+        if (found != app.peers.end()) input->device = *found;
+        else input->device.online = false;
+        const auto& peer = input->device;
+        const bool registered = app.relayPeers.contains(peer.deviceId);
+        SetDlgItemTextW(dialog, name, peer.name.c_str());
+        SetDlgItemTextW(dialog, status, peer.online ? (registered ? L"내부망 온라인 · 외부망 등록됨" : L"내부망 온라인")
+            : registered ? (app.relay_online(peer) ? L"외부망 온라인" : L"외부망 등록됨 · 오프라인") : L"오프라인");
+        SetDlgItemTextW(dialog, relayPeerButton, registered ? L"외부망 기기 편집…" : L"외부망 기기 등록…");
+        EnableWindow(GetDlgItem(dialog, forget), registered);
+#ifdef FW3_REMOTE_CONTROL
+        const bool allowed = app.remoteAllowed.contains(peer.deviceId);
+        const bool elevated = allowed && remote::managed_host_peer_approved(peer.deviceId);
+        const bool pending = app.remotePermissionWorker.joinable() &&
+                             !app.remotePermissionWorker.get_stop_token().stop_requested();
+        EnableWindow(GetDlgItem(dialog, allow), !pending);
+        EnableWindow(GetDlgItem(dialog, admin), allowed && !pending);
+        SendDlgItemMessageW(dialog, allow, BM_SETCHECK, allowed ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendDlgItemMessageW(dialog, admin, BM_SETCHECK, elevated ? BST_CHECKED : BST_UNCHECKED, 0);
+        SetDlgItemTextW(dialog, allow, allowed ? L"원격 제어 승인됨" : L"원격 제어 허용");
+        SetDlgItemTextW(dialog, admin, elevated ? L"관리자 창 제어 승인됨" : L"관리자 창 제어 승인");
+#else
+        for (int id : {allow, admin, key}) EnableWindow(GetDlgItem(dialog, id), FALSE);
+#endif
+        return TRUE;
+    }
+    const auto command = LOWORD(wp);
+    if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (const auto button = GetDlgItem(dialog, command); !button || !IsWindowEnabled(button)) return FALSE;
+    const auto target = input->device;
+    switch (command) {
+#ifdef FW3_REMOTE_CONTROL
+    case allow: app.toggle_remote_allow(target); break;
+    case admin: app.toggle_remote_admin(target); break;
+    case key: app.show_remote_identity(dialog); return TRUE;
+#endif
+    case relayPeerButton: app.register_relay_peer(dialog, &target); break;
+    case forget:
+        if (MessageBoxW(dialog, L"이 기기의 외부망 등록을 해제할까요?", title,
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES)
+            app.forget_relay_peer(target, dialog);
+        break;
+    default: return FALSE;
+    }
+    PostMessageW(dialog, remoteSettingsChanged, 0, 0);
+    return TRUE;
+}
+
+INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    constexpr int key = 4607, card = 4612;
+    auto* state = reinterpret_cast<ConnectionToolsDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<ConnectionToolsDialog*>(lp);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        auto& [app, appearance] = *state;
+        app.connectionToolsDialog = dialog;
+        appearance.apply(dialog, GetDpiForWindow(dialog));
+        for (const auto& [id, icon] : {std::pair{remoteDisplayButton, ui::ToolIcon::preview},
+                                      {androidToolsButton, ui::ToolIcon::terminal}, {wirelessAdbButton, ui::ToolIcon::settings},
+                                      {key, ui::ToolIcon::clipboard}, {card, ui::ToolIcon::saveAs}})
+            (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
+        (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::primary);
+#ifdef FW3_REMOTE_CONTROL
+        update_remote_display_button(dialog, App::remote_display_installed(), app.remoteSetupRunning);
+#else
+        for (int id : {remoteDisplayButton, key}) EnableWindow(GetDlgItem(dialog, id), FALSE);
+#endif
+        const bool androidReady = lan::android_tools_available();
+        if (androidReady || app.androidToolsProcess) {
+            SetDlgItemTextW(dialog, androidToolsButton, androidReady ? L"ADB 도구 설치됨" : L"ADB 도구 설치 중…");
+            EnableWindow(GetDlgItem(dialog, androidToolsButton), FALSE);
+        }
+        EnableWindow(GetDlgItem(dialog, wirelessAdbButton), lan::android_pairing_available());
+        return TRUE;
+    }
+    if (!state) return FALSE;
+    auto& [app, appearance] = *state;
+    if (message == WM_DESTROY) { app.connectionToolsDialog = nullptr; return FALSE; }
+    if (message == WM_DRAWITEM) return ui::draw_button(appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+    if (message != WM_COMMAND) return FALSE;
+    const auto command = LOWORD(wp);
+    if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (const auto button = GetDlgItem(dialog, command); !button || !IsWindowEnabled(button)) return FALSE;
+    switch (command) {
+#ifdef FW3_REMOTE_CONTROL
+    case key: app.show_remote_identity(dialog); return TRUE;
+    case remoteDisplayButton: app.setup_remote_display(dialog); return TRUE;
+#endif
+    case androidToolsButton: app.setup_android_tools(dialog); return TRUE;
+    case wirelessAdbButton: app.show_android_pairing(dialog, false); return TRUE;
+    case card:
+        try {
+            save_device_card(dialog, app.data, app.pcName.empty() ? lan::default_pc_name() : app.pcName);
+        } catch (const lan::Error& error) {
+            MessageBoxW(dialog, error.message.c_str(), title, MB_OK | MB_ICONERROR);
+        }
+        return TRUE;
+    default: return FALSE;
+    }
+}
 
 LRESULT CALLBACK peer_list_proc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
     auto& app = *reinterpret_cast<App*>(ref);
@@ -3055,10 +3623,14 @@ HRESULT PeerDropTarget::Drop(IDataObject* data, DWORD, POINTL point, DWORD* effe
         }
         // Shell data retrieval can run a nested message loop while discovery updates the tiles.
         const int current = app_ ? app_->drop_peer(point) : -1;
-        if (current >= 0 && !paths.empty() && app_->peers[current].address == peer.address &&
-            app_->peers[current].session == peer.session) {
-            app_->start_send(std::move(peer), std::move(paths));
-            *effect = DROPEFFECT_COPY;
+        if (current >= 0 && !paths.empty()) {
+            const auto& target = app_->peers[current];
+            const bool samePeer = !peer.deviceId.empty() ? target.deviceId == peer.deviceId :
+                target.deviceId.empty() && target.address == peer.address && target.session == peer.session;
+            if (samePeer) {
+                app_->start_send(target, std::move(paths));
+                *effect = DROPEFFECT_COPY;
+            }
         }
     } catch (const std::exception&) {
         return E_FAIL;
@@ -3172,13 +3744,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case resumeReceive: app->command(app->inbound, lan::Action::resume); return 0;
         case stopReceive: app->command(app->inbound, lan::Action::stop); return 0;
         case settings: app->show_settings(); return 0;
+        case relaySettings: app->show_relay_server(window); return 0;
+        case connectionTools: app->show_connection_tools(window); return 0;
         case trayOpen: app->restore(); return 0;
         case androidUsb: case androidUsbVirtual: case androidWifiVirtual:
             app->connect_android_display(LOWORD(wp)); return 0;
         case androidWifiPair: app->show_android_pairing(); return 0;
 #ifdef FW3_REMOTE_CONTROL
         case remoteStop: app->disconnect_remote(); return 0;
-        case remoteIdentity: app->show_remote_identity(); return 0;
 #endif
         case trayExit: app->request_exit(); return 0;
         case acceptFile:
