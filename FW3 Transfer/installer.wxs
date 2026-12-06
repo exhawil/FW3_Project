@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.32" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.39" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -11,6 +11,14 @@
         <Component Id="AndroidToolsScript" Guid="*" Bitness="always64">
           <File Source="$(var.AndroidToolsScript)" KeyPath="yes" />
         </Component>
+        <Component Id="RemoteService" Guid="*" Bitness="always64">
+          <File Source="$(var.Service)" KeyPath="yes" />
+          <ServiceInstall Id="FW3TransferServiceInstall" Name="FW3TransferService" DisplayName="FW3 Transfer Service"
+                          Type="ownProcess" Start="auto" ErrorControl="normal" />
+          <ServiceControl Id="FW3TransferServiceControl" Name="FW3TransferService" Start="install" Stop="both"
+                          Remove="uninstall" Wait="yes" />
+          <RemoveRegistryKey Root="HKLM" Key="SOFTWARE\FW3\Transfer\RemoteHost" Action="removeOnUninstall" />
+        </Component>
         <Component Id="Gui" Guid="*">
           <File Id="GuiExe" Source="$(var.GUI)" KeyPath="yes">
             <Shortcut Id="StartMenuApp" Name="FW3 Transfer" Directory="ProgramMenuFolder"
@@ -19,11 +27,15 @@
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiUdp" Name="FW3 Transfer (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiRelayTcp" Name="FW3 Transfer (hosted relay)" Port="47641"
+                                  Protocol="tcp" Scope="any" Profile="private" />
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="GuiRemoteTcp" Name="FW3 Transfer (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
             <?endif?>
           </File>
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="FW3Transfer" Type="string" Value='"[#GuiExe]" --tray' />
         </Component>
         <Component Id="Cli" Guid="*" Bitness="always64">
           <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes">
@@ -59,6 +71,7 @@
       <ComponentRef Id="Gui" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="AndroidToolsScript" />
+      <ComponentRef Id="RemoteService" />
       <?if $(var.Remote) = ON ?>
         <ComponentRef Id="RemoteDisplayDriver" />
       <?endif?>

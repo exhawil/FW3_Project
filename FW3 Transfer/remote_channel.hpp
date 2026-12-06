@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+namespace fw3::transfer { enum class ConnectionPath; }
+
 namespace fw3::transfer::remote {
 
 inline constexpr unsigned short port = 47640;
@@ -74,6 +76,7 @@ public:
     void send_measured_frame(std::span<const char> payload, const FrameMeasurements& measurements);
     [[nodiscard]] Mode receive_ready(Mode requested);
     void stop() noexcept;
+    [[nodiscard]] ConnectionPath connection_path() const noexcept;
     [[nodiscard]] bool can_switch_codec() const noexcept;
     [[nodiscard]] bool can_receive_cursor() const noexcept;
     [[nodiscard]] bool can_stream_audio() const noexcept;

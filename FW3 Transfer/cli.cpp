@@ -1,3 +1,5 @@
+#include "relay_client.hpp"
+#include "Relay/relay_server.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include "transfer.hpp"
@@ -5,13 +7,13 @@
 #include "android_usb.hpp"
 #include "android_toolbar.hpp"
 #include "Fw3DocumentUi.hpp"
+#include "remote_channel.hpp"
 #ifdef FW3_REMOTE_CONTROL
 #include "remote_audio.hpp"
 #include "remote_capture.hpp"
 #include "remote_decoder.hpp"
 #include "remote_display.hpp"
 #include "remote_driver.hpp"
-#include "remote_channel.hpp"
 #include "remote_presenter.hpp"
 #include "remote_session.hpp"
 #include <d3d11.h>
@@ -55,7 +57,7 @@ void print(DWORD channel, std::wstring_view value) {
 void help(DWORD channel) {
     print(channel, L"FW3 Transfer\n"
                    L"  fw3lan peers                         Discover nearby PC names and IPv4 addresses\n"
-                   L"  fw3lan send [--progress] [--retry] [--limit-kib <rate>] <IPv4> <path> [path ...]\n"
+                   L"  fw3lan send [--device <key>] [--progress] [--retry] [--limit-kib <rate>] <IPv4|relay> <path> [path ...]\n"
                    L"  fw3lan receive [folder] [--once] [--progress] [--items <1,3,...>]\n"
                    L"  fw3lan name [display name | --reset]\n"
                    L"  fw3lan history                       List recent transfers\n"
@@ -63,12 +65,15 @@ void help(DWORD channel) {
                    L"  fw3lan android-wifi [--dpi N]        Open a virtual screen over paired wireless ADB\n"
                    L"  fw3lan android-pair <IP:port> [connection-IP:port]   Read the pairing code from stdin and connect\n"
                    L"  fw3lan android-connect <IP:port>     Connect an already paired wireless ADB device\n"
-#ifdef FW3_REMOTE_CONTROL
+                   L"  fw3lan relay-configure <host> <port> <key-file>\n"
+                   L"  fw3lan relay-serve <bind-address> <port> <members-file>\n"
+                   L"  fw3lan relay-clear                    Remove saved relay settings\n"
                    L"  fw3lan remote-id                     Show this PC's pairing fingerprint\n"
+#ifdef FW3_REMOTE_CONTROL
                    L"  fw3lan remote-host <viewer-key>      Accept control only from the specified device\n"
-                   L"  fw3lan remote-connect <IPv4> <key> [--extend] [--h264]   Open a remote screen\n"
+                   L"  fw3lan remote-connect <IPv4|relay> <key> [--extend] [--h264]   Open a remote screen\n"
                    L"  fw3lan remote-media <IPv4> <key> <previous|play-pause|next|stop|volume-down|mute|volume-up>\n"
-                   L"  fw3lan remote-probe <IPv4> <key> [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
+                   L"  fw3lan remote-probe <IPv4|relay> <key> [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
                    L"  fw3lan remote-display status         Check the virtual display driver\n"
                    L"  fw3lan remote-display layout         List active monitors without changing them\n"
                    L"  fw3lan remote-display install        Set up the packaged driver (administrator)\n"
@@ -499,11 +504,43 @@ int wmain(int argc, wchar_t* argv[]) {
                 throw transfer::Error{L"USB 화면 창의 종료 상태를 확인할 수 없습니다."};
             return static_cast<int>(status);
         }
-#ifdef FW3_REMOTE_CONTROL
+        if (command == L"relay-clear" && argc == 2) {
+            transfer::tunnel::clear_settings(transfer::data_folder());
+            return 0;
+        }
+        if (command == L"relay-serve" && argc == 5) {
+            const auto address = transfer::utf8(argv[2]);
+            const auto port = transfer::utf8(argv[3]);
+            if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != port.npos ||
+                std::stoul(port) == 0 || std::stoul(port) > 65535)
+                throw transfer::Error{L"중계 서버 포트가 올바르지 않습니다."};
+            fw3::relay::serve(address.c_str(), port.c_str(), transfer::fs::path(argv[4]), stop, [&] {
+                print(STD_OUTPUT_HANDLE, std::wstring(L"listening\t") + argv[2] + L'\t' + argv[3] + L'\n');
+            });
+            return 0;
+        }
+        if (command == L"relay-configure" && argc == 5) {
+            const std::wstring_view portText = argv[3];
+            if (portText.empty() || portText.size() > 5 ||
+                portText.find_first_not_of(L"0123456789") != portText.npos)
+                throw transfer::Error{L"중계 서버 포트가 올바르지 않습니다."};
+            transfer::tunnel::Settings settings{argv[2], static_cast<unsigned>(std::wcstoul(argv[3], nullptr, 10))};
+            std::ifstream input(transfer::fs::path(argv[4]), std::ios::binary);
+            std::string encoded;
+            input.width(65);
+            std::string trailing;
+            const bool valid = (input >> encoded) && fw3::relay::decode_key(encoded, settings.key) && !(input >> trailing);
+            SecureZeroMemory(encoded.data(), encoded.size());
+            SecureZeroMemory(trailing.data(), trailing.size());
+            if (!valid) throw transfer::Error{L"중계 서버 인증 키 파일이 올바르지 않습니다."};
+            transfer::tunnel::save_settings(transfer::data_folder(), settings);
+            return 0;
+        }
         if (command == L"remote-id" && argc == 2) {
             print(STD_OUTPUT_HANDLE, transfer::wide(transfer::remote::device_id(transfer::data_folder())) + L"\n");
             return 0;
         }
+#ifdef FW3_REMOTE_CONTROL
         if (command == L"remote-host" && argc == 3) {
             return remote_host(transfer::utf8(argv[2]), stop);
         }
@@ -560,9 +597,10 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         if (command == L"remote-connect" && argc >= 4 && argc <= 6) {
             const std::wstring_view address = argv[2];
-            if (address.empty() || address.size() > 15 || address.find_first_not_of(L"0123456789.") != address.npos ||
+            if ((address != L"relay" && (address.empty() || address.size() > 15 ||
+                address.find_first_not_of(L"0123456789.") != address.npos)) ||
                 !transfer::remote::valid_device_id(transfer::utf8(argv[3])))
-                throw transfer::Error{L"유효한 IPv4 주소와 원격 접속 키가 필요합니다."};
+                throw transfer::Error{L"IPv4 주소 또는 relay와 원격 접속 키가 필요합니다."};
             std::wstring module(32768, L'\0');
             const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
             if (!length || length >= module.size()) throw transfer::Error{L"FW3 Transfer 설치 경로를 찾을 수 없습니다."};
@@ -647,7 +685,13 @@ int wmain(int argc, wchar_t* argv[]) {
             int address = 2;
             while (address < argc && std::wstring_view(argv[address]).starts_with(L"--")) {
                 const std::wstring_view flag = argv[address++];
-                if (flag == L"--progress" && !report) {
+                if (flag == L"--device" && options.expectedDevice.empty() && address < argc) {
+                    options.expectedDevice = transfer::utf8(argv[address++]);
+                    if (!transfer::remote::valid_device_id(options.expectedDevice)) {
+                        print(STD_ERROR_HANDLE, L"--device requires a FW3 device key.\n");
+                        return 2;
+                    }
+                } else if (flag == L"--progress" && !report) {
                     report = true;
                 } else if (flag == L"--retry" && !options.reconnectAttempts) {
                     options.reconnectAttempts = 3;

@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.21)
+project(FW3TransferRelay LANGUAGES CXX)
+
+add_executable(fw3relay relay.cpp relay_wire.cpp)
+target_compile_features(fw3relay PRIVATE cxx_std_20)
+set_target_properties(fw3relay PROPERTIES CXX_EXTENSIONS OFF)
+find_package(Threads REQUIRED)
+target_link_libraries(fw3relay PRIVATE Threads::Threads)
+
+if(WIN32)
+    target_compile_definitions(fw3relay PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(fw3relay PRIVATE ws2_32 bcrypt)
+else()
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(fw3relay PRIVATE OpenSSL::Crypto)
+endif()
+
+if(MSVC)
+    target_compile_options(fw3relay PRIVATE /utf-8 /W4 /permissive-)
+    set_property(TARGET fw3relay PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+else()
+    target_compile_options(fw3relay PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+install(TARGETS fw3relay RUNTIME DESTINATION bin)

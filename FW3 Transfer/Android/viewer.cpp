@@ -116,6 +116,13 @@ public:
         return rendered;
     }
 
+    unsigned poll() {
+        if (!started_) return 0;
+        const auto rendered = drain(0);
+        shown_ = shown_ || rendered != 0;
+        return rendered;
+    }
+
 private:
     [[noreturn]] static void fail() { throw std::runtime_error("H.264 영상을 디코딩하지 못했습니다."); }
     bool start(Bytes unit) {
@@ -215,9 +222,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         unsigned rendered = 0;
         unsigned frameNumber = 0, loggedKeyframes = 0;
         for (;;) {
-            if (receive(link, payload) != frame) continue;
-            ++frameNumber;
-            if (loggedKeyframes < 4) {
+            const auto message = receive(link, payload);
+            if (message != frame && message != keepAlive) continue;
+            if (message == frame) ++frameNumber;
+            if (message == frame && loggedKeyframes < 4) {
                 const Bytes image(payload);
                 for (auto pos = start_code(image, 0); pos < image.size();) {
                     const auto nal = pos + (image[pos + 2] == 1 ? 3 : 4);
@@ -232,7 +240,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
                     pos = start_code(image, nal + 1);
                 }
             }
-            const auto count = decoder.submit(payload);
+            const auto count = message == frame ? decoder.submit(payload) : decoder.poll();
             if (!rendered && count) {
                 env->CallVoidMethod(activity, first);
                 checked(env);

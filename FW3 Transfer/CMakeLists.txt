@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.32 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.39 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,12 +11,16 @@ add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Document
     "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Toast.cpp")
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32 comdlg32)
-add_library(transfer STATIC transfer.cpp transfer_records.cpp remote_tls.cpp android_usb.cpp)
+add_library(transfer STATIC transfer.cpp transfer_records.cpp remote_tls.cpp android_usb.cpp
+    relay_client.cpp Relay/relay_wire.cpp Relay/relay.cpp)
+set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_RELAY_EMBEDDED)
 target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32)
 add_executable(FW3Transfer WIN32 window.cpp android_toolbar.cpp transfer.rc)
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
 add_executable(fw3lan cli.cpp android_toolbar.cpp transfer.rc)
 target_link_libraries(fw3lan PRIVATE transfer fw3_ui)
+add_executable(FW3TransferService remote_service.cpp)
+target_link_libraries(FW3TransferService PRIVATE advapi32 ole32 userenv)
 
 set(FW3_NVENC_INCLUDE_DIR "" CACHE PATH "Directory containing nv-codec-headers 13.0 headers")
 set(FW3_VDD_DIR "" CACHE PATH "Directory containing the signed x64 Virtual Display Driver and its license")
@@ -54,10 +58,11 @@ if(FW3_WIX)
     add_custom_target(FW3TransferMsi
         COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>" "-DWIX=${FW3_WIX}"
             "-DGUI=$<TARGET_FILE:FW3Transfer>" "-DCLI=$<TARGET_FILE:fw3lan>"
+            "-DSERVICE=$<TARGET_FILE:FW3TransferService>"
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" "-DBUILD=${CMAKE_CURRENT_BINARY_DIR}"
             "-DREMOTE=${FW3_REMOTE_MSI}"
             "-DVDD=${FW3_VDD_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/package.cmake"
-        DEPENDS FW3Transfer fw3lan
+        DEPENDS FW3Transfer fw3lan FW3TransferService
         VERBATIM)
 endif()

@@ -62,12 +62,23 @@ private:
     friend struct ControlLink;
 };
 
+enum class ConnectionPath { lan, direct, relay };
+inline constexpr const wchar_t* connection_path_label(ConnectionPath path) {
+    switch (path) {
+    case ConnectionPath::direct: return L"직접 연결";
+    case ConnectionPath::relay: return L"중계";
+    case ConnectionPath::lan: return L"LAN";
+    }
+    return L"";
+}
+
 struct Offer {
     std::wstring address, name;
     std::uint64_t size;
     bool directory{};
     std::string deviceId;
     std::wstring sender;
+    ConnectionPath path{ConnectionPath::lan};
 };
 struct ProgressInfo {
     std::wstring file;
@@ -93,6 +104,8 @@ struct SendOptions {
     std::string expectedDevice;
     std::function<void(unsigned)> retrying;
     unsigned reconnectAttempts{};
+    bool relayFallback{};
+    std::function<void(ConnectionPath)> connected;
 };
 using BatchResult = std::function<void(size_t, const Result&)>;
 using BatchStarted = std::function<void(size_t)>;
@@ -124,6 +137,7 @@ std::string utf8(std::wstring_view value);
 std::wstring wide(std::string_view value);
 void write_durable_setting(const fs::path& path, std::string_view contents);
 inline constexpr size_t maximumPcName = 48;
+bool valid_pc_name(std::wstring_view name);
 std::wstring default_pc_name();
 std::wstring read_pc_name(const fs::path& folder);
 void save_pc_name(const fs::path& folder, std::wstring_view name);

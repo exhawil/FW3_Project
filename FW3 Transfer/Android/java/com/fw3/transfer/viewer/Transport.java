@@ -37,7 +37,11 @@ final class Transport {
     private volatile boolean cancelled;
     private InputStream input;
     private OutputStream output;
-    private byte[] binding;
+    private static final byte[] EMPTY = new byte[0];
+    private String connectionPath = "LAN";
+    String connectionPath() { return connectionPath; }
+    private void relayPath(boolean direct) { connectionPath = direct ? "직접 연결" : "중계"; }
+    private byte[] binding = EMPTY;
 
     Transport(KeyStore.PrivateKeyEntry identity) { this.identity = identity; }
 
@@ -73,7 +77,7 @@ final class Transport {
         return address;
     }
 
-    synchronized void replaceSocket(Socket socket) throws Exception {
+    synchronized void replaceSocket(Socket socket) throws java.io.IOException {
         if (cancelled) {
             socket.close();
             throw new java.io.IOException("연결을 닫았습니다.");
@@ -81,11 +85,64 @@ final class Transport {
         connection = socket;
     }
 
-    void open(InetAddress address, int port) throws Exception {
+    void open(InetAddress address, int port, RelayRoute fallback, String peer) throws Exception {
         Socket plain = new Socket();
         replaceSocket(plain);
-        plain.connect(new InetSocketAddress(address, port), 5000);
+        long started = android.os.SystemClock.elapsedRealtimeNanos();
+        try { plain.connect(new InetSocketAddress(address, port), fallback == null ? 5000 : 1200); }
+        catch (java.net.ConnectException | java.net.SocketTimeoutException | java.net.NoRouteToHostException failure) {
+            if (cancelled) throw failure;
+            DeviceService.lanConnectionFailed(peer, address, started);
+            if (fallback == null) throw failure;
+            plain.close();
+            openRelay(fallback, peer);
+            return;
+        }
         plain.setTcpNoDelay(true);
+        plain.setSoTimeout(8000);
+        openTls(plain, address.getHostAddress(), port);
+    }
+
+    void openRelay(RelayRoute route, String peer) throws Exception {
+        Socket plain = route.connectLobby(5000, this::replaceSocket);
+        Socket paired = route.pair(plain, hex(hash(publicKey())), peer);
+        relayPath(paired != plain);
+        replaceSocket(paired);
+        openTls(paired, route.host(), route.port());
+    }
+
+    void openFileRelay(RelayRoute route, String peer, Socket established, boolean incoming,
+                       boolean establishedDirect) throws Exception {
+        Socket plain = established;
+        if (plain != null) {
+            relayPath(establishedDirect);
+            replaceSocket(plain);
+        } else {
+            String local = hex(hash(publicKey()));
+            for (int attempt = 0; ; ++attempt) {
+                plain = route.connectLobby(5000, this::replaceSocket);
+                Socket paired = route.pairFiles(plain, local, peer, incoming, 6000);
+                if (paired != null) {
+                    relayPath(plain != paired);
+                    plain = paired;
+                    replaceSocket(paired);
+                    break;
+                }
+                plain.close();
+                if (incoming || attempt == 4)
+                    throw new java.net.ConnectException("상대 기기가 중계 서버에서 파일 전송을 준비하지 않았습니다.");
+                // The peer may still be closing the previous transfer phase before registering its next socket.
+                Thread.sleep(250);
+            }
+        }
+        if (incoming) {
+            var tls = (SSLSocket) RemoteHost.tls(hostTlsIdentity()).getSocketFactory()
+                .createSocket(plain, route.host(), route.port(), true);
+            acceptHostSocket(tls);
+        } else openTls(plain, route.host(), route.port());
+    }
+
+    private void openTls(Socket plain, String host, int port) throws Exception {
         plain.setSoTimeout(8000);
         SSLContext context = SSLContext.getInstance("TLS");
         // The desktop uses a temporary self-signed certificate. Native FW3 authentication
@@ -106,7 +163,7 @@ final class Transport {
             }
         }}, RANDOM);
         SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(
-            plain, address.getHostAddress(), port, true);
+            plain, host, port, true);
         replaceSocket(tls);
         tls.setEnabledProtocols(new String[]{"TLSv1.2"});
         tls.startHandshake();
@@ -151,17 +208,37 @@ final class Transport {
         output = connection.getOutputStream();
     }
     void fileTimeout(int milliseconds) throws Exception { connection.setSoTimeout(milliseconds); }
-    void finishFileWrite() throws Exception { connection.shutdownOutput(); }
+    void finishFileWrite() throws Exception {
+        if (!(connection instanceof SSLSocket)) connection.shutdownOutput();
+        // The encrypted file connection closes at the end of this protocol phase.
+    }
     int readFileCommand() throws Exception { return input.read(); }
     void writeFileCommand(int command) throws Exception { output.write(command); }
     void closeFileSocket() {
-        try { if (connection != null) connection.close(); }
+        final Socket socket;
+        synchronized (this) {
+            cancelled = true;
+            socket = connection;
+            connection = null;
+        }
+        try { if (socket != null) socket.close(); }
         catch (java.io.IOException ignored) {}
     }
     byte[] binding() { return binding; }
     static byte[] nonce() { byte[] result = new byte[16]; RANDOM.nextBytes(result); return result; }
     static byte[] hash(byte[] bytes) throws Exception { return MessageDigest.getInstance("SHA-256").digest(bytes); }
-    int read(byte[] data, int offset, int size) throws Exception { return input.read(data, offset, size); }
+    private FileTransfer fileTransfer;
+    void observeFileTransfer(FileTransfer transfer) { fileTransfer = transfer; }
+
+    int read(byte[] data, int offset, int size) throws Exception {
+        for (;;) {
+            try { return input.read(data, offset, size); }
+            catch (java.net.SocketTimeoutException timeout) {
+                if (fileTransfer == null || !fileTransfer.isPaused()) throw timeout;
+                fileTransfer.checkpoint();
+            }
+        }
+    }
     void write(byte[] data, int size) throws Exception { output.write(data, 0, size); }
 
     static byte[] publicKey(KeyStore.PrivateKeyEntry identity) {

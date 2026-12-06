@@ -23,6 +23,8 @@ inline void checked(JNIEnv* env) {
     if (env->ExceptionCheck()) throw std::runtime_error("연결 또는 인증 작업에 실패했습니다.");
 }
 
+struct IoFailure : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct LocalArray {
     JNIEnv* env;
     jbyteArray value;
@@ -83,7 +85,7 @@ public:
     void send(Bytes value) {
         const auto data = array(env_, value);
         env_->CallVoidMethod(socket_, write_, data.value, static_cast<jint>(value.size()));
-        checked(env_);
+        if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
     }
     void read(std::span<Byte> output) {
         if (output.empty()) return;
@@ -96,8 +98,8 @@ public:
         }
         for (jint used = 0; used < size;) {
             const auto count = env_->CallIntMethod(socket_, read_, buffer_, used, size - used);
-            checked(env_);
-            if (count <= 0) throw std::runtime_error("PC가 연결을 닫았습니다.");
+            if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
+            if (count <= 0) throw IoFailure("PC가 연결을 닫았습니다.");
             used += count;
         }
         env_->GetByteArrayRegion(buffer_, 0, size, reinterpret_cast<jbyte*>(output.data()));

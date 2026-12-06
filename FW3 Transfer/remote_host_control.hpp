@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,5 +26,8 @@ inline constexpr std::wstring_view missingDriverNotice =
     L"원격 접속을 시도하고 있습니다. 옵션에서 원격 제어 가상 모니터 드라이버를 설치하세요.";
 
 int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> allowed);
+HANDLE request_managed_host(std::wstring_view event, const std::set<std::string>& allowed);
+bool managed_host_peer_approved(std::string_view peer);
+bool set_managed_host_peer(std::string_view peer, bool approve);
 
 } // namespace fw3::transfer::remote

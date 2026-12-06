@@ -7,9 +7,10 @@ endif()
 
 file(SIZE "${GUI}" guiBytes)
 file(SIZE "${CLI}" cliBytes)
+file(SIZE "${SERVICE}" serviceBytes)
 set(androidToolsScript "${SOURCE}/Install-AndroidTools.ps1")
 file(SIZE "${androidToolsScript}" androidToolsScriptBytes)
-math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${androidToolsScriptBytes}")
+math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${serviceBytes} + ${androidToolsScriptBytes}")
 if(REMOTE)
     if(NOT IS_DIRECTORY "${VDD}")
         message(FATAL_ERROR "Set FW3_VDD_DIR to the signed x64 Virtual Display Driver 26.12.3 package.")
@@ -36,7 +37,7 @@ endif()
 set(package "${BUILD}/FW3Transfer-Setup.msi")
 execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
-        -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}"
+        -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}"
         -d "Remote=${REMOTE}" -d "VddDir=${VDD}"
         -d "AndroidToolsScript=${androidToolsScript}"
         -d "IconFile=${SOURCE}/FW3Transfer.ico" -o "${package}"

@@ -6,6 +6,7 @@
 #include "remote_decoder.hpp"
 #include "remote_input.hpp"
 #include "remote_presenter.hpp"
+#include "remote_tls.hpp"
 #include "transfer.hpp"
 
 #include <windowsx.h>
@@ -41,6 +42,8 @@ constexpr UINT videoRateInitialized = WM_APP + 4;
 constexpr UINT videoRateChanged = WM_APP + 5;
 constexpr UINT videoInitialized = WM_APP + 6;
 constexpr UINT inputStatusChanged = WM_APP + 7;
+constexpr UINT reconnecting = WM_APP + 8;
+constexpr std::array reconnectDelays{750ms, 1500ms, 3000ms, 6000ms, 8000ms, 10000ms};
 constexpr UINT_PTR toolbarTimer = 1;
 constexpr UINT_PTR fpsTimer = 2;
 constexpr int toolbarRow = (ui::metrics::toolbarRow * 4 + 2) / 5;
@@ -112,6 +115,7 @@ struct Viewer::State {
     std::deque<Outgoing> outgoing;
     std::wstring error;
     bool disconnectedWithError{};
+    bool closing{};
     bool fullscreen{true};
     bool rememberConnectedMode{};
     std::optional<Mode> requestedMode;
@@ -319,18 +323,24 @@ struct Viewer::State {
     }
 
     void show_input_status(InputStatus status) {
+        const wchar_t* notice{};
         switch (status) {
-        case InputStatus::available: inputNoticeText = nullptr; break;
+        case InputStatus::available: break;
         case InputStatus::desktopUnavailable:
-            inputNoticeText = L"원격 입력 대기 중 · 호스트에서 잠금을 풀거나 Windows 승인을 마치세요.";
+            notice = L"원격 입력 대기 중 · 호스트에서 잠금을 풀거나 Windows 승인을 마치세요.";
             break;
         case InputStatus::hostNeedsElevation:
-            inputNoticeText = L"원격 입력 제한 · 호스트에서 관리자 원격 제어를 켜세요.";
+            notice = L"원격 입력 제한 · 호스트에서 관리자 원격 제어를 켜세요.";
             break;
         case InputStatus::rejected:
-            inputNoticeText = L"호스트의 Windows가 원격 입력을 제한했습니다.";
+            notice = L"호스트의 Windows가 원격 입력을 제한했습니다.";
             break;
         }
+        show_notice(notice);
+    }
+
+    void show_notice(const wchar_t* notice) {
+        inputNoticeText = notice;
         if (inputNoticeText && !inputNotice) {
             inputNotice = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 toolbarClass, inputNoticeText, WS_POPUP, 0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), this);
@@ -815,178 +825,230 @@ struct Viewer::State {
         update_toolbar();
     }
 
-    void run(HWND target, Mode initialMode, std::stop_token stop) {
-        try {
-            auto channel = remote::connect(address, id, identity, initialMode, stop);
-            std::vector<char> payload;
-            const auto encodedMode = channel->receive_ready(initialMode);
-            const bool adjustableRate = channel->can_change_video_rate();
-            const bool lowerRates = channel->supports_4k_low_rates(encodedMode.width, encodedMode.height);
-            if (adjustableRate) {
-                unsigned saved{};
-                std::ifstream preference(rate_file({encodedMode.width, encodedMode.height}));
-                const auto wanted = (preference >> saved) && valid_video_rate(saved, lowerRates) ? saved : defaultVideoRate;
-                const char parameter = static_cast<char>(wanted);
-                channel->send(Message::videoRate, {&parameter, 1});
-                const auto response = channel->receive(payload);
-                if (response == Message::status) throw Error{wide({payload.data(), payload.size()})};
-                if (response != Message::videoRate || payload.size() != 1 || payload[0] != parameter)
-                    throw Error{L"상대 PC에서 초기 영상 비트레이트를 적용하지 못했습니다."};
-                PostMessageW(target, videoRateInitialized, MAKEWPARAM(encodedMode.width, encodedMode.height),
-                             MAKELPARAM(wanted, lowerRates));
-            }
-            const DisplaySize output{initialMode.width, initialMode.height};
-            DisplayPresenter player(target, output);
-            const auto makeDecoder = [&](Codec codec) {
-                return std::make_unique<VideoDecoder>(player.device(), encodedMode.width, encodedMode.height, codec);
-            };
-            auto activeCodec = initialMode.codec;
-            auto decoder = makeDecoder(activeCodec);
-            auto presenter = std::make_unique<FramePresenter>(player.device(), decoder->planes(), output);
-            AudioBuffer playback;
-            std::jthread audioWorker;
-            const bool streamAudio = !androidHost && channel->can_stream_audio();
-            audioSupported.store(streamAudio);
-            if (streamAudio) {
-                audioWorker = std::jthread([&](std::stop_token audioStop) {
-                    play_remote_audio(audioStop, playback, audioEnabled, playbackState, [&] { changed.notify_one(); });
-                });
-            }
-            codecSwitchAvailable.store(channel->can_switch_codec());
-            videoReady.store(true);
-            PostMessageW(target, videoInitialized, 0, 0);
-            std::unique_ptr<Clipboard> clipboard;
-            if (!androidHost && channel->shares_clipboard()) {
-                clipboard = std::make_unique<Clipboard>(identity / L"Clipboard", [&] {
-                    std::lock_guard hold(lock);
-                    changed.notify_one();
-                });
-            }
-            std::jthread writer([&](std::stop_token token) {
-                try {
-                    const auto wantsAudio = [&] {
-                        return streamAudio && audioEnabled.load() && playbackState.load() == AudioState::ready;
-                    };
-                    bool requestedAudio{};
-                    while (!token.stop_requested()) {
-                        if (const auto wanted = wantsAudio(); wanted != requestedAudio) {
-                            const char value = wanted ? 1 : 0;
-                            channel->send(Message::audioControl, {&value, 1});
-                            requestedAudio = wanted;
-                        }
-                        Outgoing message{Message::keepAlive};
-                        bool sendClipboard{};
-                        {
-                            std::unique_lock hold(lock);
-                            changed.wait_for(hold, token, 2s, [&] {
-                                return !outgoing.empty() || (clipboard && clipboard->ready()) || wantsAudio() != requestedAudio;
-                            });
-                            if (token.stop_requested()) break;
-                            if (!outgoing.empty()) {
-                                message = outgoing.front();
-                                outgoing.pop_front();
-                            } else if (wantsAudio() != requestedAudio) continue;
-                            sendClipboard = clipboard && clipboard->ready();
-                        }
-                        bool pasteFailed{};
-                        if (clipboard && message.paste) clipboard->prepare_paste();
-                        if (clipboard && (sendClipboard || message.paste)) {
-                            do {
-                                const auto packet = clipboard->next();
-                                if (packet.empty()) continue;
-                                channel->send(Message::clipboard, packet);
-                                pasteFailed = packet.front() == 'x';
-                            } while (message.paste && clipboard->ready() && !token.stop_requested());
-                        }
-                        if (!(message.paste && pasteFailed) && (message.type != Message::keepAlive || !sendClipboard))
-                            channel->send(message.type, std::span(message.payload).first(message.size));
-                    }
-                } catch (...) { channel->stop(); }
+    struct Attempt {
+        ConnectionPath path{ConnectionPath::lan};
+        std::chrono::steady_clock::time_point firstFrame{};
+        std::atomic<bool> sendInterrupted{};
+    };
+
+    void run_session(HWND target, Mode& initialMode, std::stop_token stop, Attempt& attempt) {
+        auto channel = remote::connect(address, id, identity, initialMode, stop);
+        attempt.path = channel->connection_path();
+        std::vector<char> payload;
+        const auto encodedMode = channel->receive_ready(initialMode);
+        const bool adjustableRate = channel->can_change_video_rate();
+        const bool lowerRates = channel->supports_4k_low_rates(encodedMode.width, encodedMode.height);
+        if (adjustableRate) {
+            unsigned saved{};
+            std::ifstream preference(rate_file({encodedMode.width, encodedMode.height}));
+            const auto wanted = (preference >> saved) && valid_video_rate(saved, lowerRates) ? saved : defaultVideoRate;
+            const char parameter = static_cast<char>(wanted);
+            channel->send(Message::videoRate, {&parameter, 1});
+            const auto response = channel->receive(payload);
+            if (response == Message::status) throw Error{wide({payload.data(), payload.size()})};
+            if (response != Message::videoRate || payload.size() != 1 || payload[0] != parameter)
+                throw Error{L"상대 PC에서 초기 영상 비트레이트를 적용하지 못했습니다."};
+            PostMessageW(target, videoRateInitialized, MAKEWPARAM(encodedMode.width, encodedMode.height),
+                         MAKELPARAM(wanted, lowerRates));
+        }
+        const DisplaySize output{initialMode.width, initialMode.height};
+        DisplayPresenter player(target, output);
+        const auto makeDecoder = [&](Codec codec) {
+            return std::make_unique<VideoDecoder>(player.device(), encodedMode.width, encodedMode.height, codec);
+        };
+        auto activeCodec = initialMode.codec;
+        auto decoder = makeDecoder(activeCodec);
+        auto presenter = std::make_unique<FramePresenter>(player.device(), decoder->planes(), output);
+        AudioBuffer playback;
+        std::jthread audioWorker;
+        const bool streamAudio = !androidHost && channel->can_stream_audio();
+        audioSupported.store(streamAudio);
+        if (streamAudio) {
+            audioWorker = std::jthread([&](std::stop_token audioStop) {
+                play_remote_audio(audioStop, playback, audioEnabled, playbackState, [&] { changed.notify_one(); });
             });
-            struct StopWriter {
-                Channel& channel;
-                std::jthread& writer;
-                ~StopWriter() { writer.request_stop(); channel.stop(); }
-            } close{*channel, writer};
-            bool restoringCodec{};
-            while (!stop.stop_requested()) {
-                switch (channel->receive(payload)) {
-                case Message::frame:
-                    if (!restoringCodec && decoder->decode(std::as_bytes(std::span(payload))) &&
-                        !minimized.load(std::memory_order_relaxed) && player.show(*presenter))
+        }
+        codecSwitchAvailable.store(channel->can_switch_codec());
+        std::unique_ptr<Clipboard> clipboard;
+        if (!androidHost && channel->shares_clipboard()) {
+            clipboard = std::make_unique<Clipboard>(identity / L"Clipboard", [&] {
+                std::lock_guard hold(lock);
+                changed.notify_one();
+            });
+        }
+        std::jthread writer([&](std::stop_token token) {
+            try {
+                const auto wantsAudio = [&] {
+                    return streamAudio && audioEnabled.load() && playbackState.load() == AudioState::ready;
+                };
+                bool requestedAudio{};
+                while (!token.stop_requested()) {
+                    if (const auto wanted = wantsAudio(); wanted != requestedAudio) {
+                        const char value = wanted ? 1 : 0;
+                        channel->send(Message::audioControl, {&value, 1});
+                        requestedAudio = wanted;
+                    }
+                    Outgoing message{Message::keepAlive};
+                    bool sendClipboard{};
+                    {
+                        std::unique_lock hold(lock);
+                        changed.wait_for(hold, token, 2s, [&] {
+                            return !outgoing.empty() || (clipboard && clipboard->ready()) || wantsAudio() != requestedAudio;
+                        });
+                        if (token.stop_requested()) break;
+                        if (!outgoing.empty()) {
+                            message = outgoing.front();
+                            outgoing.pop_front();
+                        } else if (wantsAudio() != requestedAudio) continue;
+                        sendClipboard = clipboard && clipboard->ready();
+                    }
+                    bool pasteFailed{};
+                    if (clipboard && message.paste) clipboard->prepare_paste();
+                    if (clipboard && (sendClipboard || message.paste)) {
+                        do {
+                            const auto packet = clipboard->next();
+                            if (packet.empty()) continue;
+                            channel->send(Message::clipboard, packet);
+                            pasteFailed = packet.front() == 'x';
+                        } while (message.paste && clipboard->ready() && !token.stop_requested());
+                    }
+                    if (!(message.paste && pasteFailed) && (message.type != Message::keepAlive || !sendClipboard))
+                        channel->send(message.type, std::span(message.payload).first(message.size));
+                }
+            } catch (const Error& failure) {
+                attempt.sendInterrupted.store(failure.interrupted || failure.unavailable);
+                channel->stop();
+            } catch (const TlsPeerClosed&) {
+                attempt.sendInterrupted.store(true);
+                channel->stop();
+            } catch (...) { channel->stop(); }
+        });
+        struct StopWriter {
+            Channel& channel;
+            std::jthread& writer;
+            ~StopWriter() { writer.request_stop(); channel.stop(); }
+        } close{*channel, writer};
+        bool restoringCodec{};
+        while (!stop.stop_requested()) {
+            switch (channel->receive(payload)) {
+            case Message::frame:
+                if (!restoringCodec && decoder->decode(std::as_bytes(std::span(payload)))) {
+                    if (attempt.firstFrame == std::chrono::steady_clock::time_point{}) {
+                        attempt.firstFrame = std::chrono::steady_clock::now();
+                        videoReady.store(true);
+                        PostMessageW(target, videoInitialized, static_cast<WPARAM>(attempt.path), 0);
+                    }
+                    if (!minimized.load(std::memory_order_relaxed) && player.show(*presenter))
                         frames.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                case Message::switchCodec: {
-                    if (!channel->can_switch_codec() || payload.size() != 1 ||
-                        (payload[0] != static_cast<char>(Codec::hevc) && payload[0] != static_cast<char>(Codec::h264)))
-                        throw Error{L"상대 PC가 올바르지 않은 코덱 응답을 보냈습니다."};
-                    const auto codec = static_cast<Codec>(payload[0]);
-                    if (restoringCodec) {
-                        if (codec != activeCodec) throw Error{L"이전 영상 코덱을 복구할 수 없습니다."};
-                        restoringCodec = false;
-                    }
-                    if (codec != activeCodec) {
-                        try {
-                            auto nextDecoder = makeDecoder(codec);
-                            auto nextPresenter = std::make_unique<FramePresenter>(player.device(), nextDecoder->planes(), output);
-                            presenter = std::move(nextPresenter);
-                            decoder = std::move(nextDecoder);
-                            activeCodec = codec;
-                        } catch (const std::exception&) {
-                            // The host sends an IDR when it switches back. Skip the other format until its acknowledgment.
-                            {
-                                std::lock_guard hold(lock);
-                                outgoing.push_front({Message::switchCodec, {static_cast<char>(activeCodec)}, 1});
-                            }
-                            restoringCodec = true;
-                            changed.notify_one();
-                            break;
+                }
+                break;
+            case Message::switchCodec: {
+                if (!channel->can_switch_codec() || payload.size() != 1 ||
+                    (payload[0] != static_cast<char>(Codec::hevc) && payload[0] != static_cast<char>(Codec::h264)))
+                    throw Error{L"상대 PC가 올바르지 않은 코덱 응답을 보냈습니다."};
+                const auto codec = static_cast<Codec>(payload[0]);
+                if (restoringCodec) {
+                    if (codec != activeCodec) throw Error{L"이전 영상 코덱을 복구할 수 없습니다."};
+                    restoringCodec = false;
+                }
+                if (codec != activeCodec) {
+                    try {
+                        auto nextDecoder = makeDecoder(codec);
+                        auto nextPresenter = std::make_unique<FramePresenter>(player.device(), nextDecoder->planes(), output);
+                        presenter = std::move(nextPresenter);
+                        decoder = std::move(nextDecoder);
+                        activeCodec = codec;
+                        initialMode.codec = codec;
+                    } catch (const std::exception&) {
+                        // The host sends an IDR when it switches back. Skip the other format until its acknowledgment.
+                        {
+                            std::lock_guard hold(lock);
+                            outgoing.push_front({Message::switchCodec, {static_cast<char>(activeCodec)}, 1});
                         }
+                        restoringCodec = true;
+                        changed.notify_one();
+                        break;
                     }
-                    PostMessageW(target, codecChanged, static_cast<WPARAM>(activeCodec), 0);
-                    break;
                 }
-                case Message::clipboard:
-                    if (clipboard) clipboard->accept(payload);
-                    break;
-                case Message::inputStatus:
-                    if (payload.size() != 1 || static_cast<unsigned char>(payload[0]) >
-                            static_cast<unsigned char>(InputStatus::rejected))
-                        throw Error{L"상대 PC가 올바르지 않은 입력 상태를 보냈습니다."};
-                    PostMessageW(target, inputStatusChanged, static_cast<unsigned char>(payload[0]), 0);
-                    break;
-                case Message::keepAlive: break;
-                case Message::videoRate:
-                    if (!adjustableRate || payload.size() != 1 ||
-                        !valid_video_rate(static_cast<unsigned char>(payload[0]), lowerRates))
-                        throw Error{L"상대 PC가 올바르지 않은 영상 비트레이트를 보냈습니다."};
-                    PostMessageW(target, videoRateChanged, static_cast<unsigned char>(payload[0]), 0);
-                    break;
-                case Message::audioStatus:
-                    if (!streamAudio || payload.size() != 1 ||
-                        static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(AudioState::unavailable))
-                        throw Error{L"상대 PC가 올바르지 않은 오디오 상태를 보냈습니다."};
-                    hostAudioState.store(static_cast<AudioState>(payload[0]));
-                    break;
-                case Message::audioSamples:
-                    if (!streamAudio || payload.empty() || (payload.size() % audioFrameBytes))
-                        throw Error{L"상대 PC가 올바르지 않은 오디오 데이터를 보냈습니다."};
-                    if (audioEnabled.load() && playbackState.load() == AudioState::ready) playback.write(payload);
-                    break;
-                case Message::cursorShape:
-                    if (!channel->can_receive_cursor() || payload.size() != 1 ||
-                        static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(CursorShape::hidden))
-                        throw Error{L"상대 PC가 올바르지 않은 포인터 모양을 보냈습니다."};
-                    PostMessageW(target, cursorChanged, static_cast<unsigned char>(payload[0]), 0);
-                    break;
-                case Message::status: throw Error{wide({payload.data(), payload.size()})};
-                default: throw Error{L"상대 PC가 올바르지 않은 원격 화면 메시지를 보냈습니다."};
-                }
+                PostMessageW(target, codecChanged, static_cast<WPARAM>(activeCodec), 0);
+                break;
             }
-        } catch (const Error& failure) {
-            if (!stop.stop_requested()) { std::lock_guard hold(lock); error = failure.message; }
-        } catch (const std::exception& failure) {
-            if (!stop.stop_requested()) { std::lock_guard hold(lock); error = wide(failure.what()); }
+            case Message::clipboard:
+                if (clipboard) clipboard->accept(payload);
+                break;
+            case Message::inputStatus:
+                if (payload.size() != 1 || static_cast<unsigned char>(payload[0]) >
+                        static_cast<unsigned char>(InputStatus::rejected))
+                    throw Error{L"상대 PC가 올바르지 않은 입력 상태를 보냈습니다."};
+                PostMessageW(target, inputStatusChanged, static_cast<unsigned char>(payload[0]), 0);
+                break;
+            case Message::keepAlive: break;
+            case Message::videoRate:
+                if (!adjustableRate || payload.size() != 1 ||
+                    !valid_video_rate(static_cast<unsigned char>(payload[0]), lowerRates))
+                    throw Error{L"상대 PC가 올바르지 않은 영상 비트레이트를 보냈습니다."};
+                PostMessageW(target, videoRateChanged, static_cast<unsigned char>(payload[0]), 0);
+                break;
+            case Message::audioStatus:
+                if (!streamAudio || payload.size() != 1 ||
+                    static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(AudioState::unavailable))
+                    throw Error{L"상대 PC가 올바르지 않은 오디오 상태를 보냈습니다."};
+                hostAudioState.store(static_cast<AudioState>(payload[0]));
+                break;
+            case Message::audioSamples:
+                if (!streamAudio || payload.empty() || (payload.size() % audioFrameBytes))
+                    throw Error{L"상대 PC가 올바르지 않은 오디오 데이터를 보냈습니다."};
+                if (audioEnabled.load() && playbackState.load() == AudioState::ready) playback.write(payload);
+                break;
+            case Message::cursorShape:
+                if (!channel->can_receive_cursor() || payload.size() != 1 ||
+                    static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(CursorShape::hidden))
+                    throw Error{L"상대 PC가 올바르지 않은 포인터 모양을 보냈습니다."};
+                PostMessageW(target, cursorChanged, static_cast<unsigned char>(payload[0]), 0);
+                break;
+            case Message::status: throw Error{wide({payload.data(), payload.size()})};
+            default: throw Error{L"상대 PC가 올바르지 않은 원격 화면 메시지를 보냈습니다."};
+            }
+        }
+    }
+
+    void run(HWND target, Mode initialMode, std::stop_token stop) {
+        bool canReconnect = false;
+        size_t retried = 0;
+        while (!stop.stop_requested()) {
+            Attempt attempt{};
+            std::wstring failureText;
+            bool interrupted = false;
+            try {
+                run_session(target, initialMode, stop, attempt);
+                break;
+            } catch (const Error& failure) {
+                failureText = failure.message;
+                interrupted = failure.interrupted || failure.unavailable || attempt.sendInterrupted.load();
+            } catch (const TlsPeerClosed&) {
+                failureText = L"상대 기기가 원격 연결을 닫았습니다.";
+                interrupted = true;
+            } catch (const std::exception& failure) {
+                failureText = wide(failure.what());
+            }
+            videoReady.store(false);
+            if (stop.stop_requested()) break;
+            if (attempt.firstFrame != std::chrono::steady_clock::time_point{}) {
+                canReconnect = attempt.path != ConnectionPath::lan;
+                if (std::chrono::steady_clock::now() - attempt.firstFrame >= 10s) retried = 0;
+            }
+            std::unique_lock hold(lock);
+            outgoing.clear();
+            if (!canReconnect || !interrupted || retried == reconnectDelays.size()) {
+                error = std::move(failureText);
+                break;
+            }
+            audioSupported.store(false);
+            playbackState.store(AudioState::starting);
+            hostAudioState.store(AudioState::starting);
+            codecSwitchAvailable.store(false);
+            PostMessageW(target, reconnecting, 0, 0);
+            changed.wait_for(hold, stop, reconnectDelays[retried++], [] { return false; });
         }
         videoReady.store(false);
         PostMessageW(target, finished, 0, 0);
@@ -995,6 +1057,7 @@ struct Viewer::State {
     void queue(Message type, std::span<const char> payload = {}, bool paste = false) {
         if (!worker.joinable() || worker.get_stop_token().stop_requested()) return;
         std::lock_guard hold(lock);
+        if (!videoReady.load()) return;
         Outgoing message{type, {}, payload.size(), paste};
         std::ranges::copy(payload, message.payload.begin());
         if (type == Message::pointer && !outgoing.empty() && outgoing.back().type == Message::pointer)
@@ -1066,6 +1129,7 @@ struct Viewer::State {
         case WM_MOUSEMOVE: state->point(l); return 0;
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: {
+            if (!state->videoReady.load()) return 0;
             const bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
                               message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN;
             MouseButton button = MouseButton::left;
@@ -1138,13 +1202,28 @@ struct Viewer::State {
             return 0;
         }
         case WM_CLOSE:
+            state->closing = true;
             state->requestedMode.reset();
             state->worker.request_stop();
             return 0;
         case inputStatusChanged:
             state->show_input_status(static_cast<InputStatus>(w));
             return 0;
+        case reconnecting:
+            if (!state->closing && !state->worker.get_stop_token().stop_requested()) {
+                state->capturedButtons.reset();
+                if (GetCapture() == window) ReleaseCapture();
+                state->cursorShape = CursorShape::arrow;
+                state->rateResolution = {};
+                state->pendingRate = 0;
+                state->requestedCodec.reset();
+                SetWindowTextW(window, (state->name + L" · 다시 연결 중 | FW3 Transfer").c_str());
+                state->show_notice(L"원격 화면에 다시 연결하고 있습니다…");
+            }
+            return 0;
         case videoInitialized:
+            SetWindowTextW(window, (state->name + L" · " + connection_path_label(static_cast<ConnectionPath>(w)) +
+                                      L" | FW3 Transfer (Ctrl+Shift+F12)").c_str());
             state->show_input_status(InputStatus::available);
             if (state->rememberConnectedMode && !state->requestedMode &&
                 !state->worker.get_stop_token().stop_requested()) {
@@ -1195,7 +1274,7 @@ struct Viewer::State {
             std::wstring failure;
             {
                 std::lock_guard hold(state->lock);
-                failure = state->error;
+                if (!state->closing) failure = state->error;
             }
             const auto owner = state->owner;
             state->disconnectedWithError = !failure.empty();

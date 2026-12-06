@@ -1,0 +1,19 @@
+[Unit]
+Description=FW3 Transfer relay
+After=network.target
+
+[Service]
+Type=exec
+User=fw3relay
+Group=fw3relay
+ExecStart=/usr/local/bin/fw3relay serve :: 47641 /etc/fw3relay/members.txt
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

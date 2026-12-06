@@ -10,6 +10,7 @@
 #include "remote_channel.hpp"
 #include "remote_clipboard.hpp"
 #include "remote_tls.hpp"
+#include "relay_client.hpp"
 
 #include <algorithm>
 #include <array>
@@ -215,6 +216,27 @@ Clock::duration time_left(Clock::time_point deadline) {
 class Stream {
 public:
     Stream(SOCKET socket, std::stop_token stop) : socket_(socket), stop_(stop) {}
+    void protect(bool inbound, std::string_view expected, bool direct) {
+        relayPeer_ = expected;
+        path_ = direct ? ConnectionPath::direct : ConnectionPath::relay;
+        tlsDeadline_ = Clock::now() + 8s;
+        try {
+            tls_ = std::make_unique<remote::TlsStream>(
+                [this](Bytes bytes) {
+                    return read_socket(bytes, tlsDeadline_ ? time_left(*tlsDeadline_) : tlsTimeout_);
+                }, [this](Data bytes) {
+                    write_socket(bytes, tlsDeadline_);
+                }, inbound);
+        } catch (const std::exception& error) {
+            throw Error{wide(error.what()), false, true};
+        }
+        tlsDeadline_.reset();
+    }
+    void use_stop(std::stop_token token) { stop_ = token; }
+    bool buffered() const noexcept { return tls_ && tls_->buffered(); }
+    std::string_view relay_peer() const noexcept { return relayPeer_; }
+    ConnectionPath path() const noexcept { return path_; }
+    Data binding() const noexcept { return tls_ ? Data(tls_->binding()) : Data{}; }
     void apply_control(Control* control) { control_ = control; }
     void keepalive() const {
         tcp_keepalive settings{1, 20000, 5000};
@@ -228,6 +250,22 @@ public:
         return count > 0 || (count == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
     }
     void write(Data bytes, std::optional<Clock::time_point> deadline = std::nullopt) {
+        if (!tls_) { write_socket(bytes, deadline); return; }
+        tlsDeadline_ = deadline;
+        try { tls_->write(bytes); }
+        catch (const std::exception& error) { throw Error{wide(error.what()), false, true}; }
+    }
+    size_t read_some(Bytes bytes, Clock::duration timeout = stalled) {
+        if (!tls_) return read_socket(bytes, timeout);
+        if (control_) control_->wait();
+        check_stop(stop_);
+        tlsDeadline_.reset();
+        tlsTimeout_ = timeout;
+        try { return tls_->read_some(bytes); }
+        catch (const std::exception& error) { throw Error{wide(error.what()), false, true}; }
+    }
+private:
+    void write_socket(Data bytes, std::optional<Clock::time_point> deadline) {
         while (!bytes.empty()) {
             if (control_) control_->wait();
             check_stop(stop_);
@@ -243,7 +281,7 @@ public:
             }
         }
     }
-    size_t read_some(Bytes bytes, Clock::duration timeout = stalled) {
+    size_t read_socket(Bytes bytes, Clock::duration timeout) {
         for (;;) {
             if (control_) control_->wait();
             check_stop(stop_);
@@ -256,6 +294,7 @@ public:
             wait(false, timeout);
         }
     }
+public:
     void read(Bytes bytes, Clock::duration timeout = stalled) {
         while (!bytes.empty()) bytes = bytes.subspan(read_some(bytes, timeout));
     }
@@ -300,6 +339,11 @@ private:
     SOCKET socket_;
     std::stop_token stop_;
     Control* control_{};
+    std::unique_ptr<remote::TlsStream> tls_;
+    std::string relayPeer_;
+    std::optional<Clock::time_point> tlsDeadline_;
+    Clock::duration tlsTimeout_ = stalled;
+    ConnectionPath path_ = ConnectionPath::lan;
 };
 
 Session new_session() {
@@ -367,13 +411,6 @@ bool other_pc(const sockaddr_in& remote, const std::vector<Subnet>& networks) {
     return !is_loopback(address) && is_nearby(address, networks) &&
            std::ranges::none_of(networks, [address](const Subnet& subnet) { return subnet.address == address; });
 }
-bool valid_pc_name(std::wstring_view name) {
-    return name.size() <= maximumPcName && name.find_first_not_of(L' ') != std::wstring_view::npos &&
-           std::ranges::none_of(name, [](wchar_t ch) {
-               return ch < 32 || (ch >= 0x7f && ch <= 0x9f) || (ch >= 0x202a && ch <= 0x202e) ||
-                      (ch >= 0x2066 && ch <= 0x2069);
-           });
-}
 std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remote) {
     if (wire.starts_with(reply)) {
         const auto name = wide(wire.substr(reply.size()));
@@ -404,6 +441,14 @@ std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remo
 }
 
 } // namespace
+
+bool valid_pc_name(std::wstring_view name) {
+    return name.size() <= maximumPcName && name.find_first_not_of(L' ') != std::wstring_view::npos &&
+           std::ranges::none_of(name, [](wchar_t ch) {
+               return ch < 32 || (ch >= 0x7f && ch <= 0x9f) || (ch >= 0x202a && ch <= 0x202e) ||
+                      (ch >= 0x2066 && ch <= 0x2069);
+           });
+}
 
 struct AdvertisedName::State {
     explicit State(std::wstring initial) : value(std::move(initial)) {}
@@ -539,7 +584,8 @@ void Control::cancel() { state_->stop.request_stop(); }
 
 struct ControlLink {
     ControlLink(std::unique_ptr<Socket> channel, std::shared_ptr<Control> shared, bool authority,
-                const ControlUpdate& changed) : socket(std::move(channel)), control(std::move(shared)) {
+                const ControlUpdate& changed, std::unique_ptr<Stream> encrypted = {})
+        : socket(std::move(channel)), secured(std::move(encrypted)), control(std::move(shared)) {
         {
             std::lock_guard lock(this->control->state_->mutex);
             this->control->state_->linked = true;
@@ -610,9 +656,13 @@ struct ControlLink {
     void run(std::stop_token stop, bool authority, const ControlUpdate& changed) {
         auto& state = *control->state_;
         Incoming incoming(*socket, FD_READ | FD_CLOSE);
-        Stream stream(*socket, stop);
+        Stream plain(*socket, stop);
+        auto& stream = secured ? *secured : plain;
+        stream.use_stop(stop);
         stream.keepalive();
-        while (const auto event = incoming.next_event(stop, state.wake.value)) {
+        while (!stop.stop_requested()) {
+            const auto event = stream.buffered() ? 1 : incoming.next_event(stop, state.wake.value);
+            if (!event) return;
             if (event == 2) {
                 std::deque<Action> actions;
                 {
@@ -632,7 +682,8 @@ struct ControlLink {
                 }
             } else {
                 char command{};
-                const int count = recv(*socket, &command, 1, 0);
+                const int count = secured ? static_cast<int>(stream.read_some({&command, 1}, 4s)) :
+                                             recv(*socket, &command, 1, 0);
                 if (count == 0) {
                     // The data connection owns final success or failure while running.
                     if (state.paused && !state.stop.stop_requested()) {
@@ -659,6 +710,7 @@ struct ControlLink {
     }
 
     std::unique_ptr<Socket> socket;
+    std::unique_ptr<Stream> secured;
     std::shared_ptr<Control> control;
     std::jthread worker;
 };
@@ -681,6 +733,7 @@ public:
     Hash(const Hash&) = delete;
     Hash& operator=(const Hash&) = delete;
     void add(Data data) {
+        if (data.empty()) return;
         if (BCryptHashData(hash_, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
                            static_cast<ULONG>(data.size()), 0) < 0)
             fail(L"SHA-256 계산에 실패했습니다.");
@@ -816,14 +869,16 @@ std::string fingerprint(const PublicKey& key) { return hex_id(digest_of({key}));
 struct Authentication {
     PublicKey client{}, server{};
     Session clientNonce{}, serverNonce{};
+    Data binding;
 
     Digest signed_data(std::string_view role, std::string_view payload = {}) const {
-        return digest_of({role, client, server, clientNonce, serverNonce, payload});
+        return digest_of({role, client, server, clientNonce, serverNonce, payload, binding});
     }
 };
 
 Authentication request_auth(Stream& stream, const DeviceKey& key, std::string_view expected, std::string_view payload) {
     Authentication auth;
+    auth.binding = stream.binding();
     auth.client = key.public_key();
     auth.clientNonce = new_session();
     stream.write(auth.client);
@@ -849,8 +904,11 @@ struct AuthRequest {
 AuthRequest read_auth(Stream& stream, const DeviceKey& key, size_t limit) {
     AuthRequest request;
     auto& auth = request.auth;
+    auth.binding = stream.binding();
     const auto helloDeadline = Clock::now() + 8s;
     stream.read_until(auth.client, helloDeadline);
+    if (!stream.relay_peer().empty() && fingerprint(auth.client) != stream.relay_peer())
+        fail(L"보내는 기기의 인증 키가 중계 연결과 일치하지 않습니다.");
     stream.read_until(auth.clientNonce, helloDeadline);
     auth.server = key.public_key();
     auth.serverNonce = new_session();
@@ -900,6 +958,62 @@ std::string read_reply(Stream& stream, const DeviceKey& key, const Authenticatio
     if (!key.verify(auth.server, auth.signed_data("FW3 response", replyData), proof))
         fail(L"받는 PC의 응답을 인증할 수 없습니다.");
     return replyData;
+}
+
+struct RelayFileRoute {
+    const tunnel::Settings& settings;
+    const DeviceKey& key;
+    std::string_view local, peer;
+};
+
+std::optional<tunnel::Settings> relay_settings_for_host(const fs::path& identityFolder) {
+    try { return tunnel::read_settings(identityFolder); }
+    catch (const Error&) {
+        // Invalid or unreadable relay settings must not disable LAN hosting.
+        return {};
+    }
+}
+
+struct FileChannel {
+    std::unique_ptr<Socket> socket;
+    std::unique_ptr<Stream> stream;
+};
+
+FileChannel open_relay_file(const RelayFileRoute& route, std::stop_token stop, bool waiting = false) {
+    auto connection = tunnel::open(route.settings, route.local, waiting ? relay::Role::wait : relay::Role::dial,
+                                   relay::Service::files, route.peer, stop, 6s);
+    if (connection.status != relay::Reply::paired)
+        throw Error{L"상대 기기가 중계 서버에서 파일을 받을 준비가 되지 않았습니다.", true};
+    auto socket = std::make_unique<Socket>(connection.socket);
+    connection.release();
+    auto stream = std::make_unique<Stream>(*socket, stop);
+    stream->protect(waiting, route.peer, connection.direct);
+    return {std::move(socket), std::move(stream)};
+}
+
+FileChannel open_relay_control(const RelayFileRoute& route, std::stop_token stop, bool waiting,
+                               const Session& session) {
+    auto channel = open_relay_file(route, stop, waiting);
+    auto& stream = *channel.stream;
+    if (waiting) {
+        const auto request = read_auth(stream, route.key, 0);
+        reply_auth(stream, route.key, request.auth, "Y");
+        std::array<char, signature.size()> magic{};
+        Session received{};
+        stream.read(magic, 4s);
+        stream.read(received, 4s);
+        if (std::string_view(magic.data(), magic.size()) != controlSignature || received != session)
+            fail(L"전송 제어 채널의 세션이 일치하지 않습니다.");
+        stream.put('C');
+    } else {
+        const auto auth = request_auth(stream, route.key, route.peer, {});
+        if (read_reply(stream, route.key, auth, 1) != "Y")
+            fail(L"상대 기기에서 전송 제어를 승인하지 않았습니다.");
+        stream.write(controlSignature);
+        stream.write(session);
+        if (stream.get(4s) != 'C') fail(L"전송 제어 채널을 연결할 수 없습니다.");
+    }
+    return channel;
 }
 
 using FileIdentity = std::array<DWORD, 9>;
@@ -1195,21 +1309,29 @@ std::vector<TreeItem> parse_tree(std::string_view manifest, std::uint64_t expect
         TreeItem item;
         item.directory = kind == 'D';
         item.path = tree_relative(read(static_cast<size_t>(length)));
-        if (!items.empty() && !tree_order(items.back().path.native(), item.path.native()))
-            fail(L"폴더 목록에 중복되거나 순서가 잘못된 경로가 있습니다.");
-        const auto parent = item.path.parent_path();
-        if (!parent.empty()) {
-            const auto found = std::ranges::lower_bound(items, parent.native(), tree_order,
-                [](const TreeItem& entry) -> const auto& { return entry.path.native(); });
-            if (found == items.end() || !found->directory || found->path.native() != parent.native())
-                fail(L"폴더 목록에서 상위 디렉터리를 찾을 수 없습니다.");
-        }
         if (!item.directory) {
             item.size = decode_number(read(Number{}.size()));
             read(sizeof(item.identity));
             add_size(total, item.size);
         }
         items.push_back(std::move(item));
+    }
+    // Validate Windows names in ordinal order while keeping the payload order sent by the peer.
+    std::vector<size_t> ordinals;
+    ordinals.reserve(items.size());
+    for (size_t index = 0; index < items.size(); ++index) ordinals.push_back(index);
+    const auto pathAt = [&](size_t index) -> const std::wstring& { return items[index].path.native(); };
+    if (!std::ranges::is_sorted(ordinals, tree_order, pathAt)) std::ranges::sort(ordinals, tree_order, pathAt);
+    for (size_t position = 0; position < ordinals.size(); ++position) {
+        check_stop(stop);
+        const auto index = ordinals[position];
+        if (position && !tree_order(pathAt(ordinals[position - 1]), pathAt(index)))
+            fail(L"폴더 목록에 중복된 경로가 있습니다.");
+        const auto parent = items[index].path.parent_path();
+        if (parent.empty()) continue;
+        const auto found = std::ranges::lower_bound(ordinals, parent.native(), tree_order, pathAt);
+        if (found == ordinals.end() || *found >= index || !items[*found].directory || pathAt(*found) != parent.native())
+            fail(L"폴더 목록에서 앞서 선언한 상위 디렉터리를 찾을 수 없습니다.");
     }
     if (total != expected) fail(L"폴더 전송 크기가 목록과 일치하지 않습니다.");
     return items;
@@ -1595,7 +1717,7 @@ void receive_plan(Stream& stream, const fs::path& folder, const sockaddr_in& rem
     std::vector<PlannedItem> items;
     offers.reserve(static_cast<size_t>(count));
     items.reserve(static_cast<size_t>(count));
-    const auto address = address_text(remote);
+    const auto address = stream.relay_peer().empty() ? address_text(remote) : L"relay";
     for (size_t index = 0; index < count; ++index) {
         PlannedItem item;
         const auto id = take_field(entries, item.id.size());
@@ -1610,7 +1732,7 @@ void receive_plan(Stream& stream, const fs::path& folder, const sockaddr_in& rem
         item.name = std::move(name);
         item.size = size;
         item.directory = kind == 'T';
-        offers.push_back({address, item.name, size, item.directory, deviceId, sender});
+        offers.push_back({address, item.name, size, item.directory, deviceId, sender, stream.path()});
         items.push_back(std::move(item));
     }
     if (!entries.empty()) fail(L"전송 요청 정보가 잘못되었습니다.");
@@ -1648,7 +1770,7 @@ void receive_plan(Stream& stream, const fs::path& folder, const sockaddr_in& rem
 
 void receive_one(Stream& stream, SOCKET listener, const fs::path& folder, const WaitingConnection& connection,
                  const std::shared_ptr<Control>& control, const Receiver& callbacks, WaitingConnections& waiting,
-                 const DeviceKey* device, TransferPermits& permits) {
+                 const DeviceKey* device, TransferPermits& permits, const RelayFileRoute* route = nullptr) {
     auto magic = connection.header.value_or(Header{});
     if (!connection.header) stream.read(magic);
     const auto& remote = connection.remote;
@@ -1659,6 +1781,7 @@ void receive_one(Stream& stream, SOCKET listener, const fs::path& folder, const 
         return;
     }
     const bool planned = version == plannedFile || version == plannedTree;
+    if (route && !planned) fail(L"중계 전송에는 인증된 파일 전송 요청이 필요합니다.");
     const bool tree = version == treeSignature || version == controlledTree || version == plannedTree;
     const bool modern = version == controlledFile || version == controlledTree || planned;
     if (!tree && !modern && version != signature) fail(L"지원하지 않는 전송 형식입니다.");
@@ -1689,8 +1812,14 @@ void receive_one(Stream& stream, SOCKET listener, const fs::path& folder, const 
         Session key{};
         stream.read(key);
         stream.put('T');
-        controls = std::make_unique<ControlLink>(accept_control(listener, remote, key, stop, waiting),
-                                                 control, true, callbacks.changed);
+        if (route) {
+            auto channel = open_relay_control(*route, stop, true, key);
+            controls = std::make_unique<ControlLink>(std::move(channel.socket), control, true, callbacks.changed,
+                                                     std::move(channel.stream));
+        } else {
+            controls = std::make_unique<ControlLink>(accept_control(listener, remote, key, stop, waiting),
+                                                     control, true, callbacks.changed);
+        }
     } else if (tree) {
         stream.put('T');
     }
@@ -1703,9 +1832,9 @@ void receive_one(Stream& stream, SOCKET listener, const fs::path& folder, const 
     stream.read(encodedName);
     const auto name = wide(encodedName);
     if (!valid_name(name)) fail(L"받을 수 없는 Windows 이름입니다.");
-    const auto address = address_text(remote);
+    const auto address = stream.relay_peer().empty() ? address_text(remote) : L"relay";
     const Offer offer{address, name, total, tree, activity.permit ? activity.permit->deviceId : std::string{},
-                      activity.permit ? activity.permit->sender : address};
+                      activity.permit ? activity.permit->sender : address, stream.path()};
     if (item && (item->id != id || item->name != name || item->size != total))
         fail(L"승인된 파일 정보와 일치하지 않습니다.");
     if (!has_space(folder, remaining_bytes(folder, offer, id))) {
@@ -1952,13 +2081,14 @@ struct Authorization {
 
 Result send_item(const sockaddr_in& target, const fs::path& source, std::stop_token stop,
                  const Progress& progress, const SendOptions& options, const std::shared_ptr<Control>& control,
-                 const Authorization* authorization = nullptr) {
+                 const Authorization* authorization = nullptr, const RelayFileRoute* route = nullptr) {
     auto prepared = prepare_source(source, stop);
     const auto& [sourcePath, filename, name, tree, listing, file, total, id] = prepared;
     if (authorization && id != authorization->id) fail(L"승인 후 원본이 바뀌었습니다. 항목을 다시 보내세요.");
     const bool modern = authorization || (options.modern ? *options.modern : query_peer(target, stop, presenceProbe).has_value());
-    const auto socket = connect_peer(target, stop, true);
-    Stream stream(*socket, stop);
+    auto link = route ? open_relay_file(*route, stop) : FileChannel{connect_peer(target, stop, true), {}};
+    Stream plain(*link.socket, stop);
+    auto& stream = route ? *link.stream : plain;
     std::unique_ptr<ControlLink> controls;
     stream.write(authorization ? (tree ? plannedTree : plannedFile) :
                                   modern ? (tree ? controlledTree : controlledFile) : (tree ? treeSignature : signature));
@@ -1981,12 +2111,18 @@ Result send_item(const sockaddr_in& target, const fs::path& source, std::stop_to
         const auto key = new_session();
         stream.write(key);
         if (stream.get(4s) != 'T') fail(L"상대 PC가 전송 제어를 지원하지 않습니다.");
-        auto channel = connect_peer(target, stop, false);
-        Stream handshake(*channel, stop);
-        handshake.write(controlSignature);
-        handshake.write(key);
-        if (handshake.get(4s) != 'C') fail(L"전송 제어 채널을 연결할 수 없습니다.");
-        controls = std::make_unique<ControlLink>(std::move(channel), control, false, options.changed);
+        if (route) {
+            auto channel = open_relay_control(*route, stop, false, key);
+            controls = std::make_unique<ControlLink>(std::move(channel.socket), control, false, options.changed,
+                                                     std::move(channel.stream));
+        } else {
+            auto channel = connect_peer(target, stop, false);
+            Stream handshake(*channel, stop);
+            handshake.write(controlSignature);
+            handshake.write(key);
+            if (handshake.get(4s) != 'C') fail(L"전송 제어 채널을 연결할 수 없습니다.");
+            controls = std::make_unique<ControlLink>(std::move(channel), control, false, options.changed);
+        }
     } else if (tree) {
         try {
             if (stream.get(4s) != 'T') fail(L"폴더 전송을 시작할 수 없습니다.");
@@ -2005,6 +2141,7 @@ Result send_item(const sockaddr_in& target, const fs::path& source, std::stop_to
         if (approval == 'Z') fail(L"받는 PC의 저장 공간이 부족합니다.");
         fail(L"상대 PC가 수신을 거절했습니다.");
     }
+    if (options.connected) options.connected(stream.path());
     if (modern) stream.apply_control(control.get());
     auto buffer = std::make_unique_for_overwrite<char[]>(blockSize);
     Meter meter{progress, total, filename};
@@ -2033,7 +2170,10 @@ Result send_item(const sockaddr_in& target, const fs::path& source, std::stop_to
     } else {
         resumed = send_payload(stream, *file, total, {buffer.get(), blockSize}, stop, meter, 0, options.bytesPerSecond);
     }
-    if (stream.get(authorization ? 30s : resumeTime) != 'D')
+    // Android publishes a received folder through its document provider after writing the staging files.
+    const auto commitTime = tree ? resumeTime + std::chrono::seconds(total / (4 * 1024 * 1024)) :
+                                   authorization ? 30s : resumeTime;
+    if (stream.get(commitTime) != 'D')
         fail(L"상대 PC가 전송 항목의 저장을 완료하지 못했습니다.");
     if (authorization) stream.put('A');
     stream.finish_writing();
@@ -2066,14 +2206,30 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
                 const Progress& progress, const SendOptions& options, const BatchStarted& started,
                 const BatchResult& completed) {
     if (paths.empty()) fail(L"보낼 파일 또는 폴더의 경로를 입력하세요.");
-    auto target = send_target(address);
+    bool useRelay = address == L"relay";
+    if (useRelay && !remote::valid_device_id(options.expectedDevice))
+        fail(L"중계 전송에 상대 기기의 인증 키가 필요합니다.");
+    sockaddr_in target{};
     const auto control = options.control ? options.control : std::make_shared<Control>();
     std::stop_callback cancel(outer, [&] { control->cancel(); });
     const auto stop = control->token();
+    const auto identityFolder = options.identityFolder.empty() ? data_folder() : options.identityFolder;
+    const auto settings = useRelay ? tunnel::read_settings(identityFolder) :
+        options.relayFallback ? relay_settings_for_host(identityFolder) : std::nullopt;
+    if (useRelay && !settings) fail(L"외부 연결을 사용하려면 중계 서버를 먼저 설정하세요.");
+    if (!useRelay) {
+        try { target = send_target(address); }
+        catch (const Error& error) {
+            if (!error.unavailable || !settings || !remote::valid_device_id(options.expectedDevice)) throw;
+            useRelay = true;
+        }
+    }
     const bool extended = paths.size() > originalProtocolBatchLimit;
-    const auto peer = extended ? query_peer(target, stop, extendedBatchProbe) :
+    const auto peer = useRelay ? std::optional<Peer>{} : extended ? query_peer(target, stop, extendedBatchProbe) :
                       options.expectedDevice.empty() ? query_peer(target, stop, deviceProbe) : std::optional<Peer>{};
-    if (extended && !peer)
+    if (!useRelay && extended && !peer && settings && remote::valid_device_id(options.expectedDevice))
+        useRelay = true;
+    if (!useRelay && extended && !peer)
         fail(L"256개를 넘는 항목을 한 번에 보내려면 받는 PC에 FW3 Transfer 1.3.1 이상이 필요합니다.");
     if (options.expectedDevice.empty() && !peer) {
         for (size_t index = 0; index < paths.size(); ++index) {
@@ -2083,9 +2239,10 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
         }
         return;
     }
-    const auto identityFolder = options.identityFolder.empty() ? data_folder() : options.identityFolder;
     const DeviceKey key(identityFolder);
     const auto expected = options.expectedDevice.empty() ? peer->deviceId : options.expectedDevice;
+    const auto local = settings ? fingerprint(key.public_key()) : std::string{};
+    const auto route = settings ? std::optional<RelayFileRoute>{{*settings, key, local, expected}} : std::nullopt;
     const auto session = new_session();
     const std::string token(session.begin(), session.end());
     std::string payload = token;
@@ -2115,8 +2272,9 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
         }
     }
     const auto approvePlan = [&] {
-        const auto socket = connect_peer(target, stop, false);
-        Stream stream(*socket, stop);
+        auto link = useRelay ? open_relay_file(*route, stop) : FileChannel{connect_peer(target, stop, false), {}};
+        Stream plain(*link.socket, stop);
+        auto& stream = useRelay ? *link.stream : plain;
         stream.write(planSignature);
         const auto auth = request_auth(stream, key, expected, payload);
         auto decision = read_reply(stream, key, auth, paths.size());
@@ -2135,10 +2293,11 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
                 if (options.retrying) options.retrying(++retries);
                 else ++retries;
                 wait_retry(stop, retries);
-                if (!query_peer(target, stop, deviceProbe)) {
+                if (!useRelay && !query_peer(target, stop, deviceProbe)) {
                     const auto nearby = discover(stop);
                     const auto relocated = std::ranges::find(nearby, expected, &Peer::deviceId);
                     if (relocated != nearby.end()) target = send_target(relocated->address);
+                    else if (route) useRelay = true;
                 }
             }
         }
@@ -2152,7 +2311,7 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
         Authorization authorization{key, expected, token, itemIds[index]};
         append_number(authorization.request, index);
         const auto result = reconnect([&] {
-            return send_item(target, paths[index], stop, progress, options, control, &authorization);
+            return send_item(target, paths[index], stop, progress, options, control, &authorization, useRelay ? &*route : nullptr);
         });
         if (completed) completed(index, result);
     }
@@ -2174,7 +2333,8 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
     std::unique_ptr<AdvertisedName> fallback;
     if (!callbacks.name) fallback = std::make_unique<AdvertisedName>(read_pc_name(data_folder()));
     auto& advertised = callbacks.name ? *callbacks.name : *fallback;
-    const DeviceKey device(callbacks.identityFolder.empty() ? data_folder() : callbacks.identityFolder);
+    const auto identityFolder = callbacks.identityFolder.empty() ? data_folder() : callbacks.identityFolder;
+    const DeviceKey device(identityFolder);
     const auto deviceId = fingerprint(device.public_key());
     std::jthread announcer([&](std::stop_token token) {
         try {
@@ -2187,6 +2347,27 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
     std::stop_callback stopDiscovery(stop, [&] { announcer.request_stop(); });
     WaitingConnections waiting;
     TransferPermits permits;
+    std::mutex receiveMutex;
+    std::jthread relayHost([&](std::stop_token token) {
+        tunnel::listen(identityFolder, deviceId, relay::Service::files, token,
+            [&](tunnel::Connection& route, const tunnel::Settings& settings) {
+                std::unique_lock lock(receiveMutex, std::try_to_lock);
+                if (!lock) return;
+                WaitingConnection item{std::make_unique<Socket>(route.socket), {}, {}};
+                route.release();
+                try {
+                    const auto control = std::make_shared<Control>();
+                    std::stop_callback cancel(token, [&] { control->cancel(); });
+                    Stream stream(*item.socket, control->token());
+                    stream.protect(true, route.peer, route.direct);
+                    const RelayFileRoute peer{settings, device, deviceId, route.peer};
+                    receive_one(stream, listener, folder, item, control, callbacks, waiting, &device, permits, &peer);
+                } catch (const Error& problem) {
+                    if (!token.stop_requested() && callbacks.failed) callbacks.failed(problem.message);
+                }
+            });
+    });
+    std::stop_callback stopRelay(stop, [&] { relayHost.request_stop(); });
     while (!stop.stop_requested()) {
         WaitingConnection connection;
         if (waiting.empty()) {
@@ -2198,6 +2379,8 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
         }
         if (!connection.socket || !is_nearby(connection.remote.sin_addr.s_addr, subnets())) continue;
         try {
+            std::unique_lock lock(receiveMutex, std::try_to_lock);
+            if (!lock) continue;
             const auto socket = connection.socket->value;
             nonblocking(socket);
             const BOOL noDelay = TRUE;
@@ -2275,6 +2458,10 @@ void authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::string_view 
         tls.write(auth.clientNonce);
         tls.write(dimensions);
         tls.read(auth.server);
+    }
+    catch (const TlsPeerClosed&) {
+        if (protocol) throw UnsupportedRemoteProtocol{};
+        throw;
     }
     catch (const StreamTimeout&) { throw; }
     catch (const Error& error) {
@@ -2372,6 +2559,7 @@ struct Channel::State {
     std::optional<Clock::time_point> receiveEnd, sendEnd;
     bool server;
     unsigned protocol{};
+    ConnectionPath path{ConnectionPath::lan};
     TlsStream tls;
 
     State(std::unique_ptr<Socket> connection, std::stop_token stop, bool inbound)
@@ -2406,6 +2594,7 @@ std::string device_id(const fs::path& identityFolder) {
 Channel::Channel(std::unique_ptr<State> state) : state_(std::move(state)) {}
 Channel::~Channel() = default;
 void Channel::stop() noexcept { state_->disconnect(); }
+ConnectionPath Channel::connection_path() const noexcept { return state_->path; }
 bool Channel::can_switch_codec() const noexcept { return state_->protocol >= codecSwitchProtocol; }
 bool Channel::can_receive_cursor() const noexcept { return state_->protocol >= cursorProtocol; }
 bool Channel::can_stream_audio() const noexcept { return state_->protocol >= audioProtocol; }
@@ -2494,20 +2683,53 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
                                  const fs::path& identityFolder, Mode mode, std::stop_token stop, bool measure) {
     if (!mode.valid()) fail(L"지원하지 않는 모니터 해상도입니다.");
     if (!valid_device_id(expectedId)) fail(L"접속할 PC의 인증 키가 필요합니다.");
-    auto target = send_target(address);
-    target.sin_port = htons(port);
     const DeviceKey key(identityFolder);
+    auto settings = address == L"relay" ? tunnel::read_settings(identityFolder) : std::nullopt;
+    if (address == L"relay" && !settings) fail(L"외부 연결을 사용하려면 중계 서버를 먼저 설정하세요.");
+    bool protocolRetry = false;
+    auto path = ConnectionPath::lan;
+    const auto openSocket = [&]() -> std::unique_ptr<Socket> {
+        if (!settings) {
+            try {
+                auto target = send_target(address);
+                target.sin_port = htons(port);
+                return connect_peer(target, stop, false);
+            } catch (const Error& error) {
+                if (!error.unavailable || stop.stop_requested()) throw;
+                settings = relay_settings_for_host(identityFolder);
+                if (!settings) throw;
+            }
+        }
+        const auto local = fingerprint(key.public_key());
+        for (unsigned attempt = 0; ; ++attempt) {
+            auto route = tunnel::open(*settings, local, relay::Role::dial, relay::Service::remote, expectedId, stop);
+            if (route.status == relay::Reply::paired) {
+                path = route.direct ? ConnectionPath::direct : ConnectionPath::relay;
+                auto socket = std::make_unique<Socket>(route.socket);
+                route.release();
+                return socket;
+            }
+            if (!protocolRetry || attempt == 2 || stop.stop_requested())
+                throw Error{L"상대 기기가 중계 서버에 접속해 있지 않습니다.", true};
+            std::mutex mutex;
+            std::condition_variable_any retry;
+            std::unique_lock lock(mutex);
+            retry.wait_for(lock, stop, 150ms, [] { return false; });
+        }
+    };
     const auto open = [&](unsigned protocol) {
-        auto state = std::make_unique<Channel::State>(connect_peer(target, stop, false), stop, false);
+        auto state = std::make_unique<Channel::State>(openSocket(), stop, false);
         authenticate_viewer(state->tls, key, expectedId, mode, protocol);
         state->handshakeEnd.reset();
         state->protocol = protocol;
+        state->path = path;
         return std::unique_ptr<Channel>(new Channel(std::move(state)));
     };
     if (mode.view == View::control) return open(0);
     if (measure) {
         try { return open(frameMetricsProtocol); }
         catch (const UnsupportedRemoteProtocol&) {
+            protocolRetry = true;
             if (stop.stop_requested()) fail(L"원격 접속을 취소했습니다.");
         }
     }
@@ -2515,6 +2737,7 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
                                cursorProtocol, codecSwitchProtocol}) {
         try { return open(protocol); }
         catch (const UnsupportedRemoteProtocol&) {
+            protocolRetry = true;
             if (stop.stop_requested()) fail(L"원격 접속을 취소했습니다.");
         }
     }
@@ -2533,6 +2756,42 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
     if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0 || ::listen(listener, 4) != 0)
         system_error(L"원격 접속 수신 포트 47640을 열 수 없습니다.", WSAGetLastError());
     Incoming connections(listener, FD_ACCEPT);
+    std::mutex activeSession;
+    const auto serve = [&](std::unique_ptr<Socket> socket, std::stop_token sessionStop,
+                           ConnectionPath path, std::string_view relayPeer) {
+        bool authorized = false;
+        try {
+            nonblocking(*socket);
+            setsockopt(*socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+            auto state = std::make_unique<Channel::State>(std::move(socket), sessionStop, true);
+            const auto [id, mode, protocol] = authenticate_host(state->tls, key);
+            state->handshakeEnd.reset();
+            state->protocol = protocol;
+            state->path = path;
+            Channel channel(std::move(state));
+            std::unique_lock lock(activeSession, std::try_to_lock);
+            if ((!relayPeer.empty() && id != relayPeer) || !lock || !callbacks.allowed(id)) {
+                channel.send(Message::denied);
+                return;
+            }
+            authorized = true;
+            callbacks.session(channel, mode, id);
+        } catch (const Error& error) {
+            if (authorized && !sessionStop.stop_requested() && callbacks.failed) callbacks.failed(error.message);
+        } catch (const std::exception& error) {
+            if (authorized && !sessionStop.stop_requested() && callbacks.failed) callbacks.failed(wide(error.what()));
+        }
+    };
+    std::jthread relayHost([&](std::stop_token token) {
+        const auto id = fingerprint(key.public_key());
+        tunnel::listen(identityFolder, id, relay::Service::remote, token,
+            [&](tunnel::Connection& route, const tunnel::Settings&) {
+                auto socket = std::make_unique<Socket>(route.socket);
+                route.release();
+                serve(std::move(socket), token, route.direct ? ConnectionPath::direct : ConnectionPath::relay, route.peer);
+            });
+    });
+    std::stop_callback stopRelay(stop, [&] { relayHost.request_stop(); });
     if (callbacks.ready) callbacks.ready();
     while (!stop.stop_requested()) {
         sockaddr_in peer{};
@@ -2545,26 +2804,7 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
         }
         auto socket = std::make_unique<Socket>(accepted);
         if (!is_nearby(peer.sin_addr.s_addr, subnets())) continue;
-        bool authorized = false;
-        try {
-            nonblocking(accepted);
-            setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
-            auto state = std::make_unique<Channel::State>(std::move(socket), stop, true);
-            const auto [id, mode, protocol] = authenticate_host(state->tls, key);
-            state->handshakeEnd.reset();
-            state->protocol = protocol;
-            Channel channel(std::move(state));
-            if (!callbacks.allowed(id)) {
-                channel.send(Message::denied);
-                continue;
-            }
-            authorized = true;
-            callbacks.session(channel, mode, id);
-        } catch (const Error& error) {
-            if (authorized && !stop.stop_requested() && callbacks.failed) callbacks.failed(error.message);
-        } catch (const std::exception& error) {
-            if (authorized && !stop.stop_requested() && callbacks.failed) callbacks.failed(wide(error.what()));
-        }
+        serve(std::move(socket), stop, ConnectionPath::lan, {});
     }
 }
 

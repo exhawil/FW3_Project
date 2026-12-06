@@ -16,6 +16,7 @@ final class FileInbox implements AutoCloseable {
     private final ArrayDeque<Waiting> waiting = new ArrayDeque<>();
     private volatile ServerSocket listener;
     private FileTransfer active;
+    private volatile RelayReception relay;
     private volatile boolean closed;
 
     private record Waiting(Socket socket, long accepted) {}
@@ -24,6 +25,8 @@ final class FileInbox implements AutoCloseable {
         this.service = service;
         this.identity = identity;
     }
+
+    synchronized FileTransfer activeTransfer() { return active; }
 
     void start() { new Thread(this::listen, "FW3 file inbox").start(); }
 
@@ -38,11 +41,13 @@ final class FileInbox implements AutoCloseable {
                     InetAddress address = socket.getInetAddress();
                     if (!local(address)) continue;
                     var job = new FileTransfer(service, identity, address, "", service::report, service::report);
+                    job.observeTransfer(service::refreshTransferUi);
                     synchronized (this) {
                         if (closed) break;
+                        if (active != null) continue;
                         active = job;
                     }
-                    try { job.receive(this, socket); }
+                    try { job.receive(this, socket, false); }
                     finally { synchronized (this) { active = null; } }
                 }
             }
@@ -52,6 +57,76 @@ final class FileInbox implements AutoCloseable {
             listener = null;
             for (Waiting pending : waiting) closeSocket(pending.socket());
             waiting.clear();
+        }
+    }
+
+    synchronized void startRelay(RelayRoute route, String local) {
+        if (closed) return;
+        stopRelay(false);
+        relay = new RelayReception(route, local);
+        new Thread(relay::run, "FW3 relay file inbox").start();
+    }
+
+    synchronized void reconnectRelay() {
+        var previous = relay;
+        if (previous != null && previous.receiving == null) startRelay(previous.route, previous.local);
+    }
+
+    synchronized void stopRelay(boolean cancelActive) {
+        var previous = relay;
+        relay = null;
+        if (previous != null) {
+            if (previous.receiving != null) {
+                if (cancelActive) previous.receiving.cancel();
+            } else if (previous.pending != null) closeSocket(previous.pending);
+        }
+    }
+
+    private final class RelayReception {
+        private final RelayRoute route;
+        private final String local;
+        private Socket pending;
+        private FileTransfer receiving;
+
+        RelayReception(RelayRoute route, String local) {
+            this.route = route;
+            this.local = local;
+        }
+
+        void run() {
+            while (relay == this && !closed) {
+                try (var socket = route.connectLobby(5000, candidate -> {
+                    synchronized (FileInbox.this) {
+                        if (relay != this || closed) throw new IOException("파일 수신이 종료되었습니다.");
+                        pending = candidate;
+                    }
+                })) {
+                    RelayRoute.Match match = route.waitForFiles(socket, local, 50_000);
+                    if (match == null) continue;
+                    try (Socket paired = match.socket()) {
+                        if (!service.relayContact(match.peer())) continue;
+                        var job = new FileTransfer(service, identity, null, match.peer(), service::report, service::report, route);
+                        job.observeTransfer(service::refreshTransferUi);
+                        synchronized (FileInbox.this) {
+                            if (relay != this || closed || active != null) continue;
+                            pending = paired;
+                            receiving = job;
+                            active = job;
+                        }
+                        try { job.receive(FileInbox.this, paired, paired != socket); }
+                        finally {
+                            synchronized (FileInbox.this) {
+                                receiving = null;
+                                active = null;
+                            }
+                        }
+                    }
+                } catch (Exception problem) {
+                    if (relay == this && !closed) SystemClock.sleep(1000);
+                } finally {
+                    synchronized (FileInbox.this) { pending = null; }
+                }
+            }
         }
     }
 
@@ -96,6 +171,7 @@ final class FileInbox implements AutoCloseable {
 
     @Override public synchronized void close() {
         closed = true;
+        stopRelay(true);
         if (active != null) active.cancel();
         ServerSocket server = listener;
         try { if (server != null) server.close(); } catch (IOException ignored) {}

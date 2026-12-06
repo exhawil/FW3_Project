@@ -1,4 +1,5 @@
 #include "remote_host_control.hpp"
+#include "remote_service_protocol.hpp"
 
 #include "remote_driver.hpp"
 #include "remote_input.hpp"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <objbase.h>
+#include <sddl.h>
 #include <set>
 #include <thread>
 #include <utility>
@@ -15,7 +17,7 @@
 namespace fw3::transfer::remote {
 namespace {
 
-constexpr std::wstring_view prefix = L"Local\\FW3TransferManagedHost-";
+constexpr std::wstring_view prefix = hostEventPrefix;
 constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver", L"-ready"};
 
 std::shared_ptr<void> owned(HANDLE handle) {
@@ -32,6 +34,15 @@ std::vector<BYTE> process_user(HANDLE process) {
     std::vector<BYTE> user(size);
     if (!GetTokenInformation(token, TokenUser, user.data(), size, &size)) return {};
     return user;
+}
+
+std::wstring host_approval_path() {
+    const auto user = process_user(GetCurrentProcess());
+    LPWSTR sid{};
+    if (user.empty() || !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sid)) return {};
+    const auto path = std::wstring(hostApprovalKey) + sid;
+    LocalFree(sid);
+    return path;
 }
 
 } // namespace
@@ -69,6 +80,81 @@ HostControl::operator bool() const {
     return std::ranges::all_of(events, [](const auto& event) { return static_cast<bool>(event); });
 }
 
+HANDLE request_managed_host(std::wstring_view event, const std::set<std::string>& allowed) {
+    HostRequest request;
+    if (event.size() >= request.event.size() || allowed.empty() || allowed.size() > request.peers.size()) return nullptr;
+    std::ranges::copy(event, request.event.begin());
+    for (const auto& peer : allowed) {
+        if (!valid_device_id(peer) || !managed_host_peer_approved(peer)) return nullptr;
+        std::ranges::copy(peer, request.peers[request.count++].begin());
+    }
+    const auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager) return nullptr;
+    const auto service = OpenServiceW(manager, serviceName, SERVICE_QUERY_STATUS);
+    SERVICE_STATUS_PROCESS status{};
+    DWORD needed{};
+    const bool running = service && QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+        reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) && status.dwCurrentState == SERVICE_RUNNING;
+    if (service) CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    if (!running) return nullptr;
+    const auto connection = CreateFileW(servicePipe, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, 0, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (connection == INVALID_HANDLE_VALUE) return nullptr;
+    const auto pipe = owned(connection);
+    ULONG server{};
+    if (!GetNamedPipeServerProcessId(pipe.get(), &server) || server != status.dwProcessId) return nullptr;
+    const auto completion = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!completion) return nullptr;
+    const auto exchange = [&](bool write, void* data, DWORD size) {
+        OVERLAPPED io{};
+        io.hEvent = completion.get();
+        ResetEvent(io.hEvent);
+        DWORD transferred{};
+        const bool complete = write ? WriteFile(pipe.get(), data, size, &transferred, &io)
+                                    : ReadFile(pipe.get(), data, size, &transferred, &io);
+        if (complete) return transferred == size;
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        if (WaitForSingleObject(io.hEvent, 2500) == WAIT_OBJECT_0)
+            return GetOverlappedResult(pipe.get(), &io, &transferred, FALSE) && transferred == size;
+        CancelIoEx(pipe.get(), &io);
+        GetOverlappedResult(pipe.get(), &io, &transferred, TRUE);
+        return false;
+    };
+    DWORD pid{};
+    if (!exchange(true, &request, sizeof(request)) || !exchange(false, &pid, sizeof(pid))) return nullptr;
+    const auto process = pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    BYTE acknowledge = process ? 1 : 0;
+    if (!exchange(true, &acknowledge, sizeof(acknowledge))) {
+        if (process) CloseHandle(process);
+        return nullptr;
+    }
+    return process;
+}
+
+bool managed_host_peer_approved(std::string_view peer) {
+    const auto path = host_approval_path();
+    if (path.empty()) return false;
+    DWORD approved{}, size = sizeof(approved);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, path.c_str(), wide(peer).c_str(), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                        nullptr, &approved, &size) == ERROR_SUCCESS && approved == 1;
+}
+
+bool set_managed_host_peer(std::string_view peer, bool approve) {
+    if (!process_is_elevated() || !valid_device_id(peer)) return false;
+    const auto path = host_approval_path();
+    if (path.empty()) return false;
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                       nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const auto name = wide(peer);
+    const DWORD enabled = 1;
+    const auto status = approve ? RegSetValueExW(key, name.c_str(), 0, REG_DWORD,
+                               reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled))
+                               : RegDeleteValueW(key, name.c_str());
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS || (!approve && status == ERROR_FILE_NOT_FOUND);
+}
 int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> permitted) {
     using Event = HostControl;
     if (!process_is_elevated()) return 1;

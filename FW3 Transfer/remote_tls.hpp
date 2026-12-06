@@ -4,8 +4,13 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 
 namespace fw3::transfer::remote {
+
+struct TlsPeerClosed : std::runtime_error {
+    TlsPeerClosed() : std::runtime_error("Remote peer closed its TLS session") {}
+};
 
 class TlsStream {
 public:
@@ -19,6 +24,8 @@ public:
     TlsStream& operator=(const TlsStream&) = delete;
 
     [[nodiscard]] const Binding& binding() const;
+    [[nodiscard]] bool buffered() const noexcept;
+    std::size_t read_some(std::span<char> bytes);
     void read(std::span<char> bytes);
     void write(std::span<const char> bytes);
 

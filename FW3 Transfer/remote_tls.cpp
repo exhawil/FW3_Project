@@ -56,8 +56,20 @@ struct Certificate {
         CRYPT_KEY_PROV_INFO keyInfo{};
         keyInfo.pwszContainerName = keyName;
         keyInfo.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+        // Allow ordinary clock skew between peers while keeping the Android validity check.
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        ULARGE_INTEGER ticks{};
+        ticks.LowPart = now.dwLowDateTime;
+        ticks.HighPart = now.dwHighDateTime;
+        constexpr ULONGLONG ticksPerSecond = 10'000'000;
+        ticks.QuadPart -= 600 * ticksPerSecond;
+        FILETIME earlier{ticks.LowPart, ticks.HighPart};
+        SYSTEMTIME validFrom{};
+        if (!FileTimeToSystemTime(&earlier, &validFrom))
+            throw std::runtime_error("Cannot set temporary TLS certificate validity");
         context = CertCreateSelfSignCertificate(key, &subject, 0, &keyInfo,
-                                                &signature, nullptr, nullptr, nullptr);
+                                                &signature, &validFrom, nullptr, nullptr);
         if (!context) throw std::runtime_error("Cannot create temporary TLS certificate");
     }
 };
@@ -210,6 +222,7 @@ struct TlsStream::State {
                 append_ciphertext();
                 continue;
             }
+            if (status == SEC_I_CONTEXT_EXPIRED) throw TlsPeerClosed{};
             check(status, "Decrypt remote session record");
             plaintext.clear();
             plainOffset = 0;
@@ -233,15 +246,22 @@ TlsStream::~TlsStream() = default;
 
 const TlsStream::Binding& TlsStream::binding() const { return state_->channelBinding; }
 
-void TlsStream::read(std::span<char> bytes) {
+bool TlsStream::buffered() const noexcept {
+    return state_->plainOffset != state_->plaintext.size() || !state_->encrypted.empty();
+}
+
+std::size_t TlsStream::read_some(std::span<char> bytes) {
+    if (bytes.empty()) return 0;
     auto& state = *state_;
-    while (!bytes.empty()) {
-        if (state.plainOffset == state.plaintext.size()) state.read_record();
-        const auto count = std::min(bytes.size(), state.plaintext.size() - state.plainOffset);
-        std::memcpy(bytes.data(), state.plaintext.data() + state.plainOffset, count);
-        state.plainOffset += count;
-        bytes = bytes.subspan(count);
-    }
+    if (state.plainOffset == state.plaintext.size()) state.read_record();
+    const auto count = std::min(bytes.size(), state.plaintext.size() - state.plainOffset);
+    std::memcpy(bytes.data(), state.plaintext.data() + state.plainOffset, count);
+    state.plainOffset += count;
+    return count;
+}
+
+void TlsStream::read(std::span<char> bytes) {
+    while (!bytes.empty()) bytes = bytes.subspan(read_some(bytes));
 }
 
 void TlsStream::write(std::span<const char> bytes) {

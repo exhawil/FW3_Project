@@ -17,6 +17,8 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -56,22 +58,27 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private LinearLayout form, toolbar, peerSettings, deviceRows;
     private ScrollView homeScreen, settingsScreen;
     private EditText addressInput, hostKeyInput, deviceNameInput;
-    private TextView hint, settingsHint, folderSummary;
+    private TextView hint, settingsHint, folderSummary, relayHint;
     private android.window.OnBackInvokedCallback settingsBack;
     private SurfaceView video;
     private Spinner rateInput;
     private static final int[] RATES = {32, 48, 64, 72, 80};
+    private static final int[] RELAY_RETRY_MS = {750, 1500, 3000, 6000, 8000, 10000};
     private static final byte MEDIA_KEY = 18;
     private FileTransfer fileTransfer;
-    private static final int PICK_FILE = 21, SHARE_SCREEN = 22, PICK_FOLDER = 23;
-    private Button shareScreen, cancelSend;
+    private static final int PICK_FILE = 21, SHARE_SCREEN = 22, PICK_FOLDER = 23, PICK_SEND_FOLDER = 24;
+    private static final int OPEN_DEVICE_FILE = 25, SAVE_DEVICE_FILE = 26, OPEN_RELAY_FILE = 27;
+    private Button shareScreen;
+    private TransferControls outgoingControls, incomingControls;
     private String shareHost, shareKey, pendingFileKey;
+    private RelayRoute shareRoute;
     private boolean importedPairing;
     private List<PeerDirectory.Device> displayedDevices = List.of();
     private List<String> displayedStates = List.of();
     private final BroadcastReceiver shareState = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (RemoteHost.STATE_CHANGED.equals(intent.getAction())) updateShareButton();
+            else if (DeviceService.TRANSFER_UPDATE.equals(intent.getAction())) updateIncomingControls();
             else updateDeviceState();
         }
     };
@@ -87,15 +94,16 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private String mediaHost;
     private boolean mediaReady;
     private android.window.OnBackInvokedCallback mediaBack;
-    private boolean restoreConnection;
+    private String restorePeer;
     private boolean foreground, resumable;
     private int retries;
+    private long retryAfter;
     private boolean streaming, pointerDown;
     private int pointer = -1, x, y;
     private long lastMove;
     private final ThreadLocal<Transport> workerSession = new ThreadLocal<>();
 
-    private record Request(InetAddress address, int port, String key, int rate) {}
+    private record Request(InetAddress address, int port, String key, int rate, RelayRoute relay) {}
 
     private final class Session implements AutoCloseable {
         final Transport transport;
@@ -120,8 +128,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         var preferences = getPreferences(MODE_PRIVATE);
-        restoreConnection = (state != null && state.getBoolean("restoreConnection")) ||
-            preferences.getBoolean("resumeSession", false);
+        restorePeer = state == null ? null : state.getString("restorePeer");
+        if (restorePeer == null && preferences.getBoolean("resumeSession", false))
+            restorePeer = preferences.getString("hostKey", null);
         if (state != null) {
             pendingFileKey = state.getString("pendingFileKey");
             shareHost = state.getString("shareHost");
@@ -158,6 +167,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         header.addView(iconButton("새로 고침", R.drawable.ic_refresh, this::refreshDevices));
         header.addView(iconButton("설정", R.drawable.ic_connection_settings, () -> showPeerSettings(true)));
         form.addView(header);
+        outgoingControls = new TransferControls(form, "보내는 중", true);
+        incomingControls = new TransferControls(form, "받는 중", false);
         section("주변 기기");
         deviceRows = new LinearLayout(this);
         deviceRows.setOrientation(LinearLayout.VERTICAL);
@@ -166,9 +177,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         styleAction(shareScreen, R.drawable.ic_share_screen);
         shareScreen.setVisibility(View.GONE);
         form.addView(shareScreen);
-        cancelSend = button("보내기 취소", () -> { if (fileTransfer != null) fileTransfer.cancel(); });
-        cancelSend.setVisibility(View.GONE);
-        form.addView(cancelSend);
         hint = text("주변 기기를 검색하고 있습니다…", 14);
         hint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         form.addView(hint);
@@ -201,11 +209,18 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         addressInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         hostKeyInput = edit("PC의 원격 접속 키 (64자)");
         hostKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        addressInput.setText(!restoreConnection && getIntent().getStringExtra("host") != null ?
+        addressInput.setText(restorePeer == null && getIntent().getStringExtra("host") != null ?
             getIntent().getStringExtra("host") : preferences.getString("host", ""));
-        hostKeyInput.setText(!restoreConnection && getIntent().getStringExtra("hostKey") != null ?
+        hostKeyInput.setText(restorePeer == null && getIntent().getStringExtra("hostKey") != null ?
             getIntent().getStringExtra("hostKey") : preferences.getString("hostKey", ""));
         peerSettings.addView(actionButton("기기 직접 등록", R.drawable.ic_pc_screen, this::registerManual));
+        section(peerSettings, "외부망 연결");
+        peerSettings.addView(actionButton("중계 서버 설정", R.drawable.ic_connection_settings, this::showRelaySettings));
+        peerSettings.addView(actionButton("외부망 기기 등록", R.drawable.ic_pc_screen, () -> registerRelayPeer(null)));
+        relayHint = text("", 14);
+        relayHint.setVisibility(View.GONE);
+        relayHint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        peerSettings.addView(relayHint);
         section(peerSettings, "원격 화면");
         rateInput = new Spinner(this);
         rateInput.setContentDescription("1080p 기준 영상 비트레이트");
@@ -248,7 +263,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         setContentView(root);
         form.setFocusableInTouchMode(true);
         form.requestFocus();
-        if (state != null && state.getBoolean("settingsOpen") && !restoreConnection) showPeerSettings(true);
+        if (state != null && state.getBoolean("settingsOpen") && restorePeer == null) showPeerSettings(true);
         updateFolderSummary();
     }
 
@@ -275,11 +290,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private TextView text(String value, int size) {
         TextView view = new TextView(this); view.setText(value); view.setTextSize(size); return view;
     }
-    private EditText edit(String label) {
+    private EditText edit(String label) { return edit(peerSettings, label); }
+
+    private EditText edit(LinearLayout parent, String label) {
         EditText view = new EditText(this);
         view.setSingleLine(true);
         view.setHint(label);
-        peerSettings.addView(view, new LinearLayout.LayoutParams(-1, -2));
+        parent.addView(view, new LinearLayout.LayoutParams(-1, -2));
         return view;
     }
     private void section(String label) { section(form, label); }
@@ -356,6 +373,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void updateDeviceState() {
         var service = DeviceService.current;
+        updateIncomingControls();
         if (service == null) {
             renderDevices(null);
             return;
@@ -380,11 +398,16 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (notice != null) hint.setText(notice);
         else if (identity != null && hint.getText().toString().equals("주변 기기를 검색하고 있습니다…"))
             hint.setText("");
-        if (identity != null && restoreConnection) {
-            restoreConnection = false;
-            var peer = peers == null ? null : peers.device(getPreferences(MODE_PRIVATE).getString("hostKey", ""));
-            if (peer != null) startSession(peer);
+        if (identity != null && peers != null && restorePeer != null) {
+            var peer = peers.device(restorePeer);
+            restorePeer = null;
+            if (peer != null && peers.paired(peer.key())) startSession(peer);
         }
+    }
+
+    private void updateIncomingControls() {
+        var service = DeviceService.current;
+        incomingControls.update(service == null ? null : service.activeReceive());
     }
 
     private void refreshDevices() {
@@ -399,7 +422,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         List<PeerDirectory.Device> devices = peers == null ? List.of() : peers.devices();
         List<String> states = new ArrayList<>();
         for (var peer : devices) {
-            String presence = peer.online() ? "온라인" : "오프라인";
+            Boolean external = peers.relayOnline(peer.key());
+            String presence = peer.online() ? "온라인" : !peers.relayPeer(peer.key()) ? "오프라인" :
+                external == null ? "외부망" : external ? "외부망 온라인" : "외부망 오프라인";
             String approval = peers.automatic(peer.key()) ? "자동 수신" : peers.paired(peer.key()) ? "승인됨" : "승인 전";
             states.add(presence + " · " + approval);
         }
@@ -429,7 +454,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             deviceRows.addView(row, layout);
             var device = new ImageView(this);
             device.setImageResource(peer.android() ? R.drawable.ic_share_screen : R.drawable.ic_pc_screen);
-            device.setAlpha(peer.online() ? 1f : .50f);
+            boolean online = peer.online() || Boolean.TRUE.equals(peers.relayOnline(peer.key()));
+            device.setAlpha(online ? 1f : .50f);
             row.addView(device, new LinearLayout.LayoutParams(dp(26), dp(26)));
             var labels = new LinearLayout(this);
             labels.setOrientation(LinearLayout.VERTICAL);
@@ -441,7 +467,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             name.setEllipsize(android.text.TextUtils.TruncateAt.END);
             labels.addView(name);
             var description = text(state, 12);
-            description.setTextColor(peer.online() ? 0xffa9f1df : 0xffb3c3c8);
+            description.setTextColor(online ? 0xffa9f1df : 0xffb3c3c8);
             labels.addView(description);
             var arrow = new ImageView(this);
             arrow.setImageResource(R.drawable.ic_more);
@@ -462,7 +488,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (!peer.android()) menu.getMenu().add(0, 7, 1, "PC 리모컨 · 멀티미디어")
             .setIcon(R.drawable.ic_media_play_pause).setEnabled(approved && peer.online());
         menu.getMenu().add(0, 2, 1, "파일 보내기").setIcon(R.drawable.ic_send_file).setEnabled(approved);
+        menu.getMenu().add(0, 8, 2, "폴더 보내기").setIcon(R.drawable.ic_folder).setEnabled(approved);
         menu.getMenu().add(0, 3, 2, "이 폰 화면 공유").setIcon(R.drawable.ic_share_screen).setEnabled(approved);
+        if (PeerDirectory.keyValid(peer.key())) {
+            menu.getMenu().add(0, 9, 5, peers.relayPeer(peer.key()) ? "외부망 기기 편집" : "외부망 기기로 등록")
+                .setIcon(R.drawable.ic_trust);
+        }
         if (approved) {
             menu.getMenu().add(0, 4, 3, "이 기기에서 자동 수신").setIcon(R.drawable.ic_receive_file)
                 .setCheckable(true).setChecked(peers.automatic(peer.key()));
@@ -473,7 +504,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         menu.setOnMenuItemClickListener(command -> {
             switch (command.getItemId()) {
                 case 1: startSession(peer); break;
-                case 2: pickFiles(peer); break;
+                case 2: pickFiles(peer, false); break;
+                case 8: pickFiles(peer, true); break;
+                case 9: registerRelayPeer(peer); break;
                 case 3: askToShareScreen(peer); break;
                 case 4:
                     boolean enabled = !peers.automatic(peer.key());
@@ -515,7 +548,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private void rememberPeer(PeerDirectory peers, PeerDirectory.Device peer) {
         try {
             peers.remember(peer);
-            peers.refresh();
             sendAnnouncementSilently(peer.address());
             message(peer.name() + "을(를) 승인했습니다.");
         } catch (Exception problem) { error("기기 승인", problem); }
@@ -593,12 +625,32 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         finishAndRemoveTask();
     }
 
-    private void pickFiles(PeerDirectory.Device peer) {
+    private RelayRoute savedRelay(PeerDirectory.Device peer) {
+        var service = DeviceService.current;
+        return service != null && service.relayContact(peer.key()) ? service.relayRoute() : null;
+    }
+
+    private InetAddress transferAddress(PeerDirectory.Device peer, RelayRoute route) throws Exception {
+        if (route != null && !peer.online()) return null;
+        if ("relay".equals(peer.address())) throw new java.io.IOException("설정에서 중계 서버를 등록하세요.");
+        return Transport.lanAddress(peer.address());
+    }
+
+    private void pickFiles(PeerDirectory.Device peer, boolean folder) {
         if (fileTransfer != null || identity == null) {
             hint.setText("파일 전송이 끝난 뒤 다시 시도하세요.");
             return;
         }
         pendingFileKey = peer.key();
+        openFilePicker(folder);
+    }
+
+    private void openFilePicker(boolean folder) {
+        if (folder) {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_SEND_FOLDER);
+            return;
+        }
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
         picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
@@ -608,11 +660,25 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == PICK_FILE) {
+        if (requestCode == OPEN_DEVICE_FILE || requestCode == SAVE_DEVICE_FILE || requestCode == OPEN_RELAY_FILE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null)
+                handleSettingsFile(requestCode, data.getData());
+            return;
+        }
+        if (requestCode == PICK_FILE || requestCode == PICK_SEND_FOLDER) {
             var peers = directory();
             var peer = peers == null ? null : peers.device(pendingFileKey);
             pendingFileKey = null;
             if (resultCode != RESULT_OK || data == null || peer == null) return;
+            if (requestCode == PICK_SEND_FOLDER) {
+                Uri source = data.getData();
+                if (source == null) return;
+                try {
+                    RelayRoute route = savedRelay(peer);
+                    startFileJob(transferAddress(peer, route), peer.key(), peer.name(), route).startFolder(source);
+                } catch (Exception problem) { error("폴더 전송", problem); }
+                return;
+            }
             var files = new ArrayList<Uri>();
             var items = data.getClipData();
             if (items != null) {
@@ -624,16 +690,32 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (!files.isEmpty()) sendFiles(peer, files);
         }
         if (requestCode == PICK_FOLDER && resultCode == RESULT_OK && data != null) storeDownloadFolder(data);
-        if (requestCode == SHARE_SCREEN && resultCode == RESULT_OK && data != null) {
+        if (requestCode == SHARE_SCREEN) {
+            RelayRoute route = shareRoute;
+            shareRoute = null;
+            if (resultCode != RESULT_OK || data == null) return;
+            if (shareHost == null && route == null) {
+                message("중계 연결 정보를 다시 입력하고 화면 공유를 시작하세요.");
+                return;
+            }
             var metrics = getWindowManager().getMaximumWindowMetrics().getBounds();
             try {
-                startForegroundService(new Intent(this, RemoteHost.class)
+                var service = new Intent(this, RemoteHost.class)
                     .putExtra("result", resultCode).putExtra("projection", data)
                     .putExtra("host", shareHost).putExtra("key", shareKey)
                     .putExtra("width", metrics.width()).putExtra("height", metrics.height())
-                    .putExtra("density", getResources().getDisplayMetrics().densityDpi));
-                hint.setText("화면 공유 대기 중 · PC에서 FW3 Android에 원격 연결하세요.");
-                sendAnnouncementSilently(shareHost);
+                    .putExtra("density", getResources().getDisplayMetrics().densityDpi);
+                byte[] relayKey = route == null ? null : route.keyBytes();
+                try {
+                    if (route != null) service.putExtra("relayHost", route.host())
+                        .putExtra("relayPort", route.port()).putExtra("relayKey", relayKey);
+                    startForegroundService(service);
+                } finally {
+                    if (relayKey != null) java.util.Arrays.fill(relayKey, (byte) 0);
+                }
+                hint.setText(route == null ? "화면 공유 대기 중 · PC에서 FW3 Android에 원격 연결하세요." :
+                    "화면 공유 대기 중 · PC에서 중계 서버로 연결하세요.");
+                if (route == null) sendAnnouncementSilently(shareHost);
             } catch (Exception problem) { error("폰 화면 공유", problem); }
         }
     }
@@ -644,15 +726,21 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             return;
         }
         try {
-            Transport.lanAddress(peer.address());
-            shareHost = peer.address();
-            shareKey = peer.key();
-            var projection = getSystemService(MediaProjectionManager.class);
-            var request = Build.VERSION.SDK_INT >= 34 ?
-                projection.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay()) :
-                projection.createScreenCaptureIntent();
-            startActivityForResult(request, SHARE_SCREEN);
+            RelayRoute route = peer.online() ? null : savedRelay(peer);
+            transferAddress(peer, route);
+            requestScreenShare(route == null ? peer.address() : null, peer.key(), route);
         } catch (Exception problem) { error("폰 화면 공유", problem); }
+    }
+
+    private void requestScreenShare(String host, String key, RelayRoute route) {
+        shareHost = host;
+        shareKey = key;
+        shareRoute = route;
+        var projection = getSystemService(MediaProjectionManager.class);
+        var permission = Build.VERSION.SDK_INT >= 34 ?
+            projection.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay()) :
+            projection.createScreenCaptureIntent();
+        startActivityForResult(permission, SHARE_SCREEN);
     }
 
     private void updateShareButton() {
@@ -660,36 +748,361 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void sendFiles(PeerDirectory.Device peer, List<Uri> files) {
-        if (identity == null || fileTransfer != null) return;
         try {
-            var pc = Transport.lanAddress(peer.address());
-            fileTransfer = new FileTransfer(getApplicationContext(), identity, pc, peer.key(),
-                message -> runOnUiThread(() -> hint.setText(message)),
-                message -> runOnUiThread(() -> {
-                    fileTransfer = null;
-                    cancelSend.setVisibility(View.GONE);
-                    if (!destroying) hint.setText(message);
-                }));
-            cancelSend.setVisibility(View.VISIBLE);
-            hint.setText(peer.name() + "에 보낼 파일을 준비하고 있습니다…");
-            fileTransfer.start(files);
+            RelayRoute route = savedRelay(peer);
+            startFileJob(transferAddress(peer, route), peer.key(), peer.name(), route).start(files);
         } catch (Exception problem) { error("파일 전송", problem); }
+    }
+
+    private FileTransfer startFileJob(InetAddress address, String key, String name, RelayRoute route)
+            throws java.io.IOException {
+        if (identity == null || fileTransfer != null) throw new java.io.IOException("다른 전송을 먼저 마치세요.");
+        fileTransfer = new FileTransfer(getApplicationContext(), identity, address, key,
+            message -> runOnUiThread(() -> hint.setText(message)),
+            message -> runOnUiThread(() -> {
+                fileTransfer = null;
+                outgoingControls.update(null);
+                if (!destroying) hint.setText(message);
+            }), route);
+        fileTransfer.observeTransfer(() -> runOnUiThread(() -> outgoingControls.update(fileTransfer)));
+        outgoingControls.update(fileTransfer);
+        homeScreen.scrollTo(0, 0);
+        hint.setText(name + "에 보낼 파일을 준비하고 있습니다…");
+        return fileTransfer;
+    }
+
+    private final class TransferControls {
+        private final LinearLayout panel;
+        private final Button pause, resume, stop;
+        private final TextView name, amount, speed;
+        private final boolean outgoing;
+        private FileTransfer job;
+        private final Runnable expireRate = this::updateSpeed;
+
+        TransferControls(LinearLayout form, String title, boolean outgoing) {
+            this.outgoing = outgoing;
+            panel = new LinearLayout(ViewerActivity.this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.addView(text(title, 14));
+            name = text("", 14);
+            name.setSingleLine();
+            name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            amount = text("", 13);
+            speed = text("", 13);
+            for (var line : List.of(name, amount, speed)) {
+                line.setVisibility(View.GONE);
+                panel.addView(line);
+            }
+            var buttons = new LinearLayout(ViewerActivity.this);
+            pause = button("일시 정지", () -> request('P'));
+            resume = button("재개", () -> request('R'));
+            stop = button("정지", () -> request('S'));
+            for (var action : List.of(pause, resume, stop))
+                buttons.addView(action, new LinearLayout.LayoutParams(0, -2, 1));
+            panel.addView(buttons);
+            panel.setVisibility(View.GONE);
+            form.addView(panel);
+        }
+
+        void update(FileTransfer transfer) {
+            job = transfer;
+            var state = job == null ? FileTransfer.ControlState.unavailable : job.controlState();
+            panel.setVisibility(job != null && (outgoing || state != FileTransfer.ControlState.unavailable) ?
+                View.VISIBLE : View.GONE);
+            pause.setEnabled(state == FileTransfer.ControlState.running);
+            resume.setEnabled(state == FileTransfer.ControlState.paused);
+            stop.setEnabled(state != FileTransfer.ControlState.pending);
+            var progress = job == null ? null : job.progress();
+            int visibility = progress == null ? View.GONE : View.VISIBLE;
+            name.setVisibility(visibility);
+            amount.setVisibility(visibility);
+            speed.setVisibility(visibility);
+            if (progress != null) {
+                name.setText(progress.file());
+                amount.setText(progress.route() + " · " + formatBytes(progress.done()) + " / " +
+                    formatBytes(progress.total()));
+            }
+            updateSpeed();
+        }
+
+        private String formatBytes(long bytes) {
+            return Formatter.formatShortFileSize(ViewerActivity.this, bytes);
+        }
+
+        private void updateSpeed() {
+            panel.removeCallbacks(expireRate);
+            var progress = job == null ? null : job.progress();
+            if (progress == null) return;
+            long remaining = 1_000 - (SystemClock.elapsedRealtime() - progress.updatedAt());
+            long current = remaining > 0 && !job.isPaused() ? progress.currentRate() : 0;
+            speed.setText("현재 " + formatBytes(current) + "/s · 평균 " + formatBytes(progress.averageRate()) + "/s");
+            if (current > 0) panel.postDelayed(expireRate, remaining);
+        }
+
+        private void request(char command) {
+            if (job != null && !job.requestControl(command) && command == 'S' && outgoing &&
+                    job.controlState() == FileTransfer.ControlState.unavailable) job.cancel();
+            update(job);
+        }
+    }
+
+    private LinearLayout dialogFields() {
+        var fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        int space = dp(24);
+        fields.setPadding(space, dp(12), space, 0);
+        return fields;
+    }
+
+    private boolean savingRelay;
+
+    private record DeviceFile(String name, String key, boolean android) {}
+    private record RelayFile(String host, String port, String relayKey, DeviceFile server) {}
+
+    private void settingsFilePicker(int request) {
+        var intent = new Intent(request == SAVE_DEVICE_FILE ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType(request == SAVE_DEVICE_FILE ? "application/octet-stream" : "*/*");
+        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+            DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download"));
+        if (request == SAVE_DEVICE_FILE) intent.putExtra(Intent.EXTRA_TITLE, "FW3-device.fw3device");
+        startActivityForResult(intent, request);
+    }
+
+    private void handleSettingsFile(int request, Uri uri) {
+        var service = DeviceService.current;
+        if (service == null || service.fingerprint == null) {
+            relayFeedback("기기가 시작되면 파일을 다시 여세요.");
+            return;
+        }
+        final String own = service.fingerprint;
+        final String name = DeviceService.deviceName(this);
+        new Thread(() -> {
+            try {
+                if (request == SAVE_DEVICE_FILE) {
+                    try (var stream = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (stream == null) throw new java.io.IOException("기기 파일을 열 수 없습니다.");
+                        stream.write(("FW3-DEVICE/1\nandroid\n" + own + "\n" + name)
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    runOnUiThread(() -> relayFeedback("내 기기 파일을 저장했습니다."));
+                    return;
+                }
+                var bytes = new byte[1025];
+                int used = 0;
+                try (var stream = getContentResolver().openInputStream(uri)) {
+                    if (stream == null) throw new java.io.IOException("설정 파일을 열 수 없습니다.");
+                    while (used < bytes.length) {
+                        int count = stream.read(bytes, used, bytes.length - used);
+                        if (count <= 0) break;
+                        used += count;
+                    }
+                }
+                if (used >= bytes.length) throw new java.io.IOException("설정 파일이 너무 큽니다.");
+                String[] fields = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .decode(java.nio.ByteBuffer.wrap(bytes, 0, used)).toString().split("\r?\n");
+                if (request == OPEN_DEVICE_FILE && fields.length == 4 && fields[0].equals("FW3-DEVICE/1") &&
+                    (fields[1].equals("windows") || fields[1].equals("android")) && PeerDirectory.keyValid(fields[2])) {
+                    var card = new DeviceFile(fields[3], fields[2], fields[1].equals("android"));
+                    runOnUiThread(() -> registerRelayPeer(null, card));
+                    return;
+                }
+                if (request == OPEN_RELAY_FILE && fields.length == 7 && fields[0].equals("FW3-RELAY/1") &&
+                    fields[1].equals(own) && PeerDirectory.keyValid(fields[5]) && !fields[5].equals(own)) {
+                    RelayRoute.parse(fields[2], Integer.parseInt(fields[3]), fields[4]);
+                    var setup = new RelayFile(fields[2], fields[3], fields[4], new DeviceFile(fields[6], fields[5], false));
+                    runOnUiThread(() -> showRelaySettings(setup));
+                    return;
+                }
+                throw new java.io.IOException("이 기기용 FW3 설정 파일을 선택하세요.");
+            } catch (Exception problem) {
+                runOnUiThread(() -> relayFeedback("FW3 설정 파일을 읽거나 저장할 수 없습니다."));
+            }
+        }, "FW3 settings file").start();
+    }
+
+    private void showRelaySettings() { showRelaySettings(null); }
+
+    private void showRelaySettings(RelayFile setup) {
+        if (savingRelay) return;
+        var fields = dialogFields();
+        var server = edit(fields, "중계 서버 주소");
+        server.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        var preferences = getPreferences(MODE_PRIVATE);
+        String savedHost = RelayPreferences.host(this);
+        int savedPort = RelayPreferences.port(this);
+        server.setText(savedHost.isEmpty() ? preferences.getString("relayHost", "") : savedHost);
+        var port = edit(fields, "중계 서버 포트");
+        port.setInputType(InputType.TYPE_CLASS_NUMBER);
+        port.setText(Integer.toString(savedHost.isEmpty() ? preferences.getInt("relayPort", 47641) : savedPort));
+        boolean stored = RelayPreferences.stored(this);
+        var relayKey = edit(fields, stored ? "중계 키 · 비워두면 저장된 키 사용" : "이 기기의 중계 키 (64자)");
+        relayKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        var receive = new android.widget.Switch(this);
+        receive.setText("등록한 기기의 외부망 파일 받기");
+        receive.setChecked(setup != null || RelayPreferences.receiving(this));
+        fields.addView(receive, new LinearLayout.LayoutParams(-1, -2));
+        if (setup != null) {
+            server.setText(setup.host());
+            port.setText(setup.port());
+            relayKey.setText(setup.relayKey());
+        }
+        var status = text("", 13);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        fields.addView(status);
+        var open = button("중계 연결 파일 열기", () -> settingsFilePicker(OPEN_RELAY_FILE));
+        fields.addView(open);
+        var builder = new AlertDialog.Builder(this).setTitle("중계 서버 설정").setView(fields)
+            .setNegativeButton("닫기", null).setPositiveButton("저장", null);
+        if (stored) builder.setNeutralButton("설정 지우기", null);
+        var dialog = builder.create();
+        dialog.setOnShowListener(ignored -> {
+            open.setOnClickListener(view -> {
+                dialog.dismiss();
+                settingsFilePicker(OPEN_RELAY_FILE);
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                String relayHost = server.getText().toString().trim();
+                final int relayPort;
+                try { relayPort = Integer.parseInt(port.getText().toString()); }
+                catch (NumberFormatException invalid) { port.setError("포트를 확인하세요."); return; }
+                String encoded = relayKey.getText().toString().trim();
+                if (encoded.isEmpty() && (!stored || !savedHost.equals(relayHost) || savedPort != relayPort)) {
+                    relayKey.setError("이 서버의 기기별 중계 키를 입력하세요.");
+                    return;
+                }
+                boolean allowReceiving = receive.isChecked();
+                saveRelay(dialog, status, () -> {
+                    RelayRoute route = encoded.isEmpty() ? RelayPreferences.load(this) :
+                        RelayRoute.parse(relayHost, relayPort, encoded);
+                    if (route == null) throw new java.io.IOException("이 서버의 기기별 중계 키를 입력하세요.");
+                    RelayPreferences.save(this, route, allowReceiving);
+                    if (setup != null) {
+                        var peers = directory();
+                        if (peers != null) peers.rememberRelay(setup.server().key(), setup.server().name(), false);
+                    }
+                    return route;
+                }, allowReceiving);
+            });
+            if (stored) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->
+                saveRelay(dialog, status, () -> { RelayPreferences.clear(this); return null; }, false));
+        });
+        dialog.show();
+    }
+
+    private void saveRelay(AlertDialog dialog, TextView status, java.util.concurrent.Callable<RelayRoute> save,
+                           boolean receive) {
+        if (savingRelay) return;
+        savingRelay = true;
+        var saveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        var clearButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        saveButton.setEnabled(false);
+        if (clearButton != null) clearButton.setEnabled(false);
+        new Thread(() -> {
+            try {
+                RelayRoute route = save.call();
+                runOnUiThread(() -> {
+                    savingRelay = false;
+                    var service = DeviceService.current;
+                    if (service != null) service.setRelay(route, receive);
+                    if (destroying || !dialog.isShowing()) return;
+                    dialog.dismiss();
+                    relayFeedback(route == null ? "중계 설정을 지웠습니다." : "중계 서버 설정을 저장했습니다.");
+                });
+            } catch (Exception failure) {
+                runOnUiThread(() -> {
+                    savingRelay = false;
+                    if (destroying || !dialog.isShowing()) return;
+                    status.setText(failure instanceof IllegalArgumentException || failure instanceof java.io.IOException ?
+                        failure.getMessage() : "중계 키를 저장하거나 읽을 수 없습니다. 키를 다시 입력하세요.");
+                    saveButton.setEnabled(true);
+                    if (clearButton != null) clearButton.setEnabled(true);
+                });
+            }
+        }, "FW3 relay settings").start();
+    }
+
+    private void relayFeedback(String text) {
+        if (settingsScreen.getVisibility() == View.VISIBLE) {
+            relayHint.setText(text);
+            relayHint.setVisibility(View.VISIBLE);
+        } else {
+            hint.setText(text);
+        }
+    }
+
+    private void registerRelayPeer(PeerDirectory.Device current) { registerRelayPeer(current, null); }
+
+    private void registerRelayPeer(PeerDirectory.Device current, DeviceFile imported) {
+        var directory = directory();
+        if (directory == null) return;
+        var fields = dialogFields();
+        var name = edit(fields, "기기 이름");
+        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(47)});
+        var fingerprint = edit(fields, "상대 기기 키 (64자)");
+        fingerprint.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fingerprint.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
+        if (current != null) {
+            name.setText(current.name());
+            fingerprint.setText(current.key());
+            fingerprint.setKeyListener(null);
+        } else if (imported != null) {
+            name.setText(imported.name());
+            fingerprint.setText(imported.key());
+        }
+        var cardActions = new LinearLayout(this);
+        var save = button("내 기기 파일 저장", () -> {});
+        var open = button("상대 기기 파일 열기", () -> {});
+        addAction(cardActions, save, R.drawable.ic_trust);
+        if (current == null) addAction(cardActions, open, R.drawable.ic_pc_screen);
+        fields.addView(cardActions);
+        var dialog = new AlertDialog.Builder(this).setTitle("외부망 기기 등록").setView(fields)
+            .setNegativeButton("취소", null).setPositiveButton("등록", null).create();
+        save.setOnClickListener(view -> {
+            dialog.dismiss();
+            settingsFilePicker(SAVE_DEVICE_FILE);
+        });
+        open.setOnClickListener(view -> {
+            dialog.dismiss();
+            settingsFilePicker(OPEN_DEVICE_FILE);
+        });
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String id = fingerprint.getText().toString().trim().toLowerCase(Locale.ROOT);
+            String caption = name.getText().toString().trim();
+            if (caption.isEmpty()) {
+                name.setError("기기 이름을 입력하세요.");
+                return;
+            }
+            try {
+                Boolean android = imported != null && imported.key().equals(id) ? imported.android() : null;
+                directory.rememberRelay(id, caption, android);
+                dialog.dismiss();
+                relayFeedback(caption + "을(를) 외부망 기기로 등록했습니다.");
+            } catch (Exception failure) { fingerprint.setError(failure.getMessage()); }
+        }));
+        dialog.show();
     }
 
     private void startSession(PeerDirectory.Device peer) {
         if (identity == null || request != null || mediaSession != null) return;
         final InetAddress pc;
-        try { pc = Transport.lanAddress(peer.address()); }
+        final RelayRoute route = savedRelay(peer);
+        try { pc = transferAddress(peer, route); }
         catch (Exception problem) { error("접속", problem); return; }
         int port = getIntent().getIntExtra("port", 47640);
         if (port < 1 || port > 65535) port = 47640;
         int choice = rateInput.getSelectedItemPosition();
-        request = new Request(pc, port, peer.key(), RATES[choice]);
         resumable = false;
         retries = 0;
-        getPreferences(MODE_PRIVATE).edit().putString("host", peer.address()).putString("hostKey", peer.key())
-            .putInt("rate", choice).apply();
-        hint.setText(peer.name() + "에 연결하고 있습니다…");
+        retryAfter = 0;
+        var preferences = getPreferences(MODE_PRIVATE).edit().remove("resumeSession").putInt("rate", choice);
+        if (pc != null) preferences.putString("host", peer.address()).putString("hostKey", peer.key());
+        preferences.apply();
+        showSession(new Request(pc, port, peer.key(), RATES[choice], route), peer.name() + "에 연결하고 있습니다…");
+    }
+
+    private void showSession(Request target, String message) {
+        request = target;
+        hint.setText(message);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         videoArea.setVisibility(View.VISIBLE);
         toolbar.setVisibility(View.VISIBLE);
@@ -722,7 +1135,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             String outcome;
             try {
                 try { announceTo(address); } catch (Exception ignored) {}
-                transport.open(address, 47640);
+                transport.open(address, 47640, null, peer.key());
                 outcome = runController(transport, peer.key());
             } catch (Exception failure) { outcome = failure.getMessage(); }
             finally { transport.close(); }
@@ -766,7 +1179,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void startOnSurface() {
         Request target = request;
-        if (target == null || active != null || !foreground || destroying) return;
+        if (target == null || active != null || !foreground || destroying ||
+                SystemClock.uptimeMillis() < retryAfter) return;
         Surface surface = video.getHolder().getSurface();
         if (!surface.isValid()) return;
         var transport = new Transport(identity);
@@ -774,8 +1188,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         sender = new Session(transport);
         new Thread(() -> {
             try {
-                try { announceTo(target.address()); } catch (Exception ignored) {}
-                transport.open(target.address(), target.port());
+                if (target.address() == null) transport.openRelay(target.relay(), target.key());
+                else {
+                    try { announceTo(target.address()); } catch (Exception ignored) {}
+                    transport.open(target.address(), target.port(), target.relay(), target.key());
+                }
                 workerSession.set(transport);
                 String result = runViewer(transport, surface, target.key(), target.rate());
                 runOnUiThread(() -> sessionEnded(transport, result));
@@ -791,6 +1208,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         runOnUiThread(() -> {
             if (active != session) return;
             remoteWidth = width; remoteHeight = height;
+            hint.setText(session.connectionPath() + " · 화면 연결됨");
             fitVideo(); sender.start();
         });
     }
@@ -800,21 +1218,28 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (active != session) return;
             streaming = true;
             resumable = true;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession", true).apply();
+            getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession", session.connectionPath().equals("LAN")).apply();
             root.postDelayed(() -> { if (active == session && streaming) retries = 0; }, 10000);
             ((View)form.getParent()).setVisibility(View.GONE);
         });
     }
     private void sessionEnded(Transport transport, String message) {
         if (active != transport) return;
-        if (!resumable || retries >= 3) { finishSession(message); return; }
         Request target = request;
+        boolean canRelay = target.relay() != null;
+        if (!resumable || retries >= (canRelay ? RELAY_RETRY_MS.length : 3)) {
+            finishSession(message);
+            return;
+        }
+        int delay = canRelay ? RELAY_RETRY_MS[retries] : 350 << retries;
+        retries++;
+        retryAfter = SystemClock.uptimeMillis() + delay;
         stopTransport();
         showReconnect();
-        root.postDelayed(() -> { if (request == target) startOnSurface(); }, 350L << retries++);
+        root.postDelayed(() -> { if (request == target) startOnSurface(); }, delay);
     }
     private void showReconnect() {
-        hint.setText("변경된 화면에 다시 연결하고 있습니다…");
+        hint.setText("원격 화면에 다시 연결하고 있습니다…");
         ((View)form.getParent()).setVisibility(View.VISIBLE);
     }
     private void fitVideo() {
@@ -864,6 +1289,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
     private void finishSession(String message) {
         request = null;
+        retryAfter = 0;
         getPreferences(MODE_PRIVATE).edit().remove("resumeSession").apply();
         stopTransport();
         videoArea.setVisibility(View.INVISIBLE);
@@ -888,6 +1314,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onStart();
         var changes = new IntentFilter(RemoteHost.STATE_CHANGED);
         changes.addAction(DeviceService.UPDATE);
+        changes.addAction(DeviceService.TRANSFER_UPDATE);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(shareState, changes, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(shareState, changes);
         updateShareButton();
@@ -905,8 +1332,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onResume();
         foreground = true;
         DeviceService.showIn(this);
-        var peers = directory();
-        if (peers != null) peers.refresh();
         startOnSurface();
     }
     @Override protected void onPause() {
@@ -923,7 +1348,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onPause();
     }
     @Override protected void onSaveInstanceState(Bundle state) {
-        state.putBoolean("restoreConnection", request != null);
+        state.putString("restorePeer", request == null ? restorePeer : request.key());
         state.putString("pendingFileKey", pendingFileKey);
         state.putString("shareHost", shareHost);
         state.putString("shareKey", shareKey);
