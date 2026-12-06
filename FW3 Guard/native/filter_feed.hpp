@@ -1,6 +1,7 @@
 #pragma once
 
 #include "network_settings.hpp"
+#include "network_filter.hpp"
 
 #include <filesystem>
 #include <chrono>
@@ -25,6 +26,13 @@ struct RuleOrigin {
     auto operator<=>(const RuleOrigin&) const = default;
 };
 
+struct ScopedElementRule {
+    std::string text, selector;
+    std::vector<std::string> sites, excludedSites;
+    bool allow = false;
+    auto operator<=>(const ScopedElementRule&) const = default;
+};
+
 struct DownloadedRules {
     std::vector<std::string> blockedHosts;
     std::vector<std::string> allowedHosts;
@@ -36,6 +44,10 @@ struct DownloadedRules {
     std::vector<PathRule> dangerUrls;
     std::vector<RuleOrigin> origins;
     std::vector<std::string> sourceNames;
+    std::vector<NetworkRule> networkRules;
+    std::vector<ScopedElementRule> scopedElements;
+    std::vector<std::string> scopedHostExceptions;
+    bool globalNetworkExceptions = false;
     bool operator==(const DownloadedRules&) const = default;
 };
 
@@ -45,7 +57,7 @@ struct RuleCache {
 };
 
 // Compile publisher rules as data. Unsupported filter actions are never evaluated.
-void import_filter_feed(std::string_view feed, DownloadedRules& rules);
+void import_filter_feed(std::string_view feed, DownloadedRules& rules, unsigned source = unsigned(-1));
 void import_threat_feed(std::string_view feed, DownloadedRules& rules);
 void sort_filter_rules(DownloadedRules& rules);
 [[nodiscard]] RuleCache read_filter_cache();

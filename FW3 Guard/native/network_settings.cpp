@@ -13,6 +13,10 @@
 namespace fw3::guard {
 namespace {
 constexpr std::size_t maxEntries = 12;
+constexpr std::size_t maxInspectedDomains = 64;
+constexpr std::size_t maxAppExceptions = 32;
+constexpr std::size_t maxRequestExceptions = 64;
+constexpr std::size_t maxNetworkSettingsBytes = 224 * 1024;
 constexpr std::array defaultFilters{
     "https://easylist.to/easylist/easylist.txt",
     "https://easylist.to/easylist/easyprivacy.txt",
@@ -36,6 +40,41 @@ constexpr std::array threatPresets{
     FilterPreset{"OpenPhish Community", "https://raw.githubusercontent.com/openphish/public_feed/refs/heads/main/feed.txt", L"피싱 주소"}
 };
 
+bool valid_app_exception_host(std::string_view value) {
+    if (value.starts_with(domainExceptionPrefix)) value.remove_prefix(domainExceptionPrefix.size());
+    return valid_hostname(value) && value.find('.') != value.npos && !value.ends_with(".local") &&
+        !value.ends_with(".localhost") && !value.ends_with(".home.arpa") &&
+        value.find_first_not_of("0123456789.") != value.npos;
+}
+
+bool same_path(std::wstring_view left, std::wstring_view right) {
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(),
+                                static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+std::optional<std::wstring> app_exception_path(std::wstring_view value) {
+    if (value.empty() || value.size() > 512 ||
+        std::ranges::any_of(value, [](wchar_t c) { return c < L' '; })) return std::nullopt;
+    auto path = std::filesystem::path(value).lexically_normal();
+    if (!path.is_absolute() || !same_path(path.extension().native(), L".exe")) return std::nullopt;
+    path.make_preferred();
+    return std::move(path).native();
+}
+
+std::optional<RequestInspectionException> request_inspection_exception(std::string_view url) {
+    if (url.find('?') != url.npos) return std::nullopt;
+    const bool secure = !url.starts_with("http://");
+    const auto validationUrl = secure ? std::string{} : "https://" + std::string(url.substr(7));
+    const auto endpoint = parse_https_endpoint(secure ? url : std::string_view(validationUrl));
+    if (!endpoint || endpoint->port != 443) return std::nullopt;
+    const std::size_t schemeLength = secure ? 8 : 7;
+    const auto path = url.find('/', schemeLength);
+    const auto authority = url.substr(schemeLength, path - schemeLength);
+    if (!secure && authority.find(':') != authority.npos) return std::nullopt;
+    const auto host = authority.substr(0, authority.find(':'));
+    return RequestInspectionException{normalize_host(host), std::string(url.substr(path)), secure};
+}
+
 bool write_network_settings(const NetworkSettings& settings) {
     const auto directory = guard_data_path();
     if (directory.empty()) return false;
@@ -50,6 +89,16 @@ bool write_network_settings(const NetworkSettings& settings) {
     for (const auto& value : settings.resolvers) output << "dns=" << value << '\n';
     output << "active=" << settings.activeResolver << "\ndefuse-detectors=" << (settings.defuseDetectors ? '1' : '0') << '\n';
     if (!settings.defaultAllowedSites) output << "default-allowed-sites=0\n";
+    for (const auto& domain : settings.inspectedDomains) output << "inspect-domain=" << domain << '\n';
+    for (const auto& rule : settings.appInspectionExceptions) {
+        const auto path = std::filesystem::path(rule.executable).u8string();
+        output << "inspect-app-exception=" << rule.host << '\t';
+        output.write(reinterpret_cast<const char*>(path.data()), static_cast<std::streamsize>(path.size()));
+        output << '\n';
+    }
+    for (const auto& rule : settings.requestInspectionExceptions) {
+        output << "inspect-request-exception=" << inspection_request_url(rule) << '\n';
+    }
     output.close();
     if (output && MoveFileExW(pending.c_str(), (directory / L"network.txt").c_str(),
                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
@@ -101,7 +150,7 @@ NetworkSettings read_network_settings() {
     if (directory.empty()) return default_network_settings();
     const auto file = directory / L"network.txt";
     std::error_code error;
-    if (std::filesystem::file_size(file, error) > 40000 || error) return default_network_settings();
+    if (std::filesystem::file_size(file, error) > maxNetworkSettingsBytes || error) return default_network_settings();
     std::ifstream input(file);
     std::string line;
     if (!std::getline(input, line) || line != "FW3 Guard network 1") return default_network_settings();
@@ -118,6 +167,36 @@ NetworkSettings read_network_settings() {
         }
         if (key == "default-allowed-sites" && (url == "0" || url == "1")) {
             result.defaultAllowedSites = url == "1";
+            continue;
+        }
+        if (key == "inspect-domain") {
+            if (valid_hostname(url) && url.find('.') != url.npos &&
+                result.inspectedDomains.size() < maxInspectedDomains &&
+                std::ranges::find(result.inspectedDomains, url) == result.inspectedDomains.end()) {
+                result.inspectedDomains.push_back(std::move(url));
+            }
+            continue;
+        }
+        if (key == "inspect-app-exception") {
+            const auto tab = url.find('\t');
+            if (tab != url.npos && result.appInspectionExceptions.size() < maxAppExceptions) {
+                const auto host = std::string_view(url).substr(0, tab);
+                const auto path = std::string_view(url).substr(tab + 1);
+                try {
+                    const auto unicode = std::filesystem::path(std::u8string_view(
+                        reinterpret_cast<const char8_t*>(path.data()), path.size()));
+                    if (auto executable = app_exception_path(unicode.native()); executable && valid_app_exception_host(host)) {
+                        result.appInspectionExceptions.push_back({std::string(host), std::move(*executable)});
+                    }
+                } catch (const std::filesystem::filesystem_error&) {}
+            }
+            continue;
+        }
+        if (key == "inspect-request-exception") {
+            if (auto rule = request_inspection_exception(url); rule &&
+                result.requestInspectionExceptions.size() < maxRequestExceptions) {
+                result.requestInspectionExceptions.push_back(std::move(*rule));
+            }
             continue;
         }
         if ((key != "filter" && key != "threat" && key != "dns") || !parse_https_endpoint(url)) return default_network_settings();
@@ -182,26 +261,84 @@ NetworkResult change_network_settings(NetworkList list, NetworkChange change, st
 
 namespace {
 
-bool set_network_flag(bool NetworkSettings::*flag, bool enabled) {
+NetworkResult update_network_options(const auto& update) {
     const std::unique_ptr<void, decltype(&CloseHandle)> lock(CreateMutexW(nullptr, FALSE, L"Local\\FW3GuardNetworkSettings"),
                                                             CloseHandle);
-    if (!lock) return false;
+    if (!lock) return NetworkResult::saveFailed;
     const auto acquired = WaitForSingleObject(lock.get(), 5000);
-    if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) return false;
+    if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) return NetworkResult::saveFailed;
     const std::unique_ptr<void, decltype(&ReleaseMutex)> held(lock.get(), ReleaseMutex);
     auto settings = read_network_settings();
-    settings.*flag = enabled;
-    return write_network_settings(settings);
+    const auto result = update(settings);
+    if (result != NetworkResult::ok) return result;
+    return write_network_settings(settings) ? NetworkResult::ok : NetworkResult::saveFailed;
 }
 
 } // namespace
 
 bool set_adblock_detection_guard(bool enabled) {
-    return set_network_flag(&NetworkSettings::defuseDetectors, enabled);
+    return update_network_options([enabled](auto& settings) {
+        settings.defuseDetectors = enabled;
+        return NetworkResult::ok;
+    }) == NetworkResult::ok;
 }
 
 bool set_default_allowed_sites(bool enabled) {
-    return set_network_flag(&NetworkSettings::defaultAllowedSites, enabled);
+    return update_network_options([enabled](auto& settings) {
+        settings.defaultAllowedSites = enabled;
+        return NetworkResult::ok;
+    }) == NetworkResult::ok;
+}
+
+NetworkResult set_domain_inspection(std::string_view domain, bool enabled) {
+    const auto host = normalize_host(domain);
+    if (!valid_hostname(host) || host.find('.') == host.npos) return NetworkResult::invalid;
+    return update_network_options([&](auto& settings) {
+        auto& domains = settings.inspectedDomains;
+        const auto entry = std::ranges::find(domains, host);
+        if (!enabled) {
+            if (entry != domains.end()) domains.erase(entry);
+        } else if (entry == domains.end()) {
+            if (domains.size() >= maxInspectedDomains) return NetworkResult::limit;
+            domains.push_back(host);
+        }
+        return NetworkResult::ok;
+    });
+}
+
+NetworkResult change_app_inspection_exception(std::string_view value, std::wstring_view path, bool enabled) {
+    const auto host = normalize_host(value);
+    const auto executable = app_exception_path(path);
+    if (!executable || !valid_app_exception_host(host)) return NetworkResult::invalid;
+    return update_network_options([&](auto& settings) {
+        auto& rules = settings.appInspectionExceptions;
+        const auto entry = std::ranges::find_if(rules, [&](const auto& rule) {
+            return rule.host == host && same_path(rule.executable, *executable);
+        });
+        if (!enabled) {
+            if (entry != rules.end()) rules.erase(entry);
+        } else if (entry == rules.end()) {
+            if (rules.size() >= maxAppExceptions) return NetworkResult::limit;
+            rules.push_back({host, *executable});
+        }
+        return NetworkResult::ok;
+    });
+}
+
+NetworkResult change_request_inspection_exception(std::string_view url, bool enabled) {
+    const auto rule = request_inspection_exception(url);
+    if (!rule) return NetworkResult::invalid;
+    return update_network_options([&](auto& settings) {
+        auto& rules = settings.requestInspectionExceptions;
+        const auto entry = std::ranges::find(rules, *rule);
+        if (!enabled) {
+            if (entry != rules.end()) rules.erase(entry);
+        } else if (entry == rules.end()) {
+            if (rules.size() >= maxRequestExceptions) return NetworkResult::limit;
+            rules.push_back(*rule);
+        }
+        return NetworkResult::ok;
+    });
 }
 
 } // namespace fw3::guard

@@ -12,7 +12,27 @@ enum class BlockReason : std::uint8_t { none, builtIn, subscription, path, userP
 struct BlockDecision {
     BlockReason reason = BlockReason::none;
     std::string_view source;
+    std::string rule;
     explicit operator bool() const { return reason != BlockReason::none; }
+};
+
+struct RequestDecision {
+    BlockDecision block;
+    std::string_view source;
+    std::string rule;
+};
+
+struct RequestLogEntry {
+    std::uint64_t id = 0, time = 0;
+    std::string host, target, source, rule;
+    BlockReason reason = BlockReason::none;
+    bool secure = true;
+};
+
+struct RequestLogCursor {
+    std::uint64_t generation = 0;
+    std::uint64_t sequence = 0;
+    bool operator==(const RequestLogCursor&) const = default;
 };
 
 struct BlockEntry {
@@ -21,8 +41,21 @@ struct BlockEntry {
     BlockReason reason = BlockReason::none;
     std::string host;
     std::string source;
+    std::wstring executable;
 
     bool operator==(const BlockEntry&) const = default;
+};
+
+class BlockHistoryClient {
+public:
+    using ExecutableLookup = std::wstring (*)(std::uintptr_t);
+    BlockHistoryClient(std::uintptr_t context, ExecutableLookup lookup) noexcept;
+    ~BlockHistoryClient();
+    BlockHistoryClient(const BlockHistoryClient&) = delete;
+    BlockHistoryClient& operator=(const BlockHistoryClient&) = delete;
+private:
+    std::uintptr_t previousContext_;
+    ExecutableLookup previousLookup_;
 };
 
 class BlockHistorySession {
@@ -41,4 +74,7 @@ void record_block(std::string_view host, BlockDecision decision) noexcept;
 [[nodiscard]] std::vector<std::string> quick_exceptions();
 [[nodiscard]] bool set_quick_exception(std::string_view host, bool enabled);
 [[nodiscard]] bool replace_quick_exception(std::string_view previous, std::string_view replacement);
+void record_request(std::string_view host, std::string_view target, bool secure, const RequestDecision& decision) noexcept;
+// A cursor renews capture even when no rows changed. In that case no snapshot is returned.
+[[nodiscard]] std::optional<std::vector<RequestLogEntry>> read_request_log(bool capture, RequestLogCursor* cursor = nullptr);
 } // namespace fw3::guard

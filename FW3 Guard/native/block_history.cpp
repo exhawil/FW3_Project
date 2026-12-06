@@ -17,7 +17,9 @@ using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 constexpr unsigned capacity = 128;
 constexpr unsigned maxExceptions = 32;
 constexpr std::size_t maxExceptionBytes = 2048;
-constexpr std::uint32_t signature = 0x31484247;
+constexpr std::uint32_t signature = 0x32484247;
+constexpr unsigned requestCapacity = 320;
+constexpr wchar_t requestMappingSuffix[] = L".requests.v2";
 
 struct Record {
     std::uint64_t time;
@@ -25,16 +27,35 @@ struct Record {
     BlockReason reason;
     std::array<char, 254> host;
     std::array<char, 96> source;
+    std::array<wchar_t, 513> executable;
 };
 struct SharedHistory {
     std::uint32_t signature;
     unsigned next, count;
     std::array<Record, capacity> records;
 };
+struct RequestRecord {
+    std::uint64_t id, time;
+    std::array<char, 254> host;
+    std::array<char, 1025> target;
+    std::array<char, 96> source;
+    std::array<char, 1025> rule;
+    BlockReason reason;
+    bool secure;
+};
+struct SharedRequestLog {
+    alignas(8) volatile LONG64 captureUntil;
+    RequestLogCursor position;
+    std::array<RequestRecord, requestCapacity> rows;
+};
 struct Session {
     Handle map{nullptr, CloseHandle}, mutex{nullptr, CloseHandle};
     SharedHistory* data = nullptr;
+    Handle requestMap{nullptr, CloseHandle}, requestMutex{nullptr, CloseHandle};
+    SharedRequestLog* requests = nullptr;
 } session;
+thread_local std::uintptr_t clientContext = 0;
+thread_local BlockHistoryClient::ExecutableLookup clientLookup = nullptr;
 
 std::wstring object_prefix() {
     HANDLE tokenHandle{};
@@ -64,8 +85,8 @@ private:
     bool held_;
 };
 
-template<std::size_t N> std::string_view stored(const std::array<char, N>& value) {
-    return {value.data(), static_cast<std::size_t>(std::ranges::find(value, '\0') - value.begin())};
+template<class Char, std::size_t N> std::basic_string_view<Char> stored(const std::array<Char, N>& value) {
+    return {value.data(), static_cast<std::size_t>(std::ranges::find(value, Char{}) - value.begin())};
 }
 
 template<std::size_t N> void store(std::array<char, N>& field, std::string_view value) {
@@ -92,9 +113,9 @@ BlockHistorySession::BlockHistorySession() noexcept {
     try {
         const auto prefix = object_prefix();
         if (prefix.empty()) return;
-        Handle mutex(CreateMutexW(nullptr, FALSE, (prefix + L".lock").c_str()), CloseHandle);
+        Handle mutex(CreateMutexW(nullptr, FALSE, (prefix + L".v2.lock").c_str()), CloseHandle);
         Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedHistory),
-                                           prefix.c_str()), CloseHandle);
+                                           (prefix + L".v2").c_str()), CloseHandle);
         if (!mutex || !mapping) return;
         const Lock lock(mutex.get(), 200);
         if (!lock) return;
@@ -106,20 +127,118 @@ BlockHistorySession::BlockHistorySession() noexcept {
         session.mutex = std::move(mutex);
         session.map = std::move(mapping);
         open_ = true;
+        Handle requestMap(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedRequestLog),
+                                            (prefix + requestMappingSuffix).c_str()), CloseHandle);
+        Handle requestMutex(CreateMutexW(nullptr, FALSE, (prefix + requestMappingSuffix + L".lock").c_str()), CloseHandle);
+        if (!requestMap || !requestMutex) return;
+        const Lock requestLock(requestMutex.get(), 200);
+        if (!requestLock) return;
+        auto* requests = static_cast<SharedRequestLog*>(MapViewOfFile(requestMap.get(), FILE_MAP_WRITE, 0, 0,
+                                                                     sizeof(SharedRequestLog)));
+        if (!requests) return;
+        FILETIME now{};
+        GetSystemTimePreciseAsFileTime(&now);
+        requests->position = {(static_cast<std::uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime, 0};
+        InterlockedExchange64(&requests->captureUntil, 0);
+        session.requests = requests;
+        session.requestMap = std::move(requestMap);
+        session.requestMutex = std::move(requestMutex);
     } catch (...) {}
 }
 
 BlockHistorySession::~BlockHistorySession() {
     if (!open_) return;
+    if (session.requests) UnmapViewOfFile(session.requests);
+    session.requests = nullptr;
+    session.requestMap.reset();
+    session.requestMutex.reset();
     UnmapViewOfFile(session.data);
     session.data = nullptr;
     session.map.reset();
     session.mutex.reset();
 }
 
+void record_request(std::string_view host, std::string_view target, bool secure, const RequestDecision& decision) noexcept {
+    const auto data = session.requests;
+    if (!data || static_cast<LONG64>(GetTickCount64()) >= InterlockedCompareExchange64(&data->captureUntil, 0, 0)) return;
+    const Lock lock(session.requestMutex.get(), 0);
+    if (!lock) return;
+    auto& row = data->rows[data->position.sequence++ % requestCapacity];
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    row.time = (static_cast<std::uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    row.id = data->position.sequence;
+    row.reason = decision.block.reason;
+    row.secure = secure;
+    store(row.host, host);
+    const auto path = target.substr(0, target.find_first_of("?#"));
+    store(row.target, path.size() < row.target.size() ? path : std::string_view{});
+    store(row.source, decision.block ? decision.block.source : decision.source);
+    store(row.rule, decision.block ? decision.block.rule : decision.rule);
+}
+
+std::optional<std::vector<RequestLogEntry>> read_request_log(bool capture, RequestLogCursor* cursor) {
+    const auto prefix = object_prefix();
+    if (prefix.empty()) return std::nullopt;
+    const Handle mapping(OpenFileMappingW(FILE_MAP_WRITE, FALSE, (prefix + requestMappingSuffix).c_str()), CloseHandle);
+    if (!mapping) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND || (cursor && *cursor == RequestLogCursor{})) return std::nullopt;
+        if (cursor) *cursor = {};
+        return std::vector<RequestLogEntry>{};
+    }
+    const Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE,
+                                 (prefix + requestMappingSuffix + L".lock").c_str()), CloseHandle);
+    if (!mutex) return std::nullopt;
+    const std::unique_ptr<SharedRequestLog, decltype(&UnmapViewOfFile)> data(
+        static_cast<SharedRequestLog*>(MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(SharedRequestLog))),
+        UnmapViewOfFile);
+    if (!data) return std::nullopt;
+    std::unique_ptr<RequestRecord[]> copy;
+    std::size_t count = 0;
+    RequestLogCursor position{};
+    {
+        const Lock lock(mutex.get(), 4);
+        if (!lock) return std::nullopt;
+        if (capture) InterlockedExchange64(&data->captureUntil, static_cast<LONG64>(GetTickCount64() + 2500));
+        position = data->position;
+        if (cursor && *cursor == position) return std::nullopt;
+        count = static_cast<std::size_t>(std::min<std::uint64_t>(position.sequence, requestCapacity));
+        if (count) {
+            copy = std::make_unique_for_overwrite<RequestRecord[]>(count);
+            for (std::size_t offset = 0; offset < count; ++offset) {
+                copy[offset] = data->rows[(position.sequence - offset - 1) % requestCapacity];
+            }
+        }
+    }
+    std::vector<RequestLogEntry> out;
+    out.reserve(count);
+    for (std::size_t offset = 0; offset < count; ++offset) {
+        const auto& row = copy[offset];
+        out.push_back({row.id, row.time, std::string(stored(row.host)), std::string(stored(row.target)),
+                       std::string(stored(row.source)), std::string(stored(row.rule)), row.reason, row.secure});
+    }
+    if (cursor) *cursor = position;
+    return out;
+}
+
+BlockHistoryClient::BlockHistoryClient(std::uintptr_t context, ExecutableLookup lookup) noexcept
+    : previousContext_(clientContext), previousLookup_(clientLookup) {
+    clientContext = context;
+    clientLookup = lookup;
+}
+
+BlockHistoryClient::~BlockHistoryClient() {
+    clientContext = previousContext_;
+    clientLookup = previousLookup_;
+}
+
 void record_block(std::string_view host, BlockDecision decision) noexcept {
     auto* data = session.data;
     if (!data || !decision || !valid_hostname(host)) return;
+    std::wstring executable;
+    if (clientLookup && (decision.reason == BlockReason::inspectionFailure || decision.reason == BlockReason::siteDenied)) {
+        try { executable = clientLookup(clientContext); } catch (...) {}
+    }
     const Lock lock(session.mutex.get(), 0);
     if (!lock) return;
     FILETIME now{};
@@ -128,7 +247,7 @@ void record_block(std::string_view host, BlockDecision decision) noexcept {
     const auto previous = (data->next + capacity - 1) % capacity;
     auto& recent = data->records[previous];
     if (data->count && recent.reason == decision.reason && stored(recent.host) == host && stored(recent.source) == decision.source &&
-        time >= recent.time && time - recent.time < 5ULL * 10000000) {
+        stored(recent.executable) == executable && time >= recent.time && time - recent.time < 5ULL * 10000000) {
         if (recent.hits < 99999) ++recent.hits;
         recent.time = time;
         return;
@@ -139,6 +258,11 @@ void record_block(std::string_view host, BlockDecision decision) noexcept {
     entry.reason = decision.reason;
     store(entry.host, host);
     store(entry.source, decision.source);
+    entry.executable[0] = L'\0';
+    if (!executable.empty() && executable.size() < entry.executable.size()) {
+        std::ranges::copy(executable, entry.executable.begin());
+        entry.executable[executable.size()] = L'\0';
+    }
     data->next = (data->next + 1) % capacity;
     if (data->count < capacity) ++data->count;
 }
@@ -147,8 +271,8 @@ namespace {
 std::optional<std::vector<BlockEntry>> read_recent_blocks(DWORD wait) {
     const auto prefix = object_prefix();
     if (prefix.empty()) return {};
-    const Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (prefix + L".lock").c_str()), CloseHandle);
-    const Handle mapping(OpenFileMappingW(FILE_MAP_READ, FALSE, prefix.c_str()), CloseHandle);
+    const Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (prefix + L".v2.lock").c_str()), CloseHandle);
+    const Handle mapping(OpenFileMappingW(FILE_MAP_READ, FALSE, (prefix + L".v2").c_str()), CloseHandle);
     if (!mutex || !mapping) return {};
     const std::unique_ptr<const SharedHistory, decltype(&UnmapViewOfFile)> data(
         static_cast<const SharedHistory*>(MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, sizeof(SharedHistory))), UnmapViewOfFile);
@@ -166,7 +290,8 @@ std::optional<std::vector<BlockEntry>> read_recent_blocks(DWORD wait) {
         const auto& row = copy.records[(copy.next + capacity - 1 - i) % capacity];
         const auto host = stored(row.host);
         if (!valid_hostname(host) || row.reason < BlockReason::builtIn || row.reason > BlockReason::siteDenied) continue;
-        entries.push_back({row.time, row.hits, row.reason, std::string(host), std::string(stored(row.source))});
+        entries.push_back({row.time, row.hits, row.reason, std::string(host), std::string(stored(row.source)),
+                           std::wstring(stored(row.executable))});
     }
     return entries;
 }

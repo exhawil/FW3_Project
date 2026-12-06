@@ -22,7 +22,8 @@ constexpr std::size_t maxCacheBytes = 24 * 1024 * 1024;
 constexpr std::string_view oldCacheHeader = "FW3 Guard subscriptions 1";
 constexpr std::string_view priorCacheHeader = "FW3 Guard subscriptions 2";
 constexpr std::string_view trackedCacheHeader = "FW3 Guard subscriptions 3";
-constexpr std::string_view cacheHeader = "FW3 Guard subscriptions 4";
+constexpr std::string_view originsCacheHeader = "FW3 Guard subscriptions 4";
+constexpr std::string_view cacheHeader = "FW3 Guard subscriptions 5";
 using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
 bool stopped(HANDLE stop) {
@@ -67,7 +68,23 @@ void import_elements(std::string_view line, DownloadedRules& rules) {
     const bool exception = tail.starts_with("#@#");
     if (!exception && !tail.starts_with("##")) return;
     const auto selector = tail.substr(exception ? 3 : 2);
-    if (!usable_selector(selector) || hosts.find_first_of("~[]*") != hosts.npos) return;
+    if (!usable_selector(selector) || hosts.find_first_of("[]*") != hosts.npos) return;
+    if (hosts.find('~') != hosts.npos) {
+        ScopedElementRule rule{std::string(line), std::string(selector), {}, {}, exception};
+        while (!hosts.empty()) {
+            const auto comma = hosts.find(',');
+            auto scope = hosts.substr(0, comma);
+            const bool exclude = scope.starts_with('~');
+            if (exclude) scope.remove_prefix(1);
+            const auto name = normalize_host(scope);
+            if (!usable_host(name)) return;
+            (exclude ? rule.excludedSites : rule.sites).push_back(name);
+            if (comma == hosts.npos) break;
+            hosts.remove_prefix(comma + 1);
+        }
+        rules.scopedElements.push_back(std::move(rule));
+        return;
+    }
     auto& entries = exception ? rules.shownElements : rules.hiddenElements;
     if (hosts.empty()) {
         if (selector.starts_with('#') || selector.starts_with('.')) entries.push_back({{}, std::string(selector)});
@@ -89,10 +106,11 @@ bool usable_path(std::string_view path) {
     });
 }
 
-std::filesystem::path cache_path(unsigned generation = 4) {
+std::filesystem::path cache_path(unsigned generation = 5) {
     const auto folder = guard_data_path();
     return folder.empty() ? std::filesystem::path{} :
-        folder / (generation == 4 ? L"subscriptions-v4.rules" : generation == 3 ? L"subscriptions-v3.rules" :
+        folder / (generation == 5 ? L"subscriptions-v5.rules" : generation == 4 ? L"subscriptions-v4.rules" :
+                  generation == 3 ? L"subscriptions-v3.rules" :
                   generation == 2 ? L"subscriptions-v2.rules" : L"subscriptions.rules");
 }
 
@@ -150,6 +168,8 @@ bool publish_cache(const std::filesystem::path& path, const DownloadedRules& rul
     for (const auto& rule : rules.shownElements) output << "S " << rule.host << ' ' << rule.pathPrefix << '\n';
     for (const auto& host : rules.dangerHosts) output << "D " << host << '\n';
     for (const auto& rule : rules.dangerUrls) output << "T " << rule.host << ' ' << rule.pathPrefix << '\n';
+    for (const auto& rule : rules.networkRules) output << "N " << rule.source << ' ' << rule.text << '\n';
+    for (const auto& rule : rules.scopedElements) output << "C " << rule.text << '\n';
     for (const auto& origin : rules.origins) output << "Q " << origin.kind << ' ' << origin.source << ' ' << origin.key << '\n';
     output.close();
     if (output && std::filesystem::file_size(pending, error) <= maxCacheBytes && !error && !stopped(stop) &&
@@ -199,53 +219,54 @@ void import_threat_feed(std::string_view feed, DownloadedRules& rules) {
     }
 }
 
-void import_filter_feed(std::string_view feed, DownloadedRules& rules) {
+void import_filter_feed(std::string_view feed, DownloadedRules& rules, unsigned source) {
     while (!feed.empty()) {
         const auto separator = feed.find('\n');
         auto line = feed.substr(0, separator);
         feed = separator == feed.npos ? std::string_view{} : feed.substr(separator + 1);
         if (line.ends_with('\r')) line.remove_suffix(1);
+        const auto original = line;
         const bool exception = line.starts_with("@@||");
         if (exception) line.remove_prefix(2);
         if (!line.starts_with("||")) {
-            import_elements(line, rules);
+            if (line.find('#') != line.npos) import_elements(line, rules);
+            else (void)import_network_rule(original, source, rules.networkRules);
             continue;
         }
         line.remove_prefix(2);
         const auto options = line.find('$');
-        // Where an exception is scoped to a path/resource/site, prefer the whole
-        // destination exception over blocking traffic we cannot classify.
         if (options != line.npos) {
-            if (!exception) continue;
             const auto domainRule = line.substr(0, options);
             const auto modifiers = line.substr(options + 1);
-            if (domainRule.ends_with('^')) {
+            if (exception && domainRule.ends_with('^') &&
+                (modifiers == "elemhide" || modifiers == "generichide" || modifiers == "specifichide")) {
                 const auto name = normalize_host(domainRule.substr(0, domainRule.size() - 1));
                 if (usable_host(name)) {
-                    // Respect page-level exceptions where request-document context is unavailable.
                     if (modifiers == "elemhide") rules.shownElements.push_back({name, "!all"});
                     if (modifiers == "generichide") rules.shownElements.push_back({name, "!generic"});
                     if (modifiers == "specifichide") rules.shownElements.push_back({name, "!specific"});
                 }
-            }
-            line = line.substr(0, options);
+            } else (void)import_network_rule(original, source, rules.networkRules);
+            continue;
         }
         const auto delimiter = line.find_first_of("/^");
-        if (delimiter == line.npos) continue;
+        if (delimiter == line.npos) {
+            (void)import_network_rule(original, source, rules.networkRules);
+            continue;
+        }
         const auto host = normalize_host(line.substr(0, delimiter));
-        if (!usable_host(host)) continue;
+        if (!usable_host(host)) {
+            (void)import_network_rule(original, source, rules.networkRules);
+            continue;
+        }
         auto suffix = line.substr(delimiter);
         if (suffix == "^") {
             (exception ? rules.allowedHosts : rules.blockedHosts).push_back(host);
         } else if (suffix.starts_with('/')) {
-            if (exception && suffix.ends_with('^')) suffix.remove_suffix(1);
             if (usable_path(suffix)) {
                 (exception ? rules.allowedPaths : rules.blockedPaths).push_back({host, ascii_lower(suffix)});
-                if (exception) rules.allowedHosts.push_back(host);
-            } else if (exception) {
-                rules.allowedHosts.push_back(host);
-            }
-        }
+            } else (void)import_network_rule(original, source, rules.networkRules);
+        } else (void)import_network_rule(original, source, rules.networkRules);
     }
 }
 
@@ -264,6 +285,17 @@ void sort_filter_rules(DownloadedRules& rules) {
     sort_unique(rules.dangerHosts);
     sort_unique(rules.dangerUrls);
     sort_unique(rules.origins);
+    sort_unique(rules.networkRules);
+    sort_unique(rules.scopedElements);
+    rules.scopedHostExceptions.clear();
+    rules.globalNetworkExceptions = false;
+    for (const auto& rule : rules.networkRules) {
+        if (!rule.allow) continue;
+        if (rule.key.starts_with('!') || rule.documentScope) rules.globalNetworkExceptions = true;
+        else rules.scopedHostExceptions.push_back(rule.key);
+    }
+    for (const auto& rule : rules.allowedPaths) rules.scopedHostExceptions.push_back(rule.host);
+    sort_unique(rules.scopedHostExceptions);
 }
 
 std::string source_name(std::string_view url) {
@@ -282,7 +314,7 @@ RuleCache read_filter_cache() {
     if (path.empty()) return {};
     std::error_code error;
     auto size = std::filesystem::file_size(path, error);
-    for (unsigned generation = 3; generation && error == std::errc::no_such_file_or_directory; --generation) {
+    for (unsigned generation = 4; generation && error == std::errc::no_such_file_or_directory; --generation) {
         path = cache_path(generation);
         size = std::filesystem::file_size(path, error);
     }
@@ -290,9 +322,10 @@ RuleCache read_filter_cache() {
     const auto modified = std::filesystem::last_write_time(path, error);
     std::ifstream input(path, std::ios::binary);
     std::string line;
-    if (!std::getline(input, line) || (line != cacheHeader && line != trackedCacheHeader &&
+    if (!std::getline(input, line) || (line != cacheHeader && line != originsCacheHeader && line != trackedCacheHeader &&
                                       line != priorCacheHeader && line != oldCacheHeader)) return {};
-    const bool hasOrigins = line == cacheHeader;
+    const bool currentCache = line == cacheHeader;
+    const bool hasOrigins = currentCache || line == originsCacheHeader;
     const bool tracked = hasOrigins || line == trackedCacheHeader;
     const bool cosmeticCache = line != oldCacheHeader;
     std::vector<std::string> sources;
@@ -307,7 +340,7 @@ RuleCache read_filter_cache() {
             entries.emplace_back(value);
             rules->sourceNames.push_back(source_name(value));
         } else if (hasOrigins && line[0] == 'Q') {
-            if (value.size() < 5 || std::string_view("BDPT").find(value[0]) == value.npos || value[1] != ' ') return {};
+            if (value.size() < 5 || std::string_view("ABDEPT").find(value[0]) == value.npos || value[1] != ' ') return {};
             const auto next = value.find(' ', 2);
             if (next == value.npos) return {};
             unsigned source{};
@@ -315,6 +348,17 @@ RuleCache read_filter_cache() {
             if (err != std::errc{} || end != value.data() + next || source >= rules->sourceNames.size() ||
                 next + 1 == value.size() || value.size() > 1300) return {};
             rules->origins.push_back({value[0], std::string(value.substr(next + 1)), source});
+        } else if (currentCache && line[0] == 'N') {
+            const auto split = value.find(' ');
+            if (split == value.npos) return {};
+            unsigned source{};
+            const auto [end, err] = std::from_chars(value.data(), value.data() + split, source);
+            if (err != std::errc{} || end != value.data() + split || source >= rules->sourceNames.size() ||
+                !import_network_rule(value.substr(split + 1), source, rules->networkRules)) return {};
+        } else if (currentCache && line[0] == 'C') {
+            const auto count = rules->scopedElements.size();
+            import_elements(value, *rules);
+            if (rules->scopedElements.size() == count) return {};
         } else if (line[0] == 'A' || line[0] == 'B' || (tracked && line[0] == 'D')) {
             if (!usable_host(value) || value != normalize_host(value)) return {};
             (line[0] == 'A' ? rules->allowedHosts : line[0] == 'D' ? rules->dangerHosts : rules->blockedHosts).emplace_back(value);
@@ -353,7 +397,7 @@ RuleCache read_filter_cache() {
     const auto desired = read_network_settings();
     const bool matching = tracked ? sources == desired.filters && threatSources == desired.threats :
         desired.threats.empty() && desired.filters == default_network_settings().filters;
-    if (hasOrigins && matching && !error && now >= modified && now - modified < std::chrono::hours(24)) {
+    if (currentCache && matching && !error && now >= modified && now - modified < std::chrono::hours(24)) {
         freshFor = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours(24) - (now - modified));
     }
     return {std::move(rules), freshFor};
@@ -381,13 +425,19 @@ NetworkResult compile_subscriptions(const NetworkSettings& feeds,
         if (!text) return NetworkResult::unreachable;
         const auto hosts = rules->blockedHosts.size();
         const auto paths = rules->blockedPaths.size();
+        const auto allowedHosts = rules->allowedHosts.size();
+        const auto allowedPaths = rules->allowedPaths.size();
         const auto source = static_cast<unsigned>(rules->sourceNames.size());
         rules->sourceNames.push_back(source_name(feed));
-        const auto count = rules->blockedHosts.size() + rules->blockedPaths.size() + rules->hiddenElements.size();
-        import_filter_feed(*text, *rules);
+        const auto count = hosts + paths + allowedHosts + allowedPaths + rules->hiddenElements.size() +
+            rules->networkRules.size() + rules->scopedElements.size();
+        import_filter_feed(*text, *rules, source);
         attach_origins(*rules, source, 'B', rules->blockedHosts, hosts);
         attach_origins(*rules, source, 'P', rules->blockedPaths, paths);
-        if (rules->blockedHosts.size() + rules->blockedPaths.size() + rules->hiddenElements.size() == count) return NetworkResult::invalid;
+        attach_origins(*rules, source, 'A', rules->allowedHosts, allowedHosts);
+        attach_origins(*rules, source, 'E', rules->allowedPaths, allowedPaths);
+        if (rules->blockedHosts.size() + rules->blockedPaths.size() + rules->allowedHosts.size() + rules->allowedPaths.size() +
+            rules->hiddenElements.size() + rules->networkRules.size() + rules->scopedElements.size() == count) return NetworkResult::invalid;
     }
     for (const auto& feed : feeds.threats) {
         const auto text = download(session.get(), feed, stop);

@@ -122,6 +122,9 @@ bool valid_header_line(std::string_view line, std::size_t colon) {
 
 struct RequestHeaders {
     std::wstring forwarded;
+    std::string initiator;
+    ResourceType resource = ResourceType::unknown;
+    RequestParty party = RequestParty::unknown;
     DWORD bodyBytes = 0;
     bool expectContinue = false;
     bool acceptsDocument = false;
@@ -148,6 +151,7 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
     bool hostSeen = false;
     std::string destination;
     std::string fetchMode;
+    std::string origin;
     bool acceptsHtml = false;
     while (!input.empty()) {
         const auto end = input.find("\r\n");
@@ -184,16 +188,27 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
         } else if (!hop_header(name) && name != "alt-used") {
             if (name == "sec-fetch-dest") destination = ascii_lower(value);
             if (name == "sec-fetch-mode") fetchMode = ascii_lower(value);
+            if (name == "sec-fetch-site") {
+                if (value == "same-origin" || value == "same-site" || value == "none") result.party = RequestParty::first;
+                else if (value == "cross-site") result.party = RequestParty::third;
+            }
+            if (name == "referer") result.initiator = filter_initiator(value);
+            if (name == "origin") origin = filter_initiator(value);
             if (name == "accept") acceptsHtml = ascii_lower(value).find("text/html") != std::string::npos;
             if (name == "range" || name == "if-range") result.rangeRequest = true;
             fields.emplace_back(name, line);
         }
     }
     if (!hostSeen) return std::nullopt;
+    if (result.initiator.empty()) result.initiator = std::move(origin);
+    if (result.party == RequestParty::unknown && !result.initiator.empty() && result.initiator == connect.host)
+        result.party = RequestParty::first;
+    result.resource = filter_resource(destination, fetchMode);
     result.classicScript = get && destination == "script" && fetchMode == "no-cors";
     result.acceptsDocument = get && (destination == "document" || destination == "iframe" ||
         destination == "frame" || (destination.empty() && (acceptsHtml || naverHome ||
                                                            videoPayload == YouTubePayload::document)));
+    if (result.resource == ResourceType::unknown && result.acceptsDocument) result.resource = ResourceType::document;
     const bool transform = result.acceptsDocument || videoPayload != YouTubePayload::none;
     for (const auto& [name, line] : fields) {
         if (std::ranges::find(connectionHeaders, name) != connectionHeaders.end()) continue;
@@ -729,17 +744,28 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
                                 videoPayload);
     if (!headers || request.firstBodyBytes.size() > headers->bodyBytes) {
         reply(stream, "400 Bad Request");
-    } else if (inspectionDetectorGuard.load() && headers->classicScript && known_adblock_detector(request.target)) {
+        return;
+    }
+    const auto decision = policy.request_decision(connect.host, request.target, secure,
+        {headers->initiator, headers->resource, headers->party});
+    if (decision.block) {
+        record_block(connect.host, decision.block);
+        record_request(connect.host, request.target, secure, decision);
+        reply(stream, "403 Forbidden", true);
+        return;
+    }
+    if (inspectionDetectorGuard.load() && headers->classicScript && known_adblock_detector(request.target)) {
+        record_request(connect.host, request.target, secure, {{}, "FW3 Guard", "Ad-block detection script response"});
         const auto script = adblock_detector_response();
         auto response = "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\n"
                         "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: "
                         + std::to_string(script.size()) + "\r\n\r\n";
         response += script;
         stream.write(response);
-    } else if (const auto blocked = policy.path_block(connect.host, request.target)) {
-        record_block(connect.host, blocked);
-        reply(stream, "403 Forbidden", true);
-    } else if (secure && has_generated_stylesheet(connect.host) && request.method == "GET" && headers->bodyBytes == 0 &&
+        return;
+    }
+    record_request(connect.host, request.target, secure, decision);
+    if (secure && has_generated_stylesheet(connect.host) && request.method == "GET" && headers->bodyBytes == 0 &&
                request.target.starts_with(stylesheetPrefix)) {
         if (const auto sheet = generated_stylesheet(policy, connect.host, request.target); sheet && request.target == sheet->path) {
             const auto response = "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\n"
@@ -781,7 +807,10 @@ bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& 
     }
     const auto action = policy.connect_action(connection.host);
     if (action == ConnectAction::block) {
-        record_block(connection.host, policy.host_block(connection.host));
+        const auto decision = policy.host_block(connection.host);
+        record_block(connection.host, decision);
+        record_request(connection.host, separator == target.npos ? std::string_view("/") : target.substr(separator),
+                       false, {decision});
         reply(stream, "403 Forbidden", true);
     }
     else if (action == ConnectAction::inspect && connection.port == 80) {

@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include "process_image.hpp"
 #include <netfw.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -201,20 +202,6 @@ ImageInfo describe_image(const std::wstring& path) {
     return result;
 }
 
-std::wstring process_path(DWORD pid) {
-    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
-    if (!process) return {};
-    std::array<wchar_t, 1024> path{};
-    DWORD count = static_cast<DWORD>(path.size());
-    if (QueryFullProcessImageNameW(process.get(), 0, path.data(), &count)) return std::wstring(path.data(), count);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
-    std::wstring longer(maxPath, L'\0');
-    count = static_cast<DWORD>(longer.size());
-    if (!QueryFullProcessImageNameW(process.get(), 0, longer.data(), &count)) return {};
-    longer.resize(count);
-    return longer;
-}
-
 std::map<DWORD, std::wstring> process_names() {
     const HANDLE raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (raw == INVALID_HANDLE_VALUE) return {};
@@ -316,7 +303,7 @@ AppPorts read_app_ports(bool includeMicrosoft) {
     for (const auto& endpoint : current) {
         if (!includeMicrosoft && endpoint.pid <= 4) continue;
         const auto [path, first] = paths.try_emplace(endpoint.pid);
-        if (first) path->second = process_path(endpoint.pid);
+        if (first) path->second = process_image_path(endpoint.pid);
         const auto& file = path->second;
         auto key = file.empty() ? L"PID:" + std::to_wstring(endpoint.pid) : folded(file);
         const auto [info, newImage] = images.try_emplace(key);
@@ -404,7 +391,7 @@ PortResult set_app_port_block(std::wstring_view path, PortProtocol protocol, std
     bool listening = false;
     for (const auto& current : endpoints(complete)) {
         if (current.protocol == protocol && current.port == port && current.external &&
-            folded(process_path(current.pid)) == key) {
+            folded(process_image_path(current.pid)) == key) {
             listening = true;
             break;
         }

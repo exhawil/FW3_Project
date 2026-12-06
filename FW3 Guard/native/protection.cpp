@@ -169,9 +169,9 @@ void run_filter_updates(HANDLE stop, HANDLE refresh, std::chrono::milliseconds w
     using namespace std::chrono;
     try {
         while (WaitForSingleObject(stop, static_cast<DWORD>(wait.count())) == WAIT_TIMEOUT) {
-            const auto saved = read_filter_cache();
-            if (saved.freshFor > milliseconds::zero()) {
-                wait = std::max(saved.freshFor, milliseconds(1000));
+            const auto freshFor = read_filter_cache().freshFor;
+            if (freshFor > milliseconds::zero()) {
+                wait = std::max(freshFor, milliseconds(1000));
             } else if (update_filter_cache(stop)) {
                 SetEvent(refresh);
                 wait = duration_cast<milliseconds>(hours(24));
@@ -294,14 +294,14 @@ ProtectionResult run_protection_worker(const ProtectionSettings& settings) {
     if (WaitForMultipleObjects(2, signals, FALSE, actionTimeout) != WAIT_OBJECT_0) {
         return ProtectionResult::startupFailed;
     }
-    const auto saved = read_filter_cache();
+    auto saved = read_filter_cache();
     const BlockHistorySession history;
-    const auto policy = make_policy(settings).with_downloaded(saved.rules);
     std::optional<WindowsProxy> base;
     std::jthread updater;
     const auto signalStop = [handle = stop.get()](void*) { SetEvent(handle); };
     const std::unique_ptr<void, decltype(signalStop)> stopOnExit(stop.get(), signalStop);
-    const bool ran = run_loopback_proxy(stop.get(), 0, policy, settings.certificate, [&](auto port) {
+    const bool ran = run_loopback_proxy(stop.get(), 0, make_policy(settings).with_downloaded(std::move(saved.rules)),
+                                      settings.certificate, [&](auto port) {
         if (WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT) return false;
         const auto previous = read_windows_proxy();
         if (!previous || previous->has_manual_proxy() || previous->has_auto_config()) return false;

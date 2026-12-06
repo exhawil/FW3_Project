@@ -66,7 +66,7 @@ int main() {
     const FilterPolicy usingFeed({"trusted.delivery.example"}, {{"images.example", {}}}, true, subscribed);
     require(usingFeed.connect_action("a.delivery.example") == ConnectAction::block);
     require(usingFeed.connect_action("delivery.example.net") == ConnectAction::tunnel);
-    require(usingFeed.connect_action("a.keep.delivery.example") == ConnectAction::tunnel);
+    require(usingFeed.connect_action("a.keep.delivery.example") == ConnectAction::block);
     require(usingFeed.connect_action("trusted.delivery.example") == ConnectAction::tunnel);
     require(usingFeed.connect_action("conditional.example") == ConnectAction::tunnel);
     require(usingFeed.connect_action("images.example") == ConnectAction::inspect);
@@ -90,6 +90,27 @@ int main() {
         require(global.connect_action("deep.sub." + std::string(site.domain)) == ConnectAction::tunnel);
     }
     require(global.connect_action("CHATGPT.COM.") == ConnectAction::tunnel);
+    require(global.connect_action("dash.cloudflare.com") == ConnectAction::tunnel);
+    require(global.connect_action("unrelated.cloudflare.com") == ConnectAction::inspect);
+    require(global.connect_action("lh3.googleusercontent.com") == ConnectAction::tunnel);
+    require(global.connect_action("unrelated.googleusercontent.com") == ConnectAction::inspect);
+    require(global.connect_action("raw.githubusercontent.com") == ConnectAction::inspect);
+    require(global.connect_action("api.stripe.com") == ConnectAction::inspect);
+    require(global.connect_action("stats.g.doubleclick.net") == ConnectAction::block);
+    require(global.connect_action("cloudflareinsights.com") == ConnectAction::inspect);
+    require(global.connect_action("en.wikipedia.org") == ConnectAction::tunnel);
+    require(global.connect_action("www.amazon.co.jp") == ConnectAction::tunnel);
+    require(global.connect_action("www.netflix.com") == ConnectAction::tunnel);
+    const auto restoredInspection = global.with_inspected_domains({"netflix.com", "static.doubleclick.net"});
+    require(restoredInspection.connect_action("www.netflix.com") == ConnectAction::inspect);
+    require(restoredInspection.connect_action("netflix.com") == ConnectAction::inspect);
+    require(restoredInspection.connect_action("static.doubleclick.net") == ConnectAction::block);
+    require(restoredInspection.connect_action("netflix.com.example") == ConnectAction::inspect);
+    require(restoredInspection.connect_action("chatgpt.com") == ConnectAction::tunnel);
+    require(global.connect_action("app.slack.com") == ConnectAction::tunnel);
+    require(global.connect_action("www.amazon-adsystem.com") == ConnectAction::inspect);
+    require(global.connect_action("unrelated.cloudfront.net") == ConnectAction::inspect);
+    require(global.connect_action("unrelated.service.gov.uk.example") == ConnectAction::inspect);
     require(global.connect_action("fakechatgpt.com") == ConnectAction::inspect);
     require(global.connect_action("chatgpt.com.example") == ConnectAction::inspect);
     require(global.connect_action("www.youtube.com") == ConnectAction::inspect);
@@ -105,6 +126,22 @@ int main() {
     require(compatibility.connect_action("sub.danger.chatgpt.com") == ConnectAction::block);
     require(compatibility.connect_action("blocked.chatgpt.com") == ConnectAction::block);
     require(compatibility.connect_action("files.oaiusercontent.com") == ConnectAction::inspect);
+    constexpr std::wstring_view browser = L"C:\\Apps\\Browser.exe", wrongBrowser = L"D:\\Apps\\Browser.exe";
+    const auto appSpecific = compatibility.with_app_inspection_exceptions({
+        {"*.example.net", std::wstring(browser)}, {"example.com", std::wstring(browser)},
+        {"files.oaiusercontent.com", std::wstring(browser)}
+    });
+    require(appSpecific.has_app_inspection_exception("sub.example.net"));
+    require(appSpecific.skips_inspection_for_app("SUB.Example.NET.", L"c:\\apps\\browser.exe"));
+    require(appSpecific.skips_inspection_for_app("example.com", browser));
+    require(!appSpecific.skips_inspection_for_app("sub.example.net", wrongBrowser));
+    require(!appSpecific.skips_inspection_for_app("notexample.net", browser));
+    require(!appSpecific.skips_inspection_for_app("sub.example.com", browser));
+    require(!appSpecific.skips_inspection_for_app("files.oaiusercontent.com", browser));
+    require(!appSpecific.has_app_inspection_exception("files.oaiusercontent.com"));
+    const auto customPath = FilterPolicy({}, {{"example.com", "/ads"}})
+        .with_app_inspection_exceptions({{"example.com", std::wstring(browser)}});
+    require(!customPath.skips_inspection_for_app("example.com", browser));
     require(compatibility.block_path("files.oaiusercontent.com", "/bad?x=1"));
     require(!compatibility.block_path("files.oaiusercontent.com", "/good"));
     require(compatibility.connect_action("sub.files.oaiusercontent.com") == ConnectAction::tunnel);
@@ -114,8 +151,19 @@ int main() {
     require(global.connect_action("server.home.arpa") == ConnectAction::tunnel);
     require(global.connect_action("127.0.0.1") == ConnectAction::tunnel);
     require(global.connect_action("rr1.googlevideo.com") == ConnectAction::tunnel);
-    require(global.connect_action("delivery.example") == ConnectAction::block);
+    require(global.connect_action("delivery.example") == ConnectAction::inspect);
+    require(global.request_decision("delivery.example", "/ad", true, {"news.example", ResourceType::script,
+        RequestParty::third}).block.reason == BlockReason::path);
+    require(!global.request_decision("delivery.example", "/ad", true, {"a.keep.delivery.example", ResourceType::script,
+        RequestParty::third}).block);
     require(global.block_path("cdn.images.example", "/ads/banner.jpg?v=7"));
+    const auto requestExceptions = global.with_request_inspection_exceptions({{"cdn.images.example", "/ads/banner.jpg"}});
+    require(requestExceptions.connect_action("cdn.images.example") == ConnectAction::inspect);
+    require(!requestExceptions.block_path("cdn.images.example", "/ads/banner.jpg?v=7"));
+    require(static_cast<bool>(requestExceptions.path_block("cdn.images.example", "/ads/banner.jpg?v=7", false)));
+    require(requestExceptions.block_path("cdn.images.example", "/ads/Banner.jpg"));
+    require(requestExceptions.block_path("cdn.images.example", "/ads/other.jpg"));
+    require(requestExceptions.block_path("images.example", "/ads/banner.jpg"));
     require(!global.block_path("cdn.images.example", "/ads/logo.svg"));
     require(!global.block_path("otherimages.example", "/ads/banner.jpg"));
     const auto cosmetics = global.element_style("images.example");
@@ -143,9 +191,14 @@ int main() {
                            {'P', "images.example /ads/", 1}, {'P', "sub.images.example /ads/banner.jpg", 0},
                            {'T', "shared.example /bad?case=test", 0}};
     sort_filter_rules(*subscribed);
-    require(global.host_block("sub.delivery.example").source == "Ad fixture");
+    require(global.request_decision("sub.delivery.example", "/ad", true, {}).block.source == "Ad fixture");
     require(global.host_block("phishing.example").reason == BlockReason::threatHost);
     require(global.path_block("shared.example", "/bad?case=test").source == "Threat fixture");
+    require(global.with_request_inspection_exceptions({{"shared.example", "/bad"}})
+        .path_block("shared.example", "/bad?case=test").reason == BlockReason::threatUrl);
+    require(FilterPolicy({}, {{"example.com", "/ads"}})
+        .with_request_inspection_exceptions({{"example.com", "/ads"}})
+        .path_block("example.com", "/ads").reason == BlockReason::userPath);
     require(global.path_block("sub.images.example", "/ads/banner.jpg").source == "Ad fixture");
     const auto excepted = global.with_quick_exceptions({"phishing.example"});
     require(excepted.connect_action("phishing.example") == ConnectAction::tunnel);
@@ -156,11 +209,48 @@ int main() {
     require(domainExceptions.connect_action("otherphishing.example") == ConnectAction::inspect);
     require(domainExceptions.connect_action("phishing.example.other") == ConnectAction::inspect);
     require(domainExceptions.connect_action("delivery.example") == ConnectAction::tunnel);
-    require(domainExceptions.connect_action("sub.delivery.example") == ConnectAction::block);
+    require(domainExceptions.connect_action("sub.delivery.example") == ConnectAction::inspect);
+    require(static_cast<bool>(domainExceptions.request_decision("sub.delivery.example", "/ad", true, {}).block));
     require(!domainExceptions.block_path("cdn.images.example", "/ads/banner.jpg"));
     const auto exceptionPac = domainExceptions.proxy_auto_config(31234);
     require(has(exceptionPac, "host === 'phishing.example' || dnsDomainIs(host, '.phishing.example')"));
     require(has(exceptionPac, "if (host === 'delivery.example') return 'DIRECT';"));
+
+    const auto contextual = std::make_shared<DownloadedRules>();
+    contextual->sourceNames = {"EasyList fixture"};
+    import_filter_feed("||blocked.example^\n"
+                       "@@||blocked.example/login/*$script,domain=store.example|~bad.store.example\n"
+                       "||assets.example/ad*^$script,third-party,domain=store.example\n"
+                       "||assets.example/CaSe.js|$match-case,script\n"
+                       "||assets.example/pixel^$image,denyallow=trusted.assets.example\n"
+                       "||assets.example/allow>$image\n"
+                       "||assets.example/ads/warn$script,important\n"
+                       "@@||assets.example/ads/*$script\n"
+                       "genericBanner*$image\n"
+                       "store.example,~checkout.store.example##.scoped-ad\n", *contextual, 0);
+    sort_filter_rules(*contextual);
+    const FilterPolicy scoped({}, {}, true, contextual, true);
+    const auto script = RequestContext{"sub.store.example", ResourceType::script, RequestParty::third};
+    const auto image = RequestContext{"sub.store.example", ResourceType::image, RequestParty::third};
+    const auto changed = scoped.request_decision("blocked.example", "/login/widget.js", true, script);
+    require(!changed.block && changed.source == "EasyList fixture" && has(changed.rule, "$script,domain="));
+    require(static_cast<bool>(scoped.request_decision("blocked.example", "/login/widget.js", true, image).block));
+    require(static_cast<bool>(scoped.request_decision("blocked.example", "/login/widget.js", true,
+        {"bad.store.example", ResourceType::script, RequestParty::third}).block));
+    require(static_cast<bool>(scoped.request_decision("assets.example", "/adfoo/script.js", true, script).block));
+    require(!scoped.request_decision("assets.example", "/adfoo/script.js", true, {}).block);
+    require(!scoped.request_decision("assets.example", "/adfoo/script.js", true, image).block);
+    require(!scoped.request_decision("assets.example", "/adfoo/script.js", true,
+        {"store.example", ResourceType::script, RequestParty::first}).block);
+    require(static_cast<bool>(scoped.request_decision("assets.example", "/CaSe.js", true, script).block));
+    require(!scoped.request_decision("assets.example", "/case.js", true, script).block);
+    require(!scoped.request_decision("assets.example", "/CaSe.js.map", true, script).block);
+    require(static_cast<bool>(scoped.request_decision("assets.example", "/ads/warn.js", true, script).block));
+    require(!scoped.request_decision("assets.example", "/ads/normal.js", true, script).block);
+    require(static_cast<bool>(scoped.request_decision("unlisted.example", "/genericbanner_92.png", true, image).block));
+    require(!scoped.request_decision("trusted.assets.example", "/pixel", true, image).block);
+    require(has(scoped.element_style("store.example"), ".scoped-ad"));
+    require(!has(scoped.element_style("checkout.store.example"), ".scoped-ad"));
 
     require(youtube_payload("www.youtube.com", "GET", "/watch?v=example") == YouTubePayload::document);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/player?prettyPrint=false") == YouTubePayload::player);

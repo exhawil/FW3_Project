@@ -8,9 +8,11 @@
 #include "inspection_identity.hpp"
 #include "preferences.hpp"
 #include "proxy_journal.hpp"
+#include "startup.hpp"
 #include "Fw3Ui.hpp"
 #include "Fw3DocumentUi.hpp"
 #include <shellapi.h>
+#include <commdlg.h>
 #include <windowsx.h>
 
 #include <array>
@@ -32,21 +34,27 @@ constexpr UINT portsCompleted = WM_APP + 5;
 constexpr UINT historyCompleted = WM_APP + 6;
 constexpr UINT dnsTestCompleted = WM_APP + 7;
 constexpr UINT_PTR watchTimer = 42;
+constexpr UINT_PTR trayRetryTimer = 43;
+constexpr UINT_PTR requestLogTimer = 44;
 enum Id {
     toggle = 101, refresh, options, openLists, openDns,
-    navProtection = 201, navLists, navThreats, navDns, navTheme, navHistory, navPorts, navAllowlist,
+    navProtection = 201, navLists, navThreats, navDns, navTheme, navHistory, navPorts, navAllowlist, navStartup, navAppInspection,
+    navRequestExceptions, navRequestLog,
     addEntry = 220, removeEntry, selectEntry, testEntry, resetEntries, updateLists, filterCatalog, detectorGuard, toggleAllowlist,
+    toggleAutomaticProtection, toggleWindowsStartup, toggleDomainInspection, browseInspectionApp,
+    addAppInspectionException, removeAppInspectionException, addRequestException, removeRequestException, addLogException,
     saveProtection = 240, createCertificate, trustCertificate, removeCertificate,
     themeSystem = 260, themeLight, themeDark, inspectionMode = 299,
     trayOpen = 401, trayToggle, trayOptions, trayExit, trayHistory,
     addException = 430, removeException, showExceptions, refreshHistory, togglePort, refreshPorts,
-    addDomainException, domainExceptionInput, cancelExceptionEdit,
+    addDomainException, domainExceptionInput, cancelExceptionEdit, appInspectionFromHistory,
     portList = 318
 };
-enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist };
+enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist, startup, appInspection, requestExceptions, requestLog };
 constexpr std::array pageIcons{ui::ToolIcon::shield, ui::ToolIcon::filter, ui::ToolIcon::layerLock,
                               ui::ToolIcon::network, ui::ToolIcon::theme, ui::ToolIcon::history, ui::ToolIcon::network,
-                              ui::ToolIcon::shield};
+                              ui::ToolIcon::shield, ui::ToolIcon::settings, ui::ToolIcon::layerLock, ui::ToolIcon::filter,
+                              ui::ToolIcon::history};
 constexpr std::array modeNames{L"연결 차단만 사용", L"전체 사이트 검사", L"지정한 호스트 검사"};
 
 struct Snapshot {
@@ -60,6 +68,8 @@ struct Snapshot {
     std::size_t threats = 0;
     bool filtersFresh = false;
     bool certificateTrusted = false;
+    bool automaticProtection = true;
+    std::optional<bool> windowsStartup;
     std::wstring message;
     std::wstring toolbarPath;
 };
@@ -89,11 +99,19 @@ struct Window {
     HWND certTitle = nullptr, certDetail = nullptr;
     HWND entries = nullptr, address = nullptr, add = nullptr, remove = nullptr, use = nullptr;
     HWND test = nullptr, reset = nullptr, update = nullptr, catalog = nullptr, detectors = nullptr;
-    HWND defaultAllowlist = nullptr;
+    HWND defaultAllowlist = nullptr, inspectDomain = nullptr;
+    HWND inspectionHost = nullptr, inspectionApp = nullptr, browseApp = nullptr, addAppException = nullptr, removeAppException = nullptr;
+    HWND requestAddress = nullptr, addRequestRule = nullptr, removeRequestRule = nullptr;
+    HWND logDetails = nullptr, logAdd = nullptr;
+    std::vector<guard::RequestLogEntry> requestLog;
+    guard::RequestLogCursor requestLogCursor;
+    bool requestWatching = false;
+    HWND automaticProtection = nullptr, windowsStartup = nullptr;
     HWND save = nullptr, issue = nullptr, trust = nullptr, revoke = nullptr;
     HWND allowHost = nullptr, revokeHost = nullptr, viewExceptions = nullptr, historyRefresh = nullptr;
     HWND allowDomain = nullptr, exceptionDomain = nullptr;
     HWND cancelException = nullptr;
+    HWND historyAppException = nullptr;
     std::string editingException;
     HWND portEntries = nullptr, portSwitch = nullptr, portRefresh = nullptr, portPath = nullptr;
     PortUpdate ports;
@@ -236,8 +254,11 @@ void update_tray(Window& w) {
     icon.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
     w.trayAdded = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
     if (w.trayAdded) {
+        KillTimer(w.main, trayRetryTimer);
         icon.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &icon);
+    } else {
+        SetTimer(w.main, trayRetryTimer, 4000, nullptr);
     }
 }
 
@@ -257,13 +278,20 @@ void destroy_dashboard(Window& w) {
     DestroyWindow(w.main);
 }
 
-Snapshot read_snapshot(std::wstring message) {
+Snapshot read_snapshot(std::wstring message, bool appLaunch) {
     Snapshot result;
     result.preferences = guard::read_preferences();
+    result.automaticProtection = guard::automatic_protection_enabled();
+    result.windowsStartup = guard::windows_startup_enabled();
+    result.protection = guard::protection_status();
+    if (appLaunch && result.automaticProtection && result.protection != guard::ProtectionStatus::active) {
+        const auto failure = protection_result(guard::start_protection(result.preferences.protection));
+        if (*failure) message = std::wstring(L"광고 차단을 자동으로 켜지 못했습니다. ") + failure;
+        result.protection = guard::protection_status();
+    }
     result.network = guard::read_network_settings();
     result.recent = guard::recent_blocks();
     result.exceptions = guard::quick_exceptions();
-    result.protection = guard::protection_status();
     const auto cache = guard::read_filter_cache();
     if (cache.rules) {
         result.hosts = cache.rules->blockedHosts.size();
@@ -315,7 +343,7 @@ void layout_options(Window& w) {
     placements.reserve(48);
     const auto place = [&](HWND control, RECT bounds) { placements.push_back({control, bounds}); };
     for (std::size_t i = 0; i < w.nav.size(); ++i) {
-        const int top = 22 + static_cast<int>(i) * 44;
+        const int top = 22 + static_cast<int>(i) * 40;
         place(w.nav[i], c.rect(16, top, 148, top + 34));
     }
     const bool showCatalog = w.page == Page::filters || w.page == Page::threats;
@@ -323,6 +351,8 @@ void layout_options(Window& w) {
     place(w.pageHelp, c.rect(left, 64, right, 104));
     place(w.catalog, c.rect(right - 126, 27, right, 57));
     place(w.optionState, c.rect(left, bottom - 53, right, bottom - 12));
+    place(w.automaticProtection, c.rect(left, 112, right, 148));
+    place(w.windowsStartup, c.rect(left, 160, right, 196));
     place(w.modeLabel, c.rect(left, 112, right, 132));
     place(w.mode, c.rect(left, 135, left + 210, 164));
     for (std::size_t i = 0; i < w.formLabel.size(); ++i) {
@@ -343,6 +373,17 @@ void layout_options(Window& w) {
     const int allowlistBottom = bottom - 120;
     place(w.entries, c.rect(left, 112, right, w.page == Page::allowlist ? allowlistBottom : listBottom));
     place(w.defaultAllowlist, c.rect(left, allowlistBottom + 13, left + 218, allowlistBottom + 45));
+    place(w.inspectDomain, c.rect(right - 168, allowlistBottom + 13, right, allowlistBottom + 45));
+    place(w.inspectionHost, c.rect(left, listBottom + 9, right, listBottom + 37));
+    place(w.inspectionApp, c.rect(left, listBottom + 45, right - 100, listBottom + 73));
+    place(w.browseApp, c.rect(right - 92, listBottom + 45, right, listBottom + 73));
+    place(w.addAppException, c.rect(left, listBottom + 83, left + 114, listBottom + 115));
+    place(w.removeAppException, c.rect(left + 124, listBottom + 83, left + 238, listBottom + 115));
+    place(w.requestAddress, c.rect(left, listBottom + 12, right, listBottom + 40));
+    place(w.addRequestRule, c.rect(left, listBottom + 51, left + 114, listBottom + 82));
+    place(w.removeRequestRule, c.rect(left + 124, listBottom + 51, left + 238, listBottom + 82));
+    place(w.logDetails, c.rect(left, listBottom + 10, right, listBottom + 73));
+    place(w.logAdd, c.rect(left, listBottom + 82, left + 182, listBottom + 113));
     place(w.address, c.rect(left, listBottom + 12, right - 96, listBottom + 40));
     place(w.add, c.rect(right - 88, listBottom + 12, right, listBottom + 40));
     place(w.remove, c.rect(left, listBottom + 51, left + 80, listBottom + 82));
@@ -356,6 +397,7 @@ void layout_options(Window& w) {
     place(w.allowDomain, c.rect(right - 242, listBottom + 13, right - 116, listBottom + 45));
     place(w.revokeHost, c.rect(left + 166, listBottom + 54, left + 268, listBottom + 84));
     place(w.cancelException, c.rect(left + 276, listBottom + 54, left + 396, listBottom + 84));
+    place(w.historyAppException, c.rect(left + 276, listBottom + 54, left + 410, listBottom + 84));
     place(w.historyRefresh, c.rect(right - 108, listBottom + 13, right, listBottom + 45));
     place(w.viewExceptions, c.rect(left, listBottom + 54, left + 158, listBottom + 84));
     const int portBottom = bottom - 152;
@@ -392,9 +434,15 @@ void tune_options(Window& w) {
     }
     ui::style_dialog_field(w.address, c);
     ui::style_dialog_field(w.exceptionDomain, c);
+    ui::style_dialog_field(w.inspectionHost, c);
+    ui::style_dialog_field(w.inspectionApp, c);
+    ui::style_dialog_field(w.requestAddress, c);
+    ui::style_dialog_field(w.logDetails, c);
     ui::style_dialog_field(w.portPath, c);
     (void)ui::style_tool_button(w.detectors, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.defaultAllowlist, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
+    (void)ui::style_tool_button(w.automaticProtection, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
+    (void)ui::style_tool_button(w.windowsStartup, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.portSwitch, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     SendMessageW(w.entries, LB_SETITEMHEIGHT, 0, c.px(49));
     SendMessageW(w.portEntries, LB_SETITEMHEIGHT, 0, c.px(49));
@@ -438,6 +486,59 @@ std::string selected_entry(const Window& w) {
     return w.shownEntries[static_cast<std::size_t>(index)];
 }
 
+bool inspects_domain(const Window& w, std::string_view domain) {
+    return std::ranges::find(w.data.network.inspectedDomains, domain) != w.data.network.inspectedDomains.end();
+}
+
+void update_allowlist_button(Window& w) {
+    const auto domain = selected_entry(w);
+    const bool inspect = inspects_domain(w, domain);
+    label(w.inspectDomain, inspect ? L"기본 허용 복원" : L"선택한 도메인 검사");
+    enable_control(w.inspectDomain, !w.pending && !domain.empty() && (inspect || w.data.network.defaultAllowedSites));
+}
+
+const guard::AppInspectionException* selected_app_exception(const Window& w) {
+    const auto index = SendMessageW(w.entries, LB_GETCURSEL, 0, 0);
+    const auto& rules = w.data.network.appInspectionExceptions;
+    if (index < 0 || static_cast<std::size_t>(index) >= rules.size()) return nullptr;
+    return &rules[static_cast<std::size_t>(index)];
+}
+
+const guard::RequestLogEntry* selected_request(const Window& w) {
+    const auto index = SendMessageW(w.entries, LB_GETCURSEL, 0, 0);
+    if (index < 0 || static_cast<std::size_t>(index) >= w.requestLog.size()) return nullptr;
+    return &w.requestLog[static_cast<std::size_t>(index)];
+}
+
+std::string request_address(const guard::RequestLogEntry& entry) {
+    return std::string(entry.secure ? "https://" : "http://") + entry.host + entry.target;
+}
+
+bool log_has_path_exception(const guard::RequestLogEntry& entry) {
+    return !entry.target.empty() && entry.reason == guard::BlockReason::path;
+}
+
+bool log_has_host_exception(const guard::RequestLogEntry& entry) {
+    return entry.reason == guard::BlockReason::builtIn || entry.reason == guard::BlockReason::subscription;
+}
+
+void update_request_log_details(Window& w) {
+    const auto entry = selected_request(w);
+    const bool path = entry && log_has_path_exception(*entry);
+    const bool host = entry && log_has_host_exception(*entry);
+    label(w.logAdd, host ? L"호스트 예외 추가" : L"URL 예외 추가");
+    enable_control(w.logAdd, !w.pending && (path || host));
+    if (!entry) {
+        label(w.logDetails, L"");
+        return;
+    }
+    std::wstring detail = wide(request_address(*entry));
+    detail += L"\r\n";
+    if (!entry->source.empty()) detail += wide(entry->source) + L" · ";
+    detail += entry->rule.empty() ? L"적용된 규칙 없음" : wide(entry->rule);
+    label(w.logDetails, detail);
+}
+
 const guard::AppPort* selected_port(const Window& w) {
     const auto index = SendMessageW(w.portEntries, LB_GETCURSEL, 0, 0);
     if (index < 0 || static_cast<std::size_t>(index) >= w.ports.data.entries.size()) return nullptr;
@@ -467,6 +568,21 @@ void populate_entries(Window& w, bool dns, bool history) {
         const auto sites = guard::default_allowed_sites();
         entries.reserve(sites.size());
         for (const auto& site : sites) entries.emplace_back(site.domain);
+    } else if (w.page == Page::appInspection) {
+        for (const auto& rule : w.data.network.appInspectionExceptions) {
+            const auto path = std::filesystem::path(rule.executable).u8string();
+            auto key = rule.host + '\t';
+            key.append(reinterpret_cast<const char*>(path.data()), path.size());
+            entries.push_back(std::move(key));
+        }
+    } else if (w.page == Page::requestExceptions) {
+        for (const auto& rule : w.data.network.requestInspectionExceptions) {
+            entries.push_back(guard::inspection_request_url(rule));
+        }
+    } else if (w.page == Page::requestLog) {
+        entries.reserve(w.requestLog.size());
+        const auto generation = std::to_string(w.requestLogCursor.generation) + ':';
+        for (const auto& row : w.requestLog) entries.push_back(generation + std::to_string(row.id));
     } else entries = w.page == Page::filters ? w.data.network.filters :
         w.page == Page::threats ? w.data.network.threats : w.data.network.resolvers;
     const auto resolver = dns ? w.data.network.activeResolver : std::string{};
@@ -482,7 +598,8 @@ void populate_entries(Window& w, bool dns, bool history) {
     int chosen = history && w.viewingExceptions && previousIndex >= 0 && !w.shownEntries.empty() ?
         static_cast<int>(std::min<std::size_t>(previousIndex, w.shownEntries.size() - 1)) : 0;
     for (const auto& url : w.shownEntries) {
-        auto caption = display_name(url);
+        auto caption = w.page == Page::requestLog ?
+            wide(request_address(w.requestLog[static_cast<std::size_t>(index)])) : display_name(url.substr(0, url.find('\t')));
         if (dns && url == w.data.network.activeResolver) caption += L" (사용 중)";
         SendMessageW(w.entries, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(caption.c_str()));
         if (url == previous || (previous.empty() && dns && url == w.data.network.activeResolver)) chosen = index;
@@ -499,10 +616,38 @@ void populate_entries(Window& w, bool dns, bool history) {
     RedrawWindow(w.entries, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
 }
 
+void poll_request_log(Window& w) {
+    auto rows = guard::read_request_log(true, &w.requestLogCursor);
+    if (!rows) return;
+    w.requestLog = std::move(*rows);
+    populate_entries(w, false, false);
+    update_request_log_details(w);
+}
+
+void watch_request_log(Window& w, bool visible) {
+    const bool watch = visible && w.page == Page::requestLog;
+    if (watch == w.requestWatching) return;
+    if (watch) {
+        w.requestWatching = SetTimer(w.optionsWindow, requestLogTimer, 750, nullptr) != 0;
+        poll_request_log(w);
+    } else {
+        KillTimer(w.optionsWindow, requestLogTimer);
+        w.requestWatching = false;
+    }
+}
+
 bool has_site_exception(const Window& w, std::string_view host) {
     return std::ranges::any_of(w.data.exceptions, [&](const auto& exception) {
         return guard::site_exception_matches(host, exception);
     });
+}
+
+const guard::BlockEntry* selected_app_failure(const Window& w) {
+    if (w.viewingExceptions) return nullptr;
+    const auto index = SendMessageW(w.entries, LB_GETCURSEL, 0, 0);
+    if (index < 0 || static_cast<std::size_t>(index) >= w.data.recent.size()) return nullptr;
+    const auto& entry = w.data.recent[static_cast<std::size_t>(index)];
+    return entry.executable.empty() ? nullptr : &entry;
 }
 
 void update_history_buttons(Window& w) {
@@ -514,6 +659,7 @@ void update_history_buttons(Window& w) {
         GetWindowTextLengthW(w.exceptionDomain) > 0 : !selected.empty()));
     show_controls({w.cancelException}, w.viewingExceptions && editing);
     enable_control(w.cancelException, !w.pending);
+    enable_control(w.historyAppException, !w.pending && selected_app_failure(w));
     label(w.allowDomain, editing ? L"변경 저장" : w.viewingExceptions ? L"도메인 추가" : L"도메인 예외…");
 }
 
@@ -542,6 +688,10 @@ void redraw_options(Window& w, bool populate) {
     const bool dns = w.page == Page::dns, appearance = w.page == Page::appearance;
     const bool history = w.page == Page::history, ports = w.page == Page::ports;
     const bool allowlist = w.page == Page::allowlist;
+    const bool startup = w.page == Page::startup;
+    const bool appInspection = w.page == Page::appInspection;
+    const bool requestExceptions = w.page == Page::requestExceptions;
+    const bool requestLog = w.page == Page::requestLog;
     const bool inactive = w.data.protection == guard::ProtectionStatus::inactive;
     const auto inspection = w.modeValue;
     const auto previousPage = w.drawnPage;
@@ -554,7 +704,8 @@ void redraw_options(Window& w, bool populate) {
     }
     label(w.pageTitle, protect ? L"보호와 예외" : filters ? L"필터 목록" : threats ? L"위험 사이트" :
         dns ? L"DNS 서버" : history ? (w.viewingExceptions ? L"사이트 예외" : L"최근 차단 및 검사 실패") :
-        ports ? L"앱 포트" : allowlist ? L"기본 허용 목록" : L"화면 테마");
+        ports ? L"앱 포트" : allowlist ? L"기본 허용 목록" : startup ? L"시작 설정" :
+        appInspection ? L"앱별 HTTPS 예외" : requestExceptions ? L"URL 예외" : requestLog ? L"실시간 요청 로그" : L"화면 테마");
     label(w.pageHelp, protect ? L"예외와 HTTPS 검사 범위를 설정합니다. HTTPS 설정은 보호를 다시 켤 때 적용됩니다." :
         filters ? L"HTTPS 필터 목록 주소를 추가하거나 제거합니다. 갱신에 실패하면 이전 규칙을 사용합니다." :
         threats ? L"피싱·악성코드 목록을 구독합니다. 도메인 차단과 검사 중인 주소의 URL 차단을 지원합니다." :
@@ -562,7 +713,11 @@ void redraw_options(Window& w, bool populate) {
         history ? (w.viewingExceptions ? L"더블클릭으로 편집하거나 Ctrl+C로 복사하세요. 편집할 때 *.는 하위 도메인까지 포함합니다." :
                    L"차단 및 HTTPS 검사 실패 기록입니다. 호스트를 선택해 개별 예외나 도메인 예외를 추가하세요.") :
         ports ? L"응용 앱의 TCP 수신 포트와 UDP 바인딩을 확인합니다. 외부 수신을 차단하거나 해제할 때만 관리자 승인이 필요합니다." :
-        allowlist ? L"전체 사이트 검사에서 목록의 도메인과 하위 도메인은 HTTPS 검사를 건너뜁니다. 도메인 차단과 알려진 위험 주소 검사는 계속 적용됩니다." :
+        allowlist ? L"전체 사이트 검사에서 목록의 도메인은 HTTPS 검사를 건너뜁니다. 선택한 도메인과 하위 도메인의 검사를 다시 켤 수 있습니다." :
+        startup ? L"Guard를 열 때 광고 차단을 켤지, Windows 로그인 시 트레이에서 실행할지 정합니다." :
+        appInspection ? L"선택한 실행 파일과 주소에만 HTTPS 검사를 건너뜁니다. 도메인 차단과 알려진 위험 주소 검사는 계속 적용됩니다." :
+        requestExceptions ? L"호스트와 경로가 일치하는 요청만 구독 광고 필터에서 제외합니다. 위험 주소와 직접 등록한 차단 규칙은 계속 적용됩니다." :
+        requestLog ? L"Guard를 거친 요청의 통과·차단과 규칙을 표시합니다. 연결이 직접 통과하는 사이트는 여기에 표시되지 않습니다." :
               L"FW3 Guard의 테마를 선택합니다.");
     show_controls({w.modeLabel, w.mode}, protect);
     label(w.mode, modeNames[inspection]);
@@ -576,13 +731,22 @@ void redraw_options(Window& w, bool populate) {
     show_controls({w.issue, w.trust, w.revoke}, protect && inspection > 0);
     show_controls({w.certTitle, w.certDetail}, protect && inspection > 0);
     show_controls({w.save}, protect);
-    show_controls({w.entries}, filters || threats || dns || history || allowlist);
-    show_controls({w.defaultAllowlist}, allowlist);
+    show_controls({w.entries}, filters || threats || dns || history || allowlist || appInspection || requestExceptions || requestLog);
+    show_controls({w.logDetails, w.logAdd}, requestLog);
+    show_controls({w.requestAddress, w.addRequestRule, w.removeRequestRule}, requestExceptions);
+    show_controls({w.inspectionHost, w.inspectionApp, w.browseApp, w.addAppException, w.removeAppException}, appInspection);
+    show_controls({w.defaultAllowlist, w.inspectDomain}, allowlist);
     check_control(w.defaultAllowlist, w.data.network.defaultAllowedSites);
     ui::set_tool_button_enabled(w.defaultAllowlist, !w.pending);
+    show_controls({w.automaticProtection, w.windowsStartup}, startup);
+    check_control(w.automaticProtection, w.data.automaticProtection);
+    check_control(w.windowsStartup, w.data.windowsStartup.value_or(false));
+    ui::set_tool_button_enabled(w.automaticProtection, !w.pending);
+    ui::set_tool_button_enabled(w.windowsStartup, !w.pending && w.data.windowsStartup.has_value());
     show_controls({w.address, w.add, w.remove, w.reset}, filters || threats || dns);
     show_controls({w.revokeHost, w.viewExceptions, w.historyRefresh, w.allowDomain}, history);
     show_controls({w.allowHost}, history && !w.viewingExceptions);
+    show_controls({w.historyAppException}, history && !w.viewingExceptions);
     show_controls({w.exceptionDomain}, history && w.viewingExceptions);
     if (!history) show_controls({w.cancelException}, false);
     enable_control(w.exceptionDomain, !w.pending);
@@ -609,8 +773,24 @@ void redraw_options(Window& w, bool populate) {
         (void)ui::style_button(item, i == static_cast<std::size_t>(w.data.preferences.theme)
             ? ui::Button::primary : ui::Button::secondary);
     }
-    if (populate && (filters || threats || dns || history || allowlist)) populate_entries(w, dns, history);
+    if (populate && (filters || threats || dns || history || allowlist || appInspection || requestExceptions || requestLog))
+        populate_entries(w, dns, history);
+    watch_request_log(w, IsWindowVisible(w.optionsWindow) != FALSE);
+    if (requestLog) update_request_log_details(w);
+    if (allowlist) {
+        update_allowlist_button(w);
+        if (populate) InvalidateRect(w.entries, nullptr, FALSE);
+    }
+    if (appInspection) {
+        for (auto control : {w.inspectionHost, w.inspectionApp, w.browseApp, w.addAppException}) enable_control(control, !w.pending);
+        enable_control(w.removeAppException, !w.pending && selected_app_exception(w));
+    }
     const auto selected = selected_entry(w);
+    if (requestExceptions) {
+        enable_control(w.requestAddress, !w.pending);
+        enable_control(w.addRequestRule, !w.pending);
+        enable_control(w.removeRequestRule, !w.pending && !selected.empty());
+    }
     for (auto item : {w.entries, w.address, w.add, w.reset, w.update, w.catalog, w.save}) enable_control(item, !w.pending);
     enable_control(w.test, !w.pending && !w.dnsTesting);
     enable_control(w.remove, !w.pending && !selected.empty());
@@ -650,6 +830,7 @@ void redraw_options(Window& w, bool populate) {
         if (history) status = history_status(w);
         if (allowlist) status = count_label(guard::default_allowed_sites().size()) + L"개 도메인 · " +
             (w.data.network.defaultAllowedSites ? L"켜짐" : L"꺼짐");
+        if (startup && !w.data.windowsStartup.has_value()) status = L"Windows 자동 실행 설정을 읽지 못했습니다.";
         if (ports) {
             if (!w.ports.data.rulesReadable) status = L"Windows 방화벽 규칙을 읽을 수 없습니다.";
             else if (!w.ports.data.policyApplies) status = L"현재 Windows 방화벽 설정에서는 로컬 차단 규칙이 적용되지 않을 수 있습니다.";
@@ -700,19 +881,19 @@ void render(Window& w, bool populate) {
     redraw_options(w, populate);
 }
 
-void work(Window& w, std::function<std::wstring()> action) {
+void work(Window& w, std::function<std::wstring()> action, bool appLaunch = false) {
     if (w.pending) return;
     ++w.historyRequest;
     w.historyReading = false;
     w.pending = true;
     render(w, false);
     try {
-        std::thread([handle = w.main, action = std::move(action)] {
+        std::thread([handle = w.main, action = std::move(action), appLaunch] {
             auto result = std::make_unique<Snapshot>();
             std::wstring message;
             try { message = action(); }
             catch (const std::exception&) { message = L"작업을 완료하지 못했습니다."; }
-            try { *result = read_snapshot(std::move(message)); }
+            try { *result = read_snapshot(std::move(message), appLaunch); }
             catch (const std::exception&) { result->message = L"상태를 읽을 수 없습니다."; }
             if (PostMessageW(handle, completed, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
         }).detach();
@@ -897,6 +1078,114 @@ std::string choose_exception_domain(Window& w, std::string_view host) {
 
 void option_command(Window& w, int id) {
     if (w.pending) return;
+    if (id == addLogException && w.page == Page::requestLog) {
+        const auto selected = selected_request(w);
+        if (!selected) return;
+        if (log_has_path_exception(*selected)) {
+            work(w, [url = request_address(*selected)] {
+                if (guard::change_request_inspection_exception(url, true) != guard::NetworkResult::ok) return L"URL 예외를 저장하지 못했습니다.";
+                guard::notify_filter_cache();
+                return L"URL 예외를 추가했습니다.";
+            });
+        } else if (log_has_host_exception(*selected)) {
+            const auto host = selected->host;
+            const auto message = wide(host) + L"의 광고 차단과 HTTPS 검사를 예외로 둘까요?";
+            if (MessageBoxW(w.optionsWindow, message.c_str(), L"호스트 예외 추가", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+            work(w, [host] {
+                if (!guard::set_quick_exception(host, true)) return L"호스트 예외를 저장하지 못했습니다.";
+                guard::notify_filter_cache();
+                return L"호스트 예외를 추가했습니다.";
+            });
+        }
+        return;
+    }
+    if (id == addRequestException || id == removeRequestException) {
+        const bool add = id == addRequestException;
+        std::string url;
+        try { url = add ? text(w.requestAddress) : selected_entry(w); }
+        catch (const std::invalid_argument&) { label(w.optionState, L"주소는 영문 또는 URL 인코딩으로 입력하세요."); return; }
+        work(w, [url = std::move(url), add] {
+            const auto result = guard::change_request_inspection_exception(url, add);
+            if (result == guard::NetworkResult::invalid) return L"쿼리 문자열이나 # 표시를 뺀 HTTP 또는 HTTPS 주소와 경로를 입력하세요.";
+            if (result == guard::NetworkResult::limit) return L"URL 예외 수가 한도에 도달했습니다.";
+            if (result != guard::NetworkResult::ok) return L"URL 예외를 저장하지 못했습니다.";
+            guard::notify_filter_cache();
+            return L"";
+        });
+        return;
+    }
+    if (id == appInspectionFromHistory && w.page == Page::history) {
+        const auto entry = selected_app_failure(w);
+        if (!entry) return;
+        label(w.inspectionHost, wide(entry->host));
+        label(w.inspectionApp, entry->executable);
+        w.page = Page::appInspection;
+        w.data.message.clear();
+        redraw_options(w, true);
+        SetFocus(w.addAppException);
+        return;
+    }
+    if (id == browseInspectionApp) {
+        std::array<wchar_t, 513> path{};
+        OPENFILENAMEW request{sizeof(OPENFILENAMEW)};
+        request.hwndOwner = w.optionsWindow;
+        request.lpstrFilter = L"Windows 실행 파일 (*.exe)\0*.exe\0";
+        request.lpstrFile = path.data();
+        request.nMaxFile = static_cast<DWORD>(path.size());
+        request.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if (GetOpenFileNameW(&request)) label(w.inspectionApp, path.data());
+        return;
+    }
+    if (id == addAppInspectionException || id == removeAppInspectionException) {
+        const bool add = id == addAppInspectionException;
+        guard::AppInspectionException rule;
+        if (add) {
+            std::array<wchar_t, 513> path{};
+            GetWindowTextW(w.inspectionApp, path.data(), static_cast<int>(path.size()));
+            try { rule = {text(w.inspectionHost), path.data()}; }
+            catch (const std::invalid_argument&) { label(w.optionState, L"도메인은 영문 주소로 입력하세요."); return; }
+        } else {
+            const auto selected = selected_app_exception(w);
+            if (!selected) return;
+            rule = *selected;
+        }
+        work(w, [rule = std::move(rule), add] {
+            const auto result = guard::change_app_inspection_exception(rule.host, rule.executable, add);
+            if (result == guard::NetworkResult::invalid) return L"호스트 또는 *.도메인과 .exe의 전체 경로를 입력하세요.";
+            if (result == guard::NetworkResult::limit) return L"앱별 HTTPS 예외 수가 한도에 도달했습니다.";
+            if (result != guard::NetworkResult::ok) return L"앱별 HTTPS 예외를 저장하지 못했습니다.";
+            guard::notify_filter_cache();
+            return L"";
+        });
+        return;
+    }
+    if (id == toggleDomainInspection && w.page == Page::allowlist) {
+        const auto domain = selected_entry(w);
+        if (domain.empty()) return;
+        const bool inspect = !inspects_domain(w, domain);
+        work(w, [domain, inspect] {
+            const auto result = guard::set_domain_inspection(domain, inspect);
+            if (result == guard::NetworkResult::limit) return L"검사를 따로 설정할 수 있는 도메인 수가 한도에 도달했습니다.";
+            if (result != guard::NetworkResult::ok) return L"도메인의 검사 설정을 저장하지 못했습니다.";
+            guard::notify_filter_cache();
+            return L"";
+        });
+        return;
+    }
+    if (id == toggleAutomaticProtection) {
+        const bool enabled = !w.data.automaticProtection;
+        work(w, [enabled] {
+            return guard::set_automatic_protection(enabled) ? L"" : L"광고 차단 자동 시작 설정을 저장하지 못했습니다.";
+        });
+        return;
+    }
+    if (id == toggleWindowsStartup && w.data.windowsStartup.has_value()) {
+        const bool enabled = !*w.data.windowsStartup;
+        work(w, [enabled] {
+            return guard::set_windows_startup(enabled) ? L"" : L"Windows 자동 실행 설정을 저장하지 못했습니다.";
+        });
+        return;
+    }
     if (id == toggleAllowlist) {
         const bool enabled = !w.data.network.defaultAllowedSites;
         work(w, [enabled] {
@@ -956,7 +1245,7 @@ void option_command(Window& w, int id) {
         }
         return;
     }
-    if (id >= navProtection && id <= navAllowlist) {
+    if (id >= navProtection && id <= navRequestLog) {
         const auto page = static_cast<Page>(id - navProtection);
         const bool changed = w.page != page;
         w.page = page;
@@ -1187,12 +1476,27 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
     ui::fill(item.hDC, box, background);
     if (selected) ui::fill(item.hDC, {box.left, box.top, box.left + c.px(3), box.bottom}, colors.accent);
     ui::fill(item.hDC, {box.left, box.bottom - c.px(1), box.right, box.bottom}, colors.line);
+    if (w.page == Page::requestLog && item.itemID < w.requestLog.size()) {
+        const auto& entry = w.requestLog[item.itemID];
+        const bool blocked = entry.reason != guard::BlockReason::none;
+        const auto status = blocked ? L"차단  " : L"통과  ";
+        c.text(item.hDC, {box.left + c.px(13), box.top + c.px(4), box.right - c.px(13), box.top + c.px(25)},
+               (status + wide(entry.host + entry.target)).c_str(), ui::Type::strong, primary);
+        const auto rule = entry.rule.empty() ? L"적용된 규칙 없음" : wide(entry.rule);
+        c.text(item.hDC, {box.left + c.px(13), box.top + c.px(25), box.right - c.px(13), box.bottom - c.px(5)},
+               (entry.source.empty() ? rule : wide(entry.source) + L" · " + rule).c_str(), ui::Type::caption, secondary);
+        if ((flags & ODS_FOCUS) != 0) ui::frame(item.hDC, box, colors.focus, c.px(1));
+        return;
+    }
     c.text(item.hDC, {box.left + c.px(13), box.top + c.px(4), box.right - c.px(active || excepted ? 75 : 13),
-                     box.top + c.px(25)}, display_name(url).c_str(), ui::Type::strong, primary);
+                     box.top + c.px(25)}, display_name(url.substr(0, url.find('\t'))).c_str(), ui::Type::strong, primary);
     std::wstring detail = wide(url);
+    if (w.page == Page::appInspection && item.itemID < w.data.network.appInspectionExceptions.size()) {
+        detail = w.data.network.appInspectionExceptions[item.itemID].executable;
+    }
     if (w.page == Page::allowlist && item.itemID < guard::default_allowed_sites().size()) {
         detail = guard::default_allowed_sites()[item.itemID].service;
-        detail += L" · 하위 도메인 포함";
+        detail += inspects_domain(w, url) ? L" · HTTPS 검사 설정됨" : L" · 하위 도메인 포함";
     }
     if (w.page == Page::history) {
         if (w.viewingExceptions) {
@@ -1204,6 +1508,7 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
                                          L"사용자 경로 차단", L"위험 도메인", L"위험 주소", L"HTTPS 검사 연결 실패", L"사이트 측 차단"};
             detail = reasons[static_cast<unsigned>(record.reason)];
             detail += L"  ·  " + wide(record.source) + L"  ·  " + count_label(record.hits) + L"회";
+            if (!record.executable.empty()) detail += L"  ·  " + std::filesystem::path(record.executable).filename().wstring();
             FILETIME utc{static_cast<DWORD>(record.time), static_cast<DWORD>(record.time >> 32)}, local{};
             SYSTEMTIME clock{};
             if (FileTimeToLocalFileTime(&utc, &local) && FileTimeToSystemTime(&local, &clock)) {
@@ -1255,7 +1560,7 @@ void draw_port(const Window& w, const DRAWITEMSTRUCT& item) {
 LRESULT CALLBACK entries_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     if (message == WM_KEYDOWN && wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000) && GetDlgCtrlID(hwnd) == 310) {
         const auto& w = *reinterpret_cast<const Window*>(data);
-        if (w.page == Page::history || w.page == Page::allowlist) {
+        if (w.page == Page::history || w.page == Page::allowlist || w.page == Page::requestExceptions) {
             const auto entry = selected_entry(w);
             if (!entry.empty()) (void)ui::copy_text(w.optionsWindow, wide(entry));
             return 0;
@@ -1274,9 +1579,15 @@ LRESULT CALLBACK entries_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UIN
             constexpr UINT centered = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
             const bool ports = GetDlgCtrlID(hwnd) == portList;
             const auto title = ports ? (w.pending || w.portsReading ? L"앱 포트를 조회하는 중" : L"표시할 앱 포트가 없습니다") :
+                w.page == Page::requestLog ? L"표시할 요청이 없습니다" :
+                w.page == Page::appInspection ? L"등록된 앱별 HTTPS 예외가 없습니다" :
+                w.page == Page::requestExceptions ? L"등록된 URL 예외가 없습니다" :
                 w.page == Page::history ? (w.viewingExceptions ? L"추가한 예외가 없습니다" :
                 L"최근 차단이나 검사 실패가 없습니다") : L"구독 목록이 비어 있습니다";
-            const auto hint = ports ? (w.pending || w.portsReading ? L"" : L"앱이 포트를 연 뒤 새로 고침하세요.") : w.page == Page::history ? (w.viewingExceptions ?
+            const auto hint = w.page == Page::requestLog ? L"보호를 켠 상태에서 웹페이지를 열면 요청이 표시됩니다." :
+                w.page == Page::requestExceptions ? L"HTTP 또는 HTTPS 주소와 파일 경로를 입력하세요." :
+                w.page == Page::appInspection ? L"주소와 실행 파일을 입력해 추가하세요." :
+                ports ? (w.pending || w.portsReading ? L"" : L"앱이 포트를 연 뒤 새로 고침하세요.") : w.page == Page::history ? (w.viewingExceptions ?
                 L"차단 내역에서 호스트를 선택해 추가할 수 있습니다." :
                 L"보호를 켠 뒤 새로 고침하면 최근 차단을 확인할 수 있습니다.") :
                 L"추천 목록에서 선택하거나 주소를 입력해 추가하세요.";
@@ -1301,7 +1612,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
         case WM_CREATE: {
             constexpr std::array names{L"보호와 예외", L"필터 목록", L"위험 사이트", L"DNS 서버", L"화면 테마",
-                                       L"차단 내역", L"앱 포트", L"기본 허용 목록"};
+                                       L"차단 내역", L"앱 포트", L"기본 허용 목록", L"시작 설정", L"앱별 HTTPS 예외", L"URL 예외", L"요청 로그"};
             for (std::size_t i = 0; i < names.size(); ++i) w->nav[i] = button(hwnd, names[i], static_cast<Id>(navProtection + i));
             w->pageTitle = control(hwnd, L"STATIC", L"", SS_CENTERIMAGE);
             w->pageHelp = control(hwnd, L"STATIC", L"", SS_LEFT);
@@ -1336,6 +1647,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->historyRefresh = button(hwnd, L"새로 고침", refreshHistory);
             w->viewExceptions = button(hwnd, L"사이트 예외", showExceptions);
             w->cancelException = button(hwnd, L"편집 취소", cancelExceptionEdit);
+            w->historyAppException = button(hwnd, L"앱별 HTTPS 예외…", appInspectionFromHistory);
             w->portEntries = control(hwnd, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED |
                 LBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL | WS_BORDER, portList);
             SetWindowSubclass(w->portEntries, entries_proc, 1, reinterpret_cast<DWORD_PTR>(w));
@@ -1351,6 +1663,27 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->catalog = button(hwnd, L"추천 목록…", filterCatalog);
             w->detectors = control(hwnd, L"BUTTON", L"광고 차단 감지 스크립트 대응", WS_TABSTOP | BS_CHECKBOX, detectorGuard);
             w->defaultAllowlist = control(hwnd, L"BUTTON", L"기본 허용 목록 사용", WS_TABSTOP | BS_CHECKBOX, toggleAllowlist);
+            w->inspectDomain = button(hwnd, L"선택한 도메인 검사", toggleDomainInspection);
+            w->inspectionHost = control(hwnd, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 322);
+            w->inspectionApp = control(hwnd, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 323);
+            SendMessageW(w->inspectionHost, EM_SETLIMITTEXT, 256, 0);
+            SendMessageW(w->inspectionApp, EM_SETLIMITTEXT, 512, 0);
+            SendMessageW(w->inspectionHost, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"호스트 또는 *.도메인"));
+            SendMessageW(w->inspectionApp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"실행 파일(.exe) 전체 경로"));
+            w->browseApp = button(hwnd, L"찾아보기…", browseInspectionApp);
+            w->addAppException = button(hwnd, L"예외 추가", addAppInspectionException);
+            w->removeAppException = button(hwnd, L"예외 제거", removeAppInspectionException);
+            w->requestAddress = control(hwnd, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 324);
+            SendMessageW(w->requestAddress, EM_SETLIMITTEXT, 1024, 0);
+            SendMessageW(w->requestAddress, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"https://example.com/login/widget.js"));
+            w->addRequestRule = button(hwnd, L"예외 추가", addRequestException);
+            w->removeRequestRule = button(hwnd, L"예외 제거", removeRequestException);
+            w->logDetails = control(hwnd, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 325);
+            w->logAdd = button(hwnd, L"URL 예외 추가", addLogException);
+            w->automaticProtection = control(hwnd, L"BUTTON", L"앱을 시작할 때 광고 차단 켜기",
+                                             WS_TABSTOP | BS_CHECKBOX, toggleAutomaticProtection);
+            w->windowsStartup = control(hwnd, L"BUTTON", L"Windows 로그인 시 트레이에서 실행",
+                                         WS_TABSTOP | BS_CHECKBOX, toggleWindowsStartup);
             ui::add_tooltip(w->detectors, L"검사 중인 사이트에서 알려진 감지 전용 스크립트에 대응합니다.");
             w->save = button(hwnd, L"보호 설정 저장", saveProtection);
             w->issue = button(hwnd, L"인증서 준비", createCertificate);
@@ -1386,6 +1719,14 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 }
             }
             else if (HIWORD(wp) == LBN_SELCHANGE) {
+                if (w->page == Page::requestLog) {
+                    update_request_log_details(*w);
+                    return 0;
+                }
+                if (w->page == Page::allowlist) {
+                    update_allowlist_button(*w);
+                    return 0;
+                }
                 if (w->page == Page::history) {
                     if (!w->editingException.empty() && selected_entry(*w) != w->editingException) clear_exception_edit(*w);
                     update_history_buttons(*w);
@@ -1393,9 +1734,18 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 else redraw_options(*w, false);
             }
             return 0;
+        case WM_SHOWWINDOW:
+            watch_request_log(*w, wp != FALSE);
+            break;
+        case WM_TIMER:
+            if (wp == requestLogTimer && w->page == Page::requestLog && !IsIconic(hwnd)) {
+                poll_request_log(*w);
+                return 0;
+            }
+            break;
         case WM_SIZE: layout_options(*w); return 0;
         case WM_GETMINMAXINFO: {
-            const auto size = ui::window_size(hwnd, GetDpiForWindow(hwnd), 650, 500);
+            const auto size = ui::window_size(hwnd, GetDpiForWindow(hwnd), 650, 516);
             reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {size.cx, size.cy};
             return 0;
         }
@@ -1449,6 +1799,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_NCDESTROY:
+            w->requestWatching = false;
             w->optionsWindow = nullptr;
             w->drawnPage.reset();
             w->shownEntries.clear();
@@ -1550,7 +1901,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             tune_main(*w);
             ui::add_tooltip(w->refreshButton, L"보호 상태 새로 고침");
             ui::add_tooltip(w->optionsButton, L"옵션");
-            work(*w, [] { return L""; });
             return 0;
         case portsCompleted: {
             std::unique_ptr<PortUpdate> ready(reinterpret_cast<PortUpdate*>(lp));
@@ -1648,6 +1998,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
+            if (wp == trayRetryTimer) {
+                update_tray(*w);
+                return 0;
+            }
             if (wp == watchTimer && !w->pending) {
                 const auto state = guard::protection_status();
                 if (state == guard::ProtectionStatus::recoveryRequired) {
@@ -1722,13 +2076,19 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) {
+    const bool trayStart = std::wstring_view(commandLine) == L"--tray";
     const auto rawInstanceLock = CreateMutexW(nullptr, FALSE, L"Local\\FW3GuardDashboard");
     const bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
     const std::unique_ptr<void, decltype(&CloseHandle)> instanceLock(rawInstanceLock, CloseHandle);
     if (!instanceLock) return 1;
     if (const auto running = FindWindowW(guard::dashboardWindowClass, nullptr)) {
-        PostMessageW(running, guard::showDashboard, 0, 0);
+        if (!trayStart) {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(running, &owner);
+            AllowSetForegroundWindow(owner);
+            PostMessageW(running, guard::showDashboard, 0, 0);
+        }
         return 0;
     }
     if (alreadyRunning) return 0;
@@ -1752,7 +2112,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
         ui::scale(510, dpi), ui::scale(330, dpi), nullptr, nullptr, instance, &w);
     if (!hwnd) return 1;
-    ShowWindow(hwnd, ui::restore_window_placement(hwnd, dashboardPlacement, show));
+    work(w, [] { return L""; }, true);
+    if (!trayStart) ShowWindow(hwnd, ui::restore_window_placement(hwnd, dashboardPlacement, show));
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         const auto dialog = w.optionsWindow && (message.hwnd == w.optionsWindow || IsChild(w.optionsWindow, message.hwnd))

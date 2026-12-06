@@ -2,6 +2,7 @@
 #include "default_allowed_sites.hpp"
 #include "host_name.hpp"
 
+#include <windows.h>
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -48,6 +49,16 @@ bool domain_list_matches(std::string_view name, const auto& domains) {
         name.remove_prefix(dot + 1);
     }
     return false;
+}
+
+bool has_threat_url(std::string_view name, const std::shared_ptr<const DownloadedRules>& rules) {
+    return rules && std::ranges::binary_search(rules->dangerUrls, name, std::less<>{}, &PathRule::host);
+}
+
+bool supports_inspection(std::string_view name) {
+    return valid_hostname(name) && name.find('.') != name.npos && !name.ends_with(".local") &&
+        !name.ends_with(".localhost") && !name.ends_with(".home.arpa") &&
+        name.find_first_not_of("0123456789.") != name.npos;
 }
 
 const PathRule* first_path_match(std::string_view host, std::string_view path, const std::vector<PathRule>& rules) {
@@ -191,6 +202,47 @@ FilterPolicy FilterPolicy::with_default_allowed_sites(bool enabled) const {
     return copy;
 }
 
+FilterPolicy FilterPolicy::with_inspected_domains(std::vector<std::string> domains) const {
+    std::erase_if(domains, [](const auto& domain) { return !valid_hostname(domain); });
+    auto copy = *this;
+    copy.inspectedDomains_ = std::move(domains);
+    return copy;
+}
+
+FilterPolicy FilterPolicy::with_app_inspection_exceptions(std::vector<AppInspectionException> exceptions) const {
+    auto copy = *this;
+    copy.appInspectionExceptions_ = std::move(exceptions);
+    return copy;
+}
+
+FilterPolicy FilterPolicy::with_request_inspection_exceptions(std::vector<RequestInspectionException> exceptions) const {
+    auto copy = *this;
+    copy.requestInspectionExceptions_ = std::move(exceptions);
+    return copy;
+}
+
+bool FilterPolicy::has_app_inspection_exception(std::string_view host) const {
+    if (appInspectionExceptions_.empty()) return false;
+    const auto name = normalize_host(host);
+    return std::ranges::any_of(appInspectionExceptions_, [&](const auto& rule) {
+        return site_exception_matches(name, rule.host);
+    }) && !has_threat_url(name, downloaded_) && !std::ranges::any_of(pathRules_, [&](const auto& rule) {
+        return rule.host == name && !rule.pathPrefix.empty();
+    });
+}
+
+bool FilterPolicy::skips_inspection_for_app(std::string_view host, std::wstring_view executable) const {
+    if (executable.empty() || appInspectionExceptions_.empty()) return false;
+    const auto name = normalize_host(host);
+    return std::ranges::any_of(appInspectionExceptions_, [&](const auto& rule) {
+        return site_exception_matches(name, rule.host) &&
+            CompareStringOrdinal(executable.data(), static_cast<int>(executable.size()), rule.executable.data(),
+                                 static_cast<int>(rule.executable.size()), TRUE) == CSTR_EQUAL;
+    }) && !has_threat_url(name, downloaded_) && !std::ranges::any_of(pathRules_, [&](const auto& rule) {
+        return rule.host == name && !rule.pathPrefix.empty();
+    });
+}
+
 ConnectAction FilterPolicy::connect_action(std::string_view host) const {
     if (!enabled_) return ConnectAction::tunnel;
     const auto name = normalize_host(host);
@@ -208,14 +260,18 @@ ConnectAction FilterPolicy::connect_action(std::string_view host) const {
         return rule.host == name;
     })) return ConnectAction::inspect;
     if (downloaded_ && domain_list_matches(name, downloaded_->blockedHosts) &&
-        !domain_list_matches(name, downloaded_->allowedHosts)) return ConnectAction::block;
+        !domain_list_matches(name, downloaded_->allowedHosts)) {
+        const bool evaluateException = inspectAll_ && supports_inspection(name) &&
+            !domain_matches(name, "googlevideo.com") && (downloaded_->globalNetworkExceptions ||
+                domain_list_matches(name, downloaded_->scopedHostExceptions) ||
+                std::ranges::any_of(requestInspectionExceptions_, [&](const auto& rule) { return rule.host == name; }));
+        return evaluateException ? ConnectAction::inspect : ConnectAction::block;
+    }
     if (domain_matches(name, "googlevideo.com")) return ConnectAction::tunnel;
-    if (inspectAll_ && valid_hostname(name) && name.find('.') != name.npos && !name.ends_with(".local") &&
-        !name.ends_with(".localhost") && !name.ends_with(".home.arpa") &&
-        !std::ranges::all_of(name, [](char c) { return (c >= '0' && c <= '9') || c == '.'; })) {
+    if (inspectAll_ && supports_inspection(name)) {
         if (defaultAllowedSites_ && domain_list_matches(name, defaultAllowedDomains) &&
-            (!downloaded_ || !std::ranges::binary_search(downloaded_->dangerUrls, std::string_view(name),
-                                                       std::less<>{}, &PathRule::host))) return ConnectAction::tunnel;
+            !std::ranges::any_of(inspectedDomains_, [&](const auto& domain) { return domain_matches(name, domain); }) &&
+            !has_threat_url(name, downloaded_)) return ConnectAction::tunnel;
         return ConnectAction::inspect;
     }
     return ConnectAction::tunnel;
@@ -226,15 +282,18 @@ BlockDecision FilterPolicy::host_block(std::string_view host) const {
     const auto name = normalize_host(host);
     if (downloaded_) {
         if (const auto rule = domain_rule(name, downloaded_->dangerHosts); !rule.empty()) {
-            return {BlockReason::threatHost, source_for(*downloaded_, 'D', std::string(rule), "Threat subscriptions")};
+            return {BlockReason::threatHost, source_for(*downloaded_, 'D', std::string(rule), "Threat subscriptions"),
+                    "||" + std::string(rule) + "^"};
         }
     }
-    if (std::ranges::any_of(advertisingHosts, [&](auto rule) { return domain_matches(name, rule); })) {
-        return {BlockReason::builtIn, "FW3 Guard"};
+    if (const auto rule = std::ranges::find_if(advertisingHosts, [&](auto host) { return domain_matches(name, host); });
+        rule != advertisingHosts.end()) {
+        return {BlockReason::builtIn, "FW3 Guard", "||" + std::string(*rule) + "^"};
     }
     if (downloaded_) {
         if (const auto rule = domain_rule(name, downloaded_->blockedHosts); !rule.empty()) {
-            return {BlockReason::subscription, source_for(*downloaded_, 'B', std::string(rule), "Filter subscriptions")};
+            return {BlockReason::subscription, source_for(*downloaded_, 'B', std::string(rule), "Filter subscriptions"),
+                    "||" + std::string(rule) + "^"};
         }
     }
     return {};
@@ -262,6 +321,13 @@ std::string FilterPolicy::element_style(std::string_view host) const {
     collect(downloaded_->shownElements, excluded, true, true);
     if (excluded.contains("!all")) return {};
     collect(downloaded_->hiddenElements, included, !excluded.contains("!generic"), !excluded.contains("!specific"));
+    const auto same_site = [&](const auto& host) { return domain_matches(name, host); };
+    for (const auto& rule : downloaded_->scopedElements) {
+        if (std::ranges::any_of(rule.excludedSites, same_site) ||
+            (!rule.sites.empty() && !std::ranges::any_of(rule.sites, same_site))) continue;
+        if (rule.allow) excluded.insert(rule.selector);
+        else if (!excluded.contains(rule.sites.empty() ? "!generic" : "!specific")) included.insert(rule.selector);
+    }
     std::string style;
     unsigned batch = 0;
     for (const auto selector : included) {
@@ -281,21 +347,53 @@ bool FilterPolicy::block_path(std::string_view host, std::string_view requestTar
     return static_cast<bool>(path_block(host, requestTarget));
 }
 
-BlockDecision FilterPolicy::path_block(std::string_view host, std::string_view requestTarget) const {
+BlockDecision FilterPolicy::path_block(std::string_view host, std::string_view requestTarget, bool secure) const {
+    return request_decision(host, requestTarget, secure, {}).block;
+}
+
+RequestDecision FilterPolicy::request_decision(std::string_view host, std::string_view requestTarget, bool secure,
+                                               const RequestContext& context) const {
     if (!requestTarget.starts_with('/') || connect_action(host) != ConnectAction::inspect) return {};
     const auto name = normalize_host(host);
-    if (downloaded_ && std::ranges::binary_search(downloaded_->dangerUrls, PathRule{name, std::string(requestTarget)})) {
-        return {BlockReason::threatUrl, source_for(*downloaded_, 'T', name + ' ' + std::string(requestTarget), "Threat subscriptions")};
-    }
     const auto path = requestTarget.substr(0, requestTarget.find('?'));
-    if (std::ranges::any_of(pathRules_, [&](const auto& rule) {
+    if (downloaded_ && std::ranges::binary_search(downloaded_->dangerUrls, PathRule{name, std::string(requestTarget)})) {
+        return {{BlockReason::threatUrl, source_for(*downloaded_, 'T', name + ' ' + std::string(requestTarget), "Threat subscriptions"),
+                 name + std::string(path)}};
+    }
+    if (const auto rule = std::ranges::find_if(pathRules_, [&](const auto& rule) {
         return rule.host == name && !rule.pathPrefix.empty() && path_matches(path, rule.pathPrefix);
-    })) return {BlockReason::userPath, "Site settings"};
+    }); rule != pathRules_.end()) return {{BlockReason::userPath, "Site settings", rule->host + rule->pathPrefix}};
+    if (const auto rule = std::ranges::find_if(requestInspectionExceptions_, [&](const auto& rule) {
+        return rule.secure == secure && rule.host == name && rule.target == path;
+    }); rule != requestInspectionExceptions_.end()) return {{}, "Site settings", inspection_request_url(*rule)};
     if (!downloaded_) return {};
+    const auto match = match_network_rules(downloaded_->networkRules, name, requestTarget, secure, context);
+    const auto source = [&](const NetworkRule& rule) -> std::string_view {
+        if (rule.source < downloaded_->sourceNames.size()) return downloaded_->sourceNames[rule.source];
+        return "Filter subscriptions";
+    };
+    if (match.block && match.block->important && (!match.allow || !match.allow->important)) {
+        return {{BlockReason::path, source(*match.block), match.block->text}};
+    }
+    if (match.allow) return {{}, source(*match.allow), match.allow->text};
+    if (const auto allowed = domain_rule(name, downloaded_->allowedHosts); !allowed.empty()) {
+        return {{}, source_for(*downloaded_, 'A', std::string(allowed), "Filter subscriptions"),
+                "@@||" + std::string(allowed) + "^"};
+    }
     const auto lower = ascii_lower(path);
+    if (const auto allowed = first_path_match(name, lower, downloaded_->allowedPaths)) {
+        return {{}, source_for(*downloaded_, 'E', allowed->host + ' ' + allowed->pathPrefix, "Filter subscriptions"),
+                "@@||" + allowed->host + allowed->pathPrefix};
+    }
+    if (match.block) return {{BlockReason::path, source(*match.block), match.block->text}};
+    if (const auto rule = domain_rule(name, downloaded_->blockedHosts); !rule.empty()) {
+        return {{BlockReason::path, source_for(*downloaded_, 'B', std::string(rule), "Filter subscriptions"),
+                 "||" + std::string(rule) + "^"}};
+    }
     const auto blocked = first_path_match(name, lower, downloaded_->blockedPaths);
-    if (!blocked || first_path_match(name, lower, downloaded_->allowedPaths)) return {};
-    return {BlockReason::path, source_for(*downloaded_, 'P', blocked->host + ' ' + blocked->pathPrefix, "Filter subscriptions")};
+    if (!blocked) return {};
+    return {{BlockReason::path, source_for(*downloaded_, 'P', blocked->host + ' ' + blocked->pathPrefix, "Filter subscriptions"),
+             "||" + blocked->host + blocked->pathPrefix}};
 }
 
 std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
@@ -313,6 +411,9 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
     if (defaults) {
         static const auto encoded = encode_domains(defaultAllowedDomains);
         script += "var fw3Defaults = fw3Decode('" + encoded + "');\n";
+        if (!inspectedDomains_.empty()) {
+            script += "var fw3InspectDomains = fw3Decode('" + encode_domains(inspectedDomains_) + "');\n";
+        }
         if (downloaded_) {
             for (const auto& rule : downloaded_->dangerUrls) {
                 if ((dangerUrlHosts.empty() || dangerUrlHosts.back() != rule.host) &&
@@ -353,6 +454,7 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
             script += "  if (host === 'googlevideo.com' || dnsDomainIs(host, '.googlevideo.com')) return 'DIRECT';\n";
             if (defaults) {
                 script += "  if (fw3Matches(fw3Defaults, reversed)";
+                if (!inspectedDomains_.empty()) script += " && !fw3Matches(fw3InspectDomains, reversed)";
                 if (!dangerUrlHosts.empty()) script += " && !fw3Matches(fw3DangerUrlHosts, reversed, true)";
                 script += ") return 'DIRECT';\n";
             }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FW3Guard VERSION 0.2.15 LANGUAGES CXX RC)
+project(FW3Guard VERSION 0.2.22 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -7,7 +7,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_library(guard_core STATIC native/filter_policy.cpp native/filter_feed.cpp native/connect_request.cpp native/cloudflare_dns.cpp
     native/loopback_proxy.cpp native/schannel_stream.cpp native/https_inspection.cpp native/windows_proxy.cpp
     native/proxy_journal.cpp native/protection.cpp native/preferences.cpp native/inspection_identity.cpp native/youtube_player.cpp
-    native/network_settings.cpp native/adblock_detection.cpp native/block_history.cpp native/app_ports.cpp)
+    native/network_settings.cpp native/adblock_detection.cpp native/block_history.cpp native/app_ports.cpp native/startup.cpp
+    native/network_filter.cpp)
 target_compile_features(guard_core PUBLIC cxx_std_20)
 target_include_directories(guard_core PUBLIC native)
 target_compile_definitions(guard_core PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32)
@@ -26,7 +27,7 @@ target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32)
 target_compile_options(fw3_ui PRIVATE /utf-8 /W4 /permissive- /Gy /Gw)
 target_compile_definitions(fw3_ui PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_executable(FW3GuardApp WIN32 native/window.cpp native/guard.rc)
-target_link_libraries(FW3GuardApp PRIVATE guard_core fw3_ui)
+target_link_libraries(FW3GuardApp PRIVATE guard_core fw3_ui comdlg32)
 target_compile_definitions(FW3GuardApp PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(FW3GuardApp PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy;/Gw>)
 target_link_options(FW3GuardApp PRIVATE /OPT:REF /OPT:ICF

@@ -5,6 +5,12 @@
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="GuardIcon" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="GuardIcon" />
+    <Property Id="GUARD_STARTUP_MANAGED" Secure="yes">
+      <RegistrySearch Root="HKCU" Key="Software\FW3\Guard" Name="StartupManaged" Type="raw" />
+    </Property>
+    <Property Id="GUARD_STARTUP_ENTRY" Secure="yes">
+      <RegistrySearch Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="FW3Guard" Type="raw" />
+    </Property>
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="FW3 Guard">
         <Component Id="Gui" Guid="0D31505A-F7AE-4004-B6AF-EFE0820670A1">
@@ -17,6 +23,14 @@
                          Type="string" Value="[#GuardCli]" />
           <Environment Id="GuardCliPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set"
                        Part="last" System="no" Permanent="no" />
+        </Component>
+        <Component Id="StartupMarker" Guid="B71BD85E-646D-4A10-B24F-BD52C98B4062">
+          <RegistryValue Root="HKCU" Key="Software\FW3\Guard" Name="StartupManaged" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <Component Id="StartupEntry" Guid="5CB38A0D-DAB1-4FE2-A150-FDE00B53DCF1" Transitive="yes"
+                   Condition="NOT GUARD_STARTUP_MANAGED OR GUARD_STARTUP_ENTRY">
+          <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="FW3Guard" Type="string" Value='"[#GuardApp]" --tray' KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
@@ -39,6 +53,8 @@
       <ComponentRef Id="Gui" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="StartMenu" />
+      <ComponentRef Id="StartupMarker" />
+      <ComponentRef Id="StartupEntry" />
     </Feature>
   </Package>
 </Wix>

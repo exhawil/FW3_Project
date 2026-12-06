@@ -7,6 +7,7 @@
 #include "loopback_proxy.hpp"
 #include "preferences.hpp"
 #include "protection.hpp"
+#include "startup.hpp"
 #include "windows_proxy.hpp"
 #include <shellapi.h>
 
@@ -29,7 +30,12 @@ void help(std::ostream& output) {
               "  fw3guard threats catalog|list|add URL|remove URL|update|reset\n"
               "  fw3guard detection status|on|off\n"
               "  fw3guard allowlist list|status|on|off\n"
+              "  fw3guard allowlist inspected\n"
+              "  fw3guard allowlist inspect|restore DOMAIN\n"
+              "  fw3guard inspection-exceptions list|add HOST EXE_PATH|remove HOST EXE_PATH\n"
+              "  fw3guard request-exceptions list|add URL|remove URL\n"
               "  fw3guard history\n"
+              "  fw3guard requests [watch SECONDS]\n"
               "  fw3guard exceptions list|add HOST|remove HOST\n"
               "  fw3guard exceptions add-domain DOMAIN|remove-domain DOMAIN\n"
               "    Domain exceptions cover the domain and all subdomains; list marks them with *.\n"
@@ -39,6 +45,7 @@ void help(std::ostream& output) {
               "  fw3guard dns list|add URL|remove URL|select URL|test [URL]|reset\n"
               "  fw3guard status --json\n"
               "  fw3guard start [ALLOWED_HOSTS|- [HOST PATH_PREFIX CERT_THUMBPRINT]]\n"
+              "  fw3guard startup protection|windows status|on|off\n"
               "  fw3guard stop\n"
               "  fw3guard cert issue HOST\n"
               "  fw3guard cert issue-root\n"
@@ -176,10 +183,62 @@ int main(int argc, char* argv[]) {
         help(std::cout);
         return 0;
     }
+    if (argc == 4 && std::string_view(argv[1]) == "startup") {
+        const std::string_view setting(argv[2]), action(argv[3]);
+        if (setting != "protection" && setting != "windows") {
+            std::cerr << "Choose protection or windows.\n";
+            return 2;
+        }
+        if (action == "status") {
+            const auto enabled = setting == "protection" ? std::optional(automatic_protection_enabled()) : windows_startup_enabled();
+            if (!enabled.has_value()) {
+                std::cerr << "Could not read Windows startup registration.\n";
+                return 1;
+            }
+            std::cout << (*enabled ? "on" : "off") << '\n';
+            return 0;
+        }
+        if (action == "on" || action == "off") {
+            const bool enabled = action == "on";
+            const bool saved = setting == "protection" ? set_automatic_protection(enabled) : set_windows_startup(enabled);
+            if (saved) return 0;
+            std::cerr << "Could not save the startup setting.\n";
+            return 1;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "history") {
         for (const auto& row : recent_blocks()) {
             std::cout << row.time << '\t' << row.host << '\t' << static_cast<unsigned>(row.reason) << '\t'
                       << row.source << '\t' << row.hits << '\n';
+        }
+        return 0;
+    }
+    if ((argc == 2 || argc == 4) && std::string_view(argv[1]) == "requests") {
+        unsigned seconds = 0;
+        if (argc == 4) {
+            const std::string_view value(argv[3]);
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+            if (std::string_view(argv[2]) != "watch" || error != std::errc{} || end != value.data() + value.size() ||
+                !seconds || seconds > 3600) return 2;
+        }
+        const auto deadline = GetTickCount64() + static_cast<std::uint64_t>(seconds) * 1000;
+        std::uint64_t lastId = 0;
+        RequestLogCursor cursor;
+        for (;;) {
+            const auto generation = cursor.generation;
+            if (const auto rows = read_request_log(seconds != 0, &cursor)) {
+                if (generation != cursor.generation) lastId = 0;
+                for (auto row = rows->rbegin(); row != rows->rend(); ++row) {
+                    if (row->id <= lastId) continue;
+                    std::cout << row->time << '\t' << (row->reason == BlockReason::none ? "pass" : "block") << '\t'
+                              << (row->secure ? "https://" : "http://") << row->host << row->target << '\t'
+                              << row->source << '\t' << row->rule << '\n';
+                    lastId = row->id;
+                }
+                std::cout.flush();
+            }
+            if (GetTickCount64() >= deadline) break;
+            Sleep(200);
         }
         return 0;
     }
@@ -202,19 +261,74 @@ int main(int argc, char* argv[]) {
             return 0;
         }
     }
-    if (argc == 3 && std::string_view(argv[1]) == "allowlist") {
+    if (argc >= 3 && std::string_view(argv[1]) == "allowlist") {
         const std::string_view action(argv[2]);
-        if (action == "list") {
+        if (argc == 4 && (action == "inspect" || action == "restore")) {
+            const auto result = set_domain_inspection(argv[3], action == "inspect");
+            if (result != NetworkResult::ok) {
+                std::cerr << (result == NetworkResult::invalid ? "Enter a valid domain." : network_error(result)) << '\n';
+                return 1;
+            }
+            notify_filter_cache();
+            return 0;
+        }
+        if (argc == 3 && action == "inspected") {
+            for (const auto& domain : read_network_settings().inspectedDomains) std::cout << domain << '\n';
+            return 0;
+        }
+        if (argc == 3 && action == "list") {
             for (const auto& site : default_allowed_sites()) std::cout << site.domain << '\n';
             return 0;
         }
-        if (action == "status") {
+        if (argc == 3 && action == "status") {
             std::cout << (read_network_settings().defaultAllowedSites ? "on" : "off") << '\n';
             return 0;
         }
-        if (action == "on" || action == "off") {
+        if (argc == 3 && (action == "on" || action == "off")) {
             if (!set_default_allowed_sites(action == "on")) {
                 std::cerr << "Could not save the default allowlist setting.\n";
+                return 1;
+            }
+            notify_filter_cache();
+            return 0;
+        }
+    }
+    if (argc >= 3 && std::string_view(argv[1]) == "inspection-exceptions") {
+        const std::string_view action(argv[2]);
+        if (argc == 3 && action == "list") {
+            for (const auto& rule : read_network_settings().appInspectionExceptions) {
+                std::cout << rule.host << '\t' << port_field(rule.executable) << '\n';
+            }
+            return 0;
+        }
+        if (argc == 5 && (action == "add" || action == "remove")) {
+            int count = 0;
+            auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+            const std::unique_ptr<void, decltype(&LocalFree)> release(args, LocalFree);
+            if (!args || count != argc) return 1;
+            const auto result = change_app_inspection_exception(argv[3], args[4], action == "add");
+            if (result != NetworkResult::ok) {
+                std::cerr << (result == NetworkResult::invalid ?
+                    "Enter a hostname (or *.domain) and an absolute .exe path." : network_error(result)) << '\n';
+                return 1;
+            }
+            notify_filter_cache();
+            return 0;
+        }
+    }
+    if (argc >= 3 && std::string_view(argv[1]) == "request-exceptions") {
+        const std::string_view action(argv[2]);
+        if (argc == 3 && action == "list") {
+            for (const auto& rule : read_network_settings().requestInspectionExceptions) {
+                std::cout << inspection_request_url(rule) << '\n';
+            }
+            return 0;
+        }
+        if (argc == 4 && (action == "add" || action == "remove")) {
+            const auto result = change_request_inspection_exception(argv[3], action == "add");
+            if (result != NetworkResult::ok) {
+                std::cerr << (result == NetworkResult::invalid ?
+                    "Enter an HTTP(S) URL with an exact path and no query or fragment." : network_error(result)) << '\n';
                 return 1;
             }
             notify_filter_cache();
@@ -368,7 +482,12 @@ int main(int argc, char* argv[]) {
         if (const auto cleared = clear_app_port_blocks(); cleared != PortResult::ok) return port_result(cleared);
         const auto stopped = stop_protection();
         if (stopped != ProtectionResult::ok) return protection_result(stopped);
-        return remove_owned_inspection_identities() ? 0 : 1;
+        if (!remove_owned_inspection_identities()) return 1;
+        if (!set_windows_startup(false)) {
+            std::cerr << "Could not remove Windows startup registration.\n";
+            return 1;
+        }
+        return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "cert" && std::string_view(argv[2]) == "issue-root") {
         if (const auto identity = prepare_inspection_authority(read_preferences().protection.certificate)) {

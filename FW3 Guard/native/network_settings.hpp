@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inspection_exception.hpp"
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -25,6 +26,9 @@ struct NetworkSettings {
     std::string activeResolver;
     bool defuseDetectors = false;
     bool defaultAllowedSites = true;
+    std::vector<std::string> inspectedDomains;
+    std::vector<AppInspectionException> appInspectionExceptions;
+    std::vector<RequestInspectionException> requestInspectionExceptions;
 };
 
 struct FilterPreset {
@@ -47,5 +51,8 @@ enum class NetworkResult { ok, invalid, duplicate, missing, limit, saveFailed, u
 [[nodiscard]] std::span<const FilterPreset> threat_catalog();
 [[nodiscard]] bool set_adblock_detection_guard(bool enabled);
 [[nodiscard]] bool set_default_allowed_sites(bool enabled);
+[[nodiscard]] NetworkResult set_domain_inspection(std::string_view domain, bool enabled);
+[[nodiscard]] NetworkResult change_app_inspection_exception(std::string_view host, std::wstring_view executable, bool enabled);
+[[nodiscard]] NetworkResult change_request_inspection_exception(std::string_view url, bool enabled);
 
 } // namespace fw3::guard
