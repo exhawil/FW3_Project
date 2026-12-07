@@ -50,9 +50,11 @@ import java.util.function.IntSupplier;
 
 public final class ViewerActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("fw3viewer"); }
-    private native String runViewer(Transport transport, Surface surface, String key, int rate);
+    private native String runViewer(Transport transport, Surface surface, String key, int rate,
+                                    int width, int height, int displayScale, boolean singleDisplay);
     private native String runController(Transport transport, String key);
-    private static native byte[] inputPacket(int action, int x, int y, int videoWidth, int videoHeight);
+    private static native byte[] makeInputPacket(int action, int x, int y, int videoWidth, int videoHeight,
+                                                 int targetWidth, int targetHeight);
 
     private FrameLayout root, videoArea;
     private LinearLayout form, toolbar, peerSettings, deviceRows;
@@ -88,6 +90,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private volatile KeyStore.PrivateKeyEntry identity;
     private volatile boolean destroying;
     private int remoteWidth = 1920, remoteHeight = 1080;
+    private TextView remoteDisplayInfo;
+    private MobileDisplay activeMobileDisplay;
     private Transport active;
     private Session sender;
     private Request request;
@@ -106,7 +110,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private long lastMove;
     private final ThreadLocal<Transport> workerSession = new ThreadLocal<>();
 
-    private record Request(InetAddress address, int port, String key, int rate, RelayRoute relay) {}
+    private record Request(InetAddress address, int port, String key, int rate, RelayRoute relay,
+                           int displayScale, boolean lighter, boolean singleDisplay) {}
+    private record MobileDisplay(int width, int height, int scale) {}
 
     private final class Session implements AutoCloseable {
         final Transport transport;
@@ -123,7 +129,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             } catch (RejectedExecutionException full) { transport.close(); }
         }
         void start() {
-            keepAlive.scheduleWithFixedDelay(() -> send(inputPacket(5, 0, 0, 0, 0)), 2, 2, TimeUnit.SECONDS);
+            keepAlive.scheduleWithFixedDelay(() -> send(makeInputPacket(5, 0, 0, 0, 0, 0, 0)), 2, 2, TimeUnit.SECONDS);
         }
         public void close() { keepAlive.shutdownNow(); writes.shutdownNow(); transport.close(); }
     }
@@ -265,6 +271,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         toolbar = new LinearLayout(this);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.setBackgroundColor(0xdd143744);
+        remoteDisplayInfo = text("", 12);
+        remoteDisplayInfo.setPadding(dp(8), 0, 0, 0);
+        remoteDisplayInfo.setVisibility(View.GONE);
+        toolbar.addView(remoteDisplayInfo);
         toolbar.addView(button("연결 끊기", () -> finishSession("연결을 닫았습니다.")));
         root.addView(toolbar, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
         toolbar.setVisibility(View.GONE);
@@ -493,6 +503,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var menu = new PopupMenu(this, anchor, Gravity.END);
         menu.setForceShowIcon(true);
         menu.getMenu().add(0, 1, 0, "화면 보기").setIcon(R.drawable.ic_pc_screen).setEnabled(approved);
+        if (!peer.android()) menu.getMenu().add(0, 10, 1, "화면 보기 · 폰에 맞춤…")
+            .setIcon(R.drawable.ic_pc_screen).setEnabled(approved);
         if (!peer.android()) menu.getMenu().add(0, 7, 1, "PC 리모컨 · 멀티미디어")
             .setIcon(R.drawable.ic_media_play_pause).setEnabled(approved && peer.online());
         menu.getMenu().add(0, 2, 1, "파일 보내기").setIcon(R.drawable.ic_send_file).setEnabled(approved);
@@ -513,6 +525,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         menu.setOnMenuItemClickListener(command -> {
             switch (command.getItemId()) {
                 case 1: startSession(peer); break;
+                case 10: chooseMobileDisplay(peer); break;
                 case 2: pickFiles(peer, false); break;
                 case 8: pickFiles(peer, true); break;
                 case 9: registerRelayPeer(peer); break;
@@ -1090,7 +1103,59 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         dialog.show();
     }
 
-    private void startSession(PeerDirectory.Device peer) {
+    private void chooseMobileDisplay(PeerDirectory.Device peer) {
+        var options = new LinearLayout(this);
+        options.setOrientation(LinearLayout.VERTICAL);
+        options.setPadding(dp(24), dp(8), dp(24), 0);
+        var config = getResources().getConfiguration();
+        var preferences = getPreferences(MODE_PRIVATE);
+        String scaleKey = "displayScale." + peer.key() + (config.smallestScreenWidthDp >= 600 ? ".wide" : ".compact");
+        String resolutionKey = "displayLite." + peer.key();
+        String singleKey = "displaySingle." + peer.key();
+        var scales = new Spinner(this);
+        var choices = new ArrayList<String>(9);
+        for (int scale = 100; scale <= 300; scale += 25)
+            choices.add(scale == 275 ? "275% (가까운 Windows 배율 적용)" : scale + "%");
+        var adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, choices);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        scales.setAdapter(adapter);
+        int defaultScale = config.smallestScreenWidthDp >= 600 ? 150 : 175;
+        scales.setSelection(Math.max(0, Math.min(8, (preferences.getInt(scaleKey, defaultScale) - 100) / 25)));
+        scales.setContentDescription("Windows 배율");
+        options.addView(text("Windows 배율", 14));
+        options.addView(scales, new LinearLayout.LayoutParams(-1, dp(48)));
+        var lighter = new android.widget.CheckBox(this);
+        lighter.setText("같은 비율의 가벼운 해상도");
+        lighter.setChecked(preferences.getBoolean(resolutionKey, false));
+        options.addView(lighter);
+        var single = new android.widget.CheckBox(this);
+        single.setText("단독 가상 화면");
+        single.setChecked(preferences.getBoolean(singleKey, false));
+        options.addView(single);
+        var singleHint = text("연결 중 PC의 물리 모니터를 끄고, 연결 종료 후 원래 배치로 복구합니다.", 12);
+        options.addView(singleHint);
+        new AlertDialog.Builder(this).setTitle("폰에 맞춘 Windows 화면").setView(options)
+            .setPositiveButton("연결", (dialog, action) -> {
+                int scale = 100 + scales.getSelectedItemPosition() * 25;
+                preferences.edit().putInt(scaleKey, scale).putBoolean(resolutionKey, lighter.isChecked())
+                    .putBoolean(singleKey, single.isChecked()).apply();
+                startSession(peer, scale, lighter.isChecked(), single.isChecked());
+            }).setNegativeButton("취소", null).show();
+    }
+
+    private MobileDisplay mobileDisplay(Request target) {
+        if (target.displayScale() == 0) return new MobileDisplay(1920, 1080, 0);
+        var config = getResources().getConfiguration();
+        boolean unfolded = config.smallestScreenWidthDp >= 600;
+        int shortSide = unfolded ? (target.lighter() ? 1386 : 1848) : (target.lighter() ? 936 : 1248);
+        int longSide = unfolded ? (target.lighter() ? 1836 : 2448) : (target.lighter() ? 1478 : 1972);
+        boolean landscape = config.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        return new MobileDisplay(landscape ? longSide : shortSide, landscape ? shortSide : longSide, target.displayScale());
+    }
+
+    private void startSession(PeerDirectory.Device peer) { startSession(peer, 0, false, false); }
+
+    private void startSession(PeerDirectory.Device peer, int displayScale, boolean lighter, boolean singleDisplay) {
         if (identity == null || request != null || mediaSession != null) return;
         final InetAddress pc;
         final RelayRoute route = savedRelay(peer);
@@ -1105,7 +1170,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var preferences = getPreferences(MODE_PRIVATE).edit().remove("resumeSession").putInt("rate", choice);
         if (pc != null) preferences.putString("host", peer.address()).putString("hostKey", peer.key());
         preferences.apply();
-        showSession(new Request(pc, port, peer.key(), RATES[choice], route), peer.name() + "에 연결하고 있습니다…");
+        showSession(new Request(pc, port, peer.key(), RATES[choice], route, displayScale, lighter, singleDisplay),
+            peer.name() + "에 연결하고 있습니다…");
     }
 
     private void showSession(Request target, String message) {
@@ -1113,6 +1179,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         hint.setText(message);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         videoArea.setVisibility(View.VISIBLE);
+        remoteDisplayInfo.setVisibility(View.GONE);
         toolbar.setVisibility(View.VISIBLE);
         fitVideo();
         startOnSurface();
@@ -1191,6 +1258,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 SystemClock.uptimeMillis() < retryAfter) return;
         Surface surface = video.getHolder().getSurface();
         if (!surface.isValid()) return;
+        final var display = mobileDisplay(target);
+        activeMobileDisplay = display;
         var transport = new Transport(identity);
         active = transport;
         sender = new Session(transport);
@@ -1202,7 +1271,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     transport.open(target.address(), target.port(), target.relay(), target.key());
                 }
                 workerSession.set(transport);
-                String result = runViewer(transport, surface, target.key(), target.rate());
+                String result = runViewer(transport, surface, target.key(), target.rate(), display.width(),
+                    display.height(), display.scale(), target.singleDisplay());
                 runOnUiThread(() -> sessionEnded(transport, result));
             } catch (Exception problem) {
                 runOnUiThread(() -> sessionEnded(transport, problem.getMessage()));
@@ -1211,11 +1281,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     // Native code calls these on its reader thread. UI updates also confirm the same session is active.
-    private void streamOpened(int width, int height) {
+    private void streamOpened(int width, int height, int appliedScale) {
         Transport session = workerSession.get();
         runOnUiThread(() -> {
             if (active != session) return;
             remoteWidth = width; remoteHeight = height;
+            if (appliedScale != 0) {
+                remoteDisplayInfo.setText(width + "×" + height + " · " + appliedScale + "%");
+                remoteDisplayInfo.setVisibility(View.VISIBLE);
+            }
             hint.setText(session.connectionPath() + " · 화면 연결됨");
             fitVideo(); sender.start();
         });
@@ -1226,7 +1300,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (active != session) return;
             streaming = true;
             resumable = true;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession", session.connectionPath().equals("LAN")).apply();
+            getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession",
+                request != null && request.displayScale() == 0 && session.connectionPath().equals("LAN")).apply();
             root.postDelayed(() -> { if (active == session && streaming) retries = 0; }, 10000);
             ((View)form.getParent()).setVisibility(View.GONE);
         });
@@ -1236,7 +1311,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         Request target = request;
         boolean canRelay = target.relay() != null;
         if (!resumable || retries >= (canRelay ? RELAY_RETRY_MS.length : 3)) {
-            finishSession(message);
+            finishSession(!resumable && target.displayScale() != 0 ?
+                (message == null ? "" : message + " · ") + "PC의 FW3 버전과 가상 모니터 설치를 확인하세요." : message);
             return;
         }
         int delay = canRelay ? RELAY_RETRY_MS[retries] : 350 << retries;
@@ -1287,6 +1363,26 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             sender.send(inputPacket(2, x, y, remoteWidth, remoteHeight)); pointer = -1; pointerDown = false;
         }
         return true;
+    }
+
+    private byte[] inputPacket(int action, int x, int y, int width, int height) {
+        var display = activeMobileDisplay;
+        return makeInputPacket(action, x, y, width, height,
+            display == null ? 1920 : display.width(), display == null ? 1080 : display.height());
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        var target = request;
+        if (target == null || target.displayScale() == 0) return;
+        root.postDelayed(() -> {
+            if (request != target || !foreground || mobileDisplay(target).equals(activeMobileDisplay)) return;
+            retries = 0;
+            retryAfter = SystemClock.uptimeMillis() + 350;
+            stopTransport();
+            showReconnect();
+            root.postDelayed(() -> { if (request == target) startOnSurface(); }, 350);
+        }, 220);
     }
     private void stopTransport() {
         streaming = false;

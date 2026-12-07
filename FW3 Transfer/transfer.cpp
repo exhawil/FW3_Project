@@ -2538,15 +2538,19 @@ constexpr unsigned codecSwitchProtocol = 4, cursorProtocol = 8, audioProtocol = 
 constexpr unsigned videoRateProtocol = 20, lowRateProtocol = 24, frameMetricsProtocol = 28;
 constexpr unsigned clipboardProtocol = 32, inputStatusProtocol = 36;
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
+constexpr std::string_view mobileDisplayProtocol = "FW3 Remote h";
 static_assert(controlProtocol.size() == protocols.front().size());
+static_assert(mobileDisplayProtocol.size() == protocols.front().size());
 struct UnsupportedRemoteProtocol {};
 
-std::array<char, 4> mode_bytes(Mode mode) {
+std::array<char, 6> mode_bytes(Mode mode) {
+    const auto scale = mode.displayScale | (mode.singleDisplay ? 0x8000u : 0u);
     return {static_cast<char>(mode.width & 0xff), static_cast<char>(mode.width >> 8),
-            static_cast<char>(mode.height & 0xff), static_cast<char>(mode.height >> 8)};
+            static_cast<char>(mode.height & 0xff), static_cast<char>(mode.height >> 8),
+            static_cast<char>(scale & 0xff), static_cast<char>(scale >> 8)};
 }
 
-Mode read_mode(const std::array<char, 4>& bytes) {
+Mode read_mode(const std::array<char, 6>& bytes) {
     return {static_cast<std::uint16_t>(decode_number({bytes.data(), 2})),
             static_cast<std::uint16_t>(decode_number({bytes.data() + 2, 2}))};
 }
@@ -2562,8 +2566,9 @@ void authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::string_view 
     Authentication auth;
     auth.client = key.public_key();
     auth.clientNonce = new_session();
-    const auto dimensions = mode_bytes(mode);
-    const auto version = mode.view == View::control ? controlProtocol : protocols[protocol +
+    const auto fields = mode_bytes(mode);
+    const auto dimensions = std::span(fields).first(mode.displayScale ? 6 : 4);
+    const auto version = mode.displayScale ? mobileDisplayProtocol : mode.view == View::control ? controlProtocol : protocols[protocol +
         (mode.codec == Codec::h264 ? 2 : 0) + (mode.view == View::current ? 1 : 0)];
     try {
         tls.write(version);
@@ -2602,14 +2607,23 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     const std::string_view version(versionBytes.data(), versionBytes.size());
     const auto selected = std::ranges::find(protocols, version);
     const bool control = version == controlProtocol;
-    if (!control && selected == protocols.end()) fail(L"지원하지 않는 원격 접속 버전입니다.");
+    const bool mobileDisplay = version == mobileDisplayProtocol;
+    if (!control && !mobileDisplay && selected == protocols.end()) fail(L"지원하지 않는 원격 접속 버전입니다.");
     Authentication auth;
     tls.read(auth.client);
     tls.read(auth.clientNonce);
-    std::array<char, 4> dimensions{};
+    std::array<char, 6> fields{};
+    const auto dimensions = std::span(fields).first(mobileDisplay ? 6 : 4);
     tls.read(dimensions);
-    auto mode = read_mode(dimensions);
-    const auto preset = control ? 0 : selected - protocols.begin();
+    auto mode = read_mode(fields);
+    const auto preset = mobileDisplay ? videoRateProtocol : control ? 0 : selected - protocols.begin();
+    if (mobileDisplay) {
+        mode.codec = Codec::h264;
+        const auto scale = decode_number({fields.data() + 4, 2});
+        mode.displayScale = static_cast<std::uint16_t>(scale & 0x7fff);
+        mode.singleDisplay = (scale & 0x8000) != 0;
+        if (!mode.displayScale) fail(L"화면 배율을 지정하세요.");
+    }
     if (control) mode.view = View::control;
     else if (preset & 1) mode.view = View::current;
     if (preset & 2) mode.codec = Codec::h264;
@@ -2642,7 +2656,7 @@ std::size_t payload_limit(Message type, bool fromHost) {
     case Message::button: if (!fromHost) return 2; break;
     case Message::wheel:
     case Message::key: if (!fromHost) return 3; break;
-    case Message::ready: if (fromHost) return 4; break;
+    case Message::ready: if (fromHost) return 6; break;
     case Message::denied: if (fromHost) return 0; break;
     case Message::release: if (!fromHost) return 0; break;
     case Message::keepAlive: return 0;
@@ -2692,6 +2706,14 @@ struct Channel::State {
 };
 
 bool Mode::valid() const noexcept {
+    if (displayScale) {
+        if (view != View::extended || codec != Codec::h264 || displayScale < 100 || displayScale > 300 ||
+            displayScale % 25) return false;
+        const auto shorter = std::min(width, height), longer = std::max(width, height);
+        return (shorter == 1248 && longer == 1972) || (shorter == 936 && longer == 1478) ||
+               (shorter == 1848 && longer == 2448) || (shorter == 1386 && longer == 1836);
+    }
+    if (singleDisplay) return false;
     if (view == View::control) return width == 0 && height == 0;
     return width >= 320 && height >= 200 && !(width % 2) && !(height % 2) && width <= 3840 && height <= 2160;
 }
@@ -2781,12 +2803,13 @@ Mode Channel::receive_ready(Mode requested) {
     if (message == Message::status) throw Error{wide({payload.data(), payload.size()})};
     if (message != Message::ready) fail(L"원격 화면을 시작할 수 없습니다.");
     if (!can_receive_native_video()) return requested;
-    if (payload.size() != 4) fail(L"상대 PC가 원격 영상 해상도를 보내지 않았습니다.");
+    if (payload.size() != (requested.displayScale ? 6u : 4u)) fail(L"상대 PC가 원격 영상 해상도를 보내지 않았습니다.");
     const auto dimension = [&](unsigned offset) {
         return static_cast<std::uint16_t>(static_cast<unsigned char>(payload[offset]) |
             (static_cast<unsigned>(static_cast<unsigned char>(payload[offset + 1])) << 8));
     };
-    const Mode encoded{dimension(0), dimension(2), requested.view, requested.codec};
+    const Mode encoded{dimension(0), dimension(2), requested.view, requested.codec,
+                       requested.displayScale ? dimension(4) : static_cast<std::uint16_t>(0), requested.singleDisplay};
     if (!encoded.valid() || encoded.width > requested.width || encoded.height > requested.height)
         fail(L"상대 PC가 올바르지 않은 원격 영상 해상도를 보냈습니다.");
     return encoded;
@@ -2841,6 +2864,10 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
         return std::unique_ptr<Channel>(new Channel(std::move(state)));
     };
     if (mode.view == View::control) return open(0);
+    if (mode.displayScale) {
+        try { return open(videoRateProtocol); }
+        catch (const UnsupportedRemoteProtocol&) { fail(L"상대 PC의 FW3 Transfer를 업데이트하세요."); }
+    }
     if (measure) {
         try { return open(frameMetricsProtocol); }
         catch (const UnsupportedRemoteProtocol&) {

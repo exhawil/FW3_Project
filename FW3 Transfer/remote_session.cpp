@@ -200,7 +200,8 @@ void stream_desktop(Channel& channel, Mode mode) {
     constexpr unsigned fps = 60;
     const DisplaySize requested{mode.width, mode.height};
     std::unique_ptr<VirtualDisplayMode> display;
-    if (mode.view == View::extended) display = std::make_unique<VirtualDisplayMode>(requested, data_folder());
+    if (mode.view == View::extended)
+        display = std::make_unique<VirtualDisplayMode>(requested, data_folder(), mode.displayScale, mode.singleDisplay);
     const auto active = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
     HMONITOR monitor{};
     std::unique_ptr<DesktopCapture> capture;
@@ -228,7 +229,13 @@ void stream_desktop(Channel& channel, Mode mode) {
     if (encoded.width != actual.width || encoded.height != actual.height)
         scaler = std::make_unique<FrameScaler>(capture->device(), actual, encoded, bounds);
     const auto sendReady = [&] {
-        if (nativeVideo) {
+        if (mode.displayScale) {
+            const auto scale = display->scale();
+            const std::array dimensions{static_cast<char>(encoded.width & 0xff), static_cast<char>(encoded.width >> 8),
+                static_cast<char>(encoded.height & 0xff), static_cast<char>(encoded.height >> 8),
+                static_cast<char>(scale & 0xff), static_cast<char>(scale >> 8)};
+            channel.send(Message::ready, dimensions);
+        } else if (nativeVideo) {
             const std::array dimensions{static_cast<char>(encoded.width & 0xff), static_cast<char>(encoded.width >> 8),
                                    static_cast<char>(encoded.height & 0xff), static_cast<char>(encoded.height >> 8)};
             channel.send(Message::ready, dimensions);

@@ -26,10 +26,26 @@ if(REMOTE)
     check_vdd("MttVDD.dll" "B0E39E6EA01171F1DCA7B047D09100400F40883CE6A4FE1B37EB80AC095D7828")
     check_vdd("MttVDD.inf" "2CB2BBF71A3174BC37E5E12BE245EB8B767B6B3AAC0AB2B36DA55CCC61F943B9")
     check_vdd("Virtual-Display-Driver-LICENSE.txt" "C2285C867DDC9B88F43B4F8FA2C77A9EEC66207166C1217B37353A2CCD62AC03")
-    foreach(file IN ITEMS MttVDD.cat MttVDD.dll MttVDD.inf vdd_settings.xml Virtual-Display-Driver-LICENSE.txt)
+    foreach(file IN ITEMS MttVDD.cat MttVDD.dll MttVDD.inf Virtual-Display-Driver-LICENSE.txt)
         file(SIZE "${VDD}/${file}" bytes)
         math(EXPR installedBytes "${installedBytes} + ${bytes}")
     endforeach()
+    set(vddSettings "${BUILD}/vdd_settings.xml")
+    file(READ "${VDD}/vdd_settings.xml" vddXml)
+    if(NOT vddXml MATCHES "</resolutions>")
+        message(FATAL_ERROR "The virtual display settings have no resolutions section.")
+    endif()
+    set(phoneModes "")
+    foreach(size IN ITEMS 2448x1848 1848x2448 1248x1972 1972x1248 1836x1386 1386x1836 936x1478 1478x936)
+        string(REPLACE "x" ";" dimensions "${size}")
+        list(GET dimensions 0 width)
+        list(GET dimensions 1 height)
+        string(APPEND phoneModes "        <resolution><width>${width}</width><height>${height}</height><refresh_rate>60</refresh_rate></resolution>\n")
+    endforeach()
+    string(REPLACE "</resolutions>" "${phoneModes}    </resolutions>" vddXml "${vddXml}")
+    file(WRITE "${vddSettings}" "${vddXml}")
+    file(SIZE "${vddSettings}" bytes)
+    math(EXPR installedBytes "${installedBytes} + ${bytes}")
 endif()
 if(installedBytes GREATER 10000000)
     message(FATAL_ERROR "Installed files exceed 10,000,000 bytes: ${installedBytes}")
@@ -38,7 +54,7 @@ set(package "${BUILD}/FW3Transfer-Setup.msi")
 execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
         -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}"
-        -d "Remote=${REMOTE}" -d "VddDir=${VDD}"
+        -d "Remote=${REMOTE}" -d "VddDir=${VDD}" -d "VddSettings=${vddSettings}"
         -d "AndroidToolsScript=${androidToolsScript}"
         -d "IconFile=${SOURCE}/FW3Transfer.ico" -o "${package}"
     COMMAND_ERROR_IS_FATAL ANY)

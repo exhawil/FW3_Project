@@ -22,6 +22,7 @@ namespace {
 using namespace fw3::android;
 using Clock = std::chrono::steady_clock;
 constexpr std::string_view protocol = "FW3 Remote T";
+constexpr std::string_view mobileProtocol = "FW3 Remote h";
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
 constexpr std::array<Byte, 4> requested{0x80, 0x07, 0x38, 0x04};
 constexpr std::array<Byte, 4> noVideo{};
@@ -66,7 +67,7 @@ Byte receive(Link& link, std::vector<Byte>& payload, bool control = false) {
         throw std::runtime_error("올바르지 않은 PC 리모컨 응답입니다.");
     std::size_t limit{};
     switch (header.front()) {
-    case ready: limit = 4; break;
+    case ready: limit = control ? 0 : 6; break;
     case frame: limit = maxFrame; break;
     case status: limit = 1024; break;
     case 12: case 15: case videoRate: limit = 1; break; // Cursor, audio state, bitrate.
@@ -189,15 +190,26 @@ std::string pinned_key(JNIEnv* env, jstring hostKey) {
 } // namespace
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity_runViewer(
-        JNIEnv* env, jobject activity, jobject transport, jobject surface, jstring hostKey, jint ratePreset) {
+        JNIEnv* env, jobject activity, jobject transport, jobject surface, jstring hostKey, jint ratePreset,
+        jint outputWidth, jint outputHeight, jint displayScale, jboolean singleDisplay) {
     try {
         Link link(env, transport);
-        authenticate(link, pinned_key(env, hostKey), protocol, requested);
+        const bool mobile = displayScale != 0;
+        const auto scale = static_cast<unsigned>(displayScale) | (singleDisplay ? 0x8000u : 0u);
+        const std::array<Byte, 6> mobileRequest{static_cast<Byte>(outputWidth), static_cast<Byte>(outputWidth >> 8),
+            static_cast<Byte>(outputHeight), static_cast<Byte>(outputHeight >> 8), static_cast<Byte>(scale),
+            static_cast<Byte>(scale >> 8)};
+        authenticate(link, pinned_key(env, hostKey), mobile ? mobileProtocol : protocol,
+                     mobile ? Bytes(mobileRequest) : Bytes(requested));
         std::vector<Byte> payload;
-        if (receive(link, payload) != ready || payload.size() != 4)
+        if (receive(link, payload) != ready || payload.size() != (mobile ? 6u : 4u))
             throw std::runtime_error("PC의 원격 화면을 시작할 수 없습니다.");
-        const auto width = number(Bytes(payload).first(2)), height = number(Bytes(payload).last(2));
-        if (width < 320 || height < 200 || width > requestedWidth || height > requestedHeight || width % 2 || height % 2)
+        const auto width = number(Bytes(payload).first(2)), height = number(Bytes(payload).subspan(2, 2));
+        const auto appliedScale = mobile ? number(Bytes(payload).last(2)) : 0u;
+        if (width < 320 || height < 200 || width % 2 || height % 2 ||
+            (mobile ? width != static_cast<unsigned>(outputWidth) || height != static_cast<unsigned>(outputHeight) ||
+                      appliedScale < 100 || appliedScale > 300 || appliedScale % 25
+                    : width > requestedWidth || height > requestedHeight))
             throw std::runtime_error("PC에서 잘못된 영상 크기를 보냈습니다.");
         std::vector<Byte> rate;
         constexpr std::array presets{32, 48, 64, 72, 80};
@@ -213,10 +225,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
             ANativeWindow_fromSurface(env, surface), ANativeWindow_release);
         if (!window) throw std::runtime_error("폰 화면을 열 수 없습니다.");
         const auto type = env->GetObjectClass(activity);
-        const auto opened = env->GetMethodID(type, "streamOpened", "(II)V");
+        const auto opened = env->GetMethodID(type, "streamOpened", "(III)V");
         const auto first = env->GetMethodID(type, "firstFrame", "()V");
         checked(env);
-        env->CallVoidMethod(activity, opened, static_cast<jint>(width), static_cast<jint>(height));
+        env->CallVoidMethod(activity, opened, static_cast<jint>(width), static_cast<jint>(height),
+                            static_cast<jint>(appliedScale));
         checked(env);
         Decoder decoder(window.get(), width, height);
         unsigned rendered = 0;
@@ -281,19 +294,19 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
     }
 }
 
-extern "C" JNIEXPORT jbyteArray JNICALL Java_com_fw3_transfer_viewer_ViewerActivity_inputPacket(
-        JNIEnv* env, jclass, jint action, jint x, jint y, jint videoWidth, jint videoHeight) {
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_fw3_transfer_viewer_ViewerActivity_makeInputPacket(
+        JNIEnv* env, jclass, jint action, jint x, jint y, jint videoWidth, jint videoHeight, jint targetWidth, jint targetHeight) {
     std::vector<Byte> packet;
     if (action >= 0 && action <= 2 && videoWidth > 0 && videoHeight > 0) {
-        const bool widthLimited = requestedWidth * videoHeight <= requestedHeight * videoWidth;
-        const auto width = widthLimited ? requestedWidth : requestedHeight * videoWidth / videoHeight;
-        const auto height = widthLimited ? requestedWidth * videoHeight / videoWidth : requestedHeight;
+        const bool widthLimited = targetWidth * videoHeight <= targetHeight * videoWidth;
+        const auto width = widthLimited ? targetWidth : targetHeight * videoWidth / videoHeight;
+        const auto height = widthLimited ? targetWidth * videoHeight / videoWidth : targetHeight;
         const auto scale = [](int axis, int source, int target) {
             return (target - source) / 2 +
                 (std::clamp(axis, 0, 65535) * (source - 1) + 32767) / 65535;
         };
-        x = scale(x, width, requestedWidth);
-        y = scale(y, height, requestedHeight);
+        x = scale(x, width, targetWidth);
+        y = scale(y, height, targetHeight);
         const std::array position{static_cast<Byte>(x), static_cast<Byte>(x >> 8),
                                   static_cast<Byte>(y), static_cast<Byte>(y >> 8)};
         append(packet, pointer, position);

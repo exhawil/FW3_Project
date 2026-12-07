@@ -48,6 +48,8 @@ struct Mode {
     std::uint16_t width{}, height{};
     View view{View::extended};
     Codec codec{Codec::hevc};
+    std::uint16_t displayScale{};
+    bool singleDisplay{};
     [[nodiscard]] bool valid() const noexcept;
     bool operator==(const Mode&) const = default;
 };

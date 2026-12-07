@@ -11,12 +11,14 @@ namespace fw3::transfer::remote {
 // Temporarily extends the Windows desktop and makes the MttVDD monitor primary.
 class VirtualDisplayMode {
 public:
-    explicit VirtualDisplayMode(DisplaySize receiverSize, const std::filesystem::path& recoveryFolder = {});
+    explicit VirtualDisplayMode(DisplaySize receiverSize, const std::filesystem::path& recoveryFolder = {},
+                                unsigned requestedScale = 0, bool singleDisplay = false);
     ~VirtualDisplayMode();
     VirtualDisplayMode(const VirtualDisplayMode&) = delete;
     VirtualDisplayMode& operator=(const VirtualDisplayMode&) = delete;
 
     [[nodiscard]] HMONITOR monitor() const;
+    [[nodiscard]] unsigned scale() const noexcept;
 
 private:
     struct State;

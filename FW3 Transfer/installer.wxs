@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.51" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.52" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -61,7 +61,7 @@
               <File Id="VirtualDisplayInf" Source="$(var.VddDir)/MttVDD.inf" KeyPath="yes" />
               <File Source="$(var.VddDir)/MttVDD.cat" />
               <File Source="$(var.VddDir)/MttVDD.dll" />
-              <File Source="$(var.VddDir)/vdd_settings.xml" />
+              <File Source="$(var.VddSettings)" Name="vdd_settings.xml" />
               <File Source="$(var.VddDir)/Virtual-Display-Driver-LICENSE.txt" />
             </Component>
           </Directory>

@@ -66,7 +66,35 @@ DisplayTarget target_of(const DISPLAYCONFIG_PATH_INFO& path) {
 struct DisplayRestore {
     DisplayTarget virtualDisplay;
     DisplayTarget primary;
+    std::optional<LONG> scale;
+    std::optional<Topology> original;
 };
+
+// Windows uses a relative scale index for per-monitor Settings. These device-info
+// requests are not in the public SDK. Check the returned bounds before using them.
+struct DpiScaleQuery {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    LONG minimum{}, current{}, maximum{};
+};
+
+LONG set_dpi_index(const DISPLAYCONFIG_PATH_INFO& path, LONG relative) {
+    struct Request { DISPLAYCONFIG_DEVICE_INFO_HEADER header; LONG value; };
+    Request request{{static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4), sizeof(Request),
+                     path.sourceInfo.adapterId, path.sourceInfo.id}, relative};
+    return DisplayConfigSetDeviceInfo(&request.header);
+}
+
+DpiScaleQuery dpi_indices(const DISPLAYCONFIG_PATH_INFO& path) {
+    DpiScaleQuery query{{static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3), sizeof(DpiScaleQuery),
+                         path.sourceInfo.adapterId, path.sourceInfo.id}};
+    const auto status = DisplayConfigGetDeviceInfo(&query.header);
+    constexpr LONG maximumIndex = 11;
+    if (status != ERROR_SUCCESS || query.minimum > 0 || query.minimum < -maximumIndex ||
+        query.maximum < 0 || query.maximum > maximumIndex || query.maximum - query.minimum > maximumIndex ||
+        query.current < query.minimum || query.current > query.maximum)
+        throw Error{L"Windows에서 가상 모니터의 배율 범위를 읽을 수 없습니다."};
+    return query;
+}
 
 class DisplayLease {
 public:
@@ -184,6 +212,23 @@ void set_primary(Topology& topology, POINTL position) {
 void detach_virtual_display(const DisplayRestore& restore) {
     auto current = query_topology();
     const auto selected = find_virtual(current);
+    if (selected && restore.virtualDisplay.matches(*selected) && restore.scale)
+        (void)set_dpi_index(*selected, *restore.scale);
+    if (restore.original) {
+        auto original = *restore.original;
+        if (apply_topology(original, SDC_VALIDATE) == ERROR_SUCCESS && apply_topology(original, SDC_APPLY) == ERROR_SUCCESS)
+            return;
+        // An unplugged monitor or a reboot can invalidate the original path IDs.
+        // The temporary layout was never saved to the system display database.
+        const auto status = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        if (status != ERROR_SUCCESS) throw std::runtime_error("Cannot restore the saved physical display layout");
+        const auto restored = query_topology();
+        if (std::ranges::none_of(restored.paths, [&](const auto& path) {
+                return source_mode(restored, path) && !is_virtual_adapter(path.targetInfo.adapterId);
+            }))
+            throw std::runtime_error("No physical display returned after recovery");
+        return;
+    }
     if (!selected || !restore.virtualDisplay.matches(*selected)) return;
     std::erase_if(current.paths, [&](const auto& path) { return restore.virtualDisplay.matches(path); });
     if (current.paths.empty()) throw std::runtime_error("No physical display remains available for recovery");
@@ -216,22 +261,53 @@ std::filesystem::path display_journal(const std::filesystem::path& folder) {
 void save_display_restore(const std::filesystem::path& journal, const DisplayRestore& restore) {
     if (journal.empty()) return;
     std::ostringstream record;
-    record << "FW3DisplayRestore1\n";
+    record << (restore.original ? "FW3DisplayRestore3\n" : restore.scale ? "FW3DisplayRestore2\n" : "FW3DisplayRestore1\n");
     for (const auto target : {restore.virtualDisplay, restore.primary})
         record << target.adapter.HighPart << ' ' << target.adapter.LowPart << ' ' << target.id << '\n';
+    if (restore.original) {
+        const auto& topology = *restore.original;
+        record << restore.scale.value_or(12) << ' ' << topology.paths.size() << ' ' << topology.modes.size() << '\n';
+        record.write(reinterpret_cast<const char*>(topology.paths.data()),
+                     static_cast<std::streamsize>(topology.paths.size() * sizeof(DISPLAYCONFIG_PATH_INFO)));
+        record.write(reinterpret_cast<const char*>(topology.modes.data()),
+                     static_cast<std::streamsize>(topology.modes.size() * sizeof(DISPLAYCONFIG_MODE_INFO)));
+    } else if (restore.scale) record << *restore.scale << '\n';
     write_durable_setting(journal, record.str());
 }
 
-void recover_display_journal(const std::filesystem::path& journal) {
-    if (journal.empty() || !std::filesystem::exists(journal)) return;
-    std::ifstream file(journal);
+DisplayRestore read_display_restore(std::istream& file) {
     std::string header;
     DisplayRestore restore{};
     file >> header;
     for (auto* target : {&restore.virtualDisplay, &restore.primary})
         file >> target->adapter.HighPart >> target->adapter.LowPart >> target->id;
-    if (!file || header != "FW3DisplayRestore1")
+    if (header == "FW3DisplayRestore2" || header == "FW3DisplayRestore3") {
+        LONG relative{};
+        file >> relative;
+        if (relative >= -11 && relative <= 11) restore.scale = relative;
+        else if (relative != 12 || header != "FW3DisplayRestore3")
+            throw std::runtime_error("Invalid virtual display scale recovery value");
+    }
+    if (header == "FW3DisplayRestore3") {
+        std::size_t paths{}, modes{};
+        file >> paths >> modes;
+        if (file.get() != '\n' || !paths || paths > 128 || !modes || modes > 512)
+            throw std::runtime_error("Invalid display topology recovery record");
+        auto& topology = restore.original.emplace();
+        topology.paths.resize(paths);
+        topology.modes.resize(modes);
+        file.read(reinterpret_cast<char*>(topology.paths.data()), static_cast<std::streamsize>(paths * sizeof(DISPLAYCONFIG_PATH_INFO)));
+        file.read(reinterpret_cast<char*>(topology.modes.data()), static_cast<std::streamsize>(modes * sizeof(DISPLAYCONFIG_MODE_INFO)));
+    }
+    if (!file || (header != "FW3DisplayRestore1" && header != "FW3DisplayRestore2" && header != "FW3DisplayRestore3"))
         throw std::runtime_error("Cannot read the physical display recovery record");
+    return restore;
+}
+
+void recover_display_journal(const std::filesystem::path& journal) {
+    if (journal.empty() || !std::filesystem::exists(journal)) return;
+    std::ifstream file(journal, std::ios::binary);
+    const auto restore = read_display_restore(file);
     file.close();
     detach_virtual_display(restore);
     std::filesystem::remove(journal);
@@ -336,6 +412,7 @@ struct VirtualDisplayMode::State {
     std::filesystem::path journal;
     std::optional<DisplayRestore> restore;
     std::wstring name;
+    unsigned scale{};
 
     ~State() {
         try {
@@ -348,11 +425,13 @@ struct VirtualDisplayMode::State {
     }
 };
 
-VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::filesystem::path& recoveryFolder)
+VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::filesystem::path& recoveryFolder,
+                                       unsigned requestedScale, bool singleDisplay)
     : state_(std::make_unique<State>()) {
-    if (!receiverSize.width || !receiverSize.height || receiverSize.width > 3840 || receiverSize.height > 2160 ||
+    if (!receiverSize.width || !receiverSize.height || receiverSize.width > 3840 ||
+        receiverSize.height > (requestedScale ? 3840u : 2160u) ||
         receiverSize.width % 2 || receiverSize.height % 2)
-        throw std::invalid_argument("Receiver resolution must be even and at most 3840 x 2160");
+        throw std::invalid_argument("Invalid virtual display resolution");
     auto& state = *state_;
     if (!state.lease.acquired) throw std::runtime_error("Another session owns the virtual display");
     state.journal = display_journal(recoveryFolder);
@@ -371,7 +450,9 @@ VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::file
     });
     if (oldPrimary == before.paths.end())
         throw std::runtime_error("No physical display is available for virtual display recovery");
-    const DisplayRestore restore{target_of(selected), target_of(*oldPrimary)};
+    if (singleDisplay && state.journal.empty()) throw Error{L"단독 화면의 물리 모니터 복구 기록을 만들 수 없습니다."};
+    DisplayRestore restore{target_of(selected), target_of(*oldPrimary), {}, {}};
+    if (singleDisplay) restore.original = before;
     save_display_restore(state.journal, restore);
     state.restore = restore;
 
@@ -413,7 +494,44 @@ VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::file
             throw std::runtime_error("The virtual display could not become primary");
         state.name = display_name(*primary);
     }
+    if (requestedScale) {
+        const auto topology = query_topology();
+        const auto path = find_virtual(topology);
+        if (!path || !state.restore->virtualDisplay.matches(*path) || !isolated(topology, *path))
+            throw Error{L"배율을 적용할 가상 모니터를 찾을 수 없습니다."};
+        constexpr unsigned percentages[]{100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
+        const auto query = dpi_indices(*path);
+        LONG best = query.minimum;
+        for (LONG relative = query.minimum; relative <= query.maximum; ++relative) {
+            const auto value = percentages[relative - query.minimum];
+            const auto nearest = percentages[best - query.minimum];
+            if (std::abs(static_cast<int>(value) - static_cast<int>(requestedScale)) <=
+                std::abs(static_cast<int>(nearest) - static_cast<int>(requestedScale))) best = relative;
+        }
+        if (best != query.current) {
+            state.restore->scale = query.current;
+            save_display_restore(state.journal, *state.restore);
+            const auto result = set_dpi_index(*path, best);
+            if (result != ERROR_SUCCESS)
+                throw Error{L"가상 모니터 배율을 적용할 수 없습니다. (" + std::to_wstring(result) + L")"};
+        }
+        const auto applied = dpi_indices(*path);
+        state.scale = percentages[applied.current - applied.minimum];
+        if (state.scale > 300) throw Error{L"Windows에서 요청한 가상 모니터 배율 범위를 적용하지 못했습니다."};
+    }
+    if (singleDisplay) {
+        auto topology = query_topology();
+        std::erase_if(topology.paths, [&](const auto& path) { return !restore.virtualDisplay.matches(path); });
+        if (topology.paths.size() != 1 || !at_origin(source_mode(topology, topology.paths.front())) ||
+            apply_topology(topology, SDC_VALIDATE) != ERROR_SUCCESS || apply_topology(topology, SDC_APPLY) != ERROR_SUCCESS)
+            throw Error{L"가상 모니터만 활성화할 수 없습니다."};
+        const auto activeOnly = query_topology();
+        if (activeOnly.paths.size() != 1 || !restore.virtualDisplay.matches(activeOnly.paths.front()))
+            throw Error{L"Windows가 단독 가상 화면에 진입하지 못했습니다."};
+    }
 }
+
+unsigned VirtualDisplayMode::scale() const noexcept { return state_->scale; }
 
 bool restore_remote_display(const std::filesystem::path& recoveryFolder) noexcept {
     try {
