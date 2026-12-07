@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 #include <set>
@@ -158,6 +160,52 @@ void write_pac_dictionary(std::string& script) {
         "    if (domains[left] === value) return true;\n"
         "    if (exact) return false;\n"
         "    end = reversed.lastIndexOf('.', end - 1);\n"
+        "  }\n"
+        "  return false;\n"
+        "}\n";
+}
+
+void write_pac_block_candidates(std::string& script, const std::vector<std::string>& hosts) {
+    // The PAC only decides which connections to send to Guard. A positive hint
+    // must be checked against the full rules before blocking a connection.
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    constexpr std::size_t bitsPerCharacter = 6;
+    constexpr std::size_t bitsPerHost = 12;
+    constexpr std::size_t maxCharacters = maxPacBytes / 2;
+    constexpr unsigned probes = 7;
+    const auto characters = std::min(hosts.size(), maxCharacters / 2) * (bitsPerHost / bitsPerCharacter);
+    const auto bitCount = static_cast<std::uint32_t>(characters * bitsPerCharacter);
+    std::vector<std::uint8_t> bitmap(characters);
+    for (const auto& host : hosts) {
+        std::uint32_t first = 5381, second = 2166136261u;
+        for (const unsigned char ch : std::views::reverse(host)) {
+            first = first * 33u ^ ch;
+            second = second * 65599u + ch;
+        }
+        second |= 1u;
+        for (unsigned probe = 0; probe < probes; ++probe, first += second) {
+            const auto bit = first % bitCount;
+            bitmap[bit / bitsPerCharacter] |= static_cast<std::uint8_t>(1u << (bit % bitsPerCharacter));
+        }
+    }
+    script += "var fw3CandidateBits = '";
+    for (const auto value : bitmap) script += alphabet[value];
+    script += "';\nvar fw3Alphabet = '";
+    script += alphabet;
+    script += "';\n"
+        "function fw3MayBlock(reversed) {\n"
+        "  var first = 5381, second = 2166136261, size = fw3CandidateBits.length * 6;\n"
+        "  for (var index = 0; index < reversed.length; ++index) {\n"
+        "    var ch = reversed.charCodeAt(index);\n"
+        "    first = ((first * 33) ^ ch) >>> 0;\n"
+        "    second = (second * 65599 + ch) >>> 0;\n"
+        "    if (index + 1 < reversed.length && reversed.charAt(index + 1) !== '.') continue;\n"
+        "    var probeHash = first, step = second | 1, probe = 0;\n"
+        "    for (; probe < 7; ++probe, probeHash = (probeHash + step) >>> 0) {\n"
+        "      var bit = probeHash % size;\n"
+        "      if (!(fw3Alphabet.indexOf(fw3CandidateBits.charAt(Math.floor(bit / 6))) & (1 << (bit % 6)))) break;\n"
+        "    }\n"
+        "    if (probe === 7) return true;\n"
         "  }\n"
         "  return false;\n"
         "}\n";
@@ -403,8 +451,26 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
     std::string script;
     if (feed || danger || defaults) write_pac_dictionary(script);
     if (feed) {
-        script += "var fw3Block = fw3Decode('" + encode_domains(downloaded_->blockedHosts) + "');\n";
+        write_pac_block_candidates(script, downloaded_->blockedHosts);
         script += "var fw3Allow = fw3Decode('" + encode_domains(downloaded_->allowedHosts) + "');\n";
+        if (inspectAll_) {
+            constexpr std::string_view media = "googlevideo.com";
+            std::vector<std::string_view> directBlocks;
+            for (const auto& host : downloaded_->blockedHosts) {
+                if (domain_matches(host, media) || (defaults && domain_list_matches(host, defaultAllowedDomains)))
+                    directBlocks.emplace_back(host);
+            }
+            if (domain_list_matches(media, downloaded_->blockedHosts)) directBlocks.push_back(media);
+            if (defaults) {
+                for (const auto host : defaultAllowedDomains) {
+                    if (domain_list_matches(host, downloaded_->blockedHosts)) directBlocks.push_back(host);
+                }
+            }
+            std::ranges::sort(directBlocks);
+            const auto unique = std::ranges::unique(directBlocks);
+            directBlocks.erase(unique.begin(), unique.end());
+            script += "var fw3DirectBlocks = fw3Decode('" + encode_domains(directBlocks) + "');\n";
+        }
     }
     if (danger) script += "var fw3Danger = fw3Decode('" + encode_domains(downloaded_->dangerHosts) + "');\n";
     std::vector<std::string_view> dangerUrlHosts;
@@ -436,7 +502,8 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
             else script += "  if (host === '" + exception + "') return 'DIRECT';\n";
         }
         for (const auto& host : allowedHosts_) writeDomainException(host);
-        const auto proxy = "'PROXY 127.0.0.1:" + std::to_string(port) + "';\n";
+        const auto proxyRoute = "'PROXY 127.0.0.1:" + std::to_string(port) + "'";
+        const auto proxy = proxyRoute + ";\n";
         const auto inspect = "'PROXY 127.0.0.1:" + std::to_string(port) + "; DIRECT';\n";
         if (feed || danger || defaults) script += "  var reversed = host.split('').reverse().join('');\n";
         if (danger) script += "  if (fw3Matches(fw3Danger, reversed)) return " + proxy;
@@ -447,17 +514,21 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
         for (const auto& rule : pathRules_) {
             script += "  if (host === '" + rule.host + "') return " + inspect;
         }
-        if (feed) {
-            script += "  if (fw3Matches(fw3Block, reversed) && !fw3Matches(fw3Allow, reversed)) return " + proxy;
-        }
         if (inspectAll_) {
-            script += "  if (host === 'googlevideo.com' || dnsDomainIs(host, '.googlevideo.com')) return 'DIRECT';\n";
+            const auto direct = feed ? "fw3Matches(fw3DirectBlocks, reversed) && !fw3Matches(fw3Allow, reversed) ? " +
+                proxyRoute + " : 'DIRECT';\n" : "'DIRECT';\n";
+            script += "  if (host === 'googlevideo.com' || dnsDomainIs(host, '.googlevideo.com')) return " + direct;
             if (defaults) {
                 script += "  if (fw3Matches(fw3Defaults, reversed)";
                 if (!inspectedDomains_.empty()) script += " && !fw3Matches(fw3InspectDomains, reversed)";
                 if (!dangerUrlHosts.empty()) script += " && !fw3Matches(fw3DangerUrlHosts, reversed, true)";
-                script += ") return 'DIRECT';\n";
+                script += ") return " + direct;
             }
+        }
+        if (feed) {
+            script += "  if (fw3MayBlock(reversed) && !fw3Matches(fw3Allow, reversed)) return " + proxy;
+        }
+        if (inspectAll_) {
             script += "  if (!/^https?:\\/\\/[^/]+:[0-9]+(?:\\/|$)/.test(url) && /^[a-z0-9.-]+$/.test(host) && host.indexOf('.') !== -1 && !/^[0-9.]+$/.test(host)"
                       " && !/\\.(local|localhost|home\\.arpa)$/.test(host)) return " + inspect;
         }

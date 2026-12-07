@@ -115,7 +115,9 @@ bool hop_header(std::string_view name) {
 bool valid_header_line(std::string_view line, std::size_t colon) {
     return colon != line.npos && colon != 0 &&
         std::ranges::all_of(line.substr(0, colon), [](unsigned char c) {
-            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-';
+            constexpr std::string_view tokenPunctuation = "!#$%&'*+-.^_`|~";
+            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                tokenPunctuation.find(c) != tokenPunctuation.npos;
         }) &&
         std::ranges::all_of(line.substr(colon + 1), [](unsigned char c) { return c == '\t' || (c >= 32 && c < 127); });
 }
@@ -143,7 +145,7 @@ bool clean_naver_home(const ConnectRequest& connect, const Request& request) {
 }
 
 std::optional<RequestHeaders> make_upstream_headers(std::string_view input, const ConnectRequest& connect,
-                                                    bool get, bool naverHome, YouTubePayload videoPayload) {
+                                                    bool get, bool naverHome, YouTubePayload videoPayload, bool inspect) {
     std::vector<std::pair<std::string, std::string_view>> fields;
     std::vector<std::string> connectionHeaders;
     RequestHeaders result;
@@ -209,7 +211,7 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
         destination == "frame" || (destination.empty() && (acceptsHtml || naverHome ||
                                                            videoPayload == YouTubePayload::document)));
     if (result.resource == ResourceType::unknown && result.acceptsDocument) result.resource = ResourceType::document;
-    const bool transform = result.acceptsDocument || videoPayload != YouTubePayload::none;
+    const bool transform = inspect && (result.acceptsDocument || videoPayload != YouTubePayload::none);
     for (const auto& [name, line] : fields) {
         if (std::ranges::find(connectionHeaders, name) != connectionHeaders.end()) continue;
         if (transform && (name == "accept-encoding" || name == "if-none-match" || name == "if-modified-since")) continue;
@@ -541,7 +543,8 @@ std::string downstream_headers(std::string_view headers, bool cleaned, std::stri
 }
 
 bool relay_response(auto& stream, HINTERNET request, std::string_view headers, bool head, std::string_view pageStyle,
-                    YouTubePayload videoPayload, bool decompressionEnabled, bool streamDocument, std::string_view stylesheetUrl = {}) {
+                    YouTubePayload videoPayload, bool decompressionEnabled, bool streamDocument,
+                    std::string_view stylesheetUrl, const auto& responseStarted) {
     std::array<char, 16384> body{};
     std::string firstBytes;
     std::string hashes;
@@ -594,6 +597,7 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
                     if (!forwardedBytes) {
                         const auto outgoing = downstream_headers(headers, true, {}, decompressionEnabled, stylesheetUrl);
                         if (outgoing.empty()) return false;
+                        responseStarted();
                         if (!stream.write(outgoing)) return true;
                     }
                     if (!stream.write(std::string_view(firstBytes).substr(forwardedBytes, safeEnd - forwardedBytes))) return true;
@@ -627,6 +631,7 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         const auto outgoing = downstream_headers(headers, cleaned, hashes, decompressionEnabled,
                                                  stylesheetLinked ? stylesheetUrl : std::string_view{});
         if (outgoing.empty()) return false;
+        responseStarted();
         if (!stream.write(outgoing) || head) return true;
     }
     if (firstBytes.size() > forwardedBytes && !stream.write(std::string_view(firstBytes).substr(forwardedBytes))) return true;
@@ -664,7 +669,8 @@ HttpHandle make_upstream_session() {
 }
 
 bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& incoming,
-                    const RequestHeaders& headers, const FilterPolicy& policy, YouTubePayload videoPayload, bool secure) {
+                    const RequestHeaders& headers, const FilterPolicy& policy, YouTubePayload videoPayload, bool secure,
+                    const RequestDecision& decision, bool inspect) {
     const std::wstring host(connect.host.begin(), connect.host.end());
     const std::wstring method(incoming.method.begin(), incoming.method.end());
     const std::wstring target(incoming.target.begin(), incoming.target.end());
@@ -676,7 +682,7 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     if (addresses.empty()) addresses = resolver->resolve(connect.host, DnsRecordType::ipv6).addresses;
     const auto plainHeaders = secure ? std::wstring{} : L"Host: " + host + L"\r\n" + headers.forwarded;
     const auto& forwarding = secure ? headers.forwarded : plainHeaders;
-    const bool naverHome = clean_naver_home(connect, incoming);
+    const bool naverHome = inspect && clean_naver_home(connect, incoming);
     const bool naverHttps = secure && is_naver_resource_host(connect.host);
     const bool streamDocument = videoPayload == YouTubePayload::document || naverHome;
     const bool compressDocument = streamDocument && !headers.rangeRequest && headers.bodyBytes == 0;
@@ -717,7 +723,7 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
             record_site_denial(connect.host, responseHeaders, headers.acceptsDocument);
             std::string style;
             std::string stylesheetUrl;
-            if (headers.acceptsDocument) {
+            if (inspect && headers.acceptsDocument) {
                 const auto sheet = secure && streamDocument ? generated_stylesheet(policy, connect.host) : nullptr;
                 if (sheet && !sheet->path.empty() && may_link_stylesheet(responseHeaders) &&
                     !policy.path_block(connect.host, sheet->path)) {
@@ -729,19 +735,21 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                 if (naverHome) style += naver_home_style(policy);
             }
             return relay_response(stream, request.get(), responseHeaders, incoming.method == "HEAD", style, videoPayload,
-                                  decoding, streamDocument, stylesheetUrl);
+                                  decoding, streamDocument, stylesheetUrl, [&] {
+                                      record_request(connect.host, incoming.target, secure, decision);
+                                  });
         }
     }
     return false;
 }
 
 void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_view bytes,
-                       const FilterPolicy& policy, bool secure) {
+                       const FilterPolicy& policy, bool secure, bool inspect = true) {
     const auto request = parse_request(bytes);
     const auto videoPayload = secure ? youtube_payload(connect.host, request.method, request.target) : YouTubePayload::none;
     const auto headers = request.method.empty() ? std::nullopt
         : make_upstream_headers(request.headers, connect, request.method == "GET", clean_naver_home(connect, request),
-                                videoPayload);
+                                videoPayload, inspect);
     if (!headers || request.firstBodyBytes.size() > headers->bodyBytes) {
         reply(stream, "400 Bad Request");
         return;
@@ -754,7 +762,7 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
         reply(stream, "403 Forbidden", true);
         return;
     }
-    if (inspectionDetectorGuard.load() && headers->classicScript && known_adblock_detector(request.target)) {
+    if (inspect && inspectionDetectorGuard.load() && headers->classicScript && known_adblock_detector(request.target)) {
         record_request(connect.host, request.target, secure, {{}, "FW3 Guard", "Ad-block detection script response"});
         const auto script = adblock_detector_response();
         auto response = "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\n"
@@ -764,9 +772,9 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
         stream.write(response);
         return;
     }
-    record_request(connect.host, request.target, secure, decision);
     if (secure && has_generated_stylesheet(connect.host) && request.method == "GET" && headers->bodyBytes == 0 &&
                request.target.starts_with(stylesheetPrefix)) {
+        record_request(connect.host, request.target, secure, decision);
         if (const auto sheet = generated_stylesheet(policy, connect.host, request.target); sheet && request.target == sheet->path) {
             const auto response = "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\n"
                 "X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n"
@@ -774,7 +782,10 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
                 "Connection: close\r\nContent-Length: " + std::to_string(sheet->css.size()) + "\r\n\r\n";
             if (stream.write(response)) stream.write(sheet->css);
         } else reply(stream, "404 Not Found");
-    } else if (!relay_upstream(stream, connect, request, *headers, policy, videoPayload, secure)) {
+    } else if (!relay_upstream(stream, connect, request, *headers, policy, videoPayload, secure, decision, inspect)) {
+        const BlockDecision failure{BlockReason::inspectionFailure, "FW3 Guard HTTP 502"};
+        record_block(connect.host, failure);
+        record_request(connect.host, request.target, secure, {failure});
         reply(stream, "502 Bad Gateway");
     }
 }
@@ -813,12 +824,14 @@ bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& 
                        false, {decision});
         reply(stream, "403 Forbidden", true);
     }
-    else if (action == ConnectAction::inspect && connection.port == 80) {
+    else if (connection.port == 80 && (action == ConnectAction::inspect ||
+             (valid_hostname(connection.host) && connection.host.find('.') != connection.host.npos &&
+              connection.host.find_first_not_of("0123456789.") != connection.host.npos))) {
         auto origin = std::string(received.substr(0, first + 1));
         if (separator == target.npos || target[separator] == '?') origin += '/';
         if (separator != target.npos) origin += target.substr(separator);
         origin += remainder.substr(end);
-        relay_web_request(stream, connection, origin, policy, false);
+        relay_web_request(stream, connection, origin, policy, false, action == ConnectAction::inspect);
     } else reply(stream, "501 Not Implemented");
     return true;
 }

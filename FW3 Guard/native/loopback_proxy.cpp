@@ -117,8 +117,21 @@ std::wstring client_image_path(SOCKET socket) {
     return {};
 }
 
-SOCKET connect_to_origin(std::string_view host, HANDLE stop) {
+bool public_origin(const sockaddr* address) {
+    if (address->sa_family == AF_INET6) {
+        const auto& ip = reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr;
+        return (ip.u.Byte[0] & 0xe0) == 0x20;
+    }
+    if (address->sa_family != AF_INET) return false;
+    const auto ip = ntohl(reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr);
+    const auto a = ip >> 24, b = (ip >> 16) & 255;
+    return a != 0 && a != 10 && a != 127 && a < 224 && !(a == 100 && b >= 64 && b <= 127) &&
+        !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) && !(a == 192 && b == 168);
+}
+
+SOCKET connect_to_origin(std::string_view host, std::uint16_t port, HANDLE stop, bool publicOnly) {
     const std::wstring name(host.begin(), host.end());
+    const auto service = std::to_wstring(port);
     ADDRINFOEXW hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -130,7 +143,7 @@ SOCKET connect_to_origin(std::string_view host, HANDLE stop) {
     OVERLAPPED query{};
     query.hEvent = done.get();
     HANDLE queryHandle = nullptr;
-    auto status = GetAddrInfoExW(name.c_str(), L"443", NS_DNS, nullptr, &hints, &result, nullptr,
+    auto status = GetAddrInfoExW(name.c_str(), service.c_str(), NS_DNS, nullptr, &hints, &result, nullptr,
                                 &query, nullptr, &queryHandle);
     if (status == WSA_IO_PENDING) {
         const HANDLE events[]{stop, done.get()};
@@ -145,6 +158,7 @@ SOCKET connect_to_origin(std::string_view host, HANDLE stop) {
     const auto deadline = GetTickCount64() + 2200;
     for (auto entry = addresses.get(); entry && GetTickCount64() < deadline &&
          WaitForSingleObject(stop, 0) == WAIT_TIMEOUT; entry = entry->ai_next) {
+        if (publicOnly && !public_origin(entry->ai_addr)) continue;
         Socket socketCandidate(socket(entry->ai_family, SOCK_STREAM, IPPROTO_TCP));
         if (socketCandidate.get() == INVALID_SOCKET) continue;
         u_long nonblocking = 1;
@@ -220,6 +234,31 @@ void relay_tls(SOCKET client, SOCKET origin, std::string_view initialBytes, HAND
     }
 }
 
+void tunnel_https(SOCKET client, const ConnectRequest& request, std::string_view bytes, ProxyState& state,
+                  bool appException) {
+    struct TunnelSlot {
+        std::atomic<unsigned>& count;
+        ~TunnelSlot() { --count; }
+    };
+    const auto occupied = state.tunnels.fetch_add(1);
+    const TunnelSlot slot{state.tunnels};
+    if (occupied >= maxInspectionTunnels) {
+        respond(client, "503 Service Unavailable");
+        return;
+    }
+    const Socket origin(connect_to_origin(request.host, request.port, state.stop, !appException));
+    if (origin.get() == INVALID_SOCKET) {
+        const BlockDecision failure{BlockReason::inspectionFailure, "FW3 Guard"};
+        record_block(request.host, failure);
+        record_request(request.host, {}, true, {failure});
+        respond(client, "502 Bad Gateway");
+        return;
+    }
+    send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
+    record_request(request.host, {}, true, {{}, "FW3 Guard", appException ? "Application HTTPS exception" : "HTTPS tunnel"});
+    relay_tls(client, origin.get(), bytes.substr(request.headerBytes), state.stop);
+}
+
 bool is_pac_request(std::string_view bytes, std::string_view authority) {
     constexpr std::string_view prefix = "GET /fw3guard.pac";
     if (!bytes.starts_with(prefix)) return false;
@@ -290,29 +329,14 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
             record_block(request.host, decision);
             record_request(request.host, {}, true, {decision});
             respond(client, "403 Forbidden");
+        } else if (action == ConnectAction::tunnel && request.port == 443 && valid_hostname(request.host) &&
+                   request.host.find('.') != request.host.npos && request.host.find_first_not_of("0123456789.") != request.host.npos) {
+            tunnel_https(client, request, bytes, connection->state, false);
         } else if (action == ConnectAction::inspect && request.port == 443) {
             auto& state = connection->state;
             if (rules->policy.has_app_inspection_exception(request.host) &&
                 rules->policy.skips_inspection_for_app(request.host, historyClient.executable())) {
-                struct TunnelSlot {
-                    std::atomic<unsigned>& count;
-                    ~TunnelSlot() { --count; }
-                };
-                const auto occupied = state.tunnels.fetch_add(1);
-                const TunnelSlot slot{state.tunnels};
-                if (occupied >= maxInspectionTunnels) {
-                    respond(client, "503 Service Unavailable");
-                    return;
-                }
-                const Socket origin(connect_to_origin(request.host, state.stop));
-                if (origin.get() == INVALID_SOCKET) {
-                    record_block(request.host, {BlockReason::inspectionFailure, "FW3 Guard"});
-                    respond(client, "502 Bad Gateway");
-                    return;
-                }
-                send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
-                record_request(request.host, {}, true, {{}, "FW3 Guard", "Application HTTPS exception"});
-                relay_tls(client, origin.get(), std::string_view(bytes).substr(request.headerBytes), state.stop);
+                tunnel_https(client, request, bytes, state, true);
                 return;
             }
             const auto leaf = connection->state.authority
@@ -368,7 +392,7 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
     SetThreadpoolCallbackCleanupGroup(&environment, group, nullptr);
     const auto actualPort = ntohs(address.sin_port);
     const auto startupSettings = read_network_settings();
-    if (certificate) configure_inspection_dns(startupSettings);
+    configure_inspection_dns(startupSettings);
     policy = policy.with_default_allowed_sites(startupSettings.defaultAllowedSites)
         .with_inspected_domains(startupSettings.inspectedDomains)
         .with_app_inspection_exceptions(startupSettings.appInspectionExceptions)
@@ -391,7 +415,7 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
         if (signal == WAIT_OBJECT_0 + 2) {
             ResetEvent(refresh);
             const auto settings = read_network_settings();
-            if (certificate) configure_inspection_dns(settings);
+            configure_inspection_dns(settings);
             const auto previous = state.rules.load();
             const auto replacement = read_filter_cache().rules;
             const auto oldRules = previous->policy.downloaded();
