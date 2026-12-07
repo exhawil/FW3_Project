@@ -5,6 +5,12 @@
 DesktopLayer find_desktop_layer() {
     const HWND shell = GetShellWindow();
     if (!shell) return {};
+
+    // Prepare Explorer's wallpaper layer before using either desktop layout.
+    // On a raised desktop, the icon view can otherwise cover the wallpaper.
+    DWORD_PTR ignored{};
+    SendMessageTimeoutW(shell, 0x052C, 0x0D, 1, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &ignored);
+
     const auto raised = (GetWindowLongPtrW(shell, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
     if (raised) {
         const HWND icons = FindWindowExW(shell, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -12,8 +18,6 @@ DesktopLayer find_desktop_layer() {
     }
 
     // Earlier Explorer layouts expose a separate WorkerW below the icons.
-    DWORD_PTR ignored{};
-    SendMessageTimeoutW(shell, 0x052C, 0x0D, 1, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &ignored);
     for (HWND top = GetTopWindow(nullptr); top; top = GetWindow(top, GW_HWNDNEXT)) {
         if (!FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr)) continue;
         const HWND worker = FindWindowExW(nullptr, top, L"WorkerW", nullptr);
