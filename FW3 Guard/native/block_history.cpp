@@ -54,8 +54,7 @@ struct Session {
     Handle requestMap{nullptr, CloseHandle}, requestMutex{nullptr, CloseHandle};
     SharedRequestLog* requests = nullptr;
 } session;
-thread_local std::uintptr_t clientContext = 0;
-thread_local BlockHistoryClient::ExecutableLookup clientLookup = nullptr;
+thread_local BlockHistoryClient* currentClient = nullptr;
 
 std::wstring object_prefix() {
     HANDLE tokenHandle{};
@@ -222,23 +221,27 @@ std::optional<std::vector<RequestLogEntry>> read_request_log(bool capture, Reque
 }
 
 BlockHistoryClient::BlockHistoryClient(std::uintptr_t context, ExecutableLookup lookup) noexcept
-    : previousContext_(clientContext), previousLookup_(clientLookup) {
-    clientContext = context;
-    clientLookup = lookup;
+    : previous_(currentClient), context_(context), lookup_(lookup) {
+    currentClient = this;
 }
 
 BlockHistoryClient::~BlockHistoryClient() {
-    clientContext = previousContext_;
-    clientLookup = previousLookup_;
+    currentClient = previous_;
+}
+
+std::wstring_view BlockHistoryClient::executable() noexcept {
+    if (!resolved_) {
+        resolved_ = true;
+        try { if (lookup_) executable_ = lookup_(context_); } catch (...) {}
+    }
+    return executable_;
 }
 
 void record_block(std::string_view host, BlockDecision decision) noexcept {
     auto* data = session.data;
     if (!data || !decision || !valid_hostname(host)) return;
-    std::wstring executable;
-    if (clientLookup && (decision.reason == BlockReason::inspectionFailure || decision.reason == BlockReason::siteDenied)) {
-        try { executable = clientLookup(clientContext); } catch (...) {}
-    }
+    auto executable = currentClient ? currentClient->executable() : std::wstring_view{};
+    if (executable.size() >= data->records[0].executable.size()) executable = {};
     const Lock lock(session.mutex.get(), 0);
     if (!lock) return;
     FILETIME now{};

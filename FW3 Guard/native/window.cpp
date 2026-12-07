@@ -20,6 +20,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 namespace {
 namespace guard = fw3::guard;
@@ -47,7 +48,7 @@ enum Id {
     themeSystem = 260, themeLight, themeDark, inspectionMode = 299,
     trayOpen = 401, trayToggle, trayOptions, trayExit, trayHistory,
     addException = 430, removeException, showExceptions, refreshHistory, togglePort, refreshPorts,
-    addDomainException, domainExceptionInput, cancelExceptionEdit, appInspectionFromHistory,
+    addDomainException, domainExceptionInput, cancelExceptionEdit, appInspectionFromHistory, searchHistorySite,
     portList = 318
 };
 enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist, startup, appInspection, requestExceptions, requestLog };
@@ -480,10 +481,16 @@ void check_control(HWND control, bool checked) {
     if (SendMessageW(control, BM_GETCHECK, 0, 0) != state) SendMessageW(control, BM_SETCHECK, state, 0);
 }
 
-std::string selected_entry(const Window& w) {
+std::string selected_row_key(const Window& w) {
     const auto index = SendMessageW(w.entries, LB_GETCURSEL, 0, 0);
     if (index < 0 || static_cast<std::size_t>(index) >= w.shownEntries.size()) return {};
     return w.shownEntries[static_cast<std::size_t>(index)];
+}
+
+std::string selected_entry(const Window& w) {
+    auto key = selected_row_key(w);
+    if (w.page == Page::history && !w.viewingExceptions) key.erase(std::min(key.find('\t'), key.size()));
+    return key;
 }
 
 bool inspects_domain(const Window& w, std::string_view domain) {
@@ -555,15 +562,29 @@ std::wstring port_number(const guard::AppPort& row) {
     return std::wstring(guard::port_protocol_name(row.protocol)) + L" " + std::to_wstring(row.port);
 }
 
+auto history_row_identity(const guard::BlockEntry& entry) {
+    return std::tie(entry.host, entry.reason, entry.source, entry.executable);
+}
+
+std::wstring_view history_app_label(const guard::BlockEntry& entry) {
+    const auto name = entry.app_name();
+    return name.empty() ? std::wstring_view(L"요청 앱 미확인") : name;
+}
+
 void populate_entries(Window& w, bool dns, bool history) {
-    const auto previous = selected_entry(w);
+    const auto previous = selected_row_key(w);
     const auto previousIndex = SendMessageW(w.entries, LB_GETCURSEL, 0, 0);
     const auto top = SendMessageW(w.entries, LB_GETTOPINDEX, 0, 0);
     const auto topHost = top >= 0 && static_cast<std::size_t>(top) < w.shownEntries.size() ? w.shownEntries[top] : std::string{};
     std::vector<std::string> entries;
     if (history) {
         if (w.viewingExceptions) entries = w.data.exceptions;
-        else for (const auto& entry : w.data.recent) entries.push_back(entry.host);
+        else for (const auto& entry : w.data.recent) {
+            const auto path = std::filesystem::path(entry.executable).u8string();
+            auto key = entry.host + '\t' + std::to_string(static_cast<unsigned>(entry.reason)) + '\t' + entry.source + '\t';
+            key.append(reinterpret_cast<const char*>(path.data()), path.size());
+            entries.push_back(std::move(key));
+        }
     } else if (w.page == Page::allowlist) {
         const auto sites = guard::default_allowed_sites();
         entries.reserve(sites.size());
@@ -601,6 +622,10 @@ void populate_entries(Window& w, bool dns, bool history) {
         auto caption = w.page == Page::requestLog ?
             wide(request_address(w.requestLog[static_cast<std::size_t>(index)])) : display_name(url.substr(0, url.find('\t')));
         if (dns && url == w.data.network.activeResolver) caption += L" (사용 중)";
+        if (history && !w.viewingExceptions) {
+            caption += L" · ";
+            caption += history_app_label(w.data.recent[static_cast<std::size_t>(index)]);
+        }
         SendMessageW(w.entries, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(caption.c_str()));
         if (url == previous || (previous.empty() && dns && url == w.data.network.activeResolver)) chosen = index;
         ++index;
@@ -647,7 +672,8 @@ const guard::BlockEntry* selected_app_failure(const Window& w) {
     const auto index = SendMessageW(w.entries, LB_GETCURSEL, 0, 0);
     if (index < 0 || static_cast<std::size_t>(index) >= w.data.recent.size()) return nullptr;
     const auto& entry = w.data.recent[static_cast<std::size_t>(index)];
-    return entry.executable.empty() ? nullptr : &entry;
+    const bool failed = entry.reason == guard::BlockReason::inspectionFailure || entry.reason == guard::BlockReason::siteDenied;
+    return failed && !entry.executable.empty() ? &entry : nullptr;
 }
 
 void update_history_buttons(Window& w) {
@@ -929,7 +955,7 @@ void apply_history(Window& w, std::vector<guard::BlockEntry> recent, const std::
     const bool recentChanged = recent != w.data.recent;
     if (!recentChanged && !exceptionsChanged) return;
     const bool rowsChanged = w.viewingExceptions ? exceptionsChanged :
-        !std::ranges::equal(recent, w.data.recent, std::ranges::equal_to{}, &guard::BlockEntry::host, &guard::BlockEntry::host);
+        !std::ranges::equal(recent, w.data.recent, std::ranges::equal_to{}, history_row_identity, history_row_identity);
     w.data.recent = std::move(recent);
     if (exceptionsChanged) {
         w.data.exceptions = *exceptions;
@@ -1471,8 +1497,11 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
     const auto secondary = contrast ? colors.onAccent : colors.muted;
     const auto box = item.rcItem;
     const auto& url = w.shownEntries[item.itemID];
+    const std::string_view host(url.data(), std::min(url.find('\t'), url.size()));
+    const auto record = w.page == Page::history && !w.viewingExceptions && item.itemID < w.data.recent.size() ?
+        &w.data.recent[item.itemID] : nullptr;
     const bool active = w.page == Page::dns && url == w.data.network.activeResolver;
-    const bool excepted = w.page == Page::history && (w.viewingExceptions || has_site_exception(w, url));
+    const bool excepted = w.page == Page::history && (w.viewingExceptions || has_site_exception(w, host));
     ui::fill(item.hDC, box, background);
     if (selected) ui::fill(item.hDC, {box.left, box.top, box.left + c.px(3), box.bottom}, colors.accent);
     ui::fill(item.hDC, {box.left, box.bottom - c.px(1), box.right, box.bottom}, colors.line);
@@ -1488,8 +1517,16 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
         if ((flags & ODS_FOCUS) != 0) ui::frame(item.hDC, box, colors.focus, c.px(1));
         return;
     }
-    c.text(item.hDC, {box.left + c.px(13), box.top + c.px(4), box.right - c.px(active || excepted ? 75 : 13),
-                     box.top + c.px(25)}, display_name(url.substr(0, url.find('\t'))).c_str(), ui::Type::strong, primary);
+    const auto appWidth = std::min<LONG>(c.px(155), (box.right - box.left) / 3);
+    const int titleRight = record ? box.right - appWidth - c.px(9) : box.right - c.px(active || excepted ? 75 : 13);
+    c.text(item.hDC, {box.left + c.px(13), box.top + c.px(4), titleRight,
+                     box.top + c.px(25)}, display_name(host).c_str(), ui::Type::strong, primary);
+    if (record) {
+        const std::wstring app(history_app_label(*record));
+        c.text(item.hDC, {box.right - appWidth, box.top + c.px(4), box.right - c.px(13), box.top + c.px(25)},
+               app.c_str(), ui::Type::strong, record->executable.empty() ? secondary : primary,
+               DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
     std::wstring detail = wide(url);
     if (w.page == Page::appInspection && item.itemID < w.data.network.appInspectionExceptions.size()) {
         detail = w.data.network.appInspectionExceptions[item.itemID].executable;
@@ -1502,14 +1539,12 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
         if (w.viewingExceptions) {
             detail = url.starts_with(guard::domainExceptionPrefix) ? L"이 도메인과 모든 하위 도메인에 적용됩니다." :
                 L"이 호스트의 차단과 HTTPS 검사를 건너뜁니다.";
-        } else if (item.itemID < w.data.recent.size()) {
-            const auto& record = w.data.recent[item.itemID];
+        } else if (record) {
             constexpr std::array reasons{L"", L"기본 도메인 차단", L"구독 도메인 차단", L"구독 경로 차단",
                                          L"사용자 경로 차단", L"위험 도메인", L"위험 주소", L"HTTPS 검사 연결 실패", L"사이트 측 차단"};
-            detail = reasons[static_cast<unsigned>(record.reason)];
-            detail += L"  ·  " + wide(record.source) + L"  ·  " + count_label(record.hits) + L"회";
-            if (!record.executable.empty()) detail += L"  ·  " + std::filesystem::path(record.executable).filename().wstring();
-            FILETIME utc{static_cast<DWORD>(record.time), static_cast<DWORD>(record.time >> 32)}, local{};
+            detail = reasons[static_cast<unsigned>(record->reason)];
+            detail += L"  ·  " + wide(record->source) + L"  ·  " + count_label(record->hits) + L"회";
+            FILETIME utc{static_cast<DWORD>(record->time), static_cast<DWORD>(record->time >> 32)}, local{};
             SYSTEMTIME clock{};
             if (FileTimeToLocalFileTime(&utc, &local) && FileTimeToSystemTime(&local, &clock)) {
                 wchar_t time[20]{};
@@ -1519,10 +1554,11 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
             }
         }
     }
-    c.text(item.hDC, {box.left + c.px(13), box.top + c.px(25), box.right - c.px(13), box.bottom - c.px(5)},
+    const bool lowerBadge = record && excepted;
+    c.text(item.hDC, {box.left + c.px(13), box.top + c.px(25), box.right - c.px(lowerBadge ? 75 : 13), box.bottom - c.px(5)},
            detail.c_str(), ui::Type::caption, secondary);
-    if (active || excepted) c.text(item.hDC, {box.right - c.px(70), box.top + c.px(4), box.right - c.px(11),
-                               box.top + c.px(25)}, excepted ? L"예외 적용" : L"사용 중", ui::Type::strong, contrast ? primary : colors.positive,
+    if (active || excepted) c.text(item.hDC, {box.right - c.px(70), box.top + c.px(lowerBadge ? 25 : 4), box.right - c.px(11),
+                               lowerBadge ? box.bottom - c.px(5) : box.top + c.px(25)}, excepted ? L"예외 적용" : L"사용 중", ui::Type::strong, contrast ? primary : colors.positive,
                       DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     if ((flags & ODS_FOCUS) != 0) ui::frame(item.hDC, box, colors.focus, c.px(1));
 }
@@ -1557,7 +1593,57 @@ void draw_port(const Window& w, const DRAWITEMSTRUCT& item) {
     if ((item.itemState & ODS_FOCUS) != 0) ui::frame(item.hDC, box, colors.focus, c.px(1));
 }
 
+void history_context_menu(Window& w, HWND list, POINT where) {
+    const bool keyboard = where.x == -1 && where.y == -1;
+    POINT client = where;
+    LRESULT index = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (!keyboard) {
+        if (!ScreenToClient(list, &client)) return;
+        const auto hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, MAKELPARAM(client.x, client.y));
+        if (HIWORD(hit)) return;
+        index = LOWORD(hit);
+    }
+    if (index < 0 || static_cast<std::size_t>(index) >= w.data.recent.size()) return;
+    RECT row{};
+    if (SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&row)) == LB_ERR ||
+        (!keyboard && !PtInRect(&row, client))) return;
+    const auto host = w.data.recent[static_cast<std::size_t>(index)].host;
+    if (!guard::valid_hostname(host)) return;
+
+    if (keyboard) {
+        where = {row.left, row.bottom};
+        ClientToScreen(list, &where);
+    } else {
+        SetFocus(list);
+        SendMessageW(list, LB_SETCURSEL, index, 0);
+        update_history_buttons(w);
+    }
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, searchHistorySite, L"구글에서 해당 사이트 검색");
+    const auto command = ui::track_popup_menu(w.optionsUi, menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+        where.x, where.y, w.optionsWindow, {{searchHistorySite, ui::ToolIcon::search}});
+    DestroyMenu(menu);
+    if (command != searchHistorySite) return;
+
+    const auto url = L"https://www.google.com/search?q=" + wide(host);
+    SHELLEXECUTEINFOW request{sizeof(request)};
+    request.fMask = SEE_MASK_FLAG_NO_UI;
+    request.hwnd = w.optionsWindow;
+    request.lpVerb = L"open";
+    request.lpFile = url.c_str();
+    request.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&request)) label(w.optionState, L"기본 브라우저에서 검색을 열 수 없습니다.");
+}
+
 LRESULT CALLBACK entries_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_CONTEXTMENU) {
+        auto& w = *reinterpret_cast<Window*>(data);
+        if (hwnd == w.entries && w.page == Page::history && !w.viewingExceptions) {
+            history_context_menu(w, hwnd, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            return 0;
+        }
+    }
     if (message == WM_KEYDOWN && wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000) && GetDlgCtrlID(hwnd) == 310) {
         const auto& w = *reinterpret_cast<const Window*>(data);
         if (w.page == Page::history || w.page == Page::allowlist || w.page == Page::requestExceptions) {

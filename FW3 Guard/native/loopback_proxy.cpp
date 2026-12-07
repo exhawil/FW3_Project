@@ -281,7 +281,7 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
         respond(client, "200 OK", "application/x-ns-proxy-autoconfig", rules->pac);
         return;
     }
-    const BlockHistoryClient historyClient(client, client_image_path);
+    BlockHistoryClient historyClient(client, client_image_path);
     if (request.status == ConnectParseStatus::otherMethod && inspect_http(client, bytes, rules->policy)) return;
     if (request.status == ConnectParseStatus::ready) {
         const auto action = rules->policy.connect_action(request.host);
@@ -293,7 +293,7 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
         } else if (action == ConnectAction::inspect && request.port == 443) {
             auto& state = connection->state;
             if (rules->policy.has_app_inspection_exception(request.host) &&
-                rules->policy.skips_inspection_for_app(request.host, client_image_path(client))) {
+                rules->policy.skips_inspection_for_app(request.host, historyClient.executable())) {
                 struct TunnelSlot {
                     std::atomic<unsigned>& count;
                     ~TunnelSlot() { --count; }

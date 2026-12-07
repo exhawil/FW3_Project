@@ -43,6 +43,11 @@ struct BlockEntry {
     std::string source;
     std::wstring executable;
 
+    std::wstring_view app_name() const {
+        const auto separator = executable.find_last_of(L"\\/");
+        return std::wstring_view(executable).substr(separator == executable.npos ? 0 : separator + 1);
+    }
+
     bool operator==(const BlockEntry&) const = default;
 };
 
@@ -53,9 +58,13 @@ public:
     ~BlockHistoryClient();
     BlockHistoryClient(const BlockHistoryClient&) = delete;
     BlockHistoryClient& operator=(const BlockHistoryClient&) = delete;
+    [[nodiscard]] std::wstring_view executable() noexcept;
 private:
-    std::uintptr_t previousContext_;
-    ExecutableLookup previousLookup_;
+    BlockHistoryClient* previous_;
+    std::uintptr_t context_;
+    ExecutableLookup lookup_;
+    std::wstring executable_;
+    bool resolved_ = false;
 };
 
 class BlockHistorySession {

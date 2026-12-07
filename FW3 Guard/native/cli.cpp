@@ -34,7 +34,7 @@ void help(std::ostream& output) {
               "  fw3guard allowlist inspect|restore DOMAIN\n"
               "  fw3guard inspection-exceptions list|add HOST EXE_PATH|remove HOST EXE_PATH\n"
               "  fw3guard request-exceptions list|add URL|remove URL\n"
-              "  fw3guard history\n"
+              "  fw3guard history [--apps]\n"
               "  fw3guard requests [watch SECONDS]\n"
               "  fw3guard exceptions list|add HOST|remove HOST\n"
               "  fw3guard exceptions add-domain DOMAIN|remove-domain DOMAIN\n"
@@ -206,10 +206,12 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    if (argc == 2 && std::string_view(argv[1]) == "history") {
+    if ((argc == 2 || (argc == 3 && std::string_view(argv[2]) == "--apps")) && std::string_view(argv[1]) == "history") {
         for (const auto& row : recent_blocks()) {
             std::cout << row.time << '\t' << row.host << '\t' << static_cast<unsigned>(row.reason) << '\t'
-                      << row.source << '\t' << row.hits << '\n';
+                      << row.source << '\t' << row.hits;
+            if (argc == 3) std::cout << '\t' << port_field(std::wstring(row.app_name()));
+            std::cout << '\n';
         }
         return 0;
     }
