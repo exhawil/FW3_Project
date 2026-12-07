@@ -9,6 +9,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace fw3::transfer::remote {
 namespace {
@@ -150,23 +151,33 @@ struct DisplayPresenter::State {
         constexpr auto correction = duration_cast<Clock::duration>(1200us);
         phase += std::clamp(error / 16, -correction, correction);
         constexpr auto maximumHold = 6ms;
-        const auto due = std::min(phase + maximumHold, ready + maximumHold);
+        wait_until(std::min(phase + maximumHold, ready + maximumHold));
+    }
+
+    void wait_until(Clock::time_point due) {
+        using namespace std::chrono;
+        using namespace std::chrono_literals;
         const auto now = Clock::now();
         if (due <= now + 250us) return;
+        if (!pacingTimer) {
+            std::this_thread::sleep_until(due);
+            return;
+        }
         using TimerUnits = duration<LONGLONG, std::ratio<1, 10'000'000>>;
         LARGE_INTEGER start{};
         start.QuadPart = -duration_cast<TimerUnits>(due - now).count();
         if (SetWaitableTimerEx(pacingTimer, &start, 0, nullptr, nullptr, nullptr, 0))
-            WaitForSingleObject(pacingTimer, 8);
+            WaitForSingleObject(pacingTimer, 102);
     }
 
-    bool show(FramePresenter& presenter) {
+    bool show(FramePresenter& presenter, Clock::time_point deadline) {
         const auto ready = Clock::now();
         // Avoid drawing a frame into a busy presentation queue while keeping the wait
         // bounded to one refresh interval when the viewer is hidden or throttled.
         if (frameReady && WaitForSingleObject(frameReady, 16) == WAIT_TIMEOUT) return false;
         // An already-busy swap chain consumes the pacing budget before we consider waiting.
-        pace_frame(ready);
+        if (deadline == Clock::time_point{}) pace_frame(ready);
+        else wait_until(deadline);
         presenter.draw(*target.Get());
         const auto result = swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         if (result != DXGI_ERROR_WAS_STILL_DRAWING) check(result, "Cannot present the remote display");
@@ -178,7 +189,9 @@ DisplayPresenter::DisplayPresenter(HWND window, DisplaySize size)
     : state_(std::make_unique<State>(window, size)) {}
 DisplayPresenter::~DisplayPresenter() = default;
 ID3D11Device& DisplayPresenter::device() const { return *state_->device.Get(); }
-bool DisplayPresenter::show(FramePresenter& presenter) { return state_->show(presenter); }
+bool DisplayPresenter::show(FramePresenter& presenter, std::chrono::steady_clock::time_point deadline) {
+    return state_->show(presenter, deadline);
+}
 
 struct FramePresenter::State {
     ComPtr<ID3D11DeviceContext> context;

@@ -53,7 +53,7 @@ struct VideoEncoder::State {
 };
 
 VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height,
-                           std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond, Codec codec)
+                           std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond, Codec codec, bool gameStream)
     : state_(std::make_unique<State>()) {
     if (!width || !height || width % 2 || height % 2 || !framesPerSecond || !bitsPerSecond)
         throw std::invalid_argument("Invalid video frame size, frame rate, or bitrate");
@@ -106,6 +106,10 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     apply_bitrate(cfg.rcParams, framesPerSecond, bitsPerSecond);
     cfg.rcParams.enableLookahead = 0;
+    if (gameStream && !hevc) {
+        cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        cfg.rcParams.zeroReorderDelay = 1;
+    }
     auto& format = cfg.encodeCodecConfig;
     const auto configure = [&](auto& parameters, unsigned chroma) {
         parameters.chromaFormatIDC = chroma;

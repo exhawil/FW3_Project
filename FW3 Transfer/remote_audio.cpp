@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -206,11 +207,12 @@ public:
     }
 };
 
-ComPtr<IAudioClient> activate_loopback(std::stop_token stop) {
+ComPtr<IAudioClient> activate_loopback(std::stop_token stop, DWORD gameProcess) {
     AUDIOCLIENT_ACTIVATION_PARAMS request{};
     request.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-    request.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
-    request.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+    request.ProcessLoopbackParams.TargetProcessId = gameProcess ? gameProcess : GetCurrentProcessId();
+    request.ProcessLoopbackParams.ProcessLoopbackMode = gameProcess ? PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                                                                  : PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
     PROPVARIANT parameters{};
     parameters.vt = VT_BLOB;
     parameters.blob = {sizeof(request), reinterpret_cast<BYTE*>(&request)};
@@ -267,12 +269,12 @@ void AudioBuffer::clear() {
 
 void capture_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::atomic<bool>& enabled,
                           std::atomic<AudioState>& state, const std::filesystem::path& folder,
-                          const std::function<void()>& samplesReady) noexcept {
+                          const std::function<void()>& samplesReady, std::uint32_t gameProcess) noexcept {
     try {
         Apartment apartment;
         const Handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
         if (!event.value) throw std::runtime_error("Cannot create an audio capture event");
-        auto client = activate_loopback(stop);
+        auto client = activate_loopback(stop, gameProcess);
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, sharedFlags | AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, &pcm, nullptr));
         check(client->SetEventHandle(event.value));
         ComPtr<IAudioCaptureClient> reader;
@@ -280,8 +282,11 @@ void capture_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::a
         check(client->Start());
         if (stop.stop_requested()) return;
         // Process loopback taps playback before endpoint mute. Never fall back to audible capture.
-        MuteOutputs mute(folder);
-        mute.silence_active_outputs();
+        std::optional<MuteOutputs> mute;
+        if (!gameProcess) {
+            mute.emplace(folder);
+            mute->silence_active_outputs();
+        }
         state.store(AudioState::ready);
         auto recheck = std::chrono::steady_clock::now() + 500ms;
         const std::array<char, audioPacketBytes> silence{};
@@ -313,8 +318,8 @@ void capture_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::a
                 check(reader->ReleaseBuffer(frames));
             }
             if (queuedSamples && samplesReady) samplesReady();
-            if (std::chrono::steady_clock::now() >= recheck) {
-                mute.silence_active_outputs();
+            if (mute && std::chrono::steady_clock::now() >= recheck) {
+                mute->silence_active_outputs();
                 recheck = std::chrono::steady_clock::now() + 500ms;
             }
         }

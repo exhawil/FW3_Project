@@ -12,7 +12,7 @@ namespace fw3::transfer::remote {
 class VirtualDisplayMode {
 public:
     explicit VirtualDisplayMode(DisplaySize receiverSize, const std::filesystem::path& recoveryFolder = {},
-                                unsigned requestedScale = 0, bool singleDisplay = false);
+                                unsigned requestedScale = 0, bool singleDisplay = false, bool makePrimary = true);
     ~VirtualDisplayMode();
     VirtualDisplayMode(const VirtualDisplayMode&) = delete;
     VirtualDisplayMode& operator=(const VirtualDisplayMode&) = delete;
@@ -26,6 +26,7 @@ private:
 };
 
 bool restore_remote_display(const std::filesystem::path& recoveryFolder) noexcept;
+bool park_remote_display() noexcept;
 
 struct ActiveDisplay {
     std::wstring target;

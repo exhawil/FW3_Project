@@ -8,7 +8,12 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.hardware.input.InputManager;
+import android.media.AudioManager;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
@@ -20,11 +25,15 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.format.Formatter;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -51,22 +60,36 @@ import java.util.function.IntSupplier;
 public final class ViewerActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("fw3viewer"); }
     private native String runViewer(Transport transport, Surface surface, String key, int rate,
-                                    int width, int height, int displayScale, boolean singleDisplay);
+                                    int width, int height, int displayScale, boolean singleDisplay, String gameId);
+    private native byte[] fetchGameCatalog(Transport transport, String key) throws java.io.IOException;
     private native String runController(Transport transport, String key);
     private static native byte[] makeInputPacket(int action, int x, int y, int videoWidth, int videoHeight,
-                                                 int targetWidth, int targetHeight);
+                                                 int targetWidth, int targetHeight, int wheelDelta);
+    private static native long createTouchInput();
+    private static native void destroyTouchInput(long input);
+    private static native void centerTouchInput(long input);
+    private static native long updateTouchInput(long input, int action, int fingers, float x, float y,
+                                                float secondX, float secondY, int width, int height,
+                                                float slop, boolean mouse, long time);
 
     private FrameLayout root, videoArea;
-    private LinearLayout form, toolbar, peerSettings, deviceRows;
+    private LinearLayout form, peerSettings, deviceRows;
     private ScrollView homeScreen, settingsScreen;
     private EditText addressInput, hostKeyInput, deviceNameInput;
     private TextView hint, settingsHint, folderSummary, relayHint;
-    private android.window.OnBackInvokedCallback settingsBack;
+    private android.window.OnBackInvokedCallback settingsBack, viewerBack;
     private SurfaceView video;
+    private RemoteCursor cursor;
+    private Button inputOption;
+    private AlertDialog remoteMenu;
     private Spinner rateInput;
     private static final int[] RATES = {32, 48, 64, 72, 80};
     private static final int[] RELAY_RETRY_MS = {750, 1500, 3000, 6000, 8000, 10000};
     private static final byte MEDIA_KEY = 18;
+    private static final byte AUDIO_CONTROL = 13;
+    private static final byte VIDEO_RATE = 16;
+    private static final int GAME_RATE_20 = 80, GAME_RATE_40 = 160;
+    private static final int GAME_PORT = 47645;
     private FileTransfer fileTransfer;
     private static final int PICK_FILE = 21, SHARE_SCREEN = 22, PICK_FOLDER = 23, PICK_SEND_FOLDER = 24;
     private static final int OPEN_DEVICE_FILE = 25, SAVE_DEVICE_FILE = 26, OPEN_RELAY_FILE = 27;
@@ -89,11 +112,25 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     };
     private volatile KeyStore.PrivateKeyEntry identity;
     private volatile boolean destroying;
-    private int remoteWidth = 1920, remoteHeight = 1080;
-    private TextView remoteDisplayInfo;
+    private int remoteWidth = 1920, remoteHeight = 1080, remoteScale;
     private MobileDisplay activeMobileDisplay;
     private Transport active;
     private Session sender;
+    private GamepadInput gamepad;
+    private final Runnable repeatGamepad = new Runnable() {
+        @Override public void run() {
+            if (gamepad == null) return;
+            gamepad.refresh();
+            root.postDelayed(this, 250);
+        }
+    };
+    private final InputManager.InputDeviceListener controllerDevices = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int deviceId) {}
+        @Override public void onInputDeviceChanged(int deviceId) { onInputDeviceRemoved(deviceId); }
+        @Override public void onInputDeviceRemoved(int deviceId) {
+            if (gamepad != null) gamepad.removed(deviceId);
+        }
+    };
     private Request request;
     private MediaRemotePanel mediaPanel;
     private ScrollView mediaScreen;
@@ -105,13 +142,24 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private boolean foreground, resumable;
     private int retries;
     private long retryAfter;
-    private boolean streaming, pointerDown;
-    private int pointer = -1, x, y;
-    private long lastMove;
+    private boolean streaming, virtualMouse, fullScreen, remoteAudioAvailable, remoteAudioEnabled;
+    private volatile int videoBufferMs = 50;
+    private boolean timedPlayback;
+    private int activeGameRate;
+    private boolean gameRatePending;
+    private GameBrowser gameBrowser;
+    private long touchInput;
+    private int pointer = -1, touchSlop;
+    private float touchX, touchY, secondX, secondY;
+    private final Runnable hold = () -> applyTouch(TOUCH_HOLD, 1, SystemClock.uptimeMillis());
+    private static final int TOUCH_HOLD = 7, INPUT_RELEASE = 4, INPUT_KEEP_ALIVE = 5, INPUT_MENU = 7, INPUT_WHEEL = 8;
+    private static final String INPUT_MODE = "remoteVirtualMouse", FULL_SCREEN = "remoteFullScreen",
+        REMOTE_AUDIO = "remoteAudio", VIDEO_BUFFER = "videoBufferMs";
+    private static final String[] INPUT_LABELS = {"직접 터치", "가상 마우스"};
     private final ThreadLocal<Transport> workerSession = new ThreadLocal<>();
 
     private record Request(InetAddress address, int port, String key, int rate, RelayRoute relay,
-                           int displayScale, boolean lighter, boolean singleDisplay) {}
+                           int displayScale, boolean lighter, boolean singleDisplay, String gameId, boolean fitGameDisplay) {}
     private record MobileDisplay(int width, int height, int scale) {}
 
     private final class Session implements AutoCloseable {
@@ -119,24 +167,60 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         final ThreadPoolExecutor writes = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(128));
         final ScheduledThreadPoolExecutor keepAlive = new ScheduledThreadPoolExecutor(1);
+        private PendingPad pendingPad;
         Session(Transport transport) { this.transport = transport; }
-        void send(byte[] packet) {
+        private void write(byte[] packet) {
+            try { transport.write(packet, packet.length); }
+            catch (Exception failure) { transport.close(); }
+        }
+
+        private final class PendingPad implements Runnable {
+            byte[] packet;
+            PendingPad(byte[] packet) { this.packet = packet; }
+            @Override public void run() {
+                byte[] latest;
+                synchronized (Session.this) {
+                    latest = packet;
+                    if (pendingPad == this) pendingPad = null;
+                }
+                write(latest);
+            }
+        }
+
+        synchronized void send(byte[] packet) {
             try {
-                writes.execute(() -> {
-                    try { transport.write(packet, packet.length); }
-                    catch (Exception failure) { transport.close(); }
-                });
+                if (GamepadInput.isReport(packet)) {
+                    if (pendingPad != null && GamepadInput.sameButtonsAndTriggers(pendingPad.packet, packet)) {
+                        pendingPad.packet = packet;
+                        return;
+                    }
+                    pendingPad = new PendingPad(packet);
+                    writes.execute(pendingPad);
+                } else {
+                    pendingPad = null;
+                    writes.execute(() -> write(packet));
+                }
             } catch (RejectedExecutionException full) { transport.close(); }
         }
         void start() {
-            keepAlive.scheduleWithFixedDelay(() -> send(makeInputPacket(5, 0, 0, 0, 0, 0, 0)), 2, 2, TimeUnit.SECONDS);
+            keepAlive.scheduleWithFixedDelay(() -> send(makeInputPacket(INPUT_KEEP_ALIVE, 0, 0, 0, 0, 0, 0, 0)),
+                2, 2, TimeUnit.SECONDS);
         }
         public void close() { keepAlive.shutdownNow(); writes.shutdownNow(); transport.close(); }
     }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        getSystemService(InputManager.class).registerInputDeviceListener(controllerDevices,
+            new android.os.Handler(getMainLooper()));
         var preferences = getPreferences(MODE_PRIVATE);
+        virtualMouse = preferences.getBoolean(INPUT_MODE, false);
+        fullScreen = preferences.getBoolean(FULL_SCREEN, false);
+        remoteAudioEnabled = preferences.getBoolean(REMOTE_AUDIO, true);
+        int buffer = preferences.getInt(VIDEO_BUFFER, 50);
+        if (buffer >= 0 && buffer <= 100 && buffer % 25 == 0) videoBufferMs = buffer;
+        touchInput = createTouchInput();
+        touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         restorePeer = state == null ? null : state.getString("restorePeer");
         if (restorePeer == null && preferences.getBoolean("resumeSession", false))
             restorePeer = preferences.getString("hostKey", null);
@@ -159,8 +243,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         root.addView(videoArea, new FrameLayout.LayoutParams(-1, -1));
         video = new SurfaceView(this);
         videoArea.addView(video, new FrameLayout.LayoutParams(2, 2, Gravity.CENTER));
+        cursor = new RemoteCursor();
+        videoArea.addView(cursor, new FrameLayout.LayoutParams(2, 2, Gravity.CENTER));
+        cursor.setVisibility(View.GONE);
         video.getHolder().addCallback(this);
-        video.setOnTouchListener((target, event) -> touch(event));
+        videoArea.setOnTouchListener((target, event) -> touch(event));
+        videoArea.setContentDescription("원격 화면. 네 손가락 터치 또는 뒤로 가기로 메뉴 열기");
+        if (Build.VERSION.SDK_INT >= 33) viewerBack = this::showRemoteMenu;
         videoArea.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> fitVideo());
         videoArea.setVisibility(View.INVISIBLE);
 
@@ -189,6 +278,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         hint = text("주변 기기를 검색하고 있습니다…", 14);
         hint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         form.addView(hint);
+        form.addView(actionButton("PC 게임", R.drawable.ic_pc_screen, this::chooseGameHost));
         peerSettings = new LinearLayout(this);
         peerSettings.setOrientation(LinearLayout.VERTICAL);
         peerSettings.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -246,6 +336,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });
         peerSettings.addView(rateInput);
+        inputOption = actionButton(inputLabel(), R.drawable.ic_remote_touch, this::chooseInputMode);
+        peerSettings.addView(inputOption);
         peerSettings.addView(actionButton("원격 터치 설정", R.drawable.ic_remote_touch, () -> startActivity(
             new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))));
         section(peerSettings, "받은 파일");
@@ -268,16 +360,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         peerSettings.addView(settingsHint);
         peerSettings.addView(actionButton("FW3 Transfer 종료", R.drawable.ic_exit, this::exitApp));
 
-        toolbar = new LinearLayout(this);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setBackgroundColor(0xdd143744);
-        remoteDisplayInfo = text("", 12);
-        remoteDisplayInfo.setPadding(dp(8), 0, 0, 0);
-        remoteDisplayInfo.setVisibility(View.GONE);
-        toolbar.addView(remoteDisplayInfo);
-        toolbar.addView(button("연결 끊기", () -> finishSession("연결을 닫았습니다.")));
-        root.addView(toolbar, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
-        toolbar.setVisibility(View.GONE);
         setContentView(root);
         form.setFocusableInTouchMode(true);
         form.requestFocus();
@@ -369,7 +451,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     @Override public void onBackPressed() {
-        if (mediaSession != null) closeMediaRemote("리모컨 연결을 닫았습니다.");
+        if (request != null) showRemoteMenu();
+        else if (mediaSession != null) closeMediaRemote("리모컨 연결을 닫았습니다.");
         else if (settingsScreen.getVisibility() == View.VISIBLE) showPeerSettings(false);
         else super.onBackPressed();
     }
@@ -1144,6 +1227,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private MobileDisplay mobileDisplay(Request target) {
+        if (target.fitGameDisplay()) return gameDisplay();
         if (target.displayScale() == 0) return new MobileDisplay(1920, 1080, 0);
         var config = getResources().getConfiguration();
         boolean unfolded = config.smallestScreenWidthDp >= 600;
@@ -1153,7 +1237,155 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         return new MobileDisplay(landscape ? longSide : shortSide, landscape ? shortSide : longSide, target.displayScale());
     }
 
+    private MobileDisplay gameDisplay() {
+        boolean unfolded = getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        return unfolded ? new MobileDisplay(2448, 1848, 0) : new MobileDisplay(1972, 1248, 0);
+    }
+
     private void startSession(PeerDirectory.Device peer) { startSession(peer, 0, false, false); }
+
+    private void chooseGameHost() {
+        if (identity == null || request != null || mediaSession != null || gameBrowser != null) return;
+        var preferences = getPreferences(MODE_PRIVATE);
+        String key = preferences.getString("gameHostKey", "");
+        if (PeerDirectory.keyValid(key)) {
+            try {
+                showGameCatalog(Transport.lanAddress(preferences.getString("gameHost", "")), key,
+                    preferences.getBoolean("fitGameDisplay", false));
+                return;
+            } catch (Exception ignored) {}
+        }
+        configureGameHost();
+    }
+
+    private void configureGameHost() {
+        var fields = dialogFields();
+        var address = edit(fields, "게임 PC의 사내망 IPv4 주소");
+        var hostKey = edit(fields, "게임 계정의 FW3 접속 키 (64자)");
+        hostKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        var preferences = getPreferences(MODE_PRIVATE);
+        address.setText(preferences.getString("gameHost", ""));
+        hostKey.setText(preferences.getString("gameHostKey", ""));
+        var fit = new android.widget.CheckBox(this);
+        var dimensions = gameDisplay();
+        fit.setText("폰 화면에 맞춤 · " + dimensions.width() + "×" + dimensions.height());
+        fit.setChecked(preferences.getBoolean("fitGameDisplay", false));
+        fields.addView(fit);
+        var dialog = new AlertDialog.Builder(this).setTitle("게임 PC 연결 설정").setView(fields)
+            .setNegativeButton("취소", null).setPositiveButton("연결", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            final InetAddress pc;
+            try { pc = Transport.lanAddress(address.getText().toString().trim()); }
+            catch (Exception failure) { address.setError(failure.getMessage()); return; }
+            String key = hostKey.getText().toString().trim().toLowerCase(Locale.ROOT);
+            if (!PeerDirectory.keyValid(key)) { hostKey.setError("게임 계정의 FW3 접속 키를 입력하세요."); return; }
+            dialog.dismiss();
+            preferences.edit().putString("gameHost", pc.getHostAddress()).putString("gameHostKey", key)
+                .putBoolean("fitGameDisplay", fit.isChecked()).apply();
+            showGameCatalog(pc, key, fit.isChecked());
+        }));
+        dialog.show();
+    }
+
+    private record RegisteredGame(String id, String name) {}
+
+    private static List<RegisteredGame> readGameCatalog(byte[] bytes) throws java.io.IOException {
+        var raw = java.nio.ByteBuffer.wrap(bytes);
+        var text = java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(raw).toString();
+        var games = new ArrayList<RegisteredGame>();
+        for (String row : text.split("\n")) {
+            if (row.isEmpty()) continue;
+            String[] fields = row.split("\t", -1);
+            if (fields.length != 2 || !fields[0].matches("[a-z0-9][a-z0-9-]{0,31}") ||
+                    fields[1].isEmpty() || fields[1].length() > 80 || games.size() == 64)
+                throw new java.io.IOException("PC에서 잘못된 게임 목록을 보냈습니다.");
+            games.add(new RegisteredGame(fields[0], fields[1]));
+        }
+        return games;
+    }
+
+    private void showGameCatalog(InetAddress pc, String key, boolean fitDisplay) {
+        gameBrowser = new GameBrowser(pc, key, fitDisplay);
+        gameBrowser.dialog.show();
+        gameBrowser.refresh();
+    }
+
+    private final class GameBrowser {
+        final InetAddress pc;
+        final String key;
+        final boolean fitDisplay;
+        final AlertDialog dialog;
+        final TextView status;
+        final ArrayAdapter<String> adapter;
+        final Runnable poll = this::refresh;
+        List<RegisteredGame> games = List.of();
+        Transport loading;
+
+        GameBrowser(InetAddress pc, String key, boolean fitDisplay) {
+            this.pc = pc;
+            this.key = key;
+            this.fitDisplay = fitDisplay;
+            var fields = dialogFields();
+            status = text("등록된 게임 목록을 불러오는 중…", 14);
+            fields.addView(status);
+            var list = new android.widget.ListView(ViewerActivity.this);
+            adapter = new ArrayAdapter<>(ViewerActivity.this, android.R.layout.simple_list_item_1);
+            list.setAdapter(adapter);
+            list.setOnItemClickListener((parent, view, item, id) -> launch(games.get(item)));
+            fields.addView(list, new LinearLayout.LayoutParams(-1, dp(210)));
+            dialog = new AlertDialog.Builder(ViewerActivity.this).setTitle("PC 게임").setView(fields)
+                .setNeutralButton("연결 설정…", (d, which) -> configureGameHost())
+                .setNegativeButton("닫기", null).create();
+            dialog.setOnDismissListener(d -> {
+                root.removeCallbacks(poll);
+                if (loading != null) loading.close();
+                if (gameBrowser == this) gameBrowser = null;
+            });
+        }
+
+        void refresh() {
+            if (gameBrowser != this || !foreground || destroying || loading != null) return;
+            var transport = new Transport(identity);
+            loading = transport;
+            new Thread(() -> {
+                try {
+                    transport.open(pc, GAME_PORT, null, key);
+                    var entries = readGameCatalog(fetchGameCatalog(transport, key));
+                    runOnUiThread(() -> refreshed(entries, ""));
+                } catch (Exception failure) {
+                    runOnUiThread(() -> refreshed(List.of(), "게임 PC에 연결할 수 없습니다."));
+                } finally { transport.close(); }
+            }, "FW3 game catalog").start();
+        }
+
+        void refreshed(List<RegisteredGame> entries, String failure) {
+            loading = null;
+            if (gameBrowser != this || !foreground || destroying) return;
+            if (!games.equals(entries)) {
+                games = entries;
+                adapter.setNotifyOnChange(false);
+                adapter.clear();
+                for (var game : games) adapter.add(game.name());
+                adapter.notifyDataSetChanged();
+            }
+            status.setText(!failure.isEmpty() ? failure : games.isEmpty() ?
+                "이 PC에 등록된 게임이 없습니다." : games.size() + "개의 게임");
+            root.postDelayed(poll, 5000);
+        }
+
+        void launch(RegisteredGame game) {
+            if (request != null || mediaSession != null) return;
+            dialog.dismiss();
+            resumable = false;
+            retries = 0;
+            retryAfter = 0;
+            var preferences = getPreferences(MODE_PRIVATE);
+            preferences.edit().remove("resumeSession").apply();
+            int rate = preferences.getInt("gameVideoRate", GAME_RATE_20);
+            showSession(new Request(pc, GAME_PORT, key, rate == GAME_RATE_40 ? rate : GAME_RATE_20,
+                        null, 0, false, false, game.id(), fitDisplay), game.name() + " 실행 중…");
+        }
+    }
 
     private void startSession(PeerDirectory.Device peer, int displayScale, boolean lighter, boolean singleDisplay) {
         if (identity == null || request != null || mediaSession != null) return;
@@ -1170,19 +1402,123 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var preferences = getPreferences(MODE_PRIVATE).edit().remove("resumeSession").putInt("rate", choice);
         if (pc != null) preferences.putString("host", peer.address()).putString("hostKey", peer.key());
         preferences.apply();
-        showSession(new Request(pc, port, peer.key(), RATES[choice], route, displayScale, lighter, singleDisplay),
+        showSession(new Request(pc, port, peer.key(), RATES[choice], route, displayScale, lighter, singleDisplay, null, false),
             peer.name() + "에 연결하고 있습니다…");
     }
 
     private void showSession(Request target, String message) {
         request = target;
+        remoteScale = 0;
         hint.setText(message);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
         videoArea.setVisibility(View.VISIBLE);
-        remoteDisplayInfo.setVisibility(View.GONE);
-        toolbar.setVisibility(View.VISIBLE);
+        if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, viewerBack);
+        centerCursor();
+        applyFullScreen();
         fitVideo();
         startOnSurface();
+    }
+
+    private String inputLabel() { return "입력 방식 · " + INPUT_LABELS[virtualMouse ? 1 : 0]; }
+
+    private void chooseInputMode() {
+        var dialog = new AlertDialog.Builder(this).setTitle("원격 화면 입력 방식")
+            .setSingleChoiceItems(INPUT_LABELS, virtualMouse ? 1 : 0, (choice, index) -> {
+                cancelTouch();
+                virtualMouse = index == 1;
+                getPreferences(MODE_PRIVATE).edit().putBoolean(INPUT_MODE, virtualMouse).apply();
+                inputOption.setText(inputLabel());
+                centerCursor();
+                cursor.setVisibility(streaming && virtualMouse ? View.VISIBLE : View.GONE);
+                choice.dismiss();
+            }).setNegativeButton("취소", null).create();
+        if (request != null) showViewerDialog(dialog);
+        else dialog.show();
+    }
+
+    private void showRemoteMenu() {
+        if (request == null || remoteMenu != null) return;
+        cancelTouch();
+        String title = remoteScale == 0 ? "원격 화면" : remoteWidth + "×" + remoteHeight + " · " + remoteScale + "%";
+        boolean game = request.gameId() != null;
+        var items = new ArrayList<>(List.of(fullScreen ? "전체화면 해제" : "전체화면"));
+        if (!game) items.add(inputLabel());
+        boolean offersAudio = remoteAudioAvailable;
+        if (offersAudio) items.add(remoteAudioEnabled ? "소리 끄기" : "소리 켜기");
+        int bufferItem = timedPlayback ? items.size() : -1;
+        if (timedPlayback) items.add("화면 버퍼 · " + videoBufferMs + " ms");
+        int gameRateItem = activeGameRate != 0 ? items.size() : -1;
+        if (activeGameRate != 0) items.add("영상 비트레이트 · " + (activeGameRate / 4) + " Mbps");
+        items.add("연결 끊기");
+        showViewerDialog(new AlertDialog.Builder(this).setTitle(title)
+            .setItems(items.toArray(new String[0]),
+                (dialog, item) -> {
+                    if (item == 0) {
+                        fullScreen = !fullScreen;
+                        getPreferences(MODE_PRIVATE).edit().putBoolean(FULL_SCREEN, fullScreen).apply();
+                        applyFullScreen();
+                    } else if (!game && item == 1) chooseInputMode();
+                    else if (offersAudio && item == (game ? 1 : 2)) {
+                        remoteAudioEnabled = !remoteAudioEnabled;
+                        getPreferences(MODE_PRIVATE).edit().putBoolean(REMOTE_AUDIO, remoteAudioEnabled).apply();
+                        sendAudioPreference();
+                    }
+                    else if (item == bufferItem) chooseVideoBuffer();
+                    else if (item == gameRateItem) chooseGameRate();
+                    else finishSession("연결을 닫았습니다.");
+                }).setNegativeButton("닫기", null).create());
+    }
+
+    private void chooseGameRate() {
+        if (gameRatePending || sender == null) return;
+        showViewerDialog(new AlertDialog.Builder(this).setTitle("영상 비트레이트")
+            .setSingleChoiceItems(new String[]{"20 Mbps", "40 Mbps"}, activeGameRate == GAME_RATE_40 ? 1 : 0,
+                (dialog, item) -> {
+                    int rate = item == 1 ? GAME_RATE_40 : GAME_RATE_20;
+                    if (sender != null && activeGameRate != rate) {
+                        gameRatePending = true;
+                        sender.send(new byte[]{VIDEO_RATE, 1, 0, 0, 0, (byte)rate});
+                    }
+                    dialog.dismiss();
+                }).setNegativeButton("취소", null).create());
+    }
+
+    private void chooseVideoBuffer() {
+        showViewerDialog(new AlertDialog.Builder(this).setTitle("화면 버퍼")
+            .setSingleChoiceItems(new String[]{"0 ms", "25 ms", "50 ms", "75 ms", "100 ms"}, videoBufferMs / 25,
+                (dialog, item) -> {
+                    videoBufferMs = item * 25;
+                    getPreferences(MODE_PRIVATE).edit().putInt(VIDEO_BUFFER, videoBufferMs).apply();
+                    dialog.dismiss();
+                }).setNegativeButton("취소", null).create());
+    }
+
+    private int videoBufferBudget() { return videoBufferMs; }
+
+    private void showViewerDialog(AlertDialog dialog) {
+        remoteMenu = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (remoteMenu == dialog) remoteMenu = null;
+            applyFullScreen();
+        });
+        dialog.show();
+    }
+
+    private void applyFullScreen() {
+        var controller = getWindow().getInsetsController();
+        if (controller == null) return;
+        if (fullScreen && request != null) {
+            controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.hide(WindowInsets.Type.systemBars());
+        } else controller.show(WindowInsets.Type.systemBars());
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && gamepad != null) gamepad.reset();
+        if (hasFocus && request != null) applyFullScreen();
     }
 
     private void startMediaRemote(PeerDirectory.Device peer) {
@@ -1265,14 +1601,16 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         sender = new Session(transport);
         new Thread(() -> {
             try {
+                transport.prepareViewerRetry(target.address(), target.port(), target.relay(), target.key());
                 if (target.address() == null) transport.openRelay(target.relay(), target.key());
+                else if (target.gameId() != null) transport.open(target.address(), target.port(), null, target.key());
                 else {
                     try { announceTo(target.address()); } catch (Exception ignored) {}
                     transport.open(target.address(), target.port(), target.relay(), target.key());
                 }
                 workerSession.set(transport);
                 String result = runViewer(transport, surface, target.key(), target.rate(), display.width(),
-                    display.height(), display.scale(), target.singleDisplay());
+                    display.height(), display.scale(), target.singleDisplay(), target.gameId());
                 runOnUiThread(() -> sessionEnded(transport, result));
             } catch (Exception problem) {
                 runOnUiThread(() -> sessionEnded(transport, problem.getMessage()));
@@ -1281,27 +1619,76 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     // Native code calls these on its reader thread. UI updates also confirm the same session is active.
-    private void streamOpened(int width, int height, int appliedScale) {
+    private void streamOpened(int width, int height, int appliedScale, boolean timed) {
         Transport session = workerSession.get();
         runOnUiThread(() -> {
             if (active != session) return;
+            timedPlayback = timed;
+            activeGameRate = 0;
+            gameRatePending = false;
             remoteWidth = width; remoteHeight = height;
-            if (appliedScale != 0) {
-                remoteDisplayInfo.setText(width + "×" + height + " · " + appliedScale + "%");
-                remoteDisplayInfo.setVisibility(View.VISIBLE);
-            }
+            remoteScale = appliedScale;
             hint.setText(session.connectionPath() + " · 화면 연결됨");
             fitVideo(); sender.start();
         });
     }
+    private void remoteAudioChanged(boolean available) {
+        Transport session = workerSession.get();
+        runOnUiThread(() -> {
+            if (session == null || active != session) return;
+            remoteAudioAvailable = available;
+            if (available) sendAudioPreference();
+        });
+    }
+
+    private void gameVideoRateChanged(int rate) {
+        Transport session = workerSession.get();
+        runOnUiThread(() -> {
+            if (session == null || active != session || request == null || request.gameId() == null) return;
+            activeGameRate = rate;
+            gameRatePending = false;
+            getPreferences(MODE_PRIVATE).edit().putInt("gameVideoRate", rate).apply();
+        });
+    }
+
+    private void sendAudioPreference() {
+        if (remoteAudioAvailable && sender != null)
+            sender.send(new byte[]{AUDIO_CONTROL, 1, 0, 0, 0, (byte)(remoteAudioEnabled ? 1 : 0)});
+    }
+
+    private void gamepadChanged(boolean available) {
+        Transport session = workerSession.get();
+        runOnUiThread(() -> {
+            if (session == null || active != session || request == null || request.gameId() == null) return;
+            root.removeCallbacks(repeatGamepad);
+            if (gamepad != null) gamepad.reset();
+            final Session owner = sender;
+            gamepad = available && owner != null ? new GamepadInput(owner::send) : null;
+            if (gamepad != null) root.postDelayed(repeatGamepad, 250);
+            hint.setText(available ? "게임패드를 사용할 수 있습니다." : "이 게임 호스트에서 패드 입력을 사용할 수 없습니다.");
+        });
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (gamepad != null && foreground && hasWindowFocus() && remoteMenu == null && gamepad.key(event)) return true;
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (gamepad != null && foreground && hasWindowFocus() && remoteMenu == null && gamepad.motion(event)) return true;
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     private void firstFrame() {
         Transport session = workerSession.get();
         runOnUiThread(() -> {
             if (active != session) return;
             streaming = true;
-            resumable = true;
+            boolean game = request != null && request.gameId() != null;
+            cursor.setVisibility(!game && virtualMouse ? View.VISIBLE : View.GONE);
+            resumable = !game;
             getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession",
-                request != null && request.displayScale() == 0 && session.connectionPath().equals("LAN")).apply();
+                resumable && request != null && request.displayScale() == 0 && session.connectionPath().equals("LAN")).apply();
             root.postDelayed(() -> { if (active == session && streaming) retries = 0; }, 10000);
             ((View)form.getParent()).setVisibility(View.GONE);
         });
@@ -1335,44 +1722,118 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (size.width != w || size.height != h) {
             size.width = w; size.height = h;
             video.setLayoutParams(size);
+            cursor.setLayoutParams(new FrameLayout.LayoutParams(w, h, Gravity.CENTER));
         }
     }
+
     private boolean touch(MotionEvent motion) {
-        if (!streaming || sender == null) return false;
-        int action = motion.getActionMasked();
-        if (action == MotionEvent.ACTION_CANCEL) {
-            sender.send(inputPacket(4, 0, 0, 0, 0)); pointer = -1; pointerDown = false; return true;
+        if (request == null) return false;
+        if (request.gameId() != null) {
+            if (motion.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN && motion.getPointerCount() == 4)
+                showRemoteMenu();
+            return true;
         }
+        int action = motion.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) pointer = motion.getPointerId(0);
         int finger = motion.findPointerIndex(pointer);
-        if (finger < 0) return true;
-        x = Math.max(0, Math.min(65535, Math.round(motion.getX(finger) * 65535 / Math.max(1, video.getWidth() - 1))));
-        y = Math.max(0, Math.min(65535, Math.round(motion.getY(finger) * 65535 / Math.max(1, video.getHeight() - 1))));
-        if (action == MotionEvent.ACTION_DOWN) {
-            pointerDown = true;
-            sender.send(inputPacket(0, x, y, remoteWidth, remoteHeight));
-        }
-        if (action == MotionEvent.ACTION_MOVE && pointerDown) {
-            long now = SystemClock.uptimeMillis();
-            if (now - lastMove >= 12) {
-                sender.send(inputPacket(1, x, y, remoteWidth, remoteHeight));
-                lastMove = now;
+        if (finger >= 0) {
+            touchX = motion.getX(finger) - video.getLeft();
+            touchY = motion.getY(finger) - video.getTop();
+            if (motion.getPointerCount() == 2) {
+                secondX = motion.getX(1 - finger) - video.getLeft();
+                secondY = motion.getY(1 - finger) - video.getTop();
             }
         }
-        if (action == MotionEvent.ACTION_UP || (action == MotionEvent.ACTION_POINTER_UP && motion.getActionIndex() == finger)) {
-            sender.send(inputPacket(2, x, y, remoteWidth, remoteHeight)); pointer = -1; pointerDown = false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            root.removeCallbacks(hold);
+            if (streaming) root.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
+        } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_UP ||
+                   action == MotionEvent.ACTION_POINTER_DOWN) {
+            root.removeCallbacks(hold);
         }
+        applyTouch(action, motion.getPointerCount(), motion.getEventTime());
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pointer = -1;
         return true;
     }
 
-    private byte[] inputPacket(int action, int x, int y, int width, int height) {
+    private void applyTouch(int action, int fingers, long time) {
+        if (touchInput == 0) return;
+        long result = updateTouchInput(touchInput, action, fingers, touchX, touchY, secondX, secondY,
+            video.getWidth(), video.getHeight(),
+            touchSlop, virtualMouse, time);
+        int packed = (int)(result >> 32);
+        int command = (byte)packed;
+        int x = (int)(result >>> 16) & 65535;
+        int y = (int)result & 65535;
+        if (virtualMouse) cursor.moveTo(x, y);
+        if (command == INPUT_MENU) {
+            if (streaming && sender != null) sender.send(inputPacket(INPUT_RELEASE, 0, 0, 0, 0, 0));
+            showRemoteMenu();
+        } else if (command >= 0 && streaming && sender != null)
+            sender.send(inputPacket(command, x, y, remoteWidth, remoteHeight,
+                command == INPUT_WHEEL ? packed >> 8 : 0));
+    }
+
+    private void cancelTouch() {
+        root.removeCallbacks(hold);
+        pointer = -1;
+        applyTouch(MotionEvent.ACTION_CANCEL, 0, SystemClock.uptimeMillis());
+    }
+
+    private void centerCursor() {
+        centerTouchInput(touchInput);
+        cursor.moveTo(32768, 32768);
+    }
+
+    private final class RemoteCursor extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arrow = new Path();
+        private int x = 32768, y = 32768;
+
+        RemoteCursor() {
+            super(ViewerActivity.this);
+            arrow.moveTo(1, 1);
+            arrow.lineTo(1, 21);
+            arrow.lineTo(6, 16);
+            arrow.lineTo(10, 24);
+            arrow.lineTo(14, 22);
+            arrow.lineTo(10, 14);
+            arrow.lineTo(17, 14);
+            arrow.close();
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        void moveTo(int newX, int newY) {
+            if (x == newX && y == newY) return;
+            x = newX; y = newY;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            canvas.save();
+            canvas.translate(x * (getWidth() - 1) / 65535f, y * (getHeight() - 1) / 65535f);
+            float scale = dp(20) / 24f;
+            canvas.scale(scale, scale);
+            paint.setColor(Color.BLACK);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2);
+            canvas.drawPath(arrow, paint);
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawPath(arrow, paint);
+            canvas.restore();
+        }
+    }
+
+    private byte[] inputPacket(int action, int x, int y, int width, int height, int wheelDelta) {
         var display = activeMobileDisplay;
         return makeInputPacket(action, x, y, width, height,
-            display == null ? 1920 : display.width(), display == null ? 1080 : display.height());
+            display == null ? 1920 : display.width(), display == null ? 1080 : display.height(), wheelDelta);
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
+        touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         var target = request;
         if (target == null || target.displayScale() == 0) return;
         root.postDelayed(() -> {
@@ -1385,19 +1846,28 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         }, 220);
     }
     private void stopTransport() {
+        cancelTouch();
+        root.removeCallbacks(repeatGamepad);
+        if (gamepad != null) {
+            gamepad.reset();
+            gamepad = null;
+        }
         streaming = false;
-        pointerDown = false;
-        pointer = -1;
+        remoteAudioAvailable = false;
+        cursor.setVisibility(View.GONE);
         active = null;
         if (sender != null) { sender.close(); sender = null; }
     }
     private void finishSession(String message) {
         request = null;
+        setVolumeControlStream(AudioManager.USE_DEFAULT_STREAM_TYPE);
+        if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(viewerBack);
+        if (remoteMenu != null) remoteMenu.dismiss();
+        applyFullScreen();
         retryAfter = 0;
         getPreferences(MODE_PRIVATE).edit().remove("resumeSession").apply();
         stopTransport();
         videoArea.setVisibility(View.INVISIBLE);
-        toolbar.setVisibility(View.GONE);
         ((View)form.getParent()).setVisibility(View.VISIBLE);
         hint.setText(message == null || message.isEmpty() ? "연결을 닫았습니다." : message);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1435,6 +1905,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        applyFullScreen();
         DeviceService.showIn(this);
         startOnSurface();
         if (Build.VERSION.SDK_INT >= 33 && !askingNotificationPermission &&
@@ -1452,6 +1923,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
     @Override protected void onPause() {
         foreground = false;
+        if (gameBrowser != null) gameBrowser.dialog.dismiss();
         final Session controller = mediaSession;
         if (controller != null) root.postDelayed(() -> {
             if (!foreground && mediaSession == controller) closeMediaRemote("리모컨 연결을 닫았습니다.");
@@ -1472,11 +1944,17 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy() {
+        getSystemService(InputManager.class).unregisterInputDeviceListener(controllerDevices);
         if (fileTransfer != null) fileTransfer.cancel();
         destroying = true;
         closeMediaRemote("");
+        if (request != null && Build.VERSION.SDK_INT >= 33)
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(viewerBack);
+        if (remoteMenu != null) remoteMenu.dismiss();
         request = null;
         stopTransport();
+        destroyTouchInput(touchInput);
+        touchInput = 0;
         super.onDestroy();
     }
 }

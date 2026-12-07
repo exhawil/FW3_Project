@@ -59,19 +59,6 @@ struct FrameSignal {
 
 } // namespace
 
-FrameBounds fit_picture(DisplaySize source, DisplaySize target) {
-    if (!source.width || !source.height || !target.width || !target.height)
-        throw std::invalid_argument("Cannot fit an empty remote display");
-    const auto byWidth = static_cast<std::uint64_t>(target.width) * source.height;
-    const auto byHeight = static_cast<std::uint64_t>(target.height) * source.width;
-    if (byWidth <= byHeight) {
-        const auto height = (std::max)(1u, static_cast<std::uint32_t>(byWidth / source.width));
-        return {0, (target.height - height) / 2, target.width, height};
-    }
-    const auto width = (std::max)(1u, static_cast<std::uint32_t>(byHeight / source.height));
-    return {(target.width - width) / 2, 0, width, target.height};
-}
-
 DisplaySize active_display_size(HMONITOR monitor) {
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
@@ -85,6 +72,7 @@ DisplaySize active_display_size(HMONITOR monitor) {
 struct DesktopCapture::State {
     Apartment apartment;
     ComPtr<ID3D11Device> device;
+    IDirect3DDevice captureDevice{nullptr};
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession capture{nullptr};
@@ -92,6 +80,7 @@ struct DesktopCapture::State {
     Direct3D11CaptureFramePool::FrameArrived_revoker arrived;
     std::shared_ptr<FrameSignal> signal = std::make_shared<FrameSignal>();
     DisplaySize size;
+    bool followsWindow{};
     winrt::Windows::Foundation::TimeSpan interval{}, nextFrame{};
 
     ~State() {
@@ -121,24 +110,42 @@ void create_video_device(ID3D11Device** device) {
     throw std::runtime_error("No NVIDIA GPU is available for remote video");
 }
 
-DesktopCapture::DesktopCapture(HMONITOR monitor, unsigned maxFramesPerSecond) try : state_(std::make_unique<State>()) {
+DesktopCapture::DesktopCapture(HMONITOR monitor, unsigned maxFramesPerSecond, ID3D11Device* device)
+    : DesktopCapture(monitor, nullptr, maxFramesPerSecond, device) {}
+
+DesktopCapture::DesktopCapture(HWND window, unsigned maxFramesPerSecond, ID3D11Device* device)
+    : DesktopCapture(nullptr, window, maxFramesPerSecond, device) {}
+
+DesktopCapture::DesktopCapture(HMONITOR monitor, HWND window, unsigned maxFramesPerSecond, ID3D11Device* device)
+try : state_(std::make_unique<State>()) {
     auto& state = *state_;
+    state.followsWindow = window != nullptr;
     if (maxFramesPerSecond)
         state.interval = std::chrono::duration_cast<decltype(state.interval)>(std::chrono::seconds(1)) / maxFramesPerSecond;
-    state.size = active_display_size(monitor);
-    create_video_device(state.device.GetAddressOf());
+    if (!window) state.size = active_display_size(monitor);
+    if (device) state.device = device;
+    else create_video_device(state.device.GetAddressOf());
     if (!GraphicsCaptureSession::IsSupported()) throw std::runtime_error("Windows screen capture is unavailable");
     const auto interop = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-    winrt::check_hresult(interop->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
-                                                   winrt::put_abi(state.item)));
+    if (window) {
+        winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<GraphicsCaptureItem>(),
+                                                      winrt::put_abi(state.item)));
+    } else {
+        winrt::check_hresult(interop->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
+                                                       winrt::put_abi(state.item)));
+    }
     const auto size = state.item.Size();
-    if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height))
+    if (window) {
+        if (size.Width < 1 || size.Height < 1) throw std::runtime_error("The registered game window has no visible image");
+        state.size = {static_cast<std::uint32_t>(size.Width), static_cast<std::uint32_t>(size.Height)};
+    } else if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height))
         throw std::runtime_error("Windows capture size does not match the active display");
     ComPtr<IDXGIDevice> dxgi;
     check(state.device.As(&dxgi), "Cannot obtain the capture GPU interface");
     winrt::com_ptr<::IInspectable> directX;
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), directX.put()));
-    state.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(directX.as<IDirect3DDevice>(),
+    state.captureDevice = directX.as<IDirect3DDevice>();
+    state.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(state.captureDevice,
                      DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
     state.capture = state.pool.CreateCaptureSession(state.item);
     state.closed = state.item.Closed(winrt::auto_revoke, [signal = state.signal](auto&&, auto&&) {
@@ -164,6 +171,7 @@ DesktopCapture::~DesktopCapture() = default;
 
 ID3D11Device& DesktopCapture::device() const { return *state_->device.Get(); }
 DisplaySize DesktopCapture::size() const { return state_->size; }
+bool DesktopCapture::closed() const noexcept { return state_->signal->closed.load(); }
 
 bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const std::function<void(ID3D11Texture2D&)>& consume) try {
     auto& state = *state_;
@@ -184,8 +192,16 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const std::function<voi
         state.nextFrame += state.interval;
     }
     const auto size = frame.ContentSize();
-    if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height))
+    if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height)) {
+        if (state.followsWindow) {
+            if (size.Width < 1 || size.Height < 1) return false;
+            frame.Close();
+            state.pool.Recreate(state.captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+            state.size = {static_cast<std::uint32_t>(size.Width), static_cast<std::uint32_t>(size.Height)};
+            return false;
+        }
         throw std::runtime_error("The controlled display resolution changed");
+    }
     winrt::com_ptr<ID3D11Texture2D> texture;
     winrt::check_hresult(frame.Surface().as<IDirect3DDxgiInterfaceAccess>()->GetInterface(
         __uuidof(ID3D11Texture2D), texture.put_void()));

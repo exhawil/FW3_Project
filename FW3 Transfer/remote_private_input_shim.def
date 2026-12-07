@@ -1,0 +1,4 @@
+LIBRARY FW3GameInput
+EXPORTS
+    XInputGetState=PrivateGetState @2
+    XInputSetState=PrivateSetState @3

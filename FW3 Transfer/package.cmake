@@ -11,6 +11,31 @@ file(SIZE "${SERVICE}" serviceBytes)
 set(androidToolsScript "${SOURCE}/Install-AndroidTools.ps1")
 file(SIZE "${androidToolsScript}" androidToolsScriptBytes)
 math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${serviceBytes} + ${androidToolsScriptBytes}")
+set(consentPayload "${CONSENT}")
+set(privateGameInput "${PRIVATE_GAME_INPUT}")
+set(consentCertificate "")
+if(CONSENT_SIGNER)
+    set(signedFiles "${BUILD}/signed-consent")
+    file(MAKE_DIRECTORY "${signedFiles}")
+    set(consentPayload "${signedFiles}/FW3TransferConsent.exe")
+    set(consentCertificate "${signedFiles}/FW3Transfer-UIAccess.cer")
+    file(COPY_FILE "${CONSENT}" "${consentPayload}")
+    execute_process(
+        COMMAND "${SIGNING_POWERSHELL}" -NoProfile -NonInteractive -File "${SOURCE}/Sign-ConsentWorker.ps1"
+            "${consentPayload}" "${CONSENT_SIGNER}" "${consentCertificate}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    file(SIZE "${consentCertificate}" consentCertificateBytes)
+    math(EXPR installedBytes "${installedBytes} + ${consentCertificateBytes}")
+    set(privateGameInput "${signedFiles}/FW3GameInput.dll")
+    file(COPY_FILE "${PRIVATE_GAME_INPUT}" "${privateGameInput}")
+    execute_process(
+        COMMAND "${SIGNING_POWERSHELL}" -NoProfile -NonInteractive -File "${SOURCE}/Sign-ConsentWorker.ps1"
+            "${privateGameInput}" "${CONSENT_SIGNER}" "${consentCertificate}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+file(SIZE "${consentPayload}" consentBytes)
+file(SIZE "${privateGameInput}" privateGameInputBytes)
+math(EXPR installedBytes "${installedBytes} + ${consentBytes} + ${privateGameInputBytes}")
 if(REMOTE)
     if(NOT IS_DIRECTORY "${VDD}")
         message(FATAL_ERROR "Set FW3_VDD_DIR to the signed x64 Virtual Display Driver 26.12.3 package.")
@@ -40,6 +65,9 @@ if(REMOTE)
         string(REPLACE "x" ";" dimensions "${size}")
         list(GET dimensions 0 width)
         list(GET dimensions 1 height)
+        set(ws "[ \t\r\n]*")
+        set(existingMode "<resolution>${ws}<width>${ws}${width}${ws}</width>${ws}<height>${ws}${height}${ws}</height>${ws}<refresh_rate>${ws}60${ws}</refresh_rate>${ws}</resolution>")
+        string(REGEX REPLACE "[ \t]*${existingMode}\r?\n?" "" vddXml "${vddXml}")
         string(APPEND phoneModes "        <resolution><width>${width}</width><height>${height}</height><refresh_rate>60</refresh_rate></resolution>\n")
     endforeach()
     string(REPLACE "</resolutions>" "${phoneModes}    </resolutions>" vddXml "${vddXml}")
@@ -47,14 +75,25 @@ if(REMOTE)
     file(SIZE "${vddSettings}" bytes)
     math(EXPR installedBytes "${installedBytes} + ${bytes}")
 endif()
+if(GAMEPAD_DIR)
+    execute_process(
+        COMMAND "${SIGNING_POWERSHELL}" -NoProfile -NonInteractive -File "${SOURCE}/Verify-GamepadDriver.ps1" "${GAMEPAD_DIR}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    foreach(file IN ITEMS DuoController.dll DuoController.inf DuoController.cat LICENSE.txt)
+        file(SIZE "${GAMEPAD_DIR}/${file}" bytes)
+        math(EXPR installedBytes "${installedBytes} + ${bytes}")
+    endforeach()
+endif()
 if(installedBytes GREATER 10000000)
     message(FATAL_ERROR "Installed files exceed 10,000,000 bytes: ${installedBytes}")
 endif()
 set(package "${BUILD}/FW3Transfer-Setup.msi")
 execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
-        -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}"
+        -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}" -d "Consent=${consentPayload}"
+        -d "ConsentCertificate=${consentCertificate}" -d "PrivateGameInput=${privateGameInput}"
         -d "Remote=${REMOTE}" -d "VddDir=${VDD}" -d "VddSettings=${vddSettings}"
+        -d "GamepadDir=${GAMEPAD_DIR}"
         -d "AndroidToolsScript=${androidToolsScript}"
         -d "IconFile=${SOURCE}/FW3Transfer.ico" -o "${package}"
     COMMAND_ERROR_IS_FATAL ANY)
@@ -62,5 +101,9 @@ file(SIZE "${package}" packageBytes)
 if(packageBytes GREATER 10000000)
     message(FATAL_ERROR "Installer exceeds 10,000,000 bytes: ${packageBytes}")
 endif()
-file(RENAME "${package}" "${SOURCE}/../FW3Transfer-Setup.msi")
+if(NOT PACKAGE_OUTPUT_DIR)
+    set(PACKAGE_OUTPUT_DIR "${SOURCE}/..")
+endif()
+file(MAKE_DIRECTORY "${PACKAGE_OUTPUT_DIR}")
+file(RENAME "${package}" "${PACKAGE_OUTPUT_DIR}/FW3Transfer-Setup.msi")
 message(STATUS "FW3 Transfer installed files: ${installedBytes} bytes, installer: ${packageBytes} bytes")

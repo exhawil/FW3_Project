@@ -1,4 +1,5 @@
 #include "remote_display.hpp"
+#include "remote_driver.hpp"
 #include "transfer.hpp"
 
 #include <cfgmgr32.h>
@@ -18,7 +19,7 @@
 namespace fw3::transfer::remote {
 namespace {
 
-bool is_virtual_adapter(const LUID& luid) {
+bool is_virtual_adapter(const LUID& luid, std::wstring_view instanceFilter = {}) {
     DISPLAYCONFIG_ADAPTER_NAME adapter{};
     adapter.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
     adapter.header.size = sizeof(adapter);
@@ -30,6 +31,8 @@ bool is_virtual_adapter(const LUID& luid) {
     if (CM_Get_Device_Interface_PropertyW(adapter.adapterDevicePath, &DEVPKEY_Device_InstanceId, &type,
             reinterpret_cast<PBYTE>(instance.data()), &size, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING)
         return false;
+    if (!instanceFilter.empty() && CompareStringOrdinal(instance.data(), -1, instanceFilter.data(),
+            static_cast<int>(instanceFilter.size()), TRUE) != CSTR_EQUAL) return false;
     DEVINST device{};
     if (CM_Locate_DevNodeW(&device, instance.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return false;
     std::array<wchar_t, 1024> ids{};
@@ -195,7 +198,7 @@ LONG apply_topology(Topology& topology, UINT32 operation) {
                             operation | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE);
 }
 
-void set_primary(Topology& topology, POINTL position) {
+void set_primary(Topology& topology, POINTL position, bool save = false) {
     for (auto& entry : topology.modes) {
         if (entry.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
         entry.sourceMode.position.x -= position.x;
@@ -204,9 +207,29 @@ void set_primary(Topology& topology, POINTL position) {
     const auto validation = apply_topology(topology, SDC_VALIDATE);
     if (validation != ERROR_SUCCESS)
         throw std::runtime_error("Windows rejected the temporary primary display (" + std::to_string(validation) + ")");
-    const auto result = apply_topology(topology, SDC_APPLY);
+    const auto result = apply_topology(topology, save ? SDC_APPLY | SDC_SAVE_TO_DATABASE : SDC_APPLY);
     if (result != ERROR_SUCCESS)
         throw std::runtime_error("Cannot set the temporary primary display (" + std::to_string(result) + ")");
+}
+
+// The caller owns the display lease. Save the physical layout so the inactive
+// virtual target remains available for the next session without extending the desktop.
+std::optional<bool> park_owned_display(Topology& topology, std::wstring_view instance) {
+    if (instance.empty()) return {};
+    const auto owned = [&](const auto& path) { return is_virtual_adapter(path.targetInfo.adapterId, instance); };
+    if (std::ranges::none_of(topology.paths, owned)) return {};
+    const auto physical = [&](const auto& path) {
+        return source_mode(topology, path) && !is_virtual_adapter(path.targetInfo.adapterId);
+    };
+    auto primary = std::ranges::find_if(topology.paths, [&](const auto& path) {
+        return at_origin(source_mode(topology, path)) && physical(path);
+    });
+    if (primary == topology.paths.end()) primary = std::ranges::find_if(topology.paths, physical);
+    if (primary == topology.paths.end()) return false;
+    const auto position = source_mode(topology, *primary)->position;
+    std::erase_if(topology.paths, owned);
+    set_primary(topology, position, true);
+    return true;
 }
 
 void detach_virtual_display(const DisplayRestore& restore) {
@@ -426,7 +449,7 @@ struct VirtualDisplayMode::State {
 };
 
 VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::filesystem::path& recoveryFolder,
-                                       unsigned requestedScale, bool singleDisplay)
+                                       unsigned requestedScale, bool singleDisplay, bool makePrimary)
     : state_(std::make_unique<State>()) {
     if (!receiverSize.width || !receiverSize.height || receiverSize.width > 3840 ||
         receiverSize.height > (requestedScale ? 3840u : 2160u) ||
@@ -436,7 +459,8 @@ VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::file
     if (!state.lease.acquired) throw std::runtime_error("Another session owns the virtual display");
     state.journal = display_journal(recoveryFolder);
     recover_display_journal(state.journal);
-    const auto before = query_topology();
+    auto before = query_topology();
+    if (park_owned_display(before, managed_driver_instance()).value_or(false)) before = query_topology();
     const auto active = find_virtual(before);
     const auto available = active ? Topology{} : query_topology(QDC_ALL_PATHS);
     const auto candidate = active ? active : find_virtual(available, false);
@@ -484,7 +508,7 @@ VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::file
     const auto mode = virtualPath ? source_mode(current, *virtualPath) : nullptr;
     if (!mode || !isolated(current, *virtualPath))
         throw std::runtime_error("The virtual display is no longer independent");
-    if (!at_origin(mode)) {
+    if ((makePrimary || singleDisplay) && !at_origin(mode)) {
         const auto shift = mode->position;
         set_primary(current, shift);
         const auto after = query_topology();
@@ -543,6 +567,17 @@ bool restore_remote_display(const std::filesystem::path& recoveryFolder) noexcep
         return !std::filesystem::exists(journal);
     } catch (...) {}
     return false;
+}
+
+bool park_remote_display() noexcept {
+    try {
+        const auto instance = managed_driver_instance();
+        if (instance.empty()) return true;
+        DisplayLease lease;
+        if (!lease.acquired) return false;
+        auto topology = query_topology();
+        return park_owned_display(topology, instance).value_or(true);
+    } catch (...) { return false; }
 }
 
 std::vector<ActiveDisplay> active_display_layout() {

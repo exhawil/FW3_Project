@@ -14,6 +14,11 @@ namespace fw3::transfer::remote {
 enum class MouseButton : unsigned char { left, right, middle, back, forward };
 inline constexpr ULONG_PTR forwardedInput = 0x46573352;
 
+[[nodiscard]] constexpr bool is_consent_input(Message message) noexcept {
+    return message == Message::pointer || message == Message::button || message == Message::key ||
+           message == Message::wheel || message == Message::release;
+}
+
 [[nodiscard]] std::array<char, 4> pointer_event(std::uint16_t x, std::uint16_t y);
 [[nodiscard]] std::array<char, 2> button_event(MouseButton button, bool down);
 [[nodiscard]] std::array<char, 3> wheel_event(std::int16_t delta, bool horizontal);
@@ -26,7 +31,7 @@ inline constexpr ULONG_PTR forwardedInput = 0x46573352;
 
 class InputTarget {
 public:
-    InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture);
+    InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture, bool secureDesktop = false);
     ~InputTarget();
     InputTarget(const InputTarget&) = delete;
     InputTarget& operator=(const InputTarget&) = delete;
@@ -40,6 +45,7 @@ private:
     RECT area_{};
     Mode mode_{};
     FrameBounds picture_{};
+    bool secureDesktop_{};
     bool pointerInside_{};
     POINT pointerPosition_{};
     std::bitset<512> keys_;

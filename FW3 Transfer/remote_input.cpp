@@ -192,8 +192,8 @@ HCURSOR cursor_handle(CursorShape shape) {
     return index < cursors.size() ? cursors[index] : nullptr;
 }
 
-InputTarget::InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture)
-    : monitor_(monitor), mode_(mode), picture_(picture) {
+InputTarget::InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture, bool secureDesktop)
+    : monitor_(monitor), mode_(mode), picture_(picture), secureDesktop_(secureDesktop) {
     MONITORINFO info{sizeof(info), {}, {}, 0};
     if (!GetMonitorInfoW(monitor, &info)) throw std::runtime_error("Cannot find the controlled display");
     area_ = info.rcMonitor;
@@ -202,8 +202,7 @@ InputTarget::InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture)
 InputTarget::~InputTarget() { release(); }
 
 void InputTarget::move(std::uint16_t x, std::uint16_t y) {
-    const auto width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (!width || !height || x >= mode_.width || y >= mode_.height)
+    if (x >= mode_.width || y >= mode_.height)
         throw std::runtime_error("Remote pointer is outside the negotiated screen");
     pointerInside_ = x >= picture_.x && y >= picture_.y &&
                      x < picture_.x + picture_.width && y < picture_.y + picture_.height;
@@ -214,6 +213,17 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
                                                         (area_.right - area_.left) / picture_.width);
     const auto screenY = area_.top + static_cast<LONG>(static_cast<std::uint64_t>(mappedY) *
                                                        (area_.bottom - area_.top) / picture_.height);
+    if (secureDesktop_) {
+        // The secure desktop can use a different virtual-screen layout from the user desktop.
+        pointerPosition_ = {screenX, screenY};
+        if (!SetCursorPos(screenX, screenY)) {
+            pointerInside_ = false;
+            rejected();
+        }
+        return;
+    }
+    const auto width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (!width || !height) throw std::runtime_error("Cannot read the virtual desktop dimensions");
     INPUT input{};
     input.type = INPUT_MOUSE;
     pointerPosition_ = {normalize(screenX, GetSystemMetrics(SM_XVIRTUALSCREEN), width),
@@ -226,7 +236,9 @@ void InputTarget::button(unsigned id, bool down) {
     if (down && !pointerInside_) return;
     if (buttons_[id] == down) return;
     auto input = mouse_button(id, down);
-    position_mouse(input, pointerPosition_);
+    if (secureDesktop_) {
+        if (!SetCursorPos(pointerPosition_.x, pointerPosition_.y)) { rejected(); return; }
+    } else position_mouse(input, pointerPosition_);
     if (inject({&input, 1}, true)) buttons_.set(id, down);
 }
 

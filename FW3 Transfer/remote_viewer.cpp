@@ -1,10 +1,13 @@
 #include "remote_viewer.hpp"
+#include "remote_games.hpp"
 #include "remote_clipboard.hpp"
 
 #include "remote_audio.hpp"
 #include "remote_capture.hpp"
 #include "remote_decoder.hpp"
+#include "remote_gamepad.hpp"
 #include "remote_input.hpp"
+#include "remote_playout.hpp"
 #include "remote_presenter.hpp"
 #include "remote_tls.hpp"
 #include "transfer.hpp"
@@ -13,6 +16,7 @@
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <imm.h>
+#include <Xinput.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -55,12 +59,13 @@ constexpr DWORD windowedStyle = WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX;
 constexpr DWORD fullscreenStyle = WS_POPUP | WS_MINIMIZEBOX;
 enum Command { showViews = 100, showCurrent, showExtended, toggleFullscreen, disconnect, toggleRemoteShortcuts,
                toggleFps, useHevc, useH264, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
-               minimizeViewer };
+               minimizeViewer, bufferLowest, bufferHighest = bufferLowest + 4 };
 
 struct ViewerPreferences {
     View view{View::current};
     Codec codec{Codec::hevc};
     bool shortcuts{}, fps{}, audio{true}, fullscreen{true};
+    unsigned bufferMs{50};
 
     static ViewerPreferences load(const std::filesystem::path& file) {
         std::ifstream input(file);
@@ -72,6 +77,8 @@ struct ViewerPreferences {
             return {};
         saved.view = view == "extended" ? View::extended : View::current;
         saved.codec = codec == "h264" ? Codec::h264 : Codec::hevc;
+        unsigned delay{};
+        if ((input >> delay) && delay <= 100 && delay % 25 == 0) saved.bufferMs = delay;
         return saved;
     }
 };
@@ -106,6 +113,7 @@ struct Viewer::State {
     std::wstring name, address;
     bool androidHost{};
     std::string id;
+    std::string game;
     std::filesystem::path identity;
     std::filesystem::path preferencesPath;
     ViewerPreferences preferences;
@@ -131,6 +139,9 @@ struct Viewer::State {
     std::atomic<AudioState> playbackState{AudioState::starting};
     std::atomic<AudioState> hostAudioState{AudioState::starting};
     std::atomic<bool> codecSwitchAvailable{};
+    std::atomic<bool> gamepadAvailable{};
+    std::atomic<bool> timedPlaybackAvailable{};
+    std::atomic<unsigned> bufferMs{50};
     POINT toolbarPosition{positionScale, 0};
     struct ToolbarDrag { POINT offset, origin; };
     std::optional<ToolbarDrag> toolbarDrag;
@@ -234,6 +245,7 @@ struct Viewer::State {
         playbackState.store(AudioState::starting);
         hostAudioState.store(AudioState::starting);
         codecSwitchAvailable.store(false);
+        gamepadAvailable.store(false);
         requestedCodec.reset();
         rateResolution = {};
         lowerRatesAvailable = false;
@@ -254,7 +266,8 @@ struct Viewer::State {
         try {
             write_durable_setting(preferencesPath, std::string("1 ") + view + ' ' + codec + ' ' +
                 std::to_string(preferences.shortcuts) + ' ' + std::to_string(preferences.fps) + ' ' +
-                std::to_string(preferences.audio) + ' ' + std::to_string(preferences.fullscreen) + '\n');
+                std::to_string(preferences.audio) + ' ' + std::to_string(preferences.fullscreen) + ' ' +
+                std::to_string(preferences.bufferMs) + '\n');
         } catch (...) {
             MessageBoxW(window, L"원격 화면 설정을 저장하지 못했습니다.", L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
         }
@@ -273,7 +286,7 @@ struct Viewer::State {
     void update_toolbar() {
         if (!toolbar) return;
         (void)appearance.update_resources(GetDpiForWindow(window), theme);
-        const auto caption = mode.view == View::current ? L"현재 화면" : L"확장 화면";
+        const auto caption = mode.view == View::game ? L"게임" : mode.view == View::current ? L"현재 화면" : L"확장 화면";
         const auto fullLabel = fullscreen ? L"창으로 보기" : L"전체 화면";
         SetWindowTextW(viewButton, caption);
         SetWindowTextW(fullscreenButton, fullLabel);
@@ -516,15 +529,40 @@ struct Viewer::State {
         reveal_toolbar(true);
     }
 
+    void append_buffer_menu(HMENU menu) const {
+        const auto buffers = CreatePopupMenu();
+        if (!buffers) return;
+        for (unsigned i = 0; i <= bufferHighest - bufferLowest; ++i) {
+            const auto label = std::to_wstring(i * 25) + L" ms";
+            AppendMenuW(buffers, MF_STRING, bufferLowest + i, label.c_str());
+        }
+        CheckMenuRadioItem(buffers, bufferLowest, bufferHighest, bufferLowest + bufferMs.load() / 25, MF_BYCOMMAND);
+        if (!AppendMenuW(menu, MF_POPUP | (timedPlaybackAvailable.load() ? 0 : MF_GRAYED),
+                         reinterpret_cast<UINT_PTR>(buffers), L"화면 버퍼")) DestroyMenu(buffers);
+    }
+
     void show_view_menu() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         toolbarMenuOpen = true;
         reveal_toolbar(true);
+        if (mode.view == View::game) {
+            append_buffer_menu(menu);
+            AppendMenuW(menu, MF_STRING | (fpsWindow ? MF_CHECKED : 0), toggleFps, L"프레임률 표시");
+            RECT anchor{};
+            GetWindowRect(viewButton, &anchor);
+            const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD, anchor.left, anchor.bottom, window);
+            DestroyMenu(menu);
+            toolbarMenuOpen = false;
+            reveal_toolbar();
+            if (choice) SendMessageW(toolbar, WM_COMMAND, choice, 0);
+            return;
+        }
         AppendMenuW(menu, MF_STRING, showCurrent, L"현재 화면");
         if (!androidHost) AppendMenuW(menu, MF_STRING, showExtended, L"확장 화면");
         CheckMenuRadioItem(menu, showCurrent, showExtended,
                            mode.view == View::current ? showCurrent : showExtended, MF_BYCOMMAND);
+        append_buffer_menu(menu);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         if (!androidHost) AppendMenuW(menu, MF_STRING, useHevc, L"HEVC 4:4:4");
         AppendMenuW(menu, MF_STRING, useH264, L"H.264 4:2:0");
@@ -570,6 +608,12 @@ struct Viewer::State {
     }
 
     void apply_view_command(UINT choice) {
+        if (choice >= bufferLowest && choice <= bufferHighest) {
+            preferences.bufferMs = (choice - bufferLowest) * 25;
+            bufferMs.store(preferences.bufferMs);
+            save_preferences();
+            return;
+        }
         if (choice >= rateLowest && choice <= rateHighest) {
             if (!rateResolution.width || pendingRate || !videoReady.load()) return;
             const auto selected = videoRates[choice - rateLowest];
@@ -790,7 +834,8 @@ struct Viewer::State {
                 state->apply_view_command(LOWORD(w));
                 return 0;
             }
-            if (LOWORD(w) >= rateLowest && LOWORD(w) <= rateHighest) {
+            if ((LOWORD(w) >= rateLowest && LOWORD(w) <= rateHighest) ||
+                (LOWORD(w) >= bufferLowest && LOWORD(w) <= bufferHighest)) {
                 state->apply_view_command(LOWORD(w));
                 return 0;
             }
@@ -831,10 +876,64 @@ struct Viewer::State {
         std::atomic<bool> sendInterrupted{};
     };
 
+    void write_gamepad(Channel& channel, HWND target, std::stop_token stop) {
+        using Clock = std::chrono::steady_clock;
+        DWORD index = XUSER_MAX_COUNT;
+        std::optional<GamepadReport> previous;
+        auto refresh = Clock::now(), keepAlive = refresh, nextDiscovery = refresh;
+        while (!stop.stop_requested()) {
+            const bool enabled = gamepadAvailable.load();
+            const auto now = Clock::now();
+            if (enabled) {
+                XINPUT_STATE pad{};
+                GamepadReport report{};
+                bool connected{};
+                if (GetForegroundWindow() == target) {
+                    if (index < XUSER_MAX_COUNT) connected = XInputGetState(index, &pad) == ERROR_SUCCESS;
+                    if (!connected && now >= nextDiscovery) {
+                        nextDiscovery = now + 250ms;
+                        for (index = 0; index < XUSER_MAX_COUNT; ++index) {
+                            if ((connected = XInputGetState(index, &pad) == ERROR_SUCCESS)) break;
+                        }
+                    }
+                }
+                if (connected) {
+                    const auto buttons = static_cast<std::uint16_t>(pad.Gamepad.wButtons & gamepadButtons);
+                    set_gamepad_field(report, 0, buttons);
+                    if (!valid_gamepad_report(report)) set_gamepad_field(report, 0, buttons & ~15);
+                    report[2] = static_cast<char>(pad.Gamepad.bLeftTrigger);
+                    report[3] = static_cast<char>(pad.Gamepad.bRightTrigger);
+                    set_gamepad_field(report, 4, static_cast<std::uint16_t>(pad.Gamepad.sThumbLX));
+                    set_gamepad_field(report, 6, static_cast<std::uint16_t>(pad.Gamepad.sThumbLY));
+                    set_gamepad_field(report, 8, static_cast<std::uint16_t>(pad.Gamepad.sThumbRX));
+                    set_gamepad_field(report, 10, static_cast<std::uint16_t>(pad.Gamepad.sThumbRY));
+                }
+                if (previous != report || now >= refresh) {
+                    channel.send(Message::gamepad, report);
+                    previous = report;
+                    refresh = now + 250ms;
+                    keepAlive = now + 2s;
+                }
+            } else if (now >= keepAlive) {
+                channel.send(Message::keepAlive);
+                keepAlive = now + 2s;
+            }
+            std::unique_lock hold(lock);
+            changed.wait_for(hold, stop, enabled ? 10ms : 2s,
+                             [&] { return gamepadAvailable.load() != enabled; });
+        }
+    }
+
     void run_session(HWND target, Mode& initialMode, std::stop_token stop, Attempt& attempt) {
-        auto channel = remote::connect(address, id, identity, initialMode, stop);
+        auto channel = remote::connect(address, id, identity, initialMode, stop, false, true);
         attempt.path = channel->connection_path();
         std::vector<char> payload;
+        if (initialMode.view == View::game) {
+            const auto available = read_game_catalog(*channel);
+            if (std::ranges::find(available, game, &AvailableGame::id) == available.end())
+                throw Error{L"선택한 게임이 호스트 목록에서 삭제됐습니다."};
+            channel->send(Message::gameSelect, game);
+        }
         const auto encodedMode = channel->receive_ready(initialMode);
         const bool adjustableRate = channel->can_change_video_rate();
         const bool lowerRates = channel->supports_4k_low_rates(encodedMode.width, encodedMode.height);
@@ -878,6 +977,10 @@ struct Viewer::State {
         }
         std::jthread writer([&](std::stop_token token) {
             try {
+                if (initialMode.view == View::game) {
+                    write_gamepad(*channel, target, token);
+                    return;
+                }
                 const auto wantsAudio = [&] {
                     return streamAudio && audioEnabled.load() && playbackState.load() == AudioState::ready;
                 };
@@ -928,20 +1031,112 @@ struct Viewer::State {
             std::jthread& writer;
             ~StopWriter() { writer.request_stop(); channel.stop(); }
         } close{*channel, writer};
+        using Clock = std::chrono::steady_clock;
+        struct Incoming {
+            Message type;
+            Clock::time_point received;
+            std::vector<char> data;
+        };
+        const bool timedVideo = channel->has_frame_timing();
+        timedPlaybackAvailable.store(timedVideo);
+        RemotePlayout playout;
+        std::mutex receiveLock;
+        std::condition_variable_any receiveReady;
+        std::deque<Incoming> incoming;
+        std::vector<std::vector<char>> recycled;
+        std::exception_ptr receiveFailure;
+        const auto playAudio = [&](std::span<const char> samples) {
+            if (!streamAudio || samples.empty() || samples.size() % audioFrameBytes)
+                throw Error{L"상대 PC가 올바르지 않은 오디오 데이터를 보냈습니다."};
+            if (audioEnabled.load() && playbackState.load() == AudioState::ready) playback.write(samples);
+        };
+        std::jthread videoReceiver;
+        if (timedVideo) {
+            videoReceiver = std::jthread([&](std::stop_token readStop) {
+                std::vector<char> data;
+                try {
+                    while (!readStop.stop_requested()) {
+                        {
+                            std::lock_guard hold(receiveLock);
+                            if (data.capacity() == 0 && !recycled.empty()) {
+                                data.swap(recycled.back());
+                                recycled.pop_back();
+                            }
+                        }
+                        const auto type = channel->receive(data);
+                        const auto received = Clock::now();
+                        if (type == Message::audioSamples) {
+                            playAudio(data);
+                            continue;
+                        }
+                        std::unique_lock hold(receiveLock);
+                        if (!receiveReady.wait(hold, readStop, [&] { return incoming.size() < 32; })) return;
+                        incoming.push_back({type, received, std::move(data)});
+                        hold.unlock();
+                        receiveReady.notify_all();
+                    }
+                } catch (...) {
+                    {
+                        std::lock_guard hold(receiveLock);
+                        receiveFailure = std::current_exception();
+                    }
+                    receiveReady.notify_all();
+                }
+            });
+        }
+        struct StopReceiver {
+            Channel& channel;
+            std::jthread& reader;
+            ~StopReceiver() { reader.request_stop(); channel.stop(); }
+        } stopReceiver{*channel, videoReceiver};
         bool restoringCodec{};
         while (!stop.stop_requested()) {
-            switch (channel->receive(payload)) {
+            auto received = Clock::time_point{};
+            Message message;
+            if (timedVideo) {
+                std::unique_lock hold(receiveLock);
+                if (!receiveReady.wait(hold, stop, [&] { return !incoming.empty() || receiveFailure; })) break;
+                if (receiveFailure) std::rethrow_exception(receiveFailure);
+                auto next = std::move(incoming.front());
+                incoming.pop_front();
+                if (recycled.size() < 8) recycled.push_back(std::move(payload));
+                payload = std::move(next.data);
+                received = next.received;
+                message = next.type;
+                hold.unlock();
+                receiveReady.notify_all();
+            } else message = channel->receive(payload);
+            switch (message) {
+            case Message::gamepadStatus:
+                if (initialMode.view != View::game || payload.size() != 1 || (payload[0] != 0 && payload[0] != 1))
+                    throw Error{L"상대 PC가 올바르지 않은 게임패드 상태를 보냈습니다."};
+                gamepadAvailable.store(payload[0] == 1);
+                changed.notify_one();
+                break;
             case Message::frame:
-                if (!restoringCodec && decoder->decode(std::as_bytes(std::span(payload)))) {
+            case Message::timedFrame: {
+                auto frame = std::span<const char>(payload);
+                auto due = Clock::time_point{};
+                if (message == Message::timedFrame) {
+                    const auto timing = read_timed_frame_header(frame.data());
+                    if (!timing.valid()) throw Error{L"원격 영상 시각이 올바르지 않습니다."};
+                    const auto deadline = playout.deadline(timing.capture_time(), monotonic_microseconds(received),
+                                                           1000ll * bufferMs.load());
+                    due = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(deadline)));
+                    frame = frame.subspan(sizeof(timing));
+                }
+                if (!restoringCodec && decoder->decode(std::as_bytes(frame))) {
                     if (attempt.firstFrame == std::chrono::steady_clock::time_point{}) {
                         attempt.firstFrame = std::chrono::steady_clock::now();
                         videoReady.store(true);
                         PostMessageW(target, videoInitialized, static_cast<WPARAM>(attempt.path), 0);
                     }
-                    if (!minimized.load(std::memory_order_relaxed) && player.show(*presenter))
+                    const auto fresh = due == Clock::time_point{} || Clock::now() <= due + 16'667us;
+                    if (fresh && !minimized.load(std::memory_order_relaxed) && player.show(*presenter, due))
                         frames.fetch_add(1, std::memory_order_relaxed);
                 }
                 break;
+            }
             case Message::switchCodec: {
                 if (!channel->can_switch_codec() || payload.size() != 1 ||
                     (payload[0] != static_cast<char>(Codec::hevc) && payload[0] != static_cast<char>(Codec::h264)))
@@ -996,9 +1191,7 @@ struct Viewer::State {
                 hostAudioState.store(static_cast<AudioState>(payload[0]));
                 break;
             case Message::audioSamples:
-                if (!streamAudio || payload.empty() || (payload.size() % audioFrameBytes))
-                    throw Error{L"상대 PC가 올바르지 않은 오디오 데이터를 보냈습니다."};
-                if (audioEnabled.load() && playbackState.load() == AudioState::ready) playback.write(payload);
+                playAudio(payload);
                 break;
             case Message::cursorShape:
                 if (!channel->can_receive_cursor() || payload.size() != 1 ||
@@ -1055,6 +1248,7 @@ struct Viewer::State {
     }
 
     void queue(Message type, std::span<const char> payload = {}, bool paste = false) {
+        if (mode.view == View::game) return;
         if (!worker.joinable() || worker.get_stop_token().stop_requested()) return;
         std::lock_guard hold(lock);
         if (!videoReady.load()) return;
@@ -1297,7 +1491,7 @@ struct Viewer::State {
 };
 
 Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string id, std::filesystem::path identity,
-               std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android)
+               std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android, std::string game)
     : state_(std::make_unique<State>()) {
     auto& state = *state_;
     state.owner = owner;
@@ -1305,13 +1499,16 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
     state.androidHost = android;
     state.address = std::move(address);
     state.id = std::move(id);
+    state.game = std::move(game);
     state.identity = std::move(identity);
     state.theme = theme;
     if (!valid_device_id(state.id)) throw Error{L"접속할 PC의 인증 키가 필요합니다."};
+    if (view == View::game && !valid_game_id(state.game)) throw Error{L"등록된 게임 ID를 입력하세요."};
     state.preferencesPath = state.identity / (L"remote-view-" + wide(state.id) + L".txt");
     state.preferences = ViewerPreferences::load(state.preferencesPath);
     state.fullscreen = state.preferences.fullscreen;
     state.audioEnabled.store(state.preferences.audio);
+    state.bufferMs.store(state.preferences.bufferMs);
     state.rememberConnectedMode = owner != nullptr;
     std::ifstream position(state.identity / L"remote-toolbar.txt");
     POINT saved{};
@@ -1351,7 +1548,7 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
         if (!state.fullscreen && !state.apply_window_layout()) state.fullscreen = true;
         state.create_toolbar(instance);
         if (state.preferences.fps) state.toggle_fps();
-        if (state.preferences.shortcuts) state.install_keyboard_hook(instance);
+        if (state.preferences.shortcuts && state.mode.view != View::game) state.install_keyboard_hook(instance);
         state.start();
     }
     catch (...) { DestroyWindow(window); throw; }

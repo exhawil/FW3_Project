@@ -1,8 +1,9 @@
 #pragma once
 
+#include "remote_frame_timing.hpp"
+
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -19,12 +20,20 @@ namespace fw3::transfer { enum class ConnectionPath; }
 namespace fw3::transfer::remote {
 
 inline constexpr unsigned short port = 47640;
+inline constexpr unsigned short gamePort = 47645;
+inline constexpr std::size_t gameCatalogLimit = 32 * 1024;
+inline constexpr std::size_t gameIdLimit = 32;
 inline constexpr std::size_t maximumFrame = 8 * 1024 * 1024;
 inline constexpr unsigned audioRate = 48'000;
 inline constexpr unsigned audioFrameBytes = 4;
 inline constexpr unsigned audioPacketBytes = audioRate * audioFrameBytes / 50;
 inline constexpr std::array videoRates{8u, 12u, 16u, 24u, 32u, 48u, 64u, 72u, 80u};
 inline constexpr unsigned defaultVideoRate = videoRates.back();
+inline constexpr unsigned highGameVideoRate = 160; // 40 Mbps at 1920x1080.
+[[nodiscard]] constexpr bool valid_game_resolution(unsigned width, unsigned height) noexcept {
+    return (width == 1920 && height == 1080) || (width == 2448 && height == 1848) ||
+           (width == 1972 && height == 1248);
+}
 [[nodiscard]] constexpr std::span<const unsigned> video_rate_options(bool lowerRates) {
     return std::span(videoRates).subspan(lowerRates ? 0 : 4);
 }
@@ -37,7 +46,7 @@ inline constexpr unsigned defaultVideoRate = videoRates.back();
 }
 inline constexpr std::wstring_view adminStopPrefix = L"Local\\FW3TransferRemoteStop-";
 
-enum class View { extended, current, control };
+enum class View { extended, current, control, game };
 enum class Codec { hevc, h264 };
 enum class CursorShape : unsigned char {
     arrow, text, wait, cross, up, diagonalDown, diagonalUp, horizontal, vertical, move, forbidden, hand,
@@ -56,15 +65,15 @@ struct Mode {
 
 enum class Message : unsigned char {
     ready = 1, denied, frame, pointer, button, wheel, key, release, keepAlive, status, switchCodec, cursorShape,
-    audioControl, audioSamples, audioStatus, videoRate, measuredFrame, mediaKey, clipboard, inputStatus
+    audioControl, audioSamples, audioStatus, videoRate, measuredFrame, mediaKey, clipboard, inputStatus,
+    gameCatalog, gameSelect, gamepad, gamepadStatus, gameClockProbe, gameClockReply, timedFrame = timedFrameMessageId
 };
 
 enum class InputStatus : unsigned char { available, desktopUnavailable, hostNeedsElevation, rejected };
 
-// Little-endian fields carried only by diagnostic sessions.
-using FrameMeasurements = std::array<std::uint32_t, 6>;
-static_assert(std::endian::native == std::endian::little && sizeof(FrameMeasurements) == 24);
-enum FrameMeasurement { capturedCount, skippedCount, captureElapsedUs, encodeUs, queueUs, previousSendUs };
+inline std::int64_t monotonic_microseconds(std::chrono::steady_clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
+}
 
 class Channel {
 public:
@@ -75,7 +84,8 @@ public:
     // One reader and one writer may run at the same time. Stopping interrupts both.
     void send(Message type, std::span<const char> payload = {});
     Message receive(std::vector<char>& payload, std::chrono::microseconds* bodyRead = nullptr);
-    void send_measured_frame(std::span<const char> payload, const FrameMeasurements& measurements);
+    void send_measured_frame(std::span<const char> payload, const FrameMeasurements& measurements,
+                             std::chrono::steady_clock::time_point sendStart);
     [[nodiscard]] Mode receive_ready(Mode requested);
     void stop() noexcept;
     [[nodiscard]] ConnectionPath connection_path() const noexcept;
@@ -85,16 +95,18 @@ public:
     [[nodiscard]] bool can_receive_native_video() const noexcept;
     [[nodiscard]] bool can_change_video_rate() const noexcept;
     [[nodiscard]] bool measures_frames() const noexcept;
+    [[nodiscard]] bool has_frame_timing() const noexcept;
     [[nodiscard]] bool shares_clipboard() const noexcept;
     [[nodiscard]] bool reports_input_status() const noexcept;
     [[nodiscard]] bool supports_4k_low_rates(unsigned width, unsigned height) const noexcept;
+    [[nodiscard]] bool supports_game_display_options() const noexcept;
 
 private:
     struct State;
     std::unique_ptr<State> state_;
     explicit Channel(std::unique_ptr<State> state);
     friend std::unique_ptr<Channel> connect(std::wstring_view, std::string_view, const std::filesystem::path&,
-                                             Mode, std::stop_token, bool);
+                                             Mode, std::stop_token, bool, bool);
     friend void listen(const std::filesystem::path&, std::stop_token, const struct HostCallbacks&);
 };
 
@@ -103,13 +115,15 @@ struct HostCallbacks {
     std::function<bool(std::string_view)> allowed;
     std::function<void(Channel&, Mode, std::string_view)> session;
     std::function<void(std::wstring_view)> failed;
+    bool gamesOnly{};
 };
 
 [[nodiscard]] std::string device_id(const std::filesystem::path& identityFolder);
 [[nodiscard]] bool valid_device_id(std::string_view id);
 [[nodiscard]] std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view expectedId,
                                               const std::filesystem::path& identityFolder,
-                                              Mode mode, std::stop_token stop = {}, bool measure = false);
+                                              Mode mode, std::stop_token stop = {}, bool measure = false,
+                                              bool timedVideo = false);
 void listen(const std::filesystem::path& identityFolder, std::stop_token stop, const HostCallbacks& callbacks);
 
 } // namespace fw3::transfer::remote

@@ -3,6 +3,7 @@
 #include "remote_capture.hpp"
 
 #include <array>
+#include <chrono>
 #include <memory>
 
 struct ID3D11Device;
@@ -31,7 +32,7 @@ public:
     DisplayPresenter(HWND window, DisplaySize size);
     ~DisplayPresenter();
     [[nodiscard]] ID3D11Device& device() const;
-    [[nodiscard]] bool show(FramePresenter& presenter);
+    [[nodiscard]] bool show(FramePresenter& presenter, std::chrono::steady_clock::time_point deadline = {});
 
 private:
     struct State;

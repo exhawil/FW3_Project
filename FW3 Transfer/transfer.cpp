@@ -8,6 +8,7 @@
 
 #include "transfer.hpp"
 #include "remote_channel.hpp"
+#include "remote_gamepad.hpp"
 #include "remote_clipboard.hpp"
 #include "remote_tls.hpp"
 #include "relay_client.hpp"
@@ -2532,15 +2533,24 @@ constexpr std::array protocols{
     std::string_view("FW3 Remote Z"), std::string_view("FW3 Remote a"),
     std::string_view("FW3 Remote b"), std::string_view("FW3 Remote c"),
     std::string_view("FW3 Remote d"), std::string_view("FW3 Remote e"),
-    std::string_view("FW3 Remote f"), std::string_view("FW3 Remote g")};
+    std::string_view("FW3 Remote f"), std::string_view("FW3 Remote g"),
+    std::string_view("FW3 Remote l"), std::string_view("FW3 Remote m"),
+    std::string_view("FW3 Remote n"), std::string_view("FW3 Remote o")};
 
 constexpr unsigned codecSwitchProtocol = 4, cursorProtocol = 8, audioProtocol = 12, nativeVideoProtocol = 16;
 constexpr unsigned videoRateProtocol = 20, lowRateProtocol = 24, frameMetricsProtocol = 28;
-constexpr unsigned clipboardProtocol = 32, inputStatusProtocol = 36;
+constexpr unsigned clipboardProtocol = 32, inputStatusProtocol = 36, timedVideoProtocol = 40;
+constexpr unsigned highGameRateProtocol = 44;
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
 constexpr std::string_view mobileDisplayProtocol = "FW3 Remote h";
+constexpr std::string_view gameProtocol = "FW3 Remote i";
+constexpr std::string_view gameAvProtocol = "FW3 Remote j";
+constexpr std::string_view gameMetricsProtocol = "FW3 Remote k";
+constexpr std::string_view mobileTimingProtocol = "FW3 Remote p";
+constexpr std::string_view highGameProtocol = "FW3 Remote q";
 static_assert(controlProtocol.size() == protocols.front().size());
 static_assert(mobileDisplayProtocol.size() == protocols.front().size());
+static_assert(gameProtocol.size() == protocols.front().size());
 struct UnsupportedRemoteProtocol {};
 
 std::array<char, 6> mode_bytes(Mode mode) {
@@ -2568,7 +2578,10 @@ void authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::string_view 
     auth.clientNonce = new_session();
     const auto fields = mode_bytes(mode);
     const auto dimensions = std::span(fields).first(mode.displayScale ? 6 : 4);
-    const auto version = mode.displayScale ? mobileDisplayProtocol : mode.view == View::control ? controlProtocol : protocols[protocol +
+    const auto version = mode.view == View::game ? (protocol == frameMetricsProtocol ? gameMetricsProtocol :
+        protocol >= videoRateProtocol ? gameAvProtocol : gameProtocol) :
+        mode.displayScale ? (protocol == timedVideoProtocol ? mobileTimingProtocol : mobileDisplayProtocol) :
+        mode.view == View::control ? controlProtocol : protocols[protocol +
         (mode.codec == Codec::h264 ? 2 : 0) + (mode.view == View::current ? 1 : 0)];
     try {
         tls.write(version);
@@ -2607,8 +2620,13 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     const std::string_view version(versionBytes.data(), versionBytes.size());
     const auto selected = std::ranges::find(protocols, version);
     const bool control = version == controlProtocol;
-    const bool mobileDisplay = version == mobileDisplayProtocol;
-    if (!control && !mobileDisplay && selected == protocols.end()) fail(L"지원하지 않는 원격 접속 버전입니다.");
+    const bool mobileTiming = version == mobileTimingProtocol;
+    const bool mobileDisplay = mobileTiming || version == mobileDisplayProtocol;
+    const bool highGame = version == highGameProtocol;
+    const bool gameMetrics = highGame || version == gameMetricsProtocol;
+    const bool gameAv = gameMetrics || version == gameAvProtocol;
+    const bool game = gameAv || version == gameProtocol;
+    if (!control && !mobileDisplay && !game && selected == protocols.end()) fail(L"지원하지 않는 원격 접속 버전입니다.");
     Authentication auth;
     tls.read(auth.client);
     tls.read(auth.clientNonce);
@@ -2616,7 +2634,9 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     const auto dimensions = std::span(fields).first(mobileDisplay ? 6 : 4);
     tls.read(dimensions);
     auto mode = read_mode(fields);
-    const auto preset = mobileDisplay ? videoRateProtocol : control ? 0 : selected - protocols.begin();
+    const auto preset = highGame ? highGameRateProtocol : gameMetrics ? frameMetricsProtocol : gameAv ? videoRateProtocol :
+        game ? nativeVideoProtocol : mobileTiming ? timedVideoProtocol : mobileDisplay ? videoRateProtocol :
+        control ? 0 : selected - protocols.begin();
     if (mobileDisplay) {
         mode.codec = Codec::h264;
         const auto scale = decode_number({fields.data() + 4, 2});
@@ -2624,7 +2644,12 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
         mode.singleDisplay = (scale & 0x8000) != 0;
         if (!mode.displayScale) fail(L"화면 배율을 지정하세요.");
     }
-    if (control) mode.view = View::control;
+    if (game) {
+        mode.view = View::game;
+        mode.codec = Codec::h264;
+        if (highGame && !valid_game_resolution(mode.width, mode.height))
+            fail(L"지원하지 않는 게임 화면 해상도입니다.");
+    } else if (control) mode.view = View::control;
     else if (preset & 1) mode.view = View::current;
     if (preset & 2) mode.codec = Codec::h264;
     if (!mode.valid()) fail(L"지원하지 않는 원격 화면 해상도입니다.");
@@ -2662,9 +2687,25 @@ std::size_t payload_limit(Message type, bool fromHost) {
     case Message::keepAlive: return 0;
     case Message::clipboard: return clipboardPacket;
     case Message::inputStatus: if (fromHost) return 1; break;
+    case Message::gameCatalog: if (fromHost) return gameCatalogLimit; break;
+    case Message::gameSelect: if (!fromHost) return gameIdLimit; break;
+    case Message::gamepad: if (!fromHost) return gamepadReportBytes; break;
+    case Message::gamepadStatus: if (fromHost) return 1; break;
+    case Message::gameClockProbe: if (!fromHost) return 0; break;
+    case Message::gameClockReply: if (fromHost) return 16; break;
+    case Message::timedFrame: if (fromHost) return maximumFrame + sizeof(TimedFrameHeader); break;
     default: break;
     }
     fail(L"지원하지 않는 원격 접속 메시지입니다.");
+}
+
+bool game_message(Message type) noexcept {
+    return type == Message::gameCatalog || type == Message::gameSelect ||
+           type == Message::gamepad || type == Message::gamepadStatus;
+}
+
+bool game_clock_message(Message type) noexcept {
+    return type == Message::gameClockProbe || type == Message::gameClockReply;
 }
 
 struct MessageDeadline {
@@ -2685,6 +2726,8 @@ struct Channel::State {
     std::optional<Clock::time_point> handshakeEnd{Clock::now() + remoteHandshakeTimeout};
     std::optional<Clock::time_point> receiveEnd, sendEnd;
     bool server;
+    bool game{};
+    bool startingGame{};
     unsigned protocol{};
     ConnectionPath path{ConnectionPath::lan};
     TlsStream tls;
@@ -2715,6 +2758,7 @@ bool Mode::valid() const noexcept {
     }
     if (singleDisplay) return false;
     if (view == View::control) return width == 0 && height == 0;
+    if (view == View::game && codec != Codec::h264) return false;
     return width >= 320 && height >= 200 && !(width % 2) && !(height % 2) && width <= 3840 && height <= 2160;
 }
 
@@ -2730,21 +2774,31 @@ Channel::Channel(std::unique_ptr<State> state) : state_(std::move(state)) {}
 Channel::~Channel() = default;
 void Channel::stop() noexcept { state_->disconnect(); }
 ConnectionPath Channel::connection_path() const noexcept { return state_->path; }
-bool Channel::can_switch_codec() const noexcept { return state_->protocol >= codecSwitchProtocol; }
-bool Channel::can_receive_cursor() const noexcept { return state_->protocol >= cursorProtocol; }
-bool Channel::can_stream_audio() const noexcept { return state_->protocol >= audioProtocol; }
+bool Channel::can_switch_codec() const noexcept { return !state_->game && state_->protocol >= codecSwitchProtocol; }
+bool Channel::can_receive_cursor() const noexcept { return !state_->game && state_->protocol >= cursorProtocol; }
+bool Channel::can_stream_audio() const noexcept {
+    return state_->protocol >= (state_->game ? videoRateProtocol : audioProtocol);
+}
 bool Channel::can_receive_native_video() const noexcept { return state_->protocol >= nativeVideoProtocol; }
 bool Channel::can_change_video_rate() const noexcept { return state_->protocol >= videoRateProtocol; }
-bool Channel::shares_clipboard() const noexcept { return state_->protocol >= clipboardProtocol; }
-bool Channel::reports_input_status() const noexcept { return state_->protocol >= inputStatusProtocol; }
-bool Channel::measures_frames() const noexcept { return state_->protocol == frameMetricsProtocol; }
+bool Channel::shares_clipboard() const noexcept { return !state_->game && state_->protocol >= clipboardProtocol; }
+bool Channel::reports_input_status() const noexcept { return !state_->game && state_->protocol >= inputStatusProtocol; }
+bool Channel::measures_frames() const noexcept { return state_->protocol == frameMetricsProtocol || has_frame_timing(); }
+bool Channel::has_frame_timing() const noexcept {
+    return state_->protocol >= timedVideoProtocol || (state_->game && state_->protocol == frameMetricsProtocol);
+}
 bool Channel::supports_4k_low_rates(unsigned width, unsigned height) const noexcept {
     return state_->protocol >= lowRateProtocol && width == 3840 && height == 2160;
+}
+bool Channel::supports_game_display_options() const noexcept {
+    return state_->game && state_->protocol == highGameRateProtocol;
 }
 
 void Channel::send(Message type, std::span<const char> payload) {
     if ((type == Message::clipboard && !shares_clipboard()) ||
         (type == Message::inputStatus && !reports_input_status()) ||
+        (game_message(type) && !state_->game) ||
+        (game_clock_message(type) && !(state_->game && has_frame_timing())) ||
         payload.size() > payload_limit(type, state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
     const MessageDeadline deadline(state_->sendEnd, type == Message::frame ? 5s : stalled);
     const auto size = encode_number(payload.size());
@@ -2766,28 +2820,37 @@ void Channel::send(Message type, std::span<const char> payload) {
     }
 }
 
-void Channel::send_measured_frame(std::span<const char> payload, const FrameMeasurements& measurements) {
+void Channel::send_measured_frame(std::span<const char> payload, const FrameMeasurements& measurements,
+                                  Clock::time_point sendStart) {
     if (!state_->server || !measures_frames() || payload.empty() || payload.size() > maximumFrame)
         fail(L"원격 영상 측정 데이터를 보낼 수 없습니다.");
     const MessageDeadline deadline(state_->sendEnd, 5s);
-    const auto size = encode_number(payload.size() + sizeof(measurements));
-    std::array<char, 5 + sizeof(FrameMeasurements)> header{static_cast<char>(Message::measuredFrame),
+    const bool timed = has_frame_timing();
+    const auto prefix = timed ? sizeof(TimedFrameHeader) : sizeof(measurements);
+    const auto size = encode_number(payload.size() + prefix);
+    std::array<char, 5 + sizeof(TimedFrameHeader)> header{static_cast<char>(timed ? Message::timedFrame : Message::measuredFrame),
         size[0], size[1], size[2], size[3]};
-    std::memcpy(header.data() + 5, measurements.data(), sizeof(measurements));
-    state_->tls.write(header);
+    if (timed) {
+        const TimedFrameHeader timing{measurements, monotonic_microseconds(sendStart)};
+        std::memcpy(header.data() + 5, &timing, sizeof(timing));
+    } else std::memcpy(header.data() + 5, measurements.data(), sizeof(measurements));
+    state_->tls.write(std::span(header).first(5 + prefix));
     state_->tls.write(payload);
 }
 
 Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* bodyRead) {
-    const MessageDeadline deadline(state_->receiveEnd, stalled);
+    const MessageDeadline deadline(state_->receiveEnd, state_->startingGame ? 40s : stalled);
     std::array<char, 5> header{};
     state_->tls.read(header);
     const auto length = decode_number({header.data() + 1, 4});
     const auto type = static_cast<Message>(static_cast<unsigned char>(header[0]));
-    if (type == Message::measuredFrame && (!measures_frames() || length <= sizeof(FrameMeasurements)))
+    if ((type == Message::measuredFrame && (has_frame_timing() || !measures_frames() || length <= sizeof(FrameMeasurements))) ||
+        (type == Message::timedFrame && (!has_frame_timing() || length <= sizeof(TimedFrameHeader))))
         fail(L"원격 영상 측정 데이터가 올바르지 않습니다.");
     if ((type == Message::clipboard && !shares_clipboard()) ||
         (type == Message::inputStatus && !reports_input_status()) ||
+        (game_message(type) && !state_->game) ||
+        (game_clock_message(type) && !(state_->game && has_frame_timing())) ||
         length > payload_limit(type, !state_->server)) fail(L"원격 접속 메시지가 너무 큽니다.");
     const auto begin = bodyRead ? Clock::now() : Clock::time_point{};
     payload.resize(static_cast<std::size_t>(length));
@@ -2798,6 +2861,11 @@ Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* 
 
 Mode Channel::receive_ready(Mode requested) {
     std::vector<char> payload;
+    struct ResetGameStart {
+        bool& flag;
+        ~ResetGameStart() { flag = false; }
+    } clear{state_->startingGame};
+    state_->startingGame = requested.view == View::game;
     const auto message = receive(payload);
     if (message == Message::denied) fail(L"상대 PC에서 이 기기의 원격 제어를 허용하세요.");
     if (message == Message::status) throw Error{wide({payload.data(), payload.size()})};
@@ -2816,10 +2884,13 @@ Mode Channel::receive_ready(Mode requested) {
 }
 
 std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view expectedId,
-                                 const fs::path& identityFolder, Mode mode, std::stop_token stop, bool measure) {
+                                 const fs::path& identityFolder, Mode mode, std::stop_token stop, bool measure,
+                                 bool timedVideo) {
     if (!mode.valid()) fail(L"지원하지 않는 모니터 해상도입니다.");
     if (!valid_device_id(expectedId)) fail(L"접속할 PC의 인증 키가 필요합니다.");
     const DeviceKey key(identityFolder);
+    const bool game = mode.view == View::game;
+    if (game && address == L"relay") fail(L"게임 호스트의 로컬 IPv4 주소를 입력하세요.");
     auto settings = address == L"relay" ? tunnel::read_settings(identityFolder) : std::nullopt;
     if (address == L"relay" && !settings) fail(L"외부 연결을 사용하려면 중계 서버를 먼저 설정하세요.");
     bool protocolRetry = false;
@@ -2828,10 +2899,10 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
         if (!settings) {
             try {
                 auto target = send_target(address);
-                target.sin_port = htons(port);
+                target.sin_port = htons(game ? gamePort : port);
                 return connect_peer(target, stop, false);
             } catch (const Error& error) {
-                if (!error.unavailable || stop.stop_requested()) throw;
+                if (game || !error.unavailable || stop.stop_requested()) throw;
                 settings = relay_settings_for_host(identityFolder);
                 if (!settings) throw;
             }
@@ -2860,11 +2931,26 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
         authenticate_viewer(state->tls, key, expectedId, mode, protocol);
         state->handshakeEnd.reset();
         state->protocol = protocol;
+        state->game = game;
         state->path = path;
         return std::unique_ptr<Channel>(new Channel(std::move(state)));
     };
     if (mode.view == View::control) return open(0);
+    if (game) {
+        if (timedVideo) {
+            try { return open(frameMetricsProtocol); }
+            catch (const UnsupportedRemoteProtocol&) { if (stop.stop_requested()) throw; }
+        }
+        try { return open(videoRateProtocol); }
+        catch (const UnsupportedRemoteProtocol&) { if (stop.stop_requested()) throw; }
+        try { return open(nativeVideoProtocol); }
+        catch (const UnsupportedRemoteProtocol&) { fail(L"상대 PC에서 FW3 게임 호스트를 실행하세요."); }
+    }
     if (mode.displayScale) {
+        if (timedVideo) {
+            try { return open(timedVideoProtocol); }
+            catch (const UnsupportedRemoteProtocol&) { if (stop.stop_requested()) throw; protocolRetry = true; }
+        }
         try { return open(videoRateProtocol); }
         catch (const UnsupportedRemoteProtocol&) { fail(L"상대 PC의 FW3 Transfer를 업데이트하세요."); }
     }
@@ -2875,8 +2961,9 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
             if (stop.stop_requested()) fail(L"원격 접속을 취소했습니다.");
         }
     }
-    for (const auto protocol : {inputStatusProtocol, clipboardProtocol, lowRateProtocol, videoRateProtocol, nativeVideoProtocol, audioProtocol,
+    for (const auto protocol : {timedVideoProtocol, inputStatusProtocol, clipboardProtocol, lowRateProtocol, videoRateProtocol, nativeVideoProtocol, audioProtocol,
                                cursorProtocol, codecSwitchProtocol}) {
+        if (protocol == timedVideoProtocol && !timedVideo) continue;
         try { return open(protocol); }
         catch (const UnsupportedRemoteProtocol&) {
             protocolRetry = true;
@@ -2894,9 +2981,10 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
     if (setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled),
                    sizeof(enabled)) != 0)
         system_error(L"원격 접속 수신 포트를 설정할 수 없습니다.", WSAGetLastError());
-    const auto local = endpoint(INADDR_ANY, port);
+    const auto local = endpoint(INADDR_ANY, callbacks.gamesOnly ? gamePort : port);
     if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0 || ::listen(listener, 4) != 0)
-        system_error(L"원격 접속 수신 포트 47640을 열 수 없습니다.", WSAGetLastError());
+        system_error(callbacks.gamesOnly ? L"게임 수신 포트 47645를 열 수 없습니다." :
+            L"원격 접속 수신 포트 47640을 열 수 없습니다.", WSAGetLastError());
     Incoming connections(listener, FD_ACCEPT);
     std::mutex activeSession;
     const auto serve = [&](std::unique_ptr<Socket> socket, std::stop_token sessionStop,
@@ -2907,12 +2995,14 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
             setsockopt(*socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
             auto state = std::make_unique<Channel::State>(std::move(socket), sessionStop, true);
             const auto [id, mode, protocol] = authenticate_host(state->tls, key);
+            state->game = mode.view == View::game;
             state->handshakeEnd.reset();
             state->protocol = protocol;
             state->path = path;
             Channel channel(std::move(state));
             std::unique_lock lock(activeSession, std::try_to_lock);
-            if ((!relayPeer.empty() && id != relayPeer) || !lock || !callbacks.allowed(id)) {
+            if (callbacks.gamesOnly != (mode.view == View::game) ||
+                (!relayPeer.empty() && id != relayPeer) || !lock || !callbacks.allowed(id)) {
                 channel.send(Message::denied);
                 return;
             }
@@ -2925,6 +3015,7 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
         }
     };
     std::jthread relayHost([&](std::stop_token token) {
+        if (callbacks.gamesOnly) return;
         const auto id = fingerprint(key.public_key());
         tunnel::listen(identityFolder, id, relay::Service::remote, token,
             [&](tunnel::Connection& route, const tunnel::Settings&) {

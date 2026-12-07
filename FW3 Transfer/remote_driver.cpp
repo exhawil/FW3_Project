@@ -2,6 +2,8 @@
 #include "transfer.hpp"
 
 #include <windows.h>
+#include <bcrypt.h>
+#include <wincrypt.h>
 #include <setupapi.h>
 #include <newdev.h>
 #include <cfgmgr32.h>
@@ -10,6 +12,8 @@
 
 #include <array>
 #include <cwchar>
+#include <fstream>
+#include <iterator>
 #include <optional>
 
 namespace fw3::transfer::remote {
@@ -23,6 +27,7 @@ constexpr wchar_t ownedName[] = L"FW3 Transfer Virtual Display";
 constexpr wchar_t ownedDevice[] = L"DeviceInstance";
 constexpr wchar_t ownedInf[] = L"PublishedInf";
 constexpr wchar_t ownedConfig[] = L"ConfigPath";
+constexpr wchar_t appliedConfig[] = L"AppliedConfigHash";
 
 [[noreturn]] void error(std::wstring_view description, DWORD result = GetLastError()) {
     throw Error{std::wstring(description) + L" (" + std::to_wstring(result) + L")"};
@@ -118,6 +123,27 @@ fs::path driver_folder() {
     return fs::path(path).parent_path() / L"RemoteDisplay";
 }
 
+std::wstring config_hash(const fs::path& directory) {
+    std::ifstream input(directory / L"vdd_settings.xml", std::ios::binary);
+    if (!input) throw Error{L"가상 디스플레이 설정 파일을 열 수 없습니다."};
+    const std::string content{std::istreambuf_iterator<char>(input), {}};
+    if (content.empty()) throw Error{L"가상 디스플레이 설정 파일이 비어 있습니다."};
+    std::array<BYTE, 32> digest{};
+    DWORD size = static_cast<DWORD>(digest.size());
+    if (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, nullptr,
+                               reinterpret_cast<const BYTE*>(content.data()), static_cast<DWORD>(content.size()),
+                               digest.data(), &size) || size != digest.size())
+        error(L"가상 디스플레이 설정을 검증할 수 없습니다.");
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    std::wstring hash;
+    hash.reserve(digest.size() * 2);
+    for (const auto byte : digest) {
+        hash += hex[byte >> 4];
+        hash += hex[byte & 15];
+    }
+    return hash;
+}
+
 // Device operations must not overlap with another elevated setup or uninstall.
 struct InstallLock {
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Global\\FW3TransferRemoteDisplaySetup");
@@ -162,6 +188,7 @@ void clear_install() {
     if (!config.empty() && get_setting(vendorKey, configValue) == config)
         delete_setting(vendorKey, configValue);
     delete_setting(stateKey, ownedConfig);
+    delete_setting(stateKey, appliedConfig);
     const auto result = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, stateKey, KEY_WOW64_64KEY, 0);
     if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND)
         error(L"가상 디스플레이 설치 기록을 정리할 수 없습니다.", result);
@@ -202,6 +229,36 @@ void create_device(const std::wstring& published) {
     if (reboot) throw Error{L"가상 디스플레이를 활성화하려면 Windows를 다시 시작해야 합니다."};
 }
 
+void refresh_owned_driver() {
+    if (find_driver() != Driver::ours) return;
+    const auto directory = driver_folder();
+    const auto config = get_setting(stateKey, ownedConfig);
+    if (config != directory.native() || get_setting(vendorKey, configValue) != config) return;
+    const auto hash = config_hash(directory);
+    if (get_setting(stateKey, appliedConfig) == hash) return;
+
+    const Devices devices(SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_DISPLAY, nullptr));
+    SP_DEVINFO_DATA device{sizeof(device), {}, 0, 0};
+    const auto id = get_setting(stateKey, ownedDevice);
+    if (!SetupDiOpenDeviceInfoW(devices.handle, id.c_str(), nullptr, 0, &device) ||
+        !is_vdd(devices.handle, device))
+        error(L"FW3 Transfer 가상 디스플레이를 찾을 수 없습니다.");
+    SP_DEVINSTALL_PARAMS_W options{sizeof(options)};
+    if (!SetupDiGetDeviceInstallParamsW(devices.handle, &device, &options))
+        error(L"가상 디스플레이 재시작 옵션을 읽을 수 없습니다.");
+    options.Flags |= DI_QUIETINSTALL;
+    SP_PROPCHANGE_PARAMS restart{{sizeof(SP_CLASSINSTALL_HEADER), DIF_PROPERTYCHANGE}, DICS_PROPCHANGE,
+                                 DICS_FLAG_GLOBAL, 0};
+    if (!SetupDiSetDeviceInstallParamsW(devices.handle, &device, &options) ||
+        !SetupDiSetClassInstallParamsW(devices.handle, &device, &restart.ClassInstallHeader, sizeof(restart)) ||
+        !SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, devices.handle, &device) ||
+        !SetupDiGetDeviceInstallParamsW(devices.handle, &device, &options))
+        error(L"가상 디스플레이를 재시작할 수 없습니다.");
+    if (options.Flags & (DI_NEEDRESTART | DI_NEEDREBOOT))
+        throw Error{L"가상 디스플레이의 새 해상도를 적용하려면 Windows를 다시 시작해야 합니다."};
+    set_setting(stateKey, appliedConfig, hash);
+}
+
 } // namespace
 
 std::wstring driver_status() {
@@ -212,16 +269,24 @@ std::wstring driver_status() {
     }
 }
 
+std::wstring managed_driver_instance() {
+    return get_setting(stateKey, ownedDevice);
+}
+
 void install_driver() {
     const InstallLock lock;
-    if (find_driver() != Driver::missing) return;
+    if (find_driver() != Driver::missing) {
+        refresh_owned_driver();
+        return;
+    }
     const auto directory = driver_folder();
     const auto inf = directory / L"MttVDD.inf";
     if (!fs::is_regular_file(inf) || !fs::is_regular_file(directory / L"vdd_settings.xml"))
         throw Error{L"FW3 Transfer 설치본에 가상 디스플레이 드라이버 패키지가 없습니다."};
     clear_install();
     try {
-        if (get_setting(vendorKey, configValue).empty()) {
+        const bool ownsConfig = get_setting(vendorKey, configValue).empty();
+        if (ownsConfig) {
             set_setting(stateKey, ownedConfig, directory.native());
             set_setting(vendorKey, configValue, directory.native());
         }
@@ -234,10 +299,16 @@ void install_driver() {
         if (!*published.data() || !component) error(L"가상 디스플레이 INF 등록 경로가 없습니다.", ERROR_INVALID_DATA);
         if (staged) set_setting(stateKey, ownedInf, component);
         create_device(published.data());
+        if (ownsConfig) set_setting(stateKey, appliedConfig, config_hash(directory));
     } catch (...) {
         try { clear_install(); } catch (...) {}
         throw;
     }
+}
+
+void refresh_driver() {
+    const InstallLock lock;
+    refresh_owned_driver();
 }
 
 void remove_driver() {

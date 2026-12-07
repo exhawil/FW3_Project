@@ -1,11 +1,11 @@
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include "remote_service_protocol.hpp"
+#include "remote_secure_protocol.hpp"
 
 #include <sddl.h>
 #include <userenv.h>
 #include <objbase.h>
+#include <wtsapi32.h>
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -58,13 +58,149 @@ std::vector<BYTE> token_user(HANDLE token) {
     return bytes;
 }
 
+bool managed_event_name(std::wstring_view event) {
+    constexpr std::wstring_view prefix = hostEventPrefix;
+    GUID unique{};
+    return event.starts_with(prefix) && event.size() == prefix.size() + 38 &&
+           SUCCEEDED(CLSIDFromString(event.data() + prefix.size(), &unique));
+}
+
+void consent_start_failure(PCWSTR step, DWORD error) noexcept {
+    const auto log = RegisterEventSourceW(nullptr, serviceName);
+    if (!log) return;
+    wchar_t message[128]{};
+    swprintf_s(message, L"UAC remote control: %s (Windows error %lu)", step, error);
+    PCWSTR strings[]{message};
+    ReportEventW(log, EVENTLOG_WARNING_TYPE, 0, 1, nullptr, 1, 0, strings, nullptr);
+    DeregisterEventSource(log);
+}
+
+Handle system_session_token(DWORD session) {
+    HANDLE source{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE, &source)) return {};
+    const Handle token(source);
+    HANDLE primary{};
+    if (!DuplicateTokenEx(source, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
+                                  TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                          nullptr, SecurityImpersonation, TokenPrimary, &primary))
+        return {};
+    Handle launchToken(primary);
+    struct LaunchPrivileges {
+        DWORD PrivilegeCount{};
+        LUID_AND_ATTRIBUTES Privileges[2]{};
+    } requested{2}, previous{};
+    DWORD returned{};
+    if (!LookupPrivilegeValueW(nullptr, SE_TCB_NAME, &requested.Privileges[0].Luid) ||
+        !LookupPrivilegeValueW(nullptr, SE_ASSIGNPRIMARYTOKEN_NAME, &requested.Privileges[1].Luid))
+        return {};
+    for (auto& entry : requested.Privileges) entry.Attributes = SE_PRIVILEGE_ENABLED;
+    if (!AdjustTokenPrivileges(source, FALSE, reinterpret_cast<TOKEN_PRIVILEGES*>(&requested),
+                               sizeof(previous), reinterpret_cast<TOKEN_PRIVILEGES*>(&previous), &returned))
+        return {};
+    auto error = GetLastError();
+    if (error == ERROR_SUCCESS && !SetTokenInformation(primary, TokenSessionId, &session, sizeof(session)))
+        error = GetLastError();
+    if (previous.PrivilegeCount)
+        AdjustTokenPrivileges(source, FALSE, reinterpret_cast<TOKEN_PRIVILEGES*>(&previous), 0, nullptr, nullptr);
+    if (error != ERROR_SUCCESS) return {};
+    return launchToken;
+}
+
+void start_consent_worker(DWORD hostPid, std::wstring_view event) {
+    DWORD session{};
+    if (!ProcessIdToSessionId(hostPid, &session) || !session) return;
+    const auto launchToken = system_session_token(session);
+    if (!launchToken) return consent_start_failure(L"Create session token", GetLastError());
+
+    const auto serviceImage = std::filesystem::path(image_path(GetCurrentProcess()));
+    if (serviceImage.empty()) return consent_start_failure(L"QueryFullProcessImageName", GetLastError());
+    const auto directory = serviceImage.parent_path();
+    const auto image = directory / consentExecutable;
+    std::wstring command = L"\"" + image.wstring() + L"\" --consent-worker " + std::to_wstring(hostPid) + L" " +
+                           std::to_wstring(GetCurrentProcessId()) + L" \"" + std::wstring(event) + L"\"";
+    wchar_t desktop[] = L"winsta0\\default";
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.lpDesktop = desktop;
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessAsUserW(launchToken.get(), image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                              nullptr, directory.c_str(), &startup, &info))
+        return consent_start_failure(L"CreateProcessAsUser", GetLastError());
+    CloseHandle(info.hThread);
+    const Handle worker(info.hProcess);
+    if (WaitForSingleObject(worker.get(), 200) == WAIT_OBJECT_0) {
+        DWORD status{};
+        if (GetExitCodeProcess(worker.get(), &status) && status)
+            consent_start_failure(L"UAC helper initialization", status);
+    }
+}
+
+template<class T> bool query_session(DWORD session, WTS_INFO_CLASS property, T& value) {
+    LPWSTR data{};
+    DWORD bytes{};
+    const bool valid = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, property, &data, &bytes) &&
+                       data && bytes >= sizeof(value);
+    if (valid) std::memcpy(&value, data, sizeof(value));
+    if (data) WTSFreeMemory(data);
+    return valid;
+}
+
+Handle create_gamepad_worker(HANDLE pipe, const std::filesystem::path& cli, const GamepadRequest& request, DWORD& workerPid) {
+    GUID tag{};
+    if (request.version != 1 || request.tag[0] != L'{' || request.tag[37] != L'}' || request.tag[38] != L'\0' ||
+        FAILED(CLSIDFromString(request.tag.data(), &tag))) return {};
+    ULONG pid{}, session{};
+    if (!GetNamedPipeClientProcessId(pipe, &pid) || !GetNamedPipeClientSessionId(pipe, &session) || !session ||
+        session == WTSGetActiveConsoleSessionId()) return {};
+    USHORT protocol{};
+    WTS_CONNECTSTATE_CLASS state{};
+    if (!query_session(session, WTSClientProtocolType, protocol) || protocol != 2 ||
+        !query_session(session, WTSConnectState, state) || state != WTSActive) return {};
+    const Handle parent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    if (!parent || WaitForSingleObject(parent.get(), 0) != WAIT_TIMEOUT ||
+        _wcsicmp(image_path(parent.get()).c_str(), cli.c_str()) != 0) return {};
+    HANDLE source{};
+    if (!OpenProcessToken(parent.get(), TOKEN_QUERY, &source)) return {};
+    const Handle token(source);
+    TOKEN_ELEVATION elevation{};
+    DWORD tokenSession{};
+    if (!token_value(token.get(), TokenElevation, elevation) || elevation.TokenIsElevated ||
+        !token_value(token.get(), TokenSessionId, tokenSession) || tokenSession != session) return {};
+    const auto user = token_user(token.get());
+    LPWSTR sidText{};
+    if (user.empty() || !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sidText))
+        return {};
+    const std::wstring sid(sidText);
+    LocalFree(sidText);
+    DWORD approved{}, bytes = sizeof(approved);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, gamepadApprovalKey, sid.c_str(), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                    nullptr, &approved, &bytes) != ERROR_SUCCESS || approved != 1) return {};
+
+    const auto launchToken = system_session_token(session);
+    if (!launchToken) return {};
+    PSECURITY_DESCRIPTOR security{};
+    const auto descriptor = L"D:P(A;;GA;;;SY)(A;;0x101000;;;" + sid + L")";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.c_str(), SDDL_REVISION_1, &security, nullptr))
+        return {};
+    SECURITY_ATTRIBUTES access{sizeof(access), security, FALSE};
+    std::wstring command = L"\"" + cli.native() + L"\" --gamepad-worker " + std::to_wstring(pid) + L" " + request.tag.data();
+    wchar_t desktop[] = L"winsta0\\default";
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.lpDesktop = desktop;
+    PROCESS_INFORMATION info{};
+    const bool launched = session != WTSGetActiveConsoleSessionId() &&
+        CreateProcessAsUserW(launchToken.get(), cli.c_str(), command.data(), &access, nullptr, FALSE, CREATE_NO_WINDOW,
+                             nullptr, cli.parent_path().c_str(), &startup, &info);
+    LocalFree(security);
+    if (!launched) return {};
+    CloseHandle(info.hThread);
+    workerPid = info.dwProcessId;
+    return Handle(info.hProcess);
+}
+
 Handle create_host(HANDLE pipe, const std::wstring& expected, const HostRequest& request, DWORD& processId) {
     const auto end = std::find(request.event.begin(), request.event.end(), L'\0');
     const std::wstring_view event(request.event.data(), static_cast<size_t>(end - request.event.begin()));
-    GUID unique{};
-    if (end == request.event.end() || !event.starts_with(hostEventPrefix) ||
-        event.size() != std::wstring_view(hostEventPrefix).size() + 38 ||
-        FAILED(CLSIDFromString(event.data() + std::wstring_view(hostEventPrefix).size(), &unique)) ||
+    if (end == request.event.end() || !managed_event_name(event) ||
         request.version != 1 || !request.count || request.count > request.peers.size()) return {};
     for (size_t i = 0; i < request.count; ++i) {
         const auto& peer = request.peers[i];
@@ -150,7 +286,10 @@ void WINAPI service_main(DWORD, wchar_t**) {
     if (!state.stop) return;
     state.status = RegisterServiceCtrlHandlerExW(serviceName, control, &state);
     if (!state.status) return;
-    const auto expected = (std::filesystem::path(image_path(GetCurrentProcess())).parent_path() / L"FW3Transfer.exe").wstring();
+    const auto directory = std::filesystem::path(image_path(GetCurrentProcess())).parent_path();
+    if (directory.empty()) { report(state, SERVICE_STOPPED, ERROR_BAD_PATHNAME); return; }
+    const auto expected = (directory / L"FW3Transfer.exe").wstring();
+    const auto cli = directory / L"fw3lan.exe";
     PSECURITY_DESCRIPTOR security{};
     // Interactive callers can request the fixed helper, but they cannot create additional pipe instances.
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -186,11 +325,23 @@ void WINAPI service_main(DWORD, wchar_t**) {
         }
         ResetEvent(io.hEvent);
         HostRequest request{};
+        std::array<std::byte, sizeof(request)> packet{};
+        bool managedDesktop{};
         DWORD pid{};
         Handle process;
-        if ((ReadFile(pipe.get(), &request, sizeof(request), &bytes, &io) ||
-             finish_io(pipe.get(), state.stop.get(), io, bytes, 3000)) && bytes == sizeof(request)) {
-            try { process = create_host(pipe.get(), expected, request, pid); } catch (...) {}
+        if (ReadFile(pipe.get(), packet.data(), static_cast<DWORD>(packet.size()), &bytes, &io) ||
+             finish_io(pipe.get(), state.stop.get(), io, bytes, 3000)) {
+            try {
+                if (bytes == sizeof(request)) {
+                    std::memcpy(&request, packet.data(), sizeof(request));
+                    managedDesktop = true;
+                    process = create_host(pipe.get(), expected, request, pid);
+                } else if (bytes == sizeof(GamepadRequest)) {
+                    GamepadRequest gamepad{};
+                    std::memcpy(&gamepad, packet.data(), sizeof(gamepad));
+                    process = create_gamepad_worker(pipe.get(), cli, gamepad, pid);
+                }
+            } catch (...) {}
         }
         ResetEvent(io.hEvent);
         const bool replied = WriteFile(pipe.get(), &pid, sizeof(pid), &bytes, &io) ||
@@ -202,6 +353,9 @@ void WINAPI service_main(DWORD, wchar_t**) {
                                   finish_io(pipe.get(), state.stop.get(), io, bytes, 3000);
             if ((!received || bytes != sizeof(acknowledge) || acknowledge != 1) && process)
                 TerminateProcess(process.get(), 1);
+            else if (managedDesktop && process && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
+                try { start_consent_worker(pid, request.event.data()); } catch (...) {}
+            }
         } else if (process) TerminateProcess(process.get(), 1);
         DisconnectNamedPipe(pipe.get());
     }

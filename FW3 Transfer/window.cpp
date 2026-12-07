@@ -13,6 +13,7 @@
 #include "remote_audio.hpp"
 #include "remote_display.hpp"
 #include "remote_driver.hpp"
+#include "remote_games.hpp"
 #include "remote_host_control.hpp"
 #include "remote_input.hpp"
 #include "remote_session.hpp"
@@ -58,6 +59,7 @@ constexpr wchar_t className[] = L"FW3TransferWindow";
 constexpr UINT dispatch = WM_APP + 1, trayEvent = WM_APP + 2, reopen = WM_APP + 3;
 constexpr UINT settingsLayoutChanged = WM_APP + 5;
 constexpr UINT remoteSettingsChanged = WM_APP + 6;
+constexpr UINT gameCatalogReady = WM_APP + 7;
 enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, declineFile,
                trayOpen, trayExit, sendFile = 110, sendFolder,
                pauseSend, resumeSend, stopReceive, pauseReceive, resumeReceive, transferHistory, sendQueue,
@@ -66,9 +68,11 @@ enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, dec
                androidWifiPair, peerDelete, relaySettings, connectionTools };
 constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
+constexpr UINT_PTR idleDisplayTimer = 717;
 constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009, relayPeerButton = 3011;
 constexpr int relaySettingsButton = 3012, relayEnabledToggle = 3013, connectionToolsButton = 3014;
 constexpr int wirelessAdbButton = 4610;
+constexpr int gamePickerButton = 4615, gameManagerButton = 4616;
 
 constexpr int peerNameCharacters = 10;
 constexpr int peerHeadingHeight = ui::metrics::detailsHeader;
@@ -294,6 +298,32 @@ struct ConnectionToolsDialog {
     App& app;
     ui::DialogAppearance appearance;
 };
+
+#ifdef FW3_REMOTE_CONTROL
+struct GamePicker {
+    struct Result {
+        std::vector<remote::AvailableGame> games;
+        std::wstring error;
+    };
+    ui::DialogAppearance appearance;
+    std::filesystem::path data;
+    std::wstring address;
+    std::string key;
+    std::vector<remote::AvailableGame> games;
+    std::optional<remote::AvailableGame> selected;
+    std::future<Result> result;
+    std::jthread worker;
+};
+
+INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
+struct GameManager {
+    ui::DialogAppearance appearance;
+    std::filesystem::path data;
+    std::vector<remote::GameEntry> games;
+    std::optional<remote::GameEntry> pending;
+};
+INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
+#endif
 
 INT_PTR CALLBACK remote_settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
 INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
@@ -1248,7 +1278,7 @@ struct App {
             remotePermissionWorker.join();
         }
         const auto prompt = removePeer ? L"이 기기의 원격 제어와 관리자 창 제어 승인을 함께 해제할까요?" :
-                            approve ? L"이 기기에서 관리자 창을 원격으로 제어하도록 승인할까요?" :
+                            approve ? L"이 기기에서 관리자 창과 Windows UAC 승인 화면을 원격으로 제어하도록 승인할까요?" :
                                       L"이 기기의 관리자 창 원격 제어 승인을 해제할까요?";
         const auto owner = remoteSettingsDialog ? remoteSettingsDialog : window;
         if (!deletePeer && MessageBoxW(owner, prompt, title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return;
@@ -1322,6 +1352,29 @@ struct App {
         }
         catch (const lan::Error& error) { MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
         catch (const std::exception& error) { MessageBoxW(owner, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR); }
+    }
+
+    void show_game_picker(HWND owner) {
+        if (remoteViewer && remoteViewer->open()) { remoteViewer->activate(); return; }
+        GamePicker picker{ui::DialogAppearance(theme), data};
+        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(113), owner, game_picker_proc,
+                           reinterpret_cast<LPARAM>(&picker)) != IDOK || !picker.selected) return;
+        try {
+            remoteViewer = std::make_unique<remote::Viewer>(window, std::move(picker.selected->title),
+                std::move(picker.address), picker.key, data, remote::View::game, theme, remote::Codec::h264,
+                false, std::move(picker.selected->id));
+            remoteViewerDevice = std::move(picker.key);
+        } catch (const lan::Error& error) {
+            MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR);
+        } catch (const std::exception& error) {
+            MessageBoxW(owner, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR);
+        }
+    }
+
+    void show_game_manager(HWND owner) {
+        GameManager manager{ui::DialogAppearance(theme), data};
+        DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(114), owner, game_manager_proc,
+                        reinterpret_cast<LPARAM>(&manager));
     }
 
     void show_remote_identity(HWND owner) {
@@ -3055,6 +3108,7 @@ struct App {
 #ifdef FW3_REMOTE_CONTROL
         remote::restore_remote_display(data);
         remote::restore_audio_outputs(data);
+        SetTimer(window, idleDisplayTimer, 200, nullptr);
         start_remote_host();
 #endif
         receiver = std::jthread([this](std::stop_token stop) {
@@ -3287,10 +3341,13 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
                                       {key, ui::ToolIcon::clipboard}, {card, ui::ToolIcon::saveAs}})
             (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::primary);
+        (void)ui::style_button(GetDlgItem(dialog, gamePickerButton), ui::Button::secondary);
+        (void)ui::style_button(GetDlgItem(dialog, gameManagerButton), ui::Button::secondary);
 #ifdef FW3_REMOTE_CONTROL
         update_remote_display_button(dialog, App::remote_display_installed(), app.remoteSetupRunning);
 #else
-        for (int id : {remoteDisplayButton, key}) EnableWindow(GetDlgItem(dialog, id), FALSE);
+        for (int id : {remoteDisplayButton, key, gamePickerButton, gameManagerButton})
+            EnableWindow(GetDlgItem(dialog, id), FALSE);
 #endif
         const bool androidReady = lan::android_tools_available();
         if (androidReady || app.androidToolsProcess) {
@@ -3310,6 +3367,8 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
     if (const auto button = GetDlgItem(dialog, command); !button || !IsWindowEnabled(button)) return FALSE;
     switch (command) {
 #ifdef FW3_REMOTE_CONTROL
+    case gamePickerButton: app.show_game_picker(dialog); return TRUE;
+    case gameManagerButton: app.show_game_manager(dialog); return TRUE;
     case key: app.show_remote_identity(dialog); return TRUE;
     case remoteDisplayButton: app.setup_remote_display(dialog); return TRUE;
 #endif
@@ -3325,6 +3384,235 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
     default: return FALSE;
     }
 }
+
+#ifdef FW3_REMOTE_CONTROL
+INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    constexpr int list = 4920, add = 4921, remove = 4922, name = 4923, path = 4924, status = 4925, save = 4926;
+    auto* state = reinterpret_cast<GameManager*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<GameManager*>(lp);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+    }
+    if (!state) return FALSE;
+    if (message == WM_DRAWITEM)
+        return ui::draw_button(state->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+    const auto selected = [&]() -> const remote::GameEntry* {
+        const auto index = SendDlgItemMessageW(dialog, list, LB_GETCURSEL, 0, 0);
+        return index >= 0 && static_cast<std::size_t>(index) < state->games.size() ? &state->games[index] : nullptr;
+    };
+    const auto update_form = [&](const remote::GameEntry* entry, bool saved) {
+        SetDlgItemTextW(dialog, name, entry ? entry->title.c_str() : L"");
+        SetDlgItemTextW(dialog, path, !entry ? L"" : entry->applicationId.empty() ?
+                       entry->executable.c_str() : entry->applicationId.c_str());
+        EnableWindow(GetDlgItem(dialog, name), entry != nullptr);
+        EnableWindow(GetDlgItem(dialog, remove), saved && entry != nullptr);
+        EnableWindow(GetDlgItem(dialog, save), entry != nullptr && !saved && !entry->title.empty());
+    };
+    const auto refresh = [&](std::string_view id) {
+        state->pending.reset();
+        state->games = remote::game_entries(state->data);
+        SendDlgItemMessageW(dialog, list, LB_RESETCONTENT, 0, 0);
+        for (std::size_t index = 0; index < state->games.size(); ++index) {
+            const auto& game = state->games[index];
+            SendDlgItemMessageW(dialog, list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(game.title.c_str()));
+            if (game.id == id || (id.empty() && index == 0))
+                SendDlgItemMessageW(dialog, list, LB_SETCURSEL, index, 0);
+        }
+        update_form(selected(), true);
+    };
+    try {
+        if (message == WM_INITDIALOG) {
+            state->appearance.apply(dialog, GetDpiForWindow(dialog));
+            for (int id : {name, path}) ui::style_dialog_field(GetDlgItem(dialog, id), state->appearance.core);
+            for (int id : {add, remove, IDCANCEL}) (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary);
+            (void)ui::style_button(GetDlgItem(dialog, save), ui::Button::primary);
+            SendDlgItemMessageW(dialog, name, EM_SETLIMITTEXT, 80, 0);
+            refresh({});
+            if (state->games.empty()) SetDlgItemTextW(dialog, status, L"등록된 게임이 없습니다.");
+            return TRUE;
+        }
+        if (message != WM_COMMAND) return FALSE;
+        const auto command = LOWORD(wp);
+        if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+        if (command == list && HIWORD(wp) == LBN_SELCHANGE) {
+            state->pending.reset();
+            update_form(selected(), true);
+            SetDlgItemTextW(dialog, status, L"");
+            return TRUE;
+        }
+        if (command == name && HIWORD(wp) == EN_CHANGE) {
+            wchar_t value[81]{};
+            GetDlgItemTextW(dialog, name, value, static_cast<int>(std::size(value)));
+            const auto entry = state->pending ? &*state->pending : selected();
+            EnableWindow(GetDlgItem(dialog, save), entry && *value && (state->pending || entry->title != value));
+            return TRUE;
+        }
+        if (command == add) {
+            constexpr GUID picker{0x034812ba,0x2594,0x45bc,{0x9e,0x36,0x39,0x89,0x67,0x1c,0x4a,0xdc}};
+            lan::fs::path executable;
+            const auto result = ui::choose_open_file(dialog, picker, executable, L"게임 실행 파일 선택", L"실행 파일", L"*.exe");
+            if (result == S_FALSE || result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return TRUE;
+            if (FAILED(result)) throw lan::Error{L"게임 실행 파일을 열 수 없습니다."};
+            const auto existing = std::ranges::find_if(state->games, [&](const auto& game) {
+                return !game.executable.empty() &&
+                    CompareStringOrdinal(game.executable.c_str(), -1, executable.c_str(), -1, TRUE) == CSTR_EQUAL;
+            });
+            if (existing != state->games.end()) {
+                const auto id = existing->id;
+                refresh(id);
+                SetDlgItemTextW(dialog, status, L"이미 등록된 실행 파일입니다.");
+                return TRUE;
+            }
+            SendDlgItemMessageW(dialog, list, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+            auto display = executable.stem().wstring();
+            if (display.size() > 80) display.resize(IS_HIGH_SURROGATE(display[79]) ? 79 : 80);
+            state->pending = remote::GameEntry{{}, std::move(display), std::move(executable), {}, {}};
+            update_form(&*state->pending, false);
+            SetDlgItemTextW(dialog, status, L"표시 이름을 확인하고 저장하세요.");
+            SetFocus(GetDlgItem(dialog, name));
+            SendDlgItemMessageW(dialog, name, EM_SETSEL, 0, -1);
+            return TRUE;
+        }
+        if (command == save) {
+            const auto entry = state->pending ? &*state->pending : selected();
+            if (!entry || !IsWindowEnabled(GetDlgItem(dialog, save))) return TRUE;
+            auto game = *entry;
+            wchar_t value[81]{};
+            GetDlgItemTextW(dialog, name, value, static_cast<int>(std::size(value)));
+            game.title = value;
+            if (game.id.empty()) {
+                GUID id{};
+                wchar_t guid[39]{};
+                if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, guid, static_cast<int>(std::size(guid))))
+                    throw lan::Error{L"게임 ID를 만들 수 없습니다."};
+                for (auto ch : std::wstring_view(guid)) {
+                    if (ch >= L'A' && ch <= L'F') ch += L'a' - L'A';
+                    if ((ch >= L'a' && ch <= L'f') || (ch >= L'0' && ch <= L'9')) game.id += static_cast<char>(ch);
+                }
+            }
+            remote::register_game(state->data, game);
+            refresh(game.id);
+            SetDlgItemTextW(dialog, status, L"저장했습니다.");
+            return TRUE;
+        }
+        if (command == remove) {
+            if (const auto entry = selected()) {
+                const auto question = L"‘" + entry->title + L"’을(를) 원격 게임 목록에서 삭제할까요?";
+                if (MessageBoxW(dialog, question.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                    remote::remove_game(state->data, entry->id);
+                    refresh({});
+                    SetDlgItemTextW(dialog, status, L"목록에서 삭제했습니다.");
+                }
+            }
+            return TRUE;
+        }
+    } catch (const lan::Error& error) {
+        MessageBoxW(dialog, error.message.c_str(), title, MB_OK | MB_ICONWARNING);
+        return TRUE;
+    } catch (const std::exception& error) {
+        MessageBoxW(dialog, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    constexpr int addressBox = 4900, keyBox = 4901, load = 4902, list = 4903, status = 4904;
+    auto* state = reinterpret_cast<GamePicker*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<GamePicker*>(lp);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(state));
+        state->appearance.apply(dialog, GetDpiForWindow(dialog));
+        SendDlgItemMessageW(dialog, addressBox, EM_SETLIMITTEXT, 15, 0);
+        SendDlgItemMessageW(dialog, keyBox, EM_SETLIMITTEXT, 64, 0);
+        SetDlgItemTextW(dialog, addressBox, state->address.c_str());
+        SetDlgItemTextW(dialog, keyBox, lan::wide(state->key).c_str());
+        (void)ui::style_button(GetDlgItem(dialog, load), ui::Button::secondary);
+        (void)ui::style_button(GetDlgItem(dialog, IDOK), ui::Button::primary);
+        (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
+        EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
+        if (!state->address.empty() && !state->key.empty()) PostMessageW(dialog, WM_COMMAND, load, 0);
+        return TRUE;
+    }
+    if (!state) return FALSE;
+    if (message == WM_DRAWITEM)
+        return ui::draw_button(state->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+    if (message == WM_DESTROY) {
+        state->worker.request_stop();
+        return FALSE;
+    }
+    if (message == gameCatalogReady && state->result.valid()) {
+        auto result = state->result.get();
+        state->games = std::move(result.games);
+        for (const auto& game : state->games)
+            SendDlgItemMessageW(dialog, list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(game.title.c_str()));
+        SetDlgItemTextW(dialog, status, !result.error.empty() ? result.error.c_str() :
+            state->games.empty() ? L"이 호스트에 등록된 게임이 없습니다." : L"실행할 게임을 선택하세요.");
+        for (int id : {addressBox, keyBox, load}) EnableWindow(GetDlgItem(dialog, id), TRUE);
+        if (!state->games.empty()) {
+            SetFocus(GetDlgItem(dialog, list));
+            SendDlgItemMessageW(dialog, list, LB_SETCURSEL, 0, 0);
+            EnableWindow(GetDlgItem(dialog, IDOK), TRUE);
+        }
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    const auto command = LOWORD(wp);
+    if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (command == list && HIWORD(wp) == LBN_SELCHANGE) {
+        EnableWindow(GetDlgItem(dialog, IDOK), SendDlgItemMessageW(dialog, list, LB_GETCURSEL, 0, 0) != LB_ERR);
+        return TRUE;
+    }
+    if (command == IDOK || (command == list && HIWORD(wp) == LBN_DBLCLK)) {
+        const auto selected = SendDlgItemMessageW(dialog, list, LB_GETCURSEL, 0, 0);
+        if (selected >= 0 && static_cast<std::size_t>(selected) < state->games.size()) {
+            state->selected = std::move(state->games[static_cast<std::size_t>(selected)]);
+            EndDialog(dialog, IDOK);
+        }
+        return TRUE;
+    }
+    if ((command == addressBox || command == keyBox) && HIWORD(wp) == EN_CHANGE) {
+        state->games.clear();
+        SendDlgItemMessageW(dialog, list, LB_RESETCONTENT, 0, 0);
+        SetDlgItemTextW(dialog, status, L"");
+        EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
+        return TRUE;
+    }
+    if (command != load || state->result.valid()) return FALSE;
+    wchar_t address[16]{}, key[65]{};
+    GetDlgItemTextW(dialog, addressBox, address, static_cast<int>(std::size(address)));
+    GetDlgItemTextW(dialog, keyBox, key, static_cast<int>(std::size(key)));
+    state->address = address;
+    state->key = lan::utf8(key);
+    std::ranges::transform(state->key, state->key.begin(), [](char ch) {
+        return ch >= 'A' && ch <= 'F' ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    });
+    if (state->address.empty() || state->address.find_first_not_of(L"0123456789.") != std::wstring::npos ||
+        !remote::valid_device_id(state->key)) {
+        SetDlgItemTextW(dialog, status, L"게임 PC의 IPv4 주소와 FW3 접속 키 64자를 입력하세요.");
+        return TRUE;
+    }
+    state->games.clear();
+    SendDlgItemMessageW(dialog, list, LB_RESETCONTENT, 0, 0);
+    SetDlgItemTextW(dialog, status, L"게임 목록을 불러오는 중…");
+    for (int id : {addressBox, keyBox, load, IDOK}) EnableWindow(GetDlgItem(dialog, id), FALSE);
+    std::promise<GamePicker::Result> completion;
+    state->result = completion.get_future();
+    state->worker = std::jthread([dialog, done = std::move(completion), address = state->address,
+                                  key = state->key, data = state->data](std::stop_token stop) mutable {
+        GamePicker::Result result;
+        try {
+            const remote::Mode mode{1920, 1080, remote::View::game, remote::Codec::h264};
+            auto channel = remote::connect(address, key, data, mode, stop);
+            result.games = remote::read_game_catalog(*channel);
+        } catch (const lan::Error& error) { result.error = error.message; }
+        catch (const std::exception& error) { result.error = lan::wide(error.what()); }
+        done.set_value(std::move(result));
+        if (!stop.stop_requested()) PostMessageW(dialog, gameCatalogReady, 0, 0);
+    });
+    return TRUE;
+}
+#endif
 
 LRESULT CALLBACK peer_list_proc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
     auto& app = *reinterpret_cast<App*>(ref);
@@ -3784,7 +4072,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case NIN_BALLOONUSERCLICK: app->restore(); break;
         }
         return 0;
+#ifdef FW3_REMOTE_CONTROL
+    case WM_DISPLAYCHANGE:
+        SetTimer(window, idleDisplayTimer, 200, nullptr);
+        break;
+#endif
     case WM_TIMER:
+#ifdef FW3_REMOTE_CONTROL
+        if (wp == idleDisplayTimer) {
+            KillTimer(window, idleDisplayTimer);
+            remote::park_remote_display();
+            return 0;
+        }
+#endif
         if (wp == androidUsbTimer) { app->check_android_usb(); return 0; }
         if (wp == androidToolsTimer) { app->check_android_tools(); return 0; }
         if (wp == 713) { app->speed_tick(); return 0; }
@@ -3845,14 +4145,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
                 const lan::Network network;
                 auto view = remote::View::current;
                 auto codec = remote::Codec::hevc;
+                auto address = std::wstring(argv[2]);
+                auto caption = address;
+                auto host = lan::utf8(argv[3]);
+                std::string game;
+                const auto theme = ui::system_theme();
                 for (int i = 4; i < arguments; ++i) {
                     const std::wstring_view option = argv[i];
                     if (option == L"--extend") view = remote::View::extended;
                     else if (option == L"--h264") codec = remote::Codec::h264;
+                    else if (option == L"--game" && i == 4 && arguments == 6) {
+                        view = remote::View::game;
+                        codec = remote::Codec::h264;
+                        game = lan::utf8(argv[++i]);
+                    }
+                    else if (option == L"--choose-game" && i == 4 && arguments == 5) {
+                        GamePicker picker{ui::DialogAppearance(theme), lan::data_folder(), address, host};
+                        if (DialogBoxParamW(instance, MAKEINTRESOURCEW(113), nullptr, game_picker_proc,
+                                           reinterpret_cast<LPARAM>(&picker)) != IDOK || !picker.selected) return 0;
+                        view = remote::View::game;
+                        codec = remote::Codec::h264;
+                        address = std::move(picker.address);
+                        host = std::move(picker.key);
+                        caption = std::move(picker.selected->title);
+                        game = std::move(picker.selected->id);
+                    }
                     else return 2;
                 }
-                remote::Viewer viewer(nullptr, argv[2], argv[2], lan::utf8(argv[3]), lan::data_folder(),
-                                      view, ui::system_theme(), codec);
+                remote::Viewer viewer(nullptr, std::move(caption), std::move(address), std::move(host),
+                                      lan::data_folder(), view, theme, codec, false, std::move(game));
                 MSG message{};
                 while (viewer.open()) {
                     const auto result = GetMessageW(&message, nullptr, 0, 0);

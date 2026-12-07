@@ -55,6 +55,8 @@ public final class RemoteHost extends Service {
 
     private native static int[] authenticate(Transport transport, String key) throws IOException;
     private native static void sendMessage(Transport transport, int type, byte[] payload) throws IOException;
+    private native static void sendTimedFrame(Transport transport, byte[] payload, int sequence, long timestamp)
+            throws IOException;
     private native static byte[] receiveMessage(Transport transport) throws IOException;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object output = new Object();
@@ -346,7 +348,7 @@ public final class RemoteHost extends Service {
             Log.i("FW3Host", "Authenticated H.264 session: " + width + "x" + height);
             reader = new Thread(() -> readInput(transport, socket, mode, encoder, width, height), "FW3 Android remote input");
             reader.start();
-            encode(transport, socket, encoder);
+            encode(transport, socket, encoder, mode[4] != 0);
         } finally {
             close(socket);
             try {
@@ -390,10 +392,11 @@ public final class RemoteHost extends Service {
         } finally { input.close(); }
     }
 
-    private void encode(Transport transport, Socket socket, MediaCodec encoder) throws IOException {
+    private void encode(Transport transport, Socket socket, MediaCodec encoder, boolean timed) throws IOException {
         var info = new MediaCodec.BufferInfo();
         byte[] config = EMPTY;
         boolean first = true;
+        int sequence = 0;
         long nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
         while (!stopped && !socket.isClosed()) {
             int index = encoder.dequeueOutputBuffer(info, 20000);
@@ -433,7 +436,9 @@ public final class RemoteHost extends Service {
                 }
             } finally { encoder.releaseOutputBuffer(index, false); }
             if (frame != null) {
-                send(transport, FRAME, frame);
+                if (timed) {
+                    synchronized (output) { sendTimedFrame(transport, frame, ++sequence, info.presentationTimeUs); }
+                } else send(transport, FRAME, frame);
                 nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
                 if (first) {
                     first = false;

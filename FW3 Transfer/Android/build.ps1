@@ -147,7 +147,8 @@ try {
         $signerOptions = @('--ks-key-alias',$KeyAlias,'--ks-pass',"env:$storePasswordSource",
             '--key-pass',"env:$keyPasswordSource")
     }
-    Run "$tools/apksigner.bat" (@('sign','--ks',$signing) + $signerOptions + @('--out',$signed,$aligned))
+    Run "$tools/apksigner.bat" (@('sign','--v4-signing-enabled','true','--ks',$signing) + $signerOptions +
+        @('--out',$signed,$aligned))
 } finally {
     foreach ($passwordSource in $promptedPasswords.Keys) {
         Remove-Item -LiteralPath "Env:$passwordSource" -ErrorAction SilentlyContinue
@@ -170,21 +171,27 @@ if ($apkBytes -gt 10000000 -or $contentBytes -gt 10000000) {
 Write-Host "APK package: $apkBytes bytes; unpacked content: $contentBytes bytes"
 
 $final = Join-Path $build 'FW3Transfer-Android.apk'
-if ($LocalOnly) {
-    if (Test-Path -LiteralPath $final) {
-        [IO.File]::Replace($signed, $final, [NullString]::Value)
-    } else {
-        [IO.File]::Move($signed, $final)
-    }
-    Get-Item -LiteralPath $final | Select-Object FullName,Length
-    return
+$signature = "$signed.idsig"
+if (!(Test-Path -LiteralPath $signature -PathType Leaf)) {
+    throw 'APK v4 signature file was not produced.'
 }
-if ((Test-Path -LiteralPath $release) -and (Get-ApkSigner $release) -ne $certificate) {
+if (!$LocalOnly -and (Test-Path -LiteralPath $release) -and (Get-ApkSigner $release) -ne $certificate) {
     throw 'The signing certificate differs from the existing FW3Transfer-Android.apk. Supply its signing keystore.'
+}
+foreach ($artifact in @(@{Source=$signed; Target=$final}, @{Source=$signature; Target="$final.idsig"})) {
+    if (Test-Path -LiteralPath $artifact.Target) {
+        [IO.File]::Replace($artifact.Source, $artifact.Target, [NullString]::Value)
+    } else {
+        [IO.File]::Move($artifact.Source, $artifact.Target)
+    }
+}
+if ($LocalOnly) {
+    Get-Item -LiteralPath $final,"$final.idsig" | Select-Object FullName,Length
+    return
 }
 $stagedRelease = Join-Path $root ('.FW3Transfer-Android-' + [guid]::NewGuid().ToString('N') + '.apk')
 try {
-    Copy-Item -LiteralPath $signed -Destination $stagedRelease
+    Copy-Item -LiteralPath $final -Destination $stagedRelease
     if (Test-Path -LiteralPath $release) {
         [IO.File]::Replace($stagedRelease, $release, [NullString]::Value)
     } else {
@@ -193,4 +200,4 @@ try {
 } finally {
     if (Test-Path -LiteralPath $stagedRelease) { Remove-Item -LiteralPath $stagedRelease }
 }
-Get-Item -LiteralPath $release | Select-Object FullName,Length
+Get-Item -LiteralPath $release,$final,"$final.idsig" | Select-Object FullName,Length

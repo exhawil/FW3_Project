@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.52" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.73" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -19,6 +19,14 @@
                           Remove="uninstall" Wait="yes" />
           <RemoveRegistryKey Root="HKLM" Key="SOFTWARE\FW3\Transfer\RemoteHost" Action="removeOnUninstall" />
         </Component>
+        <Component Id="ConsentWorker" Guid="*" Bitness="always64">
+          <File Source="$(var.Consent)" KeyPath="yes" />
+        </Component>
+        <?if $(var.ConsentCertificate) != "" ?>
+        <Component Id="ConsentPublicCertificate" Guid="*" Bitness="always64">
+          <File Source="$(var.ConsentCertificate)" KeyPath="yes" />
+        </Component>
+        <?endif?>
         <Component Id="Gui" Guid="*">
           <File Id="GuiExe" Source="$(var.GUI)" KeyPath="yes">
             <Shortcut Id="StartMenuApp" Name="FW3 Transfer" Directory="ProgramMenuFolder"
@@ -46,6 +54,8 @@
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="CliRemoteTcp" Name="FW3 Transfer CLI (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="CliGameTcp" Name="FW3 Transfer CLI (game host)" Port="47645"
+                                    Protocol="tcp" Scope="localSubnet" Profile="private" />
             <?endif?>
             <fw:FirewallException Id="CliUdp" Name="FW3 Transfer CLI (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
@@ -56,6 +66,11 @@
                        Part="last" System="yes" Permanent="no" />
         </Component>
         <?if $(var.Remote) = ON ?>
+          <Directory Id="PrivateGameInputFolder" Name="GameInput">
+            <Component Id="PrivateGameInputShim" Guid="*" Bitness="always64">
+              <File Source="$(var.PrivateGameInput)" KeyPath="yes" />
+            </Component>
+          </Directory>
           <Directory Id="RemoteDisplayFolder" Name="RemoteDisplay">
             <Component Id="RemoteDisplayDriver" Guid="354B9F2C-2980-4F21-84A3-BC82F7B71C93">
               <File Id="VirtualDisplayInf" Source="$(var.VddDir)/MttVDD.inf" KeyPath="yes" />
@@ -63,6 +78,16 @@
               <File Source="$(var.VddDir)/MttVDD.dll" />
               <File Source="$(var.VddSettings)" Name="vdd_settings.xml" />
               <File Source="$(var.VddDir)/Virtual-Display-Driver-LICENSE.txt" />
+            </Component>
+          </Directory>
+        <?endif?>
+        <?if $(var.GamepadDir) != "" ?>
+          <Directory Id="GamepadFolder" Name="Gamepad">
+            <Component Id="SessionGamepadDriver" Guid="*">
+              <File Source="$(var.GamepadDir)/DuoController.dll" KeyPath="yes" />
+              <File Source="$(var.GamepadDir)/DuoController.inf" />
+              <File Source="$(var.GamepadDir)/DuoController.cat" />
+              <File Source="$(var.GamepadDir)/LICENSE.txt" />
             </Component>
           </Directory>
         <?endif?>
@@ -74,15 +99,26 @@
       <ComponentRef Id="Cli" />
       <ComponentRef Id="AndroidToolsScript" />
       <ComponentRef Id="RemoteService" />
+      <ComponentRef Id="ConsentWorker" />
+      <?if $(var.ConsentCertificate) != "" ?>
+      <ComponentRef Id="ConsentPublicCertificate" />
+      <?endif?>
       <?if $(var.Remote) = ON ?>
+        <ComponentRef Id="PrivateGameInputShim" />
         <ComponentRef Id="RemoteDisplayDriver" />
+      <?endif?>
+      <?if $(var.GamepadDir) != "" ?>
+        <ComponentRef Id="SessionGamepadDriver" />
       <?endif?>
     </Feature>
     <?if $(var.Remote) = ON ?>
       <CustomAction Id="RemoveRemoteDisplay" FileRef="CliExe" ExeCommand="remote-display remove"
                     Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+      <CustomAction Id="RefreshRemoteDisplay" FileRef="CliExe" ExeCommand="remote-display refresh"
+                    Execute="commit" Impersonate="no" Return="ignore" HideTarget="yes" />
       <InstallExecuteSequence>
         <Custom Action="RemoveRemoteDisplay" Before="RemoveFiles" Condition='Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+        <Custom Action="RefreshRemoteDisplay" Before="InstallFinalize" Condition='NOT REMOVE~="ALL"' />
       </InstallExecuteSequence>
     <?endif?>
   </Package>

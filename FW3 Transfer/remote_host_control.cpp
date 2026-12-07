@@ -190,7 +190,7 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
     const Network network;
     HostCallbacks callbacks;
     callbacks.ready = [&] { SetEvent(events[Event::ready]); };
-    callbacks.allowed = [&](std::string_view key) { return allowed.contains(key); };
+    callbacks.allowed = [&](std::string_view key) { return allowed.contains(key) && managed_host_peer_approved(key); };
     callbacks.session = [&](Channel& channel, Mode mode, std::string_view) {
         bool missing{};
         try { missing = driver_status() == L"absent"; } catch (...) {}
@@ -211,7 +211,7 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
             const HANDLE signals[]{sessionDone.get(), events[Event::disconnect]};
             if (WaitForMultipleObjects(2, signals, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) channel.stop();
         });
-        host_session(channel, mode);
+        host_session(channel, mode, events.name);
         endSession.request_stop();
         ResetEvent(events[Event::active]);
         SetEvent(events[Event::changed]);

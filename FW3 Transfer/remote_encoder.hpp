@@ -14,7 +14,8 @@ namespace fw3::transfer::remote {
 class VideoEncoder {
 public:
     VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height,
-                 std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond, Codec codec = Codec::hevc);
+                 std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond, Codec codec = Codec::hevc,
+                 bool gameStream = false);
     ~VideoEncoder();
     VideoEncoder(const VideoEncoder&) = delete;
     VideoEncoder& operator=(const VideoEncoder&) = delete;

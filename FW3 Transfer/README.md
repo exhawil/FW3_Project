@@ -51,6 +51,8 @@
 - 화면 오른쪽 위의 얇은 표시 위에 마우스를 올리면 툴바가 펼쳐집니다. 왼쪽 손잡이로 툴바를 옮길 수 있습니다. **최소화**는 연결을 유지한 채 창을 작업 표시줄로 내립니다. 툴바의 화면 모드, 코덱, 시스템 단축키, 프레임률, 소리, 전체 화면 설정은 접속하는 PC에 상대 기기별로 저장됩니다. 상대를 우클릭해 **원격 제어 · 현재 화면** 또는 **원격 제어 · 확장 화면**을 선택합니다. 시스템 단축키 전달이 꺼져 있으면 Alt+Tab은 접속 중인 PC에서 동작합니다.
 - **연결 끊기** 또는 **Ctrl+Shift+F12**로 종료합니다. 제어받는 PC에서도 트레이 메뉴 **원격 제어 끊기**로 종료할 수 있습니다. 잠금이 풀린 Windows 세션에서 동작합니다.
 - MSI는 Windows 시작 시 실행되는 **FW3 Transfer Service**를 등록합니다. Transfer 본체는 로그인 시 트레이에서 열립니다. 관리자 창도 제어할 기기는 원격 제어를 허용한 뒤 **관리자 창 제어 승인**에서 Windows 승인을 한 번 완료합니다. 두 승인이 있으면 서비스가 로그인 세션의 원격 입력 도우미를 시작합니다. 트레이 설명에서 현재 관리자 입력 상태를 확인할 수 있습니다.
+- Windows용 1.4.60부터 설치된 서비스가 관리자 원격 세션의 UAC 도우미를 SYSTEM으로 직접 시작합니다. UAC 원격 제어에 별도의 인증서 신뢰 등록이 필요하지 않습니다.
+- CMake의 `FW3_CONSENT_SIGNER`에 코드서명 인증서의 지문을 지정한 MSI는 서명된 도우미와 공개 인증서 `FW3Transfer-UIAccess.cer`를 설치 폴더에 포함합니다.
 - 설치된 서비스가 임시 승인 기기의 원격 입력 도우미를 시작하고, 인증된 연결에서 보낸 F8을 관리자 권한의 테스트 창이 받는 것을 확인했습니다. 시험 후 임시 승인을 없애고 기존 기기 설정을 복원했습니다.
 - 양쪽 PC가 1.4.9 이상이면 원격 Windows의 기본 포인터 모양이 뷰어에 표시됩니다. 예를 들어 창 모서리에 대면 크기 조절 화살표가 나타납니다.
 - 양쪽 PC가 1.4.10 이상이고 호스트가 Windows 빌드 20348 이상이면 앱 재생음을 뷰어로 보냅니다. 원격 툴바의 **원격 소리 듣기**로 뷰어 재생을 끌 수 있습니다. 원격 연결 중 호스트 출력은 음소거되며 연결이 끝나면 원래 음소거 상태로 돌아갑니다.
@@ -67,6 +69,55 @@
 메모리 형식은 클립보드 항목당 최대 128 MiB를 처리합니다. 앱 내부 핸들, 로컬 OLE 링크, 보호된 클립보드와 Android 클립보드는 동기화하지 않습니다.
 
 ## CLI
+
+### 게임 전용 세션
+
+#### 일반 Windows 세션에서 게임 송출
+
+게임을 돌릴 PC의 **설정 → 연결 도구 → 게임 관리**에서 실행 파일을 추가하고 표시 이름을 저장합니다. Fold8의 **PC 게임**에서 한 번 설정한 호스트의 목록을 자동으로 불러오고, 목록이 열려 있는 동안 변경사항을 갱신합니다. 다음 명령으로도 현재 Windows 계정에 게임을 등록할 수 있습니다.
+
+```powershell
+fw3lan game-register ff7-remake "FINAL FANTASY VII REMAKE" "D:\game\FINAL FANTASY VII REMAKE\End\Binaries\Win64\ff7remake_.exe"
+fw3lan game-register second-game "두 번째 게임" "D:\Games\SecondGame\SecondGame.exe"
+fw3lan games
+fw3lan game-host-local <viewer-key>
+```
+
+`listening` 줄의 호스트 키와 PC의 IPv4 주소를 뷰어의 **PC 게임**에 입력합니다. 목록에서 게임을 선택하면 물리 모니터를 유지한 채 게임 창을 60Hz 가상 모니터로 옮깁니다. 기본 해상도는 1920×1080이며, Fold8의 **연결 설정 → 폰 화면에 맞춤**에서 펼친 화면용 2448×1848 또는 접은 화면용 1972×1248을 사용할 수 있습니다. 패드 입력은 실행한 게임에만 전달됩니다. 목록에서 게임을 빼려면 `fw3lan game-remove <id>`를 실행합니다. 호스트를 종료하려면 `Ctrl+C`를 누릅니다.
+
+FF7 리메이크에서 이 방식을 확인했습니다. 다른 게임은 실제 게임 프로세스의 `.exe`를 등록해 호환성을 확인할 수 있습니다. 일반 세션 호스트는 호환되는 XInput 1.3 실행 파일을 사용하며, 전용 입력 초기화에 실패하면 해당 게임 송출을 시작하지 않습니다. 게임 폴더에 임시 실행 경로를 만들 수 있어야 합니다.
+
+#### 별도 Windows 세션에서 게임 송출
+
+호스트의 관리자 터미널에서 `fw3lan game-child-setting enable`을 실행한 뒤 게임 전용 Windows 계정에 로그인합니다. 이 계정의 일반 터미널에서 게임을 등록하고 영상 호스트를 시작합니다.
+
+```powershell
+fw3lan game-register racing "Racing" "C:\Games\Racing\Racing.exe"
+fw3lan game-child <viewer-key>
+```
+
+Xbox 앱이나 Microsoft Store로 설치한 게임은 시작 메뉴의 앱 ID와 게임 실행 파일 이름을 등록합니다. 게임 전용 Windows 계정에 그 게임이 등록되어 있어야 합니다.
+
+```powershell
+fw3lan game-register-app forza-horizon-6 "Forza Horizon 6" "Microsoft.ForteBaseGame_8wekyb3d8bbwe!Forzahorizon6" Forzahorizon6.exe
+```
+
+`game-child`가 출력하는 `listening` 줄에 호스트 접속 키가 표시됩니다. 사용자 전환으로 원래 계정에 돌아와도 게임 계정과 `game-child` 명령을 계속 실행해 두면 송출을 유지할 수 있습니다. `Ctrl+C`를 누르면 FW3 게임 호스트와 자식 세션의 연결이 종료됩니다. Windows 자식 세션 설정을 다시 끄려면 관리자 터미널에서 `fw3lan game-child-setting disable`을 실행합니다.
+
+이미 호스트의 로컬 콘솔과 별도로 활성화된 RDP 세션이 있다면 그 세션의 일반 터미널에서 다음 명령을 실행할 수 있습니다.
+
+```powershell
+fw3lan game-session
+fw3lan game-host <viewer-key> --gamepad
+```
+
+게임 호스트가 표시하는 키를 Windows의 **설정 → 연결 도구 → PC 게임** 또는 Android의 **PC 게임** 메뉴에 입력하고 목록에서 게임을 선택합니다. Windows CLI에서는 `fw3lan game-list <IPv4> <host-key>`로 목록을 확인할 수 있습니다. `fw3lan game-connect <IPv4> <host-key> [<id>]`는 ID를 생략하면 선택 창을 엽니다. 같은 로컬 네트워크에서 접속하며 등록된 앱의 실행 경로는 호스트에 보관합니다. 게임 계정에서 `fw3lan games`로 등록을 확인하고 `fw3lan game-remove <id>`로 목록에서 삭제할 수 있습니다.
+
+자식 세션에서 패드를 사용하려면 관리자 터미널에서 `fw3lan gamepad-approval allow <local-user>`를 한 번 실행하고 게임 계정에서 `fw3lan game-child <viewer-key> --gamepad`로 시작합니다. `gamepad-approval revoke <local-user>`로 다음 시작부터의 승인을 해제할 수 있습니다. 기존 RDP 세션에서 `game-host --gamepad`를 실행하면 그 세션에서 관리자 승인을 받습니다. 게임 실행과 화면 송출은 게임 계정의 일반 권한으로 동작합니다. 가상 Xbox 패드는 뷰어가 게임을 선택할 때 연결되고, 연결이 끝나면 제거됩니다. [드라이버 빌드](Gamepad/README.md)
+
+게임 세션에서 게임 창이 포커스를 잃으면 FW3가 패드를 중립 상태로 돌립니다. `--gamepad`를 생략해도 화면과 게임 소리를 전송할 수 있습니다. 게임 소리는 게임 창을 소유한 프로세스와 그 자식 프로세스에서만 캡처합니다.
+
+### 파일 전송과 원격 제어
 
 ```powershell
 fw3lan --help

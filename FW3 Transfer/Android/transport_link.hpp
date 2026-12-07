@@ -109,6 +109,15 @@ public:
         env_->CallVoidMethod(socket_, method("sessionStarted", "()V"));
         checked(env_);
     }
+    void game_starting() {
+        env_->CallVoidMethod(socket_, method("gameStarting", "()V"));
+        checked(env_);
+    }
+    void reopen_viewer() {
+        env_->ExceptionClear();
+        env_->CallVoidMethod(socket_, method("reopenViewer", "()V"));
+        checked(env_);
+    }
     void file_timeout(int ms) {
         env_->CallVoidMethod(socket_, method("fileTimeout", "(I)V"), static_cast<jint>(ms));
         checked(env_);

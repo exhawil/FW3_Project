@@ -1,6 +1,9 @@
 #include "transport_link.hpp"
+#include "../remote_frame_timing.hpp"
 
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace {
@@ -42,7 +45,10 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         std::array<Byte, versionSize> version{};
         link.read(version);
         constexpr auto prefix = std::string_view("FW3 Remote ");
-        const auto index = versions.find(static_cast<char>(version.back()));
+        constexpr auto timedVersions = std::string_view("lmno");
+        const auto timedIndex = timedVersions.find(static_cast<char>(version.back()));
+        const bool timed = timedIndex != timedVersions.npos;
+        const auto index = timed ? 40 + timedIndex : versions.find(static_cast<char>(version.back()));
         if (!std::ranges::equal(Bytes(version).first(prefix.size()), bytes(prefix)) ||
             index == versions.npos || index < firstNative)
             throw std::runtime_error("지원하지 않는 원격 접속 버전입니다.");
@@ -69,10 +75,10 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         link.read(signature);
         if (!link.verify(viewer, proof("viewer"), signature))
             throw std::runtime_error("PC의 원격 접속 서명을 확인하지 못했습니다.");
-        auto result = env->NewIntArray(4);
+        auto result = env->NewIntArray(5);
         checked(env);
-        const std::array<jint, 4> state{static_cast<jint>(decode(Bytes(mode).first(2))),
-            static_cast<jint>(decode(Bytes(mode).last(2))), index & 2 ? 1 : 0, index >= bitrateVersion ? 1 : 0};
+        const std::array<jint, 5> state{static_cast<jint>(decode(Bytes(mode).first(2))),
+            static_cast<jint>(decode(Bytes(mode).last(2))), index & 2 ? 1 : 0, index >= bitrateVersion ? 1 : 0, timed};
         env->SetIntArrayRegion(result, 0, static_cast<jsize>(state.size()), state.data());
         checked(env);
         return result;
@@ -87,6 +93,22 @@ extern "C" JNIEXPORT void JNICALL Java_com_fw3_transfer_viewer_RemoteHost_sendMe
         env->GetByteArrayRegion(data, 0, static_cast<jsize>(payload.size()), reinterpret_cast<jbyte*>(payload.data()));
         checked(env);
         send(link, static_cast<Byte>(type), payload);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_fw3_transfer_viewer_RemoteHost_sendTimedFrame(
+        JNIEnv* env, jclass, jobject transport, jbyteArray data, jint sequence, jlong timestamp) {
+    invoke(env, [&] {
+        Link link(env, transport);
+        using namespace fw3::transfer::remote;
+        const auto length = env->GetArrayLength(data);
+        const TimedFrameHeader header{{static_cast<std::uint32_t>(sequence)}, static_cast<std::int64_t>(timestamp)};
+        constexpr auto prefix = sizeof(header);
+        std::vector<Byte> payload(prefix + length);
+        std::memcpy(payload.data(), &header, prefix);
+        env->GetByteArrayRegion(data, 0, length, reinterpret_cast<jbyte*>(payload.data() + prefix));
+        checked(env);
+        send(link, timedFrameMessageId, payload);
     });
 }
 

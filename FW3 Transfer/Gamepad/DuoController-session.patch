@@ -1,0 +1,407 @@
+--- a/DuoController/Device.c
++++ b/DuoController/Device.c
+@@ -635,29 +635,23 @@
+ 		// Initialize the context
+ 		deviceContext->Device = device;
+ 
+-		// Restrict device visibility to a specific session if needed
+-		{
+-			WDF_DEVICE_PROPERTY_DATA sessionPropertyData;
+-			WDF_DEVICE_PROPERTY_DATA_INIT(&sessionPropertyData, &DEVPKEY_Device_SessionId);
+-			ULONG sessionId = 0xFFFFFFFF;
+-			NTSTATUS sessionStatus = GetSessionIdFromRegistry(&sessionId);
+-
+-			if (NT_SUCCESS(sessionStatus) && sessionId != 0xFFFFFFFF)
+-			{
+-				status = WdfDeviceAssignProperty(device, &sessionPropertyData,
+-					DEVPROP_TYPE_UINT32, sizeof(sessionId), &sessionId);
+-				if (NT_SUCCESS(status))
+-				{
+-					TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE,
+-						"Set SessionId property to %lu", sessionId);
+-				}
+-				else
+-				{
+-					TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+-						"Failed to set SessionId property: %!STATUS!", status);
+-				}
+-			}
+-		}
++        // The PnP install can replace the property set by the installer. Restore it from this device's hardware key.
++        WDFKEY instanceKey;
++        DECLARE_CONST_UNICODE_STRING(sessionName, L"Fw3GameSession");
++        ULONG sessionId = 0;
++        status = WdfDeviceOpenRegistryKey(device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
++                                          WDF_NO_OBJECT_ATTRIBUTES, &instanceKey);
++        if (!NT_SUCCESS(status)) return status;
++        status = WdfRegistryQueryULong(instanceKey, &sessionName, &sessionId);
++        WdfRegistryClose(instanceKey);
++        if (!NT_SUCCESS(status)) return status;
++        if (!sessionId || sessionId == 0xFFFFFFFF || sessionId == WTSGetActiveConsoleSessionId())
++            return STATUS_INVALID_DEVICE_STATE;
++        WDF_DEVICE_PROPERTY_DATA sessionPropertyData;
++        WDF_DEVICE_PROPERTY_DATA_INIT(&sessionPropertyData, &DEVPKEY_Device_SessionId);
++        status = WdfDeviceAssignProperty(device, &sessionPropertyData,
++                                         DEVPROP_TYPE_UINT32, sizeof(sessionId), &sessionId);
++        if (!NT_SUCCESS(status)) return status;
+ 
+ 		// Retrieve the device instance ID for unique pipe naming and PID detection
+ 		{
+@@ -803,48 +797,3 @@
+ 
+ 	return status;
+ }
+-
+-/// <summary>
+-/// Reads the DuoControllerSessionId value from HKLM\SOFTWARE\Duo in the registry.
+-/// Used to restrict device visibility to a specific terminal session.
+-/// </summary>
+-/// <param name="SessionId">Output pointer that receives the session ID on success.</param>
+-/// <returns>NTSTATUS</returns>
+-NTSTATUS GetSessionIdFromRegistry(_Out_ PULONG SessionId)
+-{
+-	HKEY key = NULL;
+-	DWORD value = 0;
+-	DWORD valueSize = sizeof(value);
+-	DWORD valueType = 0;
+-	LONG result;
+-
+-	if (SessionId == NULL)
+-	{
+-		return STATUS_INVALID_PARAMETER;
+-	}
+-
+-	result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Duo", 0, KEY_READ, &key);
+-
+-	if (result != ERROR_SUCCESS)
+-	{
+-		return HRESULT_FROM_WIN32(result);
+-	}
+-
+-	result = RegQueryValueExW(key, L"DuoControllerSessionId", NULL, &valueType, (LPBYTE)&value, &valueSize);
+-
+-	RegCloseKey(key);
+-
+-	if (result != ERROR_SUCCESS)
+-	{
+-		return HRESULT_FROM_WIN32(result);
+-	}
+-
+-	if (valueType != REG_DWORD || valueSize != sizeof(DWORD))
+-	{
+-		return STATUS_OBJECT_TYPE_MISMATCH;
+-	}
+-
+-	*SessionId = value;
+-
+-	return STATUS_SUCCESS;
+-}
+--- a/DuoController/Device.h
++++ b/DuoController/Device.h
+@@ -89,13 +89,9 @@
+ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
+ 
+ // Cleanup callback invoked when the device object is deleted
+-VOID DuoControllerEvtDeviceCleanupCallback(_In_ WDFOBJECT Device);
++EVT_WDF_OBJECT_CONTEXT_CLEANUP DuoControllerEvtDeviceCleanupCallback;
+ 
+ // Function to initialize the device and its callbacks
+ NTSTATUS DuoControllerCreateDevice(_Inout_ PWDFDEVICE_INIT DeviceInit);
+ 
+-// Function to retrieves SessionId from registry (under HKR hardware key)
+-// Returns STATUS_NOT_FOUND when no explicit SessionId is configured.
+-NTSTATUS GetSessionIdFromRegistry(_Out_ PULONG SessionId);
+-
+ EXTERN_C_END
+--- a/DuoController/DuoController.c
++++ b/DuoController/DuoController.c
+@@ -18,6 +18,7 @@
+ #include <setupapi.h>
+ #include <cfgmgr32.h>
+ #include <newdev.h>
++#include <devpkey.h>
+ #include <stdio.h>
+ #include "Public.h"
+ 
+@@ -195,6 +196,8 @@
+ 		return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+ 	if (!IsProcessElevated())
+ 		return E_ACCESSDENIED;
++    if (!SessionId || SessionId == 0xFFFFFFFF || SessionId == WTSGetActiveConsoleSessionId())
++        return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+ 	WCHAR fullInfPath[MAX_PATH];
+ 	if (!GetFullPathNameW(infPath, MAX_PATH, fullInfPath, NULL))
+ 		return HRESULT_FROM_WIN32(GetLastError());
+@@ -207,24 +210,16 @@
+ 	if (hDevInfo == INVALID_HANDLE_VALUE)
+ 		return HRESULT_FROM_WIN32(GetLastError());
+ 	BOOL rebootRequired = FALSE;
+-	SetupCopyOEMInfW(fullInfPath, NULL, SPOST_NONE, SP_COPY_NOOVERWRITE, NULL, 0, NULL, NULL);
+-	// Install the driver package without DIIRFLAG_FORCE_INF. That flag makes
+-	// DiInstallDriverW reinstall the driver onto every device matching the INF's
+-	// hardware IDs, which restarts existing pads whenever a new pad is created
+-	// (the multi-controller disconnect/reconnect storm). Without it, an already
+-	// imported package of equal version updates no device; DiInstallDriverW then
+-	// returns ERROR_NO_MORE_ITEMS, which is expected here and must not be
+-	// treated as a failure.
+-	if (!DiInstallDriverW(NULL, fullInfPath, 0, &rebootRequired))
+-	{
+-		DWORD dwError = GetLastError();
+-		if (dwError != ERROR_NO_MORE_ITEMS)
+-		{
+-			result = HRESULT_FROM_WIN32(dwError);
+-			SetupDiDestroyDeviceInfoList(hDevInfo);
+-			return result;
+-		}
+-	}
++    // Stage the package without updating other devices that happen to have the same hardware ID.
++    WCHAR publishedInf[MAX_PATH];
++    if (!SetupCopyOEMInfW(fullInfPath, NULL, SPOST_NONE, 0, publishedInf, ARRAYSIZE(publishedInf),
++                         NULL, NULL))
++    {
++        result = HRESULT_FROM_WIN32(GetLastError());
++        SetupDiDestroyDeviceInfoList(hDevInfo);
++        return result;
++    }
++
+ 	SP_DEVINFO_DATA devInfoData;
+ 	ZeroMemory(&devInfoData, sizeof(devInfoData));
+ 	devInfoData.cbSize = sizeof(devInfoData);
+@@ -253,39 +248,44 @@
+ 		SetupDiDestroyDeviceInfoList(hDevInfo);
+ 		return result;
+ 	}
+-	HKEY duoRegistryKey;
+-	LONG status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Duo", 0, NULL, REG_OPTION_VOLATILE, KEY_READ | KEY_WRITE, NULL, &duoRegistryKey, NULL);
+-	if (status == ERROR_SUCCESS)
+-	{
+-		LPCWSTR valueName = L"DuoControllerSessionId";
+-		RegSetValueExW(duoRegistryKey, valueName, 0, REG_DWORD, (const BYTE*)&SessionId, sizeof(SessionId));
+-		if (!DiInstallDevice(NULL, hDevInfo, &devInfoData, NULL, DIIDFLAG_INSTALLCOPYINFDRIVERS, &rebootRequired))
+-		{
+-			result = HRESULT_FROM_WIN32(GetLastError());
+-			// The devnode was already registered by DIF_REGISTERDEVICE above, so a
+-			// failed install leaves a not-started ghost device behind. Remove it so
+-			// repeated failed creates do not accumulate stale pads.
+-			RemoveDuoControllerDevice(instanceId);
+-			SetupDiDestroyDeviceInfoList(hDevInfo);
+-			return result;
+-		}
+-		if (hidInstanceId != NULL && hidInstanceIdSize > 0)
+-		{
+-			// The mshidumdf HID child ID is recorded nowhere that it is later
+-			// consumed: removal removes the parent devnode and the child is torn
+-			// down by PnP as part of the cascade. Polling for the child here used
+-			// to block every create for the full poll window while the child lagged
+-			// behind the parent's start, which stalled the creating application's
+-			// input thread (apps such as Sunshine create pads synchronously from
+-			// their input loop). The objects the connect phase actually needs are
+-			// the shared-memory mappings created by the driver during device add,
+-			// and those are polled for directly by the Ds/Ds4/XboxConnect* helpers
+-			// below. Leave the ID empty instead of blocking.
+-			hidInstanceId[0] = L'\0';
+-		}
+-		RegDeleteValueW(duoRegistryKey, valueName);
+-		RegCloseKey(duoRegistryKey);
+-	}
++    SP_DEVINSTALL_PARAMS_W installParams = { sizeof(installParams) };
++    SP_DRVINFO_DATA_W driver = { sizeof(driver) };
++    const HKEY key = SetupDiCreateDevRegKeyW(hDevInfo, &devInfoData, DICS_FLAG_GLOBAL, 0, DIREG_DEV, NULL, NULL);
++    if (key == INVALID_HANDLE_VALUE)
++    {
++        result = HRESULT_FROM_WIN32(GetLastError());
++    }
++    else
++    {
++        const LONG written = RegSetValueExW(key, L"Fw3GameSession", 0, REG_DWORD, (PBYTE)&SessionId, sizeof(SessionId));
++        RegCloseKey(key);
++        if (written != ERROR_SUCCESS) result = HRESULT_FROM_WIN32(written);
++    }
++    if (SUCCEEDED(result) && (!SetupDiSetDevicePropertyW(hDevInfo, &devInfoData, &DEVPKEY_Device_SessionId,
++        DEVPROP_TYPE_UINT32, (PBYTE)&SessionId, sizeof(SessionId), 0) ||
++        !SetupDiGetDeviceInstallParamsW(hDevInfo, &devInfoData, &installParams)))
++    {
++        result = HRESULT_FROM_WIN32(GetLastError());
++    }
++    if (SUCCEEDED(result))
++    {
++        installParams.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
++        wcscpy_s(installParams.DriverPath, ARRAYSIZE(installParams.DriverPath), publishedInf);
++        if (!SetupDiSetDeviceInstallParamsW(hDevInfo, &devInfoData, &installParams) ||
++            !SetupDiBuildDriverInfoList(hDevInfo, &devInfoData, SPDIT_COMPATDRIVER) ||
++            !SetupDiEnumDriverInfoW(hDevInfo, &devInfoData, SPDIT_COMPATDRIVER, 0, &driver) ||
++            !DiInstallDevice(NULL, hDevInfo, &devInfoData, &driver, 0, &rebootRequired))
++        {
++            result = HRESULT_FROM_WIN32(GetLastError());
++        }
++        SetupDiDestroyDriverInfoList(hDevInfo, &devInfoData, SPDIT_COMPATDRIVER);
++    }
++
++    if (SUCCEEDED(result) && hidInstanceId != NULL && hidInstanceIdSize > 0)
++        hidInstanceId[0] = L'\0';
++
++    if (FAILED(result)) RemoveDuoControllerDevice(instanceId);
++
+ 	SetupDiDestroyDeviceInfoList(hDevInfo);
+ 	return result;
+ }
+@@ -1400,6 +1400,8 @@
+ }
+ 
+ // ==================== Exported API ====================
++
++UINT32 WINAPI Fw3Controller_SessionScopeVersion(void) { return 1; }
+ 
+ HRESULT WINAPI DuoController_Initialize()
+ {
+--- a/DuoController/DuoController.def
++++ b/DuoController/DuoController.def
+@@ -6,3 +6,4 @@
+ DuoController_RemoveController
+ DuoController_SendReport
+ DriverEntry
++Fw3Controller_SessionScopeVersion
+--- a/DuoController/Ioctl.c
++++ b/DuoController/Ioctl.c
+@@ -833,6 +833,7 @@
+ 		return status;
+ 	}
+ 
++	if (!stringSizeCb) return STATUS_INVALID_DEVICE_STATE;
+ 	status = RequestCopyFromBuffer(Request, string, stringSizeCb);
+ 	return status;
+ }
+--- a/DuoController/DuoController.vcxproj
++++ b/DuoController/DuoController.vcxproj
+@@ -61,6 +61,7 @@
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64' OR '$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+     <TargetVersion>Windows10</TargetVersion>
+     <UMDF_VERSION_MAJOR>2</UMDF_VERSION_MAJOR>
+-    <_NT_TARGET_VERSION>0xA000005</_NT_TARGET_VERSION>
+-    <ValidationVersion>10.0.17134</ValidationVersion>
++    <UmdfVersion>2.33</UmdfVersion>
++    <_NT_TARGET_VERSION>0xA00000A</_NT_TARGET_VERSION>
++    <ValidationVersion>10.0.22000</ValidationVersion>
+   </PropertyGroup>
+--- a/DuoController/SharedMemoryServer.c
++++ b/DuoController/SharedMemoryServer.c
+@@ -142,8 +142,12 @@
+ 		INPUT_SHM_SIZE,
+ 		attr->InputMemName);
+ 
+-	if (attr->InputMappingHandle == NULL)
+-	{
++	if (attr->InputMappingHandle == NULL || GetLastError() == ERROR_ALREADY_EXISTS)
++	{
++		if (attr->InputMappingHandle) {
++			CloseHandle(attr->InputMappingHandle);
++			attr->InputMappingHandle = NULL;
++		}
+ 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_PIPE,
+ 			"CreateFileMappingW for input failed with %d\n", GetLastError()
+ 		);
+@@ -177,8 +181,12 @@
+ 		OUTPUT_SHM_SIZE,
+ 		attr->OutputMemName);
+ 
+-	if (attr->OutputMappingHandle == NULL)
+-	{
++	if (attr->OutputMappingHandle == NULL || GetLastError() == ERROR_ALREADY_EXISTS)
++	{
++		if (attr->OutputMappingHandle) {
++			CloseHandle(attr->OutputMappingHandle);
++			attr->OutputMappingHandle = NULL;
++		}
+ 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_PIPE,
+ 			"CreateFileMappingW for output failed with %d\n", GetLastError()
+ 		);
+@@ -214,8 +222,12 @@
+ 	// Create input event (auto-reset, initially non-signaled)
+ 	// DuoController sets this event after writing input data
+ 	attr->InputEvent = CreateEventW(pSa, FALSE, FALSE, attr->InputEventName);
+-	if (attr->InputEvent == NULL)
+-	{
++	if (attr->InputEvent == NULL || GetLastError() == ERROR_ALREADY_EXISTS)
++	{
++		if (attr->InputEvent) {
++			CloseHandle(attr->InputEvent);
++			attr->InputEvent = NULL;
++		}
+ 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_PIPE,
+ 			"CreateEventW for input failed with %d\n", GetLastError()
+ 		);
+@@ -233,8 +245,12 @@
+ 	// Create output event (auto-reset, initially non-signaled)
+ 	// DuoController sets this event after writing output (FFB) data
+ 	attr->OutputEvent = CreateEventW(pSa, FALSE, FALSE, attr->OutputEventName);
+-	if (attr->OutputEvent == NULL)
+-	{
++	if (attr->OutputEvent == NULL || GetLastError() == ERROR_ALREADY_EXISTS)
++	{
++		if (attr->OutputEvent) {
++			CloseHandle(attr->OutputEvent);
++			attr->OutputEvent = NULL;
++		}
+ 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_PIPE,
+ 			"CreateEventW for output failed with %d\n", GetLastError()
+ 		);
+@@ -399,14 +415,15 @@
+ 			// Read the message from shared memory
+ 			UCHAR buffer[BUFFER_SIZE];
+ 			RtlZeroMemory(buffer, sizeof(buffer));
+-			RtlCopyMemory(buffer, attr->InputView,
+-				sizeof(buffer) < INPUT_SHM_SIZE ? sizeof(buffer) : INPUT_SHM_SIZE);
++			C_ASSERT(BUFFER_SIZE >= INPUT_SHM_SIZE);
++			RtlCopyMemory(buffer, attr->InputView, INPUT_SHM_SIZE);
+ 
+ 			switch (buffer[0])
+ 			{
+ 			case INPUT_REPORT_FULL: // same message type for all controller types
+ 			{
+-				if (buffer[1] != DS_REPORT_SIZE && buffer[1] != XB1_REPORT_SIZE)
++				C_ASSERT(DS_REPORT_SIZE == XB1_REPORT_SIZE);
++				if (buffer[1] != DS_REPORT_SIZE)
+ 				{
+ 					TraceEvents(TRACE_LEVEL_ERROR, TRACE_PIPE,
+ 						"INPUT_REPORT_FULL has incorrect size. Expected: %d, Received: %d\n",
+@@ -694,12 +711,8 @@
+ 	PSECURITY_DESCRIPTOR pSd = NULL;
+ 	PSECURITY_ATTRIBUTES pSa = NULL;
+ 
+-	// Define the SDDL for the security descriptor.
+-	// Authenticated Users: read/write
+-	// Administrators: full control
+-	PCWSTR szSDDL = L"D:"
+-		L"(A;OICI;GRGW;;;AU)"
+-		L"(A;OICI;GA;;;BA)";
++	// Only the driver host and the elevated FW3 broker can open these objects.
++	PCWSTR szSDDL = L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)";
+ 
+ 	if (!ConvertStringSecurityDescriptorToSecurityDescriptor(szSDDL,
+ 		SDDL_REVISION_1, &pSd, NULL))
+@@ -733,7 +746,7 @@
+ 		}
+ 		if (pSa)
+ 		{
+-			LocalFree(pSa);
++			HeapFree(GetProcessHeap(), 0, pSa);
+ 			pSa = NULL;
+ 		}
+ 		SetLastError(dwError);
+@@ -755,6 +768,6 @@
+ 		{
+ 			LocalFree(pSa->lpSecurityDescriptor);
+ 		}
+-		LocalFree(pSa);
++		HeapFree(GetProcessHeap(), 0, pSa);
+ 	}
+ }
+diff --git a/DuoController/DuoController.rc b/DuoController/DuoController.rc
+index 95e31244d6d36ddca371264959e040bcdeeae63a..d713265e71e2f7f0d941ccef2e3fd24c546b1a4b 100644
+GIT binary patch
+delta 42
+tcmeBC=~3A*jf2r}@^lVEM#Ie~IbJdWIf^{Gn;&p9L73v3fAI>j001Ah41WLs
+
+delta 42
+tcmeBC=~3A*jf2r(@^lVEMuW{KIbJdWIf^{Gn;&p9L73v3fAI>j0019Z40`|o
+

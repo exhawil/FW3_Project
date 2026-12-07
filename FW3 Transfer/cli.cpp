@@ -12,13 +12,17 @@
 #ifdef FW3_REMOTE_CONTROL
 #include "remote_audio.hpp"
 #include "remote_capture.hpp"
+#include "remote_child_session.hpp"
 #include "remote_decoder.hpp"
 #include "remote_display.hpp"
 #include "remote_driver.hpp"
+#include "remote_gamepad_broker.hpp"
+#include "remote_games.hpp"
 #include "remote_presenter.hpp"
 #include "remote_session.hpp"
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <wtsapi32.h>
 #endif
 
 #include <algorithm>
@@ -73,12 +77,26 @@ void help(DWORD channel) {
                    L"  fw3lan remote-id                     Show this PC's pairing fingerprint\n"
 #ifdef FW3_REMOTE_CONTROL
                    L"  fw3lan remote-host <viewer-key>      Accept control only from the specified device\n"
+                   L"  fw3lan game-register <id> <name> <full-exe-path>   Register for the current Windows account\n"
+                   L"  fw3lan game-register-app <id> <name> <AUMID> <exe-name>   Register an Xbox or Microsoft Store game\n"
+                   L"  fw3lan game-remove <id>              Remove an app from this account's catalog\n"
+                   L"  fw3lan games                         List this account's registered games\n"
+                   L"  fw3lan game-session                  Verify the current session can host games\n"
+                   L"  fw3lan game-child-setting <status|enable|disable>   Configure Windows child sessions (changes require administrator)\n"
+                   L"  fw3lan game-child [<viewer-key> [--gamepad]]   Host games in a Windows child session (Ctrl+C stops)\n"
+                   L"  fw3lan gamepad-approval <allow|revoke> <local-user>   Approve the game account (administrator)\n"
+                   L"  fw3lan game-host <viewer-key> [--gamepad]   Serve games from the current RDP session\n"
+                   L"  fw3lan game-host-local <viewer-key>   Serve registered Win32 games on a virtual display\n"
+                   L"  fw3lan game-list <IPv4> <host-key>   List games available to this viewer\n"
+                   L"  fw3lan game-connect <IPv4> <host-key> [<id>]   Choose a game or start it by ID\n"
                    L"  fw3lan remote-connect <IPv4|relay> <key> [--extend] [--h264]   Open a remote screen\n"
                    L"  fw3lan remote-media <IPv4> <key> <previous|play-pause|next|stop|volume-down|mute|volume-up>\n"
                    L"  fw3lan remote-probe <IPv4|relay> <key> [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
                    L"  fw3lan remote-display status         Check the virtual display driver\n"
                    L"  fw3lan remote-display layout         List active monitors without changing them\n"
+                   L"  fw3lan remote-display idle           Detach the FW3-managed virtual monitor when idle\n"
                    L"  fw3lan remote-display install        Set up the packaged driver (administrator)\n"
+                   L"  fw3lan remote-display refresh        Load changed modes for the FW3-managed driver (administrator)\n"
                    L"  fw3lan remote-display remove         Remove the FW3-managed driver (administrator)\n"
                    L"  fw3lan remote-recover                Retry pending display and audio recovery\n"
 #endif
@@ -407,6 +425,34 @@ int remote_host(std::string id, std::stop_token stop, DWORD parent = 0, const wc
     remote::listen(transfer::data_folder(), listening.get_token(), callbacks);
     return stop.stop_requested() ? 130 : 0;
 }
+
+int game_host(std::string viewer, std::stop_token stop, bool useGamepad, HANDLE ready = nullptr, bool local = false) {
+    namespace remote = transfer::remote;
+    if (!remote::valid_device_id(viewer)) throw transfer::Error{L"유효한 뷰어 접속 키가 필요합니다."};
+    const auto session = local ? remote::GameSession::console() : remote::GameSession{};
+    std::unique_ptr<remote::GamepadBroker> gamepad;
+    if (useGamepad) gamepad = std::make_unique<remote::GamepadBroker>(session, ready != nullptr);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const auto folder = transfer::data_folder();
+    const transfer::Network network;
+    remote::HostCallbacks callbacks;
+    callbacks.gamesOnly = true;
+    callbacks.ready = [&] {
+        if (ready) {
+            if (!SetEvent(ready)) throw transfer::Error{L"게임 호스트 시작을 알릴 수 없습니다."};
+        } else {
+            print(STD_OUTPUT_HANDLE, L"listening\t" + std::to_wstring(remote::gamePort) + L"\t" +
+                transfer::wide(remote::device_id(folder)) + L"\n");
+        }
+    };
+    callbacks.allowed = [&](std::string_view id) { return id == viewer && session.active(); };
+    callbacks.session = [&](auto& channel, auto mode, std::string_view) {
+        remote::host_game_session(channel, mode, session, gamepad.get());
+    };
+    callbacks.failed = [](std::wstring_view error) { print(STD_ERROR_HANDLE, std::wstring(error) + L"\n"); };
+    remote::listen(folder, stop, callbacks);
+    return 0;
+}
 #endif
 
 } // namespace
@@ -553,6 +599,118 @@ int wmain(int argc, wchar_t* argv[]) {
             return 0;
         }
 #ifdef FW3_REMOTE_CONTROL
+        if (command == L"game-register" && argc == 5) {
+            transfer::remote::register_game(transfer::data_folder(),
+                {transfer::utf8(argv[2]), argv[3], transfer::fs::path(argv[4]), {}, {}});
+            return 0;
+        }
+        if (command == L"game-register-app" && argc == 6) {
+            transfer::remote::register_game(transfer::data_folder(),
+                {transfer::utf8(argv[2]), argv[3], {}, argv[4], argv[5]});
+            return 0;
+        }
+        if (command == L"game-remove" && argc == 3) {
+            transfer::remote::remove_game(transfer::data_folder(), transfer::utf8(argv[2]));
+            return 0;
+        }
+        if (command == L"games" && argc == 2) {
+            for (const auto& entry : transfer::remote::game_entries(transfer::data_folder()))
+                print(STD_OUTPUT_HANDLE, transfer::wide(entry.id) + L"\t" + entry.title + L"\t" +
+                    (entry.applicationId.empty() ? entry.executable.native() : entry.applicationId + L"\t" + entry.applicationImage) + L"\n");
+            return 0;
+        }
+        if (command == L"game-session" && argc == 2) {
+            const transfer::remote::GameSession session;
+            print(STD_OUTPUT_HANDLE, L"ready\n");
+            return 0;
+        }
+        if (command == L"game-child-setting" && argc == 3) {
+            const std::wstring_view setting = argv[2];
+            if (setting != L"status" && setting != L"enable" && setting != L"disable") return 2;
+            BOOL enabled{};
+            if (!WTSIsChildSessionsEnabled(&enabled))
+                throw transfer::Error{L"Windows 자식 세션 설정을 확인할 수 없습니다."};
+            if (setting != L"status" && (enabled != FALSE) != (setting == L"enable")) {
+                if (!WTSEnableChildSessions(setting == L"enable")) {
+                    const auto failure = GetLastError();
+                    throw transfer::Error{L"관리자 터미널에서 Windows 자식 세션 설정을 변경하세요. Windows 오류 " +
+                        std::to_wstring(failure)};
+                }
+                enabled = setting == L"enable";
+            }
+            print(STD_OUTPUT_HANDLE, enabled ? L"enabled\n" : L"disabled\n");
+            return 0;
+        }
+        if (command == L"gamepad-approval" && argc == 4) {
+            const std::wstring_view operation = argv[2];
+            if (operation != L"allow" && operation != L"revoke") return 2;
+            transfer::remote::approve_gamepad_account(argv[3], operation == L"allow");
+            return 0;
+        }
+        if (command == L"game-child" && (argc == 2 || argc == 3 || (argc == 4 && std::wstring_view(argv[3]) == L"--gamepad"))) {
+            namespace remote = transfer::remote;
+            const auto viewer = argc >= 3 ? transfer::utf8(argv[2]) : std::string{};
+            if (argc >= 3 && !remote::valid_device_id(viewer))
+                throw transfer::Error{L"유효한 뷰어 접속 키가 필요합니다."};
+            remote::hold_child_session(stop, [&](DWORD session) {
+                print(STD_OUTPUT_HANDLE, L"ready\t" + std::to_wstring(session) + L"\n");
+                if (!viewer.empty()) {
+                    const auto host = remote::device_id(transfer::data_folder());
+                    print(STD_OUTPUT_HANDLE, L"listening\t" + std::to_wstring(remote::gamePort) + L"\t" + transfer::wide(host) + L"\n");
+                }
+            }, viewer, argc == 4);
+            return 0;
+        }
+        if (command == L"--game-child-host" && (argc == 6 || (argc == 7 && std::wstring_view(argv[6]) == L"--gamepad"))) {
+            auto number = [](std::wstring_view value) -> DWORD {
+                if (value.empty() || value.size() > 10 || value.find_first_not_of(L"0123456789") != value.npos) return 0;
+                const auto parsed = std::wcstoull(value.data(), nullptr, 10);
+                return parsed <= MAXDWORD ? static_cast<DWORD>(parsed) : 0;
+            };
+            const DWORD child = number(argv[2]), parent = number(argv[3]);
+            DWORD actual{}, parentSession{};
+            const std::wstring_view signal = argv[4];
+            const auto prefix = transfer::remote::child_host_ready_prefix;
+            GUID identifier{};
+            if (!child || !parent || !ProcessIdToSessionId(GetCurrentProcessId(), &actual) || actual != child ||
+                !ProcessIdToSessionId(parent, &parentSession) || !parentSession || parentSession == actual ||
+                !signal.starts_with(prefix) || signal.size() != prefix.size() + 38 ||
+                FAILED(CLSIDFromString(argv[4] + prefix.size(), &identifier))) return 2;
+            const Handle parentProcess(OpenProcess(SYNCHRONIZE, FALSE, parent));
+            const Handle accepted(OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[4]));
+            if (!parentProcess.value || !accepted.value || WaitForSingleObject(parentProcess.value, 0) != WAIT_TIMEOUT) return 2;
+            std::stop_source hosting;
+            std::stop_callback interruptHost(stop, [&] { hosting.request_stop(); });
+            std::jthread watchParent([&](std::stop_token done) {
+                while (!done.stop_requested()) {
+                    if (WaitForSingleObject(parentProcess.value, 200) == WAIT_TIMEOUT) continue;
+                    hosting.request_stop();
+                    return;
+                }
+            });
+            return game_host(transfer::utf8(argv[5]), hosting.get_token(), argc == 7, accepted.value);
+        }
+        if (command == L"--gamepad-worker" && argc == 4) {
+            const std::wstring_view parent = argv[2];
+            if (parent.empty() || parent.size() > 10 || parent.find_first_not_of(L"0123456789") != parent.npos)
+                return 2;
+            return transfer::remote::run_gamepad_worker(std::wcstoul(argv[2], nullptr, 10), argv[3]);
+        }
+        if (command == L"game-host" && (argc == 3 || (argc == 4 && std::wstring_view(argv[3]) == L"--gamepad"))) {
+            return game_host(transfer::utf8(argv[2]), stop, argc == 4);
+        }
+        if (command == L"game-host-local" && argc == 3) {
+            return game_host(transfer::utf8(argv[2]), stop, false, nullptr, true);
+        }
+        if (command == L"game-list" && argc == 4) {
+            namespace remote = transfer::remote;
+            const transfer::Network network;
+            const remote::Mode mode{1920, 1080, remote::View::game, remote::Codec::h264};
+            auto channel = remote::connect(argv[2], transfer::utf8(argv[3]), transfer::data_folder(), mode, stop);
+            for (const auto& game : remote::read_game_catalog(*channel))
+                print(STD_OUTPUT_HANDLE, transfer::wide(game.id) + L"\t" + game.title + L"\n");
+            return 0;
+        }
         if (command == L"remote-host" && argc == 3) {
             return remote_host(transfer::utf8(argv[2]), stop);
         }
@@ -607,20 +765,29 @@ int wmain(int argc, wchar_t* argv[]) {
             if (!parent || *end) throw transfer::Error{L"관리자 원격 제어 요청자가 올바르지 않습니다."};
             return remote_host(transfer::utf8(argv[2]), stop, parent, argv[4]);
         }
-        if (command == L"remote-connect" && argc >= 4 && argc <= 6) {
+        if ((command == L"remote-connect" && argc >= 4 && argc <= 6) ||
+            (command == L"game-connect" && (argc == 4 || argc == 5))) {
+            const bool game = command == L"game-connect";
             const std::wstring_view address = argv[2];
             if ((address != L"relay" && (address.empty() || address.size() > 15 ||
                 address.find_first_not_of(L"0123456789.") != address.npos)) ||
                 !transfer::remote::valid_device_id(transfer::utf8(argv[3])))
                 throw transfer::Error{L"IPv4 주소 또는 relay와 원격 접속 키가 필요합니다."};
+            if (game && (address == L"relay" ||
+                         (argc == 5 && !transfer::remote::valid_game_id(transfer::utf8(argv[4])))))
+                throw transfer::Error{L"게임 호스트의 로컬 IPv4 주소와 등록된 게임 ID를 입력하세요."};
             std::wstring module(32768, L'\0');
             const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
             if (!length || length >= module.size()) throw transfer::Error{L"FW3 Transfer 설치 경로를 찾을 수 없습니다."};
             module.resize(length);
             const auto executable = transfer::fs::path(module).parent_path() / L"FW3Transfer.exe";
             auto arguments = L"--remote-view " + std::wstring(address) + L" " + argv[3];
+            if (game) {
+                if (argc == 5) arguments += L" --game " + std::wstring(argv[4]);
+                else arguments += L" --choose-game";
+            }
             bool extend = false, h264 = false;
-            for (int i = 4; i < argc; ++i) {
+            for (int i = 4; !game && i < argc; ++i) {
                 const std::wstring_view option = argv[i];
                 if (option == L"--extend" && !extend) extend = true;
                 else if (option == L"--h264" && !h264) h264 = true;
@@ -660,7 +827,12 @@ int wmain(int argc, wchar_t* argv[]) {
                           std::to_wstring(display.width) + L"\t" + std::to_wstring(display.height) + L"\n");
                 return 0;
             }
-            if (action == L"install") transfer::remote::install_driver();
+            if (action == L"idle") return transfer::remote::park_remote_display() ? 0 : 1;
+            if (action == L"install") {
+                transfer::remote::install_driver();
+                transfer::remote::park_remote_display();
+            }
+            else if (action == L"refresh") transfer::remote::refresh_driver();
             else if (action == L"remove") transfer::remote::remove_driver();
             else if (action != L"status") {
                 help(STD_ERROR_HANDLE);

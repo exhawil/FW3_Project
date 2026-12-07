@@ -29,7 +29,7 @@ private:
 
 void capture_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::atomic<bool>& enabled,
                           std::atomic<AudioState>& state, const std::filesystem::path& folder,
-                          const std::function<void()>& samplesReady = {}) noexcept;
+                          const std::function<void()>& samplesReady = {}, std::uint32_t gameProcess = 0) noexcept;
 void play_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::atomic<bool>& enabled,
                        std::atomic<AudioState>& state, const std::function<void()>& changed) noexcept;
 bool restore_audio_outputs(const std::filesystem::path& folder) noexcept;

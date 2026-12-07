@@ -200,6 +200,26 @@ final class Transport {
     }
 
     void sessionStarted() throws Exception { connection.setSoTimeout(20000); }
+    void gameStarting() throws Exception { connection.setSoTimeout(40000); }
+    private InetAddress viewerAddress;
+    private RelayRoute viewerRelay;
+    private int viewerPort;
+    private String viewerPeer;
+
+    void prepareViewerRetry(InetAddress address, int port, RelayRoute relay, String peer) {
+        viewerAddress = address;
+        viewerPort = port;
+        viewerRelay = relay;
+        viewerPeer = peer;
+    }
+
+    void reopenViewer() throws Exception {
+        Socket old = connection;
+        if (cancelled || old == null || viewerPeer == null) throw new java.io.IOException("연결을 닫았습니다.");
+        old.close();
+        if (viewerAddress == null) openRelay(viewerRelay, viewerPeer);
+        else open(viewerAddress, viewerPort, viewerRelay, viewerPeer);
+    }
     void useFileSocket(Socket socket) throws Exception {
         replaceSocket(socket);
         socket.setTcpNoDelay(true);
