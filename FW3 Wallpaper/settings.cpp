@@ -1,20 +1,24 @@
 #include "settings.hpp"
 #include "clock_art.hpp"
 #include "desktop.hpp"
+#include "widget_art.hpp"
 
+#include <shellapi.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <filesystem>
 
 namespace ui = fw3::ui;
 namespace {
-constexpr wchar_t windowClass[] = L"FW3.Wallpaper.Settings.v1";
-constexpr WORD settingsId = 101, applyId = 102, monitorId = 104;
+constexpr WORD settingsId = 101, applyId = 102, fullscreenId = 103, monitorId = 104;
 constexpr WORD firstSwitchId = 110, durationId = 114;
 constexpr WORD frameRateId = 115;
+constexpr WORD layoutModeId = 120, firstSlotId = 121, cityEditId = 125, citySaveId = 126, creditId = 127;
 constexpr UINT lightId = 201, darkId = 202;
 constexpr unsigned switchFlags[]{showYear, showMonthDay, showWeekday, use12Hour};
 constexpr const wchar_t* switchNames[]{L"연도 표시", L"월일 표시", L"요일 표시", L"24시간 표시"};
+constexpr const wchar_t* slotNames[]{L"왼쪽 위", L"오른쪽 위", L"왼쪽 아래", L"오른쪽 아래"};
+constexpr int pane_width(int width) { return std::clamp(width * 27 / 100, 232, 320); }
 
 std::filesystem::path preferences_path() {
     PWSTR documents = nullptr;
@@ -38,6 +42,10 @@ void Preferences::load() {
     wchar_t monitor[512]{};
     GetPrivateProfileStringW(L"Clock", L"Monitor", L"", monitor, ARRAYSIZE(monitor), path.c_str());
     monitorId = monitor;
+    WidgetLayout::unpack(GetPrivateProfileIntW(L"Widgets", L"Layout", widgets.packed(), path.c_str()), widgets);
+    wchar_t city[maxWeatherCity + 2]{};
+    GetPrivateProfileStringW(L"Widgets", L"WeatherCity", L"", city, ARRAYSIZE(city), path.c_str());
+    if (valid_weather_city(city)) weatherCity = city;
 }
 
 bool Preferences::save() const {
@@ -53,7 +61,8 @@ bool Preferences::save() const {
         ((clock.flags & use12Hour) ? L"1" : L"0") + L"\r\nCalendarFields=" +
         std::to_wstring(clock.flags & calendarOptions) + L"\r\nFlipMs=" + std::to_wstring(clock.flipMs) +
         L"\r\nFrameRate=" + std::to_wstring(clock.frameRate) +
-        L"\r\nMonitor=" + monitorId + L"\r\n";
+        L"\r\nMonitor=" + monitorId + L"\r\n[Widgets]\r\nLayout=" + std::to_wstring(widgets.packed()) +
+        L"\r\nWeatherCity=" + weatherCity + L"\r\n";
     const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     const auto size = static_cast<DWORD>(contents.size() * sizeof(wchar_t));
@@ -67,7 +76,7 @@ bool Preferences::save() const {
 
 SettingsWindow::~SettingsWindow() { if (window_) DestroyWindow(window_); }
 
-bool SettingsWindow::show(HINSTANCE instance, HWND controller, Preferences& prefs) {
+bool SettingsWindow::show(HINSTANCE instance, HWND controller, Preferences& prefs, const WidgetData& widgetData) {
     if (window_) {
         ShowWindow(window_, SW_RESTORE);
         SetForegroundWindow(window_);
@@ -75,18 +84,19 @@ bool SettingsWindow::show(HINSTANCE instance, HWND controller, Preferences& pref
     }
     controller_ = controller;
     prefs_ = &prefs;
+    widgetData_ = &widgetData;
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = windowClass;
+    wc.lpszClassName = settingsWindowClass;
     wc.lpfnWndProc = wndproc;
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
     if (!InitCommonControlsEx(&controls) ||
         (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)) return false;
     const UINT dpi = GetDpiForSystem();
-    CreateWindowExW(0, windowClass, L"FW3 Wallpaper", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(960, dpi), ui::scale(600, dpi), nullptr, nullptr, instance, this);
+    CreateWindowExW(0, settingsWindowClass, L"FW3 Wallpaper", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(960, dpi), ui::scale(620, dpi), nullptr, nullptr, instance, this);
     if (window_) ShowWindow(window_, SW_SHOW);
     return window_ != nullptr;
 }
@@ -94,7 +104,11 @@ bool SettingsWindow::show(HINSTANCE instance, HWND controller, Preferences& pref
 void SettingsWindow::refresh() {
     if (!window_) return;
     const bool active = SendMessageW(controller_, controlMessage, static_cast<WPARAM>(Command::active), 0) != 0;
-    SetWindowTextW(applyButton_, active ? L"배경 중지" : L"배경 적용");
+    const bool fullscreen = SendMessageW(controller_, controlMessage, static_cast<WPARAM>(Command::fullscreenActive), 0) != 0;
+    SetWindowTextW(applyButton_, active && !fullscreen ? L"배경 중지" : L"배경 적용");
+    SetWindowTextW(fullscreenButton_, fullscreen ? L"전체 화면 종료" : L"전체 화면");
+    EnableWindow(applyButton_, !fullscreen);
+    EnableWindow(monitorList_, !fullscreen);
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -130,15 +144,77 @@ void SettingsWindow::refresh_clock_options() {
     InvalidateRect(window_, nullptr, FALSE);
 }
 
+void SettingsWindow::refresh_widgets() {
+    if (!layoutMode_) return;
+    SendMessageW(layoutMode_, CB_SETCURSEL, prefs_->widgets.grid ? 1 : 0, 0);
+    for (unsigned i = 0; i < slotLists_.size(); ++i) {
+        SendMessageW(slotLists_[i], CB_SETCURSEL, static_cast<WPARAM>(prefs_->widgets.slots[i]), 0);
+        EnableWindow(slotLists_[i], prefs_->widgets.grid);
+    }
+    refresh_widget_preview();
+}
+
+void SettingsWindow::refresh_weather_city() {
+    if (cityEdit_) SetWindowTextW(cityEdit_, prefs_->weatherCity.c_str());
+    refresh_widget_preview();
+}
+
+void SettingsWindow::refresh_widget_preview() {
+    if (window_) InvalidateRect(window_, &preview_, FALSE);
+}
+
+bool SettingsWindow::create_widget_options(HINSTANCE instance) {
+    const auto create = [&](const wchar_t* cls, const wchar_t* title, DWORD style, WORD id = 0, DWORD exStyle = 0) {
+        return CreateWindowExW(exStyle, cls, title, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance, nullptr);
+    };
+    constexpr DWORD listStyle = WS_TABSTOP | CBS_DROPDOWNLIST;
+    layoutLabel_ = create(L"STATIC", L"화면 배치", SS_LEFT);
+    layoutMode_ = create(L"COMBOBOX", L"화면 배치", listStyle, layoutModeId);
+    cityLabel_ = create(L"STATIC", L"날씨 도시", SS_LEFT);
+    cityEdit_ = create(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, cityEditId, WS_EX_CLIENTEDGE);
+    citySave_ = create(L"BUTTON", L"저장", WS_TABSTOP | BS_OWNERDRAW, citySaveId);
+    weatherCreditLabel_ = create(L"STATIC", L"날씨 데이터", SS_LEFT);
+    weatherCredit_ = create(L"BUTTON", L"Open-Meteo · CC BY 4.0", WS_TABSTOP | BS_OWNERDRAW, creditId);
+    if (!layoutLabel_ || !layoutMode_ || !cityLabel_ || !cityEdit_ || !citySave_ || !weatherCreditLabel_ ||
+        !weatherCredit_ || !ui::style_button(citySave_, ui::Button::secondary) ||
+        !ui::style_button(weatherCredit_, ui::Button::secondary)) return false;
+    for (const auto* option : {L"시계만", L"4분할 위젯"})
+        if (SendMessageW(layoutMode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option)) < 0) return false;
+    for (unsigned i = 0; i < slotLists_.size(); ++i) {
+        slotLabels_[i] = create(L"STATIC", slotNames[i], SS_LEFT);
+        slotLists_[i] = create(L"COMBOBOX", slotNames[i], listStyle, static_cast<WORD>(firstSlotId + i));
+        if (!slotLabels_[i] || !slotLists_[i]) return false;
+        for (const auto* label : widgetLabels)
+            if (SendMessageW(slotLists_[i], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label)) < 0) return false;
+    }
+    SendMessageW(cityEdit_, EM_SETLIMITTEXT, maxWeatherCity, 0);
+    SendMessageW(cityEdit_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"예: 서울 또는 Bangkok, Thailand"));
+    ui::add_tooltip(citySave_, L"날씨 위젯의 현재 날씨와 7일 예보에 사용할 도시를 저장합니다.");
+    ui::add_tooltip(weatherCredit_, L"날씨 데이터 출처와 라이선스를 엽니다.");
+    refresh_widgets();
+    refresh_weather_city();
+    return true;
+}
+
 void SettingsWindow::prepare_theme() {
     if (!ui_.update_resources(GetDpiForWindow(window_), prefs_->theme)) return;
     ui_.apply_window_theme(window_);
-    for (const auto child : {settingsButton_, applyButton_, duration_, durationLabel_, frameRateList_, frameRateLabel_,
-                             monitorList_, monitorLabel_}) {
+    for (const auto child : {settingsButton_, applyButton_, fullscreenButton_, duration_, durationLabel_, frameRateList_, frameRateLabel_,
+                             monitorList_, monitorLabel_, layoutLabel_, layoutMode_, cityLabel_, cityEdit_, citySave_,
+                             weatherCredit_, weatherCreditLabel_}) {
         ui_.set_font(child);
         ui_.apply_window_theme(child);
     }
+    for (const auto combo : {layoutMode_, frameRateList_, monitorList_}) ui::style_dialog_combo(combo, ui_);
+    ui::style_dialog_field(cityEdit_, ui_);
     for (const auto child : switches_) ui_.set_font(child);
+    for (unsigned i = 0; i < slotLists_.size(); ++i) {
+        ui_.set_font(slotLabels_[i]);
+        ui_.set_font(slotLists_[i]);
+        ui_.apply_window_theme(slotLists_[i]);
+        ui::style_dialog_combo(slotLists_[i], ui_);
+    }
     ui_.release_previous_fonts();
     layout();
     InvalidateRect(window_, nullptr, FALSE);
@@ -146,12 +222,12 @@ void SettingsWindow::prepare_theme() {
 }
 
 void SettingsWindow::layout() {
-    if (!settingsButton_ || !applyButton_ || !duration_ || !durationLabel_ || !frameRateList_ || !frameRateLabel_ ||
+    if (!settingsButton_ || !applyButton_ || !fullscreenButton_ || !duration_ || !durationLabel_ || !frameRateList_ || !frameRateLabel_ ||
         !monitorList_ || !monitorLabel_) return;
     RECT client{};
     GetClientRect(window_, &client);
     const int right = ui_.dip(client.right);
-    const int pane = right - std::clamp(right * 27 / 100, 208, 320);
+    const int pane = right - pane_width(right);
     constexpr int row = ui::metrics::toolbarRow;
     constexpr int button = ui::metrics::toolbarButton;
     const int margin = ui::space::lg;
@@ -167,7 +243,28 @@ void SettingsWindow::layout() {
     ui::place(frameRateList_, ui_.rect(pane + margin, row + 279, right - margin, row + 400));
     ui::place(monitorLabel_, ui_.rect(pane + margin, row + 321, right - margin, row + 343));
     ui::place(monitorList_, ui_.rect(pane + margin, row + 347, right - margin, row + 447));
-    ui::place(applyButton_, ui_.rect(pane + margin, row + 396, right - margin, row + 396 + ui::metrics::dialogActionHeight));
+    constexpr int actionTop = row + 388;
+    constexpr int actionBottom = actionTop + ui::metrics::dialogActionHeight;
+    const int middle = (pane + right) / 2;
+    ui::place(applyButton_, ui_.rect(pane + margin, actionTop, middle - ui::space::xs, actionBottom));
+    ui::place(fullscreenButton_, ui_.rect(middle + ui::space::xs, actionTop, right - margin, actionBottom));
+    if (!layoutMode_) return;
+    const int left = ui::space::xl, end = pane - ui::space::xl, column = (left + end) / 2;
+    ui::place(layoutLabel_, ui_.rect(left, row + 23, left + 102, row + 49));
+    ui::place(layoutMode_, ui_.rect(left + 110, row + 17, left + 279, row + 88));
+    preview_ = ui_.rect(left, row + 63, end, row + 290);
+    for (unsigned i = 0; i < slotLists_.size(); ++i) {
+        const int x = (i & 1) ? column + ui::space::sm : left;
+        const int rightEdge = (i & 1) ? end : column - ui::space::sm;
+        const int y = row + 305 + ((i & 2) ? 65 : 0);
+        ui::place(slotLabels_[i], ui_.rect(x, y, rightEdge, y + 23));
+        ui::place(slotLists_[i], ui_.rect(x, y + 23, rightEdge, y + 157));
+    }
+    ui::place(cityLabel_, ui_.rect(left, row + 442, left + 91, row + 467));
+    ui::place(cityEdit_, ui_.rect(left + 94, row + 437, end - 73, row + 465));
+    ui::place(citySave_, ui_.rect(end - 63, row + 437, end, row + 465));
+    ui::place(weatherCreditLabel_, ui_.rect(left, row + 482, left + 92, row + 503));
+    ui::place(weatherCredit_, ui_.rect(left + 94, row + 477, left + 260, row + 505));
 }
 
 void SettingsWindow::paint() {
@@ -177,19 +274,39 @@ void SettingsWindow::paint() {
     GetClientRect(window_, &client);
     const auto& c = ui_.colors();
     const int right = ui_.dip(client.right), bottom = ui_.dip(client.bottom);
-    const int pane = right - std::clamp(right * 27 / 100, 208, 320);
+    const int pane = right - pane_width(right);
     constexpr int row = ui::metrics::toolbarRow;
     ui::fill(dc, client, c.canvas);
     ui::fill(dc, ui_.rect(pane, row, right, bottom), c.surface);
     ui::fill(dc, ui_.rect(pane - 1, row, pane, bottom), c.line);
     ui::paint_toolbar(dc, ui_.rect(0, 0, right, row), ui_, {});
 
-    const int cardRight = std::min(258, pane - ui::space::xl);
-    const RECT image = ui_.rect(ui::space::xl, row + ui::space::xl, cardRight, row + 148);
-    paint_clock_preview(dc, image, prefs_->clock);
-    ui::frame(dc, image, c.accent, 1);
-    ui_.text(dc, ui_.rect(ui::space::xl, row + 152, cardRight, row + 182), L"플립 시계",
-        ui::Type::strong, c.text);
+    if (!IsRectEmpty(&preview_)) {
+        if (prefs_->widgets.grid && clock_art_ready()) {
+            const int width = preview_.right - preview_.left, height = preview_.bottom - preview_.top;
+            SYSTEMTIME today{};
+            GetLocalTime(&today);
+            WidgetData sample = *widgetData_;
+            if (sample.weather.status == WeatherStatus::unset && !prefs_->weatherCity.empty()) {
+                sample.weather.status = WeatherStatus::loading;
+            }
+            {
+                Gdiplus::Graphics graphics(dc);
+                graphics.TranslateTransform(static_cast<float>(preview_.left), static_cast<float>(preview_.top));
+                paint_widget_board(graphics, width, height, prefs_->widgets, sample,
+                    {today.wYear, today.wMonth, today.wDay, today.wDayOfWeek}, prefs_->clock.flags);
+                for (unsigned i = 0; i < prefs_->widgets.slots.size(); ++i) {
+                    if (prefs_->widgets.slots[i] != Widget::clock) continue;
+                    const auto card = widget_card(i, static_cast<float>(width), static_cast<float>(height));
+                    paint_widget_clock_preview(graphics, widget_clock_area(card, prefs_->clock.flags), today.wHour,
+                        today.wMinute, prefs_->clock.flags);
+                }
+            }
+        } else {
+            paint_clock_preview(dc, preview_, prefs_->clock);
+        }
+        ui::frame(dc, preview_, c.line, 1);
+    }
     ui_.text(dc, ui_.rect(pane + ui::space::lg, row + 16, right - ui::space::lg, row + 47), L"플립 시계",
         ui::Type::title, c.text);
     EndPaint(window_, &ps);
@@ -224,7 +341,9 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
             window_, nullptr, instance, nullptr);
         monitorList_ = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
             0, 0, 0, 0, window_, reinterpret_cast<HMENU>(monitorId), instance, nullptr);
-        if (!settingsButton_ || !applyButton_ || !duration_ || !durationLabel_ || !frameRateList_ || !frameRateLabel_ ||
+        fullscreenButton_ = CreateWindowW(L"BUTTON", L"전체 화면", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0, 0, 0, 0, window_, reinterpret_cast<HMENU>(fullscreenId), instance, nullptr);
+        if (!settingsButton_ || !applyButton_ || !fullscreenButton_ || !duration_ || !durationLabel_ || !frameRateList_ || !frameRateLabel_ ||
             !monitorList_ || !monitorLabel_) return -1;
         SendMessageW(duration_, TBM_SETRANGE, FALSE, MAKELONG(minimumFlipMs, maximumFlipMs));
         SendMessageW(duration_, TBM_SETLINESIZE, 0, 50);
@@ -235,12 +354,15 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
             if (SendMessageW(frameRateList_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str())) < 0) return -1;
         }
         ui::add_tooltip(frameRateList_, L"분이 바뀔 때 재생하는 플립 애니메이션의 최대 프레임");
+        if (!create_widget_options(instance)) return -1;
         refresh_clock_options();
         refresh_monitors();
         prepare_theme();
         if (!ui::style_tool_button(settingsButton_, ui_, ui::ToolIcon::settings, ui::ToolLabel::iconOnly) ||
-            !ui::style_button(applyButton_, ui::Button::primary)) return -1;
+            !ui::style_button(applyButton_, ui::Button::primary) ||
+            !ui::style_button(fullscreenButton_, ui::Button::secondary)) return -1;
         ui::add_tooltip(settingsButton_, L"설정");
+        ui::add_tooltip(fullscreenButton_, L"선택한 모니터에 현재 화면 배치를 표시합니다. Esc로 종료합니다.");
         refresh();
         return 0;
     }
@@ -260,11 +382,39 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
                 if (!prefs_->save()) report_error(L"설정을 저장하지 못했습니다.");
                 prepare_theme();
             }
+        } else if (LOWORD(wp) == layoutModeId && HIWORD(wp) == CBN_SELCHANGE) {
+            auto layout = prefs_->widgets;
+            layout.grid = SendMessageW(layoutMode_, CB_GETCURSEL, 0, 0) == 1;
+            if (FAILED(static_cast<HRESULT>(SendMessageW(controller_, controlMessage,
+                    static_cast<WPARAM>(Command::setWidgetLayout), layout.packed()))))
+                report_error(L"화면 배치를 저장하지 못했습니다.");
+        } else if (LOWORD(wp) >= firstSlotId && LOWORD(wp) < firstSlotId + slotLists_.size() && HIWORD(wp) == CBN_SELCHANGE) {
+            const auto slot = LOWORD(wp) - firstSlotId;
+            const auto selected = SendMessageW(slotLists_[slot], CB_GETCURSEL, 0, 0);
+            if (selected < 0 || static_cast<size_t>(selected) >= widgetNames.size()) return 0;
+            auto layout = prefs_->widgets;
+            layout.slots[slot] = static_cast<Widget>(selected);
+            if (FAILED(static_cast<HRESULT>(SendMessageW(controller_, controlMessage,
+                    static_cast<WPARAM>(Command::setWidgetLayout), layout.packed()))))
+                report_error(L"위젯 배치를 저장하지 못했습니다.");
+        } else if (LOWORD(wp) == citySaveId && HIWORD(wp) == BN_CLICKED) {
+            wchar_t city[maxWeatherCity + 1]{};
+            const int length = GetWindowTextW(cityEdit_, city, ARRAYSIZE(city));
+            COPYDATASTRUCT data{weatherCityCopyData, static_cast<DWORD>((length + 1) * sizeof(wchar_t)), city};
+            if (!SendMessageW(controller_, WM_COPYDATA, reinterpret_cast<WPARAM>(window_), reinterpret_cast<LPARAM>(&data)))
+                report_error(L"도시 이름을 두 글자 이상 입력하거나 비워 주세요.");
+        } else if (LOWORD(wp) == creditId && HIWORD(wp) == BN_CLICKED) {
+            ShellExecuteW(window_, L"open", L"https://open-meteo.com/en/terms", nullptr, nullptr, SW_SHOWNORMAL);
         } else if (LOWORD(wp) == applyId && HIWORD(wp) == BN_CLICKED) {
             const auto active = SendMessageW(controller_, controlMessage, static_cast<WPARAM>(Command::active), 0);
             const auto hr = static_cast<HRESULT>(SendMessageW(controller_, controlMessage,
                 static_cast<WPARAM>(active ? Command::stop : Command::start), 0));
             if (FAILED(hr)) report_error(L"Windows 바탕화면에 플립 시계를 연결하지 못했습니다.");
+        } else if (LOWORD(wp) == fullscreenId && HIWORD(wp) == BN_CLICKED) {
+            const bool fullscreen = SendMessageW(controller_, controlMessage, static_cast<WPARAM>(Command::fullscreenActive), 0) != 0;
+            const auto hr = static_cast<HRESULT>(SendMessageW(controller_, controlMessage,
+                static_cast<WPARAM>(fullscreen ? Command::exitFullscreen : Command::fullscreen), 0));
+            if (FAILED(hr)) report_error(L"플립 시계를 전체 화면으로 열지 못했습니다.");
         } else if (LOWORD(wp) >= firstSwitchId && LOWORD(wp) < firstSwitchId + switches_.size() && HIWORD(wp) == BN_CLICKED) {
             const unsigned i = LOWORD(wp) - firstSwitchId;
             const unsigned flag = switchFlags[i];
@@ -303,7 +453,7 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* bounds = reinterpret_cast<MINMAXINFO*>(lp);
         const UINT dpi = GetDpiForWindow(window_);
-        bounds->ptMinTrackSize = {ui::scale(560, dpi), ui::scale(500, dpi)};
+        bounds->ptMinTrackSize = {ui::scale(720, dpi), ui::scale(590, dpi)};
         return 0;
     }
     case WM_DPICHANGED:
@@ -315,15 +465,23 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
         if (ui::draw_button(ui_, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
         break;
     case WM_CTLCOLORSTATIC:
-        SetTextColor(reinterpret_cast<HDC>(wp), ui_.colors().text);
-        SetBkColor(reinterpret_cast<HDC>(wp), ui_.colors().surface);
-        return reinterpret_cast<LRESULT>(ui_.surface_brush());
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        const auto dc = reinterpret_cast<HDC>(wp);
+        const auto child = reinterpret_cast<HWND>(lp);
+        const bool canvas = child == layoutLabel_ || child == cityLabel_ || child == weatherCreditLabel_ ||
+            std::find(slotLabels_.begin(), slotLabels_.end(), child) != slotLabels_.end();
+        const auto bg = canvas ? ui_.colors().canvas : ui_.colors().surface;
+        SetTextColor(dc, ui_.colors().text);
+        SetBkColor(dc, bg);
+        SetDCBrushColor(dc, bg);
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+    }
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
     case WM_CLOSE:
         DestroyWindow(window_);
-        if (!SendMessageW(controller_, controlMessage, static_cast<WPARAM>(Command::active), 0))
-            PostMessageW(controller_, WM_CLOSE, 0, 0);
+        PostMessageW(controller_, controlMessage, static_cast<WPARAM>(Command::exitIfIdle), 0);
         return 0;
     }
     return DefWindowProcW(window_, msg, wp, lp);
@@ -338,6 +496,10 @@ LRESULT CALLBACK SettingsWindow::wndproc(HWND window, UINT msg, WPARAM wp, LPARA
     }
     if (!self) return DefWindowProcW(window, msg, wp, lp);
     const auto result = self->message(msg, wp, lp);
-    if (msg == WM_NCDESTROY) self->window_ = nullptr;
+    if (msg == WM_NCDESTROY) {
+        self->window_ = nullptr;
+        self->layoutMode_ = nullptr;
+        self->cityEdit_ = nullptr;
+    }
     return result;
 }

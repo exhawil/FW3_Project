@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FW3 Wallpaper 위젯 보드</title>
+<style>
+  :root{color-scheme:dark;font:16px "Segoe UI","Malgun Gothic",sans-serif;color:#edf5f4;background:#0a141b}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:linear-gradient(130deg,#143039,#0a141b 78%);padding:clamp(16px,4vw,64px)}
+  main{width:min(100%,1440px);display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(285px,1fr));gap:clamp(12px,1.6vw,24px)}
+  article{position:relative;overflow:hidden;background:#10252d;border:1px solid #33505a;border-radius:20px;padding:clamp(18px,2vw,34px);box-shadow:0 9px 28px #06101355;min-height:310px}
+  .muted{color:#a6bfc4}
+  .clock{display:flex;flex-direction:column;justify-content:center;align-items:center;position:absolute;inset:18px 22px;gap:10px}
+  .digits{font-size:clamp(48px,10.5vw,151px);font-weight:750;letter-spacing:.03em;line-height:1;display:flex;align-items:center;gap:.07em}
+  .digits b{background:linear-gradient(#33383c 49%,#101415 49%,#101415 51%,#252d31 51%);padding:.09em .10em .14em;border:1px solid #536067;border-radius:.14em;box-shadow:inset 0 0 0 3px #171c20,0 6px 12px #080e13;text-shadow:0 2px 4px #081012}
+  .digits i{font-size:.64em;font-style:normal;color:#a6bfc4}
+  .month-line{display:flex;justify-content:space-between;align-items:center;margin:0 0 12px;gap:8px}.month-line strong{font-size:clamp(20px,2vw,34px)}
+  .today{color:#10252d;background:#91dfcb;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:700}
+  .dates{display:grid;grid-template-columns:repeat(7,1fr);text-align:center;font-variant-numeric:tabular-nums;row-gap:1px}
+  .dates span{display:grid;place-items:center;height:26px}.dates .weekday{color:#a6bfc4;font-size:12px}.dates .selected{margin:auto;width:26px;border-radius:50%;background:#91dfcb;color:#10252d;font-weight:700}.dates .sunday{color:#f4bb95}.dates .saturday{color:#9ec8f4}
+  .location{font-weight:700;font-size:25px;margin:0}.conditions{display:flex;justify-content:space-between;gap:12px;align-items:center}.temp{font-size:clamp(48px,7vw,104px);line-height:1.2;font-weight:650;letter-spacing:-.075em}.temp small{font-size:.41em;color:#a6bfc4;letter-spacing:0;margin-left:.15em}
+  .sun{width:clamp(54px,8vw,104px);aspect-ratio:1;color:#f4ce89;margin-right:4%}
+  .footer{position:absolute;inset:auto clamp(18px,2vw,34px) 16px;height:64px;border-top:1px solid #33505a}
+  .forecast{display:grid;grid-template-columns:repeat(7,1fr);text-align:center;padding-top:5px;font-size:12px}.forecast div{display:grid;gap:1px}.forecast b{font-size:19px;color:#9ec8f4;line-height:1.15}.forecast .sunny{color:#f4ce89}.forecast .today-label{color:#91dfcb}
+  .humidity{margin-left:16px;font-size:13px;color:#a6bfc4}
+  .meter{margin:0 0 10px}.meter>div:first-child{display:flex;justify-content:space-between;align-items:baseline;gap:8px;color:#dcebea}.meter strong{font-size:20px;font-variant-numeric:tabular-nums}.bar{height:7px;border-radius:20px;background:#27454d;margin-top:5px}.bar i{display:block;height:100%;border-radius:inherit;background:var(--ink);width:var(--fill)}
+  .disk{padding-top:5px;font-size:14px;--ink:#f4ce89;--fill:28%}.disk .disk-head{display:flex;justify-content:space-between}.disk .rates{display:grid;grid-template-columns:1fr 1fr;margin-top:7px}.disk small{color:#a6bfc4;margin-right:5px}
+  @media(max-width:650px){main{grid-template-columns:1fr}.digits{font-size:clamp(54px,20vw,135px)}}
+</style>
+</head>
+<body>
+<main aria-label="4분할 위젯 보드 미리보기">
+  <article>
+    <div class="clock"><div class="digits" aria-label="10시 24분"><b>1</b><b>0</b><i>:</i><b>2</b><b>4</b></div></div>
+  </article>
+  <article>
+    <div class="month-line"><strong>2026년 12월</strong><span class="today">오늘 7일</span></div>
+    <div class="dates" aria-label="2026년 12월">
+      <span class="weekday sunday">일</span><span class="weekday">월</span><span class="weekday">화</span><span class="weekday">수</span><span class="weekday">목</span><span class="weekday">금</span><span class="weekday saturday">토</span>
+      <span></span><span></span><span>1</span><span>2</span><span>3</span><span>4</span><span class="saturday">5</span>
+      <span class="sunday">6</span><span class="selected">7</span><span>8</span><span>9</span><span>10</span><span>11</span><span class="saturday">12</span>
+      <span class="sunday">13</span><span>14</span><span>15</span><span>16</span><span>17</span><span>18</span><span class="saturday">19</span>
+      <span class="sunday">20</span><span>21</span><span>22</span><span>23</span><span>24</span><span>25</span><span class="saturday">26</span>
+      <span class="sunday">27</span><span>28</span><span>29</span><span>30</span><span>31</span>
+    </div>
+  </article>
+  <article class="weather">
+    <p class="location">방콕, 태국</p>
+    <div class="conditions"><div><div class="temp">29<small>°C</small></div><span class="muted">맑음</span><span class="humidity">습도 61%</span></div>
+      <svg class="sun" viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="50" cy="50" r="19" fill="#f4ce8950"/><path d="M50 8v12m0 60v12M8 50h12m60 0h12M20 20l9 9m42 42 9 9m0-60-9 9M29 71l-9 9"/>
+      </svg>
+    </div>
+    <div class="footer forecast" aria-label="7일 예보 · 평균 기온과 강수확률">
+      <div><span class="today-label">오늘</span><b aria-label="비">☂</b><span>29.3° <span class="muted">67%</span></span></div>
+      <div><span>화</span><b aria-label="비">☂</b><span>29.2° <span class="muted">49%</span></span></div>
+      <div><span>수</span><b aria-label="흐림">☁</b><span>29.7° <span class="muted">61%</span></span></div>
+      <div><span>목</span><b class="sunny" aria-label="뇌우">⚡</b><span>28.6° <span class="muted">75%</span></span></div>
+      <div><span>금</span><b class="sunny" aria-label="맑음">☀</b><span>28.5° <span class="muted">65%</span></span></div>
+      <div><span>토</span><b aria-label="흐림">☁</b><span>28.9° <span class="muted">52%</span></span></div>
+      <div><span>일</span><b class="sunny" aria-label="맑음">☀</b><span>28.9° <span class="muted">35%</span></span></div>
+    </div>
+  </article>
+  <article class="system">
+    <div class="meter" style="--ink:#91dfcb;--fill:27%"><div>CPU<strong>27%</strong></div><div class="bar"><i></i></div></div>
+    <div class="meter" style="--ink:#9ec8f4;--fill:45%"><div>메모리 <span class="muted">14.4 / 32.0 GB</span><strong>45%</strong></div><div class="bar"><i></i></div></div>
+    <div class="meter" style="--ink:#c8b8f2;--fill:16%"><div>GPU<strong>16%</strong></div><div class="bar"><i></i></div></div>
+    <div class="footer disk">
+      <div class="disk-head">디스크 I/O <strong>28%</strong></div>
+      <div class="bar"><i></i></div>
+      <div class="rates"><span><small>읽기</small><strong>12.4 MB/s</strong></span><span><small>쓰기</small><strong>1.8 MB/s</strong></span></div>
+    </div>
+  </article>
+</main>
+</body>
+</html>

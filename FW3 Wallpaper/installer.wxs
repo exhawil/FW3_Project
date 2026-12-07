@@ -5,6 +5,22 @@
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="FW3WallpaperShortcutIcon.exe" SourceFile="$(var.ShortcutIcon)" />
     <Property Id="ARPPRODUCTICON" Value="FW3WallpaperShortcutIcon.exe" />
+    <Property Id="FW3WALLPAPER_RESTART" Secure="yes" />
+    <Binary Id="WallpaperInstallerActions" SourceFile="$(var.InstallerActions)" />
+    <CustomAction Id="CloseRunningWallpaper" BinaryRef="WallpaperInstallerActions" DllEntry="CloseRunningWallpaper"
+                  Execute="immediate" Return="check" />
+    <CustomAction Id="SaveWallpaperRollbackData" Property="RestoreWallpaperAfterRollback" Value="[FW3WALLPAPER_RESTART]" />
+    <CustomAction Id="RestoreWallpaperAfterRollback" BinaryRef="WallpaperInstallerActions" DllEntry="RestoreWallpaperAfterRollback"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RestartUpdatedWallpaper" BinaryRef="WallpaperInstallerActions" DllEntry="RestartUpdatedWallpaper"
+                  Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseRunningWallpaper" Before="InstallValidate"
+              Condition="(WIX_UPGRADE_DETECTED OR REINSTALL) AND NOT REMOVE AND NOT FW3WALLPAPER_RESTART" />
+      <Custom Action="SaveWallpaperRollbackData" After="InstallInitialize" Condition="FW3WALLPAPER_RESTART" />
+      <Custom Action="RestoreWallpaperAfterRollback" After="SaveWallpaperRollbackData" Condition="FW3WALLPAPER_RESTART" />
+      <Custom Action="RestartUpdatedWallpaper" After="InstallFinalize" Condition="FW3WALLPAPER_RESTART AND NOT REMOVE" />
+    </InstallExecuteSequence>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="FW3 Wallpaper">
         <Component Id="Wallpaper">

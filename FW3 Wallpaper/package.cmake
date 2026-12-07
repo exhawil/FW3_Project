@@ -11,6 +11,7 @@ endif()
 set(package "${BUILD}/FW3Wallpaper-Setup.msi")
 execute_process(COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
     -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Version=${VERSION}" -d "ShortcutIcon=${SHORTCUT_ICON}"
+    -d "InstallerActions=${INSTALLER_ACTIONS}"
     -o "${package}" COMMAND_ERROR_IS_FATAL ANY)
 file(SIZE "${package}" packageBytes)
 if(packageBytes GREATER 10000000)

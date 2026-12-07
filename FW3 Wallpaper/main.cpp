@@ -13,7 +13,10 @@
 namespace {
 constexpr UINT64 minuteTicks = 600000000;
 constexpr UINT sessionFlags = NOTIFY_FOR_THIS_SESSION;
+constexpr UINT surfaceDestroyed = WM_APP + 72;
+constexpr UINT_PTR widgetTimer = 1;
 using AnimationClock = std::chrono::steady_clock;
+enum class DisplayMode { stopped, wallpaper, fullscreen };
 
 struct TimeSample {
     ClockTime local{};
@@ -37,13 +40,17 @@ public:
         if (frameTimer_) CloseHandle(frameTimer_);
         if (timer_) CloseHandle(timer_);
     }
-    int run(bool background);
+    int run(bool background, bool restore = false);
 
 private:
     static LRESULT CALLBACK controller_proc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK surface_proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT message(UINT, WPARAM, LPARAM);
     LRESULT command(Command operation, unsigned argument = 0);
+    HRESULT show_clock(DisplayMode mode, unsigned monitor);
+    unsigned upgrade_state() const;
+    void register_restart() const;
+    void exit_fullscreen();
     HRESULT attach();
     void detach();
     HRESULT start();
@@ -53,6 +60,7 @@ private:
     void schedule_frame();
     void tick();
     void tick_frame();
+    bool refresh_widget_feeds();
     void draw(float phase);
 
     HINSTANCE instance_{};
@@ -60,6 +68,7 @@ private:
     HANDLE timer_{}, frameTimer_{};
     std::unique_ptr<ClockRenderer> renderer_;
     Preferences preferences_;
+    WidgetFeeds widgetFeeds_;
     SettingsWindow settings_;
     TimeSample current_{};
     ClockTime previous_{};
@@ -68,35 +77,41 @@ private:
     unsigned frameIntervals_{};
     unsigned transitions_{}, retiredPresents_{}, retiredDisplayed_{};
     unsigned attachedMonitor_{};
-    bool active_{}, animating_{}, locked_{}, registeredSession_{};
+    DisplayMode mode_ = DisplayMode::stopped;
+    std::wstring fullscreenMonitorId_;
+    bool resumeWallpaper_{}, animating_{}, locked_{}, registeredSession_{};
     HRESULT lastError_ = S_OK, lastPresent_ = S_OK;
     UINT taskbarCreated_{};
 };
 
 HRESULT App::attach() {
-    const auto layer = find_desktop_layer();
-    if (!layer.parent) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+    const bool fullscreen = mode_ == DisplayMode::fullscreen;
+    const auto layer = fullscreen ? DesktopLayer{nullptr, HWND_TOP, false} : find_desktop_layer();
+    if (!fullscreen && !layer.parent) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
     const auto monitors = desktop_monitors();
     if (monitors.empty()) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+    const auto& monitorId = fullscreen && !fullscreenMonitorId_.empty() ? fullscreenMonitorId_ : preferences_.monitorId;
     auto selected = std::find_if(monitors.begin(), monitors.end(), [&](const DisplayMonitor& monitor) {
-        return monitor.id == preferences_.monitorId;
+        return monitor.id == monitorId;
     });
     if (selected == monitors.end()) selected = monitors.begin();
     const auto& bounds = selected->bounds;
 
     // A child must share the Explorer window's DPI-awareness context.
-    const auto oldDpi = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(layer.parent));
+    const auto oldDpi = layer.parent ? SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(layer.parent)) : nullptr;
     POINT position{bounds.left, bounds.top};
-    MapWindowPoints(HWND_DESKTOP, layer.parent, &position, 1);
+    if (layer.parent) MapWindowPoints(HWND_DESKTOP, layer.parent, &position, 1);
     const auto width = bounds.right - bounds.left;
     const auto height = bounds.bottom - bounds.top;
-    surface_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT |
-                                (layer.raised ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP),
-        surfaceClass, L"FW3 Wallpaper", WS_POPUP | WS_CLIPSIBLINGS, position.x, position.y,
+    const DWORD exStyle = fullscreen ? WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP :
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT |
+        (layer.raised ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP);
+    surface_ = CreateWindowExW(exStyle, surfaceClass, fullscreen ? L"FW3 Wallpaper · 플립 시계" : L"FW3 Wallpaper",
+        WS_POPUP | WS_CLIPSIBLINGS, position.x, position.y,
         width, height, nullptr, nullptr, instance_, this);
     const DWORD createError = GetLastError();
     HRESULT parentResult = S_OK;
-    if (surface_) {
+    if (surface_ && layer.parent) {
         SetWindowLongPtrW(surface_, GWL_STYLE, WS_CHILD | WS_CLIPSIBLINGS);
         SetLastError(ERROR_SUCCESS);
         if (!SetParent(surface_, layer.parent) && GetLastError())
@@ -136,20 +151,22 @@ void App::detach() {
 }
 
 HRESULT App::start() {
-    if (active_ && surface_) return S_OK;
-    if (locked_) return HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
+    if (surface_) return S_OK;
     lastError_ = attach();
     if (FAILED(lastError_)) return lastError_;
-    active_ = true;
     resync(true);
     return lastError_;
 }
 
 void App::stop() {
-    active_ = false;
+    mode_ = DisplayMode::stopped;
+    resumeWallpaper_ = false;
+    fullscreenMonitorId_.clear();
     animating_ = false;
     CancelWaitableTimer(timer_);
     CancelWaitableTimer(frameTimer_);
+    KillTimer(controller_, widgetTimer);
+    widgetFeeds_.pause();
     detach();
 }
 
@@ -183,7 +200,8 @@ void App::schedule_frame() {
 
 void App::draw(float phase) {
     if (!renderer_) return;
-    lastPresent_ = renderer_->draw(previous_, current_.local, current_.date, phase, preferences_.clock);
+    lastPresent_ = renderer_->draw(previous_, current_.local, current_.date, phase, preferences_.clock,
+        preferences_.widgets, widgetFeeds_.data());
     if (FAILED(lastPresent_)) {
         lastError_ = lastPresent_;
         animating_ = false;
@@ -191,8 +209,14 @@ void App::draw(float phase) {
     }
 }
 
+bool App::refresh_widget_feeds() {
+    const bool changed = widgetFeeds_.refresh(preferences_.widgets, preferences_.weatherCity);
+    if (changed) settings_.refresh_widget_preview();
+    return changed;
+}
+
 void App::resync(bool repaint) {
-    if (!active_ || locked_) return;
+    if (mode_ == DisplayMode::stopped || locked_) return;
     if (!surface_) {
         lastError_ = attach();
         if (FAILED(lastError_)) {
@@ -203,20 +227,33 @@ void App::resync(bool repaint) {
     }
     const auto now = sample_time();
     const bool changed = now.local != current_.local ||
-        ((preferences_.clock.flags & calendarOptions) && now.date != current_.date);
+        (((preferences_.clock.flags & calendarOptions) || preferences_.widgets.shows(Widget::calendar)) &&
+            now.date != current_.date);
     current_ = now;
     previous_ = current_.local;
     const bool interrupted = std::exchange(animating_, false);
-    if (repaint || changed || interrupted) draw(1.0f);
+    const bool widgetsChanged = refresh_widget_feeds();
+    if (widgetFeeds_.needs_timer(preferences_.widgets, preferences_.weatherCity))
+        SetTimer(controller_, widgetTimer, 1000, nullptr);
+    else
+        KillTimer(controller_, widgetTimer);
+    if (repaint || changed || interrupted || widgetsChanged) draw(1.0f);
     schedule_minute(now.utc);
 }
 
 void App::tick() {
-    if (!active_ || locked_) return;
+    if (mode_ == DisplayMode::stopped || locked_) return;
     if (!surface_) { resync(true); return; }
 
     const auto now = sample_time();
     if (now.local == current_.local && now.date == current_.date) {
+        schedule_minute(now.utc);
+        return;
+    }
+    if (!preferences_.widgets.shows(Widget::clock)) {
+        const bool dateChanged = now.date != current_.date;
+        current_ = now;
+        if (dateChanged && preferences_.widgets.shows(Widget::calendar)) draw(1.0f);
         schedule_minute(now.utc);
         return;
     }
@@ -243,7 +280,7 @@ void App::tick() {
 }
 
 void App::tick_frame() {
-    if (!active_ || locked_ || !animating_ || !surface_) return;
+    if (locked_ || !animating_ || !surface_) return;
     const auto now = AnimationClock::now();
     if (now < nextFrame_) { schedule_frame(); return; }
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - flipStart_);
@@ -257,39 +294,90 @@ void App::tick_frame() {
     }
 }
 
+HRESULT App::show_clock(DisplayMode mode, unsigned monitor) {
+    if (locked_) return HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
+    const auto previousMode = mode_;
+    const bool fullscreen = mode == DisplayMode::fullscreen;
+    auto& monitorId = fullscreen ? fullscreenMonitorId_ : preferences_.monitorId;
+    auto previousMonitor = monitorId;
+    if (monitor) {
+        const auto displays = desktop_monitors();
+        if (monitor > displays.size()) return E_INVALIDARG;
+        monitorId = displays[monitor - 1].id;
+    }
+    if (mode != previousMode || monitorId != previousMonitor) detach();
+    mode_ = mode;
+    const auto hr = start();
+    if (FAILED(hr)) {
+        monitorId = std::move(previousMonitor);
+        if (previousMode == DisplayMode::stopped) {
+            stop();
+        } else {
+            detach();
+            mode_ = previousMode;
+            resync(true);
+            if (previousMode == DisplayMode::fullscreen && surface_) SetForegroundWindow(surface_);
+        }
+    } else if (fullscreen) {
+        if (previousMode != mode) resumeWallpaper_ = previousMode == DisplayMode::wallpaper;
+        SetForegroundWindow(surface_);
+    } else {
+        resumeWallpaper_ = false;
+        fullscreenMonitorId_.clear();
+        if (previousMonitor != monitorId) preferences_.save();
+    }
+    settings_.refresh_monitors();
+    settings_.refresh();
+    register_restart();
+    return hr;
+}
+
+unsigned App::upgrade_state() const {
+    const bool wallpaper = mode_ == DisplayMode::wallpaper || resumeWallpaper_;
+    const bool settings = settings_.visible() || mode_ == DisplayMode::fullscreen;
+    return (wallpaper ? restoreWallpaper : 0) | (settings ? restoreSettings : 0);
+}
+
+void App::register_restart() const {
+    const auto state = upgrade_state();
+    const wchar_t* args = state & restoreWallpaper
+        ? (state & restoreSettings ? L"--resume-with-settings" : L"--resume-background") : L"";
+    RegisterApplicationRestart(args, RESTART_NO_CRASH | RESTART_NO_HANG);
+}
+
+void App::exit_fullscreen() {
+    if (mode_ != DisplayMode::fullscreen) return;
+    const bool resume = resumeWallpaper_;
+    stop();
+    if (resume) {
+        mode_ = DisplayMode::wallpaper;
+        resync(true);
+    }
+    settings_.refresh_monitors();
+    settings_.refresh();
+    command(Command::exitIfIdle);
+}
+
 LRESULT App::command(Command operation, unsigned argument) {
     switch (operation) {
-    case Command::start: {
-        auto previous = preferences_.monitorId;
-        const bool wasActive = active_;
-        if (argument) {
-            const auto displays = desktop_monitors();
-            if (argument > displays.size()) return E_INVALIDARG;
-            preferences_.monitorId = displays[argument - 1].id;
-            if (previous != preferences_.monitorId && active_) detach();
-        }
-        const auto hr = start();
-        if (FAILED(hr) && previous != preferences_.monitorId) {
-            preferences_.monitorId = std::move(previous);
-            if (wasActive) start();
-        } else if (SUCCEEDED(hr) && previous != preferences_.monitorId) {
-            preferences_.save();
-        }
-        settings_.refresh_monitors();
-        settings_.refresh();
-        return hr;
-    }
+    case Command::start: return show_clock(DisplayMode::wallpaper, argument);
+    case Command::fullscreen: return show_clock(DisplayMode::fullscreen, argument);
+    case Command::exitFullscreen: exit_fullscreen(); return S_OK;
+    case Command::fullscreenActive: return mode_ == DisplayMode::fullscreen;
     case Command::stop:
         stop();
         settings_.refresh();
-        if (!settings_.visible()) PostMessageW(controller_, WM_CLOSE, 0, 0);
+        command(Command::exitIfIdle);
         return S_OK;
-    case Command::show:
-        return settings_.show(instance_, controller_, preferences_) ? S_OK : E_FAIL;
+    case Command::show: {
+        const bool shown = settings_.show(instance_, controller_, preferences_, widgetFeeds_.data());
+        if (shown) register_restart();
+        return shown ? S_OK : E_FAIL;
+    }
     case Command::quit:
         PostMessageW(controller_, WM_CLOSE, 0, 0);
         return S_OK;
-    case Command::active: return active_;
+    case Command::active: return mode_ != DisplayMode::stopped;
     case Command::presents: return retiredPresents_ + (renderer_ ? renderer_->presents() : 0);
     case Command::displayed: return retiredDisplayed_ + (renderer_ ? renderer_->displayed() : 0);
     case Command::transitions: return transitions_;
@@ -300,8 +388,22 @@ LRESULT App::command(Command operation, unsigned argument) {
     case Command::minuteKey: return current_.local.hour * 60 + current_.local.minute;
     case Command::monitor: return attachedMonitor_;
     case Command::clockOptions: return preferences_.clock.packed();
+    case Command::upgradeState: return upgrade_state();
+    case Command::widgetLayout: return preferences_.widgets.packed();
+    case Command::setWidgetLayout: {
+        WidgetLayout layout;
+        if (!WidgetLayout::unpack(argument, layout)) return E_INVALIDARG;
+        const auto previous = preferences_.widgets;
+        preferences_.widgets = layout;
+        const bool saved = previous == layout || preferences_.save();
+        if (!saved) preferences_.widgets = previous;
+        settings_.refresh_widgets();
+        if (saved) resync(true);
+        return saved ? S_OK : E_FAIL;
+    }
     case Command::exitIfIdle:
-        if (!active_ && !settings_.visible()) PostMessageW(controller_, WM_CLOSE, 0, 0);
+        if (mode_ == DisplayMode::stopped && !settings_.visible()) PostMessageW(controller_, WM_CLOSE, 0, 0);
+        else register_restart();
         return S_OK;
     case Command::setClockOptions: {
         const unsigned mask = (argument >> 8) & clockFlags;
@@ -329,20 +431,60 @@ LRESULT App::command(Command operation, unsigned argument) {
 
 LRESULT App::message(UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == controlMessage) return command(static_cast<Command>(wp), static_cast<unsigned>(lp));
-    if (msg == taskbarCreated_ && taskbarCreated_ && active_ && !locked_) {
+    if (msg == taskbarCreated_ && taskbarCreated_ && mode_ == DisplayMode::wallpaper && !locked_) {
         if (!surface_ || !IsWindow(surface_)) { detach(); resync(true); }
         return 0;
     }
     switch (msg) {
+    case WM_QUERYENDSESSION: return TRUE;
+    case WM_ENDSESSION:
+        if (wp) SendMessageW(controller_, WM_CLOSE, 0, 0);
+        return 0;
+    case WM_COPYDATA: {
+        const auto* request = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        if (!request || request->dwData != weatherCityCopyData || !request->lpData ||
+            request->cbData < sizeof(wchar_t) || request->cbData > (maxWeatherCity + 1) * sizeof(wchar_t) ||
+            request->cbData % sizeof(wchar_t)) return FALSE;
+        const auto* chars = static_cast<const wchar_t*>(request->lpData);
+        auto city = std::wstring_view(chars, request->cbData / sizeof(wchar_t) - 1);
+        if (chars[city.size()] != L'\0') return FALSE;
+        while (!city.empty() && city.front() == L' ') city.remove_prefix(1);
+        while (!city.empty() && city.back() == L' ') city.remove_suffix(1);
+        if (!valid_weather_city(city)) return FALSE;
+        auto previous = preferences_.weatherCity;
+        if (city == previous) return TRUE;
+        preferences_.weatherCity = city;
+        if (!preferences_.save()) {
+            preferences_.weatherCity = std::move(previous);
+            return FALSE;
+        }
+        settings_.refresh_weather_city();
+        resync(true);
+        return TRUE;
+    }
+    case WM_TIMER:
+        if (wp == widgetTimer && !locked_ && mode_ != DisplayMode::stopped) {
+            if (refresh_widget_feeds() && !animating_) draw(1.0f);
+            return 0;
+        }
+        break;
     case WM_TIMECHANGE: resync(false); return 0;
-    case WM_DISPLAYCHANGE:
-        if (active_ && !locked_) { detach(); resync(true); }
+    case WM_DISPLAYCHANGE: {
+        if (mode_ != DisplayMode::stopped && !locked_) {
+            const bool focused = mode_ == DisplayMode::fullscreen && GetForegroundWindow() == surface_;
+            detach();
+            resync(true);
+            if (focused && surface_) SetForegroundWindow(surface_);
+        }
         settings_.refresh_monitors();
         return 0;
+    }
     case WM_POWERBROADCAST:
         if (wp == PBT_APMSUSPEND) {
             CancelWaitableTimer(timer_);
             CancelWaitableTimer(frameTimer_);
+            KillTimer(controller_, widgetTimer);
+            widgetFeeds_.pause();
         }
         if (wp == PBT_APMRESUMEAUTOMATIC) resync(false);
         return TRUE;
@@ -352,13 +494,15 @@ LRESULT App::message(UINT msg, WPARAM wp, LPARAM lp) {
             animating_ = false;
             CancelWaitableTimer(timer_);
             CancelWaitableTimer(frameTimer_);
+            KillTimer(controller_, widgetTimer);
+            widgetFeeds_.pause();
         } else if (wp == WTS_SESSION_UNLOCK) {
             locked_ = false;
             resync(true);
         }
         return 0;
-    case WM_APP + 72: // Explorer destroyed the wallpaper child.
-        if (active_ && !locked_ && !surface_) { detach(); resync(true); }
+    case surfaceDestroyed:
+        if (mode_ != DisplayMode::stopped && !locked_ && !surface_) { detach(); resync(true); }
         return 0;
     case WM_CLOSE:
         stop();
@@ -385,8 +529,16 @@ LRESULT CALLBACK App::surface_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp) 
         const auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
-    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
-    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (app && app->mode_ == DisplayMode::fullscreen) {
+        if (msg == WM_CLOSE || (msg == WM_KEYDOWN && wp == VK_ESCAPE)) {
+            app->exit_fullscreen();
+            return 0;
+        }
+    } else {
+        if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    }
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
@@ -395,16 +547,15 @@ LRESULT CALLBACK App::surface_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     if (msg == WM_NCDESTROY) {
-        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (app && app->surface_ == window) {
             app->surface_ = nullptr;
-            PostMessageW(app->controller_, WM_APP + 72, 0, 0);
+            PostMessageW(app->controller_, surfaceDestroyed, 0, 0);
         }
     }
     return DefWindowProcW(window, msg, wp, lp);
 }
 
-int App::run(bool background) {
+int App::run(bool background, bool restore) {
     timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     if (!timer_) return 1;
     frameTimer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -413,6 +564,7 @@ int App::run(bool background) {
     if (!frameTimer_) return 1;
     WNDCLASSW wc{};
     wc.hInstance = instance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = surfaceClass;
     wc.lpfnWndProc = surface_proc;
     if (!RegisterClassW(&wc)) return 1;
@@ -425,6 +577,10 @@ int App::run(bool background) {
         0, 0, 0, 0, nullptr, nullptr, instance_, this);
     if (!controller_) return 1;
     registeredSession_ = WTSRegisterSessionNotification(controller_, sessionFlags) != FALSE;
+    if (restore && FAILED(show_clock(DisplayMode::wallpaper, 0)) && background) {
+        SendMessageW(controller_, WM_CLOSE, 0, 0);
+        return 1;
+    }
     if (!background && FAILED(static_cast<HRESULT>(command(Command::show)))) {
         SendMessageW(controller_, WM_CLOSE, 0, 0);
         return 1;
@@ -453,7 +609,9 @@ int App::run(bool background) {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
-    const bool background = std::wstring_view(args) == L"--controller";
+    const std::wstring_view commandLine(args);
+    const bool background = commandLine == L"--controller" || commandLine == L"--resume-background";
+    const bool restore = commandLine == L"--resume-background" || commandLine == L"--resume-with-settings";
     const HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\FW3.Wallpaper.Instance.v1");
     if (!instanceMutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -467,7 +625,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
         return existing ? 0 : 1;
     }
     App app(instance);
-    const int result = app.run(background);
+    const int result = app.run(background, restore);
     CloseHandle(instanceMutex);
     return result;
 }

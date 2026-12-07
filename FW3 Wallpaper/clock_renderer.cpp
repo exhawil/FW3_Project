@@ -1,5 +1,7 @@
 #include "clock_renderer.hpp"
 #include "clock_art.hpp"
+#include "widget_art.hpp"
+#include "clock_dashboard.h"
 #include "clock_pixel.h"
 #include "clock_vertex.h"
 
@@ -18,7 +20,7 @@ struct Params {
 };
 static_assert(sizeof(Params) == 48);
 
-HRESULT make_digits(ID3D11Device& device, ID3D11ShaderResourceView** view) {
+HRESULT make_digits(ID3D11Device& device, ID3D11ShaderResourceView** view, bool widget = false) {
     using namespace Gdiplus;
     constexpr int cell = 180, width = cell * 20, height = 288;
     if (!clock_art_ready()) return E_FAIL;
@@ -27,10 +29,30 @@ HRESULT make_digits(ID3D11Device& device, ID3D11ShaderResourceView** view) {
         Graphics drawing(&atlas);
         drawing.Clear(Color(0, 0, 0, 0));
         drawing.SetSmoothingMode(SmoothingModeAntiAlias);
-        for (unsigned i = 0; i < 10; ++i)
-            paint_clock_digit(drawing, {cell * static_cast<float>(i), 0, cell, height}, i, Color(255, 255, 255));
-        for (unsigned i = 0; i < 10; ++i)
-            paint_clock_korean(drawing, {cell * static_cast<float>(i + 10), 0, cell, height}, i, Color(255, 255, 255));
+        if (widget) {
+            FontFamily family(L"Segoe UI");
+            const auto* format = StringFormat::GenericTypographic();
+            SolidBrush paint(Color(255, 255, 255));
+            for (unsigned i = 0; i < 10; ++i) {
+                const wchar_t digit = static_cast<wchar_t>(L'0' + i);
+                GraphicsPath path;
+                path.AddString(&digit, 1, &family, FontStyleBold, 310.0f, PointF(0, 0), format);
+                RectF bounds;
+                path.GetBounds(&bounds);
+                if (bounds.Width <= 0 || bounds.Height <= 0) return E_FAIL;
+                const float scale = std::min(152.0f / bounds.Width, 245.0f / bounds.Height);
+                const float x = cell * (static_cast<float>(i) + .5f) - scale * (bounds.X + bounds.Width * .5f);
+                const float y = height * .5f - scale * (bounds.Y + bounds.Height * .5f);
+                Matrix transform(scale, 0, 0, scale, x, y);
+                path.Transform(&transform);
+                drawing.FillPath(&paint, &path);
+            }
+        } else {
+            for (unsigned i = 0; i < 10; ++i)
+                paint_clock_digit(drawing, {cell * static_cast<float>(i), 0, cell, height}, i, Color(255, 255, 255));
+            for (unsigned i = 0; i < 10; ++i)
+                paint_clock_korean(drawing, {cell * static_cast<float>(i + 10), 0, cell, height}, i, Color(255, 255, 255));
+        }
         drawing.Flush(FlushIntentionSync);
     }
     BitmapData data{};
@@ -110,13 +132,10 @@ HRESULT ClockRenderer::initialize(HWND window, HMONITOR monitor, UINT width, UIN
     FW3_TRY(swap_->GetBuffer(0, IID_PPV_ARGS(&back)));
     FW3_TRY(device_->CreateRenderTargetView(back.Get(), nullptr, &target_));
     ComPtr<ID3D11VertexShader> vertexShader;
-    ComPtr<ID3D11PixelShader> pixelShader;
     FW3_TRY(device_->CreateVertexShader(clockVertex, sizeof(clockVertex), nullptr, &vertexShader));
-    FW3_TRY(device_->CreatePixelShader(clockPixel, sizeof(clockPixel), nullptr, &pixelShader));
+    FW3_TRY(device_->CreatePixelShader(clockPixel, sizeof(clockPixel), nullptr, &clockPixel_));
     const D3D11_BUFFER_DESC constants{sizeof(Params), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     FW3_TRY(device_->CreateBuffer(&constants, nullptr, &constants_));
-    ComPtr<ID3D11ShaderResourceView> digits;
-    FW3_TRY(make_digits(*device_.Get(), &digits));
     D3D11_SAMPLER_DESC sampler{};
     sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -124,25 +143,85 @@ HRESULT ClockRenderer::initialize(HWND window, HMONITOR monitor, UINT width, UIN
     sampler.MaxLOD = D3D11_FLOAT32_MAX;
     ComPtr<ID3D11SamplerState> samples;
     FW3_TRY(device_->CreateSamplerState(&sampler, &samples));
-    const D3D11_VIEWPORT view{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
-    context_->RSSetViewports(1, &view);
+    viewport_ = {0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vertexShader.Get(), nullptr, 0);
-    context_->PSSetShader(pixelShader.Get(), nullptr, 0);
     context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
-    context_->PSSetShaderResources(0, 1, digits.GetAddressOf());
     context_->PSSetSamplers(0, 1, samples.GetAddressOf());
-    const float span = std::min(static_cast<float>(width) / 2.29f, static_cast<float>(height) / 1.20f);
-    relativeWidth_ = width / span;
-    relativeHeight_ = height / span;
     return S_OK;
 }
 
-HRESULT ClockRenderer::draw(ClockTime before, ClockTime after, ClockDate date, float phase, const ClockOptions& options) {
-    const Params params{relativeWidth_, relativeHeight_, phase, options.flags, before, after, date};
-    context_->OMSetRenderTargets(1, target_.GetAddressOf(), nullptr);
+HRESULT ClockRenderer::update_board(const WidgetLayout& layout, const WidgetData& data, const ClockDate& date,
+                                    unsigned dateFlags) {
+    if (boardView_ && layout == boardLayout_ && data == boardData_ && date == boardDate_ && dateFlags == boardClockFlags_)
+        return S_OK;
+    const auto width = static_cast<UINT>(viewport_.Width), height = static_cast<UINT>(viewport_.Height);
+    if (!boardView_) {
+        if (!clock_art_ready()) return E_FAIL;
+        FW3_TRY(device_->CreatePixelShader(dashboardPixel, sizeof(dashboardPixel), nullptr, &boardPixel_));
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        FW3_TRY(device_->CreateTexture2D(&desc, nullptr, &boardTexture_));
+        FW3_TRY(device_->CreateShaderResourceView(boardTexture_.Get(), nullptr, &boardView_));
+        boardPixels_.resize(static_cast<size_t>(width) * height);
+    }
+    const UINT stride = width * sizeof(DWORD);
+    Gdiplus::Bitmap bitmap(static_cast<INT>(width), static_cast<INT>(height), static_cast<INT>(stride),
+        PixelFormat32bppRGB, reinterpret_cast<BYTE*>(boardPixels_.data()));
+    if (bitmap.GetLastStatus() != Gdiplus::Ok) return E_FAIL;
+    {
+        Gdiplus::Graphics graphics(&bitmap);
+        paint_widget_board(graphics, static_cast<int>(width), static_cast<int>(height), layout, data, date, dateFlags);
+        graphics.Flush(Gdiplus::FlushIntentionSync);
+    }
+    context_->UpdateSubresource(boardTexture_.Get(), 0, nullptr, boardPixels_.data(), stride, 0);
+    boardLayout_ = layout;
+    boardData_ = data;
+    boardDate_ = date;
+    boardClockFlags_ = dateFlags;
+    return S_OK;
+}
+
+void ClockRenderer::draw_clock(const D3D11_VIEWPORT& view, ClockTime before, ClockTime after, ClockDate date,
+                              float phase, unsigned options, bool widget) {
+    const float width = widget ? 2.15f : 2.29f;
+    const float height = widget ? .82f : 1.20f;
+    const float span = std::min(view.Width / width, view.Height / height);
+    const Params params{view.Width / span, view.Height / span, phase, options | (widget ? 16u : 0u), before, after, date};
+    context_->RSSetViewports(1, &view);
+    context_->PSSetShader(clockPixel_.Get(), nullptr, 0);
+    context_->PSSetShaderResources(0, 1, widget ? widgetDigits_.GetAddressOf() : clockDigits_.GetAddressOf());
     context_->UpdateSubresource(constants_.Get(), 0, nullptr, &params, 0, 0);
     context_->Draw(3, 0);
+}
+
+HRESULT ClockRenderer::draw(ClockTime before, ClockTime after, ClockDate date, float phase, const ClockOptions& options,
+                            const WidgetLayout& layout, const WidgetData& data) {
+    context_->OMSetRenderTargets(1, target_.GetAddressOf(), nullptr);
+    if (layout.grid) {
+        FW3_TRY(update_board(layout, data, date, options.flags & calendarOptions));
+        context_->RSSetViewports(1, &viewport_);
+        context_->PSSetShader(boardPixel_.Get(), nullptr, 0);
+        context_->PSSetShaderResources(1, 1, boardView_.GetAddressOf());
+        context_->Draw(3, 0);
+        if (layout.shows(Widget::clock) && !widgetDigits_)
+            FW3_TRY(make_digits(*device_.Get(), &widgetDigits_, true));
+        for (unsigned i = 0; i < layout.slots.size(); ++i) {
+            if (layout.slots[i] != Widget::clock) continue;
+            const auto area = widget_clock_area(widget_card(i, viewport_.Width, viewport_.Height), options.flags);
+            draw_clock({area.X, area.Y, area.Width, area.Height, 0, 1}, before, after, date, phase, options.flags, true);
+        }
+    } else {
+        if (!clockDigits_) FW3_TRY(make_digits(*device_.Get(), &clockDigits_));
+        draw_clock(viewport_, before, after, date, phase, options.flags, false);
+    }
     ++presents_;
     lastPresent_ = swap_->Present(1, 0);
     if (lastPresent_ == S_OK) ++displayed_;

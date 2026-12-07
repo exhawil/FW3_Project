@@ -7,6 +7,7 @@ cbuffer Clock : register(b0) {
     uint4 date;
 };
 Texture2D<float> digits : register(t0);
+Texture2D<float4> widgetBoard : register(t1);
 SamplerState digitSampler : register(s0);
 
 struct Vertex {
@@ -19,6 +20,10 @@ Vertex vertex(uint id : SV_VertexID) {
     v.uv = float2((id << 1) & 2, id & 2);
     v.position = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
+}
+
+float4 dashboard(Vertex input) : SV_Target {
+    return float4(widgetBoard.Load(int3(input.position.xy, 0)).rgb, 1);
 }
 
 float rim(float2 p, float2 size, float radius) {
@@ -100,8 +105,57 @@ float flipAngle(float progress) {
     return pi - .115 * sin(pi * rebound) * (1 - rebound);
 }
 
+float3 widgetFace(float2 p, uint digit, float shade) {
+    const float3 base = p.y < 0 ? float3(.22, .24, .26) : float3(.145, .177, .192);
+    const float ink = glyph(p + float2(0, .012), float2(.326, .58), digit);
+    const float3 paper = float3(.93, .96, .96);
+    return lerp(base, paper, ink) * shade;
+}
+
+float3 widgetClock(float2 p) {
+    const float3 panel = float3(16, 37, 45) / 255.0;
+    const float3 trim = float3(.33, .39, .42);
+    if (abs(p.x) < .11) {
+        const float dot = length(float2(p.x, abs(p.y) - .072)) - .025;
+        return lerp(panel, float3(.66, .75, .77), mask(dot));
+    }
+    const bool hours = p.x < 0;
+    const float distance = abs(p.x);
+    const bool outer = distance > .5895;
+    const float2 local = float2(p.x - (hours ? -1 : 1) * (outer ? .818 : .361), p.y);
+    const bool tens = hours ? outer : !outer;
+    const uint oldTime = hours ? hourText(beforeTime.x) : beforeTime.y;
+    const uint newTime = hours ? hourText(afterTime.x) : afterTime.y;
+    const uint oldDigit = tens ? oldTime / 10 : oldTime % 10;
+    const uint newDigit = tens ? newTime / 10 : newTime % 10;
+    const float outerEdge = rim(local, float2(.211, .355), .061);
+    const float tile = rim(local, float2(.201, .345), .053);
+    const float shadow = 1 - smoothstep(0, .026, rim(local - float2(0, .018), float2(.219, .36), .065));
+    float3 color = panel * (1 - .48 * shadow);
+    color = lerp(color, trim, mask(outerEdge));
+    const bool flipping = oldDigit != newDigit && phase < 1;
+    const uint stillDigit = flipping && local.y > 0 && phase < .53 ? oldDigit : newDigit;
+    float3 face = widgetFace(local, stillDigit, 1);
+    color = lerp(color, face, mask(tile));
+    color = lerp(color, float3(.065, .080, .088), mask(tile) * (1 - smoothstep(.002, .007, abs(local.y))));
+    if (flipping) {
+        const float angle = flipAngle(phase);
+        const float cosine = cos(angle), lift = sin(angle);
+        const float reach = .345 * abs(cosine) / (1 - .345 * lift / 2.55);
+        const float edgeY = abs(local.y) / max(.002, abs(cosine) + abs(local.y) * lift / 2.55);
+        const float2 flap = float2(local.x * (1 - edgeY * lift / 2.55), cosine >= 0 ? -edgeY : edgeY);
+        const float side = cosine >= 0 ? step(local.y, 0) : step(0, local.y);
+        const float coverage = side * mask(abs(local.y) - reach) *
+            mask(rim(flap, float2(.201, .345), .053)) * mask(abs(local.x) - .205);
+        face = widgetFace(flap, cosine >= 0 ? oldDigit : newDigit, .59 + .41 * abs(cosine));
+        color = lerp(color, face, coverage);
+    }
+    return color;
+}
+
 float4 pixel(Vertex input) : SV_Target {
     const float2 screen = (input.uv - .5) * relativeSize;
+    if (options & 16) return float4(widgetClock(screen), 1);
     const bool withCalendar = (options & 7) != 0;
     const float2 p = screen - float2(0, withCalendar ? .093 : 0);
     const float noise = frac(dot(floor(input.position.xy), float2(.754877666, .56984029))) - .5;
