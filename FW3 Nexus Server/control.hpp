@@ -1,0 +1,21 @@
+#pragma once
+#include <string>
+#include <string_view>
+
+namespace nexus {
+struct Connection {
+    std::wstring endpoint{L"127.0.0.1"};
+    std::wstring port{L"18022"};
+    std::wstring identity;
+    std::wstring knownHosts;
+};
+struct Result { unsigned exitCode{}; std::wstring text; };
+bool operation(std::wstring_view action) noexcept;
+bool privileged(std::wstring_view action) noexcept;
+Result run(const Connection& connection, std::wstring_view action, std::string_view input = {});
+Result stage_release(const Connection& connection,std::wstring_view archive);
+Result activate_release(const Connection& connection,std::wstring_view release);
+std::wstring from_utf8(std::string_view value);
+std::string to_utf8(std::wstring_view value);
+std::string json_string(std::wstring_view value);
+}

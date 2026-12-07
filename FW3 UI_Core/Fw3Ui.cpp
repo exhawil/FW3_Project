@@ -322,9 +322,7 @@ BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
         else if (kind == BS_PUSHBUTTON || kind == BS_DEFPUSHBUTTON || is_checkbox(kind))
             SetWindowSubclass(child, dialog_control_proc, 3, reinterpret_cast<DWORD_PTR>(&ui));
     } else if (CompareStringOrdinal(klass,-1,WC_COMBOBOXW,-1,TRUE) == CSTR_EQUAL) {
-        if ((style & 3) == CBS_DROPDOWNLIST && !(style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)))
-            SetWindowSubclass(child, dialog_control_proc, 2, reinterpret_cast<DWORD_PTR>(&ui));
-        theme_combo_popup(child, ui);
+        style_dialog_combo(child, ui);
     }
     return TRUE;
 }
@@ -594,6 +592,24 @@ bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF co
         line({{2,4},{2,12}}); line({{14,4},{14,12}});
         curve({{2,8},{2,12},{14,12},{14,8}});
         curve({{2,12},{2,16},{14,16},{14,12}}); break;
+    }
+    case ToolIcon::processor:
+        box(4,4,13,13); box(6,6,11,11);
+        for(int pin:{6,10}){
+            line({{pin,2},{pin,4}}); line({{pin,12},{pin,14}});
+            line({{2,pin},{4,pin}}); line({{12,pin},{14,pin}});
+        }
+        break;
+    case ToolIcon::memory:
+        box(1,4,15,11); box(3,6,7,9); box(9,6,13,9);
+        for(int pin:{3,6,9,12}) line({{pin,11},{pin,13}});
+        break;
+    case ToolIcon::graphicsCard: {
+        box(3,4,15,12);
+        const auto a=point(6,5), b=point(12,11);
+        Ellipse(dc,a.x,a.y,b.x,b.y);
+        line({{1,3},{1,13}}); line({{1,6},{3,6}}); line({{5,12},{5,14},{10,14},{10,12}});
+        break;
     }
     case ToolIcon::stop:
         box(3,3,13,13); break;
@@ -1152,6 +1168,8 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const bool colorIcon=label==ToolLabel::colorIcon;
     const bool swatch=label==ToolLabel::colorSegment||swatchMenu||chipOnly;
     const bool gridCell = label == ToolLabel::gridCell;
+    const bool navigation = label == ToolLabel::navigation;
+    const int navigationInset = navigation ? ui.px(9) : 0;
     const bool segment = label == ToolLabel::segment || swatch || gridCell;
     const bool active=enabled&&(down||(!toggle&&checked)||(field&&focused));
     const auto foreground=toolbar_field_text(ui,enabled,field?active:checked,c.text);
@@ -1165,13 +1183,19 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         const bool framed = ((!toggle&&checked)||hot||down||segment||outlined)&&(!toggle||down);
         const auto edge = checked&&enabled ? c.focus : outlined&&!enabled ? c.line : c.border;
         const auto outline = framed ? soft_outline(ui,body,edge,gridCell ? 100 : checked&&enabled ? 40 : 54) : body;
-        fill(dc,area,c.subtle);
-        if (body != c.subtle || outline != c.subtle) paint_control_face(dc,area,ui,body,outline,gridCell);
-        if (checked && enabled && !toggle && !gridCell && !ui.high_contrast()) {
+        auto face = area;
+        face.left += navigationInset;
+        if (navigation) fill(dc,area,c.surface);
+        fill(dc,face,c.subtle);
+        if (body != c.subtle || outline != c.subtle) paint_control_face(dc,face,ui,body,outline,gridCell);
+        if (checked && navigation) {
+            fill(dc,{area.left,area.top,area.left+ui.px(3),area.bottom},c.focus);
+        } else if (checked && enabled && !toggle && !gridCell && !ui.high_contrast()) {
             const LONG center = (area.left + area.right) / 2;
-            const int half = ui.px(5), bottom = ui.px(2);
+            const LONG half = std::min(LONG(ui.px(5)), (area.right - area.left) / 3);
+            const int bottom = ui.px(2), height = ui.px(2);
             if (area.right - area.left >= ui.px(18) && area.bottom - area.top >= ui.px(metrics::compactToolbarControl))
-                fill(dc,{center-half,area.bottom-bottom-ui.px(2),center+half,area.bottom-bottom},c.focus);
+                fill(dc,{center-half,area.bottom-bottom-height,center+half,area.bottom-bottom},c.focus);
         }
     }
 
@@ -1179,7 +1203,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const int size = ui.px(metrics::commandIcon);
     const bool iconMenuArrow=label==ToolLabel::iconMenu&&area.right>=size+ui.px(8);
     const LONG x = iconOnly ? std::max(0L,(area.right-size-ui.px(iconMenuArrow?10:0))/2) :
-        ui.px(field?6:space::xs);
+        ui.px(field?6:space::xs)+navigationInset;
     if (toggle) {
         const int width = ui.px(toggleWidth), height = ui.px(13), dot = ui.px(7);
         const LONG y = (area.bottom - height) / 2;
@@ -1227,7 +1251,8 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
             : swatch || icon != ToolIcon::none ? metrics::commandIcon : 0;
         const LONG left = segment && !swatch ? ui.px(space::xs) :
             x + (graphicWidth ? ui.px(graphicWidth) + ui.px(space::xs) : 0);
-        ui.text(dc, {left, 0, right, area.bottom}, caption, Type::body,
+        const int labelOffset = navigation ? ui.px(1) : 0;
+        ui.text(dc, {left, labelOffset, right, area.bottom+labelOffset}, caption, Type::body,
                 toggle && enabled && !field ? c.text : foreground,
                 mnemonic | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | (segment&&!swatch ? DT_CENTER : 0));
     }
@@ -1238,6 +1263,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         paint_chevron(dc,ui,{center,area.bottom/2},foreground);
     }
     if (!field && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
+        area.left += navigationInset;
         InflateRect(&area, -ui.px(2), -ui.px(2));
         frame(dc, area, checked && ui.high_contrast() ? c.onAccent : c.focus, ui.px(1));
     }
@@ -1501,6 +1527,7 @@ struct ListStyle {
     HIMAGELIST groupHeaderImages = nullptr;
     bool richEdit = false;
     bool trackingNonClientLeave = false;
+    int alertColumn = -1;
 };
 
 bool scrollbar_hover_changed(ScrollbarView& view, const POINT* pointer) noexcept {
@@ -1929,25 +1956,30 @@ LRESULT CALLBACK report_selection_proc(HWND parent, UINT message, WPARAM wp, LPA
         !GetWindowSubclass(header.hwndFrom, list_proc, subclassId, &ref)) return result;
     const auto& style = *reinterpret_cast<const ListStyle*>(ref);
     const auto& ui = *style.ui;
-    if (!style.report || ui.high_contrast() || ui.theme() != Theme::dark) return result;
+    const bool darkTheme = ui.theme() == Theme::dark;
+    if (!style.report || ui.high_contrast() || (!darkTheme && style.alertColumn < 0)) return result;
 
     auto& draw = *reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
     const auto stage = draw.nmcd.dwDrawStage;
     if (stage == CDDS_PREPAINT) return result | CDRF_NOTIFYITEMDRAW;
     if (draw.dwItemType != LVCDI_ITEM ||
         (stage != CDDS_ITEMPREPAINT && stage != (CDDS_ITEMPREPAINT | CDDS_SUBITEM))) return result;
+    const bool alert = stage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM) && draw.iSubItem == style.alertColumn;
+    const auto requested = stage == CDDS_ITEMPREPAINT && style.alertColumn >= 0 ?
+        result | CDRF_NOTIFYSUBITEMDRAW : result;
+    if (style.alertColumn >= 0) draw.clrText = alert ? ui.colors().error : ui.colors().text;
 
     const auto list = header.hwndFrom;
     const auto row = static_cast<int>(draw.nmcd.dwItemSpec);
-    if (!(ListView_GetItemState(list, row, LVIS_SELECTED) & LVIS_SELECTED)) return result;
+    if (!(ListView_GetItemState(list, row, LVIS_SELECTED) & LVIS_SELECTED)) return requested;
     const bool focused = GetFocus() == list;
-    if (!focused && !(GetWindowLongPtrW(list, GWL_STYLE) & LVS_SHOWSELALWAYS)) return result;
+    if (!focused && !(GetWindowLongPtrW(list, GWL_STYLE) & LVS_SHOWSELALWAYS)) return requested;
 
     // Native selection colors override clrTextBk unless the draw state is cleared.
     // The list keeps its real selection and continues to draw text, icons and focus.
     draw.nmcd.uItemState &= ~CDIS_SELECTED;
     draw.clrTextBk = focused ? ui.colors().pressed : ui.colors().hover;
-    draw.clrText = ui.colors().text;
+    draw.clrText = alert ? ui.colors().error : ui.colors().text;
     return stage == CDDS_ITEMPREPAINT ? result | CDRF_NOTIFYSUBITEMDRAW : result;
 }
 
@@ -2563,7 +2595,7 @@ LRESULT CALLBACK dialog_field_proc(HWND edit,UINT message,WPARAM wp,LPARAM lp,
     return result;
 }
 
-void paint_dialog_label(HWND label,HDC dc,const Context& ui,ToolIcon icon) noexcept {
+void paint_dialog_label(HWND label,HDC dc,const Context& ui,ToolIcon icon,Type type) noexcept {
     RECT area{};
     GetClientRect(label,&area);
     const auto& c=ui.colors();
@@ -2575,24 +2607,33 @@ void paint_dialog_label(HWND label,HDC dc,const Context& ui,ToolIcon icon) noexc
     paint_tool_icon(dc,ui,icon,{0,(area.bottom-glyph)/2},IsWindowEnabled(label)?c.muted:c.disabledText);
     area.left=glyph+ui.px(space::sm);
     const bool hide=(SendMessageW(label,WM_QUERYUISTATE,0,0)&UISF_HIDEACCEL)!=0;
-    ui.text(dc,area,caption,Type::body,foreground,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|(hide?DT_HIDEPREFIX:0));
+    ui.text(dc,area,caption,type,foreground,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|(hide?DT_HIDEPREFIX:0));
 }
 
+constexpr wchar_t dialogLabelIcon[] = L"FW3.Core.DialogLabelIcon";
+constexpr wchar_t dialogLabelType[] = L"FW3.Core.DialogLabelType";
 LRESULT CALLBACK dialog_label_proc(HWND label,UINT message,WPARAM wp,LPARAM lp,
                                     UINT_PTR id,DWORD_PTR data) noexcept {
     const auto& ui=*reinterpret_cast<const Context*>(data);
-    const auto icon=static_cast<ToolIcon>(id);
+    const auto iconValue=reinterpret_cast<UINT_PTR>(GetPropW(label,dialogLabelIcon));
+    const auto typeValue=reinterpret_cast<UINT_PTR>(GetPropW(label,dialogLabelType));
+    const auto icon=iconValue?static_cast<ToolIcon>(iconValue-1):ToolIcon::none;
+    const auto type=typeValue?static_cast<Type>(typeValue-1):Type::body;
     switch(message) {
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const auto dc=BeginPaint(label,&paint);
-        paint_dialog_label(label,dc,ui,icon);
+        paint_dialog_label(label,dc,ui,icon,type);
         EndPaint(label,&paint);
         return 0;
     }
-    case WM_PRINTCLIENT: paint_dialog_label(label,reinterpret_cast<HDC>(wp),ui,icon);return 0;
+    case WM_PRINTCLIENT: paint_dialog_label(label,reinterpret_cast<HDC>(wp),ui,icon,type);return 0;
     case WM_ERASEBKGND:return 1;
-    case WM_NCDESTROY:RemoveWindowSubclass(label,dialog_label_proc,id);break;
+    case WM_NCDESTROY:
+        RemovePropW(label,dialogLabelIcon);
+        RemovePropW(label,dialogLabelType);
+        RemoveWindowSubclass(label,dialog_label_proc,id);
+        break;
     }
     return DefSubclassProc(label,message,wp,lp);
 }
@@ -2659,6 +2700,14 @@ void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit) noexcep
     attach_dialog_field(edit,ui,unit,0,0);
 }
 
+void style_dialog_combo(HWND combo,const Context& ui) noexcept {
+    if (!combo) return;
+    const auto style = GetWindowLongPtrW(combo, GWL_STYLE);
+    if ((style & 3) == CBS_DROPDOWNLIST && !(style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)))
+        SetWindowSubclass(combo, dialog_control_proc, 2, reinterpret_cast<DWORD_PTR>(&ui));
+    theme_combo_popup(combo, ui);
+}
+
 void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum) noexcept {
     attach_dialog_field(edit,ui,unit,minimum,maximum);
 }
@@ -2671,9 +2720,11 @@ void style_toolbar_number(HWND edit,const Context& ui,const wchar_t* label,const
 void style_toolbar_edit(HWND edit,const Context& ui,const wchar_t* label) noexcept {
     attach_dialog_field(edit,ui,nullptr,0,0,label);
 }
-void style_dialog_label(HWND label,const Context& ui,ToolIcon icon) noexcept {
-    if(label && SetWindowSubclass(label,dialog_label_proc,static_cast<UINT_PTR>(icon),
-                                  reinterpret_cast<DWORD_PTR>(&ui))) InvalidateRect(label,nullptr,FALSE);
+void style_dialog_label(HWND label,const Context& ui,ToolIcon icon,Type type) noexcept {
+    if(!label || !SetWindowSubclass(label,dialog_label_proc,1,reinterpret_cast<DWORD_PTR>(&ui))) return;
+    SetPropW(label,dialogLabelIcon,reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(icon)+1));
+    SetPropW(label,dialogLabelType,reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(type)+1));
+    InvalidateRect(label,nullptr,FALSE);
 }
 
 void layout_dialog_actions(const Context& ui, RECT bounds, std::span<const HWND> leading,
@@ -4203,6 +4254,15 @@ bool style_list(const Context& ui, HWND control) noexcept {
     if (!attach_scrollbars(ui, control, true)) return false;
     const auto parent = GetParent(control);
     return parent && SetWindowSubclass(parent, report_selection_proc, subclassId, 0);
+}
+
+void set_report_alert_column(HWND control,int column) noexcept {
+    DWORD_PTR ref{};
+    if(!GetWindowSubclass(control,list_proc,subclassId,&ref)) return;
+    auto& style=*reinterpret_cast<ListStyle*>(ref);
+    if(style.alertColumn==column) return;
+    style.alertColumn=column;
+    InvalidateRect(control,nullptr,FALSE);
 }
 
 bool report_column_resize(const Context& ui, HWND list, const NMHDR& notice,

@@ -1,0 +1,39 @@
+#include "control.hpp"
+#include <iostream>
+#include <iterator>
+
+int wmain(int argc,wchar_t** argv){
+    if(argc==2 && std::wstring_view(argv[1])==L"--help"){
+        std::cout<<"fw3nexusctl <operation> <user@host> <port> <identity> <known_hosts>\n"
+                   "Operations: status, system-status, release-list, start, stop, restart, logs, backup, backups,\n"
+                   "accounts, sessions, audit, create-account, update-account, reset-password,\n"
+                   "revoke-user, drop-session, devices, approve-device, revoke-device,\n"
+                   "network, services, configure-services, continuity-configure, stun-configure, turn-configure,\n"
+                   "translation-status, translation-configure, translation-manage, log-settings, configure-logs,\n"
+                   "verify-backup, restore-backup.\n"
+                   "Stage an archive or switch releases: fw3nexusctl <stage-release|activate-release> <archive|release-id> <user@host> <port> <identity> <known_hosts>\n"
+                   "Authenticated operations read {username,password,value} as JSON from stdin.\n";
+        return 0;
+    }
+    if(argc==7){
+        const std::wstring_view action=argv[1];
+        if(action==L"stage-release" || action==L"activate-release"){
+            const nexus::Connection connection{argv[3],argv[4],argv[5],argv[6]};
+            const auto result=action==L"stage-release"?nexus::stage_release(connection,argv[2]):nexus::activate_release(connection,argv[2]);
+            (result.exitCode?std::cerr:std::cout)<<nexus::to_utf8(result.text);
+            return static_cast<int>(result.exitCode);
+        }
+    }
+    if(argc!=6 || !nexus::operation(argv[1])){std::cerr<<"See fw3nexusctl --help\n";return 2;}
+    std::string input;
+    if(nexus::privileged(argv[1])){
+        char byte{};
+        while(std::cin.get(byte)){
+            input.push_back(byte);
+            if(input.size()>16384){std::cerr<<"Management input exceeds 16 KiB.\n";return 2;}
+        }
+    }
+    const auto result=nexus::run({argv[2],argv[3],argv[4],argv[5]},argv[1],input);
+    (result.exitCode?std::cerr:std::cout)<<nexus::to_utf8(result.text);
+    return static_cast<int>(result.exitCode);
+}

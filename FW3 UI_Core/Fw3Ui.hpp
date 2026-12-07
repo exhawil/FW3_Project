@@ -59,7 +59,7 @@ enum class Type { caption, body, strong, title, smallCaption, fineCaption };
 enum class Button { secondary, primary };
 enum class ButtonIcon { zoomIn = 1, zoomOut };
 enum class ButtonIconPlacement { centered, leading };
-enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell };
+enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation };
 enum class Status { normal, positive, error };
 
 struct Palette {
@@ -297,6 +297,7 @@ private:
 [[nodiscard]] bool style_scrollbars(const Context& ui, HWND control) noexcept;
 [[nodiscard]] bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept;
 [[nodiscard]] bool style_list(const Context& ui, HWND control) noexcept;
+void set_report_alert_column(HWND control, int column) noexcept;
 // Records a user-resized report column in DIPs.
 bool report_column_resize(const Context& ui, HWND list, const NMHDR& notice,
                           int* widths, size_t count) noexcept;
@@ -322,12 +323,13 @@ void style_compact_progress(const Context& ui, HWND control) noexcept;
 
 // The edit remains a single-line Windows control. The optional unit must outlive it.
 void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit = nullptr) noexcept;
+void style_dialog_combo(HWND combo,const Context& ui) noexcept;
 void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum) noexcept;
 void style_toolbar_number(HWND edit,const Context& ui,const wchar_t* label,const wchar_t* unit,
                           int minimum,int maximum,bool tenths=false) noexcept;
 bool parse_decimal_tenths(std::wstring_view text,int& result) noexcept;
 void style_toolbar_edit(HWND edit,const Context& ui,const wchar_t* label) noexcept;
-void style_dialog_label(HWND label,const Context& ui,ToolIcon icon) noexcept;
+void style_dialog_label(HWND label,const Context& ui,ToolIcon icon,Type type = Type::body) noexcept;
 void layout_dialog_actions(const Context& ui, RECT bounds, std::span<const HWND> leading,
                            std::span<const HWND> trailing) noexcept;
 [[nodiscard]] int details_header_height(const Context& ui) noexcept;

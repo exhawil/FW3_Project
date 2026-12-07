@@ -10,13 +10,17 @@ namespace {
 constexpr int tabWidth = 156;
 constexpr int tabCorner = 12;
 constexpr int closeInset = 10;
+constexpr int sectionIndicatorHeight = 2;
+constexpr int sectionIndicatorGap = 3;
 constexpr UINT_PTR tabSubclass = 1;
 }
 
-bool Tabs::create(HWND owner, HINSTANCE instance, UINT id, const Context& ui) noexcept {
+bool Tabs::create(HWND owner, HINSTANCE instance, UINT id, const Context& ui, TabKind kind) noexcept {
     ui_ = &ui;
-    window_ = CreateWindowExW(0, WC_TABCONTROLW, L"문서 탭",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | TCS_FIXEDWIDTH | TCS_BUTTONS,
+    kind_ = kind;
+    const DWORD sectionStyle = kind_ == TabKind::sections ? TCS_MULTILINE | TCS_RAGGEDRIGHT : 0;
+    window_ = CreateWindowExW(0, WC_TABCONTROLW, kind_ == TabKind::sections ? L"작업 탭" : L"문서 탭",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | TCS_FIXEDWIDTH | TCS_BUTTONS | sectionStyle,
         0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance, nullptr);
     if (!window_) return false;
     if (!SetWindowSubclass(window_, procedure, tabSubclass, reinterpret_cast<DWORD_PTR>(this))) {
@@ -32,13 +36,18 @@ void Tabs::appearance() noexcept {
     if (!window_) return;
     (void)SetWindowTheme(window_, ui_->high_contrast() ? nullptr : L"", nullptr);
     ui_->set_font(window_);
-    TabCtrl_SetItemSize(window_, ui_->px(tabWidth), ui_->px(tab_strip_height - space::xs));
+    const int height=kind_==TabKind::sections?tab_strip_height:tab_strip_height-space::xs;
+    TabCtrl_SetItemSize(window_, ui_->px(kind_ == TabKind::sections ? 132 : tabWidth),ui_->px(height));
     InvalidateRect(window_, nullptr, TRUE);
 }
 
-bool Tabs::insert(int index, const wchar_t* title) noexcept {
+bool Tabs::insert(int index, const wchar_t* title, ToolIcon icon) noexcept {
     TCITEMW item{};
     item.mask = TCIF_TEXT;
+    if(kind_==TabKind::sections){
+        item.mask|=TCIF_PARAM;
+        item.lParam=static_cast<LPARAM>(icon);
+    }
     item.pszText = const_cast<wchar_t*>(title);
     const bool inserted = TabCtrl_InsertItem(window_, index, &item) >= 0;
     if (inserted) InvalidateRect(window_, nullptr, FALSE);
@@ -47,7 +56,7 @@ bool Tabs::insert(int index, const wchar_t* title) noexcept {
 
 void Tabs::update(int index, const wchar_t* title, TabStatus status) noexcept {
     TCITEMW item{};
-    item.mask = TCIF_TEXT | TCIF_PARAM;
+    item.mask = TCIF_TEXT | (kind_==TabKind::documents?TCIF_PARAM:0);
     item.lParam = static_cast<LPARAM>(status);
     item.pszText = const_cast<wchar_t*>(title);
     TabCtrl_SetItem(window_, index, &item);
@@ -71,10 +80,21 @@ int Tabs::selected() const noexcept {
     return TabCtrl_GetCurSel(window_);
 }
 
+int Tabs::height() const noexcept {
+    int height = ui_->px(tab_strip_height);
+    for (int index = 0, count = TabCtrl_GetItemCount(window_); index < count; ++index) {
+        RECT bounds{};
+        if (tab_rect(index, bounds)) height = std::max(height, int(bounds.bottom) + ui_->px(space::xs));
+    }
+    return height;
+}
+
 bool Tabs::tab_rect(int index, RECT& bounds) const noexcept {
     if (!TabCtrl_GetItemRect(window_, index, &bounds)) return false;
-    bounds.top = ui_->px(space::xs / 2);
-    bounds.bottom = bounds.top + ui_->px(tab_strip_height - space::xs);
+    if (kind_ == TabKind::documents) {
+        bounds.top = ui_->px(space::xs / 2);
+        bounds.bottom = bounds.top + ui_->px(tab_strip_height - space::xs);
+    }
     return true;
 }
 
@@ -97,8 +117,9 @@ void Tabs::paint(HDC dc) const noexcept {
     for (int index = 0; index < count; ++index) {
         RECT bounds{};
         if (!tab_rect(index, bounds)) continue;
-        if (bounds.left >= clip.right) break;
-        if (bounds.right > clip.left) paint_tab(dc,index,bounds,index == active,index == focused,enabled);
+        RECT visible{};
+        if (IntersectRect(&visible, &bounds, &clip))
+            paint_tab(dc,index,bounds,index == active,index == focused,enabled);
     }
 }
 
@@ -106,16 +127,39 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     const auto& c = ui_->colors();
     const bool contrast = ui_->high_contrast();
     const bool over = enabled && index == hoverTab_;
-    const auto background = active && enabled ? (contrast ? c.accent : c.pressed) : over ? c.hover : c.subtle;
+    const bool section = kind_==TabKind::sections;
+    const auto background = active && enabled ? (contrast ? c.accent : c.pressed) : over ? c.hover :
+        section ? c.surface : c.subtle;
     const auto foreground = !enabled ? c.disabledText : active && contrast ? c.onAccent : active || over ? c.text : c.muted;
     const int cut=ui_->px(tabCorner);
+    auto face=bounds;
+    if(section) face.bottom-=ui_->px(sectionIndicatorGap)+ui_->px(sectionIndicatorHeight);
     const POINT shape[]{{bounds.left,bounds.top},{bounds.right-cut,bounds.top},
-        {bounds.right,bounds.top+cut},{bounds.right,bounds.bottom},{bounds.left,bounds.bottom}};
+        {bounds.right,bounds.top+cut},{bounds.right,face.bottom},{bounds.left,face.bottom}};
     const auto previousPen=SelectObject(dc,GetStockObject(NULL_PEN));
     const auto previousBrush=SelectObject(dc,GetStockObject(DC_BRUSH));
     const auto previousColor=SetDCBrushColor(dc,background);
     Polygon(dc,shape,static_cast<int>(std::size(shape)));
-    if (active && (!contrast || !enabled)) {
+    if(section){
+        const HPEN edge=CreatePen(PS_SOLID,ui_->px(1),active?c.focus:c.border);
+        if(edge){
+            SelectObject(dc,edge);
+            const POINT border[]{shape[0],shape[1],shape[2],{face.right-1,face.bottom-1},
+                {face.left,face.bottom-1},shape[0]};
+            Polyline(dc,border,static_cast<int>(std::size(border)));
+            SelectObject(dc,GetStockObject(NULL_PEN));
+            DeleteObject(edge);
+        }
+        if(active){
+            SetDCBrushColor(dc,contrast?c.focus:c.accent);
+            const POINT marker[]{shape[1],{face.right,face.top},shape[2]};
+            Polygon(dc,marker,static_cast<int>(std::size(marker)));
+        }
+    }
+    if(active && section) {
+        fill(dc,{bounds.left,bounds.bottom-ui_->px(sectionIndicatorHeight),bounds.right,bounds.bottom},
+             enabled?c.accent:c.disabledText);
+    } else if (active && (!contrast || !enabled)) {
         const int inset = ui_->px(space::xs);
         fill(dc,{bounds.left+inset,bounds.bottom-ui_->px(2),bounds.right-inset,bounds.bottom},
              enabled ? c.accent : c.disabledText);
@@ -126,7 +170,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     text.pszText = caption;
     text.cchTextMax = static_cast<int>(std::size(caption));
     TabCtrl_GetItem(window_, index, &text);
-    const auto status = static_cast<TabStatus>(text.lParam);
+    const auto status = kind_==TabKind::documents ? static_cast<TabStatus>(text.lParam) : TabStatus::none;
     if (status == TabStatus::modified || status == TabStatus::saved) {
         const bool modified = status == TabStatus::modified;
         const auto color = !enabled ? c.disabledText : contrast ? (modified ? c.text : c.accent)
@@ -138,10 +182,17 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     SetDCBrushColor(dc,previousColor);
     SelectObject(dc,previousBrush);
     SelectObject(dc,previousPen);
+    const bool closable = kind_ == TabKind::documents && active;
     const auto close = close_rect(bounds);
-    auto label = bounds;
+    auto label = face;
     label.left += ui_->px(space::sm);
-    label.right = active ? close.left-ui_->px(space::xs) : bounds.right-ui_->px(space::md);
+    label.right = closable ? close.left-ui_->px(space::xs) : bounds.right-ui_->px(space::md);
+    if(kind_==TabKind::sections && static_cast<ToolIcon>(text.lParam)!=ToolIcon::none){
+        const int size=ui_->px(metrics::commandIcon);
+        draw_tool_icon(dc,*ui_,static_cast<ToolIcon>(text.lParam),
+                       {label.left, (face.top+face.bottom-size)/2},foreground);
+        label.left+=size+ui_->px(space::xs);
+    }
     ui_->text(dc, label, caption, active ? Type::strong : Type::body, foreground,
         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
         (std::wcschr(caption, L'\\') ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
@@ -150,7 +201,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
         InflateRect(&focus,ui_->px(2),-ui_->px(2));
         DrawFocusRect(dc,&focus);
     }
-    if (!active) return;
+    if (!closable) return;
 
     const bool hot = enabled && index == hoverClose_;
     const bool pressed = hot && index == pressedClose_;
@@ -162,7 +213,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
 }
 
 int Tabs::hit_close(POINT point) const noexcept {
-    if (!IsWindowEnabled(window_)) return -1;
+    if (kind_ != TabKind::documents || !IsWindowEnabled(window_)) return -1;
     const auto index = selected();
     RECT bounds{};
     if (index < 0 || !tab_rect(index, bounds) || !PtInRect(&bounds, point)) return -1;

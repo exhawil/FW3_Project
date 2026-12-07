@@ -8,6 +8,7 @@ inline constexpr UINT tab_close_requested = static_cast<UINT>(-860);
 inline constexpr int tab_strip_height = 30;
 
 enum class TabStatus { none, saved, modified };
+enum class TabKind { documents, sections };
 
 struct TabCloseNotification {
     NMHDR header;
@@ -16,18 +17,21 @@ struct TabCloseNotification {
 
 class Tabs final {
 public:
-    bool create(HWND owner, HINSTANCE instance, UINT id, const Context& ui) noexcept;
+    bool create(HWND owner, HINSTANCE instance, UINT id, const Context& ui,
+                TabKind kind = TabKind::documents) noexcept;
     [[nodiscard]] HWND window() const noexcept { return window_; }
     void appearance() noexcept;
-    bool insert(int index, const wchar_t* title) noexcept;
+    bool insert(int index, const wchar_t* title, ToolIcon icon = ToolIcon::none) noexcept;
     void update(int index, const wchar_t* title, TabStatus status = TabStatus::none) noexcept;
     void erase(int index) noexcept;
     void select(int index) noexcept;
     [[nodiscard]] int selected() const noexcept;
+    [[nodiscard]] int height() const noexcept;
 
 private:
     HWND window_{};
     const Context* ui_{};
+    TabKind kind_{TabKind::documents};
     int hoverTab_ = -1, hoverClose_ = -1, pressedClose_ = -1;
 
     bool tab_rect(int index, RECT& bounds) const noexcept;
