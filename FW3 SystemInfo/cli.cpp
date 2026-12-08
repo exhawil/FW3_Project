@@ -721,7 +721,7 @@ int programs_command(int argc, wchar_t** argv) {
 }
 
 void help() {
-    out(LR"(FW3 SystemInfo 0.5.15
+    out(LR"(FW3 SystemInfo 0.5.16
 
 Usage:
   fw3sysinfo list [--source SOURCE] [--service-group os|ms|other] [--missing] [--processes] [--json]
@@ -829,7 +829,7 @@ int run(int argc, wchar_t** argv) {
         return 0;
     }
     if (command == L"--version" && argc == 2) {
-        out(L"0.5.15\n");
+        out(L"0.5.16\n");
         return 0;
     }
     if (command == L"programs") return programs_command(argc, argv);

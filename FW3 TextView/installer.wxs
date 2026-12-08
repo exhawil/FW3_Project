@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 TextView" Manufacturer="FW3" Version="1.7.5" Scope="perMachine"
+  <Package Name="FW3 TextView" Manufacturer="FW3" Version="1.7.6" Scope="perMachine"
            UpgradeCode="F6732EAA-9E5A-474F-BCF2-7661A5BB7228">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 TextView is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -39,7 +39,7 @@
           </RegistryKey>
           <RegistryKey Root="HKLM" Key="Software\Classes\FW3TextView.Document">
             <RegistryValue Type="string" Value="FW3 TextView Document" />
-            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#ViewerExe]&quot;,0" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#ViewerExe]&quot;,-121" />
             <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" />
           </RegistryKey>
           <RegistryKey Root="HKLM" Key="Software\Classes\Applications\FW3TextView.exe">

@@ -3,7 +3,7 @@
   <?define Capabilities = "Software\FW3MediaPlay\Capabilities" ?>
   <?define MediaProgId = "FW3MediaPlay.Media" ?>
   <?define PlayerApplication = "Software\Classes\Applications\FW3MediaPlay.exe" ?>
-  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.4.113" Scope="perMachine"
+  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.4.114" Scope="perMachine"
            UpgradeCode="30FF4325-A8DD-4758-B3B9-4345553AD0BE">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 MediaPlay is installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -59,7 +59,7 @@
           <RegistryKey Root="HKLM" Key="$(var.Classes)\$(var.MediaProgId)">
             <RegistryValue Type="string" Value="FW3 MediaPlay Media File" />
             <RegistryValue Name="FriendlyTypeName" Type="string" Value="FW3 MediaPlay Media File" />
-            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#PlayerExe]&quot;,0" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#PlayerExe]&quot;,-121" />
             <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#PlayerExe]&quot; &quot;%1&quot;" />
           </RegistryKey>
           <RegistryKey Root="HKLM" Key="$(var.PlayerApplication)">

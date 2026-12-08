@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Search" Manufacturer="FW3" Version="1.5.21" Scope="perMachine"
+  <Package Name="FW3 Search" Manufacturer="FW3" Version="1.5.22" Scope="perMachine"
            UpgradeCode="6364EBD0-C1ED-4B9F-B3A9-26A6FA4B8ED5">
     <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 Search is already installed." />
     <MediaTemplate EmbedCab="yes" />

@@ -3,6 +3,20 @@ param([string]$PreviewPath)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
+function Add-RoundedFace($Graphics, [int]$Inset, [int]$Diameter, [string]$Color) {
+    $far = 256 - $Inset - $Diameter
+    $path = [Drawing.Drawing2D.GraphicsPath]::new()
+    $brush = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml($Color))
+    try {
+        $path.AddArc($Inset, $Inset, $Diameter, $Diameter, 180, 90)
+        $path.AddArc($far, $Inset, $Diameter, $Diameter, 270, 90)
+        $path.AddArc($far, $far, $Diameter, $Diameter, 0, 90)
+        $path.AddArc($Inset, $far, $Diameter, $Diameter, 90, 90)
+        $path.CloseFigure()
+        $Graphics.FillPath($brush, $path)
+    } finally { $brush.Dispose(); $path.Dispose() }
+}
+
 function New-IconImage([int]$Size) {
     $image = [Drawing.Bitmap]::new($Size, $Size, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [Drawing.Graphics]::FromImage($image)
@@ -10,43 +24,14 @@ function New-IconImage([int]$Size) {
     $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.ScaleTransform($Size / 256.0, $Size / 256.0)
     $g.Clear([Drawing.Color]::Transparent)
-    $frame = [Drawing.Drawing2D.GraphicsPath]::new()
-    $frame.AddArc(12, 12, 104, 104, 180, 90)
-    $frame.AddArc(140, 12, 104, 104, 270, 90)
-    $frame.AddArc(140, 140, 104, 104, 0, 90)
-    $frame.AddArc(12, 140, 104, 104, 90, 90)
-    $frame.CloseFigure()
-    $background = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#143744'))
-    $g.FillPath($background, $frame)
-    $background.Dispose()
-    $frame.Dispose()
-
-    $layers = @(
-        @{ Color = '#369FA5'; Y = 147 },
-        @{ Color = '#6BD6C3'; Y = 122 },
-        @{ Color = '#C5F7DF'; Y = 97 }
-    )
-    foreach ($layer in $layers) {
-        $y = [int]$layer.Y
-        $points = [Drawing.Point[]]@(
-            [Drawing.Point]::new(39, $y), [Drawing.Point]::new(105, $y - 33),
-            [Drawing.Point]::new(171, $y), [Drawing.Point]::new(105, $y + 33)
-        )
-        $brush = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml($layer.Color))
-        $g.FillPolygon($brush, $points)
-        $brush.Dispose()
-    }
-
-    $lens = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#215260'))
-    $g.FillEllipse($lens, 139, 91, 54, 54)
-    $lens.Dispose()
-    foreach ($stroke in @(@{ Color = '#143744'; Width = 29 }, @{ Color = '#C5F7DF'; Width = 15 })) {
-        $pen = [Drawing.Pen]::new([Drawing.ColorTranslator]::FromHtml($stroke.Color), $stroke.Width)
+    Add-RoundedFace $g 3 96 '#143744'
+    Add-RoundedFace $g 13 76 '#117D8E'
+    $pen = [Drawing.Pen]::new([Drawing.ColorTranslator]::FromHtml('#C5F7DF'), 22)
+    try {
         $pen.StartCap = $pen.EndCap = [Drawing.Drawing2D.LineCap]::Round
-        $g.DrawLine($pen, 186, 137, 214, 165)
-        $g.DrawEllipse($pen, 138, 90, 56, 56)
-        $pen.Dispose()
-    }
+        $g.DrawLine($pen, 146, 148, 196, 199)
+        $g.DrawEllipse($pen, 62, 59, 89, 88)
+    } finally { $pen.Dispose() }
     $g.Dispose()
     return $image
 }

@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 ImageEdit" Manufacturer="FW3" Version="1.0.2" Scope="perMachine"
+  <Package Name="FW3 ImageEdit" Manufacturer="FW3" Version="1.0.3" Scope="perMachine"
            UpgradeCode="92DE43F3-C474-4B35-9D83-F4E8B8111C56">
     <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 ImageEdit is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -23,7 +23,7 @@
                          Name="FW3ImageEdit.Project" Type="string" Value="" />
           <RegistryKey Root="HKLM" Key="Software\Classes\FW3ImageEdit.Project">
             <RegistryValue Type="string" Value="FW3 ImageEdit Project" />
-            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot;,0" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot;,-121" />
             <RegistryValue Key="shell\open\command" Type="string"
                            Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot; &quot;%1&quot;" />
           </RegistryKey>
