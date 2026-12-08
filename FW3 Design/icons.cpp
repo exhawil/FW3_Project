@@ -175,6 +175,9 @@ constexpr IconInfo icons[]{
     {Icon::ungroupObjects, L"ungroup-objects", L"객체 묶기 해제", IconCategory::shapes},
     {Icon::outlineWidth, L"outline-width", L"외곽선 굵기", IconCategory::shapes},
     {Icon::elbowArrow, L"elbow-arrow", L"직각 화살표", IconCategory::shapes},
+    {Icon::processor, L"processor", L"프로세서", IconCategory::system},
+    {Icon::memory, L"memory", L"메모리", IconCategory::system},
+    {Icon::graphicsCard, L"graphics-card", L"그래픽 카드", IconCategory::system},
 };
 static_assert(std::size(icons) == static_cast<std::size_t>(Icon::count));
 static_assert([] {

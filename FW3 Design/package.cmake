@@ -13,7 +13,7 @@ if(total GREATER 10000000)
     message(FATAL_ERROR "Installed files exceed 10 MB: ${total} bytes.")
 endif()
 set(msi "FW3Design-Setup.msi")
-execute_process(COMMAND "${WIX}" build installer.wxs -arch x64 -d "Binaries=${BIN}"
+execute_process(COMMAND "${WIX}" build installer.wxs -arch x64 -d "Binaries=${BIN}" -d "Version=${VERSION}"
     -out "${STAGING}/${msi}" WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
     COMMAND_ERROR_IS_FATAL ANY)
 file(SIZE "${STAGING}/${msi}" bytes)

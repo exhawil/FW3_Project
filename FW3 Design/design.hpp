@@ -101,6 +101,7 @@ struct Document {
     CoordinateMode coordinates = CoordinateMode::absolute;
     std::wstring intent;
     std::optional<Bounds> artboard;
+    std::optional<std::uint32_t> artboardColor;
 };
 
 inline constexpr int maxGap = 10000;

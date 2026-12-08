@@ -51,8 +51,11 @@ void paint_canvas_annotations(HDC dc, RECT area, RECT clip, const ui::Context& u
                               GuideVisibility visibility, std::uint32_t multiSelectionArgb);
 void paint_canvas_background(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
                              Point offset, double zoom, bool editing);
+void paint_lock_indicators(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
+                           CanvasResources& resources, Point offset, double zoom);
 bool paint_transparent_preview(Gdiplus::Bitmap& bitmap, RECT area, const ui::Context& ui, const Document& doc,
-                               CanvasResources& resources, Point offset, double zoom);
+                               CanvasResources& resources, Point offset, double zoom,
+                               std::span<const int> only = {});
 bool hit_shape(const Shape& shape, Point point, double zoom, bool insideOnly = false);
 COLORREF default_icon_color(const Document& doc, std::size_t index, const ui::Context& ui);
 

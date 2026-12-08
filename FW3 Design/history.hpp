@@ -17,9 +17,10 @@ struct BatchUndo {
 };
 struct MoveUndo { std::vector<std::pair<int, std::array<Point, 4>>> points; };
 struct StackUndo { std::vector<int> order; };
+struct ArtboardUndo { std::optional<Bounds> board; std::optional<std::uint32_t> color; };
 
 using Edit = std::variant<ShapeUndo, std::optional<Guides>, CoordinateMode, BatchUndo, MoveUndo, std::wstring,
-                          std::optional<Bounds>, StackUndo>;
+                          ArtboardUndo, StackUndo>;
 
 class History {
 public:

@@ -1,5 +1,6 @@
 #include "design.hpp"
 #include "connectors.hpp"
+#include "console_edit.hpp"
 #include "shape_image.hpp"
 #include "icons.hpp"
 #include "preview.hpp"
@@ -61,6 +62,7 @@ constexpr auto help =
     "  fw3design-cli rotate FILE right|half|left|DEGREES SHAPE [SHAPE ...]\n"
     "  fw3design-cli flip FILE horizontal|vertical SHAPE [SHAPE ...]\n"
     "  fw3design-cli stroke-width FILE WIDTH|default SHAPE [SHAPE ...]\n"
+    "  fw3design-cli console FILE \"COMMAND\" SHAPE [SHAPE ...]\n"
     "  fw3design-cli bounds FILE SHAPE X Y WIDTH HEIGHT\n"
     "  fw3design-cli color FILE SHAPE fill|stroke '#RRGGBB[AA]'|default\n"
     "  fw3design-cli label FILE SHAPE TEXT\n"
@@ -76,6 +78,7 @@ constexpr auto help =
     "  fw3design-cli guides FILE SHAPE HORIZONTAL_GAP VERTICAL_GAP\n"
     "  fw3design-cli clear-guides FILE\n"
     "  fw3design-cli artboard FILE X Y WIDTH HEIGHT\n"
+    "  fw3design-cli artboard-color FILE '#RRGGBB[AA]'|default\n"
     "  fw3design-cli clear-artboard FILE\n"
     "  fw3design-cli delete FILE SHAPE\n"
     "  fw3design-cli write SOURCE DESTINATION\n"
@@ -257,6 +260,14 @@ bool edit(std::wstring_view command, Args args, design::Document& doc) {
     }
     if (command == L"clear-artboard" && args.empty()) {
         doc.artboard.reset();
+        doc.artboardColor.reset();
+        return true;
+    }
+    if (command == L"artboard-color" && args.size() == 1 && doc.artboard) {
+        const std::wstring_view value(args[0]);
+        const auto color = design::parse_color(winrt::to_string(value));
+        if (!color && value != L"default") return false;
+        doc.artboardColor = color;
         return true;
     }
     if (command == L"intent" && args.size() == 1) {
@@ -642,6 +653,32 @@ int wmain(int argc, wchar_t** argv) {
             if (!design::save(argv[3], doc)) return fail("cannot save the destination.");
         } else if (command == L"merge") {
             if (const int status = merge(Args(argv + 3, argc - 3), doc)) return status;
+        } else if (command == L"console" && argc >= 4) {
+            std::vector<int> indices;
+            for (const auto token : Args(argv + 4, argc - 4)) {
+                int index{};
+                if (!number(token, index) || index < 1 || static_cast<std::size_t>(index) > doc.shapes.size())
+                    return fail("invalid console target shape.");
+                indices.push_back(index - 1);
+            }
+            std::ranges::sort(indices);
+            if (std::adjacent_find(indices.begin(), indices.end()) != indices.end())
+                return fail("console target shapes must be distinct.");
+            auto changes = design::prepare_console_edit(doc, indices, argv[3]);
+            if (changes.status != design::ConsoleStatus::ready && changes.status != design::ConsoleStatus::unchanged) {
+                const auto message = winrt::to_string(design::console_status_text(changes.status));
+                return fail(message.c_str());
+            }
+            if (changes.action == design::ConsoleAction::copy || changes.action == design::ConsoleAction::paste)
+                return fail("clipboard commands are available from the FW3 Design window console.");
+            if (changes.action == design::ConsoleAction::remove) {
+                design::sync_connector_positions(doc);
+                for (auto i = changes.indices.rbegin(); i != changes.indices.rend(); ++i)
+                    doc.shapes.erase(doc.shapes.begin() + *i);
+            } else {
+                for (std::size_t i = 0; i < changes.indices.size(); ++i)
+                    doc.shapes[changes.indices[i]] = std::move(changes.shapes[i]);
+            }
         } else if (command == L"align" || command == L"align-board" || command == L"distribute" || command == L"stack") {
             if (const int status = arrange(command, Args(argv + 3, argc - 3), doc)) return status;
         } else if (!(command == L"read" && argc == 3) && !edit(command, Args(argv + 3, argc - 3), doc)) {

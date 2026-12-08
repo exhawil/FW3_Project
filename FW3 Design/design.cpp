@@ -1100,7 +1100,7 @@ std::string json(const Document& doc) {
     const bool neon = std::ranges::any_of(doc.shapes, [](const auto& shape) { return shape.neon.has_value(); });
     const bool wrappedText = std::ranges::any_of(doc.shapes, &Shape::wrapText);
     const bool lockedObjects = std::ranges::any_of(doc.shapes, &Shape::locked);
-    const auto version = lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
+    const auto version = doc.artboard && doc.artboardColor ? 14 : lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
                                   : extended ? 7 : components ? 6 : doc.artboard ? 5
                                   : icons ? 4 : compound ? 3 : normalized || styled ? 2 : 1;
     out << std::setprecision(17) << "{\n  \"format\": \"FW3 Design\",\n  \"version\": " << version
@@ -1122,6 +1122,7 @@ std::string json(const Document& doc) {
     if (doc.artboard) {
         out << "\n  \"artboard\": {\"boundsDip\": ";
         write_bounds(out, *doc.artboard);
+        if (doc.artboardColor) out << ", \"backgroundColor\": \"" << color_text(*doc.artboardColor) << '"';
         out << ", \"clip\": true},";
     }
     if (!images.empty()) {
@@ -1256,7 +1257,7 @@ std::string handoff_prompt(const Document& doc) {
            "- `intent`가 있으면 화면의 목적과 배치 조건으로 사용하세요.\n"
            "- `label`은 객체의 역할이고, `text`는 화면에 표시할 문구입니다. `textPlacement`와 `wrapText`를 문구 배치에 적용하세요.\n"
            "- `coordinates`의 단위와 기준 영역을 적용하고, `shapes`는 뒤에서 앞으로 배치하세요.\n"
-           "- `artboard`가 있으면 그 크기와 여백을 유지하고, 화면 밖으로 나간 부분은 잘라 주세요.\n"
+           "- `artboard`가 있으면 그 크기와 여백을 유지하고, `backgroundColor`가 지정되어 있으면 배경에 적용해 주세요. 화면 밖으로 나간 부분은 잘라 주세요.\n"
            "- `icon`은 해당 역할의 벡터 기호를 사용하고, `guides`는 정렬 기준으로만 사용하세요.\n"
            "- 같은 `componentId`를 가진 도형은 하나의 묶음입니다. `strokeWidth`는 DIP 단위입니다.\n"
            "- `frameRotationDegrees`가 있으면 경계 상자를 중심으로 시계 방향 회전하세요. `rotationDegrees`는 기호와 표시 문구의 시계 방향 각도이며, `flipX`와 `flipY`는 그 기호와 문구의 로컬 축 반전입니다.\n"
@@ -1286,7 +1287,7 @@ bool parse_document(std::string_view contents, Document& doc) {
         const auto root = JsonObject::Parse(winrt::to_hstring(contents));
         const auto version = root.GetNamedNumber(L"version");
         if (root.GetNamedString(L"format") != L"FW3 Design" ||
-            (version < 1 || version > 13 || version != std::floor(version))) return false;
+            (version < 1 || version > 14 || version != std::floor(version))) return false;
         const auto coordinates = version >= 2 ? root.GetNamedObject(L"coordinates")
                                               : root.GetNamedObject(L"coordinates", JsonObject{});
         const auto mode = coordinates.GetNamedString(L"mode", L"absolute");
@@ -1311,6 +1312,10 @@ bool parse_document(std::string_view contents, Document& doc) {
             const auto boardBounds = read_bounds(board.GetNamedObject(L"boundsDip"));
             if (!valid_reference(boardBounds) || !board.GetNamedBoolean(L"clip", true)) return false;
             loaded.artboard = boardBounds;
+            if (board.HasKey(L"backgroundColor")) {
+                if (version < 14) return false;
+                loaded.artboardColor = read_color(board, L"backgroundColor");
+            }
         }
         loaded.intent = root.GetNamedString(L"intent", L"");
         if (!valid_annotation(loaded.intent, maxIntentLength)) return false;

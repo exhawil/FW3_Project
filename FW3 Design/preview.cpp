@@ -1,4 +1,5 @@
 #include "preview.hpp"
+#include "connectors.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,6 +53,38 @@ HRESULT write_png(IStream* stream, void* value) {
     return E_FAIL;
 }
 } // namespace
+
+HRESULT write_preview_png(IStream* stream, Bitmap& image) { return write_png(stream, &image); }
+
+std::unique_ptr<Bitmap> render_clipboard_preview(const Document& doc, std::span<const int> indices,
+                                               CanvasResources& resources, ui::Theme theme) {
+    if (indices.empty()) return {};
+    const auto connectors = resources.connector_drawings(doc);
+    std::optional<Bounds> frame;
+    double bleed = 1;
+    for (const auto index : indices) {
+        const auto& shape = doc.shapes[index];
+        const auto* drawing = shape.connector ? &(*connectors)[index] : nullptr;
+        const auto b = drawing ? drawing->route.bounds() : bounds(shape);
+        if (!frame) frame = b;
+        else frame = Bounds{std::min(frame->left, b.left), std::min(frame->top, b.top),
+                            std::max(frame->right, b.right), std::max(frame->bottom, b.bottom)};
+        const auto outline = shape.strokeWidth.value_or(2);
+        const double margin = drawing ? std::max(4 + outline * 1.5, drawing->jumpReach + outline / 2.) : outline * .5;
+        bleed = std::max(bleed, margin + (shape.neon ? shape.neon->radius : 0));
+    }
+    const double width = frame->right - frame->left, height = frame->bottom - frame->top;
+    const double scale = std::min(1., (maxSide - 4.) / (std::max({1., width, height}) + 2 * bleed));
+    const int margin = 1 + static_cast<int>(std::ceil(bleed * scale));
+    const RECT area{0, 0, static_cast<LONG>(std::ceil(width * scale)) + 2 * margin,
+                   static_cast<LONG>(std::ceil(height * scale)) + 2 * margin};
+    ui::Context appearance;
+    if (!appearance.update_resources(ui::baseDpi, theme)) return {};
+    auto image = std::make_unique<Bitmap>(area.right, area.bottom, PixelFormat32bppPARGB);
+    if (image->GetLastStatus() != Ok || !paint_transparent_preview(*image, area, appearance, doc, resources,
+        {margin / scale - frame->left, margin / scale - frame->top}, scale, indices)) return {};
+    return image;
+}
 
 HRESULT save_preview(const ui::SaveSelection& destination, const Document& doc, CanvasResources& resources,
                      PreviewOptions options) {

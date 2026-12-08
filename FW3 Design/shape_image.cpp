@@ -89,6 +89,26 @@ std::shared_ptr<const ShapeImage> load_shape_image(const std::filesystem::path& 
     return image;
 }
 
+std::shared_ptr<const ShapeImage> load_shape_image(std::vector<std::uint8_t> bytes) {
+    if (bytes.empty() || bytes.size() > maxImageBytes) return {};
+    auto image = std::make_shared<ShapeImage>();
+    image->encoded = std::move(bytes);
+    return valid_image(*image) ? image : nullptr;
+}
+
+std::optional<Point> shape_image_size(const ShapeImage& image) {
+    ImageApartment apartment;
+    if (!apartment.available()) return {};
+    ComPtr<IWICImagingFactory> factory;
+    const auto source = open_frame(image, factory);
+    UINT width{}, height{};
+    if (!source.frame || FAILED(source.frame->GetSize(&width, &height))) return {};
+    const auto orientation = image_orientation(source.frame.Get()) & 3;
+    if (orientation == WICBitmapTransformRotate90 || orientation == WICBitmapTransformRotate270)
+        std::swap(width, height);
+    return Point{static_cast<double>(width), static_cast<double>(height)};
+}
+
 std::shared_ptr<const ShapeImage> read_shape_image(std::wstring_view text) {
     if (text.empty() || text.size() > (maxImageBytes + 2) / 3 * 4) return {};
     DWORD bytes{};

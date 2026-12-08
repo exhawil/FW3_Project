@@ -15,4 +15,8 @@ struct PreviewOptions {
 HRESULT save_preview(const ui::SaveSelection& destination, const Document& doc, CanvasResources& resources,
                      PreviewOptions options);
 
+std::unique_ptr<Gdiplus::Bitmap> render_clipboard_preview(const Document& doc, std::span<const int> indices,
+                                                        CanvasResources& resources, ui::Theme theme);
+HRESULT write_preview_png(IStream* stream, Gdiplus::Bitmap& image);
+
 } // namespace fw3::design

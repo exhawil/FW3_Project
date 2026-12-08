@@ -73,7 +73,10 @@ void reverse(Document& doc, StackUndo& edit) {
 }
 
 void reverse(Document& doc, std::optional<Guides>& value) { doc.guides.swap(value); }
-void reverse(Document& doc, std::optional<Bounds>& value) { doc.artboard.swap(value); }
+void reverse(Document& doc, ArtboardUndo& value) {
+    doc.artboard.swap(value.board);
+    doc.artboardColor.swap(value.color);
+}
 void reverse(Document& doc, CoordinateMode& value) { std::swap(doc.coordinates, value); }
 void reverse(Document& doc, std::wstring& value) { doc.intent.swap(value); }
 

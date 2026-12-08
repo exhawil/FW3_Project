@@ -366,6 +366,25 @@ void connector_ink_paths(GraphicsPath& path, GraphicsPath& filledHeads, const Sh
 }
 
 Color color(COLORREF value) { return Color(GetRValue(value), GetGValue(value), GetBValue(value)); }
+
+COLORREF board_background(const Document& doc, const ui::Context& ui) {
+    const auto base = ui.colors().canvas;
+    if (!doc.artboardColor) return base;
+    const Color chosen(*doc.artboardColor);
+    const unsigned a = chosen.GetA();
+    const auto blend = [a](unsigned fg, unsigned bg) { return (fg * a + bg * (255 - a) + 127) / 255; };
+    return RGB(blend(chosen.GetR(), GetRValue(base)), blend(chosen.GetG(), GetGValue(base)),
+               blend(chosen.GetB(), GetBValue(base)));
+}
+
+Color background_at(const Document& doc, Point p, const ui::Context& ui) {
+    if (doc.artboard && doc.artboardColor) {
+        const auto b = *doc.artboard;
+        if (p.x >= b.left && p.x <= b.right && p.y >= b.top && p.y <= b.bottom)
+            return color(board_background(doc, ui));
+    }
+    return color(ui.colors().canvas);
+}
 Color guide_color(COLORREF value, GuideVisibility visibility) {
     const auto opacity = static_cast<BYTE>(MulDiv(100 - static_cast<int>(visibility.transparency), 255, 100));
     return Color(opacity, GetRValue(value), GetGValue(value), GetBValue(value));
@@ -533,7 +552,9 @@ COLORREF default_icon_color(const Document& doc, std::size_t index, const ui::Co
     std::vector<const Shape*> layers;
     for (const auto& shape : std::span(doc.shapes).first(index))
         if (covers_background(shape)) layers.push_back(&shape);
-    const auto ink = icon_ink(layers, bounds(doc.shapes[index]), color(ui.colors().text), color(ui.colors().canvas));
+    const auto b = bounds(doc.shapes[index]);
+    const auto shade = background_at(doc, {(b.left + b.right) / 2, (b.top + b.bottom) / 2}, ui);
+    const auto ink = icon_ink(layers, b, color(ui.colors().text), shade);
     return RGB(ink.GetR(), ink.GetG(), ink.GetB());
 }
 
@@ -638,7 +659,7 @@ void paint_annotations(Graphics& g, const ui::Context& ui, const Document& doc,
 void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
                   CanvasResources& resources, int selected, int hovered, Point offset, double zoom, std::optional<Point> snapped,
                   std::span<const int> additional, GuideVisibility visibility,
-                  std::uint32_t multiSelectionArgb, bool editing, bool annotations) {
+                  std::uint32_t multiSelectionArgb, bool editing, bool annotations, std::span<const int> only = {}) {
     const auto scale = static_cast<REAL>(ui.dpi() * zoom / ui::baseDpi);
     g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -650,13 +671,12 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
         const auto b = *doc.artboard;
         artboard.emplace(static_cast<REAL>(b.left), static_cast<REAL>(b.top),
                          static_cast<REAL>(b.right - b.left), static_cast<REAL>(b.bottom - b.top));
-        if (!editing) g.SetClip(*artboard);
+        if (!editing && only.empty()) g.SetClip(*artboard);
     }
     const Bounds visible{clip.left / scale - offset.x, clip.top / scale - offset.y,
                          clip.right / scale - offset.x, clip.bottom / scale - offset.y};
     const Bounds viewport{-offset.x, -offset.y, area.right / scale - offset.x, area.bottom / scale - offset.y};
     const auto defaultInk = color(ui.colors().text);
-    const auto canvasColor = color(ui.colors().canvas);
     SolidBrush ink(defaultInk);
     Pen stroke(defaultInk, 2.f);
     const auto defaultJoin = stroke.GetLineJoin();
@@ -723,7 +743,8 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
             }
         }
         orientation.TransformPoints(&inkSample, 1);
-        ink.SetColor(ink_over(layers, {inkSample.X, inkSample.Y}, fill, defaultInk, canvasColor, defaultInk));
+        const Point sample{inkSample.X, inkSample.Y};
+        ink.SetColor(ink_over(layers, sample, fill, defaultInk, background_at(doc, sample, ui), defaultInk));
         format.SetLineAlignment(top ? StringAlignmentNear : StringAlignmentCenter);
         const REAL padding = std::min(12.f, local.Width / 8);
         const REAL topPadding = top ? 12.f : 0.f;
@@ -759,7 +780,7 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
             const auto size = std::min(frame.right - frame.left, frame.bottom - frame.top);
             if (size * scale < 1) return;
             const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) :
-                icon_ink(layers, b, defaultInk, canvasColor);
+                icon_ink(layers, b, defaultInk, background_at(doc, {(b.left + b.right) / 2, (b.top + b.bottom) / 2}, ui));
             if (!pigment.GetA()) return;
             const auto& paths = resources.get(shape.icon);
             const auto state = g.Save();
@@ -814,6 +835,10 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
     };
     for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
         const auto& shape = doc.shapes[i];
+        if (!only.empty() && !std::ranges::binary_search(only, i)) {
+            if (covers_background(shape)) layers.push_back(&shape);
+            continue;
+        }
         if (const auto drawing = drawing_at(i)) {
             const auto b = drawing->route.bounds();
             const auto width = shape.strokeWidth.value_or(2);
@@ -859,13 +884,57 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
 void paint_canvas_background(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
                              Point offset, double zoom, bool editing) {
     ui::fill(dc, clip, editing && doc.artboard ? ui.colors().surface : ui.colors().canvas);
-    if (editing && doc.artboard) {
+    if (doc.artboard && (editing || doc.artboardColor)) {
         const auto scale = static_cast<REAL>(ui.dpi() * zoom / ui::baseDpi);
         const auto& b = *doc.artboard;
         const RECT frame{std::lround((b.left + offset.x) * scale), std::lround((b.top + offset.y) * scale),
                          std::lround((b.right + offset.x) * scale), std::lround((b.bottom + offset.y) * scale)};
         RECT visible{};
-        if (IntersectRect(&visible, &clip, &frame)) ui::fill(dc, visible, ui.colors().canvas);
+        if (IntersectRect(&visible, &clip, &frame)) ui::fill(dc, visible, board_background(doc, ui));
+    }
+}
+
+void paint_lock_indicators(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
+                           CanvasResources& resources, Point offset, double zoom) {
+    const double scale = ui.dpi() * zoom / ui::baseDpi;
+    const int icon = ui.px(ui::metrics::commandIcon);
+    const int pad = ui.px(ui::space::xs);
+    const int side = icon + 2 * pad;
+    const auto x = [&](double dip) { return std::lround((dip + offset.x) * scale); };
+    const auto y = [&](double dip) { return std::lround((dip + offset.y) * scale); };
+    std::shared_ptr<const std::vector<ConnectorDrawing>> connectors;
+    for (std::size_t i = 0; i < doc.shapes.size(); ++i) {
+        const auto& shape = doc.shapes[i];
+        if (!shape.locked) continue;
+        POINT origin{};
+        if (shape.connector || shape.kind == Kind::line) {
+            std::span<const Point> points(shape.points.data(), 2);
+            if (shape.connector) {
+                if (!connectors) connectors = resources.connector_drawings(doc);
+                points = (*connectors)[i].route.points;
+            }
+            if (points.size() < 2) continue;
+            std::size_t longest = 1;
+            double distance = -1;
+            for (std::size_t j = 1; j < points.size(); ++j) {
+                const double dx = points[j].x - points[j - 1].x, dy = points[j].y - points[j - 1].y;
+                if (const auto squared = dx * dx + dy * dy; squared > distance) {
+                    distance = squared;
+                    longest = j;
+                }
+            }
+            const auto a = points[longest - 1], b = points[longest];
+            origin = {x((a.x + b.x) / 2) - side / 2, y((a.y + b.y) / 2) - side / 2};
+        } else {
+            const auto b = bounds(shape);
+            origin = {x(b.right) - side, y(b.top)};
+        }
+        const RECT badge{origin.x, origin.y, origin.x + side, origin.y + side};
+        RECT visible{};
+        if (!IntersectRect(&visible, &clip, &badge)) continue;
+        ui::fill(dc, visible, ui.colors().surface);
+        ui::frame(dc, badge, ui.colors().border, 1);
+        ui::draw_tool_icon(dc, ui, ui::ToolIcon::lock, {origin.x + pad, origin.y + pad}, ui.colors().text);
     }
 }
 
@@ -917,12 +986,12 @@ void paint_canvas_annotations(HDC dc, RECT area, RECT clip, const ui::Context& u
 }
 
 bool paint_transparent_preview(Bitmap& bitmap, RECT area, const ui::Context& ui, const Document& doc,
-                               CanvasResources& resources, Point offset, double zoom) {
+                               CanvasResources& resources, Point offset, double zoom, std::span<const int> only) {
     Graphics graphics(&bitmap);
     if (graphics.GetLastStatus() != Ok || graphics.Clear(Color(0, 0, 0, 0)) != Ok) return false;
     graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     paint_scene(graphics, area, area, ui, doc, resources, -1, -1, offset, zoom, {}, {}, {false, false},
-                defaultMultiSelectionArgb, false, false);
+                defaultMultiSelectionArgb, false, false, only);
     return graphics.GetLastStatus() == Ok;
 }
 } // namespace fw3::design

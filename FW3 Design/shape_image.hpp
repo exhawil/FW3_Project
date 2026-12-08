@@ -19,6 +19,8 @@ private:
 };
 
 std::shared_ptr<const ShapeImage> load_shape_image(const std::filesystem::path& path);
+std::shared_ptr<const ShapeImage> load_shape_image(std::vector<std::uint8_t> bytes);
+std::optional<Point> shape_image_size(const ShapeImage& image);
 std::shared_ptr<const ShapeImage> read_shape_image(std::wstring_view base64);
 std::string encode_shape_image(const ShapeImage& image);
 bool image_fill_fits(const Document& doc, std::span<const int> indices, const std::shared_ptr<const ShapeImage>& image,
