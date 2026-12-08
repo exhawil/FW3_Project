@@ -502,12 +502,15 @@ struct Presence {
         auto& name = *identity.state_;
         const AddressChange addressChange(name.changed.value);
         std::string directOffer;
+        std::uint64_t offerRevision{};
         const auto snapshot = [&] {
             std::lock_guard lock(name.mutex);
             WSAResetEvent(name.changed.value);
-            if (signOffer && name.wifiDirectRevision)
+            if (signOffer && name.wifiDirectRevision != offerRevision) {
                 directOffer = signOffer(session + std::to_string(name.wifiDirectRevision) + '\t' +
                     utf8(name.wifiDirectName) + '\t' + utf8(name.wifiDirectSsid));
+                offerRevision = name.wifiDirectRevision;
+            }
             return utf8(name.value.empty() ? computer_name() : name.value);
         };
         std::string display = snapshot();

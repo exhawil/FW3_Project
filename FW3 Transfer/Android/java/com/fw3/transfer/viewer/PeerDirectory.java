@@ -321,7 +321,7 @@ final class PeerDirectory implements AutoCloseable {
         if (current != null && current.key().equals(key) && current.address().equals(address)) return;
         if (current == null && address == null) return;
         directPeer.set(address == null ? null : new DirectPeer(key, address, null));
-        refresh();
+        wake();
         changed.run();
     }
 
@@ -369,6 +369,8 @@ final class PeerDirectory implements AutoCloseable {
             var pendingQueries = new ArrayDeque<QueryTarget>();
             long started = 0, nextQuery = 0;
             long nextDirect = 0;
+            InetAddress probedDirectAddress = null;
+            String probedDirectKey = null;
             NetworkPath lastPath = defaultPath.get();
             try {
                 while (!closed) {
@@ -396,12 +398,19 @@ final class PeerDirectory implements AutoCloseable {
                         nextDirect = 0;
                     }
                     var direct = directPeer.get();
+                    if (direct == null) {
+                        probedDirectAddress = null;
+                        probedDirectKey = null;
+                    } else if (!direct.address().equals(probedDirectAddress) || !direct.key().equals(probedDirectKey)) {
+                        probedDirectAddress = direct.address();
+                        probedDirectKey = direct.key();
+                        nextDirect = 0;
+                    }
                     if (direct != null && SystemClock.elapsedRealtime() >= nextDirect) {
                         if (direct.live() != null && SystemClock.elapsedRealtimeNanos() - direct.live().device().seen() >
                                 java.util.concurrent.TimeUnit.SECONDS.toNanos(20) &&
                                 directPeer.compareAndSet(direct, new DirectPeer(direct.key(), direct.address(), null)))
                             changed.run();
-                        query(udp, direct.address());
                         try { send(udp, announcement.hello(), direct.address(), PORT); }
                         catch (Exception unreachable) { /* The direct interface may have gone away. */ }
                         nextDirect = SystemClock.elapsedRealtime() + 5000;
@@ -590,15 +599,16 @@ final class PeerDirectory implements AutoCloseable {
         var direct = directPeer.get();
         boolean fromDirect = direct != null && direct.address().equals(address) && direct.key().equals(key) && paired(key);
         if (command.equals(BYE)) {
-            var offer = wifiOffers.get(key);
-            if (size == NAME_OFFSET && offer != null && session.equals(offer.session()) && wifiOffers.remove(key, offer))
-                changed.run();
-            if (fromDirect && size == NAME_OFFSET && direct.live() != null && session.equals(direct.live().session()) &&
-                directPeer.compareAndSet(direct, new DirectPeer(key, address, null))) changed.run();
+            if (size != NAME_OFFSET) return;
             var live = nearby.get(key);
-            if (size == NAME_OFFSET && live != null && session.equals(live.session()) &&
-                address.getHostAddress().equals(live.device().address()) && nearby.remove(key, live))
-                changed.run();
+            boolean leftLan = live != null && session.equals(live.session()) &&
+                address.getHostAddress().equals(live.device().address()) && nearby.remove(key, live);
+            boolean leftDirect = fromDirect && direct.live() != null && session.equals(direct.live().session()) &&
+                directPeer.compareAndSet(direct, new DirectPeer(key, address, null));
+            if (!leftLan && !leftDirect) return;
+            var offer = wifiOffers.get(key);
+            if (offer != null && session.equals(offer.session())) wifiOffers.remove(key, offer);
+            changed.run();
             return;
         }
         String name = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data, NAME_OFFSET, size - NAME_OFFSET)).toString();
@@ -612,7 +622,7 @@ final class PeerDirectory implements AutoCloseable {
         var current = new Device(key, name, address.getHostAddress(), SystemClock.elapsedRealtimeNanos(), android);
         if (fromDirect) {
             if (directPeer.compareAndSet(direct, new DirectPeer(key, address, new LanPeer(current, session))) &&
-                (direct.live() == null || !current.name().equals(direct.live().device().name()))) changed.run();
+                (offerRemoved || direct.live() == null || !current.name().equals(direct.live().device().name()))) changed.run();
             if (command.equals(HELLO)) send(udp, announcement.reply(), address, sender.getPort());
             return;
         }

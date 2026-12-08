@@ -19,7 +19,8 @@ struct WifiDirectHostCallbacks {
 };
 
 void run_wifi_direct_host(std::stop_token stop, const WifiDirectHostCallbacks& callbacks);
-void run_wifi_direct_client(std::stop_token stop, std::wstring_view deviceName,
-                            const std::function<void(std::wstring_view)>& connected);
+enum class WifiDirectClientResult { retry, refused };
+WifiDirectClientResult run_wifi_direct_client(std::stop_token stop, std::wstring_view deviceName,
+                                             const std::function<void(std::wstring_view)>& connected);
 
 }

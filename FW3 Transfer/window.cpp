@@ -71,6 +71,7 @@ constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
 constexpr UINT_PTR idleDisplayTimer = 717;
 constexpr UINT_PTR wifiDirectCliTimer = 718;
+constexpr UINT_PTR wifiDirectRetryTimer = 719;
 constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009, relayPeerButton = 3011;
 constexpr int relaySettingsButton = 3012, relayEnabledToggle = 3013, connectionToolsButton = 3014;
 constexpr int wirelessAdbButton = 4610;
@@ -1082,6 +1083,7 @@ struct App {
     std::jthread wifiDirectClient;
     std::map<std::string, lan::WifiDirectOffer> wifiDirectOffers;
     std::map<std::string, ULONGLONG> wifiDirectAttempts;
+    std::set<std::string> wifiDirectRefused;
     std::string wifiDirectClientKey;
     std::wstring wifiDirectClientAddress;
     HANDLE wifiDirectCliProcess{};
@@ -2392,14 +2394,14 @@ struct App {
 
     void update_wifi_direct_controls() const {
         SendMessageW(wifiDirectSwitch, BM_SETCHECK,
-                     wifiDirectState == WifiDirectState::active ? BST_CHECKED : BST_UNCHECKED, 0);
-        ui::set_tool_button_enabled(wifiDirectSwitch, !exiting &&
+                     (wifiDirectCliProcess || wifiDirectState == WifiDirectState::active) ? BST_CHECKED : BST_UNCHECKED, 0);
+        ui::set_tool_button_enabled(wifiDirectSwitch, !exiting && !wifiDirectCliProcess &&
             (wifiDirectState == WifiDirectState::idle || wifiDirectState == WifiDirectState::active));
         if (!connectionToolsDialog) return;
         const auto button = GetDlgItem(connectionToolsDialog, wifiDirectButton);
         const bool idle = wifiDirectState == WifiDirectState::idle;
         SetWindowTextW(button, idle ? L"Wi-Fi Direct 시작" : L"Wi-Fi Direct 중지");
-        EnableWindow(button, wifiDirectState != WifiDirectState::stopping);
+        EnableWindow(button, !wifiDirectCliProcess && wifiDirectState != WifiDirectState::stopping);
         const wchar_t* status = L"꺼짐";
         switch (wifiDirectState) {
         case WifiDirectState::idle:
@@ -2409,6 +2411,7 @@ struct App {
         case WifiDirectState::active: status = wifiDirectDetail.c_str(); break;
         case WifiDirectState::stopping: status = L"그룹 닫는 중…"; break;
         }
+        if (wifiDirectCliProcess) status = L"CLI에서 그룹을 열었습니다.";
         SetDlgItemTextW(connectionToolsDialog, wifiDirectStatus, status);
     }
 
@@ -2480,6 +2483,7 @@ struct App {
         wifiDirectCliPid = 0;
         KillTimer(window, wifiDirectCliTimer);
         if (wifiDirectState == WifiDirectState::idle) advertised.set_wifi_direct({}, {});
+        update_wifi_direct_controls();
     }
 
     bool cli_wifi_direct_notice(const COPYDATASTRUCT* message) {
@@ -2488,11 +2492,17 @@ struct App {
         const auto& notice = *static_cast<const lan::WifiDirectHostNotice*>(message->lpData);
         if (notice.deviceName[std::size(notice.deviceName) - 1] || notice.ssid[std::size(notice.ssid) - 1]) return false;
         if (!notice.deviceName[0]) {
-            if (notice.process == wifiDirectCliPid) clear_cli_wifi_direct();
+            if (notice.process == wifiDirectCliPid) {
+                clear_cli_wifi_direct();
+                maybe_join_wifi_direct();
+            }
             return true;
         }
         if (wifiDirectState != WifiDirectState::idle || !lan::valid_pc_name(notice.deviceName) ||
-            lan::utf8(notice.ssid).size() > 32) return false;
+            (notice.ssid[0] && !lan::valid_pc_name(notice.ssid))) return false;
+        try {
+            if (lan::utf8(notice.ssid).size() > 32) return false;
+        } catch (const lan::Error&) { return false; }
         const auto process = OpenProcess(SYNCHRONIZE, FALSE, notice.process);
         if (!process) return false;
         clear_cli_wifi_direct();
@@ -2500,6 +2510,7 @@ struct App {
         wifiDirectCliPid = notice.process;
         wifiDirectClient.request_stop();
         advertised.set_wifi_direct(notice.deviceName, notice.ssid);
+        update_wifi_direct_controls();
         SetTimer(window, wifiDirectCliTimer, 1000, nullptr);
         return true;
     }
@@ -2512,33 +2523,49 @@ struct App {
             return;
         wifiDirectOffers.insert_or_assign(offer.deviceId, offer);
         wifiDirectAttempts.erase(offer.deviceId);
-        if (offer.deviceName.empty() && wifiDirectClientKey == offer.deviceId) wifiDirectClient.request_stop();
+        wifiDirectRefused.erase(offer.deviceId);
+        if (offer.deviceName.empty() && wifiDirectClientKey == offer.deviceId) {
+            wifiDirectClientAddress.clear();
+            wifiDirectClient.request_stop();
+        }
         maybe_join_wifi_direct();
     }
 
     void maybe_join_wifi_direct() {
+        KillTimer(window, wifiDirectRetryTimer);
         if (exiting || wifiDirectCliProcess || wifiDirectState != WifiDirectState::idle || !wifiDirectClientKey.empty()) return;
         const auto now = GetTickCount64();
+        ULONGLONG nextRetry{};
         for (const auto& peer : peers) {
             const auto found = wifiDirectOffers.find(peer.deviceId);
             if (!peer.online || found == wifiDirectOffers.end() || found->second.session != peer.session ||
-                found->second.deviceName.empty()) continue;
-            auto& attempted = wifiDirectAttempts[peer.deviceId];
-            if (attempted && now - attempted < 30000) continue;
-            attempted = now;
+                found->second.deviceName.empty() || wifiDirectRefused.contains(peer.deviceId)) continue;
+            if (const auto retry = wifiDirectAttempts.find(peer.deviceId);
+                retry != wifiDirectAttempts.end() && retry->second > now) {
+                if (!nextRetry || retry->second < nextRetry) nextRetry = retry->second;
+                continue;
+            }
             const auto offer = found->second;
             wifiDirectClientKey = offer.deviceId;
             try {
                 wifiDirectClient = std::jthread([this, offer](std::stop_token stop) {
+                    auto result = lan::WifiDirectClientResult::retry;
                     try {
-                        lan::run_wifi_direct_client(stop, offer.deviceName, [this, &offer](std::wstring_view address) {
-                            post([this, key = offer.deviceId, address = std::wstring(address)] {
-                                if (wifiDirectClientKey == key && wifiDirectState == WifiDirectState::idle)
+                        result = lan::run_wifi_direct_client(stop, offer.deviceName, [this, &offer, stop](std::wstring_view address) {
+                            post([this, stop, key = offer.deviceId, address = std::wstring(address)] {
+                                if (!stop.stop_requested() && !wifiDirectCliProcess && wifiDirectClientKey == key &&
+                                    wifiDirectState == WifiDirectState::idle)
                                     wifiDirectClientAddress = address;
                             });
                         });
                     } catch (const std::exception&) {}
-                    post([this] {
+                    post([this, offer, stop, result] {
+                        const auto current = wifiDirectOffers.find(offer.deviceId);
+                        if (!stop.stop_requested() && current != wifiDirectOffers.end() &&
+                            current->second.session == offer.session && current->second.revision == offer.revision) {
+                            if (result == lan::WifiDirectClientResult::refused) wifiDirectRefused.insert(offer.deviceId);
+                            else wifiDirectAttempts.insert_or_assign(offer.deviceId, GetTickCount64() + 30000);
+                        }
                         wifiDirectClientKey.clear();
                         wifiDirectClientAddress.clear();
                         maybe_join_wifi_direct();
@@ -2546,9 +2573,13 @@ struct App {
                 });
             } catch (const std::system_error&) {
                 wifiDirectClientKey.clear();
+                wifiDirectAttempts.insert_or_assign(offer.deviceId, now + 30000);
+                if (!nextRetry) nextRetry = now + 30000;
+                continue;
             }
             return;
         }
+        if (nextRetry) SetTimer(window, wifiDirectRetryTimer, static_cast<UINT>(std::max<ULONGLONG>(1, nextRetry - now)), nullptr);
     }
 
     void show_settings() {
@@ -2952,7 +2983,10 @@ struct App {
             if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
         }
         if (event.online) invite_discovered_peer();
-        else if (event.deviceId == wifiDirectClientKey) wifiDirectClient.request_stop();
+        else if (event.deviceId == wifiDirectClientKey) {
+            wifiDirectClientAddress.clear();
+            wifiDirectClient.request_stop();
+        }
         maybe_join_wifi_direct();
     }
     void set_peer_heading(const wchar_t* label) const {
@@ -4315,6 +4349,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         break;
 #endif
     case WM_TIMER:
+        if (wp == wifiDirectRetryTimer) { app->maybe_join_wifi_direct(); return 0; }
         if (wp == wifiDirectCliTimer) {
             if (app->wifiDirectCliProcess && WaitForSingleObject(app->wifiDirectCliProcess, 0) == WAIT_OBJECT_0) {
                 app->clear_cli_wifi_direct();
