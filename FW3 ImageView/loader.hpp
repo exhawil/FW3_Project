@@ -1,5 +1,6 @@
 #pragma once
 #include "image.hpp"
+#include "immich.hpp"
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -19,6 +20,9 @@ struct Request {
     std::shared_ptr<ArchiveJob> job;
     Selection selection;
     bool preview = false;
+    std::shared_ptr<const immich::Profile> remote;
+    immich::Asset asset;
+    size_t remoteCount = 0;
 };
 
 struct Result {
@@ -32,6 +36,8 @@ struct Result {
     bool navigation = false;
     uint32_t entryIndex = 0;
     std::wstring neighbor;
+    bool original = false;
+    std::shared_ptr<const immich::Original> originalFile;
 };
 
 class Loader {

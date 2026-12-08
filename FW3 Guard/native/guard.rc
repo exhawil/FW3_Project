@@ -1,3 +1,4 @@
 #include <windows.h>
 
 101 ICON "../FW3Guard.ico"
+120 ICON "../FW3GuardTray.ico"

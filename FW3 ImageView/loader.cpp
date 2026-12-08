@@ -170,6 +170,8 @@ void Loader::run() {
     bool allowPrefetch = false;
     uint64_t document = 0;
     std::shared_ptr<const LocalCatalog> local;
+    std::shared_ptr<const immich::Profile> connected;
+    std::unique_ptr<immich::Client> remote;
 
     while (!stopping) {
         Request request{};
@@ -181,6 +183,33 @@ void Loader::run() {
             pending.reset();
         }
         const auto current = [&] { return !stopping && latestDocument == request.document; };
+        if (request.remote) {
+            Result result{.serial = request.serial, .page = request.page, .count = request.remoteCount,
+                          .name = request.asset.name, .document = request.document, .original = !request.preview};
+            const auto canceled = [&] { return !current() || latestSerial != request.serial; };
+            const DecodeOptions options{.latestSerial = &latestSerial, .serial = request.serial};
+            try {
+                if (connected != request.remote) {
+                    remote = std::make_unique<immich::Client>(*request.remote);
+                    connected = request.remote;
+                }
+                if (request.preview) {
+                    auto content = remote->preview(request.asset.id, false, canceled);
+                    result.image = decoder.read({}, &content, request.bounds, options);
+                } else {
+                    auto original = std::make_shared<immich::Original>(*remote, request.asset, canceled);
+                    result.image = decoder.read(original->path(), nullptr, request.bounds, options);
+                    result.originalFile = std::move(original);
+                }
+            } catch (const Error& error) { result.error = error.message; }
+            catch (...) { result.error = L"Immich 이미지를 읽을 수 없습니다."; }
+            if (!canceled()) post(std::move(result));
+            continue;
+        }
+        if (remote) {
+            remote.reset();
+            connected.reset();
+        }
         const bool opening = !request.path.empty();
         if (opening) {
             document = request.document;

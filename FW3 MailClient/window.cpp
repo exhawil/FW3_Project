@@ -696,7 +696,8 @@ bool add_tray_icon(App& a) {
     auto icon = tray_icon(a.window);
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     icon.uCallbackMessage = trayEvent;
-    icon.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(a.window,GCLP_HICONSM));
+    icon.hIcon = ui::load_tray_icon(GetModuleHandleW(nullptr),120);
+    if (!icon.hIcon) icon.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(a.window,GCLP_HICONSM));
     if (!icon.hIcon) icon.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(a.window,GCLP_HICON));
     wcscpy_s(icon.szTip,appName);
     a.trayInstalled = Shell_NotifyIconW(NIM_ADD,&icon) != FALSE;

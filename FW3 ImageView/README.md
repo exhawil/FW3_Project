@@ -29,6 +29,29 @@ Windows x64용 C++20 이미지 뷰어입니다. 화면은 FW3 UI Core와 Windows
 - AMD FSR 1, ArtCNN 2배, SPANV2 4배는 100%보다 큰 배율에서 이미지 전체에 적용합니다. ArtCNN과 SPANV2는 각각 모델의 2배·4배 결과를 선택한 저장 크기에 맞춥니다. 모델 파일과 Windows ML을 지원하는 GPU가 필요합니다.
 - 저장에 성공하면 폴더, 포맷별 옵션, 배율, 보간 방식을 내 문서의 `FW3 Data\FW3 ImageView\Save`에 저장합니다. JPEG와 TIFF의 EXIF 방향을 적용하고 여러 프레임이 있는 파일은 첫 프레임을 저장합니다.
 
+## Immich
+
+- **옵션 → Immich 로그인**에서 서버의 HTTPS 주소, Immich 계정 이메일, 비밀번호를 입력합니다. API 키를 쓰는 계정은 **옵션 → Immich API 키 설정**에서 연결합니다. ImageView는 연결 한 개를 기억합니다. 비밀번호는 로그인 요청에만 쓰이며, 발급받은 세션 토큰 또는 API 키는 Windows DPAPI로 암호화해 내 문서의 `FW3 Data\FW3 ImageView\Immich`에 저장합니다.
+- 하단 툴바의 **로컬 / Immich** 탭으로 전환합니다. **Immich** 탭의 **사진 / 앨범** 버튼으로 탐색하고, **로컬**로 돌아오면 이전에 열었던 파일이나 폴더를 다시 표시합니다. 필터 버튼에서 파일명 또는 자연어, 촬영 기간, 즐겨찾기, 도시, 인물 이름으로 찾을 수 있습니다. 자연어 검색은 서버의 Machine Learning 설정을 따릅니다. 날짜 필터는 Immich API의 UTC 경계를 사용합니다.
+- 사진을 열면 미리보기가 먼저 표시됩니다. 100% 보기, 확대, 다른 이름으로 저장, 영역 캡처에 원본이 필요하면 서버에서 읽습니다. 사진 목록으로 돌아갈 때는 `Esc` 또는 `G`를 누릅니다.
+- **옵션**에서 원본 다운로드, 즐겨찾기 변경, 기존 앨범에 추가, 로컬 사진 업로드를 실행할 수 있습니다. 원본 다운로드는 서버 파일을 그대로 저장하고, `Ctrl+S`는 출력 형식과 배율을 선택합니다. 업로드 후 로컬 파일은 그대로 남습니다.
+- API 키를 사용하는 경우 조회·앨범·미리보기에 `asset.read`, `album.read`, `asset.view` 권한을 부여합니다. 원본은 `asset.download`, 인물 검색은 `person.read`, 즐겨찾기 변경은 `asset.update`, 앨범에 추가는 `albumAsset.create`, 업로드는 `asset.upload`가 필요합니다. 앨범에 있는 사진의 페이지 조회는 Immich 3.2부터 제공되는 검색 필터와 커서를 사용합니다.
+
+```powershell
+.\fw3image.exe immich login https://photos.example.org
+.\fw3image.exe immich check
+.\fw3image.exe immich albums
+.\fw3image.exe immich list --from 2026-01-01 --favorites
+.\fw3image.exe immich list --album ALBUM_ID --cursor NEXT_CURSOR
+.\fw3image.exe immich info PHOTO_ID
+.\fw3image.exe immich open PHOTO_ID
+.\fw3image.exe immich download PHOTO_ID 'D:\사진\원본.jpg'
+```
+
+- `immich login`과 `immich open`은 GUI를 엽니다. 조회 명령은 UTF-8 JSON을 출력합니다. 다음 목록을 보려면 사진 검색은 응답의 `nextPage`, 앨범 검색은 `nextCursor`를 전달합니다. 앨범의 자연어 검색은 Immich가 반환하는 상위 결과를 표시합니다.
+- `immich download PHOTO_ID -`는 원본을 표준 출력으로 스트리밍합니다. 파일을 덮어쓰려면 `--overwrite`를 지정합니다. 전체 명령 목록은 `immich --help`에서 확인할 수 있습니다.
+- 자동화에서는 두 환경 변수 `IMMICH_INSTANCE_URL`과 `IMMICH_API_KEY`를 함께 설정해 저장된 연결 대신 사용할 수 있습니다. `immich configure URL`은 `IMMICH_API_KEY`를 읽어 현재 사용자의 연결로 저장합니다.
+
 ## 영역 캡처
 
 - 이미지가 보일 때 `S`를 누르면 50% 검은 마스크가 표시됩니다. 드래그한 영역의 마스크가 열리며 네 모서리를 잡아 범위를 조정할 수 있습니다.

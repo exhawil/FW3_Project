@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
 import java.security.AlgorithmParameters;
 import java.security.KeyFactory;
@@ -38,8 +39,11 @@ final class Transport {
     private InputStream input;
     private OutputStream output;
     private static final byte[] EMPTY = new byte[0];
-    private String connectionPath = "LAN";
+    private volatile String connectionPath = "LAN";
+    private WifiDirectLink.Route wifiDirectRoute;
     String connectionPath() { return connectionPath; }
+    boolean isWifiDirect() { return "Direct 접속".equals(connectionPath); }
+    void setWifiDirectRoute(WifiDirectLink.Route route) { wifiDirectRoute = route; }
     private void relayPath(boolean direct) { connectionPath = direct ? "직접 연결" : "중계"; }
     private byte[] binding = EMPTY;
 
@@ -101,6 +105,16 @@ final class Transport {
         plain.setTcpNoDelay(true);
         plain.setSoTimeout(8000);
         openTls(plain, address.getHostAddress(), port);
+        connectionPath = usesWifiDirect(plain, address) ? "Direct 접속" : "LAN";
+    }
+
+    private boolean usesWifiDirect(Socket socket, InetAddress destination) {
+        var route = wifiDirectRoute;
+        if (route == null || route.interfaceName() == null || !route.address().equals(destination)) return false;
+        try {
+            var adapter = NetworkInterface.getByInetAddress(socket.getLocalAddress());
+            return adapter != null && route.interfaceName().equals(adapter.getName());
+        } catch (java.net.SocketException unavailable) { return false; }
     }
 
     void openRelay(RelayRoute route, String peer) throws Exception {

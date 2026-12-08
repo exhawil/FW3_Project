@@ -7,6 +7,7 @@
 #include "transfer_records.hpp"
 #include "android_usb.hpp"
 #include "android_toolbar.hpp"
+#include "wifi_direct.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "remote_channel.hpp"
 #ifdef FW3_REMOTE_CONTROL
@@ -59,9 +60,21 @@ void print(DWORD channel, std::wstring_view value) {
     }
 }
 
+void announce_wifi_direct_to_app(std::wstring_view name, std::wstring_view ssid) {
+    const auto window = FindWindowW(L"FW3TransferWindow", L"FW3 Transfer");
+    if (!window) return;
+    transfer::WifiDirectHostNotice notice{GetCurrentProcessId()};
+    std::copy_n(name.begin(), std::min(name.size(), std::size(notice.deviceName) - 1), notice.deviceName);
+    std::copy_n(ssid.begin(), std::min(ssid.size(), std::size(notice.ssid) - 1), notice.ssid);
+    COPYDATASTRUCT message{transfer::wifi_direct_host_copydata, sizeof(notice), &notice};
+    DWORD_PTR result{};
+    SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&message), SMTO_ABORTIFHUNG, 1000, &result);
+}
+
 void help(DWORD channel) {
     print(channel, L"FW3 Transfer\n"
                    L"  fw3lan peers                         Discover nearby PC names and IPv4 addresses\n"
+                   L"  fw3lan wifi-direct host              Open a Wi-Fi Direct group until Ctrl+C\n"
                    L"  fw3lan send [--device <key>] [--progress] [--retry] [--limit-kib <rate>] <IPv4|relay> <path> [path ...]\n"
                    L"  fw3lan receive [folder] [--once] [--progress] [--items <1,3,...>]\n"
                    L"  fw3lan name [display name | --reset]\n"
@@ -466,6 +479,26 @@ int wmain(int argc, wchar_t* argv[]) {
     const auto stop = cancel.get_token();
     SetConsoleCtrlHandler(interrupt, TRUE);
     try {
+        if (command == L"wifi-direct" && argc == 3 && std::wstring_view(argv[2]) == L"host") {
+            struct HostNotice {
+                bool active{};
+                ~HostNotice() { if (active) announce_wifi_direct_to_app({}, {}); }
+            } notice;
+            transfer::run_wifi_direct_host(stop, {
+                [&](std::wstring_view name, std::wstring_view key, std::wstring_view ssid) {
+                    notice.active = true;
+                    announce_wifi_direct_to_app(name, ssid);
+                    print(STD_OUTPUT_HANDLE, L"started\t" + std::wstring(name) + L"\t" + std::wstring(key) + L"\n");
+                },
+                [](std::wstring_view address) {
+                    print(STD_OUTPUT_HANDLE, L"connected\t" + std::wstring(address) + L"\n");
+                },
+                [](std::wstring_view message) {
+                    print(STD_ERROR_HANDLE, std::wstring(message) + L"\n");
+                }
+            });
+            return 130;
+        }
         if (command == L"android-pair" || command == L"android-connect") {
             const bool pair = command == L"android-pair";
             if (argc != 3 && (!pair || argc != 4)) { help(STD_ERROR_HANDLE); return 2; }

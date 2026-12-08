@@ -2,5 +2,9 @@
 #include "arguments.hpp"
 
 namespace imageview {
-int run_viewer(HINSTANCE instance, int show, Target target);
+struct ImmichStartup {
+    std::wstring photo;
+    std::wstring loginUrl;
+};
+int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup immich = {});
 }

@@ -46,6 +46,8 @@ inline constexpr int navigationRow = 32;
 inline constexpr int treeRow = 18;
 inline constexpr int toolbarButton = 28;
 inline constexpr int toolbarRow = 36;
+inline constexpr int activeBarHeight = 2;
+inline constexpr int activeBarGap = 3;
 inline constexpr int toolbarFieldResizeGrip = 12;
 inline constexpr int paneDivider = 6;
 inline constexpr int compactToolbarControl = 24;
@@ -59,7 +61,7 @@ enum class Type { caption, body, strong, title, smallCaption, fineCaption };
 enum class Button { secondary, primary };
 enum class ButtonIcon { zoomIn = 1, zoomOut };
 enum class ButtonIconPlacement { centered, leading };
-enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation };
+enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation, segmentWithActiveBar };
 enum class Status { normal, positive, error };
 
 struct Palette {
@@ -151,6 +153,10 @@ void set_tool_button_swatch(HWND control,DWORD argb) noexcept;
 void add_tooltip(HWND control, const wchar_t* text) noexcept;
 void update_tooltip(HWND control, const wchar_t* text) noexcept;
 void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF color) noexcept;
+[[nodiscard]] inline HICON load_tray_icon(HINSTANCE module, UINT resource) noexcept {
+    return static_cast<HICON>(LoadImageW(module, MAKEINTRESOURCEW(resource), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+}
 inline constexpr int toolIconPathSize = 256;
 // Records a GDI path at toolIconPathSize. GetPath retrieves its curves without flattening them.
 [[nodiscard]] bool trace_tool_icon_path(HDC dc, ToolIcon icon, bool interior = false) noexcept;

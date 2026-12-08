@@ -2,6 +2,7 @@
 #include "image_save.hpp"
 #include "associations.hpp"
 #include "viewer.hpp"
+#include "immich.hpp"
 #include "Fw3PreviewWire.hpp"
 #include <shlobj.h>
 #include <cstdio>
@@ -26,6 +27,7 @@ constexpr char help[] =
     "      PNG: --interlace, --png-filter auto|none\n"
     "      TIFF: --compression lzw|zip|none     BMP: --alpha\n"
     "  fw3image register | unregister\n"
+    "  fw3image immich --help\n"
     "  fw3image --help\n"
     "list and info write UTF-8 JSON. Archive page numbers start at 1.\n"
     "Save uses the output extension (PNG, JPEG, TIFF, BMP, WebP).\n"
@@ -216,6 +218,132 @@ void save_file(int argc, wchar_t** argv) {
 }
 }
 
+namespace imageview {
+namespace {
+constexpr char immichHelp[] =
+    "  fw3image immich configure URL    (reads IMMICH_API_KEY)\n"
+    "  fw3image immich login URL        (opens the Windows sign-in dialog)\n"
+    "  fw3image immich check | albums\n"
+    "  fw3image immich list [--album ID] [--name TEXT | --smart TEXT]\n"
+    "                       [--from YYYY-MM-DD] [--through YYYY-MM-DD] [--favorites]\n"
+    "                       [--city CITY] [--person NAME|ID] [--page N | --cursor TOKEN]\n"
+    "  fw3image immich info ID | open ID\n"
+    "  fw3image immich download ID FILE [--overwrite]   (FILE can be - for stdout)\n"
+    "  fw3image immich favorite ID on|off\n"
+    "  fw3image immich add-to-album ID ALBUM_ID\n"
+    "  fw3image immich upload FILE\n";
+
+void write_asset(const immich::Asset& item) {
+    std::printf("{\"id\":%s,\"name\":%s,\"date\":%s,\"favorite\":%s}", json_string(item.id).c_str(),
+                json_string(item.name).c_str(), json_string(item.date).c_str(), item.favorite ? "true" : "false");
+}
+
+int immich_command(int argc, wchar_t** argv) {
+    const std::wstring_view command = argc ? argv[0] : L"--help";
+    const auto usage = [] { throw UsageError{L"Run fw3image immich --help for usage."}; };
+    if (command == L"--help" || command == L"-h") {
+        std::fputs(immichHelp, stdout);
+        return 0;
+    }
+    if (command == L"login") {
+        if (argc != 2 || !*argv[1]) usage();
+        return run_viewer(GetModuleHandleW(nullptr), SW_SHOWNORMAL, {}, {.loginUrl = argv[1]});
+    }
+    const bool listing = command == L"list", albums = command == L"albums", configure = command == L"configure";
+    const bool open = command == L"open", info = command == L"info", download = command == L"download";
+    const bool favorite = command == L"favorite", add = command == L"add-to-album", upload = command == L"upload";
+    const bool check = command == L"check";
+    if (!(listing || albums || configure || open || info || download || favorite || add || upload || check)) usage();
+    if ((albums || check) && argc != 1) usage();
+    if ((configure || open || info || upload) && argc != 2) usage();
+    if ((favorite || add) && argc != 3) usage();
+    if (download && (argc < 3 || argc > 4 || (argc == 4 && (std::wstring_view(argv[3]) != L"--overwrite" ||
+                                                           std::wstring_view(argv[2]) == L"-")))) usage();
+    if ((info || open || favorite || add || download) && !immich::valid_id(argv[1]))
+        throw UsageError{L"A valid Immich asset ID is required."};
+    if (add && !immich::valid_id(argv[2])) throw UsageError{L"A valid Immich album ID is required."};
+    if (favorite && std::wstring_view(argv[2]) != L"on" && std::wstring_view(argv[2]) != L"off") usage();
+    immich::Query query;
+    unsigned page = 1;
+    std::wstring cursor;
+    if (listing) {
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring_view flag = argv[i];
+            if (flag == L"--favorites") { query.favorites = true; continue; }
+            if (++i >= argc || !*argv[i]) usage();
+            if (flag == L"--album") query.album = argv[i];
+            else if (flag == L"--name") query.name = argv[i];
+            else if (flag == L"--smart") query.smart = argv[i];
+            else if (flag == L"--from") query.from = argv[i];
+            else if (flag == L"--through") query.through = argv[i];
+            else if (flag == L"--city") query.city = argv[i];
+            else if (flag == L"--person") {
+                if (immich::valid_id(argv[i])) query.personId = argv[i];
+                else query.person = argv[i];
+            }
+            else if (flag == L"--cursor") cursor = argv[i];
+            else if (flag == L"--page") page = positive_number(argv[i], INT_MAX, L"Invalid page number.");
+            else usage();
+        }
+        if ((!query.name.empty() && !query.smart.empty()) || (!query.album.empty() && !immich::valid_id(query.album)) ||
+            (!query.from.empty() && !immich::valid_date(query.from)) ||
+            (!query.through.empty() && !immich::valid_date(query.through)) ||
+            (!query.from.empty() && !query.through.empty() && query.from > query.through) ||
+            (!cursor.empty() && (cursor.size() > 2048 || query.album.empty() || !query.smart.empty() || page != 1)) ||
+            (!query.album.empty() && page != 1)) usage();
+    }
+    if (open) return run_viewer(GetModuleHandleW(nullptr), SW_SHOWNORMAL, {}, {.photo = argv[1]});
+    auto profile = configure ? std::optional(immich::Profile{argv[1], immich::environment(L"IMMICH_API_KEY")}) :
+                               immich::active_profile();
+    if (!profile) throw Error{L"Configure Immich in ImageView settings or run fw3image immich configure URL."};
+    if (configure && profile->key.empty()) throw Error{L"Set IMMICH_API_KEY before configuring Immich."};
+    immich::Client client(*profile);
+    if (configure || check) {
+        client.check();
+        if (configure) immich::store_profile(*profile);
+        std::fputs("{\"version\":1,\"connected\":true}\n", stdout);
+    } else if (albums) {
+        const auto items = client.albums();
+        std::fputs("{\"version\":1,\"albums\":[", stdout);
+        bool first = true;
+        for (const auto& item : items) {
+            std::printf("%s{\"id\":%s,\"name\":%s,\"cover\":%s}", first ? "" : ",", json_string(item.id).c_str(),
+                        json_string(item.name).c_str(), json_string(item.cover).c_str());
+            first = false;
+        }
+        std::fputs("]}\n", stdout);
+    } else if (listing) {
+        const auto result = client.photos(query, page, {}, cursor);
+        std::printf("{\"version\":1,\"page\":%u,\"nextPage\":", page);
+        if (result.next && result.cursor.empty()) std::printf("%u", result.next);
+        else std::fputs("null", stdout);
+        if (!result.cursor.empty()) std::printf(",\"nextCursor\":%s", json_string(result.cursor).c_str());
+        else std::fputs(",\"nextCursor\":null", stdout);
+        std::fputs(",\"photos\":[", stdout);
+        bool first = true;
+        for (const auto& item : result.items) {
+            if (!first) std::putchar(',');
+            write_asset(item);
+            first = false;
+        }
+        std::fputs("]}\n", stdout);
+    } else if (info || upload) {
+        std::fputs("{\"version\":1,\"photo\":", stdout);
+        write_asset(info ? client.info(argv[1]) : client.upload(argv[1]));
+        std::fputs("}\n", stdout);
+    } else if (favorite) client.favorite(argv[1], std::wstring_view(argv[2]) == L"on");
+    else if (add) client.add_to_album(argv[1], argv[2]);
+    else if (std::wstring_view(argv[2]) == L"-") {
+        client.original(argv[1], [](std::span<const unsigned char> bytes) {
+            if (std::fwrite(bytes.data(), 1, bytes.size(), stdout) != bytes.size())
+                throw Error{L"Could not write the original to stdout."};
+        });
+    } else client.download(argv[1], argv[2], argc == 4);
+    return std::fflush(stdout) == 0 && !std::ferror(stdout) ? 0 : 1;
+}
+}
+}
+
 int wmain(int argc, wchar_t** argv) {
     using namespace imageview;
     _setmode(_fileno(stdout), _O_BINARY);
@@ -240,6 +368,7 @@ int wmain(int argc, wchar_t** argv) {
             image_preview(argc - 2, argv + 2);
             return 0;
         }
+        if (command == L"immich") return immich_command(argc - 2, argv + 2);
         const bool listing = command == L"list", metadata = command == L"info", opening = command == L"open";
         if (command.starts_with(L"-")) throw UsageError{L"Unknown option. Run fw3image --help."};
         const int skip = listing || metadata || opening ? 2 : 1;

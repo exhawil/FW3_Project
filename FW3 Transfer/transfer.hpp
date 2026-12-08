@@ -32,11 +32,18 @@ struct Peer {
     bool android{};
 };
 
+struct WifiDirectOffer {
+    std::string deviceId, session;
+    std::wstring deviceName, ssid;
+    std::uint64_t revision{};
+};
+
 class AdvertisedName {
 public:
     explicit AdvertisedName(std::wstring name);
     ~AdvertisedName();
     void set(std::wstring name);
+    void set_wifi_direct(std::wstring deviceName, std::wstring ssid);
 private:
     struct State;
     std::unique_ptr<State> state_;
@@ -136,6 +143,7 @@ struct Receiver {
     std::function<void(const Offer&)> started;
     fs::path identityFolder;
     std::function<void(std::wstring_view)> discoveryFailed;
+    std::function<void(const WifiDirectOffer&)> wifiDirectChanged;
 };
 
 struct Error {

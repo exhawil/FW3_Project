@@ -1170,7 +1170,8 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const bool gridCell = label == ToolLabel::gridCell;
     const bool navigation = label == ToolLabel::navigation;
     const int navigationInset = navigation ? ui.px(9) : 0;
-    const bool segment = label == ToolLabel::segment || swatch || gridCell;
+    const bool detachedActiveBar = label == ToolLabel::segmentWithActiveBar;
+    const bool segment = label == ToolLabel::segment || detachedActiveBar || swatch || gridCell;
     const bool active=enabled&&(down||(!toggle&&checked)||(field&&focused));
     const auto foreground=toolbar_field_text(ui,enabled,field?active:checked,c.text);
     if(field) {
@@ -1183,6 +1184,13 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         const bool framed = ((!toggle&&checked)||hot||down||segment||outlined)&&(!toggle||down);
         const auto edge = checked&&enabled ? c.focus : outlined&&!enabled ? c.line : c.border;
         const auto outline = framed ? soft_outline(ui,body,edge,gridCell ? 100 : checked&&enabled ? 40 : 54) : body;
+        if (detachedActiveBar) {
+            RECT bar = area;
+            bar.top = std::max(area.top, area.bottom - ui.px(metrics::activeBarHeight));
+            area.bottom = std::max(area.top, bar.top - ui.px(metrics::activeBarGap));
+            fill(dc, {area.left, area.bottom, area.right, bar.bottom}, c.subtle);
+            if (checked) fill(dc, bar, enabled ? c.accent : c.disabledText);
+        }
         auto face = area;
         face.left += navigationInset;
         if (navigation) fill(dc,area,c.surface);
@@ -1190,7 +1198,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         if (body != c.subtle || outline != c.subtle) paint_control_face(dc,face,ui,body,outline,gridCell);
         if (checked && navigation) {
             fill(dc,{area.left,area.top,area.left+ui.px(3),area.bottom},c.focus);
-        } else if (checked && enabled && !toggle && !gridCell && !ui.high_contrast()) {
+        } else if (checked && enabled && !toggle && !gridCell && !detachedActiveBar && !ui.high_contrast()) {
             const LONG center = (area.left + area.right) / 2;
             const LONG half = std::min(LONG(ui.px(5)), (area.right - area.left) / 3);
             const int bottom = ui.px(2), height = ui.px(2);

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
@@ -42,6 +43,7 @@ constexpr std::string_view presenceHello = "FW3Transfer/2+";
 constexpr std::string_view presenceReply = "FW3Transfer/2=";
 constexpr std::string_view presenceBye = "FW3Transfer/2-";
 constexpr std::string_view deviceProbe = "FW3Transfer/3?";
+constexpr std::string_view wifiDirectOffer = "FW3Transfer/3W";
 constexpr std::string_view extendedBatchProbe = "FW3Transfer/3*";
 constexpr std::string_view deviceHello = "FW3Transfer/3+";
 constexpr std::string_view deviceReply = "FW3Transfer/3=";
@@ -455,8 +457,18 @@ struct AdvertisedName::State {
     explicit State(std::wstring initial) : value(std::move(initial)) {}
     std::mutex mutex;
     std::wstring value;
+    std::wstring wifiDirectName, wifiDirectSsid;
+    std::uint64_t wifiDirectRevision{};
     SocketEvent changed;
 };
+void AdvertisedName::set_wifi_direct(std::wstring deviceName, std::wstring ssid) {
+    std::lock_guard lock(state_->mutex);
+    if (state_->wifiDirectName == deviceName && state_->wifiDirectSsid == ssid) return;
+    state_->wifiDirectName = std::move(deviceName);
+    state_->wifiDirectSsid = std::move(ssid);
+    ++state_->wifiDirectRevision;
+    WSASetEvent(state_->changed.value);
+}
 AdvertisedName::AdvertisedName(std::wstring name) : state_(std::make_unique<State>(std::move(name))) {}
 AdvertisedName::~AdvertisedName() = default;
 void AdvertisedName::set(std::wstring name) {
@@ -480,16 +492,22 @@ struct AddressChange {
 struct Presence {
     static void run(SOCKET socket, std::stop_token stop, AdvertisedName& identity,
                     const std::function<void(const Peer&)>& changed, std::string_view deviceId,
-                    const std::function<void()>& started) {
+                    const std::function<void()>& started,
+                    const std::function<std::string(std::string_view)>& signOffer,
+                    const std::function<void(std::string_view)>& readOffer) {
         Incoming incoming(socket, FD_READ);
         const auto id = new_session();
         const std::string session(id.begin(), id.end());
         const auto legacy = std::string(reply) + utf8(computer_name());
         auto& name = *identity.state_;
         const AddressChange addressChange(name.changed.value);
+        std::string directOffer;
         const auto snapshot = [&] {
             std::lock_guard lock(name.mutex);
             WSAResetEvent(name.changed.value);
+            if (signOffer && name.wifiDirectRevision)
+                directOffer = signOffer(session + std::to_string(name.wifiDirectRevision) + '\t' +
+                    utf8(name.wifiDirectName) + '\t' + utf8(name.wifiDirectSsid));
             return utf8(name.value.empty() ? computer_name() : name.value);
         };
         std::string display = snapshot();
@@ -498,10 +516,14 @@ struct Presence {
         const auto announce = [&] {
             broadcast(socket, std::string(presenceHello) + session + display, networks);
             if (!deviceId.empty()) broadcast(socket, std::string(deviceHello) + session + std::string(deviceId) + display, networks);
+            if (!directOffer.empty()) broadcast(socket, directOffer, networks);
         };
         announce();
         // One startup query also finds running versions that predate presence announcements.
-        if (changed) broadcast(socket, probe, networks);
+        if (changed) {
+            broadcast(socket, probe, networks);
+            broadcast(socket, deviceProbe, networks);
+        }
         if (started) started();
         while (const auto event = incoming.next_event(stop, name.changed.value)) {
             if (event == 2) {
@@ -531,6 +553,11 @@ struct Presence {
             }
             if ((message == deviceProbe || message == extendedBatchProbe) && !deviceId.empty()) {
                 udp_write(socket, std::string(deviceReply) + session + std::string(deviceId) + display, remote);
+                if (!directOffer.empty()) udp_write(socket, directOffer, remote);
+                continue;
+            }
+            if (message.starts_with(wifiDirectOffer)) {
+                if (readOffer && other_pc(remote, networks) && ntohs(remote.sin_port) == port) readOffer(message);
                 continue;
             }
             if (!other_pc(remote, networks) || ntohs(remote.sin_port) != port) continue;
@@ -538,8 +565,10 @@ struct Presence {
             if (!peer || peer->session == session) continue;
             if (message.starts_with(presenceHello))
                 udp_write(socket, std::string(presenceReply) + session + display, remote);
-            if (message.starts_with(deviceHello) && !deviceId.empty())
+            if (message.starts_with(deviceHello) && !deviceId.empty()) {
                 udp_write(socket, std::string(deviceReply) + session + std::string(deviceId) + display, remote);
+                if (!directOffer.empty()) udp_write(socket, directOffer, remote);
+            }
             if (changed) changed(*peer);
         }
         broadcast(socket, std::string(presenceBye) + session, subnets());
@@ -866,6 +895,38 @@ private:
 };
 
 std::string fingerprint(const PublicKey& key) { return hex_id(digest_of({key})); }
+
+std::string signed_wifi_direct_offer(const DeviceKey& device, std::string_view body) {
+    const auto key = device.public_key();
+    const auto proof = device.sign(digest_of({wifiDirectOffer, body}));
+    return std::string(wifiDirectOffer).append(key.data(), key.size()).append(proof.data(), proof.size()).append(body);
+}
+
+std::optional<WifiDirectOffer> verified_wifi_direct_offer(const DeviceKey& device, std::string_view wire) {
+    constexpr auto header = wifiDirectOffer.size() + PublicKey{}.size() + Proof{}.size();
+    if (wire.size() < header + Session{}.size() + 3) return {};
+    PublicKey key{};
+    Proof proof{};
+    std::copy_n(wire.begin() + wifiDirectOffer.size(), key.size(), key.begin());
+    std::copy_n(wire.begin() + wifiDirectOffer.size() + key.size(), proof.size(), proof.begin());
+    const auto body = wire.substr(header);
+    if (!device.verify(key, digest_of({wifiDirectOffer, body}), proof)) return {};
+    auto names = body.substr(Session{}.size());
+    const auto first = names.find('\t');
+    if (first == names.npos) return {};
+    std::uint64_t revision{};
+    const auto parsed = std::from_chars(names.data(), names.data() + first, revision);
+    if (parsed.ec != std::errc{} || parsed.ptr != names.data() + first) return {};
+    names.remove_prefix(first + 1);
+    const auto separator = names.find('\t');
+    if (separator == names.npos) return {};
+    auto name = wide(names.substr(0, separator));
+    auto ssid = wide(names.substr(separator + 1));
+    if ((!name.empty() && !valid_pc_name(name)) || (!ssid.empty() && !valid_pc_name(ssid)) ||
+        names.substr(separator + 1).size() > 32 || (name.empty() && !ssid.empty())) return {};
+    return WifiDirectOffer{fingerprint(key), std::string(body.substr(0, Session{}.size())),
+                           std::move(name), std::move(ssid), revision};
+}
 
 struct Authentication {
     PublicKey client{}, server{};
@@ -2366,7 +2427,15 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
     const auto deviceId = fingerprint(device.public_key());
     std::jthread announcer([&](std::stop_token token) {
         try {
-            Presence::run(discovery, token, advertised, callbacks.peerChanged, deviceId, callbacks.ready);
+            Presence::run(discovery, token, advertised, callbacks.peerChanged, deviceId, callbacks.ready,
+                [&](std::string_view body) { return signed_wifi_direct_offer(device, body); },
+                [&](std::string_view wire) {
+                    if (!callbacks.wifiDirectChanged) return;
+                    try {
+                        if (auto offer = verified_wifi_direct_offer(device, wire); offer && offer->deviceId != deviceId)
+                            callbacks.wifiDirectChanged(*offer);
+                    } catch (const Error&) {}
+                });
         } catch (const Error& problem) {
             if (callbacks.discoveryFailed) callbacks.discoveryFailed(problem.message);
             else if (callbacks.failed) callbacks.failed(problem.message);

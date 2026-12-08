@@ -252,7 +252,8 @@ void update_tray(Window& w) {
     if (w.trayAdded && Shell_NotifyIconW(NIM_MODIFY, &icon)) return;
     icon.uFlags |= NIF_ICON | NIF_MESSAGE;
     icon.uCallbackMessage = trayEvent;
-    icon.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
+    icon.hIcon = ui::load_tray_icon(GetModuleHandleW(nullptr),120);
+    if (!icon.hIcon) icon.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
     w.trayAdded = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
     if (w.trayAdded) {
         KillTimer(w.main, trayRetryTimer);

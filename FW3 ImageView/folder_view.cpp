@@ -30,30 +30,44 @@ FolderView::~FolderView() {
     if (bitmapDc) DeleteDC(bitmapDc);
 }
 
+void FolderView::ensure_workers() {
+    for (size_t i = 0; i < workers.size(); ++i) {
+        if (workers[i].joinable()) continue;
+        try { workers[i] = std::thread([this, i] { run(i); }); }
+        catch (const std::system_error&) { break; }
+    }
+}
+
+void FolderView::reset_items() {
+    catalog.reset();
+    remoteItems.clear();
+    remoteStatus = nullptr;
+    cache.clear();
+    cacheBytes = 0;
+    selection.reset();
+    revealSelection = false;
+    wheelDelta = scroll = 0;
+    requestedName.clear();
+    ++generation;
+    ++visibleGeneration;
+    scan.reset();
+    scanned.reset();
+    completed.clear();
+    queue.clear();
+    queuedCatalog.reset();
+    wantedFirst = wantedLast = 0;
+}
+
 void FolderView::open(fs::path path, std::wstring initialName) {
-    if (path != directory || stale || (shown && initialName.empty()) || (catalog && catalog->error)) {
+    if (remoteProfile || path != directory || stale || (shown && initialName.empty()) || (catalog && catalog->error)) {
         stale = false;
         directory = std::move(path);
-        catalog.reset();
-        cache.clear();
-        cacheBytes = 0;
-        selection.reset();
-        revealSelection = false;
-        wheelDelta = scroll = 0;
         const std::lock_guard guard(lock);
-        ++generation;
+        reset_items();
+        remoteProfile.reset();
         scan = directory;
-        scanned.reset();
-        completed.clear();
-        queue.clear();
-        queuedCatalog.reset();
-        wantedFirst = wantedLast = 0;
-        for (size_t i = 0; i < workers.size(); ++i) {
-            if (!workers[i].joinable()) {
-                try { workers[i] = std::thread([this, i] { run(i); }); }
-                catch (const std::system_error&) { break; }
-            } else CancelSynchronousIo(workers[i].native_handle());
-        }
+        ensure_workers();
+        for (auto& worker : workers) if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
         if (!workers.front().joinable()) {
             scan.reset();
             catalog = std::make_shared<Catalog>(Catalog{directory, {}, listError});
@@ -63,6 +77,42 @@ void FolderView::open(fs::path path, std::wstring initialName) {
     shown = true;
     requestedName = std::move(initialName);
     align_selection();
+}
+
+void FolderView::open_remote(std::shared_ptr<const immich::Profile> profile) {
+    const std::lock_guard guard(lock);
+    reset_items();
+    directory.clear();
+    remoteProfile = std::move(profile);
+    remoteStatus = L"Immich 목록을 읽는 중…";
+    ensure_workers();
+    shown = true;
+}
+
+void FolderView::close_remote() {
+    if (!remoteProfile) return;
+    hide();
+    const std::lock_guard guard(lock);
+    reset_items();
+    remoteProfile.reset();
+    ready.notify_all();
+}
+
+void FolderView::append_remote(std::vector<RemoteTile> items) {
+    if (!remoteProfile) return;
+    for (auto& item : items) remoteItems.push_back(std::move(item));
+    remoteStatus = nullptr;
+    if (shown) layout(area);
+}
+
+void FolderView::remote_status(const wchar_t* status) {
+    remoteStatus = status;
+    if (shown) InvalidateRect(owner, &area, FALSE);
+}
+
+void FolderView::resume_remote(std::optional<size_t> index) {
+    shown = true;
+    if (index && index != selection && *index < count()) select(*index, true);
 }
 
 void FolderView::folder_changed(const fs::path& path) {
@@ -75,6 +125,7 @@ void FolderView::hide() {
     if (scrollbar) ShowWindow(scrollbar, SW_HIDE);
     const std::lock_guard guard(lock);
     wantedFirst = wantedLast = 0;
+    ++visibleGeneration;
     queue.clear();
 }
 
@@ -114,6 +165,8 @@ void FolderView::run(size_t worker) {
         ~Apartment() { if (SUCCEEDED(status)) CoUninitialize(); }
     } apartment;
     Decoder decoder;
+    std::shared_ptr<const immich::Profile> connected;
+    std::unique_ptr<immich::Client> remote;
     for (;;) {
         std::optional<fs::path> directoryToScan;
         std::shared_ptr<const Catalog> input;
@@ -145,14 +198,35 @@ void FolderView::run(size_t worker) {
             continue;
         }
         std::shared_ptr<Image> image;
+        bool interrupted = false;
         try {
-            if (SUCCEEDED(apartment.status))
+            if (work.profile) {
+                const auto visibleStamp = visibleGeneration.load();
+                const auto canceled = [&] {
+                    interrupted = work.generation != generation || visibleStamp != visibleGeneration;
+                    return interrupted;
+                };
+                if (!work.asset.empty()) {
+                    if (connected != work.profile) {
+                        remote = std::make_unique<immich::Client>(*work.profile);
+                        connected = work.profile;
+                    }
+                    auto content = remote->preview(work.asset, true, canceled);
+                    image = decoder.read({}, &content, {work.edge, work.edge},
+                                         {.latestSerial = &generation, .serial = work.generation, .thumbnail = true});
+                }
+            } else if (SUCCEEDED(apartment.status))
                 image = decoder.read(input->path / input->items[work.index].name, nullptr, {work.edge, work.edge},
                                      {.latestSerial = &generation, .serial = work.generation, .thumbnail = true});
         } catch (...) {} // Keep the filename and tile for files that cannot be decoded.
         const std::lock_guard guard(lock);
         inFlight[worker].reset();
         if (stopping || work.generation != generation || work.index < wantedFirst || work.index >= wantedLast) continue;
+        if (interrupted) {
+            queue.push_back(std::move(work));
+            ready.notify_all();
+            continue;
+        }
         const bool notify = completed.empty();
         completed.push_back({work, std::move(image)});
         if (notify) PostMessageW(owner, folderReadyMessage, 0, 0);
@@ -259,6 +333,7 @@ void FolderView::queue_visible() {
     const int desired = std::clamp(edge - 2 * ui.px(fw3::ui::space::xs), 1, budgetEdge);
     const std::lock_guard guard(lock);
     if (wantedFirst == first && wantedLast == limit && wantedEdge == desired && queuedCatalog == catalog) return;
+    if (remoteProfile && (wantedFirst != first || wantedLast > limit)) ++visibleGeneration;
     wantedFirst = first;
     wantedLast = limit;
     wantedEdge = desired;
@@ -274,7 +349,7 @@ void FolderView::queue_visible() {
         if (std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& work) { return work && matches(*work); }) ||
             std::any_of(completed.begin(), completed.end(), [&](const auto& result) { return matches(result.work); }))
             continue;
-        queue.push_back({stamp, i, desired});
+        queue.push_back({stamp, i, desired, remoteProfile ? remoteItems[i].asset : std::wstring{}, remoteProfile});
     }
     ready.notify_all();
 }
@@ -337,7 +412,8 @@ void FolderView::paint(HDC dc, RECT dirty) {
     if (!state) return;
     IntersectClipRect(dc, tiles.left, tiles.top, tiles.right, tiles.bottom);
     if (!count()) {
-        const auto* text = !catalog ? L"폴더의 이미지 목록을 읽는 중…" : catalog->error ? catalog->error : L"폴더에 이미지가 없습니다.";
+        const auto* text = remoteProfile ? (remoteStatus ? remoteStatus : L"표시할 Immich 항목이 없습니다.") :
+            !catalog ? L"폴더의 이미지 목록을 읽는 중…" : catalog->error ? catalog->error : L"폴더에 이미지가 없습니다.";
         ui.text(dc, tiles, text, fw3::ui::Type::body, catalog && catalog->error ? colors.error : colors.muted,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     } else {
@@ -353,7 +429,14 @@ void FolderView::paint(HDC dc, RECT dirty) {
             fw3::ui::paint_thumbnail_tile(dc, bitmapDc, {card.left, card.top, card.right, bottom},
                 {card.left, bottom, card.right, card.bottom}, ui, image ? image->bitmap : nullptr,
                 image ? SIZE{image->width, image->height} : SIZE{}, image && image->alpha,
-                catalog->items[i].name.c_str(), i == selection);
+                remoteProfile ? remoteItems[i].name.c_str() : catalog->items[i].name.c_str(), i == selection);
+            if (remoteProfile && !remoteItems[i].date.empty()) {
+                const RECT label{card.left + ui.px(4), card.top + ui.px(4),
+                                 card.right - ui.px(4), card.top + ui.px(23)};
+                fw3::ui::fill(dc, label, colors.surface);
+                ui.text(dc, label, remoteItems[i].date.c_str(), fw3::ui::Type::caption, colors.text,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
         }
     }
     RestoreDC(dc, state);
@@ -445,7 +528,17 @@ bool FolderView::key(WPARAM key) {
 }
 
 fs::path FolderView::selected_path() const {
+    const auto index = selected_index();
+    if (remoteProfile || !index) return {};
+    return directory / catalog->items[*index].name;
+}
+
+std::optional<size_t> FolderView::selected_index() const {
     if (!count()) return {};
-    return directory / catalog->items[selection.value_or(std::min(visible().first, count() - 1))].name;
+    return selection.value_or(std::min(visible().first, count() - 1));
+}
+
+bool FolderView::near_end() const {
+    return visible().second + 2 * static_cast<size_t>(columns) >= count();
 }
 }

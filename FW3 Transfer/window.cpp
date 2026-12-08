@@ -5,6 +5,7 @@
 #include "android_usb.hpp"
 #include "android_toolbar.hpp"
 #include "transfer_records.hpp"
+#include "wifi_direct.hpp"
 #include "remote_channel.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "Fw3Save.hpp"
@@ -65,14 +66,17 @@ enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, dec
                pauseSend, resumeSend, stopReceive, pauseReceive, resumeReceive, transferHistory, sendQueue,
                peerFavorite, peerAutomatic, refreshPeers, remoteConnectAndroid, remoteStop, remoteSettings,
                remoteConnectExtended, remoteConnectCurrent, androidUsb, androidUsbVirtual, androidWifiVirtual,
-               androidWifiPair, peerDelete, relaySettings, connectionTools };
+               androidWifiPair, peerDelete, relaySettings, connectionTools, peerGame, wifiDirectToggle, manageGames };
 constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
 constexpr UINT_PTR idleDisplayTimer = 717;
+constexpr UINT_PTR wifiDirectCliTimer = 718;
 constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009, relayPeerButton = 3011;
 constexpr int relaySettingsButton = 3012, relayEnabledToggle = 3013, connectionToolsButton = 3014;
 constexpr int wirelessAdbButton = 4610;
 constexpr int gamePickerButton = 4615, gameManagerButton = 4616;
+constexpr int wifiDirectButton = 4617, wifiDirectStatus = 4618;
+enum class WifiDirectState { idle, starting, active, stopping };
 
 constexpr int peerNameCharacters = 10;
 constexpr int peerHeadingHeight = ui::metrics::detailsHeader;
@@ -313,6 +317,7 @@ struct GamePicker {
     std::optional<remote::AvailableGame> selected;
     std::future<Result> result;
     std::jthread worker;
+    bool fixedTarget{};
 };
 
 INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
@@ -1000,6 +1005,11 @@ struct App {
         sort_peers();
     }
     ~App() {
+        wifiDirectClient.request_stop();
+        if (wifiDirectClient.joinable()) wifiDirectClient.join();
+        wifiDirectHost.request_stop();
+        if (wifiDirectHost.joinable()) wifiDirectHost.join();
+        if (wifiDirectCliProcess) CloseHandle(wifiDirectCliProcess);
         relayInviter.request_stop();
         relayInviteListener.request_stop();
         if (relayInviter.joinable()) relayInviter.join();
@@ -1033,6 +1043,7 @@ struct App {
     HANDLE androidToolsProcess{};
     HWND settingsDialog{}, remoteSettingsDialog{}, relayServerDialog{};
     HWND connectionToolsDialog{};
+    HWND wifiDirectSwitch{}, gameManagerTool{};
     UINT androidConnectionAfterInstall{};
     std::array<std::unique_ptr<lan::AndroidToolbar>, 3> androidToolbars;
     int pcIcon = -1;
@@ -1067,6 +1078,16 @@ struct App {
     std::vector<std::function<void()>> mailbox;
     std::jthread receiver, sender, peerSearch, relayPresence;
     std::jthread localRelay;
+    std::jthread wifiDirectHost;
+    std::jthread wifiDirectClient;
+    std::map<std::string, lan::WifiDirectOffer> wifiDirectOffers;
+    std::map<std::string, ULONGLONG> wifiDirectAttempts;
+    std::string wifiDirectClientKey;
+    std::wstring wifiDirectClientAddress;
+    HANDLE wifiDirectCliProcess{};
+    DWORD wifiDirectCliPid{};
+    WifiDirectState wifiDirectState{WifiDirectState::idle};
+    std::wstring wifiDirectDetail;
     std::jthread relayInviteListener, relayInviter;
     std::mutex localRelayMembersMutex;
     std::set<std::string> relayInvitationsSent, relayInvitationsShown;
@@ -1346,7 +1367,7 @@ struct App {
         const auto codec = android ? std::optional{remote::Codec::h264} : std::nullopt;
         const auto owner = settingsDialog ? settingsDialog : window;
         try {
-            remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, relayed ? L"relay" : peer.address,
+            remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, relayed ? L"relay" : preferred_address(peer),
                                                             peer.deviceId, data, view, theme, codec, android);
             remoteViewerDevice = peer.deviceId;
         }
@@ -1354,9 +1375,20 @@ struct App {
         catch (const std::exception& error) { MessageBoxW(owner, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR); }
     }
 
-    void show_game_picker(HWND owner) {
+    void show_game_picker(HWND owner, const lan::Peer* peer = nullptr) {
         if (remoteViewer && remoteViewer->open()) { remoteViewer->activate(); return; }
         GamePicker picker{ui::DialogAppearance(theme), data};
+        if (peer) {
+            if (!peer->online || peer->android || !remote::valid_device_id(peer->deviceId)) return;
+            if (!remoteTrusted.contains(peer->deviceId) && !relayPeers.contains(peer->deviceId)) {
+                if (!confirm_remote_identity(*peer, false)) return;
+                remoteTrusted.insert(peer->deviceId);
+                save_remote_peers();
+            }
+            picker.address = preferred_address(*peer);
+            picker.key = peer->deviceId;
+            picker.fixedTarget = true;
+        }
         if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(113), owner, game_picker_proc,
                            reinterpret_cast<LPARAM>(&picker)) != IDOK || !picker.selected) return;
         try {
@@ -1459,6 +1491,12 @@ struct App {
         historyButton = control(L"BUTTON", L"전송 기록", WS_TABSTOP, transferHistory);
         refreshButton = control(L"BUTTON", L"새로 고침", WS_TABSTOP, refreshPeers);
         queueButton = control(L"BUTTON", L"대기열", WS_TABSTOP, sendQueue);
+        wifiDirectSwitch = control(L"BUTTON", L"Wi-Fi Direct", WS_TABSTOP | BS_CHECKBOX, wifiDirectToggle);
+#ifdef FW3_REMOTE_CONTROL
+        gameManagerTool = control(L"BUTTON", L"게임 관리", WS_TABSTOP, manageGames);
+        ui::add_tooltip(gameManagerTool, L"등록된 게임 관리");
+#endif
+        ui::add_tooltip(wifiDirectSwitch, L"Wi-Fi Direct 그룹 시작 또는 중지");
         peerLabel = control(L"STATIC", L"기기", SS_OWNERDRAW);
         peerList = control(WC_LISTVIEWW, L"기기", WS_TABSTOP | WS_CLIPCHILDREN | LVS_REPORT | LVS_SINGLESEL |
                            LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_AUTOARRANGE | LVS_NOLABELWRAP);
@@ -1510,7 +1548,8 @@ struct App {
     void apply_theme(UINT dpi) {
         if (!context.update_resources(dpi, theme)) return;
         context.apply_window_theme(window);
-        for (HWND item : {sendButton, folder, gear, historyButton, refreshButton, queueButton, peerLabel, peerList, yes, no})
+        for (HWND item : {sendButton, folder, gear, historyButton, refreshButton, queueButton,
+                          wifiDirectSwitch, gameManagerTool, peerLabel, peerList, yes, no})
             context.set_font(item);
         context.set_font(peerLabel, ui::Type::strong);
         (void)ui::style_tool_button(sendButton, context, ui::ToolIcon::folder, ui::ToolLabel::menu);
@@ -1519,6 +1558,10 @@ struct App {
         (void)ui::style_tool_button(historyButton, context, ui::ToolIcon::history, ui::ToolLabel::iconOnly);
         (void)ui::style_tool_button(refreshButton, context, ui::ToolIcon::refresh, ui::ToolLabel::iconOnly);
         (void)ui::style_tool_button(queueButton, context, ui::ToolIcon::columns);
+        (void)ui::style_tool_button(wifiDirectSwitch, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
+#ifdef FW3_REMOTE_CONTROL
+        (void)ui::style_tool_button(gameManagerTool, context, ui::ToolIcon::play);
+#endif
         (void)ui::style_list(context, peerList);
         (void)ui::style_button(yes, ui::Button::primary);
         (void)ui::style_button(no, ui::Button::secondary);
@@ -1554,7 +1597,12 @@ struct App {
         ui::place(historyButton, context.rect(historyLeft, top, historyLeft + button, top + button));
         ui::place(refreshButton, context.rect(refreshLeft, top, refreshLeft + button, top + button));
         toolbar.place(context.rect(top + sendWidth + top, top, refreshLeft - top, top + button),
-                      {{{folder, 91}, {queueButton, 88}}}, context.px(top), context.px(width - top));
+                      {{{folder, 82}, {queueButton, 66}},
+                       {{wifiDirectSwitch, 97}
+#ifdef FW3_REMOTE_CONTROL
+                        , {gameManagerTool, 80}
+#endif
+                       }}, context.px(top), context.px(width - top));
         const int contentTop = static_cast<int>(toolbar.rows()) * row + edge;
         const bool stacked = width < 408;
         const int receiveY = height - inbound.row.height(stacked);
@@ -1637,7 +1685,8 @@ struct App {
         auto item = notification();
         item.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         item.uCallbackMessage = trayEvent;
-        item.hIcon = icon;
+        item.hIcon = ui::load_tray_icon(GetModuleHandleW(nullptr),120);
+        if (!item.hIcon) item.hIcon = icon;
 #ifdef FW3_REMOTE_CONTROL
         wcscpy_s(item.szTip, remote_tip(remoteActive.load()));
 #else
@@ -2341,6 +2390,167 @@ struct App {
                         connection_tools_proc, reinterpret_cast<LPARAM>(&dialog));
     }
 
+    void update_wifi_direct_controls() const {
+        SendMessageW(wifiDirectSwitch, BM_SETCHECK,
+                     wifiDirectState == WifiDirectState::active ? BST_CHECKED : BST_UNCHECKED, 0);
+        ui::set_tool_button_enabled(wifiDirectSwitch, !exiting &&
+            (wifiDirectState == WifiDirectState::idle || wifiDirectState == WifiDirectState::active));
+        if (!connectionToolsDialog) return;
+        const auto button = GetDlgItem(connectionToolsDialog, wifiDirectButton);
+        const bool idle = wifiDirectState == WifiDirectState::idle;
+        SetWindowTextW(button, idle ? L"Wi-Fi Direct 시작" : L"Wi-Fi Direct 중지");
+        EnableWindow(button, wifiDirectState != WifiDirectState::stopping);
+        const wchar_t* status = L"꺼짐";
+        switch (wifiDirectState) {
+        case WifiDirectState::idle:
+            if (!wifiDirectDetail.empty()) status = wifiDirectDetail.c_str();
+            break;
+        case WifiDirectState::starting: status = L"그룹 여는 중…"; break;
+        case WifiDirectState::active: status = wifiDirectDetail.c_str(); break;
+        case WifiDirectState::stopping: status = L"그룹 닫는 중…"; break;
+        }
+        SetDlgItemTextW(connectionToolsDialog, wifiDirectStatus, status);
+    }
+
+    void toggle_wifi_direct() {
+        if (exiting || wifiDirectCliProcess || wifiDirectState == WifiDirectState::stopping) return;
+        if (wifiDirectState != WifiDirectState::idle) {
+            wifiDirectState = WifiDirectState::stopping;
+            wifiDirectHost.request_stop();
+            update_wifi_direct_controls();
+            return;
+        }
+        wifiDirectState = WifiDirectState::starting;
+        wifiDirectClient.request_stop();
+        wifiDirectDetail.clear();
+        update_wifi_direct_controls();
+        try {
+            wifiDirectHost = std::jthread([this, previousClient = std::move(wifiDirectClient)](std::stop_token stop) mutable {
+                if (previousClient.joinable()) previousClient.join();
+                std::wstring error;
+                try {
+                    lan::WifiDirectHostCallbacks callbacks;
+                    callbacks.started = [this](std::wstring_view name, std::wstring_view, std::wstring_view ssid) {
+                        post([this, name = std::wstring(name), ssid = std::wstring(ssid)] {
+                            if (wifiDirectState != WifiDirectState::starting) return;
+                            wifiDirectState = WifiDirectState::active;
+                            advertised.set_wifi_direct(name, ssid);
+                            wifiDirectDetail = ssid.empty() ? L"그룹 열림 · Windows 기본 이름" : L"그룹 열림 · " + ssid;
+                            update_wifi_direct_controls();
+                        });
+                    };
+                    lan::run_wifi_direct_host(stop, callbacks);
+                } catch (const lan::Error& failure) {
+                    error = failure.message;
+                } catch (const std::exception& failure) {
+                    error = lan::wide(failure.what());
+                }
+                post([this, error = std::move(error)] {
+                    if (exiting) return;
+                    const bool failed = !error.empty() && wifiDirectState != WifiDirectState::stopping;
+                    wifiDirectState = WifiDirectState::idle;
+                    advertised.set_wifi_direct({}, {});
+                    wifiDirectDetail = failed ? L"그룹을 열 수 없습니다." : L"";
+                    update_wifi_direct_controls();
+                    if (failed)
+                        MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window,
+                                    error.c_str(), L"Wi-Fi Direct", MB_OK | MB_ICONWARNING);
+                    maybe_join_wifi_direct();
+                });
+            });
+        } catch (const std::system_error&) {
+            wifiDirectState = WifiDirectState::idle;
+            wifiDirectDetail = L"그룹을 열 수 없습니다.";
+            update_wifi_direct_controls();
+            MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window, wifiDirectDetail.c_str(),
+                        L"Wi-Fi Direct", MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    std::wstring preferred_address(const lan::Peer& peer) const {
+        if (peer.deviceId == wifiDirectClientKey && !wifiDirectClientAddress.empty())
+            return wifiDirectClientAddress;
+        return peer.address;
+    }
+
+    void clear_cli_wifi_direct() {
+        if (!wifiDirectCliProcess) return;
+        CloseHandle(wifiDirectCliProcess);
+        wifiDirectCliProcess = nullptr;
+        wifiDirectCliPid = 0;
+        KillTimer(window, wifiDirectCliTimer);
+        if (wifiDirectState == WifiDirectState::idle) advertised.set_wifi_direct({}, {});
+    }
+
+    bool cli_wifi_direct_notice(const COPYDATASTRUCT* message) {
+        if (!message || message->dwData != lan::wifi_direct_host_copydata ||
+            message->cbData != sizeof(lan::WifiDirectHostNotice) || !message->lpData) return false;
+        const auto& notice = *static_cast<const lan::WifiDirectHostNotice*>(message->lpData);
+        if (notice.deviceName[std::size(notice.deviceName) - 1] || notice.ssid[std::size(notice.ssid) - 1]) return false;
+        if (!notice.deviceName[0]) {
+            if (notice.process == wifiDirectCliPid) clear_cli_wifi_direct();
+            return true;
+        }
+        if (wifiDirectState != WifiDirectState::idle || !lan::valid_pc_name(notice.deviceName) ||
+            lan::utf8(notice.ssid).size() > 32) return false;
+        const auto process = OpenProcess(SYNCHRONIZE, FALSE, notice.process);
+        if (!process) return false;
+        clear_cli_wifi_direct();
+        wifiDirectCliProcess = process;
+        wifiDirectCliPid = notice.process;
+        wifiDirectClient.request_stop();
+        advertised.set_wifi_direct(notice.deviceName, notice.ssid);
+        SetTimer(window, wifiDirectCliTimer, 1000, nullptr);
+        return true;
+    }
+
+    void accept_wifi_direct_offer(const lan::WifiDirectOffer& offer) {
+        const auto peer = std::ranges::find(peers, offer.deviceId, &lan::Peer::deviceId);
+        if (peer == peers.end() || !peer->online || peer->session != offer.session) return;
+        const auto old = wifiDirectOffers.find(offer.deviceId);
+        if (old != wifiDirectOffers.end() && old->second.session == offer.session && old->second.revision >= offer.revision)
+            return;
+        wifiDirectOffers.insert_or_assign(offer.deviceId, offer);
+        wifiDirectAttempts.erase(offer.deviceId);
+        if (offer.deviceName.empty() && wifiDirectClientKey == offer.deviceId) wifiDirectClient.request_stop();
+        maybe_join_wifi_direct();
+    }
+
+    void maybe_join_wifi_direct() {
+        if (exiting || wifiDirectCliProcess || wifiDirectState != WifiDirectState::idle || !wifiDirectClientKey.empty()) return;
+        const auto now = GetTickCount64();
+        for (const auto& peer : peers) {
+            const auto found = wifiDirectOffers.find(peer.deviceId);
+            if (!peer.online || found == wifiDirectOffers.end() || found->second.session != peer.session ||
+                found->second.deviceName.empty()) continue;
+            auto& attempted = wifiDirectAttempts[peer.deviceId];
+            if (attempted && now - attempted < 30000) continue;
+            attempted = now;
+            const auto offer = found->second;
+            wifiDirectClientKey = offer.deviceId;
+            try {
+                wifiDirectClient = std::jthread([this, offer](std::stop_token stop) {
+                    try {
+                        lan::run_wifi_direct_client(stop, offer.deviceName, [this, &offer](std::wstring_view address) {
+                            post([this, key = offer.deviceId, address = std::wstring(address)] {
+                                if (wifiDirectClientKey == key && wifiDirectState == WifiDirectState::idle)
+                                    wifiDirectClientAddress = address;
+                            });
+                        });
+                    } catch (const std::exception&) {}
+                    post([this] {
+                        wifiDirectClientKey.clear();
+                        wifiDirectClientAddress.clear();
+                        maybe_join_wifi_direct();
+                    });
+                });
+            } catch (const std::system_error&) {
+                wifiDirectClientKey.clear();
+            }
+            return;
+        }
+    }
+
     void show_settings() {
         if (!IsWindowEnabled(window)) return;
         const bool relayEnabled = local_relay_enabled();
@@ -2537,6 +2747,7 @@ struct App {
             } else {
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectCurrent, L"원격 제어 · 현재 화면");
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectExtended, L"원격 제어 · 확장 화면");
+                AppendMenuW(menu, MF_STRING | (peer.online ? 0 : MF_GRAYED), peerGame, L"게임 실행");
             }
         }
 #endif
@@ -2554,7 +2765,8 @@ struct App {
         const auto command = ui::track_popup_menu(context, menu, TPM_RETURNCMD, point.x, point.y, window,
             {{peerAutomatic, ui::ToolIcon::apply}, {remoteSettings, ui::ToolIcon::settings},
              {remoteConnectAndroid, ui::ToolIcon::fullscreen}, {remoteConnectCurrent, ui::ToolIcon::preview},
-             {remoteConnectExtended, ui::ToolIcon::dockPanel}, {peerDelete, ui::ToolIcon::close}});
+             {remoteConnectExtended, ui::ToolIcon::dockPanel}, {peerGame, ui::ToolIcon::play},
+             {peerDelete, ui::ToolIcon::close}});
         DestroyMenu(menu);
         if (command == remoteSettings) { show_remote_settings(window, peer); return; }
         if (command == peerDelete) { delete_device(peer); return; }
@@ -2563,6 +2775,7 @@ struct App {
             return;
         }
 #ifdef FW3_REMOTE_CONTROL
+        if (command == peerGame) { show_game_picker(window, &peer); return; }
         if (command == remoteConnectAndroid || command == remoteConnectCurrent || command == remoteConnectExtended) {
             std::optional<remote::View> view;
             if (command == remoteConnectCurrent) view = remote::View::current;
@@ -2739,6 +2952,8 @@ struct App {
             if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
         }
         if (event.online) invite_discovered_peer();
+        else if (event.deviceId == wifiDirectClientKey) wifiDirectClient.request_stop();
+        maybe_join_wifi_direct();
     }
     void set_peer_heading(const wchar_t* label) const {
         SetWindowTextW(peerLabel, label);
@@ -2931,6 +3146,7 @@ struct App {
                                                peer.deviceId == job.peer.deviceId;
         });
         if (found != peers.end()) job.peer = *found;
+        job.peer.address = preferred_address(job.peer);
         auto control = std::make_shared<lan::Control>();
         const bool preferRelay = !job.peer.online && fw3::relay::valid_id(job.peer.deviceId) && has_relay();
         const auto speedLimit = rateEnabled ? static_cast<std::uint64_t>(rateLimit) * 1024 : 0;
@@ -3124,6 +3340,9 @@ struct App {
             callbacks.peerChanged = [this](const lan::Peer& event) {
                 post([this, event] { update_peer(event); });
             };
+            callbacks.wifiDirectChanged = [this](const lan::WifiDirectOffer& offer) {
+                post([this, offer] { accept_wifi_direct_offer(offer); });
+            };
             callbacks.ready = [this] { post([this] { set_status(inbound, L"대기 중"); }); };
             callbacks.accept = [this](const auto& offer, auto token, const auto& connected) {
                 const auto choice = approve({offer}, token, connected);
@@ -3232,6 +3451,8 @@ struct App {
         SetTimer(window, 714, 600, nullptr);
     }
     void stop_network() {
+        wifiDirectHost.request_stop();
+        wifiDirectClient.request_stop();
 #ifdef FW3_REMOTE_CONTROL
         remoteHost.request_stop();
         if (remoteControl) SetEvent(remoteControl[remote::HostControl::stop]);
@@ -3338,7 +3559,8 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
         appearance.apply(dialog, GetDpiForWindow(dialog));
         for (const auto& [id, icon] : {std::pair{remoteDisplayButton, ui::ToolIcon::preview},
                                       {androidToolsButton, ui::ToolIcon::terminal}, {wirelessAdbButton, ui::ToolIcon::settings},
-                                      {key, ui::ToolIcon::clipboard}, {card, ui::ToolIcon::saveAs}})
+                                      {key, ui::ToolIcon::clipboard}, {card, ui::ToolIcon::saveAs},
+                                      {wifiDirectButton, ui::ToolIcon::network}})
             (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(dialog, gamePickerButton), ui::Button::secondary);
@@ -3355,6 +3577,7 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
             EnableWindow(GetDlgItem(dialog, androidToolsButton), FALSE);
         }
         EnableWindow(GetDlgItem(dialog, wirelessAdbButton), lan::android_pairing_available());
+        app.update_wifi_direct_controls();
         return TRUE;
     }
     if (!state) return FALSE;
@@ -3374,6 +3597,7 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
 #endif
     case androidToolsButton: app.setup_android_tools(dialog); return TRUE;
     case wirelessAdbButton: app.show_android_pairing(dialog, false); return TRUE;
+    case wifiDirectButton: app.toggle_wifi_direct(); return TRUE;
     case card:
         try {
             save_device_card(dialog, app.data, app.pcName.empty() ? lan::default_pc_name() : app.pcName);
@@ -3527,6 +3751,10 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
         SendDlgItemMessageW(dialog, keyBox, EM_SETLIMITTEXT, 64, 0);
         SetDlgItemTextW(dialog, addressBox, state->address.c_str());
         SetDlgItemTextW(dialog, keyBox, lan::wide(state->key).c_str());
+        if (state->fixedTarget) {
+            EnableWindow(GetDlgItem(dialog, addressBox), FALSE);
+            EnableWindow(GetDlgItem(dialog, keyBox), FALSE);
+        }
         (void)ui::style_button(GetDlgItem(dialog, load), ui::Button::secondary);
         (void)ui::style_button(GetDlgItem(dialog, IDOK), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
@@ -3548,7 +3776,11 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
             SendDlgItemMessageW(dialog, list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(game.title.c_str()));
         SetDlgItemTextW(dialog, status, !result.error.empty() ? result.error.c_str() :
             state->games.empty() ? L"이 호스트에 등록된 게임이 없습니다." : L"실행할 게임을 선택하세요.");
-        for (int id : {addressBox, keyBox, load}) EnableWindow(GetDlgItem(dialog, id), TRUE);
+        if (!state->fixedTarget) {
+            EnableWindow(GetDlgItem(dialog, addressBox), TRUE);
+            EnableWindow(GetDlgItem(dialog, keyBox), TRUE);
+        }
+        EnableWindow(GetDlgItem(dialog, load), TRUE);
         if (!state->games.empty()) {
             SetFocus(GetDlgItem(dialog, list));
             SendDlgItemMessageW(dialog, list, LB_SETCURSEL, 0, 0);
@@ -4042,6 +4274,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case settings: app->show_settings(); return 0;
         case relaySettings: app->show_relay_server(window); return 0;
         case connectionTools: app->show_connection_tools(window); return 0;
+        case wifiDirectToggle: app->toggle_wifi_direct(); return 0;
+#ifdef FW3_REMOTE_CONTROL
+        case manageGames: app->show_game_manager(window); return 0;
+#endif
         case trayOpen: app->restore(); return 0;
         case androidUsb: case androidUsbVirtual: case androidWifiVirtual:
             app->connect_android_display(LOWORD(wp)); return 0;
@@ -4058,6 +4294,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         }
         break;
     case dispatch: app->drain(); return 0;
+    case WM_COPYDATA: return app->cli_wifi_direct_notice(reinterpret_cast<const COPYDATASTRUCT*>(lp));
     case reopen: app->restore(); return 0;
     case trayEvent:
         switch (LOWORD(lp)) {
@@ -4078,6 +4315,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         break;
 #endif
     case WM_TIMER:
+        if (wp == wifiDirectCliTimer) {
+            if (app->wifiDirectCliProcess && WaitForSingleObject(app->wifiDirectCliProcess, 0) == WAIT_OBJECT_0) {
+                app->clear_cli_wifi_direct();
+                app->maybe_join_wifi_direct();
+            }
+            return 0;
+        }
 #ifdef FW3_REMOTE_CONTROL
         if (wp == idleDisplayTimer) {
             KillTimer(window, idleDisplayTimer);

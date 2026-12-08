@@ -1,6 +1,7 @@
 #pragma once
 #include "Fw3Ui.hpp"
 #include "image.hpp"
+#include "immich.hpp"
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -12,6 +13,11 @@ namespace imageview {
 inline constexpr UINT folderReadyMessage = WM_APP + 8;
 
 class FolderView {
+public:
+    struct RemoteTile {
+        std::wstring name, asset, date;
+    };
+private:
     struct Catalog {
         fs::path path;
         std::vector<Item> items;
@@ -21,6 +27,8 @@ class FolderView {
         uint64_t generation;
         size_t index;
         int edge;
+        std::wstring asset;
+        std::shared_ptr<const immich::Profile> profile;
     };
     struct Result {
         Work work;
@@ -43,6 +51,10 @@ class FolderView {
     size_t cacheBytes = 0;
     uint64_t useClock = 0;
     std::optional<size_t> selection;
+    std::shared_ptr<const immich::Profile> remoteProfile;
+    std::vector<RemoteTile> remoteItems;
+    const wchar_t* remoteStatus = nullptr;
+    std::atomic<uint64_t> visibleGeneration{0};
     RECT area{}, tiles{};
     int size = 2, edge = 1, margin = 0, gap = 0, labelHeight = 0;
     int columns = 1, pitch = 1, left = 0, scroll = 0, maxScroll = 0;
@@ -65,6 +77,8 @@ class FolderView {
     void run(size_t worker);
     std::shared_ptr<const Catalog> enumerate(fs::path path, uint64_t stamp);
     void queue_visible();
+    void ensure_workers();
+    void reset_items();
     void align_selection();
     void update_scrollbar();
     void scroll_to(int position);
@@ -76,12 +90,19 @@ public:
     FolderView(HWND window, const fw3::ui::Context& context) : owner(window), ui(context) {}
     ~FolderView();
     void open(fs::path path, std::wstring initialName);
+    void open_remote(std::shared_ptr<const immich::Profile> profile);
+    void close_remote();
+    void append_remote(std::vector<RemoteTile> items);
+    void remote_status(const wchar_t* status);
+    void resume_remote(std::optional<size_t> index);
     void folder_changed(const fs::path& path);
     void hide();
     void layout(RECT viewport);
     void theme_changed();
     [[nodiscard]] bool active() const { return shown; }
-    [[nodiscard]] size_t count() const { return catalog ? catalog->items.size() : 0; }
+    [[nodiscard]] size_t count() const { return remoteProfile ? remoteItems.size() : catalog ? catalog->items.size() : 0; }
+    [[nodiscard]] std::optional<size_t> selected_index() const;
+    [[nodiscard]] bool near_end() const;
     [[nodiscard]] const fs::path& path() const { return directory; }
     [[nodiscard]] fs::path selected_path() const;
     void set_size(int value);

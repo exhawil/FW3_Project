@@ -10,8 +10,6 @@ namespace {
 constexpr int tabWidth = 156;
 constexpr int tabCorner = 12;
 constexpr int closeInset = 10;
-constexpr int sectionIndicatorHeight = 2;
-constexpr int sectionIndicatorGap = 3;
 constexpr UINT_PTR tabSubclass = 1;
 }
 
@@ -133,7 +131,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     const auto foreground = !enabled ? c.disabledText : active && contrast ? c.onAccent : active || over ? c.text : c.muted;
     const int cut=ui_->px(tabCorner);
     auto face=bounds;
-    if(section) face.bottom-=ui_->px(sectionIndicatorGap)+ui_->px(sectionIndicatorHeight);
+    if(section) face.bottom-=ui_->px(metrics::activeBarGap)+ui_->px(metrics::activeBarHeight);
     const POINT shape[]{{bounds.left,bounds.top},{bounds.right-cut,bounds.top},
         {bounds.right,bounds.top+cut},{bounds.right,face.bottom},{bounds.left,face.bottom}};
     const auto previousPen=SelectObject(dc,GetStockObject(NULL_PEN));
@@ -157,7 +155,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
         }
     }
     if(active && section) {
-        fill(dc,{bounds.left,bounds.bottom-ui_->px(sectionIndicatorHeight),bounds.right,bounds.bottom},
+        fill(dc,{bounds.left,bounds.bottom-ui_->px(metrics::activeBarHeight),bounds.right,bounds.bottom},
              enabled?c.accent:c.disabledText);
     } else if (active && (!contrast || !enabled)) {
         const int inset = ui_->px(space::xs);

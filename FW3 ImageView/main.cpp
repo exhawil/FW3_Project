@@ -5,6 +5,7 @@
 #include "folder_view.hpp"
 #include "gpu_view.hpp"
 #include "image_save.hpp"
+#include "immich_ui.hpp"
 #include "neural_view.hpp"
 #include "viewer.hpp"
 #include <shellapi.h>
@@ -16,6 +17,8 @@
 #include <cmath>
 #include <cwchar>
 #include <new>
+#include <unordered_set>
+#include <utility>
 
 namespace imageview {
 namespace {
@@ -26,6 +29,9 @@ constexpr int prevId = 101, nextId = 102, openId = 103, optionsId = 104, toastId
 constexpr int captureId = 107, captureOptionsId = 108;
 constexpr int captureGridId = 109;
 constexpr int viewId = 110, smallerId = 111, largerId = 112, singleId = 113, folderId = 114, pickFolderId = 115;
+constexpr int remotePhotosId = 116, remoteAlbumsId = 117, remoteSettingsId = 118, remoteFilterId = 119,
+    remoteRefreshId = 120, remoteOriginalId = 121, remoteFavoriteId = 122, remoteAddId = 123, remoteUploadId = 124,
+    remoteLoginId = 125, remoteLogoutId = 126, localTabId = 127, remoteTabId = 128;
 constexpr UINT actualId = 210, verticalId = 211, horizontalId = 212, proportionalId = 213;
 constexpr UINT nearestId = 220, spanv2Id = 225;
 constexpr UINT registerId = 230, unregisterId = 231, zoomInId = 240, zoomOutId = 241, fullscreenId = 242;
@@ -35,10 +41,14 @@ constexpr UINT navigationDelay = 125;
 enum class PanDrag { none, left, middle };
 constexpr UINT qualityPaintMessage = WM_APP + 2;
 constexpr UINT imageSavedMessage = WM_APP + 4;
+constexpr UINT immichBrowseMessage = WM_APP + 9, immichActionMessage = WM_APP + 10;
+enum class RemoteView { none, photos, albums, photo };
+enum class OriginalAction { none, save, crop };
 constexpr int barHeight = ui::metrics::toolbarRow;
 constexpr int navigationWidth = ui::metrics::toolbarButton;
 constexpr int tileButtonWidth = 2 * ui::metrics::toolbarButton;
 constexpr int viewButtonWidth = 108;
+constexpr int sourceTabWidth = 82, collectionTabWidth = 78;
 constexpr int openWidth = ui::metrics::toolbarButton;
 constexpr int optionsWidth = 34;
 constexpr int toolbarInset = ui::space::sm;
@@ -145,6 +155,8 @@ bool recycle_file(const fs::path& path) {
 class Window {
     HWND hwnd, previous = nullptr, next = nullptr, openButton = nullptr, openHome = nullptr, saveButton = nullptr,
         optionsButton = nullptr, gpuCanvas = nullptr, viewButton = nullptr, smaller = nullptr, larger = nullptr;
+    HWND remoteFilter = nullptr, remoteRefresh = nullptr;
+    HWND localTab = nullptr, remoteTab = nullptr, photosTab = nullptr, albumsTab = nullptr;
     ui::Context core;
     ui::ToolbarLayout toolbarLayout;
     ui::RegionCapture capture;
@@ -184,6 +196,21 @@ class Window {
     SIZE decodeBounds{};
     bool pending = false, catalog = false, archive = false;
     int wheel = 0;
+    RemoteView remoteView = RemoteView::none;
+    RemoteView lastRemoteGrid = RemoteView::photos;
+    Target localTabTarget;
+    std::shared_ptr<const immich::Profile> remoteProfile;
+    immich::Query remoteQuery;
+    std::vector<immich::Album> remoteAlbums;
+    std::vector<immich::Asset> remotePhotos;
+    std::unordered_set<std::wstring> remoteIds;
+    std::shared_ptr<const immich::Original> remoteOriginal;
+    std::wstring remoteAlbumName, remoteDate, remoteCursor;
+    unsigned remoteNext = 0;
+    bool remoteLoading = false, remoteFailed = false, remoteAdvance = false, remoteActionBusy = false;
+    bool originalRejected = false, remoteDirect = false;
+    OriginalAction afterOriginal = OriginalAction::none;
+    immich::Worker remoteBrowse, remoteAction;
 
     bool toolbar_visible() const { return !fullscreen || folder.active(); }
     RECT viewport() const {
@@ -207,9 +234,10 @@ class Window {
     }
     void update_buttons() {
         if ((!count || !page) && GetFocus() == previous) SetFocus(hwnd);
-        if ((!count || page + 1 >= count) && GetFocus() == next) SetFocus(hwnd);
+        const bool more = remoteView == RemoteView::photo && remoteNext && !remoteFailed;
+        if ((!count || (page + 1 >= count && !more)) && GetFocus() == next) SetFocus(hwnd);
         EnableWindow(previous, count && page > 0);
-        EnableWindow(next, count && page + 1 < count);
+        EnableWindow(next, count && (page + 1 < count || more));
         EnableWindow(saveButton, !folder.active() && image && !saveThread.joinable());
         if (folder.active()) {
             if ((!folder.can_resize(-1) && GetFocus() == smaller) ||
@@ -227,7 +255,8 @@ class Window {
             core.set_font(saveButton, ui::Type::strong);
             core.set_font(optionsButton, ui::Type::strong);
             core.release_previous_fonts();
-            for (const auto button : {previous, next, openButton, openHome, saveButton, optionsButton, viewButton, smaller, larger})
+            for (const auto button : {previous, next, openButton, openHome, saveButton, optionsButton, viewButton,
+                                      smaller, larger, remoteFilter, remoteRefresh, localTab, remoteTab, photosTab, albumsTab})
                 InvalidateRect(button, nullptr, FALSE);
         }
         core.apply_window_theme(hwnd);
@@ -290,15 +319,27 @@ class Window {
     void update_visibility() {
         const bool tiles = folder.active(), toolbar = toolbar_visible();
         const bool documentOpen = tiles || !source.empty();
+        const bool remote = remoteView != RemoteView::none;
+        const bool albums = remote && (remoteView == RemoteView::albums || !remoteQuery.album.empty());
         ShowWindow(openButton, toolbar ? SW_SHOWNA : SW_HIDE);
         ShowWindow(openHome, documentOpen ? SW_HIDE : SW_SHOWNA);
         ShowWindow(saveButton, toolbar ? SW_SHOWNA : SW_HIDE);
         ShowWindow(optionsButton, toolbar ? SW_SHOWNA : SW_HIDE);
-        ShowWindow(viewButton, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(viewButton, toolbar && !remote ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(localTab, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(remoteTab, toolbar ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(photosTab, toolbar && remote ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(albumsTab, toolbar && remote ? SW_SHOWNA : SW_HIDE);
+        SendMessageW(localTab, BM_SETCHECK, remote ? BST_UNCHECKED : BST_CHECKED, 0);
+        SendMessageW(remoteTab, BM_SETCHECK, remote ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(photosTab, BM_SETCHECK, remote && !albums ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(albumsTab, BM_SETCHECK, albums ? BST_CHECKED : BST_UNCHECKED, 0);
         ShowWindow(previous, toolbar && documentOpen && !tiles ? SW_SHOWNA : SW_HIDE);
         ShowWindow(next, toolbar && documentOpen && !tiles ? SW_SHOWNA : SW_HIDE);
         ShowWindow(smaller, toolbar && tiles ? SW_SHOWNA : SW_HIDE);
         ShowWindow(larger, toolbar && tiles ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(remoteFilter, toolbar && remoteView == RemoteView::photos ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(remoteRefresh, toolbar && remoteView != RemoteView::none ? SW_SHOWNA : SW_HIDE);
     }
     void layout(bool placeToolbar = true) {
         RECT client{};
@@ -309,21 +350,24 @@ class Window {
         const int left = core.px(ui::space::sm);
         const int button = core.px(openWidth);
         const int gap = core.px(ui::space::xs);
+        const int refreshLeft = optionsLeft - (remoteView != RemoteView::none ? gap + button : 0);
         if (placeToolbar) {
             if (!toolbar_visible()) toolbarLayout.place({}, {});
             else {
                 const int rowTop = static_cast<int>(client.bottom) - core.px(barHeight);
                 const int nameWidth = std::clamp(core.dip(client.right) - 205, 112, 230);
                 const RECT row{left + 2 * button + 2 * gap, rowTop + core.px(buttonTop),
-                               optionsLeft - gap, rowTop + core.px(buttonTop + ui::metrics::toolbarButton)};
-                const auto info = ui::ToolbarLayout::Group{{nullptr, nameWidth}, {nullptr, 70}};
-                if (folder.active())
-                    toolbarLayout.place(row, {info, {{smaller, tileButtonWidth}, {larger, tileButtonWidth}},
-                                             {{viewButton, viewButtonWidth}}}, left, right, true);
-                else if (!source.empty())
-                    toolbarLayout.place(row, {info, {{previous, navigationWidth}, {next, navigationWidth}},
-                                             {{viewButton, viewButtonWidth}}}, left, right, true);
-                else toolbarLayout.place(row, {{}, {}, {{viewButton, viewButtonWidth}}}, left, right, true);
+                               refreshLeft - gap, rowTop + core.px(buttonTop + ui::metrics::toolbarButton)};
+                using Group = ui::ToolbarLayout::Group;
+                const bool contentOpen = folder.active() || !source.empty();
+                const auto info = contentOpen ? Group{{nullptr, nameWidth}, {nullptr, 70}} : Group{};
+                const auto navigation = folder.active() ? Group{{smaller, tileButtonWidth}, {larger, tileButtonWidth}} :
+                    contentOpen ? Group{{previous, navigationWidth}, {next, navigationWidth}} : Group{};
+                const Group sources{{localTab, sourceTabWidth}, {remoteTab, sourceTabWidth}};
+                const auto filter = remoteView == RemoteView::photos ? Group{{remoteFilter, openWidth}} : Group{};
+                const auto views = remoteView == RemoteView::none ? Group{{viewButton, viewButtonWidth}} :
+                    Group{{photosTab, collectionTabWidth}, {albumsTab, collectionTabWidth}};
+                toolbarLayout.place(row, {info, navigation, sources, filter, views}, left, right, true);
             }
         }
         const auto content = viewport();
@@ -332,6 +376,7 @@ class Window {
         ui::place(openButton, {left, start, left + button, bottom});
         ui::place(saveButton, {left + button + gap, start, left + 2 * button + gap, bottom});
         ui::place(optionsButton, {optionsLeft, start, right, bottom});
+        ui::place(remoteRefresh, {refreshLeft, start, refreshLeft + button, bottom});
         if (gpuCanvas) ui::place(gpuCanvas, content);
         if (folder.active()) folder.layout(content);
         layout_toast();
@@ -351,6 +396,11 @@ class Window {
     }
     void request(size_t index, int direction, bool repeated = false) {
         if (index >= count || index == page) return;
+        if (remoteView == RemoteView::photo) {
+            page = index;
+            display_remote_photo();
+            return;
+        }
         const auto now = GetTickCount64();
         const bool rapid = repeated || pending || (lastNavigation && now - lastNavigation < navigationDelay);
         lastNavigation = now;
@@ -366,11 +416,21 @@ class Window {
     }
     void navigate(int direction, size_t steps = 1, bool repeated = false) {
         if (!count) return;
+        if (remoteView == RemoteView::photo && direction > 0 && page + 1 == count && remoteNext && !remoteFailed) {
+            remoteAdvance = true;
+            load_remote_page();
+            return;
+        }
         const size_t index = direction < 0 ? page - std::min(page, steps) : page + std::min(count - page - 1, steps);
         request(index, direction, repeated || steps > 1);
     }
     void refresh() {
         const auto area = bounds();
+        if (remoteView == RemoteView::photo) {
+            if (image && !remoteOriginal && !originalRejected && (view.mode == FitMode::actual || view.zoom > 1.0))
+                request_original();
+            return;
+        }
         if (!catalog || pending || navigationUntil || !image || image->preview || IsIconic(hwnd)) return;
         const double width = image->sourceWidth, height = image->sourceHeight;
         const double scale = std::min({1.0, view.scale(area, *image), 8192 / width, 8192 / height,
@@ -526,6 +586,20 @@ class Window {
         AppendMenuW(menu, MF_STRING | (image && !saveThread.joinable() ? 0 : MF_GRAYED), captureId, L"영역 캡처\tS");
         AppendMenuW(menu, MF_STRING, captureOptionsId, L"캡처 저장 설정…");
         AppendMenuW(menu, MF_STRING, captureGridId, L"캡처 픽셀 격자…");
+        AppendMenuW(menu, MF_STRING, remoteLoginId, L"Immich 로그인…");
+        AppendMenuW(menu, MF_STRING, remoteSettingsId, L"Immich API 키 설정…");
+        if (remoteProfile && remoteProfile->session)
+            AppendMenuW(menu, MF_STRING | (remoteActionBusy ? MF_GRAYED : 0), remoteLogoutId, L"Immich 로그아웃");
+        if (remoteView != RemoteView::none) {
+            AppendMenuW(menu, MF_STRING | (remoteActionBusy ? MF_GRAYED : 0), remoteUploadId, L"Immich에 사진 업로드…");
+            if (remoteView == RemoteView::photo && page < remotePhotos.size()) {
+                const auto enabled = MF_STRING | (remoteActionBusy ? MF_GRAYED : 0);
+                AppendMenuW(menu, enabled, remoteOriginalId, L"Immich 원본 다운로드…");
+                AppendMenuW(menu, enabled, remoteFavoriteId,
+                            remotePhotos[page].favorite ? L"Immich 즐겨찾기 해제" : L"Immich 즐겨찾기에 추가");
+                AppendMenuW(menu, enabled, remoteAddId, L"Immich 앨범에 추가…");
+            }
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, actualId, L"원래 크기\t1");
         AppendMenuW(menu, MF_STRING, verticalId, L"세로 채우기\t2");
@@ -558,6 +632,13 @@ class Window {
         else if (selected == fullscreenId) toggle_fullscreen();
         else if (selected == zoomInId || selected == zoomOutId) center_zoom(selected == zoomInId);
         else if (selected == registerId || selected == unregisterId) file_association(selected == registerId);
+        else if (selected == remoteSettingsId) configure_remote();
+        else if (selected == remoteLoginId) login_remote();
+        else if (selected == remoteLogoutId) logout_remote();
+        else if (selected == remoteOriginalId) download_remote();
+        else if (selected == remoteFavoriteId) favorite_remote();
+        else if (selected == remoteAddId) add_remote_to_album();
+        else if (selected == remoteUploadId) upload_remote();
     }
     void show_gpu(bool visible) {
         if (!gpuCanvas || visible == gpuVisible) return;
@@ -606,7 +687,8 @@ class Window {
     }
     void update_title() {
         std::wstring title = L"FW3 ImageView";
-        if (folder.active()) title += L" · " + folder.path().native();
+        if (remoteView != RemoteView::none) title += L" · Immich" + (remoteView == RemoteView::photo ? L" · " + filename : L"");
+        else if (folder.active()) title += L" · " + folder.path().native();
         else if (!source.empty()) title += L" · " + source;
         SetWindowTextW(hwnd, title.c_str());
     }
@@ -628,6 +710,7 @@ class Window {
         }
     }
     void open_folder(fs::path path, std::wstring initialName = {}) {
+        if (remoteView != RemoteView::none) leave_remote();
         if (path.has_relative_path() && !path.has_filename()) path = path.parent_path();
         end_pan();
         capture.end();
@@ -652,6 +735,10 @@ class Window {
     }
     void choose_folder(bool browse) {
         try {
+            if (!browse && remoteView == RemoteView::photo) {
+                back_to_remote();
+                return;
+            }
             if (!browse && !archive && !documentPath.empty()) {
                 auto name = filename.empty() ? documentPath.filename().wstring() : filename;
                 open_folder(documentPath.parent_path(), std::move(name));
@@ -669,6 +756,21 @@ class Window {
         }
     }
     void open_selected_tile() {
+        if (remoteView == RemoteView::photos || remoteView == RemoteView::albums) {
+            const auto index = folder.selected_index();
+            if (!index) return;
+            if (remoteView == RemoteView::albums && *index < remoteAlbums.size()) {
+                const auto album = remoteAlbums[*index];
+                remoteQuery = {};
+                remoteQuery.album = album.id;
+                remoteAlbumName = album.name;
+                start_remote_grid(RemoteView::photos);
+            } else if (remoteView == RemoteView::photos && *index < remotePhotos.size()) {
+                page = *index;
+                display_remote_photo();
+            }
+            return;
+        }
         auto path = folder.selected_path();
         if (!path.empty()) open(Target{std::move(path), {}});
     }
@@ -679,6 +781,7 @@ class Window {
         update_buttons();
     }
     void view_menu() {
+        if (remoteView != RemoteView::none) return;
         const auto menu = CreatePopupMenu();
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, singleId, L"이미지 보기");
@@ -697,12 +800,397 @@ class Window {
         } else if (selected == folderId && !folder.active()) choose_folder(false);
         else if (selected == pickFolderId) choose_folder(true);
     }
+
+    void clear_remote_image() {
+        end_pan();
+        capture.end();
+        stop_archive();
+        loader.cancel();
+        neural.cancel();
+        ++document;
+        ++serial;
+        KillTimer(hwnd, navigationTimer);
+        KillTimer(hwnd, resizeTimer);
+        navigationUntil = 0;
+        image.reset();
+        remoteOriginal.reset();
+        gpu.release_image();
+        show_gpu(false);
+        view.reset_image();
+        documentPath.clear();
+        source.clear();
+        filename.clear();
+        error = nullptr;
+        archive = catalog = pending = originalRejected = false;
+        afterOriginal = OriginalAction::none;
+        firstImagePaint = true;
+        count = 0;
+    }
+
+    void leave_remote() {
+        remoteBrowse.cancel();
+        clear_remote_image();
+        folder.close_remote();
+        remoteView = RemoteView::none;
+        SetWindowTextW(viewButton, L"이미지 보기");
+        remoteDirect = false;
+        remotePhotos.clear();
+        remoteAlbums.clear();
+        remoteIds.clear();
+        remoteCursor.clear();
+        remoteNext = 0;
+        remoteLoading = remoteFailed = remoteAdvance = false;
+    }
+
+    void update_source_layout() {
+        update_visibility();
+        layout();
+        update_title();
+        update_buttons();
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void remember_local_tab() {
+        if (folder.active()) {
+            localTabTarget = {folder.path(), {}, true};
+            const auto selected = folder.selected_path();
+            if (!selected.empty()) localTabTarget.selection.entry = selected.filename().native();
+        } else if (documentPath.empty()) localTabTarget = {};
+        else if (archive) {
+            localTabTarget = {documentPath, {}};
+            if (image && shownPage < count) localTabTarget.selection.page = static_cast<uint32_t>(shownPage + 1);
+        } else {
+            localTabTarget = {filename.empty() ? documentPath : documentPath.parent_path() / filename, {}};
+        }
+    }
+
+    void select_local_tab() {
+        if (remoteView == RemoteView::none) return;
+        leave_remote();
+        if (localTabTarget.folder) open_folder(localTabTarget.path, localTabTarget.selection.entry);
+        else if (!localTabTarget.path.empty()) open(localTabTarget);
+        else update_source_layout();
+    }
+
+    void select_remote_view(bool albums, bool resume = false) {
+        try {
+            if (!remoteProfile) {
+                const auto profile = immich::active_profile();
+                if (!profile) {
+                    login_remote();
+                    return;
+                }
+                remoteProfile = std::make_shared<const immich::Profile>(*profile);
+            }
+            if (!resume) {
+                remoteQuery = {};
+                remoteAlbumName.clear();
+            }
+            start_remote_grid(resume ? lastRemoteGrid : albums ? RemoteView::albums : RemoteView::photos);
+        } catch (const Error& failure) {
+            MessageBoxW(hwnd, failure.message, L"Immich", MB_ICONERROR);
+            login_remote();
+        }
+    }
+
+    void start_remote_grid(RemoteView mode) {
+        if (remoteView == RemoteView::none) remember_local_tab();
+        leave_remote();
+        remoteView = lastRemoteGrid = mode;
+        remoteDate.clear();
+        folder.open_remote(remoteProfile);
+        ui::set_tool_button_active(remoteFilter, !remoteQuery.name.empty() || !remoteQuery.smart.empty() ||
+                                  !remoteQuery.from.empty() || !remoteQuery.through.empty() || remoteQuery.favorites ||
+                                  !remoteQuery.city.empty() || !remoteQuery.person.empty());
+        const bool albums = mode == RemoteView::albums;
+        update_source_layout();
+        if (!albums) {
+            remoteNext = 1;
+            load_remote_page();
+            return;
+        }
+        remoteLoading = true;
+        remoteBrowse.submit([this, profile = remoteProfile](const immich::Cancel& cancel) {
+            auto items = immich::Client(*profile).albums(cancel);
+            return [this, items = std::move(items)]() mutable {
+                remoteLoading = false;
+                remoteAlbums = std::move(items);
+                std::vector<FolderView::RemoteTile> tiles;
+                tiles.reserve(remoteAlbums.size());
+                for (const auto& album : remoteAlbums) tiles.push_back({album.name, album.cover});
+                folder.append_remote(std::move(tiles));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            };
+        }, [this](const wchar_t* message) { remote_list_error(message); });
+    }
+
+    void remote_list_error(const wchar_t* message) {
+        remoteLoading = false;
+        remoteFailed = true;
+        remoteAdvance = false;
+        folder.remote_status(message);
+        update_buttons();
+        if (folder.count() || remoteView == RemoteView::photo) show_toast(L"Immich", message);
+    }
+
+    void load_remote_page() {
+        if (remoteLoading || remoteFailed || !remoteNext || (remoteView != RemoteView::photos && remoteView != RemoteView::photo)) return;
+        remoteLoading = true;
+        remoteBrowse.submit([this, profile = remoteProfile, query = remoteQuery, number = remoteNext,
+                             cursor = remoteCursor](const immich::Cancel& cancel) mutable {
+            immich::Client client(*profile);
+            immich::Page result;
+            if (query.personId.empty() && !query.person.empty()) {
+                if (auto id = client.find_person(query.person, cancel)) query.personId = std::move(*id);
+            }
+            if (query.person.empty() || !query.personId.empty()) result = client.photos(query, number, cancel, cursor);
+            return [this, result = std::move(result), person = std::move(query.personId)]() mutable {
+                remoteLoading = false;
+                remoteNext = result.next;
+                remoteCursor = std::move(result.cursor);
+                remoteQuery.personId = std::move(person);
+                std::vector<FolderView::RemoteTile> tiles;
+                for (auto& asset : result.items) {
+                    if (!remoteIds.insert(asset.id).second) continue;
+                    std::wstring date = asset.date.substr(0, 10);
+                    std::wstring heading;
+                    if (date != remoteDate && remoteQuery.smart.empty()) heading = date;
+                    remoteDate = std::move(date);
+                    tiles.push_back({asset.name, asset.id, std::move(heading)});
+                    remotePhotos.push_back(std::move(asset));
+                }
+                folder.append_remote(std::move(tiles));
+                if (remoteView == RemoteView::photo) {
+                    count = remotePhotos.size();
+                    if (remoteAdvance && page + 1 < count) {
+                        remoteAdvance = false;
+                        request(page + 1, 1);
+                    } else if (remoteAdvance && remoteNext) load_remote_page();
+                    else remoteAdvance = false;
+                    update_buttons();
+                } else if (folder.near_end()) load_remote_page();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            };
+        }, [this](const wchar_t* message) { remote_list_error(message); });
+    }
+
+    void back_to_remote() {
+        if (remoteView != RemoteView::photo) return;
+        if (remoteDirect) {
+            select_remote_view(false);
+            return;
+        }
+        clear_remote_image();
+        remoteView = RemoteView::photos;
+        remoteAdvance = false;
+        folder.resume_remote(page);
+        update_source_layout();
+        if (folder.near_end()) load_remote_page();
+    }
+
+    void submit_remote_photo(bool original) {
+        decodeBounds = original ? SIZE{8192, 8192} : bounds();
+        pending = true;
+        loader.submit(Request{.document = document, .serial = ++serial, .bounds = decodeBounds, .page = page,
+                              .preview = !original, .remote = remoteProfile, .asset = remotePhotos[page],
+                              .remoteCount = remotePhotos.size()});
+    }
+
+    void display_remote_photo() {
+        clear_remote_image();
+        folder.hide();
+        remoteView = RemoteView::photo;
+        count = remotePhotos.size();
+        source = L"Immich";
+        filename = remotePhotos[page].name;
+        shownPage = page;
+        update_source_layout();
+        submit_remote_photo(false);
+        if (page + 3 >= count) load_remote_page();
+    }
+
+    void request_original(OriginalAction action = OriginalAction::none) {
+        if (page >= remotePhotos.size()) return;
+        if (action != OriginalAction::none) {
+            afterOriginal = action;
+            show_toast(L"Immich 원본", L"원본을 불러오는 중…");
+        }
+        if (pending) return;
+        originalRejected = false;
+        submit_remote_photo(true);
+    }
+
+    void receive_remote_photo() {
+        for (auto& result : loader.take()) {
+            if (result.serial != serial || result.document != document || result.page != page) continue;
+            pending = false;
+            if (result.image) {
+                error = nullptr;
+                auto prior = std::move(image);
+                image = std::move(result.image);
+                remoteOriginal = std::move(result.originalFile);
+                if (prior && result.original && view.mode == FitMode::actual) view.reset();
+                view.limit(bounds(), *image);
+                if (remoteOriginal) {
+                    const auto action = std::exchange(afterOriginal, OriginalAction::none);
+                    if (action == OriginalAction::save) choose_save();
+                    if (action == OriginalAction::crop) begin_capture();
+                } else if (afterOriginal != OriginalAction::none || view.mode == FitMode::actual) request_original();
+            } else if (result.original) {
+                originalRejected = true;
+                afterOriginal = OriginalAction::none;
+                if (image) show_toast(L"Immich 원본", result.error ? result.error : L"원본을 표시할 수 없습니다.");
+                else error = result.error;
+            } else {
+                error = result.error;
+                request_original();
+            }
+            update_buttons();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
+
+    void run_remote_action(immich::Worker::Job task) {
+        if (remoteActionBusy) return;
+        remoteAction.submit(std::move(task), [this](const wchar_t* message) {
+            remoteActionBusy = false;
+            MessageBoxW(hwnd, message, L"Immich", MB_ICONERROR);
+        });
+        remoteActionBusy = true;
+        show_toast(L"Immich", L"서버와 통신 중…");
+    }
+
+    void configure_remote() {
+        if (remoteActionBusy) return;
+        immich::Profile profile;
+        try {
+            if (auto prior = immich::load_profile()) {
+                profile.url = std::move(prior->url);
+                if (!prior->session) profile.key = std::move(prior->key);
+            }
+        } catch (const Error&) {
+            // The dialog also replaces profiles that Windows can no longer decrypt.
+        }
+        if (!immich::edit_profile(hwnd, system_theme(), profile)) return;
+        run_remote_action([this, profile = std::move(profile)](const immich::Cancel& cancel) {
+            immich::Client(profile).check(cancel);
+            if (!cancel()) immich::store_profile(profile);
+            return [this, profile] {
+                remoteActionBusy = false;
+                remoteProfile = std::make_shared<const immich::Profile>(profile);
+                select_remote_view(false);
+                show_toast(L"Immich", L"연결 및 설정 저장 완료");
+            };
+        });
+    }
+
+    void logout_remote() {
+        if (remoteActionBusy || !remoteProfile || !remoteProfile->session) return;
+        run_remote_action([this, profile = remoteProfile](const immich::Cancel& cancel) {
+            immich::Client(*profile).logout(cancel);
+            if (!cancel()) immich::forget_profile(*profile);
+            return [this] {
+                remoteActionBusy = false;
+                remoteProfile.reset();
+                if (remoteView != RemoteView::none) {
+                    leave_remote();
+                    update_source_layout();
+                }
+                show_toast(L"Immich", L"로그아웃했습니다.");
+            };
+        });
+    }
+
+    void filter_remote() {
+        if (remoteView != RemoteView::photos || !immich::edit_query(hwnd, system_theme(), remoteQuery)) return;
+        start_remote_grid(RemoteView::photos);
+    }
+
+    void refresh_remote() {
+        if (remoteView == RemoteView::photo) {
+            remoteFailed = false;
+            display_remote_photo();
+        } else if (remoteView != RemoteView::none) start_remote_grid(remoteView);
+    }
+
+    void download_remote() {
+        if (remoteActionBusy || page >= remotePhotos.size()) return;
+        try {
+            const auto asset = remotePhotos[page];
+            const auto path = immich::pick_original_destination(hwnd, immich::suggested_name(asset.name));
+            if (path.empty()) return;
+            run_remote_action([this, profile = remoteProfile, id = asset.id, path](const immich::Cancel& cancel) {
+                immich::Client(*profile).download(id, path, true, cancel);
+                return [this] {
+                    remoteActionBusy = false;
+                    show_toast(L"Immich", L"원본 다운로드 완료");
+                };
+            });
+        } catch (const Error& failure) { MessageBoxW(hwnd, failure.message, L"Immich", MB_ICONERROR); }
+    }
+
+    void favorite_remote() {
+        if (remoteActionBusy || page >= remotePhotos.size()) return;
+        const auto asset = remotePhotos[page];
+        run_remote_action([this, profile = remoteProfile, asset](const immich::Cancel& cancel) {
+            immich::Client(*profile).favorite(asset.id, !asset.favorite, cancel);
+            return [this, profile, asset] {
+                remoteActionBusy = false;
+                if (remoteProfile == profile) {
+                    const auto there = std::find_if(remotePhotos.begin(), remotePhotos.end(),
+                        [&](const immich::Asset& existing) { return existing.id == asset.id; });
+                    if (there != remotePhotos.end()) there->favorite = !asset.favorite;
+                }
+                show_toast(L"Immich", asset.favorite ? L"즐겨찾기 해제" : L"즐겨찾기에 추가됨");
+            };
+        });
+    }
+
+    void add_remote_to_album() {
+        if (remoteActionBusy || page >= remotePhotos.size()) return;
+        run_remote_action([this, profile = remoteProfile, id = remotePhotos[page].id](const immich::Cancel& cancel) {
+            auto albums = immich::Client(*profile).albums(cancel);
+            return [this, profile, id, albums = std::move(albums)] {
+                remoteActionBusy = false;
+                if (albums.empty()) { show_toast(L"Immich", L"사용 가능한 앨범이 없습니다."); return; }
+                const auto index = immich::choose_album(hwnd, system_theme(), albums);
+                if (!index) return;
+                run_remote_action([this, profile, id, album = albums[*index].id](const immich::Cancel& cancel) {
+                    immich::Client(*profile).add_to_album(id, album, cancel);
+                    return [this] {
+                        remoteActionBusy = false;
+                        show_toast(L"Immich", L"앨범에 추가됨");
+                    };
+                });
+            };
+        });
+    }
+
+    void upload_remote() {
+        if (remoteActionBusy) return;
+        try {
+            const auto path = pick_file(hwnd);
+            if (path.empty()) return;
+            run_remote_action([this, profile = remoteProfile, path](const immich::Cancel& cancel) {
+                (void)immich::Client(*profile).upload(path, cancel);
+                return [this, profile] {
+                    remoteActionBusy = false;
+                    if (remoteProfile == profile && remoteView == RemoteView::photos) refresh_remote();
+                    show_toast(L"Immich", L"사진 업로드 완료");
+                };
+            });
+        } catch (const Error& failure) { MessageBoxW(hwnd, failure.message, L"Immich", MB_ICONERROR); }
+    }
+
     ImageSaveSource save_source() const {
+        if (remoteOriginal) return {remoteOriginal->path()};
         return {archive ? documentPath : documentPath.parent_path() / filename,
                 archive ? filename : std::wstring{}, entryIndex};
     }
     void start_save(ImageSaveSource input, ui::SaveSelection selected, ui::SaveDialogConfig dialog) {
-        saveThread = std::thread([window = hwnd, input = std::move(input), dialog, selected = std::move(selected)] {
+        saveThread = std::thread([window = hwnd, input = std::move(input), dialog, selected = std::move(selected),
+                                  keepOriginal = remoteOriginal] {
             const wchar_t* failure = nullptr;
             bool remembered = true;
             try {
@@ -719,9 +1207,13 @@ class Window {
     }
     void choose_save() {
         if (!image || saveThread.joinable() || capture.active()) return;
+        if (remoteView == RemoteView::photo && !remoteOriginal) {
+            request_original(OriginalAction::save);
+            return;
+        }
         try {
             auto input = save_source();
-            const auto stem = fs::path(filename).stem();
+            const auto stem = (remoteOriginal ? immich::suggested_name(filename) : fs::path(filename)).stem();
             ui::SaveSelection selected;
             auto dialog = image_save_dialog();
             dialog.originalSize = {static_cast<LONG>(image->sourceWidth), static_cast<LONG>(image->sourceHeight)};
@@ -738,7 +1230,7 @@ class Window {
         }
     }
     void recycle_image() {
-        if (!image || archive || shownPage != page || capture.active() || saveThread.joinable()) return;
+        if (!image || archive || remoteView == RemoteView::photo || shownPage != page || capture.active() || saveThread.joinable()) return;
         const auto selected = documentPath.parent_path() / filename;
         if (!ui::confirm_recycle(hwnd, filename.c_str())) return;
         if (!recycle_file(selected)) {
@@ -791,6 +1283,10 @@ class Window {
     }
     void begin_capture() {
         if (!image || shownPage != page || capture.active() || saveThread.joinable()) return;
+        if (remoteView == RemoteView::photo && !remoteOriginal) {
+            request_original(OriginalAction::crop);
+            return;
+        }
         end_pan();
         if (toast) ShowWindow(toast, SW_HIDE);
         SetFocus(hwnd);
@@ -974,7 +1470,9 @@ class Window {
             if (folder.active()) {
                 wchar_t summary[64]{};
                 swprintf_s(summary, L"%zu개", folder.count());
-                auto name = folder.path().filename().wstring();
+                auto name = remoteView == RemoteView::albums ? L"Immich 앨범" :
+                    remoteView == RemoteView::photos ? (remoteAlbumName.empty() ? L"Immich 사진" : remoteAlbumName) :
+                    folder.path().filename().wstring();
                 if (name.empty()) name = folder.path().native();
                 core.text(dc, toolbarLayout.item(0, 0), name.c_str(), ui::Type::body, palette.text);
                 core.text(dc, toolbarLayout.item(0, 1), summary, ui::Type::caption, palette.muted);
@@ -991,7 +1489,8 @@ class Window {
     }
 
 public:
-    explicit Window(HWND window) : hwnd(window), loader(window), folder(window, core), neural(window) {}
+    explicit Window(HWND window) : hwnd(window), loader(window), folder(window, core), neural(window),
+        remoteBrowse(window, immichBrowseMessage), remoteAction(window, immichActionMessage) {}
     ~Window() {
         stop_archive();
         if (saveThread.joinable()) saveThread.join();
@@ -1015,6 +1514,7 @@ public:
         return fullscreen ? SW_SHOW : show;
     }
     void open(Target target) {
+        if (remoteView != RemoteView::none) leave_remote();
         end_pan();
         capture.end();
         auto path = fs::absolute(target.path).lexically_normal();
@@ -1060,6 +1560,57 @@ public:
         loader.submit(Request{document, serial, decodeBounds, 0, 0, std::move(path), job, std::move(target.selection)});
         InvalidateRect(hwnd, nullptr, FALSE);
     }
+
+    void open_remote_id(std::wstring id) {
+        const auto profile = immich::active_profile();
+        if (!profile) throw Error{L"ImageView 설정에서 Immich 서버와 API 키를 등록하세요."};
+        remoteProfile = std::make_shared<const immich::Profile>(*profile);
+        remoteDirect = true;
+        remoteView = RemoteView::photo;
+        source = L"Immich";
+        pending = true;
+        update_source_layout();
+        remoteBrowse.submit([this, profile = remoteProfile, id = std::move(id)](const immich::Cancel& cancel) {
+            auto asset = immich::Client(*profile).info(id, cancel);
+            return [this, asset = std::move(asset)]() mutable {
+                remotePhotos.push_back(std::move(asset));
+                page = 0;
+                display_remote_photo();
+            };
+        }, [this](const wchar_t* message) {
+            pending = false;
+            error = message;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        });
+    }
+
+    void login_remote(std::wstring initialUrl = {}) {
+        if (remoteActionBusy) return;
+        auto credentials = std::make_shared<immich::Credentials>();
+        credentials->url = std::move(initialUrl);
+        if (credentials->url.empty()) {
+            try {
+                if (const auto prior = immich::load_profile()) credentials->url = prior->url;
+            } catch (const Error&) {}
+        }
+        if (credentials->url.empty()) {
+            try { credentials->url = immich::suggested_server(); }
+            catch (...) {}
+        }
+        if (!immich::login_dialog(hwnd, system_theme(), *credentials)) return;
+        run_remote_action([this, credentials = std::move(credentials)](const immich::Cancel& cancel) mutable {
+            auto profile = immich::Client::login(*credentials, cancel);
+            credentials.reset();
+            if (!cancel()) immich::store_profile(profile);
+            return [this, profile = std::move(profile)] {
+                remoteActionBusy = false;
+                remoteProfile = std::make_shared<const immich::Profile>(profile);
+                select_remote_view(false);
+                show_toast(L"Immich", L"로그인 완료");
+            };
+        });
+    }
+
     LRESULT message(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_CREATE: {
@@ -1082,6 +1633,18 @@ public:
                 reinterpret_cast<HMENU>(INT_PTR(smallerId)), nullptr, nullptr);
             larger = CreateWindowW(L"BUTTON", L"크게", buttonStyle, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(INT_PTR(largerId)), nullptr, nullptr);
+            remoteFilter = CreateWindowW(L"BUTTON", L"Immich 검색 및 필터", buttonStyle, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(remoteFilterId)), nullptr, nullptr);
+            remoteRefresh = CreateWindowW(L"BUTTON", L"Immich 새로 고침", buttonStyle, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(INT_PTR(remoteRefreshId)), nullptr, nullptr);
+            const auto tab = [&](const wchar_t* label, int id) {
+                return CreateWindowW(L"BUTTON", label, buttonStyle | BS_RADIOBUTTON, 0, 0, 0, 0, hwnd,
+                    reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
+            };
+            localTab = tab(L"로컬", localTabId);
+            remoteTab = tab(L"Immich", remoteTabId);
+            photosTab = tab(L"사진", remotePhotosId);
+            albumsTab = tab(L"앨범", remoteAlbumsId);
             if (!openButton || !openHome || !optionsButton || !saveButton || !previous || !next ||
                 !viewButton || !smaller || !larger ||
                 !ui::style_button(openHome, ui::Button::primary) ||
@@ -1091,6 +1654,12 @@ public:
                 !ui::style_tool_button(previous, core, ui::ToolIcon::previous, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(next, core, ui::ToolIcon::next, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(viewButton, core, ui::ToolIcon::tiles, ui::ToolLabel::menu) ||
+                !ui::style_tool_button(localTab, core, ui::ToolIcon::folder, ui::ToolLabel::segmentWithActiveBar) ||
+                !ui::style_tool_button(remoteTab, core, ui::ToolIcon::network, ui::ToolLabel::segmentWithActiveBar) ||
+                !ui::style_tool_button(photosTab, core, ui::ToolIcon::picture, ui::ToolLabel::segmentWithActiveBar) ||
+                !ui::style_tool_button(albumsTab, core, ui::ToolIcon::tiles, ui::ToolLabel::segmentWithActiveBar) ||
+                !ui::style_tool_button(remoteFilter, core, ui::ToolIcon::filter, ui::ToolLabel::iconOnly) ||
+                !ui::style_tool_button(remoteRefresh, core, ui::ToolIcon::refresh, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(smaller, core, ui::ToolIcon::zoomOut) ||
                 !ui::style_tool_button(larger, core, ui::ToolIcon::zoomIn)) return -1;
             update_theme(GetDpiForWindow(hwnd));
@@ -1101,8 +1670,15 @@ public:
             ui::add_tooltip(next, L"다음 이미지");
             ui::add_tooltip(optionsButton, L"옵션");
             ui::add_tooltip(viewButton, L"이미지 보기 / 폴더 보기 (G)");
+            ui::add_tooltip(localTab, L"로컬 이미지와 폴더");
+            ui::add_tooltip(remoteTab, L"Immich 사진 보관함");
+            ui::add_tooltip(photosTab, L"Immich 사진");
+            ui::add_tooltip(albumsTab, L"Immich 앨범");
+            ui::add_tooltip(remoteFilter, L"Immich 검색 및 필터");
+            ui::add_tooltip(remoteRefresh, L"Immich 새로 고침");
             ui::add_tooltip(smaller, L"타일 작게");
             ui::add_tooltip(larger, L"타일 크게");
+            update_visibility();
             update_buttons();
             DragAcceptFiles(hwnd, TRUE);
             return 0;
@@ -1139,6 +1715,7 @@ public:
             return 0;
         case WM_SIZE:
             layout();
+            if (remoteView == RemoteView::photos && folder.near_end()) load_remote_page();
             if (wp != SIZE_MINIMIZED) repaint_view();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1179,6 +1756,8 @@ public:
             return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(); return 0;
+        case immichBrowseMessage: remoteBrowse.collect(); return 0;
+        case immichActionMessage: remoteAction.collect(); return 0;
         case folderReadyMessage: {
             const auto countBefore = folder.count();
             folder.collect();
@@ -1226,6 +1805,22 @@ public:
             if (LOWORD(wp) == captureGridId) { capture_grid_options(); return 0; }
             if (LOWORD(wp) == optionsId) { options_menu(); return 0; }
             if (LOWORD(wp) == viewId) { view_menu(); return 0; }
+            if (LOWORD(wp) == localTabId) { select_local_tab(); return 0; }
+            if (LOWORD(wp) == remoteTabId) {
+                if (remoteView == RemoteView::none) select_remote_view(false, true);
+                return 0;
+            }
+            if (remoteView != RemoteView::none && LOWORD(wp) == remotePhotosId) {
+                if (remoteQuery.album.empty() && remoteView == RemoteView::photo) back_to_remote();
+                else if (!remoteQuery.album.empty() || remoteView == RemoteView::albums) select_remote_view(false);
+                return 0;
+            }
+            if (remoteView != RemoteView::none && LOWORD(wp) == remoteAlbumsId) {
+                if (remoteView != RemoteView::albums) select_remote_view(true);
+                return 0;
+            }
+            if (LOWORD(wp) == remoteFilterId) { filter_remote(); return 0; }
+            if (LOWORD(wp) == remoteRefreshId) { refresh_remote(); return 0; }
             if (folder.active() && (LOWORD(wp) == smallerId || LOWORD(wp) == largerId)) {
                 change_tile_size(LOWORD(wp) == largerId ? 1 : -1);
                 return 0;
@@ -1313,11 +1908,15 @@ public:
             if (capture.active()) capture.release_pointer();
             break;
         case WM_VSCROLL:
-            if (folder.scroll_message(reinterpret_cast<HWND>(lp), LOWORD(wp))) return 0;
+            if (folder.scroll_message(reinterpret_cast<HWND>(lp), LOWORD(wp))) {
+                if (remoteView == RemoteView::photos && folder.near_end()) load_remote_page();
+                return 0;
+            }
             break;
         case WM_MOUSEWHEEL: {
             if (folder.active()) {
                 folder.wheel(GET_WHEEL_DELTA_WPARAM(wp));
+                if (remoteView == RemoteView::photos && folder.near_end()) load_remote_page();
                 return 0;
             }
             if (captureSaving) return 0;
@@ -1352,10 +1951,14 @@ public:
             if (folder.active()) {
                 if (wp == VK_RETURN && !repeat) open_selected_tile();
                 else if (wp == 'F' && !repeat) toggle_fullscreen();
-                else if (wp == VK_ESCAPE && !repeat) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                else if (wp == VK_ESCAPE && !repeat) {
+                    if (remoteView == RemoteView::photos && !remoteQuery.album.empty()) select_remote_view(true);
+                    else PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
                 else if (wp == VK_ADD || wp == VK_OEM_PLUS) change_tile_size(1);
                 else if (wp == VK_SUBTRACT || wp == VK_OEM_MINUS) change_tile_size(-1);
                 else if (!folder.key(wp)) break;
+                if (remoteView == RemoteView::photos && folder.near_end()) load_remote_page();
                 return 0;
             }
             const auto steps = std::max<WORD>(1, LOWORD(lp));
@@ -1397,7 +2000,8 @@ public:
                         end_pan();
                         view.reset();
                         repaint_view();
-                    } else PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    } else if (remoteView == RemoteView::photo) back_to_remote();
+                    else PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 return 0;
             }
@@ -1416,6 +2020,10 @@ public:
             return 0;
         }
         case loadedMessage: {
+            if (remoteView == RemoteView::photo) {
+                receive_remote_photo();
+                return 0;
+            }
             if (folder.active()) {
                 (void)loader.take();
                 return 0;
@@ -1485,7 +2093,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 }
 
-int run_viewer(HINSTANCE instance, int show, Target target) {
+int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote) {
     (void)ui::enable_per_monitor_dpi();
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
@@ -1518,9 +2126,14 @@ int run_viewer(HINSTANCE instance, int show, Target target) {
     if (!hwnd) return 1;
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     show = window->prepare_startup(show);
-    if (!target.path.empty()) {
+    if (!remote.photo.empty() || !target.path.empty()) {
         try {
-            window->open(std::move(target));
+            if (!remote.photo.empty()) window->open_remote_id(std::move(remote.photo));
+            else window->open(std::move(target));
+        } catch (const Error& failure) {
+            MessageBoxW(hwnd, failure.message, L"FW3 ImageView", MB_OK | MB_ICONERROR);
+            DestroyWindow(hwnd);
+            return 1;
         } catch (...) {
             MessageBoxW(hwnd, L"파일 경로를 열 수 없습니다.", L"FW3 ImageView", MB_OK | MB_ICONERROR);
             DestroyWindow(hwnd);
@@ -1528,6 +2141,7 @@ int run_viewer(HINSTANCE instance, int show, Target target) {
         }
     }
     ShowWindow(hwnd, show);
+    if (!remote.loginUrl.empty()) window->login_remote(std::move(remote.loginUrl));
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (message.message == WM_KEYDOWN && (message.wParam == 'O' || message.wParam == 'S') &&

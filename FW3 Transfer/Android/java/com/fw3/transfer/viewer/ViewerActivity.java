@@ -94,6 +94,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private static final int PICK_FILE = 21, SHARE_SCREEN = 22, PICK_FOLDER = 23, PICK_SEND_FOLDER = 24;
     private static final int OPEN_DEVICE_FILE = 25, SAVE_DEVICE_FILE = 26, OPEN_RELAY_FILE = 27;
     private static final int NOTIFICATION_PERMISSION = 28;
+    private static final int WIFI_DIRECT_PERMISSION = 29;
+    private static final String WIFI_DIRECT_PERMISSION_ASKED = "wifiDirectPermissionAsked";
+    private static final String WIFI_DIRECT_KEY = "wifiDirectPeer";
+    private static final String WIFI_DIRECT_NAME = "wifiDirectName";
+    private WifiDirectLink wifiDirect;
+    private String wifiDirectKey = "";
+    private WifiDirectLink.Route wifiDirectRoute;
+    private java.util.Set<String> wifiDirectAvailable = java.util.Set.of();
+    private java.util.Set<String> displayedDirectKeys = java.util.Set.of();
     private static final String NOTIFICATION_PERMISSION_ANSWERED = "fileNotificationPermissionAnswered";
     private boolean askingNotificationPermission;
     private Button shareScreen;
@@ -481,6 +490,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         }
         identity = service.identity;
         var peers = service.peers;
+        if (peers != null && wifiDirectRoute != null) peers.directRoute(wifiDirectKey, wifiDirectRoute.address());
+        if (peers != null && wifiDirect != null) wifiDirect.setNames(peers.wifiDirectNames());
         if (peers != null && !importedPairing) {
             importedPairing = true;
             var previous = getPreferences(MODE_PRIVATE);
@@ -495,6 +506,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             }
         }
         renderDevices(peers);
+        if (peers != null) maybeRequestWifiDirectPermission(peers);
         String notice = service.takeNotice();
         if (notice != null) hint.setText(notice);
         else if (identity != null && hint.getText().toString().equals("주변 기기를 검색하고 있습니다…"))
@@ -529,9 +541,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             String approval = peers.automatic(peer.key()) ? "자동 수신" : peers.paired(peer.key()) ? "승인됨" : "승인 전";
             states.add(presence + " · " + approval);
         }
-        if (deviceRows.getChildCount() != 0 && devices.equals(displayedDevices) && states.equals(displayedStates)) return;
+        var directKeys = new java.util.HashSet<String>();
+        for (var peer : devices)
+            if (peers.paired(peer.key()) && wifiDirectAvailable.contains(peer.key())) directKeys.add(peer.key());
+        if (deviceRows.getChildCount() != 0 && devices.equals(displayedDevices) && states.equals(displayedStates) &&
+            directKeys.equals(displayedDirectKeys)) return;
         displayedDevices = devices;
         displayedStates = states;
+        displayedDirectKeys = directKeys;
         deviceRows.removeAllViews();
         if (devices.isEmpty()) {
             var empty = text("주변에 연결할 기기가 없습니다.", 14);
@@ -557,7 +574,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             device.setImageResource(peer.android() ? R.drawable.ic_share_screen : R.drawable.ic_pc_screen);
             boolean online = peer.online() || Boolean.TRUE.equals(peers.relayOnline(peer.key()));
             device.setAlpha(online ? 1f : .50f);
-            row.addView(device, new LinearLayout.LayoutParams(dp(26), dp(26)));
+            var iconFrame = new FrameLayout(this);
+            row.addView(iconFrame, new LinearLayout.LayoutParams(dp(28), dp(28)));
+            iconFrame.addView(device, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+            boolean direct = directKeys.contains(peer.key());
+            if (direct) {
+                var badge = new ImageView(this);
+                badge.setImageResource(R.drawable.ic_wifi_direct);
+                iconFrame.addView(badge, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | Gravity.LEFT));
+            }
             var labels = new LinearLayout(this);
             labels.setOrientation(LinearLayout.VERTICAL);
             var labelLayout = new LinearLayout.LayoutParams(0, -2, 1);
@@ -573,7 +598,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             var arrow = new ImageView(this);
             arrow.setImageResource(R.drawable.ic_more);
             row.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            row.setContentDescription(peer.name() + ", " + state);
+            row.setContentDescription(peer.name() + ", " + state + (direct ? ", Wi-Fi Direct 연결 가능" : ""));
             row.setFocusable(true);
             row.setOnClickListener(anchor -> showDeviceMenu(anchor, peer));
         }
@@ -598,6 +623,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 .setIcon(R.drawable.ic_trust);
         }
         if (approved) {
+            if (!peer.android()) menu.getMenu().add(0, 11, 3, "Wi-Fi Direct 자동 연결…")
+                .setIcon(R.drawable.ic_connection_settings);
             boolean allAutomatic = DeviceService.automaticFiles(this);
             menu.getMenu().add(0, 4, 3, "이 기기에서 자동 수신").setIcon(R.drawable.ic_receive_file)
                 .setCheckable(true).setChecked(allAutomatic || peers.automatic(peer.key())).setEnabled(!allAutomatic);
@@ -619,17 +646,100 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     hint.setText(peer.name() + (enabled ? "에서 보낸 파일을 자동으로 받습니다." : "에서 보낸 파일을 받기 전에 확인합니다."));
                     break;
                 case 5:
+                    if (peer.key().equals(getPreferences(MODE_PRIVATE).getString(WIFI_DIRECT_KEY, ""))) clearWifiDirectPreference();
                     peers.forget(peer.key());
+                    if (foreground) resumeWifiDirect();
                     if (peer.key().equals(shareKey) && RemoteHost.running)
                         stopService(new Intent(this, RemoteHost.class));
                     break;
                 case 6: confirmPeer(peers, peer); break;
                 case 7: startMediaRemote(peer); break;
+                case 11: configureWifiDirect(peer); break;
                 default: return false;
             }
             return true;
         });
         menu.show();
+    }
+
+    private void configureWifiDirect(PeerDirectory.Device peer) {
+        var preferences = getPreferences(MODE_PRIVATE);
+        boolean configured = peer.key().equals(preferences.getString(WIFI_DIRECT_KEY, ""));
+        var fields = dialogFields();
+        var input = edit(fields, "PC 기기 이름 (선택 사항)");
+        input.setText(configured ? preferences.getString(WIFI_DIRECT_NAME, "") : "");
+        var builder = new AlertDialog.Builder(this).setTitle("Wi-Fi Direct 자동 연결")
+            .setMessage("PC가 보내는 Wi-Fi Direct 이름으로 자동 연결합니다. 이전 버전 PC의 이름은 여기에 직접 입력할 수 있습니다.")
+            .setView(fields).setNegativeButton("취소", null)
+            .setPositiveButton("연결", null);
+        if (configured) builder.setNeutralButton("자동 선택", (dialog, which) -> {
+            clearWifiDirectPreference();
+            if (foreground) resumeWifiDirect();
+        });
+        var dialog = builder.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String name = input.getText().toString().trim();
+            clearWifiDirectPreference();
+            preferences.edit().putString(WIFI_DIRECT_KEY, peer.key()).putString(WIFI_DIRECT_NAME, name).apply();
+            dialog.dismiss();
+            String permission = wifiDirectPermission();
+            if (checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) resumeWifiDirect();
+            else requestPermissions(new String[]{permission}, WIFI_DIRECT_PERMISSION);
+        });
+    }
+
+    private String wifiDirectPermission() {
+        return Build.VERSION.SDK_INT >= 33 ? android.Manifest.permission.NEARBY_WIFI_DEVICES :
+            android.Manifest.permission.ACCESS_FINE_LOCATION;
+    }
+
+    private void maybeRequestWifiDirectPermission(PeerDirectory peers) {
+        if (!foreground || askingNotificationPermission || !getPackageManager().hasSystemFeature("android.hardware.wifi.direct"))
+            return;
+        var preferences = getPreferences(MODE_PRIVATE);
+        if (preferences.getBoolean(WIFI_DIRECT_PERMISSION_ASKED, false) ||
+            checkSelfPermission(wifiDirectPermission()) == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        if (peers.devices().stream().noneMatch(peer -> !peer.android() && peers.paired(peer.key()))) return;
+        preferences.edit().putBoolean(WIFI_DIRECT_PERMISSION_ASKED, true).apply();
+        requestPermissions(new String[]{wifiDirectPermission()}, WIFI_DIRECT_PERMISSION);
+    }
+
+    private void resumeWifiDirect() {
+        var preferences = getPreferences(MODE_PRIVATE);
+        String key = preferences.getString(WIFI_DIRECT_KEY, "");
+        if (checkSelfPermission(wifiDirectPermission()) != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        if (wifiDirect == null) {
+            wifiDirect = new WifiDirectLink(this, preferences.getString(WIFI_DIRECT_NAME, ""), key,
+                route -> {
+                    String previous = wifiDirectKey;
+                    wifiDirectRoute = route;
+                    wifiDirectKey = route == null ? "" : route.key();
+                    var current = directory();
+                    if (current != null) current.directRoute(route == null ? previous : route.key(), route == null ? null : route.address());
+                }, available -> {
+                    if (wifiDirectAvailable.equals(available)) return;
+                    wifiDirectAvailable = available;
+                    renderDevices(directory());
+                }, message -> hint.setText(message));
+        }
+        var peers = directory();
+        if (peers != null) wifiDirect.setNames(peers.wifiDirectNames());
+        wifiDirect.resume();
+    }
+
+    private void clearWifiDirectPreference() {
+        getPreferences(MODE_PRIVATE).edit().remove(WIFI_DIRECT_KEY).remove(WIFI_DIRECT_NAME).apply();
+        closeWifiDirect();
+    }
+
+    private void closeWifiDirect() {
+        if (wifiDirect == null) return;
+        wifiDirect.close();
+        var peers = directory();
+        if (peers != null) peers.directRoute(wifiDirectKey, null);
+        wifiDirect = null;
+        wifiDirectKey = "";
+        wifiDirectRoute = null;
     }
 
     private void confirmPeer(PeerDirectory peers, PeerDirectory.Device peer) {
@@ -1442,6 +1552,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (request == null || remoteMenu != null) return;
         cancelTouch();
         String title = remoteScale == 0 ? "원격 화면" : remoteWidth + "×" + remoteHeight + " · " + remoteScale + "%";
+        if (active != null && active.isWifiDirect()) title += " · Direct 접속";
         boolean game = request.gameId() != null;
         var items = new ArrayList<>(List.of(fullScreen ? "전체화면 해제" : "전체화면"));
         if (!game) items.add(inputLabel());
@@ -1597,6 +1708,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         final var display = mobileDisplay(target);
         activeMobileDisplay = display;
         var transport = new Transport(identity);
+        if (wifiDirectKey.equals(target.key())) transport.setWifiDirectRoute(wifiDirectRoute);
         active = transport;
         sender = new Session(transport);
         new Thread(() -> {
@@ -1688,7 +1800,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             cursor.setVisibility(!game && virtualMouse ? View.VISIBLE : View.GONE);
             resumable = !game;
             getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession",
-                resumable && request != null && request.displayScale() == 0 && session.connectionPath().equals("LAN")).apply();
+                resumable && request != null && request.displayScale() == 0 &&
+                (session.isWifiDirect() || session.connectionPath().equals("LAN"))).apply();
             root.postDelayed(() -> { if (active == session && streaming) retries = 0; }, 10000);
             ((View)form.getParent()).setVisibility(View.GONE);
         });
@@ -1907,22 +2020,32 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         foreground = true;
         applyFullScreen();
         DeviceService.showIn(this);
+        resumeWifiDirect();
         startOnSurface();
         if (Build.VERSION.SDK_INT >= 33 && !askingNotificationPermission &&
             !getPreferences(MODE_PRIVATE).getBoolean(NOTIFICATION_PERMISSION_ANSWERED, false) &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             askingNotificationPermission = true;
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+        } else {
+            var peers = directory();
+            if (peers != null) maybeRequestWifiDirectPermission(peers);
         }
     }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == NOTIFICATION_PERMISSION && results.length != 0) {
             getPreferences(MODE_PRIVATE).edit().putBoolean(NOTIFICATION_PERMISSION_ANSWERED, true).apply();
+            askingNotificationPermission = false;
+            var peers = directory();
+            if (peers != null) maybeRequestWifiDirectPermission(peers);
         }
+        if (request == WIFI_DIRECT_PERMISSION && results.length != 0 &&
+            results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) resumeWifiDirect();
     }
     @Override protected void onPause() {
         foreground = false;
+        if (wifiDirect != null) wifiDirect.pause();
         if (gameBrowser != null) gameBrowser.dialog.dismiss();
         final Session controller = mediaSession;
         if (controller != null) root.postDelayed(() -> {
@@ -1944,6 +2067,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy() {
+        closeWifiDirect();
         getSystemService(InputManager.class).unregisterInputDeviceListener(controllerDevices);
         if (fileTransfer != null) fileTransfer.cancel();
         destroying = true;
