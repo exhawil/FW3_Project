@@ -4,10 +4,14 @@
 #include "touch_input.hpp"
 #include "audio_output.hpp"
 #include "../remote_frame_timing.hpp"
+#include "../remote_link_quality.hpp"
 #include "../remote_playout.hpp"
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <sys/system_properties.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include <algorithm>
 #include <array>
@@ -31,24 +35,18 @@ namespace {
 using namespace fw3::android;
 using namespace fw3::transfer::remote;
 using Clock = std::chrono::steady_clock;
-constexpr std::string_view protocol = "FW3 Remote T";
-constexpr std::string_view mobileProtocol = "FW3 Remote h";
 constexpr std::string_view timedProtocol = "FW3 Remote o";
 constexpr std::string_view mobileTimingProtocol = "FW3 Remote p";
-constexpr std::string_view gameProtocol = "FW3 Remote i";
-constexpr std::string_view gameAvProtocol = "FW3 Remote j";
-constexpr std::string_view gameMetricsProtocol = "FW3 Remote k";
 constexpr std::string_view highGameProtocol = "FW3 Remote q";
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
 constexpr std::array<Byte, 4> requested{0x80, 0x07, 0x38, 0x04};
 constexpr std::array<Byte, 4> noVideo{};
-constexpr Byte ready = 1, denied = 2, frame = 3, pointer = 4, button = 5, wheel = 6,
+constexpr Byte ready = 1, denied = 2, pointer = 4, button = 5, wheel = 6,
                release = 8, keepAlive = 9, status = 10, audioSamples = 14, audioStatus = 15, videoRate = 16;
 constexpr Byte gameCatalog = 21, gameSelect = 22, gamepadStatus = 24;
 constexpr Byte gameClockProbe = 25, gameClockReply = 26;
 constexpr int requestedWidth = 1920, requestedHeight = 1080;
 constexpr std::size_t maxFrame = 8 * 1024 * 1024;
-enum class GameVersion { legacy, audio, timing, displayOptions };
 
 void authenticate(Link& link, std::string_view pinned, std::string_view version, Bytes mode) {
     const auto own = link.value("publicKey", "()[B");
@@ -71,24 +69,6 @@ void authenticate(Link& link, std::string_view pinned, std::string_view version,
     link.send(signature);
 }
 
-GameVersion authenticate_game(Link& link, std::string_view pinned, Bytes dimensions, bool fitDisplay) {
-    constexpr std::array versions{
-        std::pair{highGameProtocol, GameVersion::displayOptions}, std::pair{gameMetricsProtocol, GameVersion::timing},
-        std::pair{gameAvProtocol, GameVersion::audio}
-    };
-    for (const auto& [protocol, version] : versions) {
-        try {
-            authenticate(link, pinned, protocol, version == GameVersion::displayOptions ? dimensions : Bytes(requested));
-            return version;
-        } catch (const IoFailure&) {
-            if (fitDisplay) throw std::runtime_error("폰 해상도로 게임을 열려면 PC의 FW3 Transfer를 업데이트하세요.");
-            link.reopen_viewer();
-        }
-    }
-    authenticate(link, pinned, gameProtocol, requested);
-    return GameVersion::legacy;
-}
-
 std::uint32_t number(Bytes value) {
     std::uint32_t result = 0;
     for (std::size_t i = 0; i < value.size(); ++i) result |= static_cast<std::uint32_t>(value[i]) << (i * 8);
@@ -103,7 +83,12 @@ struct ReceiveTimes {
     std::int64_t header{}, complete{};
 };
 
-Byte receive(Link& link, std::vector<Byte>& payload, bool control = false, ReceiveTimes* times = nullptr) {
+struct MessageHeader {
+    Byte type;
+    std::size_t length;
+};
+
+MessageHeader receive_header(Link& link, bool control = false, ReceiveTimes* times = nullptr) {
     std::array<Byte, 5> header{};
     link.read(header);
     const auto length = number(Bytes(header).subspan(1));
@@ -116,7 +101,6 @@ Byte receive(Link& link, std::vector<Byte>& payload, bool control = false, Recei
     std::size_t limit{};
     switch (header.front()) {
     case ready: limit = control ? 0 : 6; break;
-    case frame: limit = maxFrame; break;
     case timedFrameMessageId: limit = maxFrame + sizeof(TimedFrameHeader); break;
     case gameClockReply: limit = 16; break;
     case status: limit = 1024; break;
@@ -132,12 +116,21 @@ Byte receive(Link& link, std::vector<Byte>& payload, bool control = false, Recei
     if ((header.front() == audioSamples && (!length || length % AudioOutput::frameBytes)) ||
         (header.front() == audioStatus && length != 1))
         throw std::runtime_error("오디오 메시지 길이가 올바르지 않습니다.");
-    payload.resize(length);
+    return {header.front(), length};
+}
+
+void receive_payload(Link& link, std::vector<Byte>& payload, MessageHeader header, ReceiveTimes* times = nullptr) {
+    payload.resize(header.length);
     link.read(payload);
     if (times) times->complete = time_us();
-    if (header.front() == status) throw std::runtime_error(std::string(payload.begin(), payload.end()));
-    if (header.front() == denied) throw std::runtime_error("PC에서 이 폰의 원격 제어를 허용해 주세요.");
-    return header.front();
+    if (header.type == status) throw std::runtime_error(std::string(payload.begin(), payload.end()));
+    if (header.type == denied) throw std::runtime_error("PC에서 이 폰의 원격 제어를 허용해 주세요.");
+}
+
+Byte receive(Link& link, std::vector<Byte>& payload, bool control = false, ReceiveTimes* times = nullptr) {
+    const auto header = receive_header(link, control, times);
+    receive_payload(link, payload, header, times);
+    return header.type;
 }
 
 std::size_t start_code(Bytes unit, std::size_t from) {
@@ -149,17 +142,18 @@ std::size_t start_code(Bytes unit, std::size_t from) {
 
 class Decoder {
 public:
-    Decoder(ANativeWindow* window, unsigned width, unsigned height, bool game, bool timed, bool diagnostic)
-        : window_(window), width_(width), height_(height), game_(game), timed_(timed),
-          diagnostic_(diagnostic) {}
+    Decoder(ANativeWindow* window, unsigned width, unsigned height, bool diagnostic)
+        : window_(window), width_(width), height_(height), diagnostic_(diagnostic) {}
     ~Decoder() {
         stopOutput_.store(true);
         if (output_.joinable()) output_.join();
         if (codec_) { if (started_) AMediaCodec_stop(codec_); AMediaCodec_delete(codec_); }
     }
-    unsigned submit(Bytes unit, std::uint32_t frameId = 0, std::int64_t captureTime = 0, unsigned budgetMs = 50) {
-        if (timed_) budgetMs_.store(budgetMs, std::memory_order_relaxed);
-        if (!started_ && !start(unit)) return 0;
+    [[nodiscard]] bool started() const noexcept { return started_; }
+    bool start_from(Bytes unit) { return start(unit); }
+
+    template<class Fill>
+    unsigned submit(std::size_t length, std::uint32_t frameId, std::int64_t captureTime, unsigned budgetMs, Fill fill) {
         unsigned rendered = poll();
         ssize_t index = -1;
         for (int attempt = 0; attempt < 12 && index < 0; ++attempt) {
@@ -170,34 +164,33 @@ public:
         if (index < 0) fail();
         std::size_t capacity{};
         auto* input = AMediaCodec_getInputBuffer(codec_, static_cast<std::size_t>(index), &capacity);
-        if (!input || unit.empty() || unit.size() > capacity) fail();
-        std::memcpy(input, unit.data(), unit.size());
-        const auto at = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - clock_).count();
+        if (!input || !length || length > capacity) fail();
+        const auto received = fill(std::span(input, length));
+        const auto inputTime = time_us();
+        const auto at = std::max(inputTime - clockUs_, lastPts_ + 1);
+        lastPts_ = at;
         if (frameId) {
             // One record per codec input slot, indexed by a monotonically increasing input count.
+            const auto deadline = playout_.deadline(captureTime, received, 1000ll * budgetMs);
             std::lock_guard hold(samplesMutex_);
-            samples_[nextSample_++ % samples_.size()] = {at, time_us(), frameId, captureTime};
+            samples_[nextSample_++ % samples_.size()] = {at, inputTime, frameId, deadline};
         }
-        if (AMediaCodec_queueInputBuffer(codec_, static_cast<std::size_t>(index), 0, unit.size(), at, 0) != AMEDIA_OK)
+        if (AMediaCodec_queueInputBuffer(codec_, static_cast<std::size_t>(index), 0, length, at, 0) != AMEDIA_OK)
             fail();
-        if (!timed_) rendered += drain(shown_ ? 2000 : 30000);
-        shown_ = shown_ || rendered != 0;
         return rendered;
     }
 
     unsigned poll() {
         if (!started_) return 0;
         if (outputFailed_.load()) fail();
-        const auto rendered = timed_ ? presented_.exchange(0) : drain(0);
-        shown_ = shown_ || rendered != 0;
-        return rendered;
+        return presented_.exchange(0);
     }
 
 private:
     struct Sample {
         std::int64_t pts{}, input{};
         std::uint32_t frameId{};
-        std::int64_t captureTime{};
+        std::int64_t deadline{};
     };
 
     Sample take_sample(std::int64_t pts) {
@@ -212,23 +205,19 @@ private:
         return {};
     }
 
-    unsigned release_timed_output(ssize_t index, Sample sample, std::int64_t dequeued, bool show) {
-        const auto now = time_us();
-        auto deadline = now;
-        if (timed_ && sample.frameId) {
-            const auto delay = 1000ll * budgetMs_.load(std::memory_order_relaxed);
-            deadline = playout_.deadline(sample.captureTime, now, delay);
-            // Do not submit a burst of stale frames at the same display refresh.
-            show = deadline >= now - RemotePlayout::frameIntervalUs;
-        }
+    unsigned release_timed_output(ssize_t index, Sample sample, std::int64_t dequeued) {
+        // Do not submit a burst of stale frames at the same display refresh.
+        const bool show = sample.frameId && (!shownOutput_ || sample.deadline >= dequeued - RemotePlayout::frameIntervalUs);
+        const auto presentationNs = std::max(dequeued, sample.deadline) * 1000;
         const auto result = show
-            ? AMediaCodec_releaseOutputBufferAtTime(codec_, static_cast<std::size_t>(index), std::max(now, deadline) * 1000)
+            ? AMediaCodec_releaseOutputBufferAtTime(codec_, static_cast<std::size_t>(index), presentationNs)
             : AMediaCodec_releaseOutputBuffer(codec_, static_cast<std::size_t>(index), false);
         if (result != AMEDIA_OK) fail();
+        shownOutput_ |= show;
         if (diagnostic_ && sample.frameId)
             __android_log_print(ANDROID_LOG_INFO, "FW3GameTiming", "output,%u,%lld,%lld,%lld,%d",
                 sample.frameId, static_cast<long long>(sample.input), static_cast<long long>(dequeued),
-                static_cast<long long>(deadline), show);
+                static_cast<long long>(presentationNs / 1000), show);
         return show ? 1 : 0;
     }
 
@@ -257,23 +246,18 @@ private:
         if (!codec_ || AMediaCodec_configure(codec_, format.get(), window_, nullptr, 0) != AMEDIA_OK ||
             AMediaCodec_start(codec_) != AMEDIA_OK) fail();
         started_ = true;
-        if (timed_) {
-            output_ = std::thread([this] {
-                try {
-                    while (!stopOutput_.load()) {
-                        const auto count = drain(16'000);
-                        if (count) presented_.fetch_add(count);
-                    }
-                } catch (...) { outputFailed_.store(true); }
-            });
-        }
+        output_ = std::thread([this] {
+            try {
+                while (!stopOutput_.load()) {
+                    const auto count = drain(16'000);
+                    if (count) presented_.fetch_add(count);
+                }
+            } catch (...) { outputFailed_.store(true); }
+        });
         return true;
     }
     unsigned drain(std::int64_t wait) {
         unsigned rendered = 0;
-        ssize_t newest = -1;
-        Sample latest{};
-        std::int64_t latestAt{};
         for (;;) {
             AMediaCodecBufferInfo info{};
             const auto index = AMediaCodec_dequeueOutputBuffer(codec_, &info, wait);
@@ -282,41 +266,26 @@ private:
             if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
                 continue;
             if (index < 0) fail();
-            if (game_ || timed_) {
-                const auto at = time_us();
-                const auto sample = take_sample(info.presentationTimeUs);
-                if (timed_) {
-                    rendered += release_timed_output(index, sample, at, true);
-                    continue;
-                }
-                if (newest >= 0) release_timed_output(newest, latest, latestAt, false);
-                newest = index;
-                latest = sample;
-                latestAt = at;
-            } else {
-                if (AMediaCodec_releaseOutputBuffer(codec_, static_cast<std::size_t>(index), true) != AMEDIA_OK) fail();
-                ++rendered;
-            }
+            const auto at = time_us();
+            rendered += release_timed_output(index, take_sample(info.presentationTimeUs), at);
         }
-        if (newest >= 0) rendered += release_timed_output(newest, latest, latestAt, true);
         return rendered;
     }
     ANativeWindow* window_;
     unsigned width_, height_;
     AMediaCodec* codec_{};
     bool started_{};
-    bool shown_{};
-    bool game_{};
-    bool timed_{};
     bool diagnostic_{};
+    bool shownOutput_{};
     std::mutex samplesMutex_;
     std::array<Sample, 64> samples_{};
     std::size_t nextSample_{};
     RemotePlayout playout_;
     std::atomic<bool> stopOutput_{}, outputFailed_{};
-    std::atomic<unsigned> presented_{}, budgetMs_{50};
+    std::atomic<unsigned> presented_{};
     std::thread output_;
-    Clock::time_point clock_{Clock::now()};
+    const std::int64_t clockUs_{time_us()};
+    std::int64_t lastPts_{};
 };
 
 void append(std::vector<Byte>& packet, Byte type, Bytes payload = {}) {
@@ -361,7 +330,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_fw3_transfer_viewer_ViewerActiv
         JNIEnv* env, jobject, jobject transport, jstring hostKey) {
     try {
         Link link(env, transport);
-        authenticate(link, pinned_key(env, hostKey), gameProtocol, requested);
+        authenticate(link, pinned_key(env, hostKey), highGameProtocol, requested);
         std::vector<Byte> payload;
         if (receive(link, payload) != gameCatalog)
             throw std::runtime_error("게임 호스트에서 이 폰의 접속을 허용하세요.");
@@ -390,33 +359,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         const bool game = gameId != nullptr;
         const bool fitGame = game && (outputWidth != requestedWidth || outputHeight != requestedHeight);
         const auto gameRequest = Bytes(mobileRequest).first(requested.size());
-        bool legacyGame = false;
-        bool timed = false;
-        bool highGameRate = false;
         const auto pinned = pinned_key(env, hostKey);
         char timingProperty[PROP_VALUE_MAX]{};
         const bool diagnostic = __system_property_get("debug.fw3.game_timing", timingProperty) == 1 &&
             timingProperty[0] == '1';
-        if (game) {
-            const auto version = authenticate_game(link, pinned, gameRequest, fitGame);
-            highGameRate = version == GameVersion::displayOptions;
-            timed = version >= GameVersion::timing;
-            legacyGame = version == GameVersion::legacy;
-        } else {
-            const auto request = mobile ? Bytes(mobileRequest) : Bytes(requested);
-            try {
-                authenticate(link, pinned, mobile ? mobileTimingProtocol : timedProtocol, request);
-                timed = true;
-            } catch (const IoFailure&) {
-                link.reopen_viewer();
-                authenticate(link, pinned, mobile ? mobileProtocol : protocol, request);
-            }
-        }
+        if (game) authenticate(link, pinned, highGameProtocol, gameRequest);
+        else authenticate(link, pinned, mobile ? mobileTimingProtocol : timedProtocol,
+                          mobile ? Bytes(mobileRequest) : Bytes(requested));
         std::vector<Byte> payload;
         if (game) {
             if (receive(link, payload) != gameCatalog)
                 throw std::runtime_error("게임 호스트에서 이 폰의 접속을 허용하세요.");
-            if (timed && diagnostic) measure_clock(link, payload);
+            if (diagnostic) measure_clock(link, payload);
             const auto selected = pinned_key(env, gameId);
             if (selected.empty() || selected.size() > 32 || selected.front() == '-' ||
                 selected.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != selected.npos)
@@ -438,18 +392,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         std::vector<Byte> rate;
         constexpr std::array presets{32, 48, 64, 72, 80};
         const auto validRate = [&](int value) {
-            return std::ranges::find(presets, value) != presets.end() || (highGameRate && value == 160);
+            return std::ranges::find(presets, value) != presets.end() || (game && value == 160);
         };
-        if (game && ratePreset == 160 && !highGameRate) ratePreset = 80;
         if (!validRate(ratePreset))
             throw std::runtime_error("지원하지 않는 영상 비트레이트입니다.");
         const std::array<Byte, 1> limit{static_cast<Byte>(ratePreset)};
         append(rate, videoRate, limit);
-        if (!legacyGame) {
-            link.send(rate);
-            if (receive(link, payload) != videoRate || !std::ranges::equal(payload, limit))
-                throw std::runtime_error("PC에 영상 비트레이트를 적용하지 못했습니다.");
-        }
+        link.send(rate);
+        if (receive(link, payload) != videoRate || !std::ranges::equal(payload, limit))
+            throw std::runtime_error("PC에 영상 비트레이트를 적용하지 못했습니다.");
         link.stream_started();
         std::unique_ptr<ANativeWindow, decltype(&ANativeWindow_release)> window(
             ANativeWindow_fromSurface(env, surface), ANativeWindow_release);
@@ -461,19 +412,37 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         const auto audioChanged = env->GetMethodID(type, "remoteAudioChanged", "(Z)V");
         const auto controllerChanged = env->GetMethodID(type, "gamepadChanged", "(Z)V");
         const auto rateChanged = env->GetMethodID(type, "gameVideoRateChanged", "(I)V");
+        const auto qualityChanged = env->GetMethodID(type, "directLinkQuality", "(IZ)V");
+        const auto transportType = env->GetObjectClass(transport);
+        const auto direct = env->GetMethodID(transportType, "isWifiDirect", "()Z");
+        const auto roundTrip = env->GetMethodID(transportType, "directRoundTripMillis", "()I");
+        checked(env);
+        const bool wifiDirect = env->CallBooleanMethod(transport, direct);
         checked(env);
         env->CallVoidMethod(activity, opened, static_cast<jint>(width), static_cast<jint>(height),
-                            static_cast<jint>(appliedScale), static_cast<jboolean>(timed));
-        if (highGameRate) env->CallVoidMethod(activity, rateChanged, ratePreset);
+                            static_cast<jint>(appliedScale), static_cast<jboolean>(true));
+        if (game) env->CallVoidMethod(activity, rateChanged, ratePreset);
         checked(env);
-        Decoder decoder(window.get(), width, height, game, timed, diagnostic);
+        Decoder decoder(window.get(), width, height, diagnostic);
         AudioOutput audio;
         unsigned rendered = 0;
         unsigned frameNumber = 0, loggedKeyframes = 0;
+        LinkQuality quality;
+        auto nextQuality = Clock::now();
         for (;;) {
             ReceiveTimes times;
-            const auto message = receive(link, payload, false, timed ? &times : nullptr);
-            if (message == videoRate && highGameRate) {
+            const auto header = receive_header(link, false, &times);
+            const auto message = header.type;
+            const bool video = message == timedFrameMessageId;
+            if (!video) receive_payload(link, payload, header, &times);
+            if (wifiDirect && rendered && Clock::now() >= nextQuality) {
+                nextQuality = Clock::now() + std::chrono::seconds(2);
+                const auto rtt = env->CallIntMethod(transport, roundTrip);
+                checked(env);
+                env->CallVoidMethod(activity, qualityChanged, rtt, static_cast<jboolean>(quality.sample(rtt)));
+                checked(env);
+            }
+            if (message == videoRate && game) {
                 if (payload.size() != 1 || !validRate(payload[0]))
                     throw std::runtime_error("PC에서 올바르지 않은 게임 비트레이트를 보냈습니다.");
                 ratePreset = payload[0];
@@ -501,48 +470,63 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
                 continue;
             }
             audio.drain();
-            const bool video = message == frame || message == timedFrameMessageId;
             if (!video && message != keepAlive) continue;
-            Bytes image(payload);
-            TimedFrameHeader timing{};
-            std::int64_t captureTime{};
-            auto budgetMs = 50;
-            if (message == timedFrameMessageId) {
-                timing = read_timed_frame_header(payload.data());
+            unsigned count{};
+            if (video) {
+                std::array<Byte, sizeof(TimedFrameHeader)> prefix{};
+                link.read(prefix);
+                const auto timing = read_timed_frame_header(prefix.data());
                 const auto& metrics = timing.measurements;
                 if (!metrics[capturedCount] || !timing.valid())
                     throw std::runtime_error("게임 프레임 시각이 올바르지 않습니다.");
-                captureTime = timing.capture_time();
-                budgetMs = env->CallIntMethod(activity, bufferSetting);
+                const auto budgetMs = env->CallIntMethod(activity, bufferSetting);
                 checked(env);
-                image = image.subspan(sizeof(timing));
-                if (diagnostic) __android_log_print(ANDROID_LOG_INFO, "FW3GameTiming", "frame,%u,%u,%u,%u,%u,%u,%lld,%lld,%lld,%zu",
-                    metrics[capturedCount], metrics[skippedCount], metrics[captureElapsedUs], metrics[encodeUs],
-                    metrics[queueUs], metrics[previousSendUs],
-                    static_cast<long long>(timing.sendStartUs), static_cast<long long>(times.header),
-                    static_cast<long long>(times.complete), image.size());
-            }
-            if (video) ++frameNumber;
-            if (video && loggedKeyframes < 4) {
-                for (auto pos = start_code(image, 0); pos < image.size();) {
-                    const auto nal = pos + (image[pos + 2] == 1 ? 3 : 4);
-                    if (nal >= image.size()) break;
-                    const auto kind = image[nal] & 31;
-                    if (kind == 5) {
-                        ++loggedKeyframes;
-                        __android_log_print(ANDROID_LOG_INFO, "FW3Viewer", "H.264 keyframe %u: %zu bytes",
-                                            frameNumber, image.size());
+                const auto length = header.length - prefix.size();
+                const auto read_video = [&](std::span<Byte> image) {
+                    link.read(image);
+                    const auto completed = time_us();
+                    if (!diagnostic) return completed;
+                    ++frameNumber;
+                    __android_log_print(ANDROID_LOG_INFO, "FW3GameTiming", "frame,%u,%u,%u,%u,%u,%u,%lld,%lld,%lld,%zu",
+                        metrics[capturedCount], metrics[skippedCount], metrics[captureElapsedUs], metrics[encodeUs],
+                        metrics[queueUs], metrics[previousSendUs],
+                        static_cast<long long>(timing.sendStartUs), static_cast<long long>(times.header),
+                        static_cast<long long>(completed), image.size());
+                    if (loggedKeyframes >= 4) return completed;
+                    for (auto pos = start_code(image, 0); pos < image.size();) {
+                        const auto nal = pos + (image[pos + 2] == 1 ? 3 : 4);
+                        if (nal >= image.size()) break;
+                        const auto kind = image[nal] & 31;
+                        if (kind == 5) {
+                            ++loggedKeyframes;
+                            __android_log_print(ANDROID_LOG_INFO, "FW3Viewer", "H.264 keyframe %u: %zu bytes",
+                                                frameNumber, image.size());
+                        }
+                        if (kind >= 1 && kind <= 5) break;
+                        pos = start_code(image, nal + 1);
                     }
-                    if (kind >= 1 && kind <= 5) break;
-                    pos = start_code(image, nal + 1);
+                    return completed;
+                };
+                if (decoder.started()) {
+                    count = decoder.submit(length, metrics[capturedCount], timing.capture_time(),
+                                           std::clamp(budgetMs, 0, 100), read_video);
+                } else {
+                    payload.resize(length);
+                    const auto received = read_video(payload);
+                    if (decoder.start_from(payload)) {
+                        count = decoder.submit(length, metrics[capturedCount], timing.capture_time(),
+                                               std::clamp(budgetMs, 0, 100), [&](auto input) {
+                            std::ranges::copy(payload, input.begin());
+                            return received;
+                        });
+                        std::vector<Byte>().swap(payload);
+                    }
                 }
-            }
-            const auto count = video ? decoder.submit(image, timing.measurements[capturedCount], captureTime,
-                                                       std::clamp(budgetMs, 0, 100)) : decoder.poll();
+            } else count = decoder.poll();
             if (!rendered && count) {
                 env->CallVoidMethod(activity, first);
                 checked(env);
-                const auto kbps = highGameRate ? 250ull * ratePreset :
+                const auto kbps = game ? 250ull * ratePreset :
                     (1000ull * ratePreset * width * height) / (3840ull * 2160ull);
                 __android_log_print(ANDROID_LOG_INFO, "FW3Viewer", "H.264 first frame %ux%u, %llu kbps",
                                     width, height, kbps);
@@ -555,6 +539,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         __android_log_print(ANDROID_LOG_INFO, "FW3Viewer", "Session ended: %s", error.what());
         return env->NewStringUTF(error.what());
     }
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_fw3_transfer_viewer_Transport_socketRoundTripMillis(
+    JNIEnv*, jclass, jint fd) {
+    tcp_info stats{};
+    socklen_t size = sizeof(stats);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &stats, &size) != 0 || !stats.tcpi_rtt) return -1;
+    return static_cast<jint>(stats.tcpi_rtt / 1000);
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity_runController(

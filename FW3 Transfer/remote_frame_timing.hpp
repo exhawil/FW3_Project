@@ -17,7 +17,7 @@ struct TimedFrameHeader {
 
     [[nodiscard]] bool valid() const noexcept { return sendStartUs >= 0 && sendStartUs <= INT64_MAX / 2; }
     [[nodiscard]] std::int64_t capture_time() const noexcept {
-        return sendStartUs - measurements[encodeUs] - measurements[queueUs];
+        return measurements[captureElapsedUs];
     }
 };
 

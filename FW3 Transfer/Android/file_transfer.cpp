@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <limits>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,6 +13,7 @@ using namespace fw3::android;
 constexpr std::string_view plan = "FW3PLAN1", file = "FW3FILE3", tree = "FW3TREE3", control = "FW3CTRL1";
 constexpr size_t maxManifest = 64 * 1024 * 1024;
 constexpr size_t maxName = 1020;
+constexpr size_t minPlanItem = 32 + 1 + 8 + 8 + 1;
 
 [[noreturn]] void invalid() { throw std::runtime_error("FW3 파일 전송 응답이 올바르지 않습니다."); }
 
@@ -67,7 +69,11 @@ Authentication request(Link& link, std::string_view pin, Bytes payload) {
     if (hex(link.hash(auth.host)) != pin || !link.verify(auth.host, auth.transcript("FW3 server"), proof))
         throw std::runtime_error("PC 인증 키가 일치하지 않습니다.");
     link.send(number(payload.size()));
-    link.send(payload);
+    for (auto remaining = payload; !remaining.empty();) {
+        const auto block = remaining.first(std::min<size_t>(remaining.size(), 32 * 1024));
+        link.send(block);
+        remaining = remaining.subspan(block.size());
+    }
     link.send(link.sign(auth.transcript("FW3 request", payload)));
     return auth;
 }
@@ -84,20 +90,29 @@ std::pair<Authentication, std::vector<Byte>> accept_request(Link& link, std::str
     link.send(join({auth.host, auth.hostNonce, link.sign(auth.transcript("FW3 server"))}));
     const auto length = integer(link);
     if (length > limit) invalid();
-    auto payload = read(link, static_cast<size_t>(length));
+    std::vector<Byte> payload;
+    std::array<Byte, 32 * 1024> chunk;
+    for (auto remaining = static_cast<size_t>(length); remaining;) {
+        const auto block = std::span(chunk).first(std::min(remaining, chunk.size()));
+        link.read(block);
+        payload.insert(payload.end(), block.begin(), block.end());
+        remaining -= block.size();
+    }
     const auto proof = read(link, 64);
     if (!link.verify(auth.client, auth.transcript("FW3 request", payload), proof)) invalid();
     return {std::move(auth), std::move(payload)};
 }
 
-Byte response(Link& link, const Authentication& auth) {
+std::vector<Byte> read_decisions(Link& link, const Authentication& auth, size_t count) {
     link.file_timeout(95000);
-    const auto decision = read(link, 1);
+    const auto decision = read(link, count);
     const auto proof = read(link, 64);
     if (!link.verify(auth.host, auth.transcript("FW3 response", decision), proof)) invalid();
     link.file_timeout(20000);
-    return decision.front();
+    return decision;
 }
+
+Byte response(Link& link, const Authentication& auth) { return read_decisions(link, auth, 1).front(); }
 
 void respond(Link& link, const Authentication& auth, Bytes decision, bool close) {
     link.send(decision);
@@ -106,6 +121,28 @@ void respond(Link& link, const Authentication& auth, Bytes decision, bool close)
         if (get(link) != 'A') invalid();
         link.finish_file_write();
     }
+}
+
+void finish_saved_item(Link& link, bool sender) {
+    try {
+        if (sender) send(link, 'A');
+        else {
+            link.file_timeout(8000);
+            if (get(link) != 'A') return;
+        }
+        link.finish_file_write();
+    } catch (const IoFailure&) {
+        link.clear_io_exception();
+    }
+}
+
+std::vector<Byte> byte_array(JNIEnv* env, jbyteArray data) {
+    checked(env);
+    if (!data) invalid();
+    std::vector<Byte> result(env->GetArrayLength(data));
+    env->GetByteArrayRegion(data, 0, static_cast<jsize>(result.size()), reinterpret_cast<jbyte*>(result.data()));
+    checked(env);
+    return result;
 }
 
 class Transfer {
@@ -119,8 +156,10 @@ public:
         ~Connection() {
             const auto pending = job_.env_->ExceptionOccurred();
             if (pending) job_.env_->ExceptionClear();
-            job_.env_->CallVoidMethod(job_.job_, job_.env_->GetMethodID(job_.type_, "closeSocket",
-                "(Lcom/fw3/transfer/viewer/Transport;)V"), socket_);
+            const auto close = job_.env_->GetMethodID(job_.type_, "closeSocket",
+                "(Lcom/fw3/transfer/viewer/Transport;)V");
+            if (close) job_.env_->CallVoidMethod(job_.job_, close, socket_);
+            if (job_.env_->ExceptionCheck()) job_.env_->ExceptionClear();
             if (pending) {
                 job_.env_->Throw(pending);
                 job_.env_->DeleteLocalRef(pending);
@@ -128,6 +167,7 @@ public:
             job_.env_->DeleteLocalRef(socket_);
         }
         Link& link() { return link_; }
+        jobject transport() const { return socket_; }
         void show_path() {
             job_.env_->CallVoidMethod(job_.job_, job_.method("activeTransport", "(Lcom/fw3/transfer/viewer/Transport;)V"),
                 socket_);
@@ -151,12 +191,24 @@ public:
         if (!socket) invalid();
         return Connection(*this, socket);
     }
-    bool approve(const std::string& fingerprint, Bytes name, uint64_t length, int count) {
+    bool approve(jobject transport, const std::string& fingerprint, Bytes name, uint64_t length, int count) {
         const auto data = array(env_, name);
         const auto key = env_->NewStringUTF(fingerprint.c_str());
         checked(env_);
-        const auto result = env_->CallBooleanMethod(job_, method("approve", "(Ljava/lang/String;[BJI)Z"),
-            key, data.value, static_cast<jlong>(length), static_cast<jint>(count));
+        const auto result = env_->CallBooleanMethod(job_, method("approve",
+            "(Lcom/fw3/transfer/viewer/Transport;Ljava/lang/String;[BJI)Z"),
+            transport, key, data.value, static_cast<jlong>(length), static_cast<jint>(count));
+        env_->DeleteLocalRef(key);
+        checked(env_);
+        return result;
+    }
+    bool received_commit(std::string_view peer, Bytes token, uint64_t index, bool folder, bool remember) {
+        const auto wireToken = array(env_, token);
+        const auto key = env_->NewStringUTF(std::string(peer).c_str());
+        checked(env_);
+        const auto lookup = method("receivedCommit", "(Ljava/lang/String;[BJZZ)Z");
+        const auto result = env_->CallBooleanMethod(job_, lookup, key, wireToken.value, static_cast<jlong>(index),
+            static_cast<jboolean>(folder), static_cast<jboolean>(remember));
         env_->DeleteLocalRef(key);
         checked(env_);
         return result;
@@ -211,13 +263,45 @@ public:
     }
     void close_folder_file() { call("closeFolderFile"); }
     void publish_folder() { call("publishFolder"); }
-    void publish() { call("publishDownload"); }
+    void publish(uint64_t size) {
+        env_->CallVoidMethod(job_, method("publishDownload", "(J)V"), static_cast<jlong>(size));
+        checked(env_);
+    }
     void checkpoint() { call("checkpoint"); }
-    bool retry(unsigned attempt) {
+    void clear_io_exception() { if (env_->ExceptionCheck()) env_->ExceptionClear(); }
+    std::vector<Byte> prepare_send_source(int index) {
+        const LocalArray label{env_, static_cast<jbyteArray>(env_->CallObjectMethod(job_,
+            method("prepareSendSource", "(I)[B"), static_cast<jint>(index)))};
+        return byte_array(env_, label.value);
+    }
+    int send_descriptor() {
+        const auto fd = env_->CallIntMethod(job_, method("sendDescriptor", "()I"));
+        checked(env_);
+        return fd;
+    }
+    uint64_t send_length() {
+        const auto size = env_->CallLongMethod(job_, method("sendLength", "()J"));
+        checked(env_);
+        if (size < 0) invalid();
+        return static_cast<uint64_t>(size);
+    }
+    int open_send_source(int index) {
+        const auto fd = env_->CallIntMethod(job_, method("openSendSource", "(I)I"), static_cast<jint>(index));
+        checked(env_);
+        if (fd < 0) invalid();
+        return fd;
+    }
+    void close_send_source() { call("closeSendSource"); }
+    void sent_source(int index) {
+        env_->CallVoidMethod(job_, method("sentSource", "(I)V"), static_cast<jint>(index));
+        checked(env_);
+    }
+    void waiting_for_approval() { call("waitingForApproval"); }
+    bool retry(unsigned attempt, bool awaitingCompletion = false) {
         const auto previous = env_->ExceptionOccurred();
         if (previous) env_->ExceptionClear();
-        const bool retrying = env_->CallBooleanMethod(job_, method("waitForFileRetry", "(ILjava/lang/Throwable;)Z"),
-            static_cast<jint>(attempt), previous);
+        const bool retrying = env_->CallBooleanMethod(job_, method("waitForFileRetry", "(ILjava/lang/Throwable;Z)Z"),
+            static_cast<jint>(attempt), previous, static_cast<jboolean>(awaitingCompletion));
         if (previous) {
             if (!retrying && !env_->ExceptionCheck()) env_->Throw(previous);
             env_->DeleteLocalRef(previous);
@@ -310,21 +394,41 @@ void send_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resumab
     copy_payload(job, link, fd, size, matched ? offset : 0, false);
 }
 
-void send_approved(Transfer& job, std::string_view pin, Bytes token, Bytes id, Bytes name, int fd, uint64_t size,
-                   Bytes manifest, bool retrying) {
+struct SendItem {
+    std::vector<Byte> name;
+    uint64_t size{};
+    Bytes manifest{};
+    std::optional<struct stat> identity{};
+    std::vector<Byte> id{};
+};
+
+void send_approved(Transfer& job, std::string_view pin, Bytes token, const SendItem& item, size_t index,
+                   bool& awaitingCompletion) {
+    const auto& [name, size, manifest, identity, id] = item;
     const bool folder = !manifest.empty();
-    if (retrying && !folder && ::lseek(fd, 0, SEEK_SET) < 0)
-        throw std::runtime_error("원본 파일을 처음부터 다시 읽을 수 없습니다.");
     auto socket = job.socket(false);
     auto& link = socket.link();
     link.send(bytes(folder ? tree : file));
-    const auto auth = request(link, pin, join({token, number(0)}));
+    const auto auth = request(link, pin, join({token, number(index)}));
     const auto decision = response(link, auth);
+    if (decision == 'D') {
+        finish_saved_item(link, true);
+        return;
+    }
     if (decision != 'Y') {
         send(link, 'A');
         link.finish_file_write();
-        if (decision == 'D') return;
         invalid();
+    }
+    awaitingCompletion = false;
+    const int fd = folder ? -1 : job.open_send_source(static_cast<int>(index));
+    if (!folder) {
+        struct stat current{};
+        if (job.send_length() != size ||
+            (identity && (::fstat(fd, &current) != 0 || current.st_dev != identity->st_dev ||
+                current.st_ino != identity->st_ino || current.st_size != identity->st_size ||
+                current.st_mtim.tv_sec != identity->st_mtim.tv_sec || current.st_mtim.tv_nsec != identity->st_mtim.tv_nsec)))
+            throw std::runtime_error("승인 요청 후 원본 파일이 변경되었습니다.");
     }
     const auto key = link.random();
     link.send(key);
@@ -353,59 +457,85 @@ void send_approved(Transfer& job, std::string_view pin, Bytes token, Bytes id, B
     } else {
         send_payload(job, link, fd, size, !auth.binding.empty());
     }
+    awaitingCompletion = true;
     if (folder) {
         const auto commitTime = 600000 + (size / (4 * 1024 * 1024)) * 1000;
         link.file_timeout(static_cast<int>(std::min<uint64_t>(commitTime, std::numeric_limits<int>::max())));
     }
     if (get(link) != 'D') invalid();
-    send(link, 'A');
-    link.finish_file_write();
+    finish_saved_item(link, true);
 }
 
-void send_item(Transfer& job, std::string_view pin, Bytes name, int fd, uint64_t size, Bytes manifest = {}) {
-    if (name.empty() || name.size() > maxName || manifest.size() > maxManifest) invalid();
-    const bool folder = !manifest.empty();
-    std::vector<Byte> token, id;
-    struct stat source{};
-    bool regular = false;
+void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<SendItem> items) {
+    if (items.empty()) invalid();
+    std::vector<Byte> token, decisions;
     {
+        job.waiting_for_approval();
         auto socket = job.socket(false);
         auto& link = socket.link();
         token = link.random();
-        if (folder) {
-            id = link.hash(join({number(name.size()), name, manifest}));
-        } else if (!link.value("binding", "()[B").empty() && ::fstat(fd, &source) == 0 && S_ISREG(source.st_mode)) {
-            regular = true;
-            id = link.hash(join({bytes("FW3 Android file"), number(source.st_dev), number(source.st_ino),
-                number(size), number(source.st_mtim.tv_sec), number(source.st_mtim.tv_nsec), name}));
-        } else {
-            const auto nonce = link.random();
-            id = link.hash(join({token, nonce, name}));
+        auto payload = join({token, number(sender.size()), sender, number(items.size())});
+        for (size_t index = 0; index < items.size(); ++index) {
+            job.checkpoint();
+            auto& [name, size, manifest, identity, id] = items[index];
+            const bool folder = !manifest.empty();
+            if (name.empty() || name.size() > maxName || manifest.size() > maxManifest ||
+                minPlanItem - 1 + name.size() > maxManifest - payload.size()) invalid();
+            if (folder) {
+                id = link.hash(join({number(name.size()), name, manifest}));
+            } else if (identity) {
+                const auto& source = *identity;
+                id = link.hash(join({bytes("FW3 Android file"), number(source.st_dev), number(source.st_ino),
+                    number(size), number(source.st_mtim.tv_sec), number(source.st_mtim.tv_nsec), name}));
+            } else {
+                id = link.hash(join({token, number(index), name}));
+            }
+            const auto entry = join({id, bytes(folder ? "T" : "F"), number(size), number(name.size()), name});
+            payload.insert(payload.end(), entry.begin(), entry.end());
         }
-        const auto sender = job.sender_name();
-        const auto payload = join({token, number(sender.size()), sender, number(1), id, bytes(folder ? "T" : "F"),
-                                   number(size), number(name.size()), name});
         link.send(bytes(plan));
         const auto auth = request(link, pin, payload);
-        const auto decision = response(link, auth);
+        decisions = read_decisions(link, auth, items.size());
         send(link, 'A');
         link.finish_file_write();
-        if (decision != 'Y') throw std::runtime_error("상대 기기에서 전송 요청을 승인하지 않았습니다.");
     }
-    for (unsigned attempt = 0; ; ++attempt) {
-        if (attempt && regular) {
-            struct stat current{};
-            if (::fstat(fd, &current) != 0 || current.st_size != source.st_size ||
-                current.st_mtim.tv_sec != source.st_mtim.tv_sec || current.st_mtim.tv_nsec != source.st_mtim.tv_nsec)
-                throw std::runtime_error("전송 중 원본 파일이 변경되었습니다.");
+    if (std::ranges::find(decisions, 'Z') != decisions.end())
+        throw std::runtime_error("상대 기기의 저장 공간이 부족합니다.");
+    if (!std::ranges::all_of(decisions, [](Byte value) { return value == 'Y' || value == 'N'; })) invalid();
+    if (std::ranges::find(decisions, 'Y') == decisions.end())
+        throw std::runtime_error("상대 기기에서 전송 요청을 승인하지 않았습니다.");
+    for (size_t index = 0; index < items.size(); ++index) {
+        if (decisions[index] != 'Y') continue;
+        bool awaitingCompletion = false;
+        for (unsigned attempt = 0; ; ++attempt) {
+            try {
+                send_approved(job, pin, token, items[index], index, awaitingCompletion);
+                break;
+            } catch (const IoFailure&) {
+                if (!job.retry(attempt, awaitingCompletion)) throw;
+            }
         }
-        try {
-            send_approved(job, pin, token, id, name, fd, size, manifest, attempt != 0);
-            return;
-        } catch (const IoFailure&) {
-            if (!job.retry(attempt)) throw;
-        }
+        if (items[index].manifest.empty()) job.sent_source(static_cast<int>(index));
     }
+}
+
+void send_files(Transfer& job, std::string_view pin, int count) {
+    if (count <= 0 || static_cast<size_t>(count) > maxManifest / minPlanItem) invalid();
+    std::vector<SendItem> items;
+    const auto sender = job.sender_name();
+    size_t payloadSize = 16 + 8 + sender.size() + 8;
+    for (int index = 0; index < count; ++index) {
+        auto name = job.prepare_send_source(index);
+        if (name.empty() || name.size() > maxName || minPlanItem - 1 + name.size() > maxManifest - payloadSize)
+            invalid();
+        payloadSize += minPlanItem - 1 + name.size();
+        SendItem item{std::move(name), job.send_length()};
+        struct stat info{};
+        if (::fstat(job.send_descriptor(), &info) == 0 && S_ISREG(info.st_mode)) item.identity = info;
+        job.close_send_source();
+        items.push_back(std::move(item));
+    }
+    send_batch(job, pin, sender, items);
 }
 
 void receive_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resumable) {
@@ -437,7 +567,7 @@ void receive_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resu
 }
 
 struct IncomingFile {
-    std::vector<Byte> id, name;
+    Bytes id, name;
     uint64_t size{};
     size_t index{};
     bool folder{};
@@ -455,16 +585,17 @@ void receive_item(Transfer& job, std::string_view pin, Bytes token, const std::v
     const Bytes selection(payload);
     if (selection.size() != 24) invalid();
     const auto index = integer(selection.last(8));
-    const auto item = std::ranges::find(files, index, &IncomingFile::index);
+    const auto item = std::ranges::lower_bound(files, index, {}, &IncomingFile::index);
     const auto position = static_cast<size_t>(item - files.begin());
-    if (item == files.end() || position > next || item->folder != folder ||
+    if (item == files.end() || item->index != index || position > next || item->folder != folder ||
         !std::ranges::equal(selection.first(16), token)) {
         respond(link, auth, bytes("N"), true);
         invalid();
     }
     if (position < next) {
         // The sender may have lost the final reply after the item was published.
-        respond(link, auth, bytes("D"), true);
+        respond(link, auth, bytes("D"), false);
+        finish_saved_item(link, false);
         return;
     }
     respond(link, auth, bytes("Y"), false);
@@ -482,8 +613,8 @@ void receive_item(Transfer& job, std::string_view pin, Bytes token, const std::v
     if (read(commands.link(), 16) != key) invalid();
     send(commands.link(), 'C');
     commands.attach_control(true);
-    if (read(link, 32) != id || integer(link) != size || integer(link) != name.size() ||
-        read(link, name.size()) != name) invalid();
+    if (!std::ranges::equal(read(link, 32), id) || integer(link) != size || integer(link) != name.size() ||
+        !std::ranges::equal(read(link, name.size()), name)) invalid();
     socket.show_path();
     job.begin_item(name, size);
     if (folder) {
@@ -507,35 +638,51 @@ void receive_item(Transfer& job, std::string_view pin, Bytes token, const std::v
         }
         send(link, 'Y');
         receive_payload(job, link, fd, size, !auth.binding.empty());
-        job.publish();
+        job.publish(size);
     }
     ++next;
+    job.received_commit(pin, token, item->index, folder, true);
     send(link, 'D');
-    if (get(link) != 'A') invalid();
-    link.finish_file_write();
+    finish_saved_item(link, false);
 }
 
 void receive_files(Transfer& job, std::string_view expected) {
     std::vector<Byte> token;
+    std::vector<Byte> planPayload;
     std::vector<IncomingFile> files;
     std::string pin;
     {
         auto socket = job.socket(true);
         auto& link = socket.link();
-        header(link, plan);
-        const auto [auth, payload] = accept_request(link, expected, 512 * 1024);
+        static_assert(plan.size() == tree.size() && tree.size() == file.size());
+        const auto requestType = read(link, plan.size());
+        if (!std::ranges::equal(requestType, bytes(plan))) {
+            const bool folder = std::ranges::equal(requestType, bytes(tree));
+            if (!folder && !std::ranges::equal(requestType, bytes(file))) invalid();
+            const auto [auth, payload] = accept_request(link, expected, 24);
+            if (payload.size() != 24) invalid();
+            const auto peer = hex(link.hash(auth.client));
+            const Bytes selection(payload);
+            const bool saved = job.received_commit(peer, selection.first(16), integer(selection.last(8)), folder, false);
+            respond(link, auth, bytes(saved ? "D" : "N"), !saved);
+            if (saved) finish_saved_item(link, false);
+            return;
+        }
+        auto [auth, payload] = accept_request(link, expected, maxManifest);
+        planPayload = std::move(payload);
         pin = hex(link.hash(auth.client));
-        Bytes fields(payload);
+        Bytes fields(planPayload);
         const auto session = take(fields, 16);
         token.assign(session.begin(), session.end());
         const auto senderLength = integer(take(fields, 8));
         if (!senderLength || senderLength > 1020) invalid();
         take(fields, static_cast<size_t>(senderLength));
         const auto count = integer(take(fields, 8));
-        if (!count || count > 256) invalid();
+        if (!count || count > fields.size() / minPlanItem) invalid();
         std::vector<Byte> decision(static_cast<size_t>(count), 'N');
         constexpr uint64_t maximumTotal = std::numeric_limits<int64_t>::max();
         uint64_t total = 0;
+        const bool receiveFolders = job.can_receive_folder();
         for (size_t index = 0; index < count; ++index) {
             const auto digest = take(fields, 32);
             const auto type = take(fields, 1).front();
@@ -544,12 +691,12 @@ void receive_files(Transfer& job, std::string_view expected) {
             if (!length || length > maxName || size > maximumTotal) invalid();
             const auto name = take(fields, static_cast<size_t>(length));
             if (type != 'F' && type != 'T') invalid();
-            if (type == 'T' && !job.can_receive_folder()) continue;
-            files.push_back({{digest.begin(), digest.end()}, {name.begin(), name.end()}, size, index, type == 'T'});
+            if (type == 'T' && !receiveFolders) continue;
+            files.push_back({digest, name, size, index, type == 'T'});
             total += std::min(size, maximumTotal - total);
         }
         if (!fields.empty()) invalid();
-        if (!files.empty() && job.approve(pin, files.front().name, total, static_cast<int>(files.size()))) {
+        if (!files.empty() && job.approve(socket.transport(), pin, files.front().name, total, static_cast<int>(files.size()))) {
             for (const auto& item : files) decision[item.index] = 'Y';
         } else {
             files.clear();
@@ -565,6 +712,10 @@ void receive_files(Transfer& job, std::string_view expected) {
             if (next == files.size()) return;
             retries = 0;
         } catch (const IoFailure&) {
+            if (next == files.size()) {
+                job.clear_io_exception();
+                return;
+            }
             if (!job.retry(retries++)) throw;
         }
     }
@@ -585,22 +736,30 @@ jstring file_failure(JNIEnv* env, const std::exception& problem) {
 }
 } // namespace
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_runTransfer(
-        JNIEnv* env, jobject job, jstring pin, jbyteArray filename, jint fd, jlong size) {
+extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_runReceive(
+        JNIEnv* env, jobject job, jstring pin) {
     try {
         const char* value = env->GetStringUTFChars(pin, nullptr);
         checked(env);
         const std::string expected(value);
         env->ReleaseStringUTFChars(pin, value);
         Transfer transfer(env, job);
-        if (!filename) {
-            receive_files(transfer, expected);
-        } else {
-            std::vector<Byte> name(env->GetArrayLength(filename));
-            env->GetByteArrayRegion(filename, 0, static_cast<jsize>(name.size()), reinterpret_cast<jbyte*>(name.data()));
-            checked(env);
-            send_item(transfer, expected, name, fd, static_cast<uint64_t>(size));
-        }
+        receive_files(transfer, expected);
+        return nullptr;
+    } catch (const std::exception& problem) {
+        return file_failure(env, problem);
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_runFiles(
+        JNIEnv* env, jobject job, jstring pin, jint count) {
+    try {
+        const char* value = env->GetStringUTFChars(pin, nullptr);
+        checked(env);
+        const std::string expected(value);
+        env->ReleaseStringUTFChars(pin, value);
+        Transfer transfer(env, job);
+        send_files(transfer, expected, count);
         return nullptr;
     } catch (const std::exception& problem) {
         return file_failure(env, problem);
@@ -614,15 +773,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_r
         checked(env);
         const std::string expected(value);
         env->ReleaseStringUTFChars(pin, value);
-        const auto bytes_from = [&](jbyteArray data) {
-            std::vector<Byte> result(env->GetArrayLength(data));
-            env->GetByteArrayRegion(data, 0, static_cast<jsize>(result.size()), reinterpret_cast<jbyte*>(result.data()));
-            checked(env);
-            return result;
-        };
-        const auto name = bytes_from(filename), listing = bytes_from(manifest);
+        const auto listing = byte_array(env, manifest);
+        if (size < 0 || listing.empty()) invalid();
         Transfer transfer(env, job);
-        send_item(transfer, expected, name, -1, static_cast<uint64_t>(size), listing);
+        SendItem item{byte_array(env, filename), static_cast<uint64_t>(size), listing};
+        send_batch(transfer, expected, transfer.sender_name(), {&item, 1});
         return nullptr;
     } catch (const std::exception& problem) {
         return file_failure(env, problem);

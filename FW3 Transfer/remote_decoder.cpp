@@ -11,6 +11,11 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#if NVDECAPI_MAJOR_VERSION > 13 || (NVDECAPI_MAJOR_VERSION == 13 && NVDECAPI_MINOR_VERSION >= 1)
+#define FW3_NVDEC_OPAQUE_OUTPUT
+#endif
 
 namespace fw3::transfer::remote {
 namespace {
@@ -32,13 +37,70 @@ public:
     Library& operator=(const Library&) = delete;
 
     template<class Fn> Fn* get(const char* name) const {
-        const auto address = GetProcAddress(handle_, name);
+        const auto address = optional<Fn>(name);
         if (!address) throw std::runtime_error(std::string("NVIDIA driver entry point unavailable: ") + name);
-        return reinterpret_cast<Fn*>(address);
+        return address;
+    }
+    template<class Fn> Fn* optional(const char* name) const noexcept {
+        return reinterpret_cast<Fn*>(GetProcAddress(handle_, name));
     }
 private:
     HMODULE handle_;
 };
+
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+struct OpaqueOutput {
+    tcuArray3DCreate* createArray;
+    tcuArrayDestroy* destroyArray;
+    tcuArrayGetPlane* getPlane;
+    tcuMemcpy2DAsync_v2* copy;
+    tcuStreamSynchronize* sync;
+    tcuStreamDestroy_v2* destroyStream;
+    tcuvidRegisterDecodeSurfaces* registerSurfaces;
+    tcuvidDecodePictureAsync* decode;
+    CUstream stream{};
+    std::vector<CUarray> arrays;
+    std::vector<std::array<CUarray, 2>> planes;
+    unsigned left{}, top{};
+
+    OpaqueOutput(const Library& cuda, const Library& cuvid)
+        : createArray(cuda.get<tcuArray3DCreate>("cuArray3DCreate_v2")), destroyArray(cuda.get<tcuArrayDestroy>("cuArrayDestroy")),
+          getPlane(cuda.get<tcuArrayGetPlane>("cuArrayGetPlane")), copy(cuda.get<tcuMemcpy2DAsync_v2>("cuMemcpy2DAsync_v2")),
+          sync(cuda.get<tcuStreamSynchronize>("cuStreamSynchronize")), destroyStream(cuda.get<tcuStreamDestroy_v2>("cuStreamDestroy_v2")),
+          registerSurfaces(cuvid.get<tcuvidRegisterDecodeSurfaces>("cuvidRegisterDecodeSurfaces")),
+          decode(cuvid.get<tcuvidDecodePictureAsync>("cuvidDecodePictureAsync")) {
+        check(cuda.get<tcuStreamCreate>("cuStreamCreate")(&stream, CU_STREAM_NON_BLOCKING), "Create NVDEC output stream");
+    }
+
+    void register_arrays(CUvideodecoder decoder, const CUVIDDECODECREATEINFO& format) {
+        arrays.resize(format.ulNumDecodeSurfaces);
+        planes.resize(arrays.size());
+        left = static_cast<unsigned>(format.display_area.left);
+        top = static_cast<unsigned>(format.display_area.top);
+        CUDA_ARRAY3D_DESCRIPTOR desc{};
+        desc.Width = format.ulWidth;
+        desc.Height = format.ulHeight;
+        desc.Format = format.ChromaFormat == cudaVideoChromaFormat_444 ?
+            CU_AD_FORMAT_YUV444_8BIT_SEMIPLANAR : CU_AD_FORMAT_NV12;
+        desc.NumChannels = 3;
+        desc.Flags = CUDA_ARRAY3D_VIDEO_ENCODE_DECODE | CUDA_ARRAY3D_SURFACE_LDST;
+        for (std::size_t i = 0; i < arrays.size(); ++i) {
+            check(createArray(&arrays[i], &desc), "Create NVDEC output surface");
+            for (unsigned plane = 0; plane < 2; ++plane)
+                check(getPlane(&planes[i][plane], arrays[i], plane), "Get NVDEC output plane");
+        }
+        CUVIDREGISTERDECODESURFACESINFO surfaces{};
+        surfaces.ulNumDecodeSurfaces = static_cast<unsigned>(arrays.size());
+        surfaces.pDecodeSurfaces = arrays.data();
+        check(registerSurfaces(decoder, &surfaces), "Register NVDEC output surfaces");
+    }
+
+    void close() noexcept {
+        for (auto array : arrays) if (array) destroyArray(array);
+        destroyStream(stream);
+    }
+};
+#endif
 
 } // namespace
 
@@ -68,8 +130,11 @@ struct VideoDecoder::State {
     std::array<CUgraphicsResource, 3> resources{};
     std::uint32_t width{}, height{};
     bool hevc{};
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+    std::unique_ptr<OpaqueOutput> opaque;
+#endif
     std::exception_ptr failure;
-    bool presented{};
+    bool presented{}, prepareOutput{};
 
     struct CurrentContext {
         State& owner;
@@ -80,14 +145,30 @@ struct VideoDecoder::State {
     ~State() {
         if (!context) return;
         if (push(context) == CUDA_SUCCESS) {
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (opaque) opaque->sync(opaque->stream);
+#endif
             if (parser) destroyParser(parser);
             if (decoder) destroyDecoder(decoder);
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (opaque) opaque->close();
+#endif
             for (const auto resource : resources) if (resource) unregister(resource);
             CUcontext previous{};
             pop(&previous);
         }
         release(gpu);
     }
+
+    bool opaque_output() const noexcept {
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+        return opaque != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    unsigned output_planes() const noexcept { return hevc && !opaque_output() ? 3 : 2; }
 
     static int CUDAAPI sequence(void* context, CUVIDEOFORMAT* format) noexcept {
         auto& state = *static_cast<State*>(context);
@@ -97,9 +178,12 @@ struct VideoDecoder::State {
             const auto chroma = state.hevc ? cudaVideoChromaFormat_444 : cudaVideoChromaFormat_420;
             if (format->codec != codec || format->chroma_format != chroma ||
                 format->bit_depth_luma_minus8 != 0 || format->bit_depth_chroma_minus8 != 0 ||
-                area.left < 0 || area.top < 0 || area.right - area.left != static_cast<int>(state.width) ||
-                area.bottom - area.top != static_cast<int>(state.height) ||
-                format->coded_width > state.width + 63 || format->coded_height > state.height + 63)
+                format->coded_width > state.width + 63 || format->coded_height > state.height + 63 ||
+                area.left < 0 || area.top < 0 || area.right <= area.left || area.bottom <= area.top ||
+                static_cast<unsigned>(area.right) > format->coded_width ||
+                static_cast<unsigned>(area.bottom) > format->coded_height ||
+                static_cast<unsigned>(area.right - area.left) != state.width ||
+                static_cast<unsigned>(area.bottom - area.top) != state.height)
                 throw std::runtime_error("Video stream does not match the negotiated display mode");
             if (state.decoder) return 1;
             CUVIDDECODECREATEINFO init{};
@@ -115,21 +199,95 @@ struct VideoDecoder::State {
             init.ulTargetHeight = state.height;
             init.ulNumOutputSurfaces = 1;
             init.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (state.opaque) {
+                if (!state.hevc && (area.left % 2 || area.top % 2))
+                    throw std::runtime_error("Unaligned NV12 display crop");
+                init.OutputFormat = state.hevc ? cudaVideoSurfaceFormat_YUV444_Opaque : cudaVideoSurfaceFormat_NV12_Opaque;
+                init.ulTargetWidth = init.ulWidth;
+                init.ulTargetHeight = init.ulHeight;
+                init.ulNumOutputSurfaces = 0;
+            }
+#endif
             check(state.createDecoder(&state.decoder, &init), state.hevc ? "Create HEVC decoder" : "Create H.264 decoder");
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (state.opaque) state.opaque->register_arrays(state.decoder, init);
+#endif
             return static_cast<int>(init.ulNumDecodeSurfaces);
         } catch (...) { state.failure = std::current_exception(); return 0; }
     }
 
     static int CUDAAPI decode(void* context, CUVIDPICPARAMS* parameters) noexcept {
         auto& state = *static_cast<State*>(context);
-        try { check(state.decodePicture(state.decoder, parameters), "Decode remote video picture"); return 1; }
+        try {
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (state.opaque) {
+                check(state.opaque->decode(state.decoder, parameters, state.opaque->stream), "Decode into NVDEC output surface");
+                return 1;
+            }
+#endif
+            check(state.decodePicture(state.decoder, parameters), "Decode remote video picture");
+            return 1;
+        }
         catch (...) { state.failure = std::current_exception(); return 0; }
+    }
+
+    void copy_to_display(std::span<const CUDA_MEMCPY2D> copies, CUstream stream = nullptr) {
+        const auto count = static_cast<unsigned>(copies.size());
+        check(mapResources(count, resources.data(), stream), "Map D3D11 output planes");
+        struct ReleaseResources {
+            State& state;
+            unsigned count;
+            CUstream stream;
+            bool mapped{true};
+            CUresult close() {
+                mapped = false;
+                return state.unmapResources(count, state.resources.data(), stream);
+            }
+            ~ReleaseResources() { if (mapped) close(); }
+        } releaseOutput{*this, count, stream};
+        for (unsigned plane = 0; plane < count; ++plane) {
+            auto region = copies[plane];
+            region.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+            check(mappedArray(&region.dstArray, resources[plane], 0, 0), "Get D3D11 output plane");
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (stream) check(opaque->copy(&region, stream), "Copy NVDEC output plane on GPU");
+            else
+#endif
+                check(copy(&region), "Copy decoded plane on GPU");
+        }
+        check(releaseOutput.close(), "Unmap D3D11 output planes");
     }
 
     static int CUDAAPI display(void* context, CUVIDPARSERDISPINFO* info) noexcept {
         auto& state = *static_cast<State*>(context);
         if (!info) return 1;
         try {
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+            if (auto* opaque = state.opaque.get()) {
+                const auto& planes = opaque->planes.at(static_cast<std::size_t>(info->picture_index));
+                if (state.prepareOutput) {
+                    std::array<CUDA_MEMCPY2D, 2> copies{};
+                    for (unsigned plane = 0; plane < copies.size(); ++plane) {
+                        auto& region = copies[plane];
+                        const auto bytesPerPixel = state.hevc && plane ? 2u : 1u;
+                        const auto rowStep = !state.hevc && plane ? 2u : 1u;
+                        region.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+                        region.srcArray = planes[plane];
+                        region.srcXInBytes = opaque->left * bytesPerPixel;
+                        region.srcY = opaque->top / rowStep;
+                        region.WidthInBytes = state.width * bytesPerPixel;
+                        region.Height = state.height / rowStep;
+                    }
+                    state.copy_to_display(copies, opaque->stream);
+                }
+                // Complete the copy before submitting D3D11 work to avoid deferring
+                // interop synchronization to the renderer on WDDM.
+                check(opaque->sync(opaque->stream), "Wait for NVDEC output");
+                state.presented = state.prepareOutput;
+                return 1;
+            }
+#endif
             CUVIDPROCPARAMS process{};
             process.progressive_frame = info->progressive_frame;
             process.top_field_first = info->top_field_first;
@@ -140,26 +298,31 @@ struct VideoDecoder::State {
             struct ReleaseFrame {
                 State& state;
                 unsigned long long frame;
-                ~ReleaseFrame() { state.unmapFrame(state.decoder, frame); }
+                bool mapped{true};
+                CUresult close() {
+                    mapped = false;
+                    return state.unmapFrame(state.decoder, frame);
+                }
+                ~ReleaseFrame() { if (mapped) close(); }
             } releaseFrame{state, decoded};
-            const unsigned count = state.hevc ? 3 : 2;
-            check(state.mapResources(count, state.resources.data(), nullptr), "Map D3D11 output planes");
-            struct ReleaseResources {
-                State& state;
-                unsigned count;
-                ~ReleaseResources() { state.unmapResources(count, state.resources.data(), nullptr); }
-            } releaseResources{state, count};
+            // Mapping waits for NVDEC. Keep that wait on this frame even when the
+            // renderer does not need the output, so it does not land on a later frame.
+            if (!state.prepareOutput) {
+                check(releaseFrame.close(), "Unmap decoded frame");
+                return 1;
+            }
+            const auto count = state.output_planes();
+            std::array<CUDA_MEMCPY2D, 3> copies{};
             for (unsigned plane = 0; plane < count; ++plane) {
-                CUDA_MEMCPY2D region{};
+                auto& region = copies[plane];
                 region.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                 region.srcDevice = decoded + static_cast<std::size_t>(pitch) * state.height * plane;
                 region.srcPitch = pitch;
-                region.dstMemoryType = CU_MEMORYTYPE_ARRAY;
                 region.WidthInBytes = state.width;
                 region.Height = !state.hevc && plane ? state.height / 2 : state.height;
-                check(state.mappedArray(&region.dstArray, state.resources[plane], 0, 0), "Get D3D11 output plane");
-                check(state.copy(&region), "Copy decoded plane on GPU");
             }
+            state.copy_to_display(std::span(copies).first(count));
+            check(releaseFrame.close(), "Unmap decoded frame");
             state.presented = true;
             return 1;
         } catch (...) { state.failure = std::current_exception(); return 0; }
@@ -184,6 +347,21 @@ VideoDecoder::VideoDecoder(ID3D11Device& device, std::uint32_t width, std::uint3
     check(state.cuda.get<tcuDevicePrimaryCtxRetain>("cuDevicePrimaryCtxRetain")(&state.context, state.gpu),
           "Open CUDA context");
     State::CurrentContext current(state);
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+    // The copy to D3D11 made the direct path favorable at 4K, with mixed results at 1080p.
+    if (width == 3840 && height == 2160) {
+        const auto getCaps = state.cuvid.optional<tcuvidGetDecoderCaps>("cuvidGetDecoderCaps");
+        CUVIDDECODECAPS caps{};
+        caps.eCodecType = state.hevc ? cudaVideoCodec_HEVC : cudaVideoCodec_H264;
+        caps.eChromaFormat = state.hevc ? cudaVideoChromaFormat_444 : cudaVideoChromaFormat_420;
+        const auto opaqueFormat = state.hevc ? cudaVideoSurfaceFormat_YUV444_Opaque : cudaVideoSurfaceFormat_NV12_Opaque;
+        if (getCaps && getCaps(&caps) == CUDA_SUCCESS && caps.bIsSupported && caps.nMaxWidth >= width &&
+            caps.nMaxHeight >= height && (caps.nOutputFormatMask & (1u << opaqueFormat))) {
+            try { state.opaque = std::make_unique<OpaqueOutput>(state.cuda, state.cuvid); }
+            catch (const std::runtime_error&) { /* The driver cannot initialize registered output surfaces. */ }
+        }
+    }
+#endif
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
     desc.Height = height;
@@ -191,11 +369,11 @@ VideoDecoder::VideoDecoder(ID3D11Device& device, std::uint32_t width, std::uint3
     desc.Format = DXGI_FORMAT_R8_UNORM;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     const auto registerResource = state.cuda.get<tcuGraphicsD3D11RegisterResource>("cuGraphicsD3D11RegisterResource");
-    const unsigned count = state.hevc ? 3 : 2;
+    const auto count = state.output_planes();
     for (unsigned i = 0; i < count; ++i) {
-        if (!state.hevc && i) {
-            desc.Width = width / 2;
-            desc.Height = height / 2;
+        if (count == 2 && i == 1) {
+            desc.Width = state.hevc ? width : width / 2;
+            desc.Height = state.hevc ? height : height / 2;
             desc.Format = DXGI_FORMAT_R8G8_UNORM;
         }
         if (FAILED(device.CreateTexture2D(&desc, nullptr, &state.surface[i])))
@@ -215,7 +393,7 @@ VideoDecoder::VideoDecoder(ID3D11Device& device, std::uint32_t width, std::uint3
 
 VideoDecoder::~VideoDecoder() = default;
 
-bool VideoDecoder::decode(std::span<const std::byte> accessUnit) {
+bool VideoDecoder::decode(std::span<const std::byte> accessUnit, bool prepareOutput) {
     auto& state = *state_;
     if (accessUnit.empty() || accessUnit.size() > std::numeric_limits<tcu_ulong>::max())
         throw std::invalid_argument("Invalid video access unit length");
@@ -225,6 +403,7 @@ bool VideoDecoder::decode(std::span<const std::byte> accessUnit) {
     packet.payload_size = static_cast<tcu_ulong>(accessUnit.size());
     packet.flags = CUVID_PKT_ENDOFPICTURE;
     state.presented = false;
+    state.prepareOutput = prepareOutput;
     const auto result = state.parse(state.parser, &packet);
     if (state.failure) std::rethrow_exception(state.failure);
     check(result, "Parse remote video access unit");
@@ -234,5 +413,7 @@ bool VideoDecoder::decode(std::span<const std::byte> accessUnit) {
 std::array<ID3D11Texture2D*, 3> VideoDecoder::planes() const {
     return {state_->surface[0].Get(), state_->surface[1].Get(), state_->surface[2].Get()};
 }
+
+bool VideoDecoder::uses_opaque_output() const noexcept { return state_->opaque_output(); }
 
 } // namespace fw3::transfer::remote

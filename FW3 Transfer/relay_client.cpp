@@ -31,6 +31,7 @@ using namespace relay;
 
 constexpr std::string_view settingsVersion = "FW3-RELAY1";
 constexpr auto settingsFile = L"relay.cfg";
+constexpr auto hostedSettingsFile = L"managed-relay.cfg";
 
 [[noreturn]] void fail(const wchar_t* message) { throw Error{message}; }
 
@@ -330,8 +331,8 @@ Connection::Connection(Connection&& other) noexcept
 Connection::~Connection() { if (socket != INVALID_SOCKET) closesocket(socket); }
 SOCKET Connection::release() noexcept { return std::exchange(socket, INVALID_SOCKET); }
 
-std::optional<Settings> read_settings(const std::filesystem::path& directory) {
-    const auto path = directory / settingsFile;
+namespace {
+std::optional<Settings> read_route(const std::filesystem::path& path) {
     const auto handle = CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -375,9 +376,9 @@ std::optional<Settings> read_settings(const std::filesystem::path& directory) {
     return settings;
 }
 
-void save_settings(const std::filesystem::path& directory, const Settings& settings) {
+void save_route(const std::filesystem::path& path, const Settings& settings) {
     verify_settings(settings);
-    std::filesystem::create_directories(directory);
+    std::filesystem::create_directories(path.parent_path());
     auto copy = settings.key;
     DATA_BLOB clear{static_cast<DWORD>(copy.size()), reinterpret_cast<BYTE*>(copy.data())}, encoded{};
     const auto protectedKey = CryptProtectData(&clear, L"FW3 Transfer relay", nullptr, nullptr, nullptr,
@@ -388,22 +389,41 @@ void save_settings(const std::filesystem::path& directory, const Settings& setti
     auto contents = std::string(settingsVersion) + '\n' + utf8(settings.host) + '\n' +
                     std::to_string(settings.port) + '\n';
     contents.append(reinterpret_cast<const char*>(encoded.pbData), encoded.cbData);
-    write_durable_setting(directory / settingsFile, contents, true);
+    write_durable_setting(path, contents, true);
 }
 
-void ensure_settings(const std::filesystem::path& directory, const Settings& settings) {
-    try {
-        if (read_settings(directory) == settings) return;
-    } catch (const Error&) {
-        // The hosted relay can reconstruct its local settings from its member key.
+void clear_route(const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    if (error) fail(L"저장한 중계 설정을 지울 수 없습니다.");
+}
+} // namespace
+
+std::optional<Settings> read_client_settings(const std::filesystem::path& directory) {
+    return read_route(directory / settingsFile);
+}
+
+std::optional<Settings> read_settings(const std::filesystem::path& directory) {
+    if (std::ifstream(directory / L"managed-relay-enabled").get() == '1') {
+        if (auto hosted = read_route(directory / hostedSettingsFile)) return hosted;
     }
-    save_settings(directory, settings);
+    return read_client_settings(directory);
+}
+
+void save_settings(const std::filesystem::path& directory, const Settings& settings) {
+    save_route(directory / settingsFile, settings);
+}
+
+void save_hosted_settings(const std::filesystem::path& directory, const Settings& settings) {
+    save_route(directory / hostedSettingsFile, settings);
+}
+
+void clear_hosted_settings(const std::filesystem::path& directory) {
+    clear_route(directory / hostedSettingsFile);
 }
 
 void clear_settings(const std::filesystem::path& directory) {
-    std::error_code error;
-    std::filesystem::remove(directory / settingsFile, error);
-    if (error) fail(L"저장한 중계 설정을 지울 수 없습니다.");
+    clear_route(directory / settingsFile);
 }
 
 Connection open(const Settings& settings, std::string_view identity, Role role, Service service,

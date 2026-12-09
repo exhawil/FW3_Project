@@ -120,13 +120,19 @@ private:
 void fill(HDC dc, RECT area, COLORREF color) noexcept;
 bool copy_text(HWND owner, std::wstring_view text) noexcept;
 void frame(HDC dc, RECT area, COLORREF color, int thickness) noexcept;
+[[nodiscard]] bool style_content_frame(HWND control, const Context& ui) noexcept;
 // The caller owns the returned icon.
 [[nodiscard]] HICON copy_grayscale_icon(HICON icon) noexcept;
 void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
                        bool selected, bool focused, bool dropTarget) noexcept;
 enum class DeviceKind { computer, phone };
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget, bool favorite = false) noexcept;
+                       bool selected, bool focused, bool dropTarget, bool favorite = false, bool hasApps = false) noexcept;
+struct DeviceTileRows { RECT name, version, wireless, approval; };
+[[nodiscard]] DeviceTileRows device_tile_rows(RECT icon, const Context& ui) noexcept;
+void paint_device_tile_row(HDC dc, RECT area, const Context& ui, const wchar_t* label,
+                           const wchar_t* value, bool enabled) noexcept;
+[[nodiscard]] bool style_device_tile_toggle(HWND control, const Context& ui) noexcept;
 void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept;
 void place(HWND control, RECT area) noexcept;
 struct WindowPlacement {

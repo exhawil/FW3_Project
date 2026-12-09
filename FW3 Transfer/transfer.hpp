@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -30,12 +31,19 @@ struct Peer {
     bool online{true};
     std::string deviceId;
     bool android{};
+    std::wstring appVersion;
+    bool wifiDirect{};
+    bool hasApps{};
 };
+
+bool same_peer(const Peer& first, const Peer& second);
+bool merge_peer(std::vector<Peer>& peers, const Peer& event, std::wstring* selectedAddress = nullptr);
 
 struct WifiDirectOffer {
     std::string deviceId, session;
-    std::wstring deviceName, ssid;
+    std::wstring deviceName, linkLocal;
     std::uint64_t revision{};
+    bool groupMember{};
 };
 
 class AdvertisedName {
@@ -43,6 +51,8 @@ public:
     explicit AdvertisedName(std::wstring name);
     ~AdvertisedName();
     void set(std::wstring name);
+    void announce();
+    void set_has_apps(bool available);
     void set_wifi_direct(std::wstring deviceName, std::wstring ssid);
 private:
     struct State;
@@ -104,7 +114,6 @@ using ControlUpdate = std::function<void(TransferState, bool remote)>;
 struct SendOptions {
     std::shared_ptr<Control> control;
     ControlUpdate changed;
-    std::optional<bool> modern;
     std::uint64_t bytesPerSecond{};
     fs::path identityFolder;
     std::wstring senderName;
@@ -131,7 +140,6 @@ bool invite_relay_peer(const fs::path& identity, const RelayInvitation& offer, s
                        const std::function<std::string()>& issueKey);
 struct Receiver {
     std::function<void()> ready;
-    std::function<bool(const Offer&, std::stop_token, const ConnectionAlive&)> accept;
     Progress progress;
     std::function<void(const Result&)> completed;
     std::function<void(std::wstring_view)> failed;
@@ -139,7 +147,8 @@ struct Receiver {
     std::function<void(const Peer&)> peerChanged;
     std::function<void(std::shared_ptr<Control>, bool)> active;
     ControlUpdate changed;
-    std::function<std::vector<bool>(const std::vector<Offer>&, std::stop_token, const ConnectionAlive&)> acceptBatch;
+    // The sender event is valid during the callback and signals closure or data sent before approval.
+    std::function<std::vector<bool>(const std::vector<Offer>&, std::stop_token, void* senderEnded)> acceptBatch;
     std::function<void(const Offer&)> started;
     fs::path identityFolder;
     std::function<void(std::wstring_view)> discoveryFailed;
@@ -153,9 +162,12 @@ struct Error {
 };
 
 fs::path data_folder();
+fs::path extended_path(const fs::path& path);
 std::string utf8(std::wstring_view value);
 std::wstring wide(std::string_view value);
 void write_durable_setting(const fs::path& path, std::string_view contents, bool replaceWhileRead = false);
+std::array<char, 32> file_sha256(const fs::path& file, std::uint64_t size, std::stop_token stop);
+std::array<char, 32> file_sha256_handle(void* handle, std::uint64_t size, std::stop_token stop);
 inline constexpr size_t maximumPcName = 48;
 bool valid_pc_name(std::wstring_view name);
 std::wstring default_pc_name();
@@ -163,7 +175,11 @@ std::wstring read_pc_name(const fs::path& folder);
 void save_pc_name(const fs::path& folder, std::wstring_view name);
 std::wstring format_progress_bytes(double bytes);
 std::optional<unsigned> parse_rate_limit(std::wstring_view value) noexcept;
-std::vector<Peer> discover(std::stop_token stop = {}, std::span<const Peer> known = {});
+std::vector<Peer> discover(std::stop_token stop = {}, std::span<const Peer> known = {},
+                           std::vector<WifiDirectOffer>* offers = nullptr);
+std::optional<WifiDirectOffer> query_wifi_direct_offer(std::wstring_view address, std::string_view expectedId,
+                                                        std::stop_token stop);
+std::wstring scoped_wifi_direct_address(std::wstring_view linkLocal);
 Result send(std::wstring_view address, const fs::path& source,
             std::stop_token stop = {}, const Progress& progress = {}, const SendOptions& options = {});
 void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, std::stop_token stop,

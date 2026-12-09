@@ -11,6 +11,7 @@
 #include <sddl.h>
 #include <set>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,48 @@ std::wstring host_approval_path() {
     LocalFree(sid);
     return path;
 }
+
+bool approval_enabled(HKEY key, const wchar_t* path, const wchar_t* peer) {
+    DWORD approved{}, size = sizeof(approved);
+    const DWORD flags = RRF_RT_REG_DWORD | (path ? RRF_SUBKEY_WOW6464KEY : 0);
+    return RegGetValueW(key, path, peer, flags, nullptr, &approved, &size) == ERROR_SUCCESS && approved == 1;
+}
+
+class PeerApproval {
+public:
+    PeerApproval(HKEY root, const std::wstring& path, std::wstring peer)
+        : peer_(std::move(peer)), changed_(owned(CreateEventW(nullptr, FALSE, FALSE, nullptr))) {
+        HKEY handle{};
+        if (!path.empty() && RegOpenKeyExW(root, path.c_str(), 0, KEY_QUERY_VALUE | KEY_NOTIFY | KEY_WOW64_64KEY,
+                                           &handle) == ERROR_SUCCESS) key_.reset(handle);
+    }
+
+    bool watch() const {
+        // Subscribe before checking the current value so a concurrent change is observed.
+        return key_ && changed_ &&
+            RegNotifyChangeKeyValue(key_.get(), FALSE, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY |
+                REG_NOTIFY_THREAD_AGNOSTIC, changed_.get(), TRUE) == ERROR_SUCCESS &&
+            approval_enabled(key_.get(), nullptr, peer_.c_str());
+    }
+
+    bool wait_for_stop(HANDLE done, HANDLE disconnect) const {
+        const HANDLE signals[]{done, changed_.get(), disconnect};
+        for (;;) {
+            switch (WaitForMultipleObjects(disconnect ? 3 : 2, signals, FALSE, INFINITE)) {
+            case WAIT_OBJECT_0: return false;
+            case WAIT_OBJECT_0 + 1:
+                if (watch()) continue;
+                return true;
+            default: return true;
+            }
+        }
+    }
+
+private:
+    std::wstring peer_;
+    std::shared_ptr<void> changed_;
+    std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)> key_{nullptr, RegCloseKey};
+};
 
 } // namespace
 
@@ -134,10 +177,22 @@ HANDLE request_managed_host(std::wstring_view event, const std::set<std::string>
 
 bool managed_host_peer_approved(std::string_view peer) {
     const auto path = host_approval_path();
-    if (path.empty()) return false;
-    DWORD approved{}, size = sizeof(approved);
-    return RegGetValueW(HKEY_LOCAL_MACHINE, path.c_str(), wide(peer).c_str(), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
-                        nullptr, &approved, &size) == ERROR_SUCCESS && approved == 1;
+    return !path.empty() && approval_enabled(HKEY_LOCAL_MACHINE, path.c_str(), wide(peer).c_str());
+}
+
+void run_approved_peer_session(Channel& channel, std::string_view peer,
+                               const std::function<void()>& session, HANDLE disconnect) {
+    const PeerApproval approval(HKEY_LOCAL_MACHINE, host_approval_path(), wide(peer));
+    const auto done = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!done || !approval.watch()) {
+        channel.send(Message::denied);
+        return;
+    }
+    std::jthread endSession([&](std::stop_token stop) {
+        std::stop_callback wake(stop, [&] { SetEvent(done.get()); });
+        if (approval.wait_for_stop(done.get(), disconnect)) channel.stop();
+    });
+    session();
 }
 
 bool set_managed_host_peer(std::string_view peer, bool approve) {
@@ -177,11 +232,12 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
         allowed.insert(id);
     }
     if (allowed.empty()) return 1;
+    const auto approvalPath = host_approval_path();
+    if (approvalPath.empty()) return 1;
 
     std::stop_source host;
     const auto listenerDone = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    const auto sessionDone = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!listenerDone || !sessionDone) return 1;
+    if (!listenerDone) return 1;
     std::jthread lifetime([&](std::stop_token done) {
         std::stop_callback wake(done, [&] { SetEvent(listenerDone.get()); });
         const HANDLE signals[]{listenerDone.get(), owner.get(), events[Event::stop]};
@@ -190,8 +246,10 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
     const Network network;
     HostCallbacks callbacks;
     callbacks.ready = [&] { SetEvent(events[Event::ready]); };
-    callbacks.allowed = [&](std::string_view key) { return allowed.contains(key) && managed_host_peer_approved(key); };
-    callbacks.session = [&](Channel& channel, Mode mode, std::string_view) {
+    callbacks.allowed = [&](std::string_view key) {
+        return allowed.contains(key) && approval_enabled(HKEY_LOCAL_MACHINE, approvalPath.c_str(), wide(key).c_str());
+    };
+    callbacks.session = [&](Channel& channel, Mode mode, std::string_view key) {
         bool missing{};
         try { missing = driver_status() == L"absent"; } catch (...) {}
         if (missing) {
@@ -203,18 +261,13 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
             }
         }
         ResetEvent(events[Event::disconnect]);
-        ResetEvent(sessionDone.get());
-        SetEvent(events[Event::active]);
-        SetEvent(events[Event::changed]);
-        std::jthread endSession([&](std::stop_token done) {
-            std::stop_callback wake(done, [&] { SetEvent(sessionDone.get()); });
-            const HANDLE signals[]{sessionDone.get(), events[Event::disconnect]};
-            if (WaitForMultipleObjects(2, signals, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) channel.stop();
-        });
-        host_session(channel, mode, events.name);
-        endSession.request_stop();
-        ResetEvent(events[Event::active]);
-        SetEvent(events[Event::changed]);
+        run_approved_peer_session(channel, key, [&] {
+            SetEvent(events[Event::active]);
+            SetEvent(events[Event::changed]);
+            host_session(channel, mode, events.name);
+            ResetEvent(events[Event::active]);
+            SetEvent(events[Event::changed]);
+        }, events[Event::disconnect]);
     };
     listen(data_folder(), host.get_token(), callbacks);
     ResetEvent(events[Event::ready]);

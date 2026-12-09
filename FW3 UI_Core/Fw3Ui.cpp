@@ -81,6 +81,19 @@ Palette contrast_palette() noexcept {
 }
 
 constexpr UINT_PTR subclassId = 1;
+constexpr LONG_PTR nativeClientEdges = WS_EX_CLIENTEDGE | WS_EX_STATICEDGE;
+
+bool has_native_control_edge(HWND control) noexcept {
+    return (GetWindowLongPtrW(control,GWL_STYLE) & WS_BORDER) ||
+        (GetWindowLongPtrW(control,GWL_EXSTYLE) & nativeClientEdges);
+}
+
+void clear_native_control_edge(HWND control) noexcept {
+    const auto style = GetWindowLongPtrW(control,GWL_STYLE);
+    const auto extended = GetWindowLongPtrW(control,GWL_EXSTYLE);
+    if (style & WS_BORDER) SetWindowLongPtrW(control,GWL_STYLE,style & ~static_cast<LONG_PTR>(WS_BORDER));
+    if (extended & nativeClientEdges) SetWindowLongPtrW(control,GWL_EXSTYLE,extended & ~nativeClientEdges);
+}
 thread_local bool placingWindows = false;
 thread_local HWND paneLayoutOwner{};
 constexpr DWORD_PTR primaryFlag = 1;
@@ -323,6 +336,9 @@ BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
             SetWindowSubclass(child, dialog_control_proc, 3, reinterpret_cast<DWORD_PTR>(&ui));
     } else if (CompareStringOrdinal(klass,-1,WC_COMBOBOXW,-1,TRUE) == CSTR_EQUAL) {
         style_dialog_combo(child, ui);
+    } else if (CompareStringOrdinal(klass,-1,WC_EDITW,-1,TRUE) == CSTR_EQUAL && has_native_control_edge(child)) {
+        if (style & ES_MULTILINE) (void)style_content_frame(child, ui);
+        else style_dialog_field(child, ui);
     }
     return TRUE;
 }
@@ -1031,10 +1047,12 @@ struct ToolIconBitmap {
 
     ~ToolIconBitmap() { if (handle) DeleteObject(handle); }
 
-    bool resize(int size) noexcept {
+    bool resize(int size) noexcept { return resize(size, size); }
+
+    bool resize(int width, int height) noexcept {
         if (handle) DeleteObject(handle);
         BITMAPINFO info{};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
         void* bits{};
         handle = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
         pixels = static_cast<DWORD*>(bits);
@@ -1113,6 +1131,7 @@ void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COL
 
 constexpr unsigned toolLabelBits = 4;
 constexpr wchar_t toolHotProperty[] = L"FW3.Core.ToolHot";
+constexpr wchar_t deviceTileToggleProperty[] = L"FW3.Core.DeviceTileToggle";
 constexpr wchar_t toolActiveProperty[] = L"FW3.Core.ToolActive";
 constexpr wchar_t toolSwatchProperty[] = L"FW3.Core.ToolSwatch";
 constexpr wchar_t toolFieldProperty[] = L"FW3.Core.ToolField";
@@ -1149,6 +1168,135 @@ COLORREF toolbar_field_text(const Context& ui, bool enabled, bool active, COLORR
     return !enabled?c.disabledText:active&&ui.high_contrast()?c.onAccent:normal;
 }
 
+double edge_coverage(double distance, double radius) noexcept {
+    return std::clamp(radius + 0.5 - distance, 0.0, 1.0);
+}
+
+void paint_rounded_frame(HDC dc, RECT area, COLORREF face, COLORREF edge, int radius, int stroke) noexcept {
+    if (IsRectEmpty(&area)) return;
+    radius = std::min({radius, static_cast<int>(area.right - area.left) / 2,
+                      static_cast<int>(area.bottom - area.top) / 2});
+    struct CornerRaster {
+        HDC dc = CreateCompatibleDC(nullptr);
+        ToolIconBitmap bitmap;
+        int stride{};
+        ~CornerRaster() { if (dc) DeleteDC(dc); }
+    };
+    thread_local CornerRaster raster;
+    if (radius >= std::max(1, stroke) && raster.dc) {
+        if (raster.stride < 2 * radius)
+            raster.stride = raster.bitmap.resize(2 * radius) ? 2 * radius : 0;
+        if (raster.stride) {
+            const auto previous = SelectObject(raster.dc, raster.bitmap.handle);
+            if (previous && previous != HGDI_ERROR) {
+                GdiFlush();
+                for (int y = 0; y < radius; ++y) {
+                    for (int x = 0; x < radius; ++x) {
+                        const auto dx = radius - x - 0.5, dy = radius - y - 0.5;
+                        const auto distance = std::sqrt(dx * dx + dy * dy);
+                        const auto outer = edge_coverage(distance, radius);
+                        const auto inner = edge_coverage(distance, radius - stroke);
+                        const auto channel = [&](unsigned border, unsigned fill) {
+                            return static_cast<DWORD>(border * (outer - inner) + fill * inner + 0.5);
+                        };
+                        const auto pixel = (static_cast<DWORD>(outer * 255 + 0.5) << 24) |
+                            (channel(GetRValue(edge), GetRValue(face)) << 16) |
+                            (channel(GetGValue(edge), GetGValue(face)) << 8) |
+                            channel(GetBValue(edge), GetBValue(face));
+                        const auto right = 2 * radius - 1 - x, bottom = 2 * radius - 1 - y;
+                        raster.bitmap.pixels[y * raster.stride + x] = pixel;
+                        raster.bitmap.pixels[y * raster.stride + right] = pixel;
+                        raster.bitmap.pixels[bottom * raster.stride + x] = pixel;
+                        raster.bitmap.pixels[bottom * raster.stride + right] = pixel;
+                    }
+                }
+                constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                const auto corner = [&](LONG x, LONG y, int srcX, int srcY) {
+                    return AlphaBlend(dc, x, y, radius, radius, raster.dc, srcX, srcY, radius, radius, blend);
+                };
+                const auto right = area.right - radius, bottom = area.bottom - radius;
+                const bool drawn = corner(area.left, area.top, 0, 0) && corner(right, area.top, radius, 0) &&
+                    corner(area.left, bottom, 0, radius) && corner(right, bottom, radius, radius);
+                SelectObject(raster.dc, previous);
+                if (drawn) {
+                    // The corners cover the arcs. Solid spans meet them on pixel-aligned tangents.
+                    const auto left = area.left + radius, top = area.top + radius;
+                    fill(dc, {left, area.top, right, area.top + stroke}, edge);
+                    fill(dc, {left, area.bottom - stroke, right, area.bottom}, edge);
+                    fill(dc, {area.left, top, area.left + stroke, bottom}, edge);
+                    fill(dc, {area.right - stroke, top, area.right, bottom}, edge);
+                    fill(dc, {left, area.top + stroke, right, top}, face);
+                    fill(dc, {left, bottom, right, area.bottom - stroke}, face);
+                    fill(dc, {area.left + stroke, top, area.right - stroke, bottom}, face);
+                    return;
+                }
+            }
+        }
+    }
+    fill_rounded(dc, area, edge, radius);
+    InflateRect(&area, -stroke, -stroke);
+    fill_rounded(dc, area, face, std::max(0, radius - stroke));
+}
+
+void paint_device_tile_row_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge) noexcept {
+    const int radius = ui.high_contrast() ? 0 : ui.px(metrics::controlCorner);
+    paint_rounded_frame(dc, area, face, edge, radius, ui.px(1));
+}
+
+void paint_toggle_track(HDC dc, RECT area, COLORREF track, COLORREF edge, COLORREF marker,
+                        int stroke, int dot, int inset, bool checked) noexcept {
+    struct Raster {
+        HDC dc = CreateCompatibleDC(nullptr);
+        ToolIconBitmap bitmap;
+        int width{}, height{};
+        ~Raster() { if (dc) DeleteDC(dc); }
+    };
+    thread_local Raster raster;
+    const int width = area.right - area.left, height = area.bottom - area.top;
+    if (width <= 0 || height <= 0) return;
+    const int left = checked ? width - inset - dot : inset;
+    const auto radius = height / 2.0;
+    if (raster.width != width || raster.height != height) {
+        const bool resized = raster.bitmap.resize(width, height);
+        raster.width = resized ? width : 0;
+        raster.height = resized ? height : 0;
+    }
+    if (raster.dc && raster.bitmap.handle) {
+        for (int y = 0; y < height; ++y) {
+            const double dy = y + 0.5 - radius;
+            for (int x = 0; x < width; ++x) {
+                const double center = x + 0.5;
+                const double dx = center - std::clamp(center, radius, width - radius);
+                const double distance = std::sqrt(dx * dx + dy * dy);
+                const auto outer = edge_coverage(distance, radius);
+                const auto inside = edge_coverage(distance, radius - stroke);
+                const auto thumbX = center - (left + dot / 2.0);
+                const auto thumb = std::min(inside, edge_coverage(std::sqrt(thumbX * thumbX + dy * dy), dot / 2.0));
+                const auto channel = [&](unsigned border, unsigned fill, unsigned knob) {
+                    return static_cast<DWORD>(border * (outer - inside) + fill * (inside - thumb) + knob * thumb + 0.5);
+                };
+                raster.bitmap.pixels[y * width + x] = (static_cast<DWORD>(outer * 255 + 0.5) << 24) |
+                    (channel(GetRValue(edge), GetRValue(track), GetRValue(marker)) << 16) |
+                    (channel(GetGValue(edge), GetGValue(track), GetGValue(marker)) << 8) |
+                    channel(GetBValue(edge), GetBValue(track), GetBValue(marker));
+            }
+        }
+        const auto previous = SelectObject(raster.dc, raster.bitmap.handle);
+        if (previous && previous != HGDI_ERROR) {
+            constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            const auto drawn = AlphaBlend(dc, area.left, area.top, width, height, raster.dc, 0, 0, width, height, blend);
+            SelectObject(raster.dc, previous);
+            if (drawn) return;
+        }
+    }
+    fill_rounded(dc, area, edge, height / 2);
+    auto inside = area;
+    InflateRect(&inside, -stroke, -stroke);
+    fill_rounded(dc, inside, track, height / 2 - stroke);
+    const auto top = area.top + (height - dot) / 2;
+    fill_rounded(dc, {area.left + left, top, area.left + left + dot, top + dot}, marker, (dot + 1) / 2);
+}
+
 void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, ToolLabel label) noexcept {
     RECT area{};
     GetClientRect(control, &area);
@@ -1162,7 +1310,8 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const bool field=GetPropW(control,toolFieldProperty)!=nullptr;
     const bool focused=enabled&&GetFocus()==control;
     const bool toggle = label == ToolLabel::toggle;
-    constexpr int toggleWidth = 23;
+    const bool tileToggle = toggle && GetPropW(control, deviceTileToggleProperty);
+    const int toggleWidth = tileToggle ? 28 : 23;
     const bool swatchMenu=label==ToolLabel::colorMenu;
     const bool chipOnly=label==ToolLabel::colorChip;
     const bool colorIcon=label==ToolLabel::colorIcon;
@@ -1174,7 +1323,11 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const bool segment = label == ToolLabel::segment || detachedActiveBar || swatch || gridCell;
     const bool active=enabled&&(down||(!toggle&&checked)||(field&&focused));
     const auto foreground=toolbar_field_text(ui,enabled,field?active:checked,c.text);
-    if(field) {
+    if (tileToggle) {
+        fill(dc, area, c.surface);
+        paint_device_tile_row_face(dc, area, ui, down ? c.pressed : hot ? c.hover : c.surface,
+                                   focused ? c.focus : soft_outline(ui, c.surface, c.border, 76));
+    } else if(field) {
         if(hot&&!active&&!ui.high_contrast()) fill(dc,area,c.hover);
         else paint_toolbar_field(dc,area,ui,active,false,false);
     } else {
@@ -1213,30 +1366,17 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const LONG x = iconOnly ? std::max(0L,(area.right-size-ui.px(iconMenuArrow?10:0))/2) :
         ui.px(field?6:space::xs)+navigationInset;
     if (toggle) {
-        const int width = ui.px(toggleWidth), height = ui.px(13), dot = ui.px(7);
+        const int width = ui.px(toggleWidth), height = ui.px(tileToggle ? 16 : 13), dot = ui.px(tileToggle ? 9 : 7);
         const LONG y = (area.bottom - height) / 2;
-        const auto pen=field?static_cast<HPEN>(GetStockObject(NULL_PEN)):
-            CreatePen(PS_SOLID,ui.px(1),checked&&enabled?c.accent:c.border);
-        if (pen) {
-            const auto oldPen = SelectObject(dc, pen);
-            const auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-            const bool contrastField=field&&ui.high_contrast();
-            const auto track=contrastField?(active?c.onAccent:foreground):
-                checked&&enabled?c.accent:field?c.border:c.surface;
-            const auto marker=contrastField?(active?c.accent:toolbar_field_background(ui,false)):
-                checked&&enabled?c.onAccent:enabled?c.muted:c.disabledText;
-            const auto oldColor = SetDCBrushColor(dc,track);
-            RoundRect(dc, x, y, x + width, y + height, height, height);
-            SetDCBrushColor(dc,marker);
-            SelectObject(dc, GetStockObject(NULL_PEN));
-            const LONG left = checked ? x + width - dot - ui.px(3) : x + ui.px(3);
-            const LONG top = y + (height - dot) / 2;
-            Ellipse(dc, left, top, left + dot, top + dot);
-            SetDCBrushColor(dc, oldColor);
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            if(!field) DeleteObject(pen);
-        }
+        const LONG start = tileToggle ? area.right - ui.px(space::sm) - width : x;
+        const bool contrastField = field && ui.high_contrast();
+        const auto track = contrastField ? (active ? c.onAccent : foreground) :
+            checked && enabled ? c.accent : field ? c.border : c.surface;
+        const auto marker = contrastField ? (active ? c.accent : toolbar_field_background(ui, false)) :
+            checked && enabled ? c.onAccent : enabled ? c.muted : c.disabledText;
+        const auto edge = checked && enabled ? c.accent : c.border;
+        paint_toggle_track(dc, {start, y, start + width, y + height}, track, edge, marker,
+                           field ? 0 : ui.px(1), dot, ui.px(3), checked);
     } else if(swatch) {
         const int chip=ui.px(swatchMenu||chipOnly?14:12),top=(area.bottom-chip)/2;
         const LONG left=chipOnly?(area.right-chip)/2:swatchMenu?ui.px(6):x+ui.px(3);
@@ -1254,10 +1394,10 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         wchar_t caption[256]{};
         GetWindowTextW(control, caption, static_cast<int>(std::size(caption)));
         const UINT mnemonic = (uiState & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0;
-        const LONG right = area.right - ui.px(label == ToolLabel::menu ? 15 : space::xs);
+        const LONG right = area.right - ui.px(tileToggle ? toggleWidth + 2 * space::sm : label == ToolLabel::menu ? 15 : space::xs);
         const int graphicWidth = toggle ? toggleWidth
             : swatch || icon != ToolIcon::none ? metrics::commandIcon : 0;
-        const LONG left = segment && !swatch ? ui.px(space::xs) :
+        const LONG left = tileToggle ? ui.px(space::sm) : segment && !swatch ? ui.px(space::xs) :
             x + (graphicWidth ? ui.px(graphicWidth) + ui.px(space::xs) : 0);
         const int labelOffset = navigation ? ui.px(1) : 0;
         ui.text(dc, {left, labelOffset, right, area.bottom+labelOffset}, caption, Type::body,
@@ -1270,7 +1410,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
             area.right-ui.px(8);
         paint_chevron(dc,ui,{center,area.bottom/2},foreground);
     }
-    if (!field && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
+    if (!field && !tileToggle && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
         area.left += navigationInset;
         InflateRect(&area, -ui.px(2), -ui.px(2));
         frame(dc, area, checked && ui.high_contrast() ? c.onAccent : c.focus, ui.px(1));
@@ -1361,6 +1501,7 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
         RemovePropW(hwnd, toolActiveProperty);
         RemovePropW(hwnd, toolSwatchProperty);
         RemovePropW(hwnd, toolFieldProperty);
+        RemovePropW(hwnd, deviceTileToggleProperty);
         RemovePropW(hwnd, toolButtonProperty);
         RemoveWindowSubclass(hwnd, tool_button_proc, id);
         break;
@@ -2335,6 +2476,11 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
     return true;
 }
 
+bool style_device_tile_toggle(HWND control, const Context& ui) noexcept {
+    if (!style_tool_button(control, ui, ToolIcon::none, ToolLabel::toggle)) return false;
+    return SetPropW(control, deviceTileToggleProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
+}
+
 namespace {
 LRESULT CALLBACK tooltip_owner_proc(HWND owner, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) noexcept {
     if (message == WM_NCDESTROY) {
@@ -2505,7 +2651,7 @@ void paint_dialog_field_frame(HWND edit,HDC dc,const DialogField& field) noexcep
             hint,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
     } else {
         fill(dc,full,c.surface);
-        paint_control_face(dc,full,ui,c.surface,focused ? c.focus : soft_outline(ui,c.surface,enabled ? c.border : c.line,78));
+        frame(dc,full,focused ? c.focus : enabled ? c.border : c.line,ui.px(1));
     }
     if(field.unit) {
         ui.text(dc,{client.right,field.label?client.top:0,full.right-ui.px(field.label?6:9),
@@ -2699,6 +2845,7 @@ static void attach_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,
             return;
         }
     }
+    clear_native_control_edge(edit);
     if(GetWindowFont(edit)==ui.font()) refresh_dialog_field(edit);
     else ui.set_font(edit);
     SendMessageW(edit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
@@ -2810,7 +2957,8 @@ HICON copy_grayscale_icon(HICON icon) noexcept {
 }
 
 static void paint_icon_frame(HDC dc, RECT area, const Context& ui,
-                             bool selected, bool focused, bool dropTarget, bool favorite = false) noexcept {
+                             bool selected, bool focused, bool dropTarget, bool favorite = false,
+                             int radiusDip = space::sm / 2) noexcept {
     const auto& colors = ui.colors();
     const auto outline = dropTarget || focused ? colors.focus : selected ? colors.accent : colors.border;
     auto background = dropTarget ? colors.hover : selected ? colors.pressed : colors.subtle;
@@ -2819,18 +2967,7 @@ static void paint_icon_frame(HDC dc, RECT area, const Context& ui,
             ? (selected ? RGB(82, 124, 102) : RGB(69, 106, 88))
             : (selected ? RGB(213, 241, 224) : RGB(228, 247, 236));
     }
-    const auto pen = CreatePen(PS_SOLID, ui.px(1), outline);
-    const auto brush = CreateSolidBrush(background);
-    if (pen && brush) {
-        const auto oldPen = SelectObject(dc, pen);
-        const auto oldBrush = SelectObject(dc, brush);
-        const int corner = ui.px(space::sm);
-        RoundRect(dc, area.left, area.top, area.right, area.bottom, corner, corner);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-    }
-    if (brush) DeleteObject(brush);
-    if (pen) DeleteObject(pen);
+    paint_rounded_frame(dc, area, background, outline, ui.px(radiusDip), ui.px(1));
 }
 
 void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
@@ -2842,9 +2979,9 @@ void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
 }
 
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget, bool favorite) noexcept {
-    paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite);
-    const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 80, 100);
+                       bool selected, bool focused, bool dropTarget, bool favorite, bool hasApps) noexcept {
+    paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite, space::md);
+    const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 70, 100);
     if (size < 8) return;
     const int x = (area.left + area.right - size) / 2;
     const int y = (area.top + area.bottom - size) / 2;
@@ -2857,16 +2994,8 @@ void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, 
     const auto screen = ui.high_contrast() ? colors.surface : online ? RGB(54, 159, 165) : colors.line;
     const auto shine = ui.high_contrast() ? colors.text : online ? RGB(107, 214, 195) : colors.border;
     const auto detail = ui.high_contrast() ? colors.surface : online ? RGB(197, 247, 223) : colors.surface;
-    const auto round_body = [&](RECT bounds, int radius) {
-        const auto brush = CreateSolidBrush(body);
-        if (!brush) return;
-        const auto previous = SelectObject(dc, brush);
-        const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        const int corner = std::max(2, MulDiv(radius, size, 100));
-        RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom, corner, corner);
-        SelectObject(dc, pen);
-        SelectObject(dc, previous);
-        DeleteObject(brush);
+    const auto round_body = [&](RECT bounds, int diameter) {
+        paint_rounded_frame(dc, bounds, body, body, std::max(1, MulDiv(diameter, size, 200)), 0);
     };
     if (device == DeviceKind::phone) {
         round_body(rect(20, 0, 80, 100), 14);
@@ -2882,6 +3011,44 @@ void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, 
         fill(dc, rect(45, 79, 55, 89), body);
         round_body(rect(29, 89, 71, 95), 4);
     }
+    if (hasApps) {
+        const auto right = area.right - ui.px(space::xs), bottom = area.bottom - ui.px(space::xs);
+        const int side = ui.px(metrics::compactToolbarControl);
+        const RECT badge{right - side, bottom - side, right, bottom};
+        paint_rounded_frame(dc, badge, colors.surface, colors.border, ui.px(metrics::controlCorner), ui.px(1));
+        const int inset = ui.px(space::xs);
+        paint_tool_icon(dc, ui, ToolIcon::grid, {badge.left + inset, badge.top + inset}, colors.accent);
+    }
+}
+
+DeviceTileRows device_tile_rows(RECT icon, const Context& ui) noexcept {
+    constexpr int rowHeight = 22;
+    const auto row = [&](int index) {
+        const int offset = space::sm + index * (rowHeight + space::xs);
+        return RECT{icon.left, icon.bottom + ui.px(offset), icon.right, icon.bottom + ui.px(offset + rowHeight)};
+    };
+    return {row(0), row(1), row(2), row(3)};
+}
+
+void paint_device_tile_row(HDC dc, RECT area, const Context& ui, const wchar_t* label,
+                           const wchar_t* value, bool enabled) noexcept {
+    const auto& colors = ui.colors();
+    const auto face = !value && enabled && !ui.high_contrast()
+        ? soft_outline(ui, colors.surface, RGB(107, 214, 195), ui.theme() == Theme::dark ? 20 : 22) : colors.surface;
+    paint_device_tile_row_face(dc, area, ui, face, soft_outline(ui, face, colors.border, 76));
+    InflateRect(&area, -ui.px(space::sm), 0);
+    constexpr UINT flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    const auto text = enabled ? colors.text : colors.muted;
+    if (!value) {
+        ui.text(dc, area, label, Type::strong, text, flags | DT_CENTER);
+        return;
+    }
+    auto labelArea = area;
+    auto valueArea = area;
+    valueArea.left = std::min(valueArea.right, area.left + ui.px(66));
+    labelArea.right = valueArea.left;
+    ui.text(dc, labelArea, label, Type::caption, text, flags);
+    ui.text(dc, valueArea, value, Type::caption, colors.muted, flags | DT_RIGHT);
 }
 
 void paint_status_bar(HDC dc, RECT bounds, const Context& ui) noexcept {
@@ -3919,7 +4086,7 @@ void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, boo
     if (outline) {
         if (focused && ui.high_contrast()) {
             fill(dc,area,c.surface);
-            frame(dc,area,c.focus,ui.px(2));
+            frame(dc,area,c.focus,ui.px(1));
         } else {
             if (!ui.high_contrast()) fill(dc,area,c.subtle);
             paint_control_face(dc,area,ui,c.surface,soft_outline(ui,c.surface,focused ? c.focus : c.border,focused ? 54 : 78));
@@ -4246,7 +4413,49 @@ void DialogAppearance::apply(HWND hwnd, UINT dpi) noexcept {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
+namespace {
+void paint_content_frame(HWND control, HDC dc, const Context& ui) noexcept {
+    RECT bounds{};
+    GetWindowRect(control, &bounds);
+    OffsetRect(&bounds, -bounds.left, -bounds.top);
+    frame(dc, bounds, ui.colors().border, ui.px(1));
+}
+
+LRESULT CALLBACK content_frame_proc(HWND control, UINT message, WPARAM wp, LPARAM lp,
+                                    UINT_PTR id, DWORD_PTR reference) noexcept {
+    const auto& ui = *reinterpret_cast<const Context*>(reference);
+    if (message == WM_NCCALCSIZE) {
+        auto& bounds = wp ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] : *reinterpret_cast<RECT*>(lp);
+        const int edge = ui.px(1);
+        if (bounds.right - bounds.left > 2 * edge && bounds.bottom - bounds.top > 2 * edge)
+            InflateRect(&bounds, -edge, -edge);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(control, content_frame_proc, id);
+    }
+    const auto result = DefSubclassProc(control, message, wp, lp);
+    if (message == WM_NCPAINT) {
+        if (const HDC dc = GetWindowDC(control)) {
+            paint_content_frame(control, dc, ui);
+            ReleaseDC(control, dc);
+        }
+    } else if (message == WM_PRINT && (lp & PRF_NONCLIENT) &&
+               (!(lp & PRF_CHECKVISIBLE) || IsWindowVisible(control))) {
+        paint_content_frame(control, reinterpret_cast<HDC>(wp), ui);
+    }
+    return result;
+}
+}
+
+bool style_content_frame(HWND control, const Context& ui) noexcept {
+    if (!SetWindowSubclass(control, content_frame_proc, 1, reinterpret_cast<DWORD_PTR>(&ui))) return false;
+    clear_native_control_edge(control);
+    return SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+}
+
 bool style_list(const Context& ui, HWND control) noexcept {
+    if (has_native_control_edge(control) || GetWindowSubclass(control, content_frame_proc, 1, nullptr))
+        (void)style_content_frame(control, ui);
     const HWND header = ListView_GetHeader(control);
     if (header && !SetWindowSubclass(header, header_proc, subclassId, reinterpret_cast<DWORD_PTR>(&ui)))
         return false;
@@ -4625,6 +4834,8 @@ void draw_tree_drop_preview(const Context& ui,HDC dc,HWND tree,RECT area,const w
 }
 
 void style_tree(const Context& ui, HWND control, int rowHeightPercent, int indentPercent) noexcept {
+    if (has_native_control_edge(control) || GetWindowSubclass(control, content_frame_proc, 1, nullptr))
+        (void)style_content_frame(control, ui);
     ui.set_font(control);
     auto rowHeight = ui.px(metrics::treeRow);
     if (rowHeightPercent != 100) rowHeight = 2 * MulDiv(rowHeight / 2,rowHeightPercent,100);
@@ -4743,12 +4954,8 @@ void style_compact_progress(const Context& ui, HWND control) noexcept {
     if (!SetWindowSubclass(control, compact_progress_proc, compactProgressId, reinterpret_cast<DWORD_PTR>(&ui)))
         return;
     // The progress HWND keeps its native range and accessibility provider.
-    const auto style = GetWindowLongPtrW(control, GWL_STYLE);
-    const auto extendedStyle = GetWindowLongPtrW(control, GWL_EXSTYLE);
-    constexpr LONG_PTR edges = WS_EX_STATICEDGE | WS_EX_CLIENTEDGE;
-    if ((style & WS_BORDER) || (extendedStyle & edges)) {
-        SetWindowLongPtrW(control, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_BORDER));
-        SetWindowLongPtrW(control, GWL_EXSTYLE, extendedStyle & ~edges);
+    if (has_native_control_edge(control)) {
+        clear_native_control_edge(control);
         SetWindowPos(control, nullptr, 0, 0, 0, 0,
                      SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }

@@ -10,6 +10,8 @@
 
 namespace fw3::transfer::remote {
 
+inline constexpr wchar_t app_catalog_changed_message[] = L"FW3.Transfer.AppCatalogChanged";
+
 struct GameEntry {
     std::string id;
     std::wstring title;

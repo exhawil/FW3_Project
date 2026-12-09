@@ -403,15 +403,20 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     auto reportedAudio = AudioState::starting;
     bool showingSecure{};
     bool lastFrameSecure{};
+    bool captureSourceChanged{};
     auto nextGameKeyFrame = Clock::now();
-    const auto sendFrame = [&](ID3D11Texture2D& frame, bool secureFrame) {
+    const auto sendFrame = [&](ID3D11Texture2D& frame, bool secureFrame, Clock::time_point captured) {
         if (measured) ++measurements[capturedCount];
         if (!output.accepts_video()) {
             if (measured) ++measurements[skippedCount];
             return false;
         }
-        const auto captured = measured ? Clock::now() : Clock::time_point{};
+        const auto encoding = measured ? Clock::now() : Clock::time_point{};
         const bool refresh = game && Clock::now() >= nextGameKeyFrame;
+        if (captureSourceChanged || secureFrame != lastFrameSecure) {
+            encoder->clear_input_surfaces();
+            captureSourceChanged = false;
+        }
         encoder->encode(!secureFrame && scaler ? scaler->draw(frame) : frame, packet,
                         firstFrame || refresh || secureFrame != lastFrameSecure);
         if (game && (firstFrame || refresh)) nextGameKeyFrame = Clock::now() + 2s;
@@ -420,9 +425,9 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         if (measured) {
             const auto encodedAt = Clock::now();
             measurements[captureElapsedUs] = static_cast<std::uint32_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(captured - measurementStart).count());
+                std::chrono::duration_cast<std::chrono::microseconds>(std::max(captured, measurementStart) - measurementStart).count());
             measurements[encodeUs] = static_cast<std::uint32_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(encodedAt - captured).count());
+                std::chrono::duration_cast<std::chrono::microseconds>(encodedAt - encoding).count());
             output.video(packet, measurements, encodedAt);
         } else output.video(packet);
         return true;
@@ -435,6 +440,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         bool gameWindowVisible = true;
         const auto switchGameCapture = [&](HWND window) {
             capture = std::make_unique<DesktopCapture>(window, fps, &capture->device());
+            captureSourceChanged = true;
             gameWindow = window;
             firstFrame = true;
             if (channel.can_stream_audio()) startAudio(window);
@@ -505,7 +511,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 output.control(Message::videoRate, rateAck);
             }
             if (secure && secure->read([&](ID3D11Texture2D& frame) {
-                return sendFrame(frame, true);
+                return sendFrame(frame, true, Clock::now());
             })) {
                 showingSecure = true;
                 std::this_thread::sleep_for(16ms);
@@ -520,12 +526,13 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 std::this_thread::sleep_for(16ms);
                 continue;
             }
-            const auto consume = [&](ID3D11Texture2D& frame) {
+            const auto consume = [&](ID3D11Texture2D& frame, Clock::time_point captured) {
                 if (gameWindow) {
                     lastCapture = Clock::now();
                     const auto current = capture->size();
                     if (current.width != captureSize.width || current.height != captureSize.height) {
                         captureSize = current;
+                        captureSourceChanged = true;
                         scaler.reset();
                         if (current.width != encoded.width || current.height != encoded.height)
                             scaler = std::make_unique<FrameScaler>(capture->device(), current, encoded,
@@ -533,7 +540,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                         firstFrame = true;
                     }
                 }
-                sendFrame(frame, false);
+                sendFrame(frame, false, captured);
             };
             try { capture->read_frame(16, consume); }
             catch (const std::runtime_error&) { if (!game || !capture->closed()) throw; }

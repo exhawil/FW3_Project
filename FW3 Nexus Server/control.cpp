@@ -4,7 +4,9 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <filesystem>
+#include <mutex>
 #include <utility>
 
 namespace nexus {
@@ -84,14 +86,20 @@ std::string json_string(std::wstring_view value){
     }
     return result+'"';
 }
-static Result run_remote(const Connection& connection,std::wstring_view remote,std::string_view input,
-                         ULONGLONG timeout,HANDLE archive=nullptr){
-    if(!valid_endpoint(connection.endpoint) || !valid_port(connection.port)) return fail(L"Enter the SSH address as user@host and a valid port.");
-    if(!regular(connection.identity) || !regular(connection.knownHosts)) return fail(L"Select existing absolute paths for the SSH private key and known_hosts.");
+namespace {
+struct RemoteProcess {
+    Handle readOutput, writeInput, process, job;
+    std::wstring open(const Connection& connection,std::wstring_view remote,HANDLE archive=nullptr);
+    bool write(std::string_view bytes);
+};
+
+std::wstring RemoteProcess::open(const Connection& connection,std::wstring_view remote,HANDLE archive){
+    if(!valid_endpoint(connection.endpoint) || !valid_port(connection.port)) return L"Enter the SSH address as user@host and a valid port.";
+    if(!regular(connection.identity) || !regular(connection.knownHosts)) return L"Select existing absolute paths for the SSH private key and known_hosts.";
     wchar_t system[MAX_PATH]{};
-    if(!GetSystemDirectoryW(system,MAX_PATH)) return fail(L"Could not locate the Windows system folder.");
+    if(!GetSystemDirectoryW(system,MAX_PATH)) return L"Could not locate the Windows system folder.";
     const std::wstring ssh=std::wstring(system)+L"\\OpenSSH\\ssh.exe";
-    if(!regular(ssh)) return fail(L"The Windows OpenSSH Client component is unavailable.");
+    if(!regular(ssh)) return L"The Windows OpenSSH Client component is unavailable.";
     std::wstring command=quote(ssh)+L" -T -F NUL -o BatchMode=yes -o StrictHostKeyChecking=yes"
         L" -o IdentitiesOnly=yes -o ClearAllForwardings=yes -o ConnectTimeout=6"
         L" -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o GlobalKnownHostsFile=NUL -o "+
@@ -99,15 +107,15 @@ static Result run_remote(const Connection& connection,std::wstring_view remote,s
         L" -p "+connection.port+L" -- "+quote(connection.endpoint)+L" "+
         quote(remote);
     SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
-    Handle readOutput, writeOutput, readInput, writeInput, process, thread, job;
+    Handle writeOutput, readInput, thread;
     if(!CreatePipe(&readOutput.value,&writeOutput.value,&inheritable,65536) ||
        !SetHandleInformation(readOutput.value,HANDLE_FLAG_INHERIT,0) ||
        (!archive && (!CreatePipe(&readInput.value,&writeInput.value,&inheritable,65536) ||
-       !SetHandleInformation(writeInput.value,HANDLE_FLAG_INHERIT,0)))) return fail(L"Could not open process pipes.");
+       !SetHandleInformation(writeInput.value,HANDLE_FLAG_INHERIT,0)))) return L"Could not open process pipes.";
     job.value=CreateJobObjectW(nullptr,nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if(!job.value || !SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return fail(L"Could not initialize the SSH job.");
+    if(!job.value || !SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return L"Could not initialize the SSH job.";
     STARTUPINFOW startup{};
     startup.cb=sizeof(startup);
     startup.dwFlags=STARTF_USESTDHANDLES;
@@ -116,41 +124,51 @@ static Result run_remote(const Connection& connection,std::wstring_view remote,s
     startup.hStdError=writeOutput.value;
     PROCESS_INFORMATION child{};
     if(!CreateProcessW(ssh.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,&startup,&child))
-        return fail(L"Could not start Windows OpenSSH.");
+        return L"Could not start Windows OpenSSH.";
     process.value=child.hProcess;
     thread.value=child.hThread;
     if(!AssignProcessToJobObject(job.value,process.value) || ResumeThread(thread.value)==DWORD(-1)){
         TerminateProcess(process.value,2);
-        return fail(L"Could not attach the SSH process to the job.");
+        return L"Could not attach the SSH process to the job.";
     }
-    readInput.close();
-    writeOutput.close();
-    if(!input.empty()){
-        DWORD written{};
-        if(!WriteFile(writeInput.value,input.data(),static_cast<DWORD>(input.size()),&written,nullptr) || written!=input.size())
-            return fail(L"Could not send the management input.");
-    }
-    writeInput.close();
+    return {};
+}
+
+bool RemoteProcess::write(std::string_view bytes){
+    DWORD written{};
+    return bytes.empty() || (WriteFile(writeInput.value,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr) &&
+        written==bytes.size());
+}
+}
+
+static Result run_remote(const Connection& connection,std::wstring_view remote,std::string_view input,
+                         ULONGLONG timeout,HANDLE archive=nullptr){
+    RemoteProcess session;
+    if(auto error=session.open(connection,remote,archive); !error.empty()) return fail(std::move(error));
+    if(!session.write(input)) return fail(L"Could not send the management input.");
+    session.writeInput.close();
+    const auto readOutput=session.readOutput.value;
+    const auto process=session.process.value;
     const ULONGLONG deadline=GetTickCount64()+timeout;
     std::string output;
     for(;;){
         DWORD available{};
-        if(PeekNamedPipe(readOutput.value,nullptr,0,nullptr,&available,nullptr) && available){
+        if(PeekNamedPipe(readOutput,nullptr,0,nullptr,&available,nullptr) && available){
             char buffer[4096];
             DWORD read{};
-            if(ReadFile(readOutput.value,buffer,std::min<DWORD>(available,sizeof(buffer)),&read,nullptr)){
+            if(ReadFile(readOutput,buffer,std::min<DWORD>(available,sizeof(buffer)),&read,nullptr)){
                 if(output.size()+read>4*1024*1024) return fail(L"Server response exceeded the output limit.");
                 output.append(buffer,read);
                 continue;
             }
         }
-        if(WaitForSingleObject(process.value,20)==WAIT_OBJECT_0){
-            if(!PeekNamedPipe(readOutput.value,nullptr,0,nullptr,&available,nullptr) || !available) break;
+        if(WaitForSingleObject(process,20)==WAIT_OBJECT_0){
+            if(!PeekNamedPipe(readOutput,nullptr,0,nullptr,&available,nullptr) || !available) break;
         }
         if(GetTickCount64()>deadline) return fail(L"The server operation timed out.");
     }
     DWORD exit=2;
-    GetExitCodeProcess(process.value,&exit);
+    GetExitCodeProcess(process,&exit);
     return {exit,from_utf8(output)};
 }
 
@@ -161,6 +179,121 @@ Result run(const Connection& connection,std::wstring_view action,std::string_vie
     const bool backupJob=action==L"backup" || action==L"verify-backup" || action==L"restore-backup";
     const auto remote=std::wstring(L"bash \"$HOME/nexus-server/current/Bootstrap/Templates/termux-server-control.sh\" ")+std::wstring(action);
     return run_remote(connection,remote,input,backupJob?300000:45000);
+}
+
+namespace {
+constexpr std::array readActions{L"status",L"system-status",L"logs",L"backups",L"release-list",
+    L"accounts",L"sessions",L"audit",L"devices",L"services",L"translation-status",L"log-settings"};
+constexpr size_t maxReadResult=4*1024*1024;
+
+std::wstring read_command(){
+    // Keep the command text separate from SSH stdin. Stdin carries only framed requests.
+    const std::string script=std::string(R"sh(
+export LC_ALL=C
+probe_system() (
+)sh")+std::string(systemStatusScript)+R"sh(
+)
+while IFS=$'\t' read -r action payload; do
+    rc=0
+    case "$action" in
+        system-status) response=$(probe_system 2>&1 </dev/null) || rc=$? ;;
+        release-list) response=$(bash "$HOME/nexus-server/release-command" list 2>&1 </dev/null) || rc=$? ;;
+        status|logs|backups|accounts|sessions|audit|devices|services|translation-status|log-settings)
+            response=$(bash "$HOME/nexus-server/current/Bootstrap/Templates/termux-server-control.sh" "$action" 2>&1 <<< "$payload") || rc=$? ;;
+        *) response='Invalid read operation'; rc=2 ;;
+    esac
+    printf 'FW3READ %d %d\n%s' "$rc" "${#response}" "$response"
+done
+)sh";
+    const auto shell_literal=[](std::string_view value){
+        std::string quoted="'";
+        for(const char c:value){
+            if(c=='\'') quoted+="'\\''";
+            else if(c!='\r') quoted+=c;
+        }
+        return quoted+"'";
+    };
+    const std::string command=
+        "root=\"$HOME/nexus-server\"; worker=\"$root/current/Bootstrap/Server/host-read.js\"; "
+        "if [ -f \"$worker\" ]; then exec node \"$worker\" stream \"$root\" "+
+        shell_literal(systemStatusScript)+"; fi; exec bash -c "+shell_literal(script);
+    return from_utf8(command);
+}
+
+bool same_connection(const Connection& a,const Connection& b){
+    return a.endpoint==b.endpoint && a.port==b.port && a.identity==b.identity && a.knownHosts==b.knownHosts;
+}
+}
+
+struct ReadChannel::Impl {
+    std::mutex mutex;
+    Connection connection;
+    std::unique_ptr<RemoteProcess> remote;
+
+    bool exchange(std::wstring_view action,std::string_view input,Result& result){
+        auto request=to_utf8(action)+"\t"+std::string(input)+"\n";
+        const bool sent=remote->write(request);
+        SecureZeroMemory(request.data(),request.size());
+        if(!sent) return false;
+
+        const auto deadline=GetTickCount64()+8000;
+        std::string output;
+        size_t body=0, length=0;
+        unsigned exit=2;
+        while(GetTickCount64()<deadline){
+            DWORD available{}, received{};
+            char buffer[8192];
+            if(!PeekNamedPipe(remote->readOutput.value,nullptr,0,nullptr,&available,nullptr)) return false;
+            if(!available){
+                if(WaitForSingleObject(remote->process.value,5)!=WAIT_TIMEOUT) return false;
+                continue;
+            }
+            if(!ReadFile(remote->readOutput.value,buffer,std::min<DWORD>(available,sizeof(buffer)),&received,nullptr) ||
+               !received || output.size()+received>maxReadResult+64) return false;
+            output.append(buffer,received);
+            if(!body){
+                const auto newline=output.find('\n');
+                if(newline==std::string::npos){if(output.size()>64) return false;continue;}
+                if(newline>64 || !output.starts_with("FW3READ ")) return false;
+                const auto end=output.data()+newline;
+                auto code=std::from_chars(output.data()+8,end,exit);
+                if(code.ec!=std::errc{} || code.ptr==end || *code.ptr!=' ') return false;
+                auto size=std::from_chars(code.ptr+1,end,length);
+                if(size.ec!=std::errc{} || size.ptr!=end || length>maxReadResult) return false;
+                body=newline+1;
+            }
+            if(output.size()==body+length){
+                result={exit,from_utf8(std::string_view(output).substr(body))};
+                return true;
+            }
+            if(output.size()>body+length) return false;
+        }
+        return false;
+    }
+};
+
+ReadChannel::ReadChannel():impl_(std::make_unique<Impl>()){}
+ReadChannel::~ReadChannel()=default;
+
+Result ReadChannel::run(const Connection& connection,std::wstring_view action,std::string_view input){
+    if(std::ranges::find(readActions,action)==readActions.end() || input.size()>16384 ||
+       input.find_first_of("\r\n\t\0",0,4)!=std::string_view::npos || (privileged(action) && input.empty()))
+        return nexus::run(connection,action,input);
+    {
+        std::lock_guard lock(impl_->mutex);
+        if(!same_connection(connection,impl_->connection)) impl_->remote.reset();
+        if(!impl_->remote){
+            auto remote=std::make_unique<RemoteProcess>();
+            if(remote->open(connection,read_command()).empty()){
+                impl_->connection=connection;
+                impl_->remote=std::move(remote);
+            }
+        }
+        Result result;
+        if(impl_->remote && impl_->exchange(action,input,result)) return result;
+        impl_->remote.reset();
+    }
+    return nexus::run(connection,action,input);
 }
 
 Result stage_release(const Connection& connection,std::wstring_view archive){

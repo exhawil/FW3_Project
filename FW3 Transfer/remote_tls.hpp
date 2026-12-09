@@ -27,7 +27,7 @@ public:
     [[nodiscard]] bool buffered() const noexcept;
     std::size_t read_some(std::span<char> bytes);
     void read(std::span<char> bytes);
-    void write(std::span<const char> bytes);
+    void write(std::span<const char> bytes, std::span<const char> tail = {});
 
 private:
     struct State;

@@ -100,6 +100,7 @@ public final class DeviceService extends Service {
         startForeground(47639, notification("주변 기기 검색과 파일 수신이 켜져 있습니다."),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         current = this;
+        DownloadFolder.clearUnusedAsync(this);
         var wifi = getSystemService(WifiManager.class);
         if (wifi != null) {
             discoveryLock = wifi.createMulticastLock("FW3 nearby devices");
@@ -117,6 +118,7 @@ public final class DeviceService extends Service {
             PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_transfer_arrows)
             .setContentTitle("FW3 Transfer").setContentText(status).setContentIntent(open).setOnlyAlertOnce(true)
+            .setStyle(new Notification.BigTextStyle().bigText(status))
             .setOngoing(true).addAction(new Notification.Action.Builder(null, "종료", stop).build()).build();
     }
 
@@ -125,7 +127,8 @@ public final class DeviceService extends Service {
             var deviceIdentity = Transport.identity();
             var deviceKey = Transport.hex(Transport.hash(Transport.publicKey(deviceIdentity)));
             var directory = new PeerDirectory(getSharedPreferences("fw3-approved-devices", MODE_PRIVATE),
-                getSystemService(ConnectivityManager.class), deviceKey, deviceName(this), this::peersChanged,
+                getSystemService(ConnectivityManager.class), deviceKey, deviceIdentity, deviceName(this),
+                getPackageManager().getPackageInfo(getPackageName(), 0).versionName, this::peersChanged,
                 this::networkChanged);
             RelayRoute stored = null;
             try { stored = RelayPreferences.load(this); }
@@ -152,12 +155,14 @@ public final class DeviceService extends Service {
     void refreshUi() { sendBroadcast(new Intent(UPDATE).setPackage(getPackageName())); }
 
     private void peersChanged() {
+        if (stopped) return;
         refreshUi();
         var invitations = enrollment;
         if (invitations != null) invitations.discover();
     }
 
     private void networkChanged() {
+        if (stopped) return;
         RelayRoute.networkChanged();
         main.post(() -> {
             if (stopped) return;
@@ -309,15 +314,19 @@ public final class DeviceService extends Service {
         finally { result.complete(false); }
     }
 
-    boolean approve(String key, String filename, long size, int count) throws Exception {
+    boolean approve(Transport transport, String key, String filename, long size, int count,
+                    CompletableFuture<Boolean> decision) throws Exception {
         var directory = peers;
         if (stopped || directory == null || !directory.paired(key)) return false;
         if (automaticFiles(this) || directory.automatic(key)) return true;
-        var decision = new CompletableFuture<Boolean>();
-        main.post(() -> {
-            var peer = directory.device(key);
-            if (stopped || decision.isDone() || !directory.paired(key) || peer == null ||
+        if (!main.post(() -> {
+            if (stopped || decision.isDone() || !directory.paired(key) ||
                 (filePrompt != null && !filePrompt.decision().isDone())) {
+                decision.complete(false);
+                return;
+            }
+            var peer = directory.device(key);
+            if (peer == null) {
                 decision.complete(false);
                 return;
             }
@@ -328,10 +337,11 @@ public final class DeviceService extends Service {
             filePrompt = prompt;
             decision.whenComplete((ignored, error) -> main.post(() -> clearFilePrompt(prompt)));
             presentFilePrompt();
-        });
-        try { return decision.get(82, TimeUnit.SECONDS); }
-        catch (java.util.concurrent.TimeoutException expired) { return false; }
-        finally { decision.complete(false); }
+        })) {
+            decision.complete(false);
+            return false;
+        }
+        return transport.awaitFileApproval(decision, 82_000);
     }
 
     private void answerFilePrompt(FilePrompt prompt, boolean accept) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -20,11 +21,20 @@ struct AndroidPairingResult {
     std::wstring error;
 };
 
+struct AndroidPairingCode {
+    wchar_t value[8]{};
+    AndroidPairingCode() = default;
+    AndroidPairingCode(const AndroidPairingCode&) = delete;
+    AndroidPairingCode& operator=(const AndroidPairingCode&) = delete;
+    ~AndroidPairingCode() { SecureZeroMemory(value, sizeof(value)); }
+};
+
 AndroidPairingResult pair_android_wifi(std::wstring_view address, std::wstring_view code,
                                        std::wstring_view connection, std::stop_token stop = {});
 
 // The caller owns the process handle.
 HANDLE launch_android_display(bool console, AndroidDisplay display, HWND owner = nullptr, unsigned dpi = 240,
                              std::wstring_view serial = {});
+void stop_android_displays(std::span<const HANDLE> processes) noexcept;
 
 }

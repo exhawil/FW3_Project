@@ -57,15 +57,20 @@ struct FrameSignal {
     ~FrameSignal() { CloseHandle(event); }
 };
 
-} // namespace
-
-DisplaySize active_display_size(HMONITOR monitor) {
+DEVMODEW active_display_mode(HMONITOR monitor) {
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     if (!GetMonitorInfoW(monitor, &info) || !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode))
         throw std::runtime_error("Cannot read the display's active pixel dimensions");
+    return mode;
+}
+
+} // namespace
+
+DisplaySize active_display_size(HMONITOR monitor) {
+    const auto mode = active_display_mode(monitor);
     return {mode.dmPelsWidth, mode.dmPelsHeight};
 }
 
@@ -122,7 +127,14 @@ try : state_(std::make_unique<State>()) {
     state.followsWindow = window != nullptr;
     if (maxFramesPerSecond)
         state.interval = std::chrono::duration_cast<decltype(state.interval)>(std::chrono::seconds(1)) / maxFramesPerSecond;
-    if (!window) state.size = active_display_size(monitor);
+    if (!window) {
+        const auto mode = active_display_mode(monitor);
+        state.size = {mode.dmPelsWidth, mode.dmPelsHeight};
+        // A display already running at the stream rate supplies its own cadence.
+        if ((mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1 &&
+            mode.dmDisplayFrequency <= maxFramesPerSecond)
+            state.interval = {};
+    }
     if (device) state.device = device;
     else create_video_device(state.device.GetAddressOf());
     if (!GraphicsCaptureSession::IsSupported()) throw std::runtime_error("Windows screen capture is unavailable");
@@ -173,7 +185,7 @@ ID3D11Device& DesktopCapture::device() const { return *state_->device.Get(); }
 DisplaySize DesktopCapture::size() const { return state_->size; }
 bool DesktopCapture::closed() const noexcept { return state_->signal->closed.load(); }
 
-bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const std::function<void(ID3D11Texture2D&)>& consume) try {
+bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume) try {
     auto& state = *state_;
     const auto ready = WaitForSingleObject(state.signal->event, timeoutMs);
     if (state.signal->closed) throw std::runtime_error("The controlled display was disconnected");
@@ -182,8 +194,8 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const std::function<voi
     auto frame = state.pool.TryGetNextFrame();
     if (!frame) return false;
     if (auto newer = state.pool.TryGetNextFrame()) frame = std::move(newer);
+    const auto timestamp = frame.SystemRelativeTime();
     if (state.interval.count()) {
-        const auto timestamp = frame.SystemRelativeTime();
         // Match capture timestamps to the stream cadence. A small tolerance prevents a
         // 59.94 Hz source or capture jitter from dropping every other 60 Hz frame.
         constexpr auto tolerance = std::chrono::microseconds(750);
@@ -205,7 +217,10 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const std::function<voi
     winrt::com_ptr<ID3D11Texture2D> texture;
     winrt::check_hresult(frame.Surface().as<IDirect3DDxgiInterfaceAccess>()->GetInterface(
         __uuidof(ID3D11Texture2D), texture.put_void()));
-    consume(*texture.get());
+    // The frame time and MSVC's steady clock both use the Windows QPC epoch.
+    using Clock = std::chrono::steady_clock;
+    const auto captured = Clock::time_point(std::chrono::duration_cast<Clock::duration>(timestamp));
+    consume(*texture.get(), captured);
     return true;
 } catch (const winrt::hresult_error& error) {
     throw std::runtime_error("Cannot read the controlled display (" + std::to_string(error.code().value) + ")");

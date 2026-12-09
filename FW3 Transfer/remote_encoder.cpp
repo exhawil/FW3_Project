@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <nvEncodeAPI.h>
 
+#include <array>
 #include <stdexcept>
 #include <string>
 
@@ -36,17 +37,48 @@ struct VideoEncoder::State {
     HMODULE library{};
     NV_ENCODE_API_FUNCTION_LIST api{};
     void* encoder{};
-    NV_ENC_REGISTERED_PTR input{};
+    struct Input {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        NV_ENC_REGISTERED_PTR handle{};
+    };
+    std::array<Input, 2> captureInputs{};
+    std::size_t nextCaptureInput{};
     NV_ENC_OUTPUT_PTR output{};
     NV_ENC_CONFIG config{};
     NV_ENC_INITIALIZE_PARAMS initialization{};
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> surface;
     std::uint32_t width{}, height{};
+
+    NV_ENC_REGISTERED_PTR register_input(ID3D11Texture2D& texture) {
+        NV_ENC_REGISTER_RESOURCE resource{};
+        resource.version = NV_ENC_REGISTER_RESOURCE_VER;
+        resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+        resource.resourceToRegister = &texture;
+        resource.width = width;
+        resource.height = height;
+        resource.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
+        resource.bufferUsage = NV_ENC_INPUT_IMAGE;
+        check(api.nvEncRegisterResource(encoder, &resource), "Register D3D11 NVENC input");
+        return resource.registeredResource;
+    }
+
+    NV_ENC_REGISTERED_PTR input_for(ID3D11Texture2D& frame) {
+        for (const auto& input : captureInputs)
+            if (input.texture.Get() == &frame) return input.handle;
+
+        auto& input = captureInputs[nextCaptureInput];
+        if (input.handle) check(api.nvEncUnregisterResource(encoder, input.handle), "Unregister D3D11 NVENC input");
+        input = {};
+        const auto handle = register_input(frame);
+        input.texture = &frame;
+        input.handle = handle;
+        nextCaptureInput = (nextCaptureInput + 1) % captureInputs.size();
+        return handle;
+    }
 
     ~State() {
         if (output) api.nvEncDestroyBitstreamBuffer(encoder, output);
-        if (input) api.nvEncUnregisterResource(encoder, input);
+        for (const auto& input : captureInputs)
+            if (input.handle) api.nvEncUnregisterResource(encoder, input.handle);
         if (encoder) api.nvEncDestroyEncoder(encoder);
         if (library) FreeLibrary(library);
     }
@@ -141,27 +173,6 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     check(state.api.nvEncInitializeEncoder(state.encoder, &init), hevc
         ? "Initialize HEVC 4:4:4 encoder" : "Initialize H.264 4:2:0 encoder");
 
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(device.CreateTexture2D(&desc, nullptr, &state.surface)))
-        throw std::runtime_error("Cannot create D3D11 NVENC input surface");
-    device.GetImmediateContext(&state.context);
-
-    NV_ENC_REGISTER_RESOURCE resource{};
-    resource.version = NV_ENC_REGISTER_RESOURCE_VER;
-    resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-    resource.resourceToRegister = state.surface.Get();
-    resource.width = width;
-    resource.height = height;
-    resource.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
-    resource.bufferUsage = NV_ENC_INPUT_IMAGE;
-    check(state.api.nvEncRegisterResource(state.encoder, &resource), "Register NVENC input surface");
-    state.input = resource.registeredResource;
-
     NV_ENC_CREATE_BITSTREAM_BUFFER bitstream{};
     bitstream.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
     check(state.api.nvEncCreateBitstreamBuffer(state.encoder, &bitstream), "Create NVENC output buffer");
@@ -169,6 +180,16 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
 }
 
 VideoEncoder::~VideoEncoder() = default;
+
+void VideoEncoder::clear_input_surfaces() {
+    auto& state = *state_;
+    for (auto& input : state.captureInputs) {
+        if (!input.handle) continue;
+        check(state.api.nvEncUnregisterResource(state.encoder, input.handle), "Unregister D3D11 NVENC input");
+        input = {};
+    }
+    state.nextCaptureInput = 0;
+}
 
 void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
     auto& state = *state_;
@@ -192,10 +213,9 @@ void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet
         desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1)
         throw std::invalid_argument("NVENC input must match the encoder's BGRA surface");
 
-    state.context->CopyResource(state.surface.Get(), &frame);
     NV_ENC_MAP_INPUT_RESOURCE mapped{};
     mapped.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-    mapped.registeredResource = state.input;
+    mapped.registeredResource = state.input_for(frame);
     check(state.api.nvEncMapInputResource(state.encoder, &mapped), "Map NVENC input surface");
     struct Unmap {
         State& state;

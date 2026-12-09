@@ -1,10 +1,10 @@
 
 package com.fw3.transfer.viewer;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -16,8 +16,13 @@ final class FolderManifest {
     static final int MAX_BYTES = 64 * 1024 * 1024, MAX_ITEMS = 250_000;
     private static final int DIGEST_BYTES = 32, FILE_ID_BYTES = 36, MAX_PATH = 32767;
 
-    record Entry(String path, byte[] encodedPath, long size, byte[] identity) {
+    record Entry(String path, long size, boolean directory) {}
+
+    record EncodedEntry(String name, byte[] path, long size, byte[] identity) {
         boolean directory() { return identity == null; }
+        int sizeOnWire() {
+            return 1 + Long.BYTES + path.length + (directory() ? 0 : Long.BYTES + FILE_ID_BYTES);
+        }
     }
 
     record Listing(List<Entry> entries, long size) {}
@@ -29,8 +34,12 @@ final class FolderManifest {
             char ch = name.charAt(index);
             if (ch < 32 || "<>:\"/\\|?*".indexOf(ch) >= 0 || (ch >= 0x202a && ch <= 0x202e) ||
                 (ch >= 0x2066 && ch <= 0x2069)) throw invalid();
+            if (Character.isHighSurrogate(ch)) {
+                if (++index >= name.length() || !Character.isLowSurrogate(name.charAt(index))) throw invalid();
+            } else if (Character.isLowSurrogate(ch)) {
+                throw invalid();
+            }
         }
-        if (!StandardCharsets.UTF_8.newEncoder().canEncode(name)) throw invalid();
         String folded = name.toUpperCase(Locale.ROOT);
         if (folded.length() == 74 && folded.startsWith(".FW3-") &&
             (folded.endsWith(".PART") || folded.endsWith(".TREE"))) throw invalid();
@@ -48,16 +57,20 @@ final class FolderManifest {
         return name;
     }
 
-    static Entry entry(String path, long size, byte[] identity) throws IOException {
-        if (path.isEmpty() || path.length() > MAX_PATH || size < 0 ||
-                (identity != null && identity.length != FILE_ID_BYTES)) throw invalid();
+    private static void checkPath(String path) throws IOException {
+        if (path.isEmpty() || path.length() > MAX_PATH) throw invalid();
         int start = 0, separator;
         while ((separator = path.indexOf('\\', start)) >= 0) {
             checkedName(path.substring(start, separator));
             start = separator + 1;
         }
         checkedName(path.substring(start));
-        return new Entry(path, path.getBytes(StandardCharsets.UTF_8), size, identity);
+    }
+
+    static EncodedEntry encodedEntry(String path, long size, byte[] identity) throws IOException {
+        if (size < 0 || (identity != null && identity.length != FILE_ID_BYTES)) throw invalid();
+        checkPath(path);
+        return new EncodedEntry(path, path.getBytes(StandardCharsets.UTF_8), size, identity);
     }
 
     static int comparePaths(String left, String right) {
@@ -75,22 +88,22 @@ final class FolderManifest {
         return ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
     }
 
-    static byte[] encode(byte[] rootIdentity, List<Entry> entries) throws IOException {
+    static byte[] encode(byte[] rootIdentity, List<EncodedEntry> entries) throws IOException {
         if (rootIdentity.length != DIGEST_BYTES || entries.size() > MAX_ITEMS) throw invalid();
-        var output = new ByteArrayOutputStream();
-        output.write(rootIdentity, 0, rootIdentity.length);
+        int length = rootIdentity.length;
         for (var item : entries) {
-            if (item.encodedPath().length > MAX_BYTES - output.size() - 1 - Long.BYTES -
-                    (item.directory() ? 0 : Long.BYTES + FILE_ID_BYTES)) throw invalid();
-            output.write(item.directory() ? 'D' : 'F');
-            output.write(number(item.encodedPath().length), 0, Long.BYTES);
-            output.write(item.encodedPath(), 0, item.encodedPath().length);
-            if (!item.directory()) {
-                output.write(number(item.size()), 0, Long.BYTES);
-                output.write(item.identity(), 0, item.identity().length);
-            }
+            int size = item.sizeOnWire();
+            if (size > MAX_BYTES - length) throw invalid();
+            length += size;
         }
-        return output.toByteArray();
+        var output = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
+        output.put(rootIdentity);
+        for (var item : entries) {
+            boolean directory = item.directory();
+            output.put((byte)(directory ? 'D' : 'F')).putLong(item.path().length).put(item.path());
+            if (!directory) output.putLong(item.size()).put(item.identity());
+        }
+        return output.array();
     }
 
     static Listing decode(byte[] manifest, long expected) throws IOException {
@@ -98,6 +111,7 @@ final class FolderManifest {
         var input = ByteBuffer.wrap(manifest).order(ByteOrder.LITTLE_ENDIAN);
         input.position(DIGEST_BYTES);
         var decoder = StandardCharsets.UTF_8.newDecoder();
+        var decoded = CharBuffer.allocate(256);
         var paths = new TreeMap<String, Entry>(FolderManifest::comparePaths);
         var entries = new ArrayList<Entry>();
         long total = 0;
@@ -107,19 +121,24 @@ final class FolderManifest {
             long length = input.getLong();
             if ((kind != 'D' && kind != 'F') || length < 1 || length > MAX_PATH * 4L ||
                     length > input.remaining()) throw invalid();
-            var encoded = input.slice();
-            encoded.limit((int)length);
-            String path = decoder.decode(encoded).toString();
-            input.position(input.position() + (int)length);
+            int needed = (int)Math.min(length, MAX_PATH);
+            if (needed > decoded.capacity())
+                decoded = CharBuffer.allocate(Math.min(MAX_PATH, Math.max(needed, 2 * decoded.capacity())));
+            decoded.clear();
+            int limit = input.limit();
+            input.limit(input.position() + (int)length);
+            decoder.reset();
+            if (!decoder.decode(input, decoded, true).isUnderflow() || !decoder.flush(decoded).isUnderflow())
+                throw invalid();
+            input.limit(limit);
+            String path = decoded.flip().toString();
             long size = 0;
-            byte[] identity = null;
             if (kind == 'F') {
                 if (input.remaining() < Long.BYTES + FILE_ID_BYTES) throw invalid();
                 size = input.getLong();
                 if (size < 0 || size > expected - total) throw invalid();
                 total += size;
-                identity = new byte[FILE_ID_BYTES];
-                input.get(identity);
+                input.position(input.position() + FILE_ID_BYTES);
             }
             int separator = path.lastIndexOf('\\');
             if (separator >= 0) {
@@ -127,7 +146,9 @@ final class FolderManifest {
                 Entry parent = paths.get(name);
                 if (parent == null || !parent.directory() || !parent.path().equals(name)) throw invalid();
             }
-            var item = entry(path, size, identity);
+            // The exact parent was already validated when its directory entry was read.
+            checkedName(path.substring(separator + 1));
+            var item = new Entry(path, size, kind == 'D');
             if (paths.putIfAbsent(path, item) != null) throw invalid();
             entries.add(item);
         }

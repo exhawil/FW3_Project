@@ -8,8 +8,7 @@
 
 namespace {
 using namespace fw3::android;
-constexpr std::string_view versions = "12345678ABCDEFGHIJKLMNOPQRSTUVWX";
-constexpr unsigned versionSize = 12, firstNative = 16, bitrateVersion = 20;
+constexpr unsigned versionSize = 12;
 
 unsigned decode(Bytes data) {
     unsigned value = 0;
@@ -46,11 +45,8 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         link.read(version);
         constexpr auto prefix = std::string_view("FW3 Remote ");
         constexpr auto timedVersions = std::string_view("lmno");
-        const auto timedIndex = timedVersions.find(static_cast<char>(version.back()));
-        const bool timed = timedIndex != timedVersions.npos;
-        const auto index = timed ? 40 + timedIndex : versions.find(static_cast<char>(version.back()));
-        if (!std::ranges::equal(Bytes(version).first(prefix.size()), bytes(prefix)) ||
-            index == versions.npos || index < firstNative)
+        const auto index = timedVersions.find(static_cast<char>(version.back()));
+        if (!std::ranges::equal(Bytes(version).first(prefix.size()), bytes(prefix)) || index == timedVersions.npos)
             throw std::runtime_error("지원하지 않는 원격 접속 버전입니다.");
         std::array<Byte, 72> viewer{};
         std::array<Byte, 16> viewerNonce{};
@@ -78,7 +74,7 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         auto result = env->NewIntArray(5);
         checked(env);
         const std::array<jint, 5> state{static_cast<jint>(decode(Bytes(mode).first(2))),
-            static_cast<jint>(decode(Bytes(mode).last(2))), index & 2 ? 1 : 0, index >= bitrateVersion ? 1 : 0, timed};
+            static_cast<jint>(decode(Bytes(mode).last(2))), index & 2 ? 1 : 0, 1, 1};
         env->SetIntArrayRegion(result, 0, static_cast<jsize>(state.size()), state.data());
         checked(env);
         return result;

@@ -13,12 +13,12 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstring>
 #include <fstream>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <span>
-#include <sstream>
 #include <thread>
 
 namespace fw3::transfer::web_relay {
@@ -27,10 +27,230 @@ using namespace std::chrono_literals;
 constexpr std::string_view path = "/fw3-relay";
 constexpr wchar_t widePath[] = L"/fw3-relay";
 constexpr size_t frameLimit = 1024 * 1024;
+constexpr wchar_t connectorAsset[] = L"/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe";
+constexpr std::uint64_t connectorSize = 55'584'112;
+constexpr std::string_view connectorSha256 = "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba";
+constexpr wchar_t cloudflareTokenFile[] = L"cloudflare-token.txt";
+constexpr std::string_view tokenHeader = "FW3-CLOUDFLARE-TOKEN/1\n";
+constexpr size_t maximumTokenLength = 4096;
+constexpr size_t maximumProtectedTokenBytes = maximumTokenLength * sizeof(wchar_t) + 4096;
 
 using Tcp = tunnel::Connection;
 using Http = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+bool valid_token(std::wstring_view token) {
+    return token.size() >= 32 && token.size() <= maximumTokenLength && std::ranges::all_of(token, [](wchar_t c) {
+        return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+               (c >= L'0' && c <= L'9') || c == L'+' || c == L'/' || c == L'=' || c == L'-' || c == L'_';
+    });
+}
+
+Handle open_token(const std::filesystem::path& directory) {
+    const auto storedPath = directory / cloudflareTokenFile;
+    const auto raw = CreateFileW(storedPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return Handle(nullptr, CloseHandle);
+    Handle file(raw, CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.get(), &info) || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return Handle(nullptr, CloseHandle);
+    return file;
+}
+
+bool read_token_header(HANDLE file) {
+    std::array<char, tokenHeader.size()> header;
+    DWORD count{};
+    return ReadFile(file, header.data(), static_cast<DWORD>(header.size()), &count, nullptr) &&
+           count == header.size() && std::string_view(header.data(), count) == tokenHeader;
+}
+
+struct TokenSecret {
+    DATA_BLOB data{};
+    TokenSecret() = default;
+    TokenSecret(const TokenSecret&) = delete;
+    TokenSecret& operator=(const TokenSecret&) = delete;
+    ~TokenSecret() {
+        if (data.pbData) {
+            SecureZeroMemory(data.pbData, data.cbData);
+            LocalFree(data.pbData);
+        }
+    }
+};
+
+void read_cloudflare_token(const std::filesystem::path& directory, TokenSecret& secret) {
+    const auto file = open_token(directory);
+    std::array<char, maximumProtectedTokenBytes> bytes;
+    DWORD count{};
+    if (!file || !read_token_header(file.get()) ||
+        !ReadFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) ||
+        !count || count == bytes.size())
+        throw Error{L"외부 접속 설정에서 Cloudflare 터널 토큰을 다시 저장하세요."};
+    DATA_BLOB encrypted{count, reinterpret_cast<BYTE*>(bytes.data())};
+    if (!CryptUnprotectData(&encrypted, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &secret.data))
+        throw Error{L"현재 Windows 계정에서 Cloudflare 토큰을 열 수 없습니다. 토큰을 다시 저장하세요."};
+    if (!secret.data.pbData || !secret.data.cbData || secret.data.cbData % sizeof(wchar_t) ||
+        !valid_token({reinterpret_cast<const wchar_t*>(secret.data.pbData), secret.data.cbData / sizeof(wchar_t)}))
+        throw Error{L"저장된 Cloudflare 토큰이 올바르지 않습니다. 토큰을 다시 저장하세요."};
+}
+
+class ConnectorEnvironment {
+public:
+    explicit ConnectorEnvironment(const std::filesystem::path& directory) {
+        TokenSecret secret;
+        read_cloudflare_token(directory, secret);
+        const std::wstring_view token(reinterpret_cast<const wchar_t*>(secret.data.pbData),
+                                      secret.data.cbData / sizeof(wchar_t));
+        constexpr std::wstring_view tokenVariable = L"TUNNEL_TOKEN=";
+        constexpr std::wstring_view tokenFileVariable = L"TUNNEL_TOKEN_FILE=";
+        const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> parent(GetEnvironmentStringsW(),
+                                                                                    FreeEnvironmentStringsW);
+        if (!parent) throw Error{L"Cloudflare 터널 실행 환경을 준비할 수 없습니다."};
+        const auto compare = [](std::wstring_view a, std::wstring_view b) {
+            return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE);
+        };
+        std::vector<std::wstring_view> entries;
+        size_t length = tokenVariable.size() + token.size() + 2;
+        for (auto entry = parent.get(); *entry;) {
+            const std::wstring_view text(entry);
+            entry += text.size() + 1;
+            if (compare(text.substr(0, tokenVariable.size()), tokenVariable) == CSTR_EQUAL ||
+                compare(text.substr(0, tokenFileVariable.size()), tokenFileVariable) == CSTR_EQUAL) continue;
+            entries.push_back(text);
+            length += text.size() + 1;
+        }
+        entries.push_back(tokenVariable);
+        const auto name = [](std::wstring_view entry) { return entry.substr(0, entry.find(L'=', 1)); };
+        std::ranges::sort(entries, [&](auto a, auto b) { return compare(name(a), name(b)) == CSTR_LESS_THAN; });
+        block_.reserve(length);
+        for (const auto entry : entries) {
+            block_.insert(block_.end(), entry.begin(), entry.end());
+            if (entry == tokenVariable) block_.insert(block_.end(), token.begin(), token.end());
+            block_.push_back(L'\0');
+        }
+        block_.push_back(L'\0');
+    }
+    ConnectorEnvironment(const ConnectorEnvironment&) = delete;
+    ConnectorEnvironment& operator=(const ConnectorEnvironment&) = delete;
+    ~ConnectorEnvironment() { SecureZeroMemory(block_.data(), block_.size() * sizeof(wchar_t)); }
+    wchar_t* data() { return block_.data(); }
+
+private:
+    std::vector<wchar_t> block_;
+};
+
+Handle verified_connector(const std::filesystem::path& binary, std::stop_token stop) {
+    const auto raw = CreateFileW(binary.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return Handle(nullptr, CloseHandle);
+    Handle file(raw, CloseHandle);
+    try {
+        const auto digest = file_sha256_handle(file.get(), connectorSize, stop);
+        constexpr char hex[] = "0123456789abcdef";
+        for (size_t index = 0; index < digest.size(); ++index) {
+            const auto byte = static_cast<unsigned char>(digest[index]);
+            if (connectorSha256[index * 2] != hex[byte >> 4] || connectorSha256[index * 2 + 1] != hex[byte & 15])
+                return Handle(nullptr, CloseHandle);
+        }
+    } catch (const Error&) {
+        if (stop.stop_requested()) throw;
+        return Handle(nullptr, CloseHandle);
+    }
+    return file;
+}
+
+std::wstring connector_path(HANDLE file) {
+    std::wstring resolved(512, L'\0');
+    auto length = GetFinalPathNameByHandleW(file, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED);
+    if (length >= resolved.size()) {
+        resolved.resize(static_cast<size_t>(length) + 1);
+        length = GetFinalPathNameByHandleW(file, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED);
+    }
+    if (!length || length >= resolved.size()) throw Error{L"검증된 Cloudflare 도구 경로를 확인할 수 없습니다."};
+    resolved.resize(length);
+    return resolved;
+}
+
+void clear_connector_log(const std::filesystem::path& logPath) {
+    if (!DeleteFileW(logPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+        throw Error{L"이전 Cloudflare 로그를 정리할 수 없습니다."};
+}
+
+class ConnectorStartupLog {
+public:
+    bool registered(const std::filesystem::path& logPath) {
+        if (!file_) {
+            const auto raw = CreateFileW(logPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (raw == INVALID_HANDLE_VALUE) return false;
+            file_.reset(raw);
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (GetFileType(raw) != FILE_TYPE_DISK || !GetFileInformationByHandle(raw, &info) ||
+                info.nNumberOfLinks != 1 || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+                throw Error{L"Cloudflare 로그가 일반 파일이 아닙니다."};
+        }
+        DWORD count{};
+        if (!ReadFile(file_.get(), buffer_.data() + tail_, readSize, &count, nullptr)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) return false;
+            throw Error{L"Cloudflare 로그를 읽을 수 없습니다."};
+        }
+        if (!count) return false;
+        const std::string_view bytes(buffer_.data(), tail_ + count);
+        if (bytes.find(marker) != bytes.npos) {
+            file_.reset();
+            return true;
+        }
+        tail_ = std::min(bytes.size(), marker.size() - 1);
+        std::memmove(buffer_.data(), bytes.data() + bytes.size() - tail_, tail_);
+        return false;
+    }
+
+private:
+    static constexpr std::string_view marker = "Registered tunnel connection";
+    static constexpr DWORD readSize = 64 * 1024;
+    Handle file_{nullptr, CloseHandle};
+    std::array<char, readSize + marker.size() - 1> buffer_;
+    size_t tail_{};
+};
+
+class ClientBridges {
+public:
+    ~ClientBridges() { stop(); }
+
+    template<class Function>
+    void start(Function function) {
+        std::lock_guard lock(mutex_);
+        workers_.remove_if([](const Worker& worker) { return worker.done->load(); });
+        auto done = std::make_shared<std::atomic_bool>(false);
+        workers_.push_back({done, std::jthread([done, task = std::move(function)](std::stop_token stop) mutable {
+            task(stop);
+            done->store(true);
+        })});
+    }
+
+    void stop() {
+        std::list<Worker> workers;
+        {
+            std::lock_guard lock(mutex_);
+            workers.swap(workers_);
+        }
+        for (auto& worker : workers) worker.thread.request_stop();
+    }
+
+private:
+    struct Worker {
+        std::shared_ptr<std::atomic_bool> done;
+        std::jthread thread;
+    };
+    std::mutex mutex_;
+    std::list<Worker> workers_;
+};
+
+ClientBridges& client_bridges() {
+    static ClientBridges bridges;
+    return bridges;
+}
 
 struct AsyncHttp {
     const Handle read{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
@@ -357,23 +577,108 @@ bool valid_host(std::wstring_view host) {
     return false;
 }
 
-void save_cloudflare_configuration(const std::filesystem::path& directory, std::wstring_view contents, bool enableOnStartup) {
-    std::wistringstream input{std::wstring(contents)};
-    std::wstring version, host, token, trailing;
-    if (!std::getline(input, version) || version != L"FW3-CLOUDFLARE/1" ||
-        !std::getline(input, host) || !valid_host(host) ||
-        !std::getline(input, token) || token.size() < 32 || token.size() > 4096 ||
-        !std::ranges::all_of(token, [](wchar_t c) {
-            return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-                   (c >= L'0' && c <= L'9') || c == L'+' || c == L'/' || c == L'=' || c == L'-' || c == L'_';
-        }) || std::getline(input, trailing))
-        throw Error{L"Cloudflare 호스트 이름과 터널 토큰이 들어 있는 연결 파일을 선택하세요."};
-    write_durable_setting(directory / L"cloudflare-token.txt", utf8(token));
+bool has_cloudflare_token(const std::filesystem::path& directory) {
+    const auto file = open_token(directory);
+    char encrypted{};
+    DWORD count{};
+    return file && read_token_header(file.get()) && ReadFile(file.get(), &encrypted, 1, &count, nullptr) && count == 1;
+}
+
+void save_cloudflare_settings(const std::filesystem::path& directory, std::wstring_view host, std::wstring_view token) {
+    if (!valid_host(host)) throw Error{L"Cloudflare 주소는 도메인 이름만 입력하세요."};
+    if (token.empty()) {
+        TokenSecret stored;
+        read_cloudflare_token(directory, stored);
+    } else {
+        if (!valid_token(token)) throw Error{L"Cloudflare 터널 토큰을 확인하세요."};
+        DATA_BLOB clear{static_cast<DWORD>(token.size() * sizeof(wchar_t)),
+                        reinterpret_cast<BYTE*>(const_cast<wchar_t*>(token.data()))}, encrypted{};
+        if (!CryptProtectData(&clear, L"FW3 Transfer Cloudflare", nullptr, nullptr, nullptr,
+                              CRYPTPROTECT_UI_FORBIDDEN, &encrypted))
+            throw Error{L"Cloudflare 터널 토큰을 Windows 계정에 저장할 수 없습니다."};
+        const std::unique_ptr<void, decltype(&LocalFree)> release(encrypted.pbData, LocalFree);
+        std::string contents(tokenHeader);
+        contents.append(reinterpret_cast<const char*>(encrypted.pbData), encrypted.cbData);
+        write_durable_setting(directory / cloudflareTokenFile, contents, true);
+    }
     write_durable_setting(directory / L"cloudflare-host.txt", utf8(host));
+}
+
+void save_cloudflare_configuration(const std::filesystem::path& directory, std::wstring_view contents, bool enableOnStartup) {
+    const auto line = [&] {
+        const auto end = contents.find(L'\n');
+        auto value = contents.substr(0, end);
+        contents.remove_prefix(end == contents.npos ? contents.size() : end + 1);
+        if (value.ends_with(L'\r')) value.remove_suffix(1);
+        return value;
+    };
+    const auto version = line();
+    const auto host = line();
+    const auto token = line();
+    if (version != L"FW3-CLOUDFLARE/1" || host.empty() || token.empty() || !contents.empty())
+        throw Error{L"Cloudflare 호스트 이름과 터널 토큰이 들어 있는 연결 파일을 선택하세요."};
+    save_cloudflare_settings(directory, host, token);
     if (enableOnStartup) write_durable_setting(directory / L"managed-relay-enabled", "1");
 }
 
+void install_cloudflare_connector(const std::filesystem::path& directory, std::stop_token stop) {
+    const auto target = directory / L"cloudflared.exe";
+    const auto cancelled = [&] {
+        if (stop.stop_requested()) throw Error{L"Cloudflare 도구 설치를 중지했습니다.", false, true};
+    };
+    cancelled();
+    if (verified_connector(target, stop)) return;
+    Http session(WinHttpOpen(L"FW3 Transfer", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                             WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
+    if (!session || !WinHttpSetTimeouts(session.get(), 5000, 5000, 5000, 5000))
+        throw Error{L"Cloudflare 도구 다운로드를 준비할 수 없습니다."};
+    Http server(WinHttpConnect(session.get(), L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0), WinHttpCloseHandle);
+    Http request(server ? WinHttpOpenRequest(server.get(), L"GET", connectorAsset, nullptr, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr,
+                 WinHttpCloseHandle);
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    if (!request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) ||
+        !WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr))
+        throw Error{L"Cloudflare 도구 다운로드 서버에 연결할 수 없습니다."};
+    DWORD status{}, statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) || status != 200)
+        throw Error{L"Cloudflare 도구 다운로드에 실패했습니다."};
+    cancelled();
+    std::filesystem::create_directories(directory);
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(directory.c_str(), L"cfw", 0, temporary))
+        throw Error{L"Cloudflare 도구 임시 파일을 만들 수 없습니다."};
+    struct TemporaryFile {
+        const wchar_t* path;
+        ~TemporaryFile() { DeleteFileW(path); }
+    } cleanup{temporary};
+    std::ofstream output(std::filesystem::path(temporary), std::ios::binary | std::ios::trunc);
+    if (!output) throw Error{L"Cloudflare 도구 임시 파일을 열 수 없습니다."};
+    std::array<char, 64 * 1024> buffer;
+    std::uint64_t bytes{};
+    for (;;) {
+        cancelled();
+        DWORD count{};
+        if (!WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &count))
+            throw Error{L"Cloudflare 도구 다운로드가 중단되었습니다."};
+        if (!count) break;
+        bytes += count;
+        if (bytes > connectorSize || !output.write(buffer.data(), count))
+            throw Error{L"Cloudflare 도구 다운로드 파일을 저장할 수 없습니다."};
+    }
+    output.close();
+    if (!output || bytes != connectorSize) throw Error{L"Cloudflare 도구 다운로드 파일의 크기가 다릅니다."};
+    if (!verified_connector(temporary, stop)) throw Error{L"Cloudflare 도구의 SHA-256 검증에 실패했습니다."};
+    cancelled();
+    if (!MoveFileExW(temporary, target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) &&
+        !verified_connector(target, stop))
+        throw Error{L"검증된 Cloudflare 도구를 설치할 수 없습니다."};
+}
+
 SOCKET connect(std::wstring_view hostname, std::stop_token stop) {
+    auto network = std::make_unique<Network>();
     Http session(nullptr, WinHttpCloseHandle), server(nullptr, WinHttpCloseHandle);
     auto websocket = std::make_unique<AsyncHttp>();
     if (auto error = http_upgrade(hostname, session, server, *websocket, stop); !error.empty())
@@ -396,13 +701,15 @@ SOCKET connect(std::wstring_view hostname, std::stop_token stop) {
     low_latency(remote.socket);
     low_latency(local.socket);
     websocket->socket = remote.socket;
-    std::thread([session = std::move(session), server = std::move(server), websocket = std::move(websocket),
-                 remote = std::move(remote), stop]() mutable {
+    client_bridges().start([network = std::move(network), session = std::move(session), server = std::move(server),
+                            websocket = std::move(websocket), remote = std::move(remote), stop]
+                           (std::stop_token workerStop) mutable {
         std::array<char, 32 * 1024> sendBytes{}, receiveBytes{};
         const auto handle = websocket->handle.get();
         const auto close = [&] { websocket->cancel(); };
         {
             std::stop_callback cancel(stop, close);
+            std::stop_callback shutdown(workerStop, close);
             try {
                 std::jthread transmit([&] {
                     while (WaitForSingleObject(websocket->stopped.get(), 0) == WAIT_TIMEOUT) {
@@ -430,9 +737,13 @@ SOCKET connect(std::wstring_view hostname, std::stop_token stop) {
             }
         }
         websocket.reset();
-    }).detach();
+        closesocket(remote.release());
+        network.reset();
+    });
     return local.release();
 }
+
+void stop_client_bridges() { client_bridges().stop(); }
 
 void serve(unsigned relayPort, std::stop_token stop, const std::function<void()>& ready) {
     Tcp listener;
@@ -490,22 +801,20 @@ void run_cloudflare(const std::filesystem::path& directory, std::stop_token stop
     std::getline(config, line);
     if (!line.empty() && line.back() == '\r') line.pop_back();
     const auto host = wide(line);
-    const bool quick = host == L"quick";
     const auto binary = directory / L"cloudflared.exe";
-    const auto token = directory / L"cloudflare-token.txt";
     const auto logPath = directory / L"cloudflare.log";
-    if ((!quick && (!valid_host(host) || !std::filesystem::is_regular_file(token))) ||
-        !std::filesystem::is_regular_file(binary))
+    if (!valid_host(host) || !std::filesystem::is_regular_file(binary))
         throw Error{L"Cloudflare 중계 연결 파일 또는 cloudflared가 없습니다."};
     StopEvent cancelled(stop);
     if (!cancelled) throw Error{L"Cloudflare 터널의 종료 이벤트를 만들 수 없습니다."};
     while (!stop.stop_requested()) {
-        std::error_code ignored;
-        std::filesystem::remove(logPath, ignored);
-        std::wstring args = L"\"" + binary.wstring() + L"\" tunnel --no-autoupdate --protocol http2 --logfile \"" +
-            logPath.wstring() + L"\"";
-        args += quick ? L" --url http://127.0.0.1:" + std::to_wstring(originPort) :
-                        L" run --token-file \"" + token.wstring() + L"\"";
+        auto verified = verified_connector(binary, stop);
+        if (!verified) throw Error{L"Cloudflare 도구를 검증하지 못했습니다. 연결 도구에서 다시 설치하세요."};
+        if (stop.stop_requested()) return;
+        const auto executable = connector_path(verified.get());
+        clear_connector_log(logPath);
+        std::wstring args = L"\"" + executable + L"\" tunnel --no-autoupdate --protocol http2 --logfile \"" +
+            logPath.wstring() + L"\" --loglevel info run";
         Handle job(CreateJobObjectW(nullptr, nullptr), CloseHandle);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -513,37 +822,27 @@ void run_cloudflare(const std::filesystem::path& directory, std::stop_token stop
             throw Error{L"Cloudflare 터널 프로세스를 준비할 수 없습니다."};
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
-        if (!CreateProcessW(binary.c_str(), args.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, directory.c_str(), &startup, &process))
-            throw Error{L"cloudflared를 실행할 수 없습니다."};
+        {
+            ConnectorEnvironment environment(directory);
+            if (!CreateProcessW(executable.c_str(), args.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(),
+                directory.c_str(), &startup, &process))
+                throw Error{L"cloudflared를 실행할 수 없습니다."};
+        }
         Handle running(process.hProcess, CloseHandle), thread(process.hThread, CloseHandle);
         if (!AssignProcessToJobObject(job.get(), running.get()) || ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
             TerminateProcess(running.get(), 1);
             throw Error{L"Cloudflare 터널 프로세스를 시작할 수 없습니다."};
         }
-        std::wstring endpoint = quick ? L"" : host;
+        verified.reset();
+        ConnectorStartupLog log;
         bool announced{};
         const auto deadline = std::chrono::steady_clock::now() + 45s;
         const HANDLE events[]{cancelled.get(), running.get()};
         while (WaitForMultipleObjects(2, events, FALSE, announced ? INFINITE : 200) == WAIT_TIMEOUT) {
             if (std::chrono::steady_clock::now() > deadline) break;
-            std::ifstream log(logPath, std::ios::binary);
-            bool registered{};
-            while (std::getline(log, line)) {
-                if (quick && endpoint.empty()) {
-                    const auto beginning = line.find("https://");
-                    if (beginning != line.npos) {
-                        const auto suffix = line.find(".trycloudflare.com", beginning + 8);
-                        if (suffix != line.npos) {
-                            const auto name = wide(line.substr(beginning + 8, suffix + 18 - beginning - 8));
-                            if (valid_host(name)) endpoint = name;
-                        }
-                    }
-                }
-                registered = registered || line.find("Registered tunnel connection") != line.npos;
-            }
-            if (registered && !endpoint.empty()) {
-                ready(std::wstring(endpointPrefix) + endpoint);
+            if (log.registered(logPath)) {
+                ready(std::wstring(endpointPrefix) + host);
                 announced = true;
             }
         }

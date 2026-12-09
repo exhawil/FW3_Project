@@ -21,6 +21,7 @@ namespace fw3::transfer::remote {
 
 inline constexpr unsigned short port = 47640;
 inline constexpr unsigned short gamePort = 47645;
+inline constexpr unsigned short localAppPort = 47646;
 inline constexpr std::size_t gameCatalogLimit = 32 * 1024;
 inline constexpr std::size_t gameIdLimit = 32;
 inline constexpr std::size_t maximumFrame = 8 * 1024 * 1024;
@@ -44,7 +45,6 @@ inline constexpr unsigned highGameVideoRate = 160; // 40 Mbps at 1920x1080.
 [[nodiscard]] constexpr std::uint32_t video_bitrate(unsigned rate, unsigned width, unsigned height) {
     return static_cast<std::uint32_t>(1'000'000ull * rate * width * height / (3840ull * 2160));
 }
-inline constexpr std::wstring_view adminStopPrefix = L"Local\\FW3TransferRemoteStop-";
 
 enum class View { extended, current, control, game };
 enum class Codec { hevc, h264 };
@@ -89,6 +89,7 @@ public:
     [[nodiscard]] Mode receive_ready(Mode requested);
     void stop() noexcept;
     [[nodiscard]] ConnectionPath connection_path() const noexcept;
+    [[nodiscard]] int round_trip_millis() const noexcept;
     [[nodiscard]] bool can_switch_codec() const noexcept;
     [[nodiscard]] bool can_receive_cursor() const noexcept;
     [[nodiscard]] bool can_stream_audio() const noexcept;
@@ -106,7 +107,7 @@ private:
     std::unique_ptr<State> state_;
     explicit Channel(std::unique_ptr<State> state);
     friend std::unique_ptr<Channel> connect(std::wstring_view, std::string_view, const std::filesystem::path&,
-                                             Mode, std::stop_token, bool, bool);
+                                             Mode, std::stop_token, bool);
     friend void listen(const std::filesystem::path&, std::stop_token, const struct HostCallbacks&);
 };
 
@@ -116,14 +117,14 @@ struct HostCallbacks {
     std::function<void(Channel&, Mode, std::string_view)> session;
     std::function<void(std::wstring_view)> failed;
     bool gamesOnly{};
+    bool localApps{};
 };
 
 [[nodiscard]] std::string device_id(const std::filesystem::path& identityFolder);
 [[nodiscard]] bool valid_device_id(std::string_view id);
 [[nodiscard]] std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view expectedId,
                                               const std::filesystem::path& identityFolder,
-                                              Mode mode, std::stop_token stop = {}, bool measure = false,
-                                              bool timedVideo = false);
+                                              Mode mode, std::stop_token stop = {}, bool localApps = false);
 void listen(const std::filesystem::path& identityFolder, std::stop_token stop, const HostCallbacks& callbacks);
 
 } // namespace fw3::transfer::remote

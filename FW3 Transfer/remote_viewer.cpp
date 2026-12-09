@@ -1,4 +1,5 @@
 #include "remote_viewer.hpp"
+#include "remote_link_quality.hpp"
 #include "remote_games.hpp"
 #include "remote_clipboard.hpp"
 
@@ -7,6 +8,7 @@
 #include "remote_decoder.hpp"
 #include "remote_gamepad.hpp"
 #include "remote_input.hpp"
+#include "remote_incoming_frames.hpp"
 #include "remote_playout.hpp"
 #include "remote_presenter.hpp"
 #include "remote_tls.hpp"
@@ -47,6 +49,7 @@ constexpr UINT videoRateChanged = WM_APP + 5;
 constexpr UINT videoInitialized = WM_APP + 6;
 constexpr UINT inputStatusChanged = WM_APP + 7;
 constexpr UINT reconnecting = WM_APP + 8;
+constexpr UINT linkQualityChanged = WM_APP + 9;
 constexpr std::array reconnectDelays{750ms, 1500ms, 3000ms, 6000ms, 8000ms, 10000ms};
 constexpr UINT_PTR toolbarTimer = 1;
 constexpr UINT_PTR fpsTimer = 2;
@@ -102,16 +105,18 @@ std::wstring bitrate_label(unsigned rate, DisplaySize encoded) {
 struct Viewer::State {
     HWND window{}, owner{};
     HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
-    HWND fpsWindow{}, inputNotice{};
+    HWND fpsWindow{}, inputNotice{}, qualityWindow{};
     const wchar_t* inputNoticeText{};
     std::atomic<unsigned> frames{};
     ULONGLONG fpsTick{};
     std::wstring fpsLabel;
+    std::wstring qualityLabel;
     ui::Context appearance;
     ui::Theme theme{ui::Theme::light};
     Mode mode{};
-    std::wstring name, address;
-    bool androidHost{};
+    std::wstring name, address, lanFallback;
+    bool androidHost{}, localApps{};
+    std::function<void()> closed;
     std::string id;
     std::string game;
     std::filesystem::path identity;
@@ -133,6 +138,7 @@ struct Viewer::State {
     unsigned activeRate{defaultVideoRate};
     unsigned pendingRate{};
     std::atomic<bool> videoReady{};
+    std::atomic<bool> switchToLan{};
     std::atomic<bool> minimized{};
     std::atomic<bool> audioEnabled{true};
     std::atomic<bool> audioSupported{};
@@ -306,16 +312,41 @@ struct Viewer::State {
     }
 
     void layout_fps() {
-        if (!fpsWindow) return;
-        if (!IsWindowVisible(window) || IsIconic(window)) { ShowWindow(fpsWindow, SW_HIDE); return; }
+        layout_corner_label(fpsWindow, 64, false);
+        layout_corner_label(qualityWindow, 108, true);
+    }
+
+    void layout_corner_label(HWND label, int widthDip, bool right) {
+        if (!label) return;
+        if (!IsWindowVisible(window) || IsIconic(window)) { ShowWindow(label, SW_HIDE); return; }
         RECT client{};
         GetClientRect(window, &client);
         const auto edge = appearance.px(ui::space::sm);
         const auto height = appearance.px(ui::metrics::compactToolbarControl);
-        POINT location{edge, std::max(0L, client.bottom - height - edge)};
+        const auto width = appearance.px(widthDip);
+        POINT location{right ? std::max(0L, client.right - width - edge) : edge,
+                       std::max(0L, client.bottom - height - edge)};
         ClientToScreen(window, &location);
-        SetWindowPos(fpsWindow, nullptr, location.x, location.y, appearance.px(64), height,
+        SetWindowPos(label, nullptr, location.x, location.y, width, height,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    void show_quality(std::wstring label) {
+        if (label.empty()) {
+            if (qualityWindow) DestroyWindow(qualityWindow);
+            qualityLabel.clear();
+            return;
+        }
+        if (qualityWindow && label == qualityLabel) return;
+        qualityLabel = std::move(label);
+        if (!qualityWindow) {
+            qualityWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                toolbarClass, L"Wi-Fi Direct 연결 품질", WS_POPUP, 0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), this);
+            if (!qualityWindow) return;
+            SetLayeredWindowAttributes(qualityWindow, 0, 178, LWA_ALPHA);
+        }
+        layout_corner_label(qualityWindow, 108, true);
+        InvalidateRect(qualityWindow, nullptr, FALSE);
     }
 
     void layout_input_notice() {
@@ -735,7 +766,7 @@ struct Viewer::State {
         }
         auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(overlay, GWLP_USERDATA));
         if (!state) return DefWindowProcW(overlay, message, w, l);
-        if (overlay == state->fpsWindow || overlay == state->inputNotice) {
+        if (overlay == state->fpsWindow || overlay == state->inputNotice || overlay == state->qualityWindow) {
             switch (message) {
             case WM_NCHITTEST: return HTTRANSPARENT;
             case WM_ERASEBKGND: return 1;
@@ -745,7 +776,8 @@ struct Viewer::State {
                 RECT area{};
                 GetClientRect(overlay, &area);
                 ui::paint_toolbar(dc, area, state->appearance, {});
-                const auto label = overlay == state->fpsWindow ? state->fpsLabel.c_str() : state->inputNoticeText;
+                const auto label = overlay == state->fpsWindow ? state->fpsLabel.c_str() :
+                    overlay == state->qualityWindow ? state->qualityLabel.c_str() : state->inputNoticeText;
                 if (label) state->appearance.text(dc, area, label, ui::Type::body,
                     state->appearance.colors().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 EndPaint(overlay, &paint);
@@ -753,6 +785,7 @@ struct Viewer::State {
             }
             case WM_NCDESTROY:
                 if (overlay == state->fpsWindow) state->fpsWindow = nullptr;
+                else if (overlay == state->qualityWindow) state->qualityWindow = nullptr;
                 else state->inputNotice = nullptr;
                 break;
             }
@@ -924,9 +957,19 @@ struct Viewer::State {
         }
     }
 
-    void run_session(HWND target, Mode& initialMode, std::stop_token stop, Attempt& attempt) {
-        auto channel = remote::connect(address, id, identity, initialMode, stop, false, true);
+    void run_session(HWND target, Mode& initialMode, std::stop_token stop, Attempt& attempt, bool previouslyConnected) {
+        std::unique_ptr<Channel> channel;
+        try {
+            channel = remote::connect(address, id, identity, initialMode, stop, localApps);
+        } catch (const Error& failure) {
+            if (previouslyConnected || !failure.unavailable || lanFallback.empty() || stop.stop_requested()) throw;
+            address = std::exchange(lanFallback, {});
+            channel = remote::connect(address, id, identity, initialMode, stop, localApps);
+        }
         attempt.path = channel->connection_path();
+        const bool wifiDirect = attempt.path == ConnectionPath::direct && address.find(L'%') != address.npos;
+        LinkQuality linkQuality;
+        auto nextQuality = std::chrono::steady_clock::now();
         std::vector<char> payload;
         if (initialMode.view == View::game) {
             const auto available = read_game_catalog(*channel);
@@ -996,9 +1039,11 @@ struct Viewer::State {
                     {
                         std::unique_lock hold(lock);
                         changed.wait_for(hold, token, 2s, [&] {
-                            return !outgoing.empty() || (clipboard && clipboard->ready()) || wantsAudio() != requestedAudio;
+                            return switchToLan.load() || !outgoing.empty() || (clipboard && clipboard->ready()) ||
+                                   wantsAudio() != requestedAudio;
                         });
                         if (token.stop_requested()) break;
+                        if (switchToLan.load()) { channel->stop(); break; }
                         if (!outgoing.empty()) {
                             message = outgoing.front();
                             outgoing.pop_front();
@@ -1032,19 +1077,10 @@ struct Viewer::State {
             ~StopWriter() { writer.request_stop(); channel.stop(); }
         } close{*channel, writer};
         using Clock = std::chrono::steady_clock;
-        struct Incoming {
-            Message type;
-            Clock::time_point received;
-            std::vector<char> data;
-        };
         const bool timedVideo = channel->has_frame_timing();
         timedPlaybackAvailable.store(timedVideo);
         RemotePlayout playout;
-        std::mutex receiveLock;
-        std::condition_variable_any receiveReady;
-        std::deque<Incoming> incoming;
-        std::vector<std::vector<char>> recycled;
-        std::exception_ptr receiveFailure;
+        IncomingFrames incoming;
         const auto playAudio = [&](std::span<const char> samples) {
             if (!streamAudio || samples.empty() || samples.size() % audioFrameBytes)
                 throw Error{L"상대 PC가 올바르지 않은 오디오 데이터를 보냈습니다."};
@@ -1056,31 +1092,17 @@ struct Viewer::State {
                 std::vector<char> data;
                 try {
                     while (!readStop.stop_requested()) {
-                        {
-                            std::lock_guard hold(receiveLock);
-                            if (data.capacity() == 0 && !recycled.empty()) {
-                                data.swap(recycled.back());
-                                recycled.pop_back();
-                            }
-                        }
+                        if (data.capacity() == 0) data = incoming.buffer();
                         const auto type = channel->receive(data);
                         const auto received = Clock::now();
                         if (type == Message::audioSamples) {
                             playAudio(data);
                             continue;
                         }
-                        std::unique_lock hold(receiveLock);
-                        if (!receiveReady.wait(hold, readStop, [&] { return incoming.size() < 32; })) return;
-                        incoming.push_back({type, received, std::move(data)});
-                        hold.unlock();
-                        receiveReady.notify_all();
+                        if (!incoming.push({type, received, std::move(data)}, readStop)) return;
                     }
                 } catch (...) {
-                    {
-                        std::lock_guard hold(receiveLock);
-                        receiveFailure = std::current_exception();
-                    }
-                    receiveReady.notify_all();
+                    incoming.fail(std::current_exception());
                 }
             });
         }
@@ -1094,18 +1116,19 @@ struct Viewer::State {
             auto received = Clock::time_point{};
             Message message;
             if (timedVideo) {
-                std::unique_lock hold(receiveLock);
-                if (!receiveReady.wait(hold, stop, [&] { return !incoming.empty() || receiveFailure; })) break;
-                if (receiveFailure) std::rethrow_exception(receiveFailure);
-                auto next = std::move(incoming.front());
-                incoming.pop_front();
-                if (recycled.size() < 8) recycled.push_back(std::move(payload));
-                payload = std::move(next.data);
-                received = next.received;
-                message = next.type;
-                hold.unlock();
-                receiveReady.notify_all();
+                auto next = incoming.take(payload, stop);
+                if (!next) break;
+                payload = std::move(next->data);
+                received = next->received;
+                message = next->type;
             } else message = channel->receive(payload);
+            if (wifiDirect && attempt.firstFrame != std::chrono::steady_clock::time_point{} &&
+                std::chrono::steady_clock::now() >= nextQuality) {
+                nextQuality = std::chrono::steady_clock::now() + 2s;
+                const auto rtt = channel->round_trip_millis();
+                const bool warn = linkQuality.sample(rtt) && !lanFallback.empty();
+                PostMessageW(target, linkQualityChanged, static_cast<WPARAM>(static_cast<intptr_t>(rtt)), warn);
+            }
             switch (message) {
             case Message::gamepadStatus:
                 if (initialMode.view != View::game || payload.size() != 1 || (payload[0] != 0 && payload[0] != 1))
@@ -1120,18 +1143,19 @@ struct Viewer::State {
                 if (message == Message::timedFrame) {
                     const auto timing = read_timed_frame_header(frame.data());
                     if (!timing.valid()) throw Error{L"원격 영상 시각이 올바르지 않습니다."};
-                    const auto deadline = playout.deadline(timing.capture_time(), monotonic_microseconds(received),
-                                                           1000ll * bufferMs.load());
-                    due = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(deadline)));
+                    due = playout.presentation_time(timing.capture_time(), received, 1000ll * bufferMs.load());
                     frame = frame.subspan(sizeof(timing));
                 }
-                if (!restoringCodec && decoder->decode(std::as_bytes(frame))) {
+                // Keep decoding references when a frame is already too late to show.
+                const bool prepareOutput = attempt.firstFrame == Clock::time_point{} ||
+                    (!minimized.load(std::memory_order_relaxed) && RemotePlayout::fresh(due, Clock::now()));
+                if (!restoringCodec && decoder->decode(std::as_bytes(frame), prepareOutput)) {
                     if (attempt.firstFrame == std::chrono::steady_clock::time_point{}) {
                         attempt.firstFrame = std::chrono::steady_clock::now();
                         videoReady.store(true);
                         PostMessageW(target, videoInitialized, static_cast<WPARAM>(attempt.path), 0);
                     }
-                    const auto fresh = due == Clock::time_point{} || Clock::now() <= due + 16'667us;
+                    const auto fresh = RemotePlayout::fresh(due, Clock::now());
                     if (fresh && !minimized.load(std::memory_order_relaxed) && player.show(*presenter, due))
                         frames.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1213,7 +1237,7 @@ struct Viewer::State {
             std::wstring failureText;
             bool interrupted = false;
             try {
-                run_session(target, initialMode, stop, attempt);
+                run_session(target, initialMode, stop, attempt, canReconnect);
                 break;
             } catch (const Error& failure) {
                 failureText = failure.message;
@@ -1226,6 +1250,15 @@ struct Viewer::State {
             }
             videoReady.store(false);
             if (stop.stop_requested()) break;
+            if (switchToLan.exchange(false) && !lanFallback.empty()) {
+                address = std::exchange(lanFallback, {});
+                canReconnect = false;
+                retried = 0;
+                std::lock_guard hold(lock);
+                outgoing.clear();
+                PostMessageW(target, reconnecting, 0, 0);
+                continue;
+            }
             if (attempt.firstFrame != std::chrono::steady_clock::time_point{}) {
                 canReconnect = attempt.path != ConnectionPath::lan;
                 if (std::chrono::steady_clock::now() - attempt.firstFrame >= 10s) retried = 0;
@@ -1405,6 +1438,7 @@ struct Viewer::State {
             return 0;
         case reconnecting:
             if (!state->closing && !state->worker.get_stop_token().stop_requested()) {
+                state->show_quality({});
                 state->capturedButtons.reset();
                 if (GetCapture() == window) ReleaseCapture();
                 state->cursorShape = CursorShape::arrow;
@@ -1415,6 +1449,21 @@ struct Viewer::State {
                 state->show_notice(L"원격 화면에 다시 연결하고 있습니다…");
             }
             return 0;
+        case linkQualityChanged: {
+            const auto rtt = static_cast<int>(static_cast<intptr_t>(w));
+            if (state->closing || !state->videoReady.load()) return 0;
+            const wchar_t* bars = rtt < 0 ? L"—" : rtt >= weakRoundTripMs ? L"▂··" : rtt >= 40 ? L"▂▄·" : L"▂▄▆";
+            const auto label = rtt < 0 ? std::wstring(bars) : std::wstring(bars) + L" " + std::to_wstring(rtt) + L" ms";
+            state->show_quality(label);
+            SetWindowTextW(window, (state->name + L" · Wi-Fi Direct " + label + L" | FW3 Transfer (Ctrl+Shift+F12)").c_str());
+            if (l && MessageBoxW(window, L"Wi-Fi Direct 응답이 느립니다. 일반 연결로 전환할까요?",
+                                 L"Wi-Fi Direct 연결 품질", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
+                !state->closing) {
+                state->switchToLan.store(true);
+                state->changed.notify_all();
+            }
+            return 0;
+        }
         case videoInitialized:
             SetWindowTextW(window, (state->name + L" · " + connection_path_label(static_cast<ConnectionPath>(w)) +
                                       L" | FW3 Transfer (Ctrl+Shift+F12)").c_str());
@@ -1481,9 +1530,11 @@ struct Viewer::State {
             state->uninstall_keyboard_hook();
             if (state->toolbar) DestroyWindow(state->toolbar);
             if (state->fpsWindow) DestroyWindow(state->fpsWindow);
+            if (state->qualityWindow) DestroyWindow(state->qualityWindow);
             if (state->inputNotice) DestroyWindow(state->inputNotice);
             state->window = nullptr;
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            if (state->closed) state->closed();
             break;
         }
         return DefWindowProcW(window, message, w, l);
@@ -1491,13 +1542,17 @@ struct Viewer::State {
 };
 
 Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string id, std::filesystem::path identity,
-               std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android, std::string game)
+               std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android, std::string game,
+               std::wstring lanFallback, bool localApps, std::function<void()> closed)
     : state_(std::make_unique<State>()) {
     auto& state = *state_;
     state.owner = owner;
     state.name = std::move(name);
     state.androidHost = android;
+    state.localApps = localApps;
+    state.closed = std::move(closed);
     state.address = std::move(address);
+    state.lanFallback = std::move(lanFallback);
     state.id = std::move(id);
     state.game = std::move(game);
     state.identity = std::move(identity);

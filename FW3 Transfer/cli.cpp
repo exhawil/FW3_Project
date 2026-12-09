@@ -4,10 +4,12 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "transfer.hpp"
+#include "folder_sync.hpp"
 #include "transfer_records.hpp"
 #include "android_usb.hpp"
 #include "android_toolbar.hpp"
 #include "wifi_direct.hpp"
+#include "wait_stop.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "remote_channel.hpp"
 #ifdef FW3_REMOTE_CONTROL
@@ -19,6 +21,10 @@
 #include "remote_driver.hpp"
 #include "remote_gamepad_broker.hpp"
 #include "remote_games.hpp"
+#include "remote_host_control.hpp"
+#include "remote_incoming_frames.hpp"
+#include "remote_input.hpp"
+#include "remote_playout.hpp"
 #include "remote_presenter.hpp"
 #include "remote_session.hpp"
 #include <d3d11.h>
@@ -61,7 +67,7 @@ void print(DWORD channel, std::wstring_view value) {
 }
 
 void announce_wifi_direct_to_app(std::wstring_view name, std::wstring_view ssid) {
-    const auto window = FindWindowW(L"FW3TransferWindow", L"FW3 Transfer");
+    const auto window = FindWindowW(L"FW3TransferWindow", nullptr);
     if (!window) return;
     transfer::WifiDirectHostNotice notice{GetCurrentProcessId()};
     std::copy_n(name.begin(), std::min(name.size(), std::size(notice.deviceName) - 1), notice.deviceName);
@@ -73,17 +79,19 @@ void announce_wifi_direct_to_app(std::wstring_view name, std::wstring_view ssid)
 
 void help(DWORD channel) {
     print(channel, L"FW3 Transfer\n"
-                   L"  fw3lan peers                         Discover nearby PC names and IPv4 addresses\n"
+                   L"  fw3lan peers [--versions]            Discover nearby devices and optionally their Transfer versions\n"
                    L"  fw3lan wifi-direct host              Open a Wi-Fi Direct group until Ctrl+C\n"
                    L"  fw3lan send [--device <key>] [--progress] [--retry] [--limit-kib <rate>] <IPv4|relay> <path> [path ...]\n"
                    L"  fw3lan receive [folder] [--once] [--progress] [--items <1,3,...>]\n"
                    L"  fw3lan name [display name | --reset]\n"
+                   L"  fw3lan sync <IPv4> <peer-key> <folder>  Synchronize a Windows folder until Ctrl+C\n"
                    L"  fw3lan history                       List recent transfers\n"
                    L"  fw3lan android-usb [--virtual [--dpi N]]   Open an authorized USB Android screen\n"
                    L"  fw3lan android-wifi [--dpi N]        Open a virtual screen over paired wireless ADB\n"
                    L"  fw3lan android-pair <IP:port> [connection-IP:port]   Read the pairing code from stdin and connect\n"
                    L"  fw3lan android-connect <IP:port>     Connect an already paired wireless ADB device\n"
                    L"  fw3lan relay-configure <host> <port> <key-file>\n"
+                   L"  fw3lan cloudflare-install            Download and verify the Cloudflare connector\n"
                    L"  fw3lan cloudflare-configure <.fw3tunnel>   Enable PC relay at next start\n"
                    L"  fw3lan relay-serve <bind-address> <port> <members-file>\n"
                    L"  fw3lan relay-clear                    Remove saved relay settings\n"
@@ -104,7 +112,7 @@ void help(DWORD channel) {
                    L"  fw3lan game-connect <IPv4> <host-key> [<id>]   Choose a game or start it by ID\n"
                    L"  fw3lan remote-connect <IPv4|relay> <key> [--extend] [--h264]   Open a remote screen\n"
                    L"  fw3lan remote-media <IPv4> <key> <previous|play-pause|next|stop|volume-down|mute|volume-up>\n"
-                   L"  fw3lan remote-probe <IPv4|relay> <key> [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
+                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct] [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
                    L"  fw3lan remote-display status         Check the virtual display driver\n"
                    L"  fw3lan remote-display layout         List active monitors without changing them\n"
                    L"  fw3lan remote-display idle           Detach the FW3-managed virtual monitor when idle\n"
@@ -116,7 +124,6 @@ void help(DWORD channel) {
                    L"  fw3lan --help\n\n"
                    L"Close the GUI from the tray before running receive. Ctrl+C stops the receiver.\n"
                    L"The default destination is Documents\\FW3 Data\\FW3 Transfer\\Received.\n"
-                   L"Folder transfers require FW3 Transfer 1.1 or later on both PCs.\n"
                    L"--progress reports the current file, bytes and speeds on standard error.\n"
                    L"Output is UTF-8 TSV when redirected. Transfers report total and resumed bytes.\n");
 }
@@ -179,12 +186,29 @@ struct Handle {
 };
 
 #ifdef FW3_REMOTE_CONTROL
-std::wstring probe_percentile(std::wstring_view name, std::vector<long long>& values) {
-    if (values.empty()) return {};
+std::optional<long long> probe_p95(std::vector<long long>& values) {
+    if (values.empty()) return std::nullopt;
     const auto index = (values.size() * 95 + 99) / 100 - 1;
     const auto percentile = values.begin() + index;
     std::ranges::nth_element(values, percentile);
-    return std::wstring(name) + L"\t" + std::to_wstring(*percentile) + L"\n";
+    return *percentile;
+}
+
+std::wstring probe_percentile(std::wstring_view name, std::vector<long long>& values) {
+    const auto p95 = probe_p95(values);
+    return p95 ? std::wstring(name) + L"\t" + std::to_wstring(*p95) + L"\n" : std::wstring{};
+}
+
+std::wstring probe_frame_cadence(std::wstring_view name, std::vector<long long>& gaps, long long trailing) {
+    const auto p95 = probe_p95(gaps);
+    const std::wstring prefix(name);
+    auto report = prefix + L"_tail_us\t" + std::to_wstring(trailing) + L"\n";
+    if (!p95) return report;
+    report += prefix + L"_gap_p95_us\t" + std::to_wstring(*p95) + L"\n";
+    report += prefix + L"_gap_max_us\t" + std::to_wstring(*std::ranges::max_element(gaps)) + L"\n";
+    if (*p95 > 0)
+        report += prefix + L"_fps_at_p95_gap\t" + std::to_wstring(1'000'000. / *p95) + L"\n";
+    return report;
 }
 
 int remote_probe(std::wstring_view address, std::string_view key, transfer::remote::Mode mode,
@@ -194,7 +218,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     using namespace std::chrono_literals;
     const transfer::Network network;
     const auto started = Clock::now();
-    const auto channel = remote::connect(address, key, transfer::data_folder(), mode, stop, details);
+    const auto channel = remote::connect(address, key, transfer::data_folder(), mode, stop);
     const auto authenticated = Clock::now();
     std::vector<char> packet;
     const auto check_status = [&](remote::Message type) {
@@ -244,7 +268,31 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     const auto sampling = Clock::now();
     const auto deadline = sampling + 10s;
     std::atomic<bool> elapsed{};
-    std::jthread writer([&](std::stop_token finished) {
+    remote::IncomingFrames incoming;
+    std::jthread reader, writer;
+    // Wake both queue waits and socket I/O before either worker is joined.
+    struct StopProbe {
+        remote::Channel& channel;
+        std::jthread& reader;
+        std::jthread& writer;
+        ~StopProbe() { reader.request_stop(); writer.request_stop(); channel.stop(); }
+    } cleanup{*channel, reader, writer};
+    reader = std::jthread([&](std::stop_token finished) {
+        std::vector<char> data;
+        try {
+            while (!finished.stop_requested()) {
+                if (!data.capacity()) data = incoming.buffer();
+                const auto readStarted = tracePath.empty() ? Clock::time_point{} : Clock::now();
+                std::chrono::microseconds bodyRead{};
+                const auto type = channel->receive(data, &bodyRead);
+                const auto readAt = Clock::now();
+                if (type != remote::Message::frame && type != remote::Message::timedFrame &&
+                    type != remote::Message::denied && type != remote::Message::status) continue;
+                if (!incoming.push({type, readAt, std::move(data), readStarted, bodyRead}, finished)) return;
+            }
+        } catch (...) { incoming.fail(std::current_exception()); }
+    });
+    writer = std::jthread([&](std::stop_token finished) {
         std::mutex mutex;
         std::unique_lock lock(mutex);
         std::condition_variable_any changed;
@@ -261,15 +309,10 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
             }
         } catch (...) { channel->stop(); }
     });
-    // The channel must wake the writer's socket before its jthread destructor joins.
-    struct StopProbe {
-        remote::Channel& channel;
-        std::jthread& writer;
-        ~StopProbe() { writer.request_stop(); channel.stop(); }
-    } cleanup{*channel, writer};
-    std::uint64_t received{}, decoded{}, shown{}, bytes{};
-    Clock::time_point firstDecoded{}, lastReceived{}, lastShown{};
-    std::vector<long long> bodyTimes, arrivalGaps, decodeTimes, displayTimes, displayGaps;
+    remote::RemotePlayout playout;
+    std::uint64_t received{}, decoded{}, shown{}, bytes{}, lateDrops{};
+    Clock::time_point firstDecoded{}, lastReceived{}, lastDecoded{}, lastShown{};
+    std::vector<long long> bodyTimes, arrivalGaps, decodeTimes, decodeGaps, displayTimes, displayGaps;
     std::vector<long long> encodeTimes, queueTimes, sendTimes;
     std::optional<remote::FrameMeasurements> firstHost;
     remote::FrameMeasurements lastHost{};
@@ -294,28 +337,33 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
             }
             if (!IsWindow(window.handle)) return 130;
         }
-        remote::Message type;
-        std::chrono::microseconds bodyRead{};
-        const auto readStarted = tracePath.empty() ? Clock::time_point{} : Clock::now();
-        try { type = channel->receive(packet, &bodyRead); }
-        catch (const transfer::Error&) {
+        std::optional<remote::IncomingFrame> next;
+        try { next = incoming.take(packet, stop); }
+        catch (...) {
             if (!elapsed && !stop.stop_requested()) throw;
             break;
         }
+        if (!next) break;
+        const auto type = next->type;
+        packet = std::move(next->data);
         check_status(type);
-        if (type != remote::Message::frame && type != remote::Message::measuredFrame) continue;
-        const auto receivedAt = Clock::now();
+        const bool timedFrame = type == remote::Message::timedFrame;
+        const auto receivedAt = next->received;
         if (receivedAt >= deadline) break;
         record_gap(arrivalGaps, lastReceived, receivedAt);
-        bodyTimes.push_back(bodyRead.count());
+        bodyTimes.push_back(next->bodyRead.count());
         auto video = std::as_bytes(std::span(packet));
-        if (type == remote::Message::measuredFrame) {
-            std::memcpy(lastHost.data(), video.data(), sizeof(lastHost));
-            video = video.subspan(sizeof(lastHost));
+        auto due = Clock::time_point{};
+        if (timedFrame) {
+            const auto timing = remote::read_timed_frame_header(video.data());
+            if (!timing.valid()) throw transfer::Error{L"원격 영상 시각이 올바르지 않습니다."};
+            lastHost = timing.measurements;
+            video = video.subspan(sizeof(timing));
             if (!firstHost) firstHost = lastHost;
             encodeTimes.push_back(lastHost[remote::encodeUs]);
             queueTimes.push_back(lastHost[remote::queueUs]);
             if (lastHost[remote::previousSendUs]) sendTimes.push_back(lastHost[remote::previousSendUs]);
+            if (display) due = playout.presentation_time(timing.capture_time(), receivedAt);
         }
         ++received;
         bytes += video.size();
@@ -327,8 +375,11 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         if (valid) {
             if (!decoded) firstDecoded = decodedAt;
             ++decoded;
-            if (display) {
-                const bool presented = display->show(*renderer);
+            record_gap(decodeGaps, lastDecoded, decodedAt);
+            if (display && !remote::RemotePlayout::fresh(due, decodedAt)) {
+                ++lateDrops;
+            } else if (display) {
+                const bool presented = display->show(*renderer, due);
                 const auto finished = Clock::now();
                 displayTimes.push_back(us(finished - decodedAt));
                 if (presented) {
@@ -339,8 +390,8 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
             }
         }
         if (!tracePath.empty())
-            trace.push_back({type == remote::Message::measuredFrame ? lastHost : remote::FrameMeasurements{},
-                us(readStarted - sampling), us(receivedAt - sampling), bodyRead.count(), us(decodeStart - sampling),
+            trace.push_back({timedFrame ? lastHost : remote::FrameMeasurements{},
+                us(next->readStarted - sampling), us(receivedAt - sampling), next->bodyRead.count(), us(decodeStart - sampling),
                 valid ? us(decodedAt - sampling) : -1, presentedAt == Clock::time_point{} ? -1 : us(presentedAt - sampling),
                 video.size()});
     }
@@ -359,6 +410,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         if (!file) throw transfer::Error{L"프레임 측정 파일을 저장할 수 없습니다."};
     }
     const auto ms = [](auto duration) { return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count(); };
+    const auto tail = [&](Clock::time_point last) { return (std::max)(0LL, us(deadline - last)); };
     print(STD_OUTPUT_HANDLE,
           L"codec\t" + std::wstring(mode.codec == remote::Codec::hevc ? L"HEVC" : L"H.264") +
           L"\nwidth\t" + std::to_wstring(mode.width) + L"\nheight\t" + std::to_wstring(mode.height) +
@@ -371,10 +423,20 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
           L"\nvideo_payload_bytes\t" + std::to_wstring(bytes) + L"\n" +
           probe_percentile(L"receive_body_p95_us", bodyTimes) +
           probe_percentile(L"receive_gap_p95_us", arrivalGaps) +
-          probe_percentile(L"decode_p95_us", decodeTimes));
+          probe_percentile(L"decode_p95_us", decodeTimes) +
+          probe_frame_cadence(L"decode", decodeGaps, tail(lastDecoded)));
     if (display)
         print(STD_OUTPUT_HANDLE, L"presented_frames\t" + std::to_wstring(shown) + L"\n" +
-              probe_percentile(L"present_p95_us", displayTimes) + probe_percentile(L"present_gap_p95_us", displayGaps));
+              L"present_late_drops\t" + std::to_wstring(lateDrops) + L"\n" +
+              probe_percentile(L"present_p95_us", displayTimes) +
+              probe_frame_cadence(L"present", displayGaps, shown ? tail(lastShown) : us(deadline - sampling)));
+    if (details) print(STD_OUTPUT_HANDLE, std::wstring(L"path\t") + transfer::connection_path_label(channel->connection_path()) + L"\n");
+    if (details) {
+        print(STD_OUTPUT_HANDLE, std::wstring(L"decode_output\t") +
+              (decoder.uses_opaque_output() ? L"opaque\n" : L"linear\n"));
+        const auto rtt = channel->round_trip_millis();
+        if (rtt >= 0) print(STD_OUTPUT_HANDLE, L"tcp_rtt_ms\t" + std::to_wstring(rtt) + L"\n");
+    }
     if (firstHost) {
         const auto difference = [&](remote::FrameMeasurement field) { return lastHost[field] - (*firstHost)[field]; };
         print(STD_OUTPUT_HANDLE, L"host_sample_us\t" + std::to_wstring(difference(remote::captureElapsedUs)) +
@@ -386,56 +448,31 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     return 0;
 }
 
-int remote_host(std::string id, std::stop_token stop, DWORD parent = 0, const wchar_t* exitEvent = nullptr) {
+int remote_host(std::string id, std::stop_token stop) {
     namespace remote = transfer::remote;
     if (!remote::valid_device_id(id)) throw transfer::Error{L"유효한 원격 접속 키가 필요합니다."};
-    Handle parentProcess, exitSignal;
-    std::stop_source listening;
-    std::stop_callback cancelListening(stop, [&] { listening.request_stop(); });
-    std::atomic<bool> connected{};
-    std::jthread watcher;
-    if (parent) {
-        const std::wstring_view name = exitEvent;
-        if (!name.starts_with(remote::adminStopPrefix) || name.size() != remote::adminStopPrefix.size() + 38)
-            throw transfer::Error{L"관리자 원격 제어 종료 이벤트가 올바르지 않습니다."};
-        Handle token;
-        TOKEN_ELEVATION elevation{};
-        DWORD size{};
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value) ||
-            !GetTokenInformation(token.value, TokenElevation, &elevation, sizeof(elevation), &size) ||
-            !elevation.TokenIsElevated)
-            throw transfer::Error{L"관리자 창을 조작하려면 호스트의 Windows 승인 창에서 허용해야 합니다."};
-        parentProcess.value = OpenProcess(SYNCHRONIZE, FALSE, parent);
-        exitSignal.value = OpenEventW(SYNCHRONIZE, FALSE, exitEvent);
-        if (!parentProcess.value || !exitSignal.value)
-            throw transfer::Error{L"관리자 원격 제어를 요청한 Transfer 창을 찾을 수 없습니다."};
-        watcher = std::jthread([&](std::stop_token stopWaiting) {
-            const HANDLE signals[]{parentProcess.value, exitSignal.value};
-            const auto expires = std::chrono::steady_clock::now() + std::chrono::seconds(90);
-            while (!stopWaiting.stop_requested()) {
-                if (WaitForMultipleObjects(2, signals, FALSE, 150) != WAIT_TIMEOUT ||
-                    (!connected.load() && std::chrono::steady_clock::now() >= expires)) {
-                    listening.request_stop();
-                    break;
-                }
-            }
-        });
-    }
+    const bool elevated = remote::process_is_elevated();
+    if (elevated && !remote::managed_host_peer_approved(id))
+        throw transfer::Error{L"이 기기의 관리자 창 제어를 승인하거나 일반 권한 터미널에서 실행하세요."};
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const transfer::Network network;
     remote::HostCallbacks callbacks;
-    callbacks.allowed = [&](std::string_view viewer) { return viewer == id; };
+    callbacks.allowed = [&](std::string_view viewer) {
+        return viewer == id && (!elevated || remote::managed_host_peer_approved(viewer));
+    };
     callbacks.session = [&](auto& channel, auto mode, std::string_view viewer) {
-        connected.store(true);
-        print(STD_OUTPUT_HANDLE, L"connected\t" + transfer::wide(viewer) + L"\t" +
-              std::to_wstring(mode.width) + L"\t" + std::to_wstring(mode.height) + L"\n");
-        remote::host_session(channel, mode);
-        print(STD_OUTPUT_HANDLE, L"disconnected\n");
-        if (parent) listening.request_stop();
+        const auto serve = [&] {
+            print(STD_OUTPUT_HANDLE, L"connected\t" + transfer::wide(viewer) + L"\t" +
+                  std::to_wstring(mode.width) + L"\t" + std::to_wstring(mode.height) + L"\n");
+            remote::host_session(channel, mode);
+            print(STD_OUTPUT_HANDLE, L"disconnected\n");
+        };
+        if (elevated) remote::run_approved_peer_session(channel, viewer, serve);
+        else serve();
     };
     callbacks.failed = [](std::wstring_view error) { print(STD_ERROR_HANDLE, std::wstring(error) + L"\n"); };
-    remote::listen(transfer::data_folder(), listening.get_token(), callbacks);
+    remote::listen(transfer::data_folder(), stop, callbacks);
     return stop.stop_requested() ? 130 : 0;
 }
 
@@ -479,6 +516,24 @@ int wmain(int argc, wchar_t* argv[]) {
     const auto stop = cancel.get_token();
     SetConsoleCtrlHandler(interrupt, TRUE);
     try {
+        if (command == L"sync" && argc == 5) {
+            const auto data = transfer::data_folder();
+            const auto settings = transfer::folder_sync::configure(data, argv[4], transfer::utf8(argv[3]));
+            transfer::folder_sync::save(data, settings);
+            std::stop_source failed;
+            const std::stop_callback interrupted(stop, [&] { failed.request_stop(); });
+            transfer::folder_sync::Engine sync(data, settings, [&](std::wstring message, auto status) {
+                using Status = transfer::folder_sync::Status;
+                print(status == Status::progress ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, message + L"\n");
+                if (status == Status::stopped) failed.request_stop();
+            });
+            sync.set_address(argv[2]);
+            std::mutex mutex;
+            std::unique_lock lock(mutex);
+            std::condition_variable_any stopped;
+            stopped.wait(lock, failed.get_token(), [] { return false; });
+            return stop.stop_requested() ? 130 : 1;
+        }
         if (command == L"wifi-direct" && argc == 3 && std::wstring_view(argv[2]) == L"host") {
             struct HostNotice {
                 bool active{};
@@ -502,8 +557,10 @@ int wmain(int argc, wchar_t* argv[]) {
         if (command == L"android-pair" || command == L"android-connect") {
             const bool pair = command == L"android-pair";
             if (argc != 3 && (!pair || argc != 4)) { help(STD_ERROR_HANDLE); return 2; }
-            wchar_t code[8]{};
+            transfer::AndroidPairingCode pairingCode;
+            auto& code = pairingCode.value;
             if (pair) {
+                if (stop.stop_requested()) return 130;
                 const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
                 DWORD mode{};
                 const bool console = GetConsoleMode(input, &mode) != FALSE;
@@ -516,9 +573,9 @@ int wmain(int argc, wchar_t* argv[]) {
                     SetConsoleMode(input, mode);
                     print(STD_ERROR_HANDLE, L"\n");
                 }
+                if (stop.stop_requested()) return 130;
                 if (!read || std::wstring_view(code, 6).find_first_not_of(L"0123456789") != std::wstring_view::npos ||
                     (code[6] && code[6] != L'\n' && code[6] != L'\r')) {
-                    SecureZeroMemory(code, sizeof(code));
                     print(STD_ERROR_HANDLE, L"Enter the six-digit pairing code on stdin.\n");
                     return 2;
                 }
@@ -526,7 +583,7 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             const auto outcome = transfer::pair_android_wifi(pair ? argv[2] : L"", code,
                 pair ? (argc == 4 ? argv[3] : L"") : argv[2], stop);
-            SecureZeroMemory(code, sizeof(code));
+            if (stop.stop_requested()) return 130;
             if (outcome.serial.empty()) {
                 print(STD_ERROR_HANDLE, outcome.error + L"\n");
                 return 1;
@@ -557,14 +614,23 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             if (option != argc) { help(STD_ERROR_HANDLE); return 2; }
             (void)fw3::ui::enable_per_monitor_dpi();
+            const transfer::StopEvent stopped(stop);
+            if (!stopped) throw transfer::Error{L"USB 화면 창의 종료 이벤트를 만들 수 없습니다."};
+            if (stop.stop_requested()) return 130;
             const Handle process(transfer::launch_android_display(true, display, nullptr, dpi));
+            const HANDLE events[]{stopped.get(), process.value};
             std::unique_ptr<transfer::AndroidToolbar> toolbar;
             bool toolbarUnavailable = false;
             for (;;) {
-                const DWORD event = MsgWaitForMultipleObjects(1, &process.value, FALSE,
+                const DWORD event = MsgWaitForMultipleObjects(2, events, FALSE,
                     toolbar || toolbarUnavailable ? INFINITE : 150, QS_ALLINPUT);
-                if (event == WAIT_OBJECT_0) break;
-                if (event == WAIT_FAILED) throw transfer::Error{L"USB 화면 창의 종료 상태를 확인할 수 없습니다."};
+                if (event == WAIT_OBJECT_0 || event == WAIT_FAILED) {
+                    toolbar.reset();
+                    transfer::stop_android_displays(std::span(&process.value, 1));
+                    if (event == WAIT_OBJECT_0) return 130;
+                    throw transfer::Error{L"USB 화면 창의 종료 상태를 확인할 수 없습니다."};
+                }
+                if (event == WAIT_OBJECT_0 + 1) break;
                 if (!toolbar && !toolbarUnavailable) {
                     if (const auto viewer = transfer::android_viewer_window(process.value)) {
                         try { toolbar = std::make_unique<transfer::AndroidToolbar>(viewer, fw3::ui::system_theme()); }
@@ -575,7 +641,7 @@ int wmain(int argc, wchar_t* argv[]) {
                     }
                 }
                 MSG message{};
-                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                while (!stop.stop_requested() && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
@@ -589,14 +655,25 @@ int wmain(int argc, wchar_t* argv[]) {
             transfer::tunnel::clear_settings(transfer::data_folder());
             return 0;
         }
+        if (command == L"cloudflare-install" && argc == 2) {
+            transfer::web_relay::install_cloudflare_connector(transfer::data_folder(), stop);
+            print(STD_OUTPUT_HANDLE, L"Cloudflare 도구 설치 완료\n");
+            return 0;
+        }
         if (command == L"cloudflare-configure" && argc == 3) {
             std::ifstream input(transfer::fs::path(argv[2]), std::ios::binary);
-            std::array<char, 4608> content{};
-            input.read(content.data(), content.size());
+            struct SecretConfig {
+                std::array<char, 4608> content{};
+                std::wstring decoded;
+                ~SecretConfig() {
+                    SecureZeroMemory(content.data(), content.size());
+                    SecureZeroMemory(decoded.data(), decoded.size() * sizeof(wchar_t));
+                }
+            } config;
+            input.read(config.content.data(), config.content.size());
             if (!input.eof() || input.bad()) throw transfer::Error{L"Cloudflare 연결 파일을 읽을 수 없습니다."};
-            auto config = transfer::wide(std::string_view(content.data(), static_cast<size_t>(input.gcount())));
-            std::erase(config, L'\r');
-            transfer::web_relay::save_cloudflare_configuration(transfer::data_folder(), config);
+            config.decoded = transfer::wide(std::string_view(config.content.data(), static_cast<size_t>(input.gcount())));
+            transfer::web_relay::save_cloudflare_configuration(transfer::data_folder(), config.decoded);
             return 0;
         }
         if (command == L"relay-serve" && argc == 5) {
@@ -766,11 +843,11 @@ int wmain(int argc, wchar_t* argv[]) {
                 throw transfer::Error{L"상대 PC에서 미디어 키 처리 응답을 받지 못했습니다."};
             return 0;
         }
-        if (command == L"remote-probe" && argc >= 4 && argc <= 13) {
+        if (command == L"remote-probe" && argc >= 4 && argc <= 14) {
             namespace remote = transfer::remote;
             remote::Mode mode{1920, 1080, remote::View::current, remote::Codec::hevc};
             unsigned megabits{};
-            bool show{}, details{};
+            bool show{}, details{}, direct{};
             transfer::fs::path trace;
             for (int i = 4; i < argc; ++i) {
                 const std::wstring_view option = argv[i];
@@ -779,6 +856,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 else if (option == L"--h264" && mode.codec == remote::Codec::hevc) mode.codec = remote::Codec::h264;
                 else if (option == L"--show" && !show) show = true;
                 else if (option == L"--details" && !details) details = true;
+                else if (option == L"--direct" && !direct) direct = true;
                 else if (option == L"--trace" && trace.empty() && i + 1 < argc) trace = argv[++i];
                 else if (option == L"--mbps" && !megabits && i + 1 < argc) {
                     const std::wstring_view rate = argv[++i];
@@ -790,13 +868,38 @@ int wmain(int argc, wchar_t* argv[]) {
                 }
                 else { help(STD_ERROR_HANDLE); return 2; }
             }
-            return remote_probe(argv[2], transfer::utf8(argv[3]), mode, megabits, show, details || !trace.empty(), trace, stop);
-        }
-        if (command == L"--remote-host-admin" && argc == 5) {
-            wchar_t* end{};
-            const auto parent = std::wcstoul(argv[3], &end, 10);
-            if (!parent || *end) throw transfer::Error{L"관리자 원격 제어 요청자가 올바르지 않습니다."};
-            return remote_host(transfer::utf8(argv[2]), stop, parent, argv[4]);
+            const auto key = transfer::utf8(argv[3]);
+            if (!direct) return remote_probe(argv[2], key, mode, megabits, show, details || !trace.empty(), trace, stop);
+            const transfer::Network network;
+            using Clock = std::chrono::steady_clock;
+            const auto timing = [enabled = details || !trace.empty()](std::wstring_view phase, std::chrono::milliseconds elapsed) {
+                if (enabled) print(STD_OUTPUT_HANDLE, std::wstring(phase) + L"\t" + std::to_wstring(elapsed.count()) + L"\n");
+            };
+            const auto discoveryStarted = Clock::now();
+            const auto offer = transfer::query_wifi_direct_offer(argv[2], key, stop);
+            timing(L"direct_offer_ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - discoveryStarted));
+            if (!offer || offer->deviceName.empty())
+                throw transfer::Error{L"상대 PC가 Wi-Fi Direct 그룹을 광고하지 않습니다."};
+            std::stop_source association;
+            std::stop_callback cancelAssociation(stop, [&] { association.request_stop(); });
+            int code = 1;
+            bool connected = false;
+            transfer::run_wifi_direct_client(association.get_token(), offer->deviceName, [&](std::wstring_view) {
+                std::optional<transfer::WifiDirectOffer> advertised;
+                if (offer->linkLocal.empty()) {
+                    const auto refreshStarted = Clock::now();
+                    advertised = transfer::query_wifi_direct_offer(argv[2], key, stop);
+                    timing(L"direct_offer_refresh_ms",
+                           std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - refreshStarted));
+                }
+                const auto address = transfer::scoped_wifi_direct_address(advertised ? advertised->linkLocal : offer->linkLocal);
+                if (address.empty()) throw transfer::Error{L"상대 PC의 Wi-Fi Direct IPv6 주소를 확인할 수 없습니다."};
+                connected = true;
+                code = remote_probe(address, key, mode, megabits, show, true, trace, stop);
+                association.request_stop();
+            }, timing);
+            if (!connected && !stop.stop_requested()) throw transfer::Error{L"상대 PC와 Wi-Fi Direct 그룹을 열지 못했습니다."};
+            return stop.stop_requested() ? 130 : code;
         }
         if ((command == L"remote-connect" && argc >= 4 && argc <= 6) ||
             (command == L"game-connect" && (argc == 4 || argc == 5))) {
@@ -880,10 +983,11 @@ int wmain(int argc, wchar_t* argv[]) {
                 print(STD_OUTPUT_HANDLE, history_line(record));
             return 0;
         }
-        if (command == L"peers" && argc == 2) {
+        if (command == L"peers" && (argc == 2 || (argc == 3 && std::wstring_view(argv[2]) == L"--versions"))) {
             const transfer::Network network;
             for (const auto& peer : transfer::discover(stop))
-                print(STD_OUTPUT_HANDLE, peer.address + L"\t" + peer.name + L"\n");
+                print(STD_OUTPUT_HANDLE, peer.address + L"\t" + peer.name +
+                    (argc == 3 ? L"\t" + peer.appVersion : L"") + L"\n");
             return stop.stop_requested() ? 130 : 0;
         }
         if (command == L"name" && (argc == 2 || argc == 3)) {
@@ -944,14 +1048,16 @@ int wmain(int argc, wchar_t* argv[]) {
                     if (report) log(info);
                 }, options, [&](size_t index) { current = index; elapsed = 0; },
                 [&](size_t index, const auto& result) {
+                    current.reset();
                     transfer::append_record(options.identityFolder, {std::time(nullptr), false, true, argv[address],
                                             argv[address], paths[index], L"완료", result.bytes, elapsed, {}});
-                    current.reset();
                     print(STD_OUTPUT_HANDLE, result_line(L"sent", result));
                 });
             } catch (const transfer::Error& error) {
-                transfer::append_record(options.identityFolder, {std::time(nullptr), false, false, argv[address],
-                                        argv[address], paths[error.item.value_or(current.value_or(0))], error.message, 0, elapsed, {}});
+                const auto failed = error.item.value_or(current.value_or(paths.size() == 1 ? 0 : paths.size()));
+                if (failed < paths.size())
+                    transfer::append_record(options.identityFolder, {std::time(nullptr), false, false, argv[address],
+                                            argv[address], paths[failed], error.message, 0, elapsed, {}});
                 throw;
             }
             return 0;
@@ -995,10 +1101,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 published = info.complete;
                 if (report) log(info);
             };
-            callbacks.accept = [&](const transfer::Offer&, std::stop_token, const transfer::ConnectionAlive&) {
-                return selection.empty() || selection.front() == 0;
-            };
-            callbacks.acceptBatch = [&](const auto& offers, std::stop_token, const transfer::ConnectionAlive&) {
+            callbacks.acceptBatch = [&](const auto& offers, std::stop_token, void*) {
                 std::vector<bool> choices(offers.size());
                 for (size_t index = 0; index < offers.size(); ++index) {
                     if (!selection.empty() && !std::ranges::binary_search(selection, index)) continue;

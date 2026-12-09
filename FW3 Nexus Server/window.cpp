@@ -289,6 +289,7 @@ struct Window {
     ui::Tabs operationTabs;
     ui::Theme theme{ui::Theme::light};
     std::shared_ptr<Task> task;
+    std::shared_ptr<nexus::ReadChannel> readChannel;
     UINT_PTR nextSequence{};
     Page page{Page::overview};
     ServiceState service{ServiceState::unknown};
@@ -594,6 +595,8 @@ struct Window {
         (void)ui::style_tool_button(removeCredential,context,ToolIcon::none,ui::ToolLabel::toggle);
         for(auto control:translationControls) context.set_font(control);
         (void)ui::style_list(context,rows);
+        (void)ui::style_content_frame(rows,context);
+        (void)ui::style_content_frame(output,context);
         const auto images=ui::make_tool_images(rows,context,systemGroupIcons);
         if(images){
             ListView_SetImageList(rows,systemTable?images:nullptr,LVSIL_SMALL);
@@ -601,7 +604,7 @@ struct Window {
             systemIcons=images;
         }
         for(auto item:labels) context.set_font(item,ui::Type::caption);
-        for(auto item:edits) context.set_font(item);
+        for(auto item:edits) ui::style_dialog_field(item,context);
         for(auto item:browse) context.set_font(item);
         context.set_font(heading,ui::Type::title);
         context.set_font(state,ui::Type::strong);
@@ -636,7 +639,7 @@ struct Window {
         for(size_t index=0;index<edits.size();++index){
             labels[index]=control(WC_STATICW,labelsText[index],SS_LEFT);
             const auto style=WS_TABSTOP|ES_AUTOHSCROLL|(index==password?ES_PASSWORD:0);
-            edits[index]=control(WC_EDITW,values[index].c_str(),style,fieldId+static_cast<int>(index),WS_EX_CLIENTEDGE);
+            edits[index]=control(WC_EDITW,values[index].c_str(),style,fieldId+static_cast<int>(index));
             SendMessageW(edits[index],EM_SETLIMITTEXT,index==first?8192:2048,0);
             if(index==first) translationMode=control(WC_COMBOBOXW,L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,translationModeId);
             if(index==second) translationProvider=control(WC_COMBOBOXW,L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,translationProviderId);
@@ -671,8 +674,8 @@ struct Window {
         (void)ui::style_button(applyRelease,ui::Button::primary);
         for(size_t index=0;index<logOptions.size();++index)
             logOptions[index]=control(WC_BUTTONW,logNames[index],WS_TABSTOP|BS_AUTOCHECKBOX,240+static_cast<int>(index));
-        output=control(WC_EDITW,L"",WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_VSCROLL,220,WS_EX_CLIENTEDGE);
-        rows=control(WC_LISTVIEWW,L"서버 조회 결과",WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS,rowsId,WS_EX_CLIENTEDGE);
+        output=control(WC_EDITW,L"",WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_VSCROLL,220);
+        rows=control(WC_LISTVIEWW,L"서버 조회 결과",WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS,rowsId);
         ListView_SetExtendedListViewStyle(rows,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
         SendMessageW(output,EM_SETLIMITTEXT,4*1024*1024,0);
         appearance(GetDpiForWindow(handle));
@@ -908,6 +911,7 @@ struct Window {
             return;
         }
         if(connecting) save();
+        if(!readChannel || action==L"activate-release") readChannel=std::make_shared<nexus::ReadChannel>();
         if(!reading) readResults.clear();
         task=std::make_shared<Task>();
         task->sequence=++nextSequence;
@@ -920,7 +924,7 @@ struct Window {
         if(action!=L"device-notifications")
             set_status(action==L"stage-release"?L"릴리스 파일을 전송하고 검증하는 중…":
                 action==L"activate-release"?L"서버 코드를 전환하고 HTTPS를 확인하는 중…":L"서버 응답을 기다리는 중…");
-        std::thread([current=task,window=handle,connection,payload=std::move(payload),argument=std::move(releaseArgument)]() mutable{
+        std::thread([current=task,channel=readChannel,window=handle,connection,payload=std::move(payload),argument=std::move(releaseArgument)]() mutable{
             const auto started=GetTickCount64();
             nexus::Result result;
             auto service=ServiceState::unknown;
@@ -929,20 +933,20 @@ struct Window {
                 if(action==L"stage-release") result=nexus::stage_release(connection,argument);
                 else if(action==L"activate-release"){
                     result=nexus::activate_release(connection,argument);
-                    service=read_service_state(nexus::run(connection,L"status").text);
-                }else result=nexus::run(connection,action==accountSessions?L"accounts":
+                    service=read_service_state(channel->run(connection,L"status").text);
+                }else result=channel->run(connection,action==accountSessions?L"accounts":
                     action==L"device-notifications"?L"devices":std::wstring_view(action),payload);
                 if(!result.exitCode && action==accountSessions){
-                    auto sessions=nexus::run(connection,L"sessions",payload);
+                    auto sessions=channel->run(connection,L"sessions",payload);
                     if(!sessions.exitCode) result.text=L"{\"accounts\":"+result.text+L",\"sessions\":"+sessions.text+L"}";
                     else result=std::move(sessions);
                 }
                 if(!result.exitCode && current->connecting){
                     current->accounts=std::move(result.text);
-                    result=nexus::run(connection,L"status");
+                    result=channel->run(connection,L"status");
                     service=read_service_state(result.text);
                 }else if(std::ranges::find(serviceCommands,std::wstring_view(action))!=std::end(serviceCommands)){
-                    auto status=nexus::run(connection,L"status");
+                    auto status=channel->run(connection,L"status");
                     service=read_service_state(status.text);
                     if(!result.exitCode) result=std::move(status);
                 }else if(action==L"status"){
@@ -1076,6 +1080,7 @@ struct Window {
     void disconnect(){
         connected=false;
         task.reset();
+        readChannel.reset();
         service=ServiceState::unknown;
         accountNames.clear();
         readResults.clear();

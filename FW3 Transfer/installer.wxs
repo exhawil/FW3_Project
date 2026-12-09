@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.81" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.125" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -35,6 +35,8 @@
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiUdp" Name="FW3 Transfer (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiFolderSync" Name="FW3 Transfer (folder sync)" Port="47647"
+                                  Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiRelayTcp" Name="FW3 Transfer (hosted relay)" Port="47641"
                                   Protocol="tcp" Scope="any" Profile="private" />
             <fw:FirewallException Id="GuiRelayEnrollment" Name="FW3 Transfer (relay invitations)" Port="47642"
@@ -42,6 +44,16 @@
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="GuiRemoteTcp" Name="FW3 Transfer (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiAppTcp" Name="FW3 Transfer (registered apps)" Port="47646"
+                                    Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiDirectAppTcp" Name="FW3 Transfer (Wi-Fi Direct registered apps)" Port="47646"
+                                    Protocol="tcp" Profile="public">
+                <fw:RemoteAddress Value="fe80::/10" />
+              </fw:FirewallException>
+              <fw:FirewallException Id="GuiDirectRemoteTcp" Name="FW3 Transfer (Wi-Fi Direct remote control)" Port="47640"
+                                    Protocol="tcp" Profile="public">
+                <fw:RemoteAddress Value="fe80::/10" />
+              </fw:FirewallException>
             <?endif?>
           </File>
           <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run"
@@ -54,9 +66,15 @@
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="CliRemoteTcp" Name="FW3 Transfer CLI (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="CliDirectRemoteTcp" Name="FW3 Transfer CLI (Wi-Fi Direct remote control)" Port="47640"
+                                    Protocol="tcp" Profile="public">
+                <fw:RemoteAddress Value="fe80::/10" />
+              </fw:FirewallException>
               <fw:FirewallException Id="CliGameTcp" Name="FW3 Transfer CLI (game host)" Port="47645"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
             <?endif?>
+            <fw:FirewallException Id="CliFolderSync" Name="FW3 Transfer CLI (folder sync)" Port="47647"
+                                  Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="CliUdp" Name="FW3 Transfer CLI (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
           </File>

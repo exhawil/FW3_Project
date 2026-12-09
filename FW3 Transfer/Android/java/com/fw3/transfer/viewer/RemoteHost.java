@@ -36,6 +36,7 @@ import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.SSLContext;
@@ -59,6 +60,13 @@ public final class RemoteHost extends Service {
             throws IOException;
     private native static byte[] receiveMessage(Transport transport) throws IOException;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
+        @Override public void onStop() { stopSelf(); }
+        @Override public void onCapturedContentResize(int width, int height) {
+            screenWidth = width;
+            screenHeight = height;
+        }
+    };
     private final Object output = new Object();
     private final ReentrantLock screenSession = new ReentrantLock();
     private volatile SSLServerSocket listener;
@@ -89,13 +97,7 @@ public final class RemoteHost extends Service {
             screenWidth = intent.getIntExtra("width", 0);
             screenHeight = intent.getIntExtra("height", 0);
             int density = intent.getIntExtra("density", 0);
-            projection.registerCallback(new MediaProjection.Callback() {
-                @Override public void onStop() { stopSelf(); }
-                @Override public void onCapturedContentResize(int width, int height) {
-                    screenWidth = width;
-                    screenHeight = height;
-                }
-            }, main);
+            projection.registerCallback(projectionCallback, main);
             byte[] relayKey = intent.getByteArrayExtra("relayKey");
             final RelayRoute route;
             try {
@@ -148,6 +150,12 @@ public final class RemoteHost extends Service {
         sendBroadcast(new Intent(STATE_CHANGED).setPackage(getPackageName()));
     }
 
+    private void updateNotification(String status) {
+        main.post(() -> {
+            if (!stopped) getSystemService(NotificationManager.class).notify(47640, notification(status));
+        });
+    }
+
     static SSLContext tls(KeyStore.PrivateKeyEntry identity) throws Exception {
         var context = SSLContext.getInstance("TLS");
         var keys = new X509ExtendedKeyManager() {
@@ -198,12 +206,13 @@ public final class RemoteHost extends Service {
                          SSLContext tlsContext) throws Exception {
         try (var server = (SSLServerSocket) tlsContext.getServerSocketFactory().createServerSocket()) {
             listener = server;
+            if (stopped) return;
             server.setReuseAddress(true);
             server.setEnabledProtocols(new String[]{"TLSv1.2"});
             server.bind(new InetSocketAddress(PORT), 4);
             while (!stopped) {
                 try (var socket = (SSLSocket) server.accept()) {
-                    if (!isLanPeer(expected, socket.getInetAddress())) continue;
+                    if (!isLanPeer(expected, key, socket.getInetAddress())) continue;
                     lanClient = socket;
                     if (stopped) return;
                     serveAvailable(socket, key, density, identity);
@@ -247,10 +256,11 @@ public final class RemoteHost extends Service {
         }
     }
 
-    private static boolean isLanPeer(InetAddress expected, InetAddress address) {
-        if (expected != null) return expected.equals(address);
+    private static boolean isLanPeer(InetAddress expected, String key, InetAddress address) {
         var service = DeviceService.current;
         var peers = service == null ? null : service.peers;
+        if (peers != null && peers.belongsToDirectOwner(key, address)) return true;
+        if (expected != null) return expected.equals(address);
         return peers != null && peers.belongsToLan(address);
     }
 
@@ -289,8 +299,7 @@ public final class RemoteHost extends Service {
         }
         if (!stopped) {
             Log.i("FW3Host", "Waiting for reconnect");
-            getSystemService(NotificationManager.class).notify(47640,
-                notification("화면 공유 중 · 등록한 PC의 재접속 대기 중"));
+            updateNotification("화면 공유 중 · 등록한 PC의 재접속 대기 중");
         }
     }
 
@@ -312,6 +321,7 @@ public final class RemoteHost extends Service {
         int width = ((int)(actualWidth * scale)) & ~1, height = ((int)(actualHeight * scale)) & ~1;
         if (width < 320 || height < 200) throw new IOException("영상 크기가 너무 작습니다.");
         var encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        var ending = new AtomicBoolean();
         Surface surface = null;
         Thread reader = null;
         boolean started = false, attached = false;
@@ -344,20 +354,30 @@ public final class RemoteHost extends Service {
             }
             attached = true;
             socket.setSoTimeout(20000);
-            getSystemService(NotificationManager.class).notify(47640, notification("등록한 PC에 이 기기의 화면을 공유하는 중"));
+            updateNotification("등록한 PC에 이 기기의 화면을 공유하는 중");
             Log.i("FW3Host", "Authenticated H.264 session: " + width + "x" + height);
-            reader = new Thread(() -> readInput(transport, socket, mode, encoder, width, height), "FW3 Android remote input");
+            reader = new Thread(() -> readInput(transport, socket, mode, encoder, width, height, ending),
+                "FW3 Android remote input");
             reader.start();
             encode(transport, socket, encoder, mode[4] != 0);
         } finally {
+            ending.set(true);
             close(socket);
             try {
                 if (reader != null) reader.join(1500);
-                if (attached) display.setSurface(null);
             } finally {
-                if (surface != null) surface.release();
-                try { if (started) encoder.stop(); }
-                finally { encoder.release(); }
+                try {
+                    if (attached) display.setSurface(null);
+                } finally {
+                    try {
+                        if (surface != null) surface.release();
+                    } finally {
+                        synchronized (encoder) {
+                            try { if (started) encoder.stop(); }
+                            finally { encoder.release(); }
+                        }
+                    }
+                }
             }
         }
     }
@@ -372,14 +392,19 @@ public final class RemoteHost extends Service {
         encoder.setParameters(rate);
     }
 
-    private void readInput(Transport transport, Socket socket, int[] mode, MediaCodec encoder, int width, int height) {
+    private void readInput(Transport transport, Socket socket, int[] mode, MediaCodec encoder, int width, int height,
+                           AtomicBoolean ending) {
         var input = new RemoteInput.Session();
         try {
-            while (!stopped) {
+            while (!stopped && !ending.get()) {
                 var message = receiveMessage(transport);
+                if (stopped || ending.get()) return;
                 switch (message[0]) {
                     case RATE:
-                        changeRate(encoder, message[1], width, height);
+                        synchronized (encoder) {
+                            if (stopped || ending.get()) return;
+                            changeRate(encoder, message[1], width, height);
+                        }
                         send(transport, RATE, new byte[]{message[1]});
                         break;
                     case AUDIO: send(transport, AUDIO_STATUS, new byte[]{2}); break;
@@ -468,7 +493,11 @@ public final class RemoteHost extends Service {
             close(lan);
             close(relay);
         }, "FW3 host close").start();
-        if (projection != null) projection.stop();
-        super.onDestroy();
+        try {
+            if (projection != null) {
+                try { projection.unregisterCallback(projectionCallback); }
+                finally { projection.stop(); }
+            }
+        } finally { super.onDestroy(); }
     }
 }

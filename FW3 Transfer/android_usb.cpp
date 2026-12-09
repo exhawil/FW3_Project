@@ -1,16 +1,15 @@
 #include "android_usb.hpp"
 #include "transfer.hpp"
+#include "wait_stop.hpp"
 
 #include <shlobj.h>
 #include <ws2tcpip.h>
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cwchar>
 #include <memory>
 #include <sstream>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace fw3::transfer {
@@ -106,6 +105,8 @@ using Handle = std::unique_ptr<void, HandleCloser>;
 
 std::string adb_command(const fs::path& adb, const std::wstring& args, std::stop_token stop,
                         std::wstring_view code = {}) {
+    const StopEvent cancelled(stop);
+    if (!cancelled) throw Error{L"ADB 취소 이벤트를 만들 수 없습니다."};
     if (stop.stop_requested()) throw Error{L"ADB 연결을 취소했습니다."};
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     HANDLE read{}, write{};
@@ -145,7 +146,9 @@ std::string adb_command(const fs::path& adb, const std::wstring& args, std::stop
     childInput.reset();
     childOutput.reset();
     if (!code.empty()) {
-        auto line = utf8(code) + "\n";
+        std::array<char, 7> line;
+        std::ranges::transform(code, line.begin(), [](wchar_t digit) { return static_cast<char>(digit); });
+        line.back() = '\n';
         DWORD written{};
         const auto length = static_cast<DWORD>(line.size());
         const bool sent = WriteFile(input.get(), line.data(), length, &written, nullptr) && written == length;
@@ -159,13 +162,19 @@ std::string adb_command(const fs::path& adb, const std::wstring& args, std::stop
     const auto deadline = GetTickCount64() + (code.empty() ? 5000 : 20000);
     std::string result;
     std::array<char, 2048> buffer{};
+    const HANDLE events[]{cancelled.get(), running.get()};
     for (;;) {
-        if (stop.stop_requested() || GetTickCount64() >= deadline) {
+        const DWORD status = WaitForMultipleObjects(2, events, FALSE, 20);
+        if (status == WAIT_OBJECT_0 || (status == WAIT_TIMEOUT && GetTickCount64() >= deadline)) {
             TerminateProcess(running.get(), 1);
-            throw Error{stop.stop_requested() ? L"ADB 연결을 취소했습니다." :
+            WaitForSingleObject(running.get(), 1000);
+            throw Error{status == WAIT_OBJECT_0 ? L"ADB 연결을 취소했습니다." :
                 L"ADB 응답 시간이 초과됐습니다. 폰의 무선 디버깅 상태와 주소를 확인하세요."};
         }
-        const DWORD status = WaitForSingleObject(running.get(), 20);
+        if (status == WAIT_FAILED) {
+            TerminateProcess(running.get(), 1);
+            throw Error{L"ADB 명령의 종료 상태를 확인할 수 없습니다."};
+        }
         DWORD available{}, count{};
         while (PeekNamedPipe(output.get(), nullptr, 0, nullptr, &available, nullptr) && available) {
             if (!ReadFile(output.get(), buffer.data(), std::min(available, static_cast<DWORD>(buffer.size())), &count, nullptr)) break;
@@ -175,7 +184,7 @@ std::string adb_command(const fs::path& adb, const std::wstring& args, std::stop
                 throw Error{L"ADB 응답이 너무 깁니다."};
             }
         }
-        if (status != WAIT_TIMEOUT) break;
+        if (status == WAIT_OBJECT_0 + 1) break;
     }
     DWORD exitCode{};
     if (!GetExitCodeProcess(running.get(), &exitCode) || exitCode != 0)
@@ -253,7 +262,12 @@ AndroidPairingResult pair_android_wifi(std::wstring_view address, std::wstring_v
                 if (end != output.npos) guid = output.substr(start + 6, end - start - 6);
             }
         }
-        using namespace std::chrono_literals;
+        const StopEvent cancelled(stop);
+        if (!cancelled) throw Error{L"ADB 취소 이벤트를 만들 수 없습니다."};
+        const auto wait = [&](DWORD milliseconds) {
+            if (WaitForSingleObject(cancelled.get(), milliseconds) == WAIT_OBJECT_0)
+                throw Error{L"ADB 연결을 취소했습니다."};
+        };
         const auto pairHost = pairedAddress.substr(0, pairedAddress.rfind(L':'));
         const auto connectTarget = [&](const std::wstring& candidate) {
             const auto output = adb_command(adb, L"connect " + candidate, stop);
@@ -266,7 +280,7 @@ AndroidPairingResult pair_android_wifi(std::wstring_view address, std::wstring_v
                     std::string serial, state;
                     if (fields >> serial >> state && serial == name && state == "device") return true;
                 }
-                if (attempt != 3) std::this_thread::sleep_for(150ms);
+                if (attempt != 3) wait(150);
             }
             return false;
         };
@@ -292,7 +306,7 @@ AndroidPairingResult pair_android_wifi(std::wstring_view address, std::wstring_v
                 result.serial = std::move(found);
                 return result;
             }
-            if (attempt != 8) std::this_thread::sleep_for(350ms);
+            if (attempt != 8) wait(350);
         }
         result.error = L"페어링했습니다. 무선 디버깅 메인 화면의 연결 주소를 입력해 주세요.";
     } catch (const Error& failure) {
@@ -376,6 +390,33 @@ HANDLE launch_android_display(bool console, AndroidDisplay display, HWND owner, 
     }
     CloseHandle(process.hThread);
     return process.hProcess;
+}
+
+void stop_android_displays(std::span<const HANDLE> processes) noexcept {
+    for (const auto process : processes) {
+        if (!process || WaitForSingleObject(process, 0) != WAIT_TIMEOUT) continue;
+        const auto pid = GetProcessId(process);
+        if (!pid) continue;
+        EnumWindows([](HWND candidate, LPARAM target) -> BOOL {
+            DWORD owner{};
+            GetWindowThreadProcessId(candidate, &owner);
+            if (owner == static_cast<DWORD>(target)) PostMessageW(candidate, WM_CLOSE, 0, 0);
+            return TRUE;
+        }, pid);
+    }
+    const auto wait = [processes](DWORD timeout) {
+        const auto deadline = GetTickCount64() + timeout;
+        for (const auto process : processes) {
+            if (!process) continue;
+            const auto now = GetTickCount64();
+            if (now >= deadline) break;
+            WaitForSingleObject(process, static_cast<DWORD>(deadline - now));
+        }
+    };
+    wait(1500);
+    for (const auto process : processes)
+        if (process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) TerminateProcess(process, ERROR_CANCELLED);
+    wait(1000);
 }
 
 }

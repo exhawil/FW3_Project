@@ -1,7 +1,12 @@
 package com.fw3.transfer.viewer;
 
+import android.os.ParcelFileDescriptor;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
@@ -23,6 +28,7 @@ import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPoint;
 import java.security.spec.ECPublicKeySpec;
 import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
@@ -35,15 +41,27 @@ final class Transport {
     private static final SecureRandom RANDOM = new SecureRandom();
     private final KeyStore.PrivateKeyEntry identity;
     private volatile Socket connection;
+    private volatile Socket directSocket;
+    private Socket fileApprovalSocket;
+    private CompletableFuture<Boolean> fileApprovalDecision;
     private volatile boolean cancelled;
-    private InputStream input;
-    private OutputStream output;
+    private record Streams(InputStream input, OutputStream output) {}
+    private volatile Streams streams;
     private static final byte[] EMPTY = new byte[0];
     private volatile String connectionPath = "LAN";
     private WifiDirectLink.Route wifiDirectRoute;
     String connectionPath() { return connectionPath; }
     boolean isWifiDirect() { return "Direct 접속".equals(connectionPath); }
+    private static native int socketRoundTripMillis(int fd);
+    int directRoundTripMillis() {
+        Socket socket = directSocket;
+        if (socket == null || socket.isClosed()) return -1;
+        try (var fd = android.os.ParcelFileDescriptor.fromSocket(socket)) {
+            return socketRoundTripMillis(fd.getFd());
+        } catch (java.io.IOException | RuntimeException unavailable) { return -1; }
+    }
     void setWifiDirectRoute(WifiDirectLink.Route route) { wifiDirectRoute = route; }
+    void markWifiDirect() { connectionPath = "Direct 접속"; }
     private void relayPath(boolean direct) { connectionPath = direct ? "직접 연결" : "중계"; }
     private byte[] binding = EMPTY;
 
@@ -81,12 +99,21 @@ final class Transport {
         return address;
     }
 
-    synchronized void replaceSocket(Socket socket) throws java.io.IOException {
-        if (cancelled) {
-            socket.close();
-            throw new java.io.IOException("연결을 닫았습니다.");
+    void replaceSocket(Socket socket) throws IOException { attachSocket(socket, null); }
+
+    private void attachSocket(Socket socket, Socket approvalSocket) throws IOException {
+        synchronized (this) {
+            if (!cancelled) {
+                streams = null;
+                directSocket = null;
+                binding = EMPTY;
+                connection = socket;
+                fileApprovalSocket = approvalSocket;
+                return;
+            }
         }
-        connection = socket;
+        socket.close();
+        throw new IOException("연결을 닫았습니다.");
     }
 
     void open(InetAddress address, int port, RelayRoute fallback, String peer) throws Exception {
@@ -106,6 +133,69 @@ final class Transport {
         plain.setSoTimeout(8000);
         openTls(plain, address.getHostAddress(), port);
         connectionPath = usesWifiDirect(plain, address) ? "Direct 접속" : "LAN";
+    }
+
+    static void connectWifiDirect(Socket socket, WifiDirectLink.Route route, int port) throws java.io.IOException {
+        var adapter = route.interfaceName() == null ? null : NetworkInterface.getByName(route.interfaceName());
+        if (adapter != null) {
+            for (var address = adapter.getInetAddresses(); address.hasMoreElements();) {
+                var local = address.nextElement();
+                if (!(local instanceof java.net.Inet4Address)) continue;
+                socket.bind(new InetSocketAddress(local, 0));
+                socket.connect(new InetSocketAddress(route.address(), port), 1800);
+                return;
+            }
+        }
+        throw new java.net.NoRouteToHostException("Wi-Fi Direct 주소가 준비되지 않았습니다.");
+    }
+
+    void openWifiDirect(WifiDirectLink.Route route, java.net.Inet6Address linkLocal, int port) throws Exception {
+        var socket = new Socket();
+        replaceSocket(socket);
+        InetAddress destination;
+        try {
+            if (linkLocal == null) {
+                destination = route.address();
+                connectWifiDirect(socket, route, port);
+            } else {
+                var adapter = NetworkInterface.getByName(route.interfaceName());
+                if (adapter == null) throw new java.net.NoRouteToHostException("Wi-Fi Direct 인터페이스가 없습니다.");
+                destination = java.net.Inet6Address.getByAddress(null, linkLocal.getAddress(), adapter);
+                socket.connect(new InetSocketAddress(destination, port), 3000);
+            }
+        }
+        catch (java.io.IOException failure) {
+            throw new java.io.IOException("Wi-Fi Direct로 PC에 연결하지 못했습니다.", failure);
+        }
+        finishWifiDirect(socket, destination, port);
+    }
+
+    private void finishWifiDirect(Socket socket, InetAddress destination, int port) throws Exception {
+        socket.setTcpNoDelay(true);
+        socket.setSoTimeout(8000);
+        openTls(socket, destination.getHostAddress(), port, true);
+    }
+
+    void openPreferred(InetAddress address, int port, RelayRoute fallback, String peer) throws Exception {
+        if (wifiDirectRoute != null) {
+            var direct = new Socket();
+            replaceSocket(direct);
+            boolean connected = false;
+            try {
+                connectWifiDirect(direct, wifiDirectRoute, port);
+                connected = true;
+            } catch (java.io.IOException failure) {
+                direct.close();
+                if (cancelled || (address == null && fallback == null)) throw failure;
+            }
+            if (connected) {
+                finishWifiDirect(direct, wifiDirectRoute.address(), port);
+                return;
+            }
+        }
+        if (address != null) open(address, port, fallback, peer);
+        else if (fallback != null) openRelay(fallback, peer);
+        else throw new java.net.NoRouteToHostException("PC에 연결할 주소가 없습니다.");
     }
 
     private boolean usesWifiDirect(Socket socket, InetAddress destination) {
@@ -160,11 +250,15 @@ final class Transport {
         if (incoming) {
             var tls = (SSLSocket) RemoteHost.tls(hostTlsIdentity()).getSocketFactory()
                 .createSocket(plain, relayTlsHost(route.host()), route.port(), true);
-            acceptHostSocket(tls);
+            acceptHostSocket(tls, plain);
         } else openTls(plain, route.host(), route.port());
     }
 
     private void openTls(Socket plain, String host, int port) throws Exception {
+        openTls(plain, host, port, false);
+    }
+
+    private void openTls(Socket plain, String host, int port, boolean direct) throws Exception {
         plain.setSoTimeout(8000);
         SSLContext context = SSLContext.getInstance("TLS");
         // The desktop uses a temporary self-signed certificate. Native FW3 authentication
@@ -189,9 +283,7 @@ final class Transport {
         replaceSocket(tls);
         tls.setEnabledProtocols(new String[]{"TLSv1.2"});
         tls.startHandshake();
-        binding = hash(tls.getSession().getPeerCertificates()[0].getEncoded());
-        input = tls.getInputStream();
-        output = tls.getOutputStream();
+        publishStreams(tls, hash(tls.getSession().getPeerCertificates()[0].getEncoded()), direct ? plain : null);
     }
 
     static String relayTlsHost(String host) {
@@ -199,13 +291,12 @@ final class Transport {
     }
 
     void close() {
-        Socket socket;
-        synchronized (this) {
-            cancelled = true;
-            socket = connection;
-            connection = null;
-        }
+        Socket socket = detachSocket();
         if (socket == null) return;
+        if (!(socket instanceof SSLSocket)) {
+            try { socket.close(); } catch (java.io.IOException ignored) {}
+            return;
+        }
         // Conscrypt may send a TLS close alert, which belongs on a worker thread.
         new Thread(() -> {
             try { socket.close(); }
@@ -213,60 +304,109 @@ final class Transport {
         }, "FW3 socket close").start();
     }
 
-    void sessionStarted() throws Exception { connection.setSoTimeout(20000); }
-    void gameStarting() throws Exception { connection.setSoTimeout(40000); }
-    private InetAddress viewerAddress;
-    private RelayRoute viewerRelay;
-    private int viewerPort;
-    private String viewerPeer;
-
-    void prepareViewerRetry(InetAddress address, int port, RelayRoute relay, String peer) {
-        viewerAddress = address;
-        viewerPort = port;
-        viewerRelay = relay;
-        viewerPeer = peer;
+    private Socket detachSocket() {
+        final Socket socket;
+        final CompletableFuture<Boolean> decision;
+        synchronized (this) {
+            cancelled = true;
+            socket = connection;
+            streams = null;
+            connection = directSocket = fileApprovalSocket = null;
+            decision = fileApprovalDecision;
+            fileApprovalDecision = null;
+        }
+        if (decision != null) decision.complete(false);
+        return socket;
     }
 
-    void reopenViewer() throws Exception {
-        Socket old = connection;
-        if (cancelled || old == null || viewerPeer == null) throw new java.io.IOException("연결을 닫았습니다.");
-        old.close();
-        if (viewerAddress == null) openRelay(viewerRelay, viewerPeer);
-        else open(viewerAddress, viewerPort, viewerRelay, viewerPeer);
+    private Socket connectedSocket() throws IOException {
+        var socket = connection;
+        if (socket == null) throw new IOException("연결을 닫았습니다.");
+        return socket;
     }
+
+    void sessionStarted() throws Exception { connectedSocket().setSoTimeout(20000); }
+    void gameStarting() throws Exception { connectedSocket().setSoTimeout(40000); }
     void useFileSocket(Socket socket) throws Exception {
         replaceSocket(socket);
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(8000);
     }
     void acceptHostSocket(SSLSocket socket) throws Exception {
-        replaceSocket(socket);
+        acceptHostSocket(socket, null);
+    }
+
+    private void acceptHostSocket(SSLSocket socket, Socket approvalSocket) throws Exception {
+        attachSocket(socket, approvalSocket);
         socket.setUseClientMode(false);
         socket.setEnabledProtocols(new String[]{"TLSv1.2"});
         socket.setSoTimeout(8000);
         socket.setTcpNoDelay(true);
         socket.startHandshake();
-        binding = hash(socket.getSession().getLocalCertificates()[0].getEncoded());
-        openFileStreams();
+        publishStreams(socket, hash(socket.getSession().getLocalCertificates()[0].getEncoded()), null);
     }
     void openFileStreams() throws Exception {
-        input = connection.getInputStream();
-        output = connection.getOutputStream();
+        publishStreams(connectedSocket(), EMPTY, null);
     }
-    void fileTimeout(int milliseconds) throws Exception { connection.setSoTimeout(milliseconds); }
-    void finishFileWrite() throws Exception {
-        if (!(connection instanceof SSLSocket)) connection.shutdownOutput();
-        // The encrypted file connection closes at the end of this protocol phase.
+
+    private void publishStreams(Socket socket, byte[] channelBinding, Socket direct) throws IOException {
+        var opened = new Streams(socket.getInputStream(), socket.getOutputStream());
+        synchronized (this) {
+            if (connection != socket) throw new IOException("연결을 닫았습니다.");
+            binding = channelBinding;
+            directSocket = direct;
+            if (direct != null) markWifiDirect();
+            streams = opened;
+        }
     }
-    int readFileCommand() throws Exception { return input.read(); }
-    void writeFileCommand(int command) throws Exception { output.write(command); }
-    void closeFileSocket() {
+
+    private Streams connectedStreams() throws IOException {
+        var current = streams;
+        if (current == null) throw new IOException("연결이 준비되지 않았거나 종료되었습니다.");
+        return current;
+    }
+    boolean awaitFileApproval(CompletableFuture<Boolean> decision, int timeoutMillis) throws Exception {
         final Socket socket;
         synchronized (this) {
-            cancelled = true;
-            socket = connection;
-            connection = null;
+            socket = fileApprovalSocket != null ? fileApprovalSocket : connection;
+            if (socket == null || socket.isClosed()) throw new IOException("파일 전송 연결이 종료되었습니다.");
+            if (fileApprovalDecision != null) throw new IOException("파일 수신 승인이 이미 진행 중입니다.");
+            fileApprovalDecision = decision;
         }
+        try (var sender = ParcelFileDescriptor.fromSocket(socket)) {
+            var signal = ParcelFileDescriptor.createPipe();
+            try (var readEnd = signal[0]; var writeEnd = signal[1]) {
+                decision.whenComplete((value, error) -> {
+                    try { writeEnd.close(); } catch (IOException ignored) {}
+                });
+                var peer = new StructPollfd();
+                peer.fd = sender.getFileDescriptor();
+                // The sender waits for the approval reply before writing any more data.
+                peer.events = (short) OsConstants.POLLIN;
+                var wake = new StructPollfd();
+                wake.fd = readEnd.getFileDescriptor();
+                wake.events = (short) OsConstants.POLLIN;
+                if (Os.poll(new StructPollfd[]{peer, wake}, timeoutMillis) == 0) return false;
+                if (peer.revents != 0) throw new IOException("파일 전송 연결이 종료되었습니다.");
+                return !cancelled && decision.getNow(false);
+            }
+        } finally {
+            synchronized (this) {
+                if (fileApprovalDecision == decision) fileApprovalDecision = null;
+            }
+            decision.complete(false);
+        }
+    }
+    void fileTimeout(int milliseconds) throws Exception { connectedSocket().setSoTimeout(milliseconds); }
+    void finishFileWrite() throws Exception {
+        var socket = connectedSocket();
+        if (!(socket instanceof SSLSocket)) socket.shutdownOutput();
+        // The encrypted file connection closes at the end of this protocol phase.
+    }
+    int readFileCommand() throws Exception { return connectedStreams().input().read(); }
+    void writeFileCommand(int command) throws Exception { connectedStreams().output().write(command); }
+    void closeFileSocket() {
+        final Socket socket = detachSocket();
         try { if (socket != null) socket.close(); }
         catch (java.io.IOException ignored) {}
     }
@@ -278,14 +418,14 @@ final class Transport {
 
     int read(byte[] data, int offset, int size) throws Exception {
         for (;;) {
-            try { return input.read(data, offset, size); }
+            try { return connectedStreams().input().read(data, offset, size); }
             catch (java.net.SocketTimeoutException timeout) {
                 if (fileTransfer == null || !fileTransfer.isPaused()) throw timeout;
                 fileTransfer.checkpoint();
             }
         }
     }
-    void write(byte[] data, int size) throws Exception { output.write(data, 0, size); }
+    void write(byte[] data, int size) throws Exception { connectedStreams().output().write(data, 0, size); }
 
     static byte[] publicKey(KeyStore.PrivateKeyEntry identity) {
         ECPublicKey key = (ECPublicKey) identity.getCertificate().getPublicKey();

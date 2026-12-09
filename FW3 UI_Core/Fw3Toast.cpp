@@ -72,7 +72,13 @@ void CompletionToasts::push(HWND anchor, Theme theme, CompletionNotice notice) {
                 }
             }
             if (updated && !notice.detail.empty()) pending->detail = std::move(notice.detail);
-            if (updated && window_ && pending == notices_.begin()) {
+            const bool messageChanged = !notice.message.empty() && notice.message != pending->message;
+            if (messageChanged) pending->message = std::move(notice.message);
+            if ((updated || messageChanged) && window_ && pending == notices_.begin()) {
+                if (messageChanged && !layout()) {
+                    clear();
+                    return;
+                }
                 const auto title = accessible_title(*pending);
                 SetWindowTextW(window_,title.c_str());
                 InvalidateRect(window_,nullptr,FALSE);
@@ -140,53 +146,55 @@ void CompletionToasts::show_next() {
         add_tooltip(close_, L"닫기");
     }
 
-    const int margin = ui_.px(space::lg);
-    const int width = std::min(ui_.px(cardWidth), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left) - 2 * margin);
-    const int corner = ui_.px(24);
-    if (width <= 0) {
+    if (notice.action) {
+        const auto action = CreateWindowExW(0, L"BUTTON", notice.actionLabel.c_str(), WS_CHILD | WS_VISIBLE,
+                                            0, 0, 0, 0, window,
+                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(actionCommand)), instance, nullptr);
+        if (action) (void)style_tool_button(action, ui_, ToolIcon::explorer);
+    }
+    if (!layout() || (notice.autoDismiss && !SetTimer(window, timeout, displayTime, nullptr))) {
         clear();
         return;
     }
+    NotifyWinEvent(EVENT_SYSTEM_ALERT, window, OBJID_WINDOW, CHILDID_SELF);
+}
+
+bool CompletionToasts::layout() {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(anchor_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    const auto& notice = notices_.front();
+    const int margin = ui_.px(space::lg);
+    const int width = std::min(ui_.px(cardWidth), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left) - 2 * margin);
+    const int corner = ui_.px(24);
+    if (width <= 0) return false;
     messageHeight_ = 0;
     if (!notice.message.empty()) {
         messageHeight_ = ui_.px(40);
-        if (const HDC dc = GetDC(window)) {
+        if (const HDC dc = GetDC(window_)) {
             RECT message{0, 0, std::max(1, width - 2 * margin), 0};
             const auto previous = SelectObject(dc, ui_.font());
             DrawTextW(dc, notice.message.c_str(), -1, &message, messageFormat | DT_CALCRECT);
             SelectObject(dc, previous);
-            ReleaseDC(window, dc);
+            ReleaseDC(window_, dc);
             messageHeight_ = message.bottom + ui_.px(space::sm);
         }
     }
     const int height = ui_.px(cardHeight + (notice.action ? actionHeight : 0)) + messageHeight_;
     if (!ui_.high_contrast()) {
         const auto region = CreateRoundRectRgn(0, 0, width, height, corner, corner);
-        if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
+        if (region && !SetWindowRgn(window_, region, FALSE)) DeleteObject(region);
     }
     if (close_) {
         const int size = ui_.px(metrics::toolbarButton);
         place(close_, {width - ui_.px(space::sm) - size, ui_.px(space::sm), width - ui_.px(space::sm), ui_.px(space::sm) + size});
     }
-    if (notice.action) {
-        const auto actionButton = CreateWindowExW(0, L"BUTTON", notice.actionLabel.c_str(), WS_CHILD | WS_VISIBLE,
-                                                  0, 0, 0, 0, window,
-                                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(actionCommand)),
-                                                  instance, nullptr);
-        if (actionButton) {
-            (void)style_tool_button(actionButton, ui_, ToolIcon::explorer);
-            const int right = width - margin;
-            const int top = ui_.px(cardHeight - 6) + messageHeight_;
-            place(actionButton, {std::max(margin, right - ui_.px(124)), top, right, top + ui_.px(metrics::toolbarButton)});
-        }
+    if (const auto action = GetDlgItem(window_, actionCommand)) {
+        const int right = width - margin;
+        const int top = ui_.px(cardHeight - 6) + messageHeight_;
+        place(action, {std::max(margin, right - ui_.px(124)), top, right, top + ui_.px(metrics::toolbarButton)});
     }
-    if (!SetWindowPos(window, HWND_TOPMOST, monitor.rcWork.right - margin - width, monitor.rcWork.bottom - margin - height,
-                      width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
-        (notice.autoDismiss && !SetTimer(window, timeout, displayTime, nullptr))) {
-        clear();
-        return;
-    }
-    NotifyWinEvent(EVENT_SYSTEM_ALERT, window, OBJID_WINDOW, CHILDID_SELF);
+    return SetWindowPos(window_, HWND_TOPMOST, monitor.rcWork.right - margin - width, monitor.rcWork.bottom - margin - height,
+                        width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE;
 }
 
 void CompletionToasts::paint(HDC dc) const noexcept {

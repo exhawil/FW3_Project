@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <chrono>
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -47,7 +48,8 @@ public:
     [[nodiscard]] ID3D11Device& device() const;
     [[nodiscard]] DisplaySize size() const;
     [[nodiscard]] bool closed() const noexcept;
-    bool read_frame(std::uint32_t timeoutMs, const std::function<void(ID3D11Texture2D&)>& consume);
+    using FrameConsumer = std::function<void(ID3D11Texture2D&, std::chrono::steady_clock::time_point)>;
+    bool read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume);
 
 private:
     DesktopCapture(HMONITOR monitor, HWND window, unsigned maxFramesPerSecond, ID3D11Device* device);

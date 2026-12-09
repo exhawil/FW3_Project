@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <stdexcept>
 #include <string>
@@ -22,7 +23,7 @@ Texture2D<float> cb : register(t1);
 Texture2D<float> cr : register(t2);
 Texture2D<float4> desktop : register(t3);
 SamplerState linearClamp : register(s0);
-Texture2D<float2> chroma420 : register(t4);
+Texture2D<float2> chroma : register(t4);
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
     float2 pos = float2((id << 1) & 2, id & 2);
@@ -46,7 +47,12 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
 
 float4 pixel_nv12(float4 pos : SV_Position) : SV_Target {
     int3 texel = int3(pos.xy, 0);
-    return rgb(luma.Load(texel), chroma420.Load(int3(texel.xy / 2, 0)));
+    return rgb(luma.Load(texel), chroma.Load(int3(texel.xy / 2, 0)));
+}
+
+float4 pixel_interleaved_444(float4 pos : SV_Position) : SV_Target {
+    int3 texel = int3(pos.xy, 0);
+    return rgb(luma.Load(texel), chroma.Load(texel));
 }
 
 struct ScaledVertex {
@@ -66,8 +72,8 @@ float4 pixel_scaled(ScaledVertex fragment) : SV_Target {
     return rgb(luma.Sample(linearClamp, uv), float2(cb.Sample(linearClamp, uv), cr.Sample(linearClamp, uv)));
 }
 
-float4 pixel_scaled_nv12(ScaledVertex fragment) : SV_Target {
-    return rgb(luma.Sample(linearClamp, fragment.uv), chroma420.Sample(linearClamp, fragment.uv));
+float4 pixel_scaled_interleaved(ScaledVertex fragment) : SV_Target {
+    return rgb(luma.Sample(linearClamp, fragment.uv), chroma.Sample(linearClamp, fragment.uv));
 }
 
 float4 scale_pixel(ScaledVertex fragment) : SV_Target {
@@ -199,7 +205,7 @@ struct FramePresenter::State {
     ComPtr<ID3D11PixelShader> pixel;
     std::array<ComPtr<ID3D11ShaderResourceView>, 3> views;
     ComPtr<ID3D11SamplerState> sampler;
-    bool nv12{};
+    bool interleaved{};
     bool padded{};
     D3D11_VIEWPORT viewport{};
 };
@@ -207,16 +213,19 @@ struct FramePresenter::State {
 FramePresenter::FramePresenter(ID3D11Device& device, const std::array<ID3D11Texture2D*, 3>& planes, DisplaySize output)
     : state_(std::make_unique<State>()) {
     auto& state = *state_;
-    state.nv12 = !planes[2];
-    const std::size_t count = state.nv12 ? 2 : 3;
+    state.interleaved = !planes[2];
+    const std::size_t count = state.interleaved ? 2 : 3;
     D3D11_TEXTURE2D_DESC first{};
+    bool fullChroma{};
     for (std::size_t i = 0; i < count; ++i) {
         if (!planes[i]) throw std::invalid_argument("Missing decoded output plane");
         D3D11_TEXTURE2D_DESC desc{};
         planes[i]->GetDesc(&desc);
         if (i == 0) first = desc;
-        const bool subsampled = state.nv12 && i == 1;
-        if (desc.Format != (subsampled ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM) ||
+        const bool interleaved = state.interleaved && i == 1;
+        if (interleaved) fullChroma = desc.Width == first.Width && desc.Height == first.Height;
+        const bool subsampled = interleaved && !fullChroma;
+        if (desc.Format != (interleaved ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM) ||
             desc.Width != first.Width / (subsampled ? 2u : 1u) || desc.Height != first.Height / (subsampled ? 2u : 1u))
             throw std::invalid_argument("Decoded planes do not match the selected video format");
         if (FAILED(device.CreateShaderResourceView(planes[i], nullptr, &state.views[i])))
@@ -229,8 +238,9 @@ FramePresenter::FramePresenter(ID3D11Device& device, const std::array<ID3D11Text
     state.padded = picture.width != output.width || picture.height != output.height;
     const bool scaled = state.padded || picture.width != first.Width || picture.height != first.Height;
     const auto vertex = compile(scaled ? "scale_vertex" : "vertex", "vs_4_0");
-    const auto pixel = compile(scaled ? (state.nv12 ? "pixel_scaled_nv12" : "pixel_scaled")
-                                      : (state.nv12 ? "pixel_nv12" : "pixel"), "ps_4_0");
+    const auto fullSizePixel = state.interleaved ? (fullChroma ? "pixel_interleaved_444" : "pixel_nv12") : "pixel";
+    const auto scaledPixel = state.interleaved ? "pixel_scaled_interleaved" : "pixel_scaled";
+    const auto pixel = compile(scaled ? scaledPixel : fullSizePixel, "ps_4_0");
     if (scaled) {
         D3D11_SAMPLER_DESC sampling{};
         sampling.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -255,8 +265,8 @@ void FramePresenter::draw(ID3D11RenderTargetView& target) {
         constexpr float black[]{0, 0, 0, 1};
         context.ClearRenderTargetView(&target, black);
     }
-    ID3D11ShaderResourceView* planes[]{state.views[0].Get(), state.nv12 ? nullptr : state.views[1].Get(),
-                                      state.views[2].Get(), nullptr, state.nv12 ? state.views[1].Get() : nullptr};
+    ID3D11ShaderResourceView* planes[]{state.views[0].Get(), state.interleaved ? nullptr : state.views[1].Get(),
+                                      state.views[2].Get(), nullptr, state.interleaved ? state.views[1].Get() : nullptr};
     context.OMSetRenderTargets(1, targets, nullptr);
     context.RSSetViewports(1, &state.viewport);
     context.IASetInputLayout(nullptr);
@@ -275,9 +285,17 @@ void FramePresenter::draw(ID3D11RenderTargetView& target) {
 }
 
 struct FrameScaler::State {
+    struct SourceView {
+        ID3D11Texture2D* texture{};
+        ComPtr<ID3D11ShaderResourceView> view;
+    };
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> input, output;
     ComPtr<ID3D11ShaderResourceView> image;
+    // Windows Graphics Capture uses two frame surfaces.
+    std::array<SourceView, 2> captureViews;
+    std::size_t nextView{};
+    DisplaySize sourceSize;
     ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11VertexShader> vertex;
@@ -289,15 +307,10 @@ struct FrameScaler::State {
 FrameScaler::FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize target, FrameBounds bounds)
     : state_(std::make_unique<State>()) {
     auto& state = *state_;
+    state.sourceSize = source;
     D3D11_TEXTURE2D_DESC texture{};
-    texture.Width = source.width;
-    texture.Height = source.height;
     texture.MipLevels = texture.ArraySize = texture.SampleDesc.Count = 1;
     texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    texture.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(device.CreateTexture2D(&texture, nullptr, &state.input)) ||
-        FAILED(device.CreateShaderResourceView(state.input.Get(), nullptr, &state.image)))
-        throw std::runtime_error("Cannot allocate the remote scaling input");
     texture.Width = target.width;
     texture.Height = target.height;
     texture.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -326,13 +339,47 @@ FrameScaler::~FrameScaler() = default;
 ID3D11Texture2D& FrameScaler::draw(ID3D11Texture2D& source) {
     auto& state = *state_;
     auto& context = *state.context.Get();
-    context.CopyResource(state.input.Get(), &source);
+    const auto cached = std::ranges::find(state.captureViews, &source, &State::SourceView::texture);
+    auto* image = cached != state.captureViews.end() ? cached->view.Get() : nullptr;
+    if (!image) {
+        D3D11_TEXTURE2D_DESC desc{};
+        source.GetDesc(&desc);
+        if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+            ComPtr<ID3D11Device> device;
+            context.GetDevice(&device);
+            ComPtr<ID3D11ShaderResourceView> view;
+            if (SUCCEEDED(device->CreateShaderResourceView(&source, nullptr, &view))) {
+                image = view.Get();
+                state.captureViews[state.nextView] = {&source, std::move(view)};
+                state.nextView = (state.nextView + 1) % state.captureViews.size();
+            }
+        }
+    }
+    if (!image) {
+        if (!state.image) {
+            ComPtr<ID3D11Device> device;
+            context.GetDevice(&device);
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = state.sourceSize.width;
+            desc.Height = state.sourceSize.height;
+            desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> input;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &input)) ||
+                FAILED(device->CreateShaderResourceView(input.Get(), nullptr, &state.image)))
+                throw std::runtime_error("Cannot allocate the remote scaling input");
+            state.input = std::move(input);
+        }
+        context.CopyResource(state.input.Get(), &source);
+        image = state.image.Get();
+    }
     if (state.padded) {
         constexpr float black[]{0, 0, 0, 1};
         context.ClearRenderTargetView(state.target.Get(), black);
     }
     ID3D11RenderTargetView* targets[]{state.target.Get()};
-    ID3D11ShaderResourceView* images[]{state.image.Get()};
+    ID3D11ShaderResourceView* images[]{image};
     ID3D11SamplerState* samplers[]{state.sampler.Get()};
     context.OMSetRenderTargets(1, targets, nullptr);
     context.RSSetViewports(1, &state.viewport);

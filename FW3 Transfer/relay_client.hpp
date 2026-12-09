@@ -23,8 +23,10 @@ struct Settings {
 
 bool valid_endpoint(std::wstring_view host, unsigned endpointPort) noexcept;
 std::optional<Settings> read_settings(const std::filesystem::path& directory);
+std::optional<Settings> read_client_settings(const std::filesystem::path& directory);
 void save_settings(const std::filesystem::path& directory, const Settings& settings);
-void ensure_settings(const std::filesystem::path& directory, const Settings& settings);
+void save_hosted_settings(const std::filesystem::path& directory, const Settings& settings);
+void clear_hosted_settings(const std::filesystem::path& directory);
 void clear_settings(const std::filesystem::path& directory);
 
 struct Connection {

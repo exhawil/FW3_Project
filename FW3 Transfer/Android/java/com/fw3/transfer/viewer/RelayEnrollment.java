@@ -98,7 +98,9 @@ final class RelayEnrollment implements AutoCloseable {
         if (closed || outgoing != null) return;
         var route = service.relayRoute();
         if (route == null) return;
-        var peer = peers.devices().stream().filter(p -> p.online() && own.compareTo(p.key()) < 0 &&
+        var nearby = peers.devices().stream().filter(PeerDirectory.Device::online).toList();
+        attempted.retainAll(nearby.stream().map(PeerDirectory.Device::key).collect(java.util.stream.Collectors.toSet()));
+        var peer = nearby.stream().filter(p -> own.compareTo(p.key()) < 0 &&
             !attempted.contains(p.key()) && !peers.relayPeer(p.key())).findFirst().orElse(null);
         if (peer == null) return;
         attempted.add(peer.key());
@@ -108,7 +110,7 @@ final class RelayEnrollment implements AutoCloseable {
             try {
                 if (!closed && invite(transport, peer, route))
                     peers.rememberRelay(peer.key(), peer.name(), peer.android());
-            } catch (Exception ignored) { /* Older peers may not have an invitation listener. */ }
+            } catch (Exception ignored) { }
             finally {
                 transport.closeFileSocket();
                 synchronized (this) { outgoing = null; }

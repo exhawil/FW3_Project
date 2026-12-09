@@ -247,6 +247,7 @@ std::optional<size_t> choose_number(HWND owner,Theme theme,size_t current,size_t
         void configure(HWND window, UINT dpi) {
             appearance.apply(window, dpi);
             const auto& ui = appearance.core;
+            style_dialog_field(edit, ui);
             place(label, ui.rect(14, 12, 264, 33));
             place(edit, ui.rect(14, 37, 264, 63));
             place(ok, ui.rect(100, 77, 178, 107));
@@ -267,7 +268,7 @@ std::optional<size_t> choose_number(HWND owner,Theme theme,size_t current,size_t
                                   std::to_wstring(state->last) + L")";
                 state->label = child(L"STATIC", hint.c_str(), 0, -1);
                 const auto value = std::to_wstring(state->current);
-                state->edit = child(L"EDIT", value.c_str(), WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 100);
+                state->edit = child(L"EDIT", value.c_str(), WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 100);
                 state->ok = child(L"BUTTON",state->action,WS_TABSTOP|BS_DEFPUSHBUTTON,IDOK);
                 state->cancel = child(L"BUTTON", L"취소", WS_TABSTOP, IDCANCEL);
                 if (!state->label || !state->edit || !state->ok || !state->cancel) {

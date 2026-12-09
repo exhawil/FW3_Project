@@ -1,7 +1,10 @@
 #include "Fw3Tabs.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cwchar>
+#include <numbers>
 #include <uxtheme.h>
 #include <windowsx.h>
 
@@ -11,6 +14,11 @@ constexpr int tabWidth = 156;
 constexpr int tabCorner = 12;
 constexpr int closeInset = 10;
 constexpr UINT_PTR tabSubclass = 1;
+
+std::array<POINT, 5> tab_outline(RECT face, int cut) {
+    return {{{face.left, face.top}, {face.right - cut, face.top},
+             {face.right, face.top + cut}, {face.right, face.bottom}, {face.left, face.bottom}}};
+}
 }
 
 bool Tabs::create(HWND owner, HINSTANCE instance, UINT id, const Context& ui, TabKind kind) noexcept {
@@ -132,27 +140,30 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     const int cut=ui_->px(tabCorner);
     auto face=bounds;
     if(section) face.bottom-=ui_->px(metrics::activeBarGap)+ui_->px(metrics::activeBarHeight);
-    const POINT shape[]{{bounds.left,bounds.top},{bounds.right-cut,bounds.top},
-        {bounds.right,bounds.top+cut},{bounds.right,face.bottom},{bounds.left,face.bottom}};
+    const auto shape = tab_outline(face, cut);
     const auto previousPen=SelectObject(dc,GetStockObject(NULL_PEN));
     const auto previousBrush=SelectObject(dc,GetStockObject(DC_BRUSH));
     const auto previousColor=SetDCBrushColor(dc,background);
-    Polygon(dc,shape,static_cast<int>(std::size(shape)));
-    if(section){
-        const HPEN edge=CreatePen(PS_SOLID,ui_->px(1),active?c.focus:c.border);
-        if(edge){
-            SelectObject(dc,edge);
-            const POINT border[]{shape[0],shape[1],shape[2],{face.right-1,face.bottom-1},
-                {face.left,face.bottom-1},shape[0]};
-            Polyline(dc,border,static_cast<int>(std::size(border)));
-            SelectObject(dc,GetStockObject(NULL_PEN));
-            DeleteObject(edge);
+    if (section) {
+        if (active) {
+            SetDCBrushColor(dc, contrast ? c.focus : c.accent);
+            const POINT marker[]{shape[1], {face.right, face.top}, shape[2]};
+            Polygon(dc, marker, static_cast<int>(std::size(marker)));
         }
-        if(active){
-            SetDCBrushColor(dc,contrast?c.focus:c.accent);
-            const POINT marker[]{shape[1],{face.right,face.top},shape[2]};
-            Polygon(dc,marker,static_cast<int>(std::size(marker)));
+        SetDCBrushColor(dc, focused ? c.focus : active ? c.accent : c.border);
+        Polygon(dc, shape.data(), static_cast<int>(shape.size()));
+        auto inner = face;
+        const auto thickness = ui_->px(focused ? 2 : 1);
+        InflateRect(&inner, -thickness, -thickness);
+        if (!IsRectEmpty(&inner)) {
+            // Inset the bevel by the same perpendicular distance as the straight edges.
+            const auto insetCut = static_cast<int>(std::lround((2.0 - std::numbers::sqrt2) * thickness));
+            const auto interior = tab_outline(inner, std::max(0, cut - insetCut));
+            SetDCBrushColor(dc, background);
+            Polygon(dc, interior.data(), static_cast<int>(interior.size()));
         }
+    } else {
+        Polygon(dc, shape.data(), static_cast<int>(shape.size()));
     }
     if(active && section) {
         fill(dc,{bounds.left,bounds.bottom-ui_->px(metrics::activeBarHeight),bounds.right,bounds.bottom},
@@ -194,7 +205,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     ui_->text(dc, label, caption, active ? Type::strong : Type::body, foreground,
         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
         (std::wcschr(caption, L'\\') ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
-    if (focused) {
+    if (focused && !section) {
         auto focus = label;
         InflateRect(&focus,ui_->px(2),-ui_->px(2));
         DrawFocusRect(dc,&focus);

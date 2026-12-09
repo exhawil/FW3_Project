@@ -33,6 +33,7 @@ process_start() {
         awk '{sub(/^.*\) /,""); print $20}' "/proc/$pid/stat" 2>/dev/null
     fi
 }
+sample_cpu() {
 device_before=$(device_cpu)
 start_id=$(process_start)
 start=$(date +%s%N)
@@ -51,6 +52,12 @@ if [ -n "$start_id" ] && [ "$start_id" = "$(process_start)" ] &&
    [ -n "$process_before" ] && [ -n "$process_after" ]; then
     awk -v before="$process_before" -v after="$process_after" -v a="$start" -v b="$finish" \
         'BEGIN {if(b>a && after>=before) printf "process_cpu=%.1f\n",100*(after-before)/(b-a)}'
+fi
+}
+sample_cpu &
+sample_pid=$!
+
+if [ -n "$pid" ]; then
     awk '/^VmRSS:/ {print "process_rss_kib=" $2} /^VmHWM:/ {print "process_peak_kib=" $2}
          /^Threads:/ {print "process_threads=" $2}' "/proc/$pid/status" 2>/dev/null
 fi
@@ -93,6 +100,7 @@ for zone in /sys/class/thermal/thermal_zone*; do
         }' "$zone/temp" 2>/dev/null
     fi
 done
+wait "$sample_pid"
 exit 0
 )sh";
 }

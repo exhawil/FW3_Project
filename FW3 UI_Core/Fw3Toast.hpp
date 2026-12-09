@@ -51,6 +51,7 @@ private:
     bool pressed_{};
 
     void show_next();
+    bool layout();
     void dismiss();
     void activate();
     void paint(HDC dc) const noexcept;

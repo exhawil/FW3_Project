@@ -3,6 +3,7 @@
 #include "transfer.hpp"
 
 #include <ctime>
+#include <stop_token>
 
 namespace fw3::transfer {
 
@@ -15,10 +16,12 @@ struct TransferRecord {
     std::uint64_t bytes{};
     double seconds{};
     std::string deviceId;
+
+    bool operator==(const TransferRecord&) const = default;
 };
 
 bool append_record(const fs::path& data, const TransferRecord& record);
-std::vector<TransferRecord> read_records(const fs::path& data);
+std::vector<TransferRecord> read_records(const fs::path& data, std::stop_token stop = {});
 std::wstring record_time(const TransferRecord& record);
 
 } // namespace fw3::transfer

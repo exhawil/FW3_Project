@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.81 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.125 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,12 +8,13 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(FW3_UI_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core")
 add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3DocumentUi.cpp"
-    "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Toast.cpp")
+    "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Toast.cpp" "${FW3_UI_CORE}/Fw3Tabs.cpp")
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32 comdlg32)
-add_library(transfer STATIC transfer.cpp transfer_records.cpp remote_tls.cpp android_usb.cpp
+add_library(transfer STATIC transfer.cpp folder_sync.cpp transfer_records.cpp peer_directory.cpp remote_tls.cpp android_usb.cpp
     relay_client.cpp relay_websocket.cpp wifi_direct.cpp Relay/relay_wire.cpp Relay/relay.cpp)
 set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_RELAY_EMBEDDED)
+target_compile_definitions(transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp windowsapp)
 add_executable(FW3Transfer WIN32 window.cpp android_toolbar.cpp transfer.rc)
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
@@ -29,6 +30,7 @@ if(FW3_CONSENT_SIGNER)
 endif()
 
 set(FW3_NVENC_INCLUDE_DIR "" CACHE PATH "Directory containing nv-codec-headers 13.0 headers")
+set(FW3_NVDEC_INCLUDE_DIR "" CACHE PATH "Directory containing nv-codec-headers 13.1 for the Windows decoder")
 set(FW3_VDD_DIR "" CACHE PATH "Directory containing the signed x64 Virtual Display Driver and its license")
 set(FW3_GAMEPAD_DIR "" CACHE PATH "Directory containing the signed session-scoped gamepad driver and its license")
 set(FW3_PACKAGE_OUTPUT_DIR "" CACHE PATH "Optional staging directory for the installer")
@@ -43,13 +45,17 @@ if(FW3_NVENC_INCLUDE_DIR)
     set_target_properties(FW3GameInput PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/GameInput")
     add_library(transfer_remote_video STATIC remote_audio.cpp remote_capture.cpp remote_encoder.cpp remote_decoder.cpp
         remote_display.cpp remote_driver.cpp remote_input.cpp remote_presenter.cpp remote_session.cpp remote_clipboard.cpp
-        remote_secure_desktop.cpp remote_games.cpp remote_gamepad_broker.cpp remote_child_session.cpp remote_private_input.cpp)
+        remote_secure_desktop.cpp remote_games.cpp remote_gamepad_broker.cpp remote_child_session.cpp remote_private_input.cpp
+        remote_host_control.cpp)
     target_include_directories(transfer_remote_video PRIVATE "${FW3_NVENC_INCLUDE_DIR}")
+    if(FW3_NVDEC_INCLUDE_DIR)
+        set_source_files_properties(remote_decoder.cpp PROPERTIES INCLUDE_DIRECTORIES "${FW3_NVDEC_INCLUDE_DIR}")
+    endif()
     target_link_libraries(transfer_remote_video PUBLIC transfer advapi32 cfgmgr32 d3d11 d3dcompiler dxgi newdev
         mmdevapi oleaut32 runtimeobject setupapi taskschd windowsapp wtsapi32 wintrust uuid xinput)
-    target_compile_definitions(transfer_remote_video PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(transfer_remote_video PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_compile_options(transfer_remote_video PRIVATE /utf-8 /W4 /permissive-)
-    target_sources(FW3Transfer PRIVATE remote_viewer.cpp remote_host_control.cpp)
+    target_sources(FW3Transfer PRIVATE remote_viewer.cpp)
     target_link_libraries(FW3Transfer PRIVATE transfer_remote_video imm32)
     target_compile_definitions(FW3Transfer PRIVATE FW3_REMOTE_CONTROL)
     target_link_libraries(fw3lan PRIVATE transfer_remote_video)

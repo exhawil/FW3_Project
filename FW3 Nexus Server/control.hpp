@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -10,6 +11,15 @@ struct Connection {
     std::wstring knownHosts;
 };
 struct Result { unsigned exitCode{}; std::wstring text; };
+class ReadChannel {
+public:
+    ReadChannel();
+    ~ReadChannel();
+    Result run(const Connection& connection,std::wstring_view action,std::string_view input = {});
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 bool operation(std::wstring_view action) noexcept;
 bool privileged(std::wstring_view action) noexcept;
 Result run(const Connection& connection, std::wstring_view action, std::string_view input = {});

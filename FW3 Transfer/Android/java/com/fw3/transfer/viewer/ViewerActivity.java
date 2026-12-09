@@ -77,6 +77,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private ScrollView homeScreen, settingsScreen;
     private EditText addressInput, hostKeyInput, deviceNameInput;
     private TextView hint, settingsHint, folderSummary, relayHint;
+    private TextView directQualityBadge;
     private android.window.OnBackInvokedCallback settingsBack, viewerBack;
     private SurfaceView video;
     private RemoteCursor cursor;
@@ -90,15 +91,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private static final byte VIDEO_RATE = 16;
     private static final int GAME_RATE_20 = 80, GAME_RATE_40 = 160;
     private static final int GAME_PORT = 47645;
+    private static final int LOCAL_APP_PORT = 47646;
     private FileTransfer fileTransfer;
     private static final int PICK_FILE = 21, SHARE_SCREEN = 22, PICK_FOLDER = 23, PICK_SEND_FOLDER = 24;
     private static final int OPEN_DEVICE_FILE = 25, SAVE_DEVICE_FILE = 26, OPEN_RELAY_FILE = 27;
     private static final int NOTIFICATION_PERMISSION = 28;
     private static final int WIFI_DIRECT_PERMISSION = 29;
     private static final String WIFI_DIRECT_PERMISSION_ASKED = "wifiDirectPermissionAsked";
-    private static final String WIFI_DIRECT_KEY = "wifiDirectPeer";
-    private static final String WIFI_DIRECT_NAME = "wifiDirectName";
     private WifiDirectLink wifiDirect;
+    private boolean preparingDirect;
     private String wifiDirectKey = "";
     private WifiDirectLink.Route wifiDirectRoute;
     private java.util.Set<String> wifiDirectAvailable = java.util.Set.of();
@@ -109,7 +110,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private TransferControls outgoingControls, incomingControls;
     private String shareHost, shareKey, pendingFileKey;
     private RelayRoute shareRoute;
-    private boolean importedPairing;
     private List<PeerDirectory.Device> displayedDevices = List.of();
     private List<String> displayedStates = List.of();
     private final BroadcastReceiver shareState = new BroadcastReceiver() {
@@ -152,6 +152,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private int retries;
     private long retryAfter;
     private boolean streaming, virtualMouse, fullScreen, remoteAudioAvailable, remoteAudioEnabled;
+    private int directRoundTripMs = -1;
     private volatile int videoBufferMs = 50;
     private boolean timedPlayback;
     private int activeGameRate;
@@ -161,61 +162,81 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private int pointer = -1, touchSlop;
     private float touchX, touchY, secondX, secondY;
     private final Runnable hold = () -> applyTouch(TOUCH_HOLD, 1, SystemClock.uptimeMillis());
-    private static final int TOUCH_HOLD = 7, INPUT_RELEASE = 4, INPUT_KEEP_ALIVE = 5, INPUT_MENU = 7, INPUT_WHEEL = 8;
+    private static final int TOUCH_HOLD = 7, INPUT_MOVE = 1, INPUT_RELEASE = 4, INPUT_KEEP_ALIVE = 5,
+        INPUT_MENU = 7, INPUT_WHEEL = 8;
     private static final String INPUT_MODE = "remoteVirtualMouse", FULL_SCREEN = "remoteFullScreen",
         REMOTE_AUDIO = "remoteAudio", VIDEO_BUFFER = "videoBufferMs";
     private static final String[] INPUT_LABELS = {"직접 터치", "가상 마우스"};
     private final ThreadLocal<Transport> workerSession = new ThreadLocal<>();
 
     private record Request(InetAddress address, int port, String key, int rate, RelayRoute relay,
-                           int displayScale, boolean lighter, boolean singleDisplay, String gameId, boolean fitGameDisplay) {}
+                           int displayScale, boolean lighter, boolean singleDisplay, String gameId, boolean fitGameDisplay,
+                           WifiDirectLink.Route direct, java.net.Inet6Address directLinkLocal) {}
     private record MobileDisplay(int width, int height, int scale) {}
 
-    private final class Session implements AutoCloseable {
+    private static final class Session implements AutoCloseable {
         final Transport transport;
         final ThreadPoolExecutor writes = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(128));
         final ScheduledThreadPoolExecutor keepAlive = new ScheduledThreadPoolExecutor(1);
-        private PendingPad pendingPad;
+        private PendingInput pendingInput;
+        private volatile boolean closed;
+        private boolean keepAliveStarted;
         Session(Transport transport) { this.transport = transport; }
         private void write(byte[] packet) {
+            if (closed) return;
             try { transport.write(packet, packet.length); }
-            catch (Exception failure) { transport.close(); }
+            catch (Exception failure) { close(); }
         }
 
-        private final class PendingPad implements Runnable {
+        private final class PendingInput implements Runnable {
+            final boolean gamepad;
             byte[] packet;
-            PendingPad(byte[] packet) { this.packet = packet; }
+            PendingInput(byte[] packet, boolean gamepad) { this.packet = packet; this.gamepad = gamepad; }
             @Override public void run() {
                 byte[] latest;
                 synchronized (Session.this) {
                     latest = packet;
-                    if (pendingPad == this) pendingPad = null;
+                    if (pendingInput == this) pendingInput = null;
                 }
                 write(latest);
             }
         }
 
-        synchronized void send(byte[] packet) {
+        void send(byte[] packet) { send(packet, false); }
+
+        synchronized void send(byte[] packet, boolean pointerMove) {
+            if (closed || packet.length == 0) return;
+            final boolean gamepad = GamepadInput.isReport(packet);
             try {
-                if (GamepadInput.isReport(packet)) {
-                    if (pendingPad != null && GamepadInput.sameButtonsAndTriggers(pendingPad.packet, packet)) {
-                        pendingPad.packet = packet;
+                if (pointerMove || gamepad) {
+                    if (pendingInput != null && pendingInput.gamepad == gamepad &&
+                        (!gamepad || GamepadInput.sameButtonsAndTriggers(pendingInput.packet, packet))) {
+                        pendingInput.packet = packet;
                         return;
                     }
-                    pendingPad = new PendingPad(packet);
-                    writes.execute(pendingPad);
+                    pendingInput = new PendingInput(packet, gamepad);
+                    writes.execute(pendingInput);
                 } else {
-                    pendingPad = null;
+                    pendingInput = null;
                     writes.execute(() -> write(packet));
                 }
-            } catch (RejectedExecutionException full) { transport.close(); }
+            } catch (RejectedExecutionException full) { close(); }
         }
-        void start() {
+        synchronized void start() {
+            if (closed || keepAliveStarted) return;
+            keepAliveStarted = true;
             keepAlive.scheduleWithFixedDelay(() -> send(makeInputPacket(INPUT_KEEP_ALIVE, 0, 0, 0, 0, 0, 0, 0)),
                 2, 2, TimeUnit.SECONDS);
         }
-        public void close() { keepAlive.shutdownNow(); writes.shutdownNow(); transport.close(); }
+        @Override public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            pendingInput = null;
+            keepAlive.shutdownNow();
+            writes.shutdownNow();
+            transport.close();
+        }
     }
 
     @Override public void onCreate(Bundle state) {
@@ -254,6 +275,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         videoArea.addView(video, new FrameLayout.LayoutParams(2, 2, Gravity.CENTER));
         cursor = new RemoteCursor();
         videoArea.addView(cursor, new FrameLayout.LayoutParams(2, 2, Gravity.CENTER));
+        directQualityBadge = text("", 12);
+        directQualityBadge.setTextColor(Color.WHITE);
+        directQualityBadge.setBackgroundColor(0xb3213036);
+        directQualityBadge.setPadding(dp(8), dp(4), dp(8), dp(4));
+        directQualityBadge.setVisibility(View.GONE);
+        var qualityLayout = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+        qualityLayout.setMargins(dp(8), 0, dp(8), dp(8));
+        videoArea.addView(directQualityBadge, qualityLayout);
         cursor.setVisibility(View.GONE);
         video.getHolder().addCallback(this);
         videoArea.setOnTouchListener((target, event) -> touch(event));
@@ -359,10 +388,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         peerSettings.addView(folderSummary);
         LinearLayout folders = new LinearLayout(this);
         addAction(folders, button("다운로드 위치 변경", this::chooseDownloadFolder), R.drawable.ic_folder);
-        addAction(folders, button("기본 폴더 사용", () -> {
-            DownloadFolder.set(this, null);
-            updateFolderSummary();
-        }), R.drawable.ic_receive_file);
+        addAction(folders, button("기본 폴더 사용", () -> updateDownloadFolder(null, 0)), R.drawable.ic_receive_file);
         peerSettings.addView(folders);
         settingsHint = text("", 14);
         settingsHint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -490,21 +516,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         }
         identity = service.identity;
         var peers = service.peers;
-        if (peers != null && wifiDirectRoute != null) peers.directRoute(wifiDirectKey, wifiDirectRoute.address());
+        if (peers != null && wifiDirectRoute != null) peers.directRoute(wifiDirectRoute);
         if (peers != null && wifiDirect != null) wifiDirect.setNames(peers.wifiDirectNames());
-        if (peers != null && !importedPairing) {
-            importedPairing = true;
-            var previous = getPreferences(MODE_PRIVATE);
-            if (!previous.getBoolean("legacyPeerImported", false)) {
-                String key = previous.getString("hostKey", "");
-                String host = previous.getString("host", "");
-                try {
-                    if (PeerDirectory.keyValid(key) && !peers.paired(key))
-                        peers.remember(new PeerDirectory.Device(key, "등록한 PC", host, 0));
-                } catch (Exception ignored) {}
-                previous.edit().putBoolean("legacyPeerImported", true).apply();
-            }
-        }
         renderDevices(peers);
         if (peers != null) maybeRequestWifiDirectPermission(peers);
         String notice = service.takeNotice();
@@ -527,6 +540,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var peers = directory();
         if (peers != null) {
             peers.refresh();
+            if (wifiDirect != null) wifiDirect.refresh();
             hint.setText("주변 기기를 다시 검색합니다.");
         }
     }
@@ -539,7 +553,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             String presence = peer.online() ? "온라인" : !peers.relayPeer(peer.key()) ? "오프라인" :
                 external == null ? "외부망" : external ? "외부망 온라인" : "외부망 오프라인";
             String approval = peers.automatic(peer.key()) ? "자동 수신" : peers.paired(peer.key()) ? "승인됨" : "승인 전";
-            states.add(presence + " · " + approval);
+            states.add(presence + " · " + approval + (peer.appVersion().isEmpty() ? "" : " · v" + peer.appVersion()));
         }
         var directKeys = new java.util.HashSet<String>();
         for (var peer : devices)
@@ -583,6 +597,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 badge.setImageResource(R.drawable.ic_wifi_direct);
                 iconFrame.addView(badge, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | Gravity.LEFT));
             }
+            if (peer.online() && peer.hasApps()) {
+                var badge = new ImageView(this);
+                badge.setImageResource(R.drawable.ic_registered_apps);
+                iconFrame.addView(badge, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | Gravity.RIGHT));
+            }
             var labels = new LinearLayout(this);
             labels.setOrientation(LinearLayout.VERTICAL);
             var labelLayout = new LinearLayout.LayoutParams(0, -2, 1);
@@ -592,13 +611,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             name.setSingleLine(true);
             name.setEllipsize(android.text.TextUtils.TruncateAt.END);
             labels.addView(name);
-            var description = text(state, 12);
+            var description = text(direct ? state + " · Wi-Fi Direct" : state, 12);
             description.setTextColor(online ? 0xffa9f1df : 0xffb3c3c8);
             labels.addView(description);
             var arrow = new ImageView(this);
             arrow.setImageResource(R.drawable.ic_more);
             row.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            row.setContentDescription(peer.name() + ", " + state + (direct ? ", Wi-Fi Direct 연결 가능" : ""));
+            row.setContentDescription(peer.name() + ", " + state + (direct ? ", Wi-Fi Direct 연결 가능" : "") +
+                                      (peer.online() && peer.hasApps() ? ", 등록된 앱 있음" : ""));
             row.setFocusable(true);
             row.setOnClickListener(anchor -> showDeviceMenu(anchor, peer));
         }
@@ -615,6 +635,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             .setIcon(R.drawable.ic_pc_screen).setEnabled(approved);
         if (!peer.android()) menu.getMenu().add(0, 7, 1, "PC 리모컨 · 멀티미디어")
             .setIcon(R.drawable.ic_media_play_pause).setEnabled(approved && peer.online());
+        if (!peer.android() && peer.online() && peer.hasApps())
+            menu.getMenu().add(0, 11, 1, "앱 실행").setIcon(R.drawable.ic_registered_apps).setEnabled(approved);
         menu.getMenu().add(0, 2, 1, "파일 보내기").setIcon(R.drawable.ic_send_file).setEnabled(approved);
         menu.getMenu().add(0, 8, 2, "폴더 보내기").setIcon(R.drawable.ic_folder).setEnabled(approved);
         menu.getMenu().add(0, 3, 2, "이 폰 화면 공유").setIcon(R.drawable.ic_share_screen).setEnabled(approved);
@@ -623,8 +645,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 .setIcon(R.drawable.ic_trust);
         }
         if (approved) {
-            if (!peer.android()) menu.getMenu().add(0, 11, 3, "Wi-Fi Direct 자동 연결…")
-                .setIcon(R.drawable.ic_connection_settings);
             boolean allAutomatic = DeviceService.automaticFiles(this);
             menu.getMenu().add(0, 4, 3, "이 기기에서 자동 수신").setIcon(R.drawable.ic_receive_file)
                 .setCheckable(true).setChecked(allAutomatic || peers.automatic(peer.key())).setEnabled(!allAutomatic);
@@ -635,6 +655,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         menu.setOnMenuItemClickListener(command -> {
             switch (command.getItemId()) {
                 case 1: startSession(peer); break;
+                case 11: openPeerAppCatalog(peer); break;
                 case 10: chooseMobileDisplay(peer); break;
                 case 2: pickFiles(peer, false); break;
                 case 8: pickFiles(peer, true); break;
@@ -646,7 +667,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     hint.setText(peer.name() + (enabled ? "에서 보낸 파일을 자동으로 받습니다." : "에서 보낸 파일을 받기 전에 확인합니다."));
                     break;
                 case 5:
-                    if (peer.key().equals(getPreferences(MODE_PRIVATE).getString(WIFI_DIRECT_KEY, ""))) clearWifiDirectPreference();
                     peers.forget(peer.key());
                     if (foreground) resumeWifiDirect();
                     if (peer.key().equals(shareKey) && RemoteHost.running)
@@ -654,38 +674,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     break;
                 case 6: confirmPeer(peers, peer); break;
                 case 7: startMediaRemote(peer); break;
-                case 11: configureWifiDirect(peer); break;
                 default: return false;
             }
             return true;
         });
         menu.show();
-    }
-
-    private void configureWifiDirect(PeerDirectory.Device peer) {
-        var preferences = getPreferences(MODE_PRIVATE);
-        boolean configured = peer.key().equals(preferences.getString(WIFI_DIRECT_KEY, ""));
-        var fields = dialogFields();
-        var input = edit(fields, "PC 기기 이름 (선택 사항)");
-        input.setText(configured ? preferences.getString(WIFI_DIRECT_NAME, "") : "");
-        var builder = new AlertDialog.Builder(this).setTitle("Wi-Fi Direct 자동 연결")
-            .setMessage("PC가 보내는 Wi-Fi Direct 이름으로 자동 연결합니다. 이전 버전 PC의 이름은 여기에 직접 입력할 수 있습니다.")
-            .setView(fields).setNegativeButton("취소", null)
-            .setPositiveButton("연결", null);
-        if (configured) builder.setNeutralButton("자동 선택", (dialog, which) -> {
-            clearWifiDirectPreference();
-            if (foreground) resumeWifiDirect();
-        });
-        var dialog = builder.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String name = input.getText().toString().trim();
-            clearWifiDirectPreference();
-            preferences.edit().putString(WIFI_DIRECT_KEY, peer.key()).putString(WIFI_DIRECT_NAME, name).apply();
-            dialog.dismiss();
-            String permission = wifiDirectPermission();
-            if (checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) resumeWifiDirect();
-            else requestPermissions(new String[]{permission}, WIFI_DIRECT_PERMISSION);
-        });
     }
 
     private String wifiDirectPermission() {
@@ -705,17 +698,16 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void resumeWifiDirect() {
-        var preferences = getPreferences(MODE_PRIVATE);
-        String key = preferences.getString(WIFI_DIRECT_KEY, "");
         if (checkSelfPermission(wifiDirectPermission()) != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
         if (wifiDirect == null) {
-            wifiDirect = new WifiDirectLink(this, preferences.getString(WIFI_DIRECT_NAME, ""), key,
+            wifiDirect = new WifiDirectLink(this,
                 route -> {
-                    String previous = wifiDirectKey;
                     wifiDirectRoute = route;
                     wifiDirectKey = route == null ? "" : route.key();
                     var current = directory();
-                    if (current != null) current.directRoute(route == null ? previous : route.key(), route == null ? null : route.address());
+                    if (current != null) current.directRoute(route);
+                    if (!destroying && request != null && request.direct() != null && !request.direct().equals(route))
+                        handleDirectLoss(request, resumable);
                 }, available -> {
                     if (wifiDirectAvailable.equals(available)) return;
                     wifiDirectAvailable = available;
@@ -727,17 +719,39 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         wifiDirect.resume();
     }
 
-    private void clearWifiDirectPreference() {
-        getPreferences(MODE_PRIVATE).edit().remove(WIFI_DIRECT_KEY).remove(WIFI_DIRECT_NAME).apply();
-        closeWifiDirect();
+    private void preferWifiDirect(PeerDirectory.Device peer, java.util.function.Consumer<WifiDirectLink.Route> action) {
+        if (preparingDirect) return;
+        if (wifiDirectRoute != null && wifiDirectRoute.key().equals(peer.key())) {
+            action.accept(wifiDirectRoute);
+            return;
+        }
+        if (wifiDirect == null || !wifiDirect.available(peer.key()) ||
+            (wifiDirectRoute != null && (fileTransfer != null || request != null || mediaSession != null || RemoteHost.running))) {
+            action.accept(null);
+            return;
+        }
+        preparingDirect = true;
+        hint.setText(peer.name() + "에 Wi-Fi Direct로 연결하는 중…");
+        wifiDirect.connect(peer.key(), route -> {
+            preparingDirect = false;
+            var peers = directory();
+            if (!destroying && !isFinishing() && peers != null && peers.paired(peer.key())) action.accept(route);
+        });
+    }
+
+    private PeerDirectory.Device lanPeer(PeerDirectory.Device peer) {
+        var peers = directory();
+        var lan = peers == null ? null : peers.lanDevice(peer.key());
+        return lan == null ? peer : lan;
     }
 
     private void closeWifiDirect() {
         if (wifiDirect == null) return;
         wifiDirect.close();
         var peers = directory();
-        if (peers != null) peers.directRoute(wifiDirectKey, null);
+        if (peers != null) peers.directRoute(null);
         wifiDirect = null;
+        preparingDirect = false;
         wifiDirectKey = "";
         wifiDirectRoute = null;
     }
@@ -822,16 +836,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void storeDownloadFolder(Intent result) {
         Uri uri = result.getData();
-        if (uri == null) return;
-        new Thread(() -> {
-            try {
-                int permission = result.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                getContentResolver().takePersistableUriPermission(uri, permission);
-                DownloadFolder.validate(this, uri);
-                DownloadFolder.set(this, uri);
-                runOnUiThread(this::updateFolderSummary);
-            } catch (Exception failure) { runOnUiThread(() -> error("다운로드 위치", failure)); }
-        }, "FW3 download preference").start();
+        if (uri != null) updateDownloadFolder(uri, result.getFlags());
+    }
+
+    private void updateDownloadFolder(Uri uri, int flags) {
+        DownloadFolder.configureAsync(this, uri, flags, failure -> runOnUiThread(() -> {
+            if (destroying || isFinishing()) return;
+            if (failure == null) updateFolderSummary();
+            else error("다운로드 위치", failure);
+        }));
     }
 
     private void exitApp() {
@@ -888,10 +901,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (requestCode == PICK_SEND_FOLDER) {
                 Uri source = data.getData();
                 if (source == null) return;
-                try {
-                    RelayRoute route = savedRelay(peer);
-                    startFileJob(transferAddress(peer, route), peer.key(), peer.name(), route).startFolder(source);
-                } catch (Exception problem) { error("폴더 전송", problem); }
+                preferWifiDirect(peer, direct -> {
+                    try { startFileJob(peer, direct).startFolder(source); }
+                    catch (Exception problem) { error("폴더 전송", problem); }
+                });
                 return;
             }
             var files = new ArrayList<Uri>();
@@ -939,11 +952,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             hint.setText("현재 화면 공유를 중지한 뒤 다른 기기에 연결하세요.");
             return;
         }
-        try {
-            RelayRoute route = savedRelay(peer);
-            var direct = transferAddress(peer, route);
-            requestScreenShare(direct == null ? null : peer.address(), peer.key(), route);
-        } catch (Exception problem) { error("폰 화면 공유", problem); }
+        preferWifiDirect(peer, direct -> {
+            try {
+                RelayRoute route = savedRelay(peer);
+                var address = fallbackAddress(peer, route, direct);
+                if (address == null && route == null && direct != null) address = direct.address();
+                requestScreenShare(address == null ? null : address.getHostAddress(), peer.key(), route);
+            } catch (Exception problem) { error("폰 화면 공유", problem); }
+        });
     }
 
     private void requestScreenShare(String host, String key, RelayRoute route) {
@@ -962,27 +978,36 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void sendFiles(PeerDirectory.Device peer, List<Uri> files) {
-        try {
-            RelayRoute route = savedRelay(peer);
-            startFileJob(transferAddress(peer, route), peer.key(), peer.name(), route).start(files);
-        } catch (Exception problem) { error("파일 전송", problem); }
+        preferWifiDirect(peer, direct -> {
+            try { startFileJob(peer, direct).start(files); }
+            catch (Exception problem) { error("파일 전송", problem); }
+        });
     }
 
-    private FileTransfer startFileJob(InetAddress address, String key, String name, RelayRoute route)
-            throws java.io.IOException {
+    private FileTransfer startFileJob(PeerDirectory.Device peer, WifiDirectLink.Route direct) throws Exception {
         if (identity == null || fileTransfer != null) throw new java.io.IOException("다른 전송을 먼저 마치세요.");
-        fileTransfer = new FileTransfer(getApplicationContext(), identity, address, key,
+        RelayRoute route = savedRelay(peer);
+        InetAddress address = fallbackAddress(peer, route, direct);
+        fileTransfer = new FileTransfer(getApplicationContext(), identity, address, peer.key(),
             message -> runOnUiThread(() -> hint.setText(message)),
             message -> runOnUiThread(() -> {
                 fileTransfer = null;
                 outgoingControls.update(null);
                 if (!destroying) hint.setText(message);
-            }), route);
+            }), route, direct);
         fileTransfer.observeTransfer(() -> runOnUiThread(() -> outgoingControls.update(fileTransfer)));
         outgoingControls.update(fileTransfer);
         homeScreen.scrollTo(0, 0);
-        hint.setText(name + "에 보낼 파일을 준비하고 있습니다…");
+        hint.setText(peer.name() + "에 보낼 파일을 준비하고 있습니다…");
         return fileTransfer;
+    }
+
+    private InetAddress fallbackAddress(PeerDirectory.Device peer, RelayRoute relay, WifiDirectLink.Route direct) throws Exception {
+        try { return transferAddress(lanPeer(peer), relay); }
+        catch (Exception failure) {
+            if (direct == null) throw failure;
+            return null;
+        }
     }
 
     private final class TransferControls {
@@ -1360,7 +1385,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         String key = preferences.getString("gameHostKey", "");
         if (PeerDirectory.keyValid(key)) {
             try {
-                showGameCatalog(Transport.lanAddress(preferences.getString("gameHost", "")), key,
+                showGameCatalog(Transport.lanAddress(preferences.getString("gameHost", "")), GAME_PORT, key,
                     preferences.getBoolean("fitGameDisplay", false));
                 return;
             } catch (Exception ignored) {}
@@ -1392,7 +1417,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             dialog.dismiss();
             preferences.edit().putString("gameHost", pc.getHostAddress()).putString("gameHostKey", key)
                 .putBoolean("fitGameDisplay", fit.isChecked()).apply();
-            showGameCatalog(pc, key, fit.isChecked());
+            showGameCatalog(pc, GAME_PORT, key, fit.isChecked());
         }));
         dialog.show();
     }
@@ -1414,40 +1439,50 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         return games;
     }
 
-    private void showGameCatalog(InetAddress pc, String key, boolean fitDisplay) {
-        gameBrowser = new GameBrowser(pc, key, fitDisplay);
+    private void showGameCatalog(InetAddress pc, int port, String key, boolean fitDisplay) {
+        gameBrowser = new GameBrowser(pc, port, key, fitDisplay);
         gameBrowser.dialog.show();
         gameBrowser.refresh();
     }
 
+    private void openPeerAppCatalog(PeerDirectory.Device peer) {
+        if (identity == null || request != null || mediaSession != null || gameBrowser != null) return;
+        try {
+            showGameCatalog(Transport.lanAddress(lanPeer(peer).address()), LOCAL_APP_PORT, peer.key(),
+                            getPreferences(MODE_PRIVATE).getBoolean("fitGameDisplay", false));
+        } catch (Exception failure) { error("앱 실행", failure); }
+    }
+
     private final class GameBrowser {
         final InetAddress pc;
+        final int port;
         final String key;
         final boolean fitDisplay;
         final AlertDialog dialog;
         final TextView status;
         final ArrayAdapter<String> adapter;
-        final Runnable poll = this::refresh;
         List<RegisteredGame> games = List.of();
         Transport loading;
 
-        GameBrowser(InetAddress pc, String key, boolean fitDisplay) {
+        GameBrowser(InetAddress pc, int port, String key, boolean fitDisplay) {
             this.pc = pc;
+            this.port = port;
             this.key = key;
             this.fitDisplay = fitDisplay;
             var fields = dialogFields();
-            status = text("등록된 게임 목록을 불러오는 중…", 14);
+            status = text("등록된 앱 목록을 불러오는 중…", 14);
             fields.addView(status);
             var list = new android.widget.ListView(ViewerActivity.this);
             adapter = new ArrayAdapter<>(ViewerActivity.this, android.R.layout.simple_list_item_1);
             list.setAdapter(adapter);
             list.setOnItemClickListener((parent, view, item, id) -> launch(games.get(item)));
             fields.addView(list, new LinearLayout.LayoutParams(-1, dp(210)));
-            dialog = new AlertDialog.Builder(ViewerActivity.this).setTitle("PC 게임").setView(fields)
-                .setNeutralButton("연결 설정…", (d, which) -> configureGameHost())
-                .setNegativeButton("닫기", null).create();
+            var builder = new AlertDialog.Builder(ViewerActivity.this).setTitle("앱 실행").setView(fields)
+                .setPositiveButton("새로 고침", null).setNegativeButton("닫기", null);
+            if (port == GAME_PORT) builder.setNeutralButton("연결 설정…", (d, which) -> configureGameHost());
+            dialog = builder.create();
+            dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> refresh()));
             dialog.setOnDismissListener(d -> {
-                root.removeCallbacks(poll);
                 if (loading != null) loading.close();
                 if (gameBrowser == this) gameBrowser = null;
             });
@@ -1459,11 +1494,16 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             loading = transport;
             new Thread(() -> {
                 try {
-                    transport.open(pc, GAME_PORT, null, key);
+                    transport.open(pc, port, null, key);
                     var entries = readGameCatalog(fetchGameCatalog(transport, key));
                     runOnUiThread(() -> refreshed(entries, ""));
                 } catch (Exception failure) {
-                    runOnUiThread(() -> refreshed(List.of(), "게임 PC에 연결할 수 없습니다."));
+                    String message = failure instanceof java.net.SocketTimeoutException || failure instanceof java.net.ConnectException ||
+                        failure instanceof java.net.NoRouteToHostException ?
+                        (port == LOCAL_APP_PORT ? "PC의 Transfer 실행 상태와 원격 제어 승인을 확인하세요." :
+                         "별도 앱 호스트(47645)에 연결할 수 없습니다.") :
+                        "앱 목록을 불러오지 못했습니다. " + failure.getMessage();
+                    runOnUiThread(() -> refreshed(List.of(), message));
                 } finally { transport.close(); }
             }, "FW3 game catalog").start();
         }
@@ -1479,8 +1519,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 adapter.notifyDataSetChanged();
             }
             status.setText(!failure.isEmpty() ? failure : games.isEmpty() ?
-                "이 PC에 등록된 게임이 없습니다." : games.size() + "개의 게임");
-            root.postDelayed(poll, 5000);
+                "이 PC에 등록된 앱이 없습니다." : games.size() + "개의 앱");
         }
 
         void launch(RegisteredGame game) {
@@ -1492,16 +1531,64 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             var preferences = getPreferences(MODE_PRIVATE);
             preferences.edit().remove("resumeSession").apply();
             int rate = preferences.getInt("gameVideoRate", GAME_RATE_20);
-            showSession(new Request(pc, GAME_PORT, key, rate == GAME_RATE_40 ? rate : GAME_RATE_20,
-                        null, 0, false, false, game.id(), fitDisplay), game.name() + " 실행 중…");
+            showSession(new Request(pc, port, key, rate == GAME_RATE_40 ? rate : GAME_RATE_20,
+                        null, 0, false, false, game.id(), fitDisplay, null, null), game.name() + " 실행 중…");
         }
     }
 
     private void startSession(PeerDirectory.Device peer, int displayScale, boolean lighter, boolean singleDisplay) {
         if (identity == null || request != null || mediaSession != null) return;
+        preferWifiDirect(peer, direct -> openRemoteScreen(peer, displayScale, lighter, singleDisplay, direct));
+    }
+
+    private void handleDirectLoss(Request target, boolean confirm) {
+        if (request != target) return;
+        var peers = directory();
+        var peer = peers == null ? null : peers.lanDevice(target.key());
+        finishSession("Wi-Fi Direct 연결이 끊겼습니다.");
+        if (peer == null || !foreground) return;
+        Runnable openNormal = () -> openRemoteScreen(peer, target.displayScale(), target.lighter(), target.singleDisplay(), null);
+        if (!confirm) { openNormal.run(); return; }
+        new AlertDialog.Builder(this).setMessage("Wi-Fi Direct 연결이 끊겼습니다. 일반 연결로 전환할까요?")
+            .setPositiveButton("전환", (dialog, which) -> openNormal.run())
+            .setNegativeButton("취소", null).show();
+    }
+
+    private void directLinkQuality(int roundTripMs, boolean warn) {
+        Transport session = workerSession.get();
+        runOnUiThread(() -> {
+            if (session == null || active != session || request == null || !streaming) return;
+            if (directRoundTripMs != roundTripMs || directQualityBadge.getVisibility() != View.VISIBLE) {
+                directRoundTripMs = roundTripMs;
+                directQualityBadge.setText(directQualityText());
+                directQualityBadge.setContentDescription("Wi-Fi Direct 연결 품질 " +
+                    (roundTripMs < 0 ? "측정 중" : roundTripMs + "밀리초"));
+                directQualityBadge.setVisibility(View.VISIBLE);
+            }
+            if (!warn || !foreground) return;
+            Request target = request;
+            var peers = directory();
+            var peer = peers == null ? null : peers.lanDevice(target.key());
+            if (peer == null || (!peer.online() && savedRelay(peer) == null)) return;
+            new AlertDialog.Builder(this).setMessage("Wi-Fi Direct 응답이 느립니다. 일반 연결로 전환할까요?")
+                .setPositiveButton("전환", (dialog, which) -> {
+                    if (request == target) handleDirectLoss(target, false);
+                })
+                .setNegativeButton("취소", null).show();
+        });
+    }
+
+    private String directQualityText() {
+        int rtt = directRoundTripMs;
+        return rtt < 0 ? "—" : (rtt >= 100 ? "▂··" : rtt >= 40 ? "▂▄·" : "▂▄▆") + " " + rtt + " ms";
+    }
+
+    private void openRemoteScreen(PeerDirectory.Device peer, int displayScale, boolean lighter, boolean singleDisplay,
+                                  WifiDirectLink.Route direct) {
+        if (identity == null || request != null || mediaSession != null) return;
         final InetAddress pc;
-        final RelayRoute route = savedRelay(peer);
-        try { pc = transferAddress(peer, route); }
+        final RelayRoute route = direct == null ? savedRelay(peer) : null;
+        try { pc = direct == null ? fallbackAddress(peer, route, null) : null; }
         catch (Exception problem) { error("접속", problem); return; }
         int port = getIntent().getIntExtra("port", 47640);
         if (port < 1 || port > 65535) port = 47640;
@@ -1510,9 +1597,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         retries = 0;
         retryAfter = 0;
         var preferences = getPreferences(MODE_PRIVATE).edit().remove("resumeSession").putInt("rate", choice);
-        if (pc != null) preferences.putString("host", peer.address()).putString("hostKey", peer.key());
+        if (pc != null) preferences.putString("host", pc.getHostAddress()).putString("hostKey", peer.key());
         preferences.apply();
-        showSession(new Request(pc, port, peer.key(), RATES[choice], route, displayScale, lighter, singleDisplay, null, false),
+        var peers = directory();
+        var directAddress = direct == null || peers == null ? null : peers.wifiDirectLinkLocal(peer.key());
+        showSession(new Request(pc, port, peer.key(), RATES[choice], route, displayScale, lighter, singleDisplay,
+                                null, false, direct, directAddress),
             peer.name() + "에 연결하고 있습니다…");
     }
 
@@ -1552,7 +1642,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (request == null || remoteMenu != null) return;
         cancelTouch();
         String title = remoteScale == 0 ? "원격 화면" : remoteWidth + "×" + remoteHeight + " · " + remoteScale + "%";
-        if (active != null && active.isWifiDirect()) title += " · Direct 접속";
+        if (active != null && active.isWifiDirect()) title += " · Direct 접속 " + directQualityText();
         boolean game = request.gameId() != null;
         var items = new ArrayList<>(List.of(fullScreen ? "전체화면 해제" : "전체화면"));
         if (!game) items.add(inputLabel());
@@ -1634,10 +1724,16 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void startMediaRemote(PeerDirectory.Device peer) {
         if (identity == null || request != null || mediaSession != null || !foreground || destroying) return;
+        preferWifiDirect(peer, direct -> openMediaRemote(peer, direct));
+    }
+
+    private void openMediaRemote(PeerDirectory.Device peer, WifiDirectLink.Route direct) {
+        if (identity == null || request != null || mediaSession != null || destroying) return;
         final InetAddress address;
-        try { address = Transport.lanAddress(peer.address()); }
+        try { address = fallbackAddress(peer, null, direct); }
         catch (Exception failure) { error("리모컨 연결", failure); return; }
         var transport = new Transport(identity);
+        transport.setWifiDirectRoute(direct);
         mediaSession = new Session(transport);
         mediaHost = peer.name();
         mediaPanel = new MediaRemotePanel(this, mediaHost, key -> {
@@ -1656,8 +1752,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         new Thread(() -> {
             String outcome;
             try {
-                try { announceTo(address); } catch (Exception ignored) {}
-                transport.open(address, 47640, null, peer.key());
+                if (address != null) try { announceTo(address); } catch (Exception ignored) {}
+                transport.openPreferred(address, 47640, null, peer.key());
                 outcome = runController(transport, peer.key());
             } catch (Exception failure) { outcome = failure.getMessage(); }
             finally { transport.close(); }
@@ -1705,27 +1801,32 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 SystemClock.uptimeMillis() < retryAfter) return;
         Surface surface = video.getHolder().getSurface();
         if (!surface.isValid()) return;
+        surface.setFrameRate(60, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
         final var display = mobileDisplay(target);
         activeMobileDisplay = display;
         var transport = new Transport(identity);
-        if (wifiDirectKey.equals(target.key())) transport.setWifiDirectRoute(wifiDirectRoute);
+        if (target.direct() != null) transport.setWifiDirectRoute(target.direct());
         active = transport;
         sender = new Session(transport);
         new Thread(() -> {
+            boolean opened = false;
             try {
-                transport.prepareViewerRetry(target.address(), target.port(), target.relay(), target.key());
-                if (target.address() == null) transport.openRelay(target.relay(), target.key());
-                else if (target.gameId() != null) transport.open(target.address(), target.port(), null, target.key());
-                else {
+                if (target.address() != null && target.gameId() == null) {
                     try { announceTo(target.address()); } catch (Exception ignored) {}
-                    transport.open(target.address(), target.port(), target.relay(), target.key());
                 }
+                if (target.direct() != null) transport.openWifiDirect(target.direct(), target.directLinkLocal(), target.port());
+                else transport.openPreferred(target.address(), target.port(), target.relay(), target.key());
+                opened = true;
                 workerSession.set(transport);
                 String result = runViewer(transport, surface, target.key(), target.rate(), display.width(),
                     display.height(), display.scale(), target.singleDisplay(), target.gameId());
                 runOnUiThread(() -> sessionEnded(transport, result));
             } catch (Exception problem) {
-                runOnUiThread(() -> sessionEnded(transport, problem.getMessage()));
+                if (target.direct() != null) android.util.Log.w("FW3Direct", "Direct video connection failed", problem);
+                if (target.direct() != null && !opened) runOnUiThread(() -> {
+                    if (active == transport) handleDirectLoss(target, resumable);
+                });
+                else runOnUiThread(() -> sessionEnded(transport, problem.getMessage()));
             } finally { workerSession.remove(); transport.close(); }
         }, "FW3 video").start();
     }
@@ -1809,9 +1910,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private void sessionEnded(Transport transport, String message) {
         if (active != transport) return;
         Request target = request;
+        if (target.direct() != null && !target.direct().equals(wifiDirectRoute)) {
+            handleDirectLoss(target, resumable);
+            return;
+        }
         boolean canRelay = target.relay() != null;
         if (!resumable || retries >= (canRelay ? RELAY_RETRY_MS.length : 3)) {
-            finishSession(!resumable && target.displayScale() != 0 ?
+            finishSession(!resumable && target.direct() == null && target.displayScale() != 0 ?
                 (message == null ? "" : message + " · ") + "PC의 FW3 버전과 가상 모니터 설치를 확인하세요." : message);
             return;
         }
@@ -1884,7 +1989,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             showRemoteMenu();
         } else if (command >= 0 && streaming && sender != null)
             sender.send(inputPacket(command, x, y, remoteWidth, remoteHeight,
-                command == INPUT_WHEEL ? packed >> 8 : 0));
+                command == INPUT_WHEEL ? packed >> 8 : 0), command == INPUT_MOVE);
     }
 
     private void cancelTouch() {
@@ -1966,6 +2071,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             gamepad = null;
         }
         streaming = false;
+        directRoundTripMs = -1;
+        directQualityBadge.setVisibility(View.GONE);
         remoteAudioAvailable = false;
         cursor.setVisibility(View.GONE);
         active = null;
@@ -2012,6 +2119,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         updateDeviceState();
     }
     @Override protected void onStop() {
+        if (request != null) {
+            stopTransport();
+            showReconnect();
+        }
         unregisterReceiver(shareState);
         super.onStop();
     }
@@ -2052,10 +2163,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (!foreground && mediaSession == controller) closeMediaRemote("리모컨 연결을 닫았습니다.");
         }, 1000);
         DeviceService.hideFrom(this);
-        if (request != null) {
-            stopTransport();
-            showReconnect();
-        }
         super.onPause();
     }
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -2067,10 +2174,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy() {
+        destroying = true;
         closeWifiDirect();
         getSystemService(InputManager.class).unregisterInputDeviceListener(controllerDevices);
         if (fileTransfer != null) fileTransfer.cancel();
-        destroying = true;
         closeMediaRemote("");
         if (request != null && Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(viewerBack);

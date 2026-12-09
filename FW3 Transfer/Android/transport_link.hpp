@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fw3::android {
@@ -28,10 +30,16 @@ struct IoFailure : std::runtime_error { using std::runtime_error::runtime_error;
 struct LocalArray {
     JNIEnv* env;
     jbyteArray value;
+    LocalArray(JNIEnv* env, jbyteArray value) : env(env), value(value) {}
+    LocalArray(const LocalArray&) = delete;
+    LocalArray& operator=(const LocalArray&) = delete;
+    LocalArray(LocalArray&& other) noexcept : env(other.env), value(std::exchange(other.value, nullptr)) {}
     ~LocalArray() { if (value) env->DeleteLocalRef(value); }
 };
 
 inline LocalArray array(JNIEnv* env, Bytes value) {
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max()))
+        throw std::length_error("Java 전송 버퍼 크기 한도를 초과했습니다.");
     LocalArray result{env, env->NewByteArray(static_cast<jsize>(value.size()))};
     checked(env);
     if (!value.empty())
@@ -83,26 +91,34 @@ public:
         return valid;
     }
     void send(Bytes value) {
-        const auto data = array(env_, value);
-        env_->CallVoidMethod(socket_, write_, data.value, static_cast<jint>(value.size()));
-        if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
+        constexpr std::size_t reusableWriteLimit = 128 * 1024;
+        if (value.size() > reusableWriteLimit) {
+            const auto data = array(env_, value);
+            write_array(data.value, static_cast<jint>(value.size()));
+            return;
+        }
+        const auto size = static_cast<jsize>(value.size());
+        const auto data = buffer(std::max<jsize>(size, 1));
+        if (size) {
+            env_->SetByteArrayRegion(data, 0, size, reinterpret_cast<const jbyte*>(value.data()));
+            checked(env_);
+        }
+        write_array(data, size);
     }
     void read(std::span<Byte> output) {
         if (output.empty()) return;
-        const auto size = static_cast<jint>(output.size());
-        if (capacity_ < size) {
-            if (buffer_) env_->DeleteLocalRef(buffer_);
-            capacity_ = std::max(size, capacity_ * 2);
-            buffer_ = env_->NewByteArray(capacity_);
-            checked(env_);
-        }
+        if (output.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max()))
+            throw std::length_error("Java 수신 버퍼 크기 한도를 초과했습니다.");
+        const auto size = static_cast<jsize>(output.size());
+        const auto data = buffer(size);
         for (jint used = 0; used < size;) {
-            const auto count = env_->CallIntMethod(socket_, read_, buffer_, used, size - used);
+            const auto count = env_->CallIntMethod(socket_, read_, data, used, size - used);
             if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
             if (count <= 0) throw IoFailure("PC가 연결을 닫았습니다.");
+            if (count > size - used) throw IoFailure("Java에서 올바르지 않은 수신 크기를 반환했습니다.");
             used += count;
         }
-        env_->GetByteArrayRegion(buffer_, 0, size, reinterpret_cast<jbyte*>(output.data()));
+        env_->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte*>(output.data()));
         checked(env_);
     }
     void stream_started() {
@@ -113,21 +129,31 @@ public:
         env_->CallVoidMethod(socket_, method("gameStarting", "()V"));
         checked(env_);
     }
-    void reopen_viewer() {
-        env_->ExceptionClear();
-        env_->CallVoidMethod(socket_, method("reopenViewer", "()V"));
-        checked(env_);
-    }
     void file_timeout(int ms) {
         env_->CallVoidMethod(socket_, method("fileTimeout", "(I)V"), static_cast<jint>(ms));
-        checked(env_);
+        if (env_->ExceptionCheck()) throw IoFailure("전송 응답 대기 시간을 설정할 수 없습니다.");
     }
     void finish_file_write() {
         env_->CallVoidMethod(socket_, method("finishFileWrite", "()V"));
-        checked(env_);
+        if (env_->ExceptionCheck()) throw IoFailure("전송 연결의 쓰기를 닫을 수 없습니다.");
     }
+    void clear_io_exception() { if (env_->ExceptionCheck()) env_->ExceptionClear(); }
 
 private:
+    jbyteArray buffer(jsize size) {
+        if (size <= capacity_) return buffer_;
+        const auto capacity = std::max(size, capacity_ <= std::numeric_limits<jsize>::max() / 2 ? capacity_ * 2 : size);
+        const auto replacement = env_->NewByteArray(capacity);
+        checked(env_);
+        if (buffer_) env_->DeleteLocalRef(buffer_);
+        buffer_ = replacement;
+        capacity_ = capacity;
+        return buffer_;
+    }
+    void write_array(jbyteArray data, jint size) {
+        env_->CallVoidMethod(socket_, write_, data, size);
+        if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
+    }
     jmethodID method(const char* name, const char* signature) {
         const auto result = env_->GetMethodID(type_, name, signature);
         checked(env_);

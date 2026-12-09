@@ -11,6 +11,7 @@ import android.os.SystemClock;
 import org.json.JSONObject;
 
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
@@ -22,7 +23,6 @@ import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -39,11 +39,15 @@ import java.util.concurrent.atomic.AtomicReference;
 
 final class PeerDirectory implements AutoCloseable {
     static final int PORT = 47639;
+    private static final Object DISCOVERY_PORT_LOCK = new Object();
     private static final InetSocketAddress BROADCAST = new InetSocketAddress("255.255.255.255", PORT);
     private static final String QUERY = "FW3Transfer/3?";
     private static final byte[] QUERY_BYTES = QUERY.getBytes(StandardCharsets.US_ASCII);
-    private static final String HELLO = "FW3Transfer/3+", REPLY = "FW3Transfer/3=", BYE = "FW3Transfer/3-";
+    private static final String BYE = "FW3Transfer/3-";
+    private static final String VERSION_HELLO = "FW3Transfer/5+", VERSION_REPLY = "FW3Transfer/5=";
     private static final String DIRECT_OFFER = "FW3Transfer/3W";
+    private static final String DIRECT_MEMBER = "FW3Transfer/3M";
+    private static final java.util.regex.Pattern APP_VERSION = java.util.regex.Pattern.compile("[0-9]+\\.[0-9]+\\.[0-9]+");
     static final String DEFAULT_NAME = "FW3 Android";
     private static final String ANDROID_SUFFIX = "\u2063";
     private static final int KEY_OFFSET = QUERY.length() + 16;
@@ -56,9 +60,13 @@ final class PeerDirectory implements AutoCloseable {
     private final byte[] nonce, bye;
     private volatile Announcement announcement;
     private final String ownKey;
+    private final Transport identitySigner;
+    private final String appVersion;
     private volatile DatagramChannel socket;
     private volatile Selector selector;
     private volatile boolean closed;
+    private final AtomicBoolean advertiseRequested = new AtomicBoolean();
+    private final AtomicBoolean directChanged = new AtomicBoolean();
     private final AtomicBoolean refreshRequested = new AtomicBoolean(true);
     private final AtomicBoolean networkChanged = new AtomicBoolean(true);
     private final AtomicReference<NetworkPath> defaultPath = new AtomicReference<>();
@@ -80,42 +88,54 @@ final class PeerDirectory implements AutoCloseable {
     };
     private boolean watchingNetworks;
     private boolean watchingLan;
+    private boolean started;
     private RelayRoute relayRoute;
     private RelayPresence relayPresence;
     private final Map<String, Boolean> relayStates = new ConcurrentHashMap<>();
 
     private record Announcement(byte[] hello, byte[] reply) {}
     private record LanPeer(Device device, String session) {}
-    private record WifiOffer(String session, long revision, String deviceName) {}
-    private record DirectPeer(String key, InetAddress address, LanPeer live) {}
+    private record WifiOffer(String session, InetAddress sender, long revision, String deviceName, Inet6Address linkLocal) {}
+    private record DirectPeer(WifiDirectLink.Route route, LanPeer live, String pendingOfferSession) {
+        String key() { return route.key(); }
+        InetAddress address() { return route.address(); }
+    }
+    private record MemberOffer(WifiDirectLink.Route route, String linkLocal, Set<InetAddress> targets, byte[] packet) {}
     private record Subnet(InetAddress local, InetAddress broadcast, int prefix) {}
     private record NetworkPath(Network network, Set<LinkAddress> addresses) {}
     private record LanPath(Network network, Subnet subnet) {}
-    private record QueryTarget(DatagramChannel channel, InetAddress address) {}
 
-    record Device(String key, String name, String address, long seen, boolean android) {
+    record Device(String key, String name, String address, long seen, boolean android, String appVersion, boolean hasApps) {
+        Device(String key, String name, String address, long seen, boolean android) {
+            this(key, name, address, seen, android, "", false);
+        }
         Device(String key, String name, String address, long seen) {
             this(key, name, address, seen, DEFAULT_NAME.equals(name));
         }
         boolean online() { return seen != 0; }
     }
 
-    PeerDirectory(SharedPreferences settings, ConnectivityManager connectivity, String ownKey, String name,
+    PeerDirectory(SharedPreferences settings, ConnectivityManager connectivity, String ownKey,
+                  java.security.KeyStore.PrivateKeyEntry identity, String name, String appVersion,
                   Runnable changed, Runnable routeChanged) {
         this.settings = settings;
         this.connectivity = connectivity;
         this.changed = changed;
         this.routeChanged = routeChanged;
         this.ownKey = ownKey;
+        this.identitySigner = new Transport(identity);
+        if (!validAppVersion(appVersion)) throw new IllegalArgumentException("Invalid app version");
+        this.appVersion = appVersion;
         nonce = Transport.nonce();
         setName(name);
         bye = packet(BYE, nonce, ownKey);
     }
 
     void setName(String name) {
-        String label = DEFAULT_NAME.equals(name) ? name : name + ANDROID_SUFFIX;
-        announcement = new Announcement(packet(HELLO, nonce, ownKey + label), packet(REPLY, nonce, ownKey + label));
-        refresh();
+        String versioned = ownKey + appVersion + "\t0\t" + name + ANDROID_SUFFIX;
+        announcement = new Announcement(packet(VERSION_HELLO, nonce, versioned), packet(VERSION_REPLY, nonce, versioned));
+        advertiseRequested.set(true);
+        wake();
     }
 
     private static byte[] packet(String magic, byte[] nonce, String body) {
@@ -125,6 +145,10 @@ final class PeerDirectory implements AutoCloseable {
     }
 
     static boolean keyValid(String key) { return key != null && key.matches("[0-9a-f]{64}"); }
+
+    private static boolean validAppVersion(String version) {
+        return version != null && version.length() <= 24 && APP_VERSION.matcher(version).matches();
+    }
 
     boolean paired(String key) { return keyValid(key) && settings.contains("peer." + key); }
     boolean automatic(String key) { return paired(key) && settings.getBoolean("auto." + key, false); }
@@ -210,7 +234,7 @@ final class PeerDirectory implements AutoCloseable {
                         }
                     });
                 } catch (Exception ignored) {
-                    // A missing or older relay can be retried without affecting LAN or transfers.
+                    // Retry the relay without interrupting local transfers.
                 } finally {
                     synchronized (PeerDirectory.this) {
                         current = null;
@@ -250,6 +274,7 @@ final class PeerDirectory implements AutoCloseable {
 
     void forget(String key) {
         settings.edit().remove("peer." + key).remove("auto." + key).remove("relay." + key).apply();
+        wifiOffers.remove(key);
         updateRelayPresence();
         changed.run();
     }
@@ -259,6 +284,11 @@ final class PeerDirectory implements AutoCloseable {
         var direct = directPeer.get();
         if (direct != null && direct.live() != null && direct.key().equals(key) && paired(key))
             return direct.live().device();
+        return lanDevice(key);
+    }
+
+    Device lanDevice(String key) {
+        if (!keyValid(key)) return null;
         LanPeer entry = nearby.get(key);
         Device live = entry == null ? null : entry.device();
         String value = settings.getString("peer." + key, "");
@@ -267,15 +297,45 @@ final class PeerDirectory implements AutoCloseable {
         try {
             var saved = new JSONObject(value);
             String name = saved.getString("name");
-            if (live != null && live.online()) return new Device(key, name, live.address(), live.seen(), live.android());
+            if (live != null && live.online()) return new Device(key, name, live.address(), live.seen(), live.android(),
+                                                                 live.appVersion(), live.hasApps());
             return new Device(key, name, saved.getString("address"), 0, saved.optBoolean("android", DEFAULT_NAME.equals(name)));
         } catch (Exception ignored) { return null; }
+    }
+
+    private static boolean matchingLanPeer(LanPeer peer, String session, InetAddress sender) {
+        return peer != null && session.equals(peer.session()) && sender.getHostAddress().equals(peer.device().address());
+    }
+
+    private boolean matchingWifiPeer(String key, String session, InetAddress sender) {
+        if (!paired(key)) return false;
+        if (matchingLanPeer(nearby.get(key), session, sender)) return true;
+        var direct = directPeer.get();
+        return direct != null && direct.key().equals(key) &&
+            session.equals(direct.live() == null ? direct.pendingOfferSession() : direct.live().session());
+    }
+
+    private boolean pruneWifiOffer(String key) {
+        var offer = wifiOffers.get(key);
+        return offer != null && !matchingWifiPeer(key, offer.session(), offer.sender()) && wifiOffers.remove(key, offer);
+    }
+
+    private boolean pruneWifiOffers() {
+        return wifiOffers.entrySet().removeIf(entry ->
+            !matchingWifiPeer(entry.getKey(), entry.getValue().session(), entry.getValue().sender()));
+    }
+
+    Inet6Address wifiDirectLinkLocal(String key) {
+        var offer = wifiOffers.get(key);
+        if (offer != null && !matchingWifiPeer(key, offer.session(), offer.sender())) return null;
+        return offer == null ? null : offer.linkLocal();
     }
 
     Map<String, String> wifiDirectNames() {
         var names = new java.util.TreeMap<String, String>();
         wifiOffers.forEach((key, offer) -> {
-            if (paired(key) && !offer.deviceName().isEmpty()) names.put(key, offer.deviceName());
+            if (!offer.deviceName().isEmpty() && matchingWifiPeer(key, offer.session(), offer.sender()))
+                names.put(key, offer.deviceName());
         });
         return names;
     }
@@ -303,7 +363,10 @@ final class PeerDirectory implements AutoCloseable {
         if (key == null) return;
         var entry = nearby.get(key);
         if (entry != null && entry.device().address().equals(address.getHostAddress()) &&
-            entry.device().seen() <= started && nearby.remove(key, entry)) changed.run();
+            entry.device().seen() <= started && nearby.remove(key, entry)) {
+            pruneWifiOffer(key);
+            changed.run();
+        }
     }
 
     private void wake() {
@@ -316,27 +379,38 @@ final class PeerDirectory implements AutoCloseable {
         wake();
     }
 
-    void directRoute(String key, InetAddress address) {
+    void directRoute(WifiDirectLink.Route route) {
         var current = directPeer.get();
-        if (current != null && current.key().equals(key) && current.address().equals(address)) return;
-        if (current == null && address == null) return;
-        directPeer.set(address == null ? null : new DirectPeer(key, address, null));
+        if (Objects.equals(current == null ? null : current.route(), route)) return;
+        String offeredSession = null;
+        if (route != null) {
+            var offer = wifiOffers.get(route.key());
+            if (offer != null && paired(route.key()) && matchingLanPeer(nearby.get(route.key()), offer.session(), offer.sender()))
+                offeredSession = offer.session();
+        }
+        directPeer.set(route == null ? null : new DirectPeer(route, null, offeredSession));
+        if (current != null) pruneWifiOffer(current.key());
+        directChanged.set(true);
         wake();
         changed.run();
     }
 
     private void onNetworkPathChanged() {
+        if (closed) return;
         networkChanged.set(true);
         wake();
         routeChanged.run();
     }
 
     private void refreshLanPaths() {
+        if (closed) return;
         networkChanged.set(true);
         wake();
     }
 
     synchronized void start() {
+        if (closed || started) return;
+        started = true;
         if (connectivity != null) {
             try {
                 Network network = connectivity.getActiveNetwork();
@@ -356,6 +430,13 @@ final class PeerDirectory implements AutoCloseable {
     }
 
     private void discover() {
+        // A service restart can overlap the old worker's final departure announcement.
+        synchronized (DISCOVERY_PORT_LOCK) {
+            if (!closed) discoverOnPort();
+        }
+    }
+
+    private void discoverOnPort() {
         try (var udp = DatagramChannel.open(StandardProtocolFamily.INET); var events = Selector.open()) {
             udp.setOption(StandardSocketOptions.SO_BROADCAST, true);
             udp.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[4]), PORT));
@@ -366,77 +447,67 @@ final class PeerDirectory implements AutoCloseable {
             var buffer = ByteBuffer.allocate(512);
             Set<Subnet> subnets = Set.of();
             var probes = new LinkedHashMap<LanPath, DatagramChannel>();
-            var pendingQueries = new ArrayDeque<QueryTarget>();
-            long started = 0, nextQuery = 0;
-            long nextDirect = 0;
-            InetAddress probedDirectAddress = null;
-            String probedDirectKey = null;
+            long refreshStarted = 0, refreshDeadline = 0;
+            MemberOffer member = null;
+            long memberRevision = 0;
             NetworkPath lastPath = defaultPath.get();
             try {
                 while (!closed) {
-                    boolean announce = refreshRequested.getAndSet(false);
-                    if (networkChanged.getAndSet(false)) {
-                        announce |= updateProbes(events, probes);
+                    boolean request = refreshRequested.getAndSet(false);
+                    boolean announce = advertiseRequested.getAndSet(false);
+                    boolean routeChanged = directChanged.getAndSet(false);
+                    boolean networkUpdated = networkChanged.getAndSet(false);
+                    if (networkUpdated) {
+                        request |= updateProbes(events, probes);
                         var current = subnets();
                         var path = defaultPath.get();
                         if (!current.equals(subnets) || !Objects.equals(path, lastPath)) {
-                            if (!nearby.isEmpty()) {
-                                nearby.clear();
-                                changed.run();
-                            }
+                            boolean changedLan = !nearby.isEmpty();
+                            nearby.clear();
+                            boolean changedOffers = pruneWifiOffers();
+                            if (changedLan || changedOffers) changed.run();
                             subnets = current;
                             lastPath = path;
-                            announce = true;
+                            request = true;
                         }
                     }
-                    if (announce) {
-                        broadcast(udp, subnets, announcement.hello(), true);
+                    if (request) {
+                        refreshStarted = SystemClock.elapsedRealtimeNanos();
+                        refreshDeadline = SystemClock.elapsedRealtime() + 1200;
+                    }
+                    if (request || announce || routeChanged)
+                        broadcast(udp, subnets, announcement.hello(), request);
+                    if (request)
                         probes.forEach((path, probe) -> query(probe, path.subnet().broadcast()));
-                        started = SystemClock.elapsedRealtimeNanos();
-                        nextQuery = SystemClock.elapsedRealtime() + 500;
-                        pendingQueries.clear();
-                        nextDirect = 0;
-                    }
+
                     var direct = directPeer.get();
-                    if (direct == null) {
-                        probedDirectAddress = null;
-                        probedDirectKey = null;
-                    } else if (!direct.address().equals(probedDirectAddress) || !direct.key().equals(probedDirectKey)) {
-                        probedDirectAddress = direct.address();
-                        probedDirectKey = direct.key();
-                        nextDirect = 0;
-                    }
-                    if (direct != null && SystemClock.elapsedRealtime() >= nextDirect) {
-                        if (direct.live() != null && SystemClock.elapsedRealtimeNanos() - direct.live().device().seen() >
-                                java.util.concurrent.TimeUnit.SECONDS.toNanos(20) &&
-                                directPeer.compareAndSet(direct, new DirectPeer(direct.key(), direct.address(), null)))
-                            changed.run();
-                        try { send(udp, announcement.hello(), direct.address(), PORT); }
-                        catch (Exception unreachable) { /* The direct interface may have gone away. */ }
-                        nextDirect = SystemClock.elapsedRealtime() + 5000;
-                    }
-                    if (nextQuery != 0 && SystemClock.elapsedRealtime() >= nextQuery) {
-                        if (started != 0) {
-                            final long since = started;
-                            started = 0;
-                            if (nearby.values().stream().noneMatch(peer -> peer.device().seen() >= since)) {
-                                // Some access points drop broadcasts. Try one bounded IPv4 pass for this search.
-                                if (probes.isEmpty()) {
-                                    for (var subnet : subnets) addUnicastTargets(pendingQueries, udp, subnet);
-                                } else {
-                                    probes.forEach((path, probe) -> addUnicastTargets(pendingQueries, probe, path.subnet()));
-                                }
-                            }
+                    try {
+                        if (member != null && (direct == null || !member.route().equals(direct.route()))) {
+                            var previous = member;
+                            member = null;
+                            publishMember(udp, previous.targets(), memberPacket(previous.route().key(), "", ++memberRevision));
                         }
-                        for (int i = 0; i < 16 && !pendingQueries.isEmpty(); i++) {
-                            var target = pendingQueries.removeFirst();
-                            query(target.channel(), target.address());
+                        if (direct != null && (routeChanged || networkUpdated || request || announce || member == null)) {
+                            String linkLocal = memberAddress(direct.route());
+                            var targets = memberTargets(direct.route());
+                            if (member != null && targets.size() == 1) targets.addAll(member.targets());
+                            byte[] packet = member == null || !linkLocal.equals(member.linkLocal()) ?
+                                memberPacket(direct.key(), linkLocal, ++memberRevision) : member.packet();
+                            member = new MemberOffer(direct.route(), linkLocal, targets, packet);
+                            publishMember(udp, targets, packet);
                         }
-                        nextQuery = pendingQueries.isEmpty() ? 0 : SystemClock.elapsedRealtime() + 35;
+                    } catch (Exception unavailable) {
+                        android.util.Log.w("FW3Peers", "Wi-Fi Direct route could not be advertised", unavailable);
                     }
-                    long nextWake = direct == null ? nextQuery : nextQuery == 0 ? nextDirect : Math.min(nextQuery, nextDirect);
-                    if (nextWake == 0) events.select();
-                    else events.select(Math.max(1, nextWake - SystemClock.elapsedRealtime()));
+                    if (refreshDeadline != 0 && SystemClock.elapsedRealtime() >= refreshDeadline) {
+                        final long since = refreshStarted;
+                        refreshDeadline = 0;
+                        boolean stale = nearby.entrySet().removeIf(entry -> entry.getValue().device().seen() < since);
+                        boolean changedOffers = pruneWifiOffers();
+                        if (stale || changedOffers) changed.run();
+                    }
+                    if (refreshDeadline == 0) events.select();
+                    else events.select(Math.max(1, refreshDeadline - SystemClock.elapsedRealtime()));
                     if (closed || events.selectedKeys().isEmpty()) continue;
                     for (Iterator<SelectionKey> ready = events.selectedKeys().iterator(); ready.hasNext();) {
                         var key = ready.next();
@@ -446,12 +517,16 @@ final class PeerDirectory implements AutoCloseable {
                         try {
                             buffer.clear();
                             if (source.receive(buffer) instanceof InetSocketAddress sender)
-                                handle(udp, sender, buffer.array(), buffer.position());
+                                handle(udp, sender, buffer.array(), buffer.position(), member);
                         } catch (Exception invalid) { /* Ignore malformed or unreachable peers. */ }
                     }
                 }
             } finally {
                 broadcast(udp, subnets, bye, false);
+                if (member != null) {
+                    try { send(udp, bye, member.route().address(), PORT); }
+                    catch (Exception unreachable) {}
+                }
                 for (var channel : probes.values()) closeProbe(channel);
             }
         } catch (Exception problem) {
@@ -542,19 +617,6 @@ final class PeerDirectory implements AutoCloseable {
         return result;
     }
 
-    private static void addUnicastTargets(ArrayDeque<QueryTarget> targets, DatagramChannel channel, Subnet subnet) {
-        int local = ByteBuffer.wrap(subnet.local().getAddress()).getInt();
-        int hostMask = -1 >>> Math.max(subnet.prefix(), 24);
-        int first = local & ~hostMask;
-        for (int offset = 1; offset < hostMask; offset++) {
-            int address = first | offset;
-            if (address == local || targets.size() >= 254) continue;
-            try {
-                targets.add(new QueryTarget(channel, InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(address).array())));
-            } catch (java.net.UnknownHostException impossible) { return; }
-        }
-    }
-
     private void broadcast(DatagramChannel udp, Set<Subnet> subnets, byte[] presence, boolean probe) {
         try {
             udp.send(ByteBuffer.wrap(presence), BROADCAST);
@@ -576,23 +638,27 @@ final class PeerDirectory implements AutoCloseable {
         }
     }
 
-    private void handle(DatagramChannel udp, InetSocketAddress sender, byte[] data, int size) throws Exception {
+    private void handle(DatagramChannel udp, InetSocketAddress sender, byte[] data, int size,
+                        MemberOffer member) throws Exception {
         InetAddress address = sender.getAddress();
         if (!(address instanceof Inet4Address) || !lanAddress(address)) return;
         if (size < QUERY.length()) return;
         String command = new String(data, 0, QUERY.length(), StandardCharsets.US_ASCII);
         if (command.equals(QUERY) && size == QUERY.length()) {
-            send(udp, announcement.reply(), address, sender.getPort());
-            if (sender.getPort() != PORT && nearby.values().stream()
-                    .noneMatch(peer -> peer.device().address().equals(address.getHostAddress())))
-                query(udp, address);
+            var current = announcement;
+            send(udp, current.reply(), address, sender.getPort());
+            var direct = directPeer.get();
+            if (member != null && direct != null && member.route().equals(direct.route()) &&
+                    paired(direct.key()) && memberTargets(member.route()).contains(address))
+                send(udp, member.packet(), address, sender.getPort());
             return;
         }
         if (command.equals(DIRECT_OFFER)) {
-            receiveWifiOffer(data, size);
+            if (sender.getPort() == PORT) receiveWifiOffer(data, size, address);
             return;
         }
-        if (size < NAME_OFFSET || (!command.equals(HELLO) && !command.equals(REPLY) && !command.equals(BYE))) return;
+        boolean versioned = command.equals(VERSION_HELLO) || command.equals(VERSION_REPLY);
+        if (size < NAME_OFFSET || (!versioned && !command.equals(BYE))) return;
         String key = new String(data, KEY_OFFSET, 64, StandardCharsets.US_ASCII);
         if (!keyValid(key) || ownKey.equals(key)) return;
         String session = new String(data, QUERY.length(), KEY_OFFSET - QUERY.length(), StandardCharsets.ISO_8859_1);
@@ -604,44 +670,67 @@ final class PeerDirectory implements AutoCloseable {
             boolean leftLan = live != null && session.equals(live.session()) &&
                 address.getHostAddress().equals(live.device().address()) && nearby.remove(key, live);
             boolean leftDirect = fromDirect && direct.live() != null && session.equals(direct.live().session()) &&
-                directPeer.compareAndSet(direct, new DirectPeer(key, address, null));
+                directPeer.compareAndSet(direct, new DirectPeer(direct.route(), null, null));
             if (!leftLan && !leftDirect) return;
-            var offer = wifiOffers.get(key);
-            if (offer != null && session.equals(offer.session())) wifiOffers.remove(key, offer);
+            pruneWifiOffer(key);
             changed.run();
             return;
         }
         String name = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data, NAME_OFFSET, size - NAME_OFFSET)).toString();
-        boolean android = name.endsWith(ANDROID_SUFFIX) || DEFAULT_NAME.equals(name);
+        var previous = fromDirect ? direct.live() : nearby.get(key);
+        int separator = name.indexOf('	');
+        if (separator < 0 || !validAppVersion(name.substring(0, separator))) return;
+        String version = name.substring(0, separator);
+        name = name.substring(separator + 1);
+        if (!name.startsWith("0\t") && !name.startsWith("1\t")) return;
+        boolean hasApps = name.charAt(0) == '1';
+        name = name.substring(2);
+        boolean android = name.endsWith(ANDROID_SUFFIX);
         if (name.endsWith(ANDROID_SUFFIX)) name = name.substring(0, name.length() - ANDROID_SUFFIX.length());
         if (name.length() > 48 || name.codePoints().allMatch(Character::isWhitespace) ||
                 name.codePoints().anyMatch(Character::isISOControl)) return;
         if (nearby.size() >= 64 && !nearby.containsKey(key) && !paired(key)) return;
-        var offer = wifiOffers.get(key);
-        boolean offerRemoved = offer != null && !offer.session().equals(session) && wifiOffers.remove(key, offer);
-        var current = new Device(key, name, address.getHostAddress(), SystemClock.elapsedRealtimeNanos(), android);
+        var current = new Device(key, name, address.getHostAddress(), SystemClock.elapsedRealtimeNanos(), android, version, hasApps);
         if (fromDirect) {
-            if (directPeer.compareAndSet(direct, new DirectPeer(key, address, new LanPeer(current, session))) &&
-                (offerRemoved || direct.live() == null || !current.name().equals(direct.live().device().name()))) changed.run();
-            if (command.equals(HELLO)) send(udp, announcement.reply(), address, sender.getPort());
+            if (directPeer.compareAndSet(direct, new DirectPeer(direct.route(), new LanPeer(current, session), null))) {
+                boolean offerRemoved = pruneWifiOffer(key);
+                if (offerRemoved || previous == null || !current.name().equals(previous.device().name()) ||
+                    !version.equals(previous.device().appVersion()) || hasApps != previous.device().hasApps()) changed.run();
+            }
+            replyToHello(udp, command, sender);
             return;
         }
         var old = nearby.put(key, new LanPeer(current, session));
+        boolean offerRemoved = pruneWifiOffer(key);
         if (offerRemoved || old == null || !old.device().name().equals(name) || !old.device().address().equals(current.address()) ||
-                old.device().android() != current.android())
+                old.device().android() != current.android() || !old.device().appVersion().equals(version) ||
+                old.device().hasApps() != hasApps)
             changed.run();
-        if (command.equals(HELLO)) send(udp, announcement.reply(), address, sender.getPort());
+        replyToHello(udp, command, sender);
     }
 
-    private void receiveWifiOffer(byte[] data, int size) throws Exception {
+    private void replyToHello(DatagramChannel udp, String command, InetSocketAddress sender) throws Exception {
+        if (command.equals(VERSION_HELLO))
+            send(udp, announcement.reply(), sender.getAddress(), sender.getPort());
+    }
+
+    private void sendHello(DatagramChannel udp, InetAddress peer) throws Exception {
+        var current = announcement;
+        send(udp, current.hello(), peer, PORT);
+    }
+
+    private void receiveWifiOffer(byte[] data, int size, InetAddress sender) throws Exception {
         int keyStart = DIRECT_OFFER.length(), signatureStart = keyStart + 72, bodyStart = signatureStart + 64;
         if (size < bodyStart + 19) return;
         byte[] keyBytes = java.util.Arrays.copyOfRange(data, keyStart, signatureStart);
         String key = Transport.hex(Transport.hash(keyBytes));
-        var peer = nearby.get(key);
-        if (!paired(key) || peer == null) return;
         String session = new String(data, bodyStart, 16, StandardCharsets.ISO_8859_1);
-        if (!session.equals(peer.session())) return;
+        if (!paired(key)) return;
+        var direct = directPeer.get();
+        boolean lanSource = matchingLanPeer(nearby.get(key), session, sender);
+        boolean directSource = direct != null && direct.key().equals(key) && direct.address().equals(sender) &&
+            direct.live() != null && session.equals(direct.live().session());
+        if (!lanSource && !directSource) return;
         String[] fields = StandardCharsets.UTF_8.newDecoder()
             .decode(ByteBuffer.wrap(data, bodyStart + 16, size - bodyStart - 16)).toString().split("\t", -1);
         if (fields.length != 3 || fields[1].length() > 48 || fields[1].codePoints().anyMatch(Character::isISOControl)) return;
@@ -651,8 +740,18 @@ final class PeerDirectory implements AutoCloseable {
         byte[] signed = ByteBuffer.allocate(keyStart + size - bodyStart)
             .put(data, 0, keyStart).put(data, bodyStart, size - bodyStart).array();
         if (!Transport.verify(keyBytes, signed, java.util.Arrays.copyOfRange(data, signatureStart, bodyStart))) return;
-        wifiOffers.put(key, new WifiOffer(session, revision, fields[1]));
-        changed.run();
+        Inet6Address linkLocal = null;
+        if (!fields[2].isEmpty()) {
+            if (!fields[2].matches("[0-9a-fA-F:]{2,39}") || !fields[2].contains(":")) return;
+            if (!(InetAddress.getByName(fields[2]) instanceof java.net.Inet6Address parsed) || !parsed.isLinkLocalAddress()) return;
+            linkLocal = parsed;
+        }
+        var verified = new WifiOffer(session, sender, revision, fields[1], linkLocal);
+        if (wifiOffers.compute(key, (id, current) -> {
+            if (!matchingWifiPeer(id, session, sender) ||
+                (current != null && current.session().equals(session) && current.revision() >= revision)) return current;
+            return verified;
+        }) == verified) changed.run();
     }
 
     private static void send(DatagramChannel socket, byte[] data, InetAddress address, int port) throws Exception {
@@ -661,6 +760,63 @@ final class PeerDirectory implements AutoCloseable {
 
     private static boolean lanAddress(InetAddress address) {
         return address.isSiteLocalAddress() || address.isLinkLocalAddress();
+    }
+
+    private static NetworkInterface directInterface(WifiDirectLink.Route route) throws java.net.SocketException {
+        return route.interfaceName() == null ? null : NetworkInterface.getByName(route.interfaceName());
+    }
+
+    private static String memberAddress(WifiDirectLink.Route route) {
+        try {
+            var network = directInterface(route);
+            if (network != null && network.isUp()) {
+                for (var address : java.util.Collections.list(network.getInetAddresses())) {
+                    if (address instanceof Inet6Address && address.isLinkLocalAddress())
+                        return address.getHostAddress().split("%", 2)[0];
+                }
+            }
+        } catch (java.net.SocketException ignored) {}
+        return "";
+    }
+
+    private byte[] memberPacket(String owner, String linkLocal, long revision) throws Exception {
+        byte[] transcript = packet(DIRECT_MEMBER, nonce, revision + "\t" + owner + "\t" + linkLocal);
+        byte[] key = identitySigner.publicKey(), proof = identitySigner.sign(transcript);
+        int magic = DIRECT_MEMBER.length();
+        return ByteBuffer.allocate(transcript.length + key.length + proof.length)
+            .put(transcript, 0, magic).put(key).put(proof).put(transcript, magic, transcript.length - magic).array();
+    }
+
+    private Set<InetAddress> memberTargets(WifiDirectLink.Route route) {
+        var addresses = new HashSet<InetAddress>();
+        addresses.add(route.address());
+        var peer = nearby.get(route.key());
+        if (peer != null) {
+            try { addresses.add(Transport.lanAddress(peer.device().address())); }
+            catch (Exception ignored) {}
+        }
+        return addresses;
+    }
+
+    private void publishMember(DatagramChannel udp, Set<InetAddress> targets, byte[] member) {
+        for (var address : targets) {
+            try {
+                sendHello(udp, address);
+                send(udp, member, address, PORT);
+            } catch (Exception unreachable) {}
+        }
+    }
+
+    boolean belongsToDirectOwner(String key, InetAddress address) {
+        var direct = directPeer.get();
+        if (direct == null || !direct.key().equals(key) || !paired(key) || !(address instanceof Inet6Address link) ||
+            !link.isLinkLocalAddress()) return false;
+        try {
+            var network = directInterface(direct.route());
+            if (network == null || !network.isUp()) return false;
+            if (link.getScopeId() != 0) return link.getScopeId() == network.getIndex();
+            return link.equals(wifiDirectLinkLocal(key));
+        } catch (java.net.SocketException ignored) { return false; }
     }
 
     boolean belongsToLan(InetAddress address) {
@@ -673,26 +829,34 @@ final class PeerDirectory implements AutoCloseable {
         return false;
     }
 
-    void announce(InetAddress peer) throws Exception {
+    synchronized void announce(InetAddress peer) throws Exception {
         DatagramChannel udp = socket;
-        if (udp == null) throw new java.io.IOException("기기 검색이 아직 준비되지 않았습니다.");
-        send(udp, announcement.hello(), peer, PORT);
+        if (closed || udp == null) throw new java.io.IOException("기기 검색이 아직 준비되지 않았습니다.");
+        sendHello(udp, peer);
         send(udp, QUERY_BYTES, peer, PORT);
     }
 
     @Override public synchronized void close() {
+        if (closed) return;
         closed = true;
         wake();
         if (watchingNetworks) {
-            connectivity.unregisterNetworkCallback(networkEvents);
             watchingNetworks = false;
+            unregister(networkEvents);
         }
         if (watchingLan) {
-            connectivity.unregisterNetworkCallback(lanEvents);
             watchingLan = false;
+            unregister(lanEvents);
         }
         if (relayPresence != null) relayPresence.stop();
         relayPresence = null;
         relayStates.clear();
+    }
+
+    private void unregister(ConnectivityManager.NetworkCallback callback) {
+        try { connectivity.unregisterNetworkCallback(callback); }
+        catch (IllegalArgumentException unavailable) {
+            android.util.Log.w("FW3Peers", "Network callback was already unregistered", unavailable);
+        }
     }
 }

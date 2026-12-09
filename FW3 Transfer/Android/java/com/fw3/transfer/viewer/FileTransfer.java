@@ -3,8 +3,9 @@ package com.fw3.transfer.viewer;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
-import android.os.Environment;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
@@ -12,7 +13,11 @@ import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.DocumentsContract;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
 
+import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
@@ -31,6 +36,7 @@ import java.security.MessageDigest;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
@@ -46,6 +52,7 @@ final class FileTransfer {
     private final InetAddress peer;
     private final String pin;
     private final RelayRoute fallback;
+    private volatile WifiDirectLink.Route directRoute;
     private RelayRoute route;
     private boolean lanOpened;
     private final Consumer<String> status, completion;
@@ -55,6 +62,7 @@ final class FileTransfer {
     private boolean firstDirect;
     private volatile String connectionPath = "LAN";
     private volatile boolean cancelled;
+    private CompletableFuture<Boolean> pendingApproval;
     private boolean paused;
     private ControlLink control;
     private Runnable transferChanged = () -> {};
@@ -69,10 +77,22 @@ final class FileTransfer {
     private Uri download;
     private ParcelFileDescriptor target;
     private File staging;
+    private byte[] receiveCopyBuffer;
     private String downloadName;
+    private String requestedSaveName;
+    private String renamedFile, renamedFolder;
+    private ReceiveNames receiveNames;
     private Uri folder;
     private FolderTransfer activeFolder;
     private boolean requestedFolderLocation;
+    private List<Uri> sendSources;
+    private final CancellationSignal sourceCancellation = new CancellationSignal();
+    private File[] sendSpools;
+    private byte[] sendCopyBuffer;
+    private ParcelFileDescriptor sendCopyWake;
+    private ParcelFileDescriptor sendSource;
+    private long sendSize;
+    private int sentFiles;
 
     FileTransfer(Context context, KeyStore.PrivateKeyEntry identity, InetAddress peer,
                  String pin, Consumer<String> status, Consumer<String> completion) {
@@ -81,6 +101,12 @@ final class FileTransfer {
 
     FileTransfer(Context context, KeyStore.PrivateKeyEntry identity, InetAddress peer,
                  String pin, Consumer<String> status, Consumer<String> completion, RelayRoute route) {
+        this(context, identity, peer, pin, status, completion, route, null);
+    }
+
+    FileTransfer(Context context, KeyStore.PrivateKeyEntry identity, InetAddress peer, String pin,
+                 Consumer<String> status, Consumer<String> completion, RelayRoute route, WifiDirectLink.Route direct) {
+        this.directRoute = direct;
         this.route = peer == null ? route : null;
         this.fallback = peer == null ? null : route;
         this.context = context;
@@ -92,7 +118,8 @@ final class FileTransfer {
         this.completion = completion;
     }
 
-    private native String runTransfer(String expected, byte[] filename, int fd, long size);
+    private native String runReceive(String expected);
+    private native String runFiles(String expected, int count);
     private native String runFolder(String expected, byte[] name, byte[] manifest, long size);
 
     byte[] senderName() { return DeviceService.deviceName(context).getBytes(StandardCharsets.UTF_8); }
@@ -101,21 +128,29 @@ final class FileTransfer {
         new Thread(() -> {
             String result;
             try {
-                result = "보낼 파일이 없습니다.";
-                int completed = 0;
-                for (Uri source : sources) {
-                    String problem = send(source);
-                    if (problem != null) {
-                        result = completed == 0 ? problem : completed + "개 보냄 · " + problem;
-                        break;
-                    }
-                    result = ++completed + "개 파일을 보냈습니다.";
+                if (sources.isEmpty()) {
+                    result = "보낼 파일이 없습니다.";
+                } else {
+                    SendStaging.prepare(context.getCacheDir().toPath());
+                    sendSources = sources;
+                    sendSpools = new File[sources.size()];
+                    lanOpened = false;
+                    String problem = runFiles(pin, sources.size());
+                    if (cancelled) problem = "파일 전송을 취소했습니다.";
+                    result = problem == null ? sentFiles + "개 파일을 보냈습니다." :
+                        sentFiles == 0 ? problem : sentFiles + "개 보냄 · " + problem;
                 }
             } catch (Exception problem) {
                 result = cancelled ? "파일 전송을 취소했습니다." : "파일 전송 · " + problem.getMessage();
             } finally {
                 cancel();
-                discardDownload();
+                closeSendSource();
+                if (sendSpools != null) {
+                    for (File spool : sendSpools) if (spool != null) spool.delete();
+                }
+                sendSources = null;
+                sendSpools = null;
+                sendCopyBuffer = null;
             }
             completion.accept(result);
         }, "FW3 file transfer").start();
@@ -127,13 +162,13 @@ final class FileTransfer {
             message("보낼 폴더를 읽고 있습니다…");
             try (var prepared = FolderTransfer.source(context, this, source)) {
                 activeFolder = prepared;
-                message("상대 기기의 폴더 수신 승인을 기다리는 중…");
                 String failure = runFolder(pin, prepared.nameBytes(), prepared.manifest, prepared.size);
                 result = failure == null ? "폴더를 보냈습니다." : failure;
             } catch (Exception problem) {
                 result = "폴더 전송 · " + problem.getMessage();
             } finally {
                 activeFolder = null;
+                sendCopyBuffer = null;
                 if (cancelled) result = "폴더 전송을 취소했습니다.";
                 cancel();
             }
@@ -159,7 +194,8 @@ final class FileTransfer {
     void closeFolderFile() throws Exception { activeFolder.closeFile(); }
 
     void publishFolder() throws Exception {
-        activeFolder.publish(folder);
+        String renamed = activeFolder.publish(folder, receiveNames());
+        if (renamed != null) renamedFolder = renamed;
         activeFolder.close();
         activeFolder = null;
         published++;
@@ -206,70 +242,169 @@ final class FileTransfer {
 
     void receive(FileInbox receiver, Socket first, boolean direct) {
         inbox = receiver;
-        firstSocket = first;
-        firstDirect = direct;
-        folder = DownloadFolder.get(context);
+        synchronized (this) {
+            if (cancelled) {
+                try { first.close(); } catch (IOException ignored) {}
+                return;
+            }
+            firstSocket = first;
+            firstDirect = direct;
+        }
+        try (var location = DownloadFolder.acquire(context)) {
+            folder = location.folder();
+            receiveBatch();
+        }
+    }
+
+    private void receiveBatch() {
+        String problem;
+        String cleanupProblem = null;
         try {
-            String problem = runTransfer(pin, null, -1, 0);
-            if (published > 0) completion.accept(published + "개 항목을 " +
-                DownloadFolder.label(context, folder) + "에 저장했습니다." + (problem != null ? " 일부 전송 실패" : ""));
-            else if (receiveApproved && problem != null) completion.accept(problem);
+            problem = runReceive(pin);
         } finally {
             cancel();
-            discardDownload();
+            try { discardDownload(); }
+            catch (IOException cleanup) { cleanupProblem = cleanup.getMessage(); }
             if (activeFolder != null) {
                 activeFolder.close();
                 activeFolder = null;
             }
+            receiveCopyBuffer = null;
         }
+        if (cleanupProblem != null) problem = problem == null ? cleanupProblem : problem + "\n" + cleanupProblem;
+        if (published > 0) completion.accept(published + "개 항목을 " +
+            DownloadFolder.label(context, folder) + "에 저장했습니다." +
+            (renamedFile == null ? "" : "\n" + renamedFile) +
+            (renamedFolder == null ? "" : "\n" + renamedFolder) +
+            (problem == null ? "" : "\n" + problem));
+        else if (problem != null && (receiveApproved || cleanupProblem != null)) completion.accept(problem);
     }
 
-    private String send(Uri source) throws Exception {
+    byte[] prepareSendSource(int index) throws Exception {
+        checkpoint();
+        Uri source = sendSources.get(index);
         String name = "FW3 파일";
-        try (var cursor = resolver.query(source, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+        try (var cursor = querySendDocument(source, new String[]{OpenableColumns.DISPLAY_NAME})) {
             if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) name = cursor.getString(0);
         }
-        byte[] label = name.getBytes(StandardCharsets.UTF_8);
-        try (var input = resolver.openFileDescriptor(source, "r")) {
-            if (input == null) throw new IOException("선택한 파일을 열지 못했습니다.");
-            long length = input.getStatSize();
-            if (length >= 0) return transmit(label, input, length);
+        openSendSource(index);
+        if (sendSize < 0) {
+            sendSpools[index] = stageSendSource(context.getCacheDir(), sendSource);
+            openSendSource(index);
         }
-        File spool = File.createTempFile("fw3-send-", ".tmp", context.getCacheDir());
-        try {
-            try (var input = resolver.openInputStream(source); var output = new FileOutputStream(spool)) {
-                if (input == null) throw new IOException("선택한 파일을 열지 못했습니다.");
-                byte[] block = new byte[128 * 1024];
-                for (int count; (count = input.read(block)) >= 0;) {
-                    checkpoint();
-                    output.write(block, 0, count);
-                }
-            }
-            try (var input = ParcelFileDescriptor.open(spool, ParcelFileDescriptor.MODE_READ_ONLY)) {
-                return transmit(label, input, spool.length());
-            }
-        } finally { spool.delete(); }
+        return name.getBytes(StandardCharsets.UTF_8);
     }
 
-    private String transmit(byte[] label, ParcelFileDescriptor input, long length) {
-        message("PC의 수신 승인을 기다리는 중…");
-        lanOpened = false;
-        String problem = runTransfer(pin, label, input.getFd(), length);
-        if (cancelled) return "파일 전송을 취소했습니다.";
-        return problem;
+    Cursor querySendDocument(Uri uri, String[] columns) throws Exception {
+        checkpoint();
+        return checkSourceCancellation(resolver.query(uri, columns, null, null, null, sourceCancellation));
+    }
+
+    ParcelFileDescriptor openSendDocument(Uri uri) throws Exception {
+        checkpoint();
+        return checkSourceCancellation(resolver.openFileDescriptor(uri, "r", sourceCancellation));
+    }
+
+    private <T extends Closeable> T checkSourceCancellation(T handle) throws IOException {
+        if (!cancelled) return handle;
+        var failure = new IOException("파일 전송을 취소했습니다.");
+        if (handle != null) {
+            try { handle.close(); }
+            catch (Exception closeFailure) { failure.addSuppressed(closeFailure); }
+        }
+        throw failure;
+    }
+
+    File stageSendSource(File directory, ParcelFileDescriptor descriptor) throws Exception {
+        checkpoint();
+        File spool = File.createTempFile(SendStaging.FILE_PREFIX, SendStaging.FILE_SUFFIX, directory);
+        try {
+            if (sendCopyBuffer == null) sendCopyBuffer = new byte[128 * 1024];
+            var signal = ParcelFileDescriptor.createPipe();
+            try (var reader = signal[0]; var writer = signal[1]; var output = new FileOutputStream(spool)) {
+                synchronized (this) {
+                    if (cancelled) throw new IOException("파일 전송을 취소했습니다.");
+                    sendCopyWake = writer;
+                }
+                try {
+                    var source = new StructPollfd();
+                    source.fd = descriptor.getFileDescriptor();
+                    source.events = (short) OsConstants.POLLIN;
+                    var wake = new StructPollfd();
+                    wake.fd = reader.getFileDescriptor();
+                    wake.events = (short) OsConstants.POLLIN;
+                    var events = new StructPollfd[]{wake, source};
+                    for (;;) {
+                        checkpoint();
+                        Os.poll(events, -1);
+                        checkpoint();
+                        if (wake.revents != 0) throw new IOException("파일 전송을 취소했습니다.");
+                        int count = Os.read(source.fd, sendCopyBuffer, 0, sendCopyBuffer.length);
+                        if (count == 0) {
+                            descriptor.checkError();
+                            break;
+                        }
+                        output.write(sendCopyBuffer, 0, count);
+                    }
+                } finally {
+                    synchronized (this) { sendCopyWake = null; }
+                }
+            }
+            checkpoint();
+            return spool;
+        } catch (Exception | Error problem) {
+            try { java.nio.file.Files.deleteIfExists(spool.toPath()); }
+            catch (IOException cleanup) { problem.addSuppressed(cleanup); }
+            throw problem;
+        }
+    }
+
+    int openSendSource(int index) throws Exception {
+        closeSendSource();
+        checkpoint();
+        File spool = sendSpools[index];
+        sendSource = spool == null ? openSendDocument(sendSources.get(index)) :
+            ParcelFileDescriptor.open(spool, ParcelFileDescriptor.MODE_READ_ONLY);
+        if (sendSource == null) throw new IOException("선택한 파일을 열지 못했습니다.");
+        sendSize = sendSource.getStatSize();
+        return sendSource.getFd();
+    }
+
+    int sendDescriptor() { return sendSource.getFd(); }
+    long sendLength() { return sendSize; }
+
+    void closeSendSource() {
+        if (sendSource == null) return;
+        try { sendSource.close(); }
+        catch (IOException ignored) {}
+        sendSource = null;
+    }
+
+    void sentSource(int index) {
+        closeSendSource();
+        sentFiles++;
+        File spool = sendSpools[index];
+        if (spool != null && spool.delete()) sendSpools[index] = null;
+    }
+
+    void waitingForApproval() {
+        sendCopyBuffer = null;
+        message("상대 기기의 수신 승인을 기다리는 중…");
     }
 
     private void message(String message) { status.accept(message); }
 
     void observeTransfer(Runnable changed) { transferChanged = changed; }
 
-    boolean waitForFileRetry(int attempt, Throwable problem) throws InterruptedException {
-        var delays = inbox == null ? RETRY_DELAYS_MS : RECEIVE_RETRY_DELAYS_MS;
-        if (route == null || attempt >= delays.length || !recoverable(problem)) return false;
+    boolean waitForFileRetry(int attempt, Throwable problem, boolean awaitingCompletion) throws InterruptedException {
+        boolean localConfirmation = awaitingCompletion && route == null;
+        var delays = inbox == null && !localConfirmation ? RETRY_DELAYS_MS : RECEIVE_RETRY_DELAYS_MS;
+        if ((route == null && !localConfirmation) || attempt >= delays.length || !recoverable(problem)) return false;
         synchronized (this) {
             if (cancelled || paused) return false;
         }
-        message("중계 연결이 끊겼습니다. 같은 전송에 다시 연결하고 있습니다…");
+        message(awaitingCompletion ? "상대 기기의 저장 완료를 다시 확인하고 있습니다…" :
+            "중계 연결이 끊겼습니다. 같은 전송에 다시 연결하고 있습니다…");
         long deadline = SystemClock.elapsedRealtime() + delays[attempt];
         synchronized (this) {
             for (long left; !cancelled && !paused && (left = deadline - SystemClock.elapsedRealtime()) > 0;)
@@ -290,10 +425,36 @@ final class FileTransfer {
     }
 
     Transport fileSocket(boolean incoming) throws Exception {
+        var direct = incoming ? null : directRoute;
+        if (direct != null) {
+            var socket = new Socket();
+            var transport = new Transport(identity);
+            transport.observeFileTransfer(this);
+            try {
+                transport.useFileSocket(socket);
+                synchronized (this) {
+                    if (cancelled) throw new IOException("전송이 취소되었습니다.");
+                    connections.add(transport);
+                }
+                Transport.connectWifiDirect(socket, direct, PORT);
+            } catch (IOException failure) {
+                closeSocket(transport);
+                if (cancelled || (peer == null && route == null)) throw failure;
+                directRoute = null;
+                return fileSocket(false);
+            }
+            try {
+                transport.markWifiDirect();
+                transport.openFileStreams();
+                return transport;
+            } catch (Exception failure) {
+                closeSocket(transport);
+                throw failure;
+            }
+        }
         if (route != null) {
             checkpoint();
-            Socket accepted = firstSocket;
-            firstSocket = null;
+            Socket accepted = takeFirstSocket();
             var transport = new Transport(identity);
             transport.observeFileTransfer(this);
             try {
@@ -305,15 +466,15 @@ final class FileTransfer {
                 return transport;
             } catch (Exception problem) {
                 closeSocket(transport);
+                if (accepted != null) try { accepted.close(); } catch (IOException ignored) {}
                 throw problem;
             }
         }
         Socket socket;
         if (incoming) {
             checkpoint();
-            socket = firstSocket;
-            firstSocket = null;
-            if (socket == null) socket = inbox.acceptTransferSocket(peer);
+            socket = takeFirstSocket();
+            if (socket == null) socket = inbox.acceptTransferSocket(peer, this);
         } else {
             socket = new Socket();
         }
@@ -352,9 +513,34 @@ final class FileTransfer {
         socket.closeFileSocket();
     }
 
-    boolean approve(String fingerprint, byte[] filename, long bytes, int count) throws Exception {
-        receiveApproved = !cancelled && inbox.approve(fingerprint, filename(filename), bytes, count);
-        return receiveApproved;
+    private synchronized Socket takeFirstSocket() {
+        Socket socket = firstSocket;
+        firstSocket = null;
+        return socket;
+    }
+
+    boolean approve(Transport transport, String fingerprint, byte[] filename, long bytes, int count) throws Exception {
+        var decision = new CompletableFuture<Boolean>();
+        synchronized (this) {
+            if (cancelled) return false;
+            pendingApproval = decision;
+        }
+        try {
+            receiveApproved = inbox.approve(transport, fingerprint, filename(filename), bytes, count, decision) && !cancelled;
+            if (receiveApproved) inbox.pruneStaging();
+            return receiveApproved && !cancelled;
+        } finally {
+            decision.complete(false);
+            synchronized (this) { pendingApproval = null; }
+        }
+    }
+
+    boolean receivedCommit(String peer, byte[] token, long index, boolean folder, boolean remember) {
+        if (remember) {
+            inbox.rememberSaved(peer, token, index, folder);
+            return true;
+        }
+        return inbox.previouslySaved(peer, token, index, folder);
     }
 
     private static String filename(byte[] bytes) throws IOException {
@@ -380,13 +566,13 @@ final class FileTransfer {
         return hash.digest();
     }
 
-    int createDownload(byte[] filename, byte[] id) {
+    int createDownload(byte[] filename, byte[] id) throws IOException {
+        discardDownload();
         try {
-            discardDownload();
             downloadName = filename(filename);
             if (folder != null) DownloadFolder.validate(context, folder);
             if (route != null) {
-                File partials = new File(context.getCacheDir(), "fw3-relay-receives");
+                File partials = new File(context.getCacheDir(), ReceiveStaging.RELAY_DIRECTORY);
                 if (!partials.isDirectory() && !partials.mkdirs()) return -1;
                 byte[] scope = (pin + ":" + Transport.hex(id) + ":" + downloadName).getBytes(StandardCharsets.UTF_8);
                 staging = new File(partials, Transport.hex(Transport.hash(scope)) + ".part");
@@ -405,32 +591,50 @@ final class FileTransfer {
         } catch (Exception problem) { return -1; }
     }
 
-    private Uri createMediaStoreEntry() {
+    private ReceiveNames receiveNames() {
+        if (receiveNames == null) receiveNames = DownloadFolder.names(resolver, folder);
+        return receiveNames;
+    }
+
+    private Uri createMediaStoreEntry() throws IOException {
+        requestedSaveName = receiveNames().reserve(downloadName, false);
         var values = new ContentValues();
-        values.put(MediaStore.Downloads.DISPLAY_NAME, downloadName);
+        values.put(MediaStore.Downloads.DISPLAY_NAME, requestedSaveName);
         values.put(MediaStore.Downloads.MIME_TYPE, DownloadFolder.mime(downloadName));
-        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FW3 Transfer");
+        values.put(MediaStore.Downloads.RELATIVE_PATH, DownloadFolder.DEFAULT_PATH);
         values.put(MediaStore.Downloads.IS_PENDING, 1);
         return resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
     }
 
-    void publishDownload() throws Exception {
+    void publishDownload(long expectedBytes) throws Exception {
+        if (staging == null) DownloadFolder.verifyFileSize(target.getStatSize(), expectedBytes);
         target.close();
         target = null;
         if (staging != null) {
-            download = folder == null ? createMediaStoreEntry() :
-                DocumentsContract.createDocument(resolver, DownloadFolder.document(folder),
-                    DownloadFolder.mime(downloadName), downloadName);
+            checkpoint();
+            if (folder == null) download = createMediaStoreEntry();
+            else {
+                requestedSaveName = receiveNames().reserve(downloadName, false);
+                var parent = DownloadFolder.document(folder);
+                var created = DocumentsContract.createDocument(resolver, parent,
+                    DownloadFolder.mime(downloadName), requestedSaveName);
+                if (created == null) throw new IOException("선택한 폴더에 파일을 만들지 못했습니다.");
+                if (!receiveNames().addDocument(DownloadFolder.createdDocumentId(parent, created)))
+                    throw new IOException("저장 위치에서 기존 파일을 다시 반환했습니다.");
+                download = created;
+            }
             if (download == null) throw new IOException("선택한 폴더에 파일을 만들지 못했습니다.");
-            try (var source = new FileInputStream(staging); var output = resolver.openOutputStream(download, "w")) {
-                if (output == null) throw new IOException("선택한 폴더에 파일을 열지 못했습니다.");
-                byte[] block = new byte[128 * 1024];
-                for (int count; (count = source.read(block)) > 0;) {
-                    checkpoint();
-                    output.write(block, 0, count);
+            copyStagedDownload(staging, download, expectedBytes);
+            if (folder == null) {
+                try (var stored = resolver.openFileDescriptor(download, "r")) {
+                    if (stored == null) throw new IOException("저장된 파일을 확인할 수 없습니다.");
+                    DownloadFolder.verifyFileSize(stored.getStatSize(), expectedBytes);
                 }
             }
         }
+        String actual = folder == null ? DownloadFolder.savedName(resolver, download, requestedSaveName) :
+            DownloadFolder.verifySavedDocument(resolver, download, requestedSaveName, expectedBytes);
+        checkpoint();
         if (folder == null) {
             var values = new ContentValues();
             values.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -441,23 +645,56 @@ final class FileTransfer {
             staging.delete();
             staging = null;
         }
+        receiveNames().remember(actual);
+        String rename = ReceiveNames.notice(downloadName, requestedSaveName, actual, false);
+        if (rename != null) renamedFile = rename;
         download = null;
         published++;
     }
 
-    private void discardDownload() {
+    void copyStagedDownload(File staged, Uri destination, long expectedBytes) throws Exception {
+        checkpoint();
+        try (var source = new FileInputStream(staged)) {
+            if (source.getChannel().size() != expectedBytes)
+                throw new IOException("임시 파일 크기가 전송 목록과 일치하지 않습니다.");
+            try (var output = resolver.openOutputStream(destination, "w")) {
+                if (output == null) throw new IOException("선택한 폴더에 파일을 열지 못했습니다.");
+                if (expectedBytes > 0 && receiveCopyBuffer == null) receiveCopyBuffer = new byte[128 * 1024];
+                for (long remaining = expectedBytes; remaining > 0;) {
+                    checkpoint();
+                    int count = source.read(receiveCopyBuffer, 0, (int)Math.min(remaining, receiveCopyBuffer.length));
+                    if (count <= 0) throw new IOException("저장 중 임시 파일이 짧아졌습니다.");
+                    output.write(receiveCopyBuffer, 0, count);
+                    remaining -= count;
+                }
+                if (source.read() != -1) throw new IOException("저장 중 임시 파일이 길어졌습니다.");
+                checkpoint();
+            }
+        }
+    }
+
+    void removeUnfinishedDownload(Uri document, boolean mediaStore) throws IOException {
+        boolean deleted;
+        try {
+            deleted = mediaStore ? resolver.delete(document, null, null) > 0 :
+                DocumentsContract.deleteDocument(resolver, document);
+        } catch (Exception problem) {
+            throw new IOException("저장 위치에서 미완성 항목을 삭제하지 못했습니다.", problem);
+        }
+        if (!deleted) throw new IOException("저장 위치에서 미완성 항목을 삭제하지 못했습니다.");
+    }
+
+    private void discardDownload() throws IOException {
         try { if (target != null) target.close(); }
         catch (IOException ignored) {}
-        if (download != null) {
-            try {
-                if (folder == null) resolver.delete(download, null, null);
-                else DocumentsContract.deleteDocument(resolver, download);
-            } catch (Exception ignored) {}
+        try {
+            if (download != null) removeUnfinishedDownload(download, folder == null);
+        } finally {
+            if (staging != null && route == null) staging.delete();
+            target = null;
+            download = null;
+            staging = null;
         }
-        if (staging != null && route == null) staging.delete();
-        target = null;
-        download = null;
-        staging = null;
     }
 
     enum ControlState { unavailable, running, paused, pending }
@@ -601,15 +838,34 @@ final class FileTransfer {
         if (cancelled) throw new IOException("전송을 취소했습니다.");
     }
 
+    boolean isCancelled() { return cancelled; }
+
     void cancel() {
         Transport[] sockets;
+        Socket pending;
+        CompletableFuture<Boolean> decision;
+        FileInbox receiver;
         synchronized (this) {
             if (cancelled) return;
             cancelled = true;
             sockets = connections.toArray(new Transport[0]);
+            connections.clear();
+            pending = takeFirstSocket();
+            decision = pendingApproval;
+            receiver = inbox;
+            if (sendCopyWake != null) try { sendCopyWake.close(); }
+            catch (IOException ignored) {}
             notifyAll();
         }
-        for (Transport socket : sockets) closeSocket(socket);
+        if (decision != null) decision.complete(false);
+        if (receiver != null) receiver.wakeLan();
+        if (pending != null) try { pending.close(); } catch (IOException ignored) {}
+        for (Transport socket : sockets) socket.close();
+        if (receiver == null) {
+            if (Looper.myLooper() == Looper.getMainLooper())
+                new Thread(sourceCancellation::cancel, "FW3 document cancellation").start();
+            else sourceCancellation.cancel();
+        }
         transferChanged.run();
     }
 }

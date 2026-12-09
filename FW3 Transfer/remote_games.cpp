@@ -173,6 +173,12 @@ std::vector<GameEntry> game_entries(const std::filesystem::path& data) {
     return entries;
 }
 
+static void announce_catalog_change() noexcept {
+    const auto window = FindWindowW(L"FW3TransferWindow", nullptr);
+    if (!window) return;
+    if (const auto message = RegisterWindowMessageW(app_catalog_changed_message)) PostMessageW(window, message, 0, 0);
+}
+
 void register_game(const std::filesystem::path& data, const GameEntry& entry) {
     const auto destination = entry_file(data, entry.id);
     if (!valid_title(entry.title)) throw Error{L"게임 표시 이름은 1~80자로 입력하세요."};
@@ -195,6 +201,7 @@ void register_game(const std::filesystem::path& data, const GameEntry& entry) {
         std::filesystem::remove(staging, ignored);
         throw Error{L"원격 게임 등록을 저장할 수 없습니다."};
     }
+    announce_catalog_change();
 }
 
 void remove_game(const std::filesystem::path& data, std::string_view id) {
@@ -202,6 +209,7 @@ void remove_game(const std::filesystem::path& data, std::string_view id) {
     if (!std::filesystem::exists(destination.parent_path())) throw Error{L"등록된 게임을 찾을 수 없습니다."};
     const CatalogWriteLock guard(destination.parent_path());
     if (!std::filesystem::remove(destination)) throw Error{L"등록된 게임을 찾을 수 없습니다."};
+    announce_catalog_change();
 }
 
 GameSession::GameSession() : GameSession(false) {}

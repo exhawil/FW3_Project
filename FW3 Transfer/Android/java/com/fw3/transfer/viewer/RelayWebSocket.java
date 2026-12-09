@@ -36,7 +36,6 @@ final class RelayWebSocket {
         boolean connected = false;
         try {
             tls = (SSLSocket)((SSLSocketFactory)SSLSocketFactory.getDefault()).createSocket(edge, host, 443, true);
-            owner.attach(tls);
             SSLParameters parameters = tls.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
             tls.setSSLParameters(parameters);
@@ -45,7 +44,8 @@ final class RelayWebSocket {
             var output = tls.getOutputStream();
             upgrade(host, input, output);
             try (var listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-                local = new Socket("127.0.0.1", listener.getLocalPort());
+                local = new RelaySocket(edge);
+                local.connect(listener.getLocalSocketAddress(), timeout);
                 bridge = listener.accept();
             }
             if (local.getLocalPort() != bridge.getPort()) throw new IOException("Unrelated loopback connection");
@@ -54,7 +54,7 @@ final class RelayWebSocket {
             bridge.setTcpNoDelay(true);
             // A live relay can remain silent while it waits for an offer or a presence change.
             tls.setSoTimeout(0);
-            var channel = new RelayWebSocket(tls, bridge, input, output);
+            var channel = new RelayWebSocket(edge, tls, bridge, input, output);
             owner.attach(local);
             new Thread(channel::receive, "FW3 relay websocket read").start();
             new Thread(channel::transmit, "FW3 relay websocket write").start();
@@ -64,19 +64,31 @@ final class RelayWebSocket {
             if (!connected) {
                 close(local);
                 close(bridge);
-                close(tls);
                 close(edge);
+                close(tls);
             }
         }
     }
 
-    private final Socket edge, bridge;
+    private static final class RelaySocket extends Socket {
+        private final Socket edge;
+
+        RelaySocket(Socket edge) { this.edge = edge; }
+
+        @Override public void close() throws IOException {
+            try { super.close(); }
+            finally { edge.close(); }
+        }
+    }
+
+    private final Socket edge, tls, bridge;
     private final DataInputStream input;
     private final OutputStream output;
     private final byte[] outboundFrame = new byte[BUFFER_SIZE + 8];
 
-    private RelayWebSocket(Socket edge, Socket bridge, DataInputStream input, OutputStream output) {
+    private RelayWebSocket(Socket edge, Socket tls, Socket bridge, DataInputStream input, OutputStream output) {
         this.edge = edge;
+        this.tls = tls;
         this.bridge = bridge;
         this.input = input;
         this.output = output;
@@ -147,6 +159,7 @@ final class RelayWebSocket {
         } finally {
             close(bridge);
             close(edge);
+            close(tls);
         }
     }
 
@@ -160,6 +173,7 @@ final class RelayWebSocket {
         } finally {
             close(bridge);
             close(edge);
+            close(tls);
         }
     }
 

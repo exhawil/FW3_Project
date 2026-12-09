@@ -264,12 +264,17 @@ void TlsStream::read(std::span<char> bytes) {
     while (!bytes.empty()) bytes = bytes.subspan(read_some(bytes));
 }
 
-void TlsStream::write(std::span<const char> bytes) {
+void TlsStream::write(std::span<const char> bytes, std::span<const char> tail) {
     auto& state = *state_;
-    while (!bytes.empty()) {
-        const auto count = std::min(bytes.size(), static_cast<std::size_t>(state.sizes.cbMaximumMessage));
+    const auto capacity = static_cast<std::size_t>(state.sizes.cbMaximumMessage);
+    while (!bytes.empty() || !tail.empty()) {
+        const auto headCount = std::min(bytes.size(), capacity);
+        const auto tailCount = std::min(tail.size(), capacity - headCount);
+        const auto count = headCount + tailCount;
         const auto start = state.outgoing.data();
-        std::memcpy(start + state.sizes.cbHeader, bytes.data(), count);
+        auto* const plaintext = start + state.sizes.cbHeader;
+        if (headCount) std::memcpy(plaintext, bytes.data(), headCount);
+        if (tailCount) std::memcpy(plaintext + headCount, tail.data(), tailCount);
         SecBuffer buffers[]{{state.sizes.cbHeader, SECBUFFER_STREAM_HEADER, start},
                             {static_cast<ULONG>(count), SECBUFFER_DATA, start + state.sizes.cbHeader},
                             {state.sizes.cbTrailer, SECBUFFER_STREAM_TRAILER, start + state.sizes.cbHeader + count},
@@ -277,7 +282,12 @@ void TlsStream::write(std::span<const char> bytes) {
         SecBufferDesc record{SECBUFFER_VERSION, 4, buffers};
         check(EncryptMessage(&state.context, 0, &record, 0), "Encrypt remote session record");
         state.send({start, static_cast<std::size_t>(buffers[0].cbBuffer) + buffers[1].cbBuffer + buffers[2].cbBuffer});
-        bytes = bytes.subspan(count);
+        bytes = bytes.subspan(headCount);
+        tail = tail.subspan(tailCount);
+        if (bytes.empty()) {
+            bytes = tail;
+            tail = {};
+        }
     }
 }
 

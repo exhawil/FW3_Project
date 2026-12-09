@@ -21,6 +21,7 @@ public:
     VideoEncoder& operator=(const VideoEncoder&) = delete;
 
     void encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet, bool keyFrame = false);
+    void clear_input_surfaces();
     void set_bitrate(std::uint32_t bitsPerSecond);
 
 private:

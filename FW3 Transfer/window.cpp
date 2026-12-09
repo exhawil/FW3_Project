@@ -6,10 +6,13 @@
 #include "android_toolbar.hpp"
 #include "transfer_records.hpp"
 #include "wifi_direct.hpp"
+#include "folder_sync.hpp"
 #include "remote_channel.hpp"
+#include "wait_stop.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "Fw3Save.hpp"
 #include "Fw3Toast.hpp"
+#include "Fw3Tabs.hpp"
 #ifdef FW3_REMOTE_CONTROL
 #include "remote_audio.hpp"
 #include "remote_display.hpp"
@@ -19,7 +22,6 @@
 #include "remote_input.hpp"
 #include "remote_session.hpp"
 #include "remote_viewer.hpp"
-#include "wait_stop.hpp"
 #endif
 
 #include <ole2.h>
@@ -66,17 +68,15 @@ enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, dec
                pauseSend, resumeSend, stopReceive, pauseReceive, resumeReceive, transferHistory, sendQueue,
                peerFavorite, peerAutomatic, refreshPeers, remoteConnectAndroid, remoteStop, remoteSettings,
                remoteConnectExtended, remoteConnectCurrent, androidUsb, androidUsbVirtual, androidWifiVirtual,
-               androidWifiPair, peerDelete, relaySettings, connectionTools, peerGame, wifiDirectToggle, manageGames };
+               androidWifiPair, peerDelete, relaySettings, connectionTools, peerGame, wifiDirectToggle, manageGames, folderSyncToggle, folderSyncSelect, relayServerToggle };
 constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
 constexpr UINT_PTR idleDisplayTimer = 717;
 constexpr UINT_PTR wifiDirectCliTimer = 718;
-constexpr UINT_PTR wifiDirectRetryTimer = 719;
 constexpr int remoteDisplayButton = 3008, androidToolsButton = 3009, relayPeerButton = 3011;
-constexpr int relaySettingsButton = 3012, relayEnabledToggle = 3013, connectionToolsButton = 3014;
+constexpr int cloudflareToolsButton = 4613;
+constexpr int relaySettingsButton = 3012, connectionToolsButton = 3014;
 constexpr int wirelessAdbButton = 4610;
-constexpr int gamePickerButton = 4615, gameManagerButton = 4616;
-constexpr int wifiDirectButton = 4617, wifiDirectStatus = 4618;
 enum class WifiDirectState { idle, starting, active, stopping };
 
 constexpr int peerNameCharacters = 10;
@@ -101,6 +101,9 @@ struct SendJob {
     std::vector<lan::fs::path> paths;
 };
 constexpr UINT transferListChanged = WM_APP + 4;
+constexpr UINT historyReadComplete = WM_APP + 25;
+constexpr UINT_PTR historyRefreshTimer = 1;
+constexpr UINT historyRefreshDelay = 200;
 
 struct TransferDialog {
     App& app;
@@ -135,34 +138,43 @@ private:
 };
 
 struct Approval {
-    explicit Approval(std::vector<lan::Offer> items) : offers(std::move(items)) {}
+    explicit Approval(std::vector<lan::Offer> items) : offers(std::move(items)) {
+        if (!decision) throw lan::Error{L"수신 승인 이벤트를 만들 수 없습니다."};
+    }
     const std::vector<lan::Offer> offers;
+    std::unique_ptr<void, decltype(&CloseHandle)> decision{CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle};
     std::mutex mutex;
-    std::condition_variable_any changed;
     std::optional<std::vector<bool>> accepted;
+    bool finished{};
 
     void reply(bool value) {
         reply(std::vector<bool>(offers.size(), value));
     }
     void reply(std::vector<bool> value) {
         std::lock_guard lock(mutex);
-        if (!accepted) accepted = std::move(value);
-        changed.notify_all();
+        if (finished || accepted) return;
+        accepted = std::move(value);
+        SetEvent(decision.get());
     }
-    std::vector<bool> wait(std::stop_token stop, const lan::ConnectionAlive& connected) {
-        std::unique_lock lock(mutex);
-        const auto deadline = std::chrono::steady_clock::now() + 90s;
-        while (!accepted && !stop.stop_requested() &&
-               std::chrono::steady_clock::now() < deadline && connected()) {
-            changed.wait_for(lock, stop, 250ms, [&] { return accepted.has_value(); });
-        }
-        return !stop.stop_requested() && accepted ? std::move(*accepted) : std::vector<bool>{};
+    bool active() {
+        std::lock_guard lock(mutex);
+        return !finished;
+    }
+    std::vector<bool> wait(std::stop_token stop, HANDLE senderEnded) {
+        const lan::StopEvent canceled(stop);
+        const HANDLE events[]{canceled.get(), senderEnded, decision.get()};
+        const auto result = canceled ? WaitForMultipleObjects(3, events, FALSE, 90000) : WAIT_FAILED;
+        std::lock_guard lock(mutex);
+        finished = true;
+        return result == WAIT_OBJECT_0 + 2 && !stop.stop_requested() && accepted ?
+            std::move(*accepted) : std::vector<bool>{};
     }
 };
 struct BatchDialog {
     App& app;
     ui::DialogAppearance appearance;
     std::shared_ptr<Approval> request;
+    std::vector<bool> selection;
 };
 
 struct TransferRow {
@@ -285,7 +297,6 @@ struct PreferencesDialog {
     bool icons;
     bool rateEnabled;
     unsigned rateLimit;
-    bool relayEnabled;
     std::function<void(HWND)> openRelaySettings;
     std::function<void(HWND)> openConnectionTools;
     HWND* activeDialog{};
@@ -314,11 +325,11 @@ struct GamePicker {
     std::filesystem::path data;
     std::wstring address;
     std::string key;
+    bool localApps{};
     std::vector<remote::AvailableGame> games;
     std::optional<remote::AvailableGame> selected;
     std::future<Result> result;
     std::jthread worker;
-    bool fixedTarget{};
 };
 
 INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
@@ -334,19 +345,24 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
 INT_PTR CALLBACK remote_settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
 INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp);
 
+struct RelayImport {
+    lan::tunnel::Settings settings;
+    std::string peer;
+    std::wstring name;
+};
+
 struct RelayServerDialog {
     ui::DialogAppearance appearance;
     const lan::fs::path& directory;
-    std::optional<lan::tunnel::Settings> saved;
-    bool unreadable{};
-    std::function<std::wstring(HWND)> configurePublicEndpoint;
     const std::atomic_bool& hosting;
-    std::function<void(HWND, std::wstring_view)> importCloudflare;
     std::function<std::wstring()> hostStatus;
     std::function<std::wstring(HWND)> exportSettings;
+    std::function<bool(HWND, const RelayImport&)> importSettings;
     HWND& activeDialog;
-    std::string importedPeer;
-    std::wstring importedName;
+    ui::Tabs tabs;
+    std::wstring serverStatus, clientStatus;
+    bool clientConfigured{};
+    bool clientUnreadable{};
 };
 
 struct RelayContact {
@@ -438,47 +454,6 @@ void style_relay_dialog(HWND dialog) {
     (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
 }
 
-struct RelayEndpointDialog {
-    ui::DialogAppearance appearance;
-    std::wstring address;
-    unsigned port;
-};
-
-INT_PTR CALLBACK relay_endpoint_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
-    constexpr int host = 4800, port = 4801, status = 4802;
-    auto* state = reinterpret_cast<RelayEndpointDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
-    if (message == WM_INITDIALOG) {
-        state = reinterpret_cast<RelayEndpointDialog*>(lp);
-        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
-        state->appearance.apply(dialog, GetDpiForWindow(dialog));
-        style_relay_dialog(dialog);
-        ui::style_dialog_label(GetDlgItem(dialog, 4803), state->appearance.core, ui::ToolIcon::network);
-        for (const auto& [id, limit] : {std::pair{host, 253}, {port, 5}}) {
-            const auto field = GetDlgItem(dialog, id);
-            SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
-            ui::style_dialog_field(field, state->appearance.core);
-        }
-        SetDlgItemTextW(dialog, host, state->address.c_str());
-        SetDlgItemInt(dialog, port, state->port, FALSE);
-        return TRUE;
-    }
-    if (!state || message != WM_COMMAND) return FALSE;
-    if (LOWORD(wp) == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
-    if (LOWORD(wp) != IDOK) return FALSE;
-    BOOL translated{};
-    const auto endpointPort = GetDlgItemInt(dialog, port, &translated, FALSE);
-    wchar_t address[254]{};
-    GetDlgItemTextW(dialog, host, address, static_cast<int>(std::size(address)));
-    if (!translated || !lan::tunnel::valid_endpoint(address, endpointPort)) {
-        SetDlgItemTextW(dialog, status, L"공개 주소와 포트(1~65535)를 확인하세요.");
-        return TRUE;
-    }
-    state->address = address;
-    state->port = endpointPort;
-    EndDialog(dialog, IDOK);
-    return TRUE;
-}
-
 struct RemoteIdentityDialog {
     ui::DialogAppearance appearance;
     std::wstring id;
@@ -507,137 +482,151 @@ INT_PTR CALLBACK remote_identity_proc(HWND dialog, UINT message, WPARAM wp, LPAR
     return TRUE;
 }
 
+RelayImport read_relay_import(std::wstring_view text, std::string_view own) {
+    std::wistringstream fields{std::wstring(text)};
+    std::wstring header, target, address, portText, keyText, peer, name, trailing;
+    if (!std::getline(fields, header) || header != L"FW3-RELAY/1" ||
+        !std::getline(fields, target) || relay_key_text(target) != own ||
+        !std::getline(fields, address) || address.empty() || address.size() > 253 ||
+        !std::getline(fields, portText) || portText.empty() || portText.size() > 5 ||
+        portText.find_first_not_of(L"0123456789") != portText.npos ||
+        !std::getline(fields, keyText) || !std::getline(fields, peer) ||
+        !std::getline(fields, name) || !lan::valid_pc_name(name) || std::getline(fields, trailing))
+        throw lan::Error{L"이 PC용 외부 접속 설정 파일을 선택하세요."};
+    auto peerId = relay_key_text(peer);
+    auto encoded = relay_key_text(keyText);
+    SecureZeroMemory(keyText.data(), keyText.size() * sizeof(wchar_t));
+    lan::tunnel::Settings settings{address, static_cast<unsigned>(std::stoul(portText))};
+    const bool decoded = fw3::relay::decode_key(encoded, settings.key);
+    SecureZeroMemory(encoded.data(), encoded.size());
+    if (!decoded || !lan::tunnel::valid_endpoint(settings.host, settings.port) ||
+        !relay_peer_key(peerId) || peerId == own)
+        throw lan::Error{L"서버 주소, 포트 또는 중계 인증 키를 확인하세요."};
+    return {std::move(settings), std::move(peerId), std::move(name)};
+}
+
+std::wstring saved_cloudflare_host(const lan::fs::path& directory) {
+    std::ifstream file(directory / L"cloudflare-host.txt", std::ios::binary);
+    std::string value;
+    std::getline(file, value);
+    if (!value.empty() && value.back() == '\r') value.pop_back();
+    return lan::wide(value);
+}
+
+std::wstring relay_client_label(const lan::tunnel::Settings& route) {
+    return L"저장된 서버 · " + route.host + L":" + std::to_wstring(route.port);
+}
+
 INT_PTR CALLBACK relay_server_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
-    constexpr int host = 4400, port = 4401, secret = 4402, status = 4403, clear = 4405,
-                  importSettings = 4406, publicEndpoint = 4407, importCloudflare = 4408, exportSettings = 4409,
-                  keyHelp = 4410;
+    constexpr int host = 4400, token = 4402, status = 4403, clear = 4405, importFile = 4406, exportFile = 4409,
+                  hostLabel = 4412, tokenLabel = 4413, clientSummary = 4414, tabs = 4415;
     auto* state = reinterpret_cast<RelayServerDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (message == WM_INITDIALOG) {
         state = reinterpret_cast<RelayServerDialog*>(lp);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
         state->activeDialog = dialog;
         state->appearance.apply(dialog, GetDpiForWindow(dialog));
+        auto& core = state->appearance.core;
         style_relay_dialog(dialog);
-        for (const auto [id, limit] : {std::pair{host, 253}, {port, 5}, {secret, 64}}) {
-            const auto field = GetDlgItem(dialog, id);
-            SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
-            ui::style_dialog_field(field, state->appearance.core);
+        if (!state->tabs.create(dialog, GetModuleHandleW(nullptr), tabs, core, ui::TabKind::sections) ||
+            !state->tabs.insert(0, L"외부 접속 서버 동작") || !state->tabs.insert(1, L"외부 접속 클라이언트 동작")) {
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
         }
-        ui::style_dialog_label(GetDlgItem(dialog, 4412), state->appearance.core, ui::ToolIcon::network);
-        ui::style_dialog_label(GetDlgItem(dialog, 4413), state->appearance.core, ui::ToolIcon::lock);
-        for (const auto& [id, icon] : {std::pair{clear, ui::ToolIcon::remove}, {importSettings, ui::ToolIcon::folder},
-                                      {exportSettings, ui::ToolIcon::exportFile}, {publicEndpoint, ui::ToolIcon::externalLink},
-                                      {importCloudflare, ui::ToolIcon::network}})
+        RECT client{};
+        GetClientRect(dialog, &client);
+        TabCtrl_SetItemSize(state->tabs.window(), core.px(170), core.px(ui::tab_strip_height));
+        ui::place(state->tabs.window(), {core.px(16), core.px(8), client.right - core.px(16), core.px(40)});
+        state->tabs.select(0);
+        for (const auto [id, limit] : {std::pair{host, 253}, {token, 4096}}) {
+            const auto edit = GetDlgItem(dialog, id);
+            SendMessageW(edit, EM_SETLIMITTEXT, limit, 0);
+            ui::style_dialog_field(edit, core);
+        }
+        ui::style_dialog_label(GetDlgItem(dialog, hostLabel), core, ui::ToolIcon::network);
+        ui::style_dialog_label(GetDlgItem(dialog, tokenLabel), core, ui::ToolIcon::lock);
+        for (const auto [id, icon] : {std::pair{clear, ui::ToolIcon::remove}, {importFile, ui::ToolIcon::folder},
+                                      {exportFile, ui::ToolIcon::exportFile}})
             (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
-        SetDlgItemInt(dialog, port, state->saved ? state->saved->port : 47641, FALSE);
-        if (state->saved) {
-            SetDlgItemTextW(dialog, host, state->saved->host.c_str());
-            SendDlgItemMessageW(dialog, secret, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"저장된 키 사용"));
-            SetDlgItemTextW(dialog, status, L"중계 서버 설정됨");
+        SetDlgItemTextW(dialog, host, saved_cloudflare_host(state->directory).c_str());
+        if (lan::web_relay::has_cloudflare_token(state->directory))
+            SendDlgItemMessageW(dialog, token, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"저장된 토큰 사용"));
+        try {
+            if (const auto route = lan::tunnel::read_client_settings(state->directory)) {
+                state->clientConfigured = true;
+                state->clientStatus = relay_client_label(*route);
+            }
+        } catch (const lan::Error&) {
+            state->clientUnreadable = true;
+            state->clientStatus = L"저장된 설정을 읽을 수 없습니다.";
         }
-        if (state->unreadable)
-            SetDlgItemTextW(dialog, status, L"저장된 설정을 읽을 수 없습니다. 중계 연결 파일을 다시 여세요.");
     }
     if (!state) return FALSE;
-    if (message == WM_DESTROY) {
-        state->activeDialog = nullptr;
-        return FALSE;
-    }
-    if (message == WM_INITDIALOG || message == remoteSettingsChanged) {
-        const bool hosting = state->hosting.load();
-        for (int id : {host, port, secret, importSettings, importCloudflare, publicEndpoint, IDOK})
-            EnableWindow(GetDlgItem(dialog, id), !hosting);
-        EnableWindow(GetDlgItem(dialog, clear), !hosting && (state->saved.has_value() || state->unreadable));
-        SetDlgItemTextW(dialog, keyHelp, hosting ? L"중계 주소와 키는 앱이 관리합니다. 켜고 끄는 위치는 메인 설정의 ‘중계 서버’입니다."
-            : L"연결 파일을 열면 주소와 인증 키를 채웁니다. 이 PC의 중계는 메인 설정에서 켭니다.");
-        if (hosting) SetDlgItemTextW(dialog, status, state->hostStatus().c_str());
-        else if (message == remoteSettingsChanged) SetDlgItemTextW(dialog, status, L"이 PC의 중계가 중지됐습니다.");
-        if (message == WM_INITDIALOG && hosting) {
-            SetFocus(GetDlgItem(dialog, exportSettings));
-            return FALSE;
+    if (message == WM_DESTROY) { state->activeDialog = nullptr; return FALSE; }
+    const bool server = state->tabs.selected() != 1;
+    const bool hosted = state->hosting.load();
+    const auto update_page = [&] {
+        for (int id : {hostLabel, host, tokenLabel, token, exportFile, IDOK})
+            ShowWindow(GetDlgItem(dialog, id), server ? SW_SHOWNA : SW_HIDE);
+        for (int id : {clientSummary, importFile, clear})
+            ShowWindow(GetDlgItem(dialog, id), server ? SW_HIDE : SW_SHOWNA);
+        for (int id : {host, token, IDOK, importFile})
+            EnableWindow(GetDlgItem(dialog, id), !hosted);
+        EnableWindow(GetDlgItem(dialog, clear), !hosted && (state->clientConfigured || state->clientUnreadable));
+        EnableWindow(GetDlgItem(dialog, exportFile), hosted);
+        SendMessageW(dialog, DM_SETDEFID, server && !hosted ? IDOK : IDCANCEL, 0);
+        SetDlgItemTextW(dialog, clientSummary, state->clientStatus.empty() ? L"저장된 서버 설정이 없습니다." : state->clientStatus.c_str());
+        if (server) {
+            const auto text = hosted ? state->hostStatus() : state->serverStatus;
+            SetDlgItemTextW(dialog, status, text.c_str());
+        } else {
+            SetDlgItemTextW(dialog, status, hosted ? L"클라이언트 설정을 바꾸려면 먼저 외부 접속 허용을 끄세요." : L"");
         }
+    };
+    if (message == WM_INITDIALOG || message == remoteSettingsChanged ||
+        (message == WM_NOTIFY && wp == tabs && reinterpret_cast<const NMHDR*>(lp)->code == TCN_SELCHANGE)) {
+        update_page();
+        if (message == WM_INITDIALOG) { SetFocus(state->tabs.window()); return FALSE; }
         return TRUE;
     }
     if (message == WM_DRAWITEM) return ui::draw_button(state->appearance.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
     if (message != WM_COMMAND) return FALSE;
     const auto command = LOWORD(wp);
     if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
-    if (state->hosting && (command == importSettings || command == importCloudflare ||
-                           command == publicEndpoint || command == clear || command == IDOK))
-        return TRUE;
     try {
-        if (command == exportSettings && state->exportSettings) {
+        if (server && command == exportFile && hosted) {
             const auto result = state->exportSettings(dialog);
             if (!result.empty()) SetDlgItemTextW(dialog, status, result.c_str());
             return TRUE;
         }
-        if (command == importCloudflare && state->importCloudflare) {
-            if (auto text = open_relay_file(dialog, L"Cloudflare 연결 파일 열기", L"*.fw3tunnel")) {
-                state->importCloudflare(dialog, *text);
-                SetDlgItemTextW(dialog, status, L"Cloudflare 설정을 저장했습니다. 메인 설정에서 중계를 켜세요.");
-            }
+        if (server && command == IDOK && !hosted) {
+            wchar_t domain[254]{};
+            wchar_t secret[4097]{};
+            GetDlgItemTextW(dialog, host, domain, static_cast<int>(std::size(domain)));
+            GetDlgItemTextW(dialog, token, secret, static_cast<int>(std::size(secret)));
+            struct ClearToken { wchar_t* data; ~ClearToken() { SecureZeroMemory(data, 4097 * sizeof(wchar_t)); } } clearToken{secret};
+            lan::web_relay::save_cloudflare_settings(state->directory, domain, secret);
+            SetDlgItemTextW(dialog, token, L"");
+            SendDlgItemMessageW(dialog, token, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"저장된 토큰 사용"));
+            state->serverStatus = L"저장했습니다. 툴바에서 ‘외부 접속 허용’을 켜세요.";
+            update_page();
             return TRUE;
         }
-        if (command == publicEndpoint && state->configurePublicEndpoint) {
-            const auto result = state->configurePublicEndpoint(dialog);
-            if (!result.empty()) SetDlgItemTextW(dialog, status, result.c_str());
-            return TRUE;
-        }
-        if (command == importSettings) {
-            auto text = open_relay_file(dialog, L"중계 연결 파일 열기", L"*.fw3relay");
+        if (!server && command == importFile && !hosted) {
+            auto text = open_relay_file(dialog, L"서버 설정 불러오기", L"*.fw3relay");
             if (!text) return TRUE;
-            std::wistringstream fields(std::move(*text));
-            std::wstring header, target, address, portText, keyText, peer, name, trailing;
-            fw3::relay::Key decoded{};
-            const auto own = lan::remote::device_id(state->directory);
-            if (!std::getline(fields, header) || header != L"FW3-RELAY/1" ||
-                !std::getline(fields, target) || relay_key_text(target) != own ||
-                !std::getline(fields, address) || address.empty() || address.size() > 253 ||
-                !std::getline(fields, portText) || portText.empty() || portText.size() > 5 ||
-                portText.find_first_not_of(L"0123456789") != portText.npos ||
-                !std::getline(fields, keyText) || !fw3::relay::decode_key(relay_key_text(keyText), decoded) ||
-                !std::getline(fields, peer) || !relay_peer_key(relay_key_text(peer)) || relay_key_text(peer) == own ||
-                !std::getline(fields, name) || !lan::valid_pc_name(name) || std::getline(fields, trailing))
-                throw lan::Error{L"이 PC용 중계 연결 파일을 선택하세요."};
-            state->importedPeer = relay_key_text(peer);
-            state->importedName = name;
-            SetDlgItemTextW(dialog, host, address.c_str());
-            SetDlgItemTextW(dialog, port, portText.c_str());
-            SetDlgItemTextW(dialog, secret, keyText.c_str());
-            SetDlgItemTextW(dialog, status, L"주소, 포트, 중계 인증 키를 채웠습니다. 저장을 누르세요.");
+            const auto loaded = read_relay_import(*text, lan::remote::device_id(state->directory));
+            SecureZeroMemory(text->data(), text->size() * sizeof(wchar_t));
+            if (!state->importSettings(dialog, loaded)) return TRUE;
+            state->clientConfigured = true;
+            state->clientUnreadable = false;
+            state->clientStatus = relay_client_label(loaded.settings);
+            update_page();
+            SetDlgItemTextW(dialog, status, L"서버 설정을 적용했습니다.");
             return TRUE;
         }
-        if (command == clear) {
+        if (!server && command == clear && !hosted) {
             lan::tunnel::clear_settings(state->directory);
-            state->importedPeer.clear();
-            EndDialog(dialog, IDOK);
-            return TRUE;
-        }
-        if (command == IDOK) {
-            BOOL translated{};
-            const auto value = GetDlgItemInt(dialog, port, &translated, FALSE);
-            if (!translated || !value || value > 65535) {
-                SetDlgItemTextW(dialog, status, L"포트는 1~65535 사이의 숫자로 입력하세요.");
-                SetFocus(GetDlgItem(dialog, port));
-                return TRUE;
-            }
-            wchar_t name[254]{}, key[65]{};
-            GetDlgItemTextW(dialog, host, name, static_cast<int>(std::size(name)));
-            const auto keyLength = GetDlgItemTextW(dialog, secret, key, static_cast<int>(std::size(key)));
-            auto encoded = relay_key_text({key, static_cast<size_t>(keyLength)});
-            SecureZeroMemory(key, sizeof(key));
-            lan::tunnel::Settings settings{name, value};
-            const bool reuse = encoded.empty() && state->saved && state->saved->host == settings.host &&
-                               state->saved->port == settings.port;
-            const bool valid = reuse || fw3::relay::decode_key(encoded, settings.key);
-            SecureZeroMemory(encoded.data(), encoded.size());
-            if (!valid) {
-                SetDlgItemTextW(dialog, status, L"중계 연결 파일을 열거나 서버에서 발급한 16진수 키 64자를 입력하세요.");
-                SetFocus(GetDlgItem(dialog, secret));
-                return TRUE;
-            }
-            if (reuse) settings.key = state->saved->key;
-            lan::tunnel::save_settings(state->directory, settings);
             EndDialog(dialog, IDOK);
             return TRUE;
         }
@@ -749,6 +738,7 @@ struct AndroidPairDialog {
     bool paired{};
     std::wstring serial;
     bool openViewer = true;
+    ~AndroidPairDialog() { stop.request_stop(); }
 };
 
 INT_PTR CALLBACK android_pair_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
@@ -771,41 +761,41 @@ INT_PTR CALLBACK android_pair_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         return TRUE;
     }
     if (!state) return FALSE;
+    if (message == WM_DESTROY) {
+        state->stop.request_stop();
+        return FALSE;
+    }
     if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
         state->stop.request_stop();
         EndDialog(dialog, IDCANCEL);
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(wp) == IDOK && !state->pending.valid()) {
-        wchar_t pairAddress[73]{}, pin[7]{}, connectAddress[73]{};
+        wchar_t pairAddress[73]{}, connectAddress[73]{};
         GetDlgItemTextW(dialog, address, pairAddress, static_cast<int>(std::size(pairAddress)));
-        GetDlgItemTextW(dialog, code, pin, static_cast<int>(std::size(pin)));
         GetDlgItemTextW(dialog, connection, connectAddress, static_cast<int>(std::size(connectAddress)));
-        if (!state->paired && (!*pairAddress || std::wcslen(pin) != 6)) {
+        if (!state->paired && (!*pairAddress || GetWindowTextLengthW(GetDlgItem(dialog, code)) != 6)) {
             SetDlgItemTextW(dialog, status, L"페어링 주소와 코드 6자리를 입력하세요.");
-            SecureZeroMemory(pin, sizeof(pin));
             return TRUE;
         }
         if (!SetTimer(dialog, 1, 100, nullptr)) {
             SetDlgItemTextW(dialog, status, L"페어링을 시작하지 못했습니다. 다시 시도하세요.");
-            SecureZeroMemory(pin, sizeof(pin));
             return TRUE;
         }
         try {
+            auto secret = std::make_unique<lan::AndroidPairingCode>();
+            if (!state->paired) GetDlgItemTextW(dialog, code, secret->value, static_cast<int>(std::size(secret->value)));
             state->pending = std::async(std::launch::async,
-                [pair = std::wstring(pairAddress), secret = std::wstring(pin), target = std::wstring(connectAddress),
-                 alreadyPaired = state->paired, stop = state->stop.get_token()]() mutable {
-                    auto result = lan::pair_android_wifi(pair, alreadyPaired ? std::wstring_view{} : secret, target, stop);
-                    SecureZeroMemory(secret.data(), secret.size() * sizeof(wchar_t));
-                    return result;
+                [pair = std::wstring(pairAddress), secret = std::move(secret), target = std::wstring(connectAddress),
+                 stop = state->stop.get_token()]() mutable {
+                    auto pin = std::move(secret);
+                    return lan::pair_android_wifi(pair, pin->value, target, stop);
                 });
         } catch (const std::exception&) {
             KillTimer(dialog, 1);
             SetDlgItemTextW(dialog, status, L"페어링을 시작하지 못했습니다. 다시 시도하세요.");
-            SecureZeroMemory(pin, sizeof(pin));
             return TRUE;
         }
-        SecureZeroMemory(pin, sizeof(pin));
         SetDlgItemTextW(dialog, code, L"");
         SetDlgItemTextW(dialog, status, L"폰과 연결하는 중…");
         for (const auto id : {address, code, connection, IDOK}) EnableWindow(GetDlgItem(dialog, id), FALSE);
@@ -866,9 +856,6 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
         const HWND limiter = GetDlgItem(dialog, limitToggle);
         SendMessageW(limiter, BM_SETCHECK, input->rateEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
         (void)ui::style_tool_button(limiter, input->appearance.core, ui::ToolIcon::none, ui::ToolLabel::toggle);
-        const HWND relay = GetDlgItem(dialog, relayEnabledToggle);
-        SendMessageW(relay, BM_SETCHECK, input->relayEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-        (void)ui::style_tool_button(relay, input->appearance.core, ui::ToolIcon::none, ui::ToolLabel::toggle);
         SetDlgItemInt(dialog, limitField, input->rateLimit, FALSE);
         const HWND rate = GetDlgItem(dialog, limitField);
         SendMessageW(rate, EM_SETLIMITTEXT, 7, 0);
@@ -948,7 +935,6 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
     input->name = buffer;
     input->icons = SendDlgItemMessageW(dialog, peerViewField, CB_GETCURSEL, 0, 0) == 1;
     input->rateEnabled = rateEnabled;
-    input->relayEnabled = IsDlgButtonChecked(dialog, relayEnabledToggle) == BST_CHECKED;
     if (rate) input->rateLimit = *rate;
     input->appearance.theme = SendDlgItemMessageW(dialog, themeField, CB_GETCURSEL, 0, 0) == 1
         ? ui::Theme::dark : ui::Theme::light;
@@ -964,6 +950,7 @@ struct App {
         const int value = saved.get();
         theme = value == '1' ? ui::Theme::dark : value == '0' ? ui::Theme::light : ui::system_theme();
         icons = std::ifstream(data / L"peer-view.txt").get() == '1';
+        wifiDirectOnStartup = std::ifstream(data / L"wifi-direct.txt").get() == '1';
         std::ifstream rate(data / L"rate-limit.txt");
         unsigned savedRate{};
         if (rate >> rateEnabled >> savedRate; savedRate >= 64 && savedRate <= 1048576) rateLimit = savedRate;
@@ -1006,24 +993,24 @@ struct App {
         sort_peers();
     }
     ~App() {
-        wifiDirectClient.request_stop();
-        if (wifiDirectClient.joinable()) wifiDirectClient.join();
-        wifiDirectHost.request_stop();
-        if (wifiDirectHost.joinable()) wifiDirectHost.join();
-        if (wifiDirectCliProcess) CloseHandle(wifiDirectCliProcess);
-        relayInviter.request_stop();
-        relayInviteListener.request_stop();
-        if (relayInviter.joinable()) relayInviter.join();
-        if (relayInviteListener.joinable()) relayInviteListener.join();
-        localRelay.request_stop();
-        if (localRelay.joinable()) localRelay.join();
+        exiting = true;
+        close_mailbox();
+        stop_network();
+        stop_android_displays();
+        folderSync.reset();
+        for (auto* worker : {&cloudflareInstaller, &wifiDirectClient, &wifiDirectHost, &relayInviter, &historyReader,
+                             &relayInviteListener, &localRelay, &sender, &receiver, &peerSearch, &relayPresence})
+            if (worker->joinable()) worker->join();
 #ifdef FW3_REMOTE_CONTROL
-        remotePermissionWorker.request_stop();
-        if (remotePermissionWorker.joinable()) remotePermissionWorker.join();
+        for (auto* worker : {&appHost, &remoteRouteQuery, &remoteHost, &remoteAdminWorker,
+                             &remotePermissionWorker, &remoteInstaller})
+            if (worker->joinable()) worker->join();
+        if (remoteAdminProcess) WaitForSingleObject(remoteAdminProcess.get(), 4000);
 #endif
+        lan::web_relay::stop_client_bridges();
+        if (wifiDirectCliProcess) CloseHandle(wifiDirectCliProcess);
         if (pcImage) DestroyIcon(pcImage);
         if (phoneImage) DestroyIcon(phoneImage);
-        for (const auto process : androidUsbProcesses) if (process) CloseHandle(process);
         if (androidToolsProcess) CloseHandle(androidToolsProcess);
     }
 
@@ -1044,7 +1031,10 @@ struct App {
     HANDLE androidToolsProcess{};
     HWND settingsDialog{}, remoteSettingsDialog{}, relayServerDialog{};
     HWND connectionToolsDialog{};
-    HWND wifiDirectSwitch{}, gameManagerTool{};
+    HWND wifiDirectSwitch{}, gameManagerTool{}, folderSyncSwitch{}, relayServerSwitch{};
+    lan::folder_sync::Settings folderSyncSettings;
+    std::unique_ptr<lan::folder_sync::Engine> folderSync;
+    unsigned folderSyncGeneration{};
     UINT androidConnectionAfterInstall{};
     std::array<std::unique_ptr<lan::AndroidToolbar>, 3> androidToolbars;
     int pcIcon = -1;
@@ -1055,13 +1045,18 @@ struct App {
     HWND window{}, sendButton{}, folder{}, gear{}, historyButton{}, refreshButton{}, queueButton{}, peerList{}, peerLabel{},
          yes{}, no{};
     HWND historyDialog{}, queueDialog{}, batchDialog{};
+    bool historyRefreshPending{};
+    bool historyReading{}, historyReadAgain{};
+    std::uint64_t historyGeneration{};
+    std::optional<std::vector<lan::TransferRecord>> historyReadResult;
     TransferLine outbound, inbound;
     RECT footer{};
     int footerDivider{};
     HICON icon{};
     UINT taskbarCreated{};
     bool trayInstalled{}, sending{}, exiting{}, scanningPeers{};
-    std::vector<lan::Peer> peers, peersSeenDuringScan;
+    std::vector<lan::Peer> peers;
+    std::set<std::string> peersSeenDuringScan;
     std::map<std::string, RelayContact> relayPeers;
     std::map<std::string, bool, std::less<>> relayStates;
     std::mutex relayPresenceMutex;
@@ -1069,27 +1064,36 @@ struct App {
     std::stop_source relayPresenceStop;
     std::vector<std::string> presenceContacts;
     std::uint64_t presenceGeneration{};
-    std::vector<HWND> peerToggles;
+    struct PeerToggle { std::string deviceId; HWND window{}; };
+    std::vector<PeerToggle> peerToggles;
     std::set<std::string> favorites, automaticPeers, removedDevices;
     std::mutex automaticMutex;
     std::deque<SendJob> queued;
     std::uint64_t nextJobId{};
     std::shared_ptr<Approval> pending;
+    enum class UiUpdate { action, outboundProgress, inboundProgress };
+    struct UiMessage {
+        UiUpdate update;
+        std::function<void()> callback;
+    };
     std::mutex mailboxMutex;
-    std::vector<std::function<void()>> mailbox;
-    std::jthread receiver, sender, peerSearch, relayPresence;
-    std::jthread localRelay;
+    std::vector<UiMessage> mailbox;
+    bool dispatchPending{}, mailboxClosed{};
+    std::jthread receiver, sender, peerSearch, relayPresence, historyReader;
+    std::jthread localRelay, cloudflareInstaller;
+    bool cloudflareInstalling{};
     std::jthread wifiDirectHost;
     std::jthread wifiDirectClient;
     std::map<std::string, lan::WifiDirectOffer> wifiDirectOffers;
-    std::map<std::string, ULONGLONG> wifiDirectAttempts;
-    std::set<std::string> wifiDirectRefused;
+    std::set<std::string> wifiDirectAttempts;
     std::string wifiDirectClientKey;
     std::wstring wifiDirectClientAddress;
     HANDLE wifiDirectCliProcess{};
     DWORD wifiDirectCliPid{};
     WifiDirectState wifiDirectState{WifiDirectState::idle};
+    bool wifiDirectOnStartup{};
     std::wstring wifiDirectDetail;
+    std::wstring wifiDirectTaskbarName;
     std::jthread relayInviteListener, relayInviter;
     std::mutex localRelayMembersMutex;
     std::set<std::string> relayInvitationsSent, relayInvitationsShown;
@@ -1100,10 +1104,16 @@ struct App {
     unsigned localRelayPublicPort{47641};
 #ifdef FW3_REMOTE_CONTROL
     std::set<std::string> remoteAllowed, remoteTrusted;
-    std::atomic<bool> remoteActive{}, remoteReady{}, remoteElevated{};
+    const UINT appCatalogChanged = RegisterWindowMessageW(remote::app_catalog_changed_message);
+    std::atomic<bool> remoteActive{}, remoteReady{}, remoteElevated{}, appHostActive{};
     std::unique_ptr<remote::Viewer> remoteViewer;
     std::string remoteViewerDevice;
-    std::jthread remoteHost, remoteInstaller;
+    struct PendingDirectRemote { lan::Peer peer; std::optional<remote::View> view; };
+    std::optional<PendingDirectRemote> pendingDirectRemote;
+    bool restoreWifiDirectHost{};
+    std::jthread remoteRouteQuery;
+    bool findingRemoteRoute{};
+    std::jthread appHost, remoteHost, remoteInstaller;
     remote::HostControl remoteControl;
     std::shared_ptr<void> remoteAdminProcess;
     std::jthread remoteAdminWorker;
@@ -1118,6 +1128,7 @@ struct App {
         return title;
     }
     void remote_notice(std::wstring_view message, bool active) {
+        update_folder_sync_busy();
         if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
         if (!trayInstalled) return;
         auto item = notification();
@@ -1156,6 +1167,36 @@ struct App {
         return true;
     }
 
+    void start_app_host() {
+        appHost.request_stop();
+        if (appHost.joinable()) appHost.join();
+        if (remoteAllowed.empty() || remote::process_is_elevated()) return;
+        appHost = std::jthread([this, allowed = remoteAllowed](std::stop_token stop) {
+            const auto failed = [this](std::wstring_view error) {
+                post([this, message = std::wstring(error)] { remote_notice(message, remoteActive.load()); });
+            };
+            try {
+                const auto session = remote::GameSession::console();
+                remote::HostCallbacks callbacks;
+                callbacks.gamesOnly = true;
+                callbacks.localApps = true;
+                callbacks.allowed = [&allowed, &session](std::string_view id) {
+                    return allowed.contains(std::string(id)) && session.active();
+                };
+                callbacks.session = [this, &session](remote::Channel& channel, remote::Mode mode, std::string_view) {
+                    appHostActive.store(true);
+                    post([this] { update_folder_sync_busy(); });
+                    remote::host_game_session(channel, mode, session, nullptr);
+                    appHostActive.store(false);
+                    post([this] { update_folder_sync_busy(); });
+                };
+                callbacks.failed = failed;
+                remote::listen(data, stop, callbacks);
+            } catch (const lan::Error& error) { if (!stop.stop_requested()) failed(error.message); }
+            catch (const std::exception& error) { if (!stop.stop_requested()) failed(lan::wide(error.what())); }
+        });
+    }
+
     void start_remote_host(bool offerElevation = true) {
         if (!stop_managed_host()) return;
         remoteHost.request_stop();
@@ -1176,8 +1217,10 @@ struct App {
                 remoteReady.store(true);
                 post([this] { remote_notice({}, remoteActive.load()); });
             };
-            callbacks.allowed = [&allowed](std::string_view id) { return allowed.contains(std::string(id)); };
-            callbacks.session = [this](remote::Channel& channel, remote::Mode mode, std::string_view) {
+            callbacks.allowed = [&allowed, elevated](std::string_view id) {
+                return allowed.contains(std::string(id)) && (!elevated || remote::managed_host_peer_approved(id));
+            };
+            const auto serve = [this](remote::Channel& channel, remote::Mode mode) {
                 bool missing = false;
                 try { missing = remote::driver_status() == L"absent"; } catch (...) {}
                 if (missing) {
@@ -1192,6 +1235,10 @@ struct App {
                 remote::host_session(channel, mode);
                 remoteActive.store(false);
                 post([this] { remote_notice({}, false); });
+            };
+            callbacks.session = [elevated, &serve](remote::Channel& channel, remote::Mode mode, std::string_view id) {
+                if (elevated) remote::run_approved_peer_session(channel, id, [&] { serve(channel, mode); });
+                else serve(channel, mode);
             };
             callbacks.failed = failed;
             try { remote::listen(data, stop, callbacks); }
@@ -1261,7 +1308,7 @@ struct App {
         const auto label = grant ? L"이 PC에 원격 제어를 허용하시겠습니까?" : L"이 PC의 원격 접속 키를 등록하시겠습니까?";
         const auto details = peer.name + L"  (" + peer.address + L")\n\n" +
             (peer.android ? L"상대 기기의 Transfer에서 표시한 기기 키와 일치하는지 확인하세요.\n\n"
-                          : L"상대 PC의 ‘연결 도구 → 내 원격 접속 키’에서 아래 키와 일치하는지 확인하세요.\n\n") +
+                          : L"상대 PC의 ‘기기 설정 → 내 원격 접속 키’에서 아래 키와 일치하는지 확인하세요.\n\n") +
             lan::wide(peer.deviceId) + L"\n\n" + label;
         const auto owner = remoteSettingsDialog ? remoteSettingsDialog : (settingsDialog ? settingsDialog : window);
         return MessageBoxW(owner, details.c_str(), title,
@@ -1291,6 +1338,7 @@ struct App {
             remoteTrusted.insert(peer.deviceId);
         }
         save_remote_peers();
+        start_app_host();
         start_remote_host();
     }
 
@@ -1348,6 +1396,7 @@ struct App {
                 }
                 if (removePeer) {
                     remoteAllowed.erase(peer.deviceId);
+                    start_app_host();
                     save_remote_peers();
                 }
                 start_remote_host();
@@ -1355,48 +1404,130 @@ struct App {
         });
     }
 
-    void connect_remote(const lan::Peer& peer, std::optional<remote::View> view) {
+    void connect_remote(const lan::Peer& peer, std::optional<remote::View> view, bool queried = false) {
         const bool relayed = !peer.online && has_relay();
         if ((!peer.online && !relayed) || !remote::valid_device_id(peer.deviceId)) return;
         if (remoteViewer && remoteViewer->open()) { remoteViewer->activate(); return; }
+        if (pendingDirectRemote || findingRemoteRoute) return;
         if (!remoteTrusted.contains(peer.deviceId)) {
             if (!confirm_remote_identity(peer, false)) return;
             remoteTrusted.insert(peer.deviceId);
             save_remote_peers();
         }
+        const auto offer = wifiDirectOffers.find(peer.deviceId);
+        if (!queried && !relayed && (!peer.android || hosting_wifi_direct()) &&
+            (offer == wifiDirectOffers.end() || offer->second.session != peer.session)) {
+            try {
+                remoteRouteQuery = std::jthread([this, peer, view](std::stop_token stop) {
+                    std::optional<lan::WifiDirectOffer> advertisedOffer;
+                    try { advertisedOffer = lan::query_wifi_direct_offer(peer.address, peer.deviceId, stop); }
+                    catch (const lan::Error&) {} catch (const std::exception&) {}
+                    if (!stop.stop_requested()) post([this, peer, view, advertisedOffer = std::move(advertisedOffer)] {
+                        findingRemoteRoute = false;
+                        if (exiting) return;
+                        if (advertisedOffer) accept_wifi_direct_offer(*advertisedOffer);
+                        connect_remote(peer, view, true);
+                    });
+                });
+                findingRemoteRoute = true;
+                return;
+            } catch (const std::system_error&) {}
+        }
+        if (!relayed && !peer.android && offer != wifiDirectOffers.end() &&
+            offer->second.session == peer.session && !offer->second.deviceName.empty()) {
+            pendingDirectRemote = PendingDirectRemote{peer, view};
+            if (wifiDirectClientKey == peer.deviceId && !wifiDirectClientAddress.empty()) {
+                finish_direct_remote(peer.deviceId);
+                return;
+            }
+            if (wifiDirectCliProcess || remoteActive.load() || sending || inbound.control) {
+                finish_direct_remote(peer.deviceId);
+                return;
+            }
+            set_peer_heading(L"기기 · Wi-Fi Direct 연결 중");
+            wifiDirectAttempts.erase(peer.deviceId);
+            if (wifiDirectState == WifiDirectState::active || wifiDirectState == WifiDirectState::starting) {
+                restoreWifiDirectHost = wifiDirectOnStartup;
+                set_wifi_direct_enabled(false);
+            }
+            if (!wifiDirectClientKey.empty() && wifiDirectClientKey != peer.deviceId) wifiDirectClient.request_stop();
+            maybe_join_wifi_direct();
+            return;
+        }
+        const auto* memberOffer = !relayed ? wifi_direct_member_offer(peer) : nullptr;
+        const auto member = memberOffer ? lan::scoped_wifi_direct_address(memberOffer->linkLocal) : std::wstring{};
+        if (!member.empty()) {
+            open_remote_viewer(peer, view, member, peer.wifiDirect ? std::wstring{} : peer.address);
+            return;
+        }
+        open_remote_viewer(peer, view, relayed ? L"relay" : preferred_address(peer));
+    }
+
+    void finish_direct_remote(std::string_view key) {
+        if (!pendingDirectRemote || pendingDirectRemote->peer.deviceId != key) return;
+        auto request = std::move(*pendingDirectRemote);
+        pendingDirectRemote.reset();
+        if (exiting) return;
+        set_peer_heading(L"기기");
+        const auto offer = wifiDirectOffers.find(request.peer.deviceId);
+        const auto address = wifiDirectClientKey == key && !wifiDirectClientAddress.empty() &&
+            offer != wifiDirectOffers.end() && offer->second.session == request.peer.session
+            ? lan::scoped_wifi_direct_address(offer->second.linkLocal) : std::wstring{};
+        if (address.empty()) restore_wifi_direct_host_after_remote();
+        open_remote_viewer(request.peer, request.view, address.empty() ? request.peer.address : address,
+                           address.empty() ? std::wstring{} : request.peer.address);
+        restore_wifi_direct_host_after_remote();
+    }
+
+    void restore_wifi_direct_host_after_remote() {
+        if (!restoreWifiDirectHost || exiting || wifiDirectCliProcess || wifiDirectState == WifiDirectState::stopping ||
+            pendingDirectRemote || (remoteViewer && remoteViewer->open())) return;
+        restoreWifiDirectHost = false;
+        if (wifiDirectOnStartup) set_wifi_direct_enabled(true, false);
+    }
+
+    void remote_viewer_closed() {
+        restore_wifi_direct_host_after_remote();
+        update_folder_sync_busy();
+    }
+
+    void open_remote_viewer(const lan::Peer& peer, std::optional<remote::View> view, const std::wstring& address,
+                            const std::wstring& lanFallback = {}) {
         const bool android = peer.android;
         if (android) view = remote::View::current;
         const auto codec = android ? std::optional{remote::Codec::h264} : std::nullopt;
         const auto owner = settingsDialog ? settingsDialog : window;
         try {
-            remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, relayed ? L"relay" : preferred_address(peer),
-                                                            peer.deviceId, data, view, theme, codec, android);
+            remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, address,
+                                                            peer.deviceId, data, view, theme, codec, android, std::string{}, lanFallback,
+                                                            false, [this] { post([this] { remote_viewer_closed(); }); });
+            update_folder_sync_busy();
             remoteViewerDevice = peer.deviceId;
         }
         catch (const lan::Error& error) { MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR); }
         catch (const std::exception& error) { MessageBoxW(owner, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR); }
     }
 
-    void show_game_picker(HWND owner, const lan::Peer* peer = nullptr) {
+    void show_game_picker(HWND owner, const lan::Peer& peer) {
         if (remoteViewer && remoteViewer->open()) { remoteViewer->activate(); return; }
         GamePicker picker{ui::DialogAppearance(theme), data};
-        if (peer) {
-            if (!peer->online || peer->android || !remote::valid_device_id(peer->deviceId)) return;
-            if (!remoteTrusted.contains(peer->deviceId) && !relayPeers.contains(peer->deviceId)) {
-                if (!confirm_remote_identity(*peer, false)) return;
-                remoteTrusted.insert(peer->deviceId);
-                save_remote_peers();
-            }
-            picker.address = preferred_address(*peer);
-            picker.key = peer->deviceId;
-            picker.fixedTarget = true;
+        if (!peer.online || !peer.hasApps || peer.android || !remote::valid_device_id(peer.deviceId)) return;
+        if (!remoteTrusted.contains(peer.deviceId) && !relayPeers.contains(peer.deviceId)) {
+            if (!confirm_remote_identity(peer, false)) return;
+            remoteTrusted.insert(peer.deviceId);
+            save_remote_peers();
         }
+        picker.address = preferred_address(peer);
+        picker.key = peer.deviceId;
+        picker.localApps = true;
         if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(113), owner, game_picker_proc,
                            reinterpret_cast<LPARAM>(&picker)) != IDOK || !picker.selected) return;
         try {
             remoteViewer = std::make_unique<remote::Viewer>(window, std::move(picker.selected->title),
                 std::move(picker.address), picker.key, data, remote::View::game, theme, remote::Codec::h264,
-                false, std::move(picker.selected->id));
+                false, std::move(picker.selected->id), std::wstring{}, true,
+                [this] { post([this] { update_folder_sync_busy(); }); });
+            update_folder_sync_busy();
             remoteViewerDevice = std::move(picker.key);
         } catch (const lan::Error& error) {
             MessageBoxW(owner, error.message.c_str(), title, MB_OK | MB_ICONERROR);
@@ -1409,6 +1540,12 @@ struct App {
         GameManager manager{ui::DialogAppearance(theme), data};
         DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(114), owner, game_manager_proc,
                         reinterpret_cast<LPARAM>(&manager));
+    }
+
+    void refresh_app_catalog() {
+        try { advertised.set_has_apps(!remote::game_entries(data).empty()); }
+        catch (const lan::Error&) { advertised.set_has_apps(false); }
+        catch (const std::exception&) { advertised.set_has_apps(false); }
     }
 
     void show_remote_identity(HWND owner) {
@@ -1466,20 +1603,40 @@ struct App {
     }
 #endif
 
-    void post(std::function<void()> message) {
+    bool post(std::function<void()> message, UiUpdate update = UiUpdate::action) {
+        std::lock_guard lock(mailboxMutex);
+        if (mailboxClosed) return false;
+        if (!dispatchPending) {
+            if (!window || !PostMessageW(window, dispatch, 0, 0)) return false;
+            dispatchPending = true;
+        }
+        if (update != UiUpdate::action && !mailbox.empty() && mailbox.back().update == update)
+            mailbox.back().callback.swap(message);
+        else
+            mailbox.push_back({update, std::move(message)});
+        return true;
+    }
+    void close_mailbox() {
+        std::vector<UiMessage> abandoned;
         {
             std::lock_guard lock(mailboxMutex);
-            mailbox.push_back(std::move(message));
+            mailboxClosed = true;
+            abandoned.swap(mailbox);
+            dispatchPending = false;
         }
-        PostMessageW(window, dispatch, 0, 0);
     }
     void drain() {
-        std::vector<std::function<void()>> messages;
+        std::vector<UiMessage> messages;
         {
             std::lock_guard lock(mailboxMutex);
             messages.swap(mailbox);
+            dispatchPending = false;
         }
-        for (const auto& message : messages) message();
+        for (const auto& message : messages) {
+            // A callback can destroy the window while this batch is being dispatched.
+            if (mailboxClosed) break;
+            message.callback();
+        }
     }
 
     HWND control(const wchar_t* type, const wchar_t* name, DWORD style, int id = 0) const {
@@ -1494,9 +1651,13 @@ struct App {
         refreshButton = control(L"BUTTON", L"새로 고침", WS_TABSTOP, refreshPeers);
         queueButton = control(L"BUTTON", L"대기열", WS_TABSTOP, sendQueue);
         wifiDirectSwitch = control(L"BUTTON", L"Wi-Fi Direct", WS_TABSTOP | BS_CHECKBOX, wifiDirectToggle);
+        folderSyncSwitch = control(L"BUTTON", L"폴더 동기화", WS_TABSTOP | BS_CHECKBOX, folderSyncToggle);
+        relayServerSwitch = control(L"BUTTON", L"외부 접속 허용", WS_TABSTOP | BS_CHECKBOX, relayServerToggle);
+        ui::add_tooltip(relayServerSwitch, L"외부 기기의 이 PC 접속 허용 또는 해제");
+        ui::add_tooltip(folderSyncSwitch, L"폴더 동기화 시작 또는 중지");
 #ifdef FW3_REMOTE_CONTROL
-        gameManagerTool = control(L"BUTTON", L"게임 관리", WS_TABSTOP, manageGames);
-        ui::add_tooltip(gameManagerTool, L"등록된 게임 관리");
+        gameManagerTool = control(L"BUTTON", L"앱 관리", WS_TABSTOP, manageGames);
+        ui::add_tooltip(gameManagerTool, L"등록된 앱 관리");
 #endif
         ui::add_tooltip(wifiDirectSwitch, L"Wi-Fi Direct 그룹 시작 또는 중지");
         peerLabel = control(L"STATIC", L"기기", SS_OWNERDRAW);
@@ -1513,6 +1674,10 @@ struct App {
         ListView_InsertColumn(peerList, 1, &column);
         column.pszText = const_cast<wchar_t*>(L"상태");
         ListView_InsertColumn(peerList, 2, &column);
+        column.pszText = const_cast<wchar_t*>(L"버전");
+        ListView_InsertColumn(peerList, 3, &column);
+        column.pszText = const_cast<wchar_t*>(L"Wi-Fi Direct");
+        ListView_InsertColumn(peerList, 4, &column);
         ListView_SetView(peerList, icons ? LV_VIEW_ICON : LV_VIEW_DETAILS);
         create_line(outbound, false);
         create_line(inbound, true);
@@ -1551,7 +1716,7 @@ struct App {
         if (!context.update_resources(dpi, theme)) return;
         context.apply_window_theme(window);
         for (HWND item : {sendButton, folder, gear, historyButton, refreshButton, queueButton,
-                          wifiDirectSwitch, gameManagerTool, peerLabel, peerList, yes, no})
+                          wifiDirectSwitch, folderSyncSwitch, relayServerSwitch, gameManagerTool, peerLabel, peerList, yes, no})
             context.set_font(item);
         context.set_font(peerLabel, ui::Type::strong);
         (void)ui::style_tool_button(sendButton, context, ui::ToolIcon::folder, ui::ToolLabel::menu);
@@ -1561,8 +1726,10 @@ struct App {
         (void)ui::style_tool_button(refreshButton, context, ui::ToolIcon::refresh, ui::ToolLabel::iconOnly);
         (void)ui::style_tool_button(queueButton, context, ui::ToolIcon::columns);
         (void)ui::style_tool_button(wifiDirectSwitch, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
+        (void)ui::style_tool_button(folderSyncSwitch, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
+        (void)ui::style_tool_button(relayServerSwitch, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
 #ifdef FW3_REMOTE_CONTROL
-        (void)ui::style_tool_button(gameManagerTool, context, ui::ToolIcon::play);
+        (void)ui::style_tool_button(gameManagerTool, context, ui::ToolIcon::grid);
 #endif
         (void)ui::style_list(context, peerList);
         (void)ui::style_button(yes, ui::Button::primary);
@@ -1577,8 +1744,8 @@ struct App {
             ui::style_compact_progress(context, line->bar);
         }
         if (icons) set_pc_icon();
-        for (const auto toggle : peerToggles)
-            (void)ui::style_tool_button(toggle, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
+        for (const auto& toggle : peerToggles)
+            (void)ui::style_device_tile_toggle(toggle.window, context);
         update_commands();
         context.release_previous_fonts();
         layout();
@@ -1600,11 +1767,11 @@ struct App {
         ui::place(refreshButton, context.rect(refreshLeft, top, refreshLeft + button, top + button));
         toolbar.place(context.rect(top + sendWidth + top, top, refreshLeft - top, top + button),
                       {{{folder, 82}, {queueButton, 66}},
-                       {{wifiDirectSwitch, 97}
+                       {{wifiDirectSwitch, 97}}, {{folderSyncSwitch, 103}}, {{relayServerSwitch, 121}}
 #ifdef FW3_REMOTE_CONTROL
-                        , {gameManagerTool, 80}
+                       , {{gameManagerTool, 80}}
 #endif
-                       }}, context.px(top), context.px(width - top));
+                       }, context.px(top), context.px(width - top));
         const int contentTop = static_cast<int>(toolbar.rows()) * row + edge;
         const bool stacked = width < 408;
         const int receiveY = height - inbound.row.height(stacked);
@@ -1620,11 +1787,16 @@ struct App {
         peerListWidth = listWidth;
         sync_peer_switches();
         if (!icons) {
-            const int addressWidth = context.px(112), stateWidth = context.px(72);
+            const int addressWidth = width < 420 ? 0 : context.px(108);
+            const int stateWidth = context.px(62);
+            const int versionWidth = context.px(66), directWidth = context.px(86);
             ListView_SetColumnWidth(peerList, 0, std::max(context.px(72), context.px(width - edge * 2) -
-                                    addressWidth - stateWidth - GetSystemMetricsForDpi(SM_CXVSCROLL, context.dpi())));
+                                    addressWidth - stateWidth - versionWidth - directWidth -
+                                    GetSystemMetricsForDpi(SM_CXVSCROLL, context.dpi())));
             ListView_SetColumnWidth(peerList, 1, addressWidth);
             ListView_SetColumnWidth(peerList, 2, stateWidth);
+            ListView_SetColumnWidth(peerList, 3, versionWidth);
+            ListView_SetColumnWidth(peerList, 4, directWidth);
         }
         place_line(outbound, sendY, width, stacked);
         place_line(inbound, receiveY, width, stacked);
@@ -1865,7 +2037,7 @@ struct App {
     void tray_menu(POINT point) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, trayOpen, L"열기");
-        AppendMenuW(menu, MF_STRING, relaySettings, L"중계 서버 설정…");
+        AppendMenuW(menu, MF_STRING, relaySettings, L"외부 접속 설정…");
         AppendMenuW(menu, MF_STRING, connectionTools, L"연결 도구…");
 #ifdef FW3_REMOTE_CONTROL
         if (remoteActive.load()) AppendMenuW(menu, MF_STRING, remoteStop, L"원격 제어 끊기");
@@ -1904,80 +2076,110 @@ struct App {
         return std::ifstream(data / L"managed-relay-enabled").get() == '1';
     }
 
-    std::pair<std::wstring, unsigned> local_relay_endpoint() const {
-        std::ifstream saved(data / L"managed-relay-address.txt", std::ios::binary);
-        std::string line;
-        std::wstring address;
-        unsigned port = 47641, savedPort{};
-        if (std::getline(saved, line)) address = lan::wide(line);
-        if (saved >> savedPort && savedPort > 0 && savedPort <= 65535) port = savedPort;
-        if (address.empty()) {
-            wchar_t hostname[MAX_COMPUTERNAME_LENGTH + 1]{};
-            DWORD size = static_cast<DWORD>(std::size(hostname));
-            if (GetComputerNameW(hostname, &size)) address.assign(hostname, size);
-        }
-        return {std::move(address), port};
+    void update_cloudflare_tool() const {
+        if (!connectionToolsDialog) return;
+        std::error_code error;
+        const bool installed = lan::fs::is_regular_file(data / L"cloudflared.exe", error);
+        SetDlgItemTextW(connectionToolsDialog, cloudflareToolsButton, cloudflareInstalling ? L"Cloudflare 도구 확인 중…"
+            : installed ? L"Cloudflare 도구 확인…" : L"Cloudflare 도구 설치");
+        EnableWindow(GetDlgItem(connectionToolsDialog, cloudflareToolsButton), !cloudflareInstalling);
     }
 
-    std::wstring configure_local_relay_endpoint(HWND owner) {
-        if (lan::fs::is_regular_file(data / L"cloudflare-host.txt"))
-            return L"Cloudflare 연결 파일에 지정된 공개 주소를 사용합니다.";
-        auto [address, port] = local_relay_endpoint();
-        RelayEndpointDialog dialog{ui::DialogAppearance(theme, 4802), std::move(address), port};
-        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(111), owner, relay_endpoint_proc,
-                            reinterpret_cast<LPARAM>(&dialog)) != IDOK) return {};
-        lan::write_durable_setting(data / L"managed-relay-address.txt",
-                                   lan::utf8(dialog.address) + '\n' + std::to_string(dialog.port));
-        return L"공개 주소를 저장했습니다. 메인 설정에서 중계를 켜세요.";
+    void setup_cloudflare_tool(HWND owner) {
+        if (cloudflareInstalling || exiting) return;
+        try {
+            cloudflareInstalling = true;
+            cloudflareInstaller = std::jthread([this](std::stop_token stop) {
+                std::wstring error;
+                try { lan::web_relay::install_cloudflare_connector(data, stop); }
+                catch (const lan::Error& failure) { error = failure.message; }
+                catch (const std::exception& failure) { error = lan::wide(failure.what()); }
+                if (!stop.stop_requested()) post([this, error = std::move(error)] {
+                    cloudflareInstalling = false;
+                    update_cloudflare_tool();
+                    if (!exiting && !error.empty())
+                        MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window, error.c_str(),
+                                    L"Cloudflare 도구", MB_OK | MB_ICONERROR);
+                });
+            });
+            update_cloudflare_tool();
+        } catch (const std::exception& error) {
+            cloudflareInstalling = false;
+            update_cloudflare_tool();
+            MessageBoxW(owner, lan::wide(error.what()).c_str(), L"Cloudflare 도구", MB_OK | MB_ICONERROR);
+        }
+    }
+
+    void update_local_relay_switch() {
+        const bool running = localRelayRunning.load();
+        const bool stopping = running && localRelay.get_stop_token().stop_requested();
+        const bool enabled = running && !stopping;
+        SendMessageW(relayServerSwitch, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        ui::set_tool_button_enabled(relayServerSwitch, !exiting && !stopping);
+        ui::update_tooltip(relayServerSwitch, stopping ? L"외부 접속을 중지하는 중…"
+            : enabled ? (localRelayReady.load() ? L"외부 접속 허용 해제" : L"외부 접속을 준비하는 중…")
+                      : L"이 PC에 대한 외부 접속 허용");
+    }
+
+    void toggle_local_relay() {
+        if (exiting || (localRelayRunning.load() && localRelay.get_stop_token().stop_requested())) return;
+        try {
+            set_local_relay_enabled(!localRelayRunning.load());
+        } catch (const lan::Error& error) {
+            update_local_relay_switch();
+            MessageBoxW(window, error.message.c_str(), L"외부 접속", MB_OK | MB_ICONERROR);
+        } catch (const std::exception& error) {
+            update_local_relay_switch();
+            MessageBoxW(window, lan::wide(error.what()).c_str(), L"외부 접속", MB_OK | MB_ICONERROR);
+        }
     }
 
     void set_local_relay_enabled(bool enabled) {
         if (!enabled) {
             lan::write_durable_setting(data / L"managed-relay-enabled", "0");
             localRelay.request_stop();
+            update_local_relay_switch();
             return;
         }
         if (localRelayRunning && !localRelay.get_stop_token().stop_requested()) return;
         if (localRelay.joinable()) localRelay.join();
-        const bool cloudflare = lan::fs::is_regular_file(data / L"cloudflare-host.txt");
-        auto [address, endpointPort] = cloudflare ? std::pair{std::wstring{}, 443u} : local_relay_endpoint();
-        if (!cloudflare && !lan::tunnel::valid_endpoint(address, endpointPort))
-            throw lan::Error{L"다른 기기에서 접속할 이 PC의 주소와 포트를 확인하세요."};
+        if (!lan::web_relay::valid_host(saved_cloudflare_host(data)) ||
+            !lan::web_relay::has_cloudflare_token(data))
+            throw lan::Error{L"외부 접속 설정의 서버 탭에서 Cloudflare 주소와 터널 토큰을 저장하세요."};
+        if (!lan::fs::is_regular_file(data / L"cloudflared.exe"))
+            throw lan::Error{L"연결 도구에서 Cloudflare 도구를 설치하세요."};
+        lan::tunnel::clear_hosted_settings(data);
         const auto own = lan::remote::device_id(data);
         lan::tunnel::Settings local{L"127.0.0.1", 47641};
         if (!fw3::relay::decode_key(local_relay_key(own), local.key))
             throw lan::Error{L"중계 키를 만들 수 없습니다."};
         lan::write_durable_setting(data / L"managed-relay-enabled", "1");
-        localRelayPublicAddress = std::move(address);
-        localRelayPublicPort = endpointPort;
-        const auto runRelay = [this, local, cloudflare](std::stop_token stop) {
-            std::jthread origin, connector;
+        localRelayPublicAddress.clear();
+        localRelayPublicPort = 443;
+        const auto runRelay = [this, local](std::stop_token stop) {
+            std::stop_source relayStop;
+            std::stop_callback cancel(stop, [&] { relayStop.request_stop(); });
+            const auto relayToken = relayStop.get_token();
+            std::jthread origin;
             const auto report = [this](const std::wstring& message) {
                 post([this, message] { set_status(inbound, message.c_str(), ui::Status::error); });
             };
             try {
-                fw3::relay::serve(cloudflare ? "127.0.0.1" : "::", "47641", data / L"managed-relay-members.txt", stop, [&] {
-                    lan::tunnel::ensure_settings(data, local);
+                fw3::relay::serve("127.0.0.1", "47641", data / L"managed-relay-members.txt", relayToken, [&] {
+                    lan::tunnel::save_hosted_settings(data, local);
                     post([this] { refresh_relay_presence(); });
-                    if (!cloudflare) {
-                        localRelayReady = true;
-                        post([this] {
-                            invite_discovered_peer();
-                            if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
-                            if (relayServerDialog) PostMessageW(relayServerDialog, remoteSettingsChanged, 0, 0);
-                        });
-                        return;
-                    }
-                    origin = std::jthread([&, this](std::stop_token originStop) {
+                    origin = std::jthread([&, this] {
+                        std::jthread connector;
                         try {
-                            lan::web_relay::serve(local.port, originStop, [&] {
-                                connector = std::jthread([&, this](std::stop_token connectorStop) {
+                            lan::web_relay::serve(local.port, relayToken, [&] {
+                                connector = std::jthread([&, this] {
                                     try {
-                                        lan::web_relay::run_cloudflare(data, connectorStop, [this, stop](std::wstring endpoint) {
-                                            post([this, stop, endpoint = std::move(endpoint)] {
-                                                if (exiting || stop.stop_requested() || !localRelayRunning) return;
+                                        lan::web_relay::run_cloudflare(data, relayToken, [this, relayToken](std::wstring endpoint) {
+                                            post([this, relayToken, endpoint = std::move(endpoint)] {
+                                                if (exiting || relayToken.stop_requested() || !localRelayRunning) return;
                                                 localRelayPublicAddress = endpoint;
                                                 localRelayReady = !endpoint.empty();
+                                                update_local_relay_switch();
                                                 if (localRelayReady) invite_discovered_peer();
                                                 if (remoteSettingsDialog)
                                                     PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
@@ -1985,29 +2187,40 @@ struct App {
                                                     PostMessageW(relayServerDialog, remoteSettingsChanged, 0, 0);
                                             });
                                         });
-                                    } catch (const lan::Error& error) { report(error.message); }
-                                    catch (const std::exception& error) { report(lan::wide(error.what())); }
+                                    } catch (const lan::Error& error) {
+                                        if (!relayToken.stop_requested()) report(error.message);
+                                        relayStop.request_stop();
+                                    } catch (const std::exception& error) {
+                                        if (!relayToken.stop_requested()) report(lan::wide(error.what()));
+                                        relayStop.request_stop();
+                                    }
                                 });
                             });
-                        } catch (const lan::Error& error) { report(error.message); }
-                        catch (const std::exception& error) { report(lan::wide(error.what())); }
+                        } catch (const lan::Error& error) {
+                            if (!relayToken.stop_requested()) report(error.message);
+                        } catch (const std::exception& error) {
+                            if (!relayToken.stop_requested()) report(lan::wide(error.what()));
+                        }
+                        relayStop.request_stop();
                     });
                 });
             } catch (const lan::Error& error) {
                 post([this, message = error.message] { MessageBoxW(window, message.c_str(), title, MB_ICONERROR); });
             } catch (const std::exception& error) {
                 post([this, message = lan::wide(error.what())] {
-                    const auto text = L"이 PC에서 중계 서버를 시작하지 못했습니다.\n" + message;
+                    const auto text = L"이 PC에서 외부 접속을 시작하지 못했습니다.\n" + message;
                     MessageBoxW(window, text.c_str(), title, MB_ICONERROR);
                 });
             }
-            origin.request_stop();
+            relayStop.request_stop();
             if (origin.joinable()) origin.join();
-            connector.request_stop();
-            if (connector.joinable()) connector.join();
+            try { lan::tunnel::clear_hosted_settings(data); }
+            catch (const lan::Error& error) { if (!stop.stop_requested()) report(error.message); }
             localRelayReady = false;
             localRelayRunning = false;
             post([this] {
+                update_local_relay_switch();
+                if (!exiting) refresh_relay_presence();
                 if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
                 if (relayServerDialog) PostMessageW(relayServerDialog, remoteSettingsChanged, 0, 0);
             });
@@ -2015,6 +2228,7 @@ struct App {
         localRelayRunning = true;
         try {
             localRelay = std::jthread(runRelay);
+            update_local_relay_switch();
         } catch (...) {
             localRelayRunning = false;
             throw;
@@ -2036,7 +2250,7 @@ struct App {
     }
 
     std::string prepare_local_relay_setup(std::string_view target) {
-        if (!localRelayReady) throw lan::Error{L"먼저 메인 설정에서 ‘중계 서버’를 켜세요."};
+        if (!localRelayReady) throw lan::Error{L"먼저 툴바에서 ‘외부 접속 허용’을 켜세요."};
         const auto own = lan::remote::device_id(data);
         if (target == own || !relay_peer_key(target)) throw lan::Error{L"상대 기기 파일을 여세요."};
         return std::string("FW3-RELAY/1\n") + std::string(target) + '\n' +
@@ -2045,37 +2259,36 @@ struct App {
     }
 
     bool export_local_relay_setup(HWND owner, std::string_view target) {
-        return save_relay_file(owner, L"중계 연결 파일 내보내기", L"*.fw3relay", L"fw3relay", L"FW3-connection",
+        return save_relay_file(owner, L"서버 설정 파일 내보내기", L"*.fw3relay", L"fw3relay", L"FW3-connection",
                                [&] { return prepare_local_relay_setup(target); });
     }
 
     void show_relay_server(HWND owner) {
         if (relayServerDialog || !IsWindowEnabled(owner)) return;
-        RelayServerDialog dialog{ui::DialogAppearance(theme), data, {}, false,
-            [this](HWND window) { return configure_local_relay_endpoint(window); },
-            localRelayRunning, [this](HWND, std::wstring_view contents) {
-                if (!lan::fs::is_regular_file(data / L"cloudflared.exe"))
-                    throw lan::Error{L"Transfer 데이터 폴더에 cloudflared.exe를 추가하세요."};
-                lan::web_relay::save_cloudflare_configuration(data, contents, false);
-            }, [this]() -> std::wstring {
-                if (!localRelayReady) return L"중계가 준비되는 중입니다.";
-                return localRelayPublicPort == 443 && localRelayPublicAddress.starts_with(L"wss://")
-                    ? L"Cloudflare 연결됨 · " + localRelayPublicAddress.substr(6) : L"이 PC의 중계가 실행 중입니다.";
+        RelayServerDialog dialog{ui::DialogAppearance(theme), data, localRelayRunning,
+            [this]() -> std::wstring {
+                if (!localRelayReady) return L"외부 접속을 준비하는 중입니다.";
+                return L"Cloudflare 연결됨 · " + localRelayPublicAddress.substr(lan::web_relay::endpointPrefix.size());
             },
             [this](HWND window) -> std::wstring {
-                if (!localRelayReady)
-                    return localRelayRunning ? L"중계 연결이 준비된 뒤 다시 시도하세요."
-                                             : L"메인 설정에서 ‘중계 서버’를 켠 뒤 내보낼 수 있습니다.";
-                return register_relay_peer(window, nullptr, true)
-                    ? L"상대 기기용 중계 연결 파일을 저장했습니다." : L"";
+                if (!localRelayReady) return L"연결이 준비된 뒤 다시 시도하세요.";
+                return register_relay_peer(window, nullptr, true) ? L"서버 설정 파일을 저장했습니다." : L"";
+            },
+            [this](HWND owner, const RelayImport& incoming) {
+                std::optional<lan::tunnel::Settings> previous;
+                try { previous = lan::tunnel::read_client_settings(data); }
+                catch (const lan::Error&) {}
+                lan::tunnel::save_settings(data, incoming.settings);
+                if (!remember_relay_peer(owner, incoming.peer, {incoming.name, false})) {
+                    if (previous) lan::tunnel::save_settings(data, *previous);
+                    else lan::tunnel::clear_settings(data);
+                    return false;
+                }
+                invite_discovered_peer();
+                return true;
             }, relayServerDialog};
-        try { dialog.saved = lan::tunnel::read_settings(data); }
-        catch (const lan::Error&) { dialog.unreadable = true; }
         if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(107), owner, relay_server_proc,
-                           reinterpret_cast<LPARAM>(&dialog)) != IDOK) return;
-        if (!dialog.importedPeer.empty()) remember_relay_peer(owner, dialog.importedPeer, {dialog.importedName, false});
-        else refresh_relay_presence();
-        invite_discovered_peer();
+                           reinterpret_cast<LPARAM>(&dialog)) == IDOK) refresh_relay_presence();
     }
 
     void invite_discovered_peer() {
@@ -2123,14 +2336,14 @@ struct App {
         };
         auto result = std::make_shared<Result>();
         auto value = result->promise.get_future();
-        post([this, action = std::move(action), result] {
+        if (!post([this, action = std::move(action), result] {
             bool accepted{};
             if (!exiting && !result->cancelled) {
                 try { accepted = action(result->cancelled); }
                 catch (const lan::Error&) {} catch (const std::exception&) {}
             }
             result->promise.set_value(accepted);
-        });
+        })) return false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(75);
         while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline && (!connected || connected())) {
             if (value.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready) return value.get();
@@ -2341,6 +2554,14 @@ struct App {
         if (!forget_relay_peer(peer, window)) return;
         const auto choice = peer_choice(peer);
         removedDevices.insert(choice);
+        if (std::erase_if(queued, [&](const auto& job) { return peer_choice(job.peer) == choice; }))
+            queue_changed();
+        if (peer.deviceId == folderSyncSettings.peer) {
+            folderSyncSettings.enabled = false;
+            start_folder_sync();
+            try { lan::folder_sync::save(data, folderSyncSettings); }
+            catch (const lan::Error& error) { MessageBoxW(window, error.message.c_str(), L"폴더 동기화", MB_OK | MB_ICONERROR); }
+        }
         favorites.erase(choice);
         {
             std::lock_guard lock(automaticMutex);
@@ -2357,10 +2578,15 @@ struct App {
             remoteViewer.reset();
             remoteViewerDevice.clear();
         }
-        if (wasAllowed) start_remote_host();
+        if (wasAllowed) {
+            start_app_host();
+            start_remote_host();
+        }
 #endif
+        peersSeenDuringScan.erase(peer.deviceId);
+        drop_wifi_direct_offer(peer.deviceId);
         std::erase_if(peers, [&](const auto& entry) { return peer_choice(entry) == choice; });
-        std::erase_if(peersSeenDuringScan, [&](const auto& entry) { return peer_choice(entry) == choice; });
+        stop_stale_wifi_direct_client();
         populate_peers({});
         update_commands();
     }
@@ -2393,16 +2619,14 @@ struct App {
     }
 
     void update_wifi_direct_controls() const {
+        const std::wstring caption = wifiDirectTaskbarName.empty() ? std::wstring(title) :
+            std::wstring(title) + L" · " + wifiDirectTaskbarName;
+        SetWindowTextW(window, caption.c_str());
         SendMessageW(wifiDirectSwitch, BM_SETCHECK,
                      (wifiDirectCliProcess || wifiDirectState == WifiDirectState::active) ? BST_CHECKED : BST_UNCHECKED, 0);
         ui::set_tool_button_enabled(wifiDirectSwitch, !exiting && !wifiDirectCliProcess &&
             (wifiDirectState == WifiDirectState::idle || wifiDirectState == WifiDirectState::active));
-        if (!connectionToolsDialog) return;
-        const auto button = GetDlgItem(connectionToolsDialog, wifiDirectButton);
-        const bool idle = wifiDirectState == WifiDirectState::idle;
-        SetWindowTextW(button, idle ? L"Wi-Fi Direct 시작" : L"Wi-Fi Direct 중지");
-        EnableWindow(button, !wifiDirectCliProcess && wifiDirectState != WifiDirectState::stopping);
-        const wchar_t* status = L"꺼짐";
+        const wchar_t* status = L"Wi-Fi Direct 그룹 시작";
         switch (wifiDirectState) {
         case WifiDirectState::idle:
             if (!wifiDirectDetail.empty()) status = wifiDirectDetail.c_str();
@@ -2412,12 +2636,29 @@ struct App {
         case WifiDirectState::stopping: status = L"그룹 닫는 중…"; break;
         }
         if (wifiDirectCliProcess) status = L"CLI에서 그룹을 열었습니다.";
-        SetDlgItemTextW(connectionToolsDialog, wifiDirectStatus, status);
+        ui::update_tooltip(wifiDirectSwitch, status);
+        refresh_direct_status();
     }
 
     void toggle_wifi_direct() {
         if (exiting || wifiDirectCliProcess || wifiDirectState == WifiDirectState::stopping) return;
-        if (wifiDirectState != WifiDirectState::idle) {
+        const bool enable = wifiDirectState == WifiDirectState::idle;
+        try { save_wifi_direct_preference(enable); }
+        catch (const lan::Error& failure) {
+            MessageBoxW(window, failure.message.c_str(), L"Wi-Fi Direct 설정", MB_OK | MB_ICONWARNING);
+        }
+        set_wifi_direct_enabled(enable);
+    }
+
+    void save_wifi_direct_preference(bool enable) {
+        lan::write_durable_setting(data / L"wifi-direct.txt", enable ? "1\n" : "0\n");
+        wifiDirectOnStartup = enable;
+    }
+
+    void set_wifi_direct_enabled(bool enable, bool reportFailure = true) {
+        if (exiting || wifiDirectCliProcess || wifiDirectState == WifiDirectState::stopping ||
+            enable == (wifiDirectState != WifiDirectState::idle)) return;
+        if (!enable) {
             wifiDirectState = WifiDirectState::stopping;
             wifiDirectHost.request_stop();
             update_wifi_direct_controls();
@@ -2428,7 +2669,7 @@ struct App {
         wifiDirectDetail.clear();
         update_wifi_direct_controls();
         try {
-            wifiDirectHost = std::jthread([this, previousClient = std::move(wifiDirectClient)](std::stop_token stop) mutable {
+            wifiDirectHost = std::jthread([this, reportFailure, previousClient = std::move(wifiDirectClient)](std::stop_token stop) mutable {
                 if (previousClient.joinable()) previousClient.join();
                 std::wstring error;
                 try {
@@ -2438,24 +2679,28 @@ struct App {
                             if (wifiDirectState != WifiDirectState::starting) return;
                             wifiDirectState = WifiDirectState::active;
                             advertised.set_wifi_direct(name, ssid);
+                            wifiDirectTaskbarName = ssid.empty() ? name : ssid;
                             wifiDirectDetail = ssid.empty() ? L"그룹 열림 · Windows 기본 이름" : L"그룹 열림 · " + ssid;
                             update_wifi_direct_controls();
                         });
                     };
+                    callbacks.peerChanged = [this] { advertised.announce(); };
                     lan::run_wifi_direct_host(stop, callbacks);
                 } catch (const lan::Error& failure) {
                     error = failure.message;
                 } catch (const std::exception& failure) {
                     error = lan::wide(failure.what());
                 }
-                post([this, error = std::move(error)] {
+                post([this, reportFailure, error = std::move(error)] {
                     if (exiting) return;
                     const bool failed = !error.empty() && wifiDirectState != WifiDirectState::stopping;
                     wifiDirectState = WifiDirectState::idle;
+                    std::erase_if(wifiDirectOffers, [](const auto& offer) { return offer.second.groupMember; });
                     advertised.set_wifi_direct({}, {});
+                    wifiDirectTaskbarName.clear();
                     wifiDirectDetail = failed ? L"그룹을 열 수 없습니다." : L"";
                     update_wifi_direct_controls();
-                    if (failed)
+                    if (failed && reportFailure)
                         MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window,
                                     error.c_str(), L"Wi-Fi Direct", MB_OK | MB_ICONWARNING);
                     maybe_join_wifi_direct();
@@ -2465,8 +2710,9 @@ struct App {
             wifiDirectState = WifiDirectState::idle;
             wifiDirectDetail = L"그룹을 열 수 없습니다.";
             update_wifi_direct_controls();
-            MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window, wifiDirectDetail.c_str(),
-                        L"Wi-Fi Direct", MB_OK | MB_ICONWARNING);
+            if (reportFailure)
+                MessageBoxW(connectionToolsDialog ? connectionToolsDialog : window, wifiDirectDetail.c_str(),
+                            L"Wi-Fi Direct", MB_OK | MB_ICONWARNING);
         }
     }
 
@@ -2481,7 +2727,9 @@ struct App {
         CloseHandle(wifiDirectCliProcess);
         wifiDirectCliProcess = nullptr;
         wifiDirectCliPid = 0;
+        wifiDirectTaskbarName.clear();
         KillTimer(window, wifiDirectCliTimer);
+        std::erase_if(wifiDirectOffers, [](const auto& offer) { return offer.second.groupMember; });
         if (wifiDirectState == WifiDirectState::idle) advertised.set_wifi_direct({}, {});
         update_wifi_direct_controls();
     }
@@ -2508,6 +2756,7 @@ struct App {
         clear_cli_wifi_direct();
         wifiDirectCliProcess = process;
         wifiDirectCliPid = notice.process;
+        wifiDirectTaskbarName = notice.ssid[0] ? notice.ssid : notice.deviceName;
         wifiDirectClient.request_stop();
         advertised.set_wifi_direct(notice.deviceName, notice.ssid);
         update_wifi_direct_controls();
@@ -2515,78 +2764,128 @@ struct App {
         return true;
     }
 
+    bool hosting_wifi_direct() const {
+        return wifiDirectState == WifiDirectState::active || wifiDirectCliProcess;
+    }
+
+    const lan::WifiDirectOffer* wifi_direct_member_offer(const lan::Peer& peer) const {
+        if (!peer.android || !peer.online || !hosting_wifi_direct()) return nullptr;
+        const auto offer = wifiDirectOffers.find(peer.deviceId);
+        if (offer == wifiDirectOffers.end() || !offer->second.groupMember || offer->second.session != peer.session ||
+            offer->second.linkLocal.empty()) return nullptr;
+        return &offer->second;
+    }
+
     void accept_wifi_direct_offer(const lan::WifiDirectOffer& offer) {
         const auto peer = std::ranges::find(peers, offer.deviceId, &lan::Peer::deviceId);
-        if (peer == peers.end() || !peer->online || peer->session != offer.session) return;
+        if (peer == peers.end() || !peer->online || peer->session != offer.session || peer->android != offer.groupMember) return;
         const auto old = wifiDirectOffers.find(offer.deviceId);
         if (old != wifiDirectOffers.end() && old->second.session == offer.session && old->second.revision >= offer.revision)
             return;
+        if (old == wifiDirectOffers.end() || old->second.session != offer.session || old->second.deviceName != offer.deviceName)
+            wifiDirectAttempts.erase(offer.deviceId);
         wifiDirectOffers.insert_or_assign(offer.deviceId, offer);
-        wifiDirectAttempts.erase(offer.deviceId);
-        wifiDirectRefused.erase(offer.deviceId);
         if (offer.deviceName.empty() && wifiDirectClientKey == offer.deviceId) {
             wifiDirectClientAddress.clear();
             wifiDirectClient.request_stop();
         }
+        refresh_direct_status();
         maybe_join_wifi_direct();
     }
 
+    const wchar_t* direct_status(const lan::Peer& peer) const {
+        if (peer.android) return wifi_direct_member_offer(peer) ? L"연결됨" : L"미연결";
+        if (peer.online && (peer.wifiDirect ||
+            (peer.deviceId == wifiDirectClientKey && !wifiDirectClientAddress.empty()))) return L"연결됨";
+        const auto offer = wifiDirectOffers.find(peer.deviceId);
+        if (peer.online && offer != wifiDirectOffers.end() && offer->second.session == peer.session &&
+            !offer->second.deviceName.empty()) return L"연결 가능";
+        return L"미연결";
+    }
+
+    void refresh_direct_status() const {
+        for (int row = 0; row < static_cast<int>(peers.size()); ++row)
+            ListView_SetItemText(peerList, row, 4, const_cast<wchar_t*>(direct_status(peers[row])));
+        InvalidateRect(peerList, nullptr, FALSE);
+    }
+
+    void stop_stale_wifi_direct_client() {
+        if (wifiDirectClientKey.empty()) return;
+        const auto peer = std::ranges::find(peers, wifiDirectClientKey, &lan::Peer::deviceId);
+        const auto offer = wifiDirectOffers.find(wifiDirectClientKey);
+        if (peer != peers.end() && peer->online && offer != wifiDirectOffers.end() &&
+            offer->second.session == peer->session && !offer->second.deviceName.empty()) return;
+        wifiDirectClientAddress.clear();
+        wifiDirectClient.request_stop();
+    }
+
+    void drop_wifi_direct_offer(const std::string& deviceId) {
+        wifiDirectOffers.erase(deviceId);
+        wifiDirectAttempts.erase(deviceId);
+    }
+
     void maybe_join_wifi_direct() {
-        KillTimer(window, wifiDirectRetryTimer);
+#ifdef FW3_REMOTE_CONTROL
+        restore_wifi_direct_host_after_remote();
+#endif
         if (exiting || wifiDirectCliProcess || wifiDirectState != WifiDirectState::idle || !wifiDirectClientKey.empty()) return;
-        const auto now = GetTickCount64();
-        ULONGLONG nextRetry{};
         for (const auto& peer : peers) {
+#ifdef FW3_REMOTE_CONTROL
+            if (pendingDirectRemote && pendingDirectRemote->peer.deviceId != peer.deviceId) continue;
+#endif
             const auto found = wifiDirectOffers.find(peer.deviceId);
             if (!peer.online || found == wifiDirectOffers.end() || found->second.session != peer.session ||
-                found->second.deviceName.empty() || wifiDirectRefused.contains(peer.deviceId)) continue;
-            if (const auto retry = wifiDirectAttempts.find(peer.deviceId);
-                retry != wifiDirectAttempts.end() && retry->second > now) {
-                if (!nextRetry || retry->second < nextRetry) nextRetry = retry->second;
-                continue;
-            }
+                found->second.deviceName.empty() || !wifiDirectAttempts.insert(peer.deviceId).second) continue;
             const auto offer = found->second;
             wifiDirectClientKey = offer.deviceId;
             try {
-                wifiDirectClient = std::jthread([this, offer](std::stop_token stop) {
-                    auto result = lan::WifiDirectClientResult::retry;
+                wifiDirectClient = std::jthread([this, offer, lanAddress = peer.address](std::stop_token stop) {
                     try {
-                        result = lan::run_wifi_direct_client(stop, offer.deviceName, [this, &offer, stop](std::wstring_view address) {
-                            post([this, stop, key = offer.deviceId, address = std::wstring(address)] {
+                        lan::run_wifi_direct_client(stop, offer.deviceName, [this, &offer, &lanAddress, stop](std::wstring_view address) {
+                            auto current = offer.linkLocal.empty()
+                                ? lan::query_wifi_direct_offer(lanAddress, offer.deviceId, stop) : std::nullopt;
+                            post([this, stop, key = offer.deviceId, current = std::move(current), address = std::wstring(address)] {
                                 if (!stop.stop_requested() && !wifiDirectCliProcess && wifiDirectClientKey == key &&
                                     wifiDirectState == WifiDirectState::idle)
+                                {
                                     wifiDirectClientAddress = address;
+                                    if (current) accept_wifi_direct_offer(*current);
+                                    refresh_direct_status();
+                                    advertised.announce();
+#ifdef FW3_REMOTE_CONTROL
+                                    finish_direct_remote(key);
+#endif
+                                }
                             });
                         });
+                    } catch (const lan::Error&) {
                     } catch (const std::exception&) {}
-                    post([this, offer, stop, result] {
-                        const auto current = wifiDirectOffers.find(offer.deviceId);
-                        if (!stop.stop_requested() && current != wifiDirectOffers.end() &&
-                            current->second.session == offer.session && current->second.revision == offer.revision) {
-                            if (result == lan::WifiDirectClientResult::refused) wifiDirectRefused.insert(offer.deviceId);
-                            else wifiDirectAttempts.insert_or_assign(offer.deviceId, GetTickCount64() + 30000);
-                        }
+                    post([this, key = offer.deviceId] {
                         wifiDirectClientKey.clear();
+                        if (!wifiDirectClientAddress.empty()) advertised.announce();
                         wifiDirectClientAddress.clear();
+                        refresh_direct_status();
+#ifdef FW3_REMOTE_CONTROL
+                        finish_direct_remote(key);
+#endif
                         maybe_join_wifi_direct();
                     });
                 });
             } catch (const std::system_error&) {
                 wifiDirectClientKey.clear();
-                wifiDirectAttempts.insert_or_assign(offer.deviceId, now + 30000);
-                if (!nextRetry) nextRetry = now + 30000;
                 continue;
             }
             return;
         }
-        if (nextRetry) SetTimer(window, wifiDirectRetryTimer, static_cast<UINT>(std::max<ULONGLONG>(1, nextRetry - now)), nullptr);
+#ifdef FW3_REMOTE_CONTROL
+        if (pendingDirectRemote) finish_direct_remote(pendingDirectRemote->peer.deviceId);
+#endif
     }
 
     void show_settings() {
         if (!IsWindowEnabled(window)) return;
-        const bool relayEnabled = local_relay_enabled();
         PreferencesDialog dialog{ui::DialogAppearance(theme, 3004), data, pcName, icons, rateEnabled, rateLimit,
-            relayEnabled, [this](HWND owner) { show_relay_server(owner); },
+            [this](HWND owner) { show_relay_server(owner); },
             [this](HWND owner) { show_connection_tools(owner); }, &settingsDialog, data / L"Options"};
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), window, settings_proc,
                                            reinterpret_cast<LPARAM>(&dialog));
@@ -2594,6 +2893,7 @@ struct App {
         if (result != IDOK) return;
         pcName = std::move(dialog.name);
         advertised.set(pcName);
+        advertised.announce();
         if (rateEnabled != dialog.rateEnabled || rateLimit != dialog.rateLimit) {
             rateEnabled = dialog.rateEnabled;
             rateLimit = dialog.rateLimit;
@@ -2606,15 +2906,6 @@ struct App {
         }
         if (icons != dialog.icons) set_peer_view(dialog.icons);
         else if (themeChanged) apply_theme(GetDpiForWindow(window));
-        if (dialog.relayEnabled != relayEnabled) {
-            try {
-                set_local_relay_enabled(dialog.relayEnabled);
-            } catch (const lan::Error& error) {
-                MessageBoxW(window, error.message.c_str(), title, MB_OK | MB_ICONERROR);
-            } catch (const std::exception& error) {
-                MessageBoxW(window, lan::wide(error.what()).c_str(), title, MB_OK | MB_ICONERROR);
-            }
-        }
     }
     void set_pc_icon() {
         // Measure ten full-width letters in the tile's font at the current DPI.
@@ -2627,7 +2918,7 @@ struct App {
             SelectObject(dc, oldFont);
             ReleaseDC(peerList, dc);
         }
-        const int frameDip = std::max(ui::metrics::fileIcon * 2 + ui::space::lg, context.dip(measure.right));
+        const int frameDip = std::max(144, context.dip(measure.right) + 2 * ui::space::sm);
         if (!peerImages.reset_icons(peerList, context.dpi(), frameDip)) return;
         peerFrameSize = context.px(frameDip);
         const auto load = [](HICON& target, SHSTOCKICONID identifier) {
@@ -2641,8 +2932,8 @@ struct App {
         load(phoneImage, SIID_DEVICECELLPHONE);
         pcIcon = peerImages.add(pcImage);
         phoneIcon = phoneImage ? peerImages.add(phoneImage) : pcIcon;
-        ListView_SetIconSpacing(peerList, context.px(frameDip + ui::space::lg),
-                               context.px(frameDip + ui::metrics::bodyText + ui::space::xl + ui::metrics::toolbarButton));
+        const auto rows = ui::device_tile_rows({0, 0, peerFrameSize, peerFrameSize}, context);
+        ListView_SetIconSpacing(peerList, context.px(frameDip + ui::space::lg), rows.approval.bottom + context.px(ui::space::lg));
         ListView_Arrange(peerList, LVA_DEFAULT);
     }
     bool peer_frame(int row, RECT& frame) const {
@@ -2651,6 +2942,15 @@ struct App {
         frame.right = frame.left + peerFrameSize;
         frame.top = frame.bottom - peerFrameSize;
         return true;
+    }
+    int peer_card_at(POINT position) const {
+        for (int row = 0; row < static_cast<int>(peers.size()); ++row) {
+            RECT card{};
+            if (!peer_frame(row, card)) continue;
+            card.bottom = ui::device_tile_rows(card, context).approval.bottom;
+            if (PtInRect(&card, position)) return row;
+        }
+        return -1;
     }
     LRESULT draw_peer(NMLVCUSTOMDRAW& draw) const {
         const auto& item = draw.nmcd;
@@ -2661,17 +2961,17 @@ struct App {
         if (!peer_frame(row, frame)) return CDRF_DODEFAULT;
         const auto state = ListView_GetItemState(peerList, row, LVIS_SELECTED | LVIS_FOCUSED | LVIS_DROPHILITED);
         const auto& peer = peers[row];
-        const auto& colors = context.colors();
         const bool online = peer.online || relay_online(peer);
         ui::paint_device_tile(item.hdc, frame, context, peer.android ? ui::DeviceKind::phone : ui::DeviceKind::computer,
                              online, (state & LVIS_SELECTED) != 0,
                              (state & LVIS_FOCUSED) != 0 && GetFocus() == peerList,
-                             (state & LVIS_DROPHILITED) != 0, favorites.contains(peer_choice(peer)));
-        RECT caption{frame.left - context.px(ui::space::sm), frame.bottom + context.px(2),
-                     frame.right + context.px(ui::space::sm), frame.bottom + context.px(ui::metrics::bodyText + ui::space::sm)};
+                             (state & LVIS_DROPHILITED) != 0, favorites.contains(peer_choice(peer)), peer.online && peer.hasApps);
+        const auto rows = ui::device_tile_rows(frame, context);
         const auto label = peer_tile_name(peer.name);
-        context.text(item.hdc, caption, label.c_str(), ui::Type::body, online ? colors.text : colors.muted,
-                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const auto version = peer.appVersion.empty() ? std::wstring(L"—") : L"v" + peer.appVersion;
+        ui::paint_device_tile_row(item.hdc, rows.name, context, label.c_str(), nullptr, online);
+        ui::paint_device_tile_row(item.hdc, rows.version, context, L"버전", version.c_str(), online);
+        ui::paint_device_tile_row(item.hdc, rows.wireless, context, L"Wi-Fi Direct", direct_status(peer), online);
         return CDRF_SKIPDEFAULT;
     }
     static std::string peer_choice(const lan::Peer& peer) {
@@ -2702,24 +3002,51 @@ struct App {
             enabled = automaticPeers.erase(id) == 0;
             if (enabled) automaticPeers.insert(id);
         }
-        if (row < peerToggles.size()) SendMessageW(peerToggles[row], BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (row < peerToggles.size())
+            SendMessageW(peerToggles[row].window, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         save_peer_choices();
     }
-    void rebuild_peer_switches() {
-        for (const auto toggle : peerToggles) DestroyWindow(toggle);
-        peerToggles.clear();
-        if (!icons) return;
+    void update_peer_switches() {
+        if (!icons) {
+            for (const auto& toggle : peerToggles) DestroyWindow(toggle.window);
+            peerToggles.clear();
+            return;
+        }
+        if (std::ranges::equal(peerToggles, peers, std::ranges::equal_to{}, &PeerToggle::deviceId, &lan::Peer::deviceId) &&
+            std::ranges::all_of(peerToggles, &PeerToggle::window)) {
+            sync_peer_switches();
+            return;
+        }
+        std::multimap<std::string_view, HWND> existing;
+        for (const auto& toggle : peerToggles)
+            if (toggle.window) existing.emplace(toggle.deviceId, toggle.window);
+        std::vector<PeerToggle> ordered;
+        ordered.reserve(peers.size());
         for (const auto& peer : peers) {
+            if (const auto found = existing.find(peer.deviceId); found != existing.end()) {
+                ordered.push_back({peer.deviceId, found->second});
+                existing.erase(found);
+                continue;
+            }
             const HWND toggle = CreateWindowExW(0, L"BUTTON", L"자동 승인",
                                                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
                                                0, 0, 0, 0, peerList, nullptr, GetModuleHandleW(nullptr), nullptr);
-            peerToggles.push_back(toggle);
-            (void)ui::style_tool_button(toggle, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
+            ordered.push_back({peer.deviceId, toggle});
+            if (!toggle) continue;
+            (void)ui::style_device_tile_toggle(toggle, context);
             SendMessageW(toggle, BM_SETCHECK, approved_device(peer.deviceId) ? BST_CHECKED : BST_UNCHECKED, 0);
             EnableWindow(toggle, !peer.deviceId.empty());
             ui::add_tooltip(toggle, peer.deviceId.empty() ? L"자동 승인을 사용하려면 상대 PC의 FW3 Transfer를 업데이트하세요." :
                                                            L"이 PC의 전송 요청 자동 승인");
         }
+        for (const auto& [id, toggle] : existing) DestroyWindow(toggle);
+        HWND previous = HWND_TOP;
+        for (const auto& toggle : ordered) {
+            if (!toggle.window) continue;
+            SetWindowPos(toggle.window, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            previous = toggle.window;
+        }
+        peerToggles = std::move(ordered);
         sync_peer_switches();
     }
     void sync_peer_switches() const {
@@ -2728,14 +3055,12 @@ struct App {
         GetClientRect(peerList, &client);
         std::vector<ui::WindowPlacement> placements;
         placements.reserve(peerToggles.size());
-        const int width = context.px(104);
         for (int row = 0; row < static_cast<int>(peerToggles.size()); ++row) {
+            if (!peerToggles[row].window) continue;
             RECT frame{}, visible{};
             const bool found = icons && peer_frame(row, frame);
-            const auto left = (frame.left + frame.right - width) / 2;
-            const auto top = frame.bottom + context.px(ui::metrics::bodyText + ui::space::sm + ui::space::xs);
-            const RECT area{left, top, left + width, top + context.px(ui::metrics::toolbarButton)};
-            placements.push_back({peerToggles[row], area, found && IntersectRect(&visible, &area, &client) ? 1 : -1});
+            const auto area = ui::device_tile_rows(frame, context).approval;
+            placements.push_back({peerToggles[row].window, area, found && IntersectRect(&visible, &area, &client) ? 1 : -1});
         }
         ui::place_windows(placements);
     }
@@ -2778,11 +3103,14 @@ struct App {
             } else {
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectCurrent, L"원격 제어 · 현재 화면");
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectExtended, L"원격 제어 · 확장 화면");
-                AppendMenuW(menu, MF_STRING | (peer.online ? 0 : MF_GRAYED), peerGame, L"게임 실행");
+                if (peer.online && peer.hasApps) AppendMenuW(menu, MF_STRING, peerGame, L"앱 실행");
             }
         }
 #endif
-        if (relay_peer_key(peer.deviceId)) AppendMenuW(menu, MF_STRING, remoteSettings, L"기기 설정…");
+        if (relay_peer_key(peer.deviceId)) {
+            AppendMenuW(menu, MF_STRING, remoteSettings, L"기기 설정…");
+            if (!peer.android) AppendMenuW(menu, MF_STRING, folderSyncSelect, L"이 PC와 동기화할 폴더 선택…");
+        }
         if (peer.android) {
             if (const auto adb = CreatePopupMenu()) {
                 AppendMenuW(adb, MF_STRING, androidUsb, L"USB 화면 보기");
@@ -2796,17 +3124,18 @@ struct App {
         const auto command = ui::track_popup_menu(context, menu, TPM_RETURNCMD, point.x, point.y, window,
             {{peerAutomatic, ui::ToolIcon::apply}, {remoteSettings, ui::ToolIcon::settings},
              {remoteConnectAndroid, ui::ToolIcon::fullscreen}, {remoteConnectCurrent, ui::ToolIcon::preview},
-             {remoteConnectExtended, ui::ToolIcon::dockPanel}, {peerGame, ui::ToolIcon::play},
+             {remoteConnectExtended, ui::ToolIcon::dockPanel}, {peerGame, ui::ToolIcon::grid},
              {peerDelete, ui::ToolIcon::close}});
         DestroyMenu(menu);
         if (command == remoteSettings) { show_remote_settings(window, peer); return; }
+        if (command == folderSyncSelect) { choose_folder_sync(peer); return; }
         if (command == peerDelete) { delete_device(peer); return; }
         if (command == androidUsb || command == androidUsbVirtual || command == androidWifiVirtual) {
             connect_android_display(command);
             return;
         }
 #ifdef FW3_REMOTE_CONTROL
-        if (command == peerGame) { show_game_picker(window, &peer); return; }
+        if (command == peerGame) { show_game_picker(window, peer); return; }
         if (command == remoteConnectAndroid || command == remoteConnectCurrent || command == remoteConnectExtended) {
             std::optional<remote::View> view;
             if (command == remoteConnectCurrent) view = remote::View::current;
@@ -2884,8 +3213,39 @@ struct App {
         SetWindowTextW(queueButton, label.c_str());
         if (queueDialog) PostMessageW(queueDialog, transferListChanged, 0, 0);
     }
-    void history_changed() const {
-        if (historyDialog) PostMessageW(historyDialog, transferListChanged, 0, 0);
+    void history_changed() {
+        if (historyDialog && !historyRefreshPending)
+            historyRefreshPending = SetTimer(historyDialog, historyRefreshTimer, historyRefreshDelay, nullptr) != 0 ||
+                                    PostMessageW(historyDialog, transferListChanged, 0, 0) != FALSE;
+    }
+    void load_history() {
+        if (!historyDialog || exiting) return;
+        if (historyReading) {
+            historyReadAgain = true;
+            return;
+        }
+        historyReading = true;
+        historyReadAgain = false;
+        const auto generation = historyGeneration;
+        try {
+            historyReader = std::jthread([this, generation](std::stop_token stop) {
+                std::optional<std::vector<lan::TransferRecord>> records;
+                try { records = lan::read_records(data, stop); }
+                catch (const std::exception&) {}
+                if (stop.stop_requested()) records.reset();
+                post([this, generation, records = std::move(records)]() mutable {
+                    historyReading = false;
+                    if (historyDialog && !exiting && generation == historyGeneration) {
+                        historyReadResult = std::move(records);
+                        SendMessageW(historyDialog, historyReadComplete, 0, 0);
+                    }
+                    if (historyReadAgain) load_history();
+                });
+            });
+        } catch (const std::exception&) {
+            historyReading = false;
+            SendMessageW(historyDialog, historyReadComplete, 0, 0);
+        }
     }
     void set_peer_view(bool asIcons) {
         if (icons == asIcons) return;
@@ -2899,7 +3259,88 @@ struct App {
     }
 
     int selected() const { return ListView_GetNextItem(peerList, -1, LVNI_SELECTED); }
+    void update_folder_sync_busy() {
+        if (!folderSync) return;
+        bool busy = exiting || sending || inbound.control || pending;
+#ifdef FW3_REMOTE_CONTROL
+        busy = busy || remoteActive.load() || appHostActive.load() || pendingDirectRemote ||
+            findingRemoteRoute || (remoteViewer && remoteViewer->open());
+#endif
+        folderSync->set_busy(busy);
+    }
+
+    void update_folder_sync_peer(bool presenceReceived = false) {
+        if (!folderSync) return;
+        const auto peer = std::ranges::find(peers, folderSyncSettings.peer, &lan::Peer::deviceId);
+        if (peer != peers.end() && peer->online && !peer->android && !peer->address.starts_with(L"relay/")) {
+            folderSync->set_address(peer->address, peer->session);
+            if (presenceReceived) folderSync->refresh();
+        } else folderSync->set_address({});
+    }
+
+    void start_folder_sync() {
+        const auto generation = ++folderSyncGeneration;
+        folderSync.reset();
+        const bool enabled = folderSyncSettings.enabled;
+        SendMessageW(folderSyncSwitch, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        ui::update_tooltip(folderSyncSwitch, enabled ? L"폴더 동기화 · 상대 PC 대기 중" : L"폴더 동기화 시작 또는 중지");
+        if (!enabled) return;
+        folderSync = std::make_unique<lan::folder_sync::Engine>(data, folderSyncSettings,
+            [this, generation](std::wstring text, lan::folder_sync::Status) {
+                post([this, generation, text = std::move(text)] {
+                    if (!exiting && generation == folderSyncGeneration)
+                        ui::update_tooltip(folderSyncSwitch, text.c_str());
+                });
+            }, [this, generation] {
+                post([this, generation] {
+                    if (!exiting && generation == folderSyncGeneration) advertised.announce();
+                });
+            });
+        update_folder_sync_busy();
+        update_folder_sync_peer();
+    }
+
+    void apply_folder_sync(lan::folder_sync::Settings settings) {
+        lan::folder_sync::save(data, settings);
+        folderSyncSettings = std::move(settings);
+        start_folder_sync();
+    }
+
+    void choose_folder_sync(const lan::Peer& peer) {
+        if (peer.android || !relay_peer_key(peer.deviceId) || exiting) return;
+        lan::fs::path selectedFolder;
+        const auto prompt = peer.name + L"와 동기화할 폴더 선택";
+        const auto initial = folderSyncSettings.peer == peer.deviceId ? folderSyncSettings.folder : lan::fs::path{};
+        if (ui::choose_folder(window, prompt.c_str(), initial, selectedFolder) != S_OK || selectedFolder.empty()) return;
+        try { apply_folder_sync(lan::folder_sync::configure(data, selectedFolder, peer.deviceId)); }
+        catch (const lan::Error& error) { MessageBoxW(window, error.message.c_str(), L"폴더 동기화", MB_OK | MB_ICONERROR); }
+        catch (const std::exception& error) { MessageBoxW(window, lan::wide(error.what()).c_str(), L"폴더 동기화", MB_OK | MB_ICONERROR); }
+    }
+
+    void toggle_folder_sync() {
+        if (exiting) return;
+        if (folderSyncSettings.folder.empty()) {
+            const auto row = selected();
+            if (row >= 0 && !peers[row].android && relay_peer_key(peers[row].deviceId)) {
+                choose_folder_sync(peers[row]);
+                return;
+            }
+            MessageBoxW(window, L"기기 목록에서 동기화할 PC를 먼저 선택하세요.", L"폴더 동기화", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        try {
+            auto settings = folderSyncSettings;
+            settings.enabled = !settings.enabled;
+            apply_folder_sync(std::move(settings));
+        } catch (const lan::Error& error) {
+            MessageBoxW(window, error.message.c_str(), L"폴더 동기화", MB_OK | MB_ICONERROR);
+        } catch (const std::exception& error) {
+            MessageBoxW(window, lan::wide(error.what()).c_str(), L"폴더 동기화", MB_OK | MB_ICONERROR);
+        }
+    }
+
     void update_commands() {
+        update_folder_sync_busy();
         const bool canSend = !exiting && selected() >= 0;
         ui::set_tool_button_enabled(sendButton, canSend);
         ui::set_tool_button_enabled(refreshButton, !exiting && !scanningPeers);
@@ -2936,99 +3377,87 @@ struct App {
         }
         return 0;
     }
-    static bool same_peer(const lan::Peer& first, const lan::Peer& second) {
-        if (!first.deviceId.empty() && !second.deviceId.empty()) return first.deviceId == second.deviceId;
-        return first.address == second.address;
-    }
     std::wstring selected_peer_address() const {
         const int index = selected();
         return index >= 0 && static_cast<size_t>(index) < peers.size() ? peers[index].address : std::wstring{};
     }
     bool merge_peer(const lan::Peer& event, std::wstring& selectedAddress) {
         if (removedDevices.contains(peer_choice(event))) return false;
-        const auto matches = [&](const auto& peer) { return same_peer(event, peer); };
-        const auto existing = std::ranges::find_if(peers, matches);
         const auto saved = relayPeers.find(event.deviceId);
-        const auto& name = saved == relayPeers.end() ? event.name : saved->second.name;
-        if (existing == peers.end()) {
-            if (!event.online) return false;
-            peers.push_back(event);
-            peers.back().name = name;
-        } else if (!event.online) {
-            if (existing->session != event.session || !existing->online) return false;
-            existing->online = false;
-        } else {
-            if (event.session.empty() && !existing->session.empty() && existing->online) return false;
-            if (event.deviceId.empty() && !existing->deviceId.empty() && event.session == existing->session) {
-                if (existing->online) return false;
-                existing->online = true;
-                return true;
-            }
-            if (existing->online && existing->session == event.session && existing->name == name &&
-                existing->address == event.address && existing->deviceId == event.deviceId &&
-                existing->android == event.android) return false;
-            if (existing->address == selectedAddress) selectedAddress = event.address;
-            *existing = event;
-            existing->name = name;
+        bool changed;
+        if (saved == relayPeers.end()) changed = lan::merge_peer(peers, event, &selectedAddress);
+        else {
+            auto labelled = event;
+            labelled.name = saved->second.name;
+            changed = lan::merge_peer(peers, labelled, &selectedAddress);
         }
-        return true;
+        if (changed) {
+            const auto offer = wifiDirectOffers.find(event.deviceId);
+            if (offer != wifiDirectOffers.end() && (!event.online || offer->second.session != event.session))
+                drop_wifi_direct_offer(event.deviceId);
+        }
+        return changed;
     }
     void update_peer(const lan::Peer& event) {
-        if (scanningPeers && std::ranges::none_of(peersSeenDuringScan, [&](const auto& seen) { return same_peer(seen, event); }))
-            peersSeenDuringScan.push_back(event);
         auto selection = selected_peer_address();
-        if (merge_peer(event, selection)) {
+        const bool changed = merge_peer(event, selection);
+        if (event.deviceId == folderSyncSettings.peer) update_folder_sync_peer(event.online);
+        if (scanningPeers && !event.deviceId.empty() && (event.online || changed))
+            peersSeenDuringScan.insert(event.deviceId);
+        if (changed) {
+            stop_stale_wifi_direct_client();
             sort_peers();
             populate_peers(selection);
             if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
         }
         if (event.online) invite_discovered_peer();
-        else if (event.deviceId == wifiDirectClientKey) {
-            wifiDirectClientAddress.clear();
-            wifiDirectClient.request_stop();
-        }
         maybe_join_wifi_direct();
     }
     void set_peer_heading(const wchar_t* label) const {
         SetWindowTextW(peerLabel, label);
         InvalidateRect(peerLabel, nullptr, FALSE);
     }
-    void finish_peer_refresh(std::optional<std::vector<lan::Peer>> found) {
+    void finish_peer_refresh(std::optional<std::vector<lan::Peer>> found,
+                             const std::vector<lan::WifiDirectOffer>& offers = {}) {
         scanningPeers = false;
         set_peer_heading(found ? L"기기" : L"기기 · LAN 확인 실패");
         if (found) {
             const auto observed = [&](const lan::Peer& peer) {
-                return std::ranges::any_of(peersSeenDuringScan, [&](const auto& seen) { return same_peer(seen, peer); });
+                return peersSeenDuringScan.contains(peer.deviceId);
             };
             bool changed = false;
             for (auto& peer : peers) {
                 if (peer.online && !observed(peer) &&
-                    std::ranges::none_of(*found, [&](const auto& reply) { return same_peer(peer, reply); })) {
+                    std::ranges::none_of(*found, [&](const auto& reply) { return lan::same_peer(peer, reply); })) {
                     peer.online = false;
+                    drop_wifi_direct_offer(peer.deviceId);
                     changed = true;
                 }
             }
             auto selection = selected_peer_address();
             for (const auto& reply : *found) {
-                // A newer presence event wins, but a reply can fill in its missing device identity.
-                const bool addsIdentity = !reply.deviceId.empty() && std::ranges::any_of(peers, [&](const auto& peer) {
-                    return peer.online && peer.deviceId.empty() && peer.address == reply.address &&
-                           (peer.session == reply.session || peer.session.empty());
-                });
-                if (!observed(reply) || addsIdentity) changed |= merge_peer(reply, selection);
+                if (!observed(reply)) changed |= merge_peer(reply, selection);
             }
+            stop_stale_wifi_direct_client();
             if (changed) {
                 sort_peers();
                 populate_peers(selection);
             }
         }
+        for (const auto& offer : offers) accept_wifi_direct_offer(offer);
+        update_folder_sync_peer();
         peersSeenDuringScan.clear();
         update_commands();
         invite_discovered_peer();
+        maybe_join_wifi_direct();
     }
     void refresh_peers() {
         if (scanningPeers || exiting) return;
+        if (folderSync) folderSync->refresh();
         removedDevices.clear();
+        wifiDirectAttempts.clear();
+        if (!wifiDirectClientKey.empty()) wifiDirectAttempts.insert(wifiDirectClientKey);
+        advertised.announce();
         scanningPeers = true;
         peersSeenDuringScan.clear();
         set_peer_heading(L"기기 · LAN 확인 중");
@@ -3036,13 +3465,16 @@ struct App {
         try {
             peerSearch = std::jthread([this, known = peers](std::stop_token stop) {
                 std::optional<std::vector<lan::Peer>> found;
+                std::vector<lan::WifiDirectOffer> offers;
                 try {
-                    found = lan::discover(stop, known);
+                    found = lan::discover(stop, known, &offers);
                 } catch (const lan::Error&) {
                 } catch (const std::exception&) {
                 }
                 if (!stop.stop_requested()) {
-                    post([this, found = std::move(found)]() mutable { finish_peer_refresh(std::move(found)); });
+                    post([this, found = std::move(found), offers = std::move(offers)]() mutable {
+                        finish_peer_refresh(std::move(found), offers);
+                    });
                 }
             });
         } catch (const std::exception&) {
@@ -3051,28 +3483,39 @@ struct App {
     }
     void populate_peers(const std::wstring& previous) {
         SendMessageW(peerList, WM_SETREDRAW, FALSE, 0);
-        ListView_DeleteAllItems(peerList);
-        for (int row = 0; row < static_cast<int>(peers.size()); ++row) {
+        const auto size = static_cast<int>(peers.size());
+        const auto existing = ListView_GetItemCount(peerList);
+        for (int row = existing - 1; row >= size; --row) ListView_DeleteItem(peerList, row);
+        int desiredSelection = -1;
+        for (int row = 0; row < size; ++row) {
             auto& peer = peers[row];
             LVITEMW item{};
             item.mask = LVIF_TEXT | LVIF_IMAGE;
             item.iItem = row;
             item.iImage = peer.android ? phoneIcon : pcIcon;
             item.pszText = peer.name.data();
-            ListView_InsertItem(peerList, &item);
+            if (row < existing) ListView_SetItem(peerList, &item);
+            else ListView_InsertItem(peerList, &item);
             const bool external = !peer.online && relayPeers.contains(peer.deviceId);
             ListView_SetItemText(peerList, row, 1, external ? const_cast<wchar_t*>(L"외부망") : peer.address.data());
             const auto state = relayStates.find(peer.deviceId);
             const auto text = peer.online ? L"연결됨" : !external ? L"꺼짐" :
                               state == relayStates.end() ? L"등록됨" : state->second ? L"연결됨" : L"꺼짐";
             ListView_SetItemText(peerList, row, 2, const_cast<wchar_t*>(text));
-            if (peer.address == previous)
-                ListView_SetItemState(peerList, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemText(peerList, row, 3, peer.appVersion.empty() ? const_cast<wchar_t*>(L"—") : peer.appVersion.data());
+            ListView_SetItemText(peerList, row, 4, const_cast<wchar_t*>(direct_status(peer)));
+            if (peer.address == previous) desiredSelection = row;
         }
-        if (!peers.empty() && peers.front().online && (peers.size() == 1 || !peers[1].online) && selected() < 0)
-            ListView_SetItemState(peerList, 0, LVIS_SELECTED, LVIS_SELECTED);
+        if (desiredSelection < 0 && !peers.empty() && peers.front().online && (peers.size() == 1 || !peers[1].online))
+            desiredSelection = 0;
+        if (selected() != desiredSelection) {
+            ListView_SetItemState(peerList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            if (desiredSelection >= 0)
+                ListView_SetItemState(peerList, desiredSelection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+        ListView_SetItemState(peerList, -1, 0, LVIS_DROPHILITED);
         SendMessageW(peerList, WM_SETREDRAW, TRUE, 0);
-        rebuild_peer_switches();
+        update_peer_switches();
         InvalidateRect(peerList, nullptr, TRUE);
         update_commands();
     }
@@ -3161,10 +3604,26 @@ struct App {
         }
         start_send(peer, std::move(paths));
     }
+    auto find_send_peer(const lan::Peer& peer) const {
+        return std::ranges::find_if(peers, [&](const auto& entry) {
+            return peer.deviceId.empty() ? entry.address == peer.address && entry.name == peer.name :
+                                           entry.deviceId == peer.deviceId;
+        });
+    }
+    void send_route_unavailable(const lan::Peer& peer, std::wstring_view address) {
+        if (!peer.online || address != peer.address) return;
+        const auto current = find_send_peer(peer);
+        if (current == peers.end() || !current->online || current->address != peer.address ||
+            current->session != peer.session) return;
+        auto event = *current;
+        event.online = false;
+        update_peer(event);
+    }
     void start_send(lan::Peer peer, std::vector<lan::fs::path> paths) {
-        if (exiting || paths.empty()) return;
+        if (exiting || paths.empty() || removedDevices.contains(peer_choice(peer))) return;
+        if (const auto found = find_send_peer(peer); found != peers.end()) peer = *found;
         if (peer.address.starts_with(L"relay/") && !has_relay()) {
-            set_status(outbound, L"외부망으로 보내려면 설정에서 중계 서버를 등록하세요.", ui::Status::error);
+            set_status(outbound, L"외부망으로 보내려면 외부 접속 설정에서 서버 설정을 불러오세요.", ui::Status::error);
             return;
         }
         queued.push_back({++nextJobId, std::move(peer), std::move(paths)});
@@ -3175,21 +3634,18 @@ struct App {
         if (sending || exiting || queued.empty()) return;
         auto job = std::move(queued.front());
         queued.pop_front();
-        const auto found = std::ranges::find_if(peers, [&](const auto& peer) {
-            return job.peer.deviceId.empty() ? peer.address == job.peer.address && peer.name == job.peer.name :
-                                               peer.deviceId == job.peer.deviceId;
-        });
+        const auto found = find_send_peer(job.peer);
         if (found != peers.end()) job.peer = *found;
-        job.peer.address = preferred_address(job.peer);
         auto control = std::make_shared<lan::Control>();
         const bool preferRelay = !job.peer.online && fw3::relay::valid_id(job.peer.deviceId) && has_relay();
+        const auto address = preferred_address(job.peer);
         const auto speedLimit = rateEnabled ? static_cast<std::uint64_t>(rateLimit) * 1024 : 0;
         auto worker = std::jthread([this, peer = std::move(job.peer), control, paths = std::move(job.paths),
-                                    speedLimit, preferRelay, senderName = pcName](std::stop_token stop) {
+                                    speedLimit, address, preferRelay, senderName = pcName](std::stop_token stop) {
             std::wstring message, firstName;
             TransferSummary summary;
             bool success = false, unavailable = false;
-            lan::fs::path attempted = paths.front();
+            std::optional<size_t> attempted;
             size_t sentCount = 0;
             double elapsed = 0;
             bool started = false;
@@ -3201,7 +3657,6 @@ struct App {
             options.identityFolder = data;
             options.senderName = senderName;
             options.expectedDevice = peer.deviceId;
-            if (!peer.session.empty()) options.modern = true;
             options.changed = [this](lan::TransferState state, bool remote) {
                 post([this, state, remote] { transfer_state(outbound, state, remote); });
             };
@@ -3222,19 +3677,19 @@ struct App {
                 });
             };
             try {
-                lan::send_batch(preferRelay ? L"relay" : peer.address, paths, stop, [&](const lan::ProgressInfo& info) {
+                lan::send_batch(preferRelay ? L"relay" : address, paths, stop, [&](const lan::ProgressInfo& info) {
                         elapsed = info.elapsed;
                         post([this, info, first = !started] {
                             if (first && outbound.state == lan::TransferState::running)
                                 set_status(outbound, outbound.activity.c_str());
                             show_progress(outbound, info);
-                        });
+                        }, !started || info.complete ? UiUpdate::action : UiUpdate::outboundProgress);
                         started = true;
                     }, options, [&](size_t index) {
-                        attempted = paths[index];
+                        attempted = index;
                         elapsed = 0;
                         started = false;
-                        const auto name = attempted.lexically_normal().filename().native();
+                        const auto name = paths[index].lexically_normal().filename().native();
                         post([this, label = L"전송 준비 중 · " + name, peerName = peer.name] {
                             reset_line(outbound);
                             outbound.activity = peerName + L"에 전송 중";
@@ -3242,14 +3697,14 @@ struct App {
                             update_commands();
                         });
                     }, [&](size_t index, const lan::Result& result) {
+                        attempted.reset();
                         const auto& path = paths[index];
                         const auto name = path.lexically_normal().filename().native();
                         if (!sentCount++) firstName = name;
                         summary.add(result, elapsed);
                         message = (result.resumed ? L"이어보내기 완료 · " : L"완료 · ") + name;
-                        lan::append_record(data, {std::time(nullptr), false, true, peer.name, peer.address, path,
+                        lan::append_record(data, {std::time(nullptr), false, true, peer.name, address, path,
                                                  L"완료", result.bytes, elapsed, peer.deviceId});
-                        attempted.clear();
                         post([this] { history_changed(); });
                     });
                 if (sentCount > 1) message = L"완료 · " + std::to_wstring(sentCount) + L"개 항목";
@@ -3257,26 +3712,29 @@ struct App {
             } catch (const lan::Error& error) {
                 message = error.message;
                 unavailable = error.unavailable;
-                if (error.item && *error.item < paths.size()) attempted = paths[*error.item];
+                if (error.item && *error.item < paths.size()) attempted = *error.item;
             } catch (const std::exception& error) {
                 message = lan::wide(error.what());
             }
-            if (!success && !attempted.empty())
-                lan::append_record(data, {std::time(nullptr), false, false, peer.name, peer.address,
-                                         attempted, message, 0, elapsed, peer.deviceId});
+            if (!success && (attempted || paths.size() == 1))
+                lan::append_record(data, {std::time(nullptr), false, false, peer.name, address,
+                                         paths[attempted.value_or(0)], message, 0, elapsed, peer.deviceId});
             if (sentCount > 1) firstName += L" 외 " + std::to_wstring(sentCount - 1) + L"개";
-            post([this, message = std::move(message), detail = std::move(firstName), summary, success, unavailable, peer] {
-                if (unavailable) {
-                    auto event = peer;
-                    event.online = false;
-                    update_peer(event);
-                }
+            post([this, message = std::move(message), detail = std::move(firstName), summary,
+                  success, sentCount, unavailable, peer, address] {
+                if (unavailable) send_route_unavailable(peer, address);
                 sending = false;
                 outbound.control.reset();
-                if (success || outbound.state != lan::TransferState::stopped)
-                    set_status(outbound, message.c_str(), success ? ui::Status::positive : ui::Status::error);
+                if (success || outbound.state != lan::TransferState::stopped) {
+                    const auto status = !success && sentCount ? std::to_wstring(sentCount) + L"개 완료 · " + message : message;
+                    set_status(outbound, status.c_str(), success ? ui::Status::positive : ui::Status::error);
+                }
                 update_commands();
-                if (success && !exiting) toasts.push(window, theme, summary.notice(L"보내기 완료", detail));
+                if (sentCount && !exiting) {
+                    auto notice = summary.notice(success ? L"보내기 완료" : L"보내기 일부 완료", detail);
+                    if (!success) notice.message = message;
+                    toasts.push(window, theme, std::move(notice));
+                }
                 history_changed();
                 start_next_send();
                 queue_changed();
@@ -3296,17 +3754,18 @@ struct App {
         update_commands();
     }
     std::vector<bool> approve(const std::vector<lan::Offer>& offers, std::stop_token stop,
-                              const lan::ConnectionAlive& connected) {
+                              HANDLE senderEnded) {
         if (offers.empty() || stop.stop_requested()) return {};
         if (approved_device(offers.front().deviceId)) return std::vector<bool>(offers.size(), true);
         const auto request = std::make_shared<Approval>(offers);
-        post([this, request] {
+        double bytes = 0;
+        for (const auto& entry : offers) bytes += static_cast<double>(entry.size);
+        if (!post([this, request, bytes] {
+            if (exiting || !request->active()) return;
             reset_line(inbound);
             pending = request;
             const auto& offer = request->offers.front();
             const bool multiple = request->offers.size() > 1;
-            double bytes = 0;
-            for (const auto& entry : request->offers) bytes += static_cast<double>(entry.size);
             const auto size = lan::format_progress_bytes(bytes);
             const auto detail = size + L" · " + (offer.sender.empty() ? offer.address : offer.sender);
             const auto caption = multiple ? offer.name + L" 외 " + std::to_wstring(request->offers.size() - 1) + L"개" : offer.name;
@@ -3316,8 +3775,8 @@ struct App {
             SetWindowTextW(inbound.bytes, detail.c_str());
             update_commands();
             tray_request(caption + L" · " + detail, offer.directory);
-        });
-        auto accepted = request->wait(stop, connected);
+        })) return {};
+        auto accepted = request->wait(stop, senderEnded);
         post([this, request] {
             if (pending != request) return;
             pending.reset();
@@ -3328,7 +3787,7 @@ struct App {
         return accepted;
     }
     void accept_pending() {
-        if (!pending) return;
+        if (!pending || !pending->active()) return;
         if (pending->offers.size() == 1) {
             pending->reply(true);
         } else {
@@ -3343,6 +3802,7 @@ struct App {
             catch (const lan::Error& error) { set_status(inbound, error.message.c_str(), ui::Status::error); }
             catch (const std::exception& error) { set_status(inbound, lan::wide(error.what()).c_str(), ui::Status::error); }
         }
+        update_local_relay_switch();
         refresh_relay_presence();
         relayInviteListener = std::jthread([this](std::stop_token stop) {
             try {
@@ -3359,12 +3819,20 @@ struct App {
         remote::restore_remote_display(data);
         remote::restore_audio_outputs(data);
         SetTimer(window, idleDisplayTimer, 200, nullptr);
+        start_app_host();
         start_remote_host();
 #endif
+        try {
+            folderSyncSettings = lan::folder_sync::load(data);
+            start_folder_sync();
+        } catch (const lan::Error& error) { ui::update_tooltip(folderSyncSwitch, error.message.c_str()); }
+          catch (const std::exception& error) { ui::update_tooltip(folderSyncSwitch, lan::wide(error.what()).c_str()); }
         receiver = std::jthread([this](std::stop_token stop) {
+#ifdef FW3_REMOTE_CONTROL
+            refresh_app_catalog();
+#endif
             std::optional<lan::Offer> incoming;
             double elapsed = 0;
-            bool published = false;
             lan::Receiver callbacks;
             callbacks.name = &advertised;
             callbacks.identityFolder = data;
@@ -3378,17 +3846,12 @@ struct App {
                 post([this, offer] { accept_wifi_direct_offer(offer); });
             };
             callbacks.ready = [this] { post([this] { set_status(inbound, L"대기 중"); }); };
-            callbacks.accept = [this](const auto& offer, auto token, const auto& connected) {
-                const auto choice = approve({offer}, token, connected);
-                return !choice.empty() && choice.front();
+            callbacks.acceptBatch = [this](const auto& offers, auto token, HANDLE senderEnded) {
+                return approve(offers, token, senderEnded);
             };
-            callbacks.acceptBatch = [this](const auto& offers, auto token, const auto& connected) {
-                return approve(offers, token, connected);
-            };
-            callbacks.started = [this, &incoming, &elapsed, &published](const auto& offer) {
+            callbacks.started = [this, &incoming, &elapsed](const auto& offer) {
                 incoming = offer;
                 elapsed = 0;
-                published = false;
                 post([this, offer] { receiving(offer); });
             };
             callbacks.active = [this](std::shared_ptr<lan::Control> control, bool) {
@@ -3400,21 +3863,21 @@ struct App {
             callbacks.changed = [this](lan::TransferState state, bool remote) {
                 post([this, state, remote] { transfer_state(inbound, state, remote); });
             };
-            callbacks.progress = [this, &elapsed, &published](const lan::ProgressInfo& info) {
+            callbacks.progress = [this, &elapsed](const lan::ProgressInfo& info) {
                 elapsed = info.elapsed;
-                published = info.complete;
                 post([this, info] {
                     if (!inbound.last && inbound.state == lan::TransferState::running)
                         set_status(inbound, inbound.activity.c_str());
                     show_progress(inbound, info);
-                });
+                }, info.complete ? UiUpdate::action : UiUpdate::inboundProgress);
             };
             callbacks.completed = [this, &incoming, &elapsed](const auto& result) {
                 const auto address = incoming ? incoming->address : std::wstring{};
+                const bool directory = incoming && incoming->directory;
                 lan::append_record(data, {std::time(nullptr), true, true, incoming ? incoming->sender : address, address, result.path,
                                          L"완료", result.bytes, elapsed, incoming ? incoming->deviceId : std::string{}});
                 incoming.reset();
-                post([this, result] {
+                post([this, result, directory] {
                     inbound.control.reset();
                     const auto name = result.path.filename().native();
                     const auto status = (result.resumed ? L"이어받기 완료 · " : L"완료 · ") + name;
@@ -3425,7 +3888,10 @@ struct App {
                         using Count = ui::CompletionNotice::Metric::Count;
                         ui::CompletionNotice notice;
                         notice.title = L"받기 완료";
-                        notice.detail = (result.fileRenamed ? L"중복 이름 변경 · " : L"최근 받은 파일 · ") + name;
+                        notice.detail = (directory ? L"최근 받은 폴더 · " : L"최근 받은 파일 · ") + name;
+                        if (result.fileRenamed)
+                            notice.message = directory ? L"받은 폴더 이름이 중복되어 폴더 이름을 변경하였습니다" :
+                                                        L"받은 파일 이름이 중복되어 파일 이름을 변경하였습니다";
                         notice.group = L"receive-completed";
                         const auto elapsed = inbound.last ? inbound.last->elapsed : 0;
                         notice.metrics = {{
@@ -3442,8 +3908,8 @@ struct App {
                     }
                 });
             };
-            callbacks.failed = [this, &incoming, &elapsed, &published](std::wstring_view message) {
-                if (incoming && !published) {
+            callbacks.failed = [this, &incoming, &elapsed](std::wstring_view message) {
+                if (incoming) {
                     lan::append_record(data, {std::time(nullptr), true, false, incoming->sender, incoming->address,
                                              incoming->name, std::wstring(message), incoming->size, elapsed, incoming->deviceId});
                     incoming.reset();
@@ -3485,23 +3951,41 @@ struct App {
         SetTimer(window, 714, 600, nullptr);
     }
     void stop_network() {
+        localRelay.request_stop();
+        cloudflareInstaller.request_stop();
+        if (folderSync) folderSync->stop();
         wifiDirectHost.request_stop();
         wifiDirectClient.request_stop();
 #ifdef FW3_REMOTE_CONTROL
+        appHost.request_stop();
         remoteHost.request_stop();
+        remoteRouteQuery.request_stop();
+        remotePermissionWorker.request_stop();
         if (remoteControl) SetEvent(remoteControl[remote::HostControl::stop]);
         remoteAdminWorker.request_stop();
         remoteInstaller.request_stop();
-        remoteViewer.reset();
 #endif
         if (outbound.control) outbound.control->cancel();
         if (inbound.control) inbound.control->cancel();
         sender.request_stop();
         receiver.request_stop();
         peerSearch.request_stop();
+        historyReader.request_stop();
         relayPresence.request_stop();
         relayInviteListener.request_stop();
         relayInviter.request_stop();
+#ifdef FW3_REMOTE_CONTROL
+        remoteViewer.reset();
+#endif
+    }
+
+    void stop_android_displays() {
+        for (auto& androidToolbar : androidToolbars) androidToolbar.reset();
+        lan::stop_android_displays(androidUsbProcesses);
+        for (auto& process : androidUsbProcesses) {
+            if (!process) continue;
+            CloseHandle(std::exchange(process, nullptr));
+        }
     }
 
 };
@@ -3539,7 +4023,8 @@ INT_PTR CALLBACK remote_settings_proc(HWND dialog, UINT message, WPARAM wp, LPAR
         else input->device.online = false;
         const auto& peer = input->device;
         const bool registered = app.relayPeers.contains(peer.deviceId);
-        SetDlgItemTextW(dialog, name, peer.name.c_str());
+        const auto deviceLabel = peer.appVersion.empty() ? peer.name : peer.name + L" · v" + peer.appVersion;
+        SetDlgItemTextW(dialog, name, deviceLabel.c_str());
         SetDlgItemTextW(dialog, status, peer.online ? (registered ? L"내부망 온라인 · 외부망 등록됨" : L"내부망 온라인")
             : registered ? (app.relay_online(peer) ? L"외부망 온라인" : L"외부망 등록됨 · 오프라인") : L"오프라인");
         SetDlgItemTextW(dialog, relayPeerButton, registered ? L"외부망 기기 편집…" : L"외부망 기기 등록…");
@@ -3583,7 +4068,6 @@ INT_PTR CALLBACK remote_settings_proc(HWND dialog, UINT message, WPARAM wp, LPAR
 }
 
 INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
-    constexpr int key = 4607, card = 4612;
     auto* state = reinterpret_cast<ConnectionToolsDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (message == WM_INITDIALOG) {
         state = reinterpret_cast<ConnectionToolsDialog*>(lp);
@@ -3593,17 +4077,13 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
         appearance.apply(dialog, GetDpiForWindow(dialog));
         for (const auto& [id, icon] : {std::pair{remoteDisplayButton, ui::ToolIcon::preview},
                                       {androidToolsButton, ui::ToolIcon::terminal}, {wirelessAdbButton, ui::ToolIcon::settings},
-                                      {key, ui::ToolIcon::clipboard}, {card, ui::ToolIcon::saveAs},
-                                      {wifiDirectButton, ui::ToolIcon::network}})
+                                      {cloudflareToolsButton, ui::ToolIcon::network}})
             (void)ui::style_button(GetDlgItem(dialog, id), ui::Button::secondary, icon, ui::ButtonIconPlacement::leading);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::primary);
-        (void)ui::style_button(GetDlgItem(dialog, gamePickerButton), ui::Button::secondary);
-        (void)ui::style_button(GetDlgItem(dialog, gameManagerButton), ui::Button::secondary);
 #ifdef FW3_REMOTE_CONTROL
         update_remote_display_button(dialog, App::remote_display_installed(), app.remoteSetupRunning);
 #else
-        for (int id : {remoteDisplayButton, key, gamePickerButton, gameManagerButton})
-            EnableWindow(GetDlgItem(dialog, id), FALSE);
+        EnableWindow(GetDlgItem(dialog, remoteDisplayButton), FALSE);
 #endif
         const bool androidReady = lan::android_tools_available();
         if (androidReady || app.androidToolsProcess) {
@@ -3611,7 +4091,7 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
             EnableWindow(GetDlgItem(dialog, androidToolsButton), FALSE);
         }
         EnableWindow(GetDlgItem(dialog, wirelessAdbButton), lan::android_pairing_available());
-        app.update_wifi_direct_controls();
+        app.update_cloudflare_tool();
         return TRUE;
     }
     if (!state) return FALSE;
@@ -3624,21 +4104,11 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
     if (const auto button = GetDlgItem(dialog, command); !button || !IsWindowEnabled(button)) return FALSE;
     switch (command) {
 #ifdef FW3_REMOTE_CONTROL
-    case gamePickerButton: app.show_game_picker(dialog); return TRUE;
-    case gameManagerButton: app.show_game_manager(dialog); return TRUE;
-    case key: app.show_remote_identity(dialog); return TRUE;
     case remoteDisplayButton: app.setup_remote_display(dialog); return TRUE;
 #endif
     case androidToolsButton: app.setup_android_tools(dialog); return TRUE;
+    case cloudflareToolsButton: app.setup_cloudflare_tool(dialog); return TRUE;
     case wirelessAdbButton: app.show_android_pairing(dialog, false); return TRUE;
-    case wifiDirectButton: app.toggle_wifi_direct(); return TRUE;
-    case card:
-        try {
-            save_device_card(dialog, app.data, app.pcName.empty() ? lan::default_pc_name() : app.pcName);
-        } catch (const lan::Error& error) {
-            MessageBoxW(dialog, error.message.c_str(), title, MB_OK | MB_ICONERROR);
-        }
-        return TRUE;
     default: return FALSE;
     }
 }
@@ -3686,7 +4156,7 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             (void)ui::style_button(GetDlgItem(dialog, save), ui::Button::primary);
             SendDlgItemMessageW(dialog, name, EM_SETLIMITTEXT, 80, 0);
             refresh({});
-            if (state->games.empty()) SetDlgItemTextW(dialog, status, L"등록된 게임이 없습니다.");
+            if (state->games.empty()) SetDlgItemTextW(dialog, status, L"등록된 앱이 없습니다.");
             return TRUE;
         }
         if (message != WM_COMMAND) return FALSE;
@@ -3708,9 +4178,9 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         if (command == add) {
             constexpr GUID picker{0x034812ba,0x2594,0x45bc,{0x9e,0x36,0x39,0x89,0x67,0x1c,0x4a,0xdc}};
             lan::fs::path executable;
-            const auto result = ui::choose_open_file(dialog, picker, executable, L"게임 실행 파일 선택", L"실행 파일", L"*.exe");
+            const auto result = ui::choose_open_file(dialog, picker, executable, L"앱 실행 파일 선택", L"실행 파일", L"*.exe");
             if (result == S_FALSE || result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return TRUE;
-            if (FAILED(result)) throw lan::Error{L"게임 실행 파일을 열 수 없습니다."};
+            if (FAILED(result)) throw lan::Error{L"앱 실행 파일을 열 수 없습니다."};
             const auto existing = std::ranges::find_if(state->games, [&](const auto& game) {
                 return !game.executable.empty() &&
                     CompareStringOrdinal(game.executable.c_str(), -1, executable.c_str(), -1, TRUE) == CSTR_EQUAL;
@@ -3755,7 +4225,7 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         }
         if (command == remove) {
             if (const auto entry = selected()) {
-                const auto question = L"‘" + entry->title + L"’을(를) 원격 게임 목록에서 삭제할까요?";
+                const auto question = L"‘" + entry->title + L"’을(를) 원격 앱 목록에서 삭제할까요?";
                 if (MessageBoxW(dialog, question.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
                     remote::remove_game(state->data, entry->id);
                     refresh({});
@@ -3775,20 +4245,12 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
 }
 
 INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
-    constexpr int addressBox = 4900, keyBox = 4901, load = 4902, list = 4903, status = 4904;
+    constexpr int load = 4902, list = 4903, status = 4904;
     auto* state = reinterpret_cast<GamePicker*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (message == WM_INITDIALOG) {
         state = reinterpret_cast<GamePicker*>(lp);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(state));
         state->appearance.apply(dialog, GetDpiForWindow(dialog));
-        SendDlgItemMessageW(dialog, addressBox, EM_SETLIMITTEXT, 15, 0);
-        SendDlgItemMessageW(dialog, keyBox, EM_SETLIMITTEXT, 64, 0);
-        SetDlgItemTextW(dialog, addressBox, state->address.c_str());
-        SetDlgItemTextW(dialog, keyBox, lan::wide(state->key).c_str());
-        if (state->fixedTarget) {
-            EnableWindow(GetDlgItem(dialog, addressBox), FALSE);
-            EnableWindow(GetDlgItem(dialog, keyBox), FALSE);
-        }
         (void)ui::style_button(GetDlgItem(dialog, load), ui::Button::secondary);
         (void)ui::style_button(GetDlgItem(dialog, IDOK), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(dialog, IDCANCEL), ui::Button::secondary);
@@ -3809,11 +4271,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
         for (const auto& game : state->games)
             SendDlgItemMessageW(dialog, list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(game.title.c_str()));
         SetDlgItemTextW(dialog, status, !result.error.empty() ? result.error.c_str() :
-            state->games.empty() ? L"이 호스트에 등록된 게임이 없습니다." : L"실행할 게임을 선택하세요.");
-        if (!state->fixedTarget) {
-            EnableWindow(GetDlgItem(dialog, addressBox), TRUE);
-            EnableWindow(GetDlgItem(dialog, keyBox), TRUE);
-        }
+            state->games.empty() ? L"이 호스트에 등록된 앱이 없습니다." : L"실행할 앱을 선택하세요.");
         EnableWindow(GetDlgItem(dialog, load), TRUE);
         if (!state->games.empty()) {
             SetFocus(GetDlgItem(dialog, list));
@@ -3837,41 +4295,25 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
         }
         return TRUE;
     }
-    if ((command == addressBox || command == keyBox) && HIWORD(wp) == EN_CHANGE) {
-        state->games.clear();
-        SendDlgItemMessageW(dialog, list, LB_RESETCONTENT, 0, 0);
-        SetDlgItemTextW(dialog, status, L"");
-        EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
-        return TRUE;
-    }
     if (command != load || state->result.valid()) return FALSE;
-    wchar_t address[16]{}, key[65]{};
-    GetDlgItemTextW(dialog, addressBox, address, static_cast<int>(std::size(address)));
-    GetDlgItemTextW(dialog, keyBox, key, static_cast<int>(std::size(key)));
-    state->address = address;
-    state->key = lan::utf8(key);
-    std::ranges::transform(state->key, state->key.begin(), [](char ch) {
-        return ch >= 'A' && ch <= 'F' ? static_cast<char>(ch + ('a' - 'A')) : ch;
-    });
-    if (state->address.empty() || state->address.find_first_not_of(L"0123456789.") != std::wstring::npos ||
-        !remote::valid_device_id(state->key)) {
-        SetDlgItemTextW(dialog, status, L"게임 PC의 IPv4 주소와 FW3 접속 키 64자를 입력하세요.");
-        return TRUE;
-    }
     state->games.clear();
     SendDlgItemMessageW(dialog, list, LB_RESETCONTENT, 0, 0);
-    SetDlgItemTextW(dialog, status, L"게임 목록을 불러오는 중…");
-    for (int id : {addressBox, keyBox, load, IDOK}) EnableWindow(GetDlgItem(dialog, id), FALSE);
+    SetDlgItemTextW(dialog, status, L"앱 목록을 불러오는 중…");
+    for (int id : {load, IDOK}) EnableWindow(GetDlgItem(dialog, id), FALSE);
     std::promise<GamePicker::Result> completion;
     state->result = completion.get_future();
     state->worker = std::jthread([dialog, done = std::move(completion), address = state->address,
-                                  key = state->key, data = state->data](std::stop_token stop) mutable {
+                                  key = state->key, data = state->data, localApps = state->localApps](std::stop_token stop) mutable {
         GamePicker::Result result;
         try {
             const remote::Mode mode{1920, 1080, remote::View::game, remote::Codec::h264};
-            auto channel = remote::connect(address, key, data, mode, stop);
+            auto channel = remote::connect(address, key, data, mode, stop, localApps);
             result.games = remote::read_game_catalog(*channel);
-        } catch (const lan::Error& error) { result.error = error.message; }
+        } catch (const lan::Error& error) {
+            result.error = error.unavailable ? (localApps ? L"앱 목록에 연결할 수 없습니다. 상대 PC의 Transfer 실행 상태와 원격 제어 승인을 확인하세요."
+                                                          : L"별도 앱 호스트(47645)에 연결할 수 없습니다.")
+                                             : error.message;
+        }
         catch (const std::exception& error) { result.error = lan::wide(error.what()); }
         done.set_value(std::move(result));
         if (!stop.stop_requested()) PostMessageW(dialog, gameCatalogReady, 0, 0);
@@ -3883,7 +4325,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
 LRESULT CALLBACK peer_list_proc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
     auto& app = *reinterpret_cast<App*>(ref);
     if (message == WM_COMMAND && HIWORD(wp) == BN_CLICKED) {
-        const auto toggle = std::ranges::find(app.peerToggles, reinterpret_cast<HWND>(lp));
+        const auto toggle = std::ranges::find(app.peerToggles, reinterpret_cast<HWND>(lp), &App::PeerToggle::window);
         if (toggle != app.peerToggles.end()) {
             app.toggle_auto_approval(static_cast<size_t>(toggle - app.peerToggles.begin()));
             return 0;
@@ -3895,12 +4337,19 @@ LRESULT CALLBACK peer_list_proc(HWND window, UINT message, WPARAM wp, LPARAM lp,
             LVHITTESTINFO hit{};
             hit.pt = position;
             ScreenToClient(window, &hit.pt);
-            const int row = ListView_HitTest(window, &hit);
+            const int row = app.icons ? app.peer_card_at(hit.pt) : ListView_HitTest(window, &hit);
             if (row < 0) return 0;
             ListView_SetItemState(window, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         }
         app.show_peer_menu(position);
         return 0;
+    }
+    if (app.icons && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK)) {
+        const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const int row = app.peer_card_at(point);
+        RECT frame{};
+        if (row >= 0 && app.peer_frame(row, frame) && point.y >= frame.bottom)
+            lp = MAKELPARAM((frame.left + frame.right) / 2, (frame.top + frame.bottom) / 2);
     }
     if (message == WM_NCDESTROY) RemoveWindowSubclass(window, peer_list_proc, id);
     const auto result = DefSubclassProc(window, message, wp, lp);
@@ -3920,7 +4369,9 @@ INT_PTR CALLBACK batch_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         state->appearance.apply(dialog, GetDpiForWindow(dialog));
         const auto list = GetDlgItem(dialog, items);
         (void)ui::style_list(state->appearance.core, list);
+        state->selection.assign(state->request->offers.size(), true);
         ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
+        ListView_SetCallbackMask(list, LVIS_STATEIMAGEMASK);
         const wchar_t* captions[]{L"보낸 항목", L"유형", L"용량"};
         const int widths[]{290, 70, 100};
         for (int col = 0; col < 3; ++col) {
@@ -3930,27 +4381,11 @@ INT_PTR CALLBACK batch_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             column.cx = state->appearance.core.px(widths[col]);
             ListView_InsertColumn(list, col, &column);
         }
-        SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-        for (int row = 0; row < static_cast<int>(state->request->offers.size()); ++row) {
-            const auto& offer = state->request->offers[row];
-            LVITEMW item{};
-            item.mask = LVIF_TEXT;
-            item.iItem = row;
-            item.pszText = const_cast<wchar_t*>(offer.name.c_str());
-            if (ListView_InsertItem(list, &item) < 0) {
-                SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-                state->request->reply(false);
-                MessageBoxW(dialog, L"수신 항목 목록을 모두 표시할 수 없습니다.", title, MB_OK | MB_ICONERROR);
-                EndDialog(dialog, IDCANCEL);
-                return TRUE;
-            }
-            ListView_SetItemText(list, row, 1, const_cast<wchar_t*>(offer.directory ? L"폴더" : L"파일"));
-            auto size = lan::format_progress_bytes(static_cast<double>(offer.size));
-            ListView_SetItemText(list, row, 2, size.data());
-            ListView_SetCheckState(list, row, TRUE);
+        if (!ListView_SetItemCountEx(list, static_cast<int>(state->selection.size()), 0)) {
+            state->request->reply(false);
+            MessageBoxW(dialog, L"수신 항목 목록을 모두 표시할 수 없습니다.", title, MB_OK | MB_ICONERROR);
+            EndDialog(dialog, IDCANCEL);
         }
-        SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(list, nullptr, TRUE);
         return TRUE;
     }
     if (!state) return FALSE;
@@ -3958,21 +4393,55 @@ INT_PTR CALLBACK batch_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         state->app.batchDialog = nullptr;
         return FALSE;
     }
-    if (message != WM_COMMAND) return FALSE;
     const auto list = GetDlgItem(dialog, items);
-    const auto count = ListView_GetItemCount(list);
+    if (message == WM_NOTIFY) {
+        const auto* notice = reinterpret_cast<const NMHDR*>(lp);
+        if (notice->hwndFrom != list) return FALSE;
+        if (notice->code == LVN_GETDISPINFOW) {
+            auto& item = reinterpret_cast<NMLVDISPINFOW*>(lp)->item;
+            if (item.iItem < 0 || static_cast<size_t>(item.iItem) >= state->selection.size()) return FALSE;
+            if (item.mask & LVIF_STATE) {
+                item.state &= ~LVIS_STATEIMAGEMASK;
+                item.state |= INDEXTOSTATEIMAGEMASK(state->selection[item.iItem] ? 2 : 1);
+            }
+            if ((item.mask & LVIF_TEXT) && item.pszText && item.cchTextMax > 0) {
+                const auto& offer = state->request->offers[item.iItem];
+                if (item.iSubItem == 2) {
+                    const auto size = lan::format_progress_bytes(static_cast<double>(offer.size));
+                    lstrcpynW(item.pszText, size.c_str(), item.cchTextMax);
+                } else {
+                    lstrcpynW(item.pszText, item.iSubItem == 0 ? offer.name.c_str() : offer.directory ? L"폴더" : L"파일",
+                              item.cchTextMax);
+                }
+            }
+            return TRUE;
+        }
+        int row = -1;
+        if (notice->code == NM_CLICK) {
+            LVHITTESTINFO hit{};
+            hit.pt = reinterpret_cast<const NMITEMACTIVATE*>(lp)->ptAction;
+            ListView_HitTest(list, &hit);
+            if (hit.flags & LVHT_ONITEMSTATEICON) row = hit.iItem;
+        } else if (notice->code == LVN_KEYDOWN && reinterpret_cast<const NMLVKEYDOWN*>(lp)->wVKey == VK_SPACE) {
+            row = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
+        }
+        if (row >= 0 && static_cast<size_t>(row) < state->selection.size()) {
+            state->selection[row] = !state->selection[row];
+            ListView_RedrawItems(list, row, row);
+            NotifyWinEvent(EVENT_OBJECT_STATECHANGE, list, OBJID_CLIENT, row + 1);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (message != WM_COMMAND) return FALSE;
     const auto command = LOWORD(wp);
     if (command == selectAll || command == clearAll) {
-        SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-        for (int row = 0; row < count; ++row) ListView_SetCheckState(list, row, command == selectAll);
-        SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+        std::fill(state->selection.begin(), state->selection.end(), command == selectAll);
         InvalidateRect(list, nullptr, TRUE);
         return TRUE;
     }
     if (command == IDOK) {
-        std::vector<bool> selection;
-        for (int row = 0; row < count; ++row) selection.push_back(ListView_GetCheckState(list, row) != FALSE);
-        state->request->reply(std::move(selection));
+        state->request->reply(std::move(state->selection));
         EndDialog(dialog, IDOK);
         return TRUE;
     }
@@ -3993,7 +4462,7 @@ INT_PTR CALLBACK transfer_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPAR
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
         (state->history ? state->app.historyDialog : state->app.queueDialog) = dialog;
         state->appearance.apply(dialog, GetDpiForWindow(dialog));
-        SetWindowTextW(dialog, state->history ? L"전송 기록" : L"전송 대기열");
+        SetWindowTextW(dialog, state->history ? L"전송 기록 · 불러오는 중…" : L"전송 대기열");
         const HWND list = GetDlgItem(dialog, transferRows);
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         (void)ui::style_list(state->appearance.core, list);
@@ -4040,8 +4509,32 @@ INT_PTR CALLBACK transfer_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPAR
             EnableWindow(GetDlgItem(dialog, transferThird), row >= 0);
         }
     };
-    if (message == transferListChanged) {
-        const auto selectedJob = job_at();
+    const bool refreshHistory = state->history && message == WM_TIMER && wp == historyRefreshTimer;
+    if (state->history && (message == transferListChanged || refreshHistory)) {
+        if (refreshHistory && !app.historyRefreshPending) return TRUE;
+        if (app.historyRefreshPending) KillTimer(dialog, historyRefreshTimer);
+        app.historyRefreshPending = false;
+        update();
+        app.load_history();
+        return TRUE;
+    }
+    if (state->history ? message == historyReadComplete : message == transferListChanged) {
+        int restoreRecord = -1;
+        if (state->history) {
+            auto records = std::exchange(app.historyReadResult, std::nullopt);
+            SetWindowTextW(dialog, records ? L"전송 기록" : L"전송 기록 · 불러오기 실패");
+            if (!records) return TRUE;
+            if (*records == state->records) {
+                update();
+                return TRUE;
+            }
+            if (selected >= 0 && static_cast<size_t>(selected) < state->records.size()) {
+                const auto match = std::ranges::find(*records, state->records[selected]);
+                if (match != records->end()) restoreRecord = static_cast<int>(match - records->begin());
+            }
+            state->records = std::move(*records);
+        }
+        const auto selectedJob = state->history ? app.queued.end() : job_at();
         const auto jobId = selectedJob == app.queued.end() ? 0 : selectedJob->id;
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(list);
@@ -4060,7 +4553,6 @@ INT_PTR CALLBACK transfer_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPAR
             if (id && jobId == id) ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         };
         if (state->history) {
-            state->records = lan::read_records(app.data);
             for (int row = 0; row < static_cast<int>(state->records.size()); ++row) {
                 const auto& entry = state->records[row];
                 const auto peer = entry.deviceId.empty() ? app.peers.end() :
@@ -4069,6 +4561,10 @@ INT_PTR CALLBACK transfer_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPAR
                           peer == app.peers.end() ? entry.peer : peer->name,
                           entry.path.filename().native(), lan::format_progress_bytes(static_cast<double>(entry.bytes)),
                           entry.seconds > 0 ? format_transfer_duration(entry.seconds) : L"—", entry.status});
+            }
+            if (restoreRecord >= 0) {
+                ListView_SetItemState(list, restoreRecord, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                ListView_EnsureVisible(list, restoreRecord, FALSE);
             }
         } else {
             int row = 0;
@@ -4090,6 +4586,11 @@ INT_PTR CALLBACK transfer_dialog_proc(HWND dialog, UINT message, WPARAM wp, LPAR
         return FALSE;
     }
     if (message == WM_NCDESTROY) {
+        if (state->history) {
+            app.historyRefreshPending = app.historyReadAgain = false;
+            ++app.historyGeneration;
+            app.historyReader.request_stop();
+        }
         (state->history ? app.historyDialog : app.queueDialog) = nullptr;
         return FALSE;
     }
@@ -4208,6 +4709,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
     }
     if (!app) return DefWindowProcW(window, message, wp, lp);
+#ifdef FW3_REMOTE_CONTROL
+    if (app->appCatalogChanged && message == app->appCatalogChanged) {
+        app->refresh_app_catalog();
+        return 0;
+    }
+#endif
     if (app->taskbarCreated && message == app->taskbarCreated) {
         app->add_tray();
         return 0;
@@ -4276,13 +4783,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         if (notice.hwndFrom == app->peerList) {
             if (notice.code == NM_CUSTOMDRAW && app->icons)
                 return app->draw_peer(*reinterpret_cast<NMLVCUSTOMDRAW*>(lp));
-            if (notice.code == LVN_GETINFOTIPW && app->icons) {
+            if (notice.code == LVN_GETINFOTIPW) {
                 auto& tip = *reinterpret_cast<NMLVGETINFOTIPW*>(lp);
                 if (tip.iItem >= 0 && static_cast<size_t>(tip.iItem) < app->peers.size() && tip.cchTextMax > 0) {
                     const auto& peer = app->peers[tip.iItem];
-                    const auto name = peer.online || app->relay_online(peer) ? peer.name :
+                    auto name = peer.online || app->relay_online(peer) ? peer.name :
                         peer.name + (app->relayPeers.contains(peer.deviceId) && !app->relayStates.contains(peer.deviceId)
                             ? L" · 외부망" : L" · 꺼짐");
+                    if (!peer.appVersion.empty()) name += L" · FW3 Transfer v" + peer.appVersion;
+                    if (peer.online && peer.hasApps) name += L" · 등록된 앱 있음";
+                    name += std::wstring(L" · Wi-Fi Direct ") + app->direct_status(peer);
                     wcsncpy_s(tip.pszText, tip.cchTextMax, name.c_str(), _TRUNCATE);
                 }
                 return 0;
@@ -4309,6 +4819,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case relaySettings: app->show_relay_server(window); return 0;
         case connectionTools: app->show_connection_tools(window); return 0;
         case wifiDirectToggle: app->toggle_wifi_direct(); return 0;
+        case folderSyncToggle: app->toggle_folder_sync(); return 0;
+        case relayServerToggle: app->toggle_local_relay(); return 0;
 #ifdef FW3_REMOTE_CONTROL
         case manageGames: app->show_game_manager(window); return 0;
 #endif
@@ -4349,7 +4861,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         break;
 #endif
     case WM_TIMER:
-        if (wp == wifiDirectRetryTimer) { app->maybe_join_wifi_direct(); return 0; }
         if (wp == wifiDirectCliTimer) {
             if (app->wifiDirectCliProcess && WaitForSingleObject(app->wifiDirectCliProcess, 0) == WAIT_OBJECT_0) {
                 app->clear_cli_wifi_direct();
@@ -4375,7 +4886,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION:
-        if (wp) app->request_exit();
+        if (wp) {
+            app->exiting = true;
+            app->close_window();
+        }
         return 0;
     case WM_CLOSE:
         if (app->trayInstalled) {
@@ -4385,7 +4899,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         else app->close_window();
         return 0;
     case WM_DESTROY: {
-        app->localRelay.request_stop();
+        app->exiting = true;
+        app->close_mailbox();
         app->toasts.clear();
         app->revoke_drop_target();
         app->stop_network();
@@ -4486,7 +5001,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         App app(lan::data_folder());
         std::error_code error;
         lan::fs::create_directories(app.data, error);
-        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_TAB_CLASSES};
         InitCommonControlsEx(&controls);
         app.icon = LoadIconW(instance, MAKEINTRESOURCEW(101));
         app.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -4510,6 +5025,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         if (trayStart && app.trayInstalled) app.deferredWindowShow = restored;
         else ShowWindow(window, restored);
         app.start_network();
+        if (app.wifiDirectOnStartup) app.set_wifi_direct_enabled(true, false);
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
             if (!IsDialogMessageW(window, &message)) {
@@ -4517,7 +5033,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
                 DispatchMessageW(&message);
             }
         }
-        app.stop_network();
         status = static_cast<int>(message.wParam);
     } catch (const lan::Error& error) {
         MessageBoxW(nullptr, error.message.c_str(), title, MB_ICONERROR);

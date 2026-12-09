@@ -99,7 +99,7 @@ INT_PTR CALLBACK grid_dialog(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noex
         if (dialog->percentTenths % 10)
             swprintf_s(current, L"%u.%u", dialog->percentTenths / 10, dialog->percentTenths % 10);
         else swprintf_s(current, L"%u", dialog->percentTenths / 10);
-        const auto edit = control(L"EDIT", current, WS_TABSTOP | ES_AUTOHSCROLL, thresholdId, WS_EX_CLIENTEDGE);
+        const auto edit = control(L"EDIT", current, WS_TABSTOP | ES_AUTOHSCROLL, thresholdId);
         const auto ok = control(L"BUTTON", L"적용", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK);
         const auto cancel = control(L"BUTTON", L"취소", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL);
         if (!edit || !ok || !cancel ||
@@ -112,6 +112,7 @@ INT_PTR CALLBACK grid_dialog(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noex
         SendMessageW(edit, EM_SETLIMITTEXT, 5, 0);
         const auto dpi = GetDpiForWindow(hwnd);
         dialog->appearance.apply(hwnd, dpi);
+        style_dialog_field(edit, dialog->appearance.core);
         (void)style_button(ok, Button::primary);
         (void)style_button(cancel, Button::secondary);
         const auto size = window_size(hwnd, dpi, 310, 128);
