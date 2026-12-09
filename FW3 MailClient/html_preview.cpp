@@ -2,6 +2,7 @@
 #include "external_images.hpp"
 #include "mail.hpp"
 #include "Fw3MailDocument.hpp"
+#include "Fw3Ui.hpp"
 #include <objbase.h>
 #include <WebView2.h>
 #include <wrl.h>
@@ -208,6 +209,16 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
     double fitWidth{}, fitZoom{1};
     bool fitting{}, fitAgain{}, firstFit{};
     std::string messageKey;
+    struct CopyMenu {
+        ComPtr<ICoreWebView2ContextMenuRequestedEventArgs> args;
+        ComPtr<ICoreWebView2Deferral> deferral;
+        POINT location{};
+        INT32 command{};
+        bool enabled{};
+        unsigned generation{};
+        ~CopyMenu() { if (deferral) deferral->Complete(); }
+    };
+    std::unique_ptr<CopyMenu> copyMenu;
     struct ImageResult { size_t id; std::optional<HtmlImage> image; };
     struct ImagePipe {
         std::mutex mutex;
@@ -556,6 +567,33 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                 web_address(url) && !url.starts_with(previewOrigin)) return external_image(args,url);
         return respond(args,{},L"Cache-Control: no-store",403);
     }
+    void queue_copy_menu(ICoreWebView2ContextMenuRequestedEventArgs* args) {
+        auto request = std::make_unique<CopyMenu>();
+        request->args = args;
+        request->generation = generation;
+        if (FAILED(args->get_Location(&request->location))) return;
+        ComPtr<ICoreWebView2ContextMenuItemCollection> items;
+        UINT32 count{};
+        if (SUCCEEDED(args->get_MenuItems(&items)) && items && SUCCEEDED(items->get_Count(&count))) {
+            for (UINT32 index = 0; index < count; ++index) {
+                ComPtr<ICoreWebView2ContextMenuItem> item;
+                LPWSTR raw{};
+                if (FAILED(items->GetValueAtIndex(index,&item)) || !item || FAILED(item->get_Name(&raw))) continue;
+                const std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> name(raw,CoTaskMemFree);
+                const std::wstring_view key = raw ? raw : L"";
+                BOOL enabled{};
+                if ((key == L"copy" || key == L"copyImage") && SUCCEEDED(item->get_IsEnabled(&enabled)) &&
+                    enabled && SUCCEEDED(item->get_CommandId(&request->command))) {
+                    request->enabled = true;
+                    break;
+                }
+            }
+        }
+        if (FAILED(args->GetDeferral(&request->deferral))) return;
+        copyMenu = std::move(request);
+        if (!PostMessageW(parent,htmlCopyMenuRequested,0,0)) copyMenu.reset();
+    }
+
     HRESULT install() {
         const auto weak = weak_from_this();
         if (FAILED(controller->get_CoreWebView2(&view))) return E_FAIL;
@@ -565,6 +603,16 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
         settings->put_AreDevToolsEnabled(FALSE);
         settings->put_AreDefaultContextMenusEnabled(FALSE);
         settings->put_AreDefaultScriptDialogsEnabled(FALSE);
+        ComPtr<ICoreWebView2_11> contextMenus;
+        EventRegistrationToken menuToken{};
+        if (SUCCEEDED(view.As(&contextMenus)) && SUCCEEDED(contextMenus->add_ContextMenuRequested(
+            Callback<ICoreWebView2ContextMenuRequestedEventHandler>([weak](auto*,auto* args) noexcept {
+                args->put_Handled(TRUE);
+                if (const auto state = weak.lock(); state && state->controllerVisible) {
+                    try { state->queue_copy_menu(args); } catch (...) {}
+                }
+                return S_OK;
+            }).Get(),&menuToken))) settings->put_AreDefaultContextMenusEnabled(TRUE);
         ComPtr<ICoreWebView2Settings3> shortcuts;
         if (SUCCEEDED(settings.As(&shortcuts))) shortcuts->put_AreBrowserAcceleratorKeysEnabled(FALSE);
         ComPtr<ICoreWebView2Controller4> drop;
@@ -752,6 +800,26 @@ void HtmlPreview::finish_image_requests() {
     if (state_) state_->finish_image_requests();
 }
 
+void HtmlPreview::show_copy_menu(const fw3::ui::Context& core) {
+    const auto state = state_;
+    if (!state) return;
+    const auto request = std::move(state->copyMenu);
+    if (!request || !state->controllerVisible || request->generation != state->generation) return;
+    auto point = request->location;
+    point.x += state->bounds.left;
+    point.y += state->bounds.top;
+    ClientToScreen(state->parent,&point);
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT copy = 1;
+    AppendMenuW(menu,request->enabled ? MF_STRING : MF_STRING | MF_GRAYED,copy,L"복사");
+    const auto selected = fw3::ui::track_popup_menu(core,menu,TPM_RIGHTBUTTON,point.x,point.y,state->parent,
+        {{copy,fw3::ui::ToolIcon::clipboard}});
+    DestroyMenu(menu);
+    if (selected == copy && state->controllerVisible && request->generation == state->generation)
+        request->args->put_SelectedCommandId(request->command);
+}
+
 void HtmlPreview::layout(RECT bounds,bool visible) {
     if (!state_) return;
     const bool moved = !EqualRect(&state_->bounds,&bounds);
@@ -814,6 +882,7 @@ void HtmlPreview::stop_find() {
 
 void HtmlPreview::clear() {
     if (!state_) return;
+    state_->copyMenu.reset();
     state_->cancel_image_requests();
     state_->stop_find();
     state_->mail = nullptr;

@@ -7113,60 +7113,42 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 editor->attachment_menu(lp);
                 return 0;
             }
-            if (reinterpret_cast<HWND>(wp) == editor->bodyEdit) {
-                const auto edit = editor->bodyEdit;
+            if (const auto edit = reinterpret_cast<HWND>(wp); edit == editor->bodyEdit ||
+                    std::ranges::find(editor->fields,edit) != editor->fields.end()) {
+                const bool body = edit == editor->bodyEdit;
                 POINT at{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-                if (at.x == -1 && at.y == -1) {
-                    GetCaretPos(&at);
+                if (lp == -1) {
+                    if (!GetCaretPos(&at)) at = {};
                     ClientToScreen(edit,&at);
-                } else if (!editor->html && !editor->worker.joinable()) {
+                } else if (body && !editor->html && !editor->worker.joinable()) {
                     auto local = at;
                     ScreenToClient(edit,&local);
                     if (const auto image = editor->image_at(local)) editor->frame_image(image->cp);
                 }
                 auto menu = CreatePopupMenu();
                 if (!menu) return 0;
-                CHARRANGE range{};
-                SendMessageW(edit,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&range));
-                const auto state = [&](bool enabled) { return enabled ? MF_STRING : MF_STRING | MF_GRAYED; };
-                const bool editable = !editor->worker.joinable() && editor->deliveryState == DeliveryState::draft;
-                const bool selection = range.cpMin != range.cpMax;
-                AppendMenuW(menu,state(editable && SendMessageW(edit,EM_CANUNDO,0,0)),undoEdit,L"실행 취소");
-                AppendMenuW(menu,state(editable && SendMessageW(edit,EM_CANREDO,0,0)),redoEdit,L"다시 실행");
-                AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-                AppendMenuW(menu,state(editable && selection),cutText,L"잘라내기");
-                AppendMenuW(menu,state(selection),copyText,L"복사");
-                const bool pasteFiles = editor->can_attach_files() && IsClipboardFormatAvailable(CF_HDROP);
-                AppendMenuW(menu,state(pasteFiles || (editable && (editor->can_paste_images() ||
-                    (!editor->html && clipboard_has_picture()) || SendMessageW(edit,EM_CANPASTE,0,0)))),
-                    pasteText,L"붙여넣기");
-                AppendMenuW(menu,state((editable || editor->autoSaving) && SendMessageW(edit,EM_CANPASTE,CF_UNICODETEXT,0)),
-                    pastePlainText,L"텍스트만 붙여넣기\tCtrl+Shift+V");
-                AppendMenuW(menu,state(GetWindowTextLengthW(edit) > 0),selectText,L"모두 선택");
-                if (!editor->html) {
-                    AppendMenuW(menu,state(editable && IsClipboardFormatAvailable(CF_UNICODETEXT)),
-                        pasteTableData,L"표 데이터 붙여넣기");
-                    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-                    AppendMenuW(menu,state(editable),insertLink,L"링크 삽입 또는 편집\tCtrl+K");
-                    AppendMenuW(menu,state(editable),clearTextFormat,L"글자 서식 지우기\tCtrl+Space");
-                    if (editable && editor->selected_image()) {
-                        AppendMenuW(menu,MF_STRING,resizeInlineImage,L"이미지 크기 조정…");
-                        AppendMenuW(menu,MF_STRING,restoreInlineImage,L"이미지 크기 복원");
-                    }
-                    if (editable && editor->selected_image(true))
-                        AppendMenuW(menu,MF_STRING,editImageDescription,L"그림 대체 텍스트…");
+                DWORD first{}, last{};
+                SendMessageW(edit,EM_GETSEL,reinterpret_cast<WPARAM>(&first),reinterpret_cast<LPARAM>(&last));
+                const bool selected = first != last;
+                const bool editable = !editor->worker.joinable() && editor->deliveryState == DeliveryState::draft &&
+                    !(GetWindowLongPtrW(edit,GWL_STYLE) & ES_READONLY);
+                const auto flags = [](bool enabled) { return enabled ? MF_STRING : MF_STRING | MF_GRAYED; };
+                AppendMenuW(menu,flags(selected),copyText,L"복사");
+                if (editable) {
+                    AppendMenuW(menu,flags(selected),cutText,L"잘라내기");
+                    const bool canPaste = body ?
+                        ((editor->can_attach_files() && IsClipboardFormatAvailable(CF_HDROP)) || editor->can_paste_images() ||
+                         (!editor->html && clipboard_has_picture()) || SendMessageW(edit,EM_CANPASTE,0,0)) :
+                        (IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_TEXT));
+                    AppendMenuW(menu,flags(canPaste),pasteText,L"붙여넣기");
                 }
-                const auto result = ui::track_popup_menu(editor->paper,menu,TPM_RIGHTBUTTON,at.x,at.y,hwnd,
-                    {{undoEdit,ui::ToolIcon::restore},{redoEdit,ui::ToolIcon::redo},{cutText,ui::ToolIcon::scissors},
-                     {copyText,ui::ToolIcon::files},{pasteText,ui::ToolIcon::clipboard},{insertLink,ui::ToolIcon::hyperlink},
-                     {pastePlainText,ui::ToolIcon::clipboard},
-                     {pasteTableData,ui::ToolIcon::grid},
-                     {resizeInlineImage,ui::ToolIcon::imageResize},{restoreInlineImage,ui::ToolIcon::restore},
-                     {editImageDescription,ui::ToolIcon::textTool},
-                     {clearTextFormat,ui::ToolIcon::eraser}},edit);
+                const auto result = ui::track_popup_menu(body ? editor->paper : editor->core,menu,TPM_RIGHTBUTTON,at.x,at.y,hwnd,
+                    {{copyText,ui::ToolIcon::files},{cutText,ui::ToolIcon::scissors},{pasteText,ui::ToolIcon::clipboard}},edit);
                 DestroyMenu(menu);
-                if (result == undoEdit || result == redoEdit) editor->edit_history(edit,result == redoEdit);
-                else if (result) editor->click(result,0);
+                if (result) {
+                    if (body) editor->click(result,0);
+                    else SendMessageW(edit,result == copyText ? WM_COPY : result == cutText ? WM_CUT : WM_PASTE,0,0);
+                }
                 return 0;
             }
             break;

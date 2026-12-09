@@ -1974,15 +1974,8 @@ SendVerification verify_send(Store& store,Id draft,std::stop_token stop) {
         return (" " + folder.flags + ' ').find(" \\sent ") != std::string::npos;
     };
     const bool hasDesignated = std::ranges::any_of(folders,designated);
-    size_t checked = 0;
-    for (const auto& folder : folders) {
-        const auto slash = folder.name.rfind('/');
-        const auto leaf = lower(std::string_view(folder.name).substr(slash == folder.name.npos ? 0 : slash + 1));
-        if (hasDesignated ? !designated(folder) :
-            leaf != "sent" && leaf != "sent mail" && leaf != "sent items" && leaf != "sent messages" &&
-            leaf != "보낸 편지함" && leaf != "보낸편지함" && leaf != "보낸메일함") continue;
+    const auto verifyFolder = [&](const Folder& folder) {
         cancelled(stop);
-        if (++checked > 4) break;
         imap->command("EXAMINE " + imap_quote(folder.wire));
         const auto matches = ids(imap->command("UID SEARCH HEADER Message-ID " + imap_quote(attempt->messageId)),true);
         // SEARCH HEADER is a substring search. Check the actual ID and sender before closing a draft.
@@ -1991,7 +1984,7 @@ SendVerification verify_send(Store& store,Id draft,std::stop_token stop) {
             if (i) uids += ',';
             uids += matches[i];
         }
-        if (uids.empty()) continue;
+        if (uids.empty()) return false;
         const auto headers = imap->command("UID FETCH " + uids + " (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)]<0.8192>)");
         for (const auto& response : headers) {
             if (response.literal.empty()) continue;
@@ -2001,7 +1994,29 @@ SendVerification verify_send(Store& store,Id draft,std::stop_token stop) {
                 continue;
             cancelled(stop);
             resolve_send(store,draft,true,attempt->token);
-            return SendVerification::recovered;
+            return true;
+        }
+        return false;
+    };
+    size_t checked = 0;
+    for (const auto& folder : folders) {
+        const auto slash = folder.name.rfind('/');
+        const auto leaf = lower(std::string_view(folder.name).substr(slash == folder.name.npos ? 0 : slash + 1));
+        if (hasDesignated ? !designated(folder) :
+            leaf != "sent" && leaf != "sent mail" && leaf != "sent items" && leaf != "sent messages" &&
+            leaf != "보낸 편지함" && leaf != "보낸편지함" && leaf != "보낸메일함") continue;
+        if (checked == 4) break;
+        ++checked;
+        if (verifyFolder(folder)) return SendVerification::recovered;
+    }
+    const auto inboxFolder = std::ranges::find_if(folders,[](const Folder& folder) { return lower(folder.wire) == "inbox"; });
+    if (inboxFolder != folders.end()) {
+        const auto draftAddresses = parse_mail_addresses(store.raw(draft));
+        for (const auto* field : {&draftAddresses.to,&draftAddresses.cc,&draftAddresses.bcc}) {
+            if (std::ranges::none_of(recipients(*field),[&](const auto& address) { return lower(address) == account; })) continue;
+            ++checked;
+            if (verifyFolder(*inboxFolder)) return SendVerification::recovered;
+            break;
         }
     }
     return checked ? SendVerification::notFound : SendVerification::unavailable;
@@ -2082,6 +2097,17 @@ void send_mail(Store& store, std::string_view requested, Id draft, std::stop_tok
             long response{};
             curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &response);
             const bool rejected = response >= 400 && response < 600;
+            if (input.empty() && response == 552) {
+                // Preserve the exact attempt when the rejection arrives after the full upload.
+                // The sender's server copy can confirm an otherwise conflicting delivery result.
+                deliveryUnknown = true;
+                try {
+                    if (!stop.stop_requested() && verify_send(store,draft,stop) == SendVerification::recovered) return;
+                } catch (const std::exception&) {
+                    // Keep the attempt locked for a later verification when IMAP is unavailable.
+                }
+                throw std::runtime_error("SMTP 552 · 서버가 거절 응답을 보냈지만 발송 여부를 확인하지 못했습니다. 다시 보내기 전에 서버에서 확인하세요.");
+            }
             deliveryUnknown = input.empty() && !rejected;
             if (deliveryUnknown) throw std::runtime_error("발송 결과를 확인할 수 없습니다. 다시 보내기 전에 서버의 보낸 편지함을 확인하세요.");
             cancelled(stop);

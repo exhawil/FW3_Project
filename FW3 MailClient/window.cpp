@@ -123,7 +123,7 @@ enum Command : int {
     messageMenu, searchField, foldersView, listView, openMessage, sendDraft, openReadWindow, attachmentList, openAttachment, saveAttachment,
     previewReply, previewForward, previewBody, manageStore, scanData, addressBook, showAll, showUnread, sortMessages,
     sortDirection, sortDate, sortSender, sortRecipient, sortSubject,
-    copyBodyImage, saveBodyImage,
+    copyBodyImage, reservedBodyImageCommand,
     themeLight, themeDark, signIn, configureGoogle, naverAccount, serverAccount, defaultSender, syncAccount, syncAll,
     readMail, archiveMail, trashMail, moveMail, cancelJob, editDraft, toggleRecipients, addLocalFolder, renameLocalFolder, fileHistory,
     deleteLocalFolder, renameMailbox, additionalFoldersView, syncGmailAll, externalImageMenu, flagMail, restoreMail,
@@ -4253,84 +4253,48 @@ void copy_body_image(App& a,const PreviewImage& image) {
     SetWindowTextW(a.status,L"그림을 복사했습니다.");
 }
 
-void image_menu(App& a,int index,POINT location) {
-    const auto& order = a.renderedImages;
-    if (index < 0 || static_cast<size_t>(index) >= order.size() || order[index] >= a.previewImages.items.size()) return;
-    const auto imageIndex = order[index];
-    const auto generation = a.previewSequence;
-    a.selectedImage = index;
-    InvalidateRect(a.body,nullptr,FALSE);
-    UpdateWindow(a.body);
-    ClientToScreen(a.body,&location);
-    Menu menu;
-    menu.add(copyBodyImage,L"복사");
-    menu.add(saveBodyImage,L"그림으로 저장…");
-    const auto selected = ui::track_popup_menu(a.core,menu.handle,TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-        location.x,location.y,a.window,{{copyBodyImage,ToolIcon::clipboard},{saveBodyImage,ToolIcon::saveAs}},a.body);
-    if (generation != a.previewSequence) return;
-    const auto& image = a.previewImages.items[imageIndex];
-    if (selected == copyBodyImage) copy_body_image(a,image);
-    else if (selected == saveBodyImage)
-        start_mail_file(a.window,a.status,{a.database,a.previewId,image.partIndex,utf8(image.name),a.previewContentRevision},
-            image.name.empty() ? L"그림" : image.name,false,true);
-}
-
-void open_document(App& a,int action,std::wstring_view excerpt = {});
-
-std::wstring selected_reply_text(HWND body) {
+void reading_copy_menu(App& a,HWND body,LPARAM coordinates) {
     CHARRANGE selection{};
     SendMessageW(body,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));
-    if (selection.cpMax <= selection.cpMin ||
-        static_cast<size_t>(selection.cpMax-selection.cpMin) > fw3::maildoc::ReplyExcerpt::capacity) return {};
-    const auto ole = body_ole(body);
-    Microsoft::WRL::ComPtr<ITextDocument> document;
-    Microsoft::WRL::ComPtr<ITextRange> range;
-    Microsoft::WRL::ComPtr<ITextRange2> visible;
-    if (!ole || FAILED(ole.As(&document)) || FAILED(document->Range(selection.cpMin,selection.cpMax,&range)) ||
-        FAILED(range.As(&visible))) return {};
-    BSTR raw{};
-    if (FAILED(visible->GetText2(tomNoHidden,&raw))) return {};
-    const std::unique_ptr<wchar_t,decltype(&SysFreeString)> owned(raw,SysFreeString);
-    std::wstring text(raw ? raw : L"",SysStringLen(raw));
-    std::erase_if(text,[](wchar_t ch) { return ch==L'\ufffc' || ch==L'\ufff9' || ch==L'\ufffb' || ch==L'\uffff'; });
-    std::ranges::replace(text,L'\a',L'\t');
-    const auto first = text.find_first_not_of(L" \t\r\n");
-    if (first == text.npos || text.size() > fw3::maildoc::ReplyExcerpt::capacity) return {};
-    return text.substr(first,text.find_last_not_of(L" \t\r\n")-first+1);
-}
-
-bool reply_selection_menu(App& a,LPARAM coordinates) {
-    const auto text = selected_reply_text(a.body);
-    if (text.empty()) return false;
     POINT at{GET_X_LPARAM(coordinates),GET_Y_LPARAM(coordinates)};
+    int image = -1;
     if (coordinates == -1) {
-        CHARRANGE selection{};
-        SendMessageW(a.body,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));
-        SendMessageW(a.body,EM_POSFROMCHAR,reinterpret_cast<WPARAM>(&at),selection.cpMin);
-        ClientToScreen(a.body,&at);
+        SendMessageW(body,EM_POSFROMCHAR,reinterpret_cast<WPARAM>(&at),selection.cpMin);
+        ClientToScreen(body,&at);
+    } else if (body == a.body && selection.cpMin == selection.cpMax) {
+        auto local = at;
+        ScreenToClient(body,&local);
+        image = body_image_at(a,local);
     }
     const auto generation = a.previewSequence;
     Menu menu;
-    constexpr UINT copy = 1;
-    menu.add(copy,L"복사");
-    menu.separator();
-    menu.add(replyMail,L"선택한 내용에 회신");
-    menu.add(replyAll,L"선택한 내용에 전체 회신");
-    const auto action = ui::track_popup_menu(a.paper,menu.handle,TPM_RIGHTBUTTON,at.x,at.y,a.window,
-        {{copy,ToolIcon::clipboard},{replyMail,ToolIcon::mailReply},{replyAll,ToolIcon::mailReplyAll}},a.body);
-    if (generation == a.previewSequence) {
-        if (action == copy) SendMessageW(a.body,WM_COPY,0,0);
-        if (action == replyMail || action == replyAll) open_document(a,action,text);
-    }
-    return true;
+    menu.add(copyBodyImage,L"복사",image >= 0 || selection.cpMax > selection.cpMin ? 0 : MF_GRAYED);
+    const auto selected = ui::track_popup_menu(a.paper,menu.handle,TPM_RIGHTBUTTON,at.x,at.y,a.window,
+        {{copyBodyImage,ToolIcon::clipboard}},body);
+    if (generation != a.previewSequence || selected != copyBodyImage) return;
+    if (image < 0) SendMessageW(body,WM_COPY,0,0);
+    else if (static_cast<size_t>(image) < a.renderedImages.size() &&
+             a.renderedImages[image] < a.previewImages.items.size())
+        copy_body_image(a,a.previewImages.items[a.renderedImages[image]]);
 }
+
+void open_document(App& a,int action);
 
 LRESULT CALLBACK reading_text_proc(HWND body,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
     auto& a = *reinterpret_cast<App*>(data);
     if (message == WM_NCDESTROY) RemoveWindowSubclass(body,reading_text_proc,id);
     const bool mainBody = body == a.body;
     try {
-        if (mainBody && message == WM_CONTEXTMENU && reply_selection_menu(a,lp)) return 0;
+        if (message == WM_CONTEXTMENU || message == WM_RBUTTONUP) {
+            if (message == WM_RBUTTONUP) {
+                POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+                ClientToScreen(body,&point);
+                lp = MAKELPARAM(point.x,point.y);
+            }
+            reading_copy_menu(a,body,lp);
+            return 0;
+        }
+        if (message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK) return 0;
         if (mainBody && message == WM_MOUSEWHEEL && !a.renderedImages.empty() &&
             !(GET_KEYSTATE_WPARAM(wp) & (MK_CONTROL | MK_SHIFT))) {
             UINT lines = 3;
@@ -4365,43 +4329,31 @@ LRESULT CALLBACK reading_text_proc(HWND body,UINT message,WPARAM wp,LPARAM lp,UI
                 a.bodyWheelRemainder = 0;
             return 0;
         }
-        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK ||
-            message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK) {
-            const auto button = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK ? MK_LBUTTON : MK_RBUTTON;
-            a.ignoredReadButtons &= ~static_cast<unsigned>(button);
+        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+            a.ignoredReadButtons &= ~static_cast<unsigned>(MK_LBUTTON);
             const POINT location{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
             if (mainBody && body_image_at(a,location) >= 0) return 0;
-            if (mainBody && button == MK_RBUTTON) {
-                CHARRANGE selected{};
-                SendMessageW(body,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selected));
-                if (selected.cpMax > selected.cpMin) {
-                    const auto at = SendMessageW(body,EM_CHARFROMPOS,0,reinterpret_cast<LPARAM>(&location));
-                    if (at >= selected.cpMin && at < selected.cpMax) return 0;
-                }
-            }
             if (!reading_text_at(body,location)) {
-                a.ignoredReadButtons |= button;
+                a.ignoredReadButtons |= MK_LBUTTON;
                 return 0;
             }
         }
-        if (message == WM_LBUTTONUP || message == WM_RBUTTONUP) {
-            const auto button = message == WM_LBUTTONUP ? MK_LBUTTON : MK_RBUTTON;
-            if (a.ignoredReadButtons & button) {
-                a.ignoredReadButtons &= ~static_cast<unsigned>(button);
+        if (message == WM_LBUTTONUP) {
+            if (a.ignoredReadButtons & MK_LBUTTON) {
+                a.ignoredReadButtons &= ~static_cast<unsigned>(MK_LBUTTON);
                 return 0;
             }
             if (mainBody && !a.previewImages.items.empty()) {
                 const POINT location{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-                if (const auto image = body_image_at(a,location); image >= 0) { image_menu(a,image,location); return 0; }
+                if (const auto image = body_image_at(a,location); image >= 0) {
+                    a.selectedImage = image;
+                    InvalidateRect(body,nullptr,FALSE);
+                    return 0;
+                }
                 if (a.selectedImage >= 0) {
                     a.selectedImage = -1;
                     InvalidateRect(body,nullptr,FALSE);
                 }
-            }
-            if (mainBody && message == WM_RBUTTONUP) {
-                POINT at{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-                ClientToScreen(body,&at);
-                if (reply_selection_menu(a,MAKELPARAM(at.x,at.y))) return 0;
             }
         }
         const auto result = DefSubclassProc(body,message,wp,lp);
@@ -4754,10 +4706,10 @@ void attachment_menu(App& a,LPARAM coordinates) {
     }
 }
 
-void open_document(App& a,int action,std::wstring_view excerpt) {
+void open_document(App& a,int action) {
     if (action != composeMail && a.messageList.selection_count() > 1) return;
     const auto* row = a.selected();
-    if ((!row && action != composeMail) || (!excerpt.empty() && (!row || row->id != a.previewId))) return;
+    if (!row && action != composeMail) return;
     const bool protectedMailbox = store_is_read_only(a.database);
     const bool isDraft = row && row->account.empty() && row->folder == drafts && !protectedMailbox;
     if (action == openReadWindow || (action == openMessage && !isDraft && !a.reader)) {
@@ -4777,20 +4729,7 @@ void open_document(App& a,int action,std::wstring_view excerpt) {
     if (!database.empty()) args.insert(args.end(), {L"--store",database.native()});
     if (protectedMailbox && action != composeMail) args.insert(args.end(),{L"--source-store",a.database.native()});
     const auto editor = fw3::app::executable();
-    if (!excerpt.empty()) {
-        using fw3::maildoc::ReplyExcerpt;
-        SECURITY_ATTRIBUTES attributes{sizeof(attributes),nullptr,TRUE};
-        const std::unique_ptr<void,decltype(&CloseHandle)> mapping(
-            CreateFileMappingW(INVALID_HANDLE_VALUE,&attributes,PAGE_READWRITE,0,sizeof(ReplyExcerpt),nullptr),CloseHandle);
-        const std::unique_ptr<void,decltype(&UnmapViewOfFile)> view(mapping ?
-            MapViewOfFile(mapping.get(),FILE_MAP_WRITE,0,0,sizeof(ReplyExcerpt)) : nullptr,UnmapViewOfFile);
-        if (!view || excerpt.size() > ReplyExcerpt::capacity) throw std::runtime_error("회신에 인용할 내용을 전달하지 못했습니다.");
-        auto& data = *static_cast<ReplyExcerpt*>(view.get());
-        data.length = static_cast<std::uint32_t>(excerpt.size());
-        std::ranges::copy(excerpt,data.text);
-        args.insert(args.end(),{L"--quote-handle",std::to_wstring(reinterpret_cast<ULONG_PTR>(mapping.get()))});
-        if (fw3::app::launch(editor,args,mapping.get())) return;
-    } else if (fw3::app::launch(editor,args)) return;
+    if (fw3::app::launch(editor,args)) return;
     throw std::runtime_error("메일 작성 창을 시작할 수 없습니다.");
 }
 
@@ -7565,8 +7504,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                     focus_mail_pane(*a,shortcut == PreviewShortcut::previousPane,true);
             }
             return 0;
+        case htmlCopyMenuRequested: a->htmlPreview.show_copy_menu(a->paper); return 0;
         case WM_CONTEXTMENU:
-            if (reinterpret_cast<HWND>(wp) == a->body && reply_selection_menu(*a,lp)) return 0;
             if (reinterpret_cast<HWND>(wp) == a->attachmentFiles) {
                 attachment_menu(*a,lp);
                 return 0;
