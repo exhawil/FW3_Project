@@ -6,6 +6,7 @@
 #include "inspection_identity.hpp"
 #include "network_settings.hpp"
 #include "process_image.hpp"
+#include "youtube_player.hpp"
 
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -16,6 +17,8 @@
 #include <atomic>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 namespace fw3::guard {
 namespace {
@@ -27,10 +30,13 @@ constexpr DWORD headerTimeoutMs = 3000;
 class Socket {
 public:
     explicit Socket(SOCKET socket) : socket_(socket) {}
-    ~Socket() { if (socket_ != INVALID_SOCKET) closesocket(socket_); }
+    ~Socket() { close(); }
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
     [[nodiscard]] SOCKET get() const { return socket_; }
+    void close() {
+        if (socket_ != INVALID_SOCKET) closesocket(release());
+    }
     [[nodiscard]] SOCKET release() {
         const auto socket = socket_;
         socket_ = INVALID_SOCKET;
@@ -53,13 +59,22 @@ struct ProxyState {
     HANDLE stop;
     std::atomic<unsigned> active = 0;
     std::atomic<unsigned> tunnels = 0;
+    std::mutex clientMutex;
+    std::array<std::optional<SOCKET>, maxConnections> clients{};
 };
 
 struct Connection {
     Socket socket;
     ProxyState& state;
-    Connection(SOCKET owned, ProxyState& server) : socket(owned), state(server) {}
-    ~Connection() { --state.active; }
+    Connection(SOCKET owned, ProxyState& server) : socket(owned), state(server) {
+        const std::lock_guard lock(state.clientMutex);
+        *std::ranges::find(state.clients, std::optional<SOCKET>{}) = owned;
+    }
+    ~Connection() {
+        const std::lock_guard lock(state.clientMutex);
+        *std::ranges::find(state.clients, std::optional{socket.get()}) = std::nullopt;
+        --state.active;
+    }
 };
 
 std::atomic<HANDLE> stopSignal = nullptr;
@@ -293,6 +308,7 @@ bool is_pac_request(std::string_view bytes, std::string_view authority) {
 
 void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
     const std::unique_ptr<Connection> connection(static_cast<Connection*>(context));
+    if (WaitForSingleObject(connection->state.stop, 0) != WAIT_TIMEOUT) return;
     const auto client = connection->socket.get();
     u_long blocking = 0;
     if (ioctlsocket(client, FIONBIO, &blocking) == SOCKET_ERROR) return;
@@ -343,7 +359,7 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
                 ? connection->state.authority->certificate_for(request.host) : nullptr;
             const auto certificate = leaf ? leaf.get() : connection->state.certificate;
             if (certificate_matches_host(certificate, request.host)) {
-                if (is_naver_resource_host(request.host)) {
+                if (is_naver_resource_host(request.host) || is_youtube_resource_host(request.host)) {
                     const BOOL noDelay = TRUE;
                     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
                 }
@@ -366,7 +382,7 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
                      InspectionAuthority* authority, HANDLE stop,
                      const std::function<bool(std::uint16_t)>& ready, HANDLE refresh,
                      const std::function<bool()>& refreshBrowser) {
-    const Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (listener.get() == INVALID_SOCKET) return false;
     int exclusive = 1;
     if (setsockopt(listener.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
@@ -456,11 +472,18 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
             delete pending;
         }
     }
+    WSAEventSelect(listener.get(), nullptr, 0);
+    listener.close();
+    WSACloseEvent(acceptSignal);
+    {
+        const std::lock_guard lock(state.clientMutex);
+        for (const auto& client : state.clients) {
+            if (client) shutdown(*client, SD_BOTH);
+        }
+    }
     CloseThreadpoolCleanupGroupMembers(group, FALSE, nullptr);
     CloseThreadpoolCleanupGroup(group);
     DestroyThreadpoolEnvironment(&environment);
-    WSAEventSelect(listener.get(), nullptr, 0);
-    WSACloseEvent(acceptSignal);
     return success;
 }
 

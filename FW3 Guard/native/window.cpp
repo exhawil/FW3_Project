@@ -6,6 +6,7 @@
 #include "gui_messages.hpp"
 #include "host_name.hpp"
 #include "inspection_identity.hpp"
+#include "kakao_banner.hpp"
 #include "preferences.hpp"
 #include "proxy_journal.hpp"
 #include "startup.hpp"
@@ -44,6 +45,7 @@ enum Id {
     addEntry = 220, removeEntry, selectEntry, testEntry, resetEntries, updateLists, filterCatalog, detectorGuard, toggleAllowlist,
     toggleAutomaticProtection, toggleWindowsStartup, toggleDomainInspection, browseInspectionApp,
     addAppInspectionException, removeAppInspectionException, addRequestException, removeRequestException, addLogException,
+    toggleKakaoBanner,
     saveProtection = 240, createCertificate, trustCertificate, removeCertificate,
     themeSystem = 260, themeLight, themeDark, inspectionMode = 299,
     trayOpen = 401, trayToggle, trayOptions, trayExit, trayHistory,
@@ -100,6 +102,9 @@ struct Window {
     HWND certTitle = nullptr, certDetail = nullptr;
     HWND entries = nullptr, address = nullptr, add = nullptr, remove = nullptr, use = nullptr;
     HWND test = nullptr, reset = nullptr, update = nullptr, catalog = nullptr, detectors = nullptr;
+    HWND kakaoBannerButton = nullptr;
+    guard::KakaoBanner kakaoBanner;
+    bool kakaoBannerFailed = false;
     HWND defaultAllowlist = nullptr, inspectDomain = nullptr;
     HWND inspectionHost = nullptr, inspectionApp = nullptr, browseApp = nullptr, addAppException = nullptr, removeAppException = nullptr;
     HWND requestAddress = nullptr, addRequestRule = nullptr, removeRequestRule = nullptr;
@@ -391,7 +396,9 @@ void layout_options(Window& w) {
     place(w.remove, c.rect(left, listBottom + 51, left + 80, listBottom + 82));
     place(w.reset, c.rect(left + 89, listBottom + 51, left + 185, listBottom + 82));
     place(w.update, c.rect(right - 118, listBottom + 51, right, listBottom + 82));
-    place(w.detectors, c.rect(left, listBottom + 91, left + 239, listBottom + 117));
+    const auto switchGap = left + (right - left) / 2;
+    place(w.detectors, c.rect(left, listBottom + 91, switchGap - 4, listBottom + 117));
+    place(w.kakaoBannerButton, c.rect(switchGap + 4, listBottom + 91, right, listBottom + 117));
     place(w.test, c.rect(right - 221, listBottom + 51, right - 115, listBottom + 82));
     place(w.use, c.rect(right - 107, listBottom + 51, right, listBottom + 82));
     place(w.allowHost, c.rect(left, listBottom + 13, left + 107, listBottom + 45));
@@ -423,7 +430,7 @@ void tune_options(Window& w) {
                       w.update, w.catalog, w.save, w.issue, w.trust, w.revoke, w.mode, w.certDetail,
                       w.allowHost, w.revokeHost, w.viewExceptions, w.historyRefresh, w.allowDomain, w.exceptionDomain,
                       w.cancelException, w.portEntries,
-                      w.portSwitch, w.portRefresh, w.portPath}) c.set_font(item);
+                      w.portSwitch, w.portRefresh, w.portPath, w.kakaoBannerButton}) c.set_font(item);
     c.set_font(w.modeLabel, ui::Type::strong);
     c.set_font(w.certTitle, ui::Type::strong);
     c.set_font(w.pageTitle, ui::Type::title);
@@ -442,6 +449,7 @@ void tune_options(Window& w) {
     ui::style_dialog_field(w.logDetails, c);
     ui::style_dialog_field(w.portPath, c);
     (void)ui::style_tool_button(w.detectors, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
+    (void)ui::style_tool_button(w.kakaoBannerButton, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.defaultAllowlist, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.automaticProtection, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.windowsStartup, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
@@ -790,9 +798,11 @@ void redraw_options(Window& w, bool populate) {
     }
     label(w.viewExceptions, w.viewingExceptions ? L"최근 차단 내역" : L"사이트 예외");
     show_controls({w.update, w.catalog}, filters || threats);
-    show_controls({w.detectors}, filters);
+    show_controls({w.detectors, w.kakaoBannerButton}, filters);
     check_control(w.detectors, w.data.network.defuseDetectors);
+    check_control(w.kakaoBannerButton, w.kakaoBanner.enabled());
     ui::set_tool_button_enabled(w.detectors, !w.pending);
+    ui::set_tool_button_enabled(w.kakaoBannerButton, !w.pending);
     show_controls({w.test, w.use}, dns);
     for (std::size_t i = 0; i < w.themes.size(); ++i) {
         auto item = w.themes[i];
@@ -851,6 +861,7 @@ void redraw_options(Window& w, bool populate) {
         if (protect) status = w.data.certificateTrusted ? L"HTTPS 검사 인증서가 신뢰되었습니다." :
             w.data.preferences.protection.certificate.empty() ? L"HTTPS 검사 인증서가 없습니다." : L"인증서 신뢰가 필요합니다.";
         if (filters) status = w.data.filtersFresh ? L"목록을 최신 상태로 사용하고 있습니다." : L"목록을 갱신할 수 있습니다.";
+        if (filters && w.kakaoBannerFailed) status = L"카카오톡 배너를 감시할 수 없습니다.";
         if (threats) status = w.data.network.threats.empty() ? L"구독 중인 위험 사이트 목록이 없습니다." :
             L"적용된 위험 사이트 규칙  ·  " + count_label(w.data.threats) + L"개";
         if (dns) status = L"현재 선택: " + display_name(w.data.network.activeResolver);
@@ -1105,6 +1116,12 @@ std::string choose_exception_domain(Window& w, std::string_view host) {
 
 void option_command(Window& w, int id) {
     if (w.pending) return;
+    if (id == toggleKakaoBanner && w.page == Page::filters) {
+        work(w, [enable = !w.kakaoBanner.enabled()]() -> std::wstring {
+            return guard::set_kakao_banner_enabled(enable) ? L"" : L"카카오톡 배너 설정을 저장할 수 없습니다.";
+        });
+        return;
+    }
     if (id == addLogException && w.page == Page::requestLog) {
         const auto selected = selected_request(w);
         if (!selected) return;
@@ -1749,6 +1766,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->update = button(hwnd, L"지금 업데이트", updateLists);
             w->catalog = button(hwnd, L"추천 목록…", filterCatalog);
             w->detectors = control(hwnd, L"BUTTON", L"광고 차단 감지 스크립트 대응", WS_TABSTOP | BS_CHECKBOX, detectorGuard);
+            w->kakaoBannerButton = control(hwnd, L"BUTTON", L"카카오톡 배너·팝업 숨기기", WS_TABSTOP | BS_CHECKBOX, toggleKakaoBanner);
             w->defaultAllowlist = control(hwnd, L"BUTTON", L"기본 허용 목록 사용", WS_TABSTOP | BS_CHECKBOX, toggleAllowlist);
             w->inspectDomain = button(hwnd, L"선택한 도메인 검사", toggleDomainInspection);
             w->inspectionHost = control(hwnd, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 322);
@@ -1772,6 +1790,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->windowsStartup = control(hwnd, L"BUTTON", L"Windows 로그인 시 트레이에서 실행",
                                          WS_TABSTOP | BS_CHECKBOX, toggleWindowsStartup);
             ui::add_tooltip(w->detectors, L"검사 중인 사이트에서 알려진 감지 전용 스크립트에 대응합니다.");
+            ui::add_tooltip(w->kakaoBannerButton, L"FW3 Guard가 실행되는 동안 카카오톡의 하단 배너와 광고 팝업을 숨깁니다.");
             w->save = button(hwnd, L"보호 설정 저장", saveProtection);
             w->issue = button(hwnd, L"인증서 준비", createCertificate);
             w->trust = button(hwnd, L"인증서 신뢰…", trustCertificate);
@@ -2067,6 +2086,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case guard::showDashboard: show_dashboard(*w); return 0;
+        case guard::refreshKakaoBanner:
+            w->kakaoBannerFailed = !w->kakaoBanner.enable(hwnd, guard::kakao_banner_enabled());
+            if (w->optionsWindow && w->page == Page::filters) redraw_options(*w, false);
+            return 0;
         case guard::closeDashboard:
             if (w->pending) w->closing = true;
             else destroy_dashboard(*w);
@@ -2085,6 +2108,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
+            if (w->kakaoBanner.handle_timer(wp)) return 0;
             if (wp == trayRetryTimer) {
                 update_tray(*w);
                 return 0;
@@ -2152,6 +2176,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             if (wp) save_windows(*w);
             return 0;
         case WM_DESTROY: {
+            (void)w->kakaoBanner.enable(hwnd, false);
             auto icon = tray_icon(*w);
             if (w->trayAdded) Shell_NotifyIconW(NIM_DELETE, &icon);
             if (w->watching) KillTimer(hwnd, watchTimer);
@@ -2200,6 +2225,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         ui::scale(510, dpi), ui::scale(330, dpi), nullptr, nullptr, instance, &w);
     if (!hwnd) return 1;
     work(w, [] { return L""; }, true);
+    PostMessageW(hwnd, guard::refreshKakaoBanner, 0, 0);
     if (!trayStart) ShowWindow(hwnd, ui::restore_window_placement(hwnd, dashboardPlacement, show));
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

@@ -4,6 +4,7 @@
 #include "gui_messages.hpp"
 #include "host_name.hpp"
 #include "inspection_identity.hpp"
+#include "kakao_banner.hpp"
 #include "loopback_proxy.hpp"
 #include "preferences.hpp"
 #include "protection.hpp"
@@ -29,6 +30,7 @@ void help(std::ostream& output) {
               "  fw3guard filters catalog|list|add URL|remove URL|reset\n"
               "  fw3guard threats catalog|list|add URL|remove URL|update|reset\n"
               "  fw3guard detection status|on|off\n"
+              "  fw3guard kakao-banner status|on|off\n"
               "  fw3guard allowlist list|status|on|off\n"
               "  fw3guard allowlist inspected\n"
               "  fw3guard allowlist inspect|restore DOMAIN\n"
@@ -151,6 +153,18 @@ const char* network_error(fw3::guard::NetworkResult result) {
 
 int main(int argc, char* argv[]) {
     using namespace fw3::guard;
+    if (argc == 3 && std::string_view(argv[1]) == "kakao-banner") {
+        const std::string_view action(argv[2]);
+        if (action == "status") {
+            std::cout << (kakao_banner_enabled() ? "on\n" : "off\n");
+            return 0;
+        }
+        if (action == "on" || action == "off") {
+            if (set_kakao_banner_enabled(action == "on")) return 0;
+            std::cerr << "Could not save the KakaoTalk banner setting.\n";
+            return 1;
+        }
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "ports") return ports_command();
     if (argc == 2 && std::string_view(argv[1]) == "--close-ui") {
         const auto window = FindWindowW(dashboardWindowClass, nullptr);

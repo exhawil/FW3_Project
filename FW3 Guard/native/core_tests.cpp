@@ -168,6 +168,15 @@ int main() {
     require(global.connect_action("server.home.arpa") == ConnectAction::tunnel);
     require(global.connect_action("127.0.0.1") == ConnectAction::tunnel);
     require(global.connect_action("rr1.googlevideo.com") == ConnectAction::tunnel);
+    require(global.connect_action("i.ytimg.com") == ConnectAction::tunnel);
+    require(global.connect_action("www.youtube.com") == ConnectAction::inspect);
+    auto youtubeAssets = std::make_shared<DownloadedRules>();
+    youtubeAssets->blockedPaths.push_back({"ytimg.com", "/test-block/"});
+    youtubeAssets->dangerUrls.push_back({"yt3.ggpht.com", "/threat"});
+    const auto scopedAssets = global.with_downloaded(youtubeAssets);
+    require(scopedAssets.connect_action("i.ytimg.com") == ConnectAction::inspect);
+    require(scopedAssets.connect_action("yt3.ggpht.com") == ConnectAction::inspect);
+    require(!has(scopedAssets.proxy_auto_config(31234), "host === 's.ytimg.com'"));
     require(global.connect_action("delivery.example") == ConnectAction::inspect);
     require(global.request_decision("delivery.example", "/ad", true, {"news.example", ResourceType::script,
         RequestParty::third}).block.reason == BlockReason::path);
@@ -270,14 +279,36 @@ int main() {
     require(!has(scoped.element_style("checkout.store.example"), ".scoped-ad"));
 
     require(youtube_payload("www.youtube.com", "GET", "/watch?v=example") == YouTubePayload::document);
+    require(youtube_payload("www.youtube.com", "GET", "/shorts/example") == YouTubePayload::shortsDocument);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/player?prettyPrint=false") == YouTubePayload::player);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/next") == YouTubePayload::player);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/resolve_url") == YouTubePayload::player);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/get_watch") == YouTubePayload::player);
+    require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/reel/reel_watch_sequence?prettyPrint=false") == YouTubePayload::player);
+    require(youtube_payload("m.youtube.com", "POST", "/youtubei/v1/reel/reel_item_watch") == YouTubePayload::player);
+    require(youtube_payload("www.youtube.com.example", "POST", "/youtubei/v1/reel/reel_watch_sequence") == YouTubePayload::none);
     require(youtube_payload("www.youtube.com", "GET", "/playlist?list=test") == YouTubePayload::document);
     require(youtube_payload("www.youtube.com", "POST", "/youtubei/v1/search") == YouTubePayload::none);
     require(youtube_payload("www.youtube.com.example", "POST", "/youtubei/v1/player") == YouTubePayload::none);
     require(youtube_payload("r1.googlevideo.com", "GET", "/videoplayback") == YouTubePayload::none);
+    const auto tunedWatch = tune_youtube_watch_request(
+        R"({"context":{"client":{"clientName":"WEB"}},"playerRequest":{"videoId":"lyuFLU2Zqz0","playlistId":"RDexample","playbackContext":{}},"params":"original"})", false);
+    require(tunedWatch ==
+        R"({"context":{"client":{"clientName":"WEB"}},"playerRequest":{"videoId":"lyuFLU2Zqz0","playlistId":"RDexample","playbackContext":{"params":"eAFgAQ"},"params":"eAFgAQ"},"params":"eAFgAQ"})");
+    require(tune_youtube_watch_request(R"({"videoId":"lyuFLU2Zqz0","playlistId":"PL","context":{"client":{"clientName":"WEB"}}})", false).empty());
+    require(tune_youtube_watch_request("invalid gzip", true).empty());
+    require(playable_youtube_watch_response(R"([{"playerResponse":{"playabilityStatus":{"status":"OK"},"streamingData":{"serverAbrStreamingUrl":"https://example.com"}}}])"));
+    require(!playable_youtube_watch_response(R"([{"playerResponse":{"playabilityStatus":{"status":"UNPLAYABLE"}}}])"));
+    const std::string originalWatch =
+        R"({"context":{"client":{"clientName":"WEB"}},"playerRequest":{"videoId":"lyuFLU2Zqz0"},"watchNextRequest":{"videoId":"lyuFLU2Zqz0"}})";
+    const auto watchRequests = split_youtube_watch_request(originalWatch, tune_youtube_watch_request(originalWatch, false), false);
+    require(watchRequests.player == R"({"context":{"client":{"clientName":"WEB"}},"playerRequest":{"videoId":"lyuFLU2Zqz0","params":"eAFgAQ"},"params":"eAFgAQ"})");
+    require(watchRequests.next == R"({"context":{"client":{"clientName":"WEB"}},"watchNextRequest":{"videoId":"lyuFLU2Zqz0"}})");
+    const std::string watchBatch = ")]}'\r\n" +
+        std::string(R"([{"playerResponse":{"playabilityStatus":{"status":"OK"},"adSlots":[],"streamingData":{"serverAbrStreamingUrl":"https://example.com"}}},{"watchNextResponse":{"contents":{}}}])");
+    require(youtube_watch_reply_item(watchBatch, true) ==
+        R"({"playerResponse":{"playabilityStatus":{"status":"OK"},"streamingData":{"serverAbrStreamingUrl":"https://example.com"}}})");
+    require(youtube_watch_reply_item(watchBatch, false) == R"({"watchNextResponse":{"contents":{}}})");
     const std::string metadata = R"({"adPlacements":[{"description":"an ad"}],"playabilityStatus":{"status":"OK"},"streamingData":{"url":"https://video.example/keep","value":12345678901234567890},"videoDetails":{"title":"a \"quoted\" title","adSlots":[1]},"playerAds":[{}],"adSlots":[]})";
     const std::string wanted = R"({"playabilityStatus":{"status":"OK"},"streamingData":{"url":"https://video.example/keep","value":12345678901234567890},"videoDetails":{"title":"a \"quoted\" title","adSlots":[1]}})";
     auto player = metadata;
@@ -301,6 +332,22 @@ int main() {
     require(batch == "[{\"response\":{\"playerResponse\":" + wanted + "}},{\"adSlots\":[1]}]");
     auto truncated = "[" + metadata;
     require(!prune_youtube_ads(truncated, YouTubePayload::player) && truncated == "[" + metadata);
+    const std::string adReel = R"({"command":{"reelWatchEndpoint":{"videoId":"ad","adClientParams":{"isAd":true}}}})";
+    const std::string organicReel = R"({"command":{"reelWatchEndpoint":{"videoId":"organic","adClientParams":{"isAd":false}}}})";
+    const std::string otherEntry = R"({"command":{"otherEndpoint":{"adClientParams":{"isAd":true}}}})";
+    std::string reels = "{\"entries\":[" + adReel + "," + organicReel + "],\"continuation\":\"page2\"}";
+    require(prune_youtube_ads(reels, YouTubePayload::player) &&
+        reels == "{\"entries\":[" + organicReel + "],\"continuation\":\"page2\"}");
+    std::string reelWrapper = ")]}'\n{\"reelWatchSequenceResponse\":{\"entries\":[" + otherEntry + "," + adReel + "]}}";
+    require(prune_youtube_ads(reelWrapper, YouTubePayload::player) &&
+        reelWrapper == ")]}'\n{\"reelWatchSequenceResponse\":{\"entries\":[" + otherEntry + "]}}");
+    auto embedded = "<script nonce=\"nonce\">" + std::string(initialYouTubeReels) + R"('\x7b\x22entries\x22:\x5b)" +
+        adReel + "," + organicReel + R"(\x5d,\x22text\x22:\x22\ud83e\uddc0\x3c/script\x3e\x22\x7d';</script>)";
+    const auto originalEmbedded = embedded;
+    require(!prune_youtube_ads(embedded, YouTubePayload::document) && embedded == originalEmbedded);
+    require(prune_youtube_ads(embedded, YouTubePayload::shortsDocument));
+    require(embedded.find(adReel) == std::string::npos && embedded.find(organicReel) != std::string::npos &&
+        embedded.find("\xf0\x9f\xa7\x80\\x3c/script>") != std::string::npos);
 
     const std::string header = "CONNECT Googleads.g.Doubleclick.Net:443 HTTP/1.1\r\nHost: googleads.g.doubleclick.net:443\r\n\r\n";
     require(parse_connect_request(std::string_view(header).substr(0, header.size() - 1)).status ==

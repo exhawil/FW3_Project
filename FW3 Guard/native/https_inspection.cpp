@@ -10,9 +10,13 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <utility>
 
 namespace fw3::guard {
@@ -26,6 +30,16 @@ constexpr std::size_t maxRequestHeader = 16384;
 constexpr std::size_t maxDocumentHead = 256 * 1024;
 constexpr std::size_t maxYouTubeDocumentPrefix = 1536 * 1024;
 constexpr std::size_t maxYouTubePlayer = 2 * 1024 * 1024;
+
+struct WatchTiming {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start = Clock::now();
+    int elapsed() const { return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()); }
+    int dns = 0, request = 0, sending = 0, sent = 0, headers = 0, first = 0, body = 0, filtered = 0, published = 0;
+    unsigned protocol = 0, attempts = 0;
+    unsigned long bytes = 0;
+    bool tuned = false;
+};
 
 // Use the page's ad-slot containers so the hidden content takes up no space.
 constexpr std::string_view naverHomeStyle = R"CSS(<style id="fw3-guard-naver">
@@ -132,7 +146,12 @@ struct RequestHeaders {
     bool acceptsDocument = false;
     bool classicScript = false;
     bool rangeRequest = false;
+    bool jsonBody = false;
+    bool signedBody = false;
+    std::string contentEncoding;
 };
+
+bool representation_bound_header(std::string_view name);
 
 std::string_view trim_header_value(std::string_view value) {
     const auto first = value.find_first_not_of(" \t");
@@ -209,11 +228,18 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
     result.classicScript = get && destination == "script" && fetchMode == "no-cors";
     result.acceptsDocument = get && (destination == "document" || destination == "iframe" ||
         destination == "frame" || (destination.empty() && (acceptsHtml || naverHome ||
-                                                           videoPayload == YouTubePayload::document)));
+                                                           youtube_document(videoPayload))));
     if (result.resource == ResourceType::unknown && result.acceptsDocument) result.resource = ResourceType::document;
     const bool transform = inspect && (result.acceptsDocument || videoPayload != YouTubePayload::none);
     for (const auto& [name, line] : fields) {
         if (std::ranges::find(connectionHeaders, name) != connectionHeaders.end()) continue;
+        const auto value = trim_header_value(line.substr(line.find(':') + 1));
+        if (name == "content-type") {
+            result.jsonBody = ascii_lower(trim_header_value(value.substr(0, value.find(';')))) == "application/json";
+        } else if (name == "content-encoding") {
+            result.contentEncoding = result.contentEncoding.empty() ? ascii_lower(value) : "unsupported";
+        }
+        if (representation_bound_header(name)) result.signedBody = true;
         if (transform && (name == "accept-encoding" || name == "if-none-match" || name == "if-modified-since")) continue;
         result.forwarded.append(line.begin(), line.end());
         result.forwarded += L"\r\n";
@@ -544,95 +570,132 @@ std::string downstream_headers(std::string_view headers, bool cleaned, std::stri
 
 bool relay_response(auto& stream, HINTERNET request, std::string_view headers, bool head, std::string_view pageStyle,
                     YouTubePayload videoPayload, bool decompressionEnabled, bool streamDocument,
-                    std::string_view stylesheetUrl, const auto& responseStarted) {
+                    std::string_view stylesheetUrl, bool requirePlayableWatch, WatchTiming* timing, const auto& responseStarted) {
     std::array<char, 16384> body{};
     std::string firstBytes;
     std::string hashes;
     bool cleaned = false;
     bool stylesheetLinked = false;
+    bool headersSent = false;
     std::size_t forwardedBytes = 0;
-    if (videoPayload == YouTubePayload::document && can_clean_response(headers, true)) {
+    if (youtube_document(videoPayload) && can_clean_response(headers, true)) {
         videoPayload = YouTubePayload::player;
         pageStyle = {};
         stylesheetUrl = {};
     }
     const bool playerJson = videoPayload == YouTubePayload::player;
+    if (requirePlayableWatch && !can_clean_response(headers, true)) return false;
     if ((!pageStyle.empty() || !stylesheetUrl.empty() || videoPayload != YouTubePayload::none) && can_clean_response(headers, playerJson)) {
         const auto lowerHeaders = ascii_lower(headers);
         const bool hasHeaderPolicy = lowerHeaders.find("\r\ncontent-security-policy:") != std::string::npos;
-        const bool youtubeDocument = videoPayload == YouTubePayload::document;
+        const bool youtubeDocument = youtube_document(videoPayload);
+        const bool shortsDocument = videoPayload == YouTubePayload::shortsDocument;
         const auto plannedHashes = streamDocument && hasHeaderPolicy && !pageStyle.empty() ? style_hashes(pageStyle) : std::string{};
         const bool streamPrefix = streamDocument && !head && !playerJson && !style_changes_policy(headers, plannedHashes);
-        const auto limit = playerJson ? maxYouTubePlayer : videoPayload == YouTubePayload::document
+        const auto begin_stream = [&] {
+            const auto outgoing = downstream_headers(headers, true, {}, decompressionEnabled, stylesheetUrl);
+            if (outgoing.empty()) return false;
+            responseStarted();
+            headersSent = true;
+            return stream.write(outgoing);
+        };
+        if (youtubeDocument && streamPrefix && !begin_stream()) return headersSent;
+        const auto style_markup = [&](std::size_t headTag) {
+            std::string markup;
+            if (headTag == firstBytes.npos || (pageStyle.empty() && stylesheetUrl.empty()) ||
+                ascii_lower(std::string_view(firstBytes).substr(0, headTag)).find("content-security-policy") != firstBytes.npos)
+                return markup;
+            if (hasHeaderPolicy) hashes = streamDocument ? plannedHashes : style_hashes(pageStyle);
+            if (hasHeaderPolicy && !pageStyle.empty() && hashes.empty()) return markup;
+            markup += pageStyle;
+            if (!stylesheetUrl.empty()) {
+                markup += "<link id=\"fw3-guard-elements\" rel=\"stylesheet\" href=\"";
+                markup += stylesheetUrl;
+                markup += "\">";
+                stylesheetLinked = true;
+            }
+            cleaned = true;
+            return markup;
+        };
+        const auto limit = playerJson || shortsDocument ? maxYouTubePlayer : youtubeDocument
             ? maxYouTubeDocumentPrefix : maxDocumentHead;
         bool complete = false;
         std::size_t headTag = std::string::npos;
         std::size_t markerSearch = 0;
         std::size_t playerStart = std::string::npos;
+        std::size_t reelsStart = std::string::npos;
         std::size_t headEndCandidate = std::string::npos;
+        bool headProcessed = youtubeDocument && pageStyle.empty() && stylesheetUrl.empty();
         while (firstBytes.size() <= limit) {
             DWORD received = 0;
-            if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received)) return forwardedBytes != 0;
+            if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received)) return headersSent;
+            if (timing && firstBytes.empty() && received) timing->first = timing->elapsed();
             if (!received) { complete = true; break; }
             firstBytes.append(body.data(), received);
             if (videoPayload == YouTubePayload::none) {
                 headTag = head_end(ascii_lower(firstBytes));
                 if (headTag != firstBytes.npos) break;
-            } else if (videoPayload == YouTubePayload::document) {
+            } else if (youtubeDocument) {
                 if (playerStart == firstBytes.npos) playerStart = firstBytes.find(initialYouTubePlayer, markerSearch);
-                if (playerStart != firstBytes.npos && firstBytes.find("</script>", playerStart) != firstBytes.npos) break;
+                if (shortsDocument && reelsStart == firstBytes.npos) reelsStart = firstBytes.find(initialYouTubeReels, markerSearch);
+                const auto scriptComplete = [&](std::size_t start) {
+                    return start != firstBytes.npos && firstBytes.find("</script>", start) != firstBytes.npos;
+                };
+                if (scriptComplete(playerStart) && (!shortsDocument || scriptComplete(reelsStart))) break;
             }
             if (streamPrefix) {
-                if (headEndCandidate == firstBytes.npos) {
+                if (!headProcessed && headEndCandidate == firstBytes.npos) {
                     const auto found = ascii_lower(std::string_view(firstBytes).substr(markerSearch)).find("</head");
                     if (found != firstBytes.npos) headEndCandidate = markerSearch + found;
                 }
             }
-            const auto overlap = youtubeDocument ? initialYouTubePlayer.size() - 1 : sizeof("</head") - 2;
+            const auto overlap = shortsDocument ? initialYouTubeReels.size() - 1 :
+                youtubeDocument ? initialYouTubePlayer.size() - 1 : sizeof("</head") - 2;
             markerSearch = firstBytes.size() - std::min(firstBytes.size(), overlap);
             // Keep an overlap for markers split across reads. Changes begin after the forwarded prefix.
             if (streamPrefix) {
-                const auto safeEnd = std::min({headEndCandidate, playerStart, markerSearch});
-                if (safeEnd > forwardedBytes) {
-                    if (!forwardedBytes) {
-                        const auto outgoing = downstream_headers(headers, true, {}, decompressionEnabled, stylesheetUrl);
-                        if (outgoing.empty()) return false;
-                        responseStarted();
-                        if (!stream.write(outgoing)) return true;
+                if (youtubeDocument && !headProcessed && headEndCandidate != firstBytes.npos) {
+                    const auto boundary = head_end(ascii_lower(firstBytes));
+                    if (boundary != firstBytes.npos && boundary >= forwardedBytes &&
+                        boundary <= std::min({playerStart, reelsStart, markerSearch})) {
+                        if (!stream.write(std::string_view(firstBytes).substr(forwardedBytes, boundary - forwardedBytes)) ||
+                            !stream.write(style_markup(boundary))) return true;
+                        forwardedBytes = boundary;
+                        headProcessed = true;
                     }
+                }
+                const auto safeEnd = std::min({headProcessed ? firstBytes.npos : headEndCandidate, playerStart, reelsStart, markerSearch});
+                if (safeEnd > forwardedBytes) {
+                    if (!headersSent && !begin_stream()) return headersSent;
                     if (!stream.write(std::string_view(firstBytes).substr(forwardedBytes, safeEnd - forwardedBytes))) return true;
                     forwardedBytes = safeEnd;
                 }
             }
         }
-        if (!playerJson && (!pageStyle.empty() || !stylesheetUrl.empty())) {
-            if (headTag == firstBytes.npos && videoPayload == YouTubePayload::document) {
+        if (!headProcessed && !playerJson && (!pageStyle.empty() || !stylesheetUrl.empty())) {
+            if (headTag == firstBytes.npos && youtubeDocument) {
                 headTag = head_end(ascii_lower(firstBytes));
             }
-            if (headTag != firstBytes.npos &&
-                ascii_lower(std::string_view(firstBytes).substr(0, headTag)).find("content-security-policy") == firstBytes.npos) {
-                if (hasHeaderPolicy) hashes = streamDocument ? plannedHashes : style_hashes(pageStyle);
-                if (!hasHeaderPolicy || pageStyle.empty() || !hashes.empty()) {
-                    firstBytes.insert(headTag, pageStyle);
-                    if (!stylesheetUrl.empty()) {
-                        const auto link = "<link id=\"fw3-guard-elements\" rel=\"stylesheet\" href=\"" + std::string(stylesheetUrl) + "\">";
-                        firstBytes.insert(headTag, link);
-                        stylesheetLinked = true;
-                    }
-                    cleaned = true;
-                }
-            }
+            const auto markup = style_markup(headTag);
+            if (!markup.empty()) firstBytes.insert(headTag, markup);
         }
-        if ((playerJson && complete) || (videoPayload == YouTubePayload::document && lowerHeaders.find("'sha") == std::string::npos)) {
+        if (timing) {
+            timing->body = timing->elapsed();
+            timing->bytes = static_cast<unsigned long>(firstBytes.size());
+        }
+        if (requirePlayableWatch && (!complete || !playable_youtube_watch_response(firstBytes))) return false;
+        if ((playerJson && complete) || (youtubeDocument && lowerHeaders.find("'sha") == std::string::npos)) {
             cleaned = prune_youtube_ads(firstBytes, videoPayload) || cleaned;
         }
+        if (timing) timing->filtered = timing->elapsed();
     }
-    if (!forwardedBytes) {
+    if (!headersSent) {
         const auto outgoing = downstream_headers(headers, cleaned, hashes, decompressionEnabled,
                                                  stylesheetLinked ? stylesheetUrl : std::string_view{});
         if (outgoing.empty()) return false;
         responseStarted();
         if (!stream.write(outgoing) || head) return true;
+        if (timing) timing->published = timing->elapsed();
     }
     if (firstBytes.size() > forwardedBytes && !stream.write(std::string_view(firstBytes).substr(forwardedBytes))) return true;
     for (;;) {
@@ -668,9 +731,106 @@ HttpHandle make_upstream_session() {
     return session;
 }
 
+bool configure_upstream(HINTERNET request, std::wstring& resolutionName, bool secure, bool http2) {
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+    if (!WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
+        (secure && !WinHttpSetOption(request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, resolutionName.data(),
+                                      static_cast<DWORD>((resolutionName.size() + 1) * sizeof(wchar_t))))) return false;
+    if (http2) {
+        DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        WinHttpSetOption(request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols));
+    }
+    return true;
+}
+
+struct WatchReply {
+    std::string headers;
+    std::string body;
+};
+
+WatchReply fetch_watch_reply(HINTERNET connection, const std::wstring& target, std::wstring resolution,
+                             const std::wstring& forwarding, std::string_view payload, WatchTiming* timing = nullptr) {
+    const HttpHandle request(WinHttpOpenRequest(connection, L"POST", target.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                               WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_ESCAPE_DISABLE),
+                             WinHttpCloseHandle);
+    if (!request || !configure_upstream(request.get(), resolution, true, true)) return {};
+    DWORD gzip = WINHTTP_DECOMPRESSION_FLAG_GZIP;
+    WinHttpSetOption(request.get(), WINHTTP_OPTION_DECOMPRESSION, &gzip, sizeof(gzip));
+    const auto size = static_cast<DWORD>(payload.size());
+    if (timing) timing->sending = timing->elapsed();
+    if (!WinHttpSendRequest(request.get(), forwarding.c_str(), static_cast<DWORD>(forwarding.size()),
+                            const_cast<char*>(payload.data()), size, size, 0)) return {};
+    if (timing) timing->sent = timing->elapsed();
+    if (!WinHttpReceiveResponse(request.get(), nullptr)) return {};
+    auto headers = read_upstream_headers(request.get());
+    if (timing) timing->headers = timing->elapsed();
+    if (!can_clean_response(headers, true)) return {};
+
+    std::array<char, 16384> buffer{};
+    std::string body;
+    while (body.size() <= maxYouTubePlayer) {
+        DWORD received = 0;
+        if (!WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &received)) return {};
+        if (timing && body.empty() && received) timing->first = timing->elapsed();
+        if (!received) {
+            if (timing) {
+                timing->body = timing->elapsed();
+                timing->bytes = static_cast<unsigned long>(body.size());
+            }
+            return {std::move(headers), std::move(body)};
+        }
+        body.append(buffer.data(), received);
+    }
+    return {};
+}
+
+bool relay_split_watch(auto& stream, HINTERNET connection, const std::wstring& target, const std::wstring& resolution,
+                       const std::wstring& forwarding, const std::string& combined, const YouTubeWatchRequests& split,
+                       WatchTiming* timing, const auto& responseStarted) {
+    // Share the existing connection pool while bounding the additional workers across playback requests.
+    static std::counting_semaphore<4> nextSlots(4);
+    if (!nextSlots.try_acquire()) return false;
+    struct ReleaseSlot { ~ReleaseSlot() { nextSlots.release(); } } slot;
+    std::future<WatchReply> next;
+    try {
+        next = std::async(std::launch::async, [&] {
+            return fetch_watch_reply(connection, target, resolution, forwarding, split.next);
+        });
+    } catch (const std::system_error&) {
+        return false;
+    }
+    auto reply = fetch_watch_reply(connection, target, resolution, forwarding, split.player, timing);
+    const auto item = youtube_watch_reply_item(reply.body, true);
+    if (timing) timing->filtered = timing->elapsed();
+    if (item.empty()) return false;
+    const auto headers = downstream_headers(reply.headers, true, {}, true);
+    const auto prefixEnd = reply.body.find('[');
+    if (headers.empty() || prefixEnd == reply.body.npos) return false;
+    responseStarted();
+    if (!stream.write(headers) || !stream.write(std::string_view(reply.body).substr(0, prefixEnd + 1)) ||
+        !stream.write(item) || !stream.write(",\n")) return true;
+    if (timing) timing->published = timing->elapsed();
+
+    auto recommendations = youtube_watch_reply_item(next.get().body, false);
+    if (recommendations.empty()) {
+        recommendations = youtube_watch_reply_item(fetch_watch_reply(connection, target, resolution, forwarding, combined).body, false);
+    }
+    if (!stream.write(recommendations.empty() ? std::string_view("{}") : std::string_view(recommendations))) return true;
+    stream.write("]");
+    if (timing) std::fprintf(stderr,
+        "watch split dns=%d request=%d sending=%d sent=%d headers=%d first=%d body=%d filtered=%d published=%d bytes=%lu metadata_done=%d\n",
+        timing->dns, timing->request, timing->sending, timing->sent, timing->headers, timing->first,
+        timing->body, timing->filtered, timing->published, timing->bytes, timing->elapsed());
+    return true;
+}
+
 bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& incoming,
                     const RequestHeaders& headers, const FilterPolicy& policy, YouTubePayload videoPayload, bool secure,
                     const RequestDecision& decision, bool inspect) {
+    static const bool trace = GetEnvironmentVariableW(L"FW3_TEST_WATCH_TRACE", nullptr, 0) != 0;
+    const bool watch = connect.host == "www.youtube.com" && incoming.method == "POST" &&
+        incoming.target.substr(0, incoming.target.find('?')) == "/youtubei/v1/get_watch";
+    auto time = trace && watch ? std::optional<WatchTiming>(WatchTiming{}) : std::nullopt;
     const std::wstring host(connect.host.begin(), connect.host.end());
     const std::wstring method(incoming.method.begin(), incoming.method.end());
     const std::wstring target(incoming.target.begin(), incoming.target.end());
@@ -680,47 +840,88 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     if (!resolver) return false;
     auto addresses = resolver->resolve(connect.host, DnsRecordType::ipv4).addresses;
     if (addresses.empty()) addresses = resolver->resolve(connect.host, DnsRecordType::ipv6).addresses;
+    if (time) time->dns = time->elapsed();
     const auto plainHeaders = secure ? std::wstring{} : L"Host: " + host + L"\r\n" + headers.forwarded;
     const auto& forwarding = secure ? headers.forwarded : plainHeaders;
     const bool naverHome = inspect && clean_naver_home(connect, incoming);
-    const bool naverHttps = secure && is_naver_resource_host(connect.host);
-    const bool streamDocument = videoPayload == YouTubePayload::document || naverHome;
-    const bool compressDocument = streamDocument && !headers.rangeRequest && headers.bodyBytes == 0;
+    const bool useHttp2 = secure && (is_naver_resource_host(connect.host) || is_youtube_resource_host(connect.host));
+    const bool streamDocument = youtube_document(videoPayload) || naverHome;
+    // YouTube's read-only player RPCs can be retried with identity encoding using the same small request body.
+    const bool bufferPlayerRequest = videoPayload == YouTubePayload::player && !headers.expectContinue &&
+        headers.bodyBytes <= 64 * 1024 && !headers.rangeRequest;
+    std::string playerRequest;
+    if (bufferPlayerRequest) {
+        playerRequest = incoming.firstBodyBytes;
+        while (playerRequest.size() < headers.bodyBytes && stream.read(playerRequest)) {}
+        if (playerRequest.size() != headers.bodyBytes) return false;
+    }
+    const bool tuneWatch = watch && inspect && bufferPlayerRequest && headers.jsonBody && !headers.signedBody &&
+        (headers.contentEncoding.empty() || headers.contentEncoding == "identity" || headers.contentEncoding == "gzip");
+    auto tunedWatch = tuneWatch ? tune_youtube_watch_request(playerRequest, headers.contentEncoding == "gzip") : std::string{};
+    const auto split = tunedWatch.empty() ? YouTubeWatchRequests{} :
+        split_youtube_watch_request(playerRequest, tunedWatch, headers.contentEncoding == "gzip");
+    if (time) time->request = time->elapsed();
+    const bool compressResponse = bufferPlayerRequest || (streamDocument && !headers.rangeRequest && headers.bodyBytes == 0);
     for (const auto& address : addresses) {
         std::wstring resolutionName(address.begin(), address.end());
         const HttpHandle connection(WinHttpConnect(session.get(), secure ? host.c_str() : resolutionName.c_str(),
                                                    connect.port, 0), WinHttpCloseHandle);
         if (!connection) continue;
-        for (bool offerCompression = compressDocument; ; offerCompression = false) {
+        if (!split.player.empty() && !split.next.empty() &&
+            relay_split_watch(stream, connection.get(), target, resolutionName, forwarding, tunedWatch, split,
+                              time ? &*time : nullptr, [&] {
+                                  record_request(connect.host, incoming.target, secure, decision);
+                              })) return true;
+        bool offerCompression = compressResponse;
+        for (;;) {
             const HttpHandle request(WinHttpOpenRequest(connection.get(), method.c_str(), target.c_str(), nullptr,
                                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                        (secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE),
                                      WinHttpCloseHandle);
             if (!request) return false;
-            DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-            if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
-                (secure && !WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, resolutionName.data(),
-                                  static_cast<DWORD>((resolutionName.size() + 1) * sizeof(wchar_t))))) return false;
-            if (naverHttps) {
-                DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
-                WinHttpSetOption(request.get(), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols));
-            }
+            if (!configure_upstream(request.get(), resolutionName, secure, useHttp2)) return false;
             DWORD gzip = WINHTTP_DECOMPRESSION_FLAG_GZIP;
             const bool decoding = offerCompression && WinHttpSetOption(request.get(), WINHTTP_OPTION_DECOMPRESSION, &gzip, sizeof(gzip));
+            auto& requestBody = tunedWatch.empty() ? playerRequest : tunedWatch;
+            const auto bodyBytes = bufferPlayerRequest ? static_cast<DWORD>(requestBody.size()) : headers.bodyBytes;
+            if (time) {
+                ++time->attempts;
+                time->tuned = !tunedWatch.empty();
+                time->sending = time->elapsed();
+            }
             if (!WinHttpSendRequest(request.get(), forwarding.c_str(), static_cast<DWORD>(forwarding.size()),
-                                    nullptr, 0, headers.bodyBytes, 0)) {
+                                    requestBody.empty() ? nullptr : requestBody.data(),
+                                    static_cast<DWORD>(requestBody.size()), bodyBytes, 0)) {
                 const auto error = GetLastError();
+                if (!tunedWatch.empty() && error != ERROR_WINHTTP_CANNOT_CONNECT) {
+                    tunedWatch.clear();
+                    offerCompression = compressResponse;
+                    continue;
+                }
                 if (error == ERROR_WINHTTP_CANNOT_CONNECT || (error == ERROR_WINHTTP_TIMEOUT &&
                     headers.bodyBytes == 0 && (incoming.method == "GET" || incoming.method == "HEAD"))) break;
                 return false;
             }
             if (headers.expectContinue && headers.bodyBytes &&
                 !stream.write("HTTP/1.1 100 Continue\r\n\r\n")) return false;
-            if (!send_body(request.get(), stream, incoming, headers) || !WinHttpReceiveResponse(request.get(), nullptr)) return false;
-            const auto responseHeaders = read_upstream_headers(request.get());
-            if (responseHeaders.empty()) return false;
-            if (decoding && needs_identity_response(responseHeaders)) continue;
-            record_site_denial(connect.host, responseHeaders, headers.acceptsDocument);
+            if (!bufferPlayerRequest && !send_body(request.get(), stream, incoming, headers)) return false;
+            if (time) time->sent = time->elapsed();
+            const auto responseHeaders = WinHttpReceiveResponse(request.get(), nullptr) ? read_upstream_headers(request.get()) : std::string{};
+            if (time) {
+                time->headers = time->elapsed();
+                DWORD size = sizeof(time->protocol);
+                WinHttpQueryOption(request.get(), WINHTTP_OPTION_HTTP_PROTOCOL_USED, &time->protocol, &size);
+            }
+            if (responseHeaders.empty()) {
+                if (tunedWatch.empty()) return false;
+                tunedWatch.clear();
+                offerCompression = compressResponse;
+                continue;
+            }
+            if (decoding && needs_identity_response(responseHeaders)) {
+                offerCompression = false;
+                continue;
+            }
             std::string style;
             std::string stylesheetUrl;
             if (inspect && headers.acceptsDocument) {
@@ -734,10 +935,19 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                 }
                 if (naverHome) style += naver_home_style(policy);
             }
-            return relay_response(stream, request.get(), responseHeaders, incoming.method == "HEAD", style, videoPayload,
-                                  decoding, streamDocument, stylesheetUrl, [&] {
-                                      record_request(connect.host, incoming.target, secure, decision);
-                                  });
+            const bool relayed = relay_response(stream, request.get(), responseHeaders, incoming.method == "HEAD", style, videoPayload,
+                                                decoding, streamDocument, stylesheetUrl, !tunedWatch.empty(),
+                                                time ? &*time : nullptr, [&] {
+                                                    record_site_denial(connect.host, responseHeaders, headers.acceptsDocument);
+                                                    record_request(connect.host, incoming.target, secure, decision);
+                                                });
+            if (time && (relayed || tunedWatch.empty())) std::fprintf(stderr,
+                "watch dns=%d request=%d sending=%d sent=%d headers=%d first=%d body=%d filtered=%d published=%d bytes=%lu protocol=%u attempts=%u tuned=%d\n",
+                time->dns, time->request, time->sending, time->sent, time->headers, time->first, time->body,
+                time->filtered, time->published, time->bytes, time->protocol, time->attempts, time->tuned);
+            if (relayed || tunedWatch.empty()) return relayed;
+            tunedWatch.clear();
+            offerCompression = compressResponse;
         }
     }
     return false;

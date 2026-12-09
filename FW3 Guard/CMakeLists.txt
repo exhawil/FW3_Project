@@ -1,19 +1,26 @@
 cmake_minimum_required(VERSION 3.24)
-project(FW3Guard VERSION 0.2.28 LANGUAGES CXX RC)
+project(FW3Guard VERSION 0.2.34 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF)
+set(LIBDEFLATE_BUILD_GZIP OFF)
+set(LIBDEFLATE_ZLIB_SUPPORT OFF)
+add_subdirectory("../FW3 Compress/vendor/libdeflate" libdeflate EXCLUDE_FROM_ALL)
+unset(CMAKE_POLICY_DEFAULT_CMP0077)
 
 add_library(guard_core STATIC native/filter_policy.cpp native/filter_feed.cpp native/connect_request.cpp native/cloudflare_dns.cpp
     native/loopback_proxy.cpp native/schannel_stream.cpp native/https_inspection.cpp native/windows_proxy.cpp
     native/proxy_journal.cpp native/protection.cpp native/preferences.cpp native/inspection_identity.cpp native/youtube_player.cpp
     native/network_settings.cpp native/adblock_detection.cpp native/block_history.cpp native/app_ports.cpp native/startup.cpp
-    native/network_filter.cpp)
+    native/network_filter.cpp native/kakao_banner.cpp)
 target_compile_features(guard_core PUBLIC cxx_std_20)
 target_include_directories(guard_core PUBLIC native)
 target_compile_definitions(guard_core PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32)
 target_compile_options(guard_core PRIVATE /utf-8 /W4 /permissive-)
-target_link_libraries(guard_core PRIVATE ws2_32 winhttp dnsapi secur32 crypt32 wininet shell32 ole32 advapi32 ncrypt bcrypt cryptui iphlpapi version oleaut32)
+target_link_libraries(guard_core PRIVATE libdeflate_static ws2_32 winhttp dnsapi secur32 crypt32 wininet shell32 ole32 advapi32 ncrypt bcrypt cryptui iphlpapi version oleaut32)
 
 add_executable(fw3guard native/cli.cpp)
 target_compile_options(fw3guard PRIVATE /utf-8 /W4 /permissive-)

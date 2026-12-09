@@ -24,6 +24,9 @@
           <Environment Id="GuardCliPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set"
                        Part="last" System="no" Permanent="no" />
         </Component>
+        <Component Id="LibdeflateNotice" Guid="*">
+          <File Source="$(var.LibdeflateNotice)" Name="libdeflate-license.txt" KeyPath="yes" />
+        </Component>
         <Component Id="StartupMarker" Guid="B71BD85E-646D-4A10-B24F-BD52C98B4062">
           <RegistryValue Root="HKCU" Key="Software\FW3\Guard" Name="StartupManaged" Type="integer" Value="1" KeyPath="yes" />
         </Component>
@@ -52,6 +55,7 @@
     <Feature Id="Main" Title="FW3 Guard">
       <ComponentRef Id="Gui" />
       <ComponentRef Id="Cli" />
+      <ComponentRef Id="LibdeflateNotice" />
       <ComponentRef Id="StartMenu" />
       <ComponentRef Id="StartupMarker" />
       <ComponentRef Id="StartupEntry" />

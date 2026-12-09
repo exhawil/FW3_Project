@@ -200,6 +200,13 @@ ProtectionStatus protection_status() {
     const MutexLock lock(owner.get(), 0);
     const auto path = journal_path();
     if (!lock) {
+        const auto stop = objects->openEvent(L"stop");
+        if (stop && WaitForSingleObject(stop.get(), 0) == WAIT_OBJECT_0) {
+            std::error_code error;
+            const bool pending = std::filesystem::exists(path, error);
+            if (path.empty() || error) return ProtectionStatus::unavailable;
+            return pending ? ProtectionStatus::recoveryRequired : ProtectionStatus::inactive;
+        }
         const auto ready = objects->openEvent(L"ready");
         if (!ready || WaitForSingleObject(ready.get(), 0) != WAIT_OBJECT_0) return ProtectionStatus::unavailable;
         const auto journal = read_proxy_journal(path);
@@ -242,8 +249,13 @@ ProtectionResult start_protection(const ProtectionSettings& settings) {
     const auto owner = objects->makeMutex(L"worker");
     if (!owner) return ProtectionResult::startupFailed;
     {
-        const MutexLock lock(owner.get(), 0);
-        if (!lock) return ProtectionResult::active;
+        const auto stopping = objects->openEvent(L"stop");
+        const bool draining = stopping && WaitForSingleObject(stopping.get(), 0) == WAIT_OBJECT_0;
+        const MutexLock lock(owner.get(), draining ? actionTimeout : 0);
+        if (!lock) return draining ? ProtectionResult::startupFailed : ProtectionResult::active;
+        const auto proxy = objects->makeMutex(L"proxy");
+        const MutexLock settingsLock(proxy.get(), actionTimeout);
+        if (!settingsLock) return ProtectionResult::recoveryFailed;
         if (!recover(journal_path())) return ProtectionResult::recoveryFailed;
         const auto current = read_windows_proxy();
         if (!current) return ProtectionResult::startupFailed;
@@ -267,9 +279,10 @@ ProtectionResult stop_protection() {
     const auto actions = objects->makeMutex(L"actions");
     const MutexLock action(actions.get(), actionTimeout);
     if (!action) return ProtectionResult::startupFailed;
-    if (const auto stop = objects->openEvent(L"stop")) SetEvent(stop.get());
-    const auto owner = objects->makeMutex(L"worker");
-    const MutexLock lock(owner.get(), actionTimeout);
+    if (const auto stop = objects->openEvent(L"stop"); stop && !SetEvent(stop.get())) return ProtectionResult::startupFailed;
+    // PAC updates and recovery are serialized independently of draining client connections.
+    const auto proxy = objects->makeMutex(L"proxy");
+    const MutexLock lock(proxy.get(), actionTimeout);
     if (!lock || !recover(journal_path())) return ProtectionResult::recoveryFailed;
     return ProtectionResult::ok;
 }
@@ -284,8 +297,9 @@ ProtectionResult run_protection_worker(const ProtectionSettings& settings) {
     const auto stop = objects->openEvent(L"stop");
     const auto monitorReady = objects->makeEvent(L"watch-ready");
     const auto refresh = objects->makeEvent(L"filters-refresh");
+    const auto proxy = objects->makeMutex(L"proxy");
     const auto path = journal_path();
-    if (!ready || !stop || !monitorReady || !refresh || !ResetEvent(monitorReady.get()) || path.empty()) {
+    if (!ready || !stop || !monitorReady || !refresh || !proxy || !ResetEvent(monitorReady.get()) || path.empty()) {
         return ProtectionResult::startupFailed;
     }
     const auto monitor = start_child(L"--watch " + std::to_wstring(GetCurrentProcessId()));
@@ -302,7 +316,8 @@ ProtectionResult run_protection_worker(const ProtectionSettings& settings) {
     const std::unique_ptr<void, decltype(signalStop)> stopOnExit(stop.get(), signalStop);
     const bool ran = run_loopback_proxy(stop.get(), 0, make_policy(settings).with_downloaded(std::move(saved.rules)),
                                       settings.certificate, [&](auto port) {
-        if (WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT) return false;
+        const MutexLock settingsLock(proxy.get(), actionTimeout);
+        if (!settingsLock || WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT) return false;
         const auto previous = read_windows_proxy();
         if (!previous || previous->has_manual_proxy() || previous->has_auto_config()) return false;
         const auto installed = with_guard_pac(*previous, L"http://127.0.0.1:" + std::to_wstring(port) + L"/fw3guard.pac");
@@ -317,6 +332,8 @@ ProtectionResult run_protection_worker(const ProtectionSettings& settings) {
         }
         return SetEvent(ready.get()) != FALSE;
     }, refresh.get(), [&] {
+        const MutexLock settingsLock(proxy.get(), actionTimeout);
+        if (!settingsLock || WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT) return false;
         auto current = read_windows_proxy();
         if (!base || !current || !current->has_auto_config() || current->has_manual_proxy() ||
             !is_guard_pac_revision(current->autoConfigUrl, base->autoConfigUrl)) return false;
@@ -324,8 +341,10 @@ ProtectionResult run_protection_worker(const ProtectionSettings& settings) {
         return write_windows_proxy(*current);
     });
     SetEvent(stop.get());
-    const bool restored = recover(path);
-    if (!restored) return ProtectionResult::recoveryFailed;
+    {
+        const MutexLock settingsLock(proxy.get(), actionTimeout);
+        if (!settingsLock || !recover(path)) return ProtectionResult::recoveryFailed;
+    }
     return ran ? ProtectionResult::ok : ProtectionResult::startupFailed;
 }
 
@@ -339,7 +358,11 @@ ProtectionResult watch_protection(unsigned long workerPid) {
     }
     const auto owner = objects->makeMutex(L"worker");
     const MutexLock lock(owner.get(), 0);
-    if (lock && !recover(journal_path())) return ProtectionResult::recoveryFailed;
+    if (lock) {
+        const auto proxy = objects->makeMutex(L"proxy");
+        const MutexLock settingsLock(proxy.get(), actionTimeout);
+        if (!settingsLock || !recover(journal_path())) return ProtectionResult::recoveryFailed;
+    }
     return ProtectionResult::ok;
 }
 

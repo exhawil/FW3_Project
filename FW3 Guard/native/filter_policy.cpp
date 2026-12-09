@@ -20,6 +20,9 @@ constexpr std::array<std::string_view, 11> advertisingHosts{
     "nam.veta.naver.com", "siape.veta.naver.com", "gfp.veta.naver.com",
     "tivan.naver.com", "gfd-phinf.pstatic.net"
 };
+constexpr std::array<std::string_view, 4> youtubeAssetHosts{
+    "i.ytimg.com", "s.ytimg.com", "yt3.ggpht.com", "yt3.googleusercontent.com"
+};
 
 constexpr auto defaultAllowedDomains = [] {
     std::array<std::string_view, std::size(defaultAllowedSites)> domains;
@@ -55,6 +58,23 @@ bool domain_list_matches(std::string_view name, const auto& domains) {
 
 bool has_threat_url(std::string_view name, const std::shared_ptr<const DownloadedRules>& rules) {
     return rules && std::ranges::binary_search(rules->dangerUrls, name, std::less<>{}, &PathRule::host);
+}
+
+bool can_skip_youtube_asset_inspection(std::string_view host, const std::shared_ptr<const DownloadedRules>& rules) {
+    if (std::ranges::find(youtubeAssetHosts, host) == youtubeAssetHosts.end()) return false;
+    if (!rules) return true;
+    if (has_threat_url(host, rules) || domain_list_matches(host, rules->blockedHosts)) return false;
+    for (auto domain = host;;) {
+        if (std::ranges::binary_search(rules->blockedPaths, domain, std::less<>{}, &PathRule::host)) return false;
+        const auto dot = domain.find('.');
+        if (dot == domain.npos) break;
+        domain.remove_prefix(dot + 1);
+    }
+    return std::ranges::none_of(rules->networkRules, [host](const auto& rule) {
+        return !rule.allow && (domain_matches(host, rule.key) ||
+            rule.pattern.find(host) != std::string::npos ||
+            std::ranges::any_of(rule.destinations, [host](const auto& domain) { return domain_matches(host, domain); }));
+    });
 }
 
 bool supports_inspection(std::string_view name) {
@@ -317,6 +337,9 @@ ConnectAction FilterPolicy::connect_action(std::string_view host) const {
     }
     if (domain_matches(name, "googlevideo.com")) return ConnectAction::tunnel;
     if (inspectAll_ && supports_inspection(name)) {
+        if (can_skip_youtube_asset_inspection(name, downloaded_) &&
+            std::ranges::none_of(inspectedDomains_, [&](const auto& domain) { return domain_matches(name, domain); }))
+            return ConnectAction::tunnel;
         if (defaultAllowedSites_ && domain_list_matches(name, defaultAllowedDomains) &&
             !std::ranges::any_of(inspectedDomains_, [&](const auto& domain) { return domain_matches(name, domain); }) &&
             !has_threat_url(name, downloaded_)) return ConnectAction::tunnel;
@@ -515,6 +538,10 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
             script += "  if (host === '" + rule.host + "') return " + inspect;
         }
         if (inspectAll_) {
+            for (const auto host : youtubeAssetHosts) {
+                if (connect_action(host) == ConnectAction::tunnel)
+                    script += "  if (host === '" + std::string(host) + "') return 'DIRECT';\n";
+            }
             const auto direct = feed ? "fw3Matches(fw3DirectBlocks, reversed) && !fw3Matches(fw3Allow, reversed) ? " +
                 proxyRoute + " : 'DIRECT';\n" : "'DIRECT';\n";
             script += "  if (host === 'googlevideo.com' || dnsDomainIs(host, '.googlevideo.com')) return " + direct;
