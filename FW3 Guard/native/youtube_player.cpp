@@ -236,9 +236,30 @@ std::optional<std::string> prune_reel_entries(std::string_view entries) {
     return result;
 }
 
-std::optional<std::string> rewrite_json(std::string_view input, unsigned depth);
+std::optional<std::string> restore_watch_audio(std::string_view config) {
+    const auto audio = member_value(config, "audioConfig");
+    JsonReader reader(audio);
+    const auto fields = reader.members();
+    if (!fields || !trim_left(reader.tail()).empty() || std::ranges::none_of(*fields, [](const Member& field) {
+        return field.key == "muteOnStart" && field.value == "true";
+    })) return std::nullopt;
 
-std::optional<std::string> rewrite_object(const std::vector<Member>& fields, unsigned depth, bool player) {
+    // The tuned playback context is also used for muted previews. Let the main player use its saved state.
+    std::string rewritten = "{";
+    for (const auto& field : *fields) {
+        if (field.key == "muteOnStart") continue;
+        if (rewritten.size() > 1) rewritten += ',';
+        rewritten += field.text;
+    }
+    rewritten += '}';
+    std::string result(config);
+    result.replace(static_cast<std::size_t>(audio.data() - config.data()), audio.size(), rewritten);
+    return result;
+}
+
+std::optional<std::string> rewrite_json(std::string_view input, unsigned depth, bool tunedWatch);
+
+std::optional<std::string> rewrite_object(const std::vector<Member>& fields, unsigned depth, bool player, bool tunedWatch = false) {
     bool changed = false;
     std::string rewritten = "{";
     constexpr std::array wrappers{"playerResponse", "endpoint", "watchEndpoint", "unserializedPrefetchData", "response",
@@ -251,7 +272,8 @@ std::optional<std::string> rewrite_object(const std::vector<Member>& fields, uns
         if (rewritten.size() > 1) rewritten += ',';
         std::optional<std::string> replacement;
         if (field.key == "entries") replacement = prune_reel_entries(field.value);
-        else if (depth && std::ranges::find(wrappers, field.key) != wrappers.end()) replacement = rewrite_json(field.value, depth - 1);
+        else if (player && tunedWatch && field.key == "playerConfig") replacement = restore_watch_audio(field.value);
+        else if (depth && std::ranges::find(wrappers, field.key) != wrappers.end()) replacement = rewrite_json(field.value, depth - 1, tunedWatch);
         if (replacement) {
             rewritten += field.text.substr(0, field.text.size() - field.value.size());
             rewritten += *replacement;
@@ -265,12 +287,12 @@ std::optional<std::string> rewrite_object(const std::vector<Member>& fields, uns
     return rewritten;
 }
 
-std::optional<std::string> rewrite_json(std::string_view input, unsigned depth) {
+std::optional<std::string> rewrite_json(std::string_view input, unsigned depth, bool tunedWatch) {
     JsonReader parser(input);
     if (trim_left(input).starts_with('{')) {
         const auto fields = parser.members();
         if (!fields || !trim_left(parser.tail()).empty()) return std::nullopt;
-        return rewrite_object(*fields, depth, player_shape(*fields));
+        return rewrite_object(*fields, depth, player_shape(*fields), tunedWatch);
     }
     const auto items = parser.items();
     if (!depth || !items || !trim_left(parser.tail()).empty()) return std::nullopt;
@@ -278,7 +300,7 @@ std::optional<std::string> rewrite_json(std::string_view input, unsigned depth) 
     std::string rewritten = "[";
     for (const auto entry : *items) {
         if (rewritten.size() > 1) rewritten += ',';
-        if (const auto replacement = rewrite_json(entry, depth - 1)) {
+        if (const auto replacement = rewrite_json(entry, depth - 1, tunedWatch)) {
             rewritten += *replacement;
             changed = true;
         } else {
@@ -340,7 +362,7 @@ bool rewrite_encoded_reels(std::string& response, std::size_t offset) {
         if (c == '\'') {
             const auto tail = trim_left(input.substr(i + 1));
             if (!tail.starts_with(';') || !trim_left(tail.substr(1)).starts_with("</script>")) return false;
-            const auto rewritten = rewrite_json(json, 2);
+            const auto rewritten = rewrite_json(json, 2, false);
             if (!rewritten) return false;
             std::string literal = "'";
             constexpr std::string_view hex = "0123456789abcdef";
@@ -419,10 +441,10 @@ bool is_youtube_resource_host(std::string_view host) {
         host == "yt3.ggpht.com" || host == "yt3.googleusercontent.com";
 }
 
-bool prune_youtube_ads(std::string& response, YouTubePayload payload) {
+bool prune_youtube_ads(std::string& response, YouTubePayload payload, bool tunedWatch) {
     if (payload == YouTubePayload::player) {
         const auto json = player_json(response);
-        const auto replacement = rewrite_json(json, 6);
+        const auto replacement = rewrite_json(json, 6, tunedWatch);
         if (!replacement) return false;
         response.replace(static_cast<std::size_t>(json.data() - response.data()), json.size(), *replacement);
         return true;
@@ -518,7 +540,7 @@ std::string youtube_watch_reply_item(std::string_view body, bool player) {
         if (player ? !member_value(item, "playerResponse").empty() && playable_youtube_watch_response(item)
                    : member_value(item, "watchNextResponse").starts_with('{')) {
             auto filtered = std::string(item);
-            (void)prune_youtube_ads(filtered, YouTubePayload::player);
+            (void)prune_youtube_ads(filtered, YouTubePayload::player, player);
             return filtered;
         }
     }

@@ -14,7 +14,7 @@ constexpr bool youtube_document(YouTubePayload payload) {
 
 [[nodiscard]] YouTubePayload youtube_payload(std::string_view host, std::string_view method, std::string_view target);
 [[nodiscard]] bool is_youtube_resource_host(std::string_view host);
-[[nodiscard]] bool prune_youtube_ads(std::string& response, YouTubePayload payload);
+[[nodiscard]] bool prune_youtube_ads(std::string& response, YouTubePayload payload, bool tunedWatch = false);
 [[nodiscard]] std::string tune_youtube_watch_request(std::string_view body, bool gzip);
 [[nodiscard]] bool playable_youtube_watch_response(std::string_view body);
 

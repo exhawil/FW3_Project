@@ -16,6 +16,8 @@ const shorts = process.env.FW3_TEST_YOUTUBE_SHORTS === "1";
 const timingsOnly = process.env.FW3_TEST_YOUTUBE_TIMINGS_ONLY === "1";
 const recommendationCount = Number(process.env.FW3_TEST_YOUTUBE_RECOMMENDATIONS || 0);
 const verifyWatchMetadata = process.env.FW3_TEST_YOUTUBE_WATCH_METADATA === "1";
+const inspectAudio = process.env.FW3_TEST_YOUTUBE_AUDIO === "1";
+const expectedMuted = process.env.FW3_TEST_YOUTUBE_AUDIO_MUTED === "1";
 let proxy, chrome, reader;
 
 async function close(child) {
@@ -28,7 +30,10 @@ async function close(child) {
 
 try {
   const args = ["--headless", "--window-size=1440,960", "--disable-extensions", "--disable-background-networking", "--no-first-run",
-    "--autoplay-policy=no-user-gesture-required", "--remote-debugging-pipe", `--user-data-dir=${profile}`];
+    "--remote-debugging-pipe", `--user-data-dir=${profile}`];
+  if (!inspectAudio) {
+    args.push("--autoplay-policy=no-user-gesture-required");
+  }
   if (direct) {
     args.push("--no-proxy-server");
   } else if (process.env.FW3_TEST_YOUTUBE_ROOT) {
@@ -119,8 +124,41 @@ try {
   }
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  if (inspectAudio) {
+    await send("Target.activateTarget", { targetId });
+    await send("Page.enable", {}, sessionId);
+  }
   await send("Network.enable", {}, sessionId);
   const evaluate = async expression => (await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result.value;
+  if (inspectAudio) await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.fw3AudioEvents = [];
+    for (const event of ["volumechange", "playing", "loadedmetadata"]) {
+      addEventListener(event, ({target}) => {
+        if (!target.matches?.("#movie_player video")) return;
+        window.fw3AudioEvents.push({event, time: performance.now(), mediaTime: target.currentTime,
+          muted: target.muted, volume: target.volume});
+      }, true);
+    }
+  ` }, sessionId);
+  const readAudio = () => evaluate(`(() => {
+    const player = document.querySelector('#movie_player');
+    const video = player?.querySelector('video');
+    return {at: performance.now(), muted: video?.muted, defaultMuted: video?.defaultMuted, volume: video?.volume,
+      playerMuted: player?.isMuted?.(), playerVolume: player?.getVolume?.(),
+      audioBytes: video?.webkitAudioDecodedByteCount, audioEvents: window.fw3AudioEvents?.slice(-10)};
+  })()`);
+  async function clickElement(selector) {
+    const point = await evaluate(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
+      return r?.width && r?.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null;
+    })()`);
+    if (!point) return false;
+    await send("Input.dispatchMouseEvent", { ...point, type: "mouseMoved" }, sessionId);
+    const options = {...point, button: "left", clickCount: 1};
+    await send("Input.dispatchMouseEvent", {...options, type: "mousePressed"}, sessionId);
+    await send("Input.dispatchMouseEvent", {...options, type: "mouseReleased"}, sessionId);
+    return true;
+  }
   async function clickRecommendations(startVideo) {
     let from = startVideo;
     const seen = new Set([from]);
@@ -149,6 +187,7 @@ try {
       assert(link, `No clickable recommendation after ${from} (target ${expected ?? "any"})`);
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: link.x, y: link.y }, sessionId);
       const options = { x: link.x, y: link.y, button: "left", clickCount: 1 };
+      const audioBefore = inspectAudio ? await readAudio() : undefined;
       await send("Input.dispatchMouseEvent", { ...options, type: "mousePressed" }, sessionId);
       transition = { started: performance.now(), network: new Map() };
       await send("Input.dispatchMouseEvent", { ...options, type: "mouseReleased" }, sessionId);
@@ -197,7 +236,7 @@ try {
           const body = response.base64Encoded ? Buffer.from(response.body, "base64").toString("utf8") : response.body;
           request.bodyBytes = Buffer.byteLength(body);
           const json = JSON.parse(body.replace(/^\)\]\}'\s*/, ""));
-          const keys = new Set(["adPlacements", "playerAds", "adSlots", "adBreakHeartbeatParams", "streamingData", "videoDetails"]);
+          const keys = new Set(["adPlacements", "playerAds", "adSlots", "adBreakHeartbeatParams", "streamingData", "videoDetails", "muteOnStart"]);
           request.fields = new Set();
           const visit = (node, parent) => {
             if (!node || typeof node !== "object") return;
@@ -211,7 +250,9 @@ try {
           request.fields = [...request.fields];
         } catch (error) { request.bodyError = error.message; }
       }
+      const audioAfter = inspectAudio ? await readAudio() : undefined;
       console.log(JSON.stringify({ mode: direct ? "off" : "on", from, to: link.id, routeMs, playbackMs, adMs, skipMs, current,
+        audioBefore, audioAfter,
         network: [...transition.network.values()] }));
       if (verifyWatchMetadata) {
         assert(watchReply()?.fields?.some(path => path.startsWith("[].watchNextResponse.")),
@@ -219,6 +260,12 @@ try {
       }
       transition = undefined;
       assert(playbackMs !== undefined && current.document === initialDocument, `Same-document playback failed for ${link.id}`);
+      if (inspectAudio) {
+        assert(audioBefore?.muted === expectedMuted && audioAfter?.muted === expectedMuted &&
+          audioAfter.playerMuted === expectedMuted && audioAfter.volume > 0 && audioAfter.audioBytes > 0,
+          `Audio state changed while starting ${link.id}`);
+        assert(audioAfter.playerVolume === audioBefore.playerVolume, `Player volume changed while starting ${link.id}`);
+      }
       from = link.id;
       seen.add(from);
       await delay(1200);
@@ -240,26 +287,31 @@ try {
       };
       const video = (shorts && (candidates.find(el => el.currentSrc && visible(el)) || candidates.find(el => el.currentSrc))) || candidates[0];
       const player = video?.closest('.html5-video-player') || document.querySelector('#movie_player');
-      video?.play().catch(() => {});
+      if (!${inspectAudio}) video?.play().catch(() => {});
       return {
         title: document.title, host: location.hostname,
         firstByteMs: Math.round(performance.getEntriesByType('navigation')[0]?.responseStart || 0),
         nowMs: Math.round(performance.now()),
         css: Boolean(document.querySelector('#fw3-guard-elements')?.sheet),
-        time: video?.currentTime, duration: video?.duration, videoError: video?.error?.code,
+        time: video?.currentTime, paused: video?.paused, duration: video?.duration, videoError: video?.error?.code,
         adShowing: player?.classList.contains('ad-showing'),
         videoId: player?.getVideoData?.()?.video_id || (shorts ? location.pathname.split('/')[2] : undefined),
         playbackStatus: window.ytInitialPlayerResponse?.playabilityStatus?.status
       };
     })()` }, sessionId)).result.value;
-    let result;
+    let result, clickedPlay;
     for (let i = 0; i < 80; i++) {
       await delay(250);
       result = await readPlayer();
+      if (inspectAudio && i > 6 && result?.paused && !clickedPlay) {
+        clickedPlay = true;
+        await send("Runtime.evaluate", { userGesture: true, expression: "void document.querySelector('video')?.play().catch(() => {})" }, sessionId);
+      }
       if (playbackStartMs === undefined && result?.time > 0 && result.videoId === video && !result.adShowing) playbackStartMs = result.nowMs;
       if (playbackStartMs !== undefined && (timingsOnly || result.time >= 3)) break;
     }
     console.log(JSON.stringify({ video, firstByteMs: result?.firstByteMs, mediaStartMs, playbackStartMs,
+      audio: inspectAudio ? await readAudio() : undefined,
       result, mediaStatuses: [...media], failures: failures.slice(0, 12) }, null, 2));
     if (!direct) assert(result?.css, "YouTube did not receive the cosmetic stylesheet");
     assert(playbackStartMs !== undefined && result?.time >= (timingsOnly ? 0 : 3) && result.videoId === video && !result.adShowing,
@@ -291,6 +343,10 @@ try {
       assert((reels.length > 0 || embedded?.entries > 0) && (direct || adCount + (embedded?.ads ?? 0) === 0),
         "The Shorts feed did not return an ad-free sequence");
     } else if (recommendationCount) {
+      if (inspectAudio && (await readAudio())?.muted !== expectedMuted) {
+        await clickElement(".ytp-mute-button");
+        await delay(350);
+      }
       await clickRecommendations(video);
     } else if (!timingsOnly) {
       const seek = Math.min(result.duration - 3, result.time + 6);

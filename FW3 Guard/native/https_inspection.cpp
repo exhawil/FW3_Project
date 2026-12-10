@@ -685,7 +685,7 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         }
         if (requirePlayableWatch && (!complete || !playable_youtube_watch_response(firstBytes))) return false;
         if ((playerJson && complete) || (youtubeDocument && lowerHeaders.find("'sha") == std::string::npos)) {
-            cleaned = prune_youtube_ads(firstBytes, videoPayload) || cleaned;
+            cleaned = prune_youtube_ads(firstBytes, videoPayload, requirePlayableWatch) || cleaned;
         }
         if (timing) timing->filtered = timing->elapsed();
     }

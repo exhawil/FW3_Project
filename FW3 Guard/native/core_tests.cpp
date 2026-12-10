@@ -111,6 +111,18 @@ int main() {
     require(global.connect_action("www.amazon-adsystem.com") == ConnectAction::inspect);
     require(global.connect_action("unrelated.cloudfront.net") == ConnectAction::inspect);
     require(global.connect_action("learn.microsoft.com") == ConnectAction::tunnel);
+    require(global.connect_action("ipv6.msftconnecttest.com") == ConnectAction::tunnel);
+    require(global.connect_action("ipv6.msftncsi.com") == ConnectAction::tunnel);
+    require(global.connect_action("ipv6.msftncsi.com.example") == ConnectAction::inspect);
+    require(global.connect_action("client.wns.windows.com") == ConnectAction::tunnel);
+    require(global.connect_action("detectportal.firefox.com") == ConnectAction::tunnel);
+    require(global.connect_action("public.files.1drv.com") == ConnectAction::tunnel);
+    require(global.connect_action("www.onenote.com") == ConnectAction::tunnel);
+    require(global.connect_action("drive.usercontent.google.com") == ConnectAction::tunnel);
+    require(global.connect_action("dl.boxcloud.com") == ConnectAction::tunnel);
+    require(global.connect_action("files.1drv.com.example") == ConnectAction::inspect);
+    require(global.connect_action("update.googleapis.com") == ConnectAction::tunnel);
+    require(global.connect_action("incoming.telemetry.mozilla.org") == ConnectAction::inspect);
     require(global.connect_action("teams.cloud.microsoft") == ConnectAction::tunnel);
     require(global.connect_action("seogilang.tistory.com") == ConnectAction::tunnel);
     require(global.connect_action("m.blog.naver.com") == ConnectAction::tunnel);
@@ -309,6 +321,14 @@ int main() {
     require(youtube_watch_reply_item(watchBatch, true) ==
         R"({"playerResponse":{"playabilityStatus":{"status":"OK"},"streamingData":{"serverAbrStreamingUrl":"https://example.com"}}})");
     require(youtube_watch_reply_item(watchBatch, false) == R"({"watchNextResponse":{"contents":{}}})");
+    const std::string mutedWatch = R"([{"playerResponse":{"playabilityStatus":{"status":"OK"},"streamingData":{"serverAbrStreamingUrl":"https://example.com"},"playerConfig":{"audioConfig":{"muteOnStart":true,"loudnessDb":-2},"other":{"muteOnStart":true}}}}])";
+    auto regularWatch = mutedWatch;
+    require(!prune_youtube_ads(regularWatch, YouTubePayload::player) && regularWatch == mutedWatch);
+    auto tunedMutedWatch = mutedWatch;
+    require(prune_youtube_ads(tunedMutedWatch, YouTubePayload::player, true));
+    require(tunedMutedWatch ==
+        R"([{"playerResponse":{"playabilityStatus":{"status":"OK"},"streamingData":{"serverAbrStreamingUrl":"https://example.com"},"playerConfig":{"audioConfig":{"loudnessDb":-2},"other":{"muteOnStart":true}}}}])");
+    require(youtube_watch_reply_item(mutedWatch, true) == tunedMutedWatch.substr(1, tunedMutedWatch.size() - 2));
     const std::string metadata = R"({"adPlacements":[{"description":"an ad"}],"playabilityStatus":{"status":"OK"},"streamingData":{"url":"https://video.example/keep","value":12345678901234567890},"videoDetails":{"title":"a \"quoted\" title","adSlots":[1]},"playerAds":[{}],"adSlots":[]})";
     const std::string wanted = R"({"playabilityStatus":{"status":"OK"},"streamingData":{"url":"https://video.example/keep","value":12345678901234567890},"videoDetails":{"title":"a \"quoted\" title","adSlots":[1]}})";
     auto player = metadata;
