@@ -1,3 +1,5 @@
+#include "remote_login.hpp"
+#include "ssh_enroll.hpp"
 #include "relay_client.hpp"
 #include "relay_websocket.hpp"
 #include "Relay/relay_server.hpp"
@@ -34,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -55,8 +58,7 @@ BOOL WINAPI interrupt(DWORD event) {
     return TRUE;
 }
 
-void print(DWORD channel, std::wstring_view value) {
-    const HANDLE output = GetStdHandle(channel);
+void write_output(HANDLE output, std::wstring_view value) {
     DWORD mode{}, written{};
     if (GetConsoleMode(output, &mode)) {
         WriteConsoleW(output, value.data(), static_cast<DWORD>(value.size()), &written, nullptr);
@@ -64,6 +66,10 @@ void print(DWORD channel, std::wstring_view value) {
         const auto encoded = transfer::utf8(value);
         WriteFile(output, encoded.data(), static_cast<DWORD>(encoded.size()), &written, nullptr);
     }
+}
+
+void print(DWORD channel, std::wstring_view value) {
+    write_output(GetStdHandle(channel), value);
 }
 
 void announce_wifi_direct_to_app(std::wstring_view name, std::wstring_view ssid) {
@@ -80,6 +86,7 @@ void announce_wifi_direct_to_app(std::wstring_view name, std::wstring_view ssid)
 void help(DWORD channel) {
     print(channel, L"FW3 Transfer\n"
                    L"  fw3lan peers [--versions]            Discover nearby devices and optionally their Transfer versions\n"
+                   L"  fw3lan remote-login [IPv4 [host-key]] Open FW3 Linux remote login\n"
                    L"  fw3lan wifi-direct host              Open a Wi-Fi Direct group until Ctrl+C\n"
                    L"  fw3lan send [--device <key>] [--progress] [--retry] [--limit-kib <rate>] <IPv4|relay> <path> [path ...]\n"
                    L"  fw3lan receive [folder] [--once] [--progress] [--items <1,3,...>]\n"
@@ -112,7 +119,8 @@ void help(DWORD channel) {
                    L"  fw3lan game-connect <IPv4> <host-key> [<id>]   Choose a game or start it by ID\n"
                    L"  fw3lan remote-connect <IPv4|relay> <key> [--extend|--guest-display] [--h264]   Open a remote screen\n"
                    L"  fw3lan remote-media <IPv4> <key> <previous|play-pause|next|stop|volume-down|mute|volume-up>\n"
-                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct] [--4k] [--h264] [--extend|--guest-display] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
+                   L"  fw3lan remote-routing [on|off]\n"
+                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct|--login] [--4k] [--h264] [--extend|--guest-display] [--fps 30|60] [--switch-fps 30|60] [--mbps <rate>] [--show] [--interpolate] [--enhance] [--details] [--trace <tsv>]\n"
                    L"  fw3lan remote-display status         Check the virtual display driver\n"
                    L"  fw3lan remote-display layout         List active monitors without changing them\n"
                    L"  fw3lan remote-display idle           Detach the FW3-managed virtual monitor when idle\n"
@@ -212,14 +220,56 @@ std::wstring probe_frame_cadence(std::wstring_view name, std::vector<long long>&
 }
 
 int remote_probe(std::wstring_view address, std::string_view key, transfer::remote::Mode mode,
-                 unsigned megabits, bool show, bool details, const transfer::fs::path& tracePath, std::stop_token stop,
-                 const std::optional<transfer::WifiDirectEndpoint>& directEndpoint = {}) {
+                 unsigned megabits, bool show, bool interpolate, bool enhance, bool details,
+                 const transfer::fs::path& tracePath, std::stop_token stop,
+                 const std::optional<transfer::WifiDirectEndpoint>& directEndpoint = {}, unsigned switchFps = 0) {
     namespace remote = transfer::remote;
     using Clock = std::chrono::steady_clock;
+    struct ProbeOutput {
+        HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+        HMODULE runtime{};
+        HANDLE reportHandle{};
+        int saved{-1};
+        int (__cdecl *duplicateTo)(int, int){};
+        int (__cdecl *closeDescriptor)(int){};
+        int (__cdecl *flush)(FILE*){};
+
+        explicit ProbeOutput(bool vendorDiagnostics) {
+            if (!vendorDiagnostics) return;
+            // NvOFFRUC uses the shared CRT, while fw3lan links its CRT statically.
+            runtime = LoadLibraryExW(L"ucrtbase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!runtime) return;
+            const auto duplicate = std::bit_cast<int (__cdecl *)(int)>(GetProcAddress(runtime, "_dup"));
+            duplicateTo = std::bit_cast<decltype(duplicateTo)>(GetProcAddress(runtime, "_dup2"));
+            closeDescriptor = std::bit_cast<decltype(closeDescriptor)>(GetProcAddress(runtime, "_close"));
+            flush = std::bit_cast<decltype(flush)>(GetProcAddress(runtime, "fflush"));
+            const auto process = GetCurrentProcess();
+            if (!duplicate || !duplicateTo || !closeDescriptor || !flush ||
+                !DuplicateHandle(process, output, process, &reportHandle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+            const int descriptor = duplicate(1);
+            if (descriptor < 0) return;
+            if (duplicateTo(2, 1) == 0) {
+                saved = descriptor;
+                output = reportHandle;
+            } else closeDescriptor(descriptor);
+        }
+        ~ProbeOutput() {
+            if (saved >= 0) {
+                flush(nullptr);
+                duplicateTo(saved, 1);
+                closeDescriptor(saved);
+            }
+            if (reportHandle) CloseHandle(reportHandle);
+            if (runtime) FreeLibrary(runtime);
+        }
+        void report(std::wstring_view line) const { write_output(output, line); }
+    } output(interpolate || enhance);
     using namespace std::chrono_literals;
     const transfer::Network network;
     const auto started = Clock::now();
     const auto channel = remote::connect(address, key, transfer::data_folder(), mode, stop, false, directEndpoint);
+    if (switchFps && !channel->can_switch_source_fps())
+        throw transfer::Error{L"상대 PC가 연결 중 원본 프레임률 변경을 지원하지 않습니다."};
     const auto authenticated = Clock::now();
     std::vector<char> packet;
     const auto check_status = [&](remote::Message type) {
@@ -261,10 +311,15 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     } else remote::create_video_device(device.GetAddressOf());
     remote::VideoDecoder decoder(*device.Get(), mode.width, mode.height, mode.codec);
     std::unique_ptr<remote::FramePresenter> renderer;
-    if (display) renderer = std::make_unique<remote::FramePresenter>(*device.Get(), decoder.planes(), displaySize);
+    if (display) {
+        renderer = std::make_unique<remote::FramePresenter>(*device.Get(), decoder.planes(), displaySize);
+        if (interpolate) renderer->initialize_interpolation();
+        if (enhance) renderer->initialize_enhancement();
+    }
     const auto sampling = Clock::now();
     const auto deadline = sampling + 10s;
     std::atomic<bool> elapsed{};
+    std::atomic<bool> firstFrameDecoded{};
     remote::IncomingFrames incoming;
     std::jthread reader, writer;
     // Wake both queue waits and socket I/O before either worker is joined.
@@ -284,7 +339,8 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
                 const auto type = channel->receive(data, &bodyRead, buffer);
                 const auto readAt = Clock::now();
                 if (type != remote::Message::timedFrame &&
-                    type != remote::Message::denied && type != remote::Message::status) continue;
+                    type != remote::Message::denied && type != remote::Message::status &&
+                    type != remote::Message::sourceFps) continue;
                 auto& message = type == remote::Message::timedFrame ? video : data;
                 if (!incoming.push({type, readAt, std::move(message), readStarted, bodyRead}, finished)) return;
             }
@@ -294,6 +350,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         std::mutex mutex;
         std::unique_lock lock(mutex);
         std::condition_variable_any changed;
+        bool switched{};
         try {
             for (auto next = sampling + 2s; !finished.stop_requested(); next += 2s) {
                 changed.wait_until(lock, finished, next, [] { return false; });
@@ -304,11 +361,19 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
                     return;
                 }
                 channel->send(remote::Message::keepAlive);
+                if (switchFps && !switched && firstFrameDecoded.load()) {
+                    const char fps = static_cast<char>(switchFps);
+                    channel->send(remote::Message::sourceFps, {&fps, 1});
+                    switched = true;
+                }
             }
         } catch (...) { channel->stop(); }
     });
-    remote::RemotePlayout playout;
-    std::uint64_t received{}, decoded{}, shown{}, bytes{}, lateDrops{}, expiredBeforeDecode{}, swapDrops{};
+    remote::RemotePlayout playout(mode.framesPerSecond);
+    std::uint64_t received{}, decoded{}, shown{}, generated{}, bytes{}, lateDrops{}, expiredBeforeDecode{}, swapDrops{};
+    std::uint64_t interpolationCandidates{}, interpolationTimeouts{}, nvidiaRepeated{}, nvidiaGenerated{}, enhanced{};
+    std::uint64_t decodedAtSwitch{};
+    bool fpsAcknowledged{};
     Clock::time_point firstDecoded{}, lastReceived{}, lastDecoded{}, lastShown{};
     std::vector<long long> bodyTimes, arrivalGaps, decodeTimes, decodeGaps, displayTimes, displayGaps, displayLateness;
     std::vector<long long> encodeTimes, queueTimes, sendTimes;
@@ -347,6 +412,15 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         previousType = type;
         packet = std::move(next->data);
         check_status(type);
+        if (type == remote::Message::sourceFps) {
+            if (!switchFps || packet.size() != 1 || packet[0] != static_cast<char>(switchFps))
+                throw transfer::Error{L"상대 PC가 요청한 원본 프레임률을 적용하지 못했습니다."};
+            fpsAcknowledged = true;
+            decodedAtSwitch = decoded;
+            playout = remote::RemotePlayout(switchFps);
+            if (display) display->discard_history(*renderer);
+            continue;
+        }
         const auto receivedAt = next->received;
         if (receivedAt >= deadline) break;
         record_gap(arrivalGaps, lastReceived, receivedAt);
@@ -359,7 +433,9 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         encodeTimes.push_back(lastHost[remote::encodeUs]);
         queueTimes.push_back(lastHost[remote::queueUs]);
         if (lastHost[remote::previousSendUs]) sendTimes.push_back(lastHost[remote::previousSendUs]);
-        const auto due = display ? playout.presentation_time(timing.capture_time(), receivedAt) : Clock::time_point{};
+        const auto scheduled = display ? playout.presentation_time(timing.capture_time(), receivedAt) : Clock::time_point{};
+        const auto due = display ? display->frame_deadline(scheduled,
+            receivedAt, timing.capture_time(), interpolate) : Clock::time_point{};
         ++received;
         bytes += video.size();
         const auto decodeStart = Clock::now();
@@ -374,18 +450,31 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         if (valid) {
             if (!decoded) firstDecoded = decodedAt;
             ++decoded;
+            firstFrameDecoded.store(true);
             record_gap(decodeGaps, lastDecoded, decodedAt);
             if (display && !remote::RemotePlayout::fresh(due, decodedAt)) {
                 ++lateDrops;
             } else if (display) {
-                const bool presented = display->show(*renderer, due);
+                const auto presentation = display->show_frame(*renderer, due, timing.capture_time(), interpolate, enhance);
+                interpolationCandidates += presentation.interpolationCandidate;
+                interpolationTimeouts += presentation.interpolationTimedOut;
+                nvidiaRepeated += presentation.nvidiaRepeated;
+                nvidiaGenerated += presentation.nvidiaIntermediate;
+                enhanced += presentation.enhanced;
+                if (presentation.interpolationUnavailable)
+                    throw transfer::Error{L"이 비디오 장치에서 프레임 보간을 초기화할 수 없습니다."};
+                if (presentation.intermediate) {
+                    ++generated;
+                    record_gap(displayGaps, lastShown, presentation.intermediateAt);
+                }
                 const auto finished = Clock::now();
                 displayTimes.push_back(us(finished - decodedAt));
-                if (presented) {
+                if (presentation.original) {
                     ++shown;
-                    presentedAt = finished;
-                    record_gap(displayGaps, lastShown, finished);
-                    if (details) displayLateness.push_back((std::max)(0LL, us(finished - due)));
+                    presentedAt = presentation.originalAt;
+                    record_gap(displayGaps, lastShown, presentedAt);
+                    if (details && due != Clock::time_point{})
+                        displayLateness.push_back((std::max)(0LL, us(presentedAt - due)));
                 } else if (!remote::RemotePlayout::fresh(due, finished)) ++lateDrops;
                 else ++swapDrops;
             }
@@ -398,6 +487,11 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     }
     if (stop.stop_requested()) return 130;
     if (!decoded) throw transfer::Error{L"10초 동안 디코딩할 수 있는 영상 프레임을 받지 못했습니다."};
+    if (switchFps && (!fpsAcknowledged || decoded == decodedAtSwitch))
+        throw transfer::Error{L"원본 프레임률 변경 후 영상이 계속 수신되는지 확인하지 못했습니다."};
+    if (fpsAcknowledged)
+        output.report(L"switched_source_fps\t" + std::to_wstring(switchFps) +
+                      L"\ndecoded_after_switch\t" + std::to_wstring(decoded - decodedAtSwitch) + L"\n");
     if (!tracePath.empty()) {
         std::ofstream file(tracePath);
         file << "capture_count\tskip_count\tcapture_us\tencode_us\tqueue_us\tprevious_send_us\t"
@@ -412,9 +506,10 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     }
     const auto ms = [](auto duration) { return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count(); };
     const auto tail = [&](Clock::time_point last) { return (std::max)(0LL, us(deadline - last)); };
-    print(STD_OUTPUT_HANDLE,
+    output.report(
           L"codec\t" + std::wstring(mode.codec == remote::Codec::hevc ? L"HEVC" : L"H.264") +
           L"\nwidth\t" + std::to_wstring(mode.width) + L"\nheight\t" + std::to_wstring(mode.height) +
+          L"\nsource_fps\t" + std::to_wstring(mode.framesPerSecond) +
           L"\ntarget_bps\t" + std::to_wstring(remote::video_bitrate(selected, mode.width, mode.height)) +
           L"\nauth_ms\t" + std::to_wstring(ms(authenticated - started)) +
           L"\nfirst_decoded_ms\t" + std::to_wstring(ms(firstDecoded - started)) +
@@ -427,31 +522,42 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
           probe_percentile(L"decode_p95_us", decodeTimes) +
           probe_frame_cadence(L"decode", decodeGaps, tail(lastDecoded)));
     if (display)
-        print(STD_OUTPUT_HANDLE, L"presented_frames\t" + std::to_wstring(shown) + L"\n" +
+        output.report(L"presented_frames\t" + std::to_wstring(shown) + L"\n" +
               L"present_late_drops\t" + std::to_wstring(lateDrops) + L"\n" +
               probe_percentile(L"present_p95_us", displayTimes) +
               probe_frame_cadence(L"present", displayGaps, shown ? tail(lastShown) : us(deadline - sampling)));
+    if (interpolate)
+        output.report(L"interpolated_frames\t" + std::to_wstring(generated) +
+              L"\nnvidia_interpolated_frames\t" + std::to_wstring(nvidiaGenerated) +
+              L"\ninterpolation_timeouts\t" + std::to_wstring(interpolationTimeouts) +
+              L"\nnvidia_repeated_frames\t" + std::to_wstring(nvidiaRepeated) +
+              L"\ninterpolation_candidate_pairs\t" + std::to_wstring(interpolationCandidates) +
+              L"\ninterpolation_other_skips\t" +
+                  std::to_wstring(interpolationCandidates - generated - interpolationTimeouts - nvidiaRepeated) +
+              L"\ntotal_display_frames\t" + std::to_wstring(shown + generated) + L"\n");
+    if (enhance)
+        output.report(L"nvidia_enhanced_originals\t" + std::to_wstring(enhanced) + L"\n");
     if (display && details)
-        print(STD_OUTPUT_HANDLE, L"present_expired_before_decode\t" + std::to_wstring(expiredBeforeDecode) + L"\n" +
+        output.report(L"present_expired_before_decode\t" + std::to_wstring(expiredBeforeDecode) + L"\n" +
               L"present_swap_drops\t" + std::to_wstring(swapDrops) + L"\n" +
               probe_percentile(L"present_after_due_p95_us", displayLateness));
-    if (details) print(STD_OUTPUT_HANDLE, std::wstring(L"path\t") + transfer::connection_path_label(channel->connection_path()) + L"\n");
+    if (details) output.report(std::wstring(L"path\t") + transfer::connection_path_label(channel->connection_path()) + L"\n");
     if (details) {
-        print(STD_OUTPUT_HANDLE, std::wstring(L"decode_output\t") +
+        output.report(std::wstring(L"decode_output\t") +
               (decoder.uses_opaque_output() ? L"opaque\n" : L"linear\n"));
         const auto rtt = channel->round_trip_millis();
-        if (rtt >= 0) print(STD_OUTPUT_HANDLE, L"tcp_rtt_ms\t" + std::to_wstring(rtt) + L"\n");
+        if (rtt >= 0) output.report(L"tcp_rtt_ms\t" + std::to_wstring(rtt) + L"\n");
     }
     if (firstHost) {
         const auto difference = [&](remote::FrameMeasurement field) { return lastHost[field] - (*firstHost)[field]; };
         const auto encodeTiming = std::ranges::any_of(encodeTimes, [](auto duration) { return duration != 0; })
             ? probe_percentile(L"host_scale_encode_p95_us", encodeTimes) : std::wstring{};
-        print(STD_OUTPUT_HANDLE, L"host_sample_us\t" + std::to_wstring(difference(remote::captureElapsedUs)) +
+        output.report(L"host_sample_us\t" + std::to_wstring(difference(remote::captureElapsedUs)) +
               L"\nhost_captured_steps\t" + std::to_wstring(difference(remote::capturedCount)) +
               L"\nhost_skipped_steps\t" + std::to_wstring(difference(remote::skippedCount)) + L"\n" +
               encodeTiming + probe_percentile(L"host_queue_p95_us", queueTimes) +
               probe_percentile(L"host_send_p95_us", sendTimes));
-    } else if (details) print(STD_OUTPUT_HANDLE, L"host_metrics\tunavailable\n");
+    } else if (details) output.report(L"host_metrics\tunavailable\n");
     return 0;
 }
 
@@ -850,11 +956,21 @@ int wmain(int argc, wchar_t* argv[]) {
                 throw transfer::Error{L"상대 PC에서 미디어 키 처리 응답을 받지 못했습니다."};
             return 0;
         }
-        if (command == L"remote-probe" && argc >= 4 && argc <= 14) {
+        if (command == L"remote-routing" && (argc == 2 || argc == 3)) {
+            const auto data = transfer::data_folder();
+            if (argc == 3) {
+                const std::wstring_view state = argv[2];
+                if (state != L"on" && state != L"off") { help(STD_ERROR_HANDLE); return 2; }
+                transfer::remote::save_wired_routing(data, state == L"on");
+            }
+            print(STD_OUTPUT_HANDLE, transfer::remote::wired_routing_enabled(data) ? L"on\n" : L"off\n");
+            return 0;
+        }
+        if (command == L"remote-probe" && argc >= 4) {
             namespace remote = transfer::remote;
             remote::Mode mode{1920, 1080, remote::View::current, remote::Codec::hevc};
-            unsigned megabits{};
-            bool show{}, details{}, direct{}, fourK{};
+            unsigned megabits{}, switchFps{};
+            bool show{}, interpolate{}, enhance{}, details{}, direct{}, fourK{}, fpsSpecified{};
             transfer::fs::path trace;
             for (int i = 4; i < argc; ++i) {
                 const std::wstring_view option = argv[i];
@@ -863,9 +979,23 @@ int wmain(int argc, wchar_t* argv[]) {
                 else if (option == L"--guest-display" && mode.view == remote::View::current) mode.view = remote::View::guestDisplay;
                 else if (option == L"--h264" && mode.codec == remote::Codec::hevc) mode.codec = remote::Codec::h264;
                 else if (option == L"--show" && !show) show = true;
+                else if (option == L"--interpolate" && !interpolate) interpolate = true;
+                else if (option == L"--enhance" && !enhance) enhance = true;
                 else if (option == L"--details" && !details) details = true;
                 else if (option == L"--direct" && !direct) direct = true;
+                else if (option == L"--login" && !mode.remoteLogin) mode.remoteLogin = true;
                 else if (option == L"--trace" && trace.empty() && i + 1 < argc) trace = argv[++i];
+                else if (option == L"--fps" && !fpsSpecified && i + 1 < argc) {
+                    const std::wstring_view fps = argv[++i];
+                    if (fps != L"30" && fps != L"60") throw transfer::Error{L"--fps에는 30 또는 60을 입력하세요."};
+                    mode.framesPerSecond = fps == L"30" ? 30u : 60u;
+                    fpsSpecified = true;
+                }
+                else if (option == L"--switch-fps" && !switchFps && i + 1 < argc) {
+                    const std::wstring_view fps = argv[++i];
+                    if (fps != L"30" && fps != L"60") throw transfer::Error{L"--switch-fps에는 30 또는 60을 입력하세요."};
+                    switchFps = fps == L"30" ? 30u : 60u;
+                }
                 else if (option == L"--mbps" && !megabits && i + 1 < argc) {
                     const std::wstring_view rate = argv[++i];
                     const auto invalid = transfer::Error{L"--mbps에는 1~80 범위의 정수를 입력하세요."};
@@ -883,9 +1013,16 @@ int wmain(int argc, wchar_t* argv[]) {
                 mode.width = static_cast<std::uint16_t>(size.width);
                 mode.height = static_cast<std::uint16_t>(size.height);
             }
-            if (!mode.valid()) throw transfer::Error{L"지원하지 않는 원격 화면 해상도입니다."};
+            if (!mode.valid() || (mode.remoteLogin && direct))
+                throw transfer::Error{L"지원하지 않는 원격 화면 설정입니다."};
+            if (switchFps && (!mode.remoteLogin || mode.framesPerSecond == switchFps))
+                throw transfer::Error{L"--switch-fps는 --login과 함께 시작 프레임률과 다른 값을 입력하세요."};
+            if (direct && remote::wired_routing_enabled(transfer::data_folder()))
+                throw transfer::Error{L"유선망 라우팅이 켜져 있습니다. --direct 없이 유선 IPv4 주소로 연결하세요."};
             const auto key = transfer::utf8(argv[3]);
-            if (!direct) return remote_probe(argv[2], key, mode, megabits, show, details || !trace.empty(), trace, stop);
+            if (!direct) return remote_probe(argv[2], key, mode, megabits, show || interpolate || enhance,
+                                             interpolate, enhance,
+                                             details || !trace.empty(), trace, stop, {}, switchFps);
             const transfer::Network network;
             using Clock = std::chrono::steady_clock;
             const auto timing = [enabled = details || !trace.empty()](std::wstring_view phase, std::chrono::milliseconds elapsed) {
@@ -903,7 +1040,8 @@ int wmain(int argc, wchar_t* argv[]) {
             transfer::run_wifi_direct_client(association.get_token(), offer->deviceName, [&](const auto& endpoint) {
                 if (!endpoint || !endpoint->usable()) return;
                 connected = true;
-                code = remote_probe(endpoint->remote, key, mode, megabits, show, true, trace, stop, endpoint);
+                code = remote_probe(endpoint->remote, key, mode, megabits, show || interpolate || enhance,
+                                    interpolate, enhance, true, trace, stop, endpoint);
                 association.request_stop();
             }, timing);
             if (!connected && !stop.stop_requested()) throw transfer::Error{L"상대 PC와 Wi-Fi Direct 그룹을 열지 못했습니다."};
@@ -990,6 +1128,13 @@ int wmain(int argc, wchar_t* argv[]) {
         if (command == L"history" && argc == 2) {
             for (const auto& record : transfer::read_records(transfer::data_folder()))
                 print(STD_OUTPUT_HANDLE, history_line(record));
+            return 0;
+        }
+        if (command == L"remote-login-enroll" && argc == 4)
+            return transfer::run_linux_ssh_enrollment(argv[2], transfer::utf8(argv[3]));
+        if (command == L"remote-login" && argc >= 2 && argc <= 4) {
+            transfer::open_remote_login(nullptr, argc >= 3 ? std::wstring_view(argv[2]) : std::wstring_view{},
+                                        argc == 4 ? std::wstring_view(argv[3]) : std::wstring_view{});
             return 0;
         }
         if (command == L"peers" && (argc == 2 || (argc == 3 && std::wstring_view(argv[2]) == L"--versions"))) {

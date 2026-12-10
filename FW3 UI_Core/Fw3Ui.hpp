@@ -126,8 +126,10 @@ void frame(HDC dc, RECT area, COLORREF color, int thickness) noexcept;
 void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
                        bool selected, bool focused, bool dropTarget) noexcept;
 enum class DeviceKind { computer, phone };
+enum class DeviceLogo { none, windows, linux, android };
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget, bool favorite = false, bool hasApps = false) noexcept;
+                       bool selected, bool focused, bool dropTarget, bool favorite = false, bool hasApps = false,
+                       DeviceLogo logo = DeviceLogo::none) noexcept;
 struct DeviceTileRows { RECT name, version, wireless, approval; };
 [[nodiscard]] DeviceTileRows device_tile_rows(RECT icon, const Context& ui) noexcept;
 void paint_device_tile_row(HDC dc, RECT area, const Context& ui, const wchar_t* label,

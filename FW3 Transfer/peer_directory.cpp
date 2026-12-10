@@ -52,7 +52,8 @@ PeerUpdate PresenceSessions::merge(std::vector<Peer>& peers, const Peer& event, 
     const bool wifiDirect = event.wifiDirect && !keepLan;
     if (existing->online && existing->name == event.name && existing->address == address &&
         existing->session == event.session && existing->android == event.android && existing->appVersion == event.appVersion &&
-        existing->wifiDirect == wifiDirect && existing->hasApps == event.hasApps) {
+        existing->wifiDirect == wifiDirect && existing->hasApps == event.hasApps &&
+        existing->linuxDevice == event.linuxDevice && existing->linuxLogin == event.linuxLogin) {
         existing->presenceRevision = event.presenceRevision;
         existing->departed = event.departed;
         return {true, false};

@@ -16,6 +16,7 @@ import android.hardware.input.InputManager;
 import android.media.AudioManager;
 import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
+import android.net.InetAddresses;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -84,13 +85,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private android.window.OnBackInvokedCallback settingsBack, viewerBack;
     private SurfaceView video;
     private RemoteCursor cursor;
-    private Button inputOption;
+    private Button inputOption, loginKeyboard;
     private AlertDialog remoteMenu;
     private Spinner rateInput;
     private static final int[] RATES = {32, 48, 64, 72, 80};
     private static final int[] RELAY_RETRY_MS = {750, 1500, 3000, 6000, 8000, 10000};
     private static final byte MEDIA_KEY = 18;
     private static final byte AUDIO_CONTROL = 13;
+    private static final byte LINUX_TEXT = 28;
+    private static final int REMOTE_LOGIN_PORT = 47648;
     private static final byte VIDEO_RATE = 16;
     private static final int GAME_RATE_20 = 80, GAME_RATE_40 = 160;
     private static final int GAME_PORT = 47645;
@@ -192,10 +195,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         private volatile boolean closed;
         private boolean keepAliveStarted;
         Session(Transport transport) { this.transport = transport; }
+        private static void clearTextPacket(byte[] packet) {
+            if (packet.length != 0 && packet[0] == LINUX_TEXT) java.util.Arrays.fill(packet, (byte)0);
+        }
         private void write(byte[] packet) {
-            if (closed) return;
-            try { transport.write(packet, packet.length); }
+            try { if (!closed) transport.write(packet, packet.length); }
             catch (Exception failure) { close(); }
+            finally { clearTextPacket(packet); }
         }
 
         private final class PacketWrite implements Runnable {
@@ -222,7 +228,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         void sendTouch(byte[] packet, boolean pointerMove) { send(packet, pointerMove, true); }
 
         private synchronized void send(byte[] packet, boolean pointerMove, boolean touch) {
-            if (closed || packet.length == 0) return;
+            if (closed || packet.length == 0) { clearTextPacket(packet); return; }
             final boolean gamepad = GamepadInput.isReport(packet);
             try {
                 if (pointerMove || gamepad) {
@@ -237,7 +243,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     pendingInput = null;
                     writes.execute(new PacketWrite(packet, false, touch));
                 }
-            } catch (RejectedExecutionException full) { close(); }
+            } catch (RejectedExecutionException full) { clearTextPacket(packet); close(); }
         }
 
         synchronized void releaseInput(byte[] packet) {
@@ -259,7 +265,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             closed = true;
             pendingInput = null;
             keepAlive.shutdownNow();
-            writes.shutdownNow();
+            for (var discarded : writes.shutdownNow()) clearTextPacket(((PacketWrite)discarded).packet);
             transport.close();
         }
     }
@@ -317,6 +323,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var inputNoticeLayout = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         inputNoticeLayout.setMargins(dp(8), dp(8), dp(8), 0);
         videoArea.addView(remoteInputNotice, inputNoticeLayout);
+        loginKeyboard = button("키보드", this::showLoginKeyboard);
+        loginKeyboard.setVisibility(View.GONE);
+        var keyboardLayout = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.END);
+        keyboardLayout.setMargins(dp(8), dp(8), dp(8), 0);
+        videoArea.addView(loginKeyboard, keyboardLayout);
         cursor.setVisibility(View.GONE);
         video.getHolder().addCallback(this);
         videoArea.setOnTouchListener((target, event) -> touch(event));
@@ -385,6 +396,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         hostKeyInput.setText(restorePeer == null && getIntent().getStringExtra("hostKey") != null ?
             getIntent().getStringExtra("hostKey") : preferences.getString("hostKey", ""));
         peerSettings.addView(actionButton("기기 직접 등록", R.drawable.ic_pc_screen, this::registerManual));
+        peerSettings.addView(actionButton("원격 로그인", R.drawable.ic_pc_screen, this::showRemoteLogin));
         section(peerSettings, "외부망 연결");
         peerSettings.addView(actionButton("중계 서버 설정", R.drawable.ic_connection_settings, this::showRelaySettings));
         peerSettings.addView(actionButton("외부망 기기 등록", R.drawable.ic_pc_screen, () -> registerRelayPeer(null)));
@@ -608,8 +620,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             Boolean external = peers.relayOnline(peer.key());
             String presence = peer.online() ? "온라인" : !peers.relayPeer(peer.key()) ? "오프라인" :
                 external == null ? "외부망" : external ? "외부망 온라인" : "외부망 오프라인";
-            String approval = peers.automatic(peer.key()) ? "자동 수신" : peers.paired(peer.key()) ? "승인됨" : "승인 전";
-            states.add(presence + " · " + approval + (peer.appVersion().isEmpty() ? "" : " · v" + peer.appVersion()));
+            String approval = peer.linuxLogin() ? (linuxLoginTrusted(peer.key()) ? " · 인증됨" : " · 인증 안됨") :
+                peers.automatic(peer.key()) ? " · 자동 수신" : peers.paired(peer.key()) ? " · 승인됨" : " · 승인 전";
+            states.add(presence + approval + (peer.appVersion().isEmpty() ? "" : " · v" + peer.appVersion()));
         }
         var directKeys = new java.util.HashSet<String>();
         for (var peer : devices)
@@ -641,7 +654,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             layout.topMargin = dp(6);
             deviceRows.addView(row, layout);
             var device = new ImageView(this);
-            device.setImageResource(peer.android() ? R.drawable.ic_share_screen : R.drawable.ic_pc_screen);
+            device.setImageResource(peer.android() ? R.drawable.ic_device_android :
+                peer.linuxDevice() ? R.drawable.ic_device_linux : R.drawable.ic_device_windows);
             boolean online = peer.online() || Boolean.TRUE.equals(peers.relayOnline(peer.key()));
             device.setAlpha(online ? 1f : .50f);
             var iconFrame = new FrameLayout(this);
@@ -667,16 +681,30 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             name.setSingleLine(true);
             name.setEllipsize(android.text.TextUtils.TruncateAt.END);
             labels.addView(name);
-            var description = text(direct ? state + " · Wi-Fi Direct" : state, 12);
+            var description = text(peer.linuxLogin() ? state + " · 원격 로그인" :
+                direct ? state + " · Wi-Fi Direct" : state, 12);
             description.setTextColor(online ? 0xffa9f1df : 0xffb3c3c8);
             labels.addView(description);
             var arrow = new ImageView(this);
             arrow.setImageResource(R.drawable.ic_more);
             row.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
             row.setContentDescription(peer.name() + ", " + state + (direct ? ", Wi-Fi Direct 연결 가능" : "") +
+                                      (peer.linuxLogin() ? ", 원격 로그인" : "") +
                                       (peer.online() && peer.hasApps() ? ", 등록된 앱 있음" : ""));
             row.setFocusable(true);
-            row.setOnClickListener(anchor -> showDeviceMenu(anchor, peer));
+            row.setOnClickListener(anchor -> {
+                if (peer.linuxLogin()) {
+                    if (peer.online()) showRemoteLogin(peer, false);
+                } else showDeviceMenu(anchor, peer);
+            });
+            if (peer.linuxLogin() && peer.online())
+                row.setOnLongClickListener(anchor -> {
+                    var menu = new PopupMenu(this, anchor);
+                    menu.getMenu().add("SSH로 다시 인증…");
+                    menu.setOnMenuItemClickListener(item -> { showRemoteLogin(peer, true); return true; });
+                    menu.show();
+                    return true;
+                });
         }
     }
 
@@ -737,6 +765,105 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         menu.show();
     }
 
+    private boolean enrollingLinux;
+
+    private boolean linuxLoginTrusted(String key) {
+        return PeerDirectory.keyValid(key) && getPreferences(MODE_PRIVATE).getBoolean("linuxEnrolled." + key, false);
+    }
+
+    private void showRemoteLogin() {
+        showPeerSettings(false);
+        refreshDevices();
+        hint.setText("주변 기기에서 연결할 Linux 서버를 선택하세요.");
+    }
+
+    private void connectLinuxLogin(PeerDirectory.Device peer) {
+        var endpoint = InetAddresses.parseNumericAddress(peer.address());
+        getPreferences(MODE_PRIVATE).edit().remove("resumeSession").apply();
+        resumable = false;
+        retries = 0;
+        retryAfter = 0;
+        showSession(new Request(endpoint, REMOTE_LOGIN_PORT, peer.key(), RATES[rateInput.getSelectedItemPosition()],
+            null, 0, false, false, null, false, null, null), "원격 로그인 화면에 연결하고 있습니다…");
+    }
+
+    private void showRemoteLogin(PeerDirectory.Device peer, boolean reenroll) {
+        if (enrollingLinux || !PeerDirectory.keyValid(peer.key())) return;
+        if (!reenroll && linuxLoginTrusted(peer.key())) { connectLinuxLogin(peer); return; }
+        var service = DeviceService.current;
+        if (service == null || !PeerDirectory.keyValid(service.fingerprint)) {
+            hint.setText("이 기기의 FW3 키를 준비한 뒤 다시 시도하세요.");
+            return;
+        }
+        String viewerKey = service.fingerprint;
+        var fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(24), dp(8), dp(24), dp(8));
+        var account = new EditText(this);
+        account.setSingleLine(true);
+        account.setHint("SSH 계정 이름");
+        account.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fields.addView(account);
+        var password = new EditText(this);
+        password.setSingleLine(true);
+        password.setHint("SSH 비밀번호");
+        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setSaveEnabled(false);
+        password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        password.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        fields.addView(password);
+        var dialog = new AlertDialog.Builder(this).setTitle(peer.name() + " · 최초 등록").setView(fields)
+            .setPositiveButton("SSH 인증", null).setNegativeButton("닫기", null).create();
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+            String name = account.getText().toString().trim();
+            if (!name.matches("[A-Za-z0-9_.-]{1,64}")) { account.setError("SSH 계정 이름을 확인하세요."); return; }
+            if (password.length() == 0) { password.setError("SSH 비밀번호를 입력하세요."); return; }
+            var utf8 = java.nio.charset.StandardCharsets.UTF_8.encode(java.nio.CharBuffer.wrap(password.getText()));
+            byte[] secret = new byte[utf8.remaining()];
+            utf8.get(secret);
+            if (utf8.hasArray()) java.util.Arrays.fill(utf8.array(), (byte)0);
+            password.getText().clear();
+            dialog.dismiss();
+            enrollingLinux = true;
+            hint.setText("SSH로 Linux의 호스트 키를 확인하고 있습니다…");
+            new Thread(() -> {
+                try {
+                    var known = new java.io.File(getFilesDir(), "linux-ssh-known-hosts");
+                    String key = LinuxSsh.enroll(known, peer.address(), name, secret,
+                        viewerKey, peer.key(), this::confirmLinuxSshHost);
+                    if (!peer.key().equals(key)) throw new java.io.IOException("SSH에서 받은 키와 기기 광고의 키가 다릅니다. 기기를 새로 고침하세요.");
+                    runOnUiThread(() -> {
+                        enrollingLinux = false;
+                        if (destroying) return;
+                        getPreferences(MODE_PRIVATE).edit().putBoolean("linuxEnrolled." + key, true).apply();
+                        updateDeviceState();
+                        if (foreground && request == null) connectLinuxLogin(peer);
+                    });
+                } catch (Exception error) {
+                    runOnUiThread(() -> {
+                        enrollingLinux = false;
+                        if (!destroying) hint.setText("SSH 등록 실패 · " + error.getMessage());
+                    });
+                } finally { java.util.Arrays.fill(secret, (byte)0); }
+            }, "FW3 Linux SSH registration").start();
+        }));
+        dialog.show();
+    }
+
+    private boolean confirmLinuxSshHost(String fingerprint) {
+        var approval = new java.util.concurrent.CompletableFuture<Boolean>();
+        runOnUiThread(() -> {
+            if (!foreground || destroying || approval.isDone()) { approval.complete(false); return; }
+            new AlertDialog.Builder(this).setTitle("SSH 서버 확인")
+                .setMessage("Linux 콘솔 또는 관리자가 알려 준 SSH 지문과 비교하세요.\n\n" + fingerprint)
+                .setPositiveButton("지문 일치", (dialog, which) -> approval.complete(true))
+                .setNegativeButton("취소", (dialog, which) -> approval.complete(false))
+                .setOnCancelListener(dialog -> approval.complete(false)).show();
+        });
+        try { return approval.get(90, TimeUnit.SECONDS); }
+        catch (Exception error) { approval.complete(false); return false; }
+    }
     private String wifiDirectPermission() {
         return Build.VERSION.SDK_INT >= 33 ? android.Manifest.permission.NEARBY_WIFI_DEVICES :
             android.Manifest.permission.ACCESS_FINE_LOCATION;
@@ -1421,6 +1548,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private MobileDisplay mobileDisplay(Request target) {
         if (target.fitGameDisplay()) return gameDisplay();
+        if (target.port() == REMOTE_LOGIN_PORT) {
+            var bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
+            double factor = Math.min(1.0, Math.min(3840.0 / bounds.width(), 2160.0 / bounds.height()));
+            return new MobileDisplay(Math.max(320, (int)(bounds.width() * factor) & ~1),
+                Math.max(200, (int)(bounds.height() * factor) & ~1), 0);
+        }
         if (target.displayScale() == 0) return new MobileDisplay(1920, 1080, 0);
         var config = getResources().getConfiguration();
         boolean unfolded = config.smallestScreenWidthDp >= 600;
@@ -1682,6 +1815,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void showSession(Request target, String message) {
+        showPeerSettings(false);
         request = target;
         remoteScale = 0;
         hint.setText(message);
@@ -1745,6 +1879,64 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     else if (item == gameRateItem) chooseGameRate();
                     else finishSession("연결을 닫았습니다.");
                 }).setNegativeButton("닫기", null).create());
+    }
+
+    private void showLoginKeyboard() {
+        var connection = sender;
+        if (!streaming || connection == null || remoteMenu != null || request == null ||
+                request.port() != REMOTE_LOGIN_PORT) return;
+        cancelTouch();
+        var container = new LinearLayout(this);
+        container.setPadding(dp(24), dp(8), dp(24), 0);
+        var text = new EditText(this);
+        text.setSingleLine(true);
+        text.setHint("입력할 내용");
+        text.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD |
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        text.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO |
+            android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        text.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        text.setSaveEnabled(false);
+        container.addView(text, new LinearLayout.LayoutParams(-1, -2));
+        var dialog = new AlertDialog.Builder(this).setTitle("원격 키보드").setView(container)
+            .setPositiveButton("입력 및 Enter", null).setNeutralButton("입력", null)
+            .setNegativeButton("취소", null).create();
+        java.util.function.Consumer<Boolean> submit = enter -> {
+            if (sender != connection || !streaming) { dialog.dismiss(); return; }
+            var utf8 = java.nio.charset.StandardCharsets.UTF_8.encode(java.nio.CharBuffer.wrap(text.getText()));
+            try {
+                int length = utf8.remaining() + 1;
+                if (length > 1024) { text.setError("입력 길이를 줄여주세요."); return; }
+                if (length == 1 && !enter) return;
+                byte[] packet = new byte[5 + length];
+                packet[0] = LINUX_TEXT;
+                packet[1] = (byte)length;
+                packet[2] = (byte)(length >> 8);
+                packet[5] = (byte)(enter ? 1 : 0);
+                utf8.get(packet, 6, length - 1);
+                connection.send(packet);
+                text.getText().clear();
+                dialog.dismiss();
+            } finally {
+                if (utf8.hasArray()) java.util.Arrays.fill(utf8.array(), (byte)0);
+            }
+        };
+        text.setOnEditorActionListener((view, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_GO) return false;
+            submit.accept(true);
+            return true;
+        });
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE |
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> submit.accept(true));
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(button -> submit.accept(false));
+            text.requestFocus();
+            text.post(() -> ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
+                .showSoftInput(text, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT));
+        });
+        showViewerDialog(dialog);
     }
 
     private void chooseGameRate() {
@@ -1988,7 +2180,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             streaming = true;
             boolean game = request != null && request.gameId() != null;
             cursor.setVisibility(!game && virtualMouse ? View.VISIBLE : View.GONE);
-            resumable = !game;
+            boolean linuxLogin = request != null && request.port() == REMOTE_LOGIN_PORT;
+            loginKeyboard.setVisibility(linuxLogin ? View.VISIBLE : View.GONE);
+            resumable = !game && !linuxLogin;
             getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession",
                 resumable && request != null && request.displayScale() == 0 &&
                 (session.isWifiDirect() || session.connectionPath().equals("LAN"))).apply();
@@ -2183,6 +2377,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         directRoundTripMs = -1;
         directQualityBadge.setVisibility(View.GONE);
         remoteInputNotice.setVisibility(View.GONE);
+        loginKeyboard.setVisibility(View.GONE);
         remoteAudioSupported = false;
         cursor.setVisibility(View.GONE);
         active = null;

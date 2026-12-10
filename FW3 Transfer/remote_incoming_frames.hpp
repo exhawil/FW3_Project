@@ -55,7 +55,9 @@ public:
 
     std::optional<IncomingFrame> take(std::vector<char>& previous, Message previousType, std::stop_token stop) {
         std::unique_lock hold(lock_);
-        if (!ready_.wait(hold, stop, [&] { return queuedCount_ || failure_; }) || stop.stop_requested()) return {};
+        const auto ready = [&] { return queuedCount_ || failure_; };
+        const bool available = ready_.wait(hold, stop, ready);
+        if (!available || stop.stop_requested()) return {};
         if (!queuedCount_) std::rethrow_exception(failure_);
         auto next = std::move(queue_[head_]);
         head_ = (head_ + 1) % queue_.size();

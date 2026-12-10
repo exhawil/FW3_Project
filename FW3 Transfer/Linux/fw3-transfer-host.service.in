@@ -1,0 +1,17 @@
+[Unit]
+Description=FW3 Transfer LAN Remote Host
+PartOf=graphical-session.target
+After=xdg-desktop-portal.service
+
+[Service]
+Type=simple
+EnvironmentFile=%E/fw3-transfer/remote-host.conf
+ExecStart="@CMAKE_INSTALL_FULL_BINDIR@/fw3lan" remote-host $FW3_VIEWER_KEYS --bind ${FW3_BIND_ADDRESS} --name ${FW3_DEVICE_NAME} --remember-sharing --wait-for-desktop
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10s
+TimeoutStopSec=15s
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.126 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.145 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,8 +19,9 @@ set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_R
 target_compile_definitions(transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp windowsapp)
 add_executable(FW3Transfer WIN32 window.cpp android_toolbar.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
+target_compile_definitions(FW3Transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
-add_executable(fw3lan cli.cpp android_toolbar.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
+add_executable(fw3lan cli.cpp android_toolbar.cpp ssh_enroll.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
 target_link_libraries(fw3lan PRIVATE transfer fw3_ui)
 add_executable(FW3TransferService remote_service.cpp "${FW3_TRANSFER_VERSION_RESOURCE}")
 target_link_libraries(FW3TransferService PRIVATE advapi32 ole32 userenv user32 wtsapi32)
@@ -33,6 +34,8 @@ endif()
 
 set(FW3_NVENC_INCLUDE_DIR "" CACHE PATH "Directory containing nv-codec-headers 13.0 headers")
 set(FW3_NVDEC_INCLUDE_DIR "" CACHE PATH "Directory containing nv-codec-headers 13.1 for the Windows decoder")
+set(FW3_NVIDIA_SDK_DIR "$ENV{USERPROFILE}/Documents/FW3 Data/FW3 Transfer/Nvidia Tools" CACHE PATH
+    "Directory containing the extracted NVIDIA Optical Flow and RTX Video SDKs")
 set(FW3_VDD_DIR "" CACHE PATH "Directory containing the signed x64 Virtual Display Driver and its license")
 set(FW3_GAMEPAD_DIR "" CACHE PATH "Directory containing the signed session-scoped gamepad driver and its license")
 set(FW3_PACKAGE_OUTPUT_DIR "" CACHE PATH "Optional staging directory for the installer")
@@ -48,8 +51,18 @@ if(FW3_NVENC_INCLUDE_DIR)
     add_library(transfer_remote_video STATIC remote_audio.cpp remote_capture.cpp remote_encoder.cpp remote_decoder.cpp
         remote_display.cpp remote_driver.cpp remote_input.cpp remote_presenter.cpp remote_session.cpp remote_clipboard.cpp
         remote_secure_desktop.cpp remote_games.cpp remote_gamepad_broker.cpp remote_child_session.cpp remote_private_input.cpp
-        remote_host_control.cpp)
+        remote_host_control.cpp remote_nvidia_video.cpp)
     target_include_directories(transfer_remote_video PRIVATE "${FW3_NVENC_INCLUDE_DIR}")
+    if(EXISTS "${FW3_NVIDIA_SDK_DIR}/Optical Flow 5.0.7/NvOFFRUC.h")
+        target_include_directories(transfer_remote_video PRIVATE "${FW3_NVIDIA_SDK_DIR}/Optical Flow 5.0.7")
+        target_compile_definitions(transfer_remote_video PRIVATE FW3_NVIDIA_FRUC)
+    endif()
+    if(EXISTS "${FW3_NVIDIA_SDK_DIR}/RTX Video 1.1/nvsdk_ngx_s.lib" AND
+       EXISTS "${FW3_NVIDIA_SDK_DIR}/RTX Video 1.1/nvsdk_ngx_helpers_vsr.h")
+        target_include_directories(transfer_remote_video SYSTEM PRIVATE "${FW3_NVIDIA_SDK_DIR}/RTX Video 1.1")
+        target_compile_definitions(transfer_remote_video PRIVATE FW3_NVIDIA_VSR)
+        target_link_libraries(transfer_remote_video PRIVATE "${FW3_NVIDIA_SDK_DIR}/RTX Video 1.1/nvsdk_ngx_s.lib" version)
+    endif()
     if(FW3_NVDEC_INCLUDE_DIR)
         set_source_files_properties(remote_decoder.cpp PROPERTIES INCLUDE_DIRECTORIES "${FW3_NVDEC_INCLUDE_DIR}")
     endif()

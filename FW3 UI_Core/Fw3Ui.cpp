@@ -2956,9 +2956,9 @@ HICON copy_grayscale_icon(HICON icon) noexcept {
     return result;
 }
 
-static void paint_icon_frame(HDC dc, RECT area, const Context& ui,
-                             bool selected, bool focused, bool dropTarget, bool favorite = false,
-                             int radiusDip = space::sm / 2) noexcept {
+static COLORREF paint_icon_frame(HDC dc, RECT area, const Context& ui,
+                                 bool selected, bool focused, bool dropTarget, bool favorite = false,
+                                 int radiusDip = space::sm / 2) noexcept {
     const auto& colors = ui.colors();
     const auto outline = dropTarget || focused ? colors.focus : selected ? colors.accent : colors.border;
     auto background = dropTarget ? colors.hover : selected ? colors.pressed : colors.subtle;
@@ -2968,6 +2968,7 @@ static void paint_icon_frame(HDC dc, RECT area, const Context& ui,
             : (selected ? RGB(213, 241, 224) : RGB(228, 247, 236));
     }
     paint_rounded_frame(dc, area, background, outline, ui.px(radiusDip), ui.px(1));
+    return background;
 }
 
 void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
@@ -2978,40 +2979,118 @@ void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
                          icon, size, size, 0, nullptr, DI_NORMAL);
 }
 
-void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget, bool favorite, bool hasApps) noexcept {
-    paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite, space::md);
-    const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 70, 100);
-    if (size < 8) return;
-    const int x = (area.left + area.right - size) / 2;
-    const int y = (area.top + area.bottom - size) / 2;
+static void paint_device_glyph(HDC dc, POINT origin, int size, const Context& ui,
+                               DeviceKind device, DeviceLogo logo, bool online) noexcept {
     const auto rect = [&](int left, int top, int right, int bottom) -> RECT {
-        return {x + MulDiv(left, size, 100), y + MulDiv(top, size, 100),
-                x + MulDiv(right, size, 100), y + MulDiv(bottom, size, 100)};
+        return {origin.x + MulDiv(left, size, 100), origin.y + MulDiv(top, size, 100),
+                origin.x + MulDiv(right, size, 100), origin.y + MulDiv(bottom, size, 100)};
     };
     const auto& colors = ui.colors();
     const auto body = ui.high_contrast() ? colors.text : online ? RGB(20, 55, 68) : colors.muted;
     const auto screen = ui.high_contrast() ? colors.surface : online ? RGB(54, 159, 165) : colors.line;
     const auto shine = ui.high_contrast() ? colors.text : online ? RGB(107, 214, 195) : colors.border;
     const auto detail = ui.high_contrast() ? colors.surface : online ? RGB(197, 247, 223) : colors.surface;
-    const auto round_body = [&](RECT bounds, int diameter) {
-        paint_rounded_frame(dc, bounds, body, body, std::max(1, MulDiv(diameter, size, 200)), 0);
+    const auto rounded = [&](RECT bounds, int radius, COLORREF color) {
+        fill_rounded(dc, bounds, color, std::max(1, MulDiv(radius, size, 100)));
+    };
+    const auto screen_panel = [&](RECT bounds, RECT highlight, int radius) {
+        rounded(bounds, radius, screen);
+        const int saved = SaveDC(dc);
+        if (saved) {
+            IntersectClipRect(dc, highlight.left, highlight.top, highlight.right, highlight.bottom);
+            rounded(bounds, radius, shine);
+            RestoreDC(dc, saved);
+        }
     };
     if (device == DeviceKind::phone) {
-        round_body(rect(20, 0, 80, 100), 14);
-        fill(dc, rect(25, 11, 75, 85), screen);
-        fill(dc, rect(25, 11, 75, 38), shine);
-        fill(dc, rect(43, 5, 57, 7), detail);
-        fill(dc, rect(40, 91, 60, 94), detail);
+        rounded(rect(20, 0, 80, 100), 10, body);
+        screen_panel(rect(25, 11, 75, 85), rect(25, 11, 75, 38), 5);
+        rounded(rect(43, 5, 57, 8), 2, detail);
+        rounded(rect(40, 91, 60, 94), 2, detail);
     } else {
-        round_body(rect(0, 8, 100, 79), 10);
-        fill(dc, rect(5, 13, 95, 68), screen);
-        fill(dc, rect(5, 13, 95, 32), shine);
-        fill(dc, rect(48, 73, 52, 76), detail);
-        fill(dc, rect(45, 79, 55, 89), body);
-        round_body(rect(29, 89, 71, 95), 4);
+        rounded(rect(44, 74, 56, 94), 4, body);
+        rounded(rect(29, 88, 71, 95), 4, body);
+        rounded(rect(0, 8, 100, 79), 9, body);
+        screen_panel(rect(5, 13, 95, 68), rect(5, 13, 95, 32), 5);
+        rounded(rect(48, 73, 52, 76), 2, detail);
     }
+    if (size >= 24) {
+        const auto ink = online && !ui.high_contrast() ? RGB(20, 55, 68) : colors.text;
+        const auto paper = online && !ui.high_contrast() ? RGB(244, 253, 251) : colors.surface;
+        const auto gold = online && !ui.high_contrast() ? RGB(255, 196, 71) : colors.text;
+        const auto ellipse = [&](RECT bounds, COLORREF color) {
+            if (const auto brush = CreateSolidBrush(color)) {
+                const auto previous = SelectObject(dc, brush);
+                const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+                SelectObject(dc, pen);
+                SelectObject(dc, previous);
+                DeleteObject(brush);
+            }
+        };
+        if (logo == DeviceLogo::windows) {
+            const auto panes = online && !ui.high_contrast() ? RGB(232, 255, 251) : colors.text;
+            for (const auto bounds : {rect(35, 26, 48, 39), rect(51, 26, 64, 39),
+                                      rect(35, 42, 48, 55), rect(51, 42, 64, 55)})
+                rounded(bounds, 1, panes);
+        } else if (logo == DeviceLogo::linux) {
+            ellipse(rect(34, 34, 66, 61), ink);
+            ellipse(rect(39, 22, 61, 48), ink);
+            ellipse(rect(40, 38, 60, 59), paper);
+            ellipse(rect(43, 28, 49, 36), paper);
+            ellipse(rect(51, 28, 57, 36), paper);
+            ellipse(rect(45, 35, 55, 40), gold);
+            ellipse(rect(32, 55, 47, 61), gold);
+            ellipse(rect(53, 55, 68, 61), gold);
+        } else if (logo == DeviceLogo::android) {
+            const auto green = online && !ui.high_contrast() ? RGB(184, 237, 120) : colors.text;
+            ellipse(rect(34, 37, 66, 61), green);
+            rounded(rect(34, 45, 66, 59), 5, green);
+            rounded(rect(37, 32, 40, 43), 2, green);
+            rounded(rect(60, 32, 63, 43), 2, green);
+            ellipse(rect(41, 45, 46, 50), ink);
+            ellipse(rect(54, 45, 59, 50), ink);
+        }
+    }
+}
+
+void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
+                       bool selected, bool focused, bool dropTarget, bool favorite, bool hasApps, DeviceLogo logo) noexcept {
+    const auto background = paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite, space::md);
+    const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 70, 100);
+    if (size < 8) return;
+    if (size < 24) logo = DeviceLogo::none;
+    const POINT origin{(area.left + area.right - size) / 2, (area.top + area.bottom - size) / 2};
+    struct Raster {
+        HDC dc = CreateCompatibleDC(nullptr);
+        ToolIconBitmap bitmap;
+        int size{};
+        ~Raster() { if (dc) DeleteDC(dc); }
+    };
+    thread_local Raster raster;
+    constexpr int samples = 3;
+    const int sampled = samples * size;
+    bool painted{};
+    if (raster.dc && size <= 512) {
+        if (raster.size != sampled) raster.size = raster.bitmap.resize(sampled) ? sampled : 0;
+        if (raster.size) {
+            const auto oldBitmap = SelectObject(raster.dc, raster.bitmap.handle);
+            if (oldBitmap && oldBitmap != HGDI_ERROR) {
+                fill(raster.dc, {0, 0, sampled, sampled}, background);
+                paint_device_glyph(raster.dc, {}, sampled, ui, device, logo, online);
+                const auto previousMode = SetStretchBltMode(dc, HALFTONE);
+                POINT previousOrigin{};
+                SetBrushOrgEx(dc, 0, 0, &previousOrigin);
+                painted = StretchBlt(dc, origin.x, origin.y, size, size, raster.dc, 0, 0, sampled, sampled, SRCCOPY);
+                SetBrushOrgEx(dc, previousOrigin.x, previousOrigin.y, nullptr);
+                if (previousMode) SetStretchBltMode(dc, previousMode);
+                SelectObject(raster.dc, oldBitmap);
+            }
+        }
+    }
+    if (!painted) paint_device_glyph(dc, origin, size, ui, device, logo, online);
     if (hasApps) {
+        const auto& colors = ui.colors();
         const auto right = area.right - ui.px(space::xs), bottom = area.bottom - ui.px(space::xs);
         const int side = ui.px(metrics::compactToolbarControl);
         const RECT badge{right - side, bottom - side, right, bottom};

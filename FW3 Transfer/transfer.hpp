@@ -42,6 +42,8 @@ struct Peer {
     bool hasApps{};
     std::uint64_t presenceRevision{};
     bool departed{};
+    bool linuxDevice{};
+    bool linuxLogin{};
 };
 
 struct PeerUpdate {
@@ -102,13 +104,14 @@ private:
     friend struct ControlLink;
 };
 
-enum class ConnectionPath { lan, externalDirect, relay, wifiDirect };
+enum class ConnectionPath { lan, externalDirect, relay, wifiDirect, ethernet };
 inline constexpr const wchar_t* connection_path_label(ConnectionPath path) {
     switch (path) {
     case ConnectionPath::externalDirect: return L"직접 연결";
     case ConnectionPath::relay: return L"중계";
     case ConnectionPath::lan: return L"LAN";
     case ConnectionPath::wifiDirect: return L"Wi-Fi Direct";
+    case ConnectionPath::ethernet: return L"유선 연결";
     }
     return L"";
 }
@@ -221,7 +224,7 @@ void save_pc_name(const fs::path& folder, std::wstring_view name);
 std::wstring format_progress_bytes(double bytes);
 std::optional<unsigned> parse_rate_limit(std::wstring_view value) noexcept;
 std::vector<Peer> discover(std::stop_token stop = {}, std::span<const Peer> known = {},
-                           std::vector<WifiDirectOffer>* offers = nullptr);
+                           std::vector<WifiDirectOffer>* offers = nullptr, const fs::path& identityFolder = {});
 std::optional<WifiDirectOffer> query_wifi_direct_offer(std::wstring_view address, std::string_view expectedId,
                                                         std::stop_token stop, std::string_view expectedSession = {});
 std::wstring scoped_wifi_direct_address(std::wstring_view linkLocal);

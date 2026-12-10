@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <vector>
 
 namespace fw3::transfer::remote {
 
@@ -21,6 +22,7 @@ enum class AudioState : unsigned char { starting, ready, unavailable };
 class AudioBuffer {
 public:
     static constexpr int packetCapacity = 4;
+    explicit AudioBuffer(int bufferedPackets = 0);
     void write(std::span<const char> data);
     std::size_t read(std::span<char> data);
     void clear();
@@ -31,7 +33,9 @@ private:
     void consume(std::size_t count);
     void discard_stale(Clock::time_point now);
     std::mutex mutex_;
-    std::array<char, audioPacketBytes * packetCapacity> samples_{};
+    std::vector<char> samples_;
+    const std::size_t startBytes_;
+    bool playing_{};
     std::size_t head_{}, size_{};
     std::deque<Arrival> arrivals_;
 };

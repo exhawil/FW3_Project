@@ -340,6 +340,10 @@ bool wait_for_audio(HANDLE event, const StopEvent& canceled, HANDLE outputsChang
 
 } // namespace
 
+AudioBuffer::AudioBuffer(int bufferedPackets)
+    : samples_(audioPacketBytes * (packetCapacity + bufferedPackets)),
+      startBytes_(audioPacketBytes * bufferedPackets) {}
+
 void AudioBuffer::write(std::span<const char> data) {
     if (data.empty()) return;
     std::lock_guard hold(mutex_);
@@ -358,9 +362,11 @@ void AudioBuffer::write(std::span<const char> data) {
 
 std::size_t AudioBuffer::read(std::span<char> data) {
     std::lock_guard hold(mutex_);
-    if (data.empty() || !size_) return 0;
+    if (data.empty()) return 0;
     discard_stale(Clock::now());
+    if (!playing_ && size_ < startBytes_) return 0;
     const auto count = std::min(data.size(), size_);
+    playing_ = count == data.size();
     if (!count) return 0;
     const auto capacity = samples_.size();
     const auto first = std::min(count, capacity - head_);
@@ -382,8 +388,8 @@ void AudioBuffer::consume(std::size_t count) {
 
 void AudioBuffer::discard_stale(Clock::time_point now) {
     // Keep at most one additional packet interval beyond the ring's normal audio depth.
-    constexpr auto lifetime = std::chrono::milliseconds(
-        1000 * audioPacketBytes * (packetCapacity + 1) / (audioRate * audioFrameBytes));
+    const auto lifetime = std::chrono::milliseconds(
+        1000 * (samples_.size() + audioPacketBytes) / (audioRate * audioFrameBytes));
     while (!arrivals_.empty() && now - arrivals_.front().time >= lifetime)
         consume(arrivals_.front().bytes);
 }
@@ -392,6 +398,7 @@ void AudioBuffer::clear() {
     std::lock_guard hold(mutex_);
     head_ = 0;
     size_ = 0;
+    playing_ = false;
     arrivals_.clear();
 }
 

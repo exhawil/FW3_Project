@@ -181,8 +181,9 @@ fw3lan remote-display layout
 fw3lan remote-display install
 fw3lan remote-recover
 fw3lan remote-host <viewer-key>
+fw3lan remote-login [IPv4]
 fw3lan remote-connect <IPv4> <host-key> [--extend] [--h264]
-fw3lan remote-probe <IPv4> <host-key> [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]
+fw3lan remote-probe <IPv4> <host-key> [--login] [--4k] [--h264] [--extend] [--fps 30|60] [--mbps <rate>] [--show] [--interpolate] [--enhance] [--details] [--trace <tsv>]
 ```
 
 `receive`는 실행한 동안 요청을 자동으로 받습니다. `--items`로 받을 항목의 번호를 지정할 수 있으며, 번호는 1부터 시작합니다. `name`은 다음 실행에 사용할 이름을 설정하며, `name --reset`은 Windows 컴퓨터 이름을 복원합니다. `--progress`는 파일별 진행 상황과 속도를 표준 오류에 출력합니다. 같은 PC에서 GUI와 CLI 수신을 전환하려면 트레이 메뉴에서 GUI를 종료합니다. `--once`는 승인한 파일이나 폴더 하나를 받으면 종료합니다. `send`는 선택한 파일과 폴더를 순서대로 전송합니다. `--retry`를 주면 1.3 이상의 상대 PC와 끊긴 연결을 최대 세 차례 재시도합니다. `--limit-kib`는 발신 상한을 KiB/s 단위로 지정합니다.
@@ -190,6 +191,14 @@ fw3lan remote-probe <IPv4> <host-key> [--4k] [--h264] [--extend] [--mbps <rate>]
 표준 출력의 각 줄은 탭으로 구분됩니다. `peers`의 열은 IPv4 주소와 PC 이름입니다. `send`와 `receive`의 열은 동작, 총 바이트, 이어받은 바이트, 경로입니다. `history`의 열은 시간, 방향, 결과, 상대 PC, 바이트, 소요 초, 경로, 상태 메시지입니다. 리디렉션 시 UTF-8을 사용하며 오류는 표준 오류에 출력합니다.
 
 `remote-recover`는 남아 있는 가상 화면과 호스트 소리 복구를 다시 시도합니다. 복구가 필요 없는 항목이나 복구된 항목은 `ready`로 표시합니다. 활성 원격 세션이 사용 중이거나 장치 연결이 필요해 남은 항목은 `pending`으로 표시하고 종료 코드 1을 반환합니다.
+
+**원격 로그인**은 FW3 Transfer에서 Linux의 GNOME 로그인 화면을 엽니다. Windows와 Android의 기기 목록에서 Linux 서버를 선택합니다. 첫 연결에서는 SSH로 서버의 FW3 공개 지문을 확인합니다. 이후에는 기기 광고의 주소와 저장된 지문으로 연결합니다. 접속 기기를 FW3 키로 인증한 후 Ubuntu 로그인 화면에서 Linux 계정으로 로그인합니다. [Linux 원격 로그인 호스트 설정](Linux/README.md)
+
+Windows 원격 창의 **프레임 보간 · 2배**는 수신기에서 원본 두 장 사이에 중간 프레임을 표시합니다. 지원되는 RTX에서 Optical Flow SDK 5.0.7 런타임이 발견되면 1080p 이하 원본에 NVIDIA NvOFFRUC를 사용합니다. 적용이 확인되면 메뉴에 **NVIDIA**가 표시됩니다. 더 높은 해상도나 지원 범위 밖의 그래픽 장치에서는 DirectX 11 보간을 사용합니다. 프레임 간격이 너무 길거나 표시 시각에 늦으면 원본을 우선 표시합니다.
+
+플로팅 메뉴의 **원본 프레임률**에서 30 FPS 또는 60 FPS를 선택합니다. Linux로 원격 로그인할 때는 연결 중에 적용되며, Windows 호스트에서는 선택한 프레임률로 다시 연결합니다. **30 FPS**와 **프레임 보간 · 2배**를 함께 켜면, Windows 수신기가 도착한 원본 두 장 사이에 중간 프레임을 삽입합니다. 다음 원본이 늦으면 마지막 화면을 유지합니다. `remote-probe --fps 30 --interpolate`는 보간 프레임을 별도로 집계합니다.
+
+**NVIDIA 화질 개선**은 RTX Video 1.1로 압축 흔적을 완화하고, 수신 화면이 원본보다 크면 업스케일합니다. 두 기능을 켜면 수신기에서 영상만 후처리합니다. 런타임은 MSI와 별도로 `내 문서\FW3 Data\FW3 Transfer\Nvidia Tools`의 `Optical Flow 5.0.7`과 `RTX Video 1.1` 폴더에서 읽습니다. 빌드 시 SDK 경로가 다르면 CMake의 `FW3_NVIDIA_SDK_DIR`을 지정합니다. `remote-probe --interpolate --enhance`에서 NVIDIA 생성 프레임과 화질 개선이 적용된 원본 프레임 수를 확인할 수 있습니다.
 
 관리자 권한 터미널에서 `remote-host`를 실행하려면 **기기 설정 → 관리자 창 제어 승인**에서 상대 기기를 승인해야 합니다. 승인 철회는 실행 중인 관리자 원격 제어에도 적용됩니다.
 

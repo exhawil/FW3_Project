@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <dpapi.h>
 #include <mstcpip.h>
+#include <mswsock.h>
 #include <shlobj.h>
 
 #include "transfer.hpp"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <atomic>
@@ -31,6 +33,8 @@
 #include <set>
 #include <thread>
 #include <unordered_map>
+
+#include "presence_protocol.hpp"
 
 namespace fw3::transfer {
 fs::path extended_path(const fs::path& path) {
@@ -46,16 +50,16 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Bytes = std::span<char>;
 using Data = std::span<const char>;
-constexpr std::string_view deviceProbe = "FW3Transfer/3?";
+using presence::deviceProbe;
 constexpr std::string_view wifiDirectOffer = "FW3Transfer/3W";
 constexpr std::string_view wifiDirectMember = "FW3Transfer/3M";
 
 bool is_wifi_direct_offer(std::string_view wire) {
     return wire.starts_with(wifiDirectOffer) || wire.starts_with(wifiDirectMember);
 }
-constexpr std::string_view deviceBye = "FW3Transfer/6-";
-constexpr std::string_view versionHello = "FW3Transfer/6+";
-constexpr std::string_view versionReply = "FW3Transfer/6=";
+using presence::deviceBye;
+using presence::versionHello;
+using presence::versionReply;
 constexpr std::string_view plannedFile = "FW3FILE3";
 constexpr std::string_view plannedTree = "FW3TREE3";
 constexpr std::string_view planSignature = "FW3PLAN1";
@@ -391,8 +395,12 @@ Session new_session() {
 }
 
 constexpr std::wstring_view wifiDirectAdapter = L"Microsoft Wi-Fi Direct Virtual Adapter";
-struct Subnet { ULONG address, mask; bool wifiDirect; };
-std::optional<std::vector<Subnet>> read_subnets() {
+struct Subnet {
+    ULONG address, mask;
+    bool wifiDirect;
+    ULONG interfaceIndex{}, ethernetIndex{}, metric{};
+};
+std::optional<std::vector<Subnet>> read_subnets(bool classifyEthernet = false) {
     constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
                             GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
     ULONG size = 15000;
@@ -408,11 +416,22 @@ std::optional<std::vector<Subnet>> read_subnets() {
     if (status != NO_ERROR) return std::nullopt;
     for (auto* adapter = adapters; adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        ULONG ethernetIndex{};
+        if (classifyEthernet && adapter->IfType == IF_TYPE_ETHERNET_CSMACD) {
+            MIB_IF_ROW2 link{};
+            link.InterfaceLuid = adapter->Luid;
+            if (GetIfEntry2(&link) == NO_ERROR && link.InterfaceAndOperStatusFlags.HardwareInterface &&
+                link.MediaConnectState == MediaConnectStateConnected)
+                ethernetIndex = adapter->IfIndex;
+        }
         for (auto* item = adapter->FirstUnicastAddress; item; item = item->Next) {
-            if (item->OnLinkPrefixLength == 0 || item->OnLinkPrefixLength > 32) continue;
+            if (item->OnLinkPrefixLength == 0 || item->OnLinkPrefixLength > 32 ||
+                item->Address.lpSockaddr->sa_family != AF_INET) continue;
             const auto* address = reinterpret_cast<const sockaddr_in*>(item->Address.lpSockaddr);
+            const auto index = item->DadState == IpDadStatePreferred ? ethernetIndex : 0;
             result.push_back({address->sin_addr.s_addr, htonl(0xffffffffUL << (32 - item->OnLinkPrefixLength)),
-                              adapter->Description && std::wstring_view(adapter->Description).starts_with(wifiDirectAdapter)});
+                              adapter->Description && std::wstring_view(adapter->Description).starts_with(wifiDirectAdapter),
+                              adapter->IfIndex, index, adapter->Ipv4Metric});
         }
     }
     return result;
@@ -518,11 +537,64 @@ void allow_broadcast(SOCKET socket) {
     if (setsockopt(socket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&enabled), sizeof(enabled)) != 0)
         system_error(L"기기 검색을 시작할 수 없습니다.", WSAGetLastError());
 }
+LPFN_WSARECVMSG enable_discovery_interfaces(SOCKET socket) {
+    const DWORD enabled = 1;
+    GUID extension = WSAID_WSARECVMSG;
+    LPFN_WSARECVMSG receive{};
+    DWORD bytes{};
+    if (setsockopt(socket, IPPROTO_IP, IP_PKTINFO, reinterpret_cast<const char*>(&enabled), sizeof(enabled)) != 0 ||
+        WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &extension, sizeof(extension), &receive,
+                 sizeof(receive), &bytes, nullptr, nullptr) != 0)
+        system_error(L"기기 광고의 네트워크 인터페이스를 확인할 수 없습니다.", WSAGetLastError());
+    return receive;
+}
+
+int receive_discovery(LPFN_WSARECVMSG receive, SOCKET socket, Bytes buffer, sockaddr_in& peer, IN_PKTINFO& path) {
+    WSABUF bytes{static_cast<ULONG>(buffer.size()), buffer.data()};
+    alignas(WSACMSGHDR) char control[WSA_CMSG_SPACE(sizeof(IN_PKTINFO))]{};
+    WSAMSG message{reinterpret_cast<sockaddr*>(&peer), sizeof(peer), &bytes, 1,
+                   {static_cast<ULONG>(sizeof(control)), control}, 0};
+    DWORD received{};
+    if (receive(socket, &message, &received, nullptr, nullptr) != 0) return -1;
+    for (auto* header = WSA_CMSG_FIRSTHDR(&message); header; header = WSA_CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level == IPPROTO_IP && header->cmsg_type == IP_PKTINFO &&
+            header->cmsg_len >= WSA_CMSG_LEN(sizeof(path))) {
+            std::memcpy(&path, WSA_CMSG_DATA(header), sizeof(path));
+            break;
+        }
+    }
+    return static_cast<int>(received);
+}
+
+void send_discovery(SOCKET socket, std::string_view text, sockaddr_in target, const Subnet& source) {
+    WSABUF bytes{static_cast<ULONG>(text.size()), const_cast<char*>(text.data())};
+    alignas(WSACMSGHDR) char control[WSA_CMSG_SPACE(sizeof(IN_PKTINFO))]{};
+    WSAMSG message{};
+    message.name = reinterpret_cast<sockaddr*>(&target);
+    message.namelen = sizeof(target);
+    message.lpBuffers = &bytes;
+    message.dwBufferCount = 1;
+    message.Control = {static_cast<ULONG>(sizeof(control)), control};
+    auto* header = WSA_CMSG_FIRSTHDR(&message);
+    header->cmsg_level = IPPROTO_IP;
+    header->cmsg_type = IP_PKTINFO;
+    header->cmsg_len = WSA_CMSG_LEN(sizeof(IN_PKTINFO));
+    IN_PKTINFO path{};
+    path.ipi_addr.s_addr = source.address;
+    path.ipi_ifindex = source.interfaceIndex;
+    std::memcpy(WSA_CMSG_DATA(header), &path, sizeof(path));
+    DWORD sent{};
+    WSASendMsg(socket, &message, 0, &sent, nullptr, nullptr);
+}
+
 void broadcast(SOCKET socket, std::string_view message, const std::vector<Subnet>& networks) {
-    for (const auto& network : networks)
-        if (network.mask != INADDR_BROADCAST)
-            udp_write(socket, message, endpoint(network.address | ~network.mask));
-    udp_write(socket, message, endpoint(INADDR_BROADCAST));
+    std::set<std::pair<ULONG, ULONG>> sent;
+    for (const auto& network : networks) {
+        const auto address = network.address | ~network.mask;
+        if (network.interfaceIndex && network.mask != INADDR_BROADCAST &&
+            sent.emplace(network.interfaceIndex, address).second)
+            send_discovery(socket, message, endpoint(address), network);
+    }
 }
 bool other_pc(const sockaddr_in& remote, const std::vector<Subnet>& networks) {
     const auto address = remote.sin_addr.s_addr;
@@ -554,6 +626,8 @@ std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remo
     wire.remove_prefix(deviceIdSize);
     std::wstring appVersion;
     bool hasApps{};
+    bool linuxDevice{};
+    bool linuxLogin{};
     std::uint64_t revision{};
     if (!leaving) {
         const auto revisionEnd = wire.find('\t');
@@ -569,12 +643,15 @@ std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remo
             version.find("..") != version.npos || version.find_first_not_of("0123456789.") != version.npos) return {};
         appVersion.assign(version.begin(), version.end());
         wire.remove_prefix(separator + 1);
-        if (!wire.starts_with("0\t") && !wire.starts_with("1\t")) return {};
+        if (wire.size() < 2 || wire[1] != '\t' || wire[0] < '0' || wire[0] > presence::linuxLogin) return {};
         hasApps = wire.front() == '1';
+        linuxLogin = wire.front() == presence::linuxLogin;
+        linuxDevice = linuxLogin || wire.front() == presence::linuxDesktop;
         wire.remove_prefix(2);
     }
     constexpr std::string_view androidSuffix = "\xe2\x81\xa3";
     const bool mobile = !leaving && wire.ends_with(androidSuffix);
+    if (mobile && linuxDevice) return {};
     if (mobile) wire.remove_suffix(androidSuffix.size());
     std::wstring name;
     if (leaving) {
@@ -589,7 +666,7 @@ std::optional<Peer> presence_peer(std::string_view wire, const sockaddr_in& remo
         return subnet.wifiDirect && ((address ^ subnet.address) & subnet.mask) == 0;
     });
     return Peer{std::move(name), address_text(remote), std::string(session), !leaving, std::string(deviceId), mobile,
-                std::move(appVersion), direct, hasApps, revision, leaving};
+                std::move(appVersion), direct, hasApps, revision, leaving, linuxDevice, linuxLogin};
 }
 
 } // namespace
@@ -686,6 +763,7 @@ struct Presence {
                     const std::function<void(std::string_view)>& readOffer,
                     AddressChange& addressChange) {
         Incoming incoming(socket, FD_READ);
+        const auto receive = enable_discovery_interfaces(socket);
         const auto id = new_session();
         const std::string session(id.begin(), id.end());
         auto& name = *identity.state_;
@@ -736,13 +814,25 @@ struct Presence {
             }
             std::array<char, 512> buffer{};
             sockaddr_in remote{};
-            const int count = udp_read(socket, buffer, remote);
+            IN_PKTINFO path{};
+            const int count = receive_discovery(receive, socket, buffer, remote, path);
             if (count <= 0) continue;
             const std::string_view message(buffer.data(), count);
             if (!is_nearby(remote.sin_addr.s_addr, networks)) continue;
+            const auto reply = [&](std::string_view packet) {
+                const auto link = std::ranges::find_if(networks, [&](const Subnet& network) {
+                    return network.interfaceIndex == path.ipi_ifindex &&
+                           !((network.address ^ remote.sin_addr.s_addr) & network.mask) &&
+                           (path.ipi_addr.s_addr == network.address ||
+                            path.ipi_addr.s_addr == (network.address | ~network.mask) ||
+                            path.ipi_addr.s_addr == INADDR_BROADCAST);
+                });
+                if (link != networks.end()) send_discovery(socket, packet, remote, *link);
+                else if (is_loopback(remote.sin_addr.s_addr)) udp_write(socket, packet, remote);
+            };
             if (message == deviceProbe) {
-                udp_write(socket, versioned(versionReply), remote);
-                if (!directOffer.empty()) udp_write(socket, directOffer, remote);
+                reply(versioned(versionReply));
+                if (!directOffer.empty()) reply(directOffer);
                 continue;
             }
             if (is_wifi_direct_offer(message)) {
@@ -751,10 +841,10 @@ struct Presence {
             }
             if (!other_pc(remote, networks) || ntohs(remote.sin_port) != port) continue;
             const auto peer = presence_peer(message, remote, networks);
-            if (!peer || peer->session == session) continue;
+            if (!peer || peer->deviceId == deviceId) continue;
             if (message.starts_with(versionHello)) {
-                udp_write(socket, versioned(versionReply), remote);
-                if (!directOffer.empty()) udp_write(socket, directOffer, remote);
+                reply(versioned(versionReply));
+                if (!directOffer.empty()) reply(directOffer);
             }
             if (changed) changed(*peer);
         }
@@ -1157,7 +1247,9 @@ std::optional<WifiDirectOffer> verified_wifi_direct_offer(std::string_view wire,
     if (!endpoint.empty() && ((!groupMember && name.empty()) ||
         InetPtonW(AF_INET6, endpoint.c_str(), &address) != 1 || !IN6_IS_ADDR_LINKLOCAL(&address)))
         return {};
-    return WifiDirectOffer{fingerprint(key), std::string(body.substr(0, Session{}.size())),
+    auto deviceId = fingerprint(key);
+    if (deviceId == ownId) return {};
+    return WifiDirectOffer{std::move(deviceId), std::string(body.substr(0, Session{}.size())),
                            std::move(name), std::move(endpoint), revision, groupMember};
 }
 
@@ -1963,13 +2055,14 @@ bool unavailable_error(int error) {
     throw Error{L"상대 PC에 연결할 수 없습니다. (" + std::to_wstring(error) + L")", unavailable_error(error)};
 }
 
-struct WifiDirectBinding {
+struct SocketBinding {
     sockaddr_in local;
     ULONG interfaceIndex;
+    ConnectionPath path;
     std::shared_ptr<const std::atomic_bool> active;
 };
 
-WifiDirectBinding wifi_direct_binding(const WifiDirectEndpoint& direct, const sockaddr_in& target) {
+SocketBinding wifi_direct_binding(const WifiDirectEndpoint& direct, const sockaddr_in& target) {
     if (!direct.usable() || !direct.interfaceIndex) throw Error{L"Wi-Fi Direct 인터페이스를 사용할 수 없습니다.", true};
     auto source = endpoint(INADDR_ANY, 0);
     IN_ADDR remote{};
@@ -1986,20 +2079,56 @@ WifiDirectBinding wifi_direct_binding(const WifiDirectEndpoint& direct, const so
     const auto mask = htonl(0xffffffffUL << (32 - row.OnLinkPrefixLength));
     if ((source.sin_addr.s_addr ^ remote.s_addr) & mask)
         throw Error{L"Wi-Fi Direct 연결 주소를 확인할 수 없습니다.", true};
-    return {source, direct.interfaceIndex, direct.active};
+    return {source, direct.interfaceIndex, ConnectionPath::wifiDirect, direct.active};
+}
+
+SocketBinding ethernet_binding(const sockaddr_in& target) {
+    const auto networks = read_subnets(true).value_or(std::vector<Subnet>{});
+    const Subnet* best = nullptr;
+    for (const auto& network : networks) {
+        if (!network.ethernetIndex || ((network.address ^ target.sin_addr.s_addr) & network.mask)) continue;
+        const auto prefix = std::popcount(network.mask);
+        if (!best || prefix > std::popcount(best->mask) ||
+            (prefix == std::popcount(best->mask) && network.metric < best->metric))
+            best = &network;
+    }
+    if (!best) throw Error{L"같은 유선 IPv4 서브넷에서 연결할 수 없습니다. 이더넷 연결과 상대 기기의 주소를 확인하세요.", true};
+    return {endpoint(best->address, 0), best->ethernetIndex, ConnectionPath::ethernet, {}};
+}
+
+bool select_unicast_interface(SOCKET socket, ULONG interfaceIndex) {
+    const auto index = htonl(interfaceIndex);
+    return setsockopt(socket, IPPROTO_IP, IP_UNICAST_IF,
+                      reinterpret_cast<const char*>(&index), sizeof(index)) == 0;
+}
+
+bool use_accepted_ethernet(SOCKET socket) {
+    sockaddr_in6 local{};
+    int length = sizeof(local);
+    if (getsockname(socket, reinterpret_cast<sockaddr*>(&local), &length) != 0 ||
+        local.sin6_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED(&local.sin6_addr)) return false;
+    ULONG address{};
+    std::memcpy(&address, local.sin6_addr.u.Byte + 12, sizeof(address));
+    const auto networks = read_subnets(true);
+    if (!networks) return false;
+    const auto match = std::ranges::find_if(*networks, [address](const Subnet& network) {
+        return network.ethernetIndex && network.address == address;
+    });
+    return match != networks->end() && select_unicast_interface(socket, match->ethernetIndex);
 }
 
 template<class Address>
 std::unique_ptr<Socket> connect_peer(const Address& target, std::stop_token stop, bool data,
-                                     const WifiDirectBinding* direct = nullptr) {
+                                     const SocketBinding* binding = nullptr) {
     check_stop(stop);
-    if (direct && !direct->active->load()) throw Error{L"Wi-Fi Direct 연결이 끊겼습니다.", true};
+    if (binding && binding->active && !binding->active->load())
+        throw Error{L"Wi-Fi Direct 연결이 끊겼습니다.", true};
     auto socket = std::make_unique<Socket>(SOCK_STREAM, sizeof(Address) == sizeof(sockaddr_in6) ? AF_INET6 : AF_INET);
-    if (direct) {
-        const auto index = htonl(direct->interfaceIndex);
-        if (setsockopt(*socket, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&index), sizeof(index)) != 0 ||
-            bind(*socket, reinterpret_cast<const sockaddr*>(&direct->local), sizeof(direct->local)) != 0)
-            throw Error{L"Wi-Fi Direct 인터페이스를 사용할 수 없습니다.", true};
+    if (binding &&
+        (!select_unicast_interface(*socket, binding->interfaceIndex) ||
+         bind(*socket, reinterpret_cast<const sockaddr*>(&binding->local), sizeof(binding->local)) != 0)) {
+        throw Error{binding->path == ConnectionPath::ethernet ? L"유선 인터페이스를 사용할 수 없습니다."
+                                                             : L"Wi-Fi Direct 인터페이스를 사용할 수 없습니다.", true};
     }
     if (data) {
         configure_transfer(*socket);
@@ -2613,8 +2742,10 @@ std::optional<unsigned> parse_rate_limit(std::wstring_view value) noexcept {
     return rate;
 }
 
-std::vector<Peer> discover(std::stop_token stop, std::span<const Peer> known, std::vector<WifiDirectOffer>* offers) {
+std::vector<Peer> discover(std::stop_token stop, std::span<const Peer> known, std::vector<WifiDirectOffer>* offers,
+                           const fs::path& identityFolder) {
     if (stop.stop_requested()) return {};
+    const auto ownId = remote::device_id(identityFolder.empty() ? data_folder() : identityFolder);
     Socket socket(SOCK_DGRAM);
     Incoming replies(socket, FD_READ);
     allow_broadcast(socket);
@@ -2622,14 +2753,21 @@ std::vector<Peer> discover(std::stop_token stop, std::span<const Peer> known, st
     broadcast(socket, deviceProbe, networks);
     std::set<ULONG> targets;
     for (const auto& peer : known) {
+        if (peer.deviceId == ownId) continue;
         auto target = endpoint(INADDR_ANY);
         if (InetPtonW(AF_INET, peer.address.c_str(), &target.sin_addr) == 1 && other_pc(target, networks))
             targets.insert(target.sin_addr.s_addr);
     }
-    for (const auto address : targets) udp_write(socket, deviceProbe, endpoint(address));
+    for (const auto address : targets) {
+        std::set<ULONG> sent;
+        for (const auto& network : networks) {
+            if (network.interfaceIndex && !((network.address ^ address) & network.mask) &&
+                sent.insert(network.interfaceIndex).second)
+                send_discovery(socket, deviceProbe, endpoint(address), network);
+        }
+    }
     std::vector<Peer> peers;
     PresenceSessions sessions;
-    std::string memberId;
     const auto deadline = Clock::now() + 650ms;
     while (replies.wait_for_traffic(FD_READ, deadline, stop) == 1) {
         sockaddr_in remote{};
@@ -2638,13 +2776,11 @@ std::vector<Peer> discover(std::stop_token stop, std::span<const Peer> known, st
         if (count <= 0 || ntohs(remote.sin_port) != port || !other_pc(remote, networks)) continue;
         const std::string_view wire(buffer.data(), count);
         if (offers && is_wifi_direct_offer(wire)) {
-            if (wire.starts_with(wifiDirectMember) && memberId.empty())
-                memberId = fingerprint(DeviceKey(data_folder()).public_key());
-            if (auto offer = verified_wifi_direct_offer(wire, memberId)) offers->push_back(std::move(*offer));
+            if (auto offer = verified_wifi_direct_offer(wire, ownId)) offers->push_back(std::move(*offer));
             continue;
         }
         auto peer = presence_peer(wire, remote, networks);
-        if (peer) sessions.merge(peers, *peer);
+        if (peer && peer->deviceId != ownId) sessions.merge(peers, *peer);
     }
     std::erase_if(peers, [](const Peer& peer) { return !peer.online; });
     std::ranges::sort(peers, [](const Peer& a, const Peer& b) {
@@ -2782,7 +2918,7 @@ void acknowledge_saved_item(Stream& stream) {
 
 Result send_item(const sockaddr_in& target, const fs::path& source, std::stop_token stop,
                  const Progress& progress, const SendOptions& options, const std::shared_ptr<Control>& control,
-                 const Authorization& authorization, const RelayFileRoute* route, const WifiDirectBinding* direct,
+                 const Authorization& authorization, const RelayFileRoute* route, const SocketBinding* direct,
                  PayloadBuffer& buffer) {
     auto prepared = prepare_source(source, stop, true);
     const auto& [sourcePath, filename, name, tree, listing, file, total, id] = prepared;
@@ -2905,7 +3041,7 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
     if (useRelay && !remote::valid_device_id(options.expectedDevice))
         fail(L"중계 전송에 상대 기기의 인증 키가 필요합니다.");
     sockaddr_in target{};
-    std::optional<WifiDirectBinding> direct;
+    std::optional<SocketBinding> direct;
     std::wstring_view lanFallback = options.lanFallbackAddress;
     if ((lanFallback == address && !options.directEndpoint) || options.expectedDevice.empty()) lanFallback = {};
     const auto switchToLan = [&] {
@@ -3000,7 +3136,7 @@ void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, s
                 if (!useRelay && switchToLan()) continue;
                 wait_retry(stop, retries);
                 if (!useRelay && !query_peer(target, stop)) {
-                    const auto nearby = discover(stop);
+                    const auto nearby = discover(stop, {}, nullptr, identityFolder);
                     const auto relocated = std::ranges::find(nearby, expected, &Peer::deviceId);
                     if (relocated != nearby.end()) {
                         target = send_target(relocated->address);
@@ -3062,7 +3198,7 @@ void receive(const fs::path& destination, std::stop_token stop, const Receiver& 
                 [&](std::string_view wire) {
                     if (!callbacks.wifiDirectChanged) return;
                     try {
-                        if (auto offer = verified_wifi_direct_offer(wire, deviceId); offer && offer->deviceId != deviceId)
+                        if (auto offer = verified_wifi_direct_offer(wire, deviceId))
                             callbacks.wifiDirectChanged(*offer);
                     } catch (const Error&) {}
                 });
@@ -3336,14 +3472,18 @@ static_assert(guestDisplayProtocols[0].size() == screenProtocols.front().size() 
 
 std::array<char, 6> mode_bytes(Mode mode) {
     const auto scale = mode.displayScale | (mode.singleDisplay ? 0x8000u : 0u);
-    return {static_cast<char>(mode.width & 0xff), static_cast<char>(mode.width >> 8),
+    const auto width = mode.width | (mode.framesPerSecond == 30 ? halfRateWidthFlag : 0);
+    return {static_cast<char>(width & 0xff), static_cast<char>(width >> 8),
             static_cast<char>(mode.height & 0xff), static_cast<char>(mode.height >> 8),
             static_cast<char>(scale & 0xff), static_cast<char>(scale >> 8)};
 }
 
 Mode read_mode(const std::array<char, 6>& bytes) {
-    return {static_cast<std::uint16_t>(decode_number({bytes.data(), 2})),
-            static_cast<std::uint16_t>(decode_number({bytes.data() + 2, 2}))};
+    const auto width = decode_number({bytes.data(), 2});
+    Mode result{static_cast<std::uint16_t>(width & ~halfRateWidthFlag),
+                static_cast<std::uint16_t>(decode_number({bytes.data() + 2, 2}))};
+    result.framesPerSecond = (width & halfRateWidthFlag) ? 30 : 60;
+    return result;
 }
 
 Digest remote_proof(std::string_view version, std::string_view role, const TlsStream& tls,
@@ -3359,7 +3499,8 @@ unsigned char authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::str
     const auto fields = mode_bytes(mode);
     const auto dimensions = std::span(fields).first(mode.displayScale ? 6 : 4);
     const bool screen = mode.view != View::game && mode.view != View::control;
-    const std::array<char, 1> supported{screenCapabilities};
+    const std::array<char, 1> supported{
+        static_cast<char>(screenCapabilities | (mode.remoteLogin ? sourceFpsCapability : 0))};
     std::array<char, 1> selected{};
     const auto offered = std::span(supported).first(screen ? 1 : 0);
     const auto accepted = std::span(selected).first(offered.size());
@@ -3374,7 +3515,7 @@ unsigned char authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::str
     tls.read(auth.server);
     tls.read(auth.serverNonce);
     tls.read(accepted);
-    if (static_cast<unsigned char>(selected[0]) & ~screenCapabilities)
+    if (static_cast<unsigned char>(selected[0]) & ~static_cast<unsigned char>(supported[0]))
         fail(L"지원하지 않는 원격 화면 기능을 받았습니다.");
     Proof proof{};
     tls.read(proof);
@@ -3456,6 +3597,7 @@ std::size_t payload_limit(Message type, bool fromHost) {
     case Message::audioSamples: if (fromHost) return audioPacketBytes; break;
     case Message::status: if (fromHost) return 1024; break;
     case Message::switchCodec:
+    case Message::sourceFps:
     case Message::videoRate: return 1;
     case Message::audioControl: if (!fromHost) return 1; break;
     case Message::audioStatus:
@@ -3533,6 +3675,8 @@ struct Channel::State {
 };
 
 bool Mode::valid() const noexcept {
+    if (framesPerSecond != 30 && framesPerSecond != 60) return false;
+    if (remoteLogin && (view != View::current || displayScale || singleDisplay)) return false;
     if (displayScale) {
         if (view != View::extended || codec != Codec::h264 || displayScale < 100 || displayScale > 300 ||
             displayScale % 25) return false;
@@ -3548,6 +3692,14 @@ bool Mode::valid() const noexcept {
 
 bool valid_device_id(std::string_view id) {
     return id.size() == deviceIdSize && id.find_first_not_of("0123456789abcdef") == id.npos;
+}
+
+bool wired_routing_enabled(const fs::path& identityFolder) {
+    return std::ifstream(identityFolder / L"wired-remote.txt").get() == '1';
+}
+
+void save_wired_routing(const fs::path& identityFolder, bool enabled) {
+    write_durable_setting(identityFolder / L"wired-remote.txt", enabled ? "1\n" : "0\n", true);
 }
 
 std::string device_id(const fs::path& identityFolder) {
@@ -3568,6 +3720,7 @@ int Channel::round_trip_millis() const noexcept {
     return static_cast<int>(stats.RttUs / 1000);
 }
 bool Channel::can_switch_codec() const noexcept { return state_->capabilities & codecSwitchCapability; }
+bool Channel::can_switch_source_fps() const noexcept { return state_->capabilities & sourceFpsCapability; }
 bool Channel::can_receive_cursor() const noexcept { return state_->capabilities & cursorCapability; }
 bool Channel::can_stream_audio() const noexcept { return state_->view == View::game || (state_->capabilities & audioCapability); }
 bool Channel::shares_clipboard() const noexcept { return state_->capabilities & clipboardCapability; }
@@ -3581,6 +3734,7 @@ bool Channel::allows(Message type) const noexcept {
     case Message::switchCodec: return can_switch_codec();
     case Message::cursorShape: return can_receive_cursor();
     case Message::videoRate: return has_video();
+    case Message::sourceFps: return has_video() && can_switch_source_fps();
     case Message::audioControl:
     case Message::audioStatus:
     case Message::audioSamples: return can_stream_audio();
@@ -3636,7 +3790,9 @@ Mode Channel::receive_ready(Mode requested) {
     } clear{state_->startingGame};
     state_->startingGame = requested.view == View::game;
     const auto message = receive(payload);
-    if (message == Message::denied) fail(L"상대 PC에서 이 기기의 원격 제어를 허용하세요.");
+    if (message == Message::denied)
+        fail(requested.remoteLogin ? L"Linux 서버가 이 기기를 허용하지 않았습니다. 기기 메뉴에서 SSH로 다시 인증하세요."
+                                   : L"상대 PC에서 이 기기의 원격 제어를 허용하세요.");
     if (message == Message::status) throw Error{wide({payload.data(), payload.size()})};
     if (message != Message::ready) fail(L"원격 화면을 시작할 수 없습니다.");
     if (!has_video()) {
@@ -3648,8 +3804,10 @@ Mode Channel::receive_ready(Mode requested) {
         return static_cast<std::uint16_t>(static_cast<unsigned char>(payload[offset]) |
             (static_cast<unsigned>(static_cast<unsigned char>(payload[offset + 1])) << 8));
     };
-    const Mode encoded{dimension(0), dimension(2), requested.view, requested.codec,
-                       requested.displayScale ? dimension(4) : static_cast<std::uint16_t>(0), requested.singleDisplay};
+    auto encoded = requested;
+    encoded.width = dimension(0);
+    encoded.height = dimension(2);
+    if (requested.displayScale) encoded.displayScale = dimension(4);
     if (!encoded.valid() || encoded.width > requested.width || encoded.height > requested.height)
         fail(L"상대 PC가 올바르지 않은 원격 영상 해상도를 보냈습니다.");
     return encoded;
@@ -3660,15 +3818,29 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
                                  const std::optional<WifiDirectEndpoint>& directEndpoint) {
     if (!mode.valid()) fail(L"지원하지 않는 모니터 해상도입니다.");
     if (!valid_device_id(expectedId)) fail(L"접속할 PC의 인증 키가 필요합니다.");
-    const DeviceKey key(identityFolder);
     const bool game = mode.view == View::game;
-    const auto targetPort = game ? (localApps ? localAppPort : gamePort) : port;
+    const bool wired = mode.view != View::control && wired_routing_enabled(identityFolder);
+    if (wired && (address == L"relay" || directEndpoint || address.find(L'%') != address.npos))
+        fail(L"유선망 라우팅이 켜져 있습니다. 상대 기기의 로컬 유선 IPv4 주소로 연결하세요.");
+    if (mode.remoteLogin && (address == L"relay" || directEndpoint || address.find(L'%') != address.npos))
+        fail(L"원격 로그인은 일반 IPv4 연결을 사용합니다.");
+    const DeviceKey key(identityFolder);
+    const auto targetPort = mode.remoteLogin ? loginPort : game ? (localApps ? localAppPort : gamePort) : port;
     const auto zone = address.find(L'%');
     if (game && address == L"relay") fail(L"게임 호스트의 로컬 IPv4 주소를 입력하세요.");
     auto settings = address == L"relay" ? tunnel::read_settings(identityFolder) : std::nullopt;
     if (address == L"relay" && !settings) fail(L"외부 연결을 사용하려면 중계 서버를 먼저 설정하세요.");
     auto path = ConnectionPath::lan;
     const auto openSocket = [&]() -> std::unique_ptr<Socket> {
+        if (wired) {
+            auto target = ipv4_target(address);
+            target.sin_port = htons(targetPort);
+            if (!is_loopback(target.sin_addr.s_addr)) {
+                const auto binding = ethernet_binding(target);
+                path = ConnectionPath::ethernet;
+                return connect_peer(target, stop, false, &binding);
+            }
+        }
         if (directEndpoint) {
             auto target = endpoint(INADDR_ANY, targetPort);
             if (InetPtonW(AF_INET, std::wstring(address).c_str(), &target.sin_addr) != 1)
@@ -3751,7 +3923,7 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
     Incoming connections(listener, FD_ACCEPT);
     std::mutex activeSession;
     const auto serve = [&](std::unique_ptr<Socket> socket, std::stop_token sessionStop,
-                           ConnectionPath path, std::string_view relayPeer) {
+                           ConnectionPath path, std::string_view relayPeer, bool loopback = false) {
         bool authorized = false;
         try {
             nonblocking(*socket);
@@ -3768,6 +3940,14 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
                 (!relayPeer.empty() && id != relayPeer) || !lock || !callbacks.allowed(id)) {
                 channel.send(Message::denied);
                 return;
+            }
+            if (mode.view != View::control && !loopback && wired_routing_enabled(identityFolder)) {
+                if (path != ConnectionPath::lan || !use_accepted_ethernet(*channel.state_->socket)) {
+                    constexpr std::string_view message = "상대 PC의 유선망 라우팅이 켜져 있습니다. 상대 PC의 유선 IPv4 주소로 연결하세요.";
+                    channel.send(Message::status, message);
+                    return;
+                }
+                channel.state_->path = ConnectionPath::ethernet;
             }
             authorized = true;
             callbacks.session(channel, mode, id);
@@ -3799,9 +3979,11 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
             continue;
         }
         auto path = ConnectionPath::lan;
+        bool loopback = false;
         if (IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr)) {
             ULONG address{};
             std::memcpy(&address, peer.sin6_addr.u.Byte + 12, sizeof(address));
+            loopback = is_loopback(address);
             const auto networks = subnets();
             if (!is_nearby(address, networks)) continue;
             sockaddr_in6 localSocket{};
@@ -3820,7 +4002,7 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
             if (!wifi || wifi->scope != peer.sin6_scope_id) continue;
             path = ConnectionPath::wifiDirect;
         }
-        serve(std::make_unique<Socket>(std::move(accepted)), stop, path, {});
+        serve(std::make_unique<Socket>(std::move(accepted)), stop, path, {}, loopback);
     }
 }
 

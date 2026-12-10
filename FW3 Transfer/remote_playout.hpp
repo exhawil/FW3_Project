@@ -14,6 +14,8 @@ public:
     static constexpr std::int64_t frameIntervalUs = (1'000'000 + 30) / 60;
     static constexpr std::int64_t budgetUs = 50'000;
 
+    explicit RemotePlayout(unsigned fps = 60) noexcept : intervalUs_(fps == 30 ? 33'333 : frameIntervalUs) {}
+
     Clock::time_point presentation_time(std::uint32_t source, Clock::time_point received, std::int64_t budget = budgetUs) {
         const auto ready = std::chrono::duration_cast<std::chrono::microseconds>(received.time_since_epoch()).count();
         const auto due = std::chrono::microseconds(deadline(source, ready, budget));
@@ -37,14 +39,14 @@ public:
             floor_ = ready - source;
             windowFloor_ = floor_;
             sourcePhase_ = source;
-            averageInterval_ = frameIntervalUs;
+            averageInterval_ = intervalUs_;
         } else {
             // Advance by more than one slot when the source actually missed frames.
-            const auto slots = std::max(std::int64_t{1}, (gap + frameIntervalUs / 2) / frameIntervalUs);
+            const auto slots = std::max(std::int64_t{1}, (gap + intervalUs_ / 2) / intervalUs_);
             averageInterval_ += (gap / slots - averageInterval_) / 16;
-            sourcePhase_ += slots * frameIntervalUs;
+            sourcePhase_ += slots * intervalUs_;
             const auto error = source - sourcePhase_;
-            if (error < -frameIntervalUs / 2 || error > frameIntervalUs / 2)
+            if (error < -intervalUs_ / 2 || error > intervalUs_ / 2)
                 sourcePhase_ = source;
             else
                 sourcePhase_ += std::clamp(error / 32, std::int64_t{-250}, std::int64_t{250});
@@ -97,16 +99,17 @@ public:
         }
         // Leave room to round an early capture to the display cadence without
         // exceeding the configured hold. Keep genuinely slower sources on their own clock.
-        const bool regular = averageInterval_ >= frameIntervalUs - 1'000 && averageInterval_ <= frameIntervalUs + 1'000;
+        const bool regular = averageInterval_ >= intervalUs_ - 1'000 && averageInterval_ <= intervalUs_ + 1'000;
         if (!regular) {
             sourcePhase_ = source;
             return std::min(source + floor_ + activeBudget_, ready + activeBudget_);
         }
-        const auto slack = std::min(activeBudget_ / 4, frameIntervalUs / 4);
+        const auto slack = std::min(activeBudget_ / 4, intervalUs_ / 4);
         return std::min(sourcePhase_ + floor_ + activeBudget_ - slack, ready + activeBudget_);
     }
 
 private:
+    std::int64_t intervalUs_;
     struct LateWindow { std::int64_t source, ready, floor; };
     std::optional<LateWindow> lateWindow_;
     std::int64_t previousSource_{}, floor_{}, windowFloor_{}, activeBudget_{};

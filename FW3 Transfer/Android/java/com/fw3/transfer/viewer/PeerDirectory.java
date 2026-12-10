@@ -108,7 +108,8 @@ final class PeerDirectory implements AutoCloseable {
             if (other == null || !other.newerThan(this)) return this;
             var latest = other.device();
             return new LanPeer(new Device(device.key(), latest.name(), device.address(), device.seen(),
-                latest.android(), latest.appVersion(), latest.hasApps()), session, other.revision());
+                latest.android(), latest.appVersion(), latest.hasApps(), latest.linuxDevice(), latest.linuxLogin()),
+                session, other.revision());
         }
     }
     private record WifiOffer(String session, InetAddress sender, long revision, String deviceName, Inet6Address linkLocal) {}
@@ -124,9 +125,10 @@ final class PeerDirectory implements AutoCloseable {
     private record NetworkPath(Network network, Set<LinkAddress> addresses) {}
     private record LanPath(Network network, Subnet subnet) {}
 
-    record Device(String key, String name, String address, long seen, boolean android, String appVersion, boolean hasApps) {
+    record Device(String key, String name, String address, long seen, boolean android, String appVersion,
+                  boolean hasApps, boolean linuxDevice, boolean linuxLogin) {
         Device(String key, String name, String address, long seen, boolean android) {
-            this(key, name, address, seen, android, "", false);
+            this(key, name, address, seen, android, "", false, false, false);
         }
         Device(String key, String name, String address, long seen) {
             this(key, name, address, seen, DEFAULT_NAME.equals(name));
@@ -134,7 +136,8 @@ final class PeerDirectory implements AutoCloseable {
         boolean online() { return seen != 0; }
         boolean sameMetadata(Device other) {
             return name.equals(other.name) && android == other.android &&
-                appVersion.equals(other.appVersion) && hasApps == other.hasApps;
+                appVersion.equals(other.appVersion) && hasApps == other.hasApps && linuxDevice == other.linuxDevice &&
+                linuxLogin == other.linuxLogin;
         }
 
         boolean sameRow(Device other) {
@@ -187,7 +190,8 @@ final class PeerDirectory implements AutoCloseable {
         if (!keyValid(peer.key())) throw new IllegalArgumentException("기기 키를 확인하세요.");
         Transport.lanAddress(peer.address());
         settings.edit().putString("peer." + peer.key(), new JSONObject()
-            .put("name", peer.name()).put("address", peer.address()).put("android", peer.android()).toString()).apply();
+            .put("name", peer.name()).put("address", peer.address()).put("android", peer.android())
+            .put("linux", peer.linuxDevice()).put("linuxLogin", peer.linuxLogin()).toString()).apply();
         changed.run();
     }
 
@@ -319,7 +323,8 @@ final class PeerDirectory implements AutoCloseable {
                 var latest = lan.device();
                 if (!latest.sameMetadata(connected))
                     return new Device(key, latest.name(), connected.address(), connected.seen(),
-                                      latest.android(), latest.appVersion(), latest.hasApps());
+                                      latest.android(), latest.appVersion(), latest.hasApps(), latest.linuxDevice(),
+                                      latest.linuxLogin());
             }
             return connected;
         }
@@ -336,7 +341,9 @@ final class PeerDirectory implements AutoCloseable {
         try {
             var saved = new JSONObject(value);
             String name = saved.getString("name");
-            return new Device(key, name, saved.getString("address"), 0, saved.optBoolean("android", DEFAULT_NAME.equals(name)));
+            return new Device(key, name, saved.getString("address"), 0,
+                saved.optBoolean("android", DEFAULT_NAME.equals(name)), "", false, saved.optBoolean("linux"),
+                saved.optBoolean("linuxLogin"));
         } catch (Exception ignored) { return null; }
     }
 
@@ -784,15 +791,19 @@ final class PeerDirectory implements AutoCloseable {
         if (separator < 0 || !validAppVersion(name.substring(0, separator))) return;
         String version = name.substring(0, separator);
         name = name.substring(separator + 1);
-        if (!name.startsWith("0\t") && !name.startsWith("1\t")) return;
+        if (name.length() < 2 || name.charAt(1) != '\t' || name.charAt(0) < '0' || name.charAt(0) > '3') return;
         boolean hasApps = name.charAt(0) == '1';
+        boolean linuxLogin = name.charAt(0) == '3';
+        boolean linuxDevice = linuxLogin || name.charAt(0) == '2';
         name = name.substring(2);
         boolean android = name.endsWith(ANDROID_SUFFIX);
+        if (android && linuxDevice) return;
         if (android) name = name.substring(0, name.length() - ANDROID_SUFFIX.length());
         if (name.length() > 48 || name.codePoints().allMatch(Character::isWhitespace) ||
                 name.codePoints().anyMatch(Character::isISOControl)) return;
         if (nearby.size() >= 64 && !nearby.containsKey(key) && !paired(key)) return;
-        var current = new Device(key, name, address.getHostAddress(), SystemClock.elapsedRealtimeNanos(), android, version, hasApps);
+        var current = new Device(key, name, address.getHostAddress(), SystemClock.elapsedRealtimeNanos(),
+                                 android, version, hasApps, linuxDevice, linuxLogin);
         var received = new LanPeer(current, session, revision);
         boolean updated = mergePresence(received, direct, fromDirect);
         if (acceptPendingWifiOffer(key, session, address) || updated) changed.run();

@@ -81,8 +81,9 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         link.read(signature);
         if (!link.verify(viewer, proof("viewer"), signature))
             throw std::runtime_error("PC의 원격 접속 서명을 확인하지 못했습니다.");
-        const std::array<jint, 2> state{static_cast<jint>(decode(Bytes(mode).first(2))),
-                                      static_cast<jint>(decode(Bytes(mode).last(2)))};
+        const auto width = decode(Bytes(mode).first(2));
+        const std::array<jint, 3> state{static_cast<jint>(width & ~halfRateWidthFlag),
+            static_cast<jint>(decode(Bytes(mode).last(2))), width & halfRateWidthFlag ? 30 : 60};
         auto result = env->NewIntArray(static_cast<jsize>(state.size()));
         checked(env);
         env->SetIntArrayRegion(result, 0, static_cast<jsize>(state.size()), state.data());

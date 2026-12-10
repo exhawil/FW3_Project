@@ -411,14 +411,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
             static_cast<Byte>(scale >> 8)};
         const bool game = gameId != nullptr;
         const bool fitGame = game && (outputWidth != requestedWidth || outputHeight != requestedHeight);
-        const auto gameRequest = Bytes(mobileRequest).first(requested.size());
+        const auto screenRequest = Bytes(mobileRequest).first(requested.size());
         const auto pinned = utf_string(env, hostKey);
         char timingProperty[PROP_VALUE_MAX]{};
         const bool diagnostic = __system_property_get("debug.fw3.game_timing", timingProperty) == 1 &&
             timingProperty[0] == '1';
-        const auto capabilities = game ? authenticate(link, pinned, highGameProtocol, gameRequest) :
+        const auto capabilities = game ? authenticate(link, pinned, highGameProtocol, screenRequest) :
             authenticate(link, pinned, mobile ? mobileScreenProtocol : screenProtocols.back(),
-                         mobile ? Bytes(mobileRequest) : Bytes(requested), true);
+                         mobile ? Bytes(mobileRequest) : screenRequest, true);
         const bool offersAudio = game || (capabilities & audioCapability);
         awaitingAuthentication = false;
         std::vector<Byte> payload;
@@ -435,14 +435,17 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
             link.game_starting();
             link.send(command);
         }
-        if (receive(link, payload) != ready || payload.size() != (mobile ? 6u : 4u))
+        const auto start = receive(link, payload);
+        if (start == denied)
+            throw std::runtime_error("Linux 서버가 이 기기를 허용하지 않았습니다. SSH로 다시 인증하세요.");
+        if (start != ready || payload.size() != (mobile ? 6u : 4u))
             throw std::runtime_error("PC의 원격 화면을 시작할 수 없습니다.");
         const auto width = number(Bytes(payload).first(2)), height = number(Bytes(payload).subspan(2, 2));
         const auto appliedScale = mobile ? number(Bytes(payload).last(2)) : 0u;
         if (width < 320 || height < 200 || width % 2 || height % 2 ||
             (mobile || fitGame ? width != static_cast<unsigned>(outputWidth) || height != static_cast<unsigned>(outputHeight) ||
                       (mobile && (appliedScale < 100 || appliedScale > 300 || appliedScale % 25))
-                    : width > requestedWidth || height > requestedHeight))
+                    : width > static_cast<unsigned>(outputWidth) || height > static_cast<unsigned>(outputHeight)))
             throw std::runtime_error("PC에서 잘못된 영상 크기를 보냈습니다.");
         std::vector<Byte> rate;
         constexpr std::array presets{32, 48, 64, 72, 80};

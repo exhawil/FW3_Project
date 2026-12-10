@@ -23,6 +23,7 @@ namespace fw3::transfer { enum class ConnectionPath; }
 namespace fw3::transfer::remote {
 
 inline constexpr unsigned short port = 47640;
+inline constexpr unsigned short loginPort = 47648;
 inline constexpr unsigned short gamePort = 47645;
 inline constexpr unsigned short localAppPort = 47646;
 inline constexpr std::size_t gameCatalogLimit = 32 * 1024;
@@ -68,6 +69,8 @@ struct Mode {
     Codec codec{Codec::hevc};
     std::uint16_t displayScale{};
     bool singleDisplay{};
+    bool remoteLogin{};
+    unsigned framesPerSecond{60};
     [[nodiscard]] bool valid() const noexcept;
     bool operator==(const Mode&) const = default;
 };
@@ -75,7 +78,8 @@ struct Mode {
 enum class Message : unsigned char {
     ready = 1, denied, pointer = 4, button, wheel, key, release, keepAlive, status, switchCodec, cursorShape,
     audioControl, audioSamples, audioStatus, videoRate, mediaKey = 18, clipboard, inputStatus = inputStatusMessageId,
-    gameCatalog, gameSelect, gamepad, gamepadStatus, gameClockProbe, gameClockReply, timedFrame = timedFrameMessageId
+    gameCatalog, gameSelect, gamepad, gamepadStatus, gameClockProbe, gameClockReply, timedFrame = timedFrameMessageId,
+    linuxText = 28, sourceFps
 };
 
 inline std::int64_t monotonic_microseconds(std::chrono::steady_clock::time_point time) {
@@ -102,6 +106,7 @@ public:
     [[nodiscard]] ConnectionPath connection_path() const noexcept;
     [[nodiscard]] int round_trip_millis() const noexcept;
     [[nodiscard]] bool can_switch_codec() const noexcept;
+    [[nodiscard]] bool can_switch_source_fps() const noexcept;
     [[nodiscard]] bool can_receive_cursor() const noexcept;
     [[nodiscard]] bool can_stream_audio() const noexcept;
     [[nodiscard]] bool shares_clipboard() const noexcept;
@@ -129,6 +134,8 @@ struct HostCallbacks {
 
 [[nodiscard]] std::string device_id(const std::filesystem::path& identityFolder);
 [[nodiscard]] bool valid_device_id(std::string_view id);
+[[nodiscard]] bool wired_routing_enabled(const std::filesystem::path& identityFolder);
+void save_wired_routing(const std::filesystem::path& identityFolder, bool enabled);
 [[nodiscard]] std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view expectedId,
                                               const std::filesystem::path& identityFolder,
                                               Mode mode, std::stop_token stop = {}, bool localApps = false,

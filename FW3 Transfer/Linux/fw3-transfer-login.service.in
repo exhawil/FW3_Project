@@ -1,0 +1,25 @@
+[Unit]
+Description=FW3 Transfer GNOME Remote Login
+After=display-manager.service network-online.target
+Wants=network-online.target
+Requires=display-manager.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/fw3-transfer/remote-login.conf
+Environment=XDG_DATA_HOME=/var/lib/fw3-login
+ExecStart="@CMAKE_INSTALL_FULL_BINDIR@/fw3lan" remote-login-host $FW3_VIEWER_KEYS --bind ${FW3_BIND_ADDRESS} --name ${FW3_DEVICE_NAME}
+StateDirectory=fw3-login
+StateDirectoryMode=0700
+RuntimeDirectory=fw3-transfer-login
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=graphical.target

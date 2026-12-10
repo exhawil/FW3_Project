@@ -13,7 +13,8 @@ public:
     Viewer(HWND owner, std::wstring name, std::wstring address, std::string id, std::filesystem::path identity,
            std::optional<View> view, ui::Theme theme, std::optional<Codec> codec = std::nullopt, bool android = false,
            std::string game = {}, std::wstring lanFallback = {}, bool localApps = false,
-           std::function<void()> closed = {}, std::optional<WifiDirectEndpoint> directEndpoint = {});
+           std::function<void()> closed = {}, std::optional<WifiDirectEndpoint> directEndpoint = {},
+           bool remoteLogin = false, bool linuxHost = false);
     ~Viewer();
     Viewer(const Viewer&) = delete;
     Viewer& operator=(const Viewer&) = delete;

@@ -295,7 +295,7 @@ public final class RemoteHost extends Service {
             if (!stopped) Log.i("FW3Host", "Remote negotiation: " + rejected.getMessage());
             return;
         }
-        try { stream(transport, socket, plain, requested[0], requested[1], density); }
+        try { stream(transport, socket, plain, requested[0], requested[1], density, requested[2]); }
         catch (Exception problem) {
             if (!stopped) {
                 if (!plain.isClosed()) reportScreenFailure(transport);
@@ -353,7 +353,8 @@ public final class RemoteHost extends Service {
         }
     }
 
-    private void stream(Transport transport, SSLSocket socket, Socket plain, int requestedWidth, int requestedHeight, int density)
+    private void stream(Transport transport, SSLSocket socket, Socket plain, int requestedWidth, int requestedHeight,
+                        int density, int fps)
             throws Exception {
         if (requestedWidth < 320 || requestedHeight < 200 || requestedWidth > 3840 || requestedHeight > 2160)
             throw new IOException("지원하지 않는 PC 창 해상도입니다.");
@@ -378,7 +379,8 @@ public final class RemoteHost extends Service {
             var format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate(initialRate, width, height));
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+            format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             // A still screen may only produce one frame. Give buffered decoders a follow-up sample.
             format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L);

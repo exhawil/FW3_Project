@@ -18,6 +18,9 @@
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <imm.h>
+#include <propkey.h>
+#include <propsys.h>
+#include <shellapi.h>
 #include <Xinput.h>
 #include <wrl/client.h>
 
@@ -50,6 +53,7 @@ constexpr UINT videoInitialized = WM_APP + 6;
 constexpr UINT inputStatusChanged = WM_APP + 7;
 constexpr UINT reconnecting = WM_APP + 8;
 constexpr UINT linkQualityChanged = WM_APP + 9;
+constexpr UINT sourceFpsChanged = WM_APP + 10;
 constexpr std::array reconnectDelays{750ms, 1500ms, 3000ms, 6000ms, 8000ms, 10000ms};
 constexpr UINT_PTR toolbarTimer = 1;
 constexpr UINT_PTR fpsTimer = 2;
@@ -60,14 +64,41 @@ constexpr int slideDuration = 150;
 constexpr ULONGLONG hideDelay = 550;
 constexpr DWORD windowedStyle = WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX;
 constexpr DWORD fullscreenStyle = WS_POPUP | WS_MINIMIZEBOX;
+struct ViewerIcon {
+    int resource;
+    const wchar_t* appId;
+};
+constexpr ViewerIcon windowsIcon{121, L"FW3.Transfer.Remote.Windows"};
+constexpr ViewerIcon linuxIcon{122, L"FW3.Transfer.Remote.Linux"};
+constexpr ViewerIcon androidIcon{123, L"FW3.Transfer.Remote.Android"};
+
+void set_taskbar_group(HWND window, const wchar_t* appId) {
+    const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE) {
+        Microsoft::WRL::ComPtr<IPropertyStore> properties;
+        if (SUCCEEDED(SHGetPropertyStoreForWindow(window, IID_PPV_ARGS(&properties)))) {
+            PROPVARIANT unpinnable{};
+            unpinnable.vt = VT_BOOL;
+            unpinnable.boolVal = VARIANT_TRUE;
+            properties->SetValue(PKEY_AppUserModel_PreventPinning, unpinnable);
+            PROPVARIANT value{};
+            value.vt = VT_LPWSTR;
+            value.pwszVal = const_cast<wchar_t*>(appId);
+            properties->SetValue(PKEY_AppUserModel_ID, value);
+        }
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+}
 enum Command { showViews = 100, showCurrent, showExtended, showGuestDisplay, toggleFullscreen, disconnect, toggleRemoteShortcuts,
                toggleFps, useHevc, useH264, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
-               minimizeViewer, bufferLowest, bufferHighest = bufferLowest + 4, connectionStatus };
+               minimizeViewer, bufferLowest, bufferHighest = bufferLowest + 4, connectionStatus, toggleInterpolation,
+               toggleEnhancement, source30, source60 };
 
 const wchar_t* viewer_connection_label(std::optional<ConnectionPath> connection) {
     if (!connection) return L"접속 확인 중";
     switch (*connection) {
     case ConnectionPath::lan: return L"일반 접속";
+    case ConnectionPath::ethernet:
     case ConnectionPath::wifiDirect: return connection_path_label(*connection);
     case ConnectionPath::relay: return L"외부 접속 (중계)";
     case ConnectionPath::externalDirect: return L"외부 접속 (직접)";
@@ -84,8 +115,9 @@ void append_connection_menu(HMENU menu, std::optional<ConnectionPath> connection
 struct ViewerPreferences {
     View view{View::current};
     Codec codec{Codec::hevc};
-    bool shortcuts{}, fps{}, audio{true}, fullscreen{true};
+    bool shortcuts{}, fps{}, audio{true}, fullscreen{true}, interpolation{}, enhancement{};
     unsigned bufferMs{50};
+    unsigned sourceFps{60};
 
     static ViewerPreferences load(const std::filesystem::path& file) {
         std::ifstream input(file);
@@ -99,6 +131,9 @@ struct ViewerPreferences {
         saved.codec = codec == "h264" ? Codec::h264 : Codec::hevc;
         unsigned delay{};
         if ((input >> delay) && delay <= 100 && delay % 25 == 0) saved.bufferMs = delay;
+        input >> saved.interpolation >> saved.enhancement;
+        for (unsigned fps{}; input >> fps;)
+            if (fps == 30 || fps == 60) saved.sourceFps = fps;
         return saved;
     }
 };
@@ -172,10 +207,32 @@ std::wstring bitrate_label(unsigned rate, DisplaySize encoded) {
 
 struct Viewer::State {
     HWND window{}, owner{};
+    ViewerIcon icon{windowsIcon};
+    HICON largeIcon{}, smallIcon{};
+
+    ~State() {
+        if (largeIcon) DestroyIcon(largeIcon);
+        if (smallIcon) DestroyIcon(smallIcon);
+    }
+
+    void update_icon(UINT dpi) {
+        const auto module = GetModuleHandleW(nullptr);
+        const auto replace = [&](HICON& current, WPARAM role, int width, int height) {
+            const auto loaded = static_cast<HICON>(LoadImageW(module, MAKEINTRESOURCEW(icon.resource),
+                IMAGE_ICON, GetSystemMetricsForDpi(width, dpi), GetSystemMetricsForDpi(height, dpi), LR_DEFAULTCOLOR));
+            if (!loaded) return;
+            SendMessageW(window, WM_SETICON, role, reinterpret_cast<LPARAM>(loaded));
+            if (const auto previous = std::exchange(current, loaded)) DestroyIcon(previous);
+        };
+        replace(largeIcon, ICON_BIG, SM_CXICON, SM_CYICON);
+        replace(smallIcon, ICON_SMALL, SM_CXSMICON, SM_CYSMICON);
+    }
     HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
     HWND fpsWindow{}, inputNotice{}, qualityWindow{};
     const wchar_t* inputNoticeText{};
     std::atomic<unsigned> frames{};
+    std::atomic<unsigned> interpolatedFrames{};
+    std::atomic<unsigned> interpolationTimeouts{}, nvidiaRepeatedFrames{};
     ULONGLONG fpsTick{};
     std::wstring fpsLabel;
     std::wstring qualityLabel;
@@ -204,6 +261,7 @@ struct Viewer::State {
     bool rememberConnectedMode{};
     std::optional<Mode> requestedMode;
     std::optional<Codec> requestedCodec;
+    unsigned requestedSourceFps{};
     DisplaySize rateResolution{};
     bool lowerRatesAvailable{};
     unsigned activeRate{defaultVideoRate};
@@ -216,9 +274,12 @@ struct Viewer::State {
     std::atomic<AudioState> playbackState{AudioState::starting};
     std::atomic<AudioState> hostAudioState{AudioState::starting};
     std::atomic<bool> codecSwitchAvailable{};
+    std::atomic<bool> sourceFpsSwitchAvailable{};
     std::atomic<bool> gamepadAvailable{};
     std::atomic<bool> timedPlaybackAvailable{};
     std::atomic<unsigned> bufferMs{50};
+    std::atomic<bool> interpolateFrames{}, interpolationUnavailable{}, nvidiaInterpolation{};
+    std::atomic<bool> enhanceVideo{}, videoEnhanced{};
     POINT toolbarPosition{positionScale, 0};
     struct ToolbarDrag { POINT offset, origin; };
     std::optional<ToolbarDrag> toolbarDrag;
@@ -317,14 +378,22 @@ struct Viewer::State {
             error.clear();
         }
         frames.store(0, std::memory_order_relaxed);
+        interpolatedFrames.store(0, std::memory_order_relaxed);
+        interpolationTimeouts.store(0, std::memory_order_relaxed);
+        nvidiaRepeatedFrames.store(0, std::memory_order_relaxed);
+        interpolationUnavailable.store(false);
+        nvidiaInterpolation.store(false);
+        videoEnhanced.store(false);
         videoReady.store(false);
         connection.reset();
         audioSupported.store(false);
         playbackState.store(AudioState::starting);
         hostAudioState.store(AudioState::starting);
         codecSwitchAvailable.store(false);
+        sourceFpsSwitchAvailable.store(false);
         gamepadAvailable.store(false);
         requestedCodec.reset();
+        requestedSourceFps = 0;
         rateResolution = {};
         lowerRatesAvailable = false;
         activeRate = defaultVideoRate;
@@ -345,7 +414,9 @@ struct Viewer::State {
             write_durable_setting(preferencesPath, std::string("1 ") + view + ' ' + codec + ' ' +
                 std::to_string(preferences.shortcuts) + ' ' + std::to_string(preferences.fps) + ' ' +
                 std::to_string(preferences.audio) + ' ' + std::to_string(preferences.fullscreen) + ' ' +
-                std::to_string(preferences.bufferMs) + '\n');
+                std::to_string(preferences.bufferMs) + ' ' + std::to_string(preferences.interpolation) + ' ' +
+                std::to_string(preferences.enhancement) + ' ' +
+                std::to_string(preferences.sourceFps) + '\n');
         } catch (...) {
             MessageBoxW(window, L"원격 화면 설정을 저장하지 못했습니다.", L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
         }
@@ -385,7 +456,7 @@ struct Viewer::State {
     }
 
     void layout_fps() {
-        layout_corner_label(fpsWindow, 64, false);
+        layout_corner_label(fpsWindow, interpolateFrames.load() ? 164 : 64, false);
         layout_corner_label(qualityWindow, 108, true);
     }
 
@@ -473,9 +544,13 @@ struct Viewer::State {
     void sample_fps() {
         const auto now = GetTickCount64();
         const auto count = frames.exchange(0, std::memory_order_relaxed);
+        const auto generated = interpolatedFrames.exchange(0, std::memory_order_relaxed);
         const auto elapsed = std::max<ULONGLONG>(1, now - fpsTick);
         fpsTick = now;
-        const auto label = std::to_wstring((count * 1000ull + elapsed / 2) / elapsed) + L" FPS";
+        const auto fps = [elapsed](unsigned frames) { return std::to_wstring((frames * 1000ull + elapsed / 2) / elapsed); };
+        const auto label = interpolateFrames.load() && !interpolationUnavailable.load()
+            ? L"원본 " + fps(count) + L" · 표시 " + fps(count + generated) + L" FPS"
+            : fps(count) + L" FPS";
         if (label != fpsLabel) {
             fpsLabel = label;
             InvalidateRect(fpsWindow, nullptr, FALSE);
@@ -494,6 +569,7 @@ struct Viewer::State {
         fpsWindow = popup;
         SetLayeredWindowAttributes(popup, 0, 178, LWA_ALPHA);
         frames.store(0, std::memory_order_relaxed);
+        interpolatedFrames.store(0, std::memory_order_relaxed);
         fpsTick = GetTickCount64();
         fpsLabel = L"— FPS";
         SetTimer(window, fpsTimer, 1000, nullptr);
@@ -634,6 +710,27 @@ struct Viewer::State {
     }
 
     void append_buffer_menu(HMENU menu) const {
+        if (const auto rates = CreatePopupMenu()) {
+            AppendMenuW(rates, MF_STRING, source30, L"30 FPS");
+            AppendMenuW(rates, MF_STRING, source60, L"60 FPS");
+            CheckMenuRadioItem(rates, source30, source60, mode.framesPerSecond == 30 ? source30 : source60, MF_BYCOMMAND);
+            const auto label = L"원본 프레임률 · " + std::to_wstring(mode.framesPerSecond) + L" FPS";
+            const bool canChange = !requestedSourceFps && (!mode.remoteLogin || sourceFpsSwitchAvailable.load());
+            if (!AppendMenuW(menu, MF_POPUP | (canChange ? 0 : MF_GRAYED),
+                             reinterpret_cast<UINT_PTR>(rates), label.c_str())) DestroyMenu(rates);
+        }
+        AppendMenuW(menu, MF_STRING | (interpolateFrames.load() ? MF_CHECKED : 0) |
+            (interpolationUnavailable.load() ? MF_GRAYED : 0), toggleInterpolation,
+            interpolationUnavailable.load() ? L"프레임 보간 · 사용할 수 없음" :
+            nvidiaInterpolation.load() ? L"프레임 보간 · 2배 (NVIDIA)" : L"프레임 보간 · 2배");
+        if (interpolateFrames.load() && !interpolationUnavailable.load()) {
+            const auto counts = L"세션 누계 · 시간 초과 " + std::to_wstring(interpolationTimeouts.load()) +
+                                L" · NVIDIA 반복 " + std::to_wstring(nvidiaRepeatedFrames.load());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, counts.c_str());
+        }
+        AppendMenuW(menu, MF_STRING | (enhanceVideo.load() ? MF_CHECKED : 0), toggleEnhancement,
+            enhanceVideo.load() && videoReady.load() && !videoEnhanced.load()
+                ? L"NVIDIA 화질 개선 · 미적용" : L"NVIDIA 화질 개선");
         const auto buffers = CreatePopupMenu();
         if (!buffers) return;
         for (unsigned i = 0; i <= bufferHighest - bufferLowest; ++i) {
@@ -664,7 +761,7 @@ struct Viewer::State {
             return;
         }
         AppendMenuW(menu, MF_STRING, showCurrent, L"현재 화면");
-        if (!androidHost) {
+        if (!androidHost && !mode.remoteLogin) {
             AppendMenuW(menu, MF_STRING, showExtended, L"확장 화면");
             AppendMenuW(menu, MF_STRING, showGuestDisplay, L"게스트 해상도 단독 가상 화면");
         }
@@ -717,6 +814,21 @@ struct Viewer::State {
     }
 
     void apply_view_command(UINT choice) {
+        if (choice == toggleInterpolation) {
+            preferences.interpolation = !preferences.interpolation;
+            interpolateFrames.store(preferences.interpolation);
+            nvidiaInterpolation.store(false);
+            layout_fps();
+            save_preferences();
+            return;
+        }
+        if (choice == toggleEnhancement) {
+            preferences.enhancement = !preferences.enhancement;
+            enhanceVideo.store(preferences.enhancement);
+            videoEnhanced.store(false);
+            save_preferences();
+            return;
+        }
         if (choice >= bufferLowest && choice <= bufferHighest) {
             preferences.bufferMs = (choice - bufferLowest) * 25;
             bufferMs.store(preferences.bufferMs);
@@ -772,10 +884,19 @@ struct Viewer::State {
         case showGuestDisplay: selected.view = View::guestDisplay; break;
         case useHevc: selected.codec = Codec::hevc; break;
         case useH264: selected.codec = Codec::h264; break;
+        case source30: selected.framesPerSecond = 30; break;
+        case source60: selected.framesPerSecond = 60; break;
         default: return;
         }
         if (selected == mode) return;
-        if (selected.view == mode.view) {
+        if (mode.remoteLogin && selected.framesPerSecond != mode.framesPerSecond) {
+            if (!videoReady.load() || !sourceFpsSwitchAvailable.load() || requestedSourceFps) return;
+            requestedSourceFps = selected.framesPerSecond;
+            const char fps = static_cast<char>(requestedSourceFps);
+            queue(Message::sourceFps, {&fps, 1});
+            return;
+        }
+        if (selected.view == mode.view && selected.framesPerSecond == mode.framesPerSecond) {
             if (requestedCodec || !videoReady.load()) return;
             if (codecSwitchAvailable.load()) {
                 requestedCodec = selected.codec;
@@ -945,7 +1066,8 @@ struct Viewer::State {
             case minimizeViewer: ShowWindow(state->window, SW_MINIMIZE); return 0;
             case disconnect: PostMessageW(state->window, WM_CLOSE, 0, 0); return 0;
             case showCurrent: case showExtended: case showGuestDisplay: case toggleRemoteShortcuts: case toggleFps:
-            case useHevc: case useH264: case toggleAudio:
+            case useHevc: case useH264: case toggleAudio: case toggleInterpolation: case toggleEnhancement:
+            case source30: case source60:
                 state->apply_view_command(LOWORD(w));
                 return 0;
             }
@@ -1097,7 +1219,11 @@ struct Viewer::State {
         auto activeCodec = initialMode.codec;
         auto decoder = makeDecoder(activeCodec);
         auto presenter = std::make_unique<FramePresenter>(player.device(), decoder->planes(), output);
-        AudioBuffer playback;
+        if (interpolateFrames.load()) presenter->initialize_interpolation();
+        if (enhanceVideo.load()) presenter->initialize_enhancement();
+        // The Linux host shares a transport with software-encoded video. Keep 100 ms
+        // of audio ready before starting or recovering from an underrun.
+        AudioBuffer playback(initialMode.remoteLogin ? 5 : 0);
         std::jthread audioWorker;
         const bool streamAudio = channel->can_stream_audio();
         audioSupported.store(streamAudio);
@@ -1110,6 +1236,7 @@ struct Viewer::State {
             });
         }
         codecSwitchAvailable.store(channel->can_switch_codec());
+        sourceFpsSwitchAvailable.store(channel->can_switch_source_fps());
         std::unique_ptr<Clipboard> clipboard;
         if (channel->shares_clipboard()) {
             clipboard = std::make_unique<Clipboard>(identity / L"Clipboard", [&] {
@@ -1159,7 +1286,7 @@ struct Viewer::State {
         } close{*channel, writer};
         using Clock = std::chrono::steady_clock;
         timedPlaybackAvailable.store(true);
-        RemotePlayout playout;
+        RemotePlayout playout(initialMode.framesPerSecond);
         IncomingFrames incoming;
         const auto playAudio = [&](std::span<const char> samples) {
             if (!streamAudio || samples.empty() || samples.size() % audioFrameBytes)
@@ -1219,11 +1346,30 @@ struct Viewer::State {
                 const auto frame = std::span<const char>(payload).subspan(sizeof(timing));
                 // Keep decoding references when a frame is already too late to show.
                 const bool first = attempt.firstFrame == Clock::time_point{};
-                const auto displayDeadline = first ? Clock::time_point{} : due;
-                const bool prepareOutput = !minimized.load(std::memory_order_relaxed) &&
-                    RemotePlayout::fresh(displayDeadline, Clock::now());
-                if (restoringCodec || !decoder->decode(std::as_bytes(frame), prepareOutput) || !prepareOutput ||
-                    minimized.load(std::memory_order_relaxed) || !player.show(*presenter, displayDeadline)) break;
+                const bool interpolate = interpolateFrames.load() && !interpolationUnavailable.load();
+                const auto displayDeadline = first ? Clock::time_point{} :
+                    player.frame_deadline(due, received, timing.capture_time(), interpolate);
+                const bool hidden = minimized.load(std::memory_order_relaxed);
+                if (hidden || restoringCodec || !interpolate) player.discard_history(*presenter);
+                const bool prepareOutput = !hidden && RemotePlayout::fresh(displayDeadline, Clock::now());
+                if (restoringCodec || !decoder->decode(std::as_bytes(frame), prepareOutput) || !prepareOutput) break;
+                if (minimized.load(std::memory_order_relaxed)) {
+                    player.discard_history(*presenter);
+                    break;
+                }
+                const auto presentation = player.show_frame(*presenter, displayDeadline, timing.capture_time(),
+                                                            interpolate, enhanceVideo.load());
+                if (presentation.interpolationUnavailable) interpolationUnavailable.store(true);
+                if (presentation.interpolationTimedOut)
+                    interpolationTimeouts.fetch_add(1, std::memory_order_relaxed);
+                if (presentation.nvidiaRepeated)
+                    nvidiaRepeatedFrames.fetch_add(1, std::memory_order_relaxed);
+                if (presentation.intermediate) {
+                    nvidiaInterpolation.store(presentation.nvidiaIntermediate);
+                    interpolatedFrames.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!presentation.original) break;
+                videoEnhanced.store(presentation.enhanced);
                 frames.fetch_add(1, std::memory_order_relaxed);
                 if (first) {
                     attempt.firstFrame = Clock::now();
@@ -1245,7 +1391,10 @@ struct Viewer::State {
                     try {
                         auto nextDecoder = makeDecoder(codec);
                         auto nextPresenter = std::make_unique<FramePresenter>(player.device(), nextDecoder->planes(), output);
+                        player.discard_history(*presenter);
                         presenter = std::move(nextPresenter);
+                        nvidiaInterpolation.store(false);
+                        videoEnhanced.store(false);
                         decoder = std::move(nextDecoder);
                         activeCodec = codec;
                         initialMode.codec = codec;
@@ -1279,6 +1428,18 @@ struct Viewer::State {
                     throw Error{L"상대 PC가 올바르지 않은 영상 비트레이트를 보냈습니다."};
                 PostMessageW(target, videoRateChanged, static_cast<unsigned char>(payload[0]), 0);
                 break;
+            case Message::sourceFps: {
+                if (payload.size() != 1 || (payload[0] != 30 && payload[0] != 60))
+                    throw Error{L"상대 PC가 올바르지 않은 원본 프레임률을 보냈습니다."};
+                const auto fps = static_cast<unsigned char>(payload[0]);
+                if (fps != initialMode.framesPerSecond) {
+                    initialMode.framesPerSecond = fps;
+                    playout = RemotePlayout(fps);
+                    player.discard_history(*presenter);
+                }
+                PostMessageW(target, sourceFpsChanged, fps, 0);
+                break;
+            }
             case Message::audioStatus:
                 if (!streamAudio || payload.size() != 1 ||
                     static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(AudioState::unavailable))
@@ -1329,7 +1490,7 @@ struct Viewer::State {
                 continue;
             }
             if (attempt.firstFrame != std::chrono::steady_clock::time_point{}) {
-                canReconnect = attempt.path != ConnectionPath::lan;
+                canReconnect = attempt.path != ConnectionPath::lan && attempt.path != ConnectionPath::ethernet;
                 if (std::chrono::steady_clock::now() - attempt.firstFrame >= 10s) retried = 0;
             }
             std::unique_lock hold(lock);
@@ -1342,6 +1503,7 @@ struct Viewer::State {
             playbackState.store(AudioState::starting);
             hostAudioState.store(AudioState::starting);
             codecSwitchAvailable.store(false);
+            sourceFpsSwitchAvailable.store(false);
             PostMessageW(target, reconnecting, 0, 0);
             changed.wait_for(hold, stop, reconnectDelays[retried++], [] { return false; });
         }
@@ -1419,6 +1581,7 @@ struct Viewer::State {
             return TRUE;
         case WM_DPICHANGED:
             if (!state->fullscreen) ui::apply_dpi_rect(window, *reinterpret_cast<const RECT*>(l));
+            state->update_icon(LOWORD(w));
             state->update_toolbar();
             return 0;
         case WM_MOUSEMOVE: state->point(l); return 0;
@@ -1514,6 +1677,7 @@ struct Viewer::State {
                 state->rateResolution = {};
                 state->pendingRate = 0;
                 state->requestedCodec.reset();
+                state->requestedSourceFps = 0;
                 SetWindowTextW(window, (state->name + L" · 다시 연결 중 | FW3 Transfer").c_str());
                 state->show_notice(L"원격 화면에 다시 연결하고 있습니다…");
             }
@@ -1543,9 +1707,11 @@ struct Viewer::State {
                 state->rememberConnectedMode = false;
                 const auto preferredView = state->mode.view == View::guestDisplay
                     ? state->preferences.view : state->mode.view;
-                if (state->preferences.view != preferredView || state->preferences.codec != state->mode.codec) {
+                if (state->preferences.view != preferredView || state->preferences.codec != state->mode.codec ||
+                    state->preferences.sourceFps != state->mode.framesPerSecond) {
                     state->preferences.view = preferredView;
                     state->preferences.codec = state->mode.codec;
+                    state->preferences.sourceFps = state->mode.framesPerSecond;
                     state->save_preferences();
                 }
             }
@@ -1561,6 +1727,17 @@ struct Viewer::State {
             if (requested && requested != state->activeRate && !state->worker.get_stop_token().stop_requested())
                 MessageBoxW(window, L"인코더가 비트레이트 변경을 적용하지 못했습니다. 저장된 값은 다음 연결에서 다시 적용합니다.",
                             L"FW3 Transfer 원격 제어", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        case sourceFpsChanged: {
+            const auto requested = std::exchange(state->requestedSourceFps, 0u);
+            state->mode.framesPerSecond = static_cast<unsigned>(w);
+            if (state->preferences.sourceFps != w) {
+                state->preferences.sourceFps = static_cast<unsigned>(w);
+                state->save_preferences();
+            }
+            if (requested && requested != w)
+                state->show_notice(L"상대 PC가 기존 프레임률을 유지했습니다.");
             return 0;
         }
         case codecChanged: {
@@ -1616,12 +1793,13 @@ struct Viewer::State {
 Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string id, std::filesystem::path identity,
                std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android, std::string game,
                std::wstring lanFallback, bool localApps, std::function<void()> closed,
-               std::optional<WifiDirectEndpoint> directEndpoint)
+               std::optional<WifiDirectEndpoint> directEndpoint, bool remoteLogin, bool linuxHost)
     : state_(std::make_unique<State>()) {
     auto& state = *state_;
     state.owner = owner;
     state.name = std::move(name);
     state.androidHost = android;
+    state.icon = android ? androidIcon : (remoteLogin || linuxHost) ? linuxIcon : windowsIcon;
     state.localApps = localApps;
     state.closed = std::move(closed);
     state.address = std::move(address);
@@ -1638,6 +1816,8 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
     state.fullscreen = state.preferences.fullscreen;
     state.audioRequest.set(state.preferences.audio);
     state.bufferMs.store(state.preferences.bufferMs);
+    state.interpolateFrames.store(state.preferences.interpolation);
+    state.enhanceVideo.store(state.preferences.enhancement);
     state.rememberConnectedMode = owner != nullptr;
     std::ifstream position(state.identity / L"remote-toolbar.txt");
     POINT saved{};
@@ -1654,6 +1834,8 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
     if (size.width > 3840 || size.height > 2160) throw Error{L"원격 제어는 최대 3840 × 2160 화면을 지원합니다."};
     state.mode = {static_cast<std::uint16_t>(size.width), static_cast<std::uint16_t>(size.height),
                   view.value_or(state.preferences.view), codec.value_or(state.preferences.codec)};
+    state.mode.remoteLogin = remoteLogin;
+    state.mode.framesPerSecond = state.preferences.sourceFps;
     if (!state.mode.valid()) throw Error{L"이 모니터의 해상도를 원격 제어에서 지원하지 않습니다."};
     MONITORINFO monitorInfo{sizeof(monitorInfo), {}, {}, 0};
     if (!GetMonitorInfoW(monitor, &monitorInfo)) throw Error{L"원격 화면을 표시할 모니터를 확인할 수 없습니다."};
@@ -1672,6 +1854,8 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
         rect.left, rect.top, state.mode.width, state.mode.height, nullptr, nullptr, instance, &state);
     if (!window) throw Error{L"원격 제어 창을 열 수 없습니다."};
     state.window = window;
+    state.update_icon(GetDpiForWindow(window));
+    set_taskbar_group(window, state.icon.appId);
     ImmAssociateContextEx(window, nullptr, 0);
     try {
         if (!state.fullscreen && !state.apply_window_layout()) state.fullscreen = true;

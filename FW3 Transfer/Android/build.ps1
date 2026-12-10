@@ -223,6 +223,21 @@ if ($existingSigner -and !$Keystore) {
 }
 
 $native = Join-Path $build 'native'
+$sshVersion = '2.28.9'
+$sshHash = 'C474D2EAEBC8B7D9FF019D9BEC37EDE5D8D9A102CEAE5FCEC39B79CEE0402C98'
+$sshDir = Join-Path $build 'ssh-dependency'
+New-Item -Force -ItemType Directory $sshDir | Out-Null
+$sshJar = Join-Path $sshDir "jsch-$sshVersion.jar"
+if (!(Test-Path -LiteralPath $sshJar)) {
+    Invoke-WebRequest "https://repo.maven.apache.org/maven2/com/github/mwiede/jsch/$sshVersion/jsch-$sshVersion.jar" -OutFile "$sshJar.download"
+    if ((Get-FileHash -LiteralPath "$sshJar.download" -Algorithm SHA256).Hash -ne $sshHash) {
+        throw 'JSch package checksum does not match'
+    }
+    Move-Item -LiteralPath "$sshJar.download" -Destination $sshJar
+}
+if ((Get-FileHash -LiteralPath $sshJar -Algorithm SHA256).Hash -ne $sshHash) {
+    throw 'JSch package checksum does not match'
+}
 Run $CMake @('-S',$PSScriptRoot,'-B',$native,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$Ninja",
     "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",'-DANDROID_ABI=arm64-v8a',
     '-DANDROID_PLATFORM=android-30','-DANDROID_STL=c++_static','-DCMAKE_BUILD_TYPE=Release')
@@ -245,14 +260,23 @@ try {
     Run "$tools/aapt2.exe" @('link','-I',$platform,'--manifest',$manifest,'--java',$generated,'-o',$apk,$resources)
     $sources = @(Get-ChildItem (Join-Path $PSScriptRoot 'java'),$generated -Recurse -File -Filter '*.java' |
         ForEach-Object FullName)
-    Run "$Jdk/bin/javac.exe" (@('-encoding','UTF-8','-source','17','-target','17','-classpath',$platform,
+    Run "$Jdk/bin/javac.exe" (@('-encoding','UTF-8','-source','17','-target','17','-classpath',"$platform;$sshJar",
         '-d',$classes,'-h',$headers) + $sources)
     Assert-JniCallbacks $classes
     Assert-JniExports $headers (Join-Path $libs 'libfw3viewer.so')
     $classJar = Join-Path $stage 'viewer.jar'
     Run "$Jdk/bin/jar.exe" @('cf',$classJar,'-C',$classes,'.')
-    Run "$tools/d8.bat" @('--lib',$platform,'--min-api','30','--output',$stage,$classJar)
-    Run "$Jdk/bin/jar.exe" @('uf',$apk,'-C',$stage,'classes.dex','-C',$stage,'lib')
+    Run "$tools/d8.bat" @('--lib',$platform,'--min-api','30','--output',$stage,$classJar,$sshJar)
+    $licenses = New-Item -ItemType Directory (Join-Path $stage 'assets/licenses/jsch')
+    $archive = [IO.Compression.ZipFile]::OpenRead($sshJar)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName -like 'META-INF/LICENSE*.txt') {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $licenses.FullName $entry.Name))
+            }
+        }
+    } finally { $archive.Dispose() }
+    Run "$Jdk/bin/jar.exe" @('uf',$apk,'-C',$stage,'classes.dex','-C',$stage,'lib','-C',$stage,'assets')
     $aligned = Join-Path $stage 'aligned.apk'
     Run "$tools/zipalign.exe" @('-f','4',$apk,$aligned)
 

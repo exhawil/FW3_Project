@@ -231,7 +231,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                     const GameSession* gameSession = nullptr, const RunningGame* game = nullptr, HWND gameWindow = nullptr,
                     GamepadBroker* gamepad = nullptr, PrivateGameInput* privateInput = nullptr,
                     const RECT* gameDisplay = nullptr) {
-    constexpr unsigned fps = 60;
+    const auto fps = mode.framesPerSecond;
     std::stop_source captureStop;
     const auto cancelled = captureStop.get_token();
     const StopEvent captureWake(cancelled);
