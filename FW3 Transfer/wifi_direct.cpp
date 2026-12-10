@@ -10,8 +10,10 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Networking.h>
+#include <winrt/Windows.Networking.Connectivity.h>
 #include <winrt/Windows.Devices.WiFiDirect.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -19,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 
 namespace fw3::transfer {
 namespace {
@@ -35,10 +38,22 @@ struct Apartment {
 struct HostEvents {
     std::mutex mutex;
     winrt::handle changed{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    std::stop_source connections;
     std::deque<WiFiDirectConnectionRequest> requests;
     WiFiDirectAdvertisementPublisherStatus status{WiFiDirectAdvertisementPublisherStatus::Created};
     WiFiDirectError error{WiFiDirectError::Success};
     bool closing{}, peerChanged{};
+
+    void publication_changed(WiFiDirectAdvertisementPublisherStatus next, WiFiDirectError failure) {
+        {
+            std::lock_guard lock(mutex);
+            status = next;
+            error = failure;
+        }
+        if (next == WiFiDirectAdvertisementPublisherStatus::Aborted ||
+            next == WiFiDirectAdvertisementPublisherStatus::Stopped) connections.request_stop();
+        SetEvent(changed.get());
+    }
 };
 
 void close_request(const WiFiDirectConnectionRequest& request) noexcept {
@@ -57,8 +72,131 @@ struct DirectConnection {
     }
 };
 
-void stop_advertisement(const WiFiDirectAdvertisementPublisher& publisher) noexcept {
-    try { publisher.Stop(); } catch (const winrt::hresult_error&) {}
+struct ConnectionEvents {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool disconnected{}, addressesChanged{};
+    HANDLE watcher{};
+    std::shared_ptr<std::atomic_bool> addressActive;
+    IN_ADDR localAddress{};
+    NET_LUID localInterface{};
+    ~ConnectionEvents() { if (watcher) CancelMibChangeNotify2(watcher); }
+    void invalidate_address() const noexcept { if (addressActive) addressActive->store(false); }
+    void disconnect() {
+        std::lock_guard lock(mutex);
+        disconnected = true;
+        invalidate_address();
+        changed.notify_all();
+    }
+    static void CALLBACK address_changed(void* context, MIB_UNICASTIPADDRESS_ROW* row, MIB_NOTIFICATION_TYPE notice) {
+        auto& self = *static_cast<ConnectionEvents*>(context);
+        std::lock_guard lock(self.mutex);
+        if (row && self.localInterface.Value && self.addressActive && self.addressActive->load() &&
+            row->InterfaceLuid.Value != self.localInterface.Value) return;
+        if (notice == MibDeleteInstance && row && row->Address.si_family == AF_INET &&
+            self.localAddress.s_addr == row->Address.Ipv4.sin_addr.s_addr) self.invalidate_address();
+        self.addressesChanged = true;
+        self.changed.notify_all();
+    }
+};
+
+struct ResolvedEndpoint {
+    WifiDirectEndpoint endpoint;
+    IN_ADDR localAddress;
+    NET_LUID localInterface;
+};
+
+template<class Connected, class Find, class Notify>
+void watch_addresses(ConnectionEvents& events, std::stop_token stop, Connected connected, Find find, Notify notify) {
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> addressDeadline{Clock::now() + 8s};
+    std::optional<WifiDirectEndpoint> current;
+    struct EndRoute {
+        ConnectionEvents& events;
+        ~EndRoute() {
+            std::lock_guard lock(events.mutex);
+            events.invalidate_address();
+        }
+    } end{events};
+    const std::stop_callback cancel(stop, [&] { events.disconnect(); });
+    while (!stop.stop_requested() && connected()) {
+        {
+            std::lock_guard lock(events.mutex);
+            if (events.disconnected) break;
+            if (!addressDeadline && current && !current->usable()) addressDeadline = Clock::now() + 8s;
+            if (addressDeadline && Clock::now() >= *addressDeadline) break;
+            events.addressesChanged = false;
+        }
+        auto address = find();
+        auto endpoint = address ? std::optional(std::move(address->endpoint)) : std::nullopt;
+        bool updated{};
+        {
+            std::lock_guard lock(events.mutex);
+            if (events.disconnected) break;
+            if (events.addressesChanged) continue;
+            const bool interfaceChanged = address && address->localInterface.Value != events.localInterface.Value;
+            if (endpoint != current || interfaceChanged || (current && !current->usable())) {
+                events.invalidate_address();
+                events.localAddress = {};
+                events.localInterface = {};
+                if (endpoint) {
+                    events.addressActive = std::make_shared<std::atomic_bool>(true);
+                    endpoint->active = events.addressActive;
+                    events.localAddress = address->localAddress;
+                    events.localInterface = address->localInterface;
+                    addressDeadline.reset();
+                } else {
+                    events.addressActive.reset();
+                    if (!addressDeadline) addressDeadline = Clock::now() + 8s;
+                }
+                current = std::move(endpoint);
+                updated = true;
+            }
+        }
+        if (updated && !stop.stop_requested() && (!current || current->usable())) notify(current);
+        std::unique_lock lock(events.mutex);
+        const auto changed = [&] { return events.disconnected || events.addressesChanged; };
+        const bool woke = addressDeadline ? events.changed.wait_until(lock, stop, *addressDeadline, changed) :
+            events.changed.wait(lock, stop, changed);
+        if (!woke || events.disconnected) break;
+    }
+}
+
+const MIB_UNICASTIPADDRESS_ROW* usable_address_row(const MIB_UNICASTIPADDRESS_TABLE& table, IN_ADDR address,
+                                                 NET_LUID adapter) {
+    const MIB_UNICASTIPADDRESS_ROW* found = nullptr;
+    for (ULONG index = 0; index < table.NumEntries; ++index) {
+        const auto& row = table.Table[index];
+        if (row.Address.si_family != AF_INET || row.Address.Ipv4.sin_addr.s_addr != address.s_addr ||
+            (row.DadState != IpDadStatePreferred && row.DadState != IpDadStateDeprecated)) continue;
+        if (adapter.Value) {
+            if (row.InterfaceLuid.Value == adapter.Value) return &row;
+        } else {
+            if (found) return nullptr;
+            found = &row;
+        }
+    }
+    return found;
+}
+
+NET_LUID endpoint_interface(const winrt::Windows::Networking::HostName& host) {
+    NET_LUID luid{};
+    try {
+        if (const auto info = host.IPInformation()) {
+            if (const auto adapter = info.NetworkAdapter()) {
+                const GUID id = adapter.NetworkAdapterId();
+                if (ConvertInterfaceGuidToLuid(&id, &luid) != NO_ERROR) return {};
+            }
+        }
+    } catch (const winrt::hresult_error&) { return {}; }
+    return luid;
+}
+
+bool stop_advertisement(const WiFiDirectAdvertisementPublisher& publisher) noexcept {
+    try {
+        publisher.Stop();
+        return true;
+    } catch (const winrt::hresult_error&) { return false; }
 }
 
 std::wstring error_message(WiFiDirectError error) {
@@ -69,21 +207,81 @@ std::wstring error_message(WiFiDirectError error) {
     }
 }
 
-bool wait_dispatching(HANDLE event, DWORD timeout) {
+HRESULT wait_dispatching(HANDLE event, DWORD timeout) {
     DWORD signalled{};
-    return SUCCEEDED(CoWaitForMultipleHandles(COWAIT_DISPATCH_CALLS | COWAIT_DISPATCH_WINDOW_MESSAGES,
-                                             timeout, 1, &event, &signalled));
+    return CoWaitForMultipleHandles(COWAIT_DISPATCH_CALLS | COWAIT_DISPATCH_WINDOW_MESSAGES,
+                                    timeout, 1, &event, &signalled);
+}
+
+void wait_for_publication_stop(HostEvents& events, std::chrono::milliseconds timeout) {
+    using Status = WiFiDirectAdvertisementPublisherStatus;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        {
+            std::lock_guard lock(events.mutex);
+            if (events.status == Status::Stopped || events.status == Status::Aborted) return;
+        }
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= 0ms || FAILED(wait_dispatching(events.changed.get(), static_cast<DWORD>(remaining.count()))))
+            return;
+    }
+}
+
+template<class Inspect>
+void wait_for_discovery(HANDLE changed, std::mutex& mutex, std::stop_token stop,
+                        std::chrono::milliseconds timeout, Inspect inspect) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + timeout;
+    const std::stop_callback cancel(stop, [changed] { SetEvent(changed); });
+    for (;;) {
+        {
+            std::lock_guard lock(mutex);
+            ResetEvent(changed);
+            if (stop.stop_requested() || inspect()) return;
+        }
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        if (remaining <= 0ms) return;
+        const auto result = wait_dispatching(changed, static_cast<DWORD>(remaining.count()));
+        if (result == RPC_S_CALLPENDING) return;
+        winrt::check_hresult(result);
+    }
 }
 
 template<typename Operation>
+void close_abandoned_result(const Operation& operation) noexcept {
+    if constexpr (std::is_same_v<decltype(operation.GetResults()), WiFiDirectDevice>) {
+        try {
+            if (operation.Status() == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                if (auto device = operation.GetResults()) device.Close();
+            }
+        } catch (const winrt::hresult_error&) {}
+    }
+}
+
+enum class OperationPhase { waiting, completed, abandoned };
+
+struct OperationCompletion {
+    winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::atomic<OperationPhase> phase{OperationPhase::waiting};
+};
+
+template<typename Operation>
 bool wait_for_operation(const Operation& operation, std::stop_token stop, std::chrono::seconds timeout = 45s) {
-    const auto done = std::make_shared<winrt::handle>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!*done) winrt::throw_last_error();
-    operation.Completed([done](auto const&, auto) { SetEvent(done->get()); });
-    std::stop_callback wake(stop, [&] { SetEvent(done->get()); });
-    if (wait_dispatching(done->get(), static_cast<DWORD>(timeout.count() * 1000)) && !stop.stop_requested())
-        return true;
-    operation.Cancel();
+    const auto completion = std::make_shared<OperationCompletion>();
+    if (!completion->done) winrt::throw_last_error();
+    operation.Completed([completion](auto const& finished, auto) {
+        if (completion->phase.exchange(OperationPhase::completed) == OperationPhase::abandoned)
+            close_abandoned_result(finished);
+        SetEvent(completion->done.get());
+    });
+    std::stop_callback wake(stop, [&] { SetEvent(completion->done.get()); });
+    const auto result = wait_dispatching(completion->done.get(), static_cast<DWORD>(timeout.count() * 1000));
+    if (SUCCEEDED(result) && !stop.stop_requested()) return true;
+    // Exactly one side closes a device if Windows completes the join after it was abandoned.
+    if (completion->phase.exchange(OperationPhase::abandoned) == OperationPhase::completed)
+        close_abandoned_result(operation);
+    else try { operation.Cancel(); } catch (const winrt::hresult_error&) {}
+    if (result != RPC_S_CALLPENDING) winrt::check_hresult(result);
     return false;
 }
 
@@ -98,19 +296,20 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
     WiFiDirectConnectionListener listener;
     const auto events = std::make_shared<HostEvents>();
     if (!events->changed) winrt::throw_last_error();
-    std::stop_callback wake(stop, [&] { SetEvent(events->changed.get()); });
-    const auto status = publisher.StatusChanged(winrt::auto_revoke, [events](auto const&, auto const& update) {
-        std::lock_guard lock(events->mutex);
-        events->status = update.Status();
-        events->error = update.Error();
+    const auto connectionStop = events->connections.get_token();
+    std::stop_callback wake(stop, [&] {
+        events->connections.request_stop();
         SetEvent(events->changed.get());
     });
-    auto requests = listener.ConnectionRequested(winrt::auto_revoke, [events, stop](auto const&, auto const& args) {
+    const auto status = publisher.StatusChanged(winrt::auto_revoke, [events](auto const&, auto const& update) {
+        events->publication_changed(update.Status(), update.Error());
+    });
+    auto requests = listener.ConnectionRequested(winrt::auto_revoke, [events, connectionStop](auto const&, auto const& args) {
         try {
             auto request = args.GetConnectionRequest();
             {
                 std::lock_guard lock(events->mutex);
-                if (!stop.stop_requested() && !events->closing && events->requests.size() < 8) {
+                if (!connectionStop.stop_requested() && !events->closing && events->requests.size() < 8) {
                     events->requests.push_back(std::move(request));
                     SetEvent(events->changed.get());
                     return;
@@ -121,6 +320,7 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
     });
 
     std::map<winrt::hstring, DirectConnection> peers;
+    bool publicationRequested{};
     const auto shutdown = [&] {
         std::deque<WiFiDirectConnectionRequest> pending;
         {
@@ -129,9 +329,10 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
             pending.swap(events->requests);
         }
         requests.revoke();
-        stop_advertisement(publisher);
+        const bool stopping = stop_advertisement(publisher);
         for (const auto& request : pending) close_request(request);
         peers.clear();
+        if (publicationRequested && stopping) wait_for_publication_stop(*events, 1s);
     };
 
     if (stop.stop_requested()) {
@@ -139,32 +340,29 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
         return;
     }
     try {
-        publisher.Start();
-    } catch (const winrt::hresult_error& failure) {
-        shutdown();
-        throw Error{L"Wi-Fi Direct 그룹 시작: " + std::wstring(failure.message())};
-    }
-    {
-        const auto deadline = std::chrono::steady_clock::now() + 15s;
-        std::unique_lock lock(events->mutex);
-        while (events->status == WiFiDirectAdvertisementPublisherStatus::Created && !stop.stop_requested()) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-            if (remaining <= 0) break;
-            lock.unlock();
-            const auto woke = wait_dispatching(events->changed.get(), static_cast<DWORD>(remaining));
-            lock.lock();
-            if (!woke) break;
+        try {
+            publisher.Start();
+            publicationRequested = true;
+        } catch (const winrt::hresult_error& failure) {
+            throw Error{L"Wi-Fi Direct 그룹 시작: " + std::wstring(failure.message())};
         }
-        if (!stop.stop_requested() && events->status != WiFiDirectAdvertisementPublisherStatus::Started) {
-            const auto error = events->error;
-            const bool starting = events->status == WiFiDirectAdvertisementPublisherStatus::Created;
-            lock.unlock();
-            shutdown();
-            throw Error{starting ? L"Wi-Fi Direct did not start within 15 seconds." : error_message(error)};
+        {
+            const auto deadline = std::chrono::steady_clock::now() + 15s;
+            std::unique_lock lock(events->mutex);
+            while (events->status == WiFiDirectAdvertisementPublisherStatus::Created && !stop.stop_requested()) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+                if (remaining <= 0ms) break;
+                lock.unlock();
+                const auto result = wait_dispatching(events->changed.get(), static_cast<DWORD>(remaining.count()));
+                if (result != RPC_S_CALLPENDING) winrt::check_hresult(result);
+                lock.lock();
+                if (result == RPC_S_CALLPENDING) break;
+            }
+            if (!stop.stop_requested() && events->status != WiFiDirectAdvertisementPublisherStatus::Started)
+                throw Error{events->status == WiFiDirectAdvertisementPublisherStatus::Created
+                    ? L"Wi-Fi Direct did not start within 15 seconds." : error_message(events->error)};
         }
-    }
-    try {
-        if (!stop.stop_requested() && callbacks.started) callbacks.started(name, wide(key), {});
+        if (!connectionStop.stop_requested() && callbacks.started) callbacks.started(name, wide(key), {});
         while (!stop.stop_requested()) {
             WiFiDirectConnectionRequest request{nullptr};
             struct RequestLifetime {
@@ -176,7 +374,7 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
                 while (!stop.stop_requested() && !events->peerChanged && events->requests.empty() &&
                        events->status == WiFiDirectAdvertisementPublisherStatus::Started) {
                     lock.unlock();
-                    if (!wait_dispatching(events->changed.get(), INFINITE)) winrt::throw_last_error();
+                    winrt::check_hresult(wait_dispatching(events->changed.get(), INFINITE));
                     lock.lock();
                 }
                 if (stop.stop_requested()) break;
@@ -191,7 +389,7 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
                 return peer.second.device.ConnectionStatus() == WiFiDirectConnectionStatus::Disconnected;
             });
             if (removed && callbacks.peerChanged) callbacks.peerChanged();
-            if (!request || stop.stop_requested()) continue;
+            if (!request || connectionStop.stop_requested()) continue;
             try {
                 const auto info = request.DeviceInformation();
                 if (peers.size() < 8 && !peers.contains(info.Id())) {
@@ -201,28 +399,29 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
                     parameters.PreferenceOrderedConfigurationMethods().Append(WiFiDirectConfigurationMethod::PushButton);
                     if (auto pairing = info.Pairing(); pairing && !pairing.IsPaired() && pairing.CanPair()) {
                         const auto custom = pairing.Custom();
-                        const auto confirm = custom.PairingRequested(winrt::auto_revoke, [stop](auto const&, auto const& args) {
-                            if (!stop.stop_requested() && args.PairingKind() == DevicePairingKinds::ConfirmOnly) args.Accept();
+                        const auto confirm = custom.PairingRequested(winrt::auto_revoke, [connectionStop](auto const&, auto const& args) {
+                            if (!connectionStop.stop_requested() && args.PairingKind() == DevicePairingKinds::ConfirmOnly) args.Accept();
                         });
                         const auto kinds = WiFiDirectConnectionParameters::GetDevicePairingKinds(WiFiDirectConfigurationMethod::PushButton);
                         auto pairingWork = custom.PairAsync(kinds, DevicePairingProtectionLevel::Default, parameters);
-                        if (!wait_for_operation(pairingWork, stop)) {
-                            if (!stop.stop_requested() && callbacks.connectionError) callbacks.connectionError(L"Wi-Fi Direct pairing timed out.");
+                        if (!wait_for_operation(pairingWork, connectionStop)) {
+                            if (!connectionStop.stop_requested() && callbacks.connectionError)
+                                callbacks.connectionError(L"Wi-Fi Direct pairing timed out.");
                             continue;
                         }
                         const auto result = pairingWork.GetResults().Status();
                         if (result != DevicePairingResultStatus::Paired && result != DevicePairingResultStatus::AlreadyPaired) {
-                            if (callbacks.connectionError)
+                            if (!connectionStop.stop_requested() && callbacks.connectionError)
                                 callbacks.connectionError(L"Wi-Fi Direct pairing status: " + std::to_wstring(static_cast<int>(result)));
                             continue;
                         }
                     }
-                    if (!stop.stop_requested()) {
+                    if (!connectionStop.stop_requested()) {
                         auto pending = WiFiDirectDevice::FromIdAsync(info.Id());
-                        if (wait_for_operation(pending, stop)) {
+                        if (wait_for_operation(pending, connectionStop)) {
                             if (auto peer = pending.GetResults()) {
                                 DirectConnection connection(peer);
-                                if (stop.stop_requested()) break;
+                                if (connectionStop.stop_requested()) continue;
                                 connection.status = peer.ConnectionStatusChanged(winrt::auto_revoke, [events](auto const&, auto const&) {
                                     std::lock_guard lock(events->mutex);
                                     events->peerChanged = true;
@@ -242,7 +441,7 @@ void serve_group(std::stop_token stop, const WifiDirectHostCallbacks& callbacks)
                     }
                 }
             } catch (const winrt::hresult_error& failure) {
-                if (callbacks.connectionError)
+                if (!connectionStop.stop_requested() && callbacks.connectionError)
                     callbacks.connectionError(L"Wi-Fi Direct connection: " + std::wstring(failure.message()));
             }
         }
@@ -266,7 +465,7 @@ void run_wifi_direct_host(std::stop_token stop, const WifiDirectHostCallbacks& c
 }
 
 WifiDirectClientResult run_wifi_direct_client(std::stop_token stop, std::wstring_view deviceName,
-    const std::function<void(std::wstring_view)>& connected,
+    const std::function<void(const std::optional<WifiDirectEndpoint>&)>& addressChanged,
     const std::function<void(std::wstring_view, std::chrono::milliseconds)>& timing) {
     constexpr auto retry = WifiDirectClientResult::retry;
     constexpr auto refused = WifiDirectClientResult::refused;
@@ -287,71 +486,98 @@ WifiDirectClientResult run_wifi_direct_client(std::stop_token stop, std::wstring
             WiFiDirectAdvertisementPublisher& publisher;
             ~Advertising() { stop_advertisement(publisher); }
         } advertising{publisher};
-        const auto selector = WiFiDirectDevice::GetDeviceSelector(WiFiDirectDeviceSelectorType::AssociationEndpoint);
-        auto watcher = DeviceInformation::CreateWatcher(selector, {L"System.Devices.Aep.CanPair"},
-                                                        DeviceInformationKind::AssociationEndpoint);
-        struct Scan {
-            std::mutex mutex;
-            winrt::handle found{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-            std::map<winrt::hstring, DeviceInformation> candidates;
-            std::optional<WiFiDirectError> radioFailure;
-            bool watcherStopped{};
-        };
-        const auto scan = std::make_shared<Scan>();
-        if (!scan->found) winrt::throw_last_error();
-        const auto matchesName = [name = std::wstring(deviceName)](const DeviceInformation& peer) {
-            const auto label = peer.Name();
-            return CompareStringOrdinal(label.data(), static_cast<int>(label.size()), name.data(),
-                                        static_cast<int>(name.size()), TRUE) == CSTR_EQUAL;
-        };
-        const auto publisherStatus = publisher.StatusChanged(winrt::auto_revoke, [scan](auto const&, const auto& status) {
-            if (status.Status() != WiFiDirectAdvertisementPublisherStatus::Aborted) return;
-            std::lock_guard lock(scan->mutex);
-            scan->radioFailure = status.Error();
-            SetEvent(scan->found.get());
-        });
-        const auto added = watcher.Added(winrt::auto_revoke, [scan, matchesName](auto const&, const auto& peer) {
-            std::lock_guard lock(scan->mutex);
-            scan->candidates.insert_or_assign(peer.Id(), peer);
-            if (matchesName(peer)) SetEvent(scan->found.get());
-        });
-        const auto updated = watcher.Updated(winrt::auto_revoke, [scan, matchesName](auto const&, const auto& update) {
-            std::lock_guard lock(scan->mutex);
-            if (const auto peer = scan->candidates.find(update.Id()); peer != scan->candidates.end()) {
-                peer->second.Update(update);
-                if (matchesName(peer->second)) SetEvent(scan->found.get());
-            }
-        });
-        const auto removed = watcher.Removed(winrt::auto_revoke, [scan](auto const&, const auto& update) {
-            std::lock_guard lock(scan->mutex);
-            scan->candidates.erase(update.Id());
-        });
-        const auto stopped = watcher.Stopped(winrt::auto_revoke, [scan](auto const&, auto const&) {
-            std::lock_guard lock(scan->mutex);
-            scan->watcherStopped = true;
-            SetEvent(scan->found.get());
-        });
-        std::stop_callback cancelScan(stop, [scan] { SetEvent(scan->found.get()); });
-        publisher.Start();
-        watcher.Start();
-        wait_dispatching(scan->found.get(), 12'000);
-        phase(L"direct_discovery_ms");
         DeviceInformation target{nullptr};
         bool ambiguous{}, unexpectedlyStopped{};
         std::optional<WiFiDirectError> radioFailure;
+        DeviceWatcherStatus watcherStatus{};
         {
-            std::lock_guard lock(scan->mutex);
-            radioFailure = scan->radioFailure;
-            unexpectedlyStopped = scan->watcherStopped;
-            for (const auto& [id, peer] : scan->candidates) {
-                if (!matchesName(peer)) continue;
-                if (target) { ambiguous = true; break; }
-                target = peer;
-            }
+            const auto selector = WiFiDirectDevice::GetDeviceSelector(WiFiDirectDeviceSelectorType::AssociationEndpoint);
+            constexpr auto presenceProperty = L"System.Devices.Aep.IsPresent";
+            auto watcher = DeviceInformation::CreateWatcher(selector, {presenceProperty},
+                                                            DeviceInformationKind::AssociationEndpoint);
+            struct Scan {
+                std::mutex mutex;
+                winrt::handle found{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+                std::map<winrt::hstring, DeviceInformation> candidates;
+                std::optional<WiFiDirectError> radioFailure;
+                bool initialEnumerationCompleted{};
+                bool watcherStopped{};
+            };
+            const auto scan = std::make_shared<Scan>();
+            if (!scan->found) winrt::throw_last_error();
+            const auto matchesTarget = [name = std::wstring(deviceName)](const DeviceInformation& peer) {
+                const auto label = peer.Name();
+                if (CompareStringOrdinal(label.data(), static_cast<int>(label.size()), name.data(),
+                                         static_cast<int>(name.size()), TRUE) != CSTR_EQUAL) return false;
+                const auto properties = peer.Properties();
+                return properties.HasKey(presenceProperty) &&
+                       winrt::unbox_value_or(properties.Lookup(presenceProperty), false);
+            };
+            const auto publisherStatus = publisher.StatusChanged(winrt::auto_revoke, [scan](auto const&, const auto& status) {
+                if (status.Status() != WiFiDirectAdvertisementPublisherStatus::Aborted) return;
+                std::lock_guard lock(scan->mutex);
+                scan->radioFailure = status.Error();
+                SetEvent(scan->found.get());
+            });
+            const auto added = watcher.Added(winrt::auto_revoke, [scan, matchesTarget](auto const&, const auto& peer) {
+                std::lock_guard lock(scan->mutex);
+                scan->candidates.insert_or_assign(peer.Id(), peer);
+                if (scan->initialEnumerationCompleted && matchesTarget(peer)) SetEvent(scan->found.get());
+            });
+            const auto updated = watcher.Updated(winrt::auto_revoke, [scan, matchesTarget](auto const&, const auto& update) {
+                std::lock_guard lock(scan->mutex);
+                if (const auto peer = scan->candidates.find(update.Id()); peer != scan->candidates.end()) {
+                    peer->second.Update(update);
+                    if (scan->initialEnumerationCompleted && matchesTarget(peer->second)) SetEvent(scan->found.get());
+                }
+            });
+            const auto removed = watcher.Removed(winrt::auto_revoke, [scan](auto const&, const auto& update) {
+                std::lock_guard lock(scan->mutex);
+                scan->candidates.erase(update.Id());
+            });
+            const auto enumerated = watcher.EnumerationCompleted(winrt::auto_revoke, [scan](auto const&, auto const&) {
+                std::lock_guard lock(scan->mutex);
+                scan->initialEnumerationCompleted = true;
+                SetEvent(scan->found.get());
+            });
+            const auto stopped = watcher.Stopped(winrt::auto_revoke, [scan](auto const&, auto const&) {
+                std::lock_guard lock(scan->mutex);
+                scan->watcherStopped = true;
+                SetEvent(scan->found.get());
+            });
+            struct Watching {
+                const DeviceWatcher& watcher;
+                bool active{};
+                void stop() {
+                    if (!active) return;
+                    const auto status = watcher.Status();
+                    if (status == DeviceWatcherStatus::Started || status == DeviceWatcherStatus::EnumerationCompleted)
+                        watcher.Stop();
+                    active = false;
+                }
+                ~Watching() { try { stop(); } catch (const winrt::hresult_error&) {} }
+            } discovery{watcher};
+            if (stop.stop_requested()) return retry;
+            publisher.Start();
+            if (stop.stop_requested()) return retry;
+            watcher.Start();
+            discovery.active = true;
+            wait_for_discovery(scan->found.get(), scan->mutex, stop, 12s, [&] {
+                radioFailure = scan->radioFailure;
+                unexpectedlyStopped = scan->watcherStopped;
+                if (radioFailure || unexpectedlyStopped) return true;
+                if (!scan->initialEnumerationCompleted) return false;
+                for (const auto& [id, peer] : scan->candidates) {
+                    if (!matchesTarget(peer)) continue;
+                    if (target) { ambiguous = true; break; }
+                    target = peer;
+                }
+                return static_cast<bool>(target);
+            });
+            watcherStatus = watcher.Status();
+            discovery.stop();
         }
-        const auto watcherStatus = watcher.Status();
-        if (watcherStatus == DeviceWatcherStatus::Started || watcherStatus == DeviceWatcherStatus::EnumerationCompleted)
-            watcher.Stop();
+        phase(L"direct_discovery_ms");
         if (stop.stop_requested()) return retry;
         if (radioFailure) throw Error{error_message(*radioFailure)};
         if (unexpectedlyStopped || watcherStatus == DeviceWatcherStatus::Aborted)
@@ -387,55 +613,47 @@ WifiDirectClientResult run_wifi_direct_client(std::stop_token stop, std::wstring
         auto device = opening.GetResults();
         if (!device) throw Error{L"Windows에서 상대 PC의 Wi-Fi Direct 그룹에 가입하지 못했습니다."};
         DirectConnection connection(device);
-        struct ConnectionEvents {
-            std::mutex mutex;
-            std::condition_variable_any changed;
-            bool disconnected{};
-            bool addressesChanged{};
-            HANDLE watcher{};
-            ~ConnectionEvents() { if (watcher) CancelMibChangeNotify2(watcher); }
-            static void CALLBACK address_changed(void* context, MIB_UNICASTIPADDRESS_ROW*, MIB_NOTIFICATION_TYPE) {
-                auto& self = *static_cast<ConnectionEvents*>(context);
-                std::lock_guard lock(self.mutex);
-                self.addressesChanged = true;
-                self.changed.notify_all();
-            }
-        };
         const auto events = std::make_shared<ConnectionEvents>();
         connection.status = device.ConnectionStatusChanged(winrt::auto_revoke, [events](auto const& peer, auto const&) {
             try {
                 if (peer.ConnectionStatus() != WiFiDirectConnectionStatus::Disconnected) return;
             } catch (const winrt::hresult_error&) {}
-            std::lock_guard lock(events->mutex);
-            events->disconnected = true;
-            events->changed.notify_all();
+            events->disconnect();
         });
-        NotifyUnicastIpAddressChange(AF_INET, ConnectionEvents::address_changed, events.get(), FALSE, &events->watcher);
-        const auto find_address = [&]() -> std::wstring {
+        if (NotifyUnicastIpAddressChange(AF_INET, ConnectionEvents::address_changed, events.get(), FALSE,
+                                        &events->watcher) != NO_ERROR)
+            throw Error{L"Wi-Fi Direct 주소 변경 알림을 등록할 수 없습니다."};
+        const auto find_address = [&]() -> std::optional<ResolvedEndpoint> {
+            std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> table(nullptr, FreeMibTable);
             for (const auto& endpoint : device.GetConnectionEndpointPairs()) {
-                const auto address = endpoint.RemoteHostName().CanonicalName();
-                IN_ADDR ipv4{};
-                if (InetPtonW(AF_INET, address.c_str(), &ipv4) == 1) return std::wstring(address);
+                const auto localHost = endpoint.LocalHostName();
+                const auto local = localHost.CanonicalName();
+                const auto remote = endpoint.RemoteHostName().CanonicalName();
+                IN_ADDR localIp{}, remoteIp{};
+                if (InetPtonW(AF_INET, local.c_str(), &localIp) != 1 || InetPtonW(AF_INET, remote.c_str(), &remoteIp) != 1)
+                    continue;
+                if (!table) {
+                    PMIB_UNICASTIPADDRESS_TABLE rows{};
+                    if (GetUnicastIpAddressTable(AF_INET, &rows) != NO_ERROR) return {};
+                    table.reset(rows);
+                }
+                if (const auto* row = usable_address_row(*table, localIp, endpoint_interface(localHost)))
+                    return ResolvedEndpoint{{std::wstring(local), std::wstring(remote), {}, row->InterfaceIndex},
+                                            localIp, row->InterfaceLuid};
             }
             return {};
         };
-        const auto deadline = std::chrono::steady_clock::now() + 8s;
-        while (!stop.stop_requested() && device.ConnectionStatus() == WiFiDirectConnectionStatus::Connected) {
-            if (auto address = find_address(); !address.empty()) {
-                if (stop.stop_requested()) break;
-                phase(L"direct_address_ms");
-                connected(address);
-                std::unique_lock lock(events->mutex);
-                events->changed.wait(lock, stop, [&] { return events->disconnected; });
-                return retry;
-            }
-            std::unique_lock lock(events->mutex);
-            if (!events->changed.wait_until(lock, stop, deadline, [&] {
-                    return events->disconnected || events->addressesChanged;
-                }) || events->disconnected) break;
-            events->addressesChanged = false;
-        }
-        phase(L"direct_address_ms");
+        bool addressReported = false;
+        watch_addresses(*events, stop,
+            [&] { return device.ConnectionStatus() == WiFiDirectConnectionStatus::Connected; },
+            find_address, [&](const auto& endpoint) {
+                if (endpoint && !addressReported) {
+                    phase(L"direct_address_ms");
+                    addressReported = true;
+                }
+                addressChanged(endpoint);
+            });
+        if (!addressReported) phase(L"direct_address_ms");
     } catch (const winrt::hresult_error& error) {
         if (error.code() == HRESULT_FROM_WIN32(ERROR_CANCELLED) || error.code() == E_ACCESSDENIED) return refused;
         throw Error{L"Wi-Fi Direct: " + std::wstring(error.message())};

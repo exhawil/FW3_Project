@@ -98,7 +98,7 @@ STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMEN
 CAPTION "FW3 Transfer"
 FONT 9, "Segoe UI"
 BEGIN
-    CONTROL "", 4100, "SysListView32", WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 10, 10, 407, 171
+    CONTROL "", 4100, "SysListView32", WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 10, 10, 407, 171
     LTEXT "", 4104, 10, 188, 397, 14
     PUSHBUTTON "위로", 4101, 10, 208, 63, 16
     PUSHBUTTON "아래로", 4102, 78, 208, 63, 16
@@ -175,26 +175,3 @@ END
 
 101 ICON "FW3Transfer.ico"
 120 ICON "FW3TransferTray.ico"
-
-1 VERSIONINFO
-FILEVERSION 1,4,125,0
-PRODUCTVERSION 1,4,125,0
-FILEOS VOS_NT_WINDOWS32
-FILETYPE VFT_APP
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904b0"
-        BEGIN
-            VALUE "CompanyName", "FW3"
-            VALUE "FileDescription", "FW3 Transfer"
-            VALUE "FileVersion", "1.4.125"
-            VALUE "ProductVersion", "1.4.125"
-            VALUE "ProductName", "FW3 Transfer"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x0409, 1200
-    END
-END

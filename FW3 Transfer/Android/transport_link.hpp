@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,15 +28,26 @@ inline void checked(JNIEnv* env) {
 
 struct IoFailure : std::runtime_error { using std::runtime_error::runtime_error; };
 
-struct LocalArray {
+template <class T>
+struct LocalReference {
     JNIEnv* env;
-    jbyteArray value;
-    LocalArray(JNIEnv* env, jbyteArray value) : env(env), value(value) {}
-    LocalArray(const LocalArray&) = delete;
-    LocalArray& operator=(const LocalArray&) = delete;
-    LocalArray(LocalArray&& other) noexcept : env(other.env), value(std::exchange(other.value, nullptr)) {}
-    ~LocalArray() { if (value) env->DeleteLocalRef(value); }
+    T value;
+    LocalReference(JNIEnv* env, T value) : env(env), value(value) {}
+    LocalReference(const LocalReference&) = delete;
+    LocalReference& operator=(const LocalReference&) = delete;
+    LocalReference(LocalReference&& other) noexcept : env(other.env), value(std::exchange(other.value, nullptr)) {}
+    ~LocalReference() { if (value) env->DeleteLocalRef(value); }
 };
+using LocalArray = LocalReference<jbyteArray>;
+
+inline std::string utf_string(JNIEnv* env, jstring value) {
+    if (!value) throw std::invalid_argument("문자열을 읽을 수 없습니다.");
+    const auto release = [env, value](const char* chars) { env->ReleaseStringUTFChars(value, chars); };
+    const std::unique_ptr<const char, decltype(release)> chars(env->GetStringUTFChars(value, nullptr), release);
+    checked(env);
+    if (!chars) throw std::runtime_error("문자열을 읽을 수 없습니다.");
+    return std::string(chars.get());
+}
 
 inline LocalArray array(JNIEnv* env, Bytes value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max()))
@@ -59,11 +71,10 @@ inline std::string hex(Bytes value) {
 class Link {
 public:
     Link(JNIEnv* env, jobject socket)
-        : env_(env), socket_(socket), type_(env->GetObjectClass(socket)),
+        : env_(env), socket_(socket), type_{env, env->GetObjectClass(socket)},
           read_(method("read", "([BII)I")), write_(method("write", "([BI)V")) {}
     ~Link() {
         if (buffer_) env_->DeleteLocalRef(buffer_);
-        env_->DeleteLocalRef(type_);
     }
     Link(const Link&) = delete;
     Link& operator=(const Link&) = delete;
@@ -72,54 +83,83 @@ public:
         return unwrap(static_cast<jbyteArray>(env_->CallObjectMethod(socket_, method(name, signature))));
     }
     std::vector<Byte> random() {
-        return unwrap(static_cast<jbyteArray>(env_->CallStaticObjectMethod(type_, static_method("nonce", "()[B"))));
+        return unwrap(static_cast<jbyteArray>(env_->CallStaticObjectMethod(type_.value, static_method("nonce", "()[B"))));
     }
     std::vector<Byte> hash(Bytes input) {
         const auto data = array(env_, input);
         return unwrap(static_cast<jbyteArray>(
-            env_->CallStaticObjectMethod(type_, static_method("hash", "([B)[B"), data.value)));
+            env_->CallStaticObjectMethod(type_.value, static_method("hash", "([B)[B"), data.value)));
+    }
+    std::vector<Byte> hash(std::span<const Bytes> input) {
+        const auto data = direct_buffer_fields(input);
+        return unwrap(static_cast<jbyteArray>(env_->CallStaticObjectMethod(type_.value,
+            static_method("hash", "([Ljava/nio/ByteBuffer;)[B"), data.value)));
     }
     std::vector<Byte> sign(Bytes transcript) {
         const auto data = array(env_, transcript);
         return unwrap(static_cast<jbyteArray>(env_->CallObjectMethod(socket_, method("sign", "([B)[B"), data.value)));
     }
+    std::vector<Byte> sign(std::span<const Bytes> transcript) {
+        const auto data = direct_buffer_fields(transcript);
+        return unwrap(static_cast<jbyteArray>(env_->CallObjectMethod(socket_,
+            method("sign", "([Ljava/nio/ByteBuffer;)[B"), data.value)));
+    }
     bool verify(Bytes key, Bytes transcript, Bytes proof) {
         const auto k = array(env_, key), t = array(env_, transcript), p = array(env_, proof);
-        const bool valid = env_->CallStaticBooleanMethod(type_, static_method("verify", "([B[B[B)Z"),
+        const bool valid = env_->CallStaticBooleanMethod(type_.value, static_method("verify", "([B[B[B)Z"),
                                                          k.value, t.value, p.value);
         checked(env_);
         return valid;
     }
+    bool verify(Bytes key, std::span<const Bytes> transcript, Bytes proof) {
+        const auto k = array(env_, key), p = array(env_, proof);
+        const auto fields = direct_buffer_fields(transcript);
+        const bool valid = env_->CallStaticBooleanMethod(type_.value,
+            static_method("verify", "([B[Ljava/nio/ByteBuffer;[B)Z"), k.value, fields.value, p.value);
+        checked(env_);
+        return valid;
+    }
     void send(Bytes value) {
-        constexpr std::size_t reusableWriteLimit = 128 * 1024;
-        if (value.size() > reusableWriteLimit) {
-            const auto data = array(env_, value);
-            write_array(data.value, static_cast<jint>(value.size()));
-            return;
-        }
-        const auto size = static_cast<jsize>(value.size());
-        const auto data = buffer(std::max<jsize>(size, 1));
-        if (size) {
+        if (value.empty()) return;
+        const auto data = buffer(chunk_size(value.size()));
+        while (!value.empty()) {
+            const auto size = chunk_size(value.size());
             env_->SetByteArrayRegion(data, 0, size, reinterpret_cast<const jbyte*>(value.data()));
             checked(env_);
+            write_array(data, size);
+            value = value.subspan(size);
         }
-        write_array(data, size);
     }
-    void read(std::span<Byte> output) {
+    void read(std::span<Byte> output, std::size_t* partial = nullptr) {
+        if (partial) *partial = 0;
         if (output.empty()) return;
-        if (output.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max()))
-            throw std::length_error("Java 수신 버퍼 크기 한도를 초과했습니다.");
-        const auto size = static_cast<jsize>(output.size());
-        const auto data = buffer(size);
-        for (jint used = 0; used < size;) {
-            const auto count = env_->CallIntMethod(socket_, read_, data, used, size - used);
-            if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
-            if (count <= 0) throw IoFailure("PC가 연결을 닫았습니다.");
-            if (count > size - used) throw IoFailure("Java에서 올바르지 않은 수신 크기를 반환했습니다.");
-            used += count;
+        const auto data = buffer(chunk_size(output.size()));
+        while (!output.empty()) {
+            const auto size = chunk_size(output.size());
+            jint received = 0;
+            try {
+                read_java(data, 0, size, received);
+            } catch (const IoFailure&) {
+                if (partial && received) {
+                    // Copy the last bytes, then restore the Java cause for the retry decision.
+                    const LocalReference pending{env_, env_->ExceptionOccurred()};
+                    if (pending.value) env_->ExceptionClear();
+                    env_->GetByteArrayRegion(data, 0, received, reinterpret_cast<jbyte*>(output.data()));
+                    checked(env_);
+                    *partial += received;
+                    if (pending.value) env_->Throw(pending.value);
+                }
+                throw;
+            }
+            env_->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte*>(output.data()));
+            checked(env_);
+            if (partial) *partial += size;
+            output = output.subspan(size);
         }
-        env_->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte*>(output.data()));
-        checked(env_);
+    }
+    void read_java(jbyteArray data, jint offset, jint size) {
+        jint received = 0;
+        read_java(data, offset, size, received);
     }
     void stream_started() {
         env_->CallVoidMethod(socket_, method("sessionStarted", "()V"));
@@ -140,9 +180,43 @@ public:
     void clear_io_exception() { if (env_->ExceptionCheck()) env_->ExceptionClear(); }
 
 private:
+    static constexpr jsize bufferLimit = 128 * 1024;
+
+    void read_java(jbyteArray data, jint offset, jint size, jint& received) {
+        while (received < size) {
+            const auto remaining = size - received;
+            const auto count = env_->CallIntMethod(socket_, read_, data, offset + received, remaining);
+            if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
+            if (count <= 0) throw IoFailure("PC가 연결을 닫았습니다.");
+            if (count > remaining) throw IoFailure("Java에서 올바르지 않은 수신 크기를 반환했습니다.");
+            received += count;
+        }
+    }
+
+    static jsize chunk_size(std::size_t size) {
+        return static_cast<jsize>(std::min(size, static_cast<std::size_t>(bufferLimit)));
+    }
+
+    LocalReference<jobjectArray> direct_buffer_fields(std::span<const Bytes> fields) {
+        // Java consumes these views synchronously before the caller releases their backing storage.
+        const LocalReference type{env_, env_->FindClass("java/nio/ByteBuffer")};
+        checked(env_);
+        LocalReference result{env_, env_->NewObjectArray(static_cast<jsize>(fields.size()), type.value, nullptr)};
+        checked(env_);
+        for (jsize index = 0; index < static_cast<jsize>(fields.size()); ++index) {
+            const auto field = fields[index];
+            if (field.empty()) continue;
+            const LocalReference view{env_, env_->NewDirectByteBuffer(const_cast<Byte*>(field.data()), field.size())};
+            checked(env_);
+            env_->SetObjectArrayElement(result.value, index, view.value);
+            checked(env_);
+        }
+        return result;
+    }
+
     jbyteArray buffer(jsize size) {
         if (size <= capacity_) return buffer_;
-        const auto capacity = std::max(size, capacity_ <= std::numeric_limits<jsize>::max() / 2 ? capacity_ * 2 : size);
+        const auto capacity = std::max(size, std::min(capacity_ * 2, bufferLimit));
         const auto replacement = env_->NewByteArray(capacity);
         checked(env_);
         if (buffer_) env_->DeleteLocalRef(buffer_);
@@ -155,12 +229,13 @@ private:
         if (env_->ExceptionCheck()) throw IoFailure("연결 또는 인증 작업에 실패했습니다.");
     }
     jmethodID method(const char* name, const char* signature) {
-        const auto result = env_->GetMethodID(type_, name, signature);
+        checked(env_);
+        const auto result = env_->GetMethodID(type_.value, name, signature);
         checked(env_);
         return result;
     }
     jmethodID static_method(const char* name, const char* signature) {
-        const auto result = env_->GetStaticMethodID(type_, name, signature);
+        const auto result = env_->GetStaticMethodID(type_.value, name, signature);
         checked(env_);
         return result;
     }
@@ -176,7 +251,7 @@ private:
 
     JNIEnv* env_;
     jobject socket_;
-    jclass type_;
+    LocalReference<jclass> type_;
     jmethodID read_, write_;
     jbyteArray buffer_{};
     jint capacity_{};

@@ -23,9 +23,10 @@ enum class Status { progress, error, stopped };
 class Engine {
 public:
     Engine(fs::path data, Settings settings, std::function<void(std::wstring, Status)> status,
-           std::function<void()> listening = {});
+           std::function<void()> listening = {}, bool initiallyBusy = false);
     ~Engine();
     void set_address(std::wstring address, std::string presenceSession = {});
+    void peer_announced();
     void set_busy(bool busy);
     void refresh();
     void stop();
@@ -47,7 +48,9 @@ void listen(const fs::path& data, std::string_view peer, std::stop_token stop, c
 bool connect(const fs::path& data, std::wstring_view address, std::string_view peer, std::stop_token stop,
              const Session& session);
 fs::path relative(std::string_view path);
-std::string manifest_key(std::string_view manifest);
+void validate_component(std::wstring_view name);
+std::string digest_hex(const Digest& digest);
+std::string manifest_key(std::string_view first, std::string_view second = {});
 std::string nonce();
 }
 

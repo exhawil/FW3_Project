@@ -3,7 +3,9 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -13,6 +15,7 @@ using namespace fw3::android;
 constexpr std::string_view plan = "FW3PLAN1", file = "FW3FILE3", tree = "FW3TREE3", control = "FW3CTRL1";
 constexpr size_t maxManifest = 64 * 1024 * 1024;
 constexpr size_t maxName = 1020;
+constexpr size_t planHeaderSize = 16 + 8 + 8;
 constexpr size_t minPlanItem = 32 + 1 + 8 + 8 + 1;
 
 [[noreturn]] void invalid() { throw std::runtime_error("FW3 파일 전송 응답이 올바르지 않습니다."); }
@@ -52,8 +55,8 @@ void send(Link& link, Byte value) { link.send({&value, 1}); }
 struct Authentication {
     std::vector<Byte> client, host, clientNonce, hostNonce, binding;
 
-    std::vector<Byte> transcript(std::string_view role, Bytes payload = {}) const {
-        return join({bytes(role), client, host, clientNonce, hostNonce, payload, binding});
+    std::array<Bytes, 7> transcript(std::string_view role, Bytes payload = {}) const {
+        return {bytes(role), client, host, clientNonce, hostNonce, payload, binding};
     }
 };
 
@@ -147,25 +150,24 @@ std::vector<Byte> byte_array(JNIEnv* env, jbyteArray data) {
 
 class Transfer {
 public:
-    Transfer(JNIEnv* env, jobject job) : env_(env), job_(job), type_(env->GetObjectClass(job)) {}
-    ~Transfer() { env_->DeleteLocalRef(type_); }
+    Transfer(JNIEnv* env, jobject job) : env_(env), job_(job), type_{env, env->GetObjectClass(job)},
+        checkpoint_(method("checkpoint", "()V")), updateProgress_(method("updateProgress", "(JJ)V")),
+        closeSocket_(method("closeSocket", "(Lcom/fw3/transfer/viewer/Transport;)V")) {}
+
+    std::span<Byte> payload_buffer() {
+        constexpr size_t capacity = 128 * 1024;
+        if (!payloadBuffer_) payloadBuffer_ = std::make_unique_for_overwrite<Byte[]>(capacity);
+        return {payloadBuffer_.get(), capacity};
+    }
 
     class Connection {
     public:
-        Connection(Transfer& job, jobject socket) : job_(job), socket_(socket), link_(job.env_, socket) {}
-        ~Connection() {
-            const auto pending = job_.env_->ExceptionOccurred();
-            if (pending) job_.env_->ExceptionClear();
-            const auto close = job_.env_->GetMethodID(job_.type_, "closeSocket",
-                "(Lcom/fw3/transfer/viewer/Transport;)V");
-            if (close) job_.env_->CallVoidMethod(job_.job_, close, socket_);
-            if (job_.env_->ExceptionCheck()) job_.env_->ExceptionClear();
-            if (pending) {
-                job_.env_->Throw(pending);
-                job_.env_->DeleteLocalRef(pending);
-            }
-            job_.env_->DeleteLocalRef(socket_);
+        Connection(Transfer& job, jobject socket) try : job_(job), socket_(socket), link_(job.env_, socket) {}
+        catch (...) {
+            job.close_socket(socket);
+            throw;
         }
+        ~Connection() { job_.close_socket(socket_); }
         Link& link() { return link_; }
         jobject transport() const { return socket_; }
         void show_path() {
@@ -184,9 +186,9 @@ public:
         Link link_;
     };
 
-    Connection socket(bool accept) {
-        const auto socket = env_->CallObjectMethod(job_, method("fileSocket", "(Z)Lcom/fw3/transfer/viewer/Transport;"),
-            static_cast<jboolean>(accept));
+    Connection socket(bool accept, bool allowRouteChange = true) {
+        const auto socket = env_->CallObjectMethod(job_, method("fileSocket", "(ZZ)Lcom/fw3/transfer/viewer/Transport;"),
+            static_cast<jboolean>(accept), static_cast<jboolean>(allowRouteChange));
         if (env_->ExceptionCheck()) throw IoFailure("전송 연결을 열 수 없습니다.");
         if (!socket) invalid();
         return Connection(*this, socket);
@@ -236,12 +238,14 @@ public:
         return result;
     }
     void receive_folder(Bytes name, Bytes id, Bytes manifest, uint64_t size, std::string_view peer) {
-        const auto label = array(env_, name), digest = array(env_, id), listing = array(env_, manifest);
-        const auto sender = env_->NewStringUTF(std::string(peer).c_str());
+        const auto label = array(env_, name), digest = array(env_, id);
+        // The Java callback parses the listing synchronously and only keeps decoded entries.
+        const LocalReference listing{env_, env_->NewDirectByteBuffer(const_cast<Byte*>(manifest.data()), manifest.size())};
         checked(env_);
-        env_->CallVoidMethod(job_, method("prepareFolder", "([B[B[BJLjava/lang/String;)V"),
-            label.value, digest.value, listing.value, static_cast<jlong>(size), sender);
-        env_->DeleteLocalRef(sender);
+        const LocalReference sender{env_, env_->NewStringUTF(std::string(peer).c_str())};
+        checked(env_);
+        env_->CallVoidMethod(job_, method("prepareFolder", "([B[BLjava/nio/ByteBuffer;JLjava/lang/String;)V"),
+            label.value, digest.value, listing.value, static_cast<jlong>(size), sender.value);
         checked(env_);
     }
     int folder_count() {
@@ -267,7 +271,10 @@ public:
         env_->CallVoidMethod(job_, method("publishDownload", "(J)V"), static_cast<jlong>(size));
         checked(env_);
     }
-    void checkpoint() { call("checkpoint"); }
+    void checkpoint() {
+        env_->CallVoidMethod(job_, checkpoint_);
+        checked(env_);
+    }
     void clear_io_exception() { if (env_->ExceptionCheck()) env_->ExceptionClear(); }
     std::vector<Byte> prepare_send_source(int index) {
         const LocalArray label{env_, static_cast<jbyteArray>(env_->CallObjectMethod(job_,
@@ -296,6 +303,11 @@ public:
         env_->CallVoidMethod(job_, method("sentSource", "(I)V"), static_cast<jint>(index));
         checked(env_);
     }
+    void discard_rejected_sources(Bytes decisions) {
+        const auto data = array(env_, decisions);
+        env_->CallVoidMethod(job_, method("discardRejectedSources", "([B)V"), data.value);
+        checked(env_);
+    }
     void waiting_for_approval() { call("waitingForApproval"); }
     bool retry(unsigned attempt, bool awaitingCompletion = false) {
         const auto previous = env_->ExceptionOccurred();
@@ -314,7 +326,7 @@ public:
         checked(env_);
     }
     void progress(uint64_t resumed, uint64_t transferred) {
-        env_->CallVoidMethod(job_, method("updateProgress", "(JJ)V"), static_cast<jlong>(resumed),
+        env_->CallVoidMethod(job_, updateProgress_, static_cast<jlong>(resumed),
             static_cast<jlong>(transferred));
         checked(env_);
     }
@@ -331,8 +343,18 @@ public:
     }
 
 private:
+    void close_socket(jobject socket) noexcept {
+        const LocalReference owned{env_, socket};
+        const LocalReference pending{env_, env_->ExceptionOccurred()};
+        if (pending.value) env_->ExceptionClear();
+        env_->CallVoidMethod(job_, closeSocket_, owned.value);
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        if (pending.value) env_->Throw(pending.value);
+    }
+
     jmethodID method(const char* name, const char* signature) {
-        const auto result = env_->GetMethodID(type_, name, signature);
+        checked(env_);
+        const auto result = env_->GetMethodID(type_.value, name, signature);
         checked(env_);
         return result;
     }
@@ -342,7 +364,9 @@ private:
     }
     JNIEnv* env_;
     jobject job_;
-    jclass type_;
+    LocalReference<jclass> type_;
+    const jmethodID checkpoint_, updateProgress_, closeSocket_;
+    std::unique_ptr<Byte[]> payloadBuffer_;
 };
 
 void header(Link& link, std::string_view magic) {
@@ -350,21 +374,35 @@ void header(Link& link, std::string_view magic) {
 }
 
 void copy_payload(Transfer& job, Link& link, int fd, uint64_t size, uint64_t offset, bool incoming) {
-    std::vector<Byte> buffer(128 * 1024);
     job.progress(offset, 0);
+    if (size == offset) return;
+    const auto buffer = job.payload_buffer();
     uint64_t pending = 0;
     auto last = std::chrono::steady_clock::now();
     for (uint64_t remaining = size - offset; remaining;) {
         job.checkpoint();
-        const auto chunk = std::span(buffer).first(static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size())));
-        if (incoming) link.read(chunk);
+        auto chunk = buffer.first(static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size())));
+        std::exception_ptr interrupted;
+        if (incoming) {
+            size_t received = 0;
+            try {
+                link.read(chunk, &received);
+            } catch (const IoFailure&) {
+                interrupted = std::current_exception();
+                chunk = chunk.first(received);
+            }
+        }
         for (size_t used = 0; used < chunk.size();) {
             const auto count = incoming ? ::write(fd, chunk.data() + used, chunk.size() - used)
                                         : ::read(fd, chunk.data() + used, chunk.size() - used);
             if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) throw std::runtime_error("파일을 읽거나 저장하는 중 문제가 발생했습니다.");
+            if (count <= 0) {
+                if (interrupted) link.clear_io_exception();
+                throw std::runtime_error("파일을 읽거나 저장하는 중 문제가 발생했습니다.");
+            }
             used += static_cast<size_t>(count);
         }
+        if (interrupted) std::rethrow_exception(interrupted);
         if (!incoming) link.send(chunk);
         remaining -= chunk.size();
         pending += chunk.size();
@@ -433,7 +471,7 @@ void send_approved(Transfer& job, std::string_view pin, Bytes token, const SendI
     const auto key = link.random();
     link.send(key);
     if (get(link) != 'T') invalid();
-    auto commands = job.socket(false);
+    auto commands = job.socket(false, false);
     if (!commands.link().value("binding", "()[B").empty()) {
         const auto controlAuth = request(commands.link(), pin, {});
         if (response(commands.link(), controlAuth) != 'Y') invalid();
@@ -466,7 +504,7 @@ void send_approved(Transfer& job, std::string_view pin, Bytes token, const SendI
     finish_saved_item(link, true);
 }
 
-void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<SendItem> items) {
+void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<SendItem> items, size_t payloadSize) {
     if (items.empty()) invalid();
     std::vector<Byte> token, decisions;
     {
@@ -475,6 +513,7 @@ void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<Sen
         auto& link = socket.link();
         token = link.random();
         auto payload = join({token, number(sender.size()), sender, number(items.size())});
+        payload.reserve(payloadSize);
         for (size_t index = 0; index < items.size(); ++index) {
             job.checkpoint();
             auto& [name, size, manifest, identity, id] = items[index];
@@ -482,7 +521,9 @@ void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<Sen
             if (name.empty() || name.size() > maxName || manifest.size() > maxManifest ||
                 minPlanItem - 1 + name.size() > maxManifest - payload.size()) invalid();
             if (folder) {
-                id = link.hash(join({number(name.size()), name, manifest}));
+                const auto nameLength = number(name.size());
+                const std::array<Bytes, 3> fields{nameLength, name, manifest};
+                id = link.hash(fields);
             } else if (identity) {
                 const auto& source = *identity;
                 id = link.hash(join({bytes("FW3 Android file"), number(source.st_dev), number(source.st_ino),
@@ -490,8 +531,12 @@ void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<Sen
             } else {
                 id = link.hash(join({token, number(index), name}));
             }
-            const auto entry = join({id, bytes(folder ? "T" : "F"), number(size), number(name.size()), name});
-            payload.insert(payload.end(), entry.begin(), entry.end());
+            payload.insert(payload.end(), id.begin(), id.end());
+            payload.push_back(folder ? 'T' : 'F');
+            const auto length = number(size), nameLength = number(name.size());
+            payload.insert(payload.end(), length.begin(), length.end());
+            payload.insert(payload.end(), nameLength.begin(), nameLength.end());
+            payload.insert(payload.end(), name.begin(), name.end());
         }
         link.send(bytes(plan));
         const auto auth = request(link, pin, payload);
@@ -504,6 +549,7 @@ void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<Sen
     if (!std::ranges::all_of(decisions, [](Byte value) { return value == 'Y' || value == 'N'; })) invalid();
     if (std::ranges::find(decisions, 'Y') == decisions.end())
         throw std::runtime_error("상대 기기에서 전송 요청을 승인하지 않았습니다.");
+    if (std::ranges::find(decisions, 'N') != decisions.end()) job.discard_rejected_sources(decisions);
     for (size_t index = 0; index < items.size(); ++index) {
         if (decisions[index] != 'Y') continue;
         bool awaitingCompletion = false;
@@ -523,7 +569,7 @@ void send_files(Transfer& job, std::string_view pin, int count) {
     if (count <= 0 || static_cast<size_t>(count) > maxManifest / minPlanItem) invalid();
     std::vector<SendItem> items;
     const auto sender = job.sender_name();
-    size_t payloadSize = 16 + 8 + sender.size() + 8;
+    size_t payloadSize = planHeaderSize + sender.size();
     for (int index = 0; index < count; ++index) {
         auto name = job.prepare_send_source(index);
         if (name.empty() || name.size() > maxName || minPlanItem - 1 + name.size() > maxManifest - payloadSize)
@@ -535,7 +581,7 @@ void send_files(Transfer& job, std::string_view pin, int count) {
         job.close_send_source();
         items.push_back(std::move(item));
     }
-    send_batch(job, pin, sender, items);
+    send_batch(job, pin, sender, items, payloadSize);
 }
 
 void receive_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resumable) {
@@ -621,8 +667,7 @@ void receive_item(Transfer& job, std::string_view pin, Bytes token, const std::v
         send(link, 'Y');
         const auto length = integer(link);
         if (length < 32 || length > maxManifest) invalid();
-        const auto manifest = read(link, static_cast<size_t>(length));
-        job.receive_folder(name, id, manifest, size, pin);
+        job.receive_folder(name, id, read(link, static_cast<size_t>(length)), size, pin);
         send(link, 'M');
         for (int entry = 0, count = job.folder_count(); entry < count; ++entry) {
             receive_payload(job, link, job.open_folder_file(entry), job.folder_size(entry), true);
@@ -739,10 +784,7 @@ jstring file_failure(JNIEnv* env, const std::exception& problem) {
 extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_runReceive(
         JNIEnv* env, jobject job, jstring pin) {
     try {
-        const char* value = env->GetStringUTFChars(pin, nullptr);
-        checked(env);
-        const std::string expected(value);
-        env->ReleaseStringUTFChars(pin, value);
+        const auto expected = utf_string(env, pin);
         Transfer transfer(env, job);
         receive_files(transfer, expected);
         return nullptr;
@@ -754,10 +796,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_r
 extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_runFiles(
         JNIEnv* env, jobject job, jstring pin, jint count) {
     try {
-        const char* value = env->GetStringUTFChars(pin, nullptr);
-        checked(env);
-        const std::string expected(value);
-        env->ReleaseStringUTFChars(pin, value);
+        const auto expected = utf_string(env, pin);
         Transfer transfer(env, job);
         send_files(transfer, expected, count);
         return nullptr;
@@ -767,17 +806,20 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_r
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_FileTransfer_runFolder(
-        JNIEnv* env, jobject job, jstring pin, jbyteArray filename, jbyteArray manifest, jlong size) {
+        JNIEnv* env, jobject job, jstring pin, jbyteArray filename, jobject manifest, jlong size) {
     try {
-        const char* value = env->GetStringUTFChars(pin, nullptr);
+        const auto expected = utf_string(env, pin);
+        if (!manifest || size < 0) invalid();
+        // The Java encoder supplies an exactly sized buffer and keeps it alive throughout this call.
+        const auto length = env->GetDirectBufferCapacity(manifest);
+        const auto data = static_cast<const Byte*>(env->GetDirectBufferAddress(manifest));
         checked(env);
-        const std::string expected(value);
-        env->ReleaseStringUTFChars(pin, value);
-        const auto listing = byte_array(env, manifest);
-        if (size < 0 || listing.empty()) invalid();
+        if (!data || length < 32 || length > static_cast<jlong>(maxManifest)) invalid();
+        const Bytes listing{data, static_cast<size_t>(length)};
         Transfer transfer(env, job);
         SendItem item{byte_array(env, filename), static_cast<uint64_t>(size), listing};
-        send_batch(transfer, expected, transfer.sender_name(), {&item, 1});
+        const auto sender = transfer.sender_name();
+        send_batch(transfer, expected, sender, {&item, 1}, planHeaderSize + sender.size() + minPlanItem - 1 + item.name.size());
         return nullptr;
     } catch (const std::exception& problem) {
         return file_failure(env, problem);

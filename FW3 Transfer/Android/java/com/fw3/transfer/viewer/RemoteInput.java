@@ -109,25 +109,29 @@ public final class RemoteInput extends AccessibilityService {
         }
 
         private void gesture(Path path, long millis) {
-            main.postAtTime(() -> {
+            postIfOpen(() -> {
                 var input = active;
                 if (!open || input == null) return;
                 var gesture = new GestureDescription.Builder()
                     .addStroke(new GestureDescription.StrokeDescription(path, 0, millis)).build();
                 input.dispatchGesture(gesture, null, null);
-            }, this, SystemClock.uptimeMillis());
+            });
         }
 
         private void global(int action) {
-            main.postAtTime(() -> {
+            postIfOpen(() -> {
                 var input = active;
                 if (open && input != null) input.performGlobalAction(action);
-            }, this, SystemClock.uptimeMillis());
+            });
         }
 
-        void close() {
+        private synchronized void postIfOpen(Runnable action) {
+            if (open) main.postAtTime(action, this, SystemClock.uptimeMillis());
+        }
+
+        synchronized void close() {
+            if (!open) return;
             open = false;
-            points = 0;
             main.removeCallbacksAndMessages(this);
         }
     }

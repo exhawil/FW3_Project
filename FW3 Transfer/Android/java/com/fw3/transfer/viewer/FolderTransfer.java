@@ -9,8 +9,12 @@ import android.provider.DocumentsContract;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -18,13 +22,12 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.TreeMap;
 
 import static android.provider.DocumentsContract.Document.*;
 
 final class FolderTransfer implements AutoCloseable {
     private static final String[] DOCUMENT_COLUMNS = {
-        COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE, COLUMN_LAST_MODIFIED, COLUMN_FLAGS
+        COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE, COLUMN_LAST_MODIFIED
     };
     private static final String[] SAVED_COLUMNS = {COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE};
 
@@ -47,10 +50,10 @@ final class FolderTransfer implements AutoCloseable {
     private ParcelFileDescriptor active;
     private boolean published;
     final long size;
-    final byte[] manifest;
+    final ByteBuffer manifest;
 
     private FolderTransfer(ContentResolver resolver, FileTransfer job, List<FolderManifest.Entry> entries,
-                           List<Source> sources, File staging, boolean incoming, String name, long size, byte[] manifest) {
+                           List<Source> sources, File staging, boolean incoming, String name, long size, ByteBuffer manifest) {
         this.resolver = resolver;
         this.job = job;
         this.entries = incoming ? entries : List.of();
@@ -83,9 +86,11 @@ final class FolderTransfer implements AutoCloseable {
         }
         File staging = null;
         try {
-            var ordered = new TreeMap<String, SourceEntry>(FolderManifest::comparePaths);
+            var items = new ArrayList<SourceEntry>();
             var directories = new ArrayDeque<Directory>();
             var visited = new HashSet<String>();
+            var identity = MessageDigest.getInstance("SHA-256");
+            var metadata = ByteBuffer.allocate(2 * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
             directories.push(new Directory(rootId, ""));
             visited.add(rootId);
             long total = 0, manifestSize = 32;
@@ -100,7 +105,7 @@ final class FolderTransfer implements AutoCloseable {
                         String child = FolderManifest.checkedName(cursor.getString(1));
                         String path = directory.path().isEmpty() ? child : directory.path() + "\\" + child;
                         String id = cursor.getString(0);
-                        if (id == null || !visited.add(id) || ordered.size() >= FolderManifest.MAX_ITEMS)
+                        if (id == null || !visited.add(id) || items.size() >= FolderManifest.MAX_ITEMS)
                             throw new IOException("중복된 항목이 있거나 폴더 항목 수 한도를 초과했습니다.");
                         boolean isDirectory = MIME_TYPE_DIR.equals(cursor.getString(2));
                         Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, id);
@@ -124,46 +129,52 @@ final class FolderTransfer implements AutoCloseable {
                                 }
                             }
                             total = Math.addExact(total, length);
-                            var identity = MessageDigest.getInstance("SHA-256");
                             identity.update(document.toString().getBytes(StandardCharsets.UTF_8));
-                            identity.update(FolderManifest.number(length));
-                            identity.update(FolderManifest.number(cursor.getLong(4)));
+                            metadata.putLong(0, length).putLong(Long.BYTES, cursor.getLong(4));
+                            identity.update(metadata.array());
                             fingerprint = Arrays.copyOf(identity.digest(), 36);
                         }
                         var entry = FolderManifest.encodedEntry(path, length, fingerprint);
                         manifestSize += entry.sizeOnWire();
-                        if (manifestSize > FolderManifest.MAX_BYTES ||
-                                ordered.putIfAbsent(path, new SourceEntry(entry, document, temporary)) != null)
-                            throw new IOException("중복된 이름이 있거나 폴더 목록 크기 한도를 초과했습니다.");
+                        if (manifestSize > FolderManifest.MAX_BYTES)
+                            throw new IOException("폴더 목록 크기 한도를 초과했습니다.");
+                        items.add(new SourceEntry(entry, document, temporary));
                     }
                 }
             }
+            items.sort((left, right) -> FolderManifest.comparePaths(left.encoded().name(), right.encoded().name()));
+            job.checkpoint();
             var entries = new ArrayList<FolderManifest.Entry>();
-            var encoded = new ArrayList<FolderManifest.EncodedEntry>(ordered.size());
+            var encoded = new ArrayList<FolderManifest.EncodedEntry>(items.size());
             var files = new ArrayList<Source>();
-            for (var item : ordered.values()) {
+            String previousPath = null;
+            for (var item : items) {
                 var entry = item.encoded();
+                if (previousPath != null && FolderManifest.comparePaths(previousPath, entry.name()) == 0)
+                    throw new IOException("폴더 안에 중복된 이름이 있습니다.");
+                previousPath = entry.name();
                 encoded.add(entry);
                 if (!entry.directory()) {
                     entries.add(new FolderManifest.Entry(entry.name(), entry.size(), false));
                     files.add(new Source(item.document(), item.temporary()));
                 }
             }
-            byte[] rootIdentity = Transport.hash(root.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] rootIdentity = identity.digest(root.toString().getBytes(StandardCharsets.UTF_8));
             return new FolderTransfer(resolver, job, entries, files, staging, false, name, total,
                 FolderManifest.encode(rootIdentity, encoded));
-        } catch (Exception problem) {
-            removeStaging(staging);
+        } catch (Exception | Error problem) {
+            try { removeStaging(staging); }
+            catch (IOException | SecurityException cleanup) { problem.addSuppressed(cleanup); }
             throw problem;
         }
     }
 
     static FolderTransfer destination(Context context, FileTransfer job, Uri folder, byte[] name, byte[] id,
-                                      byte[] manifest, long size, String peer) throws Exception {
+                                      ByteBuffer manifest, long size, String peer) throws Exception {
         if (folder == null) throw new IOException("설정에서 폴더를 저장할 위치를 선택하세요.");
         DownloadFolder.validate(context, folder);
         String label = FolderManifest.checkedName(StandardCharsets.UTF_8.newDecoder()
-            .decode(java.nio.ByteBuffer.wrap(name)).toString());
+            .decode(ByteBuffer.wrap(name)).toString());
         if (!MessageDigest.isEqual(FolderManifest.digest(name, manifest), id))
             throw new IOException("폴더 목록의 무결성이 일치하지 않습니다.");
         var listing = FolderManifest.decode(manifest, size);
@@ -238,10 +249,6 @@ final class FolderTransfer implements AutoCloseable {
             }
             for (var directory : directories.values()) verifySavedDirectory(directory);
             job.checkpoint();
-            published = true;
-            String actual = DownloadFolder.savedName(resolver, root, requested);
-            names.remember(actual);
-            return ReceiveNames.notice(name, requested, actual, true);
         } catch (Exception | Error failure) {
             try { job.removeUnfinishedDownload(root, false); }
             catch (IOException cleanup) {
@@ -251,6 +258,10 @@ final class FolderTransfer implements AutoCloseable {
             }
             throw failure;
         }
+        published = true;
+        String actual = DownloadFolder.savedName(resolver, root, requested);
+        names.remember(actual);
+        return ReceiveNames.notice(name, requested, actual, true);
     }
 
     private void verifySavedDirectory(SavedDirectory directory) throws Exception {
@@ -261,14 +272,16 @@ final class FolderTransfer implements AutoCloseable {
             if (cursor == null) throw new IOException("저장된 폴더 목록을 확인할 수 없습니다.");
             while (cursor.moveToNext()) {
                 job.checkpoint();
-                var expected = directory.children().remove(cursor.getString(0));
+                var id = cursor.getString(0);
+                var expected = directory.children().remove(id);
                 if (expected == null || !expected.name().equals(cursor.getString(1)) ||
                         expected.directory() != MIME_TYPE_DIR.equals(cursor.getString(2)))
                     throw new IOException("저장한 폴더 항목이 전송 목록의 이름 또는 종류와 일치하지 않습니다.");
-                if (!expected.directory() && !cursor.isNull(3)) {
-                    long size = cursor.getLong(3);
-                    if (size >= 0 && size != expected.size())
-                        throw new IOException("저장한 폴더 파일의 크기가 전송 목록과 일치하지 않습니다.");
+                if (!expected.directory()) {
+                    long size = cursor.isNull(3) ? -1 : cursor.getLong(3);
+                    if (size >= 0) DownloadFolder.verifyFileSize(size, expected.size());
+                    else job.verifySavedLength(DocumentsContract.buildDocumentUriUsingTree(directory.uri(), id),
+                        size, expected.size());
                 }
             }
             if (!directory.children().isEmpty())
@@ -278,16 +291,32 @@ final class FolderTransfer implements AutoCloseable {
 
     private File partial(int index) { return new File(staging, index + ".part"); }
 
-    private static void removeStaging(File staging) {
+    private static void removeStaging(File staging) throws IOException {
         if (staging == null) return;
-        File[] files = staging.listFiles();
-        if (files != null) for (File file : files) file.delete();
-        staging.delete();
+        var directory = staging.toPath();
+        try (var files = Files.newDirectoryStream(directory)) {
+            for (var file : files) {
+                try { Files.deleteIfExists(file); }
+                catch (IOException | SecurityException cleanup) {
+                    android.util.Log.w("FW3File", "Could not remove a folder staging file", cleanup);
+                }
+            }
+        } catch (NoSuchFileException missing) {
+            return;
+        } catch (DirectoryIteratorException cleanup) {
+            throw cleanup.getCause();
+        }
+        Files.deleteIfExists(directory);
     }
 
     @Override public void close() {
         try { closeFile(); }
         catch (IOException ignored) {}
-        if (!incoming || published) removeStaging(staging);
+        if (!incoming || published) {
+            try { removeStaging(staging); }
+            catch (IOException | SecurityException cleanup) {
+                android.util.Log.w("FW3File", "Could not clean folder staging", cleanup);
+            }
+        }
     }
 }

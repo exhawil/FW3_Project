@@ -201,6 +201,8 @@ fw3lan remote-probe <IPv4> <host-key> [--4k] [--h264] [--extend] [--mbps <rate>]
 
 `decode_fps_at_p95_gap`과 `present_fps_at_p95_gap`은 각각 연속 디코딩 완료와 표시 API 성공 사이의 95백분위 간격을 초당 프레임으로 환산한 값입니다. 59fps의 간격 기준은 약 16.95ms입니다. 각 단계의 `_gap_max_us`는 중간에 발생한 가장 긴 공백, `_tail_us`는 마지막 프레임부터 측정 종료까지의 공백입니다. 표시 지표는 `--show`에서 출력합니다.
 
+`--show --details`는 디코딩 시작 전에 표시 기한이 지나 참조용으로만 처리한 프레임 수(`present_expired_before_decode`), 기한이 남아 있는데도 DXGI 슬롯 대기나 표시 호출에서 건너뛴 수(`present_swap_drops`), 성공한 표시 호출이 예정 시각을 넘긴 시간의 95백분위(`present_after_due_p95_us`)를 추가로 표시합니다.
+
 프로브는 Windows 뷰어와 동일한 수신 큐와 기본 표시 지연을 사용합니다. `present_late_drops`는 표시 시한을 넘긴 프레임 수입니다. 디코딩 시간 비교를 위해 프로브는 늦은 프레임도 표시용 텍스처까지 준비합니다.
 
 Windows 뷰어는 NVIDIA 드라이버가 지원할 때 3840×2160 H.264·HEVC를 등록된 CUDA 배열로 디코딩합니다. `--details`의 `decode_output`은 등록된 배열을 사용하면 `opaque`, 일반 디코딩 표면을 사용하면 `linear`로 표시합니다.

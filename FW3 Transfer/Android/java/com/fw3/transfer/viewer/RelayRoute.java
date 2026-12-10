@@ -50,6 +50,9 @@ final class RelayRoute {
     int port() { return port; }
     byte[] keyBytes() { return secret.getEncoded(); }
     boolean sameKey(RelayRoute other) { return secret.equals(other.secret); }
+    boolean sameRoute(RelayRoute other) {
+        return other != null && port == other.port && host.equalsIgnoreCase(other.host) && sameKey(other);
+    }
 
     static RelayRoute parse(String host, int port, String encodedKey) {
         if (encodedKey == null || !encodedKey.matches("[a-fA-F0-9]{64}"))

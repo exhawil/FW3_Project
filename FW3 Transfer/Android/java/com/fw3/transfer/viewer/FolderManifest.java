@@ -6,11 +6,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.TreeMap;
 
 final class FolderManifest {
     static final int MAX_BYTES = 64 * 1024 * 1024, MAX_ITEMS = 250_000;
@@ -88,7 +88,7 @@ final class FolderManifest {
         return ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
     }
 
-    static byte[] encode(byte[] rootIdentity, List<EncodedEntry> entries) throws IOException {
+    static ByteBuffer encode(byte[] rootIdentity, List<EncodedEntry> entries) throws IOException {
         if (rootIdentity.length != DIGEST_BYTES || entries.size() > MAX_ITEMS) throw invalid();
         int length = rootIdentity.length;
         for (var item : entries) {
@@ -96,24 +96,25 @@ final class FolderManifest {
             if (size > MAX_BYTES - length) throw invalid();
             length += size;
         }
-        var output = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
+        var output = ByteBuffer.allocateDirect(length).order(ByteOrder.LITTLE_ENDIAN);
         output.put(rootIdentity);
         for (var item : entries) {
             boolean directory = item.directory();
             output.put((byte)(directory ? 'D' : 'F')).putLong(item.path().length).put(item.path());
             if (!directory) output.putLong(item.size()).put(item.identity());
         }
-        return output.array();
+        return output.flip().asReadOnlyBuffer();
     }
 
-    static Listing decode(byte[] manifest, long expected) throws IOException {
-        if (manifest.length < DIGEST_BYTES || manifest.length > MAX_BYTES || expected < 0) throw invalid();
-        var input = ByteBuffer.wrap(manifest).order(ByteOrder.LITTLE_ENDIAN);
+    static Listing decode(ByteBuffer manifest, long expected) throws IOException {
+        if (manifest.remaining() < DIGEST_BYTES || manifest.remaining() > MAX_BYTES || expected < 0) throw invalid();
+        var input = manifest.asReadOnlyBuffer().slice().order(ByteOrder.LITTLE_ENDIAN);
         input.position(DIGEST_BYTES);
         var decoder = StandardCharsets.UTF_8.newDecoder();
         var decoded = CharBuffer.allocate(256);
-        var paths = new TreeMap<String, Entry>(FolderManifest::comparePaths);
+        var directories = new HashSet<String>();
         var entries = new ArrayList<Entry>();
+        boolean ordered = true;
         long total = 0;
         while (input.hasRemaining()) {
             if (entries.size() >= MAX_ITEMS || input.remaining() < 1 + Long.BYTES) throw invalid();
@@ -141,26 +142,32 @@ final class FolderManifest {
                 input.position(input.position() + FILE_ID_BYTES);
             }
             int separator = path.lastIndexOf('\\');
-            if (separator >= 0) {
-                String name = path.substring(0, separator);
-                Entry parent = paths.get(name);
-                if (parent == null || !parent.directory() || !parent.path().equals(name)) throw invalid();
-            }
+            if (separator >= 0 && !directories.contains(path.substring(0, separator))) throw invalid();
             // The exact parent was already validated when its directory entry was read.
             checkedName(path.substring(separator + 1));
-            var item = new Entry(path, size, kind == 'D');
-            if (paths.putIfAbsent(path, item) != null) throw invalid();
-            entries.add(item);
+            if (ordered && !entries.isEmpty()) {
+                int order = comparePaths(entries.get(entries.size() - 1).path(), path);
+                if (order == 0) throw invalid();
+                ordered = order < 0;
+            }
+            boolean directory = kind == 'D';
+            if (directory) directories.add(path);
+            entries.add(new Entry(path, size, directory));
         }
         if (total != expected) throw invalid();
+        if (!ordered) {
+            // Validate uniqueness without changing the order used for the file payloads.
+            var sorted = entries.toArray(Entry[]::new);
+            Arrays.sort(sorted, (left, right) -> comparePaths(left.path(), right.path()));
+            for (int index = 1; index < sorted.length; ++index)
+                if (comparePaths(sorted[index - 1].path(), sorted[index].path()) == 0) throw invalid();
+        }
         return new Listing(entries, total);
     }
 
-    static byte[] digest(byte[] name, byte[] manifest) throws Exception {
-        var hash = MessageDigest.getInstance("SHA-256");
-        hash.update(number(name.length));
-        hash.update(name);
-        return hash.digest(manifest);
+    static byte[] digest(byte[] name, ByteBuffer manifest) throws Exception {
+        return Transport.hash(new ByteBuffer[]{ByteBuffer.wrap(number(name.length)), ByteBuffer.wrap(name),
+            manifest.asReadOnlyBuffer()});
     }
 
     private static IOException invalid() { return new IOException("폴더 이름이나 전송 목록이 올바르지 않습니다."); }

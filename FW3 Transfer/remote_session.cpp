@@ -12,6 +12,7 @@
 #include "remote_presenter.hpp"
 #include "remote_secure_desktop.hpp"
 #include "transfer.hpp"
+#include "wait_stop.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -41,7 +42,7 @@ void send_status(Channel& channel, std::string_view status) noexcept {
 
 class DesktopOutput {
 public:
-    DesktopOutput(Channel& channel, AudioBuffer& audio, const std::atomic<bool>& audioEnabled,
+    DesktopOutput(Channel& channel, AudioBuffer& audio, const AudioRequest& audioEnabled,
                   std::atomic<bool>& closed)
         : channel_(channel), audio_(audio), audioEnabled_(audioEnabled), closed_(closed) {}
 
@@ -51,10 +52,10 @@ public:
         return !videoQueued_ && !closed_.load();
     }
 
-    void video(std::vector<std::byte>& encoded, const FrameMeasurements& measurements = {},
-               Clock::time_point encodedAt = {}) {
+    void video(std::vector<std::byte>& encoded, const FrameMeasurements& measurements,
+               Clock::time_point encodedAt) {
         std::lock_guard hold(mutex_);
-        queue({Message::frame, {}, measurements, encodedAt});
+        queue({Message::timedFrame, {}, measurements, encodedAt});
         video_.swap(encoded);
         videoQueued_ = true;
     }
@@ -130,7 +131,7 @@ private:
                 std::unique_lock hold(mutex_);
                 changed_.wait_until(hold, stop, keepAlive, [&] {
                     return failure_ || !pending_.empty() || (clipboard_ && clipboard_->ready()) ||
-                           (audioReady && audioEnabled_.load() && audioPending_);
+                           (audioReady && audioEnabled_.enabled() && audioPending_);
                 });
                 if (stop.stop_requested()) return;
                 if (failure_) {
@@ -142,41 +143,46 @@ private:
                 if (!pending_.empty()) {
                     item = pending_.front();
                     pending_.pop_front();
-                    if (item->type == Message::frame) {
+                    if (item->type == Message::timedFrame) {
                         frame.swap(video_);
                         videoQueued_ = false;
                     }
                 }
-                if ((!item || item->type == Message::frame) && audioReady && audioEnabled_.load())
+                if ((!item || item->type == Message::timedFrame) && audioReady && audioEnabled_.enabled())
                     audioPending_ = false;
             }
 
-            if (item && item->type != Message::frame) {
+            if (item && item->type != Message::timedFrame) {
                 channel_.send(item->type, {&item->value, 1});
                 if (item->type == Message::audioStatus)
                     audioReady = item->value == static_cast<char>(AudioState::ready);
                 keepAlive = Clock::now() + 2s;
                 continue;
             }
-            if (audioReady && audioEnabled_.load()) {
+            if (item) {
+                const std::span data{reinterpret_cast<const char*>(frame.data()), frame.size()};
+                const auto started = Clock::now();
+                item->measurements[queueUs] = microseconds_since(item->encodedAt);
+                item->measurements[previousSendUs] = previousSend;
+                channel_.send_timed_frame(data, item->measurements, started);
+                previousSend = microseconds_since(started);
+                keepAlive = Clock::now() + 2s;
+            }
+            if (audioReady) {
                 for (int packetCount = 0; packetCount < AudioBuffer::packetCapacity; ++packetCount) {
+                    if (stop.stop_requested() || !audioEnabled_.enabled()) break;
                     const auto length = audio_.read(samples);
                     if (!length) break;
                     channel_.send(Message::audioSamples, std::span(samples).first(length));
                     keepAlive = Clock::now() + 2s;
+                    std::lock_guard hold(mutex_);
+                    if (!pending_.empty()) {
+                        audioPending_ = true;
+                        break;
+                    }
                 }
             }
-            if (item) {
-                const std::span data{reinterpret_cast<const char*>(frame.data()), frame.size()};
-                if (item->encodedAt != Clock::time_point{}) {
-                    const auto started = Clock::now();
-                    item->measurements[queueUs] = microseconds_since(item->encodedAt);
-                    item->measurements[previousSendUs] = previousSend;
-                    channel_.send_measured_frame(data, item->measurements, started);
-                    previousSend = microseconds_since(started);
-                } else channel_.send(Message::frame, data);
-                keepAlive = Clock::now() + 2s;
-            } else if (Clock::now() >= keepAlive) {
+            if (!item && Clock::now() >= keepAlive) {
                 channel_.send(Message::keepAlive);
                 keepAlive = Clock::now() + 2s;
             }
@@ -190,7 +196,7 @@ private:
     Clipboard* clipboard_{};
     Channel& channel_;
     AudioBuffer& audio_;
-    const std::atomic<bool>& audioEnabled_;
+    const AudioRequest& audioEnabled_;
     std::atomic<bool>& closed_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
@@ -226,10 +232,20 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                     GamepadBroker* gamepad = nullptr, PrivateGameInput* privateInput = nullptr,
                     const RECT* gameDisplay = nullptr) {
     constexpr unsigned fps = 60;
+    std::stop_source captureStop;
+    const auto cancelled = captureStop.get_token();
+    const StopEvent captureWake(cancelled);
+    const std::stop_callback stopCapture(channel.stop_token(), [&] { captureStop.request_stop(); });
+    const auto pauseCapture = [&](std::chrono::milliseconds delay) {
+        if (captureWake) WaitForSingleObject(captureWake.get(), static_cast<DWORD>(delay.count()));
+        else if (!cancelled.stop_requested()) std::this_thread::sleep_for(delay);
+    };
+    if (cancelled.stop_requested()) return;
     const DisplaySize requested{mode.width, mode.height};
     std::unique_ptr<VirtualDisplayMode> display;
-    if (mode.view == View::extended)
-        display = std::make_unique<VirtualDisplayMode>(requested, data_folder(), mode.displayScale, mode.singleDisplay);
+    if (uses_virtual_display(mode.view))
+        display = std::make_unique<VirtualDisplayMode>(requested, data_folder(), mode.displayScale,
+                                                      mode.singleDisplay || mode.view == View::guestDisplay);
     const auto active = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
     HMONITOR monitor{};
     std::unique_ptr<DesktopCapture> capture;
@@ -242,7 +258,8 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
             const auto code = error.code().value();
             if (attempt == 5 || (code != E_INVALIDARG && code != E_HANDLE && code != DXGI_ERROR_ACCESS_LOST)) throw;
             // Display topology applies before the capture service sees the new monitor.
-            std::this_thread::sleep_for(60ms);
+            pauseCapture(60ms);
+            if (cancelled.stop_requested()) return;
         }
     }
     const auto actual = capture->size();
@@ -250,46 +267,32 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     if (display && resized)
         throw std::runtime_error("The virtual display did not enter the requested resolution");
     const auto bounds = fit_picture(actual, requested);
-    const auto nativeVideo = channel.can_receive_native_video();
     const bool fitsAtNativeSize = actual.width >= 320 && actual.height >= 200 && !(actual.width % 2) &&
         !(actual.height % 2) && actual.width <= requested.width && actual.height <= requested.height;
-    const auto encoded = !gameWindow && nativeVideo && fitsAtNativeSize ? actual : requested;
+    const auto encoded = !gameWindow && fitsAtNativeSize ? actual : requested;
     auto captureSize = actual;
     std::unique_ptr<FrameScaler> scaler;
     if (encoded.width != actual.width || encoded.height != actual.height)
         scaler = std::make_unique<FrameScaler>(capture->device(), actual, encoded, bounds);
-    const auto sendReady = [&] {
-        if (mode.displayScale) {
-            const auto scale = display->scale();
-            const std::array dimensions{static_cast<char>(encoded.width & 0xff), static_cast<char>(encoded.width >> 8),
-                static_cast<char>(encoded.height & 0xff), static_cast<char>(encoded.height >> 8),
-                static_cast<char>(scale & 0xff), static_cast<char>(scale >> 8)};
-            channel.send(Message::ready, dimensions);
-        } else if (nativeVideo) {
-            const std::array dimensions{static_cast<char>(encoded.width & 0xff), static_cast<char>(encoded.width >> 8),
-                                   static_cast<char>(encoded.height & 0xff), static_cast<char>(encoded.height >> 8)};
-            channel.send(Message::ready, dimensions);
-        } else channel.send(Message::ready);
-    };
+    const auto scale = mode.displayScale ? display->scale() : 0;
+    const std::array dimensions{static_cast<char>(encoded.width & 0xff), static_cast<char>(encoded.width >> 8),
+        static_cast<char>(encoded.height & 0xff), static_cast<char>(encoded.height >> 8),
+        static_cast<char>(scale & 0xff), static_cast<char>(scale >> 8)};
+    channel.send(Message::ready, std::span(dimensions).first(mode.displayScale ? 6 : 4));
     // Maintain roughly the same per-pixel budget from FHD to 4K.
-    auto videoRate = defaultVideoRate;
-    const bool adjustableRate = channel.can_change_video_rate();
-    const bool lowerRates = channel.supports_4k_low_rates(encoded.width, encoded.height);
-    const bool highGameRate = channel.supports_game_display_options();
+    const bool lowerRates = supports_4k_low_rates(encoded.width, encoded.height);
+    const bool highGameRate = mode.view == View::game;
     const auto validRate = [&](unsigned rate) {
         return valid_video_rate(rate, lowerRates) || (highGameRate && rate == highGameVideoRate);
     };
     const auto bitsPerSecond = [&](unsigned rate) {
         return highGameRate ? video_bitrate(rate, 1920, 1080) : video_bitrate(rate, encoded.width, encoded.height);
     };
-    if (adjustableRate) {
-        sendReady();
-        std::vector<char> rate;
-        if (channel.receive(rate) != Message::videoRate || rate.size() != 1 ||
-            !validRate(static_cast<unsigned char>(rate[0])))
-            throw Error{L"뷰어가 올바르지 않은 초기 영상 비트레이트를 보냈습니다."};
-        videoRate = static_cast<unsigned char>(rate[0]);
-    }
+    std::vector<char> initialRate;
+    if (channel.receive(initialRate) != Message::videoRate || initialRate.size() != 1 ||
+        !validRate(static_cast<unsigned char>(initialRate[0])))
+        throw Error{L"뷰어가 올바르지 않은 초기 영상 비트레이트를 보냈습니다."};
+    auto videoRate = static_cast<unsigned>(static_cast<unsigned char>(initialRate[0]));
     const auto makeEncoder = [&](Codec codec) {
         return std::make_unique<VideoEncoder>(capture->device(), encoded.width, encoded.height, fps,
                                               bitsPerSecond(videoRate), codec,
@@ -300,14 +303,11 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     if (!gameWindow) input = std::make_unique<InputTarget>(monitor, mode, bounds);
     std::unique_ptr<SecureDesktop> secure;
     if (!managedEvent.empty())
-        secure = std::make_unique<SecureDesktop>(managedEvent, requested, encoded, capture->device());
-    if (adjustableRate) {
-        const char rate = static_cast<char>(videoRate);
-        channel.send(Message::videoRate, {&rate, 1});
-    } else sendReady();
+        secure = std::make_unique<SecureDesktop>(managedEvent, requested, encoded, capture->device(), captureWake);
+    channel.send(Message::videoRate, initialRate);
 
     std::atomic<bool> viewerClosed{};
-    std::atomic<bool> sendAudio{};
+    AudioRequest sendAudio;
     std::atomic<AudioState> audioState{AudioState::starting};
     AudioBuffer audio;
     DesktopOutput output(channel, audio, sendAudio, viewerClosed);
@@ -348,28 +348,34 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         try {
             std::vector<char> payload;
             InputStatus reportedInput = InputStatus::available;
+            const auto reportInput = [&](InputStatus status) {
+                if (channel.reports_input_status() && status != reportedInput) {
+                    reportedInput = status;
+                    output.control(Message::inputStatus, static_cast<char>(status));
+                }
+            };
             while (!viewerClosed.load()) {
                 const auto type = channel.receive(payload);
                 try {
                     if (type == Message::switchCodec && channel.can_switch_codec() && payload.size() == 1 &&
                         (payload[0] == static_cast<char>(Codec::hevc) || payload[0] == static_cast<char>(Codec::h264)))
                         requestedCodec.store(payload[0]);
-                    else if (type == Message::videoRate && channel.can_change_video_rate() &&
+                    else if (type == Message::videoRate &&
                              payload.size() == 1 && validRate(static_cast<unsigned char>(payload[0])))
                         requestedRate.store(static_cast<unsigned char>(payload[0]));
                     else if (type == Message::audioControl && channel.can_stream_audio() &&
                              payload.size() == 1 && (payload[0] == 0 || payload[0] == 1)) {
-                        sendAudio.store(payload[0] != 0);
+                        sendAudio.set(payload[0] != 0);
                         if (!payload[0]) audio.clear();
                         output.wake_audio();
                     } else if (type == Message::clipboard && clipboard) clipboard->accept(payload);
-                    else if (secure && secure->forward(type, payload)) {
-                        input->release();
-                    } else if (input) {
-                        input->apply(type, payload);
-                        if (channel.reports_input_status() && input->status() != reportedInput) {
-                            reportedInput = input->status();
-                            output.control(Message::inputStatus, static_cast<char>(reportedInput));
+                    else if (input) {
+                        if (const auto status = secure ? secure->forward(type, payload) : std::nullopt) {
+                            input->release();
+                            reportInput(*status);
+                        } else {
+                            input->apply(type, payload);
+                            reportInput(input->status());
                         }
                     } else if (type == Message::gamepad && hasGamepad && valid_gamepad_report(payload)) {
                         GamepadReport state{};
@@ -387,6 +393,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         }
         if (input) input->release();
         viewerClosed.store(true);
+        captureStop.request_stop();
     });
     struct StopReader {
         Channel& channel;
@@ -396,40 +403,47 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
 
     std::vector<std::byte> packet;
     bool firstFrame = true;
-    const auto measured = channel.measures_frames();
-    const auto measurementStart = measured ? Clock::now() : Clock::time_point{};
+    const auto measurementStart = Clock::now();
     FrameMeasurements measurements{};
     std::optional<CursorShape> sentCursor;
     auto reportedAudio = AudioState::starting;
     bool showingSecure{};
+    auto desktopRecoveryDeadline = Clock::time_point::min();
+    const auto capture_access_interrupted = [](const std::runtime_error& error) {
+        const auto* failure = dynamic_cast<const std::system_error*>(&error);
+        if (!failure) return false;
+        const auto code = failure->code().value();
+        return code == E_ACCESSDENIED || code == DXGI_ERROR_ACCESS_LOST;
+    };
     bool lastFrameSecure{};
     bool captureSourceChanged{};
     auto nextGameKeyFrame = Clock::now();
     const auto sendFrame = [&](ID3D11Texture2D& frame, bool secureFrame, Clock::time_point captured) {
-        if (measured) ++measurements[capturedCount];
+        if (cancelled.stop_requested()) return false;
+        ++measurements[capturedCount];
         if (!output.accepts_video()) {
-            if (measured) ++measurements[skippedCount];
+            ++measurements[skippedCount];
             return false;
         }
-        const auto encoding = measured ? Clock::now() : Clock::time_point{};
+        const auto encoding = Clock::now();
         const bool refresh = game && Clock::now() >= nextGameKeyFrame;
         if (captureSourceChanged || secureFrame != lastFrameSecure) {
             encoder->clear_input_surfaces();
             captureSourceChanged = false;
         }
-        encoder->encode(!secureFrame && scaler ? scaler->draw(frame) : frame, packet,
-                        firstFrame || refresh || secureFrame != lastFrameSecure);
+        const bool scaled = !secureFrame && scaler;
+        const auto surface = secureFrame || scaled ? VideoEncoder::Surface::owned : VideoEncoder::Surface::capture;
+        encoder->encode(scaled ? scaler->draw(frame) : frame, packet,
+                        firstFrame || refresh || secureFrame != lastFrameSecure, surface);
         if (game && (firstFrame || refresh)) nextGameKeyFrame = Clock::now() + 2s;
         firstFrame = false;
         lastFrameSecure = secureFrame;
-        if (measured) {
-            const auto encodedAt = Clock::now();
-            measurements[captureElapsedUs] = static_cast<std::uint32_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(std::max(captured, measurementStart) - measurementStart).count());
-            measurements[encodeUs] = static_cast<std::uint32_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(encodedAt - encoding).count());
-            output.video(packet, measurements, encodedAt);
-        } else output.video(packet);
+        const auto encodedAt = Clock::now();
+        measurements[captureElapsedUs] = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::max(captured, measurementStart) - measurementStart).count());
+        measurements[encodeUs] = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(encodedAt - encoding).count());
+        output.video(packet, measurements, encodedAt);
         return true;
     };
     try {
@@ -445,7 +459,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
             firstFrame = true;
             if (channel.can_stream_audio()) startAudio(window);
         };
-        while (!viewerClosed.load()) {
+        while (!viewerClosed.load() && !cancelled.stop_requested()) {
             if (gameSession && Clock::now() >= nextSessionCheck) {
                 if (!gameSession->active()) throw std::runtime_error("The separate game session is no longer active");
                 if (const HWND visible = game->capture_window(gameWindow)) {
@@ -510,20 +524,31 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 const char rateAck = static_cast<char>(videoRate);
                 output.control(Message::videoRate, rateAck);
             }
-            if (secure && secure->read([&](ID3D11Texture2D& frame) {
+            const auto sendSecureFrame = [&](ID3D11Texture2D& frame) {
                 return sendFrame(frame, true, Clock::now());
-            })) {
+            };
+            if (secure && secure->read(sendSecureFrame)) {
                 showingSecure = true;
-                std::this_thread::sleep_for(16ms);
+                desktopRecoveryDeadline = Clock::time_point::min();
+                pauseCapture(16ms);
                 continue;
             }
             if (showingSecure) {
-                capture = std::make_unique<DesktopCapture>(monitor, fps, &capture->device());
+                if (desktopRecoveryDeadline == Clock::time_point::min())
+                    desktopRecoveryDeadline = Clock::now() + 2s;
+                try {
+                    capture = std::make_unique<DesktopCapture>(monitor, fps, &capture->device());
+                } catch (const std::runtime_error& error) {
+                    if (!capture_access_interrupted(error) || Clock::now() >= desktopRecoveryDeadline) throw;
+                    pauseCapture(30ms);
+                    continue;
+                }
+                captureSourceChanged = true;
                 firstFrame = true;
                 showingSecure = false;
             }
             if (game && (capture->closed() || !gameWindowVisible)) {
-                std::this_thread::sleep_for(16ms);
+                pauseCapture(16ms);
                 continue;
             }
             const auto consume = [&](ID3D11Texture2D& frame, Clock::time_point captured) {
@@ -542,8 +567,25 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 }
                 sendFrame(frame, false, captured);
             };
-            try { capture->read_frame(16, consume); }
-            catch (const std::runtime_error&) { if (!game || !capture->closed()) throw; }
+            try {
+                if (capture->read_frame(16, consume, captureWake)) desktopRecoveryDeadline = Clock::time_point::min();
+            }
+            catch (const std::runtime_error& error) {
+                if (cancelled.stop_requested()) break;
+                if (game && capture->closed()) continue;
+                const bool interrupted = capture_access_interrupted(error);
+                if (!secure || (!capture->closed() && !interrupted)) throw;
+                if (secure->read(sendSecureFrame, true)) {
+                    desktopRecoveryDeadline = Clock::time_point::min();
+                } else {
+                    if (!interrupted) throw;
+                    const auto now = Clock::now();
+                    if (desktopRecoveryDeadline == Clock::time_point::min()) desktopRecoveryDeadline = now + 2s;
+                    if (now >= desktopRecoveryDeadline) throw;
+                    pauseCapture(30ms);
+                }
+                showingSecure = true;
+            }
         }
     } catch (const std::exception& error) {
         output.finish_with_error(error.what());
@@ -583,7 +625,7 @@ void host_session(Channel& channel, Mode mode, std::wstring_view managedEvent) {
     try { stream_desktop(channel, mode, managedEvent); }
     catch (const Error& error) { send_status(channel, utf8(error.message)); }
     catch (const std::exception& error) { send_status(channel, error.what()); }
-    if (mode.view == View::extended) {
+    if (uses_virtual_display(mode.view)) {
         try { restore_remote_display(data_folder()); } catch (...) {}
     }
 }
@@ -613,8 +655,7 @@ void host_game_session(Channel& channel, Mode mode, const GameSession& session, 
         const auto game = std::ranges::find(entries, id, &GameEntry::id);
         if (game == entries.end()) throw Error{L"선택한 게임은 이 계정에 등록되어 있지 않습니다."};
         if (session.local()) {
-            const auto size = channel.supports_game_display_options() ? DisplaySize{mode.width, mode.height} :
-                DisplaySize{1920, 1080};
+            const DisplaySize size{mode.width, mode.height};
             VirtualDisplayMode display(size, data_folder(), 0, false, false);
             const auto monitor = display.monitor();
             MONITORINFO bounds{sizeof(bounds)};
@@ -626,7 +667,7 @@ void host_game_session(Channel& channel, Mode mode, const GameSession& session, 
             stream_desktop(channel, mode, {}, &session, &process, window, nullptr, &input, &bounds.rcMonitor);
             return;
         }
-        if (channel.supports_game_display_options() && (mode.width != 1920 || mode.height != 1080))
+        if (mode.width != 1920 || mode.height != 1080)
             throw Error{L"폰 해상도에 맞추려면 PC에서 로컬 게임 호스트를 실행하세요."};
         if (gamepad) gamepad->begin();
         struct FinishController {

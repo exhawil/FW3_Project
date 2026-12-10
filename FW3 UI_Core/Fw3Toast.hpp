@@ -18,9 +18,14 @@ struct CompletionNotice {
             std::wstring suffix;
             std::wstring (*format)(std::uint64_t){};
         };
+        struct Rate {
+            double amount{}, seconds{};
+            std::wstring (*format)(double amount, double seconds){};
+        };
         std::wstring label;
         std::wstring value;
         std::optional<Count> count;
+        std::optional<Rate> rate;
     };
     std::wstring title;
     std::wstring detail;

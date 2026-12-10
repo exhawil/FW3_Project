@@ -19,6 +19,8 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace fw3::transfer::remote {
 namespace {
@@ -60,6 +62,12 @@ struct FileCache {
         for (auto it = created.rbegin(); it != created.rend(); ++it) fs::remove(*it, ignored);
         if (!folder.empty()) fs::remove(folder, ignored);
     }
+};
+struct CreatedPath {
+    std::vector<fs::path>& paths;
+    bool created{};
+    CreatedPath(std::vector<fs::path>& owned, const fs::path& path) : paths(owned) { paths.push_back(path); }
+    ~CreatedPath() { if (!created) paths.pop_back(); }
 };
 struct Entry {
     char type{};
@@ -203,9 +211,10 @@ void spool_content(IDataObject& data, LONG index, const fs::path& path, std::sto
     Medium medium;
     if (FAILED(data.GetData(&query, &medium.value)))
         throw std::runtime_error("Clipboard attachment cannot be read");
+    CreatedPath staged(cache.created, path);
     WriteFileScope file{CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
     if (file.handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Unable to stage clipboard attachment");
-    cache.created.push_back(path);
+    staged.created = true;
     if (medium.value.tymed == TYMED_ISTREAM && medium.value.pstm) {
         std::array<char, 64 * 1024> block;
         while (!stop.stop_requested()) {
@@ -259,7 +268,8 @@ Entries spool_group(IDataObject& data, HGLOBAL handle, const fs::path& staging, 
     const auto root = unique_folder(staging);
     cache->folder = local_path(root);
     const auto directory = [&](const fs::path& path) {
-        if (CreateDirectoryW(path.c_str(), nullptr)) cache->created.push_back(path);
+        CreatedPath staged(cache->created, path);
+        if (CreateDirectoryW(path.c_str(), nullptr)) staged.created = true;
         else if (GetLastError() != ERROR_ALREADY_EXISTS ||
                  (GetFileAttributesW(path.c_str()) & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
                       FILE_ATTRIBUTE_DIRECTORY) bad_packet();
@@ -412,6 +422,7 @@ fs::path unique_folder(const fs::path& parent) {
 
 struct Outbound {
     Entries entries;
+    std::vector<char> buffer;
     size_t index{};
     std::uint64_t offset{};
     bool header{}, started{};
@@ -424,17 +435,17 @@ struct Outbound {
     }
     ~Outbound() { close(); }
 
-    std::vector<char> packet() {
-        if (!started) { started = true; return {'b'}; }
-        if (index == entries.size()) return {'e'};
+    Bytes packet() {
+        if (!started) { started = true; return {"b", 1}; }
+        if (index == entries.size()) return {"e", 1};
         const auto& entry = entries[index];
         if (!header) {
-            std::vector<char> result{entry.type};
-            integer(result, entry.format, 4);
-            integer(result, entry.size, 8);
+            buffer.assign(1, entry.type);
+            integer(buffer, entry.format, 4);
+            integer(buffer, entry.size, 8);
             const auto name = utf8(entry.name);
-            if (name.size() > clipboardPacket - result.size()) throw std::runtime_error("Clipboard name too long");
-            result.insert(result.end(), name.begin(), name.end());
+            if (name.size() > clipboardPacket - buffer.size()) throw std::runtime_error("Clipboard name too long");
+            buffer.insert(buffer.end(), name.begin(), name.end());
             if (entry.type == 'f') {
                 file = CreateFileW(entry.source.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                     FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -447,21 +458,21 @@ struct Outbound {
             }
             header = true;
             if (entry.size == 0) advance();
-            return result;
+            return buffer;
         }
         const auto count = static_cast<DWORD>(std::min<std::uint64_t>(clipboardPacket - 1, entry.size - offset));
-        std::vector<char> result(static_cast<size_t>(count) + 1);
-        result.front() = '+';
+        buffer.resize(static_cast<size_t>(count) + 1);
+        buffer.front() = '+';
         if (entry.type == 'f') {
             DWORD got{};
-            if (!ReadFile(file, result.data() + 1, count, &got, nullptr) || count != got)
+            if (!ReadFile(file, buffer.data() + 1, count, &got, nullptr) || count != got)
                 throw std::runtime_error("Unable to read clipboard file");
         } else {
-            std::memcpy(result.data() + 1, entry.bytes.data() + static_cast<size_t>(offset), count);
+            std::memcpy(buffer.data() + 1, entry.bytes.data() + static_cast<size_t>(offset), count);
         }
         offset += count;
         if (offset == entry.size) advance();
-        return result;
+        return buffer;
     }
     void advance() {
         close();
@@ -520,6 +531,7 @@ struct Inbound {
                     (attr & FILE_ATTRIBUTE_REPARSE_POINT)) bad_packet();
             }
             const auto path = local_path(folder / relative);
+            CreatedPath staged(created, path);
             if (type == 'd') {
                 if (!CreateDirectoryW(path.c_str(), nullptr)) throw std::runtime_error("Unable to store clipboard directory");
             } else {
@@ -527,7 +539,7 @@ struct Inbound {
                                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
                 if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Unable to store clipboard file");
             }
-            created.push_back(path);
+            staged.created = true;
             if (!relative.has_parent_path()) roots.push_back(relative);
         }
         remaining = size;
@@ -633,27 +645,46 @@ struct Clipboard::State {
         if (state && (message == preparePaste || message == WM_CLIPBOARDUPDATE ||
                       (message == WM_TIMER && w == retryTimer))) {
             KillTimer(hwnd, retryTimer);
-            try { state->changed(hwnd, message == preparePaste); } catch (...) {}
+            try {
+                const bool prepared = state->changed(hwnd, message == preparePaste);
+                return message == preparePaste && prepared;
+            } catch (...) {}
             return 0;
         }
         return DefWindowProcW(hwnd, message, w, l);
     }
-    void changed(HWND hwnd, bool paste) {
+    bool changed(HWND hwnd, bool paste) {
         auto current = GetClipboardSequenceNumber();
-        if ((current == sequence && (!paste || exported)) || stop.stop_requested()) return;
+        if (stop.stop_requested()) return false;
+        if (current == sequence && (!paste || exported)) return true;
         bool opened{};
         auto entries = snapshot(hwnd, format, stop, opened, current, folder);
         if (!opened) {
             if (++attempts < 12) SetTimer(hwnd, retryTimer, 25, nullptr);
-            else { sequence = current; attempts = 0; }
-            return;
+            else {
+                if (sequence != current) replace({});
+                sequence = current;
+                exported = false;
+                attempts = 0;
+            }
+            return false;
         }
         attempts = 0;
+        const bool changedSequence = sequence != current;
         sequence = current;
-        if (entries.empty() || stop.stop_requested() || current != GetClipboardSequenceNumber()) return;
-        exported = true;
+        exported = false;
+        if (stop.stop_requested() || current != GetClipboardSequenceNumber()) return false;
+        exported = !entries.empty();
+        if (exported || changedSequence) replace(std::move(entries));
+        return true;
+    }
+
+    void replace(Entries entries) {
+        std::optional<Entries> replaced;
         {
             std::lock_guard lock(mutex);
+            if (entries.empty() && !waiting.load()) return;
+            replaced.swap(newest);
             newest = std::move(entries);
             waiting.store(true);
         }
@@ -680,25 +711,29 @@ Clipboard::Clipboard(fs::path directory, std::function<void()> wake)
     : state_(std::make_unique<State>(std::move(directory), std::move(wake))) {}
 Clipboard::~Clipboard() = default;
 bool Clipboard::ready() const noexcept { return state_->waiting.load(); }
-void Clipboard::prepare_paste() {
-    if (!state_->window) return;
-    DWORD_PTR ignored{};
-    SendMessageTimeoutW(state_->window, preparePaste, 0, 0, SMTO_ABORTIFHUNG, 1500, &ignored);
+bool Clipboard::prepare_paste() {
+    if (!state_->window) return true;
+    DWORD_PTR prepared{};
+    return SendMessageTimeoutW(state_->window, preparePaste, 0, 0, SMTO_ABORTIFHUNG, 1500, &prepared) && prepared;
 }
 
-std::vector<char> Clipboard::next() {
-    {
+Bytes Clipboard::next(bool allowReplacement) {
+    std::optional<Entries> entries;
+    if (allowReplacement || !state_->sending) {
         std::lock_guard lock(state_->mutex);
-        if (state_->newest) {
-            state_->sending = std::make_unique<Outbound>();
-            state_->sending->entries = std::move(*state_->newest);
-            state_->newest.reset();
-        }
+        entries.swap(state_->newest);
     }
-    std::vector<char> packet;
+    // An empty replacement discards pending data. If a transaction was already started,
+    // a fresh empty transaction tells the receiver to discard its partial copy as well.
+    if (entries && (!entries->empty() || state_->sending)) {
+        auto sending = std::make_unique<Outbound>();
+        sending->entries = std::move(*entries);
+        state_->sending = std::move(sending);
+    }
+    Bytes packet;
     try {
         if (state_->sending) packet = state_->sending->packet();
-    } catch (...) { packet = {'x'}; }
+    } catch (...) { packet = {"x", 1}; }
     if (packet.empty() || packet.front() == 'e' || packet.front() == 'x') {
         state_->sending.reset();
         std::lock_guard lock(state_->mutex);

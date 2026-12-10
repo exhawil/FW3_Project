@@ -12,6 +12,8 @@
 struct ID3D11Device;
 struct ID3D11Texture2D;
 
+namespace fw3::transfer { class StopEvent; }
+
 namespace fw3::transfer::remote {
 
 struct DisplaySize {
@@ -49,7 +51,7 @@ public:
     [[nodiscard]] DisplaySize size() const;
     [[nodiscard]] bool closed() const noexcept;
     using FrameConsumer = std::function<void(ID3D11Texture2D&, std::chrono::steady_clock::time_point)>;
-    bool read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume);
+    bool read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume, const StopEvent& cancelled);
 
 private:
     DesktopCapture(HMONITOR monitor, HWND window, unsigned maxFramesPerSecond, ID3D11Device* device);

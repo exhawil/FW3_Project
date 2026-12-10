@@ -4,7 +4,6 @@
 #include <functional>
 #include <memory>
 #include <span>
-#include <vector>
 
 namespace fw3::transfer::remote {
 
@@ -19,8 +18,9 @@ public:
     Clipboard& operator=(const Clipboard&) = delete;
 
     [[nodiscard]] bool ready() const noexcept;
-    void prepare_paste();
-    [[nodiscard]] std::vector<char> next();
+    [[nodiscard]] bool prepare_paste();
+    // The outgoing consumer must send each packet before requesting the next one.
+    [[nodiscard]] std::span<const char> next(bool allowReplacement = true);
     void accept(std::span<const char> packet);
 private:
     struct State;

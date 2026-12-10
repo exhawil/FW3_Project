@@ -6,7 +6,7 @@
 
 namespace fw3::transfer::remote {
 inline constexpr wchar_t serviceName[] = L"FW3TransferService";
-inline constexpr wchar_t servicePipe[] = L"\\\\.\\pipe\\FW3TransferService-v1";
+inline constexpr wchar_t servicePipe[] = L"\\\\.\\pipe\\FW3TransferService-v2";
 inline constexpr wchar_t hostEventPrefix[] = L"Local\\FW3TransferManagedHost-";
 inline constexpr wchar_t hostApprovalKey[] = L"SOFTWARE\\FW3\\Transfer\\RemoteHost\\";
 inline constexpr wchar_t gamepadApprovalKey[] = L"SOFTWARE\\FW3\\Transfer\\RemoteHost\\Gamepad";

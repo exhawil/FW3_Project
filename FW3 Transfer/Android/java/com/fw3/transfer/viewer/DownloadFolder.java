@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.UriPermission;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Environment;
 import android.provider.DocumentsContract;
@@ -41,7 +42,8 @@ final class DownloadFolder {
             new String[]{OpenableColumns.DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID};
         try (var result = resolver.query(children, columns, selection, arguments, null)) {
             if (result != null) while (result.moveToNext()) {
-                if (!result.isNull(0)) index.remember(result.getString(0));
+                var name = displayName(result, null);
+                if (name != null) index.remember(name);
                 if (folder != null && !result.isNull(1)) index.addDocument(result.getString(1));
             }
         } catch (RuntimeException unavailable) {
@@ -52,11 +54,21 @@ final class DownloadFolder {
 
     static String savedName(ContentResolver resolver, Uri item, String requested) {
         try (var result = resolver.query(item, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (result != null && result.moveToFirst() && !result.isNull(0)) return result.getString(0);
+            if (result != null && result.moveToFirst()) return displayName(result, requested);
         } catch (RuntimeException unavailable) {
             android.util.Log.w("FW3File", "Saved item name is unavailable", unavailable);
         }
         return requested;
+    }
+
+    private static String displayName(Cursor result, String requested) {
+        try {
+            var actual = result.isNull(0) ? null : result.getString(0);
+            return actual == null || actual.trim().isEmpty() ? requested : actual;
+        } catch (RuntimeException unavailable) {
+            android.util.Log.w("FW3File", "Saved item name is unavailable", unavailable);
+            return requested;
+        }
     }
 
     static String createdDocumentId(Uri parent, Uri child) throws IOException {
@@ -72,13 +84,14 @@ final class DownloadFolder {
             throw new IOException("저장한 파일의 크기가 전송 목록과 일치하지 않습니다.");
     }
 
-    static String verifySavedDocument(ContentResolver resolver, Uri item, String requested, long expectedSize) throws IOException {
+    record SavedDocument(String name, long size) {}
+
+    static SavedDocument savedDocument(ContentResolver resolver, Uri item, String requested) throws IOException {
         var columns = new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
         try (var result = resolver.query(item, columns, null, null, null)) {
             if (result == null || !result.moveToFirst())
                 throw new IOException("저장된 파일을 확인할 수 없습니다.");
-            if (!result.isNull(1)) verifyFileSize(result.getLong(1), expectedSize);
-            return result.isNull(0) ? requested : result.getString(0);
+            return new SavedDocument(displayName(result, requested), result.isNull(1) ? -1 : result.getLong(1));
         } catch (RuntimeException unavailable) {
             throw new IOException("저장된 파일을 확인할 수 없습니다.", unavailable);
         }
@@ -100,21 +113,31 @@ final class DownloadFolder {
     }
 
     static void configure(Context context, Uri folder, int flags) throws IOException {
-        synchronized (GRANTS) {
-            var preferences = context.getSharedPreferences("fw3-options", Context.MODE_PRIVATE);
-            String previous = preferences.getString(KEY, "");
-            try {
-                if (folder != null) {
-                    if ((flags & (READ | WRITE)) != (READ | WRITE))
-                        throw new IOException("선택한 폴더의 읽기·쓰기 권한이 필요합니다.");
+        boolean retained = false;
+        try {
+            if (folder != null) {
+                if ((flags & (READ | WRITE)) != (READ | WRITE))
+                    throw new IOException("선택한 폴더의 읽기·쓰기 권한이 필요합니다.");
+                synchronized (GRANTS) {
                     context.getContentResolver().takePersistableUriPermission(folder, READ | WRITE);
-                    validate(context, folder);
+                    inUse.merge(folder, 1, Integer::sum);
+                    retained = true;
                 }
+                validate(context, folder);
+            }
+            synchronized (GRANTS) {
+                var preferences = context.getSharedPreferences("fw3-options", Context.MODE_PRIVATE);
+                String previous = preferences.getString(KEY, "");
                 if (!preferences.edit().putString(KEY, folder == null ? "" : folder.toString()).commit()) {
                     preferences.edit().putString(KEY, previous).commit();
                     throw new IOException("다운로드 위치를 저장하지 못했습니다.");
                 }
-            } finally { releaseUnused(context); }
+            }
+        } finally {
+            synchronized (GRANTS) {
+                if (retained) releaseUse(folder);
+                releaseUnused(context);
+            }
         }
     }
 
@@ -146,14 +169,19 @@ final class DownloadFolder {
             synchronized (GRANTS) {
                 if (closed || folder == null) return;
                 closed = true;
-                var count = inUse.get(folder);
-                if (count > 1) inUse.put(folder, count - 1);
-                else {
-                    inUse.remove(folder);
-                    if (!folder.equals(get(context))) releaseUnused(context);
-                }
+                if (releaseUse(folder) && !folder.equals(get(context))) releaseUnused(context);
             }
         }
+    }
+
+    private static boolean releaseUse(Uri folder) {
+        int count = inUse.get(folder);
+        if (count == 1) {
+            inUse.remove(folder);
+            return true;
+        }
+        inUse.put(folder, count - 1);
+        return false;
     }
 
     private static void releaseUnused(Context context) {

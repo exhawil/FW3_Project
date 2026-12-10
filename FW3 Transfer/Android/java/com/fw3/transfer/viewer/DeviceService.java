@@ -28,7 +28,6 @@ import java.util.concurrent.TimeUnit;
 
 public final class DeviceService extends Service {
     static final String UPDATE = "com.fw3.transfer.viewer.DEVICES_UPDATED";
-    static final String TRANSFER_UPDATE = "com.fw3.transfer.viewer.TRANSFER_UPDATED";
     private static final String EXIT = "com.fw3.transfer.viewer.EXIT_DEVICES";
     private static final String CHANNEL = "fw3_devices";
     private static final String FILE_CHANNEL = "fw3_file_requests";
@@ -51,6 +50,7 @@ public final class DeviceService extends Service {
     private WifiManager.MulticastLock discoveryLock;
     private final Set<String> shownInvitations = new HashSet<>();
     private RelayPrompt relayPrompt;
+    private AlertDialog relayDialog;
     private FilePrompt filePrompt;
     private AlertDialog fileDialog;
 
@@ -69,7 +69,10 @@ public final class DeviceService extends Service {
         if (window.get() == activity) {
             window = new WeakReference<>(null);
             var service = current;
-            if (service != null) service.presentFilePrompt();
+            if (service != null) {
+                service.dismissRelayDialog();
+                service.presentFilePrompt();
+            }
         }
     }
 
@@ -180,7 +183,8 @@ public final class DeviceService extends Service {
         if (directory != null && !service.stopped) directory.connectionFailed(peer, address, started);
     }
     void refreshTransferUi() {
-        if (!stopped) sendBroadcast(new Intent(TRANSFER_UPDATE).setPackage(getPackageName()));
+        var activity = window.get();
+        if (!stopped && activity != null) activity.incomingTransferChanged();
     }
 
     static String deviceName(Context context) {
@@ -235,6 +239,8 @@ public final class DeviceService extends Service {
     }
 
     private void applyRelay(RelayRoute route, boolean receive) {
+        var previous = relay;
+        if (previous != null && previous.sameRoute(route)) route = previous;
         relay = route;
         relayReceiving = receive;
         var directory = peers;
@@ -265,7 +271,9 @@ public final class DeviceService extends Service {
             } else if (shownInvitations.size() >= 64 || !shownInvitations.add(offer.peer())) {
                 decision.complete(false);
             } else {
-                relayPrompt = new RelayPrompt(offer, decision);
+                var prompt = new RelayPrompt(offer, decision);
+                relayPrompt = prompt;
+                decision.whenComplete((accepted, failure) -> main.post(() -> clearRelayPrompt(prompt)));
                 if (window.get() == null) report(offer.name() + "의 외부망 등록 요청. 앱을 열어 확인하세요.");
                 showRelayPrompt();
             }
@@ -278,16 +286,29 @@ public final class DeviceService extends Service {
     private void showRelayPrompt() {
         var prompt = relayPrompt;
         var activity = window.get();
-        if (prompt == null || activity == null || activity.isFinishing()) return;
-        relayPrompt = null;
-        if (prompt.decision().isDone()) return;
+        if (prompt == null || prompt.decision().isDone() || stopped ||
+                activity == null || activity.isFinishing()) return;
+        if (relayDialog != null && relayDialog.getOwnerActivity() == activity) return;
+        dismissRelayDialog();
         var offer = prompt.offer();
-        var dialog = new AlertDialog.Builder(activity).setTitle(offer.name() + " 외부망 등록")
+        relayDialog = new AlertDialog.Builder(activity).setTitle(offer.name() + " 외부망 등록")
             .setMessage(offer.host() + ":" + offer.port() + "\n기기 키 " + offer.peer().substring(0, 12))
             .setPositiveButton("승인", (d, i) -> prompt.decision().complete(true))
             .setNegativeButton("거절", (d, i) -> prompt.decision().complete(false))
             .setOnCancelListener(d -> prompt.decision().complete(false)).show();
-        prompt.decision().whenComplete((ignored, error) -> main.post(dialog::dismiss));
+        relayDialog.setOwnerActivity(activity);
+    }
+
+    private void dismissRelayDialog() {
+        if (relayDialog == null) return;
+        relayDialog.dismiss();
+        relayDialog = null;
+    }
+
+    private void clearRelayPrompt(RelayPrompt prompt) {
+        if (relayPrompt != prompt) return;
+        relayPrompt = null;
+        dismissRelayDialog();
     }
 
     boolean applyRelayEnrollment(RelayEnrollment.Offer offer, byte[] secret) throws Exception {
@@ -401,10 +422,14 @@ public final class DeviceService extends Service {
             answerFilePrompt(filePrompt, false);
             clearFilePrompt(filePrompt);
         }
+        if (relayPrompt != null) {
+            var prompt = relayPrompt;
+            clearRelayPrompt(prompt);
+            prompt.decision().complete(false);
+        }
         if (peers != null) peers.close();
         if (inbox != null) inbox.close();
         if (enrollment != null) enrollment.close();
-        if (relayPrompt != null) relayPrompt.decision().complete(false);
         if (discoveryLock != null && discoveryLock.isHeld()) discoveryLock.release();
         refreshUi();
         super.onDestroy();

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <list>
@@ -220,31 +221,52 @@ public:
 
     template<class Function>
     void start(Function function) {
+        auto work = std::make_unique<Work<Function>>(*this, std::move(function));
         std::lock_guard lock(mutex_);
-        workers_.remove_if([](const Worker& worker) { return worker.done->load(); });
-        auto done = std::make_shared<std::atomic_bool>(false);
-        workers_.push_back({done, std::jthread([done, task = std::move(function)](std::stop_token stop) mutable {
-            task(stop);
-            done->store(true);
-        })});
+        if (stopping_) throw Error{L"Cloudflare 연결이 종료 중입니다.", true};
+        const auto active = workers_.emplace(workers_.end());
+        work->active = active;
+        auto* context = work.release();
+        if (!TrySubmitThreadpoolCallback(Work<Function>::run, context, nullptr)) {
+            work.reset(context);
+            workers_.erase(active);
+            throw Error{L"Cloudflare 연결 작업을 시작할 수 없습니다.", true};
+        }
     }
 
     void stop() {
-        std::list<Worker> workers;
-        {
-            std::lock_guard lock(mutex_);
-            workers.swap(workers_);
-        }
-        for (auto& worker : workers) worker.thread.request_stop();
+        std::unique_lock lock(mutex_);
+        stopping_ = true;
+        for (auto& worker : workers_) worker.request_stop();
+        drained_.wait(lock, [&] { return workers_.empty(); });
     }
 
 private:
-    struct Worker {
-        std::shared_ptr<std::atomic_bool> done;
-        std::jthread thread;
+    using Workers = std::list<std::stop_source>;
+
+    template<class Function>
+    struct Work {
+        ClientBridges& owner;
+        Function function;
+        Workers::iterator active;
+
+        static void CALLBACK run(PTP_CALLBACK_INSTANCE callback, void* context) noexcept {
+            CallbackMayRunLong(callback);
+            std::unique_ptr<Work> work(static_cast<Work*>(context));
+            const auto active = work->active;
+            auto& owner = work->owner;
+            try { work->function(active->get_token()); }
+            catch (...) { /* One bridge must not stop other connections. */ }
+            work.reset();
+            std::lock_guard lock(owner.mutex_);
+            owner.workers_.erase(active);
+            if (owner.workers_.empty()) owner.drained_.notify_all();
+        }
     };
     std::mutex mutex_;
-    std::list<Worker> workers_;
+    std::condition_variable drained_;
+    Workers workers_;
+    bool stopping_{};
 };
 
 ClientBridges& client_bridges() {
@@ -352,14 +374,26 @@ std::string accept_key(std::string_view key) {
 bool upgrade(SOCKET socket) {
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + 5s;
+    constexpr size_t headerLimit = 8192;
+    constexpr size_t chunkSize = 2048;
     std::string request;
-    while (!request.ends_with("\r\n\r\n")) {
-        if (request.size() == 8192 || Clock::now() >= deadline) return false;
-        const DWORD timeout = 1000;
-        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-        char next{};
-        if (!read(socket, {&next, 1})) return false;
-        request += next;
+    constexpr DWORD readTimeout = 1000;
+    if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&readTimeout), sizeof(readTimeout)))
+        return false;
+    request.reserve(chunkSize);
+    for (;;) {
+        const auto size = request.size();
+        if (size == headerLimit || Clock::now() >= deadline) return false;
+        const auto available = std::min(chunkSize, headerLimit - size);
+        request.resize(size + available);
+        // Consume the HTTP header only; a WebSocket frame can already follow it in the socket.
+        const auto peek = recv(socket, request.data() + size, static_cast<int>(available), MSG_PEEK);
+        if (peek <= 0) return false;
+        request.resize(size + static_cast<size_t>(peek));
+        const auto end = request.find("\r\n\r\n", size > 3 ? size - 3 : 0);
+        if (end != request.npos) request.resize(end + 4);
+        if (!read(socket, {request.data() + size, request.size() - size})) return false;
+        if (end != request.npos) break;
     }
     if (!request.starts_with(std::string("GET ") + std::string(path) + " HTTP/1.1\r\n")) return false;
     std::string key;

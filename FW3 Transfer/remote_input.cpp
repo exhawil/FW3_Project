@@ -204,6 +204,7 @@ InputTarget::~InputTarget() { release(); }
 void InputTarget::move(std::uint16_t x, std::uint16_t y) {
     if (x >= mode_.width || y >= mode_.height)
         throw std::runtime_error("Remote pointer is outside the negotiated screen");
+    if (!recover()) return;
     pointerInside_ = x >= picture_.x && y >= picture_.y &&
                      x < picture_.x + picture_.width && y < picture_.y + picture_.height;
     if (!pointerInside_ && buttons_.none()) return;
@@ -233,6 +234,7 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
 }
 
 void InputTarget::button(unsigned id, bool down) {
+    if (!recover()) return;
     if (down && !pointerInside_) return;
     if (buttons_[id] == down) return;
     auto input = mouse_button(id, down);
@@ -243,6 +245,7 @@ void InputTarget::button(unsigned id, bool down) {
 }
 
 void InputTarget::key(unsigned id, bool down) {
+    if (!recover()) return;
     if (!down && !keys_[id]) return;
     if (!keys_[id] && (id == 0x138 || id == 0x11d || (id & 0xff) == hangulScan || (id & 0xff) == hanjaScan)) {
         const auto layout = foreground_layout();
@@ -257,7 +260,9 @@ void InputTarget::key(unsigned id, bool down) {
 }
 
 void InputTarget::release() noexcept {
-    std::array<INPUT, 517> pending{};
+    pointerInside_ = false;
+    if (keys_.none() && buttons_.none()) return;
+    std::array<INPUT, 517> pending;
     unsigned count{};
     for (unsigned id = 0; id < keys_.size(); ++id) {
         if (keys_[id]) pending[count++] = keyboard(id, false);
@@ -265,14 +270,25 @@ void InputTarget::release() noexcept {
     for (unsigned id = 0; id < buttons_.size(); ++id) {
         if (buttons_[id]) pending[count++] = mouse_button(id, false);
     }
-    releasePending_ = count && SendInput(count, pending.data(), sizeof(INPUT)) != count;
-    pointerInside_ = false;
-    if (releasePending_) {
-        rejected();
+    auto released = SendInput(count, pending.data(), sizeof(INPUT));
+    releasePending_ = released != count;
+    if (!releasePending_) {
+        keys_.reset();
+        buttons_.reset();
         return;
     }
-    keys_.reset();
-    buttons_.reset();
+    // SendInput inserts events serially. Retry only the releases Windows has yet to accept.
+    const auto clearReleased = [&](auto& held) {
+        for (unsigned id = 0; released && id < held.size(); ++id) {
+            if (held[id]) {
+                held.reset(id);
+                --released;
+            }
+        }
+    };
+    clearReleased(keys_);
+    clearReleased(buttons_);
+    rejected();
 }
 
 void InputTarget::rejected() noexcept {
@@ -284,13 +300,15 @@ void InputTarget::rejected() noexcept {
     }
 }
 
+bool InputTarget::recover() noexcept {
+    if (!releasePending_) return true;
+    const bool inside = pointerInside_;
+    release();
+    pointerInside_ = inside;
+    return !releasePending_;
+}
+
 bool InputTarget::inject(std::span<INPUT> events, bool confirm) {
-    if (releasePending_) {
-        const bool inside = pointerInside_;
-        release();
-        pointerInside_ = inside;
-        if (releasePending_) return false;
-    }
     const auto count = static_cast<UINT>(events.size());
     if (SendInput(count, events.data(), sizeof(INPUT)) != count) {
         releasePending_ = keys_.any() || buttons_.any();
@@ -303,6 +321,8 @@ bool InputTarget::inject(std::span<INPUT> events, bool confirm) {
 
 void InputTarget::apply(Message message, std::span<const char> data) {
     const auto binary = [](char value) { return value == 0 || value == 1; };
+    if (message == Message::release && data.empty()) { release(); return; }
+    if (message == Message::keepAlive && data.empty()) return;
     MONITORINFO info{sizeof(info), {}, {}, 0};
     if (!GetMonitorInfoW(monitor_, &info) || !EqualRect(&area_, &info.rcMonitor))
         throw std::runtime_error("The controlled display has changed");
@@ -318,7 +338,7 @@ void InputTarget::apply(Message message, std::span<const char> data) {
         break;
     case Message::wheel:
         if (data.size() == 3 && binary(data[2])) {
-            if (!pointerInside_) return;
+            if (!recover() || !pointerInside_) return;
             INPUT input{};
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = data[2] ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
@@ -335,8 +355,6 @@ void InputTarget::apply(Message message, std::span<const char> data) {
             return;
         }
         break;
-    case Message::release: if (data.empty()) { release(); return; } break;
-    case Message::keepAlive: if (data.empty()) return; break;
     default: break;
     }
     throw std::runtime_error("Invalid remote input message");

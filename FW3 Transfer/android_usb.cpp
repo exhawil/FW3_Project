@@ -142,7 +142,15 @@ std::string adb_command(const fs::path& adb, const std::wstring& args, std::stop
     if (!CreateProcessW(adb.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                         nullptr, working.c_str(), &startup.StartupInfo, &process))
         throw Error{L"ADB를 실행할 수 없습니다."};
-    Handle running(process.hProcess), thread(process.hThread);
+    Handle running(process.hProcess);
+    CloseHandle(process.hThread);
+    struct ReapCommand {
+        HANDLE process;
+        ~ReapCommand() {
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT && TerminateProcess(process, ERROR_CANCELLED))
+                WaitForSingleObject(process, 1000);
+        }
+    } reap{running.get()};
     childInput.reset();
     childOutput.reset();
     if (!code.empty()) {
@@ -153,38 +161,33 @@ std::string adb_command(const fs::path& adb, const std::wstring& args, std::stop
         const auto length = static_cast<DWORD>(line.size());
         const bool sent = WriteFile(input.get(), line.data(), length, &written, nullptr) && written == length;
         SecureZeroMemory(line.data(), line.size());
-        if (!sent) {
-            TerminateProcess(running.get(), 1);
-            throw Error{L"ADB에 페어링 코드를 전달하지 못했습니다."};
-        }
+        if (!sent) throw Error{L"ADB에 페어링 코드를 전달하지 못했습니다."};
     }
     input.reset();
     const auto deadline = GetTickCount64() + (code.empty() ? 5000 : 20000);
     std::string result;
     std::array<char, 2048> buffer{};
     const HANDLE events[]{cancelled.get(), running.get()};
+    const auto checkActive = [&](bool exited) {
+        if (stop.stop_requested()) throw Error{L"ADB 연결을 취소했습니다."};
+        if (!exited && GetTickCount64() >= deadline)
+            throw Error{L"ADB 응답 시간이 초과됐습니다. 폰의 무선 디버깅 상태와 주소를 확인하세요."};
+    };
     for (;;) {
         const DWORD status = WaitForMultipleObjects(2, events, FALSE, 20);
-        if (status == WAIT_OBJECT_0 || (status == WAIT_TIMEOUT && GetTickCount64() >= deadline)) {
-            TerminateProcess(running.get(), 1);
-            WaitForSingleObject(running.get(), 1000);
-            throw Error{status == WAIT_OBJECT_0 ? L"ADB 연결을 취소했습니다." :
-                L"ADB 응답 시간이 초과됐습니다. 폰의 무선 디버깅 상태와 주소를 확인하세요."};
-        }
-        if (status == WAIT_FAILED) {
-            TerminateProcess(running.get(), 1);
+        if (status == WAIT_FAILED)
             throw Error{L"ADB 명령의 종료 상태를 확인할 수 없습니다."};
-        }
+        const bool exited = status == WAIT_OBJECT_0 + 1;
+        checkActive(exited);
         DWORD available{}, count{};
         while (PeekNamedPipe(output.get(), nullptr, 0, nullptr, &available, nullptr) && available) {
-            if (!ReadFile(output.get(), buffer.data(), std::min(available, static_cast<DWORD>(buffer.size())), &count, nullptr)) break;
+            checkActive(exited);
+            if (!ReadFile(output.get(), buffer.data(), std::min(available, static_cast<DWORD>(buffer.size())), &count, nullptr) || !count)
+                break;
+            if (count > 65536 - result.size()) throw Error{L"ADB 응답이 너무 깁니다."};
             result.append(buffer.data(), count);
-            if (result.size() > 65536) {
-                TerminateProcess(running.get(), 1);
-                throw Error{L"ADB 응답이 너무 깁니다."};
-            }
         }
-        if (status == WAIT_OBJECT_0 + 1) break;
+        if (exited) break;
     }
     DWORD exitCode{};
     if (!GetExitCodeProcess(running.get(), &exitCode) || exitCode != 0)

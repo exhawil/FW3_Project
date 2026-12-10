@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.stream.Collectors;
 import javax.net.ssl.SSLSocket;
 
 final class RelayEnrollment implements AutoCloseable {
@@ -41,11 +42,9 @@ final class RelayEnrollment implements AutoCloseable {
             if (closed) return;
             server.bind(new InetSocketAddress(PORT), 4);
             while (!closed) {
-                try (Socket socket = server.accept()) {
-                    if (!peers.belongsToLan(socket.getInetAddress())) continue;
-                    try { receive(socket); }
-                    catch (Exception ignored) { /* A stranger or cancelled invitation is isolated to its socket. */ }
-                }
+                Socket socket = server.accept();
+                try { receive(socket); }
+                catch (Exception ignored) { /* A stranger or cancelled invitation is isolated to its socket. */ }
             }
         } catch (IOException failure) {
             if (!closed) android.util.Log.w("FW3Enrollment", "Cannot receive LAN invitations", failure);
@@ -56,10 +55,11 @@ final class RelayEnrollment implements AutoCloseable {
         var transport = new Transport(identity);
         incoming = transport;
         try {
-            if (closed) return;
+            transport.replaceSocket(socket);
+            if (closed || !peers.belongsToLan(socket.getInetAddress())) return;
             var tls = (SSLSocket) RemoteHost.tls(Transport.hostTlsIdentity()).getSocketFactory()
                 .createSocket(socket, socket.getInetAddress().getHostAddress(), socket.getPort(), true);
-            transport.acceptHostSocket(tls);
+            transport.acceptHostSocket(tls, socket);
             byte[] client = read(transport, 72), clientNonce = read(transport, 16);
             byte[] server = transport.publicKey(), serverNonce = Transport.nonce();
             var auth = new Proof(client, server, clientNonce, serverNonce, transport.binding());
@@ -74,7 +74,8 @@ final class RelayEnrollment implements AutoCloseable {
             var fields = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(payload)).toString().split("\n", -1);
             if (fields.length != 4 || !Set.of("H","P","A").contains(fields[0]) ||
                 !fields[2].matches("[0-9]{1,5}") ||
-                fields[3].isBlank() || fields[3].length() > 47 || fields[3].codePoints().anyMatch(Character::isISOControl))
+                fields[3].length() > 47 || fields[3].codePoints().allMatch(Character::isWhitespace) ||
+                fields[3].codePoints().anyMatch(Character::isISOControl))
                 return;
             int port = Integer.parseInt(fields[2]);
             if (!RelayWebSocket.validEndpoint(fields[1], port)) return;
@@ -98,8 +99,8 @@ final class RelayEnrollment implements AutoCloseable {
         if (closed || outgoing != null) return;
         var route = service.relayRoute();
         if (route == null) return;
-        var nearby = peers.devices().stream().filter(PeerDirectory.Device::online).toList();
-        attempted.retainAll(nearby.stream().map(PeerDirectory.Device::key).collect(java.util.stream.Collectors.toSet()));
+        var nearby = peers.devices().stream().filter(PeerDirectory.Device::online).collect(Collectors.toList());
+        attempted.retainAll(nearby.stream().map(PeerDirectory.Device::key).collect(Collectors.toSet()));
         var peer = nearby.stream().filter(p -> own.compareTo(p.key()) < 0 &&
             !attempted.contains(p.key()) && !peers.relayPeer(p.key())).findFirst().orElse(null);
         if (peer == null) return;

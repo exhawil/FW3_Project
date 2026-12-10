@@ -20,7 +20,7 @@ struct TransferRecord {
     bool operator==(const TransferRecord&) const = default;
 };
 
-bool append_record(const fs::path& data, const TransferRecord& record);
+bool append_record(const fs::path& data, const TransferRecord& record) noexcept;
 std::vector<TransferRecord> read_records(const fs::path& data, std::stop_token stop = {});
 std::wstring record_time(const TransferRecord& record);
 

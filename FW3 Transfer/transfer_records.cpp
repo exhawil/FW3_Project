@@ -4,11 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
-#include <iomanip>
-#include <locale>
 #include <memory>
-#include <sstream>
+#include <type_traits>
 
 namespace fw3::transfer {
 namespace {
@@ -17,6 +16,10 @@ constexpr size_t visibleRecords = 500;
 constexpr size_t maximumRecordBytes = 512 * 1024;
 constexpr std::string_view incompleteRowEnd = "\t!";
 
+bool valid_seconds(double seconds) {
+    return std::isfinite(seconds) && seconds >= 0 && seconds < std::ldexp(1.0, 64);
+}
+
 bool regular_history_file(HANDLE file) {
     BY_HANDLE_FILE_INFORMATION info{};
     return GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
@@ -24,42 +27,111 @@ bool regular_history_file(HANDLE file) {
            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
-std::string single_line(std::wstring_view value) {
-    auto encoded = utf8(value);
-    for (char& character : encoded) {
-        if (character == '\r' || character == '\n' || character == '\t') character = ' ';
+void append_quoted(std::string& line, std::string_view text) {
+    line += '"';
+    for (char character : text) {
+        if (character == '"' || character == '\\') line += '\\';
+        line += character == '\r' || character == '\n' || character == '\t' ? ' ' : character;
     }
-    return encoded;
+    line += '"';
 }
 
-std::optional<TransferRecord> parse_record(std::string_view line) {
-    if (line.empty() || line.size() > maximumRecordBytes || line.ends_with(incompleteRowEnd)) return {};
-    std::istringstream columns{std::string(line)};
-    columns.imbue(std::locale::classic());
-    TransferRecord record;
-    std::string peer, address, path, status;
-    if (!(columns >> record.time >> record.incoming >> record.success >> std::quoted(peer) >> std::quoted(address)
-                  >> std::quoted(path) >> std::quoted(status) >> record.bytes >> record.seconds) ||
-        !std::isfinite(record.seconds) || record.seconds < 0 || record.seconds >= std::ldexp(1.0, 64)) return {};
-    columns >> std::ws;
-    if (!columns.eof()) {
-        if (!(columns >> std::quoted(record.deviceId))) return {};
-        columns >> std::ws;
-        if (!columns.eof()) return {};
+template<typename Number>
+void append_number(std::string& line, Number value) {
+    char buffer[32];
+    const auto result = [&] {
+        if constexpr (std::is_floating_point_v<Number>)
+            return std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 6);
+        else
+            return std::to_chars(buffer, buffer + sizeof(buffer), value);
+    }();
+    line.append(buffer, result.ptr);
+}
+
+std::string record_line(const TransferRecord& record, const fs::path& path) {
+    std::string line;
+    line.reserve(256);
+    append_number(line, record.time);
+    line += record.incoming ? "\t1" : "\t0";
+    line += record.success ? "\t1\t" : "\t0\t";
+    for (const std::wstring_view column : {std::wstring_view(record.peer), std::wstring_view(record.address),
+                                          std::wstring_view(path.native()), std::wstring_view(record.status)}) {
+        append_quoted(line, utf8(column));
+        line += '\t';
     }
-    try {
-        record.peer = wide(peer);
-        record.address = wide(address);
-        record.path = wide(path);
-        record.status = wide(status);
-    } catch (const Error&) {
-        return {};
+    append_number(line, record.bytes);
+    line += '\t';
+    append_number(line, record.seconds);
+    line += '\t';
+    append_quoted(line, record.deviceId);
+    line += '\n';
+    return line;
+}
+
+std::string_view next_column(std::string_view& line) {
+    const auto separator = line.find('\t');
+    const auto column = line.substr(0, separator);
+    if (separator == std::string_view::npos) line = {};
+    else line.remove_prefix(separator + 1);
+    return column;
+}
+
+template<typename Number>
+bool read_number(std::string_view& line, Number& value) {
+    const auto column = next_column(line);
+    if (column.empty()) return false;
+    const auto end = column.data() + column.size();
+    const auto result = std::from_chars(column.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+std::optional<std::string_view> read_text(std::string_view& line, std::string& scratch) {
+    const auto column = next_column(line);
+    if (column.size() < 2 || column.front() != '"' || column.back() != '"') return {};
+    const auto text = column.substr(1, column.size() - 2);
+    if (text.find_first_of("\\\"") == std::string_view::npos) return text;
+    scratch.clear();
+    scratch.reserve(text.size());
+    for (size_t index = 0; index < text.size(); ++index) {
+        if (text[index] == '"') return {};
+        if (text[index] == '\\' && ++index == text.size()) return {};
+        scratch += text[index];
+    }
+    return scratch;
+}
+
+std::optional<TransferRecord> parse_record(std::string_view line, std::string& scratch) {
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    if (line.size() > maximumRecordBytes || line.ends_with(incompleteRowEnd)) return {};
+    TransferRecord record;
+    if (!read_number(line, record.time)) return {};
+    const auto incoming = next_column(line);
+    const auto success = next_column(line);
+    if ((incoming != "0" && incoming != "1") || (success != "0" && success != "1")) return {};
+    record.incoming = incoming == "1";
+    record.success = success == "1";
+    const auto read_wide = [&](auto& destination) {
+        const auto value = read_text(line, scratch);
+        if (!value) return false;
+        auto decoded = wide(*value);
+        if (decoded.empty() && !value->empty()) return false;
+        destination = std::move(decoded);
+        return true;
+    };
+    if (!read_wide(record.peer) || !read_wide(record.address) ||
+        !read_wide(record.path) || !read_wide(record.status)) return {};
+    if (!read_number(line, record.bytes) || !read_number(line, record.seconds) || !valid_seconds(record.seconds)) return {};
+    if (!line.empty()) {
+        const auto deviceId = read_text(line, scratch);
+        if (!deviceId || !line.empty()) return {};
+        record.deviceId = *deviceId;
     }
     return record;
 }
 } // namespace
 
-bool append_record(const fs::path& data, const TransferRecord& record) {
+bool append_record(const fs::path& data, const TransferRecord& record) noexcept try {
+    if (!valid_seconds(record.seconds) || record.deviceId.find_first_of("\r\n\t") != std::string::npos) return false;
     std::error_code error;
     fs::create_directories(data, error);
     if (error) return false;
@@ -68,13 +140,7 @@ bool append_record(const fs::path& data, const TransferRecord& record) {
         const auto absolute = fs::absolute(path, error);
         if (!error) path = absolute.lexically_normal();
     }
-    std::ostringstream output;
-    output.imbue(std::locale::classic());
-    output << record.time << '\t' << record.incoming << '\t' << record.success << '\t'
-           << std::quoted(single_line(record.peer)) << '\t' << std::quoted(single_line(record.address)) << '\t'
-           << std::quoted(single_line(path.native())) << '\t' << std::quoted(single_line(record.status)) << '\t'
-           << record.bytes << '\t' << record.seconds << '\t' << std::quoted(record.deviceId) << '\n';
-    auto line = output.str();
+    auto line = record_line(record, path);
     if (line.size() > maximumRecordBytes + 1) return false;
     const auto opened = CreateFileW((data / L"history.tsv").c_str(), GENERIC_READ | FILE_APPEND_DATA,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
@@ -110,27 +176,32 @@ bool append_record(const fs::path& data, const TransferRecord& record) {
     DWORD length{};
     return WriteFile(file.get(), line.data(), static_cast<DWORD>(line.size()), &length, nullptr) &&
            length == line.size();
-}
+} catch (...) { return false; }
 
 std::vector<TransferRecord> read_records(const fs::path& data, std::stop_token stop) {
     if (stop.stop_requested()) return {};
     const auto opened = CreateFileW((data / L"history.tsv").c_str(), GENERIC_READ,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (opened == INVALID_HANDLE_VALUE) return {};
+    if (opened == INVALID_HANDLE_VALUE) {
+        const auto failure = GetLastError();
+        if (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND) return {};
+        throw Error{L"전송 기록을 열 수 없습니다. (" + std::to_wstring(failure) + L")"};
+    }
     const std::unique_ptr<void, decltype(&CloseHandle)> file(opened, CloseHandle);
-    if (!regular_history_file(file.get())) return {};
+    if (!regular_history_file(file.get())) throw Error{L"전송 기록이 일반 파일이 아닙니다."};
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file.get(), &size) || size.QuadPart <= 0) return {};
+    if (!GetFileSizeEx(file.get(), &size)) throw Error{L"전송 기록의 크기를 읽을 수 없습니다."};
+    if (!size.QuadPart) return {};
 
     std::vector<TransferRecord> recent;
     recent.reserve(visibleRecords);
     std::array<char, 64 * 1024> buffer;
-    std::string reversed;
+    std::string reversed, scratch;
     bool terminated = false, oversized = false;
     auto offset = size.QuadPart;
     const auto save = [&](std::string_view line) {
-        if (auto record = parse_record(line)) recent.push_back(std::move(*record));
+        if (auto record = parse_record(line, scratch)) recent.push_back(std::move(*record));
     };
     const auto collect = [&](std::string_view fragment) {
         if (!terminated || oversized) return;
@@ -148,7 +219,8 @@ std::vector<TransferRecord> read_records(const fs::path& data, std::stop_token s
         position.QuadPart = offset;
         DWORD read{};
         if (!SetFilePointerEx(file.get(), position, nullptr, FILE_BEGIN) ||
-            !ReadFile(file.get(), buffer.data(), length, &read, nullptr) || read != length) return recent;
+            !ReadFile(file.get(), buffer.data(), length, &read, nullptr) || read != length)
+            throw Error{L"전송 기록을 끝까지 읽을 수 없습니다."};
         std::string_view chunk(buffer.data(), read);
         while (!chunk.empty() && recent.size() < visibleRecords && !stop.stop_requested()) {
             const auto separator = chunk.rfind('\n');

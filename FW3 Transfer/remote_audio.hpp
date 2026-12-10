@@ -4,9 +4,13 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stop_token>
 
@@ -22,15 +26,39 @@ public:
     void clear();
 
 private:
+    using Clock = std::chrono::steady_clock;
+    struct Arrival { std::size_t bytes; Clock::time_point time; };
+    void consume(std::size_t count);
+    void discard_stale(Clock::time_point now);
     std::mutex mutex_;
     std::array<char, audioPacketBytes * packetCapacity> samples_{};
-    std::size_t size_{};
+    std::size_t head_{}, size_{};
+    std::deque<Arrival> arrivals_;
 };
 
-void capture_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::atomic<bool>& enabled,
+class AudioRequest {
+public:
+    struct ActiveStream {
+        std::uint64_t generation;
+        std::stop_source cancellation;
+    };
+
+    [[nodiscard]] bool enabled() const noexcept { return enabled_.load(); }
+    void set(bool enabled);
+    std::optional<ActiveStream> wait(std::stop_token stop, std::optional<std::uint64_t> failedGeneration);
+
+private:
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    std::atomic<bool> enabled_{};
+    std::uint64_t generation_{};
+    std::stop_source active_{std::nostopstate};
+};
+
+void capture_remote_audio(std::stop_token stop, AudioBuffer& audio, AudioRequest& request,
                           std::atomic<AudioState>& state, const std::filesystem::path& folder,
                           const std::function<void()>& samplesReady = {}, std::uint32_t gameProcess = 0) noexcept;
-void play_remote_audio(std::stop_token stop, AudioBuffer& audio, const std::atomic<bool>& enabled,
+void play_remote_audio(std::stop_token stop, AudioBuffer& audio, AudioRequest& request,
                        std::atomic<AudioState>& state, const std::function<void()>& changed) noexcept;
 bool restore_audio_outputs(const std::filesystem::path& folder) noexcept;
 

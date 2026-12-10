@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <memory>
+#include <stop_token>
 
 struct ID3D11Device;
 struct ID3D11RenderTargetView;
@@ -29,10 +30,10 @@ private:
 
 class DisplayPresenter {
 public:
-    DisplayPresenter(HWND window, DisplaySize size);
+    DisplayPresenter(HWND window, DisplaySize size, std::stop_token stop);
     ~DisplayPresenter();
     [[nodiscard]] ID3D11Device& device() const;
-    [[nodiscard]] bool show(FramePresenter& presenter, std::chrono::steady_clock::time_point deadline = {});
+    [[nodiscard]] bool show(FramePresenter& presenter, std::chrono::steady_clock::time_point deadline);
 
 private:
     struct State;

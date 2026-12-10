@@ -54,6 +54,7 @@ private:
     InputStatus status_{InputStatus::available};
     ULONGLONG lastBlockCheck_{};
     bool releasePending_{};
+    bool recover() noexcept;
     bool inject(std::span<INPUT> events, bool confirm);
     void rejected() noexcept;
     void move(std::uint16_t x, std::uint16_t y);

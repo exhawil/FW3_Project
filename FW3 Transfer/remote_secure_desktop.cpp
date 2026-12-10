@@ -2,6 +2,7 @@
 #include "remote_input.hpp"
 #include "remote_presenter.hpp"
 #include "remote_secure_protocol.hpp"
+#include "wait_stop.hpp"
 
 #include <aclapi.h>
 #include <d3d11.h>
@@ -39,23 +40,39 @@ bool user_desktop_active() {
     return active;
 }
 
+InputStatus remote_input_status(ConsentInput input) noexcept {
+    if (input == ConsentInput::available) return InputStatus::available;
+    if (input == ConsentInput::rejected) return InputStatus::rejected;
+    return InputStatus::desktopUnavailable;
+}
+
 } // namespace
 
 struct SecureDesktop::State {
-    State(std::wstring_view event, DisplaySize input, DisplaySize encoded, ID3D11Device& device)
-        : name(secure_pipe_name(event)), input(input), encoded(encoded), device(device) {}
+    State(std::wstring_view event, DisplaySize input, DisplaySize encoded, ID3D11Device& device,
+          const StopEvent& cancelled)
+        : name(secure_pipe_name(event)), input(input), encoded(encoded), device(device), cancelled(cancelled) {}
 
     bool exchange(ConsentRequest& request, ConsentReply& reply) {
-        if (io.transfer(pipe.get(), true, &request, sizeof(request), 300) &&
-            io.transfer(pipe.get(), false, &reply, sizeof(reply), 500)) return true;
+        if (io.transfer(pipe.get(), true, &request, sizeof(request), 300, cancelled.get()) &&
+            io.transfer(pipe.get(), false, &reply, sizeof(reply), 500, cancelled.get())) return true;
         pipe.reset();
         return false;
+    }
+
+    void discard_frame() {
+        pending = shown = false;
+        inputStatus = InputStatus::desktopUnavailable;
+        scaler.reset();
+        texture.Reset();
+        std::vector<std::uint32_t>().swap(pixels);
     }
 
     bool upload(const ConsentReply& reply) {
         if (!consent_frame_size(reply.width, reply.height)) { pipe.reset(); return false; }
         pixels.resize(static_cast<size_t>(reply.width) * reply.height);
-        if (!io.transfer(pipe.get(), false, pixels.data(), static_cast<DWORD>(pixels.size() * sizeof(pixels[0])), 1000)) {
+        if (!io.transfer(pipe.get(), false, pixels.data(), static_cast<DWORD>(pixels.size() * sizeof(pixels[0])),
+                         1000, cancelled.get())) {
             pipe.reset();
             return false;
         }
@@ -82,10 +99,12 @@ struct SecureDesktop::State {
     const std::wstring name;
     const DisplaySize input, encoded;
     ID3D11Device& device;
+    const StopEvent& cancelled;
     std::mutex mutex;
     SecureHandle pipe;
     ConsentPipeIo io;
     ConsentState desktop{ConsentState::normal};
+    InputStatus inputStatus{InputStatus::desktopUnavailable};
     std::uint32_t generation{};
     bool shown{}, pending{};
     ULONGLONG nextPoll{};
@@ -95,45 +114,46 @@ struct SecureDesktop::State {
     std::unique_ptr<FrameScaler> scaler;
 };
 
-SecureDesktop::SecureDesktop(std::wstring_view event, DisplaySize input, DisplaySize encoded, ID3D11Device& device)
-    : state_(std::make_unique<State>(event, input, encoded, device)) {}
+SecureDesktop::SecureDesktop(std::wstring_view event, DisplaySize input, DisplaySize encoded, ID3D11Device& device,
+                             const StopEvent& cancelled)
+    : state_(std::make_unique<State>(event, input, encoded, device, cancelled)) {}
 
 SecureDesktop::~SecureDesktop() = default;
 
-bool SecureDesktop::read(const std::function<bool(ID3D11Texture2D&)>& consume) {
+bool SecureDesktop::read(const std::function<bool(ID3D11Texture2D&)>& consume, bool refresh) {
     auto& state = *state_;
     std::scoped_lock lock(state.mutex);
+    if (!ConsentPipeIo::owners_running(state.cancelled.get(), nullptr)) return true;
     const auto now = GetTickCount64();
-    if (now >= state.nextPoll) {
+    if (refresh || now >= state.nextPoll) {
         state.nextPoll = now + 80;
         if (!state.pipe) {
             state.pipe = open_consent_pipe(state.name);
-            if (!state.pipe) {
-                state.nextPoll = now + 1000;
-                if (state.desktop != ConsentState::normal && user_desktop_active())
-                    state.desktop = ConsentState::normal;
-            } else state.generation = 0;
+            if (state.pipe) state.generation = 0;
         }
         if (state.pipe) {
             ConsentRequest request{ConsentCommand::frame, state.input.width, state.input.height};
             ConsentReply reply{};
-            if (!state.exchange(request, reply)) state.shown = state.pending = false;
-            else {
+            if (state.exchange(request, reply)) {
                 if (state.generation != reply.generation) {
                     state.generation = reply.generation;
-                    state.pending = state.shown = false;
+                    state.discard_frame();
                 }
                 state.desktop = reply.state;
+                state.inputStatus = remote_input_status(reply.input);
                 if (reply.state == ConsentState::frame) {
                     state.pending = state.upload(reply);
-                    if (!state.pending) state.shown = false;
+                    if (!state.pending) state.discard_frame();
                 } else if (reply.state != ConsentState::waiting) {
-                    state.pending = state.shown = false;
-                    state.scaler.reset();
-                    state.texture.Reset();
-                    std::vector<std::uint32_t>().swap(state.pixels);
+                    state.discard_frame();
                 }
             }
+        }
+        if (!ConsentPipeIo::owners_running(state.cancelled.get(), nullptr)) return true;
+        if (!state.pipe) {
+            state.discard_frame();
+            state.desktop = user_desktop_active() ? ConsentState::normal : ConsentState::blocked;
+            state.nextPoll = now + (state.desktop == ConsentState::normal ? 1000 : 80);
         }
     }
     if (state.pending && consume(state.scaler ? state.scaler->draw(*state.texture.Get()) : *state.texture.Get())) {
@@ -143,19 +163,21 @@ bool SecureDesktop::read(const std::function<bool(ID3D11Texture2D&)>& consume) {
     return state.desktop != ConsentState::normal;
 }
 
-bool SecureDesktop::forward(Message message, std::span<const char> payload) {
+std::optional<InputStatus> SecureDesktop::forward(Message message, std::span<const char> payload) {
     auto& state = *state_;
     std::scoped_lock lock(state.mutex);
-    if (state.desktop == ConsentState::normal) return false;
+    if (!ConsentPipeIo::owners_running(state.cancelled.get(), nullptr)) return InputStatus::desktopUnavailable;
+    if (state.desktop == ConsentState::normal) return std::nullopt;
     ConsentRequest request{ConsentCommand::input, 0, 0, state.generation, static_cast<std::uint8_t>(message)};
     if (state.shown && state.pipe && payload.size() <= request.payload.size() && is_consent_input(message)) {
         request.size = static_cast<std::uint8_t>(payload.size());
         std::ranges::copy(payload, request.payload.begin());
         ConsentReply reply{};
-        if (!state.exchange(request, reply) || reply.state != ConsentState::waiting || reply.generation != state.generation)
-            state.shown = state.pending = false;
+        if (state.exchange(request, reply) && reply.state == ConsentState::waiting && reply.generation == state.generation)
+            state.inputStatus = remote_input_status(reply.input);
+        else state.discard_frame();
     }
-    return true;
+    return state.shown ? state.inputStatus : InputStatus::desktopUnavailable;
 }
 
 } // namespace fw3::transfer::remote

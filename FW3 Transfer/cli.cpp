@@ -110,9 +110,9 @@ void help(DWORD channel) {
                    L"  fw3lan game-host-local <viewer-key>   Serve registered Win32 games on a virtual display\n"
                    L"  fw3lan game-list <IPv4> <host-key>   List games available to this viewer\n"
                    L"  fw3lan game-connect <IPv4> <host-key> [<id>]   Choose a game or start it by ID\n"
-                   L"  fw3lan remote-connect <IPv4|relay> <key> [--extend] [--h264]   Open a remote screen\n"
+                   L"  fw3lan remote-connect <IPv4|relay> <key> [--extend|--guest-display] [--h264]   Open a remote screen\n"
                    L"  fw3lan remote-media <IPv4> <key> <previous|play-pause|next|stop|volume-down|mute|volume-up>\n"
-                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct] [--4k] [--h264] [--extend] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
+                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct] [--4k] [--h264] [--extend|--guest-display] [--mbps <rate>] [--show] [--details] [--trace <tsv>]\n"
                    L"  fw3lan remote-display status         Check the virtual display driver\n"
                    L"  fw3lan remote-display layout         List active monitors without changing them\n"
                    L"  fw3lan remote-display idle           Detach the FW3-managed virtual monitor when idle\n"
@@ -212,13 +212,14 @@ std::wstring probe_frame_cadence(std::wstring_view name, std::vector<long long>&
 }
 
 int remote_probe(std::wstring_view address, std::string_view key, transfer::remote::Mode mode,
-                 unsigned megabits, bool show, bool details, const transfer::fs::path& tracePath, std::stop_token stop) {
+                 unsigned megabits, bool show, bool details, const transfer::fs::path& tracePath, std::stop_token stop,
+                 const std::optional<transfer::WifiDirectEndpoint>& directEndpoint = {}) {
     namespace remote = transfer::remote;
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
     const transfer::Network network;
     const auto started = Clock::now();
-    const auto channel = remote::connect(address, key, transfer::data_folder(), mode, stop);
+    const auto channel = remote::connect(address, key, transfer::data_folder(), mode, stop, false, directEndpoint);
     const auto authenticated = Clock::now();
     std::vector<char> packet;
     const auto check_status = [&](remote::Message type) {
@@ -227,24 +228,20 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     };
     mode = channel->receive_ready(mode);
     auto selected = remote::defaultVideoRate;
-    if (megabits && !channel->can_change_video_rate())
-        throw transfer::Error{L"상대 PC가 영상 비트레이트 변경을 지원하지 않습니다."};
-    if (channel->can_change_video_rate()) {
-        const auto options = remote::video_rate_options(channel->supports_4k_low_rates(mode.width, mode.height));
-        if (megabits) {
-            const auto choice = std::ranges::find_if(options, [&](unsigned rate) {
-                return remote::video_bitrate(rate, mode.width, mode.height) == megabits * 1'000'000u;
-            });
-            if (choice == options.end()) throw transfer::Error{L"실제 인코딩 해상도에 지원되지 않는 비트레이트입니다."};
-            selected = *choice;
-        }
-        const auto rate = static_cast<char>(selected);
-        channel->send(remote::Message::videoRate, {&rate, 1});
-        const auto ack = channel->receive(packet);
-        check_status(ack);
-        if (ack != remote::Message::videoRate || packet.size() != 1 || packet[0] != rate)
-            throw transfer::Error{L"초기 영상 비트레이트를 적용하지 못했습니다."};
+    if (megabits) {
+        const auto options = remote::video_rate_options(remote::supports_4k_low_rates(mode.width, mode.height));
+        const auto choice = std::ranges::find_if(options, [&](unsigned rate) {
+            return remote::video_bitrate(rate, mode.width, mode.height) == megabits * 1'000'000u;
+        });
+        if (choice == options.end()) throw transfer::Error{L"실제 인코딩 해상도에 지원되지 않는 비트레이트입니다."};
+        selected = *choice;
     }
+    const auto rate = static_cast<char>(selected);
+    channel->send(remote::Message::videoRate, {&rate, 1});
+    const auto ack = channel->receive(packet);
+    check_status(ack);
+    if (ack != remote::Message::videoRate || packet.size() != 1 || packet[0] != rate)
+        throw transfer::Error{L"초기 영상 비트레이트를 적용하지 못했습니다."};
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     struct ProbeWindow {
         HWND handle{};
@@ -259,7 +256,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
             nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!window.handle) throw transfer::Error{L"영상 측정 창을 열 수 없습니다."};
         displaySize = remote::active_display_size(MonitorFromWindow(window.handle, MONITOR_DEFAULTTOPRIMARY));
-        display = std::make_unique<remote::DisplayPresenter>(window.handle, displaySize);
+        display = std::make_unique<remote::DisplayPresenter>(window.handle, displaySize, stop);
         device = &display->device();
     } else remote::create_video_device(device.GetAddressOf());
     remote::VideoDecoder decoder(*device.Get(), mode.width, mode.height, mode.codec);
@@ -278,17 +275,18 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         ~StopProbe() { reader.request_stop(); writer.request_stop(); channel.stop(); }
     } cleanup{*channel, reader, writer};
     reader = std::jthread([&](std::stop_token finished) {
-        std::vector<char> data;
+        std::vector<char> data, video;
         try {
+            const auto buffer = incoming.buffer_selector(data, video);
             while (!finished.stop_requested()) {
-                if (!data.capacity()) data = incoming.buffer();
                 const auto readStarted = tracePath.empty() ? Clock::time_point{} : Clock::now();
                 std::chrono::microseconds bodyRead{};
-                const auto type = channel->receive(data, &bodyRead);
+                const auto type = channel->receive(data, &bodyRead, buffer);
                 const auto readAt = Clock::now();
-                if (type != remote::Message::frame && type != remote::Message::timedFrame &&
+                if (type != remote::Message::timedFrame &&
                     type != remote::Message::denied && type != remote::Message::status) continue;
-                if (!incoming.push({type, readAt, std::move(data), readStarted, bodyRead}, finished)) return;
+                auto& message = type == remote::Message::timedFrame ? video : data;
+                if (!incoming.push({type, readAt, std::move(message), readStarted, bodyRead}, finished)) return;
             }
         } catch (...) { incoming.fail(std::current_exception()); }
     });
@@ -310,9 +308,9 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         } catch (...) { channel->stop(); }
     });
     remote::RemotePlayout playout;
-    std::uint64_t received{}, decoded{}, shown{}, bytes{}, lateDrops{};
+    std::uint64_t received{}, decoded{}, shown{}, bytes{}, lateDrops{}, expiredBeforeDecode{}, swapDrops{};
     Clock::time_point firstDecoded{}, lastReceived{}, lastDecoded{}, lastShown{};
-    std::vector<long long> bodyTimes, arrivalGaps, decodeTimes, decodeGaps, displayTimes, displayGaps;
+    std::vector<long long> bodyTimes, arrivalGaps, decodeTimes, decodeGaps, displayTimes, displayGaps, displayLateness;
     std::vector<long long> encodeTimes, queueTimes, sendTimes;
     std::optional<remote::FrameMeasurements> firstHost;
     remote::FrameMeasurements lastHost{};
@@ -328,6 +326,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         if (last != Clock::time_point{}) series.push_back(us(now - last));
         last = now;
     };
+    auto previousType = remote::Message::ready;
     while (!stop.stop_requested() && !elapsed) {
         if (show) {
             MSG message{};
@@ -338,37 +337,37 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
             if (!IsWindow(window.handle)) return 130;
         }
         std::optional<remote::IncomingFrame> next;
-        try { next = incoming.take(packet, stop); }
+        try { next = incoming.take(packet, previousType, stop); }
         catch (...) {
             if (!elapsed && !stop.stop_requested()) throw;
             break;
         }
         if (!next) break;
         const auto type = next->type;
+        previousType = type;
         packet = std::move(next->data);
         check_status(type);
-        const bool timedFrame = type == remote::Message::timedFrame;
         const auto receivedAt = next->received;
         if (receivedAt >= deadline) break;
         record_gap(arrivalGaps, lastReceived, receivedAt);
         bodyTimes.push_back(next->bodyRead.count());
-        auto video = std::as_bytes(std::span(packet));
-        auto due = Clock::time_point{};
-        if (timedFrame) {
-            const auto timing = remote::read_timed_frame_header(video.data());
-            if (!timing.valid()) throw transfer::Error{L"원격 영상 시각이 올바르지 않습니다."};
-            lastHost = timing.measurements;
-            video = video.subspan(sizeof(timing));
-            if (!firstHost) firstHost = lastHost;
-            encodeTimes.push_back(lastHost[remote::encodeUs]);
-            queueTimes.push_back(lastHost[remote::queueUs]);
-            if (lastHost[remote::previousSendUs]) sendTimes.push_back(lastHost[remote::previousSendUs]);
-            if (display) due = playout.presentation_time(timing.capture_time(), receivedAt);
-        }
+        const auto timing = remote::read_timed_frame_header(packet.data());
+        if (!timing.valid()) throw transfer::Error{L"원격 영상 시각이 올바르지 않습니다."};
+        lastHost = timing.measurements;
+        const auto video = std::as_bytes(std::span(packet)).subspan(sizeof(timing));
+        if (!firstHost) firstHost = lastHost;
+        encodeTimes.push_back(lastHost[remote::encodeUs]);
+        queueTimes.push_back(lastHost[remote::queueUs]);
+        if (lastHost[remote::previousSendUs]) sendTimes.push_back(lastHost[remote::previousSendUs]);
+        const auto due = display ? playout.presentation_time(timing.capture_time(), receivedAt) : Clock::time_point{};
         ++received;
         bytes += video.size();
         const auto decodeStart = Clock::now();
-        const auto valid = decoder.decode(video);
+        // Follow the viewer's policy of decoding late references without preparing a display surface.
+        const bool expired = display && decoded && !remote::RemotePlayout::fresh(due, decodeStart);
+        expiredBeforeDecode += expired;
+        lateDrops += expired;
+        const auto valid = decoder.decode(video, !expired);
         const auto decodedAt = Clock::now();
         decodeTimes.push_back(us(decodedAt - decodeStart));
         Clock::time_point presentedAt{};
@@ -386,11 +385,13 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
                     ++shown;
                     presentedAt = finished;
                     record_gap(displayGaps, lastShown, finished);
-                }
+                    if (details) displayLateness.push_back((std::max)(0LL, us(finished - due)));
+                } else if (!remote::RemotePlayout::fresh(due, finished)) ++lateDrops;
+                else ++swapDrops;
             }
         }
         if (!tracePath.empty())
-            trace.push_back({timedFrame ? lastHost : remote::FrameMeasurements{},
+            trace.push_back({lastHost,
                 us(next->readStarted - sampling), us(receivedAt - sampling), next->bodyRead.count(), us(decodeStart - sampling),
                 valid ? us(decodedAt - sampling) : -1, presentedAt == Clock::time_point{} ? -1 : us(presentedAt - sampling),
                 video.size()});
@@ -430,6 +431,10 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
               L"present_late_drops\t" + std::to_wstring(lateDrops) + L"\n" +
               probe_percentile(L"present_p95_us", displayTimes) +
               probe_frame_cadence(L"present", displayGaps, shown ? tail(lastShown) : us(deadline - sampling)));
+    if (display && details)
+        print(STD_OUTPUT_HANDLE, L"present_expired_before_decode\t" + std::to_wstring(expiredBeforeDecode) + L"\n" +
+              L"present_swap_drops\t" + std::to_wstring(swapDrops) + L"\n" +
+              probe_percentile(L"present_after_due_p95_us", displayLateness));
     if (details) print(STD_OUTPUT_HANDLE, std::wstring(L"path\t") + transfer::connection_path_label(channel->connection_path()) + L"\n");
     if (details) {
         print(STD_OUTPUT_HANDLE, std::wstring(L"decode_output\t") +
@@ -439,10 +444,12 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     }
     if (firstHost) {
         const auto difference = [&](remote::FrameMeasurement field) { return lastHost[field] - (*firstHost)[field]; };
+        const auto encodeTiming = std::ranges::any_of(encodeTimes, [](auto duration) { return duration != 0; })
+            ? probe_percentile(L"host_scale_encode_p95_us", encodeTimes) : std::wstring{};
         print(STD_OUTPUT_HANDLE, L"host_sample_us\t" + std::to_wstring(difference(remote::captureElapsedUs)) +
               L"\nhost_captured_steps\t" + std::to_wstring(difference(remote::capturedCount)) +
               L"\nhost_skipped_steps\t" + std::to_wstring(difference(remote::skippedCount)) + L"\n" +
-              probe_percentile(L"host_scale_encode_p95_us", encodeTimes) + probe_percentile(L"host_queue_p95_us", queueTimes) +
+              encodeTiming + probe_percentile(L"host_queue_p95_us", queueTimes) +
               probe_percentile(L"host_send_p95_us", sendTimes));
     } else if (details) print(STD_OUTPUT_HANDLE, L"host_metrics\tunavailable\n");
     return 0;
@@ -847,12 +854,13 @@ int wmain(int argc, wchar_t* argv[]) {
             namespace remote = transfer::remote;
             remote::Mode mode{1920, 1080, remote::View::current, remote::Codec::hevc};
             unsigned megabits{};
-            bool show{}, details{}, direct{};
+            bool show{}, details{}, direct{}, fourK{};
             transfer::fs::path trace;
             for (int i = 4; i < argc; ++i) {
                 const std::wstring_view option = argv[i];
-                if (option == L"--4k" && mode.width == 1920) { mode.width = 3840; mode.height = 2160; }
+                if (option == L"--4k" && !fourK) { fourK = true; mode.width = 3840; mode.height = 2160; }
                 else if (option == L"--extend" && mode.view == remote::View::current) mode.view = remote::View::extended;
+                else if (option == L"--guest-display" && mode.view == remote::View::current) mode.view = remote::View::guestDisplay;
                 else if (option == L"--h264" && mode.codec == remote::Codec::hevc) mode.codec = remote::Codec::h264;
                 else if (option == L"--show" && !show) show = true;
                 else if (option == L"--details" && !details) details = true;
@@ -868,6 +876,14 @@ int wmain(int argc, wchar_t* argv[]) {
                 }
                 else { help(STD_ERROR_HANDLE); return 2; }
             }
+            if (mode.view == remote::View::guestDisplay && !fourK) {
+                const auto size = remote::active_display_size(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY));
+                if (size.width > 3840 || size.height > 2160)
+                    throw transfer::Error{L"원격 제어는 최대 3840 × 2160 화면을 지원합니다."};
+                mode.width = static_cast<std::uint16_t>(size.width);
+                mode.height = static_cast<std::uint16_t>(size.height);
+            }
+            if (!mode.valid()) throw transfer::Error{L"지원하지 않는 원격 화면 해상도입니다."};
             const auto key = transfer::utf8(argv[3]);
             if (!direct) return remote_probe(argv[2], key, mode, megabits, show, details || !trace.empty(), trace, stop);
             const transfer::Network network;
@@ -884,18 +900,10 @@ int wmain(int argc, wchar_t* argv[]) {
             std::stop_callback cancelAssociation(stop, [&] { association.request_stop(); });
             int code = 1;
             bool connected = false;
-            transfer::run_wifi_direct_client(association.get_token(), offer->deviceName, [&](std::wstring_view) {
-                std::optional<transfer::WifiDirectOffer> advertised;
-                if (offer->linkLocal.empty()) {
-                    const auto refreshStarted = Clock::now();
-                    advertised = transfer::query_wifi_direct_offer(argv[2], key, stop);
-                    timing(L"direct_offer_refresh_ms",
-                           std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - refreshStarted));
-                }
-                const auto address = transfer::scoped_wifi_direct_address(advertised ? advertised->linkLocal : offer->linkLocal);
-                if (address.empty()) throw transfer::Error{L"상대 PC의 Wi-Fi Direct IPv6 주소를 확인할 수 없습니다."};
+            transfer::run_wifi_direct_client(association.get_token(), offer->deviceName, [&](const auto& endpoint) {
+                if (!endpoint || !endpoint->usable()) return;
                 connected = true;
-                code = remote_probe(address, key, mode, megabits, show, true, trace, stop);
+                code = remote_probe(endpoint->remote, key, mode, megabits, show, true, trace, stop, endpoint);
                 association.request_stop();
             }, timing);
             if (!connected && !stop.stop_requested()) throw transfer::Error{L"상대 PC와 Wi-Fi Direct 그룹을 열지 못했습니다."};
@@ -922,14 +930,15 @@ int wmain(int argc, wchar_t* argv[]) {
                 if (argc == 5) arguments += L" --game " + std::wstring(argv[4]);
                 else arguments += L" --choose-game";
             }
-            bool extend = false, h264 = false;
+            std::wstring_view displayOption;
+            bool h264 = false;
             for (int i = 4; !game && i < argc; ++i) {
                 const std::wstring_view option = argv[i];
-                if (option == L"--extend" && !extend) extend = true;
+                if ((option == L"--extend" || option == L"--guest-display") && displayOption.empty()) displayOption = option;
                 else if (option == L"--h264" && !h264) h264 = true;
                 else { help(STD_ERROR_HANDLE); return 2; }
             }
-            if (extend) arguments += L" --extend";
+            if (!displayOption.empty()) { arguments += L' '; arguments += displayOption; }
             if (h264) arguments += L" --h264";
             SHELLEXECUTEINFOW launch{sizeof(launch)};
             launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
@@ -1034,6 +1043,8 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             const transfer::Network network;
             options.identityFolder = transfer::data_folder();
+            auto recordDevice = options.expectedDevice;
+            options.peerIdentified = [&](std::string_view device) { recordDevice = device; };
             options.retrying = [](unsigned attempt) {
                 print(STD_ERROR_HANDLE, L"Reconnecting (" + std::to_wstring(attempt) + L"/3)\n");
             };
@@ -1050,14 +1061,14 @@ int wmain(int argc, wchar_t* argv[]) {
                 [&](size_t index, const auto& result) {
                     current.reset();
                     transfer::append_record(options.identityFolder, {std::time(nullptr), false, true, argv[address],
-                                            argv[address], paths[index], L"완료", result.bytes, elapsed, {}});
+                                            argv[address], paths[index], L"완료", result.bytes, elapsed, recordDevice});
                     print(STD_OUTPUT_HANDLE, result_line(L"sent", result));
                 });
             } catch (const transfer::Error& error) {
                 const auto failed = error.item.value_or(current.value_or(paths.size() == 1 ? 0 : paths.size()));
                 if (failed < paths.size())
                     transfer::append_record(options.identityFolder, {std::time(nullptr), false, false, argv[address],
-                                            argv[address], paths[failed], error.message, 0, elapsed, {}});
+                                            argv[address], paths[failed], error.message, 0, elapsed, recordDevice});
                 throw;
             }
             return 0;
@@ -1101,9 +1112,9 @@ int wmain(int argc, wchar_t* argv[]) {
                 published = info.complete;
                 if (report) log(info);
             };
-            callbacks.acceptBatch = [&](const auto& offers, std::stop_token, void*) {
-                std::vector<bool> choices(offers.size());
-                for (size_t index = 0; index < offers.size(); ++index) {
+            callbacks.acceptBatch = [&](const auto& batch, std::stop_token, void*) {
+                std::vector<bool> choices(batch->items.size());
+                for (size_t index = 0; index < choices.size(); ++index) {
                     if (!selection.empty() && !std::ranges::binary_search(selection, index)) continue;
                     choices[index] = true;
                     if (once) break;

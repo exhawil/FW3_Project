@@ -127,8 +127,10 @@ struct TlsStream::State {
     CtxtHandle context{};
     SecPkgContext_StreamSizes sizes{};
     Binding channelBinding{};
-    std::vector<char> encrypted, plaintext, outgoing;
-    std::size_t plainOffset{};
+    std::unique_ptr<char[]> encrypted;
+    std::vector<char> outgoing;
+    std::span<const char> plaintext;
+    std::size_t cipherCapacity{}, cipherSize{}, cipherOffset{};
     bool server{};
 
     State(Reader reader, Writer writer, bool inbound)
@@ -140,29 +142,48 @@ struct TlsStream::State {
     }
 
     void append_ciphertext() {
-        if (encrypted.size() >= maximumBuffered) throw std::runtime_error("TLS record exceeds receive limit");
-        std::array<char, 16 * 1024> block;
-        const auto count = receive(std::span(block).first(std::min(block.size(), maximumBuffered - encrypted.size())));
+        const auto remaining = cipherSize - cipherOffset;
+        if (remaining >= maximumBuffered) throw std::runtime_error("TLS record exceeds receive limit");
+        const auto block = std::min<std::size_t>(16 * 1024, maximumBuffered - remaining);
+        if (!remaining) cipherOffset = cipherSize = 0;
+        if (remaining + block > cipherCapacity) {
+            const auto capacity = std::min(maximumBuffered, std::max(remaining + block, cipherCapacity * 2));
+            auto next = std::make_unique_for_overwrite<char[]>(capacity);
+            if (remaining) std::memcpy(next.get(), encrypted.get() + cipherOffset, remaining);
+            encrypted = std::move(next);
+            cipherCapacity = capacity;
+            cipherOffset = 0;
+            cipherSize = remaining;
+        } else if (cipherCapacity - cipherSize < block) {
+            std::memmove(encrypted.get(), encrypted.get() + cipherOffset, remaining);
+            cipherOffset = 0;
+            cipherSize = remaining;
+        }
+        const auto count = receive({encrypted.get() + cipherSize, block});
         if (!count) throw std::runtime_error("Remote connection closed");
-        encrypted.insert(encrypted.end(), block.begin(), block.begin() + count);
+        cipherSize += count;
     }
 
-    void retain_extra(std::span<const SecBuffer> buffers) {
+    std::span<char> ciphertext() const noexcept {
+        return std::span(encrypted.get(), cipherSize).subspan(cipherOffset);
+    }
+
+    static std::size_t extra_bytes(std::span<const SecBuffer> buffers, std::size_t inputSize) {
         for (const auto& buffer : buffers) {
             if (buffer.BufferType == SECBUFFER_EXTRA) {
-                if (buffer.cbBuffer > encrypted.size()) throw std::runtime_error("Invalid TLS record");
-                encrypted.erase(encrypted.begin(), encrypted.end() - buffer.cbBuffer);
-                return;
+                if (buffer.cbBuffer > inputSize) throw std::runtime_error("Invalid TLS record");
+                return buffer.cbBuffer;
             }
         }
-        encrypted.clear();
+        return 0;
     }
 
     void handshake() {
         bool firstClientPass = !server;
         while (true) {
-            if (encrypted.empty() && !firstClientPass) append_ciphertext();
-            SecBuffer input[]{{static_cast<ULONG>(encrypted.size()), SECBUFFER_TOKEN, encrypted.data()},
+            if (cipherOffset == cipherSize && !firstClientPass) append_ciphertext();
+            const auto bytes = ciphertext();
+            SecBuffer input[]{{static_cast<ULONG>(bytes.size()), SECBUFFER_TOKEN, bytes.data()},
                               {0, SECBUFFER_EMPTY, nullptr}};
             SecBufferDesc in{SECBUFFER_VERSION, 2, input};
             SecBuffer output{0, SECBUFFER_TOKEN, nullptr};
@@ -187,7 +208,7 @@ struct TlsStream::State {
             }
             if (status != SEC_I_CONTINUE_NEEDED) check(status, "Establish TLS connection");
             if (output.cbBuffer) send({static_cast<const char*>(output.pvBuffer), output.cbBuffer});
-            retain_extra(input);
+            cipherOffset = cipherSize - extra_bytes(input, bytes.size());
             if (status == SEC_E_OK) break;
         }
         check(QueryContextAttributesW(&context, SECPKG_ATTR_STREAM_SIZES, &sizes), "Read TLS record sizes");
@@ -212,8 +233,9 @@ struct TlsStream::State {
 
     void read_record() {
         for (;;) {
-            if (encrypted.empty()) append_ciphertext();
-            SecBuffer buffers[4]{{static_cast<ULONG>(encrypted.size()), SECBUFFER_DATA, encrypted.data()},
+            if (cipherOffset == cipherSize) append_ciphertext();
+            const auto input = ciphertext();
+            SecBuffer buffers[4]{{static_cast<ULONG>(input.size()), SECBUFFER_DATA, input.data()},
                                   {0, SECBUFFER_EMPTY, nullptr}, {0, SECBUFFER_EMPTY, nullptr},
                                   {0, SECBUFFER_EMPTY, nullptr}};
             SecBufferDesc record{SECBUFFER_VERSION, 4, buffers};
@@ -224,16 +246,16 @@ struct TlsStream::State {
             }
             if (status == SEC_I_CONTEXT_EXPIRED) throw TlsPeerClosed{};
             check(status, "Decrypt remote session record");
-            plaintext.clear();
-            plainOffset = 0;
+            const auto remaining = extra_bytes(buffers, input.size());
+            if (remaining == input.size()) throw std::runtime_error("TLS record consumed no data");
+            cipherOffset = cipherSize - remaining;
             for (const auto& buffer : buffers) {
                 if (buffer.BufferType == SECBUFFER_DATA && buffer.cbBuffer) {
-                    const auto start = static_cast<const char*>(buffer.pvBuffer);
-                    plaintext.assign(start, start + buffer.cbBuffer);
+                    // Schannel decrypts in place. Keep this view until the caller consumes the record.
+                    plaintext = {static_cast<const char*>(buffer.pvBuffer), buffer.cbBuffer};
+                    return;
                 }
             }
-            retain_extra(buffers);
-            if (!plaintext.empty()) return;
         }
     }
 };
@@ -247,16 +269,16 @@ TlsStream::~TlsStream() = default;
 const TlsStream::Binding& TlsStream::binding() const { return state_->channelBinding; }
 
 bool TlsStream::buffered() const noexcept {
-    return state_->plainOffset != state_->plaintext.size() || !state_->encrypted.empty();
+    return !state_->plaintext.empty() || state_->cipherOffset != state_->cipherSize;
 }
 
 std::size_t TlsStream::read_some(std::span<char> bytes) {
     if (bytes.empty()) return 0;
     auto& state = *state_;
-    if (state.plainOffset == state.plaintext.size()) state.read_record();
-    const auto count = std::min(bytes.size(), state.plaintext.size() - state.plainOffset);
-    std::memcpy(bytes.data(), state.plaintext.data() + state.plainOffset, count);
-    state.plainOffset += count;
+    if (state.plaintext.empty()) state.read_record();
+    const auto count = std::min(bytes.size(), state.plaintext.size());
+    std::memcpy(bytes.data(), state.plaintext.data(), count);
+    state.plaintext = state.plaintext.subspan(count);
     return count;
 }
 

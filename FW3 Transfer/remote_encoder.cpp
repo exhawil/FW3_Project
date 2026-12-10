@@ -41,9 +41,12 @@ struct VideoEncoder::State {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
         NV_ENC_REGISTERED_PTR handle{};
     };
-    std::array<Input, 2> captureInputs{};
-    std::size_t nextCaptureInput{};
+    std::array<Input, 2> ownedInputs{};
+    std::size_t nextOwnedInput{};
+    Input captureInput;
+    NV_ENC_INPUT_PTR mappedInput{};
     NV_ENC_OUTPUT_PTR output{};
+    bool outputLocked{};
     NV_ENC_CONFIG config{};
     NV_ENC_INITIALIZE_PARAMS initialization{};
     std::uint32_t width{}, height{};
@@ -62,23 +65,51 @@ struct VideoEncoder::State {
     }
 
     NV_ENC_REGISTERED_PTR input_for(ID3D11Texture2D& frame) {
-        for (const auto& input : captureInputs)
+        for (const auto& input : ownedInputs)
             if (input.texture.Get() == &frame) return input.handle;
 
-        auto& input = captureInputs[nextCaptureInput];
+        auto& input = ownedInputs[nextOwnedInput];
         if (input.handle) check(api.nvEncUnregisterResource(encoder, input.handle), "Unregister D3D11 NVENC input");
         input = {};
         const auto handle = register_input(frame);
         input.texture = &frame;
         input.handle = handle;
-        nextCaptureInput = (nextCaptureInput + 1) % captureInputs.size();
+        nextOwnedInput = (nextOwnedInput + 1) % ownedInputs.size();
         return handle;
     }
 
+    NVENCSTATUS unlock_output() noexcept {
+        if (!outputLocked) return NV_ENC_SUCCESS;
+        const auto status = api.nvEncUnlockBitstream(encoder, output);
+        if (status == NV_ENC_SUCCESS) outputLocked = false;
+        return status;
+    }
+
+    NVENCSTATUS unmap_input() noexcept {
+        if (!mappedInput) return NV_ENC_SUCCESS;
+        const auto status = api.nvEncUnmapInputResource(encoder, mappedInput);
+        if (status == NV_ENC_SUCCESS) mappedInput = nullptr;
+        return status;
+    }
+
+    NVENCSTATUS unregister_capture() noexcept {
+        if (!captureInput.handle) return NV_ENC_SUCCESS;
+        const auto status = api.nvEncUnregisterResource(encoder, captureInput.handle);
+        if (status == NV_ENC_SUCCESS) captureInput = {};
+        return status;
+    }
+
+    void release_frame() noexcept {
+        unlock_output();
+        unmap_input();
+        unregister_capture();
+    }
+
     ~State() {
-        if (output) api.nvEncDestroyBitstreamBuffer(encoder, output);
-        for (const auto& input : captureInputs)
+        release_frame();
+        for (const auto& input : ownedInputs)
             if (input.handle) api.nvEncUnregisterResource(encoder, input.handle);
+        if (output) api.nvEncDestroyBitstreamBuffer(encoder, output);
         if (encoder) api.nvEncDestroyEncoder(encoder);
         if (library) FreeLibrary(library);
     }
@@ -183,12 +214,12 @@ VideoEncoder::~VideoEncoder() = default;
 
 void VideoEncoder::clear_input_surfaces() {
     auto& state = *state_;
-    for (auto& input : state.captureInputs) {
+    for (auto& input : state.ownedInputs) {
         if (!input.handle) continue;
         check(state.api.nvEncUnregisterResource(state.encoder, input.handle), "Unregister D3D11 NVENC input");
         input = {};
     }
-    state.nextCaptureInput = 0;
+    state.nextOwnedInput = 0;
 }
 
 void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
@@ -205,23 +236,33 @@ void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
     state.config = config;
 }
 
-void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet, bool keyFrame) {
+void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet, bool keyFrame, Surface surface) {
     auto& state = *state_;
+    if (state.outputLocked || state.mappedInput || state.captureInput.handle)
+        throw std::runtime_error("Previous NVENC frame did not release its resources");
     D3D11_TEXTURE2D_DESC desc{};
     frame.GetDesc(&desc);
     if (desc.Width != state.width || desc.Height != state.height || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
         desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1)
         throw std::invalid_argument("NVENC input must match the encoder's BGRA surface");
 
+    struct ReleaseFrame {
+        State& state;
+        ~ReleaseFrame() { state.release_frame(); }
+    } release{state};
+
+    // Windows Graphics Capture owns its back buffers and can recycle them when the frame closes.
     NV_ENC_MAP_INPUT_RESOURCE mapped{};
     mapped.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-    mapped.registeredResource = state.input_for(frame);
+    if (surface == Surface::capture) {
+        state.captureInput.handle = state.register_input(frame);
+        state.captureInput.texture = &frame;
+        mapped.registeredResource = state.captureInput.handle;
+    } else {
+        mapped.registeredResource = state.input_for(frame);
+    }
     check(state.api.nvEncMapInputResource(state.encoder, &mapped), "Map NVENC input surface");
-    struct Unmap {
-        State& state;
-        NV_ENC_INPUT_PTR input;
-        ~Unmap() { state.api.nvEncUnmapInputResource(state.encoder, input); }
-    } unmap{state, mapped.mappedResource};
+    state.mappedInput = mapped.mappedResource;
 
     NV_ENC_PIC_PARAMS pic{};
     pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -238,12 +279,12 @@ void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet
     bits.version = NV_ENC_LOCK_BITSTREAM_VER;
     bits.outputBitstream = state.output;
     check(state.api.nvEncLockBitstream(state.encoder, &bits), "Read encoded video frame");
-    struct Unlock {
-        State& state;
-        ~Unlock() { state.api.nvEncUnlockBitstream(state.encoder, state.output); }
-    } unlock{state};
+    state.outputLocked = true;
     const auto* begin = static_cast<const std::byte*>(bits.bitstreamBufferPtr);
     packet.assign(begin, begin + bits.bitstreamSizeInBytes);
+    check(state.unlock_output(), "Unlock NVENC bitstream");
+    check(state.unmap_input(), "Unmap NVENC input surface");
+    check(state.unregister_capture(), "Unregister D3D11 NVENC capture surface");
 }
 
 } // namespace fw3::transfer::remote

@@ -241,6 +241,85 @@ struct ProbeFailures {
 };
 ProbeFailures failedProbes;
 
+using ResolvedAddresses = std::unique_ptr<ADDRINFOEXW, decltype(&FreeAddrInfoExW)>;
+
+class RelayAddressPreference {
+public:
+    int family(const Settings& settings) {
+        const std::lock_guard lock(mutex_);
+        const auto entry = find(settings);
+        return entry != recent_.end() && Clock::now() - entry->used < 5min ? entry->family : AF_UNSPEC;
+    }
+
+    void remember(const Settings& settings, int family) {
+        const std::lock_guard lock(mutex_);
+        auto entry = find(settings);
+        if (entry != recent_.end()) {
+            entry->family = family;
+            entry->used = Clock::now();
+            recent_.splice(recent_.begin(), recent_, entry);
+        } else {
+            recent_.push_front({settings.host, settings.port, family, Clock::now()});
+            if (recent_.size() > 8) recent_.pop_back();
+        }
+    }
+
+private:
+    struct Entry {
+        std::wstring host;
+        unsigned port;
+        int family;
+        Clock::time_point used;
+    };
+    std::list<Entry>::iterator find(const Settings& settings) {
+        return std::ranges::find_if(recent_, [&](const auto& entry) {
+            return entry.port == settings.port && entry.host == settings.host;
+        });
+    }
+
+    std::mutex mutex_;
+    std::list<Entry> recent_;
+};
+
+RelayAddressPreference relayAddresses;
+
+ResolvedAddresses resolve_relay(const Settings& settings, std::stop_token stop) {
+    if (stop.stop_requested()) fail(L"중계 연결을 취소했습니다.");
+    const StopEvent cancelled(stop);
+    const std::unique_ptr<void, decltype(&CloseHandle)> completed(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    if (!cancelled || !completed) throw Error{L"중계 서버 주소 조회 이벤트를 만들 수 없습니다.", true};
+
+    ADDRINFOEXW hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_NUMERICSERV;
+    ADDRINFOEXW* raw{};
+    OVERLAPPED query{};
+    query.hEvent = completed.get();
+    HANDLE operation{};
+    const auto servicePort = std::to_wstring(settings.port);
+    auto status = GetAddrInfoExW(settings.host.c_str(), servicePort.c_str(), NS_DNS, nullptr, &hints,
+                                 &raw, nullptr, &query, nullptr, &operation);
+    DWORD wait = WAIT_OBJECT_0 + 1;
+    if (status == WSA_IO_PENDING) {
+        const HANDLE signals[]{cancelled.get(), completed.get()};
+        wait = WaitForMultipleObjects(2, signals, FALSE, 5000);
+        if (wait != WAIT_OBJECT_0 + 1) {
+            GetAddrInfoExCancel(&operation);
+            // The provider may still write to query and raw if completion won the race.
+            WaitForSingleObject(completed.get(), INFINITE);
+        }
+        status = GetAddrInfoExOverlappedResult(&query);
+    }
+    ResolvedAddresses resolved(raw, FreeAddrInfoExW);
+    if (stop.stop_requested()) fail(L"중계 연결을 취소했습니다.");
+    if (wait == WAIT_TIMEOUT) throw Error{L"중계 서버 주소 조회 시간이 초과되었습니다.", true};
+    if (wait != WAIT_OBJECT_0 + 1 || status != 0 || !resolved)
+        throw Error{L"중계 서버 주소를 찾을 수 없습니다.", true};
+    return resolved;
+}
+
 Connection dial(const Settings& settings, std::stop_token stop) {
     if (settings.host.starts_with(web_relay::endpointPrefix)) {
         if (stop.stop_requested()) fail(L"중계 연결을 취소했습니다.");
@@ -249,19 +328,13 @@ Connection dial(const Settings& settings, std::stop_token stop) {
         if (!set_nonblocking(connection.socket)) fail(L"터널 연결을 준비할 수 없습니다.");
         return connection;
     }
-    ADDRINFOW hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_NUMERICSERV;
-    ADDRINFOW* raw{};
-    const auto servicePort = std::to_wstring(settings.port);
-    if (GetAddrInfoW(settings.host.c_str(), servicePort.c_str(), &hints, &raw) != 0)
-        throw Error{L"중계 서버 주소를 찾을 수 없습니다.", true};
-    const std::unique_ptr<ADDRINFOW, decltype(&FreeAddrInfoW)> resolved(raw, FreeAddrInfoW);
-    std::vector<const ADDRINFOW*> addresses;
-    for (auto* entry = raw; entry; entry = entry->ai_next) addresses.push_back(entry);
+    const auto resolved = resolve_relay(settings, stop);
+    std::vector<const ADDRINFOEXW*> addresses;
+    for (auto* entry = resolved.get(); entry; entry = entry->ai_next) addresses.push_back(entry);
     if (addresses.size() > 1) {
+        const auto family = relayAddresses.family(settings);
+        const auto preferred = std::ranges::find_if(addresses, [&](const auto* entry) { return entry->ai_family == family; });
+        if (preferred != addresses.end()) std::rotate(addresses.begin(), preferred, preferred + 1);
         const auto alternate = std::find_if(addresses.begin() + 1, addresses.end(), [&](const auto* entry) {
             return entry->ai_family != addresses.front()->ai_family;
         });
@@ -269,22 +342,33 @@ Connection dial(const Settings& settings, std::stop_token stop) {
     }
 
     const auto deadline = Clock::now() + 5s;
+    const StopEvent cancelled(stop);
+    const std::unique_ptr<void, decltype(&WSACloseEvent)> connected(WSACreateEvent(), WSACloseEvent);
+    if (!cancelled || !connected) throw Error{L"중계 연결 이벤트를 만들 수 없습니다.", true};
+    const HANDLE signals[]{cancelled.get(), connected.get()};
     auto nextAttempt = Clock::now();
     auto next = addresses.begin();
-    std::list<Connection> pending;
+    struct PendingDial { Connection connection; int family; };
+    std::list<PendingDial> pending;
     while (!stop.stop_requested() && Clock::now() < deadline) {
         const bool canStart = next != addresses.end() && pending.size() < FD_SETSIZE;
         if (canStart && (pending.empty() || Clock::now() >= nextAttempt)) {
             const auto* entry = *next++;
             Connection connection;
             connection.socket = socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
-            if (connection.socket == INVALID_SOCKET || !set_nonblocking(connection.socket)) continue;
+            if (connection.socket == INVALID_SOCKET || WSAEventSelect(connection.socket, connected.get(), FD_CONNECT))
+                continue;
             (void)allow_port_reuse(connection.socket);
             set_nodelay(connection.socket);
             nextAttempt = Clock::now() + 250ms;
-            if (connect(connection.socket, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0)
-                return connection;
-            if (WSAGetLastError() == WSAEWOULDBLOCK) pending.emplace_back(std::move(connection));
+            if (connect(connection.socket, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0) {
+                if (!stop.stop_requested() && !WSAEventSelect(connection.socket, nullptr, 0)) {
+                    relayAddresses.remember(settings, entry->ai_family);
+                    return connection;
+                }
+                continue;
+            }
+            if (WSAGetLastError() == WSAEWOULDBLOCK) pending.push_back({std::move(connection), entry->ai_family});
             continue;
         }
         if (pending.empty()) break;
@@ -292,21 +376,24 @@ Connection dial(const Settings& settings, std::stop_token stop) {
         const auto until = canStart ? std::min(deadline, nextAttempt) : deadline;
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
         if (remaining <= 0ms) continue;
-        timeval timeout{0, static_cast<long>(std::min(remaining, 100ms).count() * 1000)};
-        fd_set writable{}, failed{};
-        for (const auto& connection : pending) {
-            FD_SET(connection.socket, &writable);
-            FD_SET(connection.socket, &failed);
-        }
-        const auto changed = select(0, nullptr, &writable, &failed, &timeout);
-        if (changed == SOCKET_ERROR || stop.stop_requested()) break;
-        if (!changed) continue;
+        const auto wait = WaitForMultipleObjects(2, signals, FALSE, static_cast<DWORD>(remaining.count()));
+        if (wait == WAIT_TIMEOUT) continue;
+        if (wait != WAIT_OBJECT_0 + 1 || stop.stop_requested()) break;
+        // Clear the shared event once, before reading each socket's independent FD_CONNECT record.
+        if (!WSAResetEvent(connected.get())) break;
         for (auto attempt = pending.begin(); attempt != pending.end();) {
-            if (FD_ISSET(attempt->socket, &writable) && !FD_ISSET(attempt->socket, &failed) &&
-                connect_succeeded(attempt->socket)) return std::move(*attempt);
-            if (FD_ISSET(attempt->socket, &failed) || FD_ISSET(attempt->socket, &writable))
+            WSANETWORKEVENTS events{};
+            if (WSAEnumNetworkEvents(attempt->connection.socket, nullptr, &events)) {
                 attempt = pending.erase(attempt);
-            else ++attempt;
+                continue;
+            }
+            if (!(events.lNetworkEvents & FD_CONNECT)) { ++attempt; continue; }
+            if (!events.iErrorCode[FD_CONNECT_BIT] && !stop.stop_requested() &&
+                !WSAEventSelect(attempt->connection.socket, nullptr, 0)) {
+                relayAddresses.remember(settings, attempt->family);
+                return std::move(attempt->connection);
+            }
+            attempt = pending.erase(attempt);
         }
     }
     if (stop.stop_requested()) fail(L"중계 연결을 취소했습니다.");

@@ -17,6 +17,7 @@ using namespace fw3::transfer::remote;
 
 struct HandleClose { void operator()(void* value) const noexcept { CloseHandle(value); } };
 using Handle = std::unique_ptr<void, HandleClose>;
+using LocalMemory = std::unique_ptr<void, decltype(&LocalFree)>;
 struct ServiceState {
     SERVICE_STATUS_HANDLE status{};
     Handle stop;
@@ -56,6 +57,14 @@ std::vector<BYTE> token_user(HANDLE token) {
     std::vector<BYTE> bytes(length);
     if (bytes.empty() || !GetTokenInformation(token, TokenUser, bytes.data(), length, &length)) return {};
     return bytes;
+}
+
+std::wstring sid_string(const std::vector<BYTE>& user) {
+    LPWSTR text{};
+    if (user.empty() || !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &text))
+        return {};
+    const LocalMemory owned(text, LocalFree);
+    return text;
 }
 
 bool managed_event_name(std::wstring_view event) {
@@ -106,14 +115,46 @@ Handle system_session_token(DWORD session) {
     return launchToken;
 }
 
-void start_consent_worker(DWORD hostPid, std::wstring_view event) {
+DWORD wait_for_consent_worker(HANDLE stop, HANDLE worker, HANDLE ready) {
+    const HANDLE signals[]{stop, worker, ready};
+    switch (WaitForMultipleObjects(static_cast<DWORD>(std::size(signals)), signals, FALSE, 3000)) {
+    case WAIT_OBJECT_0: return ERROR_CANCELLED;
+    case WAIT_OBJECT_0 + 1: {
+        DWORD status{};
+        if (!GetExitCodeProcess(worker, &status)) return GetLastError();
+        return status ? status : ERROR_PROCESS_ABORTED;
+    }
+    case WAIT_OBJECT_0 + 2: return ERROR_SUCCESS;
+    case WAIT_TIMEOUT: return ERROR_TIMEOUT;
+    default: return GetLastError();
+    }
+}
+
+bool start_consent_worker(DWORD hostPid, std::wstring_view event, HANDLE stop) {
+    const auto failed = [](PCWSTR step, DWORD error) {
+        consent_start_failure(step, error);
+        return false;
+    };
     DWORD session{};
-    if (!ProcessIdToSessionId(hostPid, &session) || !session) return;
+    if (!ProcessIdToSessionId(hostPid, &session)) return failed(L"Find host session", GetLastError());
+    if (!session) return failed(L"Find host session", ERROR_INVALID_PARAMETER);
     const auto launchToken = system_session_token(session);
-    if (!launchToken) return consent_start_failure(L"Create session token", GetLastError());
+    if (!launchToken) return failed(L"Create session token", GetLastError());
+
+    const auto readyName = consent_ready_name(event);
+    PSECURITY_DESCRIPTOR security{};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:SYD:P(A;;GA;;;SY)", SDDL_REVISION_1,
+                                                               &security, nullptr))
+        return failed(L"Create readiness security descriptor", GetLastError());
+    SECURITY_ATTRIBUTES access{sizeof(access), security, FALSE};
+    SetLastError(ERROR_SUCCESS);
+    const Handle ready(CreateEventW(&access, TRUE, FALSE, readyName.c_str()));
+    const auto readyError = GetLastError();
+    LocalFree(security);
+    if (!ready || readyError == ERROR_ALREADY_EXISTS) return failed(L"Create readiness event", readyError);
 
     const auto serviceImage = std::filesystem::path(image_path(GetCurrentProcess()));
-    if (serviceImage.empty()) return consent_start_failure(L"QueryFullProcessImageName", GetLastError());
+    if (serviceImage.empty()) return failed(L"QueryFullProcessImageName", GetLastError());
     const auto directory = serviceImage.parent_path();
     const auto image = directory / consentExecutable;
     std::wstring command = L"\"" + image.wstring() + L"\" --consent-worker " + std::to_wstring(hostPid) + L" " +
@@ -124,14 +165,13 @@ void start_consent_worker(DWORD hostPid, std::wstring_view event) {
     PROCESS_INFORMATION info{};
     if (!CreateProcessAsUserW(launchToken.get(), image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                               nullptr, directory.c_str(), &startup, &info))
-        return consent_start_failure(L"CreateProcessAsUser", GetLastError());
+        return failed(L"CreateProcessAsUser", GetLastError());
     CloseHandle(info.hThread);
     const Handle worker(info.hProcess);
-    if (WaitForSingleObject(worker.get(), 200) == WAIT_OBJECT_0) {
-        DWORD status{};
-        if (GetExitCodeProcess(worker.get(), &status) && status)
-            consent_start_failure(L"UAC helper initialization", status);
-    }
+    const auto status = wait_for_consent_worker(stop, worker.get(), ready.get());
+    if (status == ERROR_SUCCESS) return true;
+    if (WaitForSingleObject(worker.get(), 0) == WAIT_TIMEOUT) TerminateProcess(worker.get(), status);
+    return status == ERROR_CANCELLED ? false : failed(L"UAC helper initialization", status);
 }
 
 template<class T> bool query_session(DWORD session, WTS_INFO_CLASS property, T& value) {
@@ -165,12 +205,8 @@ Handle create_gamepad_worker(HANDLE pipe, const std::filesystem::path& cli, cons
     DWORD tokenSession{};
     if (!token_value(token.get(), TokenElevation, elevation) || elevation.TokenIsElevated ||
         !token_value(token.get(), TokenSessionId, tokenSession) || tokenSession != session) return {};
-    const auto user = token_user(token.get());
-    LPWSTR sidText{};
-    if (user.empty() || !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sidText))
-        return {};
-    const std::wstring sid(sidText);
-    LocalFree(sidText);
+    const auto sid = sid_string(token_user(token.get()));
+    if (sid.empty()) return {};
     DWORD approved{}, bytes = sizeof(approved);
     if (RegGetValueW(HKEY_LOCAL_MACHINE, gamepadApprovalKey, sid.c_str(), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
                     nullptr, &approved, &bytes) != ERROR_SUCCESS || approved != 1) return {};
@@ -181,7 +217,8 @@ Handle create_gamepad_worker(HANDLE pipe, const std::filesystem::path& cli, cons
     const auto descriptor = L"D:P(A;;GA;;;SY)(A;;0x101000;;;" + sid + L")";
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.c_str(), SDDL_REVISION_1, &security, nullptr))
         return {};
-    SECURITY_ATTRIBUTES access{sizeof(access), security, FALSE};
+    const LocalMemory ownedSecurity(security, LocalFree);
+    SECURITY_ATTRIBUTES access{sizeof(access), ownedSecurity.get(), FALSE};
     std::wstring command = L"\"" + cli.native() + L"\" --gamepad-worker " + std::to_wstring(pid) + L" " + request.tag.data();
     wchar_t desktop[] = L"winsta0\\default";
     STARTUPINFOW startup{sizeof(startup)};
@@ -190,7 +227,6 @@ Handle create_gamepad_worker(HANDLE pipe, const std::filesystem::path& cli, cons
     const bool launched = session != WTSGetActiveConsoleSessionId() &&
         CreateProcessAsUserW(launchToken.get(), cli.c_str(), command.data(), &access, nullptr, FALSE, CREATE_NO_WINDOW,
                              nullptr, cli.parent_path().c_str(), &startup, &info);
-    LocalFree(security);
     if (!launched) return {};
     CloseHandle(info.hThread);
     workerPid = info.dwProcessId;
@@ -230,10 +266,9 @@ Handle create_host(HANDLE pipe, const std::wstring& expected, const HostRequest&
                   reinterpret_cast<const TOKEN_USER*>(adminUser.data())->User.Sid) ||
         !token_value(admin.get(), TokenElevation, adminElevation) || !adminElevation.TokenIsElevated ||
         !token_value(admin.get(), TokenSessionId, tokenSession) || tokenSession != session) return {};
-    LPWSTR sid{};
-    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(sourceUser.data())->User.Sid, &sid)) return {};
+    const auto sid = sid_string(sourceUser);
+    if (sid.empty()) return {};
     const auto approvals = std::wstring(hostApprovalKey) + sid;
-    LocalFree(sid);
     for (size_t i = 0; i < request.count; ++i) {
         const auto& peer = request.peers[i];
         const std::wstring name(peer.begin(), peer.end());
@@ -254,6 +289,7 @@ Handle create_host(HANDLE pipe, const std::wstring& expected, const HostRequest&
     }
     void* environment{};
     if (!CreateEnvironmentBlock(&environment, launchToken.get(), FALSE)) return {};
+    const std::unique_ptr<void, decltype(&DestroyEnvironmentBlock)> ownedEnvironment(environment, DestroyEnvironmentBlock);
     wchar_t desktop[] = L"winsta0\\default";
     STARTUPINFOW startup{sizeof(startup)};
     startup.lpDesktop = desktop;
@@ -262,8 +298,7 @@ Handle create_host(HANDLE pipe, const std::wstring& expected, const HostRequest&
     PROCESS_INFORMATION info{};
     const auto directory = std::filesystem::path(expected).parent_path();
     const auto started = CreateProcessAsUserW(launchToken.get(), expected.c_str(), command.data(), nullptr, nullptr,
-        FALSE, CREATE_UNICODE_ENVIRONMENT, environment, directory.c_str(), &startup, &info);
-    DestroyEnvironmentBlock(environment);
+        FALSE, CREATE_UNICODE_ENVIRONMENT, ownedEnvironment.get(), directory.c_str(), &startup, &info);
     if (!started) return {};
     CloseHandle(info.hThread);
     processId = info.dwProcessId;
@@ -278,6 +313,23 @@ bool finish_io(HANDLE pipe, HANDLE stop, OVERLAPPED& io, DWORD& transferred, DWO
     CancelIoEx(pipe, &io);
     GetOverlappedResult(pipe, &io, &transferred, TRUE);
     return false;
+}
+
+bool stopping(HANDLE stop) { return WaitForSingleObject(stop, 0) != WAIT_TIMEOUT; }
+
+bool handoff_worker(HANDLE pipe, HANDLE stop, OVERLAPPED& io, DWORD pid) {
+    if (stopping(stop)) return false;
+    DWORD bytes{};
+    ResetEvent(io.hEvent);
+    const bool replied = WriteFile(pipe, &pid, sizeof(pid), &bytes, &io) ||
+                         finish_io(pipe, stop, io, bytes, 3000);
+    if (!replied || bytes != sizeof(pid) || stopping(stop)) return false;
+
+    BYTE acknowledgement{};
+    ResetEvent(io.hEvent);
+    const bool received = ReadFile(pipe, &acknowledgement, sizeof(acknowledgement), &bytes, &io) ||
+                          finish_io(pipe, stop, io, bytes, 3000);
+    return received && bytes == sizeof(acknowledgement) && acknowledgement == 1 && !stopping(stop);
 }
 
 void WINAPI service_main(DWORD, wchar_t**) {
@@ -297,14 +349,15 @@ void WINAPI service_main(DWORD, wchar_t**) {
         report(state, SERVICE_STOPPED, GetLastError());
         return;
     }
-    SECURITY_ATTRIBUTES access{sizeof(access), security, FALSE};
+    LocalMemory ownedSecurity(security, LocalFree);
+    SECURITY_ATTRIBUTES access{sizeof(access), ownedSecurity.get(), FALSE};
     Handle pipe(CreateNamedPipeW(servicePipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 1, sizeof(DWORD), sizeof(HostRequest), 0, &access));
-    LocalFree(security);
+    const auto pipeError = pipe.get() == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    ownedSecurity.reset();
     if (pipe.get() == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError();
         pipe.release();
-        report(state, SERVICE_STOPPED, error);
+        report(state, SERVICE_STOPPED, pipeError);
         return;
     }
     Handle completion(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -313,7 +366,7 @@ void WINAPI service_main(DWORD, wchar_t**) {
         return;
     }
     report(state, SERVICE_RUNNING);
-    while (WaitForSingleObject(state.stop.get(), 0) == WAIT_TIMEOUT) {
+    while (!stopping(state.stop.get())) {
         OVERLAPPED io{};
         io.hEvent = completion.get();
         ResetEvent(io.hEvent);
@@ -326,37 +379,33 @@ void WINAPI service_main(DWORD, wchar_t**) {
         ResetEvent(io.hEvent);
         HostRequest request{};
         std::array<std::byte, sizeof(request)> packet{};
-        bool managedDesktop{};
         DWORD pid{};
         Handle process;
-        if (ReadFile(pipe.get(), packet.data(), static_cast<DWORD>(packet.size()), &bytes, &io) ||
-             finish_io(pipe.get(), state.stop.get(), io, bytes, 3000)) {
+        if (!stopping(state.stop.get()) &&
+            (ReadFile(pipe.get(), packet.data(), static_cast<DWORD>(packet.size()), &bytes, &io) ||
+             finish_io(pipe.get(), state.stop.get(), io, bytes, 3000)) && !stopping(state.stop.get())) {
             try {
                 if (bytes == sizeof(request)) {
                     std::memcpy(&request, packet.data(), sizeof(request));
-                    managedDesktop = true;
                     process = create_host(pipe.get(), expected, request, pid);
+                    if (process && !start_consent_worker(pid, request.event.data(), state.stop.get())) {
+                        TerminateProcess(process.get(), 1);
+                        process.reset();
+                        pid = 0;
+                    }
                 } else if (bytes == sizeof(GamepadRequest)) {
                     GamepadRequest gamepad{};
                     std::memcpy(&gamepad, packet.data(), sizeof(gamepad));
                     process = create_gamepad_worker(pipe.get(), cli, gamepad, pid);
                 }
-            } catch (...) {}
-        }
-        ResetEvent(io.hEvent);
-        const bool replied = WriteFile(pipe.get(), &pid, sizeof(pid), &bytes, &io) ||
-                             finish_io(pipe.get(), state.stop.get(), io, bytes, 3000);
-        if (replied) {
-            BYTE acknowledge{};
-            ResetEvent(io.hEvent);
-            const bool received = ReadFile(pipe.get(), &acknowledge, sizeof(acknowledge), &bytes, &io) ||
-                                  finish_io(pipe.get(), state.stop.get(), io, bytes, 3000);
-            if ((!received || bytes != sizeof(acknowledge) || acknowledge != 1) && process)
-                TerminateProcess(process.get(), 1);
-            else if (managedDesktop && process && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
-                try { start_consent_worker(pid, request.event.data()); } catch (...) {}
+            } catch (...) {
+                if (process) TerminateProcess(process.get(), 1);
+                process.reset();
+                pid = 0;
             }
-        } else if (process) TerminateProcess(process.get(), 1);
+        }
+        if (!handoff_worker(pipe.get(), state.stop.get(), io, pid) && process)
+            TerminateProcess(process.get(), 1);
         DisconnectNamedPipe(pipe.get());
     }
     report(state, SERVICE_STOPPED);

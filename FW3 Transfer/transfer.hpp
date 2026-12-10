@@ -1,15 +1,21 @@
 #pragma once
 
+#include "wifi_direct.hpp"
+
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fw3::transfer {
@@ -34,10 +40,25 @@ struct Peer {
     std::wstring appVersion;
     bool wifiDirect{};
     bool hasApps{};
+    std::uint64_t presenceRevision{};
+    bool departed{};
+};
+
+struct PeerUpdate {
+    bool accepted{}, changed{};
+};
+
+class PresenceSessions {
+public:
+    PeerUpdate merge(std::vector<Peer>& peers, const Peer& event, std::wstring* selectedAddress = nullptr);
+
+private:
+    bool retired(const Peer& peer) const;
+    void retire(const Peer& peer);
+    std::deque<std::pair<std::string, std::string>> retired_;
 };
 
 bool same_peer(const Peer& first, const Peer& second);
-bool merge_peer(std::vector<Peer>& peers, const Peer& event, std::wstring* selectedAddress = nullptr);
 
 struct WifiDirectOffer {
     std::string deviceId, session;
@@ -72,6 +93,8 @@ public:
     bool paused() const;
     bool supports_remote() const;
     bool wait() const;
+    void* pause_event() const;
+    void wait_until(std::chrono::steady_clock::time_point deadline) const;
     void cancel();
 private:
     struct State;
@@ -79,12 +102,13 @@ private:
     friend struct ControlLink;
 };
 
-enum class ConnectionPath { lan, direct, relay };
+enum class ConnectionPath { lan, externalDirect, relay, wifiDirect };
 inline constexpr const wchar_t* connection_path_label(ConnectionPath path) {
     switch (path) {
-    case ConnectionPath::direct: return L"직접 연결";
+    case ConnectionPath::externalDirect: return L"직접 연결";
     case ConnectionPath::relay: return L"중계";
     case ConnectionPath::lan: return L"LAN";
+    case ConnectionPath::wifiDirect: return L"Wi-Fi Direct";
     }
     return L"";
 }
@@ -96,6 +120,16 @@ struct Offer {
     std::string deviceId;
     std::wstring sender;
     ConnectionPath path{ConnectionPath::lan};
+};
+struct BatchOffer {
+    struct Item {
+        std::wstring name;
+        std::uint64_t size;
+        bool directory;
+    };
+    std::wstring address, sender;
+    std::string deviceId;
+    std::vector<Item> items;
 };
 struct ProgressInfo {
     std::wstring file;
@@ -122,6 +156,9 @@ struct SendOptions {
     unsigned reconnectAttempts{};
     bool relayFallback{};
     std::function<void(ConnectionPath)> connected;
+    std::wstring lanFallbackAddress;
+    std::optional<WifiDirectEndpoint> directEndpoint;
+    std::function<void(std::string_view)> peerIdentified;
 };
 using BatchResult = std::function<void(size_t, const Result&)>;
 using BatchStarted = std::function<void(size_t)>;
@@ -148,11 +185,12 @@ struct Receiver {
     std::function<void(std::shared_ptr<Control>, bool)> active;
     ControlUpdate changed;
     // The sender event is valid during the callback and signals closure or data sent before approval.
-    std::function<std::vector<bool>(const std::vector<Offer>&, std::stop_token, void* senderEnded)> acceptBatch;
+    std::function<std::vector<bool>(const std::shared_ptr<const BatchOffer>&, std::stop_token, void* senderEnded)> acceptBatch;
     std::function<void(const Offer&)> started;
     fs::path identityFolder;
     std::function<void(std::wstring_view)> discoveryFailed;
     std::function<void(const WifiDirectOffer&)> wifiDirectChanged;
+    std::function<void()> listening;
 };
 
 struct Error {
@@ -166,19 +204,26 @@ fs::path extended_path(const fs::path& path);
 std::string utf8(std::wstring_view value);
 std::wstring wide(std::string_view value);
 void write_durable_setting(const fs::path& path, std::string_view contents, bool replaceWhileRead = false);
+void write_durable_setting(const fs::path& path, std::initializer_list<std::string_view> parts,
+                           bool replaceWhileRead = false);
 std::array<char, 32> file_sha256(const fs::path& file, std::uint64_t size, std::stop_token stop);
 std::array<char, 32> file_sha256_handle(void* handle, std::uint64_t size, std::stop_token stop);
+
+// The filename view is valid only during the visitor call.
+void visit_directory(const fs::path& folder,
+                     const std::function<void(std::wstring_view, std::uint32_t, std::uint64_t)>& visit);
 inline constexpr size_t maximumPcName = 48;
 bool valid_pc_name(std::wstring_view name);
 std::wstring default_pc_name();
 std::wstring read_pc_name(const fs::path& folder);
+inline constexpr wchar_t pc_name_changed_message[] = L"FW3Transfer.PcNameChanged";
 void save_pc_name(const fs::path& folder, std::wstring_view name);
 std::wstring format_progress_bytes(double bytes);
 std::optional<unsigned> parse_rate_limit(std::wstring_view value) noexcept;
 std::vector<Peer> discover(std::stop_token stop = {}, std::span<const Peer> known = {},
                            std::vector<WifiDirectOffer>* offers = nullptr);
 std::optional<WifiDirectOffer> query_wifi_direct_offer(std::wstring_view address, std::string_view expectedId,
-                                                        std::stop_token stop);
+                                                        std::stop_token stop, std::string_view expectedSession = {});
 std::wstring scoped_wifi_direct_address(std::wstring_view linkLocal);
 Result send(std::wstring_view address, const fs::path& source,
             std::stop_token stop = {}, const Progress& progress = {}, const SendOptions& options = {});

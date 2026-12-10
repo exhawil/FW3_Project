@@ -7,6 +7,7 @@ import android.content.IntentFilter;
 import android.net.wifi.WpsInfo;
 import android.net.wifi.p2p.WifiP2pConfig;
 import android.net.wifi.p2p.WifiP2pDevice;
+import android.net.wifi.p2p.WifiP2pInfo;
 import android.net.wifi.p2p.WifiP2pManager;
 import android.os.Build;
 import android.os.Handler;
@@ -14,6 +15,7 @@ import android.os.Looper;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -23,7 +25,7 @@ import java.util.function.Consumer;
 
 /** Foreground bridge to Android's Wi-Fi P2P discovery and connection APIs. */
 final class WifiDirectLink implements AutoCloseable {
-    private static final int CONNECTION_TIMEOUT_MS = 25000, DISCOVERY_TIMEOUT_MS = 12000;
+    private static final int CONNECTION_TIMEOUT_MS = 25000, DISCOVERY_TIMEOUT_MS = 12000, VERIFICATION_TIMEOUT_MS = 2500;
     private static final String LOG = "FW3Direct";
     private final Context context;
     private final WifiP2pManager manager;
@@ -36,22 +38,31 @@ final class WifiDirectLink implements AutoCloseable {
     private final Consumer<String> status;
     private final Runnable expire = this::connectionExpired;
     private WifiP2pManager.Channel channel;
-    private Attempt attempt, checking;
+    private Attempt attempt;
+    private Object checking;
     private boolean connectionChanged;
     private Route connected;
     private Map<String, String> knownNames = Map.of();
     private Map<String, WifiP2pDevice> candidates = Map.of();
     private Consumer<Route> completion;
+    private final Runnable verificationExpired = () -> {
+        checking = null;
+        connectionChanged = false;
+        complete(null);
+    };
     private String connectingKey;
     private final Runnable discoveryExpired = () -> {
         if (connectingKey != null) {
             android.util.Log.i(LOG, "Requested peer was not discovered");
+            resetDiscovery();
+            setCandidates(Map.of());
             complete(null);
         }
     };
     private Set<String> available = Set.of();
     private int discoveryGeneration;
     private boolean registered, foreground, closed, discovering, discoveryOpen, readingPeers, peersChanged;
+    private boolean observingExistingGroup, existingGroupChanged;
     private final BroadcastReceiver events = new BroadcastReceiver() {
         @Override public void onReceive(Context ignored, Intent event) {
             if (closed || channel == null) return;
@@ -71,13 +82,15 @@ final class WifiDirectLink implements AutoCloseable {
     }
 
     void setNames(Map<String, String> names) {
-        if (names.equals(knownNames)) return;
+        if (closed || names.equals(knownNames)) return;
         final var previous = knownNames;
-        knownNames = Map.copyOf(names);
+        knownNames = Collections.unmodifiableMap(new HashMap<>(names));
+        var nameCounts = nameCounts(knownNames);
         var current = new HashMap<>(candidates);
-        current.keySet().removeIf(key -> !java.util.Objects.equals(previous.get(key), knownNames.get(key)));
+        current.keySet().removeIf(key -> !sameUniqueName(key, previous, nameCounts));
         setCandidates(current);
-        if (attempt != null && !java.util.Objects.equals(previous.get(attempt.key()), knownNames.get(attempt.key()))) {
+        if (attempt != null && (!java.util.Objects.equals(previous.get(attempt.key()), knownNames.get(attempt.key())) ||
+                (connected == null && !sameUniqueName(attempt.key(), previous, nameCounts)))) {
             cancelConnection();
             clearConnection();
         }
@@ -85,17 +98,31 @@ final class WifiDirectLink implements AutoCloseable {
         discover();
     }
 
+    private boolean sameUniqueName(String key, Map<String, String> previous, Map<String, Integer> counts) {
+        String name = knownNames.get(key);
+        return name != null && name.equals(previous.get(key)) && counts.get(name.toLowerCase(Locale.ROOT)) == 1;
+    }
+
+    private static Map<String, Integer> nameCounts(Map<String, String> names) {
+        var counts = new HashMap<String, Integer>();
+        names.values().forEach(name -> counts.merge(name.toLowerCase(Locale.ROOT), 1, Integer::sum));
+        return counts;
+    }
+
     void resume() {
-        foreground = true;
         if (closed) return;
+        final boolean resumed = !foreground || channel == null;
+        foreground = true;
         if (manager == null) {
             status.accept("이 기기에서 Wi-Fi Direct를 사용할 수 없습니다.");
             return;
         }
         try {
             if (channel == null) channel = manager.initialize(context, main.getLooper(), () -> {
+                if (closed) return;
                 channel = null;
                 resetDiscovery();
+                candidates = Map.of();
                 clearConnection();
             });
             if (channel == null) return;
@@ -106,7 +133,9 @@ final class WifiDirectLink implements AutoCloseable {
                 else context.registerReceiver(events, filter);
                 registered = true;
             }
-            discover();
+            if (attempt != null) {
+                if (resumed) connectionEvent();
+            } else discover();
         } catch (SecurityException denied) {
             status.accept("Wi-Fi Direct 검색 권한을 확인하세요.");
         }
@@ -115,22 +144,24 @@ final class WifiDirectLink implements AutoCloseable {
     void pause() {
         foreground = false;
         resetDiscovery();
+        setCandidates(Map.of());
     }
 
     private void resetDiscovery() {
         ++discoveryGeneration;
         discovering = discoveryOpen = readingPeers = peersChanged = false;
+        observingExistingGroup = existingGroupChanged = false;
     }
 
     private void publishAvailability(Set<String> keys) {
         if (keys.equals(available)) return;
-        available = Set.copyOf(keys);
+        available = Collections.unmodifiableSet(keys);
         availability.accept(available);
     }
 
     private void setCandidates(Map<String, WifiP2pDevice> peers) {
-        candidates = Map.copyOf(peers);
-        var keys = new HashSet<>(knownNames.keySet());
+        candidates = Collections.unmodifiableMap(new HashMap<>(peers));
+        var keys = new HashSet<>(candidates.keySet());
         if (connected != null) keys.add(connected.key());
         publishAvailability(keys);
     }
@@ -158,13 +189,30 @@ final class WifiDirectLink implements AutoCloseable {
         try {
             manager.requestConnectionInfo(currentChannel, info -> {
                 if (generation != discoveryGeneration) return;
+                if (restartChangedGroup()) return;
                 if (!canDiscover()) {
                     discovering = false;
                     return;
                 }
                 try {
+                    if (info == null) {
+                        discovering = false;
+                        setCandidates(Map.of());
+                        if (connectingKey != null) complete(null);
+                        return;
+                    }
                     if (info.groupFormed) {
+                        observingExistingGroup = true;
                         useExistingGroup(currentChannel, generation, info);
+                        return;
+                    }
+                    if (observingExistingGroup) {
+                        observingExistingGroup = false;
+                        setCandidates(Map.of());
+                    }
+                    final var target = connectingKey == null ? null : candidates.get(connectingKey);
+                    if (target != null) {
+                        startConnection(connectingKey, target);
                         return;
                     }
                     manager.discoverPeers(currentChannel, new WifiP2pManager.ActionListener() {
@@ -181,24 +229,47 @@ final class WifiDirectLink implements AutoCloseable {
         }
     }
 
-    private void useExistingGroup(WifiP2pManager.Channel current, int generation, android.net.wifi.p2p.WifiP2pInfo info) {
-        if (connectingKey == null || info.isGroupOwner || !(info.groupOwnerAddress instanceof Inet4Address)) {
+    private static boolean hasOwnerAddress(WifiP2pInfo info) {
+        return info != null && info.groupFormed && !info.isGroupOwner &&
+            info.groupOwnerAddress instanceof Inet4Address && !info.groupOwnerAddress.isAnyLocalAddress();
+    }
+
+    private void useExistingGroup(WifiP2pManager.Channel current, int generation, WifiP2pInfo info) {
+        if (!hasOwnerAddress(info)) {
             discovering = false;
+            setCandidates(Map.of());
+            if (connectingKey != null) complete(null);
             return;
         }
         manager.requestGroupInfo(current, group -> {
             if (generation != discoveryGeneration) return;
+            if (restartChangedGroup()) return;
             discovering = false;
             String key = connectingKey;
-            if (key == null || group == null) return;
-            var owner = group.getOwner();
-            String name = knownNames.get(key);
-            if (owner == null || name == null || owner.deviceAddress == null ||
-                    !name.equalsIgnoreCase(owner.deviceName) ||
-                    knownNames.values().stream().filter(name::equalsIgnoreCase).count() != 1) return;
-            attempt = new Attempt(key, owner.deviceAddress, name, false);
-            publishRoute(attempt, info.groupOwnerAddress, group.getInterface());
+            var owner = group == null ? null : group.getOwner();
+            var interfaceName = group == null ? null : group.getInterface();
+            var detectedKey = existingGroupKey(owner, interfaceName);
+            setCandidates(detectedKey == null ? Map.of() : Map.of(detectedKey, owner));
+            if (key == null) return;
+            if (!key.equals(detectedKey)) {
+                complete(null);
+                return;
+            }
+            attempt = new Attempt(key, owner.deviceAddress, knownNames.get(key), false);
+            publishRoute(attempt, info.groupOwnerAddress, interfaceName);
         });
+    }
+
+    private String existingGroupKey(WifiP2pDevice owner, String interfaceName) {
+        if (owner == null || owner.deviceAddress == null || owner.deviceAddress.trim().isEmpty() ||
+                interfaceName == null || interfaceName.trim().isEmpty()) return null;
+        String key = null;
+        for (var entry : knownNames.entrySet()) {
+            if (!entry.getValue().equalsIgnoreCase(owner.deviceName)) continue;
+            if (key != null) return null;
+            key = entry.getKey();
+        }
+        return key;
     }
 
     private void searchDenied(int generation) {
@@ -206,6 +277,7 @@ final class WifiDirectLink implements AutoCloseable {
         discovering = discoveryOpen = readingPeers = false;
         setCandidates(Map.of());
         status.accept("Wi-Fi Direct 검색 권한을 확인하세요.");
+        if (connectingKey != null) complete(null);
     }
 
     private void finishDiscovery(int generation) {
@@ -225,16 +297,21 @@ final class WifiDirectLink implements AutoCloseable {
                 if (generation != discoveryGeneration) return;
                 readingPeers = false;
                 if (!canDiscover()) return;
+                if (peersChanged) {
+                    peersChanged = false;
+                    requestPeers();
+                    return;
+                }
                 var radioNames = new HashMap<String, WifiP2pDevice>();
                 var duplicate = new HashSet<String>();
                 for (var peer : list.getDeviceList()) {
-                    if (peer.status != WifiP2pDevice.AVAILABLE || peer.deviceName == null) continue;
+                    if (peer.status != WifiP2pDevice.AVAILABLE || peer.deviceName == null ||
+                            peer.deviceAddress == null || peer.deviceAddress.trim().isEmpty()) continue;
                     String name = peer.deviceName.toLowerCase(Locale.ROOT);
                     if (radioNames.putIfAbsent(name, peer) != null) duplicate.add(name);
                 }
                 var detected = new HashMap<String, WifiP2pDevice>();
-                var nameCounts = new HashMap<String, Integer>();
-                knownNames.values().forEach(name -> nameCounts.merge(name.toLowerCase(Locale.ROOT), 1, Integer::sum));
+                var nameCounts = nameCounts(knownNames);
                 knownNames.forEach((key, name) -> {
                     String lookup = name.toLowerCase(Locale.ROOT);
                     if (!duplicate.contains(lookup) && nameCounts.get(lookup) == 1 && radioNames.containsKey(lookup))
@@ -249,29 +326,36 @@ final class WifiDirectLink implements AutoCloseable {
                     startConnection(waiting, requested);
                     return;
                 }
-                if (peersChanged) {
-                    peersChanged = false;
-                    requestPeers();
-                }
             });
         } catch (SecurityException denied) { searchDenied(generation); }
     }
 
     void connect(String key, Consumer<Route> result) {
-        if (connected != null && connected.key().equals(key)) { result.accept(connected); return; }
-        if (closed || channel == null || !knownNames.containsKey(key) || completion != null) {
+        if (!foreground || closed || channel == null || !knownNames.containsKey(key) || completion != null) {
+            result.accept(null);
+            return;
+        }
+        if (connected != null && connected.key().equals(key)) {
+            completion = result;
+            main.postDelayed(verificationExpired, VERIFICATION_TIMEOUT_MS);
+            updateConnection();
+            return;
+        }
+        if (connected != null && attempt != null && !attempt.ownsGroup()) {
             result.accept(null);
             return;
         }
         completion = result;
-        var target = candidates.get(key);
-        if (target == null && connected != null) {
-            complete(null);
-        } else if (target == null) {
-            connectingKey = key;
-            main.postDelayed(discoveryExpired, DISCOVERY_TIMEOUT_MS);
-            discover();
-        } else startConnection(key, target);
+        if (connected != null) {
+            var target = candidates.get(key);
+            if (target == null) complete(null);
+            else startConnection(key, target);
+            return;
+        }
+        connectingKey = key;
+        main.postDelayed(discoveryExpired, DISCOVERY_TIMEOUT_MS);
+        resetDiscovery();
+        discover();
     }
 
     private void startConnection(String key, WifiP2pDevice target) {
@@ -283,6 +367,7 @@ final class WifiDirectLink implements AutoCloseable {
         connected = null;
         attempt = pending;
         checking = null;
+        connectionChanged = false;
         if (switching) route.accept(null);
         main.postDelayed(expire, CONNECTION_TIMEOUT_MS);
         if (!switching) { join(pending); return; }
@@ -310,15 +395,25 @@ final class WifiDirectLink implements AutoCloseable {
                     }
                 }
             });
-        } catch (SecurityException denied) {
-            clearConnection();
-            status.accept("Wi-Fi Direct 연결 권한을 확인하세요.");
-        }
+        } catch (SecurityException denied) { connectionDenied(); }
+        catch (IllegalArgumentException stale) { failConnection(); }
     }
 
     private void connectionEvent() {
+        if (attempt == null && observingExistingGroup) {
+            if (discovering) existingGroupChanged = true;
+            else discover();
+            return;
+        }
         if (checking != null) connectionChanged = true;
         else updateConnection();
+    }
+
+    private boolean restartChangedGroup() {
+        if (!existingGroupChanged) return false;
+        existingGroupChanged = discovering = false;
+        discover();
+        return true;
     }
 
     private void finishConnectionCheck() {
@@ -332,25 +427,29 @@ final class WifiDirectLink implements AutoCloseable {
     private void updateConnection() {
         if (closed || channel == null || attempt == null || checking != null) return;
         var pending = attempt;
-        checking = pending;
+        var check = new Object();
+        checking = check;
         try {
             manager.requestConnectionInfo(channel, info -> {
-                if (attempt != pending) return;
-                if (!info.groupFormed || info.isGroupOwner || !(info.groupOwnerAddress instanceof Inet4Address)) {
-                    if (connected != null) clearConnection();
+                if (checking != check) return;
+                if (connectionChanged) { finishConnectionCheck(); return; }
+                if (!hasOwnerAddress(info)) {
+                    if (connected != null) connectionLost();
                     else finishConnectionCheck();
                     return;
                 }
                 try {
                     manager.requestGroupInfo(channel, group -> {
-                        if (attempt != pending) return;
-                        if (group == null || group.getOwner() == null ||
+                        if (checking != check) return;
+                        if (connectionChanged) { finishConnectionCheck(); return; }
+                        final var interfaceName = group == null ? null : group.getInterface();
+                        if (interfaceName == null || interfaceName.trim().isEmpty() || group.getOwner() == null ||
                             !pending.address().equalsIgnoreCase(group.getOwner().deviceAddress)) {
-                            if (connected != null) clearConnection();
+                            if (connected != null) connectionLost();
                             else finishConnectionCheck();
                             return;
                         }
-                        publishRoute(pending, info.groupOwnerAddress, group.getInterface());
+                        publishRoute(pending, info.groupOwnerAddress, interfaceName);
                         finishConnectionCheck();
                     });
                 } catch (SecurityException denied) { connectionDenied(); }
@@ -373,7 +472,8 @@ final class WifiDirectLink implements AutoCloseable {
 
     private void clearConnection() {
         main.removeCallbacks(expire);
-        attempt = checking = null;
+        attempt = null;
+        checking = null;
         connectionChanged = false;
         if (connected != null) {
             connected = null;
@@ -383,8 +483,15 @@ final class WifiDirectLink implements AutoCloseable {
         complete(null);
     }
 
+    private void connectionLost() {
+        candidates = Map.of();
+        clearConnection();
+        discover();
+    }
+
     private void complete(Route result) {
         main.removeCallbacks(discoveryExpired);
+        main.removeCallbacks(verificationExpired);
         connectingKey = null;
         var callback = completion;
         completion = null;
@@ -400,11 +507,19 @@ final class WifiDirectLink implements AutoCloseable {
     }
 
     private void connectionDenied() {
+        candidates = Map.of();
         clearConnection();
         status.accept("Wi-Fi Direct 연결 권한을 확인하세요.");
     }
 
-    private void failConnection() { clearConnection(); }
+    private void failConnection() {
+        if (attempt != null && candidates.containsKey(attempt.key())) {
+            final var remaining = new HashMap<>(candidates);
+            remaining.remove(attempt.key());
+            candidates = remaining;
+        }
+        clearConnection();
+    }
 
     private void connectionExpired() {
         android.util.Log.i(LOG, "P2P association timed out");
@@ -413,15 +528,31 @@ final class WifiDirectLink implements AutoCloseable {
     }
 
     @Override public void close() {
+        if (closed) return;
         closed = true;
-        pause();
+        foreground = false;
+        resetDiscovery();
         completion = null;
-        if (registered) context.unregisterReceiver(events);
-        if (channel != null) {
-            cancelConnection();
-            channel.close();
+        try {
+            if (registered) {
+                registered = false;
+                context.unregisterReceiver(events);
+            }
+        } finally {
+            try {
+                var closing = channel;
+                if (closing != null) {
+                    try { cancelConnection(); }
+                    finally {
+                        channel = null;
+                        closing.close();
+                    }
+                }
+            } finally {
+                knownNames = Map.of();
+                candidates = Map.of();
+                clearConnection();
+            }
         }
-        candidates = Map.of();
-        clearConnection();
     }
 }

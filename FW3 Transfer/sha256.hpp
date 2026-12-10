@@ -33,7 +33,15 @@ public:
         return result;
     }
 
+    std::array<char, 32> digest_so_far() const {
+        BCRYPT_HASH_HANDLE duplicate{};
+        if (BCryptDuplicateHash(hash_, &duplicate, nullptr, 0, 0) < 0)
+            throw Error{L"SHA-256 상태를 복제할 수 없습니다."};
+        return Sha256(duplicate).digest();
+    }
+
 private:
+    explicit Sha256(BCRYPT_HASH_HANDLE hash) : hash_(hash) {}
     BCRYPT_HASH_HANDLE hash_{};
 };
 

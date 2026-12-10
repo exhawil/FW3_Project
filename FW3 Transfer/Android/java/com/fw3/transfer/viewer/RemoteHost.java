@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -40,7 +41,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.X509ExtendedKeyManager;
 
@@ -49,16 +49,19 @@ public final class RemoteHost extends Service {
     private static final String CHANNEL = "fw3_screen_share";
     static final String STOP = "com.fw3.transfer.viewer.STOP_SCREEN_SHARE";
     static final String STATE_CHANGED = "com.fw3.transfer.viewer.SCREEN_SHARE_CHANGED";
-    private static final int READY = 1, FRAME = 3, STATUS = 10, CODEC = 11, AUDIO = 13, AUDIO_STATUS = 15, RATE = 16;
+    private static final int READY = 1, STATUS = 10, RATE = 16;
+    private static final int MAX_FRAME_BYTES = 8 * 1024 * 1024;
     private static final byte[] EMPTY = new byte[0];
     static volatile boolean running;
     private static volatile RemoteHost relayHost;
 
     private native static int[] authenticate(Transport transport, String key) throws IOException;
     private native static void sendMessage(Transport transport, int type, byte[] payload) throws IOException;
-    private native static void sendTimedFrame(Transport transport, byte[] payload, int sequence, long timestamp)
+    private native static int timedFramePrefixSize();
+    private native static void prepareTimedFrame(byte[] packet, int length, int sequence, long captureElapsed,
+                                                  long queueMicros, long previousSendMicros)
             throws IOException;
-    private native static byte[] receiveMessage(Transport transport) throws IOException;
+    private native static void receiveMessage(Transport transport, byte[] message) throws IOException;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
         @Override public void onStop() { stopSelf(); }
@@ -69,12 +72,14 @@ public final class RemoteHost extends Service {
     };
     private final Object output = new Object();
     private final ReentrantLock screenSession = new ReentrantLock();
-    private volatile SSLServerSocket listener;
+    private volatile ServerSocket listener;
     private volatile Socket lanClient, relayClient;
     private final AtomicReference<Socket> relayWaiting = new AtomicReference<>();
+    private final AtomicReference<RemoteInput.Session> activeInput = new AtomicReference<>();
     private volatile boolean stopped;
     private MediaProjection projection;
     // Shared by sequential sessions for the lifetime of the approved projection.
+    private final Object captureLock = new Object();
     private VirtualDisplay display;
     private volatile int screenWidth, screenHeight;
 
@@ -197,28 +202,32 @@ public final class RemoteHost extends Service {
         } catch (Exception error) {
             if (!stopped) showError(error);
         } finally {
-            try { if (display != null) display.release(); }
+            try { releaseDisplay(); }
             finally { stopSelf(); }
         }
     }
 
     private void hostLan(InetAddress expected, String key, int density, KeyStore.PrivateKeyEntry identity,
                          SSLContext tlsContext) throws Exception {
-        try (var server = (SSLServerSocket) tlsContext.getServerSocketFactory().createServerSocket()) {
+        try (var server = new ServerSocket()) {
             listener = server;
             if (stopped) return;
             server.setReuseAddress(true);
-            server.setEnabledProtocols(new String[]{"TLSv1.2"});
             server.bind(new InetSocketAddress(PORT), 4);
             while (!stopped) {
-                try (var socket = (SSLSocket) server.accept()) {
-                    if (!isLanPeer(expected, key, socket.getInetAddress())) continue;
-                    lanClient = socket;
+                try (var plain = server.accept()) {
+                    if (!isLanPeer(expected, key, plain.getInetAddress())) continue;
+                    lanClient = plain;
                     if (stopped) return;
-                    serveAvailable(socket, key, density, identity);
+                    try (var socket = (SSLSocket) tlsContext.getSocketFactory().createSocket(
+                            plain, plain.getInetAddress().getHostAddress(), plain.getPort(), true)) {
+                        serveAvailable(socket, plain, key, density, identity);
+                    }
+                } catch (IOException error) {
+                    if (!stopped) Log.i("FW3Host", "LAN screen connection: " + error.getMessage());
                 } finally { lanClient = null; }
             }
-        }
+        } finally { listener = null; }
     }
 
     private void hostRelay(String key, int density, KeyStore.PrivateKeyEntry identity, SSLContext tlsContext,
@@ -240,7 +249,7 @@ public final class RemoteHost extends Service {
                         if (stopped) return;
                         try (var socket = (SSLSocket) tlsContext.getSocketFactory()
                                 .createSocket(paired, Transport.relayTlsHost(route.host()), route.port(), true)) {
-                            serveAvailable(socket, key, density, identity);
+                            serveAvailable(socket, paired, key, density, identity);
                         }
                         continue;
                     }
@@ -264,36 +273,32 @@ public final class RemoteHost extends Service {
         return peers != null && peers.belongsToLan(address);
     }
 
-    private void serveAvailable(SSLSocket socket, String key, int density, KeyStore.PrivateKeyEntry identity)
-            throws Exception {
+    private void serveAvailable(SSLSocket socket, Socket plain, String key, int density, KeyStore.PrivateKeyEntry identity) {
         if (!screenSession.tryLock()) return;
         try {
-            if (!stopped) serve(socket, key, density, identity);
+            if (!stopped) serve(socket, plain, key, density, identity);
+        } catch (Exception error) {
+            if (!stopped) Log.i("FW3Host", "Remote screen connection: " + error.getMessage());
         } finally {
             screenSession.unlock();
         }
     }
 
-    private void serve(SSLSocket socket, String key, int density, KeyStore.PrivateKeyEntry identity)
+    private void serve(SSLSocket socket, Socket plain, String key, int density, KeyStore.PrivateKeyEntry identity)
             throws Exception {
         var transport = new Transport(identity);
         int[] requested;
         try {
-            transport.acceptHostSocket(socket);
+            transport.acceptHostSocket(socket, plain);
             requested = authenticate(transport, key);
         } catch (IOException rejected) {
             if (!stopped) Log.i("FW3Host", "Remote negotiation: " + rejected.getMessage());
             return;
         }
-        if (requested[2] == 0) {
-            status(transport, "안드로이드 화면 공유는 H.264로 접속하세요.");
-            return;
-        }
-        try { stream(transport, socket, requested, density); }
+        try { stream(transport, socket, plain, requested[0], requested[1], density); }
         catch (Exception problem) {
-            if (!stopped && !socket.isClosed()) {
-                try { status(transport, "안드로이드 화면을 열 수 없습니다."); }
-                catch (IOException ignored) {}
+            if (!stopped) {
+                if (!plain.isClosed()) reportScreenFailure(transport);
                 Log.i("FW3Host", "Video stream failed: " + problem.getMessage());
             }
         }
@@ -311,39 +316,14 @@ public final class RemoteHost extends Service {
         send(transport, STATUS, message.getBytes(StandardCharsets.UTF_8));
     }
 
-    private void stream(Transport transport, SSLSocket socket, int[] mode, int density) throws Exception {
-        int requestedWidth = mode[0], requestedHeight = mode[1];
-        if (requestedWidth < 320 || requestedHeight < 200 || requestedWidth > 3840 || requestedHeight > 2160)
-            throw new IOException("지원하지 않는 PC 창 해상도입니다.");
-        int actualWidth = screenWidth, actualHeight = screenHeight;
-        double scale = Math.min(1, Math.min(requestedWidth / (double) actualWidth, requestedHeight / (double) actualHeight));
-        scale = Math.min(scale, 1920.0 / Math.max(actualWidth, actualHeight));
-        int width = ((int)(actualWidth * scale)) & ~1, height = ((int)(actualHeight * scale)) & ~1;
-        if (width < 320 || height < 200) throw new IOException("영상 크기가 너무 작습니다.");
-        var encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        var ending = new AtomicBoolean();
-        Surface surface = null;
-        Thread reader = null;
-        boolean started = false, attached = false;
-        try {
-            var format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate(64, width, height));
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-            // A still screen may only produce one frame. Give buffered decoders a follow-up sample.
-            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L);
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            surface = encoder.createInputSurface();
-            encoder.start();
-            started = true;
-            send(transport, READY, new byte[]{(byte) width, (byte)(width >> 8), (byte) height, (byte)(height >> 8)});
-            if (mode[3] != 0) {
-                var initial = receiveMessage(transport);
-                if (initial[0] != RATE) throw new IOException("PC의 초기 비트레이트 설정을 받지 못했습니다.");
-                changeRate(encoder, initial[1], width, height);
-                send(transport, RATE, new byte[]{initial[1]});
-            }
+    private void reportScreenFailure(Transport transport) {
+        try { status(transport, "안드로이드 화면을 열 수 없습니다."); }
+        catch (IOException ignored) {}
+    }
+
+    private void attachDisplay(Surface surface, int width, int height, int density) throws IOException {
+        synchronized (captureLock) {
+            if (stopped) throw new IOException("화면 공유가 종료되었습니다.");
             if (display == null) {
                 display = projection.createVirtualDisplay("FW3 Transfer", width, height, density,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, main);
@@ -352,22 +332,84 @@ public final class RemoteHost extends Service {
                 display.resize(width, height, density);
                 display.setSurface(surface);
             }
+        }
+    }
+
+    private void detachDisplay() {
+        synchronized (captureLock) {
+            if (stopped) releaseDisplay();
+            else if (display != null) display.setSurface(null);
+        }
+    }
+
+    private void releaseDisplay() {
+        synchronized (captureLock) {
+            var previous = display;
+            display = null;
+            if (previous != null) {
+                try { previous.release(); }
+                catch (RuntimeException unavailable) { Log.w("FW3Host", "Could not release the virtual display", unavailable); }
+            }
+        }
+    }
+
+    private void stream(Transport transport, SSLSocket socket, Socket plain, int requestedWidth, int requestedHeight, int density)
+            throws Exception {
+        if (requestedWidth < 320 || requestedHeight < 200 || requestedWidth > 3840 || requestedHeight > 2160)
+            throw new IOException("지원하지 않는 PC 창 해상도입니다.");
+        int actualWidth = screenWidth, actualHeight = screenHeight;
+        double scale = Math.min(1, Math.min(requestedWidth / (double) actualWidth, requestedHeight / (double) actualHeight));
+        scale = Math.min(scale, 1920.0 / Math.max(actualWidth, actualHeight));
+        int width = ((int)(actualWidth * scale)) & ~1, height = ((int)(actualHeight * scale)) & ~1;
+        if (width < 320 || height < 200) throw new IOException("영상 크기가 너무 작습니다.");
+        send(transport, READY, new byte[]{(byte) width, (byte)(width >> 8), (byte) height, (byte)(height >> 8)});
+        var message = new byte[5];
+        receiveMessage(transport, message);
+        int initialRate = requestedRate(message);
+        var ending = new AtomicBoolean();
+        var input = new RemoteInput.Session();
+        var encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        Surface surface = null;
+        Thread reader = null;
+        boolean started = false, attached = false;
+        activeInput.set(input);
+        try {
+            if (stopped) throw new IOException("화면 공유가 종료되었습니다.");
+            var format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate(initialRate, width, height));
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            // A still screen may only produce one frame. Give buffered decoders a follow-up sample.
+            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L);
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            surface = encoder.createInputSurface();
+            encoder.start();
+            started = true;
             attached = true;
+            attachDisplay(surface, width, height, density);
+            send(transport, RATE, new byte[]{(byte) initialRate});
             socket.setSoTimeout(20000);
             updateNotification("등록한 PC에 이 기기의 화면을 공유하는 중");
             Log.i("FW3Host", "Authenticated H.264 session: " + width + "x" + height);
-            reader = new Thread(() -> readInput(transport, socket, mode, encoder, width, height, ending),
+            reader = new Thread(() -> readInput(transport, plain, input, encoder, requestedWidth, requestedHeight,
+                    width, height, initialRate, ending, message),
                 "FW3 Android remote input");
             reader.start();
-            encode(transport, socket, encoder, mode[4] != 0);
+            encode(transport, plain, encoder);
+        } catch (Exception problem) {
+            if (!stopped && reader == null && !plain.isClosed()) reportScreenFailure(transport);
+            throw problem;
         } finally {
             ending.set(true);
-            close(socket);
+            input.close();
+            activeInput.compareAndSet(input, null);
+            close(plain);
             try {
-                if (reader != null) reader.join(1500);
+                if (attached) detachDisplay();
             } finally {
                 try {
-                    if (attached) display.setSurface(null);
+                    if (reader != null) reader.join(1500);
                 } finally {
                     try {
                         if (surface != null) surface.release();
@@ -386,57 +428,115 @@ public final class RemoteHost extends Service {
         return Math.max(2_000_000, (int)(preset * 1_000_000L * width * height / (3840L * 2160)));
     }
 
-    private static void changeRate(MediaCodec encoder, byte selected, int width, int height) {
-        var rate = new Bundle();
-        rate.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate(Byte.toUnsignedInt(selected), width, height));
-        encoder.setParameters(rate);
+    private static int requestedRate(byte[] message) throws IOException {
+        if (message[0] == RATE) {
+            int rate = Byte.toUnsignedInt(message[1]);
+            if (rate == 32 || rate == 48 || rate == 64 || rate == 72 || rate == 80) return rate;
+        }
+        throw new IOException("지원하지 않는 영상 비트레이트입니다.");
     }
 
-    private void readInput(Transport transport, Socket socket, int[] mode, MediaCodec encoder, int width, int height,
-                           AtomicBoolean ending) {
-        var input = new RemoteInput.Session();
+    private void readInput(Transport transport, Socket plain, RemoteInput.Session input, MediaCodec encoder,
+                           int requestedWidth, int requestedHeight, int width, int height, int activeRate,
+                           AtomicBoolean ending, byte[] message) {
         try {
             while (!stopped && !ending.get()) {
-                var message = receiveMessage(transport);
+                receiveMessage(transport, message);
                 if (stopped || ending.get()) return;
                 switch (message[0]) {
                     case RATE:
+                        int selected = requestedRate(message);
                         synchronized (encoder) {
                             if (stopped || ending.get()) return;
-                            changeRate(encoder, message[1], width, height);
+                            if (selected != activeRate) {
+                                var parameters = new Bundle();
+                                parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate(selected, width, height));
+                                try {
+                                    encoder.setParameters(parameters);
+                                    activeRate = selected;
+                                } catch (IllegalArgumentException | IllegalStateException rejected) {
+                                    Log.i("FW3Host", "Video bitrate change not accepted", rejected);
+                                }
+                            }
                         }
-                        send(transport, RATE, new byte[]{message[1]});
+                        send(transport, RATE, new byte[]{(byte) activeRate});
                         break;
-                    case AUDIO: send(transport, AUDIO_STATUS, new byte[]{2}); break;
-                    case CODEC: send(transport, CODEC, new byte[]{1}); break;
-                    default: input.accept(message, mode[0], mode[1], width, height, screenWidth, screenHeight);
+                    default: input.accept(message, requestedWidth, requestedHeight, width, height, screenWidth, screenHeight);
                 }
             }
         } catch (Exception ignored) {
-            close(socket);
+            close(plain);
         } finally { input.close(); }
     }
 
-    private void encode(Transport transport, Socket socket, MediaCodec encoder, boolean timed) throws IOException {
-        var info = new MediaCodec.BufferInfo();
-        byte[] config = EMPTY;
-        boolean first = true;
-        int sequence = 0;
-        long nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
-        while (!stopped && !socket.isClosed()) {
-            int index = encoder.dequeueOutputBuffer(info, 20000);
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                var format = encoder.getOutputFormat();
-                var pair = new ByteArrayOutputStream();
-                for (String key : new String[]{"csd-0", "csd-1"}) {
-                    ByteBuffer bytes = format.getByteBuffer(key);
-                    if (bytes != null) {
-                        byte[] part = new byte[bytes.remaining()];
-                        bytes.get(part);
-                        pair.write(part, 0, part.length);
+    private static final class AvcParameters {
+        private byte[] sps = EMPTY, pps = EMPTY;
+
+        void update(ByteBuffer data) {
+            if (data == null) return;
+            var sequence = new ByteArrayOutputStream();
+            var picture = new ByteArrayOutputStream();
+            for (int start = startCode(data, data.position()); start < data.limit();) {
+                int header = start + (data.get(start + 2) == 1 ? 3 : 4);
+                if (header >= data.limit()) break;
+                int next = startCode(data, header + 1);
+                if (next > header + 1) {
+                    var target = switch (data.get(header) & 31) {
+                        case 7 -> sequence;
+                        case 8 -> picture;
+                        default -> null;
+                    };
+                    if (target != null) {
+                        target.write(0);
+                        target.write(0);
+                        target.write(0);
+                        target.write(1);
+                        for (int index = header; index < next; ++index) target.write(data.get(index));
                     }
                 }
-                config = pair.toByteArray();
+                start = next;
+            }
+            if (sequence.size() > 0) sps = sequence.toByteArray();
+            if (picture.size() > 0) pps = picture.toByteArray();
+        }
+
+        private static int startCode(ByteBuffer data, int from) {
+            int limit = data.limit();
+            for (int index = from; index + 2 < limit; ++index) {
+                if (data.get(index) == 0 && data.get(index + 1) == 0 && (data.get(index + 2) == 1 ||
+                    (data.get(index + 2) == 0 && index + 3 < limit && data.get(index + 3) == 1))) return index;
+            }
+            return limit;
+        }
+
+        int length() { return sps.length + pps.length; }
+
+        void copyTo(byte[] packet, int offset) {
+            System.arraycopy(sps, 0, packet, offset, sps.length);
+            System.arraycopy(pps, 0, packet, offset + sps.length, pps.length);
+        }
+    }
+
+    private void encode(Transport transport, Socket plain, MediaCodec encoder) throws IOException {
+        var info = new MediaCodec.BufferInfo();
+        var config = new AvcParameters();
+        byte[] packet = EMPTY;
+        final int prefix = timedFramePrefixSize();
+        boolean first = true;
+        int sequence = 0;
+        long firstFramePts = 0;
+        long previousSendMicros = 0;
+        long nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
+        while (!stopped && !plain.isClosed()) {
+            int index = encoder.dequeueOutputBuffer(info, 20000);
+            if (stopped || plain.isClosed()) {
+                if (index >= 0) encoder.releaseOutputBuffer(index, false);
+                return;
+            }
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                var format = encoder.getOutputFormat();
+                config.update(format.getByteBuffer("csd-0"));
+                config.update(format.getByteBuffer("csd-1"));
             }
             if (index < 0) {
                 long now = SystemClock.elapsedRealtime();
@@ -446,24 +546,37 @@ public final class RemoteHost extends Service {
                 }
                 continue;
             }
-            byte[] frame = null;
+            long outputReady = System.nanoTime();
+            int length = 0;
             try {
-                if (info.size < 1 || info.size > 8 * 1024 * 1024) continue;
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)
+                    throw new IOException("화면 인코더가 영상 출력을 종료했습니다.");
+                if (info.size < 1 || info.size > MAX_FRAME_BYTES) continue;
                 var buffer = encoder.getOutputBuffer(index);
                 if (buffer == null) continue;
                 buffer.position(info.offset).limit(info.offset + info.size);
-                int headers = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ? config.length : 0;
-                frame = headers != 0 ? Arrays.copyOf(config, headers + info.size) : new byte[info.size];
-                buffer.get(frame, headers, info.size);
                 if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                    config = frame;
-                    frame = null;
+                    config.update(buffer);
+                } else {
+                    int headers = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ? config.length() : 0;
+                    if (headers > MAX_FRAME_BYTES - info.size) throw new IOException("영상 프레임이 너무 큽니다.");
+                    length = prefix + headers + info.size;
+                    if (packet.length < length)
+                        packet = new byte[Math.max(length, Math.min(prefix + MAX_FRAME_BYTES, packet.length * 2))];
+                    if (headers != 0) config.copyTo(packet, prefix);
+                    buffer.get(packet, prefix + headers, info.size);
                 }
             } finally { encoder.releaseOutputBuffer(index, false); }
-            if (frame != null) {
-                if (timed) {
-                    synchronized (output) { sendTimedFrame(transport, frame, ++sequence, info.presentationTimeUs); }
-                } else send(transport, FRAME, frame);
+            if (length != 0) {
+                if (first) firstFramePts = info.presentationTimeUs;
+                final long captureElapsed = Math.max(0, info.presentationTimeUs - firstFramePts);
+                synchronized (output) {
+                    long sending = System.nanoTime();
+                    prepareTimedFrame(packet, length, ++sequence, captureElapsed,
+                        (sending - outputReady) / 1000, previousSendMicros);
+                    transport.write(packet, length);
+                    previousSendMicros = (System.nanoTime() - sending) / 1000;
+                }
                 nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
                 if (first) {
                     first = false;
@@ -484,6 +597,8 @@ public final class RemoteHost extends Service {
 
     @Override public void onDestroy() {
         stopped = true;
+        var input = activeInput.getAndSet(null);
+        if (input != null) input.close();
         running = false;
         if (relayHost == this) relayHost = null;
         publishState();
@@ -493,11 +608,16 @@ public final class RemoteHost extends Service {
             close(lan);
             close(relay);
         }, "FW3 host close").start();
-        try {
-            if (projection != null) {
-                try { projection.unregisterCallback(projectionCallback); }
-                finally { projection.stop(); }
+        var capture = projection;
+        if (capture != null) new Thread(() -> {
+            releaseDisplay();
+            try {
+                try { capture.unregisterCallback(projectionCallback); }
+                finally { capture.stop(); }
+            } catch (RuntimeException unavailable) {
+                Log.w("FW3Host", "Could not stop screen capture", unavailable);
             }
-        } finally { super.onDestroy(); }
+        }, "FW3 screen capture close").start();
+        super.onDestroy();
     }
 }

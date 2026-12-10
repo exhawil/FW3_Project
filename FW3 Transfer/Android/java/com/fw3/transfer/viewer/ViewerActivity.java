@@ -50,17 +50,19 @@ import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
 public final class ViewerActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("fw3viewer"); }
     private native String runViewer(Transport transport, Surface surface, String key, int rate,
-                                    int width, int height, int displayScale, boolean singleDisplay, String gameId);
+                                    int width, int height, int displayScale, boolean singleDisplay, String gameId)
+        throws Transport.RouteUnavailable;
     private native byte[] fetchGameCatalog(Transport transport, String key) throws java.io.IOException;
     private native String runController(Transport transport, String key);
     private static native byte[] makeInputPacket(int action, int x, int y, int videoWidth, int videoHeight,
@@ -78,6 +80,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private EditText addressInput, hostKeyInput, deviceNameInput;
     private TextView hint, settingsHint, folderSummary, relayHint;
     private TextView directQualityBadge;
+    private TextView remoteInputNotice;
     private android.window.OnBackInvokedCallback settingsBack, viewerBack;
     private SurfaceView video;
     private RemoteCursor cursor;
@@ -108,6 +111,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private boolean askingNotificationPermission;
     private Button shareScreen;
     private TransferControls outgoingControls, incomingControls;
+    private static final int INCOMING_TRANSFER = 1, OUTGOING_TRANSFER = 2;
+    private final AtomicInteger transferUiUpdates = new AtomicInteger();
     private String shareHost, shareKey, pendingFileKey;
     private RelayRoute shareRoute;
     private List<PeerDirectory.Device> displayedDevices = List.of();
@@ -115,7 +120,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private final BroadcastReceiver shareState = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (RemoteHost.STATE_CHANGED.equals(intent.getAction())) updateShareButton();
-            else if (DeviceService.TRANSFER_UPDATE.equals(intent.getAction())) updateIncomingControls();
             else updateDeviceState();
         }
     };
@@ -148,10 +152,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private boolean mediaReady;
     private android.window.OnBackInvokedCallback mediaBack;
     private String restorePeer;
-    private boolean foreground, resumable;
+    private volatile boolean foreground;
+    private boolean resumable;
     private int retries;
     private long retryAfter;
-    private boolean streaming, virtualMouse, fullScreen, remoteAudioAvailable, remoteAudioEnabled;
+    private boolean streaming, virtualMouse, fullScreen, remoteAudioSupported, remoteAudioEnabled;
+    private final Runnable startVideoRetry = this::startOnSurface;
+    private final Runnable applyDisplayChange = this::reconnectForDisplayChange;
+    private final Runnable resetStableRetries = () -> { if (streaming) retries = 0; };
     private int directRoundTripMs = -1;
     private volatile int videoBufferMs = 50;
     private boolean timedPlayback;
@@ -176,10 +184,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private static final class Session implements AutoCloseable {
         final Transport transport;
-        final ThreadPoolExecutor writes = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(128));
+        private final LinkedBlockingDeque<Runnable> writeQueue = new LinkedBlockingDeque<>(128);
+        final ThreadPoolExecutor writes = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, writeQueue);
         final ScheduledThreadPoolExecutor keepAlive = new ScheduledThreadPoolExecutor(1);
-        private PendingInput pendingInput;
+        private PacketWrite pendingInput;
+        private long inputGeneration;
         private volatile boolean closed;
         private boolean keepAliveStarted;
         Session(Transport transport) { this.transport = transport; }
@@ -189,13 +198,19 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             catch (Exception failure) { close(); }
         }
 
-        private final class PendingInput implements Runnable {
-            final boolean gamepad;
+        private final class PacketWrite implements Runnable {
+            final boolean gamepad, input;
+            final long generation = inputGeneration;
             byte[] packet;
-            PendingInput(byte[] packet, boolean gamepad) { this.packet = packet; this.gamepad = gamepad; }
+            PacketWrite(byte[] packet, boolean gamepad, boolean input) {
+                this.packet = packet;
+                this.gamepad = gamepad;
+                this.input = input;
+            }
             @Override public void run() {
                 byte[] latest;
                 synchronized (Session.this) {
+                    if (input && generation != inputGeneration) return;
                     latest = packet;
                     if (pendingInput == this) pendingInput = null;
                 }
@@ -203,9 +218,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             }
         }
 
-        void send(byte[] packet) { send(packet, false); }
+        void send(byte[] packet) { send(packet, false, false); }
+        void sendTouch(byte[] packet, boolean pointerMove) { send(packet, pointerMove, true); }
 
-        synchronized void send(byte[] packet, boolean pointerMove) {
+        private synchronized void send(byte[] packet, boolean pointerMove, boolean touch) {
             if (closed || packet.length == 0) return;
             final boolean gamepad = GamepadInput.isReport(packet);
             try {
@@ -215,13 +231,22 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                         pendingInput.packet = packet;
                         return;
                     }
-                    pendingInput = new PendingInput(packet, gamepad);
+                    pendingInput = new PacketWrite(packet, gamepad, true);
                     writes.execute(pendingInput);
                 } else {
                     pendingInput = null;
-                    writes.execute(() -> write(packet));
+                    writes.execute(new PacketWrite(packet, false, touch));
                 }
             } catch (RejectedExecutionException full) { close(); }
+        }
+
+        synchronized void releaseInput(byte[] packet) {
+            if (closed) return;
+            ++inputGeneration;
+            pendingInput = null;
+            writeQueue.removeIf(task -> ((PacketWrite) task).input);
+            writes.prestartCoreThread();
+            if (!writeQueue.offerFirst(new PacketWrite(packet, GamepadInput.isReport(packet), true))) close();
         }
         synchronized void start() {
             if (closed || keepAliveStarted) return;
@@ -283,6 +308,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var qualityLayout = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
         qualityLayout.setMargins(dp(8), 0, dp(8), dp(8));
         videoArea.addView(directQualityBadge, qualityLayout);
+        remoteInputNotice = text("", 12);
+        remoteInputNotice.setTextColor(Color.WHITE);
+        remoteInputNotice.setBackgroundColor(0xe6213036);
+        remoteInputNotice.setPadding(dp(10), dp(6), dp(10), dp(6));
+        remoteInputNotice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        remoteInputNotice.setVisibility(View.GONE);
+        var inputNoticeLayout = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        inputNoticeLayout.setMargins(dp(8), dp(8), dp(8), 0);
+        videoArea.addView(remoteInputNotice, inputNoticeLayout);
         cursor.setVisibility(View.GONE);
         video.getHolder().addCallback(this);
         videoArea.setOnTouchListener((target, event) -> touch(event));
@@ -509,8 +543,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void updateDeviceState() {
         var service = DeviceService.current;
-        updateIncomingControls();
         if (service == null) {
+            if (foreground) updateIncomingControls();
             renderDevices(null);
             return;
         }
@@ -536,6 +570,21 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         incomingControls.update(service == null ? null : service.activeReceive());
     }
 
+    void incomingTransferChanged() { queueTransferUi(INCOMING_TRANSFER); }
+
+    private void queueTransferUi(int directions) {
+        if (!foreground || destroying) return;
+        if (transferUiUpdates.getAndAccumulate(directions, (pending, changed) -> pending | changed) != 0) return;
+        runOnUiThread(this::refreshTransferUi);
+    }
+
+    private void refreshTransferUi() {
+        int directions = transferUiUpdates.getAndSet(0);
+        if (!foreground || destroying) return;
+        if ((directions & INCOMING_TRANSFER) != 0) updateIncomingControls();
+        if ((directions & OUTGOING_TRANSFER) != 0) outgoingControls.update(fileTransfer);
+    }
+
     private void refreshDevices() {
         var peers = directory();
         if (peers != null) {
@@ -543,6 +592,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (wifiDirect != null) wifiDirect.refresh();
             hint.setText("주변 기기를 다시 검색합니다.");
         }
+    }
+
+    private static boolean sameDeviceRows(List<PeerDirectory.Device> before, List<PeerDirectory.Device> after) {
+        if (before.size() != after.size()) return false;
+        for (int i = 0; i < before.size(); i++)
+            if (!before.get(i).sameRow(after.get(i))) return false;
+        return true;
     }
 
     private void renderDevices(PeerDirectory peers) {
@@ -558,7 +614,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var directKeys = new java.util.HashSet<String>();
         for (var peer : devices)
             if (peers.paired(peer.key()) && wifiDirectAvailable.contains(peer.key())) directKeys.add(peer.key());
-        if (deviceRows.getChildCount() != 0 && devices.equals(displayedDevices) && states.equals(displayedStates) &&
+        if (deviceRows.getChildCount() != 0 && sameDeviceRows(displayedDevices, devices) && states.equals(displayedStates) &&
             directKeys.equals(displayedDirectKeys)) return;
         displayedDevices = devices;
         displayedStates = states;
@@ -721,12 +777,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void preferWifiDirect(PeerDirectory.Device peer, java.util.function.Consumer<WifiDirectLink.Route> action) {
         if (preparingDirect) return;
-        if (wifiDirectRoute != null && wifiDirectRoute.key().equals(peer.key())) {
-            action.accept(wifiDirectRoute);
-            return;
-        }
         if (wifiDirect == null || !wifiDirect.available(peer.key()) ||
-            (wifiDirectRoute != null && (fileTransfer != null || request != null || mediaSession != null || RemoteHost.running))) {
+            (wifiDirectRoute != null && !wifiDirectRoute.key().equals(peer.key()) &&
+                (fileTransfer != null || request != null || mediaSession != null || RemoteHost.running))) {
             action.accept(null);
             return;
         }
@@ -989,13 +1042,15 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         RelayRoute route = savedRelay(peer);
         InetAddress address = fallbackAddress(peer, route, direct);
         fileTransfer = new FileTransfer(getApplicationContext(), identity, address, peer.key(),
-            message -> runOnUiThread(() -> hint.setText(message)),
+            message -> runOnUiThread(() -> { if (!destroying) hint.setText(message); }),
             message -> runOnUiThread(() -> {
                 fileTransfer = null;
-                outgoingControls.update(null);
-                if (!destroying) hint.setText(message);
+                if (!destroying) {
+                    queueTransferUi(OUTGOING_TRANSFER);
+                    hint.setText(message);
+                }
             }), route, direct);
-        fileTransfer.observeTransfer(() -> runOnUiThread(() -> outgoingControls.update(fileTransfer)));
+        fileTransfer.observeTransfer(() -> queueTransferUi(OUTGOING_TRANSFER));
         outgoingControls.update(fileTransfer);
         homeScreen.scrollTo(0, 0);
         hint.setText(peer.name() + "에 보낼 파일을 준비하고 있습니다…");
@@ -1069,7 +1124,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         }
 
         private void updateSpeed() {
-            panel.removeCallbacks(expireRate);
+            stopRateTimer();
+            if (!foreground) return;
             var progress = job == null ? null : job.progress();
             if (progress == null) return;
             long remaining = 1_000 - (SystemClock.elapsedRealtime() - progress.updatedAt());
@@ -1077,6 +1133,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             speed.setText("현재 " + formatBytes(current) + "/s · 평균 " + formatBytes(progress.averageRate()) + "/s");
             if (current > 0) panel.postDelayed(expireRate, remaining);
         }
+
+        void stopRateTimer() { panel.removeCallbacks(expireRate); }
 
         private void request(char command) {
             if (job != null && !job.requestControl(command) && command == 'S' && outgoing &&
@@ -1554,6 +1612,23 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             .setNegativeButton("취소", null).show();
     }
 
+    private boolean retryInitialDirectOverLan(Request target) {
+        if (request != target || target.direct() == null || resumable || !foreground || destroying) return false;
+        var peers = directory();
+        var peer = peers == null || !peers.paired(target.key()) ? null : peers.lanDevice(target.key());
+        if (peer == null) return false;
+        final InetAddress address;
+        try { address = Transport.lanAddress(peer.address()); }
+        catch (Exception invalid) { return false; }
+        if (address.equals(target.direct().address())) return false;
+        stopTransport();
+        request = new Request(address, target.port(), target.key(), target.rate(), null, target.displayScale(),
+            target.lighter(), target.singleDisplay(), target.gameId(), target.fitGameDisplay(), null, null);
+        hint.setText("Wi-Fi Direct 응답이 없어 일반 LAN으로 연결하는 중입니다…");
+        startOnSurface();
+        return true;
+    }
+
     private void directLinkQuality(int roundTripMs, boolean warn) {
         Transport session = workerSession.get();
         runOnUiThread(() -> {
@@ -1646,7 +1721,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         boolean game = request.gameId() != null;
         var items = new ArrayList<>(List.of(fullScreen ? "전체화면 해제" : "전체화면"));
         if (!game) items.add(inputLabel());
-        boolean offersAudio = remoteAudioAvailable;
+        boolean offersAudio = remoteAudioSupported;
         if (offersAudio) items.add(remoteAudioEnabled ? "소리 끄기" : "소리 켜기");
         int bufferItem = timedPlayback ? items.size() : -1;
         if (timedPlayback) items.add("화면 버퍼 · " + videoBufferMs + " ms");
@@ -1718,7 +1793,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus && gamepad != null) gamepad.reset();
+        if (!hasFocus) releaseRemoteInput();
         if (hasFocus && request != null) applyFullScreen();
     }
 
@@ -1797,8 +1872,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void startOnSurface() {
         Request target = request;
-        if (target == null || active != null || !foreground || destroying ||
-                SystemClock.uptimeMillis() < retryAfter) return;
+        if (target == null || active != null || !foreground || destroying) return;
+        root.removeCallbacks(startVideoRetry);
+        long remaining = retryAfter - SystemClock.uptimeMillis();
+        if (remaining > 0) {
+            root.postDelayed(startVideoRetry, remaining);
+            return;
+        }
         Surface surface = video.getHolder().getSurface();
         if (!surface.isValid()) return;
         surface.setFrameRate(60, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
@@ -1809,48 +1889,58 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         active = transport;
         sender = new Session(transport);
         new Thread(() -> {
-            boolean opened = false;
             try {
                 if (target.address() != null && target.gameId() == null) {
                     try { announceTo(target.address()); } catch (Exception ignored) {}
                 }
                 if (target.direct() != null) transport.openWifiDirect(target.direct(), target.directLinkLocal(), target.port());
                 else transport.openPreferred(target.address(), target.port(), target.relay(), target.key());
-                opened = true;
                 workerSession.set(transport);
                 String result = runViewer(transport, surface, target.key(), target.rate(), display.width(),
                     display.height(), display.scale(), target.singleDisplay(), target.gameId());
                 runOnUiThread(() -> sessionEnded(transport, result));
+            } catch (Transport.RouteUnavailable unavailable) {
+                runOnUiThread(() -> {
+                    if (active == transport && !retryInitialDirectOverLan(target))
+                        sessionEnded(transport, unavailable.getMessage());
+                });
             } catch (Exception problem) {
                 if (target.direct() != null) android.util.Log.w("FW3Direct", "Direct video connection failed", problem);
-                if (target.direct() != null && !opened) runOnUiThread(() -> {
-                    if (active == transport) handleDirectLoss(target, resumable);
-                });
-                else runOnUiThread(() -> sessionEnded(transport, problem.getMessage()));
+                runOnUiThread(() -> sessionEnded(transport, problem.getMessage()));
             } finally { workerSession.remove(); transport.close(); }
         }, "FW3 video").start();
     }
 
     // Native code calls these on its reader thread. UI updates also confirm the same session is active.
-    private void streamOpened(int width, int height, int appliedScale, boolean timed) {
+    private void streamOpened(int width, int height, int appliedScale, boolean timed, boolean offersAudio) {
         Transport session = workerSession.get();
         runOnUiThread(() -> {
-            if (active != session) return;
+            if (session == null || active != session) return;
             timedPlayback = timed;
+            remoteAudioSupported = offersAudio;
             activeGameRate = 0;
             gameRatePending = false;
             remoteWidth = width; remoteHeight = height;
             remoteScale = appliedScale;
             hint.setText(session.connectionPath() + " · 화면 연결됨");
-            fitVideo(); sender.start();
+            fitVideo();
+            sender.start();
+            sendAudioPreference();
         });
     }
-    private void remoteAudioChanged(boolean available) {
+
+    private void remoteInputChanged(int status) {
         Transport session = workerSession.get();
         runOnUiThread(() -> {
             if (session == null || active != session) return;
-            remoteAudioAvailable = available;
-            if (available) sendAudioPreference();
+            String notice = switch (status) {
+                case 1 -> "원격 입력 대기 중 · PC의 Windows 승인 또는 잠금 상태를 확인하세요.";
+                case 2 -> "원격 입력 제한 · PC에서 관리자 원격 제어를 켜세요.";
+                case 3 -> "PC의 Windows가 원격 입력을 제한했습니다.";
+                default -> "";
+            };
+            remoteInputNotice.setText(notice);
+            remoteInputNotice.setVisibility(notice.isEmpty() ? View.GONE : View.VISIBLE);
         });
     }
 
@@ -1865,7 +1955,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void sendAudioPreference() {
-        if (remoteAudioAvailable && sender != null)
+        if (remoteAudioSupported && sender != null)
             sender.send(new byte[]{AUDIO_CONTROL, 1, 0, 0, 0, (byte)(remoteAudioEnabled ? 1 : 0)});
     }
 
@@ -1892,10 +1982,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         return super.dispatchGenericMotionEvent(event);
     }
 
-    private void firstFrame() {
-        Transport session = workerSession.get();
+    private void firstFrame(Transport session) {
         runOnUiThread(() -> {
-            if (active != session) return;
+            if (session == null || active != session) return;
             streaming = true;
             boolean game = request != null && request.gameId() != null;
             cursor.setVisibility(!game && virtualMouse ? View.VISIBLE : View.GONE);
@@ -1903,7 +1992,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             getPreferences(MODE_PRIVATE).edit().putBoolean("resumeSession",
                 resumable && request != null && request.displayScale() == 0 &&
                 (session.isWifiDirect() || session.connectionPath().equals("LAN"))).apply();
-            root.postDelayed(() -> { if (active == session && streaming) retries = 0; }, 10000);
+            root.removeCallbacks(resetStableRetries);
+            root.postDelayed(resetStableRetries, 10_000);
             ((View)form.getParent()).setVisibility(View.GONE);
         });
     }
@@ -1925,7 +2015,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         retryAfter = SystemClock.uptimeMillis() + delay;
         stopTransport();
         showReconnect();
-        root.postDelayed(() -> { if (request == target) startOnSurface(); }, delay);
+        root.postDelayed(startVideoRetry, delay);
     }
     private void showReconnect() {
         hint.setText("원격 화면에 다시 연결하고 있습니다…");
@@ -1974,8 +2064,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         return true;
     }
 
-    private void applyTouch(int action, int fingers, long time) {
-        if (touchInput == 0) return;
+    private boolean applyTouch(int action, int fingers, long time) {
+        if (touchInput == 0) return false;
         long result = updateTouchInput(touchInput, action, fingers, touchX, touchY, secondX, secondY,
             video.getWidth(), video.getHeight(),
             touchSlop, virtualMouse, time);
@@ -1985,17 +2075,31 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         int y = (int)result & 65535;
         if (virtualMouse) cursor.moveTo(x, y);
         if (command == INPUT_MENU) {
-            if (streaming && sender != null) sender.send(inputPacket(INPUT_RELEASE, 0, 0, 0, 0, 0));
+            if (streaming && sender != null) sender.releaseInput(inputPacket(INPUT_RELEASE, 0, 0, 0, 0, 0));
             showRemoteMenu();
-        } else if (command >= 0 && streaming && sender != null)
-            sender.send(inputPacket(command, x, y, remoteWidth, remoteHeight,
-                command == INPUT_WHEEL ? packed >> 8 : 0), command == INPUT_MOVE);
+        } else if (command >= 0 && streaming && sender != null) {
+            var packet = inputPacket(command, x, y, remoteWidth, remoteHeight, command == INPUT_WHEEL ? packed >> 8 : 0);
+            if (command == INPUT_RELEASE && action == MotionEvent.ACTION_CANCEL) {
+                sender.releaseInput(packet);
+                return true;
+            }
+            sender.sendTouch(packet, command == INPUT_MOVE);
+        }
+        return false;
     }
 
-    private void cancelTouch() {
+    private boolean cancelTouch() {
         root.removeCallbacks(hold);
         pointer = -1;
-        applyTouch(MotionEvent.ACTION_CANCEL, 0, SystemClock.uptimeMillis());
+        return applyTouch(MotionEvent.ACTION_CANCEL, 0, SystemClock.uptimeMillis());
+    }
+
+    private void releaseRemoteInput() {
+        if (request == null) return;
+        boolean releasedTouch = cancelTouch();
+        if (gamepad != null && sender != null) sender.releaseInput(gamepad.resetForFocusLoss());
+        if (!releasedTouch && request.gameId() == null && streaming && sender != null)
+            sender.releaseInput(inputPacket(INPUT_RELEASE, 0, 0, 0, 0, 0));
     }
 
     private void centerCursor() {
@@ -2052,20 +2156,25 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        root.removeCallbacks(applyDisplayChange);
+        if (request != null && request.displayScale() != 0) root.postDelayed(applyDisplayChange, 220);
+    }
+
+    private void reconnectForDisplayChange() {
         var target = request;
-        if (target == null || target.displayScale() == 0) return;
-        root.postDelayed(() -> {
-            if (request != target || !foreground || mobileDisplay(target).equals(activeMobileDisplay)) return;
-            retries = 0;
-            retryAfter = SystemClock.uptimeMillis() + 350;
-            stopTransport();
-            showReconnect();
-            root.postDelayed(() -> { if (request == target) startOnSurface(); }, 350);
-        }, 220);
+        if (target == null || target.displayScale() == 0 || !foreground || mobileDisplay(target).equals(activeMobileDisplay)) return;
+        retries = 0;
+        retryAfter = SystemClock.uptimeMillis() + 350;
+        stopTransport();
+        showReconnect();
+        root.postDelayed(startVideoRetry, 350);
     }
     private void stopTransport() {
         cancelTouch();
         root.removeCallbacks(repeatGamepad);
+        root.removeCallbacks(startVideoRetry);
+        root.removeCallbacks(applyDisplayChange);
+        root.removeCallbacks(resetStableRetries);
         if (gamepad != null) {
             gamepad.reset();
             gamepad = null;
@@ -2073,7 +2182,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         streaming = false;
         directRoundTripMs = -1;
         directQualityBadge.setVisibility(View.GONE);
-        remoteAudioAvailable = false;
+        remoteInputNotice.setVisibility(View.GONE);
+        remoteAudioSupported = false;
         cursor.setVisibility(View.GONE);
         active = null;
         if (sender != null) { sender.close(); sender = null; }
@@ -2108,7 +2218,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         super.onStart();
         var changes = new IntentFilter(RemoteHost.STATE_CHANGED);
         changes.addAction(DeviceService.UPDATE);
-        changes.addAction(DeviceService.TRANSFER_UPDATE);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(shareState, changes, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(shareState, changes);
         updateShareButton();
@@ -2131,6 +2240,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         foreground = true;
         applyFullScreen();
         DeviceService.showIn(this);
+        queueTransferUi(INCOMING_TRANSFER | OUTGOING_TRANSFER);
         resumeWifiDirect();
         startOnSurface();
         if (Build.VERSION.SDK_INT >= 33 && !askingNotificationPermission &&
@@ -2155,7 +2265,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) resumeWifiDirect();
     }
     @Override protected void onPause() {
+        if (hasWindowFocus()) releaseRemoteInput();
         foreground = false;
+        incomingControls.stopRateTimer();
+        outgoingControls.stopRateTimer();
         if (wifiDirect != null) wifiDirect.pause();
         if (gameBrowser != null) gameBrowser.dialog.dismiss();
         final Session controller = mediaSession;

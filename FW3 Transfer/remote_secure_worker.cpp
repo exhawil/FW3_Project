@@ -10,6 +10,7 @@
 
 #include <cstring>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace fw3::transfer::remote {
@@ -29,6 +30,12 @@ bool desktop_name(HDESK desktop, PCWSTR expected) {
     wchar_t name[256]{};
     return GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), nullptr) &&
            _wcsicmp(name, expected) == 0;
+}
+
+ConsentInput consent_input_status(InputStatus status) noexcept {
+    if (status == InputStatus::available) return ConsentInput::available;
+    if (status == InputStatus::desktopUnavailable) return ConsentInput::unavailable;
+    return ConsentInput::rejected;
 }
 
 HWND consent_window() {
@@ -77,7 +84,9 @@ public:
         }
     }
 
-    HRESULT read(ConsentReply& reply, std::vector<std::uint32_t>& pixels) {
+    std::span<std::uint32_t> pixels() noexcept { return pixels_; }
+
+    HRESULT read(ConsentReply& reply) {
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
         const auto acquired = duplication_->AcquireNextFrame(0, &info, &resource);
@@ -105,7 +114,7 @@ public:
         const bool sideways = rotation == DXGI_MODE_ROTATION_ROTATE90 || rotation == DXGI_MODE_ROTATION_ROTATE270;
         reply.width = sideways ? desc.Height : desc.Width;
         reply.height = sideways ? desc.Width : desc.Height;
-        pixels.resize(static_cast<size_t>(reply.width) * reply.height);
+        pixels_.resize(static_cast<size_t>(reply.width) * reply.height);
         context_->CopyResource(staging_.Get(), texture.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return E_FAIL;
@@ -113,14 +122,14 @@ public:
             const auto* row = reinterpret_cast<const std::uint32_t*>(
                 static_cast<const char*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch);
             if (rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION_UNSPECIFIED) {
-                std::memcpy(pixels.data() + static_cast<size_t>(y) * desc.Width, row, desc.Width * sizeof(*row));
+                std::memcpy(pixels_.data() + static_cast<size_t>(y) * desc.Width, row, desc.Width * sizeof(*row));
                 continue;
             }
             for (UINT x = 0; x < desc.Width; ++x) {
                 UINT column = desc.Width - 1 - x, line = desc.Height - 1 - y;
                 if (rotation == DXGI_MODE_ROTATION_ROTATE90) { column = desc.Height - 1 - y; line = x; }
                 if (rotation == DXGI_MODE_ROTATION_ROTATE270) { column = y; line = desc.Width - 1 - x; }
-                pixels[static_cast<size_t>(line) * reply.width + column] = row[x];
+                pixels_[static_cast<size_t>(line) * reply.width + column] = row[x];
             }
         }
         context_->Unmap(staging_.Get(), 0);
@@ -132,13 +141,18 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> staging_;
+    std::vector<std::uint32_t> pixels_;
 };
 
 class ConsentDesktop {
 public:
     ~ConsentDesktop() { leave(); }
 
-    ConsentReply handle(const ConsentRequest& request, std::vector<std::uint32_t>& pixels) {
+    std::span<std::uint32_t> pixels() noexcept {
+        return capture_ ? capture_->pixels() : std::span<std::uint32_t>{};
+    }
+
+    ConsentReply handle(const ConsentRequest& request) {
         const auto desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
         if (!desk || !desktop_name(desk, L"Winlogon")) {
             const bool normal = desk && desktop_name(desk, L"Default");
@@ -177,6 +191,7 @@ public:
                 is_consent_input(type) && consent_window() == window_) {
                 try {
                     input_->apply(type, {request.payload.data(), request.size});
+                    reply.input = consent_input_status(input_->status());
                     if (input_->status() != InputStatus::available && !inputFailureReported_) {
                         report_input_failure();
                         inputFailureReported_ = true;
@@ -195,7 +210,8 @@ public:
                 return reply;
             }
         }
-        const auto result = capture_->read(reply, pixels);
+        if (input_) reply.input = consent_input_status(input_->status());
+        const auto result = capture_->read(reply);
         if (result == DXGI_ERROR_WAIT_TIMEOUT) return reply;
         if (FAILED(result) || consent_window() != window_) {
             clear();
@@ -206,6 +222,7 @@ public:
             input_.emplace(monitor_, Mode{static_cast<std::uint16_t>(request.width),
                                          static_cast<std::uint16_t>(request.height)}, bounds, true);
         }
+        reply.input = consent_input_status(input_->status());
         reply.state = ConsentState::frame;
         return reply;
     }
@@ -242,12 +259,15 @@ int run_consent_worker(DWORD hostPid, DWORD servicePid, std::wstring_view event)
     if (!host) return static_cast<int>(GetLastError());
     const SecureHandle service(OpenProcess(SYNCHRONIZE, FALSE, servicePid));
     if (!service) return static_cast<int>(GetLastError());
+    const auto readyName = consent_ready_name(event);
+    SecureHandle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, readyName.c_str()));
+    if (!ready) return static_cast<int>(GetLastError());
+    const auto name = secure_pipe_name(event);
     PSECURITY_DESCRIPTOR security{};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"O:SYD:P(A;;GA;;;SY)(A;;0x12019b;;;BA)S:(ML;;NW;;;HI)", SDDL_REVISION_1, &security, nullptr))
         return static_cast<int>(GetLastError());
     SECURITY_ATTRIBUTES access{sizeof(access), security, FALSE};
-    const auto name = secure_pipe_name(event);
     const auto handle = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
         1, 1 << 20, 4096, 0, &access);
@@ -257,8 +277,9 @@ int run_consent_worker(DWORD hostPid, DWORD servicePid, std::wstring_view event)
     const SecureHandle pipe(handle);
     ConsentPipeIo io;
     if (!io) return ERROR_NOT_ENOUGH_MEMORY;
-    while (WaitForSingleObject(host.get(), 0) == WAIT_TIMEOUT &&
-           WaitForSingleObject(service.get(), 0) == WAIT_TIMEOUT) {
+    if (!SetEvent(ready.get())) return static_cast<int>(GetLastError());
+    ready.reset();
+    while (ConsentPipeIo::owners_running(host.get(), service.get())) {
         DWORD bytes{};
         if (!ConnectNamedPipe(handle, io.reset())) {
             const auto error = GetLastError();
@@ -268,15 +289,16 @@ int run_consent_worker(DWORD hostPid, DWORD servicePid, std::wstring_view event)
         ULONG client{};
         if (GetNamedPipeClientProcessId(handle, &client) && client == hostPid) {
             ConsentDesktop desktop;
-            std::vector<std::uint32_t> pixels;
             ConsentRequest request;
             try {
                 while (io.transfer(handle, false, &request, sizeof(request), INFINITE, host.get(), service.get())) {
-                    auto reply = desktop.handle(request, pixels);
-                    if (!io.transfer(handle, true, &reply, sizeof(reply), 1000, host.get(), service.get()) ||
-                        (reply.state == ConsentState::frame &&
-                         !io.transfer(handle, true, pixels.data(), static_cast<DWORD>(pixels.size() * sizeof(pixels[0])),
-                                      1000, host.get(), service.get()))) break;
+                    auto reply = desktop.handle(request);
+                    if (!io.transfer(handle, true, &reply, sizeof(reply), 1000, host.get(), service.get())) break;
+                    if (reply.state == ConsentState::frame) {
+                        const auto pixels = desktop.pixels();
+                        if (!io.transfer(handle, true, pixels.data(), static_cast<DWORD>(pixels.size_bytes()),
+                                         1000, host.get(), service.get())) break;
+                    }
                 }
             } catch (const std::exception&) {}
         }

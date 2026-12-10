@@ -16,6 +16,139 @@ function Run($Tool, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Tool returned $LASTEXITCODE" }
 }
 
+function Assert-JniCallbacks($ClassPath) {
+    $package = 'com.fw3.transfer.viewer'
+    $descriptor = '"(?<name>[A-Za-z][A-Za-z0-9]*)"\s*,\s*"(?<signature>\([^\r\n"]*\)[^\r\n"]+)"'
+    $patterns = @{
+        Transport = @(
+            @{ File = 'transport_link.hpp'; Pattern = '\b(?<lookup>method|static_method)\(\s*' + $descriptor }
+            @{ File = '*.cpp'; Pattern = '\.value\(\s*' + $descriptor }
+            @{ File = 'viewer.cpp'; Pattern = '\bGetMethodID\(transportType,\s*' + $descriptor }
+        )
+        FileTransfer = @(
+            @{ File = 'file_transfer.cpp'; Pattern = '\bmethod\(\s*' + $descriptor }
+            @{ File = 'file_transfer.cpp'; Pattern = '\bcall\(\s*"(?<name>[A-Za-z][A-Za-z0-9]*)"'; Signature = '()V' }
+        )
+        ViewerActivity = @(
+            @{ File = 'viewer.cpp'; Pattern = '\bGetMethodID\((?:type|env->GetObjectClass\(activity\)),\s*' + $descriptor }
+        )
+    }
+    $count = 0
+    foreach ($class in $patterns.Keys) {
+        $listing = & "$Jdk/bin/javap.exe" -classpath $ClassPath -p -s "$package.$class"
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect compiled JNI class $class" }
+        $methods = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $declarations = '(?m)^\s*(?<declaration>[^;\r\n]*?)\b(?<name>[\w$]+)\([^\r\n)]*\)[^;\r\n]*;[^\S\r\n]*\r?\n\s*descriptor:\s*(?<signature>\S+)'
+        foreach ($entry in [regex]::Matches(($listing -join "`n"), $declarations)) {
+            $kind = if ($entry.Groups['declaration'].Value -cmatch '\bstatic\b') { 'static' } else { 'instance' }
+            [void]$methods.Add("$kind $($entry.Groups['name'].Value)$($entry.Groups['signature'].Value)")
+        }
+        $callbacks = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($source in $patterns[$class]) {
+            $code = Get-Content -Path (Join-Path $PSScriptRoot $source.File) -Raw
+            foreach ($entry in [regex]::Matches(($code -join "`n"), $source.Pattern)) {
+                $kind = if ($entry.Groups['lookup'].Value -ceq 'static_method') { 'static' } else { 'instance' }
+                $signature = if ($source.Signature) { $source.Signature } else { $entry.Groups['signature'].Value }
+                [void]$callbacks.Add("$kind $($entry.Groups['name'].Value)$signature")
+            }
+        }
+        if (!$callbacks.Count) { throw "No native callbacks found for $class" }
+        foreach ($callback in $callbacks) {
+            if (!$methods.Contains($callback)) { throw "Missing compiled JNI callback $class $callback" }
+        }
+        $count += $callbacks.Count
+    }
+    Write-Host "Verified $count JNI callbacks against compiled Java classes"
+}
+
+function Assert-JniExports($Headers, $Library) {
+    $expected = @(Get-ChildItem -LiteralPath $Headers -File -Filter '*.h' |
+        Select-String -Pattern '\bJNICALL\s+(Java_\w+)' |
+        ForEach-Object { $_.Matches[0].Groups[1].Value })
+    if (!$expected.Count) { throw 'No Java native declarations were generated' }
+    $symbols = & "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-nm.exe" --dynamic --defined-only --format=posix $Library
+    if ($LASTEXITCODE -ne 0) { throw "Could not inspect JNI exports in $Library" }
+    $actual = @($symbols | ForEach-Object {
+        if ($_ -cmatch '^(Java_\w+)\s') { $Matches[1] }
+    })
+    $difference = @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual -CaseSensitive)
+    if ($difference.Count) {
+        $details = $difference | ForEach-Object {
+            if ($_.SideIndicator -eq '<=') { "Missing native export $($_.InputObject)" }
+            else { "Native export has no Java declaration $($_.InputObject)" }
+        }
+        throw ($details -join [Environment]::NewLine)
+    }
+    Write-Host "Verified $($expected.Count) Java native declarations against packaged JNI exports"
+}
+
+function Move-ApkArtifact([string]$Source, [string]$Target) {
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [IO.File]::Move($Source, $Target, $true)
+            return
+        } catch {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            if ($attempt -ge 4 -or $code -notin @(5, 32, 33)) { throw }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+}
+
+function Publish-ApkPair([string]$Source, [string]$Target, [string]$ReleaseCertificate) {
+    $path = [IO.Path]::GetFullPath($Target).ToUpperInvariant()
+    $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($path)))
+    $mutex = [Threading.Mutex]::new($false, "Local\FW3TransferApk-$key")
+    $locked = $false
+    $keepBackups = $false
+    $id = [guid]::NewGuid().ToString('N')
+    $artifacts = @('', '.idsig') | ForEach-Object {
+        @{ Source = "$Source$_"; Target = "$Target$_"; Stage = "$Target$_.$id.tmp"; Backup = "$Target$_.$id.bak";
+           Published = $false }
+    }
+    try {
+        try { $locked = $mutex.WaitOne(10000) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { throw "Another build is publishing $Target" }
+        if ($ReleaseCertificate -and [IO.File]::Exists($Target) -and (Get-ApkSigner $Target) -ne $ReleaseCertificate) {
+            throw 'The signing certificate differs from the existing FW3Transfer-Android.apk. Supply its signing keystore.'
+        }
+        foreach ($artifact in $artifacts) {
+            [IO.File]::Copy($artifact.Source, $artifact.Stage)
+            if ([IO.File]::Exists($artifact.Target)) { [IO.File]::Copy($artifact.Target, $artifact.Backup) }
+        }
+        try {
+            foreach ($artifact in $artifacts) {
+                Move-ApkArtifact $artifact.Stage $artifact.Target
+                $artifact.Published = $true
+            }
+        } catch {
+            $publishError = $_
+            $rollbackErrors = foreach ($artifact in $artifacts) {
+                if (!$artifact.Published) { continue }
+                try {
+                    if ([IO.File]::Exists($artifact.Backup)) { Move-ApkArtifact $artifact.Backup $artifact.Target }
+                    else { [IO.File]::Delete($artifact.Target) }
+                } catch { $_.Exception.Message }
+            }
+            if ($rollbackErrors) {
+                $keepBackups = $true
+                throw "APK publication failed: $publishError. Rollback failed: $rollbackErrors. Backups end in .$id.bak."
+            }
+            throw
+        }
+    } finally {
+        if ($locked) {
+            foreach ($artifact in $artifacts) {
+                Remove-Item -LiteralPath $artifact.Stage -ErrorAction SilentlyContinue
+                if (!$keepBackups) { Remove-Item -LiteralPath $artifact.Backup -ErrorAction SilentlyContinue }
+            }
+            $mutex.ReleaseMutex()
+        }
+        $mutex.Dispose()
+    }
+}
+
 function Get-ApkSigner([string]$Apk) {
     $result = & "$tools/apksigner.bat" verify --print-certs $Apk
     if ($LASTEXITCODE -ne 0) { throw "APK verification failed for $Apk" }
@@ -90,114 +223,111 @@ if ($existingSigner -and !$Keystore) {
 }
 
 $native = Join-Path $build 'native'
-$stage = Join-Path $build ('package-' + [guid]::NewGuid().ToString('N'))
-$classes = Join-Path $stage 'classes'
-$libs = Join-Path $stage 'lib/arm64-v8a'
-$generated = Join-Path $stage 'generated'
-New-Item -Force -ItemType Directory $classes,$libs,$generated | Out-Null
-
 Run $CMake @('-S',$PSScriptRoot,'-B',$native,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$Ninja",
     "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",'-DANDROID_ABI=arm64-v8a',
     '-DANDROID_PLATFORM=android-30','-DANDROID_STL=c++_static','-DCMAKE_BUILD_TYPE=Release')
 Run $CMake @('--build',$native)
-Copy-Item (Join-Path $native 'libfw3viewer.so') $libs
 
-$apk = Join-Path $stage 'unaligned.apk'
-$resources = Join-Path $stage 'resources.zip'
-Run "$tools/aapt2.exe" @('compile','--dir',(Join-Path $PSScriptRoot 'res'),'-o',$resources)
-Run "$tools/aapt2.exe" @('link','-I',$platform,'--manifest',$manifest,'--java',$generated,'-o',$apk,$resources)
-$sources = @(Get-ChildItem (Join-Path $PSScriptRoot 'java'),$generated -Recurse -File -Filter '*.java' |
-    ForEach-Object FullName)
-Run "$Jdk/bin/javac.exe" (@('-encoding','UTF-8','-source','17','-target','17','-classpath',$platform,'-d',$classes) + $sources)
-$classJar = Join-Path $stage 'viewer.jar'
-Run "$Jdk/bin/jar.exe" @('cf',$classJar,'-C',$classes,'.')
-Run "$tools/d8.bat" @('--lib',$platform,'--min-api','30','--output',$stage,$classJar)
-Run "$Jdk/bin/jar.exe" @('uf',$apk,'-C',$stage,'classes.dex','-C',$stage,'lib')
-$aligned = Join-Path $stage 'aligned.apk'
-Run "$tools/zipalign.exe" @('-f','4',$apk,$aligned)
-
-if (!$Keystore -and !(Test-Path -LiteralPath $signing)) {
-    Run "$Jdk/bin/keytool.exe" @('-genkeypair','-keystore',$signing,'-storepass','android','-keypass','android',
-        '-alias','fw3debug','-keyalg','RSA','-keysize','2048','-validity','3650','-dname','CN=FW3 Local Debug')
-}
-$signed = Join-Path $stage 'FW3Transfer-Android.apk'
-$promptedPasswords = @{}
+$stageName = 'package-' + [guid]::NewGuid().ToString('N')
+$stage = (New-Item -ItemType Directory -Path (Join-Path $build $stageName)).FullName
 try {
-    if ($Keystore) {
-        $storePasswordSource = 'FW3_ANDROID_KEYSTORE_PASSWORD'
-        $keyPasswordSource = 'FW3_ANDROID_KEY_PASSWORD'
-        if (!$env:FW3_ANDROID_KEYSTORE_PASSWORD) {
-            $storePassword = Read-Host '키 저장소 암호' -AsSecureString
-            if (!$storePassword.Length) { throw '키 저장소 암호를 입력하세요.' }
-            $storePasswordSource = 'FW3_ANDROID_PROMPTED_STORE_PASSWORD'
-            $promptedPasswords[$storePasswordSource] = $storePassword
-            if (!$env:FW3_ANDROID_KEY_PASSWORD) {
-                $keyPassword = Read-Host '키 암호가 다르면 입력하고, 같으면 Enter' -AsSecureString
-                if ($keyPassword.Length) {
-                    $keyPasswordSource = 'FW3_ANDROID_PROMPTED_KEY_PASSWORD'
-                    $promptedPasswords[$keyPasswordSource] = $keyPassword
-                } else { $keyPasswordSource = $storePasswordSource }
+    $classes = Join-Path $stage 'classes'
+    $libs = Join-Path $stage 'lib/arm64-v8a'
+    $generated = Join-Path $stage 'generated'
+    $headers = Join-Path $stage 'jni-headers'
+    New-Item -Force -ItemType Directory $classes,$libs,$generated,$headers | Out-Null
+
+    Copy-Item (Join-Path $native 'libfw3viewer.so') $libs
+
+    $apk = Join-Path $stage 'unaligned.apk'
+    $resources = Join-Path $stage 'resources.zip'
+    Run "$tools/aapt2.exe" @('compile','--dir',(Join-Path $PSScriptRoot 'res'),'-o',$resources)
+    Run "$tools/aapt2.exe" @('link','-I',$platform,'--manifest',$manifest,'--java',$generated,'-o',$apk,$resources)
+    $sources = @(Get-ChildItem (Join-Path $PSScriptRoot 'java'),$generated -Recurse -File -Filter '*.java' |
+        ForEach-Object FullName)
+    Run "$Jdk/bin/javac.exe" (@('-encoding','UTF-8','-source','17','-target','17','-classpath',$platform,
+        '-d',$classes,'-h',$headers) + $sources)
+    Assert-JniCallbacks $classes
+    Assert-JniExports $headers (Join-Path $libs 'libfw3viewer.so')
+    $classJar = Join-Path $stage 'viewer.jar'
+    Run "$Jdk/bin/jar.exe" @('cf',$classJar,'-C',$classes,'.')
+    Run "$tools/d8.bat" @('--lib',$platform,'--min-api','30','--output',$stage,$classJar)
+    Run "$Jdk/bin/jar.exe" @('uf',$apk,'-C',$stage,'classes.dex','-C',$stage,'lib')
+    $aligned = Join-Path $stage 'aligned.apk'
+    Run "$tools/zipalign.exe" @('-f','4',$apk,$aligned)
+
+    if (!$Keystore -and !(Test-Path -LiteralPath $signing)) {
+        Run "$Jdk/bin/keytool.exe" @('-genkeypair','-keystore',$signing,'-storepass','android','-keypass','android',
+            '-alias','fw3debug','-keyalg','RSA','-keysize','2048','-validity','3650','-dname','CN=FW3 Local Debug')
+    }
+    $signed = Join-Path $stage 'FW3Transfer-Android.apk'
+    $promptedPasswords = @{}
+    try {
+        if ($Keystore) {
+            $storePasswordSource = 'FW3_ANDROID_KEYSTORE_PASSWORD'
+            $keyPasswordSource = 'FW3_ANDROID_KEY_PASSWORD'
+            if (!$env:FW3_ANDROID_KEYSTORE_PASSWORD) {
+                $storePassword = Read-Host '키 저장소 암호' -AsSecureString
+                if (!$storePassword.Length) { throw '키 저장소 암호를 입력하세요.' }
+                $storePasswordSource = 'FW3_ANDROID_PROMPTED_STORE_PASSWORD'
+                $promptedPasswords[$storePasswordSource] = $storePassword
+                if (!$env:FW3_ANDROID_KEY_PASSWORD) {
+                    $keyPassword = Read-Host '키 암호가 다르면 입력하고, 같으면 Enter' -AsSecureString
+                    if ($keyPassword.Length) {
+                        $keyPasswordSource = 'FW3_ANDROID_PROMPTED_KEY_PASSWORD'
+                        $promptedPasswords[$keyPasswordSource] = $keyPassword
+                    } else { $keyPasswordSource = $storePasswordSource }
+                }
+            } elseif (!$env:FW3_ANDROID_KEY_PASSWORD) { $keyPasswordSource = $storePasswordSource }
+            foreach ($passwordSource in $promptedPasswords.Keys) {
+                $password = [System.Net.NetworkCredential]::new('', $promptedPasswords[$passwordSource]).Password
+                [Environment]::SetEnvironmentVariable($passwordSource, $password, 'Process')
+                $password = $null
             }
-        } elseif (!$env:FW3_ANDROID_KEY_PASSWORD) { $keyPasswordSource = $storePasswordSource }
-        foreach ($passwordSource in $promptedPasswords.Keys) {
-            $password = [System.Net.NetworkCredential]::new('', $promptedPasswords[$passwordSource]).Password
-            [Environment]::SetEnvironmentVariable($passwordSource, $password, 'Process')
-            $password = $null
+            $signerOptions = @('--ks-key-alias',$KeyAlias,'--ks-pass',"env:$storePasswordSource",
+                '--key-pass',"env:$keyPasswordSource")
         }
-        $signerOptions = @('--ks-key-alias',$KeyAlias,'--ks-pass',"env:$storePasswordSource",
-            '--key-pass',"env:$keyPasswordSource")
+        Run "$tools/apksigner.bat" (@('sign','--v4-signing-enabled','true','--ks',$signing) + $signerOptions +
+            @('--out',$signed,$aligned))
+    } finally {
+        foreach ($passwordSource in $promptedPasswords.Keys) {
+            Remove-Item -LiteralPath "Env:$passwordSource" -ErrorAction SilentlyContinue
+            $promptedPasswords[$passwordSource].Dispose()
+        }
     }
-    Run "$tools/apksigner.bat" (@('sign','--v4-signing-enabled','true','--ks',$signing) + $signerOptions +
-        @('--out',$signed,$aligned))
-} finally {
-    foreach ($passwordSource in $promptedPasswords.Keys) {
-        Remove-Item -LiteralPath "Env:$passwordSource" -ErrorAction SilentlyContinue
-        $promptedPasswords[$passwordSource].Dispose()
-    }
-}
-$certificate = Get-ApkSigner $signed
+    $certificate = Get-ApkSigner $signed
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$apkBytes = (Get-Item -LiteralPath $signed).Length
-$archive = [IO.Compression.ZipFile]::OpenRead($signed)
-try {
-    $contentBytes = ($archive.Entries | Measure-Object -Property Length -Sum).Sum
-} finally {
-    $archive.Dispose()
-}
-if ($apkBytes -gt 10000000 -or $contentBytes -gt 10000000) {
-    throw "APK size limit exceeded (package $apkBytes bytes, content $contentBytes bytes)."
-}
-Write-Host "APK package: $apkBytes bytes; unpacked content: $contentBytes bytes"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $apkBytes = (Get-Item -LiteralPath $signed).Length
+    $archive = [IO.Compression.ZipFile]::OpenRead($signed)
+    try {
+        $contentBytes = ($archive.Entries | Measure-Object -Property Length -Sum).Sum
+    } finally {
+        $archive.Dispose()
+    }
+    if ($apkBytes -gt 10000000 -or $contentBytes -gt 10000000) {
+        throw "APK size limit exceeded (package $apkBytes bytes, content $contentBytes bytes)."
+    }
+    Write-Host "APK package: $apkBytes bytes; unpacked content: $contentBytes bytes"
 
-$final = Join-Path $build 'FW3Transfer-Android.apk'
-$signature = "$signed.idsig"
-if (!(Test-Path -LiteralPath $signature -PathType Leaf)) {
-    throw 'APK v4 signature file was not produced.'
-}
-if (!$LocalOnly -and (Test-Path -LiteralPath $release) -and (Get-ApkSigner $release) -ne $certificate) {
-    throw 'The signing certificate differs from the existing FW3Transfer-Android.apk. Supply its signing keystore.'
-}
-foreach ($artifact in @(@{Source=$signed; Target=$final}, @{Source=$signature; Target="$final.idsig"})) {
-    if (Test-Path -LiteralPath $artifact.Target) {
-        [IO.File]::Replace($artifact.Source, $artifact.Target, [NullString]::Value)
-    } else {
-        [IO.File]::Move($artifact.Source, $artifact.Target)
+    $final = Join-Path $build 'FW3Transfer-Android.apk'
+    $signature = "$signed.idsig"
+    if (!(Test-Path -LiteralPath $signature -PathType Leaf)) {
+        throw 'APK v4 signature file was not produced.'
     }
-}
-if ($LocalOnly) {
-    Get-Item -LiteralPath $final,"$final.idsig" | Select-Object FullName,Length
-    return
-}
-$stagedRelease = Join-Path $root ('.FW3Transfer-Android-' + [guid]::NewGuid().ToString('N') + '.apk')
-try {
-    Copy-Item -LiteralPath $final -Destination $stagedRelease
-    if (Test-Path -LiteralPath $release) {
-        [IO.File]::Replace($stagedRelease, $release, [NullString]::Value)
-    } else {
-        [IO.File]::Move($stagedRelease, $release)
+    Publish-ApkPair $signed $final
+    if ($LocalOnly) {
+        Get-Item -LiteralPath $final,"$final.idsig" | Select-Object FullName,Length
+        return
     }
+    Publish-ApkPair $signed $release $certificate
+    Get-Item -LiteralPath $release,"$release.idsig",$final,"$final.idsig" | Select-Object FullName,Length
 } finally {
-    if (Test-Path -LiteralPath $stagedRelease) { Remove-Item -LiteralPath $stagedRelease }
+    $item = Get-Item -LiteralPath $stage -ErrorAction SilentlyContinue
+    $parent = Resolve-Path -LiteralPath $build -ErrorAction SilentlyContinue
+    if ($item -is [IO.DirectoryInfo] -and $item.Parent.FullName -eq $parent.ProviderPath -and
+        $item.Name -ceq $stageName -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        try { Remove-Item -LiteralPath $item.FullName -Recurse -Force }
+        catch { Write-Warning "Could not remove the temporary APK build folder $stage" }
+    }
 }
-Get-Item -LiteralPath $release,$final,"$final.idsig" | Select-Object FullName,Length

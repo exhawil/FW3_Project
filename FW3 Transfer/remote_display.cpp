@@ -166,9 +166,16 @@ std::wstring display_name(const DISPLAYCONFIG_PATH_INFO& path) {
 const DISPLAYCONFIG_SOURCE_MODE* source_mode(const Topology& topology, const DISPLAYCONFIG_PATH_INFO& path) {
     const auto index = (path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE)
         ? static_cast<UINT32>(path.sourceInfo.sourceModeInfoIdx) : path.sourceInfo.modeInfoIdx;
-    if (index >= topology.modes.size() || topology.modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-        return nullptr;
-    return &topology.modes[index].sourceMode;
+    const auto matches = [&](const DISPLAYCONFIG_MODE_INFO& mode) {
+        return mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && mode.id == path.sourceInfo.id &&
+            mode.adapterId.HighPart == path.sourceInfo.adapterId.HighPart &&
+            mode.adapterId.LowPart == path.sourceInfo.adapterId.LowPart;
+    };
+    if (index < topology.modes.size() && matches(topology.modes[index])) return &topology.modes[index].sourceMode;
+    if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE)) return nullptr;
+    // Some active paths returned by the virtual-aware query encode an index that does not match their path flags.
+    const auto mode = std::ranges::find_if(topology.modes, matches);
+    return mode == topology.modes.end() ? nullptr : &mode->sourceMode;
 }
 
 bool overlap(const DISPLAYCONFIG_SOURCE_MODE& a, const DISPLAYCONFIG_SOURCE_MODE& b) {
@@ -232,14 +239,21 @@ std::optional<bool> park_owned_display(Topology& topology, std::wstring_view ins
     return true;
 }
 
+bool same_display_layout(const Topology& previous, const Topology& current,
+                         const DISPLAYCONFIG_PATH_INFO* excluded = nullptr, POINTL shift = {});
+
 void detach_virtual_display(const DisplayRestore& restore) {
     auto current = query_topology();
-    const auto selected = find_virtual(current);
-    if (selected && restore.virtualDisplay.matches(*selected) && restore.scale)
+    const auto matchesVirtual = [&](const auto& path) { return restore.virtualDisplay.matches(path); };
+    const auto selected = std::ranges::find_if(current.paths, matchesVirtual);
+    if (selected != current.paths.end() && restore.scale)
         (void)set_dpi_index(*selected, *restore.scale);
     if (restore.original) {
+        if (same_display_layout(*restore.original, current)) return;
         auto original = *restore.original;
-        if (apply_topology(original, SDC_VALIDATE) == ERROR_SUCCESS && apply_topology(original, SDC_APPLY) == ERROR_SUCCESS)
+        if (apply_topology(original, SDC_VALIDATE) == ERROR_SUCCESS &&
+            apply_topology(original, SDC_APPLY) == ERROR_SUCCESS &&
+            same_display_layout(*restore.original, query_topology()))
             return;
         // An unplugged monitor or a reboot can invalidate the original path IDs.
         // The temporary layout was never saved to the system display database.
@@ -247,13 +261,16 @@ void detach_virtual_display(const DisplayRestore& restore) {
         if (status != ERROR_SUCCESS) throw std::runtime_error("Cannot restore the saved physical display layout");
         const auto restored = query_topology();
         if (std::ranges::none_of(restored.paths, [&](const auto& path) {
-                return source_mode(restored, path) && !is_virtual_adapter(path.targetInfo.adapterId);
+                return at_origin(source_mode(restored, path)) && !is_virtual_adapter(path.targetInfo.adapterId);
             }))
-            throw std::runtime_error("No physical display returned after recovery");
+            throw std::runtime_error("No physical primary display returned after recovery");
+        if (std::ranges::none_of(restore.original->paths, matchesVirtual) &&
+            std::ranges::any_of(restored.paths, matchesVirtual))
+            throw std::runtime_error("The temporary virtual display remains active after recovery");
         return;
     }
-    if (!selected || !restore.virtualDisplay.matches(*selected)) return;
-    std::erase_if(current.paths, [&](const auto& path) { return restore.virtualDisplay.matches(path); });
+    if (selected == current.paths.end()) return;
+    std::erase_if(current.paths, matchesVirtual);
     if (current.paths.empty()) throw std::runtime_error("No physical display remains available for recovery");
 
     // Keep a physical primary selected during the session. Otherwise restore the original one.
@@ -336,23 +353,28 @@ void recover_display_journal(const std::filesystem::path& journal) {
     std::filesystem::remove(journal);
 }
 
-bool same_physical_layout(const Topology& previous, const Topology& current,
-                          const DISPLAYCONFIG_PATH_INFO& virtualPath, POINTL shift = {}) {
-    const auto physicalCount = [&](const Topology& topology) {
-        return std::ranges::count_if(topology.paths, [&](const auto& path) { return !same_target(path, virtualPath); });
+bool same_display_layout(const Topology& previous, const Topology& current,
+                         const DISPLAYCONFIG_PATH_INFO* excluded, POINTL shift) {
+    const auto excluded_target = [&](const auto& path) { return excluded && same_target(path, *excluded); };
+    const auto count = [&](const Topology& topology) {
+        return std::ranges::count_if(topology.paths, [&](const auto& path) { return !excluded_target(path); });
     };
-    if (physicalCount(previous) != physicalCount(current)) return false;
+    if (count(previous) != count(current)) return false;
     return std::ranges::all_of(previous.paths, [&](const auto& original) {
-        if (same_target(original, virtualPath)) return true;
+        if (excluded_target(original)) return true;
         const auto it = std::ranges::find_if(current.paths, [&](const auto& path) { return same_target(path, original); });
         const auto was = source_mode(previous, original);
         const auto now = it != current.paths.end() ? source_mode(current, *it) : nullptr;
-        return was && now && was->position.x == now->position.x + shift.x &&
+        if (!was || !now) return false;
+        const auto oldRate = original.targetInfo.refreshRate;
+        const auto newRate = it->targetInfo.refreshRate;
+        const bool sameRate = oldRate.Denominator && newRate.Denominator
+            ? std::uint64_t(oldRate.Numerator) * newRate.Denominator == std::uint64_t(newRate.Numerator) * oldRate.Denominator
+            : oldRate.Numerator == newRate.Numerator && oldRate.Denominator == newRate.Denominator;
+        return was->position.x == now->position.x + shift.x &&
                was->position.y == now->position.y + shift.y &&
                was->width == now->width && was->height == now->height &&
-               original.targetInfo.rotation == it->targetInfo.rotation &&
-               original.targetInfo.refreshRate.Numerator == it->targetInfo.refreshRate.Numerator &&
-               original.targetInfo.refreshRate.Denominator == it->targetInfo.refreshRate.Denominator;
+               original.targetInfo.rotation == it->targetInfo.rotation && sameRate;
     });
 }
 
@@ -485,7 +507,7 @@ VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::file
         extend_virtual(before, selected, receiverSize);
         const auto after = query_topology();
         const auto virtualPath = find_virtual(after);
-        if (!virtualPath || !isolated(after, *virtualPath) || !same_physical_layout(before, after, selected))
+        if (!virtualPath || !isolated(after, *virtualPath) || !same_display_layout(before, after, &selected))
             throw std::runtime_error("The virtual display could not be extended independently");
         state.name = display_name(*virtualPath);
     }
@@ -514,7 +536,7 @@ VirtualDisplayMode::VirtualDisplayMode(DisplaySize receiverSize, const std::file
         const auto after = query_topology();
         const auto primary = find_virtual(after);
         if (!primary || !at_origin(source_mode(after, *primary)) || !isolated(after, *primary) ||
-            !same_physical_layout(before, after, selected, shift))
+            !same_display_layout(before, after, &selected, shift))
             throw std::runtime_error("The virtual display could not become primary");
         state.name = display_name(*primary);
     }

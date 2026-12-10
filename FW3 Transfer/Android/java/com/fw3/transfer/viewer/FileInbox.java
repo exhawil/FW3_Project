@@ -21,6 +21,8 @@ import java.util.concurrent.TimeUnit;
 final class FileInbox implements AutoCloseable {
     private static final int MAX_COMMITTED_BATCHES = 64;
     private static final long COMMITTED_BATCH_MS = 30 * 60 * 1000;
+    private static final int MAX_WAITING_REQUESTS = 4;
+    private static final long WAITING_REQUEST_MS = 4_000;
     private final DeviceService service;
     private final KeyStore.PrivateKeyEntry identity;
     private final ArrayDeque<Waiting> waiting = new ArrayDeque<>();
@@ -103,7 +105,13 @@ final class FileInbox implements AutoCloseable {
                     catch (RuntimeException failure) {
                         if (!closed) service.report("파일 수신 중 오류가 발생했습니다.");
                     }
-                    finally { synchronized (this) { active = null; } }
+                    finally {
+                        synchronized (this) {
+                            active = null;
+                            notifyAll();
+                        }
+                        service.refreshTransferUi();
+                    }
                 }
             }
         } catch (IOException failure) {
@@ -117,14 +125,20 @@ final class FileInbox implements AutoCloseable {
 
     synchronized void startRelay(RelayRoute route, String local) {
         if (closed) return;
+        var previous = relay;
+        if (previous != null && previous.route == route && previous.local.equals(local)) return;
+        replaceRelay(route, local);
+    }
+
+    private void replaceRelay(RelayRoute route, String local) {
         stopRelay(false);
         relay = new RelayReception(route, local);
-        new Thread(relay::run, "FW3 relay file inbox").start();
+        relay.worker.start();
     }
 
     synchronized void reconnectRelay() {
         var previous = relay;
-        if (previous != null && previous.receiving == null) startRelay(previous.route, previous.local);
+        if (previous != null && previous.receiving == null) replaceRelay(previous.route, previous.local);
     }
 
     synchronized void stopRelay(boolean cancelActive) {
@@ -133,13 +147,22 @@ final class FileInbox implements AutoCloseable {
         if (previous != null) {
             if (previous.receiving != null) {
                 if (cancelActive) previous.receiving.cancel();
-            } else if (previous.pending != null) closeSocket(previous.pending);
+            } else {
+                previous.worker.interrupt();
+                if (previous.pending != null) closeSocket(previous.pending);
+            }
         }
+    }
+
+    private synchronized boolean awaitRelaySlot(RelayReception worker) throws InterruptedException {
+        while (relay == worker && !closed && active != null) wait();
+        return relay == worker && !closed;
     }
 
     private final class RelayReception {
         private final RelayRoute route;
         private final String local;
+        private final Thread worker = new Thread(this::run, "FW3 relay file inbox");
         private Socket pending;
         private FileTransfer receiving;
 
@@ -150,6 +173,9 @@ final class FileInbox implements AutoCloseable {
 
         void run() {
             while (relay == this && !closed) {
+                try {
+                    if (!awaitRelaySlot(this)) return;
+                } catch (InterruptedException stopped) { return; }
                 try (var socket = route.connectLobby(5000, candidate -> {
                     synchronized (FileInbox.this) {
                         if (relay != this || closed) throw new IOException("파일 수신이 종료되었습니다.");
@@ -173,11 +199,16 @@ final class FileInbox implements AutoCloseable {
                             synchronized (FileInbox.this) {
                                 receiving = null;
                                 active = null;
+                                FileInbox.this.notifyAll();
                             }
+                            service.refreshTransferUi();
                         }
                     }
                 } catch (Exception problem) {
-                    if (relay == this && !closed) SystemClock.sleep(1000);
+                    if (relay == this && !closed) {
+                        try { Thread.sleep(1000); }
+                        catch (InterruptedException stopped) { return; }
+                    }
                 } finally {
                     synchronized (FileInbox.this) { pending = null; }
                 }
@@ -187,13 +218,16 @@ final class FileInbox implements AutoCloseable {
 
     private Socket nextRequest(ServerSocketChannel server, Selector events) throws IOException {
         synchronized (this) {
-            while (!waiting.isEmpty()) {
-                Waiting pending = waiting.removeFirst();
-                if (SystemClock.elapsedRealtime() - pending.accepted() < 4_000) return pending.socket();
-                closeSocket(pending.socket());
-            }
+            pruneWaiting(SystemClock.elapsedRealtime());
+            var pending = waiting.pollFirst();
+            if (pending != null) return pending.socket();
         }
         return acceptSocket(server, events, null, 0);
+    }
+
+    private void pruneWaiting(long now) {
+        while (!waiting.isEmpty() && now - waiting.getFirst().accepted() >= WAITING_REQUEST_MS)
+            closeSocket(waiting.removeFirst().socket());
     }
 
     private Socket acceptSocket(ServerSocketChannel server, Selector events, FileTransfer job, long deadline) throws IOException {
@@ -218,10 +252,17 @@ final class FileInbox implements AutoCloseable {
             Socket next = acceptSocket(server, events, job, deadline);
             synchronized (this) {
                 InetAddress address = next.getInetAddress();
-                if (!closed && !job.isCancelled() && address.equals(expected)) return next;
-                if (!closed && local(address) && waiting.size() < 4) {
-                    waiting.addLast(new Waiting(next, SystemClock.elapsedRealtime()));
-                    continue;
+                if (!closed) {
+                    if (address.equals(expected)) {
+                        if (!job.isCancelled()) return next;
+                    } else if (local(address)) {
+                        long now = SystemClock.elapsedRealtime();
+                        pruneWaiting(now);
+                        if (waiting.size() < MAX_WAITING_REQUESTS) {
+                            waiting.addLast(new Waiting(next, now));
+                            continue;
+                        }
+                    }
                 }
             }
             closeSocket(next);

@@ -19,7 +19,7 @@ namespace fw3::transfer::remote {
 namespace {
 
 constexpr std::wstring_view prefix = hostEventPrefix;
-constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver", L"-ready"};
+constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver", L"-ready", L"-start"};
 
 std::shared_ptr<void> owned(HANDLE handle) {
     return {handle, [](void* value) { if (value) CloseHandle(value); }};
@@ -149,7 +149,7 @@ HANDLE request_managed_host(std::wstring_view event, const std::set<std::string>
     if (!GetNamedPipeServerProcessId(pipe.get(), &server) || server != status.dwProcessId) return nullptr;
     const auto completion = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!completion) return nullptr;
-    const auto exchange = [&](bool write, void* data, DWORD size) {
+    const auto exchange = [&](bool write, void* data, DWORD size, DWORD timeout = 2500) {
         OVERLAPPED io{};
         io.hEvent = completion.get();
         ResetEvent(io.hEvent);
@@ -158,14 +158,14 @@ HANDLE request_managed_host(std::wstring_view event, const std::set<std::string>
                                     : ReadFile(pipe.get(), data, size, &transferred, &io);
         if (complete) return transferred == size;
         if (GetLastError() != ERROR_IO_PENDING) return false;
-        if (WaitForSingleObject(io.hEvent, 2500) == WAIT_OBJECT_0)
+        if (WaitForSingleObject(io.hEvent, timeout) == WAIT_OBJECT_0)
             return GetOverlappedResult(pipe.get(), &io, &transferred, FALSE) && transferred == size;
         CancelIoEx(pipe.get(), &io);
         GetOverlappedResult(pipe.get(), &io, &transferred, TRUE);
         return false;
     };
     DWORD pid{};
-    if (!exchange(true, &request, sizeof(request)) || !exchange(false, &pid, sizeof(pid))) return nullptr;
+    if (!exchange(true, &request, sizeof(request)) || !exchange(false, &pid, sizeof(pid), 5000)) return nullptr;
     const auto process = pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
     BYTE acknowledge = process ? 1 : 0;
     if (!exchange(true, &acknowledge, sizeof(acknowledge))) {
@@ -235,6 +235,10 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
     const auto approvalPath = host_approval_path();
     if (approvalPath.empty()) return 1;
 
+    const HANDLE startup[]{owner.get(), events[Event::stop], events[Event::start]};
+    if (WaitForMultipleObjects(static_cast<DWORD>(std::size(startup)), startup, FALSE, 10000) != WAIT_OBJECT_0 + 2)
+        return 1;
+
     std::stop_source host;
     const auto listenerDone = owned(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!listenerDone) return 1;
@@ -254,7 +258,7 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
         try { missing = driver_status() == L"absent"; } catch (...) {}
         if (missing) {
             SetEvent(events[Event::driverMissing]);
-            if (mode.view == View::extended) {
+            if (uses_virtual_display(mode.view)) {
                 const auto notice = utf8(missingDriverNotice);
                 channel.send(Message::status, notice);
                 return;

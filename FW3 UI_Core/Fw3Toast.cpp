@@ -28,10 +28,27 @@ std::wstring accessible_title(const CompletionNotice& notice) {
     return title;
 }
 
-void format_count(CompletionNotice::Metric& metric) {
-    if (!metric.count) return;
-    const auto& count = *metric.count;
-    metric.value = count.format ? count.format(count.total) : std::to_wstring(count.total) + count.suffix;
+void format_metric(CompletionNotice::Metric& metric) {
+    if (metric.count) {
+        const auto& count = *metric.count;
+        metric.value = count.format ? count.format(count.total) : std::to_wstring(count.total) + count.suffix;
+    } else if (metric.rate && metric.rate->format) {
+        metric.value = metric.rate->format(metric.rate->amount, metric.rate->seconds);
+    }
+}
+
+bool merge_metric(CompletionNotice::Metric& metric, const CompletionNotice::Metric& incoming) {
+    if (metric.count && incoming.count && metric.count->suffix == incoming.count->suffix &&
+        metric.count->format == incoming.count->format) {
+        metric.count->total += incoming.count->total;
+    } else if (metric.rate && incoming.rate && metric.rate->format == incoming.rate->format) {
+        metric.rate->amount += incoming.rate->amount;
+        metric.rate->seconds += incoming.rate->seconds;
+    } else {
+        return false;
+    }
+    format_metric(metric);
+    return true;
 }
 
 void rounded_box(HDC dc, RECT bounds, int corner, COLORREF background, COLORREF outline, int stroke) noexcept {
@@ -61,16 +78,8 @@ void CompletionToasts::push(HWND anchor, Theme theme, CompletionNotice notice) {
         const auto pending = std::ranges::find(notices_,notice.group,&CompletionNotice::group);
         if (pending != notices_.end()) {
             bool updated{};
-            for (size_t i = 0; i < notice.metrics.size(); ++i) {
-                auto& metric = pending->metrics[i];
-                const auto& incoming = notice.metrics[i].count;
-                if (metric.count && incoming && metric.count->suffix == incoming->suffix &&
-                    metric.count->format == incoming->format) {
-                    metric.count->total += incoming->total;
-                    format_count(metric);
-                    updated = true;
-                }
-            }
+            for (size_t i = 0; i < notice.metrics.size(); ++i)
+                updated |= merge_metric(pending->metrics[i], notice.metrics[i]);
             if (updated && !notice.detail.empty()) pending->detail = std::move(notice.detail);
             const bool messageChanged = !notice.message.empty() && notice.message != pending->message;
             if (messageChanged) pending->message = std::move(notice.message);
@@ -83,12 +92,11 @@ void CompletionToasts::push(HWND anchor, Theme theme, CompletionNotice notice) {
                 SetWindowTextW(window_,title.c_str());
                 InvalidateRect(window_,nullptr,FALSE);
                 NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,window_,OBJID_WINDOW,CHILDID_SELF);
-                if (pending->autoDismiss) SetTimer(window_, timeout, displayTime, nullptr);
             }
             return;
         }
     }
-    for (auto& metric : notice.metrics) format_count(metric);
+    for (auto& metric : notice.metrics) format_metric(metric);
     notices_.push_back(std::move(notice));
     if (!window_) show_next();
 }

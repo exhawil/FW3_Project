@@ -1,4 +1,6 @@
 #include "remote_presenter.hpp"
+#include "remote_playout.hpp"
+#include "wait_stop.hpp"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -81,13 +84,25 @@ float4 scale_pixel(ScaledVertex fragment) : SV_Target {
 }
 )";
 
-ComPtr<ID3DBlob> compile(const char* entry, const char* target) {
-    ComPtr<ID3DBlob> code, error;
-    if (FAILED(D3DCompile(shader, sizeof(shader) - 1, "FW3 remote display", nullptr, nullptr, entry, target,
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error))) {
-        throw std::runtime_error(error ? static_cast<const char*>(error->GetBufferPointer()) : "Cannot compile display shader");
-    }
-    return code;
+enum class Shader { vertex, scaledVertex, planar, nv12, interleaved444, scaledPlanar, scaledInterleaved, scaler };
+
+const ComPtr<ID3DBlob>& bytecode(Shader kind) {
+    static constexpr std::array<const char*, 8> entries{
+        "vertex", "scale_vertex", "pixel", "pixel_nv12", "pixel_interleaved_444",
+        "pixel_scaled", "pixel_scaled_interleaved", "scale_pixel"};
+    static std::array<ComPtr<ID3DBlob>, entries.size()> codes;
+    static std::array<std::once_flag, entries.size()> compiled;
+    const auto index = static_cast<std::size_t>(kind);
+    std::call_once(compiled[index], [index] {
+        ComPtr<ID3DBlob> code, error;
+        const auto target = index <= static_cast<std::size_t>(Shader::scaledVertex) ? "vs_4_0" : "ps_4_0";
+        if (FAILED(D3DCompile(shader, sizeof(shader) - 1, "FW3 remote display", nullptr, nullptr, entries[index], target,
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error))) {
+            throw std::runtime_error(error ? static_cast<const char*>(error->GetBufferPointer()) : "Cannot compile display shader");
+        }
+        codes[index] = std::move(code);
+    });
+    return codes[index];
 }
 
 } // namespace
@@ -103,9 +118,11 @@ struct DisplayPresenter::State {
     ComPtr<ID3D11RenderTargetView> target;
     HANDLE frameReady{};
     HANDLE pacingTimer{};
-    Clock::time_point phase{}, previousReady{};
+    bool frameSlot{};
+    const std::stop_token stop;
+    StopEvent stopping;
 
-    State(HWND window, DisplaySize mode) {
+    State(HWND window, DisplaySize mode, std::stop_token token) : stop(token), stopping(stop) {
         ComPtr<IDXGIFactory2> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Cannot open the DirectX graphics factory");
         create_video_device(device.GetAddressOf());
@@ -136,63 +153,72 @@ struct DisplayPresenter::State {
         if (pacingTimer) CloseHandle(pacingTimer);
     }
 
-    void pace_frame(Clock::time_point ready) {
-        using namespace std::chrono;
-        using namespace std::chrono_literals;
-        if (!pacingTimer) return;
-
-        const bool restart = previousReady == Clock::time_point{} || ready - previousReady > 80ms;
-        previousReady = ready;
-        if (restart) {
-            phase = ready;
-            return;
-        }
-        phase += duration_cast<Clock::duration>(1s) / 60;
-        const auto error = ready - phase;
-        if (error > 42ms || error < -42ms) {
-            phase = ready;
-            return;
-        }
-        // Track the host's average cadence without making the viewer follow brief arrival bursts.
-        constexpr auto correction = duration_cast<Clock::duration>(1200us);
-        phase += std::clamp(error / 16, -correction, correction);
-        constexpr auto maximumHold = 6ms;
-        wait_until(std::min(phase + maximumHold, ready + maximumHold));
+    DWORD wait_for(HANDLE handle, DWORD timeout) const {
+        if (!stopping) return WaitForSingleObject(handle, timeout);
+        const HANDLE events[]{handle, stopping.get()};
+        return WaitForMultipleObjects(2, events, FALSE, timeout);
     }
 
-    void wait_until(Clock::time_point due) {
+    bool wait_until(Clock::time_point due) {
         using namespace std::chrono;
         using namespace std::chrono_literals;
-        const auto now = Clock::now();
-        if (due <= now + 250us) return;
-        if (!pacingTimer) {
-            std::this_thread::sleep_until(due);
-            return;
+        auto now = Clock::now();
+        if (stop.stop_requested() || due <= now) return !stop.stop_requested();
+        const auto waitCoarse = [&] {
+            const auto remaining = ceil<milliseconds>(due - Clock::now());
+            if (remaining > 0ms) {
+                if (stopping) WaitForSingleObject(stopping.get(), static_cast<DWORD>(remaining.count()));
+                else std::this_thread::sleep_until(due);
+            }
+            return !stop.stop_requested();
+        };
+        if (!pacingTimer) return waitCoarse();
+
+        // Leave a short, bounded final wait to absorb timer wake-up jitter.
+        constexpr auto precision = 400us;
+        const auto wake = due - precision;
+        if (wake > now) {
+            using TimerUnits = duration<LONGLONG, std::ratio<1, 10'000'000>>;
+            LARGE_INTEGER start{};
+            start.QuadPart = -ceil<TimerUnits>(wake - now).count();
+            if (!SetWaitableTimerEx(pacingTimer, &start, 0, nullptr, nullptr, nullptr, 0)) return waitCoarse();
+            const auto result = wait_for(pacingTimer, 102);
+            if (result == WAIT_OBJECT_0 + 1 || stop.stop_requested()) return false;
+            if (result != WAIT_OBJECT_0) return waitCoarse();
+            now = Clock::now();
         }
-        using TimerUnits = duration<LONGLONG, std::ratio<1, 10'000'000>>;
-        LARGE_INTEGER start{};
-        start.QuadPart = -duration_cast<TimerUnits>(due - now).count();
-        if (SetWaitableTimerEx(pacingTimer, &start, 0, nullptr, nullptr, nullptr, 0))
-            WaitForSingleObject(pacingTimer, 102);
+        if (due - now > precision) return waitCoarse();
+        while (!stop.stop_requested() && Clock::now() < due) YieldProcessor();
+        return !stop.stop_requested();
     }
 
     bool show(FramePresenter& presenter, Clock::time_point deadline) {
+        using namespace std::chrono;
         const auto ready = Clock::now();
-        // Avoid drawing a frame into a busy presentation queue while keeping the wait
-        // bounded to one refresh interval when the viewer is hidden or throttled.
-        if (frameReady && WaitForSingleObject(frameReady, 16) == WAIT_TIMEOUT) return false;
-        // An already-busy swap chain consumes the pacing budget before we consider waiting.
-        if (deadline == Clock::time_point{}) pace_frame(ready);
-        else wait_until(deadline);
+        if (stop.stop_requested() || !RemotePlayout::fresh(deadline, ready)) return false;
+        if (frameReady && !frameSlot) {
+            const auto limit = milliseconds(16);
+            const auto remaining = deadline == Clock::time_point{} ? limit :
+                std::clamp(ceil<milliseconds>(deadline + microseconds(RemotePlayout::frameIntervalUs) - ready),
+                           milliseconds::zero(), limit);
+            const auto result = wait_for(frameReady, static_cast<DWORD>(remaining.count()));
+            if (result == WAIT_TIMEOUT || result == WAIT_OBJECT_0 + 1 || stop.stop_requested()) return false;
+            if (result != WAIT_OBJECT_0) throw std::runtime_error("Cannot wait for the remote display");
+            frameSlot = true;
+        }
+        if (!wait_until(deadline)) return false;
+        // Keep the acquired slot for the next frame if this one expired while waiting.
+        if (!RemotePlayout::fresh(deadline, Clock::now())) return false;
         presenter.draw(*target.Get());
         const auto result = swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        frameSlot = false;
         if (result != DXGI_ERROR_WAS_STILL_DRAWING) check(result, "Cannot present the remote display");
         return result == S_OK;
     }
 };
 
-DisplayPresenter::DisplayPresenter(HWND window, DisplaySize size)
-    : state_(std::make_unique<State>(window, size)) {}
+DisplayPresenter::DisplayPresenter(HWND window, DisplaySize size, std::stop_token stop)
+    : state_(std::make_unique<State>(window, size, stop)) {}
 DisplayPresenter::~DisplayPresenter() = default;
 ID3D11Device& DisplayPresenter::device() const { return *state_->device.Get(); }
 bool DisplayPresenter::show(FramePresenter& presenter, std::chrono::steady_clock::time_point deadline) {
@@ -237,10 +263,10 @@ FramePresenter::FramePresenter(ID3D11Device& device, const std::array<ID3D11Text
                       static_cast<float>(picture.width), static_cast<float>(picture.height), 0.0f, 1.0f};
     state.padded = picture.width != output.width || picture.height != output.height;
     const bool scaled = state.padded || picture.width != first.Width || picture.height != first.Height;
-    const auto vertex = compile(scaled ? "scale_vertex" : "vertex", "vs_4_0");
-    const auto fullSizePixel = state.interleaved ? (fullChroma ? "pixel_interleaved_444" : "pixel_nv12") : "pixel";
-    const auto scaledPixel = state.interleaved ? "pixel_scaled_interleaved" : "pixel_scaled";
-    const auto pixel = compile(scaled ? scaledPixel : fullSizePixel, "ps_4_0");
+    const auto& vertex = bytecode(scaled ? Shader::scaledVertex : Shader::vertex);
+    const auto fullSizePixel = state.interleaved ? (fullChroma ? Shader::interleaved444 : Shader::nv12) : Shader::planar;
+    const auto scaledPixel = state.interleaved ? Shader::scaledInterleaved : Shader::scaledPlanar;
+    const auto& pixel = bytecode(scaled ? scaledPixel : fullSizePixel);
     if (scaled) {
         D3D11_SAMPLER_DESC sampling{};
         sampling.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -323,8 +349,8 @@ FrameScaler::FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize t
     sample.ComparisonFunc = D3D11_COMPARISON_NEVER;
     if (FAILED(device.CreateSamplerState(&sample, &state.sampler)))
         throw std::runtime_error("Cannot create the remote scaling sampler");
-    const auto vertex = compile("scale_vertex", "vs_4_0");
-    const auto pixel = compile("scale_pixel", "ps_4_0");
+    const auto& vertex = bytecode(Shader::scaledVertex);
+    const auto& pixel = bytecode(Shader::scaler);
     if (FAILED(device.CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &state.vertex)) ||
         FAILED(device.CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &state.pixel)))
         throw std::runtime_error("Cannot create the remote scaling shaders");

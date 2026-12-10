@@ -10,9 +10,11 @@ final class GamepadInput {
     private static final byte MESSAGE = 23;
     private static final int REPORT_SIZE = 12;
     static boolean sameButtonsAndTriggers(byte[] previous, byte[] next) {
-        return previous.length == 5 + REPORT_SIZE && next.length == previous.length &&
-            previous[0] == MESSAGE && next[0] == MESSAGE &&
-            Arrays.equals(previous, 5, 9, next, 5, 9);
+        if (!isReport(previous) || !isReport(next)) return false;
+        for (int index = 5; index < 9; index++) {
+            if (previous[index] != next[index]) return false;
+        }
+        return true;
     }
 
     static boolean isReport(byte[] packet) {
@@ -83,10 +85,20 @@ final class GamepadInput {
     }
 
     void reset() {
+        clearState();
+        if (last != null) publish();
+    }
+
+    byte[] resetForFocusLoss() {
+        clearState();
+        last = report();
+        return last;
+    }
+
+    private void clearState() {
         deviceId = -1;
         keys = hat = leftTrigger = rightTrigger = leftX = leftY = rightX = rightY = 0;
         leftTriggerDown = rightTriggerDown = false;
-        if (last != null) publish();
     }
 
     void removed(int id) { if (deviceId == id) reset(); }
@@ -132,7 +144,7 @@ final class GamepadInput {
         data[offset + 1] = (byte)(value >>> 8);
     }
 
-    private void publish() {
+    private byte[] report() {
         byte[] packet = new byte[5 + REPORT_SIZE];
         packet[0] = MESSAGE;
         packet[1] = REPORT_SIZE;
@@ -146,6 +158,11 @@ final class GamepadInput {
         field(packet, 11, leftY);
         field(packet, 13, rightX);
         field(packet, 15, rightY);
+        return packet;
+    }
+
+    private void publish() {
+        byte[] packet = report();
         if (!Arrays.equals(last, packet)) {
             last = packet;
             send.accept(packet);
