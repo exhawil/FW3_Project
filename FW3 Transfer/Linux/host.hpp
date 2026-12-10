@@ -84,11 +84,27 @@ private:
     unsigned fps_{60};
 };
 
+struct DmaBuffer {
+    Fd fd;
+    std::uint32_t size{};
+    std::uint64_t modifier{};
+};
+
+struct DmaCaptureUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct Frame {
     std::vector<unsigned char> pixels;
+    std::shared_ptr<const unsigned char> mappedPixels;
+    std::shared_ptr<const DmaBuffer> dma;
+    std::uint32_t dmaOffset{};
     Dimensions size;
     unsigned stride{}, format{}, sequence{};
     Clock::time_point captured;
+    const unsigned char* data() const {
+        return mappedPixels ? mappedPixels.get() : pixels.empty() ? nullptr : pixels.data();
+    }
 };
 
 class CaptureCadence {
@@ -111,7 +127,8 @@ public:
     Desktop();
     ~Desktop();
     void start(bool rememberSharing);
-    void start_remote_display(Dimensions size);
+    void start_remote_display(Dimensions size, std::span<const std::uint64_t> modifiers);
+    void use_shared_memory_capture();
     void set_active(bool active);
     bool open() const;
     int fd() const;
@@ -125,9 +142,17 @@ private:
 
 class Encoder {
 public:
+    struct Packet {
+        std::span<const char> bytes;
+        Clock::time_point captured, started;
+        unsigned sequence{};
+    };
     Encoder(Dimensions size, unsigned rate, remote::Codec codec, unsigned fps = 60);
     ~Encoder();
-    std::span<const char> encode(const Frame& frame);
+    std::vector<std::uint64_t> capture_dma_modifiers() const;
+    std::optional<Packet> encode(const Frame& frame);
+    std::optional<Packet> drain_due(Clock::time_point now);
+    Clock::time_point deadline() const;
 private:
     struct State;
     std::unique_ptr<State> state_;

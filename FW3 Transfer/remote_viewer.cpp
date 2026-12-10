@@ -6,6 +6,7 @@
 #include "remote_audio.hpp"
 #include "remote_capture.hpp"
 #include "remote_decoder.hpp"
+#include "remote_fps_meter.hpp"
 #include "remote_gamepad.hpp"
 #include "remote_input.hpp"
 #include "remote_incoming_frames.hpp"
@@ -13,6 +14,7 @@
 #include "remote_presenter.hpp"
 #include "remote_tls.hpp"
 #include "transfer.hpp"
+#include "wait_stop.hpp"
 
 #include <windowsx.h>
 #include <d3d11.h>
@@ -54,9 +56,9 @@ constexpr UINT inputStatusChanged = WM_APP + 7;
 constexpr UINT reconnecting = WM_APP + 8;
 constexpr UINT linkQualityChanged = WM_APP + 9;
 constexpr UINT sourceFpsChanged = WM_APP + 10;
+constexpr UINT refreshFps = WM_APP + 11;
 constexpr std::array reconnectDelays{750ms, 1500ms, 3000ms, 6000ms, 8000ms, 10000ms};
 constexpr UINT_PTR toolbarTimer = 1;
-constexpr UINT_PTR fpsTimer = 2;
 constexpr int toolbarRow = (ui::metrics::toolbarRow * 4 + 2) / 5;
 constexpr int viewWidth = 92;
 constexpr int positionScale = 10000;
@@ -92,7 +94,7 @@ void set_taskbar_group(HWND window, const wchar_t* appId) {
 enum Command { showViews = 100, showCurrent, showExtended, showGuestDisplay, toggleFullscreen, disconnect, toggleRemoteShortcuts,
                toggleFps, useHevc, useH264, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
                minimizeViewer, bufferLowest, bufferHighest = bufferLowest + 4, connectionStatus, toggleInterpolation,
-               toggleEnhancement, source30, source60 };
+               toggleEnhancement, source30, source60, resolution1080, resolution1440, resolution2160 };
 
 const wchar_t* viewer_connection_label(std::optional<ConnectionPath> connection) {
     if (!connection) return L"접속 확인 중";
@@ -118,6 +120,7 @@ struct ViewerPreferences {
     bool shortcuts{}, fps{}, audio{true}, fullscreen{true}, interpolation{}, enhancement{};
     unsigned bufferMs{50};
     unsigned sourceFps{60};
+    unsigned streamHeight{};
 
     static ViewerPreferences load(const std::filesystem::path& file) {
         std::ifstream input(file);
@@ -132,8 +135,10 @@ struct ViewerPreferences {
         unsigned delay{};
         if ((input >> delay) && delay <= 100 && delay % 25 == 0) saved.bufferMs = delay;
         input >> saved.interpolation >> saved.enhancement;
-        for (unsigned fps{}; input >> fps;)
-            if (fps == 30 || fps == 60) saved.sourceFps = fps;
+        unsigned fps{}, height{};
+        if ((input >> fps) && (fps == 30 || fps == 60)) saved.sourceFps = fps;
+        if ((input >> height) && std::ranges::find(streamResolutions, height, &StreamResolution::height) != streamResolutions.end())
+            saved.streamHeight = height;
         return saved;
     }
 };
@@ -211,6 +216,7 @@ struct Viewer::State {
     HICON largeIcon{}, smallIcon{};
 
     ~State() {
+        stop_fps();
         if (largeIcon) DestroyIcon(largeIcon);
         if (smallIcon) DestroyIcon(smallIcon);
     }
@@ -230,15 +236,17 @@ struct Viewer::State {
     HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
     HWND fpsWindow{}, inputNotice{}, qualityWindow{};
     const wchar_t* inputNoticeText{};
-    std::atomic<unsigned> frames{};
-    std::atomic<unsigned> interpolatedFrames{};
     std::atomic<unsigned> interpolationTimeouts{}, nvidiaRepeatedFrames{};
-    ULONGLONG fpsTick{};
+    std::atomic_bool recordFps{}, fpsRefreshPending{};
+    std::mutex fpsLock;
+    FpsMeter fpsMeter;
+    std::jthread fpsWorker;
     std::wstring fpsLabel;
     std::wstring qualityLabel;
     ui::Context appearance;
     ui::Theme theme{ui::Theme::light};
     Mode mode{};
+    DisplaySize monitorSize{};
     std::optional<ConnectionPath> connection;
     std::wstring name, address, lanFallback;
     std::optional<WifiDirectEndpoint> directEndpoint;
@@ -377,8 +385,10 @@ struct Viewer::State {
             outgoing.clear();
             error.clear();
         }
-        frames.store(0, std::memory_order_relaxed);
-        interpolatedFrames.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard hold(fpsLock);
+            fpsMeter.reset(FpsMeter::Clock::now());
+        }
         interpolationTimeouts.store(0, std::memory_order_relaxed);
         nvidiaRepeatedFrames.store(0, std::memory_order_relaxed);
         interpolationUnavailable.store(false);
@@ -416,7 +426,8 @@ struct Viewer::State {
                 std::to_string(preferences.audio) + ' ' + std::to_string(preferences.fullscreen) + ' ' +
                 std::to_string(preferences.bufferMs) + ' ' + std::to_string(preferences.interpolation) + ' ' +
                 std::to_string(preferences.enhancement) + ' ' +
-                std::to_string(preferences.sourceFps) + '\n');
+                std::to_string(preferences.sourceFps) + ' ' +
+                std::to_string(preferences.streamHeight) + '\n');
         } catch (...) {
             MessageBoxW(window, L"원격 화면 설정을 저장하지 못했습니다.", L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
         }
@@ -542,24 +553,63 @@ struct Viewer::State {
     }
 
     void sample_fps() {
-        const auto now = GetTickCount64();
-        const auto count = frames.exchange(0, std::memory_order_relaxed);
-        const auto generated = interpolatedFrames.exchange(0, std::memory_order_relaxed);
-        const auto elapsed = std::max<ULONGLONG>(1, now - fpsTick);
-        fpsTick = now;
-        const auto fps = [elapsed](unsigned frames) { return std::to_wstring((frames * 1000ull + elapsed / 2) / elapsed); };
-        const auto label = interpolateFrames.load() && !interpolationUnavailable.load()
-            ? L"원본 " + fps(count) + L" · 표시 " + fps(count + generated) + L" FPS"
-            : fps(count) + L" FPS";
+        std::optional<FpsMeter::Rates> rates;
+        {
+            std::lock_guard hold(fpsLock);
+            rates = fpsMeter.sample(FpsMeter::Clock::now());
+        }
+        std::wstring label = L"— FPS";
+        if (rates) {
+            label = interpolateFrames.load() && !interpolationUnavailable.load()
+                ? L"원본 " + std::to_wstring(rates->original) + L" · 표시 " + std::to_wstring(rates->displayed) + L" FPS"
+                : std::to_wstring(rates->displayed) + L" FPS";
+        }
         if (label != fpsLabel) {
             fpsLabel = label;
             InvalidateRect(fpsWindow, nullptr, FALSE);
         }
     }
 
+    void stop_fps() {
+        recordFps.store(false, std::memory_order_relaxed);
+        fpsWorker = {};
+        fpsRefreshPending.store(false, std::memory_order_relaxed);
+    }
+
+    void refresh_fps_at_60_hz(HWND target, std::stop_token stop) {
+        using Clock = FpsMeter::Clock;
+        using Ticks = FpsMeter::RefreshTicks;
+        using TimerUnits = std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>;
+        const StopEvent stopped(stop);
+        const std::unique_ptr<void, decltype(&CloseHandle)> timer(
+            CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_MODIFY_STATE | SYNCHRONIZE), CloseHandle);
+        const auto start = Clock::now();
+        Ticks tick(1);
+        while (!stop.stop_requested()) {
+            const auto due = start + std::chrono::duration_cast<Clock::duration>(tick);
+            const auto remaining = std::chrono::ceil<TimerUnits>(due - Clock::now());
+            if (remaining.count() > 0) {
+                LARGE_INTEGER delay{};
+                delay.QuadPart = -remaining.count();
+                if (timer && stopped && SetWaitableTimerEx(timer.get(), &delay, 0, nullptr, nullptr, nullptr, 0)) {
+                    const HANDLE handles[]{stopped.get(), timer.get()};
+                    if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
+                } else {
+                    std::this_thread::sleep_until(due);
+                }
+            }
+            if (stop.stop_requested()) break;
+            if (!fpsRefreshPending.exchange(true, std::memory_order_relaxed) &&
+                !PostMessageW(target, refreshFps, 0, 0))
+                fpsRefreshPending.store(false, std::memory_order_relaxed);
+            tick = std::max(tick, std::chrono::floor<Ticks>(Clock::now() - start)) + Ticks(1);
+        }
+    }
+
     void toggle_fps() {
         if (fpsWindow) {
-            KillTimer(window, fpsTimer);
+            stop_fps();
             DestroyWindow(fpsWindow);
             return;
         }
@@ -568,11 +618,13 @@ struct Viewer::State {
         if (!popup) return;
         fpsWindow = popup;
         SetLayeredWindowAttributes(popup, 0, 178, LWA_ALPHA);
-        frames.store(0, std::memory_order_relaxed);
-        interpolatedFrames.store(0, std::memory_order_relaxed);
-        fpsTick = GetTickCount64();
+        {
+            std::lock_guard hold(fpsLock);
+            fpsMeter.reset(FpsMeter::Clock::now());
+        }
+        recordFps.store(true, std::memory_order_relaxed);
         fpsLabel = L"— FPS";
-        SetTimer(window, fpsTimer, 1000, nullptr);
+        fpsWorker = std::jthread([this, target = window](std::stop_token stop) { refresh_fps_at_60_hz(target, stop); });
         layout_fps();
     }
 
@@ -710,6 +762,23 @@ struct Viewer::State {
     }
 
     void append_buffer_menu(HMENU menu) const {
+        if (!androidHost && mode.view != View::game) {
+            if (const auto resolutions = CreatePopupMenu()) {
+                constexpr std::array labels{L"1080p", L"1440p", L"4K"};
+                for (UINT index = 0; index < labels.size(); ++index)
+                    AppendMenuW(resolutions, MF_STRING, resolution1080 + index, labels[index]);
+                const auto choice = std::ranges::find(streamResolutions, StreamResolution{mode.width, mode.height});
+                if (choice != streamResolutions.end()) {
+                    CheckMenuRadioItem(resolutions, resolution1080, resolution2160,
+                        resolution1080 + static_cast<UINT>(choice - streamResolutions.begin()), MF_BYCOMMAND);
+                }
+                const auto width = rateResolution.width ? rateResolution.width : mode.width;
+                const auto height = rateResolution.height ? rateResolution.height : mode.height;
+                const auto label = L"송신 해상도 · " + std::to_wstring(width) + L" × " + std::to_wstring(height);
+                if (!AppendMenuW(menu, MF_POPUP | (videoReady.load() ? 0 : MF_GRAYED),
+                                 reinterpret_cast<UINT_PTR>(resolutions), label.c_str())) DestroyMenu(resolutions);
+            }
+        }
         if (const auto rates = CreatePopupMenu()) {
             AppendMenuW(rates, MF_STRING, source30, L"30 FPS");
             AppendMenuW(rates, MF_STRING, source60, L"60 FPS");
@@ -886,6 +955,13 @@ struct Viewer::State {
         case useH264: selected.codec = Codec::h264; break;
         case source30: selected.framesPerSecond = 30; break;
         case source60: selected.framesPerSecond = 60; break;
+        case resolution1080: case resolution1440: case resolution2160: {
+            if (androidHost || mode.view == View::game || !videoReady.load()) return;
+            const auto resolution = streamResolutions[choice - resolution1080];
+            selected.width = resolution.width;
+            selected.height = resolution.height;
+            break;
+        }
         default: return;
         }
         if (selected == mode) return;
@@ -896,7 +972,8 @@ struct Viewer::State {
             queue(Message::sourceFps, {&fps, 1});
             return;
         }
-        if (selected.view == mode.view && selected.framesPerSecond == mode.framesPerSecond) {
+        if (selected.width == mode.width && selected.height == mode.height &&
+            selected.view == mode.view && selected.framesPerSecond == mode.framesPerSecond) {
             if (requestedCodec || !videoReady.load()) return;
             if (codecSwitchAvailable.load()) {
                 requestedCodec = selected.codec;
@@ -1068,6 +1145,7 @@ struct Viewer::State {
             case showCurrent: case showExtended: case showGuestDisplay: case toggleRemoteShortcuts: case toggleFps:
             case useHevc: case useH264: case toggleAudio: case toggleInterpolation: case toggleEnhancement:
             case source30: case source60:
+            case resolution1080: case resolution1440: case resolution2160:
                 state->apply_view_command(LOWORD(w));
                 return 0;
             }
@@ -1366,11 +1444,14 @@ struct Viewer::State {
                     nvidiaRepeatedFrames.fetch_add(1, std::memory_order_relaxed);
                 if (presentation.intermediate) {
                     nvidiaInterpolation.store(presentation.nvidiaIntermediate);
-                    interpolatedFrames.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (recordFps.load(std::memory_order_relaxed)) {
+                    std::lock_guard hold(fpsLock);
+                    fpsMeter.presented(presentation.intermediateAt, false);
+                    fpsMeter.presented(presentation.originalAt, true);
                 }
                 if (!presentation.original) break;
                 videoEnhanced.store(presentation.enhanced);
-                frames.fetch_add(1, std::memory_order_relaxed);
                 if (first) {
                     attempt.firstFrame = Clock::now();
                     videoReady.store(true);
@@ -1573,9 +1654,10 @@ struct Viewer::State {
             state->layout_fps();
             state->layout_input_notice();
             break;
-        case WM_TIMER:
-            if (w == fpsTimer && state->fpsWindow) { state->sample_fps(); return 0; }
-            break;
+        case refreshFps:
+            state->fpsRefreshPending.store(false, std::memory_order_relaxed);
+            if (state->fpsWindow) state->sample_fps();
+            return 0;
         case WM_SIZING:
             if (!state->fullscreen) state->preserve_window_ratio(w, *reinterpret_cast<RECT*>(l));
             return TRUE;
@@ -1654,8 +1736,8 @@ struct Viewer::State {
         case WM_DISPLAYCHANGE: {
             MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
             if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) &&
-                monitor.rcMonitor.right - monitor.rcMonitor.left == state->mode.width &&
-                monitor.rcMonitor.bottom - monitor.rcMonitor.top == state->mode.height) return 0;
+                monitor.rcMonitor.right - monitor.rcMonitor.left == static_cast<LONG>(state->monitorSize.width) &&
+                monitor.rcMonitor.bottom - monitor.rcMonitor.top == static_cast<LONG>(state->monitorSize.height)) return 0;
             state->worker.request_stop();
             return 0;
         }
@@ -1707,11 +1789,17 @@ struct Viewer::State {
                 state->rememberConnectedMode = false;
                 const auto preferredView = state->mode.view == View::guestDisplay
                     ? state->preferences.view : state->mode.view;
+                const auto resolution = std::ranges::find(streamResolutions,
+                    StreamResolution{state->mode.width, state->mode.height});
+                const unsigned preferredHeight = !state->androidHost && state->mode.view != View::game &&
+                    resolution != streamResolutions.end() ? resolution->height : state->preferences.streamHeight;
                 if (state->preferences.view != preferredView || state->preferences.codec != state->mode.codec ||
-                    state->preferences.sourceFps != state->mode.framesPerSecond) {
+                    state->preferences.sourceFps != state->mode.framesPerSecond ||
+                    state->preferences.streamHeight != preferredHeight) {
                     state->preferences.view = preferredView;
                     state->preferences.codec = state->mode.codec;
                     state->preferences.sourceFps = state->mode.framesPerSecond;
+                    state->preferences.streamHeight = preferredHeight;
                     state->save_preferences();
                 }
             }
@@ -1759,6 +1847,7 @@ struct Viewer::State {
             if (const auto selected = state->requestedMode) {
                 state->requestedMode.reset();
                 state->mode = *selected;
+                if (!state->fullscreen) state->apply_window_layout();
                 state->update_toolbar();
                 try { state->start(); return 0; }
                 catch (const std::exception& failure) { state->error = wide(failure.what()); }
@@ -1776,6 +1865,7 @@ struct Viewer::State {
             return 0;
         }
         case WM_NCDESTROY:
+            state->stop_fps();
             state->uninstall_keyboard_hook();
             if (state->toolbar) DestroyWindow(state->toolbar);
             if (state->fpsWindow) DestroyWindow(state->fpsWindow);
@@ -1831,10 +1921,19 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
     const auto monitor = owner ? MonitorFromWindow(owner, MONITOR_DEFAULTTOPRIMARY)
                                : MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
     const auto size = active_display_size(monitor);
+    state.monitorSize = size;
     if (size.width > 3840 || size.height > 2160) throw Error{L"원격 제어는 최대 3840 × 2160 화면을 지원합니다."};
     state.mode = {static_cast<std::uint16_t>(size.width), static_cast<std::uint16_t>(size.height),
                   view.value_or(state.preferences.view), codec.value_or(state.preferences.codec)};
     state.mode.remoteLogin = remoteLogin;
+    if (!android && state.mode.view != View::game) {
+        const auto resolution = std::ranges::find(streamResolutions, state.preferences.streamHeight,
+                                                  &StreamResolution::height);
+        if (resolution != streamResolutions.end()) {
+            state.mode.width = resolution->width;
+            state.mode.height = resolution->height;
+        }
+    }
     state.mode.framesPerSecond = state.preferences.sourceFps;
     if (!state.mode.valid()) throw Error{L"이 모니터의 해상도를 원격 제어에서 지원하지 않습니다."};
     MONITORINFO monitorInfo{sizeof(monitorInfo), {}, {}, 0};
@@ -1851,7 +1950,7 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
     const auto caption = state.name + L" | FW3 Transfer (Ctrl+Shift+F12)";
     const auto& rect = monitorInfo.rcMonitor;
     const auto window = CreateWindowExW(WS_EX_APPWINDOW, viewerClass, caption.c_str(), fullscreenStyle,
-        rect.left, rect.top, state.mode.width, state.mode.height, nullptr, nullptr, instance, &state);
+        rect.left, rect.top, static_cast<int>(size.width), static_cast<int>(size.height), nullptr, nullptr, instance, &state);
     if (!window) throw Error{L"원격 제어 창을 열 수 없습니다."};
     state.window = window;
     state.update_icon(GetDpiForWindow(window));

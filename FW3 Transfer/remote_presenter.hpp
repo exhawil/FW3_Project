@@ -67,12 +67,12 @@ private:
 
 class FrameScaler {
 public:
-    FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize target, FrameBounds bounds);
+    FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize target, FrameBounds bounds, bool doubleBuffered = false);
     ~FrameScaler();
     FrameScaler(const FrameScaler&) = delete;
     FrameScaler& operator=(const FrameScaler&) = delete;
 
-    [[nodiscard]] ID3D11Texture2D& draw(ID3D11Texture2D& source);
+    [[nodiscard]] ID3D11Texture2D& draw(ID3D11Texture2D& source, std::size_t index = 0);
 
 private:
     struct State;

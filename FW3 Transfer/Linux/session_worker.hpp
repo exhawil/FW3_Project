@@ -2,6 +2,8 @@
 
 #include "gdm_display.hpp"
 
+#include <deque>
+
 namespace fw3::transfer::linux_host {
 
 class SessionPipe {
@@ -11,11 +13,23 @@ public:
     Message receive(std::vector<char>& body);
     void send(Message type, std::span<const char> body = {});
     void send_frame(std::span<const char> body, const remote::TimedFrameHeader& timing);
+    bool accepts_control() const { return controls_.size() < controlLimit; }
+    bool has_controls() const { return !controls_.empty(); }
+    void queue_control(Message type, std::span<const char> body);
+    void flush_controls();
 private:
+    static constexpr std::size_t controlLimit = 128;
+    static constexpr std::size_t controlBodyLimit = 1024;
+    struct Control {
+        std::array<char, 5 + controlBodyLimit> bytes;
+        std::size_t size{}, sent{};
+        ~Control();
+    };
     void transfer(std::span<char> output);
     void transfer(std::span<const char> input);
     void header(Message type, std::size_t length);
     Fd socket_;
+    std::deque<Control> controls_;
 };
 
 class SessionWorker {

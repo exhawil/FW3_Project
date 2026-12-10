@@ -122,7 +122,10 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
         std::array<pollfd, 5> fds{{{viewer.fd(), POLLIN, 0}, {desktop.fd(), POLLIN, 0},
             {presence ? presence->socket() : -1, POLLIN, 0},
             {presence ? presence->network_changes() : -1, POLLIN, 0}, {speaker.fd(), POLLIN, 0}}};
-        if (!haveFrame && !viewer.pending()) wait(fds, std::chrono::ceil<std::chrono::milliseconds>(sendBy - Clock::now()));
+        if (!haveFrame && !viewer.pending()) {
+            const auto deadline = std::min(sendBy, encoder->deadline());
+            wait(fds, std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()));
+        }
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return;
         if ((fds[0].revents & POLLIN) || viewer.pending()) {
             const auto type = viewer.receive(payload);
@@ -153,7 +156,7 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
             }
         }
         if (fds[1].revents & POLLIN) haveFrame = desktop.take(frame);
-        if (refreshFrame && !haveFrame && !frame.pixels.empty()) {
+        if (refreshFrame && !haveFrame && frame.data()) {
             frame.captured = Clock::now();
             haveFrame = true;
         }
@@ -163,22 +166,20 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
         if (const auto state = speaker.state_change()) viewer.send(Message::audioStatus, {&*state, 1});
         for (auto samples = speaker.take(); !samples.empty(); samples = speaker.take())
             viewer.send(Message::audioSamples, samples);
-        if (haveFrame && (fps == 60 || cadence.accept(frame.captured))) {
-            const auto start = Clock::now();
-            const auto pixels = encoder->encode(frame);
+        const auto packet = haveFrame && (fps == 60 || cadence.accept(frame.captured))
+            ? encoder->encode(frame) : encoder->drain_due(Clock::now());
+        if (packet && !packet->bytes.empty()) {
             const auto sendStart = Clock::now();
-            if (!pixels.empty()) {
-                const auto updates = frame.sequence - lastSequence;
-                captured += updates;
-                if (updates) skipped += updates - 1;
-                const auto captureTime = static_cast<std::uint32_t>(remote::monotonic_microseconds(frame.captured));
-                const remote::TimedFrameHeader timing{{captured, skipped, captureTime, micros(sendStart - start),
-                    micros(start - frame.captured), micros(lastSend)}, remote::monotonic_microseconds(sendStart)};
-                viewer.send_frame(pixels, timing);
-                lastSend = Clock::now() - sendStart;
-                sendBy = Clock::now() + 2s;
-                lastSequence = frame.sequence;
-            }
+            const auto updates = packet->sequence - lastSequence;
+            captured += updates;
+            if (updates) skipped += updates - 1;
+            const auto captureTime = static_cast<std::uint32_t>(remote::monotonic_microseconds(packet->captured));
+            const remote::TimedFrameHeader timing{{captured, skipped, captureTime, micros(sendStart - packet->started),
+                micros(packet->started - packet->captured), micros(lastSend)}, remote::monotonic_microseconds(sendStart)};
+            viewer.send_frame(packet->bytes, timing);
+            lastSend = Clock::now() - sendStart;
+            sendBy = Clock::now() + 2s;
+            lastSequence = packet->sequence;
         }
         haveFrame = false;
         if (Clock::now() >= sendBy) {
@@ -289,20 +290,24 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
             throw std::runtime_error(workerError.empty() ? "The graphical login session produced no screen" : workerError);
         if (session && !worker && Clock::now() >= restartAt) {
             worker = std::make_unique<SessionWorker>(*session, size, viewer.codec(), rate, fps);
+            workerError.clear();
             if (wantsAudio && !session->greeter) {
                 constexpr char enable = 1;
-                worker->pipe().send(Message::audioControl, {&enable, 1});
+                worker->pipe().queue_control(Message::audioControl, {&enable, 1});
             }
         }
-        std::array<pollfd, 5> events{{{viewer.fd(), POLLIN, 0}, {worker ? worker->pipe().fd() : -1, POLLIN, 0},
+        const bool canReadViewer = !worker || worker->pipe().accepts_control();
+        const auto workerEvents = static_cast<short>(POLLIN | (worker && worker->pipe().has_controls() ? POLLOUT : 0));
+        std::array<pollfd, 5> events{{{viewer.fd(), static_cast<short>(canReadViewer ? POLLIN : 0), 0},
+            {worker ? worker->pipe().fd() : -1, workerEvents, 0},
             {presence ? presence->socket() : -1, POLLIN, 0}, {presence ? presence->network_changes() : -1, POLLIN, 0},
             {enrollment.fd(), POLLIN, 0}}};
-        wait(events, viewer.pending() ? 0ms : 250ms);
+        wait(events, canReadViewer && viewer.pending() ? 0ms : 250ms);
         if (events[3].revents & POLLIN) presence->network_changed();
         if (events[2].revents & POLLIN) presence->receive();
         if (events[4].revents & POLLIN) enrollment.receive();
         if (events[0].revents & (POLLHUP | POLLERR | POLLNVAL)) return;
-        if ((events[0].revents & POLLIN) || viewer.pending()) {
+        if (canReadViewer && ((events[0].revents & POLLIN) || viewer.pending())) {
             const auto type = viewer.receive(fromViewer);
             if (type == Message::audioControl) wantsAudio = fromViewer[0] != 0;
             if (type == Message::videoRate && !worker) {
@@ -317,7 +322,7 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
             } else if (worker && (type == Message::videoRate || type == Message::sourceFps ||
                        (type == Message::audioControl ? !session->greeter : receivedFrame && type != Message::keepAlive))) {
                 if (type == Message::sourceFps) pendingFpsChange = true;
-                try { worker->pipe().send(type, fromViewer); }
+                try { worker->pipe().queue_control(type, fromViewer); }
                 catch (const std::exception& error) {
                     workerError = error.what();
                     events[1].revents = POLLHUP;
@@ -353,7 +358,17 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
                 events[1].revents |= POLLHUP;
             }
         }
+        // A worker sending a frame may not be reading controls yet. Do not wait for it here.
+        if (worker && worker->pipe().has_controls() && !(events[1].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            try { worker->pipe().flush_controls(); }
+            catch (const std::exception& error) {
+                workerError = error.what();
+                events[1].revents |= POLLHUP;
+            }
+        }
         if (worker && (events[1].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            std::cerr << "Graphical session worker restarting"
+                      << (workerError.empty() ? std::string{} : ": " + workerError) << '\n';
             worker.reset();
             if (pendingFpsChange) acknowledgeFps();
             restartAt = Clock::now() + 700ms;

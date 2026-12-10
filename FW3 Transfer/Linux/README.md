@@ -8,7 +8,7 @@ Ubuntu에서 필요한 빌드 도구와 개발 라이브러리를 설치합니�
 
 ```sh
 sudo apt install build-essential cmake pkg-config libssl-dev libglib2.0-dev \
-  libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavutil-dev libswscale-dev
+  libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavutil-dev libswscale-dev libva-dev
 cmake -S "FW3 Transfer/Linux" -B build/fw3-transfer-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build/fw3-transfer-linux --parallel
 cmake --install build/fw3-transfer-linux

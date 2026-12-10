@@ -120,7 +120,7 @@ void help(DWORD channel) {
                    L"  fw3lan remote-connect <IPv4|relay> <key> [--extend|--guest-display] [--h264]   Open a remote screen\n"
                    L"  fw3lan remote-media <IPv4> <key> <previous|play-pause|next|stop|volume-down|mute|volume-up>\n"
                    L"  fw3lan remote-routing [on|off]\n"
-                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct|--login] [--4k] [--h264] [--extend|--guest-display] [--fps 30|60] [--switch-fps 30|60] [--mbps <rate>] [--show] [--interpolate] [--enhance] [--details] [--trace <tsv>]\n"
+                   L"  fw3lan remote-probe <IPv4|relay> <key> [--direct|--login] [--1080p|--1440p|--4k] [--h264] [--extend|--guest-display] [--fps 30|60] [--switch-fps 30|60] [--mbps <rate>] [--show] [--interpolate] [--enhance] [--details] [--trace <tsv>]\n"
                    L"  fw3lan remote-display status         Check the virtual display driver\n"
                    L"  fw3lan remote-display layout         List active monitors without changing them\n"
                    L"  fw3lan remote-display idle           Detach the FW3-managed virtual monitor when idle\n"
@@ -970,11 +970,19 @@ int wmain(int argc, wchar_t* argv[]) {
             namespace remote = transfer::remote;
             remote::Mode mode{1920, 1080, remote::View::current, remote::Codec::hevc};
             unsigned megabits{}, switchFps{};
-            bool show{}, interpolate{}, enhance{}, details{}, direct{}, fourK{}, fpsSpecified{};
+            bool show{}, interpolate{}, enhance{}, details{}, direct{}, resolutionSpecified{}, fpsSpecified{};
+            constexpr std::array resolutionOptions{std::wstring_view(L"--1080p"), std::wstring_view(L"--1440p"),
+                                                   std::wstring_view(L"--4k")};
             transfer::fs::path trace;
             for (int i = 4; i < argc; ++i) {
                 const std::wstring_view option = argv[i];
-                if (option == L"--4k" && !fourK) { fourK = true; mode.width = 3840; mode.height = 2160; }
+                const auto resolution = std::ranges::find(resolutionOptions, option);
+                if (resolution != resolutionOptions.end() && !resolutionSpecified) {
+                    const auto size = remote::streamResolutions[resolution - resolutionOptions.begin()];
+                    mode.width = size.width;
+                    mode.height = size.height;
+                    resolutionSpecified = true;
+                }
                 else if (option == L"--extend" && mode.view == remote::View::current) mode.view = remote::View::extended;
                 else if (option == L"--guest-display" && mode.view == remote::View::current) mode.view = remote::View::guestDisplay;
                 else if (option == L"--h264" && mode.codec == remote::Codec::hevc) mode.codec = remote::Codec::h264;
@@ -1006,7 +1014,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 }
                 else { help(STD_ERROR_HANDLE); return 2; }
             }
-            if (mode.view == remote::View::guestDisplay && !fourK) {
+            if (mode.view == remote::View::guestDisplay && !resolutionSpecified) {
                 const auto size = remote::active_display_size(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY));
                 if (size.width > 3840 || size.height > 2160)
                     throw transfer::Error{L"원격 제어는 최대 3840 × 2160 화면을 지원합니다."};

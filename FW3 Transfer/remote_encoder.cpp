@@ -43,10 +43,20 @@ struct VideoEncoder::State {
     };
     std::array<Input, 2> ownedInputs{};
     std::size_t nextOwnedInput{};
-    Input captureInput;
-    NV_ENC_INPUT_PTR mappedInput{};
-    NV_ENC_OUTPUT_PTR output{};
-    bool outputLocked{};
+    struct Slot {
+        Input captureInput;
+        NV_ENC_INPUT_PTR mappedInput{};
+        NV_ENC_OUTPUT_PTR output{};
+        HANDLE ready{};
+        bool eventRegistered{}, outputLocked{};
+        DesktopCapture::FrameLease lease{nullptr, nullptr};
+        FrameMeasurements measurements{};
+        std::chrono::steady_clock::time_point started{};
+    };
+    // NVENC recommends at least four output buffers. Keep at most two submissions in flight.
+    std::array<Slot, 4> slots{};
+    std::size_t head{}, queued{};
+    bool asynchronous{};
     NV_ENC_CONFIG config{};
     NV_ENC_INITIALIZE_PARAMS initialization{};
     std::uint32_t width{}, height{};
@@ -78,39 +88,79 @@ struct VideoEncoder::State {
         return handle;
     }
 
-    NVENCSTATUS unlock_output() noexcept {
-        if (!outputLocked) return NV_ENC_SUCCESS;
-        const auto status = api.nvEncUnlockBitstream(encoder, output);
-        if (status == NV_ENC_SUCCESS) outputLocked = false;
+    NVENCSTATUS unlock_output(Slot& slot) noexcept {
+        if (!slot.outputLocked) return NV_ENC_SUCCESS;
+        const auto status = api.nvEncUnlockBitstream(encoder, slot.output);
+        if (status == NV_ENC_SUCCESS) slot.outputLocked = false;
         return status;
     }
 
-    NVENCSTATUS unmap_input() noexcept {
-        if (!mappedInput) return NV_ENC_SUCCESS;
-        const auto status = api.nvEncUnmapInputResource(encoder, mappedInput);
-        if (status == NV_ENC_SUCCESS) mappedInput = nullptr;
+    NVENCSTATUS unmap_input(Slot& slot) noexcept {
+        if (!slot.mappedInput) return NV_ENC_SUCCESS;
+        const auto status = api.nvEncUnmapInputResource(encoder, slot.mappedInput);
+        if (status == NV_ENC_SUCCESS) slot.mappedInput = nullptr;
         return status;
     }
 
-    NVENCSTATUS unregister_capture() noexcept {
-        if (!captureInput.handle) return NV_ENC_SUCCESS;
-        const auto status = api.nvEncUnregisterResource(encoder, captureInput.handle);
-        if (status == NV_ENC_SUCCESS) captureInput = {};
+    NVENCSTATUS unregister_capture(Slot& slot) noexcept {
+        if (!slot.captureInput.handle) return NV_ENC_SUCCESS;
+        const auto status = api.nvEncUnregisterResource(encoder, slot.captureInput.handle);
+        if (status == NV_ENC_SUCCESS) slot.captureInput = {};
         return status;
     }
 
-    void release_frame() noexcept {
-        unlock_output();
-        unmap_input();
-        unregister_capture();
+    void release_frame(Slot& slot) noexcept {
+        unlock_output(slot);
+        unmap_input(slot);
+        unregister_capture(slot);
+        if (!slot.mappedInput && !slot.captureInput.handle) slot.lease.reset();
+    }
+
+    void register_event(Slot& slot) {
+        slot.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!slot.ready) throw std::runtime_error("Cannot create the NVENC completion event");
+        NV_ENC_EVENT_PARAMS event{};
+        event.version = NV_ENC_EVENT_PARAMS_VER;
+        event.completionEvent = slot.ready;
+        check(api.nvEncRegisterAsyncEvent(encoder, &event), "Register the NVENC completion event");
+        slot.eventRegistered = true;
+    }
+
+    void unregister_event(Slot& slot) noexcept {
+        if (!slot.eventRegistered) return;
+        NV_ENC_EVENT_PARAMS event{};
+        event.version = NV_ENC_EVENT_PARAMS_VER;
+        event.completionEvent = slot.ready;
+        api.nvEncUnregisterAsyncEvent(encoder, &event);
+        slot.eventRegistered = false;
     }
 
     ~State() {
-        release_frame();
-        for (const auto& input : ownedInputs)
-            if (input.handle) api.nvEncUnregisterResource(encoder, input.handle);
-        if (output) api.nvEncDestroyBitstreamBuffer(encoder, output);
-        if (encoder) api.nvEncDestroyEncoder(encoder);
+        if (encoder) {
+            // Keep capture leases alive until the driver finishes or tears down its session.
+            bool completed = true;
+            if (asynchronous) {
+                const auto deadline = GetTickCount64() + 1000;
+                for (std::size_t index = 0; index < queued; ++index) {
+                    const auto now = GetTickCount64();
+                    const auto ready = slots[(head + index) % slots.size()].ready;
+                    if (WaitForSingleObject(ready, static_cast<DWORD>(now < deadline ? deadline - now : 0)) != WAIT_OBJECT_0)
+                        completed = false;
+                }
+            }
+            if (completed) {
+                for (auto& slot : slots) {
+                    release_frame(slot);
+                    unregister_event(slot);
+                    if (slot.output) api.nvEncDestroyBitstreamBuffer(encoder, slot.output);
+                }
+                for (const auto& input : ownedInputs)
+                    if (input.handle) api.nvEncUnregisterResource(encoder, input.handle);
+            }
+            api.nvEncDestroyEncoder(encoder);
+        }
+        for (auto& slot : slots)
+            if (slot.ready) CloseHandle(slot.ready);
         if (library) FreeLibrary(library);
     }
 };
@@ -200,20 +250,33 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     init.frameRateNum = framesPerSecond;
     init.frameRateDen = 1;
     init.enablePTD = 1;
+    NV_ENC_CAPS_PARAM asyncCaps{};
+    asyncCaps.version = NV_ENC_CAPS_PARAM_VER;
+    asyncCaps.capsToQuery = NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
+    int asyncSupported{};
+    state.asynchronous = state.api.nvEncGetEncodeCaps(state.encoder, codecGuid, &asyncCaps, &asyncSupported)
+        == NV_ENC_SUCCESS && asyncSupported != 0;
+    init.enableEncodeAsync = state.asynchronous ? 1u : 0u;
     init.encodeConfig = &cfg;
     check(state.api.nvEncInitializeEncoder(state.encoder, &init), hevc
         ? "Initialize HEVC 4:4:4 encoder" : "Initialize H.264 4:2:0 encoder");
 
-    NV_ENC_CREATE_BITSTREAM_BUFFER bitstream{};
-    bitstream.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-    check(state.api.nvEncCreateBitstreamBuffer(state.encoder, &bitstream), "Create NVENC output buffer");
-    state.output = bitstream.bitstreamBuffer;
+    const auto bufferCount = state.asynchronous ? state.slots.size() : std::size_t{1};
+    for (std::size_t index = 0; index < bufferCount; ++index) {
+        auto& slot = state.slots[index];
+        NV_ENC_CREATE_BITSTREAM_BUFFER bitstream{};
+        bitstream.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        check(state.api.nvEncCreateBitstreamBuffer(state.encoder, &bitstream), "Create NVENC output buffer");
+        slot.output = bitstream.bitstreamBuffer;
+        if (state.asynchronous) state.register_event(slot);
+    }
 }
 
 VideoEncoder::~VideoEncoder() = default;
 
 void VideoEncoder::clear_input_surfaces() {
     auto& state = *state_;
+    if (pending()) throw std::logic_error("Cannot release NVENC input surfaces while frames are pending");
     for (auto& input : state.ownedInputs) {
         if (!input.handle) continue;
         check(state.api.nvEncUnregisterResource(state.encoder, input.handle), "Unregister D3D11 NVENC input");
@@ -224,6 +287,7 @@ void VideoEncoder::clear_input_surfaces() {
 
 void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
     auto& state = *state_;
+    if (pending()) throw std::logic_error("Cannot change the NVENC bitrate while frames are pending");
     auto config = state.config;
     apply_bitrate(config.rcParams, state.initialization.frameRateNum, bitsPerSecond);
     NV_ENC_RECONFIGURE_PARAMS request{};
@@ -236,9 +300,22 @@ void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
     state.config = config;
 }
 
-void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet, bool keyFrame, Surface surface) {
+bool VideoEncoder::accepts_input() const noexcept { return state_->queued < (state_->asynchronous ? 2u : 1u); }
+bool VideoEncoder::pending() const noexcept { return state_->queued != 0; }
+HANDLE VideoEncoder::completion_event() const noexcept {
+    return pending() ? state_->slots[state_->head].ready : nullptr;
+}
+std::size_t VideoEncoder::input_index() const noexcept {
+    return state_->asynchronous ? (state_->head + state_->queued) % state_->ownedInputs.size() : 0;
+}
+
+bool VideoEncoder::submit(ID3D11Texture2D& frame, bool keyFrame, Surface surface, DesktopCapture::FrameLease lease,
+                          const FrameMeasurements& measurements, std::chrono::steady_clock::time_point started) {
     auto& state = *state_;
-    if (state.outputLocked || state.mappedInput || state.captureInput.handle)
+    if (!accepts_input()) return false;
+    const auto index = state.asynchronous ? (state.head + state.queued) % state.slots.size() : 0;
+    auto& slot = state.slots[index];
+    if (slot.outputLocked || slot.mappedInput || slot.captureInput.handle)
         throw std::runtime_error("Previous NVENC frame did not release its resources");
     D3D11_TEXTURE2D_DESC desc{};
     frame.GetDesc(&desc);
@@ -246,23 +323,26 @@ void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet
         desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1)
         throw std::invalid_argument("NVENC input must match the encoder's BGRA surface");
 
-    struct ReleaseFrame {
+    struct ReleaseUnsubmitted {
         State& state;
-        ~ReleaseFrame() { state.release_frame(); }
-    } release{state};
+        State::Slot& slot;
+        bool submitted{};
+        ~ReleaseUnsubmitted() { if (!submitted) state.release_frame(slot); }
+    } release{state, slot};
+    slot.lease = std::move(lease);
 
     // Windows Graphics Capture owns its back buffers and can recycle them when the frame closes.
     NV_ENC_MAP_INPUT_RESOURCE mapped{};
     mapped.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     if (surface == Surface::capture) {
-        state.captureInput.handle = state.register_input(frame);
-        state.captureInput.texture = &frame;
-        mapped.registeredResource = state.captureInput.handle;
+        slot.captureInput.handle = state.register_input(frame);
+        slot.captureInput.texture = &frame;
+        mapped.registeredResource = slot.captureInput.handle;
     } else {
         mapped.registeredResource = state.input_for(frame);
     }
     check(state.api.nvEncMapInputResource(state.encoder, &mapped), "Map NVENC input surface");
-    state.mappedInput = mapped.mappedResource;
+    slot.mappedInput = mapped.mappedResource;
 
     NV_ENC_PIC_PARAMS pic{};
     pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -270,21 +350,48 @@ void VideoEncoder::encode(ID3D11Texture2D& frame, std::vector<std::byte>& packet
     pic.inputHeight = state.height;
     pic.inputBuffer = mapped.mappedResource;
     pic.bufferFmt = mapped.mappedBufferFmt;
-    pic.outputBitstream = state.output;
+    pic.outputBitstream = slot.output;
+    pic.completionEvent = slot.ready;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     if (keyFrame) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-    check(state.api.nvEncEncodePicture(state.encoder, &pic), "Encode remote video frame");
+    if (slot.ready && !ResetEvent(slot.ready)) throw std::runtime_error("Cannot reset the NVENC completion event");
+    const auto submitted = state.api.nvEncEncodePicture(state.encoder, &pic);
+    if (submitted == NV_ENC_ERR_ENCODER_BUSY) return false;
+    if (submitted != NV_ENC_ERR_NEED_MORE_INPUT || !state.asynchronous)
+        check(submitted, "Encode remote video frame");
+    slot.started = started;
+    slot.measurements = measurements;
+    ++state.queued;
+    release.submitted = true;
+    return true;
+}
 
+std::optional<VideoEncoder::Completed> VideoEncoder::receive(std::vector<std::byte>& packet) {
+    auto& state = *state_;
+    if (!pending()) return std::nullopt;
+    auto& slot = state.slots[state.head];
+    if (slot.ready) {
+        const auto ready = WaitForSingleObject(slot.ready, 0);
+        if (ready == WAIT_TIMEOUT) return std::nullopt;
+        if (ready != WAIT_OBJECT_0) throw std::runtime_error("Cannot read the NVENC completion event");
+    }
     NV_ENC_LOCK_BITSTREAM bits{};
     bits.version = NV_ENC_LOCK_BITSTREAM_VER;
-    bits.outputBitstream = state.output;
+    bits.outputBitstream = slot.output;
     check(state.api.nvEncLockBitstream(state.encoder, &bits), "Read encoded video frame");
-    state.outputLocked = true;
+    slot.outputLocked = true;
     const auto* begin = static_cast<const std::byte*>(bits.bitstreamBufferPtr);
     packet.assign(begin, begin + bits.bitstreamSizeInBytes);
-    check(state.unlock_output(), "Unlock NVENC bitstream");
-    check(state.unmap_input(), "Unmap NVENC input surface");
-    check(state.unregister_capture(), "Unregister D3D11 NVENC capture surface");
+    check(state.unlock_output(slot), "Unlock NVENC bitstream");
+    check(state.unmap_input(slot), "Unmap NVENC input surface");
+    check(state.unregister_capture(slot), "Unregister D3D11 NVENC capture surface");
+    slot.lease.reset();
+    if (state.asynchronous) state.head = (state.head + 1) % state.slots.size();
+    --state.queued;
+    const auto now = std::chrono::steady_clock::now();
+    slot.measurements[encodeUs] = static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now - slot.started).count());
+    return Completed{slot.measurements, now};
 }
 
 } // namespace fw3::transfer::remote

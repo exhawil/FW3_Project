@@ -365,7 +365,10 @@ DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& pres
         const auto midpoint = std::max(deadline - gap / 2, now + 1ms);
         constexpr auto originalReserve = 4ms;
         const auto expires = deadline - originalReserve;
-        if (midpoint >= expires) result.interpolationTimedOut = true;
+        // Allow work already underway to finish closer to the original's deadline.
+        // A late input must leave time to prepare the intermediate and free a display slot.
+        constexpr auto preparationBudget = 6ms;
+        if (now >= expires - preparationBudget || midpoint >= expires) result.interpolationTimedOut = true;
         else {
             const auto prepared = presenter.prepare_intermediate();
             result.nvidiaRepeated = prepared == FramePresenter::Intermediate::nvidiaRepeated;
@@ -802,14 +805,17 @@ struct FrameScaler::State {
         ID3D11Texture2D* texture{};
         ComPtr<ID3D11ShaderResourceView> view;
     };
+    struct Output {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11RenderTargetView> view;
+    };
     ComPtr<ID3D11DeviceContext> context;
-    ComPtr<ID3D11Texture2D> input, output;
+    ComPtr<ID3D11Texture2D> input;
+    std::array<Output, 2> outputs;
     ComPtr<ID3D11ShaderResourceView> image;
-    // Windows Graphics Capture uses two frame surfaces.
-    std::array<SourceView, 2> captureViews;
+    std::array<SourceView, 3> captureViews;
     std::size_t nextView{};
     DisplaySize sourceSize;
-    ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel;
@@ -817,7 +823,7 @@ struct FrameScaler::State {
     bool padded{};
 };
 
-FrameScaler::FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize target, FrameBounds bounds)
+FrameScaler::FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize target, FrameBounds bounds, bool doubleBuffered)
     : state_(std::make_unique<State>()) {
     auto& state = *state_;
     state.sourceSize = source;
@@ -827,9 +833,13 @@ FrameScaler::FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize t
     texture.Width = target.width;
     texture.Height = target.height;
     texture.BindFlags = D3D11_BIND_RENDER_TARGET;
-    if (FAILED(device.CreateTexture2D(&texture, nullptr, &state.output)) ||
-        FAILED(device.CreateRenderTargetView(state.output.Get(), nullptr, &state.target)))
-        throw std::runtime_error("Cannot allocate the remote scaling output");
+    const auto count = doubleBuffered ? state.outputs.size() : std::size_t{1};
+    for (std::size_t index = 0; index < count; ++index) {
+        auto& output = state.outputs[index];
+        if (FAILED(device.CreateTexture2D(&texture, nullptr, &output.texture)) ||
+            FAILED(device.CreateRenderTargetView(output.texture.Get(), nullptr, &output.view)))
+            throw std::runtime_error("Cannot allocate the remote scaling output");
+    }
     D3D11_SAMPLER_DESC sample{};
     sample.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sample.AddressU = sample.AddressV = sample.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -849,8 +859,10 @@ FrameScaler::FrameScaler(ID3D11Device& device, DisplaySize source, DisplaySize t
 
 FrameScaler::~FrameScaler() = default;
 
-ID3D11Texture2D& FrameScaler::draw(ID3D11Texture2D& source) {
+ID3D11Texture2D& FrameScaler::draw(ID3D11Texture2D& source, std::size_t index) {
     auto& state = *state_;
+    auto& output = state.outputs.at(index);
+    if (!output.texture) throw std::logic_error("Remote scaling output was not allocated");
     auto& context = *state.context.Get();
     const auto cached = std::ranges::find(state.captureViews, &source, &State::SourceView::texture);
     auto* image = cached != state.captureViews.end() ? cached->view.Get() : nullptr;
@@ -889,9 +901,9 @@ ID3D11Texture2D& FrameScaler::draw(ID3D11Texture2D& source) {
     }
     if (state.padded) {
         constexpr float black[]{0, 0, 0, 1};
-        context.ClearRenderTargetView(state.target.Get(), black);
+        context.ClearRenderTargetView(output.view.Get(), black);
     }
-    ID3D11RenderTargetView* targets[]{state.target.Get()};
+    ID3D11RenderTargetView* targets[]{output.view.Get()};
     ID3D11ShaderResourceView* images[]{image};
     ID3D11SamplerState* samplers[]{state.sampler.Get()};
     context.OMSetRenderTargets(1, targets, nullptr);
@@ -906,7 +918,7 @@ ID3D11Texture2D& FrameScaler::draw(ID3D11Texture2D& source) {
     ID3D11ShaderResourceView* clear[]{nullptr};
     context.PSSetShaderResources(3, 1, clear);
     context.OMSetRenderTargets(0, nullptr, nullptr);
-    return *state.output.Get();
+    return *output.texture.Get();
 }
 
 } // namespace fw3::transfer::remote

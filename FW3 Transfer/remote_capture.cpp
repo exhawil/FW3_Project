@@ -74,7 +74,17 @@ struct CaptureFrame {
     void replace(Direct3D11CaptureFrame next) {
         if (auto previous = std::exchange(value, std::move(next))) previous.Close();
     }
+
+    DesktopCapture::FrameLease lease() {
+        return {winrt::detach_abi(value), [](void* frame) noexcept {
+            Direct3D11CaptureFrame owned{frame, winrt::take_ownership_from_abi};
+            close_capture(owned);
+        }};
+    }
 };
+
+// Up to two captures can be retained by NVENC while the producer fills another.
+constexpr int capturePoolSize = 3;
 
 DEVMODEW active_display_mode(HMONITOR monitor) {
     MONITORINFOEXW info{};
@@ -175,7 +185,7 @@ try : state_(std::make_unique<State>()) {
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), directX.put()));
     state.captureDevice = directX.as<IDirect3DDevice>();
     state.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(state.captureDevice,
-                     DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+                     DirectXPixelFormat::B8G8R8A8UIntNormalized, capturePoolSize, size);
     state.capture = state.pool.CreateCaptureSession(state.item);
     state.closed = state.item.Closed(winrt::auto_revoke, [signal = state.signal](auto&&, auto&&) {
         signal->closed.store(true);
@@ -202,21 +212,26 @@ ID3D11Device& DesktopCapture::device() const { return *state_->device.Get(); }
 DisplaySize DesktopCapture::size() const { return state_->size; }
 bool DesktopCapture::closed() const noexcept { return state_->signal->closed.load(); }
 
-bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume, const StopEvent& cancelled) try {
+bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume, const StopEvent& cancelled,
+                                HANDLE encoderReady, bool allowResize) try {
     auto& state = *state_;
-    DWORD ready;
-    if (cancelled) {
-        const HANDLE events[]{cancelled.get(), state.signal->event};
-        const auto result = WaitForMultipleObjects(2, events, FALSE, timeoutMs);
-        if (result == WAIT_OBJECT_0) return false;
-        ready = result == WAIT_OBJECT_0 + 1 ? WAIT_OBJECT_0 : result;
-    } else ready = WaitForSingleObject(state.signal->event, timeoutMs);
+    HANDLE events[3]{};
+    DWORD count{};
+    if (cancelled) events[count++] = cancelled.get();
+    if (encoderReady) events[count++] = encoderReady;
+    events[count++] = state.signal->event;
+    const auto ready = WaitForMultipleObjects(count, events, FALSE, timeoutMs);
+    if (ready < WAIT_OBJECT_0 + count - 1) return false;
     if (state.signal->closed) throw std::runtime_error("The controlled display was disconnected");
     if (ready == WAIT_TIMEOUT) return false;
-    if (ready != WAIT_OBJECT_0) throw std::runtime_error("Cannot wait for the controlled display");
+    if (ready != WAIT_OBJECT_0 + count - 1) throw std::runtime_error("Cannot wait for the controlled display");
     CaptureFrame frame{state.pool.TryGetNextFrame()};
     if (!frame.value) return false;
-    if (auto newer = state.pool.TryGetNextFrame()) frame.replace(std::move(newer));
+    for (int index = 1; index < capturePoolSize; ++index) {
+        auto newer = state.pool.TryGetNextFrame();
+        if (!newer) break;
+        frame.replace(std::move(newer));
+    }
     const auto timestamp = frame.value.SystemRelativeTime();
     if (state.interval.count()) {
         // Match capture timestamps to the stream cadence. A small tolerance prevents a
@@ -229,9 +244,9 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& co
     const auto size = frame.value.ContentSize();
     if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height)) {
         if (state.followsWindow) {
-            if (size.Width < 1 || size.Height < 1) return false;
+            if (!allowResize || size.Width < 1 || size.Height < 1) return false;
             frame.replace(nullptr);
-            state.pool.Recreate(state.captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+            state.pool.Recreate(state.captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, capturePoolSize, size);
             state.size = {static_cast<std::uint32_t>(size.Width), static_cast<std::uint32_t>(size.Height)};
             return false;
         }
@@ -243,7 +258,7 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& co
     // The frame time and MSVC's steady clock both use the Windows QPC epoch.
     using Clock = std::chrono::steady_clock;
     const auto captured = Clock::time_point(std::chrono::duration_cast<Clock::duration>(timestamp));
-    consume(*texture.get(), captured);
+    consume(*texture.get(), captured, frame.lease());
     return true;
 } catch (const winrt::hresult_error& error) {
     throw std::system_error(error.code().value, std::system_category(), "Cannot read the controlled display");

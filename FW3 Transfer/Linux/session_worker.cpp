@@ -51,7 +51,47 @@ bool valid_rate(unsigned rate, Dimensions size) {
     return remote::valid_video_rate(rate, remote::supports_4k_low_rates(size.width, size.height));
 }
 
+std::array<char, 5> session_header(Message type, std::size_t length) {
+    return {static_cast<char>(type), static_cast<char>(length), static_cast<char>(length >> 8),
+            static_cast<char>(length >> 16), static_cast<char>(length >> 24)};
+}
+
 } // namespace
+
+SessionPipe::Control::~Control() {
+    if (size && bytes.front() == static_cast<char>(Message::linuxText))
+        OPENSSL_cleanse(bytes.data(), size);
+}
+
+void SessionPipe::queue_control(Message type, std::span<const char> body) {
+    if (body.size() > controlBodyLimit) throw std::runtime_error("Invalid graphical session control");
+    const auto header = session_header(type, body.size());
+    if (type == Message::pointer && !controls_.empty()) {
+        auto& last = controls_.back();
+        if (!last.sent && last.bytes.front() == header.front() && last.size == header.size() + body.size()) {
+            std::ranges::copy(body, last.bytes.begin() + header.size());
+            return;
+        }
+    }
+    if (!accepts_control()) throw std::runtime_error("Graphical session control queue is full");
+    auto& control = controls_.emplace_back();
+    const auto end = std::ranges::copy(header, control.bytes.begin()).out;
+    std::ranges::copy(body, end);
+    control.size = header.size() + body.size();
+}
+
+void SessionPipe::flush_controls() {
+    while (!controls_.empty()) {
+        auto& control = controls_.front();
+        const auto sent = ::send(fd(), control.bytes.data() + control.sent, control.size - control.sent,
+                                 MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (sent <= 0) throw std::runtime_error("Graphical session worker closed");
+        control.sent += static_cast<std::size_t>(sent);
+        if (control.sent == control.size) controls_.pop_front();
+    }
+}
 
 void SessionPipe::transfer(std::span<char> output) {
     const auto deadline = Clock::now() + 4s;
@@ -90,8 +130,7 @@ Message SessionPipe::receive(std::vector<char>& body) {
 }
 
 void SessionPipe::header(Message type, std::size_t length) {
-    const std::array header{static_cast<char>(type), static_cast<char>(length), static_cast<char>(length >> 8),
-                            static_cast<char>(length >> 16), static_cast<char>(length >> 24)};
+    const auto header = session_header(type, length);
     transfer(std::span<const char>(header));
 }
 
@@ -169,10 +208,11 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
     SessionPipe pipe(std::move(socket));
     try {
         Desktop desktop;
-        desktop.start_remote_display(size);
-        desktop.set_active(true);
         CaptureCadence cadence(fps);
         auto encoder = std::make_unique<Encoder>(size, rate, codec, fps);
+        const auto modifiers = encoder->capture_dma_modifiers();
+        desktop.start_remote_display(size, modifiers);
+        desktop.set_active(true);
         SpeakerCapture speaker;
         Frame frame;
         std::vector<char> input;
@@ -181,7 +221,10 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
         while (!stopping && desktop.open()) {
             bool refreshFrame{};
             std::array<pollfd, 3> events{{{pipe.fd(), POLLIN, 0}, {desktop.fd(), POLLIN, 0}, {speaker.fd(), POLLIN, 0}}};
-            if (poll(events.data(), events.size(), 1000) < 0 && errno != EINTR)
+            const auto now = Clock::now();
+            const auto deadline = std::min(now + 1s, encoder->deadline());
+            const auto timeout = std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
+            if (poll(events.data(), events.size(), static_cast<int>(timeout.count())) < 0 && errno != EINTR)
                 throw std::runtime_error("Graphical session poll failed");
             if (events[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
             if (events[0].revents & POLLIN) {
@@ -201,7 +244,7 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
                             encoder = std::make_unique<Encoder>(size, rate, codec, wanted);
                             fps = wanted;
                             cadence = CaptureCadence(fps);
-                        refreshFrame = true;
+                            refreshFrame = true;
                         } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
                     }
                     const char accepted = static_cast<char>(fps);
@@ -217,21 +260,30 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
             if (const auto state = speaker.state_change()) pipe.send(Message::audioStatus, {&*state, 1});
             for (auto samples = speaker.take(); !samples.empty(); samples = speaker.take())
                 pipe.send(Message::audioSamples, samples);
-            const bool capturedFrame = (events[1].revents & POLLIN) && desktop.take(frame);
-            if (!capturedFrame && refreshFrame && !frame.pixels.empty()) frame.captured = Clock::now();
-            else if (!capturedFrame) continue;
-            if (fps == 30 && !cadence.accept(frame.captured)) continue;
-            const auto started = Clock::now();
-            const auto encoded = encoder->encode(frame);
-            if (encoded.empty()) continue;
-            const auto now = Clock::now();
-            const auto updates = lastSequence ? frame.sequence - lastSequence : 1u;
+            std::optional<Encoder::Packet> packet;
+            try {
+                const bool capturedFrame = (events[1].revents & POLLIN) && desktop.take(frame);
+                const bool cachedFrame = !capturedFrame && refreshFrame && (frame.data() || frame.dma);
+                if (cachedFrame) frame.captured = Clock::now();
+                packet = (capturedFrame || cachedFrame) && (fps == 60 || cadence.accept(frame.captured))
+                    ? encoder->encode(frame) : encoder->drain_due(Clock::now());
+            } catch (const DmaCaptureUnavailable& error) {
+                std::clog << "DMA-BUF capture unavailable: " << error.what() << '\n';
+                frame = {};
+                encoder = std::make_unique<Encoder>(size, rate, codec, fps);
+                desktop.use_shared_memory_capture();
+                continue;
+            }
+            if (!packet || packet->bytes.empty()) continue;
+            const auto sendStart = Clock::now();
+            const auto updates = lastSequence ? packet->sequence - lastSequence : 1u;
             captured += updates;
             if (updates) skipped += updates - 1;
-            const auto captureTime = static_cast<std::uint32_t>(remote::monotonic_microseconds(frame.captured));
-            pipe.send_frame(encoded, {{captured, skipped, captureTime,
-                micros(now - started), micros(started - frame.captured), 0}, remote::monotonic_microseconds(now)});
-            lastSequence = frame.sequence;
+            const auto captureTime = static_cast<std::uint32_t>(remote::monotonic_microseconds(packet->captured));
+            pipe.send_frame(packet->bytes, {{captured, skipped, captureTime,
+                micros(sendStart - packet->started), micros(packet->started - packet->captured), 0},
+                remote::monotonic_microseconds(sendStart)});
+            lastSequence = packet->sequence;
         }
         if (desktop.open()) desktop.release_input();
     } catch (const std::exception& error) {

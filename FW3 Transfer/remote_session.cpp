@@ -273,7 +273,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     auto captureSize = actual;
     std::unique_ptr<FrameScaler> scaler;
     if (encoded.width != actual.width || encoded.height != actual.height)
-        scaler = std::make_unique<FrameScaler>(capture->device(), actual, encoded, bounds);
+        scaler = std::make_unique<FrameScaler>(capture->device(), actual, encoded, bounds, true);
     const auto scale = mode.displayScale ? display->scale() : 0;
     const std::array dimensions{static_cast<char>(encoded.width & 0xff), static_cast<char>(encoded.width >> 8),
         static_cast<char>(encoded.height & 0xff), static_cast<char>(encoded.height >> 8),
@@ -418,32 +418,50 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     bool lastFrameSecure{};
     bool captureSourceChanged{};
     auto nextGameKeyFrame = Clock::now();
-    const auto sendFrame = [&](ID3D11Texture2D& frame, bool secureFrame, Clock::time_point captured) {
+    const auto collectFrames = [&] {
+        while (output.accepts_video()) {
+            const auto complete = encoder->receive(packet);
+            if (!complete) break;
+            output.video(packet, complete->measurements, complete->encodedAt);
+        }
+    };
+    const auto sendFrame = [&](ID3D11Texture2D& frame, bool secureFrame, Clock::time_point captured,
+                               DesktopCapture::FrameLease lease) {
         if (cancelled.stop_requested()) return false;
         ++measurements[capturedCount];
-        if (!output.accepts_video()) {
+        const bool transition = captureSourceChanged || secureFrame != lastFrameSecure;
+        if (!output.accepts_video() || !encoder->accepts_input() || (transition && encoder->pending())) {
             ++measurements[skippedCount];
             return false;
         }
         const auto encoding = Clock::now();
         const bool refresh = game && Clock::now() >= nextGameKeyFrame;
-        if (captureSourceChanged || secureFrame != lastFrameSecure) {
+        if (transition) {
             encoder->clear_input_surfaces();
             captureSourceChanged = false;
         }
         const bool scaled = !secureFrame && scaler;
         const auto surface = secureFrame || scaled ? VideoEncoder::Surface::owned : VideoEncoder::Surface::capture;
-        encoder->encode(scaled ? scaler->draw(frame) : frame, packet,
-                        firstFrame || refresh || secureFrame != lastFrameSecure, surface);
+        measurements[captureElapsedUs] = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::max(captured, measurementStart) - measurementStart).count());
+        if (!encoder->submit(scaled ? scaler->draw(frame, encoder->input_index()) : frame,
+                             firstFrame || refresh || transition, surface, std::move(lease), measurements, encoding)) {
+            ++measurements[skippedCount];
+            return false;
+        }
         if (game && (firstFrame || refresh)) nextGameKeyFrame = Clock::now() + 2s;
         firstFrame = false;
         lastFrameSecure = secureFrame;
-        const auto encodedAt = Clock::now();
-        measurements[captureElapsedUs] = static_cast<std::uint32_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::max(captured, measurementStart) - measurementStart).count());
-        measurements[encodeUs] = static_cast<std::uint32_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(encodedAt - encoding).count());
-        output.video(packet, measurements, encodedAt);
+        if (secureFrame) {
+            // The secure-desktop uploader reuses its texture on the next read.
+            if (const auto ready = encoder->completion_event()) {
+                const HANDLE waits[]{ready, captureWake.get()};
+                const auto result = WaitForMultipleObjects(captureWake ? 2 : 1, waits, FALSE, 1000);
+                if (result == WAIT_OBJECT_0 + 1) return true;
+                if (result != WAIT_OBJECT_0) throw std::runtime_error("Timed out encoding a secure desktop frame");
+            }
+        }
+        collectFrames();
         return true;
     };
     try {
@@ -460,14 +478,15 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
             if (channel.can_stream_audio()) startAudio(window);
         };
         while (!viewerClosed.load() && !cancelled.stop_requested()) {
+            collectFrames();
             if (gameSession && Clock::now() >= nextSessionCheck) {
                 if (!gameSession->active()) throw std::runtime_error("The separate game session is no longer active");
                 if (const HWND visible = game->capture_window(gameWindow)) {
                     if (gameDisplay) place_local_game(visible, *gameDisplay);
                     lastGameWindow = Clock::now();
                     gameWindowVisible = true;
-                    if (visible != gameWindow || (Clock::now() >= retryCapture &&
-                        (capture->closed() || Clock::now() - lastCapture >= 1500ms))) {
+                    if (!encoder->pending() && (visible != gameWindow || (Clock::now() >= retryCapture &&
+                        (capture->closed() || Clock::now() - lastCapture >= 1500ms)))) {
                         try { switchGameCapture(visible); }
                         catch (const std::system_error&) {
                             if (game->capture_window(gameWindow) == visible && IsWindow(visible)) throw;
@@ -497,7 +516,11 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                     sentCursor = cursor;
                 }
             }
-            if (const auto pending = requestedCodec.exchange(-1); pending != -1) {
+            if (encoder->pending() && (requestedCodec.load() != -1 || requestedRate.load() != 0)) {
+                pauseCapture(4ms);
+                continue;
+            }
+            if (const auto pending = encoder->pending() ? -1 : requestedCodec.exchange(-1); pending != -1) {
                 const auto codec = static_cast<Codec>(pending);
                 if (codec != mode.codec) {
                     try {
@@ -511,7 +534,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 const char codecAck = static_cast<char>(mode.codec);
                 output.control(Message::switchCodec, codecAck);
             }
-            if (const auto pending = requestedRate.exchange(0); pending != 0) {
+            if (const auto pending = encoder->pending() ? 0u : requestedRate.exchange(0); pending != 0) {
                 if (pending != videoRate) {
                     try {
                         encoder->set_bitrate(bitsPerSecond(pending));
@@ -525,7 +548,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 output.control(Message::videoRate, rateAck);
             }
             const auto sendSecureFrame = [&](ID3D11Texture2D& frame) {
-                return sendFrame(frame, true, Clock::now());
+                return sendFrame(frame, true, Clock::now(), {nullptr, nullptr});
             };
             if (secure && secure->read(sendSecureFrame)) {
                 showingSecure = true;
@@ -534,6 +557,10 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 continue;
             }
             if (showingSecure) {
+                if (encoder->pending()) {
+                    pauseCapture(4ms);
+                    continue;
+                }
                 if (desktopRecoveryDeadline == Clock::time_point::min())
                     desktopRecoveryDeadline = Clock::now() + 2s;
                 try {
@@ -551,7 +578,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 pauseCapture(16ms);
                 continue;
             }
-            const auto consume = [&](ID3D11Texture2D& frame, Clock::time_point captured) {
+            const auto consume = [&](ID3D11Texture2D& frame, Clock::time_point captured, DesktopCapture::FrameLease lease) {
                 if (gameWindow) {
                     lastCapture = Clock::now();
                     const auto current = capture->size();
@@ -561,14 +588,16 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                         scaler.reset();
                         if (current.width != encoded.width || current.height != encoded.height)
                             scaler = std::make_unique<FrameScaler>(capture->device(), current, encoded,
-                                                                  fit_picture(current, encoded));
+                                                                  fit_picture(current, encoded), true);
                         firstFrame = true;
                     }
                 }
-                sendFrame(frame, false, captured);
+                sendFrame(frame, false, captured, std::move(lease));
             };
             try {
-                if (capture->read_frame(16, consume, captureWake)) desktopRecoveryDeadline = Clock::time_point::min();
+                const auto encoderReady = output.accepts_video() ? encoder->completion_event() : nullptr;
+                if (capture->read_frame(16, consume, captureWake, encoderReady, !encoder->pending()))
+                    desktopRecoveryDeadline = Clock::time_point::min();
             }
             catch (const std::runtime_error& error) {
                 if (cancelled.stop_requested()) break;

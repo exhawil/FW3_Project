@@ -2,6 +2,7 @@
 
 #include "remote_frame_timing.hpp"
 #include "remote_input_status.hpp"
+#include "remote_screen_protocol.hpp"
 #include "wifi_direct.hpp"
 
 #include <algorithm>
