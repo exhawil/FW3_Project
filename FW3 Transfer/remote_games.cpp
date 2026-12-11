@@ -1,8 +1,10 @@
 #include "remote_games.hpp"
+#include "app_runner.hpp"
 #include "remote_channel.hpp"
 #include "transfer.hpp"
 
 #include <appmodel.h>
+#include <dwmapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <wtsapi32.h>
@@ -150,8 +152,10 @@ std::vector<GameEntry> game_entries(const std::filesystem::path& data) {
         std::ifstream input(file.path(), std::ios::binary);
         std::string title, target, image, extra;
         if (!std::getline(input, title) || !std::getline(input, target)) continue;
-        const bool packaged = static_cast<bool>(std::getline(input, image));
-        if (packaged && std::getline(input, extra)) continue;
+        const bool hasOption = static_cast<bool>(std::getline(input, image));
+        if (hasOption && std::getline(input, extra)) continue;
+        const bool fullscreen = image == "fullscreen=1";
+        const bool packaged = hasOption && !fullscreen && image != "fullscreen=0";
         try {
             auto name = wide(title);
             if (!valid_title(name) || target.empty() || target.find('\0') != target.npos) continue;
@@ -161,7 +165,7 @@ std::vector<GameEntry> game_entries(const std::filesystem::path& data) {
                 if (package_family(launch).empty() || !valid_application_image(process)) continue;
                 entries.push_back({id, std::move(name), {}, std::move(launch), std::move(process)});
             } else {
-                entries.push_back({id, std::move(name), std::filesystem::path(std::move(launch)), {}, {}});
+                entries.push_back({id, std::move(name), std::filesystem::path(std::move(launch)), {}, {}, fullscreen});
             }
         } catch (const Error&) {
             continue;
@@ -194,6 +198,7 @@ void register_game(const std::filesystem::path& data, const GameEntry& entry) {
     std::ofstream output(staging, std::ios::binary | std::ios::trunc);
     output << utf8(entry.title) << '\n' << utf8(launch) << '\n';
     if (packaged) output << utf8(entry.applicationImage) << '\n';
+    else output << (entry.forceFullscreen ? "fullscreen=1\n" : "fullscreen=0\n");
     output.close();
     if (!output || !MoveFileExW(staging.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::error_code ignored;
@@ -288,7 +293,7 @@ bool is_packaged_game(HANDLE process, std::wstring_view family, std::wstring_vie
 
 } // namespace
 
-RunningGame::RunningGame(const GameSession& session, const GameEntry& entry)
+RunningGame::RunningGame(const GameSession& session, const GameEntry& entry, AppRunner* runner)
     : state_(std::make_unique<State>(session)) {
     if (!entry.applicationId.empty()) {
         state_->family = package_family(entry.applicationId);
@@ -313,11 +318,16 @@ RunningGame::RunningGame(const GameSession& session, const GameEntry& entry)
     STARTUPINFOW startup{sizeof(startup)};
     wchar_t desktop[] = L"winsta0\\default";
     startup.lpDesktop = desktop;
+    if (runner) {
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_SHOWNOACTIVATE;
+    }
     PROCESS_INFORMATION result{};
     auto command = L"\"" + file.native() + L"\"";
     if (!session.active())
         throw Error{L"게임 전용 세션에서 등록된 실행 파일을 시작할 수 없습니다."};
-    if (!CreateProcessW(file.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+    if (runner && runner->has_gamepad()) runner->launch(result);
+    else if (!CreateProcessW(file.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
                              nullptr, folder.c_str(), &startup, &result))
         throw Error{L"게임 전용 세션에서 등록된 실행 파일을 시작할 수 없습니다."};
     Handle process(result.hProcess);
@@ -325,11 +335,25 @@ RunningGame::RunningGame(const GameSession& session, const GameEntry& entry)
     if (!AssignProcessToJobObject(state_->job.get(), process.get()) ||
         !session.active() || ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
         TerminateProcess(process.get(), ERROR_CANCELLED);
-        throw Error{L"게임 전용 세션에 등록 앱을 연결할 수 없습니다."};
+        throw Error{L"게임 전용 세션에 등록한 게임을 연결할 수 없습니다."};
+    }
+    if (runner && runner->has_gamepad()) {
+        try { runner->wait_until_ready(process.get()); }
+        catch (...) {
+            TerminateJobObject(state_->job.get(), ERROR_CANCELLED);
+            WaitForSingleObject(process.get(), 3000);
+            throw;
+        }
+        state_->applicationProcess = std::move(process);
     }
 }
 
 RunningGame::~RunningGame() {
+    if (state_->job && state_->applicationProcess) {
+        TerminateJobObject(state_->job.get(), ERROR_CANCELLED);
+        WaitForSingleObject(state_->applicationProcess.get(), 3000);
+        return;
+    }
     if (state_->applicationProcess && state_->session.active() &&
         WaitForSingleObject(state_->applicationProcess.get(), 0) == WAIT_TIMEOUT) {
         EnumWindows([](HWND window, LPARAM context) -> BOOL {
@@ -352,52 +376,100 @@ bool RunningGame::owns(HWND window) const noexcept {
     return process && IsProcessInJob(process.get(), state_->job.get(), &member) && member;
 }
 
-HWND RunningGame::capture_window(HWND current) const noexcept {
-    const auto visible = [](HWND window) {
-        RECT size{};
-        return IsWindowVisible(window) && !IsIconic(window) && GetClientRect(window, &size) &&
-               size.right >= 320 && size.bottom >= 200;
-    };
-    const HWND foreground = GetForegroundWindow();
-    if (foreground && foreground != current && visible(foreground) && owns(foreground)) return foreground;
-    if (current && visible(current) && owns(current)) return current;
-    return nullptr;
+namespace {
+long long capture_area(HWND window, bool primary = true) noexcept {
+    RECT size{};
+    if (!IsWindowVisible(window) || IsIconic(window) || !GetClientRect(window, &size) ||
+        size.right < (primary ? 320 : 1) || size.bottom < (primary ? 200 : 1)) return 0;
+    DWORD cloaked{};
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return 0;
+    return static_cast<long long>(size.right) * size.bottom;
 }
 
-HWND RunningGame::window() const {
+bool primary_surface(HWND window) noexcept {
+    const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_DLGMODALFRAME)) return false;
+    const auto owner = GetWindow(window, GW_OWNER);
+    if (!owner || (extended & WS_EX_APPWINDOW)) return true;
+    // A framework can put its task window under a hidden owner. An owned popup
+    // with no title bar is transient and cannot establish the app's layout.
+    return !capture_area(owner, false) && (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+} // namespace
+
+RunningGame::Windows RunningGame::windows(HWND primary, HWND current, bool captureClosed) const {
+    const auto visible = [this](HWND window) { return window && capture_area(window, false) && owns(window); };
+    if (primary && !IsWindow(primary)) primary = nullptr;
+    if (!visible(primary)) {
+        const auto candidates = capture_windows();
+        if (candidates.empty()) return {primary, nullptr};
+        primary = candidates.front().window;
+    }
+    if (!IsWindowEnabled(primary)) {
+        // Apps can give the main window and its dialogs a shared, hidden owner.
+        for (auto owner = primary; owner && owns(owner); owner = GetWindow(owner, GW_OWNER)) {
+            const auto popup = GetWindow(owner, GW_ENABLEDPOPUP);
+            if (popup != owner && visible(popup)) return {primary, popup};
+        }
+    }
+    if (!state_->session.local()) {
+        const HWND foreground = GetForegroundWindow();
+        if (visible(foreground)) return {primary, foreground};
+        if (!captureClosed && visible(current)) return {primary, current};
+    }
+    return {primary, primary};
+}
+
+bool RunningGame::running() const noexcept {
+    if (!state_->job) return !state_->applicationProcess ||
+        WaitForSingleObject(state_->applicationProcess.get(), 0) == WAIT_TIMEOUT;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+    return QueryInformationJobObject(state_->job.get(), JobObjectBasicAccountingInformation,
+                                     &accounting, sizeof(accounting), nullptr) && accounting.ActiveProcesses != 0;
+}
+
+std::vector<RunningGame::CaptureWindow> RunningGame::capture_windows() const {
+    std::vector<CaptureWindow> candidates;
+    struct Search { const RunningGame& game; std::vector<CaptureWindow>& candidates; } search{*this, candidates};
+    EnumWindows([](HWND win, LPARAM context) -> BOOL {
+        auto& result = *reinterpret_cast<Search*>(context);
+        // Some Win32 apps own their visible main window through a zero-sized window.
+        const auto size = capture_area(win);
+        if (!size) return TRUE;
+        auto& state = *result.game.state_;
+        if (state.session.local() && !primary_surface(win)) return TRUE;
+        if (!state.job && !state.applicationProcess) {
+            DWORD pid{}, session{};
+            GetWindowThreadProcessId(win, &pid);
+            if (!pid || !ProcessIdToSessionId(pid, &session) || session != state.sessionId) return TRUE;
+            Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+            if (!process || !is_packaged_game(process.get(), state.family, state.image, state.activated)) return TRUE;
+            state.applicationProcess = std::move(process);
+            state.processId = pid;
+        }
+        if (result.game.owns(win)) result.candidates.push_back({win, size});
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    std::ranges::sort(candidates, std::greater{}, &CaptureWindow::area);
+    return candidates;
+}
+
+HWND RunningGame::window(std::stop_token stop, const std::function<bool(HWND)>& startCapture) const {
     using namespace std::chrono_literals;
     const auto deadline = std::chrono::steady_clock::now() + (state_->job ? 25s : 120s);
-    while (state_->session.active() && std::chrono::steady_clock::now() < deadline) {
-        struct Candidate { const RunningGame& game; HWND window{}; long long area{}; } candidate{*this};
-        EnumWindows([](HWND win, LPARAM context) -> BOOL {
-            auto& result = *reinterpret_cast<Candidate*>(context);
-            RECT area{};
-            if (IsWindowVisible(win) && !IsIconic(win) && !GetWindow(win, GW_OWNER) && GetClientRect(win, &area)) {
-                const auto size = static_cast<long long>(area.right) * area.bottom;
-                if (area.right < 320 || area.bottom < 200 || size <= result.area) return TRUE;
-                auto& state = *result.game.state_;
-                if (!state.job && !state.applicationProcess) {
-                    DWORD pid{}, session{};
-                    GetWindowThreadProcessId(win, &pid);
-                    if (!pid || !ProcessIdToSessionId(pid, &session) || session != state.sessionId) return TRUE;
-                    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
-                    if (!process || !is_packaged_game(process.get(), state.family, state.image, state.activated)) return TRUE;
-                    state.applicationProcess = std::move(process);
-                    state.processId = pid;
-                }
-                if (!result.game.owns(win)) return TRUE;
-                result.window = win;
-                result.area = size;
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&candidate));
-        if (candidate.window) return candidate.window;
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
-        if (state_->job && (!QueryInformationJobObject(state_->job.get(), JobObjectBasicAccountingInformation,
-                                       &accounting, sizeof(accounting), nullptr) || !accounting.ActiveProcesses)) break;
+    bool foundWindow{};
+    while (!stop.stop_requested() && state_->session.active() && std::chrono::steady_clock::now() < deadline) {
+        for (const auto& candidate : capture_windows()) {
+            foundWindow = true;
+            if (stop.stop_requested()) return nullptr;
+            if (startCapture(candidate.window)) return candidate.window;
+        }
+        if (!running()) break;
         std::this_thread::sleep_for(100ms);
     }
-    throw Error{L"게임 전용 세션에서 등록 앱의 창을 찾을 수 없습니다."};
+    if (stop.stop_requested()) return nullptr;
+    throw Error{foundWindow ? L"게임 창이 열렸지만 캡처할 수 있는 영상이 준비되지 않았습니다. 게임을 창 모드 또는 테두리 없는 창 모드로 설정한 뒤 다시 연결하세요."
+                            : L"실행한 게임 창을 찾을 수 없습니다."};
 }
 
 } // namespace fw3::transfer::remote

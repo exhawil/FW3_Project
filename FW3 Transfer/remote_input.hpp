@@ -17,7 +17,8 @@ inline constexpr ULONG_PTR forwardedInput = 0x46573352;
 
 [[nodiscard]] constexpr bool is_consent_input(Message message) noexcept {
     return message == Message::pointer || message == Message::button || message == Message::key ||
-           message == Message::wheel || message == Message::release;
+           message == Message::wheel || message == Message::release || message == Message::relativePointer ||
+           message == Message::appMenuPress || message == Message::appMenuSelect;
 }
 
 [[nodiscard]] std::array<char, 4> pointer_event(std::uint16_t x, std::uint16_t y);
@@ -50,6 +51,7 @@ private:
     FrameBounds picture_{};
     bool secureDesktop_{};
     bool pointerInside_{};
+    bool relativePointer_{};
     POINT pointerPosition_{};
     POINT appPointer_{};
     std::function<bool(HWND)> appOwns_;
@@ -61,8 +63,10 @@ private:
     bool releasePending_{};
     bool recover() noexcept;
     bool inject(std::span<INPUT> events, bool confirm);
+    [[nodiscard]] bool pointer_targets_app() const;
     void rejected() noexcept;
     void move(std::uint16_t x, std::uint16_t y);
+    void move_relative(std::int16_t x, std::int16_t y);
     void button(unsigned id, bool down);
     void key(unsigned id, bool down);
 };

@@ -117,9 +117,9 @@ CLI에서도 양쪽 PC에서 `fw3lan sync <상대-IPv4> <상대-기기-키> <폴
 
 #### 일반 Windows 세션에서 게임 송출
 
-같은 LAN에서 앱이 등록된 Windows 기기를 선택하면 **앱 실행** 메뉴가 표시됩니다. 등록된 기기의 주소와 접속 키로 목록을 불러옵니다. 별도 Windows 계정의 키로 실행하는 호스트에는 `fw3lan game-connect <IPv4> <host-key>`로 연결할 수 있습니다.
+같은 LAN에서 게임이 등록된 Windows 기기를 선택하면 **게임 실행** 메뉴가 표시됩니다. 등록된 기기의 주소와 접속 키로 목록을 불러옵니다. 별도 Windows 계정의 키로 실행하는 호스트에는 `fw3lan game-connect <IPv4> <host-key>`로 연결할 수 있습니다.
 
-앱을 실행할 PC의 툴바에서 **앱 관리**를 열어 실행 파일을 추가하고 표시 이름을 저장합니다. Fold8에서도 기기 메뉴의 **앱 실행**에서 목록을 불러올 수 있습니다. 다음 명령으로도 현재 Windows 계정에 앱을 등록할 수 있습니다.
+게임을 실행할 PC의 툴바에서 **게임 관리**를 열어 게임 실행 파일을 추가하고 표시 이름을 저장합니다. Fold8에서도 기기 메뉴의 **게임 실행**에서 목록을 불러올 수 있습니다. 다음 명령으로도 현재 Windows 계정에 게임을 등록할 수 있습니다.
 
 ```powershell
 fw3lan game-register ff7-remake "FINAL FANTASY VII REMAKE" "D:\game\FINAL FANTASY VII REMAKE\End\Binaries\Win64\ff7remake_.exe"
@@ -128,11 +128,17 @@ fw3lan games
 fw3lan game-host-local <viewer-key>
 ```
 
-별도 호스트에 연결할 때는 `listening` 줄의 호스트 키와 PC의 IPv4 주소를 `fw3lan game-connect`에 사용합니다. 목록에서 앱을 선택하면 물리 모니터를 유지한 채 앱 창을 60Hz 가상 모니터로 옮깁니다. 기본 해상도는 1920×1080이며, Fold8의 **연결 설정 → 폰 화면에 맞춤**에서 펼친 화면용 2448×1848 또는 접은 화면용 1972×1248을 사용할 수 있습니다. 목록에서 앱을 빼려면 `fw3lan game-remove <id>`를 실행합니다. 호스트를 종료하려면 `Ctrl+C`를 누릅니다.
+별도 호스트에 연결할 때는 `listening` 줄의 호스트 키와 PC의 IPv4 주소를 `fw3lan game-connect`에 사용합니다. 목록에서 게임을 선택하면 물리 모니터를 유지한 채 게임 창을 60Hz 가상 모니터로 옮깁니다. 기본 해상도는 1920×1080이며, Fold8의 **연결 설정 → 폰 화면에 맞춤**에서 펼친 화면용 2448×1848 또는 접은 화면용 1972×1248을 사용할 수 있습니다. 목록에서 게임을 빼려면 `fw3lan game-remove <id>`를 실행합니다. 호스트를 종료하려면 `Ctrl+C`를 누릅니다.
 
 Windows 게스트는 GameInput으로, Android 게스트는 Android 입력 API로 게임패드를 읽습니다. 두 게스트 모두 키보드와 마우스를 보낼 수 있습니다. 호스트는 실행한 앱이 포커스를 가진 동안 Windows 키보드·마우스 입력과 가상 게임패드를 사용합니다. 입력을 중단하면 눌린 키와 버튼을 해제합니다. 일반 세션은 호스트의 활성 데스크톱을 사용하므로 로컬 작업에서 다른 창에 포커스를 주면 원격 입력이 일시 중지됩니다. 일반 HID 게임패드의 버튼과 축 배치는 장치가 Windows에 제공한 매핑과 HID 정보에 따라 달라집니다.
 
-일반 세션의 게임패드는 호스트에 [서명된 ViGEmBus 1.22](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0)가 설치되어 있으면 가상 Xbox 패드로 표시됩니다. ViGEmBus의 upstream 유지보수는 종료됐으며, 호스트의 드라이버 설치는 FW3 Transfer MSI와 별도입니다. 앱 실행의 새 입력 규격을 사용하려면 호스트와 게스트를 함께 업데이트하세요.
+일반 세션의 게임 실행에서 FW3 App Runner는 게스트의 키보드와 마우스 메시지를 실행한 게임의 창에 직접 전달합니다. Windows 창 메시지를 받는 게임과 런처에서 이 입력 경로를 사용합니다. `ff7remake_.exe`에는 게임 전용 입력 어댑터가 연결되어 키보드, 마우스, 패드를 해당 게임 프로세스 안에서 제공합니다. 이 어댑터의 게임 쪽 패드 인터페이스는 FF7의 XInput 1.3 형식이며, 호스트에 가상 입력 드라이버를 설치할 필요가 없습니다.
+
+Windows **게임 실행**은 기본 포인터 모드로 엽니다. 게임 화면의 플로팅 메뉴에서 **상대 마우스 입력**을 켜면, Runner가 실행한 게임의 창에 연결해 마우스 이동량을 전달합니다. 실행 파일에서 Windows의 `GetRawInputData`를 직접 사용하는 x86 및 x64 게임을 지원합니다. 상대 입력 연결에 실패하면 기본 포인터 모드에서 안내를 표시합니다. 기존 FF7 패드 어댑터의 동작과 Android 뷰어에는 이 선택 메뉴가 적용되지 않습니다.
+
+별도 Windows 세션의 `game-host`에서는 등록한 게임에 공통 Windows 키보드와 마우스 입력을 전달합니다. Windows 뷰어에서 런처의 버튼과 메뉴를 사용할 때는 기본 포인터 모드를 쓰고, 카메라를 조작할 때는 플로팅 메뉴의 **상대 마우스 입력**을 켭니다. 이 모드는 커서를 숨기고 위치 대신 움직인 양을 전달합니다. 게임 창을 벗어나거나 입력이 끊기면 눌린 키와 버튼을 해제합니다. 패드는 `--gamepad`를 켠 별도 세션에서 가상 Xbox 패드로 연결됩니다.
+
+게임 관리의 **강제 전체 화면**은 등록한 실행 파일별로 저장되며 기본값은 끔입니다. 끄면 게임의 창 크기를 유지한 채 가상 모니터에 배치하고, 켜면 주 창이 테두리 없이 가상 모니터 전체를 채웁니다. CLI에서 등록할 때는 `game-register`에 `--force-fullscreen`을 추가해 켤 수 있습니다.
 
 #### 별도 Windows 세션에서 게임 송출
 
@@ -158,7 +164,7 @@ fw3lan game-session
 fw3lan game-host <viewer-key> --gamepad
 ```
 
-등록된 앱이 있는 PC는 기기 목록에 앱 아이콘을 표시합니다. 해당 기기의 **앱 실행** 메뉴를 열면 저장된 기기 키로 앱 목록을 요청합니다. Transfer가 실행 중인 PC는 원격 제어를 승인한 기기에 앱 목록을 제공합니다. 별도 Windows 세션 호스트는 CLI에서 시작합니다. Windows CLI에서는 `fw3lan game-list <IPv4> <host-key>`로 목록을 확인하고, `fw3lan game-connect <IPv4> <host-key> [<id>]`로 실행할 수 있습니다. ID를 생략하면 선택 창을 엽니다. 등록된 앱의 실행 경로는 호스트에 보관하며, `fw3lan games`와 `fw3lan game-remove <id>`로 등록을 관리할 수 있습니다.
+등록된 게임이 있는 PC는 기기 목록에 재생 아이콘을 표시합니다. 해당 기기의 **게임 실행** 메뉴를 열면 저장된 기기 키로 게임 목록을 요청합니다. Transfer가 실행 중인 PC는 원격 제어를 승인한 기기에 게임 목록을 제공합니다. 별도 Windows 세션 호스트는 CLI에서 시작합니다. Windows CLI에서는 `fw3lan game-list <IPv4> <host-key>`로 목록을 확인하고, `fw3lan game-connect <IPv4> <host-key> [<id>]`로 실행할 수 있습니다. ID를 생략하면 선택 창을 엽니다. 등록된 게임의 실행 경로는 호스트에 보관하며, `fw3lan games`와 `fw3lan game-remove <id>`로 등록을 관리할 수 있습니다.
 
 자식 세션에서 패드를 사용하려면 관리자 터미널에서 `fw3lan gamepad-approval allow <local-user>`를 한 번 실행하고 게임 계정에서 `fw3lan game-child <viewer-key> --gamepad`로 시작합니다. `gamepad-approval revoke <local-user>`로 다음 시작부터의 승인을 해제할 수 있습니다. 기존 RDP 세션에서 `game-host --gamepad`를 실행하면 그 세션에서 관리자 승인을 받습니다. 게임 실행과 화면 송출은 게임 계정의 일반 권한으로 동작합니다. 가상 Xbox 패드는 뷰어가 게임을 선택할 때 연결되고, 연결이 끝나면 제거됩니다. [드라이버 빌드](Gamepad/README.md)
 

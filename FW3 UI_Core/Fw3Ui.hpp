@@ -128,7 +128,7 @@ void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
 enum class DeviceKind { computer, phone };
 enum class DeviceLogo { none, windows, linux, android };
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget, bool favorite = false, bool hasApps = false,
+                       bool selected, bool focused, bool dropTarget, bool favorite = false, bool hasGames = false,
                        DeviceLogo logo = DeviceLogo::none) noexcept;
 struct DeviceTileRows { RECT name, version, wireless, approval; };
 [[nodiscard]] DeviceTileRows device_tile_rows(RECT icon, const Context& ui) noexcept;

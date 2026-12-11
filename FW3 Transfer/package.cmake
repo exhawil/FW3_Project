@@ -27,9 +27,12 @@ if(CONSENT_SIGNER)
     math(EXPR installedBytes "${installedBytes} + ${consentCertificateBytes}")
 endif()
 file(SIZE "${consentPayload}" consentBytes)
-file(SIZE "${VIGEM_LICENSE}" vigemLicenseBytes)
-math(EXPR installedBytes "${installedBytes} + ${consentBytes} + ${vigemLicenseBytes}")
+math(EXPR installedBytes "${installedBytes} + ${consentBytes}")
 if(REMOTE)
+    foreach(runner IN ITEMS "${RUNNER_INPUT}" "${RUNNER_INPUT32}" "${RUNNER_HOST32}")
+        file(SIZE "${runner}" runnerBytes)
+        math(EXPR installedBytes "${installedBytes} + ${runnerBytes}")
+    endforeach()
     if(NOT IS_DIRECTORY "${VDD}")
         message(FATAL_ERROR "Set FW3_VDD_DIR to the signed x64 Virtual Display Driver 26.12.3 package.")
     endif()
@@ -85,7 +88,8 @@ execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
         -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}" -d "Consent=${consentPayload}"
         -d "ConsentCertificate=${consentCertificate}"
-        -d "ViGEmLicense=${VIGEM_LICENSE}"
+        -d "RunnerInput=${RUNNER_INPUT}"
+        -d "RunnerInput32=${RUNNER_INPUT32}" -d "RunnerHost32=${RUNNER_HOST32}"
         -d "Remote=${REMOTE}" -d "VddDir=${VDD}" -d "VddSettings=${vddSettings}"
         -d "GamepadDir=${GAMEPAD_DIR}"
         -d "AndroidToolsScript=${androidToolsScript}"

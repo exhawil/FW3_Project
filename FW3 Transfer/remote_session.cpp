@@ -1,4 +1,5 @@
 #include "remote_session.hpp"
+#include "app_runner.hpp"
 #include "remote_clipboard.hpp"
 
 #include "remote_audio.hpp"
@@ -7,7 +8,6 @@
 #include "remote_nvenc_encoder.hpp"
 #include "remote_games.hpp"
 #include "remote_gamepad_broker.hpp"
-#include "remote_gamepad_win.hpp"
 #include "remote_input.hpp"
 #include "remote_presenter.hpp"
 #include "remote_secure_desktop.hpp"
@@ -71,6 +71,12 @@ public:
         queue({message, value});
     }
 
+    void app_menu(std::string snapshot) {
+        std::lock_guard hold(mutex_);
+        std::erase_if(pending_, [](const Item& item) { return item.type == Message::appMenu; });
+        queue({Message::appMenu, {}, {}, {}, std::move(snapshot)});
+    }
+
     void clipboard(Clipboard& value) { clipboard_ = &value; }
     void wake_clipboard() {
         std::lock_guard hold(mutex_);
@@ -111,12 +117,13 @@ private:
         char value{};
         FrameMeasurements measurements{};
         Clock::time_point encodedAt{};
+        std::string menu;
     };
 
     // The producer holds mutex_ and never waits for the socket.
     void queue(Item item) {
         if (pending_.size() >= 64) throw std::runtime_error("The remote video send queue could not drain");
-        pending_.push_back(item);
+        pending_.push_back(std::move(item));
         changed_.notify_one();
     }
 
@@ -143,7 +150,7 @@ private:
                     return;
                 }
                 if (!pending_.empty()) {
-                    item = pending_.front();
+                    item = std::move(pending_.front());
                     pending_.pop_front();
                     if (item->type == Message::timedFrame) {
                         frame.swap(video_);
@@ -156,7 +163,8 @@ private:
             }
 
             if (item && item->type != Message::timedFrame) {
-                channel_.send(item->type, {&item->value, 1});
+                if (item->type == Message::appMenu) channel_.send(item->type, item->menu);
+                else channel_.send(item->type, {&item->value, 1});
                 if (item->type == Message::audioStatus)
                     audioReady = item->value == static_cast<char>(AudioState::ready);
                 if (!channel_.uses_video_datagrams()) keepAlive = Clock::now() + 2s;
@@ -214,31 +222,40 @@ private:
     bool videoQueued_{}, audioPending_{}, finished_{};
 };
 
-bool covers_local_game_display(HWND window, const RECT& display) {
+bool place_local_game(HWND window, const RECT& display, bool fullDisplay) {
+    const auto target = MonitorFromRect(&display, MONITOR_DEFAULTTONULL);
+    if (!target || !IsWindow(window)) return false;
     RECT bounds{}, client{};
-    return GetWindowRect(window, &bounds) && GetClientRect(window, &client) && EqualRect(&bounds, &display) &&
-           client.right == display.right - display.left && client.bottom == display.bottom - display.top;
-}
-
-void place_local_game(HWND window, const RECT& display) {
-    if (covers_local_game_display(window, display)) return;
+    if (!fullDisplay) {
+        if (MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == target) return true;
+        if (!GetWindowRect(window, &bounds)) return false;
+        const auto insetX = std::max(0L, (display.right - display.left - (bounds.right - bounds.left)) / 2);
+        const auto insetY = std::max(0L, (display.bottom - display.top - (bounds.bottom - bounds.top)) / 2);
+        return SetWindowPos(window, nullptr, display.left + insetX, display.top + insetY, 0, 0,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE) &&
+               MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == target;
+    }
+    if (GetWindowRect(window, &bounds) && EqualRect(&bounds, &display) && GetClientRect(window, &client) &&
+        client.right == display.right - display.left && client.bottom == display.bottom - display.top) return true;
+    if (IsZoomed(window)) ShowWindow(window, SW_SHOWNOACTIVATE);
     const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
     const LONG_PTR borderless = style & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME);
     if (borderless != style) {
         SetLastError(ERROR_SUCCESS);
-        if (!SetWindowLongPtrW(window, GWL_STYLE, borderless) && GetLastError() != ERROR_SUCCESS)
+        if (!SetWindowLongPtrW(window, GWL_STYLE, borderless) && GetLastError() != ERROR_SUCCESS) {
+            if (!IsWindow(window)) return false;
             throw std::runtime_error("Cannot fit the game client to the virtual display");
+        }
     }
-    if (!SetWindowPos(window, nullptr, display.left, display.top, display.right - display.left,
-                      display.bottom - display.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) ||
-        !covers_local_game_display(window, display))
-        throw std::runtime_error("The game window cannot stay on the virtual display. Select Windowed mode in the game.");
+    return SetWindowPos(window, nullptr, display.left, display.top, display.right - display.left,
+                        display.bottom - display.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) &&
+           MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == target;
 }
 
 void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
-                    const GameSession* gameSession = nullptr, const RunningGame* game = nullptr, HWND gameWindow = nullptr,
+                    const GameSession* gameSession = nullptr, const RunningGame* game = nullptr,
                     GamepadBroker* gamepad = nullptr,
-                    const RECT* gameDisplay = nullptr, VirtualGamepad* virtualPad = nullptr) {
+                    const RECT* gameDisplay = nullptr, AppRunner* runner = nullptr) {
     const auto fps = mode.framesPerSecond;
     std::stop_source captureStop;
     const auto cancelled = captureStop.get_token();
@@ -255,9 +272,27 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         display = std::make_unique<VirtualDisplayMode>(requested, data_folder(), mode.displayScale,
                                                       mode.singleDisplay || mode.view == View::guestDisplay);
     const auto active = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+    const bool fullAppDisplay = runner && runner->force_fullscreen();
     HMONITOR monitor{};
+    HWND primaryWindow{};
+    HWND gameWindow{};
     std::unique_ptr<DesktopCapture> capture;
-    if (gameWindow) capture = std::make_unique<DesktopCapture>(gameWindow, fps);
+    const auto prepareAppWindow = [&](HWND window, HWND primary) {
+        return game->owns(window) &&
+            (!gameDisplay || place_local_game(window, *gameDisplay, fullAppDisplay && window == primary)) &&
+            game->owns(window);
+    };
+    if (game) {
+        gameWindow = game->window(cancelled, [&](HWND window) {
+            if (!prepareAppWindow(window, window)) return false;
+            if (!runner) SetForegroundWindow(window);
+            try { capture = std::make_unique<DesktopCapture>(window, fps); }
+            catch (const WindowCaptureUnavailable&) { return false; }
+            return true;
+        });
+        if (!gameWindow) return;
+        primaryWindow = gameWindow;
+    }
     for (int attempt = 0; !capture; ++attempt) {
         monitor = display ? display->monitor() : active;
         try {
@@ -274,7 +309,8 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     const bool resized = actual.width != mode.width || actual.height != mode.height;
     if (display && resized)
         throw std::runtime_error("The virtual display did not enter the requested resolution");
-    const auto bounds = fit_picture(actual, requested);
+    const auto picture = runner ? app_picture : fit_picture;
+    const auto bounds = picture(actual, requested);
     const bool fitsAtNativeSize = actual.width >= 320 && actual.height >= 200 && !(actual.width % 2) &&
         !(actual.height % 2) && actual.width <= requested.width && actual.height <= requested.height;
     const auto encoded = !gameWindow && fitsAtNativeSize ? actual : requested;
@@ -306,11 +342,11 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                                                    bitsPerSecond(videoRate));
     std::unique_ptr<InputTarget> input;
     std::atomic<HWND> inputWindow{gameWindow};
+    auto inputMode = mode;
     if (game) {
-        auto inputMode = mode;
         inputMode.width = static_cast<std::uint16_t>(encoded.width);
         inputMode.height = static_cast<std::uint16_t>(encoded.height);
-        input = std::make_unique<InputTarget>(inputMode, [game](HWND window) { return window && game->owns(window); });
+        if (!runner) input = std::make_unique<InputTarget>(inputMode, [game](HWND window) { return window && game->owns(window); });
     } else input = std::make_unique<InputTarget>(monitor, mode, bounds);
     std::unique_ptr<SecureDesktop> secure;
     if (!managedEvent.empty())
@@ -351,15 +387,13 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         if (hostDesktop) SetThreadDesktop(hostDesktop);
         try {
             std::vector<char> payload;
-            bool padAvailable = game && (gamepad || (virtualPad && virtualPad->active()));
+            const bool padAvailable = game && (gamepad || (runner && runner->has_gamepad()));
+            const bool relativePointer = runner && runner->has_gamepad();
             if (game) output.control(Message::gamepadStatus, padAvailable ? 1 : 0);
             const auto reportGamepad = [&](const GamepadReport& report) {
                 if (!padAvailable) return;
                 if (gamepad) gamepad->report(report);
-                else if (!virtualPad->report(report)) {
-                    padAvailable = false;
-                    output.control(Message::gamepadStatus, 0);
-                }
+                else runner->report(report);
             };
             InputStatus reportedInput = InputStatus::available;
             const auto reportInput = [&](InputStatus status) {
@@ -369,15 +403,45 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                 }
             };
             while (!viewerClosed.load()) {
-                const auto type = channel.receive(payload);
+                auto type = channel.receive(payload);
                 try {
-                    const bool appFocused = !game || input->select_app_window(inputWindow.load());
+                    const HWND appWindow = inputWindow.load();
+                    const bool wasRelative = runner && !relativePointer && runner->relative_input();
+                    const bool runnerReady = runner && runner->select_window(*game, appWindow);
+                    if (wasRelative && !runner->relative_input()) output.control(Message::appInputMode, appWindowGame);
+                    const bool appFocused = !game || runner || input->select_app_window(appWindow);
                     if (!appFocused) {
                         input->release();
                         reportInput(InputStatus::desktopUnavailable);
                         reportGamepad({});
+                    } else if (runner) {
+                        reportInput(runnerReady ? InputStatus::available : InputStatus::desktopUnavailable);
                     } else if (game) reportInput(input->status());
-                    if (type == Message::videoRate &&
+                    if (type == Message::appMenuPress && payload.empty()) {
+                        if (runner) {
+                            auto snapshot = runner->open_menu(*game, appWindow);
+                            if (!snapshot.empty()) {
+                                output.app_menu(std::move(snapshot));
+                                continue;
+                            }
+                        }
+                        const auto leftDown = button_event(MouseButton::left, true);
+                        payload.assign(leftDown.begin(), leftDown.end());
+                        type = Message::button;
+                    }
+                    if (type == Message::appInputMode && payload.empty())
+                        output.control(Message::appInputMode, relativePointer ? appRelative :
+                                       runner ? appWindowGame : appNativeGame);
+                    else if (type == Message::appInputMode && runner && !relativePointer && payload.size() == 1 &&
+                             (payload[0] == appAbsolute || payload[0] == appRelative)) {
+                        const bool enable = payload[0] == appRelative;
+                        const bool active = runner->set_relative_input(*game, appWindow, enable);
+                        output.control(Message::appInputMode, active ? appWindowGameRelative :
+                                       enable ? appWindowGameUnavailable : appWindowGame);
+                    }
+                    else if (type == Message::appMenuSelect && runner)
+                        runner->choose_menu(*game, appWindow, payload);
+                    else if (type == Message::videoRate &&
                              payload.size() == 1 && validRate(static_cast<unsigned char>(payload[0])))
                         requestedRate.store(static_cast<unsigned char>(payload[0]));
                     else if (type == Message::audioControl && channel.can_stream_audio() &&
@@ -387,11 +451,13 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                         output.wake_audio();
                     } else if (type == Message::clipboard && clipboard) clipboard->accept(payload);
                     else if (game && type == Message::gamepad && valid_gamepad_report(payload)) {
-                        if (appFocused && padAvailable) {
+                        if (appFocused && padAvailable && (!runner || runnerReady)) {
                             GamepadReport state{};
                             std::ranges::copy(payload, state.begin());
                             reportGamepad(state);
                         }
+                    } else if (runner && is_consent_input(type)) {
+                        runner->apply(*game, appWindow, inputMode, type, payload);
                     } else if (game && type == Message::release && payload.empty()) {
                         input->release();
                         reportGamepad({});
@@ -417,7 +483,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
             // A socket close interrupts the reader when either participant leaves.
         }
         if (input) input->release();
-        if (virtualPad && virtualPad->active()) (void)virtualPad->report({});
+        if (runner) runner->release(*game);
         viewerClosed.store(true);
         captureStop.request_stop();
     });
@@ -496,14 +562,13 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
         auto nextSessionCheck = Clock::now();
         auto retryCapture = Clock::now() + 1500ms;
         auto lastCapture = Clock::now();
-        auto lastGameWindow = Clock::now();
         bool gameWindowVisible = true;
         const auto switchGameCapture = [&](HWND window) {
             capture = std::make_unique<DesktopCapture>(window, fps, &capture->device());
             captureSourceChanged = true;
             gameWindow = window;
-            inputWindow.store(window);
             firstFrame = true;
+            lastCapture = Clock::now();
             if (channel.can_stream_audio()) startAudio(window);
         };
         while (!viewerClosed.load() && !cancelled.stop_requested()) {
@@ -511,23 +576,28 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
             collectFrames();
             if (gameSession && Clock::now() >= nextSessionCheck) {
                 if (!gameSession->active()) throw std::runtime_error("The separate game session is no longer active");
-                if (const HWND visible = game->capture_window(gameWindow)) {
-                    if (gameDisplay) place_local_game(visible, *gameDisplay);
-                    lastGameWindow = Clock::now();
+                if (!game->running()) throw std::runtime_error("실행한 게임이 종료되었습니다.");
+                const auto windows = game->windows(primaryWindow, gameWindow, capture->closed());
+                primaryWindow = windows.primary;
+                if (const HWND visible = windows.active) {
                     gameWindowVisible = true;
                     if (!encoder->pending() && (visible != gameWindow || (Clock::now() >= retryCapture &&
                         (capture->closed() || Clock::now() - lastCapture >= 1500ms)))) {
-                        try { switchGameCapture(visible); }
-                        catch (const std::system_error&) {
-                            if (game->capture_window(gameWindow) == visible && IsWindow(visible)) throw;
+                        auto retryDelay = 5s;
+                        try {
+                            if (visible == gameWindow || prepareAppWindow(visible, primaryWindow)) switchGameCapture(visible);
                         }
-                        retryCapture = Clock::now() + 5s;
+                        catch (const WindowCaptureUnavailable&) { retryDelay = 0s; }
+                        catch (const std::system_error&) {
+                            if (IsWindow(visible) && game->owns(visible) &&
+                                game->windows(primaryWindow, gameWindow, capture->closed()).active == visible) throw;
+                        }
+                        retryCapture = Clock::now() + retryDelay;
                     }
                 } else {
                     gameWindowVisible = false;
-                    if (Clock::now() - lastGameWindow >= 8s)
-                        throw std::runtime_error("The registered game window is no longer active");
                 }
+                inputWindow.store(gameWindowVisible && !capture->closed() ? gameWindow : nullptr);
                 nextSessionCheck = Clock::now() + 250ms;
             }
             if (channel.can_stream_audio()) {
@@ -604,7 +674,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
                         scaler.reset();
                         if (current.width != encoded.width || current.height != encoded.height)
                             scaler = std::make_unique<FrameScaler>(capture->device(), current, encoded,
-                                                                  fit_picture(current, encoded), true);
+                                                                  picture(current, encoded), true);
                         firstFrame = true;
                     }
                 }
@@ -709,12 +779,9 @@ void host_game_session(Channel& channel, Mode mode, const GameSession& session, 
             const auto monitor = display.monitor();
             MONITORINFO bounds{sizeof(bounds)};
             if (!GetMonitorInfoW(monitor, &bounds)) throw Error{L"게임용 가상 모니터를 찾을 수 없습니다."};
-            VirtualGamepad virtualPad;
-            const RunningGame process(session, *game);
-            const HWND window = process.window();
-            place_local_game(window, bounds.rcMonitor);
-            SetForegroundWindow(window);
-            stream_desktop(channel, mode, {}, &session, &process, window, nullptr, &bounds.rcMonitor, &virtualPad);
+            AppRunner runner(game->executable, bounds.rcMonitor, game->forceFullscreen);
+            const RunningGame process(session, *game, &runner);
+            stream_desktop(channel, mode, {}, &session, &process, nullptr, &bounds.rcMonitor, &runner);
             return;
         }
         if (mode.width != 1920 || mode.height != 1080)
@@ -725,9 +792,7 @@ void host_game_session(Channel& channel, Mode mode, const GameSession& session, 
             ~FinishController() { if (gamepad) gamepad->finish(); }
         } finish{gamepad};
         const RunningGame process(session, *game);
-        const HWND window = process.window();
-        SetForegroundWindow(window);
-        stream_desktop(channel, mode, {}, &session, &process, window, gamepad);
+        stream_desktop(channel, mode, {}, &session, &process, gamepad);
     } catch (const Error& error) {
         if (!error.interrupted) send_status(channel, utf8(error.message));
     } catch (const std::exception& error) {

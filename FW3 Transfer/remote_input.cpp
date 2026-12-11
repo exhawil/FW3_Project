@@ -229,6 +229,7 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
     if (x >= mode_.width || y >= mode_.height)
         throw std::runtime_error("Remote pointer is outside the negotiated screen");
     if (!recover()) return;
+    relativePointer_ = false;
     pointerInside_ = x >= picture_.x && y >= picture_.y &&
                      x < picture_.x + picture_.width && y < picture_.y + picture_.height;
     if (!pointerInside_ && buttons_.none()) return;
@@ -264,14 +265,31 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
     inject({&input, 1}, false);
 }
 
+void InputTarget::move_relative(std::int16_t x, std::int16_t y) {
+    if (!appOwns_(GetForegroundWindow()) || !recover()) return;
+    relativePointer_ = true;
+    pointerInside_ = true;
+    if (!x && !y) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi = {x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE, 0, forwardedInput};
+    inject({&input, 1}, false);
+}
+
+bool InputTarget::pointer_targets_app() const {
+    if (!appOwns_) return true;
+    POINT point = appPointer_;
+    return (!relativePointer_ || GetCursorPos(&point)) && appOwns_(WindowFromPoint(point));
+}
+
 void InputTarget::button(unsigned id, bool down) {
     if (!recover()) return;
-    if (down && (!pointerInside_ || (appOwns_ && !appOwns_(WindowFromPoint(appPointer_))))) return;
+    if (down && (!pointerInside_ || !pointer_targets_app())) return;
     if (buttons_[id] == down) return;
     auto input = mouse_button(id, down);
     if (secureDesktop_) {
         if (!SetCursorPos(pointerPosition_.x, pointerPosition_.y)) { rejected(); return; }
-    } else position_mouse(input, pointerPosition_);
+    } else if (!relativePointer_) position_mouse(input, pointerPosition_);
     if (inject({&input, 1}, true)) buttons_.set(id, down);
 }
 
@@ -297,6 +315,7 @@ void InputTarget::key(unsigned id, bool down) {
 
 void InputTarget::release() noexcept {
     pointerInside_ = false;
+    relativePointer_ = false;
     if (keys_.none() && buttons_.none()) return;
     std::array<INPUT, 517> pending;
     unsigned count{};
@@ -366,6 +385,12 @@ void InputTarget::apply(Message message, std::span<const char> data) {
     case Message::pointer:
         if (data.size() == 4) { move(at(data, 0), at(data, 2)); return; }
         break;
+    case Message::relativePointer:
+        if (appOwns_ && data.size() == 4) {
+            move_relative(std::bit_cast<std::int16_t>(at(data, 0)), std::bit_cast<std::int16_t>(at(data, 2)));
+            return;
+        }
+        break;
     case Message::button:
         if (data.size() == 2 && static_cast<unsigned char>(data[0]) < buttons_.size() && binary(data[1])) {
             button(static_cast<unsigned char>(data[0]), data[1] != 0);
@@ -374,12 +399,12 @@ void InputTarget::apply(Message message, std::span<const char> data) {
         break;
     case Message::wheel:
         if (data.size() == 3 && binary(data[2])) {
-            if (!recover() || !pointerInside_ || (appOwns_ && !appOwns_(WindowFromPoint(appPointer_)))) return;
+            if (!recover() || !pointerInside_ || !pointer_targets_app()) return;
             INPUT input{};
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = data[2] ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
             input.mi.mouseData = static_cast<DWORD>(std::bit_cast<std::int16_t>(at(data, 0)));
-            if (appOwns_) position_mouse(input, pointerPosition_);
+            if (appOwns_ && !relativePointer_) position_mouse(input, pointerPosition_);
             inject({&input, 1}, true);
             return;
         }

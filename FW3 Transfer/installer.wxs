@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.155" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.168" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -104,9 +104,17 @@
                        Part="last" System="yes" Permanent="no" />
         </Component>
         <?if $(var.Remote) = ON ?>
-          <Component Id="ViGEmClientLicense" Guid="*">
-            <File Source="$(var.ViGEmLicense)" Name="ViGEmClient-LICENSE.txt" KeyPath="yes" />
-          </Component>
+          <Directory Id="AppRunnerFolder" Name="Runner">
+            <Component Id="AppRunnerInput" Guid="*">
+              <File Source="$(var.RunnerInput)" Name="FW3RunnerInput.dll" KeyPath="yes" />
+            </Component>
+            <Component Id="AppRunnerInput32" Guid="*">
+              <File Source="$(var.RunnerInput32)" Name="FW3RunnerInput32.dll" KeyPath="yes" />
+            </Component>
+            <Component Id="AppRunnerHost32" Guid="*">
+              <File Source="$(var.RunnerHost32)" Name="FW3RunnerHost32.exe" KeyPath="yes" />
+            </Component>
+          </Directory>
           <Directory Id="RemoteDisplayFolder" Name="RemoteDisplay">
             <Component Id="RemoteDisplayDriver" Guid="354B9F2C-2980-4F21-84A3-BC82F7B71C93">
               <File Id="VirtualDisplayInf" Source="$(var.VddDir)/MttVDD.inf" KeyPath="yes" />
@@ -140,7 +148,9 @@
       <ComponentRef Id="ConsentPublicCertificate" />
       <?endif?>
       <?if $(var.Remote) = ON ?>
-        <ComponentRef Id="ViGEmClientLicense" />
+        <ComponentRef Id="AppRunnerInput" />
+        <ComponentRef Id="AppRunnerInput32" />
+        <ComponentRef Id="AppRunnerHost32" />
         <ComponentRef Id="RemoteDisplayDriver" />
       <?endif?>
       <?if $(var.GamepadDir) != "" ?>

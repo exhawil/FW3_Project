@@ -2,10 +2,6 @@
 
 #include <windows.h>
 #include <GameInput.h>
-#pragma warning(push)
-#pragma warning(disable: 4828) // The pinned SDK header contains Windows-1252 text in its comments.
-#include <ViGEm/Client.h>
-#pragma warning(pop)
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -177,52 +173,6 @@ GamepadReport GamepadSource::read() const noexcept {
     if (!device || !(device->GetDeviceStatus() & GameInputDeviceConnected)) return {};
     const auto* info = device->GetDeviceInfo();
     return info ? raw_gamepad(*reading.Get(), *info) : GamepadReport{};
-}
-
-struct VirtualGamepad::State {
-    PVIGEM_CLIENT client{vigem_alloc()};
-    PVIGEM_TARGET target{};
-    bool connected{};
-    bool attached{};
-    GamepadReport previous{};
-
-    State() {
-        if (!client || !VIGEM_SUCCESS(vigem_connect(client))) return;
-        connected = true;
-        target = vigem_target_x360_alloc();
-        if (target) attached = VIGEM_SUCCESS(vigem_target_add(client, target));
-    }
-
-    bool send(const GamepadReport& value) noexcept {
-        if (!attached || !valid_gamepad_report(value)) return false;
-        if (value == previous) return true;
-        const auto axis = [&](std::size_t offset) { return std::bit_cast<std::int16_t>(gamepad_field(value, offset)); };
-        const XUSB_REPORT report{gamepad_field(value, 0), static_cast<unsigned char>(value[2]),
-            static_cast<unsigned char>(value[3]), axis(4), axis(6), axis(8), axis(10)};
-        if (!VIGEM_SUCCESS(vigem_target_x360_update(client, target, report))) return false;
-        previous = value;
-        return true;
-    }
-
-    ~State() {
-        if (attached) {
-            (void)send({});
-            vigem_target_remove(client, target);
-        }
-        if (target) vigem_target_free(target);
-        if (connected) vigem_disconnect(client);
-        if (client) vigem_free(client);
-    }
-};
-
-VirtualGamepad::VirtualGamepad() : state_(std::make_unique<State>()) {}
-VirtualGamepad::~VirtualGamepad() = default;
-bool VirtualGamepad::active() const noexcept { return state_ && state_->attached; }
-bool VirtualGamepad::report(const GamepadReport& report) noexcept {
-    if (!active()) return false;
-    if (state_->send(report)) return true;
-    state_.reset();
-    return false;
 }
 
 } // namespace fw3::transfer::remote

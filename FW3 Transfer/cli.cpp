@@ -105,7 +105,7 @@ void help(DWORD channel) {
                    L"  fw3lan remote-id                     Show this PC's pairing fingerprint\n"
 #ifdef FW3_REMOTE_CONTROL
                    L"  fw3lan remote-host <viewer-key>      Accept control only from the specified device\n"
-                   L"  fw3lan game-register <id> <name> <full-exe-path>   Register for the current Windows account\n"
+                   L"  fw3lan game-register <id> <name> <full-exe-path> [--force-fullscreen]   Register for the current Windows account\n"
                    L"  fw3lan game-register-app <id> <name> <AUMID> <exe-name>   Register an Xbox or Microsoft Store game\n"
                    L"  fw3lan game-remove <id>              Remove an app from this account's catalog\n"
                    L"  fw3lan games                         List this account's registered games\n"
@@ -850,9 +850,9 @@ int wmain(int argc, wchar_t* argv[]) {
             return 0;
         }
 #ifdef FW3_REMOTE_CONTROL
-        if (command == L"game-register" && argc == 5) {
+        if (command == L"game-register" && (argc == 5 || (argc == 6 && std::wstring_view(argv[5]) == L"--force-fullscreen"))) {
             transfer::remote::register_game(transfer::data_folder(),
-                {transfer::utf8(argv[2]), argv[3], transfer::fs::path(argv[4]), {}, {}});
+                {transfer::utf8(argv[2]), argv[3], transfer::fs::path(argv[4]), {}, {}, argc == 6});
             return 0;
         }
         if (command == L"game-register-app" && argc == 6) {
@@ -956,7 +956,7 @@ int wmain(int argc, wchar_t* argv[]) {
         if (command == L"game-list" && argc == 4) {
             namespace remote = transfer::remote;
             const transfer::Network network;
-            const remote::Mode mode{1920, 1080, remote::View::game};
+            constexpr auto mode = remote::windowsAppMode;
             auto channel = remote::connect(argv[2], transfer::utf8(argv[3]), transfer::data_folder(), mode, stop);
             for (const auto& game : remote::read_game_catalog(*channel))
                 print(STD_OUTPUT_HANDLE, transfer::wide(game.id) + L"\t" + game.title + L"\n");

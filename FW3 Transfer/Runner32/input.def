@@ -1,0 +1,3 @@
+LIBRARY FW3RunnerInput32
+EXPORTS
+    Fw3RunnerInputHook=_Fw3RunnerInputHook@12

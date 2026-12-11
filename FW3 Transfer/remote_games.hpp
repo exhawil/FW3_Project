@@ -3,7 +3,9 @@
 #include <windows.h>
 
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +19,7 @@ struct GameEntry {
     std::wstring title;
     std::filesystem::path executable;
     std::wstring applicationId, applicationImage;
+    bool forceFullscreen{};
 };
 
 class Channel;
@@ -46,18 +49,24 @@ private:
 };
 
 
+class AppRunner;
+
 class RunningGame {
 public:
-    RunningGame(const GameSession& session, const GameEntry& entry);
+    RunningGame(const GameSession& session, const GameEntry& entry, AppRunner* runner = nullptr);
     ~RunningGame();
     RunningGame(const RunningGame&) = delete;
     RunningGame& operator=(const RunningGame&) = delete;
 
-    [[nodiscard]] HWND window() const;
-    [[nodiscard]] HWND capture_window(HWND current) const noexcept;
+    [[nodiscard]] HWND window(std::stop_token stop, const std::function<bool(HWND)>& startCapture) const;
+    struct Windows { HWND primary{}, active{}; };
+    [[nodiscard]] Windows windows(HWND primary, HWND current, bool captureClosed) const;
+    [[nodiscard]] bool running() const noexcept;
     [[nodiscard]] bool owns(HWND window) const noexcept;
 
 private:
+    struct CaptureWindow { HWND window; long long area; };
+    [[nodiscard]] std::vector<CaptureWindow> capture_windows() const;
     struct State;
     std::unique_ptr<State> state_;
 };

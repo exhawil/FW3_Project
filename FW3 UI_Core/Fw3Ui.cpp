@@ -3055,7 +3055,7 @@ static void paint_device_glyph(HDC dc, POINT origin, int size, const Context& ui
 }
 
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
-                       bool selected, bool focused, bool dropTarget, bool favorite, bool hasApps, DeviceLogo logo) noexcept {
+                       bool selected, bool focused, bool dropTarget, bool favorite, bool hasGames, DeviceLogo logo) noexcept {
     const auto background = paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite, space::md);
     const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 70, 100);
     if (size < 8) return;
@@ -3089,14 +3089,14 @@ void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, 
         }
     }
     if (!painted) paint_device_glyph(dc, origin, size, ui, device, logo, online);
-    if (hasApps) {
+    if (hasGames) {
         const auto& colors = ui.colors();
         const auto right = area.right - ui.px(space::xs), bottom = area.bottom - ui.px(space::xs);
         const int side = ui.px(metrics::compactToolbarControl);
         const RECT badge{right - side, bottom - side, right, bottom};
         paint_rounded_frame(dc, badge, colors.surface, colors.border, ui.px(metrics::controlCorner), ui.px(1));
         const int inset = ui.px(space::xs);
-        paint_tool_icon(dc, ui, ToolIcon::grid, {badge.left + inset, badge.top + inset}, colors.accent);
+        paint_tool_icon(dc, ui, ToolIcon::play, {badge.left + inset, badge.top + inset}, colors.accent);
     }
 }
 

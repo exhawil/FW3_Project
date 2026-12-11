@@ -1797,8 +1797,8 @@ struct App {
         ui::add_tooltip(relayServerSwitch, L"외부 기기의 이 PC 접속 허용 또는 해제");
         ui::add_tooltip(folderSyncSwitch, L"폴더 동기화 시작 또는 중지");
 #ifdef FW3_REMOTE_CONTROL
-        gameManagerTool = control(L"BUTTON", L"앱 관리", WS_TABSTOP, manageGames);
-        ui::add_tooltip(gameManagerTool, L"등록된 앱 관리");
+        gameManagerTool = control(L"BUTTON", L"게임 관리", WS_TABSTOP, manageGames);
+        ui::add_tooltip(gameManagerTool, L"등록된 게임 관리");
 #endif
         ui::add_tooltip(wifiDirectSwitch, L"Wi-Fi Direct 그룹 시작 또는 중지");
         peerLabel = control(L"STATIC", L"기기 (현재 버전 : " FW3_TRANSFER_APP_VERSION L")", SS_OWNERDRAW);
@@ -1870,7 +1870,7 @@ struct App {
         (void)ui::style_tool_button(folderSyncSwitch, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
         (void)ui::style_tool_button(relayServerSwitch, context, ui::ToolIcon::none, ui::ToolLabel::toggle);
 #ifdef FW3_REMOTE_CONTROL
-        (void)ui::style_tool_button(gameManagerTool, context, ui::ToolIcon::grid);
+        (void)ui::style_tool_button(gameManagerTool, context, ui::ToolIcon::play);
 #endif
         (void)ui::style_list(context, peerList);
         (void)ui::style_button(yes, ui::Button::primary);
@@ -3334,7 +3334,7 @@ struct App {
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectExtended, L"원격 제어 · 확장 화면");
                 AppendMenuW(menu, MF_STRING | (connectable ? 0 : MF_GRAYED), remoteConnectGuestDisplay,
                             L"원격 제어 · 게스트 해상도 단독 가상 화면");
-                if (peer.online && peer.hasApps) AppendMenuW(menu, MF_STRING, peerGame, L"앱 실행");
+                if (peer.online && peer.hasApps) AppendMenuW(menu, MF_STRING, peerGame, L"게임 실행");
             }
         }
 #endif
@@ -3361,7 +3361,7 @@ struct App {
             {{peerAutomatic, ui::ToolIcon::apply}, {remoteSettings, ui::ToolIcon::settings},
              {remoteConnectAndroid, ui::ToolIcon::fullscreen}, {remoteConnectCurrent, ui::ToolIcon::preview},
              {remoteConnectExtended, ui::ToolIcon::dockPanel}, {remoteConnectGuestDisplay, ui::ToolIcon::fullscreen},
-             {peerGame, ui::ToolIcon::grid}, {remoteLogin, ui::ToolIcon::network},
+             {peerGame, ui::ToolIcon::play}, {remoteLogin, ui::ToolIcon::network},
              {peerDelete, ui::ToolIcon::close}});
         DestroyMenu(menu);
         if (command == remoteLogin) { remote_login(peer); return; }
@@ -4410,7 +4410,8 @@ INT_PTR CALLBACK connection_tools_proc(HWND dialog, UINT message, WPARAM wp, LPA
 
 #ifdef FW3_REMOTE_CONTROL
 INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
-    constexpr int list = 4920, add = 4921, remove = 4922, name = 4923, path = 4924, status = 4925, save = 4926;
+    constexpr int list = 4920, add = 4921, remove = 4922, name = 4923, path = 4924, status = 4925, save = 4926,
+                  fullscreen = 4927;
     auto* state = reinterpret_cast<GameManager*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (message == WM_INITDIALOG) {
         state = reinterpret_cast<GameManager*>(lp);
@@ -4427,6 +4428,8 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         SetDlgItemTextW(dialog, name, entry ? entry->title.c_str() : L"");
         SetDlgItemTextW(dialog, path, !entry ? L"" : entry->applicationId.empty() ?
                        entry->executable.c_str() : entry->applicationId.c_str());
+        CheckDlgButton(dialog, fullscreen, entry && entry->forceFullscreen ? BST_CHECKED : BST_UNCHECKED);
+        EnableWindow(GetDlgItem(dialog, fullscreen), entry && entry->applicationId.empty());
         EnableWindow(GetDlgItem(dialog, name), entry != nullptr);
         EnableWindow(GetDlgItem(dialog, remove), saved && entry != nullptr);
         EnableWindow(GetDlgItem(dialog, save), entry != nullptr && !saved && !entry->title.empty());
@@ -4451,7 +4454,7 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             (void)ui::style_button(GetDlgItem(dialog, save), ui::Button::primary);
             SendDlgItemMessageW(dialog, name, EM_SETLIMITTEXT, 80, 0);
             refresh({});
-            if (state->games.empty()) SetDlgItemTextW(dialog, status, L"등록된 앱이 없습니다.");
+            if (state->games.empty()) SetDlgItemTextW(dialog, status, L"등록된 게임이 없습니다.");
             return TRUE;
         }
         if (message != WM_COMMAND) return FALSE;
@@ -4463,19 +4466,21 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             SetDlgItemTextW(dialog, status, L"");
             return TRUE;
         }
-        if (command == name && HIWORD(wp) == EN_CHANGE) {
+        if ((command == name && HIWORD(wp) == EN_CHANGE) || (command == fullscreen && HIWORD(wp) == BN_CLICKED)) {
             wchar_t value[81]{};
             GetDlgItemTextW(dialog, name, value, static_cast<int>(std::size(value)));
             const auto entry = state->pending ? &*state->pending : selected();
-            EnableWindow(GetDlgItem(dialog, save), entry && *value && (state->pending || entry->title != value));
+            const bool forceFullscreen = IsDlgButtonChecked(dialog, fullscreen) == BST_CHECKED;
+            EnableWindow(GetDlgItem(dialog, save), entry && *value &&
+                (state->pending || entry->title != value || entry->forceFullscreen != forceFullscreen));
             return TRUE;
         }
         if (command == add) {
             constexpr GUID picker{0x034812ba,0x2594,0x45bc,{0x9e,0x36,0x39,0x89,0x67,0x1c,0x4a,0xdc}};
             lan::fs::path executable;
-            const auto result = ui::choose_open_file(dialog, picker, executable, L"앱 실행 파일 선택", L"실행 파일", L"*.exe");
+            const auto result = ui::choose_open_file(dialog, picker, executable, L"게임 실행 파일 선택", L"실행 파일", L"*.exe");
             if (result == S_FALSE || result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return TRUE;
-            if (FAILED(result)) throw lan::Error{L"앱 실행 파일을 열 수 없습니다."};
+            if (FAILED(result)) throw lan::Error{L"게임 실행 파일을 열 수 없습니다."};
             const auto existing = std::ranges::find_if(state->games, [&](const auto& game) {
                 return !game.executable.empty() &&
                     CompareStringOrdinal(game.executable.c_str(), -1, executable.c_str(), -1, TRUE) == CSTR_EQUAL;
@@ -4503,6 +4508,7 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
             wchar_t value[81]{};
             GetDlgItemTextW(dialog, name, value, static_cast<int>(std::size(value)));
             game.title = value;
+            game.forceFullscreen = IsDlgButtonChecked(dialog, fullscreen) == BST_CHECKED;
             if (game.id.empty()) {
                 GUID id{};
                 wchar_t guid[39]{};
@@ -4520,7 +4526,7 @@ INT_PTR CALLBACK game_manager_proc(HWND dialog, UINT message, WPARAM wp, LPARAM 
         }
         if (command == remove) {
             if (const auto entry = selected()) {
-                const auto question = L"‘" + entry->title + L"’을(를) 원격 앱 목록에서 삭제할까요?";
+                const auto question = L"‘" + entry->title + L"’을(를) 원격 게임 목록에서 삭제할까요?";
                 if (MessageBoxW(dialog, question.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
                     remote::remove_game(state->data, entry->id);
                     refresh({});
@@ -4570,7 +4576,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
         for (const auto& game : state->games)
             SendDlgItemMessageW(dialog, list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(game.title.c_str()));
         SetDlgItemTextW(dialog, status, !result.error.empty() ? result.error.c_str() :
-            state->games.empty() ? L"이 호스트에 등록된 앱이 없습니다." : L"실행할 앱을 선택하세요.");
+            state->games.empty() ? L"이 호스트에 등록된 게임이 없습니다." : L"실행할 게임을 선택하세요.");
         EnableWindow(GetDlgItem(dialog, load), TRUE);
         if (!state->games.empty()) {
             SetFocus(GetDlgItem(dialog, list));
@@ -4597,7 +4603,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
     if (command != load || state->result.valid()) return FALSE;
     state->games.clear();
     SendDlgItemMessageW(dialog, list, LB_RESETCONTENT, 0, 0);
-    SetDlgItemTextW(dialog, status, L"앱 목록을 불러오는 중…");
+    SetDlgItemTextW(dialog, status, L"게임 목록을 불러오는 중…");
     for (int id : {load, IDOK}) EnableWindow(GetDlgItem(dialog, id), FALSE);
     std::promise<GamePicker::Result> completion;
     state->result = completion.get_future();
@@ -4606,7 +4612,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
                                   key = state->key, data = state->data, localApps = state->localApps](std::stop_token stop) mutable {
         GamePicker::Result result;
         try {
-            const remote::Mode mode{1920, 1080, remote::View::game};
+            constexpr auto mode = remote::windowsAppMode;
             const auto connect = [&] {
                 try {
                     return remote::connect(address, key, data, mode, stop, localApps, directEndpoint);
@@ -4620,7 +4626,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
             auto channel = connect();
             result.games = remote::read_game_catalog(*channel);
         } catch (const lan::Error& error) {
-            result.error = error.unavailable ? (localApps ? L"앱 목록에 연결할 수 없습니다. 상대 PC의 Transfer 실행 상태와 원격 제어 승인을 확인하세요."
+            result.error = error.unavailable ? (localApps ? L"게임 목록에 연결할 수 없습니다. 상대 PC의 Transfer 실행 상태와 원격 제어 승인을 확인하세요."
                                                           : L"별도 앱 호스트(47645)에 연결할 수 없습니다.")
                                              : error.message;
         }
@@ -5144,7 +5150,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                         peer.name + (app->relayPeers.contains(peer.deviceId) && !app->relayStates.contains(peer.deviceId)
                             ? L" · 외부망" : L" · 꺼짐");
                     if (!peer.appVersion.empty()) name += L" · FW3 Transfer v" + peer.appVersion;
-                    if (peer.online && peer.hasApps) name += L" · 등록된 앱 있음";
+                    if (peer.online && peer.hasApps) name += L" · 등록된 게임 있음";
                     if (peer.linuxLogin) name += L" · 원격 로그인";
                     else name += std::wstring(L" · Wi-Fi Direct ") + app->direct_status(peer);
                     wcsncpy_s(tip.pszText, tip.cchTextMax, name.c_str(), _TRUNCATE);

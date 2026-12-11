@@ -36,8 +36,15 @@ struct FrameBounds {
     const auto width = (std::max)(1u, static_cast<std::uint32_t>(byHeight / source.height));
     return {(target.width - width) / 2, 0, width, target.height};
 }
+[[nodiscard]] inline FrameBounds app_picture(DisplaySize source, DisplaySize target) {
+    if (source.width <= target.width && source.height <= target.height)
+        return {(target.width - source.width) / 2, (target.height - source.height) / 2, source.width, source.height};
+    return fit_picture(source, target);
+}
 [[nodiscard]] DisplaySize active_display_size(HMONITOR monitor);
 void create_video_device(ID3D11Device** device);
+
+struct WindowCaptureUnavailable {};
 
 class DesktopCapture {
 public:

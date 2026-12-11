@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.155 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.168 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,19 +43,30 @@ if(FW3_GAMEPAD_DIR)
     find_program(FW3_SIGNING_POWERSHELL NAMES pwsh powershell REQUIRED)
 endif()
 if(FW3_NVENC_INCLUDE_DIR)
-    include(FetchContent)
-    if(POLICY CMP0135)
-        cmake_policy(SET CMP0135 NEW)
+    add_library(FW3RunnerInput SHARED app_runner_input.cpp app_runner_input.def)
+    target_compile_definitions(FW3RunnerInput PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(FW3RunnerInput PRIVATE /utf-8 /W4 /permissive-)
+    target_link_libraries(FW3RunnerInput PRIVATE user32)
+    include(ExternalProject)
+    set(runner32Generator "Visual Studio 17 2022")
+    if(CMAKE_GENERATOR MATCHES "^Visual Studio ")
+        set(runner32Generator "${CMAKE_GENERATOR}")
     endif()
-    FetchContent_Declare(fw3_vigem_client
-        URL https://codeload.github.com/nefarius/ViGEmClient/tar.gz/b66d02d57e32cc8595369c53418b843e958649b4
-        URL_HASH SHA256=c2bc824cc96ed18cf0620b734ae552474f107e7e680485e5c0cb63e675d9f72a)
-    FetchContent_MakeAvailable(fw3_vigem_client)
-    target_compile_options(ViGEmClient PRIVATE /source-charset:windows-1252)
+    set(runner32Build "${CMAKE_CURRENT_BINARY_DIR}/runner-x86")
+    set(FW3_RUNNER_INPUT32 "${runner32Build}/$<CONFIG>/FW3RunnerInput32.dll")
+    set(FW3_RUNNER_HOST32 "${runner32Build}/$<CONFIG>/FW3RunnerHost32.exe")
+    ExternalProject_Add(FW3Runner32
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Runner32"
+        BINARY_DIR "${runner32Build}"
+        CMAKE_GENERATOR "${runner32Generator}"
+        CMAKE_GENERATOR_PLATFORM Win32
+        BUILD_ALWAYS TRUE
+        BUILD_BYPRODUCTS "${FW3_RUNNER_INPUT32}" "${FW3_RUNNER_HOST32}"
+        INSTALL_COMMAND "")
     add_library(transfer_remote_video STATIC remote_audio.cpp remote_capture.cpp remote_nvenc_encoder.cpp remote_decoder.cpp
         remote_display.cpp remote_driver.cpp remote_input.cpp remote_presenter.cpp remote_session.cpp remote_clipboard.cpp
         remote_secure_desktop.cpp remote_games.cpp remote_gamepad_broker.cpp remote_child_session.cpp remote_gamepad_win.cpp
-        remote_host_control.cpp remote_nvidia_video.cpp)
+        remote_host_control.cpp remote_nvidia_video.cpp app_runner.cpp)
     target_include_directories(transfer_remote_video PRIVATE "${FW3_NVENC_INCLUDE_DIR}")
     if(EXISTS "${FW3_NVIDIA_SDK_DIR}/Optical Flow 5.0.7/NvOFFRUC.h")
         target_include_directories(transfer_remote_video PRIVATE "${FW3_NVIDIA_SDK_DIR}/Optical Flow 5.0.7")
@@ -72,7 +83,6 @@ if(FW3_NVENC_INCLUDE_DIR)
     endif()
     target_link_libraries(transfer_remote_video PUBLIC transfer advapi32 cfgmgr32 d3d11 d3dcompiler dxgi dwmapi newdev
         mmdevapi oleaut32 runtimeobject setupapi taskschd windowsapp wtsapi32 wintrust uuid)
-    target_link_libraries(transfer_remote_video PRIVATE ViGEmClient::ViGEmClient)
     target_compile_definitions(transfer_remote_video PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_compile_options(transfer_remote_video PRIVATE /utf-8 /W4 /permissive-)
     target_sources(FW3Transfer PRIVATE remote_viewer.cpp)
@@ -97,13 +107,17 @@ if(FW3_WIX)
     set(FW3_REMOTE_MSI OFF)
     if(TARGET transfer_remote_video)
         set(FW3_REMOTE_MSI ON)
+        set(FW3_RUNNER_FILE "$<TARGET_FILE:FW3RunnerInput>")
+        set(FW3_RUNNER_TARGETS FW3RunnerInput FW3Runner32)
     endif()
     add_custom_target(FW3TransferMsi
         COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>" "-DWIX=${FW3_WIX}"
             "-DGUI=$<TARGET_FILE:FW3Transfer>" "-DCLI=$<TARGET_FILE:fw3lan>"
             "-DSERVICE=$<TARGET_FILE:FW3TransferService>"
             "-DCONSENT=$<TARGET_FILE:FW3TransferConsent>"
-            "-DVIGEM_LICENSE=${fw3_vigem_client_SOURCE_DIR}/LICENSE"
+            "-DRUNNER_INPUT=${FW3_RUNNER_FILE}"
+            "-DRUNNER_INPUT32=${FW3_RUNNER_INPUT32}"
+            "-DRUNNER_HOST32=${FW3_RUNNER_HOST32}"
             "-DCONSENT_SIGNER=${FW3_CONSENT_SIGNER}"
             "-DSIGNING_POWERSHELL=${FW3_SIGNING_POWERSHELL}"
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" "-DBUILD=${CMAKE_CURRENT_BINARY_DIR}"
@@ -112,6 +126,6 @@ if(FW3_WIX)
             "-DGAMEPAD_DIR=${FW3_GAMEPAD_DIR}"
             "-DPACKAGE_OUTPUT_DIR=${FW3_PACKAGE_OUTPUT_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/package.cmake"
-        DEPENDS FW3Transfer fw3lan FW3TransferService FW3TransferConsent
+        DEPENDS FW3Transfer fw3lan FW3TransferService FW3TransferConsent ${FW3_RUNNER_TARGETS}
         VERBATIM)
 endif()

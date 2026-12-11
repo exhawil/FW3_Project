@@ -675,7 +675,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             }
             if (peer.online() && peer.hasApps()) {
                 var badge = new ImageView(this);
-                badge.setImageResource(R.drawable.ic_registered_apps);
+                badge.setImageResource(R.drawable.ic_registered_games);
                 iconFrame.addView(badge, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | Gravity.RIGHT));
             }
             var labels = new LinearLayout(this);
@@ -696,7 +696,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             row.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
             row.setContentDescription(peer.name() + ", " + state + (direct ? ", Wi-Fi Direct 연결 가능" : "") +
                                       (peer.linuxLogin() ? ", 원격 로그인" : "") +
-                                      (peer.online() && peer.hasApps() ? ", 등록된 앱 있음" : ""));
+                                      (peer.online() && peer.hasApps() ? ", 등록된 게임 있음" : ""));
             row.setFocusable(true);
             row.setOnClickListener(anchor -> {
                 if (peer.linuxLogin()) {
@@ -726,7 +726,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (!peer.android()) menu.getMenu().add(0, 7, 1, "PC 리모컨 · 멀티미디어")
             .setIcon(R.drawable.ic_media_play_pause).setEnabled(approved && peer.online());
         if (!peer.android() && peer.online() && peer.hasApps())
-            menu.getMenu().add(0, 11, 1, "앱 실행").setIcon(R.drawable.ic_registered_apps).setEnabled(approved);
+            menu.getMenu().add(0, 11, 1, "게임 실행").setIcon(R.drawable.ic_registered_games).setEnabled(approved);
         menu.getMenu().add(0, 2, 1, "파일 보내기").setIcon(R.drawable.ic_send_file).setEnabled(approved);
         menu.getMenu().add(0, 8, 2, "폴더 보내기").setIcon(R.drawable.ic_folder).setEnabled(approved);
         menu.getMenu().add(0, 3, 2, "이 폰 화면 공유").setIcon(R.drawable.ic_share_screen).setEnabled(approved);
@@ -1660,7 +1660,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         try {
             showGameCatalog(Transport.lanAddress(lanPeer(peer).address()), LOCAL_APP_PORT, peer.key(),
                             getPreferences(MODE_PRIVATE).getBoolean("fitGameDisplay", false));
-        } catch (Exception failure) { error("앱 실행", failure); }
+        } catch (Exception failure) { error("게임 실행", failure); }
     }
 
     private final class GameBrowser {
@@ -1680,14 +1680,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             this.key = key;
             this.fitDisplay = fitDisplay;
             var fields = dialogFields();
-            status = text("등록된 앱 목록을 불러오는 중…", 14);
+            status = text("등록된 게임 목록을 불러오는 중…", 14);
             fields.addView(status);
             var list = new android.widget.ListView(ViewerActivity.this);
             adapter = new ArrayAdapter<>(ViewerActivity.this, android.R.layout.simple_list_item_1);
             list.setAdapter(adapter);
             list.setOnItemClickListener((parent, view, item, id) -> launch(games.get(item)));
             fields.addView(list, new LinearLayout.LayoutParams(-1, dp(210)));
-            var builder = new AlertDialog.Builder(ViewerActivity.this).setTitle("앱 실행").setView(fields)
+            var builder = new AlertDialog.Builder(ViewerActivity.this).setTitle("게임 실행").setView(fields)
                 .setPositiveButton("새로 고침", null).setNegativeButton("닫기", null);
             if (port == GAME_PORT) builder.setNeutralButton("연결 설정…", (d, which) -> configureGameHost());
             dialog = builder.create();
@@ -1712,7 +1712,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                         failure instanceof java.net.NoRouteToHostException ?
                         (port == LOCAL_APP_PORT ? "PC의 Transfer 실행 상태와 원격 제어 승인을 확인하세요." :
                          "별도 앱 호스트(47645)에 연결할 수 없습니다.") :
-                        "앱 목록을 불러오지 못했습니다. " + failure.getMessage();
+                        "게임 목록을 불러오지 못했습니다. " + failure.getMessage();
                     runOnUiThread(() -> refreshed(List.of(), message));
                 } finally { transport.close(); }
             }, "FW3 game catalog").start();
@@ -1729,7 +1729,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 adapter.notifyDataSetChanged();
             }
             status.setText(!failure.isEmpty() ? failure : games.isEmpty() ?
-                "이 PC에 등록된 앱이 없습니다." : games.size() + "개의 앱");
+                "이 PC에 등록된 게임이 없습니다." : games.size() + "개의 게임");
         }
 
         void launch(RegisteredGame game) {

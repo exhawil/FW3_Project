@@ -17,16 +17,4 @@ private:
     std::unique_ptr<State> state_;
 };
 
-class VirtualGamepad {
-public:
-    VirtualGamepad();
-    ~VirtualGamepad();
-    [[nodiscard]] bool active() const noexcept;
-    [[nodiscard]] bool report(const GamepadReport& state) noexcept;
-
-private:
-    struct State;
-    std::unique_ptr<State> state_;
-};
-
 } // namespace fw3::transfer::remote

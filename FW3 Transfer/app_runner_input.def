@@ -1,0 +1,5 @@
+LIBRARY FW3RunnerInput
+EXPORTS
+    Fw3RunnerInputHook
+    XInputGetState=PrivateGetState @2
+    XInputSetState=PrivateSetState @3

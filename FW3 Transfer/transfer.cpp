@@ -3591,7 +3591,12 @@ std::size_t payload_limit(Message type, bool fromHost) {
     case Message::audioControl: if (!fromHost) return 1; break;
     case Message::audioStatus:
     case Message::cursorShape: if (fromHost) return 1; break;
-    case Message::pointer: if (!fromHost) return 4; break;
+    case Message::pointer:
+    case Message::relativePointer:
+    case Message::appMenuSelect: if (!fromHost) return 4; break;
+    case Message::appMenuPress: if (!fromHost) return 0; break;
+    case Message::appMenu: if (fromHost) return appMenuLimit; break;
+    case Message::appInputMode: return 1;
     case Message::mediaKey: if (!fromHost) return 1; break;
     case Message::button: if (!fromHost) return 2; break;
     case Message::wheel:
@@ -3616,7 +3621,9 @@ std::size_t payload_limit(Message type, bool fromHost) {
 
 bool game_message(Message type) noexcept {
     return type == Message::gameCatalog || type == Message::gameSelect ||
-           type == Message::gamepad || type == Message::gamepadStatus;
+           type == Message::gamepad || type == Message::gamepadStatus || type == Message::relativePointer ||
+           type == Message::appMenuPress || type == Message::appMenu || type == Message::appMenuSelect ||
+           type == Message::appInputMode;
 }
 
 bool game_clock_message(Message type) noexcept {

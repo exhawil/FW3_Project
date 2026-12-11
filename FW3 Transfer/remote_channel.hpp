@@ -74,12 +74,22 @@ struct Mode {
     bool operator==(const Mode&) const = default;
 };
 
+inline constexpr Mode windowsAppMode{1920, 1080, View::game};
+
 enum class Message : unsigned char {
     ready = 1, denied, pointer = 4, button, wheel, key, release, keepAlive, status, cursorShape = 12,
     audioControl, audioSamples, audioStatus, videoRate, mediaKey = 18, clipboard, inputStatus = inputStatusMessageId,
     gameCatalog, gameSelect, gamepad, gamepadStatus, gameClockProbe, gameClockReply, timedFrame = timedFrameMessageId,
-    linuxText = 28, sourceFps, videoRecovery
+    linuxText = 28, sourceFps, videoRecovery, relativePointer,
+    appMenuPress, appMenu, appMenuSelect, appInputMode
 };
+
+enum AppInputMode : unsigned char {
+    appAbsolute = 0, appRelative = 2, appNativeGame, appWindowGame,
+    appWindowGameRelative, appWindowGameUnavailable
+};
+inline constexpr unsigned appMenuLimit = 16 * 1024;
+enum AppMenuFlags : unsigned char { menuParent = 1, menuDisabled = 2, menuChecked = 4, menuSeparator = 8 };
 
 inline std::int64_t monotonic_microseconds(std::chrono::steady_clock::time_point time) {
     return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();

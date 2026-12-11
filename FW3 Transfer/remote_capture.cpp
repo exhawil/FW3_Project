@@ -166,23 +166,26 @@ try : state_(std::make_unique<State>()) {
             mode.dmDisplayFrequency <= maxFramesPerSecond)
             state.interval = {};
     }
-    if (device) state.device = device;
-    else create_video_device(state.device.GetAddressOf());
     if (!GraphicsCaptureSession::IsSupported()) throw std::runtime_error("Windows screen capture is unavailable");
     const auto interop = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     if (window) {
-        winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<GraphicsCaptureItem>(),
-                                                      winrt::put_abi(state.item)));
+        const auto result = interop->CreateForWindow(window, winrt::guid_of<GraphicsCaptureItem>(),
+                                                     winrt::put_abi(state.item));
+        if (result == E_HANDLE || result == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) ||
+            (FAILED(result) && !IsWindow(window))) throw WindowCaptureUnavailable{};
+        winrt::check_hresult(result);
     } else {
         winrt::check_hresult(interop->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
                                                        winrt::put_abi(state.item)));
     }
     const auto size = state.item.Size();
     if (window) {
-        if (size.Width < 1 || size.Height < 1) throw std::runtime_error("The registered game window has no visible image");
+        if (size.Width < 1 || size.Height < 1) throw WindowCaptureUnavailable{};
         state.size = {static_cast<std::uint32_t>(size.Width), static_cast<std::uint32_t>(size.Height)};
     } else if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height))
         throw std::runtime_error("Windows capture size does not match the active display");
+    if (device) state.device = device;
+    else create_video_device(state.device.GetAddressOf());
     ComPtr<IDXGIDevice> dxgi;
     check(state.device.As(&dxgi), "Cannot obtain the capture GPU interface");
     winrt::com_ptr<::IInspectable> directX;
