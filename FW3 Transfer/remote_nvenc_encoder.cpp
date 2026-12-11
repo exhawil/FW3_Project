@@ -1,4 +1,4 @@
-#include "remote_encoder.hpp"
+#include "remote_nvenc_encoder.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -33,7 +33,7 @@ void apply_bitrate(NV_ENC_RC_PARAMS& config, std::uint32_t framesPerSecond, std:
 
 } // namespace
 
-struct VideoEncoder::State {
+struct NvencEncoder::State {
     HMODULE library{};
     NV_ENCODE_API_FUNCTION_LIST api{};
     void* encoder{};
@@ -49,7 +49,7 @@ struct VideoEncoder::State {
         NV_ENC_OUTPUT_PTR output{};
         HANDLE ready{};
         bool eventRegistered{}, outputLocked{};
-        DesktopCapture::FrameLease lease{nullptr, nullptr};
+        DesktopCapture::FrameLease lease;
         FrameMeasurements measurements{};
         std::chrono::steady_clock::time_point started{};
     };
@@ -165,13 +165,12 @@ struct VideoEncoder::State {
     }
 };
 
-VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height,
-                           std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond, Codec codec, bool gameStream)
+NvencEncoder::NvencEncoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height,
+                           std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond)
     : state_(std::make_unique<State>()) {
     if (!width || !height || width % 2 || height % 2 || !framesPerSecond || !bitsPerSecond)
         throw std::invalid_argument("Invalid video frame size, frame rate, or bitrate");
-    const bool hevc = codec == Codec::hevc;
-    const auto codecGuid = hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+    const auto& codecGuid = NV_ENC_CODEC_H264_GUID;
     auto& state = *state_;
     state.width = width;
     state.height = height;
@@ -194,24 +193,15 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     session.device = &device;
     check(state.api.nvEncOpenEncodeSessionEx(&session, &state.encoder), "Open D3D11 NVENC session");
 
-    if (hevc) {
-        NV_ENC_CAPS_PARAM caps{};
-        caps.version = NV_ENC_CAPS_PARAM_VER;
-        caps.capsToQuery = NV_ENC_CAPS_SUPPORT_YUV444_ENCODE;
-        int supports444{};
-        check(state.api.nvEncGetEncodeCaps(state.encoder, codecGuid, &caps, &supports444), "Query HEVC 4:4:4 support");
-        if (!supports444) throw std::runtime_error("GPU does not support HEVC 4:4:4 encoding");
-    }
-
     constexpr auto tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
     NV_ENC_PRESET_CONFIG preset{};
     preset.version = NV_ENC_PRESET_CONFIG_VER;
     preset.presetCfg.version = NV_ENC_CONFIG_VER;
-    check(state.api.nvEncGetEncodePresetConfigEx(state.encoder, codecGuid, NV_ENC_PRESET_P2_GUID,
+    check(state.api.nvEncGetEncodePresetConfigEx(state.encoder, codecGuid, NV_ENC_PRESET_P1_GUID,
           tuning, &preset), "Read low-latency encoder preset");
     state.config = preset.presetCfg;
     auto& cfg = state.config;
-    cfg.profileGUID = hevc ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
+    cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
     // The ordered stream sends every encoded frame. Insert a full refresh only when
     // starting the stream or changing its configuration to avoid periodic quality dips.
     cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
@@ -219,21 +209,15 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     apply_bitrate(cfg.rcParams, framesPerSecond, bitsPerSecond);
     cfg.rcParams.enableLookahead = 0;
-    if (gameStream && !hevc) {
-        cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-        cfg.rcParams.zeroReorderDelay = 1;
-    }
-    auto& format = cfg.encodeCodecConfig;
-    const auto configure = [&](auto& parameters, unsigned chroma) {
-        parameters.chromaFormatIDC = chroma;
-        parameters.inputBitDepth = NV_ENC_BIT_DEPTH_8;
-        parameters.outputBitDepth = NV_ENC_BIT_DEPTH_8;
-        parameters.idrPeriod = cfg.gopLength;
-        parameters.repeatSPSPPS = 1;
-    };
-    if (hevc) configure(format.hevcConfig, 3);
-    else configure(format.h264Config, 1);
-    auto& color = hevc ? format.hevcConfig.hevcVUIParameters : format.h264Config.h264VUIParameters;
+    cfg.rcParams.zeroReorderDelay = 1;
+    cfg.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+    auto& h264 = cfg.encodeCodecConfig.h264Config;
+    h264.chromaFormatIDC = 1;
+    h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+    h264.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+    h264.idrPeriod = cfg.gopLength;
+    h264.repeatSPSPPS = 1;
+    auto& color = h264.h264VUIParameters;
     color.videoSignalTypePresentFlag = 1;
     color.colourDescriptionPresentFlag = 1;
     color.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -243,7 +227,7 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     auto& init = state.initialization;
     init.version = NV_ENC_INITIALIZE_PARAMS_VER;
     init.encodeGUID = codecGuid;
-    init.presetGUID = NV_ENC_PRESET_P2_GUID;
+    init.presetGUID = NV_ENC_PRESET_P1_GUID;
     init.tuningInfo = tuning;
     init.encodeWidth = init.darWidth = width;
     init.encodeHeight = init.darHeight = height;
@@ -258,8 +242,7 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
         == NV_ENC_SUCCESS && asyncSupported != 0;
     init.enableEncodeAsync = state.asynchronous ? 1u : 0u;
     init.encodeConfig = &cfg;
-    check(state.api.nvEncInitializeEncoder(state.encoder, &init), hevc
-        ? "Initialize HEVC 4:4:4 encoder" : "Initialize H.264 4:2:0 encoder");
+    check(state.api.nvEncInitializeEncoder(state.encoder, &init), "Initialize H.264 4:2:0 encoder");
 
     const auto bufferCount = state.asynchronous ? state.slots.size() : std::size_t{1};
     for (std::size_t index = 0; index < bufferCount; ++index) {
@@ -272,9 +255,9 @@ VideoEncoder::VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint3
     }
 }
 
-VideoEncoder::~VideoEncoder() = default;
+NvencEncoder::~NvencEncoder() = default;
 
-void VideoEncoder::clear_input_surfaces() {
+void NvencEncoder::clear_input_surfaces() {
     auto& state = *state_;
     if (pending()) throw std::logic_error("Cannot release NVENC input surfaces while frames are pending");
     for (auto& input : state.ownedInputs) {
@@ -285,7 +268,7 @@ void VideoEncoder::clear_input_surfaces() {
     state.nextOwnedInput = 0;
 }
 
-void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
+void NvencEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
     auto& state = *state_;
     if (pending()) throw std::logic_error("Cannot change the NVENC bitrate while frames are pending");
     auto config = state.config;
@@ -300,16 +283,16 @@ void VideoEncoder::set_bitrate(std::uint32_t bitsPerSecond) {
     state.config = config;
 }
 
-bool VideoEncoder::accepts_input() const noexcept { return state_->queued < (state_->asynchronous ? 2u : 1u); }
-bool VideoEncoder::pending() const noexcept { return state_->queued != 0; }
-HANDLE VideoEncoder::completion_event() const noexcept {
+bool NvencEncoder::accepts_input() const noexcept { return state_->queued < (state_->asynchronous ? 2u : 1u); }
+bool NvencEncoder::pending() const noexcept { return state_->queued != 0; }
+HANDLE NvencEncoder::completion_event() const noexcept {
     return pending() ? state_->slots[state_->head].ready : nullptr;
 }
-std::size_t VideoEncoder::input_index() const noexcept {
+std::size_t NvencEncoder::input_index() const noexcept {
     return state_->asynchronous ? (state_->head + state_->queued) % state_->ownedInputs.size() : 0;
 }
 
-bool VideoEncoder::submit(ID3D11Texture2D& frame, bool keyFrame, Surface surface, DesktopCapture::FrameLease lease,
+bool NvencEncoder::submit(ID3D11Texture2D& frame, bool keyFrame, Surface surface, DesktopCapture::FrameLease lease,
                           const FrameMeasurements& measurements, std::chrono::steady_clock::time_point started) {
     auto& state = *state_;
     if (!accepts_input()) return false;
@@ -366,7 +349,7 @@ bool VideoEncoder::submit(ID3D11Texture2D& frame, bool keyFrame, Surface surface
     return true;
 }
 
-std::optional<VideoEncoder::Completed> VideoEncoder::receive(std::vector<std::byte>& packet) {
+std::optional<NvencEncoder::Completed> NvencEncoder::receive(std::vector<std::byte>& packet) {
     auto& state = *state_;
     if (!pending()) return std::nullopt;
     auto& slot = state.slots[state.head];

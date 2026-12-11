@@ -12,12 +12,14 @@ public:
     using RefreshTicks = std::chrono::duration<long long, std::ratio<1, 60>>;
 
     struct Rates {
-        unsigned original{}, displayed{};
+        unsigned original{}, submitted{};
+        std::optional<unsigned> output;
     };
 
     void reset(Clock::time_point now) {
         started_ = now;
         presentations_.clear();
+        outputRefreshes_.clear();
         original_ = 0;
     }
 
@@ -28,13 +30,30 @@ public:
         original_ += original;
     }
 
+    void output_refresh(Clock::time_point at) {
+        if (at < started_) return;
+        expire_output(at);
+        outputRefreshes_.push_back(at);
+    }
+
+    void reset_output() { outputRefreshes_.clear(); }
+
     std::optional<Rates> sample(Clock::time_point now) {
         expire(now);
+        expire_output(now);
         if (now - started_ < std::chrono::seconds(1)) return std::nullopt;
-        return Rates{original_, static_cast<unsigned>(presentations_.size())};
+        Rates rates{original_, static_cast<unsigned>(presentations_.size()), std::nullopt};
+        if (!outputRefreshes_.empty()) rates.output = static_cast<unsigned>(outputRefreshes_.size());
+        return rates;
     }
 
 private:
+    void expire_output(Clock::time_point now) {
+        const auto cutoff = now - std::chrono::seconds(1);
+        while (!outputRefreshes_.empty() && outputRefreshes_.front() <= cutoff)
+            outputRefreshes_.pop_front();
+    }
+
     void expire(Clock::time_point now) {
         const auto cutoff = now - std::chrono::seconds(1);
         while (!presentations_.empty() && presentations_.front().at <= cutoff) {
@@ -49,6 +68,7 @@ private:
     };
     Clock::time_point started_{};
     std::deque<Presentation> presentations_;
+    std::deque<Clock::time_point> outputRefreshes_;
     unsigned original_{};
 };
 

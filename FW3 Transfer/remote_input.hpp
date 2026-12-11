@@ -7,6 +7,7 @@
 
 #include <array>
 #include <bitset>
+#include <functional>
 #include <span>
 
 namespace fw3::transfer::remote {
@@ -32,22 +33,26 @@ inline constexpr ULONG_PTR forwardedInput = 0x46573352;
 class InputTarget {
 public:
     InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture, bool secureDesktop = false);
+    InputTarget(Mode mode, std::function<bool(HWND)> appOwns);
     ~InputTarget();
     InputTarget(const InputTarget&) = delete;
     InputTarget& operator=(const InputTarget&) = delete;
 
     void apply(Message message, std::span<const char> data);
     void release() noexcept;
+    bool select_app_window(HWND window);
     [[nodiscard]] InputStatus status() const noexcept { return status_; }
 
 private:
-    HMONITOR monitor_;
+    HMONITOR monitor_{};
     RECT area_{};
     Mode mode_{};
     FrameBounds picture_{};
     bool secureDesktop_{};
     bool pointerInside_{};
     POINT pointerPosition_{};
+    POINT appPointer_{};
+    std::function<bool(HWND)> appOwns_;
     std::bitset<512> keys_;
     std::bitset<5> buttons_;
     const bool elevated_{process_is_elevated()};

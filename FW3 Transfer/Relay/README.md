@@ -67,7 +67,7 @@ Debian 가상 서버의 중계 프로세스를 Windows와 Android 15 에뮬레�
 - 양쪽 앱의 **외부망 기기 등록**에서 상대 기기의 지문과 표시 이름을 저장합니다. 이후 목록에서 기기를 골라 파일, 폴더, 원격 화면 메뉴를 사용합니다. LAN에서 보이는 등록 기기는 LAN 연결을 우선합니다. Android는 파일 전송이나 원격 화면 보기에서 최초 LAN 연결이 실패하면 저장된 외부망 경로로 다시 시도합니다.
 - 서로 외부망 기기로 등록하면 Windows 1.4.34와 Android 0.1.18의 기기 목록에 상대 앱의 접속과 종료가 표시됩니다. 중계 서버가 접속 상태 변경만 전달합니다. 파일 수신과 화면 공유 권한은 각 앱의 설정에서 관리합니다.
 - Windows의 원격 제어를 받는 쪽은 기기 메뉴에서 **이 PC의 원격 제어 허용**을 켭니다. Android에서 **이 폰 화면 공유**를 시작할 때는 Android 화면 공유를 승인합니다. 원격 터치는 시스템의 FW3 Transfer 원격 입력 접근성 설정을 사용합니다.
-- Windows CLI에서 `fw3lan remote-id`로 지문을 확인하고, `fw3lan relay-configure <서버> <포트> <키 파일>`로 설정하거나 `fw3lan relay-clear`로 지울 수 있습니다. 파일이나 폴더는 `fw3lan send --device <받는 기기 지문> --retry relay <경로>`로 보냅니다. 원격 화면에는 `fw3lan remote-connect relay <수신 기기 지문>`을 사용하며, 상대가 Android면 `--h264`를 추가합니다.
+- Windows CLI에서 `fw3lan remote-id`로 지문을 확인하고, `fw3lan relay-configure <서버> <포트> <키 파일>`로 설정하거나 `fw3lan relay-clear`로 지울 수 있습니다. 파일이나 폴더는 `fw3lan send --device <받는 기기 지문> --retry relay <경로>`로 보냅니다. 원격 화면에는 `fw3lan remote-connect relay <수신 기기 지문>`을 사용합니다.
 - Android에서 폴더를 받으려면 **다운로드 위치 변경**에서 하위 폴더를 만들 수 있는 저장 위치를 지정합니다. 중단된 전송은 임시 데이터를 검증하고 이어받습니다.
 - 원격 TLS로 들어가기 전에 중계 서버의 응답을 검증합니다. 화면과 입력은 기기 인증을 거친 TLS로 전달합니다. 중계 접속 시 기기 지문과 서비스 종류는 중계 서버와 네트워크에서 볼 수 있습니다.
 - Windows의 전송 상태와 원격 보기 창, Android의 전송 상태에서 LAN, 직접 연결, 중계를 확인할 수 있습니다.

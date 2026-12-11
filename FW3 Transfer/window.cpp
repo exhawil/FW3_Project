@@ -1626,11 +1626,10 @@ struct App {
                             const std::optional<lan::WifiDirectEndpoint>& directEndpoint = {}) {
         const bool android = peer.android;
         if (android) view = remote::View::current;
-        const auto codec = android ? std::optional{remote::Codec::h264} : std::nullopt;
         const auto owner = settingsDialog ? settingsDialog : window;
         try {
             remoteViewer = std::make_unique<remote::Viewer>(window, peer.name, address,
-                                                            peer.deviceId, data, view, theme, codec, android, std::string{}, lanFallback,
+                                                            peer.deviceId, data, view, theme, android, std::string{}, lanFallback,
                                                             false, [this] { post([this] { remote_viewer_closed(); }); },
                                                             directEndpoint, false, peer.linuxDevice);
             update_folder_sync_busy();
@@ -1661,7 +1660,7 @@ struct App {
                            reinterpret_cast<LPARAM>(&picker)) != IDOK || !picker.selected) return;
         try {
             remoteViewer = std::make_unique<remote::Viewer>(window, std::move(picker.selected->title),
-                std::move(picker.address), picker.key, data, remote::View::game, theme, remote::Codec::h264,
+                std::move(picker.address), picker.key, data, remote::View::game, theme,
                 false, std::move(picker.selected->id), std::move(picker.lanFallback), true,
                 [this] { post([this] { update_folder_sync_busy(); }); }, std::move(picker.directEndpoint));
             update_folder_sync_busy();
@@ -4607,7 +4606,7 @@ INT_PTR CALLBACK game_picker_proc(HWND dialog, UINT message, WPARAM wp, LPARAM l
                                   key = state->key, data = state->data, localApps = state->localApps](std::stop_token stop) mutable {
         GamePicker::Result result;
         try {
-            const remote::Mode mode{1920, 1080, remote::View::game, remote::Codec::h264};
+            const remote::Mode mode{1920, 1080, remote::View::game};
             const auto connect = [&] {
                 try {
                     return remote::connect(address, key, data, mode, stop, localApps, directEndpoint);
@@ -5306,7 +5305,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
             try {
                 const lan::Network network;
                 auto view = remote::View::current;
-                auto codec = remoteLogin ? remote::Codec::h264 : remote::Codec::hevc;
                 auto address = arguments >= 3 ? std::wstring(argv[2]) : std::wstring{};
                 auto caption = address;
                 auto host = arguments >= 4 ? lan::utf8(argv[3]) : std::string{};
@@ -5336,10 +5334,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
                     const std::wstring_view option = argv[i];
                     if (option == L"--extend" && view == remote::View::current) view = remote::View::extended;
                     else if (option == L"--guest-display" && view == remote::View::current) view = remote::View::guestDisplay;
-                    else if (option == L"--h264") codec = remote::Codec::h264;
                     else if (option == L"--game" && i == 4 && arguments == 6) {
                         view = remote::View::game;
-                        codec = remote::Codec::h264;
                         game = lan::utf8(argv[++i]);
                     }
                     else if (option == L"--choose-game" && i == 4 && arguments == 5) {
@@ -5347,7 +5343,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
                         if (DialogBoxParamW(instance, MAKEINTRESOURCEW(113), nullptr, game_picker_proc,
                                            reinterpret_cast<LPARAM>(&picker)) != IDOK || !picker.selected) return 0;
                         view = remote::View::game;
-                        codec = remote::Codec::h264;
                         address = std::move(picker.address);
                         host = std::move(picker.key);
                         caption = std::move(picker.selected->title);
@@ -5356,7 +5351,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
                     else return 2;
                 }
                 remote::Viewer viewer(nullptr, std::move(caption), std::move(address), std::move(host),
-                                      data, view, theme, codec, false, std::move(game), {}, false, {}, {}, remoteLogin);
+                                      data, view, theme, false, std::move(game), {}, false, {}, {}, remoteLogin);
                 MSG message{};
                 while (viewer.open()) {
                     const auto result = GetMessageW(&message, nullptr, 0, 0);

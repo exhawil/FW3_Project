@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FW3TransferLinux VERSION 1.4.150 LANGUAGES CXX)
+project(FW3TransferLinux VERSION 1.4.154 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 find_package(PkgConfig REQUIRED)
@@ -11,7 +11,7 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscal
 find_path(FW3_VA_INCLUDE_DIR va/va.h REQUIRED)
 find_library(FW3_VA_LIBRARY NAMES va libva.so.2 REQUIRED)
 
-add_executable(fw3lan main.cpp tls.cpp desktop.cpp encoder.cpp presence.cpp gdm_display.cpp session_worker.cpp speaker_capture.cpp login_enrollment.cpp)
+add_executable(fw3lan main.cpp tls.cpp video_lane.cpp desktop.cpp encoder.cpp presence.cpp gdm_display.cpp session_worker.cpp speaker_capture.cpp login_enrollment.cpp)
 target_compile_features(fw3lan PRIVATE cxx_std_20)
 target_compile_definitions(fw3lan PRIVATE FW3_LINUX_VERSION="${PROJECT_VERSION}")
 target_compile_options(fw3lan PRIVATE -Wall -Wextra -Wpedantic)

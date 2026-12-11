@@ -54,19 +54,17 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         const auto selected = std::ranges::find(screenProtocols, protocol);
         if (selected == screenProtocols.end())
             throw std::runtime_error("지원하지 않는 원격 접속 버전입니다.");
-        if (!((selected - screenProtocols.begin()) & 2))
-            throw std::runtime_error("이 안드로이드 기기는 H.264 화면 전송을 지원합니다.");
         std::array<Byte, 72> viewer{};
         std::array<Byte, 16> viewerNonce{};
         std::array<Byte, 4> mode{};
         std::array<Byte, 1> offered{};
-        const std::array<Byte, 1> accepted{};
         link.read(viewer);
         link.read(viewerNonce);
         link.read(mode);
         link.read(offered);
         if (offered[0] & ~screenCapabilities)
             throw std::runtime_error("지원하지 않는 원격 화면 기능을 요청했습니다.");
+        const std::array<Byte, 1> accepted{static_cast<Byte>(offered[0] & (videoDatagramCapability | inputStatusCapability))};
         const auto expected = utf_string(env, pin);
         if (expected != hex(link.hash(viewer)))
             throw std::runtime_error("등록한 PC의 인증 키가 일치하지 않습니다.");
@@ -82,8 +80,8 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_fw3_transfer_viewer_RemoteHost_a
         if (!link.verify(viewer, proof("viewer"), signature))
             throw std::runtime_error("PC의 원격 접속 서명을 확인하지 못했습니다.");
         const auto width = decode(Bytes(mode).first(2));
-        const std::array<jint, 3> state{static_cast<jint>(width & ~halfRateWidthFlag),
-            static_cast<jint>(decode(Bytes(mode).last(2))), width & halfRateWidthFlag ? 30 : 60};
+        const std::array<jint, 4> state{static_cast<jint>(width & ~halfRateWidthFlag),
+            static_cast<jint>(decode(Bytes(mode).last(2))), width & halfRateWidthFlag ? 30 : 60, accepted[0]};
         auto result = env->NewIntArray(static_cast<jsize>(state.size()));
         checked(env);
         env->SetIntArrayRegion(result, 0, static_cast<jsize>(state.size()), state.data());

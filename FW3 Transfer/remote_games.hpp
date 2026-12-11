@@ -45,11 +45,10 @@ private:
     bool local_{};
 };
 
-class PrivateGameInput;
 
 class RunningGame {
 public:
-    RunningGame(const GameSession& session, const GameEntry& entry, PrivateGameInput* privateInput = nullptr);
+    RunningGame(const GameSession& session, const GameEntry& entry);
     ~RunningGame();
     RunningGame(const RunningGame&) = delete;
     RunningGame& operator=(const RunningGame&) = delete;

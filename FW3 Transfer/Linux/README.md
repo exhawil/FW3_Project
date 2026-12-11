@@ -4,7 +4,7 @@ Linux의 현재 Wayland 모니터를 Windows용 FW3 Transfer로 보고 마우스
 
 ## 빌드
 
-Ubuntu에서 필요한 빌드 도구와 개발 라이브러리를 설치합니다. FFmpeg 8 이상의 `libswscale`이 필요합니다. H.264는 사용할 수 있는 VA-API 인코더를 우선 사용합니다. VA-API를 초기화할 수 없으면 `libx264`를 사용하며, HEVC 4:4:4는 `libx265`를 사용합니다.
+Ubuntu에서 필요한 빌드 도구와 개발 라이브러리를 설치합니다. FFmpeg 8 이상의 `libswscale`이 필요합니다. H.264는 사용할 수 있는 VA-API 인코더를 우선 사용합니다. VA-API를 초기화할 수 없으면 `libx264`를 사용합니다.
 
 ```sh
 sudo apt install build-essential cmake pkg-config libssl-dev libglib2.0-dev \
@@ -34,8 +34,8 @@ cmake --install build/fw3-transfer-linux
 4. 호스트에 `Listening on` 메시지가 표시되면 Windows에서 접속합니다.
 
    ```powershell
-   fw3lan remote-connect <Linux-IPv4> <host-key> --h264
-   fw3lan remote-probe <Linux-IPv4> <host-key> --h264 --details
+   fw3lan remote-connect <Linux-IPv4> <host-key>
+   fw3lan remote-probe <Linux-IPv4> <host-key> --details
    ```
 
 호스트는 TCP 47640에서 지정된 뷰어를 인증합니다. Windows와 Android를 모두 허용하려면 명령에 각 기기의 키를 공백으로 구분해 넣습니다. 한 번에 한 기기에서 원격 화면을 제어할 수 있습니다. LAN의 기기 목록은 UDP 47639에서 갱신합니다. `--bind`를 생략하면 루프백 주소에서만 수신합니다.
@@ -67,7 +67,9 @@ cmake --install build/fw3-transfer-linux
 systemctl --user disable --now fw3-transfer-host.service
 ```
 
-사용자 서비스는 기기 검색, IPv4, 현재 화면의 H.264·HEVC 영상, 마우스와 키보드, PipeWire의 기본 출력 소리를 지원합니다. 원격 로그인 연결은 GNOME 사용자 세션에 들어간 후 뷰어에서 소리를 켜면 기본 출력 소리를 보냅니다.
+사용자 서비스는 기기 검색, IPv4, 현재 화면의 H.264 4:2:0 영상, 마우스와 키보드, PipeWire의 기본 출력 소리를 지원합니다. 원격 로그인 연결은 GNOME 사용자 세션에 들어간 후 뷰어에서 소리를 켜면 기본 출력 소리를 보냅니다.
+
+리눅스 방화벽을 사용하는 경우 사설망의 원격 뷰어에서 현재 화면 UDP 47640 및 원격 로그인 UDP 47648에 접근하도록 허용하면 영상 전용 경로를 사용할 수 있습니다. 입력과 세션 인증은 같은 서비스 번호의 TCP에서 처리합니다.
 
 ## 로그인 화면에서 원격으로 접속
 

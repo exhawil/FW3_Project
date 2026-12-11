@@ -63,14 +63,19 @@ struct Dimensions {
     unsigned width{}, height{};
 };
 
+class VideoLane;
 class Connection {
 public:
     Connection(SSL_CTX* context, Fd socket);
+    ~Connection();
     Dimensions authenticate(EVP_PKEY* identity, std::span<const std::string_view> viewers);
-    remote::Codec codec() const { return codec_; }
     unsigned frames_per_second() const { return fps_; }
     void send(Message type, std::span<const char> payload = {});
     void send_frame(std::span<const char> payload, const remote::TimedFrameHeader& timing);
+    void configure_video_transport();
+    [[nodiscard]] bool uses_video_datagrams() const { return video_ != nullptr; }
+    [[nodiscard]] bool video_needs_key_frame();
+    [[nodiscard]] int video_feedback_fd() const noexcept;
     Message receive(std::vector<char>& payload);
     bool pending() const;
     int fd() const { return socket_.get(); }
@@ -80,8 +85,9 @@ private:
     void wait(int result, Clock::time_point deadline);
     Fd socket_;
     Handle<SSL, SSL_free> tls_;
-    remote::Codec codec_{remote::Codec::h264};
     unsigned fps_{60};
+    bool datagramOffered_{};
+    std::unique_ptr<VideoLane> video_;
 };
 
 struct DmaBuffer {
@@ -147,7 +153,7 @@ public:
         Clock::time_point captured, started;
         unsigned sequence{};
     };
-    Encoder(Dimensions size, unsigned rate, remote::Codec codec, unsigned fps = 60);
+    Encoder(Dimensions size, unsigned rate, unsigned fps = 60);
     ~Encoder();
     std::vector<std::uint64_t> capture_dma_modifiers() const;
     std::optional<Packet> encode(const Frame& frame);

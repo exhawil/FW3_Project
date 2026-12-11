@@ -26,6 +26,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.format.Formatter;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -91,6 +92,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private static final int[] RATES = {32, 48, 64, 72, 80};
     private static final int[] RELAY_RETRY_MS = {750, 1500, 3000, 6000, 8000, 10000};
     private static final byte MEDIA_KEY = 18;
+    private static final byte MOUSE_BUTTON = 5, MOUSE_WHEEL = 6, KEY = 7;
+    private static final int[] MOUSE_BUTTONS = { MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY,
+        MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_BACK, MotionEvent.BUTTON_FORWARD };
     private static final byte AUDIO_CONTROL = 13;
     private static final byte LINUX_TEXT = 28;
     private static final int REMOTE_LOGIN_PORT = 47648;
@@ -171,6 +175,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private GameBrowser gameBrowser;
     private long touchInput;
     private int pointer = -1, touchSlop;
+    private int mouseButtons;
+    private final int[] videoLocation = new int[2];
     private float touchX, touchY, secondX, secondY;
     private final Runnable hold = () -> applyTouch(TOUCH_HOLD, 1, SystemClock.uptimeMillis());
     private static final int TOUCH_HOLD = 7, INPUT_MOVE = 1, INPUT_RELEASE = 4, INPUT_KEEP_ALIVE = 5,
@@ -1143,6 +1149,19 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void requestScreenShare(String host, String key, RelayRoute route) {
+        if (!RemoteInput.isConnected()) {
+            new AlertDialog.Builder(this).setTitle("PC에서 폰 제어")
+                .setMessage("PC의 마우스와 키보드를 사용하려면 접근성 설정에서 FW3 Transfer 원격 입력을 켜세요.")
+                .setPositiveButton("접근성 설정", (dialog, which) ->
+                    startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)))
+                .setNeutralButton("화면만 공유", (dialog, which) -> startScreenProjection(host, key, route))
+                .setNegativeButton("취소", null).show();
+            return;
+        }
+        startScreenProjection(host, key, route);
+    }
+
+    private void startScreenProjection(String host, String key, RelayRoute route) {
         shareHost = host;
         shareKey = key;
         shareRoute = route;
@@ -2126,9 +2145,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         runOnUiThread(() -> {
             if (session == null || active != session) return;
             String notice = switch (status) {
-                case 1 -> "원격 입력 대기 중 · PC의 Windows 승인 또는 잠금 상태를 확인하세요.";
+                case 1 -> request != null && request.gameId() != null ?
+                    "원격 입력 대기 중 · 호스트에서 실행한 앱에 포커스를 주세요." :
+                    "원격 입력 대기 중 · PC의 Windows 승인 또는 잠금 상태를 확인하세요.";
                 case 2 -> "원격 입력 제한 · PC에서 관리자 원격 제어를 켜세요.";
-                case 3 -> "PC의 Windows가 원격 입력을 제한했습니다.";
+                case 3 -> "호스트가 원격 입력을 제한했습니다.";
                 default -> "";
             };
             remoteInputNotice.setText(notice);
@@ -2166,12 +2187,110 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (gamepad != null && foreground && hasWindowFocus() && remoteMenu == null && gamepad.key(event)) return true;
+        if (desktopInputActive() && event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
+                (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)) {
+            int scan = desktopScanCode(event.getScanCode());
+            if (scan != 0) {
+                sender.sendTouch(new byte[]{KEY, 3, 0, 0, 0, (byte)scan, (byte)(scan >> 8),
+                    (byte)(event.getAction() == KeyEvent.ACTION_DOWN ? 1 : 0)}, false);
+                return true;
+            }
+        }
         return super.dispatchKeyEvent(event);
+    }
+
+    private static int desktopScanCode(int evdev) {
+        // Common Linux input codes match the PC set-1 scan codes. Extended keys need E0.
+        if ((evdev >= 1 && evdev <= 83) || (evdev >= 86 && evdev <= 88)) return evdev;
+        return switch (evdev) {
+            case 96 -> 0x11c;  // keypad Enter
+            case 97 -> 0x11d;  // right Ctrl
+            case 98 -> 0x135;  // keypad divide
+            case 99 -> 0x137;  // Print Screen
+            case 100 -> 0x138; // right Alt
+            case 102 -> 0x147; // Home
+            case 103 -> 0x148; // Up
+            case 104 -> 0x149; // Page Up
+            case 105 -> 0x14b; // Left
+            case 106 -> 0x14d; // Right
+            case 107 -> 0x14f; // End
+            case 108 -> 0x150; // Down
+            case 109 -> 0x151; // Page Down
+            case 110 -> 0x152; // Insert
+            case 111 -> 0x153; // Delete
+            case 125 -> 0x15b; // left Meta
+            case 126 -> 0x15c; // right Meta
+            case 127, 139 -> 0x15d; // Menu
+            default -> 0;
+        };
+    }
+
+    private boolean desktopInputActive() {
+        return streaming && sender != null && foreground && hasWindowFocus() && remoteMenu == null &&
+            request != null;
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (sendMouse(event)) return true;
+        return super.dispatchTouchEvent(event);
     }
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if (gamepad != null && foreground && hasWindowFocus() && remoteMenu == null && gamepad.motion(event)) return true;
+        if (sendMouse(event)) return true;
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    private boolean sendMouse(MotionEvent event) {
+        if (!desktopInputActive() || !event.isFromSource(InputDevice.SOURCE_MOUSE)) return false;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL) {
+            if (mouseButtons == 0) return false;
+            releaseRemoteInput();
+            return true;
+        }
+        if (action != MotionEvent.ACTION_HOVER_MOVE && action != MotionEvent.ACTION_HOVER_ENTER &&
+                action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN &&
+                action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_BUTTON_PRESS &&
+                action != MotionEvent.ACTION_BUTTON_RELEASE && action != MotionEvent.ACTION_SCROLL) return false;
+        int width = video.getWidth(), height = video.getHeight();
+        if (width < 2 || height < 2) return false;
+        if (mouseButtons == 0 && loginKeyboard.isShown()) {
+            loginKeyboard.getLocationInWindow(videoLocation);
+            float x = event.getX() - videoLocation[0], y = event.getY() - videoLocation[1];
+            if (x >= 0 && x < loginKeyboard.getWidth() && y >= 0 && y < loginKeyboard.getHeight()) return false;
+        }
+        video.getLocationInWindow(videoLocation);
+        float localX = event.getX() - videoLocation[0], localY = event.getY() - videoLocation[1];
+        if (mouseButtons == 0 && (localX < 0 || localY < 0 || localX >= width || localY >= height)) return false;
+        int x = Math.max(0, Math.min(65535, Math.round(localX * 65535 / (width - 1))));
+        int y = Math.max(0, Math.min(65535, Math.round(localY * 65535 / (height - 1))));
+        if (virtualMouse) cursor.moveTo(x, y);
+        var position = inputPacket(INPUT_MOVE, x, y, remoteWidth, remoteHeight, 0);
+        int pressed = event.getButtonState();
+        int changed = pressed ^ mouseButtons;
+        if (changed == 0 && action != MotionEvent.ACTION_SCROLL) {
+            sender.sendTouch(position, true);
+            return true;
+        }
+        var packet = new java.io.ByteArrayOutputStream(position.length + 5 * 7 + 2 * 8);
+        packet.write(position, 0, position.length);
+        for (int i = 0; i < MOUSE_BUTTONS.length; ++i) {
+            int mask = MOUSE_BUTTONS[i];
+            if ((changed & mask) != 0)
+                packet.write(new byte[]{MOUSE_BUTTON, 2, 0, 0, 0, (byte)i, (byte)((pressed & mask) == 0 ? 0 : 1)}, 0, 7);
+        }
+        mouseButtons = pressed;
+        if (action == MotionEvent.ACTION_SCROLL) {
+            for (int axis = 0; axis < 2; ++axis) {
+                int delta = Math.max(-32768, Math.min(32767, Math.round(120 * event.getAxisValue(axis == 0 ?
+                    MotionEvent.AXIS_VSCROLL : MotionEvent.AXIS_HSCROLL))));
+                if (delta != 0) packet.write(new byte[]{MOUSE_WHEEL, 3, 0, 0, 0,
+                    (byte)delta, (byte)(delta >> 8), (byte)axis}, 0, 8);
+            }
+        }
+        sender.sendTouch(packet.toByteArray(), false);
+        return true;
     }
 
     private void firstFrame(Transport session) {
@@ -2179,7 +2298,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             if (session == null || active != session) return;
             streaming = true;
             boolean game = request != null && request.gameId() != null;
-            cursor.setVisibility(!game && virtualMouse ? View.VISIBLE : View.GONE);
+            cursor.setVisibility(virtualMouse ? View.VISIBLE : View.GONE);
             boolean linuxLogin = request != null && request.port() == REMOTE_LOGIN_PORT;
             loginKeyboard.setVisibility(linuxLogin ? View.VISIBLE : View.GONE);
             resumable = !game && !linuxLogin;
@@ -2230,11 +2349,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private boolean touch(MotionEvent motion) {
         if (request == null) return false;
-        if (request.gameId() != null) {
-            if (motion.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN && motion.getPointerCount() == 4)
-                showRemoteMenu();
-            return true;
-        }
         int action = motion.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) pointer = motion.getPointerId(0);
         int finger = motion.findPointerIndex(pointer);
@@ -2290,9 +2404,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void releaseRemoteInput() {
         if (request == null) return;
+        mouseButtons = 0;
+        if (gamepad != null) gamepad.resetForFocusLoss();
         boolean releasedTouch = cancelTouch();
-        if (gamepad != null && sender != null) sender.releaseInput(gamepad.resetForFocusLoss());
-        if (!releasedTouch && request.gameId() == null && streaming && sender != null)
+        if (!releasedTouch && streaming && sender != null)
             sender.releaseInput(inputPacket(INPUT_RELEASE, 0, 0, 0, 0, 0));
     }
 
@@ -2365,6 +2480,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
     private void stopTransport() {
         cancelTouch();
+        mouseButtons = 0;
         root.removeCallbacks(repeatGamepad);
         root.removeCallbacks(startVideoRetry);
         root.removeCallbacks(applyDisplayChange);

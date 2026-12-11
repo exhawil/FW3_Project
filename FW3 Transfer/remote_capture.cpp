@@ -83,8 +83,8 @@ struct CaptureFrame {
     }
 };
 
-// Up to two captures can be retained by NVENC while the producer fills another.
-constexpr int capturePoolSize = 3;
+// NVENC can retain two captures while a snapshot is pinned for an idle keyframe.
+constexpr int capturePoolSize = 4;
 
 DEVMODEW active_display_mode(HMONITOR monitor) {
     MONITORINFOEXW info{};
@@ -114,12 +114,16 @@ struct DesktopCapture::State {
     Direct3D11CaptureFramePool::FrameArrived_revoker arrived;
     std::shared_ptr<FrameSignal> signal = std::make_shared<FrameSignal>();
     DisplaySize size;
+    winrt::com_ptr<ID3D11Texture2D> latest;
+    FrameLease latestLease;
     bool followsWindow{};
     winrt::Windows::Foundation::TimeSpan interval{}, nextFrame{};
 
     ~State() {
         arrived.revoke();
         closed.revoke();
+        latest = nullptr;
+        latestLease.reset();
         close_capture(capture);
         close_capture(pool);
     }
@@ -212,13 +216,19 @@ ID3D11Device& DesktopCapture::device() const { return *state_->device.Get(); }
 DisplaySize DesktopCapture::size() const { return state_->size; }
 bool DesktopCapture::closed() const noexcept { return state_->signal->closed.load(); }
 
+void DesktopCapture::read_latest(const FrameConsumer& consume) const {
+    if (state_->latest && !state_->signal->closed)
+        consume(*state_->latest.get(), std::chrono::steady_clock::now(), state_->latestLease);
+}
+
 bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume, const StopEvent& cancelled,
-                                HANDLE encoderReady, bool allowResize) try {
+                                HANDLE encoderReady, HANDLE videoFeedback, bool allowResize, bool retainLatest) try {
     auto& state = *state_;
-    HANDLE events[3]{};
+    HANDLE events[4]{};
     DWORD count{};
     if (cancelled) events[count++] = cancelled.get();
     if (encoderReady) events[count++] = encoderReady;
+    if (videoFeedback) events[count++] = videoFeedback;
     events[count++] = state.signal->event;
     const auto ready = WaitForMultipleObjects(count, events, FALSE, timeoutMs);
     if (ready < WAIT_OBJECT_0 + count - 1) return false;
@@ -245,6 +255,8 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& co
     if (size.Width != static_cast<int>(state.size.width) || size.Height != static_cast<int>(state.size.height)) {
         if (state.followsWindow) {
             if (!allowResize || size.Width < 1 || size.Height < 1) return false;
+            state.latest = nullptr;
+            state.latestLease.reset();
             frame.replace(nullptr);
             state.pool.Recreate(state.captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, capturePoolSize, size);
             state.size = {static_cast<std::uint32_t>(size.Width), static_cast<std::uint32_t>(size.Height)};
@@ -258,7 +270,12 @@ bool DesktopCapture::read_frame(std::uint32_t timeoutMs, const FrameConsumer& co
     // The frame time and MSVC's steady clock both use the Windows QPC epoch.
     using Clock = std::chrono::steady_clock;
     const auto captured = Clock::time_point(std::chrono::duration_cast<Clock::duration>(timestamp));
-    consume(*texture.get(), captured, frame.lease());
+    auto lease = frame.lease();
+    if (retainLatest) {
+        state.latest = texture;
+        state.latestLease = lease;
+    }
+    consume(*texture.get(), captured, std::move(lease));
     return true;
 } catch (const winrt::hresult_error& error) {
     throw std::system_error(error.code().value, std::system_category(), "Cannot read the controlled display");

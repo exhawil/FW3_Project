@@ -322,12 +322,9 @@ void Encoder::State::open(Dimensions size, unsigned rate, const char* name, AVPi
         s.mapping.reset(av_frame_alloc());
         if (!s.mapping) throw std::bad_alloc();
     } else {
-        const bool hevc = format == AV_PIX_FMT_YUV444P;
         check(av_opt_set(s.codec->priv_data, "preset", "ultrafast", 0), "Cannot set the video encoder preset");
         check(av_opt_set(s.codec->priv_data, "tune", "zerolatency", 0), "Cannot set the low-latency mode");
-        check(av_opt_set(s.codec->priv_data, hevc ? "x265-params" : "x264-params",
-                         hevc ? "repeat-headers=1:annexb=1:log-level=error:frame-threads=1:pools=2"
-                              : "repeat-headers=1:annexb=1", 0), "Cannot set Annex B");
+        check(av_opt_set(s.codec->priv_data, "x264-params", "repeat-headers=1:annexb=1", 0), "Cannot set Annex B");
     }
     check(avcodec_open2(s.codec.get(), encoder, nullptr), "Cannot open the video encoder");
     s.frame->format = format;
@@ -337,21 +334,18 @@ void Encoder::State::open(Dimensions size, unsigned rate, const char* name, AVPi
     std::clog << "Video encoder " << name << " · " << size.width << 'x' << size.height << '\n';
 }
 
-Encoder::Encoder(Dimensions size, unsigned rate, remote::Codec codec, unsigned fps) {
+Encoder::Encoder(Dimensions size, unsigned rate, unsigned fps) {
     av_log_set_level(AV_LOG_ERROR);
-    const bool hevc = codec == remote::Codec::hevc;
-    if (!hevc) {
-        auto hardware = std::make_unique<State>();
-        try {
-            hardware->open(size, rate, "h264_vaapi", AV_PIX_FMT_NV12, true, fps);
-            state_ = std::move(hardware);
-            return;
-        } catch (const std::runtime_error& error) {
-            std::clog << "VA-API H.264 unavailable: " << error.what() << '\n';
-        }
+    auto hardware = std::make_unique<State>();
+    try {
+        hardware->open(size, rate, "h264_vaapi", AV_PIX_FMT_NV12, true, fps);
+        state_ = std::move(hardware);
+        return;
+    } catch (const std::runtime_error& error) {
+        std::clog << "VA-API H.264 unavailable: " << error.what() << '\n';
     }
     state_ = std::make_unique<State>();
-    state_->open(size, rate, hevc ? "libx265" : "libx264", hevc ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P, false, fps);
+    state_->open(size, rate, "libx264", AV_PIX_FMT_YUV420P, false, fps);
 }
 
 Encoder::~Encoder() = default;

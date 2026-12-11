@@ -7,7 +7,7 @@
 #include "remote_capture.hpp"
 #include "remote_decoder.hpp"
 #include "remote_fps_meter.hpp"
-#include "remote_gamepad.hpp"
+#include "remote_gamepad_win.hpp"
 #include "remote_input.hpp"
 #include "remote_incoming_frames.hpp"
 #include "remote_playout.hpp"
@@ -23,7 +23,6 @@
 #include <propkey.h>
 #include <propsys.h>
 #include <shellapi.h>
-#include <Xinput.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -47,7 +46,6 @@ using namespace std::chrono_literals;
 constexpr wchar_t viewerClass[] = L"FW3TransferRemoteViewer";
 constexpr wchar_t toolbarClass[] = L"FW3TransferRemoteToolbar";
 constexpr UINT finished = WM_APP + 1;
-constexpr UINT codecChanged = WM_APP + 2;
 constexpr UINT cursorChanged = WM_APP + 3;
 constexpr UINT videoRateInitialized = WM_APP + 4;
 constexpr UINT videoRateChanged = WM_APP + 5;
@@ -92,7 +90,7 @@ void set_taskbar_group(HWND window, const wchar_t* appId) {
     if (SUCCEEDED(apartment)) CoUninitialize();
 }
 enum Command { showViews = 100, showCurrent, showExtended, showGuestDisplay, toggleFullscreen, disconnect, toggleRemoteShortcuts,
-               toggleFps, useHevc, useH264, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
+               toggleFps, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
                minimizeViewer, bufferLowest, bufferHighest = bufferLowest + 4, connectionStatus, toggleInterpolation,
                toggleEnhancement, source30, source60, resolution1080, resolution1440, resolution2160 };
 
@@ -116,7 +114,6 @@ void append_connection_menu(HMENU menu, std::optional<ConnectionPath> connection
 
 struct ViewerPreferences {
     View view{View::current};
-    Codec codec{Codec::hevc};
     bool shortcuts{}, fps{}, audio{true}, fullscreen{true}, interpolation{}, enhancement{};
     unsigned bufferMs{50};
     unsigned sourceFps{60};
@@ -125,13 +122,12 @@ struct ViewerPreferences {
     static ViewerPreferences load(const std::filesystem::path& file) {
         std::ifstream input(file);
         unsigned version{};
-        std::string view, codec;
+        std::string view;
         ViewerPreferences saved;
-        if (!(input >> version >> view >> codec >> saved.shortcuts >> saved.fps >> saved.audio >> saved.fullscreen) ||
-            version != 1 || (view != "current" && view != "extended") || (codec != "hevc" && codec != "h264"))
+        if (!(input >> version >> view >> saved.shortcuts >> saved.fps >> saved.audio >> saved.fullscreen) ||
+            version != 2 || (view != "current" && view != "extended"))
             return {};
         saved.view = view == "extended" ? View::extended : View::current;
-        saved.codec = codec == "h264" ? Codec::h264 : Codec::hevc;
         unsigned delay{};
         if ((input >> delay) && delay <= 100 && delay % 25 == 0) saved.bufferMs = delay;
         input >> saved.interpolation >> saved.enhancement;
@@ -236,7 +232,7 @@ struct Viewer::State {
     HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
     HWND fpsWindow{}, inputNotice{}, qualityWindow{};
     const wchar_t* inputNoticeText{};
-    std::atomic<unsigned> interpolationTimeouts{}, nvidiaRepeatedFrames{};
+    std::atomic<unsigned> preparationTimeouts{}, presentationTimeouts{}, nvidiaRepeatedFrames{};
     std::atomic_bool recordFps{}, fpsRefreshPending{};
     std::mutex fpsLock;
     FpsMeter fpsMeter;
@@ -268,7 +264,6 @@ struct Viewer::State {
     bool fullscreen{true};
     bool rememberConnectedMode{};
     std::optional<Mode> requestedMode;
-    std::optional<Codec> requestedCodec;
     unsigned requestedSourceFps{};
     DisplaySize rateResolution{};
     bool lowerRatesAvailable{};
@@ -281,12 +276,11 @@ struct Viewer::State {
     std::atomic<bool> audioSupported{};
     std::atomic<AudioState> playbackState{AudioState::starting};
     std::atomic<AudioState> hostAudioState{AudioState::starting};
-    std::atomic<bool> codecSwitchAvailable{};
     std::atomic<bool> sourceFpsSwitchAvailable{};
     std::atomic<bool> gamepadAvailable{};
     std::atomic<bool> timedPlaybackAvailable{};
     std::atomic<unsigned> bufferMs{50};
-    std::atomic<bool> interpolateFrames{}, interpolationUnavailable{}, nvidiaInterpolation{};
+    std::atomic<bool> interpolateFrames{}, interpolationUnavailable{};
     std::atomic<bool> enhanceVideo{}, videoEnhanced{};
     POINT toolbarPosition{positionScale, 0};
     struct ToolbarDrag { POINT offset, origin; };
@@ -389,20 +383,18 @@ struct Viewer::State {
             std::lock_guard hold(fpsLock);
             fpsMeter.reset(FpsMeter::Clock::now());
         }
-        interpolationTimeouts.store(0, std::memory_order_relaxed);
+        preparationTimeouts.store(0, std::memory_order_relaxed);
+        presentationTimeouts.store(0, std::memory_order_relaxed);
         nvidiaRepeatedFrames.store(0, std::memory_order_relaxed);
         interpolationUnavailable.store(false);
-        nvidiaInterpolation.store(false);
         videoEnhanced.store(false);
         videoReady.store(false);
         connection.reset();
         audioSupported.store(false);
         playbackState.store(AudioState::starting);
         hostAudioState.store(AudioState::starting);
-        codecSwitchAvailable.store(false);
         sourceFpsSwitchAvailable.store(false);
         gamepadAvailable.store(false);
-        requestedCodec.reset();
         requestedSourceFps = 0;
         rateResolution = {};
         lowerRatesAvailable = false;
@@ -419,9 +411,8 @@ struct Viewer::State {
 
     void save_preferences() const {
         const auto view = preferences.view == View::current ? "current" : "extended";
-        const auto codec = preferences.codec == Codec::hevc ? "hevc" : "h264";
         try {
-            write_durable_setting(preferencesPath, std::string("1 ") + view + ' ' + codec + ' ' +
+            write_durable_setting(preferencesPath, std::string("2 ") + view + ' ' +
                 std::to_string(preferences.shortcuts) + ' ' + std::to_string(preferences.fps) + ' ' +
                 std::to_string(preferences.audio) + ' ' + std::to_string(preferences.fullscreen) + ' ' +
                 std::to_string(preferences.bufferMs) + ' ' + std::to_string(preferences.interpolation) + ' ' +
@@ -457,8 +448,7 @@ struct Viewer::State {
         (void)ui::style_tool_button(minimizeButton, appearance, ui::ToolIcon::minimize, ui::ToolLabel::iconOnly);
         (void)ui::style_tool_button(closeButton, appearance, ui::ToolIcon::close, ui::ToolLabel::iconOnly);
         ui::update_tooltip(fullscreenButton, fullLabel);
-        ui::update_tooltip(viewButton, mode.codec == Codec::hevc
-            ? L"HEVC 4:4:4 · 화면, 코덱 및 단축키 설정" : L"H.264 4:2:0 · 화면, 코덱 및 단축키 설정");
+        ui::update_tooltip(viewButton, L"H.264 4:2:0 · 화면 및 단축키 설정");
         appearance.release_previous_fonts();
         layout_toolbar();
         layout_fps();
@@ -467,7 +457,7 @@ struct Viewer::State {
     }
 
     void layout_fps() {
-        layout_corner_label(fpsWindow, interpolateFrames.load() ? 164 : 64, false);
+        layout_corner_label(fpsWindow, interpolateFrames.load() ? 248 : 96, false);
         layout_corner_label(qualityWindow, 108, true);
     }
 
@@ -526,13 +516,15 @@ struct Viewer::State {
         switch (status) {
         case InputStatus::available: break;
         case InputStatus::desktopUnavailable:
-            notice = L"원격 입력 대기 중 · 호스트에서 잠금을 풀거나 Windows 승인을 마치세요.";
+            notice = mode.view == View::game ? L"원격 입력 대기 중 · 호스트에서 실행한 앱에 포커스를 주세요." :
+                L"원격 입력 대기 중 · 호스트에서 잠금을 풀거나 Windows 승인을 마치세요.";
             break;
         case InputStatus::hostNeedsElevation:
             notice = L"원격 입력 제한 · 호스트에서 관리자 원격 제어를 켜세요.";
             break;
         case InputStatus::rejected:
-            notice = L"호스트의 Windows가 원격 입력을 제한했습니다.";
+            notice = androidHost ? L"폰의 접근성 설정에서 FW3 Transfer 원격 입력을 켜세요." :
+                                   L"호스트의 Windows가 원격 입력을 제한했습니다.";
             break;
         }
         show_notice(notice);
@@ -559,10 +551,12 @@ struct Viewer::State {
             rates = fpsMeter.sample(FpsMeter::Clock::now());
         }
         std::wstring label = L"— FPS";
-        if (rates) {
+        if (rates && videoReady.load()) {
+            const auto output = rates->output ? std::to_wstring(*rates->output) : L"—";
             label = interpolateFrames.load() && !interpolationUnavailable.load()
-                ? L"원본 " + std::to_wstring(rates->original) + L" · 표시 " + std::to_wstring(rates->displayed) + L" FPS"
-                : std::to_wstring(rates->displayed) + L" FPS";
+                ? L"원본 " + std::to_wstring(rates->original) + L" · 제출 " + std::to_wstring(rates->submitted) +
+                    L" · 출력 " + output + L" FPS"
+                : L"출력 " + output + L" FPS";
         }
         if (label != fpsLabel) {
             fpsLabel = label;
@@ -584,10 +578,56 @@ struct Viewer::State {
         const std::unique_ptr<void, decltype(&CloseHandle)> timer(
             CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                    TIMER_MODIFY_STATE | SYNCHRONIZE), CloseHandle);
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        HMONITOR monitor{};
+        auto retryOutput = Clock::time_point{};
+        auto previousRefresh = Clock::time_point{};
         const auto start = Clock::now();
         Ticks tick(1);
         while (!stop.stop_requested()) {
+            const auto active = videoReady.load() && !minimized.load(std::memory_order_relaxed);
+            const auto nextMonitor = active ? MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) : nullptr;
+            if (monitor != nextMonitor) {
+                monitor = nextMonitor;
+                output.Reset();
+                retryOutput = {};
+                previousRefresh = {};
+                std::lock_guard hold(fpsLock);
+                fpsMeter.reset_output();
+            }
+            if (monitor && !output && Clock::now() >= retryOutput) {
+                Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+                if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+                    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+                    for (UINT a = 0; !output && factory->EnumAdapters1(a, &adapter) == S_OK; ++a) {
+                        Microsoft::WRL::ComPtr<IDXGIOutput> candidate;
+                        for (UINT i = 0; adapter->EnumOutputs(i, &candidate) == S_OK; ++i) {
+                            DXGI_OUTPUT_DESC desc{};
+                            if (SUCCEEDED(candidate->GetDesc(&desc)) && desc.Monitor == monitor) {
+                                output = std::move(candidate);
+                                break;
+                            }
+                            candidate.Reset();
+                        }
+                        adapter.Reset();
+                    }
+                }
+                retryOutput = Clock::now() + 1s;
+            }
             const auto due = start + std::chrono::duration_cast<Clock::duration>(tick);
+            while (output && !stop.stop_requested() && Clock::now() < due) {
+                // Scanout keeps refreshing the last image between swap-chain submissions.
+                if (output->WaitForVBlank() != S_OK) {
+                    output.Reset();
+                    retryOutput = Clock::now() + 1s;
+                    break;
+                }
+                const auto at = Clock::now();
+                if (at - previousRefresh < 1ms) break;
+                previousRefresh = at;
+                std::lock_guard hold(fpsLock);
+                fpsMeter.output_refresh(at);
+            }
             const auto remaining = std::chrono::ceil<TimerUnits>(due - Clock::now());
             if (remaining.count() > 0) {
                 LARGE_INTEGER delay{};
@@ -791,9 +831,10 @@ struct Viewer::State {
         AppendMenuW(menu, MF_STRING | (interpolateFrames.load() ? MF_CHECKED : 0) |
             (interpolationUnavailable.load() ? MF_GRAYED : 0), toggleInterpolation,
             interpolationUnavailable.load() ? L"프레임 보간 · 사용할 수 없음" :
-            nvidiaInterpolation.load() ? L"프레임 보간 · 2배 (NVIDIA)" : L"프레임 보간 · 2배");
+            L"프레임 보간 · 2배 (NVIDIA)");
         if (interpolateFrames.load() && !interpolationUnavailable.load()) {
-            const auto counts = L"세션 누계 · 시간 초과 " + std::to_wstring(interpolationTimeouts.load()) +
+            const auto counts = L"세션 누계 · 준비 지연 " + std::to_wstring(preparationTimeouts.load()) +
+                                L" · 표시 지연 " + std::to_wstring(presentationTimeouts.load()) +
                                 L" · NVIDIA 반복 " + std::to_wstring(nvidiaRepeatedFrames.load());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, counts.c_str());
         }
@@ -839,13 +880,6 @@ struct Viewer::State {
                            mode.view == View::guestDisplay ? showGuestDisplay : showExtended, MF_BYCOMMAND);
         append_buffer_menu(menu);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        if (!androidHost) AppendMenuW(menu, MF_STRING, useHevc, L"HEVC 4:4:4");
-        AppendMenuW(menu, MF_STRING, useH264, L"H.264 4:2:0");
-        CheckMenuRadioItem(menu, useHevc, useH264, mode.codec == Codec::hevc ? useHevc : useH264, MF_BYCOMMAND);
-        if (requestedCodec || !videoReady.load()) {
-            EnableMenuItem(menu, useHevc, MF_BYCOMMAND | MF_GRAYED);
-            EnableMenuItem(menu, useH264, MF_BYCOMMAND | MF_GRAYED);
-        }
         if (rateResolution.width) {
             if (const auto rates = CreatePopupMenu()) {
                 const auto options = video_rate_options(lowerRatesAvailable);
@@ -886,7 +920,6 @@ struct Viewer::State {
         if (choice == toggleInterpolation) {
             preferences.interpolation = !preferences.interpolation;
             interpolateFrames.store(preferences.interpolation);
-            nvidiaInterpolation.store(false);
             layout_fps();
             save_preferences();
             return;
@@ -951,8 +984,6 @@ struct Viewer::State {
         case showCurrent: selected.view = View::current; break;
         case showExtended: selected.view = View::extended; break;
         case showGuestDisplay: selected.view = View::guestDisplay; break;
-        case useHevc: selected.codec = Codec::hevc; break;
-        case useH264: selected.codec = Codec::h264; break;
         case source30: selected.framesPerSecond = 30; break;
         case source60: selected.framesPerSecond = 60; break;
         case resolution1080: case resolution1440: case resolution2160: {
@@ -971,16 +1002,6 @@ struct Viewer::State {
             const char fps = static_cast<char>(requestedSourceFps);
             queue(Message::sourceFps, {&fps, 1});
             return;
-        }
-        if (selected.width == mode.width && selected.height == mode.height &&
-            selected.view == mode.view && selected.framesPerSecond == mode.framesPerSecond) {
-            if (requestedCodec || !videoReady.load()) return;
-            if (codecSwitchAvailable.load()) {
-                requestedCodec = selected.codec;
-                const char codec = static_cast<char>(selected.codec);
-                queue(Message::switchCodec, {&codec, 1});
-                return;
-            }
         }
         requestedMode = selected;
         rememberConnectedMode = true;
@@ -1143,7 +1164,7 @@ struct Viewer::State {
             case minimizeViewer: ShowWindow(state->window, SW_MINIMIZE); return 0;
             case disconnect: PostMessageW(state->window, WM_CLOSE, 0, 0); return 0;
             case showCurrent: case showExtended: case showGuestDisplay: case toggleRemoteShortcuts: case toggleFps:
-            case useHevc: case useH264: case toggleAudio: case toggleInterpolation: case toggleEnhancement:
+            case toggleAudio: case toggleInterpolation: case toggleEnhancement:
             case source30: case source60:
             case resolution1080: case resolution1440: case resolution2160:
                 state->apply_view_command(LOWORD(w));
@@ -1203,53 +1224,46 @@ struct Viewer::State {
         requested = wanted;
     }
 
-    void write_gamepad(Channel& channel, HWND target, std::stop_token stop) {
+    void write_input(Channel& channel, HWND target, View view, Clipboard* clipboard, std::stop_token stop) {
         using Clock = std::chrono::steady_clock;
-        DWORD index = XUSER_MAX_COUNT;
-        std::optional<GamepadReport> previous;
+        std::optional<GamepadSource> gamepad;
+        std::optional<GamepadReport> previousPad;
         bool requestedAudio{};
-        auto refresh = Clock::now(), keepAlive = refresh, nextDiscovery = refresh;
+        auto padRefresh = Clock::now(), nextPad = padRefresh, keepAlive = padRefresh + 2s;
         while (!stop.stop_requested()) {
             update_audio_request(channel, requestedAudio);
-            const bool enabled = gamepadAvailable.load();
+            const bool padEnabled = view == View::game && gamepadAvailable.load();
             const auto now = Clock::now();
-            if (enabled) {
-                XINPUT_STATE pad{};
-                GamepadReport report{};
-                bool connected{};
-                if (GetForegroundWindow() == target) {
-                    if (index < XUSER_MAX_COUNT) connected = XInputGetState(index, &pad) == ERROR_SUCCESS;
-                    if (!connected && now >= nextDiscovery) {
-                        nextDiscovery = now + 250ms;
-                        for (index = 0; index < XUSER_MAX_COUNT; ++index) {
-                            if ((connected = XInputGetState(index, &pad) == ERROR_SUCCESS)) break;
-                        }
-                    }
-                }
-                if (connected) {
-                    const auto buttons = static_cast<std::uint16_t>(pad.Gamepad.wButtons & gamepadButtons);
-                    set_gamepad_field(report, 0, buttons);
-                    if (!valid_gamepad_report(report)) set_gamepad_field(report, 0, buttons & ~15);
-                    report[2] = static_cast<char>(pad.Gamepad.bLeftTrigger);
-                    report[3] = static_cast<char>(pad.Gamepad.bRightTrigger);
-                    set_gamepad_field(report, 4, static_cast<std::uint16_t>(pad.Gamepad.sThumbLX));
-                    set_gamepad_field(report, 6, static_cast<std::uint16_t>(pad.Gamepad.sThumbLY));
-                    set_gamepad_field(report, 8, static_cast<std::uint16_t>(pad.Gamepad.sThumbRX));
-                    set_gamepad_field(report, 10, static_cast<std::uint16_t>(pad.Gamepad.sThumbRY));
-                }
-                if (previous != report || now >= refresh) {
+            if (padEnabled && now >= nextPad) {
+                if (!gamepad) gamepad.emplace();
+                const bool focused = GetForegroundWindow() == target;
+                const GamepadReport report = focused ? gamepad->read() : GamepadReport{};
+                nextPad = now + (focused ? 10ms : 50ms);
+                if (previousPad != report || now >= padRefresh) {
                     channel.send(Message::gamepad, report);
-                    previous = report;
-                    refresh = now + 250ms;
+                    previousPad = report;
+                    padRefresh = now + 250ms;
                     keepAlive = now + 2s;
                 }
-            } else if (now >= keepAlive) {
-                channel.send(Message::keepAlive);
-                keepAlive = now + 2s;
             }
-            std::unique_lock hold(lock);
-            changed.wait_for(hold, stop, enabled ? 10ms : 2s,
-                             [&] { return gamepadAvailable.load() != enabled || wants_audio() != requestedAudio; });
+            Outgoing message{Message::keepAlive};
+            bool sendClipboard{};
+            {
+                std::unique_lock hold(lock);
+                changed.wait_until(hold, stop, padEnabled ? std::min(keepAlive, nextPad) : keepAlive, [&] {
+                    return switchToLan.load() || !outgoing.empty() || (clipboard && clipboard->ready()) ||
+                           (view == View::game && gamepadAvailable.load() != padEnabled) || wants_audio() != requestedAudio;
+                });
+                if (stop.stop_requested()) break;
+                if (switchToLan.load()) { channel.stop(); break; }
+                sendClipboard = clipboard && clipboard->ready();
+                if (!outgoing.empty()) {
+                    message = outgoing.front();
+                    outgoing.pop_front();
+                } else if (!sendClipboard && (wants_audio() != requestedAudio || Clock::now() < keepAlive)) continue;
+            }
+            write_viewer_message(channel, clipboard, message, sendClipboard, stop, inputGeneration);
+            keepAlive = Clock::now() + 2s;
         }
     }
 
@@ -1291,12 +1305,8 @@ struct Viewer::State {
         }
         const DisplaySize output{initialMode.width, initialMode.height};
         DisplayPresenter player(target, output, stop);
-        const auto makeDecoder = [&](Codec codec) {
-            return std::make_unique<VideoDecoder>(player.device(), encodedMode.width, encodedMode.height, codec);
-        };
-        auto activeCodec = initialMode.codec;
-        auto decoder = makeDecoder(activeCodec);
-        auto presenter = std::make_unique<FramePresenter>(player.device(), decoder->planes(), output);
+        VideoDecoder decoder(player.device(), encodedMode.width, encodedMode.height);
+        auto presenter = std::make_unique<FramePresenter>(player.device(), decoder.planes(), output);
         if (interpolateFrames.load()) presenter->initialize_interpolation();
         if (enhanceVideo.load()) presenter->initialize_enhancement();
         // The Linux host shares a transport with software-encoded video. Keep 100 ms
@@ -1313,7 +1323,6 @@ struct Viewer::State {
                 });
             });
         }
-        codecSwitchAvailable.store(channel->can_switch_codec());
         sourceFpsSwitchAvailable.store(channel->can_switch_source_fps());
         std::unique_ptr<Clipboard> clipboard;
         if (channel->shares_clipboard()) {
@@ -1324,31 +1333,7 @@ struct Viewer::State {
         }
         std::jthread writer([&](std::stop_token token) {
             try {
-                if (initialMode.view == View::game) {
-                    write_gamepad(*channel, target, token);
-                    return;
-                }
-                bool requestedAudio{};
-                while (!token.stop_requested()) {
-                    update_audio_request(*channel, requestedAudio);
-                    Outgoing message{Message::keepAlive};
-                    bool sendClipboard{};
-                    {
-                        std::unique_lock hold(lock);
-                        changed.wait_for(hold, token, 2s, [&] {
-                            return switchToLan.load() || !outgoing.empty() || (clipboard && clipboard->ready()) ||
-                                   wants_audio() != requestedAudio;
-                        });
-                        if (token.stop_requested()) break;
-                        if (switchToLan.load()) { channel->stop(); break; }
-                        if (!outgoing.empty()) {
-                            message = outgoing.front();
-                            outgoing.pop_front();
-                        } else if (wants_audio() != requestedAudio) continue;
-                        sendClipboard = clipboard && clipboard->ready();
-                    }
-                    write_viewer_message(*channel, clipboard.get(), message, sendClipboard, token, inputGeneration);
-                }
+                write_input(*channel, target, initialMode.view, clipboard.get(), token);
             } catch (const Error& failure) {
                 attempt.sendInterrupted.store(failure.interrupted || failure.unavailable);
                 channel->stop();
@@ -1377,11 +1362,11 @@ struct Viewer::State {
                 const auto buffer = incoming.buffer_selector(data, video);
                 while (!readStop.stop_requested()) {
                     const auto type = channel->receive(data, nullptr, buffer);
-                    const auto received = Clock::now();
                     if (type == Message::audioSamples) {
                         playAudio(data);
                         continue;
                     }
+                    const auto received = Clock::now();
                     auto& message = type == Message::timedFrame ? video : data;
                     if (!incoming.push({type, received, std::move(message)}, readStop)) return;
                 }
@@ -1389,12 +1374,25 @@ struct Viewer::State {
                 incoming.fail(std::current_exception(), true);
             }
         });
+        std::jthread datagramReceiver;
+        if (channel->uses_video_datagrams()) {
+            datagramReceiver = std::jthread([&](std::stop_token readStop) {
+                try {
+                    channel->receive_video_datagrams(readStop, [&](std::vector<char>&& frame) {
+                        return incoming.push({Message::timedFrame, Clock::now(), std::move(frame)}, readStop);
+                    });
+                } catch (...) {
+                    incoming.fail(std::current_exception(), true);
+                }
+                if (!readStop.stop_requested()) channel->stop();
+            });
+        }
         struct StopReceiver {
             Channel& channel;
             std::jthread& reader;
-            ~StopReceiver() { reader.request_stop(); channel.stop(); }
-        } stopReceiver{*channel, videoReceiver};
-        bool restoringCodec{};
+            std::jthread& datagrams;
+            ~StopReceiver() { reader.request_stop(); datagrams.request_stop(); channel.stop(); }
+        } stopReceiver{*channel, videoReceiver, datagramReceiver};
         auto previousType = Message::ready;
         while (!stop.stop_requested()) {
             auto next = incoming.take(payload, previousType, stop);
@@ -1425,26 +1423,27 @@ struct Viewer::State {
                 // Keep decoding references when a frame is already too late to show.
                 const bool first = attempt.firstFrame == Clock::time_point{};
                 const bool interpolate = interpolateFrames.load() && !interpolationUnavailable.load();
-                const auto displayDeadline = first ? Clock::time_point{} :
+                auto displayDeadline = first ? Clock::time_point{} :
                     player.frame_deadline(due, received, timing.capture_time(), interpolate);
                 const bool hidden = minimized.load(std::memory_order_relaxed);
-                if (hidden || restoringCodec || !interpolate) player.discard_history(*presenter);
-                const bool prepareOutput = !hidden && RemotePlayout::fresh(displayDeadline, Clock::now());
-                if (restoringCodec || !decoder->decode(std::as_bytes(frame), prepareOutput) || !prepareOutput) break;
+                if (hidden) player.discard_history();
+                const bool late = !RemotePlayout::fresh(displayDeadline, Clock::now());
+                const bool prepareOutput = !hidden && (!late || !incoming.has_newer_video());
+                if (late && prepareOutput) displayDeadline = {};
+                if (!decoder.decode(std::as_bytes(frame), prepareOutput) || !prepareOutput) break;
                 if (minimized.load(std::memory_order_relaxed)) {
-                    player.discard_history(*presenter);
+                    player.discard_history();
                     break;
                 }
                 const auto presentation = player.show_frame(*presenter, displayDeadline, timing.capture_time(),
                                                             interpolate, enhanceVideo.load());
                 if (presentation.interpolationUnavailable) interpolationUnavailable.store(true);
-                if (presentation.interpolationTimedOut)
-                    interpolationTimeouts.fetch_add(1, std::memory_order_relaxed);
+                if (presentation.preparationTimedOut)
+                    preparationTimeouts.fetch_add(1, std::memory_order_relaxed);
+                if (presentation.presentationTimedOut)
+                    presentationTimeouts.fetch_add(1, std::memory_order_relaxed);
                 if (presentation.nvidiaRepeated)
                     nvidiaRepeatedFrames.fetch_add(1, std::memory_order_relaxed);
-                if (presentation.intermediate) {
-                    nvidiaInterpolation.store(presentation.nvidiaIntermediate);
-                }
                 if (recordFps.load(std::memory_order_relaxed)) {
                     std::lock_guard hold(fpsLock);
                     fpsMeter.presented(presentation.intermediateAt, false);
@@ -1457,40 +1456,6 @@ struct Viewer::State {
                     videoReady.store(true);
                     PostMessageW(target, videoInitialized, static_cast<WPARAM>(attempt.path), 0);
                 }
-                break;
-            }
-            case Message::switchCodec: {
-                if (!channel->can_switch_codec() || payload.size() != 1 ||
-                    (payload[0] != static_cast<char>(Codec::hevc) && payload[0] != static_cast<char>(Codec::h264)))
-                    throw Error{L"상대 PC가 올바르지 않은 코덱 응답을 보냈습니다."};
-                const auto codec = static_cast<Codec>(payload[0]);
-                if (restoringCodec) {
-                    if (codec != activeCodec) throw Error{L"이전 영상 코덱을 복구할 수 없습니다."};
-                    restoringCodec = false;
-                }
-                if (codec != activeCodec) {
-                    try {
-                        auto nextDecoder = makeDecoder(codec);
-                        auto nextPresenter = std::make_unique<FramePresenter>(player.device(), nextDecoder->planes(), output);
-                        player.discard_history(*presenter);
-                        presenter = std::move(nextPresenter);
-                        nvidiaInterpolation.store(false);
-                        videoEnhanced.store(false);
-                        decoder = std::move(nextDecoder);
-                        activeCodec = codec;
-                        initialMode.codec = codec;
-                    } catch (const std::exception&) {
-                        // The host sends an IDR when it switches back. Skip the other format until its acknowledgment.
-                        {
-                            std::lock_guard hold(lock);
-                            outgoing.push_front({Message::switchCodec, {static_cast<char>(activeCodec)}, 1});
-                        }
-                        restoringCodec = true;
-                        changed.notify_one();
-                        break;
-                    }
-                }
-                PostMessageW(target, codecChanged, static_cast<WPARAM>(activeCodec), 0);
                 break;
             }
             case Message::clipboard:
@@ -1516,7 +1481,7 @@ struct Viewer::State {
                 if (fps != initialMode.framesPerSecond) {
                     initialMode.framesPerSecond = fps;
                     playout = RemotePlayout(fps);
-                    player.discard_history(*presenter);
+                    player.discard_history();
                 }
                 PostMessageW(target, sourceFpsChanged, fps, 0);
                 break;
@@ -1583,7 +1548,6 @@ struct Viewer::State {
             audioSupported.store(false);
             playbackState.store(AudioState::starting);
             hostAudioState.store(AudioState::starting);
-            codecSwitchAvailable.store(false);
             sourceFpsSwitchAvailable.store(false);
             PostMessageW(target, reconnecting, 0, 0);
             changed.wait_for(hold, stop, reconnectDelays[retried++], [] { return false; });
@@ -1593,7 +1557,6 @@ struct Viewer::State {
     }
 
     void queue(Message type, std::span<const char> payload = {}, bool paste = false) {
-        if (mode.view == View::game) return;
         if (!worker.joinable() || worker.get_stop_token().stop_requested()) return;
         Outgoing message{type, {}, payload.size(), paste};
         std::ranges::copy(payload, message.payload.begin());
@@ -1758,7 +1721,6 @@ struct Viewer::State {
                 state->cursorShape = CursorShape::arrow;
                 state->rateResolution = {};
                 state->pendingRate = 0;
-                state->requestedCodec.reset();
                 state->requestedSourceFps = 0;
                 SetWindowTextW(window, (state->name + L" · 다시 연결 중 | FW3 Transfer").c_str());
                 state->show_notice(L"원격 화면에 다시 연결하고 있습니다…");
@@ -1793,11 +1755,10 @@ struct Viewer::State {
                     StreamResolution{state->mode.width, state->mode.height});
                 const unsigned preferredHeight = !state->androidHost && state->mode.view != View::game &&
                     resolution != streamResolutions.end() ? resolution->height : state->preferences.streamHeight;
-                if (state->preferences.view != preferredView || state->preferences.codec != state->mode.codec ||
+                if (state->preferences.view != preferredView ||
                     state->preferences.sourceFps != state->mode.framesPerSecond ||
                     state->preferences.streamHeight != preferredHeight) {
                     state->preferences.view = preferredView;
-                    state->preferences.codec = state->mode.codec;
                     state->preferences.sourceFps = state->mode.framesPerSecond;
                     state->preferences.streamHeight = preferredHeight;
                     state->save_preferences();
@@ -1826,20 +1787,6 @@ struct Viewer::State {
             }
             if (requested && requested != w)
                 state->show_notice(L"상대 PC가 기존 프레임률을 유지했습니다.");
-            return 0;
-        }
-        case codecChanged: {
-            const auto codec = static_cast<Codec>(w);
-            const auto requested = std::exchange(state->requestedCodec, std::nullopt);
-            state->mode.codec = codec;
-            state->update_toolbar();
-            if (requested && *requested == codec && state->preferences.codec != codec) {
-                state->preferences.codec = codec;
-                state->save_preferences();
-            }
-            if (requested && *requested != codec && !state->worker.get_stop_token().stop_requested())
-                MessageBoxW(window, L"선택한 코덱을 사용할 수 없어 기존 영상 설정을 유지합니다.",
-                            L"FW3 Transfer 원격 제어", MB_OK | MB_ICONWARNING);
             return 0;
         }
         case finished: {
@@ -1881,7 +1828,7 @@ struct Viewer::State {
 };
 
 Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string id, std::filesystem::path identity,
-               std::optional<View> view, ui::Theme theme, std::optional<Codec> codec, bool android, std::string game,
+               std::optional<View> view, ui::Theme theme, bool android, std::string game,
                std::wstring lanFallback, bool localApps, std::function<void()> closed,
                std::optional<WifiDirectEndpoint> directEndpoint, bool remoteLogin, bool linuxHost)
     : state_(std::make_unique<State>()) {
@@ -1924,7 +1871,7 @@ Viewer::Viewer(HWND owner, std::wstring name, std::wstring address, std::string 
     state.monitorSize = size;
     if (size.width > 3840 || size.height > 2160) throw Error{L"원격 제어는 최대 3840 × 2160 화면을 지원합니다."};
     state.mode = {static_cast<std::uint16_t>(size.width), static_cast<std::uint16_t>(size.height),
-                  view.value_or(state.preferences.view), codec.value_or(state.preferences.codec)};
+                  view.value_or(state.preferences.view)};
     state.mode.remoteLogin = remoteLogin;
     if (!android && state.mode.view != View::game) {
         const auto resolution = std::ranges::find(streamResolutions, state.preferences.streamHeight,

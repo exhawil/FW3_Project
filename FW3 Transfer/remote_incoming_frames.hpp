@@ -53,6 +53,13 @@ public:
         return true;
     }
 
+    bool has_newer_video() {
+        std::lock_guard hold(lock_);
+        for (std::size_t i = 0; i < queuedCount_; ++i)
+            if (queue_[(head_ + i) % queue_.size()].type == Message::timedFrame) return true;
+        return false;
+    }
+
     std::optional<IncomingFrame> take(std::vector<char>& previous, Message previousType, std::stop_token stop) {
         std::unique_lock hold(lock_);
         const auto ready = [&] { return queuedCount_ || failure_; };
@@ -114,15 +121,14 @@ private:
     std::vector<char> video_buffer(std::size_t length) {
         std::lock_guard hold(lock_);
         auto best = recycledCount_;
+        const auto excess = std::max(length, std::size_t{64 * 1024});
         for (std::size_t index = 0; index < recycledCount_; ++index) {
             const auto capacity = recycled_[index].capacity();
-            if (capacity >= length && (best == recycledCount_ || capacity < recycled_[best].capacity())) best = index;
+            if (capacity >= length && capacity - length <= excess &&
+                (best == recycledCount_ || capacity < recycled_[best].capacity())) best = index;
         }
         if (best == recycledCount_) return {};
-        auto buffer = take_recycled(best);
-        // Release an oversized buffer so it can neither crowd the queue nor monopolize the pool.
-        if (buffer.capacity() - length > std::max(length, std::size_t{64 * 1024})) return {};
-        return buffer;
+        return take_recycled(best);
     }
 
     void discard_video() {

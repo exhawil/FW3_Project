@@ -50,10 +50,11 @@ public:
     [[nodiscard]] ID3D11Device& device() const;
     [[nodiscard]] DisplaySize size() const;
     [[nodiscard]] bool closed() const noexcept;
-    using FrameLease = std::unique_ptr<void, void (*)(void*)>;
+    using FrameLease = std::shared_ptr<void>;
     using FrameConsumer = std::function<void(ID3D11Texture2D&, std::chrono::steady_clock::time_point, FrameLease)>;
     bool read_frame(std::uint32_t timeoutMs, const FrameConsumer& consume, const StopEvent& cancelled,
-                    HANDLE encoderReady = nullptr, bool allowResize = true);
+                    HANDLE encoderReady, HANDLE videoFeedback, bool allowResize, bool retainLatest);
+    void read_latest(const FrameConsumer& consume) const;
 
 private:
     DesktopCapture(HMONITOR monitor, HWND window, unsigned maxFramesPerSecond, ID3D11Device* device);

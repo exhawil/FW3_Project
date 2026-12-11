@@ -3,13 +3,17 @@ package com.fw3.transfer.viewer;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 
 public final class RemoteInput extends AccessibilityService {
     private static volatile RemoteInput active;
+    static boolean isConnected() { return active != null; }
     @Override protected void onServiceConnected() { active = this; }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
     @Override public void onInterrupt() {}
@@ -26,6 +30,7 @@ public final class RemoteInput extends AccessibilityService {
         private boolean inside;
         private final float[] stroke = new float[MAX_STROKE_POINTS * 2];
         private int points;
+        private int modifiers;
         private long downAt;
 
         void accept(byte[] packet, int outputWidth, int outputHeight, int codedWidth, int codedHeight,
@@ -75,11 +80,110 @@ public final class RemoteInput extends AccessibilityService {
                     }
                     break;
                 case 7:
-                    if (packet[1] == 1 && packet[3] != 0) global(GLOBAL_ACTION_BACK);
+                    int scan = Byte.toUnsignedInt(packet[1]);
+                    boolean extended = packet[2] != 0, down = packet[3] != 0;
+                    if (scan == 1 && !extended) {
+                        if (down) global(GLOBAL_ACTION_BACK);
+                    } else if (Build.VERSION.SDK_INT >= 33) {
+                        int key = androidKey(scan, extended);
+                        if (key != KeyEvent.KEYCODE_UNKNOWN) postIfOpen(() -> keyboard(key, down));
+                    }
                     break;
-                case 8: points = 0; break;
+                case 8:
+                    points = 0;
+                    postIfOpen(() -> modifiers = 0);
+                    break;
                 default: break;
             }
+        }
+
+        private static int androidKey(int scan, boolean extended) {
+            if (extended) return switch (scan) {
+                case 0x1c -> KeyEvent.KEYCODE_NUMPAD_ENTER;
+                case 0x1d -> KeyEvent.KEYCODE_CTRL_RIGHT;
+                case 0x35 -> KeyEvent.KEYCODE_NUMPAD_DIVIDE;
+                case 0x38 -> KeyEvent.KEYCODE_ALT_RIGHT;
+                case 0x47 -> KeyEvent.KEYCODE_MOVE_HOME;
+                case 0x48 -> KeyEvent.KEYCODE_DPAD_UP;
+                case 0x49 -> KeyEvent.KEYCODE_PAGE_UP;
+                case 0x4b -> KeyEvent.KEYCODE_DPAD_LEFT;
+                case 0x4d -> KeyEvent.KEYCODE_DPAD_RIGHT;
+                case 0x4f -> KeyEvent.KEYCODE_MOVE_END;
+                case 0x50 -> KeyEvent.KEYCODE_DPAD_DOWN;
+                case 0x51 -> KeyEvent.KEYCODE_PAGE_DOWN;
+                case 0x52 -> KeyEvent.KEYCODE_INSERT;
+                case 0x53 -> KeyEvent.KEYCODE_FORWARD_DEL;
+                case 0x5b -> KeyEvent.KEYCODE_META_LEFT;
+                case 0x5c -> KeyEvent.KEYCODE_META_RIGHT;
+                default -> KeyEvent.KEYCODE_UNKNOWN;
+            };
+            if (scan >= 0x02 && scan <= 0x0a) return KeyEvent.KEYCODE_1 + scan - 0x02;
+            if (scan >= 0x10 && scan <= 0x19) return KeyEvent.KEYCODE_A + "qwertyuiop".charAt(scan - 0x10) - 'a';
+            if (scan >= 0x1e && scan <= 0x26) return KeyEvent.KEYCODE_A + "asdfghjkl".charAt(scan - 0x1e) - 'a';
+            if (scan >= 0x2c && scan <= 0x32) return KeyEvent.KEYCODE_A + "zxcvbnm".charAt(scan - 0x2c) - 'a';
+            return switch (scan) {
+                case 0x0b -> KeyEvent.KEYCODE_0;
+                case 0x0c -> KeyEvent.KEYCODE_MINUS;
+                case 0x0d -> KeyEvent.KEYCODE_EQUALS;
+                case 0x0e -> KeyEvent.KEYCODE_DEL;
+                case 0x0f -> KeyEvent.KEYCODE_TAB;
+                case 0x1a -> KeyEvent.KEYCODE_LEFT_BRACKET;
+                case 0x1b -> KeyEvent.KEYCODE_RIGHT_BRACKET;
+                case 0x1c -> KeyEvent.KEYCODE_ENTER;
+                case 0x1d -> KeyEvent.KEYCODE_CTRL_LEFT;
+                case 0x27 -> KeyEvent.KEYCODE_SEMICOLON;
+                case 0x28 -> KeyEvent.KEYCODE_APOSTROPHE;
+                case 0x29 -> KeyEvent.KEYCODE_GRAVE;
+                case 0x2a -> KeyEvent.KEYCODE_SHIFT_LEFT;
+                case 0x2b, 0x56 -> KeyEvent.KEYCODE_BACKSLASH;
+                case 0x33 -> KeyEvent.KEYCODE_COMMA;
+                case 0x34 -> KeyEvent.KEYCODE_PERIOD;
+                case 0x35 -> KeyEvent.KEYCODE_SLASH;
+                case 0x36 -> KeyEvent.KEYCODE_SHIFT_RIGHT;
+                case 0x38 -> KeyEvent.KEYCODE_ALT_LEFT;
+                case 0x39 -> KeyEvent.KEYCODE_SPACE;
+                case 0x3a -> KeyEvent.KEYCODE_CAPS_LOCK;
+                default -> KeyEvent.KEYCODE_UNKNOWN;
+            };
+        }
+
+        private void keyboard(int key, boolean down) {
+            var service = active;
+            if (service == null) return;
+            int modifier = switch (key) {
+                case KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_LEFT_ON;
+                case KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_RIGHT_ON;
+                case KeyEvent.KEYCODE_ALT_LEFT -> KeyEvent.META_ALT_LEFT_ON;
+                case KeyEvent.KEYCODE_ALT_RIGHT -> KeyEvent.META_ALT_RIGHT_ON;
+                case KeyEvent.KEYCODE_CTRL_LEFT -> KeyEvent.META_CTRL_LEFT_ON;
+                case KeyEvent.KEYCODE_CTRL_RIGHT -> KeyEvent.META_CTRL_RIGHT_ON;
+                case KeyEvent.KEYCODE_META_LEFT -> KeyEvent.META_META_LEFT_ON;
+                case KeyEvent.KEYCODE_META_RIGHT -> KeyEvent.META_META_RIGHT_ON;
+                default -> 0;
+            };
+            if (modifier != 0) {
+                if (down) modifiers |= modifier;
+                else modifiers &= ~modifier;
+                return;
+            }
+            if (key == KeyEvent.KEYCODE_CAPS_LOCK) {
+                if (down) modifiers ^= KeyEvent.META_CAPS_LOCK_ON;
+                return;
+            }
+            var ime = service.getInputMethod();
+            var connection = ime == null ? null : ime.getCurrentInputConnection();
+            if (connection == null) return;
+            int meta = KeyEvent.normalizeMetaState(modifiers);
+            int action = down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
+            long now = SystemClock.uptimeMillis();
+            var event = new KeyEvent(now, now, action, key, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                KeyEvent.FLAG_SOFT_KEYBOARD);
+            int character = event.getUnicodeChar();
+            if (key != KeyEvent.KEYCODE_ENTER && key != KeyEvent.KEYCODE_TAB &&
+                    (meta & (KeyEvent.META_CTRL_ON | KeyEvent.META_ALT_ON | KeyEvent.META_META_ON)) == 0 &&
+                    Character.isValidCodePoint(character) && character >= ' ' && !Character.isISOControl(character)) {
+                if (down) connection.commitText(new String(Character.toChars(character)), 1, null);
+            } else connection.sendKeyEvent(event);
         }
 
         private static int word(byte[] packet, int offset) {

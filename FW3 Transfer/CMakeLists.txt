@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.149 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.155 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +14,7 @@ add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Document
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32 comdlg32)
 add_library(transfer STATIC transfer.cpp folder_sync.cpp transfer_records.cpp peer_directory.cpp remote_tls.cpp android_usb.cpp
-    relay_client.cpp relay_websocket.cpp wifi_direct.cpp Relay/relay_wire.cpp Relay/relay.cpp)
+    relay_client.cpp relay_websocket.cpp wifi_direct.cpp remote_video_lane_win.cpp Relay/relay_wire.cpp Relay/relay.cpp)
 set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_RELAY_EMBEDDED)
 target_compile_definitions(transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp windowsapp)
@@ -26,7 +26,7 @@ target_link_libraries(fw3lan PRIVATE transfer fw3_ui)
 add_executable(FW3TransferService remote_service.cpp "${FW3_TRANSFER_VERSION_RESOURCE}")
 target_link_libraries(FW3TransferService PRIVATE advapi32 ole32 userenv user32 wtsapi32)
 add_executable(FW3TransferConsent remote_secure_worker.cpp remote_input.cpp "${FW3_TRANSFER_VERSION_RESOURCE}")
-target_link_libraries(FW3TransferConsent PRIVATE advapi32 ole32 user32 d3d11 dxgi)
+target_link_libraries(FW3TransferConsent PRIVATE advapi32 ole32 user32 d3d11 dxgi dwmapi)
 set(FW3_CONSENT_SIGNER "" CACHE STRING "Thumbprint of the trusted Windows code-signing certificate for FW3 Transfer")
 if(FW3_CONSENT_SIGNER)
     find_program(FW3_SIGNING_POWERSHELL NAMES pwsh powershell REQUIRED)
@@ -43,14 +43,18 @@ if(FW3_GAMEPAD_DIR)
     find_program(FW3_SIGNING_POWERSHELL NAMES pwsh powershell REQUIRED)
 endif()
 if(FW3_NVENC_INCLUDE_DIR)
-    add_library(FW3GameInput SHARED remote_private_input_shim.cpp remote_private_input_shim.def)
-    target_compile_definitions(FW3GameInput PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_compile_options(FW3GameInput PRIVATE /utf-8 /W4 /permissive-)
-    target_link_libraries(FW3GameInput PRIVATE user32)
-    set_target_properties(FW3GameInput PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/GameInput")
-    add_library(transfer_remote_video STATIC remote_audio.cpp remote_capture.cpp remote_encoder.cpp remote_decoder.cpp
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(fw3_vigem_client
+        URL https://codeload.github.com/nefarius/ViGEmClient/tar.gz/b66d02d57e32cc8595369c53418b843e958649b4
+        URL_HASH SHA256=c2bc824cc96ed18cf0620b734ae552474f107e7e680485e5c0cb63e675d9f72a)
+    FetchContent_MakeAvailable(fw3_vigem_client)
+    target_compile_options(ViGEmClient PRIVATE /source-charset:windows-1252)
+    add_library(transfer_remote_video STATIC remote_audio.cpp remote_capture.cpp remote_nvenc_encoder.cpp remote_decoder.cpp
         remote_display.cpp remote_driver.cpp remote_input.cpp remote_presenter.cpp remote_session.cpp remote_clipboard.cpp
-        remote_secure_desktop.cpp remote_games.cpp remote_gamepad_broker.cpp remote_child_session.cpp remote_private_input.cpp
+        remote_secure_desktop.cpp remote_games.cpp remote_gamepad_broker.cpp remote_child_session.cpp remote_gamepad_win.cpp
         remote_host_control.cpp remote_nvidia_video.cpp)
     target_include_directories(transfer_remote_video PRIVATE "${FW3_NVENC_INCLUDE_DIR}")
     if(EXISTS "${FW3_NVIDIA_SDK_DIR}/Optical Flow 5.0.7/NvOFFRUC.h")
@@ -66,8 +70,9 @@ if(FW3_NVENC_INCLUDE_DIR)
     if(FW3_NVDEC_INCLUDE_DIR)
         set_source_files_properties(remote_decoder.cpp PROPERTIES INCLUDE_DIRECTORIES "${FW3_NVDEC_INCLUDE_DIR}")
     endif()
-    target_link_libraries(transfer_remote_video PUBLIC transfer advapi32 cfgmgr32 d3d11 d3dcompiler dxgi newdev
-        mmdevapi oleaut32 runtimeobject setupapi taskschd windowsapp wtsapi32 wintrust uuid xinput)
+    target_link_libraries(transfer_remote_video PUBLIC transfer advapi32 cfgmgr32 d3d11 d3dcompiler dxgi dwmapi newdev
+        mmdevapi oleaut32 runtimeobject setupapi taskschd windowsapp wtsapi32 wintrust uuid)
+    target_link_libraries(transfer_remote_video PRIVATE ViGEmClient::ViGEmClient)
     target_compile_definitions(transfer_remote_video PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_compile_options(transfer_remote_video PRIVATE /utf-8 /W4 /permissive-)
     target_sources(FW3Transfer PRIVATE remote_viewer.cpp)
@@ -90,19 +95,15 @@ target_link_options(FW3Transfer PRIVATE
 find_program(FW3_WIX wix HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 Compress/build/wix-tools")
 if(FW3_WIX)
     set(FW3_REMOTE_MSI OFF)
-    set(FW3_GAME_INPUT_PAYLOAD "")
-    set(FW3_GAME_INPUT_DEPENDENCY "")
     if(TARGET transfer_remote_video)
         set(FW3_REMOTE_MSI ON)
-        set(FW3_GAME_INPUT_PAYLOAD "$<TARGET_FILE:FW3GameInput>")
-        set(FW3_GAME_INPUT_DEPENDENCY FW3GameInput)
     endif()
     add_custom_target(FW3TransferMsi
         COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>" "-DWIX=${FW3_WIX}"
             "-DGUI=$<TARGET_FILE:FW3Transfer>" "-DCLI=$<TARGET_FILE:fw3lan>"
             "-DSERVICE=$<TARGET_FILE:FW3TransferService>"
             "-DCONSENT=$<TARGET_FILE:FW3TransferConsent>"
-            "-DPRIVATE_GAME_INPUT=${FW3_GAME_INPUT_PAYLOAD}"
+            "-DVIGEM_LICENSE=${fw3_vigem_client_SOURCE_DIR}/LICENSE"
             "-DCONSENT_SIGNER=${FW3_CONSENT_SIGNER}"
             "-DSIGNING_POWERSHELL=${FW3_SIGNING_POWERSHELL}"
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" "-DBUILD=${CMAKE_CURRENT_BINARY_DIR}"
@@ -111,6 +112,6 @@ if(FW3_WIX)
             "-DGAMEPAD_DIR=${FW3_GAMEPAD_DIR}"
             "-DPACKAGE_OUTPUT_DIR=${FW3_PACKAGE_OUTPUT_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/package.cmake"
-        DEPENDS FW3Transfer fw3lan FW3TransferService FW3TransferConsent ${FW3_GAME_INPUT_DEPENDENCY}
+        DEPENDS FW3Transfer fw3lan FW3TransferService FW3TransferConsent
         VERBATIM)
 endif()

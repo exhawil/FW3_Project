@@ -26,15 +26,14 @@ private:
         ~Control();
     };
     void transfer(std::span<char> output);
-    void transfer(std::span<const char> input);
-    void header(Message type, std::size_t length);
+    void transfer(std::span<const char> input, std::span<const char> tail);
     Fd socket_;
     std::deque<Control> controls_;
 };
 
 class SessionWorker {
 public:
-    SessionWorker(const GdmSession& session, Dimensions size, remote::Codec codec, unsigned rate, unsigned fps);
+    SessionWorker(const GdmSession& session, Dimensions size, unsigned rate, unsigned fps);
     ~SessionWorker();
     SessionWorker(const SessionWorker&) = delete;
     SessionWorker& operator=(const SessionWorker&) = delete;
@@ -44,6 +43,6 @@ private:
     pid_t pid_{};
 };
 
-int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned rate, unsigned fps);
+int run_session_worker(int fd, Dimensions size, unsigned rate, unsigned fps);
 
 } // namespace fw3::transfer::linux_host

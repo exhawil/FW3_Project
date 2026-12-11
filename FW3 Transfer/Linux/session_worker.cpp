@@ -2,6 +2,7 @@
 #include "speaker_capture.hpp"
 
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <grp.h>
 #include <iostream>
@@ -9,6 +10,7 @@
 #include <pwd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 namespace fw3::transfer::linux_host {
@@ -95,24 +97,41 @@ void SessionPipe::flush_controls() {
 
 void SessionPipe::transfer(std::span<char> output) {
     const auto deadline = Clock::now() + 4s;
-    while (!output.empty()) {
-        wait_fd(fd(), POLLIN, deadline);
-        const auto count = recv(fd(), output.data(), output.size(), 0);
-        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    while (!output.empty() && !stopping && Clock::now() < deadline) {
+        const auto count = recv(fd(), output.data(), output.size(), MSG_DONTWAIT);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_fd(fd(), POLLIN, deadline);
+            continue;
+        }
         if (count <= 0) throw std::runtime_error("Graphical session worker closed");
         output = output.subspan(count);
     }
+    if (!output.empty()) throw std::runtime_error("Graphical session read timed out or stopped");
 }
 
-void SessionPipe::transfer(std::span<const char> input) {
+void SessionPipe::transfer(std::span<const char> input, std::span<const char> tail) {
     const auto deadline = Clock::now() + 4s;
-    while (!input.empty()) {
-        wait_fd(fd(), POLLOUT, deadline);
-        const auto count = ::send(fd(), input.data(), input.size(), MSG_NOSIGNAL);
-        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    while (!input.empty() && !stopping && Clock::now() < deadline) {
+        iovec segments[]{{const_cast<char*>(input.data()), input.size()},
+                         {const_cast<char*>(tail.data()), tail.size()}};
+        msghdr message{};
+        message.msg_iov = segments;
+        message.msg_iovlen = tail.empty() ? 1 : 2;
+        const auto count = sendmsg(fd(), &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_fd(fd(), POLLOUT, deadline);
+            continue;
+        }
         if (count <= 0) throw std::runtime_error("Graphical session worker closed");
-        input = input.subspan(count);
+        const auto sent = static_cast<std::size_t>(count);
+        const auto head = std::min(sent, input.size());
+        input = input.subspan(head);
+        tail = tail.subspan(sent - head);
+        if (input.empty()) input = std::exchange(tail, {});
     }
+    if (!input.empty()) throw std::runtime_error("Graphical session write timed out or stopped");
 }
 
 Message SessionPipe::receive(std::vector<char>& body) {
@@ -125,28 +144,25 @@ Message SessionPipe::receive(std::vector<char>& body) {
         type == Message::audioSamples ? remote::audioPacketBytes : 1024;
     if (length > limit) throw std::runtime_error("Invalid graphical session packet");
     body.resize(length);
-    transfer(std::span<char>(body));
+    if (length) transfer(std::span<char>(body));
     return type;
 }
 
-void SessionPipe::header(Message type, std::size_t length) {
-    const auto header = session_header(type, length);
-    transfer(std::span<const char>(header));
-}
-
 void SessionPipe::send(Message type, std::span<const char> body) {
-    header(type, body.size());
-    transfer(body);
+    const auto header = session_header(type, body.size());
+    transfer(header, body);
 }
 
 void SessionPipe::send_frame(std::span<const char> body, const remote::TimedFrameHeader& timing) {
     if (body.empty() || body.size() > remote::maximumFrame) throw std::runtime_error("Invalid captured frame size");
-    header(Message::timedFrame, sizeof(timing) + body.size());
-    transfer({reinterpret_cast<const char*>(&timing), sizeof(timing)});
-    transfer(body);
+    const auto header = session_header(Message::timedFrame, sizeof(timing) + body.size());
+    std::array<char, header.size() + sizeof(timing)> prefix;
+    const auto end = std::ranges::copy(header, prefix.begin()).out;
+    std::memcpy(end, &timing, sizeof(timing));
+    transfer(prefix, body);
 }
 
-SessionWorker::SessionWorker(const GdmSession& session, Dimensions size, remote::Codec codec, unsigned rate, unsigned fps) {
+SessionWorker::SessionWorker(const GdmSession& session, Dimensions size, unsigned rate, unsigned fps) {
     if (geteuid() != 0 || !session.user) throw std::runtime_error("GDM worker requires the system login service");
     const auto executable = worker_executable();
     const auto* account = getpwuid(session.user);
@@ -159,7 +175,6 @@ SessionWorker::SessionWorker(const GdmSession& session, Dimensions size, remote:
     auto height = std::to_string(size.height);
     auto bitrate = std::to_string(rate);
     auto frameRate = std::to_string(fps);
-    auto format = std::to_string(codec == remote::Codec::hevc ? 1 : 0);
     auto runtimeEnv = "XDG_RUNTIME_DIR=" + runtime;
     auto busEnv = "DBUS_SESSION_BUS_ADDRESS=unix:path=" + runtime + "/bus";
     auto homeEnv = std::string("HOME=") + account->pw_dir;
@@ -169,7 +184,7 @@ SessionWorker::SessionWorker(const GdmSession& session, Dimensions size, remote:
         throw std::runtime_error("Cannot open IPC for the graphical session");
     Fd parent(sockets[0]), child(sockets[1]);
     auto channel = std::to_string(child.get());
-    char* args[]{program, command, channel.data(), width.data(), height.data(), format.data(), bitrate.data(),
+    char* args[]{program, command, channel.data(), width.data(), height.data(), bitrate.data(),
         frameRate.data(), nullptr};
     pipe_ = std::make_unique<SessionPipe>(std::move(parent));
     const auto proc = fork();
@@ -197,7 +212,7 @@ SessionWorker::~SessionWorker() {
     while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
 }
 
-int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned rate, unsigned fps) {
+int run_session_worker(int fd, Dimensions size, unsigned rate, unsigned fps) {
     Fd socket(fd);
     ucred peer{};
     socklen_t length = sizeof(peer);
@@ -209,7 +224,7 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
     try {
         Desktop desktop;
         CaptureCadence cadence(fps);
-        auto encoder = std::make_unique<Encoder>(size, rate, codec, fps);
+        auto encoder = std::make_unique<Encoder>(size, rate, fps);
         const auto modifiers = encoder->capture_dma_modifiers();
         desktop.start_remote_display(size, modifiers);
         desktop.set_active(true);
@@ -232,8 +247,10 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
                 if (type == Message::videoRate && input.size() == 1) {
                     const auto nextRate = static_cast<unsigned char>(input[0]);
                     if (valid_rate(nextRate, size) && nextRate != rate) {
-                        encoder = std::make_unique<Encoder>(size, nextRate, codec, fps);
+                        encoder = std::make_unique<Encoder>(size, nextRate, fps);
                         rate = nextRate;
+                        cadence = CaptureCadence(fps);
+                        refreshFrame = true;
                     }
                     const char accepted = static_cast<char>(rate);
                     pipe.send(type, {&accepted, 1});
@@ -241,7 +258,7 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
                     const auto wanted = static_cast<unsigned char>(input[0]);
                     if ((wanted == 30 || wanted == 60) && wanted != fps) {
                         try {
-                            encoder = std::make_unique<Encoder>(size, rate, codec, wanted);
+                            encoder = std::make_unique<Encoder>(size, rate, wanted);
                             fps = wanted;
                             cadence = CaptureCadence(fps);
                             refreshFrame = true;
@@ -249,6 +266,10 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
                     }
                     const char accepted = static_cast<char>(fps);
                     pipe.send(type, {&accepted, 1});
+                } else if (type == Message::videoRecovery && input.empty()) {
+                    encoder = std::make_unique<Encoder>(size, rate, fps);
+                    cadence = CaptureCadence(fps);
+                    refreshFrame = true;
                 } else if (type == Message::audioControl && input.size() == 1) {
                     speaker.enable(input[0] != 0);
                 } else {
@@ -270,7 +291,7 @@ int run_session_worker(int fd, Dimensions size, remote::Codec codec, unsigned ra
             } catch (const DmaCaptureUnavailable& error) {
                 std::clog << "DMA-BUF capture unavailable: " << error.what() << '\n';
                 frame = {};
-                encoder = std::make_unique<Encoder>(size, rate, codec, fps);
+                encoder = std::make_unique<Encoder>(size, rate, fps);
                 desktop.use_shared_memory_capture();
                 continue;
             }

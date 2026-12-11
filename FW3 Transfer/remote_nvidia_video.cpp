@@ -117,8 +117,6 @@ NvidiaInterpolation::~NvidiaInterpolation() = default;
 
 std::unique_ptr<NvidiaInterpolation> NvidiaInterpolation::open(ID3D11Device& device, DisplaySize size) {
 #ifdef FW3_NVIDIA_FRUC
-    // At 4K the SDK can consume the frame's entire playout budget on the RTX 3070 Ti.
-    if (static_cast<std::uint64_t>(size.width) * size.height > 1920ull * 1080) return {};
     ComPtr<ID3D11Device5> device5;
     ComPtr<ID3D11DeviceContext> context;
     device.GetImmediateContext(&context);

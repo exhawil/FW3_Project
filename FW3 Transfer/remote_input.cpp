@@ -1,5 +1,7 @@
 #include "remote_input.hpp"
 
+#include <dwmapi.h>
+
 #include <algorithm>
 #include <bit>
 #include <stdexcept>
@@ -201,6 +203,28 @@ InputTarget::InputTarget(HMONITOR monitor, Mode mode, FrameBounds picture, bool 
 
 InputTarget::~InputTarget() { release(); }
 
+InputTarget::InputTarget(Mode mode, std::function<bool(HWND)> appOwns)
+    : mode_(mode), appOwns_(std::move(appOwns)) {}
+
+bool InputTarget::select_app_window(HWND window) {
+    RECT bounds{};
+    if (!window || !appOwns_(GetForegroundWindow()) || IsIconic(window) ||
+        (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
+         !GetWindowRect(window, &bounds)) || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+        release();
+        status_ = InputStatus::desktopUnavailable;
+        return false;
+    }
+    if (!EqualRect(&area_, &bounds)) {
+        release();
+        area_ = bounds;
+        picture_ = fit_picture({static_cast<std::uint32_t>(bounds.right - bounds.left),
+                                static_cast<std::uint32_t>(bounds.bottom - bounds.top)}, {mode_.width, mode_.height});
+    }
+    if (status_ == InputStatus::desktopUnavailable && !releasePending_) status_ = InputStatus::available;
+    return true;
+}
+
 void InputTarget::move(std::uint16_t x, std::uint16_t y) {
     if (x >= mode_.width || y >= mode_.height)
         throw std::runtime_error("Remote pointer is outside the negotiated screen");
@@ -214,6 +238,13 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
                                                         (area_.right - area_.left) / picture_.width);
     const auto screenY = area_.top + static_cast<LONG>(static_cast<std::uint64_t>(mappedY) *
                                                        (area_.bottom - area_.top) / picture_.height);
+    if (appOwns_) {
+        appPointer_ = {screenX, screenY};
+        if (!appOwns_(WindowFromPoint(appPointer_))) {
+            pointerInside_ = false;
+            return;
+        }
+    }
     if (secureDesktop_) {
         // The secure desktop can use a different virtual-screen layout from the user desktop.
         pointerPosition_ = {screenX, screenY};
@@ -235,7 +266,7 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
 
 void InputTarget::button(unsigned id, bool down) {
     if (!recover()) return;
-    if (down && !pointerInside_) return;
+    if (down && (!pointerInside_ || (appOwns_ && !appOwns_(WindowFromPoint(appPointer_))))) return;
     if (buttons_[id] == down) return;
     auto input = mouse_button(id, down);
     if (secureDesktop_) {
@@ -247,6 +278,11 @@ void InputTarget::button(unsigned id, bool down) {
 void InputTarget::key(unsigned id, bool down) {
     if (!recover()) return;
     if (!down && !keys_[id]) return;
+    if (appOwns_ && down) {
+        const bool alt = keys_[0x38] || keys_[0x138];
+        const bool control = keys_[0x1d] || keys_[0x11d];
+        if (id == 0x15b || id == 0x15c || (alt && id == 0x0f) || ((alt || control) && id == 0x01)) return;
+    }
     if (!keys_[id] && (id == 0x138 || id == 0x11d || (id & 0xff) == hangulScan || (id & 0xff) == hanjaScan)) {
         const auto layout = foreground_layout();
         if (const auto ime = ime_key(id, layout)) {
@@ -324,7 +360,7 @@ void InputTarget::apply(Message message, std::span<const char> data) {
     if (message == Message::release && data.empty()) { release(); return; }
     if (message == Message::keepAlive && data.empty()) return;
     MONITORINFO info{sizeof(info), {}, {}, 0};
-    if (!GetMonitorInfoW(monitor_, &info) || !EqualRect(&area_, &info.rcMonitor))
+    if (!appOwns_ && (!GetMonitorInfoW(monitor_, &info) || !EqualRect(&area_, &info.rcMonitor)))
         throw std::runtime_error("The controlled display has changed");
     switch (message) {
     case Message::pointer:
@@ -338,11 +374,12 @@ void InputTarget::apply(Message message, std::span<const char> data) {
         break;
     case Message::wheel:
         if (data.size() == 3 && binary(data[2])) {
-            if (!recover() || !pointerInside_) return;
+            if (!recover() || !pointerInside_ || (appOwns_ && !appOwns_(WindowFromPoint(appPointer_)))) return;
             INPUT input{};
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = data[2] ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
             input.mi.mouseData = static_cast<DWORD>(std::bit_cast<std::int16_t>(at(data, 0)));
+            if (appOwns_) position_mouse(input, pointerPosition_);
             inject({&input, 1}, true);
             return;
         }

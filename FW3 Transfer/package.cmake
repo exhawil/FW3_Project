@@ -12,7 +12,6 @@ set(androidToolsScript "${SOURCE}/Install-AndroidTools.ps1")
 file(SIZE "${androidToolsScript}" androidToolsScriptBytes)
 math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${serviceBytes} + ${androidToolsScriptBytes}")
 set(consentPayload "${CONSENT}")
-set(privateGameInput "${PRIVATE_GAME_INPUT}")
 set(consentCertificate "")
 if(CONSENT_SIGNER)
     set(signedFiles "${BUILD}/signed-consent")
@@ -26,16 +25,10 @@ if(CONSENT_SIGNER)
         COMMAND_ERROR_IS_FATAL ANY)
     file(SIZE "${consentCertificate}" consentCertificateBytes)
     math(EXPR installedBytes "${installedBytes} + ${consentCertificateBytes}")
-    set(privateGameInput "${signedFiles}/FW3GameInput.dll")
-    file(COPY_FILE "${PRIVATE_GAME_INPUT}" "${privateGameInput}")
-    execute_process(
-        COMMAND "${SIGNING_POWERSHELL}" -NoProfile -NonInteractive -File "${SOURCE}/Sign-ConsentWorker.ps1"
-            "${privateGameInput}" "${CONSENT_SIGNER}" "${consentCertificate}"
-        COMMAND_ERROR_IS_FATAL ANY)
 endif()
 file(SIZE "${consentPayload}" consentBytes)
-file(SIZE "${privateGameInput}" privateGameInputBytes)
-math(EXPR installedBytes "${installedBytes} + ${consentBytes} + ${privateGameInputBytes}")
+file(SIZE "${VIGEM_LICENSE}" vigemLicenseBytes)
+math(EXPR installedBytes "${installedBytes} + ${consentBytes} + ${vigemLicenseBytes}")
 if(REMOTE)
     if(NOT IS_DIRECTORY "${VDD}")
         message(FATAL_ERROR "Set FW3_VDD_DIR to the signed x64 Virtual Display Driver 26.12.3 package.")
@@ -91,7 +84,8 @@ set(package "${BUILD}/FW3Transfer-Setup.msi")
 execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
         -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}" -d "Consent=${consentPayload}"
-        -d "ConsentCertificate=${consentCertificate}" -d "PrivateGameInput=${privateGameInput}"
+        -d "ConsentCertificate=${consentCertificate}"
+        -d "ViGEmLicense=${VIGEM_LICENSE}"
         -d "Remote=${REMOTE}" -d "VddDir=${VDD}" -d "VddSettings=${vddSettings}"
         -d "GamepadDir=${GAMEPAD_DIR}"
         -d "AndroidToolsScript=${androidToolsScript}"

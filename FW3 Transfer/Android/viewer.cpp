@@ -8,6 +8,7 @@
 #include "../remote_link_quality.hpp"
 #include "../remote_playout.hpp"
 #include "../remote_screen_protocol.hpp"
+#include "../remote_video_datagram.hpp"
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <sys/system_properties.h>
@@ -19,8 +20,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -38,7 +41,6 @@ namespace {
 using namespace fw3::android;
 using namespace fw3::transfer::remote;
 using Clock = std::chrono::steady_clock;
-constexpr std::string_view highGameProtocol = "FW3 Remote q";
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
 constexpr std::array<Byte, 4> requested{0x80, 0x07, 0x38, 0x04};
 constexpr std::array<Byte, 4> noVideo{};
@@ -55,7 +57,7 @@ Byte authenticate(Link& link, std::string_view pinned, std::string_view version,
     const auto binding = link.value("binding", "()[B");
     if (own.size() != 72 || random.size() != 16 || binding.size() != 32)
         throw std::runtime_error("기기 인증 데이터를 읽지 못했습니다.");
-    const std::array<Byte, 1> supported{audioCapability | inputStatusCapability};
+    const std::array<Byte, 1> supported{audioCapability | inputStatusCapability | videoDatagramCapability};
     std::array<Byte, 1> selected{};
     const auto offered = Bytes(supported).first(screen ? 1 : 0);
     const auto accepted = std::span(selected).first(offered.size());
@@ -147,6 +149,140 @@ Byte receive(Link& link, std::vector<Byte>& payload, bool control = false, Recei
     return header.type;
 }
 
+class DatagramInput {
+public:
+    struct Packet {
+        MessageHeader header{};
+        ReceiveTimes time{};
+        std::vector<Byte> control;
+        std::vector<char> video;
+    };
+
+    DatagramInput(JNIEnv* env, JavaVM* vm, jobject transport, jmethodID close)
+        : env_(env), vm_(vm), transport_(transport), close_(close) {}
+
+    ~DatagramInput() {
+        if (!control_.joinable() && !video_.joinable()) return;
+        stop();
+        const LocalReference pending{env_, env_->ExceptionOccurred()};
+        if (pending.value) env_->ExceptionClear();
+        env_->CallVoidMethod(transport_, close_);
+        if (env_->ExceptionCheck()) env_->ExceptionClear();
+        if (control_.joinable()) control_.join();
+        if (video_.joinable()) video_.join();
+        if (pending.value) env_->Throw(pending.value);
+    }
+
+    void start(jmethodID read, jmethodID recover, jmethodID repair) {
+        control_ = std::thread([this] { worker([&](JNIEnv* env) {
+            Link link(env, transport_);
+            for (;;) {
+                Packet packet;
+                packet.header = receive_header(link, false, &packet.time);
+                if (packet.header.type == timedFrameMessageId)
+                    throw std::runtime_error("영상 데이터그램 사용 중 스트림 영상을 받았습니다.");
+                receive_payload(link, packet.control, packet.header, &packet.time);
+                if (!push(std::move(packet))) return;
+            }
+        }); });
+        video_ = std::thread([this, read, recover, repair] { worker([&](JNIEnv* env) {
+            namespace wire = video_datagram;
+            std::array<char, wire::headerSize + wire::fragmentSize> bytes;
+            const LocalReference target{env, env->NewDirectByteBuffer(bytes.data(), bytes.size())};
+            checked(env);
+            wire::Receiver frames;
+            auto retry = Clock::time_point{};
+            jlong request{};
+            for (;;) {
+                auto due = frames.next_expiration();
+                if (frames.needs_key_frame_request()) due = std::min(due, retry);
+                const auto timeout = due == Clock::time_point::max() ? -1 :
+                    static_cast<jint>(std::max(std::chrono::milliseconds(1),
+                        std::chrono::ceil<std::chrono::milliseconds>(due - Clock::now())).count());
+                const auto count = env->CallIntMethod(transport_, read, target.value, timeout);
+                checked(env);
+                const auto now = Clock::now();
+                if (count >= static_cast<jint>(wire::headerSize) && count <= static_cast<jint>(bytes.size())) {
+                    const auto header = wire::read_header(std::span(bytes).first<wire::headerSize>());
+                    frames.accept(header, std::span(bytes).first(count).subspan(wire::headerSize), now);
+                }
+                while (auto frame = frames.take(now)) {
+                    Packet packet;
+                    packet.header = {timedFrameMessageId, frame->size()};
+                    packet.time = {time_us(), time_us()};
+                    packet.video = std::move(*frame);
+                    if (!push(std::move(packet))) return;
+                }
+                frames.repair(now, [&](const auto& header) {
+                    env->CallVoidMethod(transport_, repair, static_cast<jlong>(header.frame), static_cast<jint>(header.index));
+                    checked(env);
+                });
+                if (frames.needs_key_frame_request() && now >= retry) {
+                    env->CallVoidMethod(transport_, recover, ++request);
+                    checked(env);
+                    retry = now + std::chrono::milliseconds(100);
+                }
+            }
+        }); });
+    }
+
+    Packet take() {
+        std::unique_lock hold(lock_);
+        changed_.wait(hold, [&] { return stopped_ || !packets_.empty(); });
+        if (failure_) std::rethrow_exception(failure_);
+        if (stopped_) throw std::runtime_error("원격 영상 연결이 종료되었습니다.");
+        auto packet = std::move(packets_.front());
+        packets_.pop_front();
+        hold.unlock();
+        changed_.notify_all();
+        return packet;
+    }
+
+private:
+    template<class Function>
+    void worker(Function&& run) {
+        JNIEnv* env{};
+        if (vm_->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            try { run(env); } catch (...) {
+                std::lock_guard hold(lock_);
+                if (!stopped_) failure_ = std::current_exception();
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            vm_->DetachCurrentThread();
+        }
+        stop();
+    }
+
+    bool push(Packet&& packet) {
+        std::unique_lock hold(lock_);
+        changed_.wait(hold, [&] { return stopped_ || packets_.size() < 4; });
+        if (stopped_) return false;
+        packets_.push_back(std::move(packet));
+        hold.unlock();
+        changed_.notify_all();
+        return true;
+    }
+
+    void stop() {
+        {
+            std::lock_guard hold(lock_);
+            stopped_ = true;
+        }
+        changed_.notify_all();
+    }
+
+    JNIEnv* env_;
+    JavaVM* vm_;
+    jobject transport_;
+    jmethodID close_;
+    std::mutex lock_;
+    std::condition_variable changed_;
+    std::deque<Packet> packets_;
+    std::exception_ptr failure_;
+    bool stopped_{};
+    std::thread control_, video_;
+};
+
 std::size_t start_code(Bytes unit, std::size_t from) {
     for (auto i = from; i + 2 < unit.size(); ++i)
         if (!unit[i] && !unit[i+1] && (unit[i+2] == 1 || (!unit[i+2] && i+3 < unit.size() && unit[i+3] == 1)))
@@ -193,6 +329,7 @@ public:
             std::lock_guard hold(samplesMutex_);
             samples_[nextSample_++ % samples_.size()] = {at, inputTime, frameId, deadline};
         }
+        latestSubmitted_.store(at);
         if (AMediaCodec_queueInputBuffer(codec_, static_cast<std::size_t>(index), 0, length, at, 0) != AMEDIA_OK)
             fail();
         return rendered;
@@ -226,7 +363,8 @@ private:
     unsigned release_timed_output(ssize_t index, Sample sample, std::int64_t dequeued) {
         // Do not submit a burst of stale frames at the same display refresh.
         const bool show = !stopOutput_.load() && sample.frameId &&
-            (!shownOutput_ || sample.deadline >= dequeued - RemotePlayout::frameIntervalUs);
+            (!shownOutput_ || sample.pts == latestSubmitted_.load() ||
+             sample.deadline >= dequeued - RemotePlayout::frameIntervalUs);
         const auto presentationNs = std::max(dequeued, sample.deadline) * 1000;
         const auto result = show
             ? AMediaCodec_releaseOutputBufferAtTime(codec_, static_cast<std::size_t>(index), presentationNs)
@@ -340,6 +478,7 @@ private:
     std::size_t nextSample_{};
     RemotePlayout playout_;
     std::atomic_bool stopOutput_{};
+    std::atomic<std::int64_t> latestSubmitted_{};
     std::atomic_bool& outputFailed_;
     std::atomic<unsigned> presented_{};
     std::thread output_;
@@ -381,7 +520,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_fw3_transfer_viewer_ViewerActiv
         JNIEnv* env, jobject, jobject transport, jstring hostKey) {
     try {
         Link link(env, transport);
-        authenticate(link, utf_string(env, hostKey), highGameProtocol, requested);
+        authenticate(link, utf_string(env, hostKey), gameScreenProtocol, requested);
         std::vector<Byte> payload;
         if (receive(link, payload) != gameCatalog)
             throw std::runtime_error("게임 호스트에서 이 폰의 접속을 허용하세요.");
@@ -416,7 +555,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         char timingProperty[PROP_VALUE_MAX]{};
         const bool diagnostic = __system_property_get("debug.fw3.game_timing", timingProperty) == 1 &&
             timingProperty[0] == '1';
-        const auto capabilities = game ? authenticate(link, pinned, highGameProtocol, screenRequest) :
+        const auto capabilities = game ? authenticate(link, pinned, gameScreenProtocol, screenRequest) | appInputCapabilities :
             authenticate(link, pinned, mobile ? mobileScreenProtocol : screenProtocols.back(),
                          mobile ? Bytes(mobileRequest) : screenRequest, true);
         const bool offersAudio = game || (capabilities & audioCapability);
@@ -447,6 +586,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
                       (mobile && (appliedScale < 100 || appliedScale > 300 || appliedScale % 25))
                     : width > static_cast<unsigned>(outputWidth) || height > static_cast<unsigned>(outputHeight)))
             throw std::runtime_error("PC에서 잘못된 영상 크기를 보냈습니다.");
+        const auto transportType = env->GetObjectClass(transport);
+        const auto configureVideo = env->GetMethodID(transportType, "configureVideoClient", "()Z");
+        checked(env);
+        const bool datagrams = (capabilities & videoDatagramCapability) && env->CallBooleanMethod(transport, configureVideo);
+        checked(env);
         std::vector<Byte> rate;
         constexpr std::array presets{32, 48, 64, 72, 80};
         const auto validRate = [&](int value) {
@@ -471,7 +615,6 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         const auto controllerChanged = env->GetMethodID(type, "gamepadChanged", "(Z)V");
         const auto rateChanged = env->GetMethodID(type, "gameVideoRateChanged", "(I)V");
         const auto qualityChanged = env->GetMethodID(type, "directLinkQuality", "(IZ)V");
-        const auto transportType = env->GetObjectClass(transport);
         const auto direct = env->GetMethodID(transportType, "isWifiDirect", "()Z");
         const auto roundTrip = env->GetMethodID(transportType, "directRoundTripMillis", "()I");
         const auto closeTransport = env->GetMethodID(transportType, "close", "()V");
@@ -508,16 +651,30 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
             onOutputThread([&](JNIEnv* outputEnv) { outputEnv->CallVoidMethod(outputSession.get(), closeTransport); });
         });
         AudioOutput audio;
+        DatagramInput datagramInput(env, vm, outputSession.get(), closeTransport);
+        if (datagrams) {
+            const auto readDatagram = env->GetMethodID(transportType, "readVideoDatagram", "(Ljava/nio/ByteBuffer;I)I");
+            const auto recoverVideo = env->GetMethodID(transportType, "requestVideoRecovery", "(J)V");
+            const auto repairVideo = env->GetMethodID(transportType, "requestVideoRepair", "(JI)V");
+            checked(env);
+            datagramInput.start(readDatagram, recoverVideo, repairVideo);
+        }
         unsigned rendered = 0;
         unsigned frameNumber = 0, loggedKeyframes = 0;
         LinkQuality quality;
         auto nextQuality = Clock::now();
         for (;;) {
             ReceiveTimes times;
-            const auto header = receive_header(link, false, &times);
+            DatagramInput::Packet packet;
+            if (datagrams) packet = datagramInput.take();
+            const auto header = datagrams ? packet.header : receive_header(link, false, &times);
+            if (datagrams) times = packet.time;
             const auto message = header.type;
             const bool video = message == timedFrameMessageId;
-            if (!video) receive_payload(link, payload, header, &times);
+            if (!video) {
+                if (datagrams) payload = std::move(packet.control);
+                else receive_payload(link, payload, header, &times);
+            }
             if (wifiDirect && rendered && Clock::now() >= nextQuality) {
                 nextQuality = Clock::now() + std::chrono::seconds(2);
                 const auto rtt = env->CallIntMethod(transport, roundTrip);
@@ -565,7 +722,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
             unsigned count{};
             if (video) {
                 std::array<Byte, sizeof(TimedFrameHeader)> prefix{};
-                link.read(prefix);
+                if (datagrams) std::memcpy(prefix.data(), packet.video.data(), prefix.size());
+                else link.read(prefix);
                 const auto timing = read_timed_frame_header(prefix.data());
                 const auto& metrics = timing.measurements;
                 if (!metrics[capturedCount] || !timing.valid())
@@ -574,8 +732,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
                 checked(env);
                 const auto length = header.length - prefix.size();
                 const auto read_video = [&](std::span<Byte> image) {
-                    link.read(image);
-                    const auto completed = time_us();
+                    if (datagrams) std::memcpy(image.data(), packet.video.data() + prefix.size(), image.size());
+                    else link.read(image);
+                    const auto completed = datagrams ? times.complete : time_us();
                     if (!diagnostic) return completed;
                     ++frameNumber;
                     __android_log_print(ANDROID_LOG_INFO, "FW3GameTiming", "frame,%u,%u,%u,%u,%u,%u,%lld,%lld,%lld,%zu",

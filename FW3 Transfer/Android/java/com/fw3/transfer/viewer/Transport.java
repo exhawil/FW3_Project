@@ -48,6 +48,7 @@ final class Transport {
     private final KeyStore.PrivateKeyEntry identity;
     private volatile Socket connection;
     private volatile Socket directSocket;
+    private volatile VideoDatagrams videoDatagrams;
     private Socket underlyingSocket;
     private CompletableFuture<Boolean> fileApprovalDecision;
     private volatile boolean cancelled;
@@ -383,6 +384,9 @@ final class Transport {
         final CompletableFuture<Boolean> decision;
         synchronized (this) {
             cancelled = true;
+            var video = videoDatagrams;
+            videoDatagrams = null;
+            if (video != null) video.close();
             detached = connection == null ? null : new DetachedSocket(connection, underlyingSocket, fileWriteFinished);
             streams = null;
             binding = EMPTY;
@@ -515,6 +519,139 @@ final class Transport {
         }
     }
     void write(byte[] data, int size) throws IOException { connectedStreams().output().write(data, 0, size); }
+
+    private byte[] readVideoOffer(int size) throws IOException {
+        byte[] data = new byte[size];
+        var input = connectedStreams().input();
+        for (int offset = 0; offset < size;) {
+            int count = input.read(data, offset, size - offset);
+            if (count < 0) throw new IOException("Video negotiation closed");
+            offset += count;
+        }
+        return data;
+    }
+
+    private synchronized void installVideoDatagrams(Socket control, VideoDatagrams lane) throws IOException {
+        if (connection != control) throw new IOException("Video connection closed");
+        videoDatagrams = lane;
+    }
+
+    boolean configureVideoClient() throws IOException {
+        byte[] offer = readVideoOffer(34);
+        int port = (offer[0] & 255) | (offer[1] & 255) << 8;
+        byte[] key = Arrays.copyOfRange(offer, 2, offer.length);
+        var control = connectedSocket();
+        VideoDatagrams lane = null;
+        try {
+            if (port != 0) {
+                lane = new VideoDatagrams(control.getLocalAddress(), 0, key);
+                if (!lane.announce(control.getInetAddress(), port)) {
+                    lane.close();
+                    lane = null;
+                }
+            }
+        } catch (IOException | java.security.GeneralSecurityException unavailable) {
+            if (lane != null) lane.close();
+            lane = null;
+        } finally {
+            Arrays.fill(key, (byte) 0);
+            Arrays.fill(offer, (byte) 0);
+        }
+        try {
+            var output = connectedStreams().output();
+            output.write(lane != null ? 1 : 0);
+            boolean enabled = false;
+            if (readVideoOffer(1)[0] == 1 && lane != null) {
+                try { enabled = lane.confirm(); }
+                catch (IOException | java.security.GeneralSecurityException unavailable) { enabled = false; }
+            }
+            output.write(enabled ? 1 : 0);
+            if (!enabled) return false;
+            installVideoDatagrams(control, lane);
+            lane = null;
+            return true;
+        } finally {
+            if (lane != null) lane.close();
+        }
+    }
+
+    void configureVideoHost(boolean local) throws IOException {
+        var control = connectedSocket();
+        byte[] offer = new byte[34], key = new byte[32];
+        VideoDatagrams lane = null;
+        if (local) {
+            RANDOM.nextBytes(key);
+            try {
+                lane = new VideoDatagrams(control.getLocalAddress(), control.getLocalPort(), key);
+                int port = lane.port();
+                offer[0] = (byte) port;
+                offer[1] = (byte) (port >>> 8);
+                System.arraycopy(key, 0, offer, 2, key.length);
+            } catch (IOException | java.security.GeneralSecurityException unavailable) {
+                if (lane != null) lane.close();
+                lane = null;
+            } finally {
+                Arrays.fill(key, (byte) 0);
+            }
+        }
+        try {
+            var output = connectedStreams().output();
+            output.write(offer);
+            Arrays.fill(offer, (byte) 0);
+            boolean enabled = false;
+            if (readVideoOffer(1)[0] == 1 && lane != null) {
+                try { enabled = lane.accept(); }
+                catch (IOException | java.security.GeneralSecurityException unavailable) { enabled = false; }
+            }
+            output.write(enabled ? 1 : 0);
+            enabled = readVideoOffer(1)[0] == 1 && enabled;
+            if (enabled) {
+                installVideoDatagrams(control, lane);
+                lane = null;
+            }
+        } finally {
+            Arrays.fill(offer, (byte) 0);
+            if (lane != null) lane.close();
+        }
+    }
+
+    int readVideoDatagram(ByteBuffer destination, int timeout) throws Exception {
+        var lane = videoDatagrams;
+        if (lane == null) throw new IOException("Video connection closed");
+        return lane.read(destination, timeout);
+    }
+
+    void requestVideoRecovery(long sequence) throws Exception {
+        var lane = videoDatagrams;
+        if (lane != null) lane.request(sequence);
+    }
+
+    void requestVideoRepair(long sequence, int index) throws Exception {
+        var lane = videoDatagrams;
+        if (lane != null) lane.repair(sequence, index);
+    }
+
+    boolean videoNeedsKeyFrame() throws Exception {
+        var lane = videoDatagrams;
+        return lane != null && lane.needsKeyFrame();
+    }
+
+    void videoCheckpoint() throws Exception {
+        var lane = videoDatagrams;
+        if (lane != null) lane.checkpoint();
+    }
+
+    int videoEncoderWaitMicros() {
+        var lane = videoDatagrams;
+        return lane == null ? 20000 : lane.encoderWaitMicros();
+    }
+
+    boolean sendVideoDatagram(byte[] packet, int length, boolean keyFrame) throws Exception {
+        var lane = videoDatagrams;
+        if (lane == null) return false;
+        lane.sendFrame(packet, 5, length - 5, keyFrame);
+        return true;
+    }
 
     static byte[] publicKey(KeyStore.PrivateKeyEntry identity) {
         ECPublicKey key = (ECPublicKey) identity.getCertificate().getPublicKey();

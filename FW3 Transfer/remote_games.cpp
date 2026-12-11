@@ -1,6 +1,5 @@
 #include "remote_games.hpp"
 #include "remote_channel.hpp"
-#include "remote_private_input.hpp"
 #include "transfer.hpp"
 
 #include <appmodel.h>
@@ -246,7 +245,6 @@ bool GameSession::active() const noexcept {
 struct RunningGame::State {
     const GameSession& session;
     Handle job, applicationProcess;
-    Handle privateProcess;
     std::wstring family, image;
     FILETIME activated{};
     DWORD processId{}, sessionId{};
@@ -290,7 +288,7 @@ bool is_packaged_game(HANDLE process, std::wstring_view family, std::wstring_vie
 
 } // namespace
 
-RunningGame::RunningGame(const GameSession& session, const GameEntry& entry, PrivateGameInput* privateInput)
+RunningGame::RunningGame(const GameSession& session, const GameEntry& entry)
     : state_(std::make_unique<State>(session)) {
     if (!entry.applicationId.empty()) {
         state_->family = package_family(entry.applicationId);
@@ -319,8 +317,7 @@ RunningGame::RunningGame(const GameSession& session, const GameEntry& entry, Pri
     auto command = L"\"" + file.native() + L"\"";
     if (!session.active())
         throw Error{L"게임 전용 세션에서 등록된 실행 파일을 시작할 수 없습니다."};
-    if (privateInput) privateInput->launch(result);
-    else if (!CreateProcessW(file.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+    if (!CreateProcessW(file.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
                              nullptr, folder.c_str(), &startup, &result))
         throw Error{L"게임 전용 세션에서 등록된 실행 파일을 시작할 수 없습니다."};
     Handle process(result.hProcess);
@@ -330,23 +327,9 @@ RunningGame::RunningGame(const GameSession& session, const GameEntry& entry, Pri
         TerminateProcess(process.get(), ERROR_CANCELLED);
         throw Error{L"게임 전용 세션에 등록 앱을 연결할 수 없습니다."};
     }
-    if (privateInput) {
-        try {
-            privateInput->wait_until_ready(process.get());
-        } catch (...) {
-            TerminateJobObject(state_->job.get(), ERROR_CANCELLED);
-            WaitForSingleObject(process.get(), 3000);
-            throw;
-        }
-        state_->privateProcess = std::move(process);
-    }
 }
 
 RunningGame::~RunningGame() {
-    if (state_->privateProcess) {
-        TerminateJobObject(state_->job.get(), ERROR_CANCELLED);
-        WaitForSingleObject(state_->privateProcess.get(), 3000);
-    }
     if (state_->applicationProcess && state_->session.active() &&
         WaitForSingleObject(state_->applicationProcess.get(), 0) == WAIT_TIMEOUT) {
         EnumWindows([](HWND window, LPARAM context) -> BOOL {

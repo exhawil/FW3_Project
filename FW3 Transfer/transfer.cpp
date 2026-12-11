@@ -14,6 +14,7 @@
 #include "remote_clipboard.hpp"
 #include "remote_screen_protocol.hpp"
 #include "remote_tls.hpp"
+#include "remote_video_lane_win.hpp"
 #include "relay_client.hpp"
 #include "sha256.hpp"
 
@@ -3463,12 +3464,10 @@ namespace {
 
 constexpr auto remoteHandshakeTimeout = 8s;
 constexpr std::string_view controlProtocol = "FW3 Remote Y";
-constexpr std::string_view highGameProtocol = "FW3 Remote q";
 static_assert(controlProtocol.size() == screenProtocols.front().size());
 static_assert(mobileScreenProtocol.size() == screenProtocols.front().size());
-static_assert(highGameProtocol.size() == screenProtocols.front().size());
-static_assert(guestDisplayProtocols[0].size() == screenProtocols.front().size() &&
-              guestDisplayProtocols[1].size() == screenProtocols.front().size());
+static_assert(gameScreenProtocol.size() == screenProtocols.front().size());
+static_assert(guestDisplayProtocol.size() == screenProtocols.front().size());
 
 std::array<char, 6> mode_bytes(Mode mode) {
     const auto scale = mode.displayScale | (mode.singleDisplay ? 0x8000u : 0u);
@@ -3504,10 +3503,9 @@ unsigned char authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::str
     std::array<char, 1> selected{};
     const auto offered = std::span(supported).first(screen ? 1 : 0);
     const auto accepted = std::span(selected).first(offered.size());
-    const auto version = mode.view == View::game ? highGameProtocol :
+    const auto version = mode.view == View::game ? gameScreenProtocol :
         mode.view == View::control ? controlProtocol : mode.displayScale ? mobileScreenProtocol :
-        mode.view == View::guestDisplay ? guestDisplayProtocols[mode.codec == Codec::h264 ? 1 : 0] :
-        screenProtocols[(mode.codec == Codec::h264 ? 2 : 0) + (mode.view == View::current ? 1 : 0)];
+        mode.view == View::guestDisplay ? guestDisplayProtocol : screenProtocols[mode.view == View::current ? 1 : 0];
     tls.write(version);
     tls.write(auth.client);
     tls.write(auth.clientNonce);
@@ -3524,7 +3522,7 @@ unsigned char authenticate_viewer(TlsStream& tls, const DeviceKey& key, std::str
         remote_proof(version, "host", tls, auth, dimensions, offered, accepted), proof))
         fail(L"등록한 원격 PC의 인증 키가 일치하지 않습니다.");
     tls.write(key.sign(remote_proof(version, "viewer", tls, auth, dimensions, offered, accepted)));
-    return static_cast<unsigned char>(selected[0]);
+    return mode.view == View::game ? appInputCapabilities : static_cast<unsigned char>(selected[0]);
 }
 
 struct RemotePeer {
@@ -3538,11 +3536,10 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     tls.read(versionBytes);
     const std::string_view version(versionBytes.data(), versionBytes.size());
     const auto selected = std::ranges::find(screenProtocols, version);
-    const auto guest = std::ranges::find(guestDisplayProtocols, version);
-    const bool guestDisplay = guest != guestDisplayProtocols.end();
+    const bool guestDisplay = version == guestDisplayProtocol;
     const bool control = version == controlProtocol;
     const bool mobileDisplay = version == mobileScreenProtocol;
-    const bool game = version == highGameProtocol;
+    const bool game = version == gameScreenProtocol;
     if (!control && !mobileDisplay && !game && !guestDisplay && selected == screenProtocols.end())
         fail(L"지원하지 않는 원격 접속 버전입니다.");
     Authentication auth;
@@ -3559,7 +3556,6 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     const auto accepted = offered;
     auto mode = read_mode(fields);
     if (mobileDisplay) {
-        mode.codec = Codec::h264;
         const auto scale = decode_number({fields.data() + 4, 2});
         mode.displayScale = static_cast<std::uint16_t>(scale & 0x7fff);
         mode.singleDisplay = (scale & 0x8000) != 0;
@@ -3567,18 +3563,12 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     }
     if (game) {
         mode.view = View::game;
-        mode.codec = Codec::h264;
         if (!valid_game_resolution(mode.width, mode.height))
             fail(L"지원하지 않는 게임 화면 해상도입니다.");
     } else if (guestDisplay) {
         mode.view = View::guestDisplay;
-        mode.codec = guest == guestDisplayProtocols.begin() ? Codec::hevc : Codec::h264;
     } else if (control) mode.view = View::control;
-    else if (!mobileDisplay) {
-        const auto flags = selected - screenProtocols.begin();
-        if (flags & 1) mode.view = View::current;
-        if (flags & 2) mode.codec = Codec::h264;
-    }
+    else if (version == screenProtocols.back()) mode.view = View::current;
     if (!mode.valid()) fail(L"지원하지 않는 원격 화면 해상도입니다.");
     auth.server = key.public_key();
     auth.serverNonce = new_session();
@@ -3589,14 +3579,13 @@ RemotePeer authenticate_host(TlsStream& tls, const DeviceKey& key) {
     tls.read(proof);
     if (!DeviceKey::verify(auth.client, remote_proof(version, "viewer", tls, auth, dimensions, offered, accepted), proof))
         fail(L"원격 접속을 요청한 PC를 인증할 수 없습니다.");
-    return {fingerprint(auth.client), mode, static_cast<unsigned char>(supported[0])};
+    return {fingerprint(auth.client), mode, game ? appInputCapabilities : static_cast<unsigned char>(supported[0])};
 }
 
 std::size_t payload_limit(Message type, bool fromHost) {
     switch (type) {
     case Message::audioSamples: if (fromHost) return audioPacketBytes; break;
     case Message::status: if (fromHost) return 1024; break;
-    case Message::switchCodec:
     case Message::sourceFps:
     case Message::videoRate: return 1;
     case Message::audioControl: if (!fromHost) return 1; break;
@@ -3657,6 +3646,7 @@ struct Channel::State {
     View view{View::control};
     ConnectionPath path{ConnectionPath::lan};
     TlsStream tls;
+    std::unique_ptr<VideoLane> video;
 
     State(std::unique_ptr<Socket> connection, std::stop_token stop, bool inbound)
         : socket(std::move(connection)), owner(stop, [this] { disconnect(); }), stream(*socket, cancel.get_token()),
@@ -3678,7 +3668,7 @@ bool Mode::valid() const noexcept {
     if (framesPerSecond != 30 && framesPerSecond != 60) return false;
     if (remoteLogin && (view != View::current || displayScale || singleDisplay)) return false;
     if (displayScale) {
-        if (view != View::extended || codec != Codec::h264 || displayScale < 100 || displayScale > 300 ||
+        if (view != View::extended || displayScale < 100 || displayScale > 300 ||
             displayScale % 25) return false;
         const auto shorter = std::min(width, height), longer = std::max(width, height);
         return (shorter == 1248 && longer == 1972) || (shorter == 936 && longer == 1478) ||
@@ -3686,7 +3676,6 @@ bool Mode::valid() const noexcept {
     }
     if (singleDisplay) return false;
     if (view == View::control) return width == 0 && height == 0;
-    if (view == View::game && codec != Codec::h264) return false;
     return width >= 320 && height >= 200 && !(width % 2) && !(height % 2) && width <= 3840 && height <= 2160;
 }
 
@@ -3719,7 +3708,6 @@ int Channel::round_trip_millis() const noexcept {
                  &bytes, nullptr, nullptr) != 0 || bytes < sizeof(stats) || !stats.RttUs) return -1;
     return static_cast<int>(stats.RttUs / 1000);
 }
-bool Channel::can_switch_codec() const noexcept { return state_->capabilities & codecSwitchCapability; }
 bool Channel::can_switch_source_fps() const noexcept { return state_->capabilities & sourceFpsCapability; }
 bool Channel::can_receive_cursor() const noexcept { return state_->capabilities & cursorCapability; }
 bool Channel::can_stream_audio() const noexcept { return state_->view == View::game || (state_->capabilities & audioCapability); }
@@ -3731,7 +3719,6 @@ bool Channel::allows(Message type) const noexcept {
     switch (type) {
     case Message::clipboard: return shares_clipboard();
     case Message::inputStatus: return reports_input_status();
-    case Message::switchCodec: return can_switch_codec();
     case Message::cursorShape: return can_receive_cursor();
     case Message::videoRate: return has_video();
     case Message::sourceFps: return has_video() && can_switch_source_fps();
@@ -3745,6 +3732,7 @@ bool Channel::allows(Message type) const noexcept {
 void Channel::send(Message type, std::span<const char> payload) {
     if (!allows(type) || payload.size() > payload_limit(type, state_->server))
         fail(L"이 연결에서 지원하지 않는 원격 접속 메시지입니다.");
+    if (type == Message::keepAlive && state_->server && state_->video) state_->video->checkpoint();
     const MessageDeadline deadline(state_->sendEnd, stalled);
     const auto size = encode_number(payload.size());
     const std::array<char, 5> header{static_cast<char>(type), size[0], size[1], size[2], size[3]};
@@ -3755,13 +3743,66 @@ void Channel::send_timed_frame(std::span<const char> payload, const FrameMeasure
                                Clock::time_point sendStart) {
     if (!state_->server || !has_video() || payload.empty() || payload.size() > maximumFrame)
         fail(L"원격 영상 측정 데이터를 보낼 수 없습니다.");
+    const TimedFrameHeader timing{measurements, monotonic_microseconds(sendStart)};
+    if (state_->video) {
+        state_->video->send(payload, timing);
+        return;
+    }
     const MessageDeadline deadline(state_->sendEnd, 5s);
     const auto size = encode_number(payload.size() + sizeof(TimedFrameHeader));
     std::array<char, 5 + sizeof(TimedFrameHeader)> header{static_cast<char>(Message::timedFrame),
         size[0], size[1], size[2], size[3]};
-    const TimedFrameHeader timing{measurements, monotonic_microseconds(sendStart)};
     std::memcpy(header.data() + 5, &timing, sizeof(timing));
     state_->tls.write(header, payload);
+}
+
+void Channel::configure_video_transport() {
+    if (!(state_->capabilities & videoDatagramCapability)) return;
+    namespace wire = video_datagram;
+    const MessageDeadline receiveDeadline(state_->receiveEnd, 3s);
+    const MessageDeadline sendDeadline(state_->sendEnd, 3s);
+    wire::Key key{};
+    wire::Offer offer{};
+    char ready{};
+    if (state_->server) {
+        if (state_->path != ConnectionPath::relay && state_->path != ConnectionPath::externalDirect &&
+            BCryptGenRandom(nullptr, key.data(), static_cast<ULONG>(key.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0)
+            state_->video = VideoLane::bind_to(*state_->socket, key, true);
+        const auto datagramPort = state_->video ? state_->video->port() : 0;
+        offer = wire::make_offer(static_cast<std::uint16_t>(datagramPort), key);
+        state_->tls.write(offer);
+        SecureZeroMemory(offer.data(), offer.size());
+        SecureZeroMemory(key.data(), key.size());
+        state_->tls.read({&ready, 1});
+        if (ready != 1 || !state_->video || !state_->video->accept()) state_->video.reset();
+        ready = static_cast<char>(state_->video != nullptr);
+        state_->tls.write({&ready, 1});
+        state_->tls.read({&ready, 1});
+        if (ready != 1) state_->video.reset();
+    } else {
+        state_->tls.read(offer);
+        const auto datagramPort = wire::read_le<std::uint16_t>(offer.data());
+        if (datagramPort) {
+            std::memcpy(key.data(), offer.data() + sizeof(datagramPort), key.size());
+            state_->video = VideoLane::bind_to(*state_->socket, key, false);
+            if (state_->video && !state_->video->announce(*state_->socket, datagramPort)) state_->video.reset();
+        }
+        SecureZeroMemory(offer.data(), offer.size());
+        SecureZeroMemory(key.data(), key.size());
+        ready = static_cast<char>(state_->video != nullptr);
+        state_->tls.write({&ready, 1});
+        state_->tls.read({&ready, 1});
+        if (ready != 1 || !state_->video || !state_->video->confirm()) state_->video.reset();
+        ready = static_cast<char>(state_->video != nullptr);
+        state_->tls.write({&ready, 1});
+    }
+}
+
+bool Channel::uses_video_datagrams() const noexcept { return state_->video != nullptr; }
+bool Channel::video_needs_key_frame() { return state_->video && state_->video->needs_key_frame(); }
+void* Channel::video_feedback_event() const noexcept { return state_->video ? state_->video->feedback_event() : nullptr; }
+void Channel::receive_video_datagrams(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver) {
+    if (state_->video) state_->video->receive(stop, deliver);
 }
 
 Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* bodyRead, const ReceiveBuffer& buffer) {
@@ -3777,7 +3818,7 @@ Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* 
     const auto begin = bodyRead ? Clock::now() : Clock::time_point{};
     auto& destination = buffer ? buffer(type, static_cast<std::size_t>(length)) : payload;
     destination.resize(static_cast<std::size_t>(length));
-    state_->tls.read(destination);
+    if (length) state_->tls.read(destination);
     if (bodyRead) *bodyRead = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin);
     return type;
 }
@@ -3810,6 +3851,7 @@ Mode Channel::receive_ready(Mode requested) {
     if (requested.displayScale) encoded.displayScale = dimension(4);
     if (!encoded.valid() || encoded.width > requested.width || encoded.height > requested.height)
         fail(L"상대 PC가 올바르지 않은 원격 영상 해상도를 보냈습니다.");
+    configure_video_transport();
     return encoded;
 }
 

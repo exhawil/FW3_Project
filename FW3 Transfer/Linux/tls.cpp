@@ -1,4 +1,5 @@
 #include "host.hpp"
+#include "video_lane.hpp"
 #include "../remote_screen_protocol.hpp"
 
 #include <cerrno>
@@ -199,6 +200,8 @@ Connection::Connection(SSL_CTX* context, Fd socket)
     throw std::runtime_error("Host stopped");
 }
 
+Connection::~Connection() = default;
+
 void Connection::wait(int result, Clock::time_point deadline) {
     const auto error = SSL_get_error(tls_.get(), result);
     if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
@@ -242,16 +245,17 @@ Dimensions Connection::authenticate(EVP_PKEY* identity, std::span<const std::str
     std::array<char, 5> offer{};
     read(version);
     const std::string_view protocol(version.data(), version.size());
-    require(protocol == remote::screenProtocols[1] || protocol == remote::screenProtocols[3],
+    require(protocol == remote::screenProtocols.back(),
             "Only the current-screen protocol is supported");
-    codec_ = protocol == remote::screenProtocols[1] ? remote::Codec::hevc : remote::Codec::h264;
     read(client);
     const auto clientId = fingerprint(client);
     const auto viewerKey = import_key(client);
     read(clientNonce);
     read(offer);
     const std::array<char, 1> accepted{static_cast<char>(
-        static_cast<unsigned char>(offer[4]) & (remote::audioCapability | remote::sourceFpsCapability))};
+        static_cast<unsigned char>(offer[4]) & (remote::audioCapability | remote::sourceFpsCapability |
+                                               remote::videoDatagramCapability))};
+    datagramOffered_ = (static_cast<unsigned char>(accepted[0]) & remote::videoDatagramCapability) != 0;
     const auto width = read16(offer);
     fps_ = (width & remote::halfRateWidthFlag) ? 30 : 60;
     const Dimensions requested{width & ~remote::halfRateWidthFlag, read16(std::span(offer).subspan(2))};
@@ -293,7 +297,8 @@ Dimensions Connection::authenticate(EVP_PKEY* identity, std::span<const std::str
 }
 
 void Connection::send(Message type, std::span<const char> payload) {
-    std::array<char, 5 + remote::audioPacketBytes> packet{};
+    if (type == Message::keepAlive && video_) video_->checkpoint();
+    std::array<char, 5 + remote::audioPacketBytes> packet;
     require(payload.size() <= packet.size() - 5, "Invalid control packet size");
     const auto end = std::ranges::copy(packet_header(type, payload.size()), packet.begin()).out;
     std::ranges::copy(payload, end);
@@ -302,13 +307,42 @@ void Connection::send(Message type, std::span<const char> payload) {
 
 void Connection::send_frame(std::span<const char> payload, const remote::TimedFrameHeader& timing) {
     require(!payload.empty() && payload.size() <= remote::maximumFrame, "Invalid encoded frame size");
-    std::array<char, 5 + sizeof(timing)> packet{};
+    if (video_) {
+        video_->send(payload, timing);
+        return;
+    }
+    constexpr auto prefix = 5 + sizeof(timing);
+    // Fill the first TLS record with the header and video together.
+    std::array<char, SSL3_RT_MAX_PLAIN_LENGTH> packet;
     const auto end = std::ranges::copy(packet_header(Message::timedFrame, sizeof(timing) + payload.size()),
                                        packet.begin()).out;
     std::memcpy(end, &timing, sizeof(timing));
-    write(packet);
-    write(payload);
+    const auto count = std::min(payload.size(), packet.size() - prefix);
+    std::memcpy(packet.data() + prefix, payload.data(), count);
+    write(std::span(packet).first(prefix + count));
+    if (count < payload.size()) write(payload.subspan(count));
 }
+
+void Connection::configure_video_transport() {
+    if (!datagramOffered_) return;
+    namespace wire = remote::video_datagram;
+    wire::Key key{};
+    if (RAND_bytes(key.data(), static_cast<int>(key.size())) == 1) video_ = VideoLane::bind_to(fd(), key);
+    auto offer = wire::make_offer(video_ ? video_->port() : 0, key);
+    OPENSSL_cleanse(key.data(), key.size());
+    write(offer);
+    OPENSSL_cleanse(offer.data(), offer.size());
+    char ready{};
+    read({&ready, 1});
+    if (ready != 1 || !video_ || !video_->accept()) video_.reset();
+    ready = static_cast<char>(video_ != nullptr);
+    write({&ready, 1});
+    read({&ready, 1});
+    if (ready != 1) video_.reset();
+}
+
+bool Connection::video_needs_key_frame() { return video_ && video_->needs_key_frame(); }
+int Connection::video_feedback_fd() const noexcept { return video_ ? video_->fd() : -1; }
 
 Message Connection::receive(std::vector<char>& payload) {
     std::array<char, 5> header{};

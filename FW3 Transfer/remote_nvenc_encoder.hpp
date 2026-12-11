@@ -12,19 +12,18 @@ struct ID3D11Texture2D;
 
 namespace fw3::transfer::remote {
 
-class VideoEncoder {
+class NvencEncoder {
 public:
     enum class Surface { owned, capture };
     struct Completed {
         FrameMeasurements measurements;
         std::chrono::steady_clock::time_point encodedAt;
     };
-    VideoEncoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height,
-                 std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond, Codec codec = Codec::hevc,
-                 bool gameStream = false);
-    ~VideoEncoder();
-    VideoEncoder(const VideoEncoder&) = delete;
-    VideoEncoder& operator=(const VideoEncoder&) = delete;
+    NvencEncoder(ID3D11Device& device, std::uint32_t width, std::uint32_t height,
+                 std::uint32_t framesPerSecond, std::uint32_t bitsPerSecond);
+    ~NvencEncoder();
+    NvencEncoder(const NvencEncoder&) = delete;
+    NvencEncoder& operator=(const NvencEncoder&) = delete;
 
     [[nodiscard]] bool accepts_input() const noexcept;
     [[nodiscard]] bool pending() const noexcept;

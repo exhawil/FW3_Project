@@ -49,7 +49,8 @@ public final class RemoteHost extends Service {
     private static final String CHANNEL = "fw3_screen_share";
     static final String STOP = "com.fw3.transfer.viewer.STOP_SCREEN_SHARE";
     static final String STATE_CHANGED = "com.fw3.transfer.viewer.SCREEN_SHARE_CHANGED";
-    private static final int READY = 1, STATUS = 10, RATE = 16;
+    private static final int READY = 1, STATUS = 10, RATE = 16, INPUT_STATUS = 20;
+    private static final int CAPABILITY_INPUT_STATUS = 1 << 4, CAPABILITY_VIDEO_DATAGRAM = 1 << 6;
     private static final int MAX_FRAME_BYTES = 8 * 1024 * 1024;
     private static final byte[] EMPTY = new byte[0];
     static volatile boolean running;
@@ -295,13 +296,13 @@ public final class RemoteHost extends Service {
             if (!stopped) Log.i("FW3Host", "Remote negotiation: " + rejected.getMessage());
             return;
         }
-        try { stream(transport, socket, plain, requested[0], requested[1], density, requested[2]); }
+        try { stream(transport, socket, plain, requested[0], requested[1], density, requested[2], requested[3]); }
         catch (Exception problem) {
             if (!stopped) {
                 if (!plain.isClosed()) reportScreenFailure(transport);
                 Log.i("FW3Host", "Video stream failed: " + problem.getMessage());
             }
-        }
+        } finally { transport.close(); }
         if (!stopped) {
             Log.i("FW3Host", "Waiting for reconnect");
             updateNotification("화면 공유 중 · 등록한 PC의 재접속 대기 중");
@@ -354,7 +355,7 @@ public final class RemoteHost extends Service {
     }
 
     private void stream(Transport transport, SSLSocket socket, Socket plain, int requestedWidth, int requestedHeight,
-                        int density, int fps)
+                        int density, int fps, int capabilities)
             throws Exception {
         if (requestedWidth < 320 || requestedHeight < 200 || requestedWidth > 3840 || requestedHeight > 2160)
             throw new IOException("지원하지 않는 PC 창 해상도입니다.");
@@ -364,6 +365,7 @@ public final class RemoteHost extends Service {
         int width = ((int)(actualWidth * scale)) & ~1, height = ((int)(actualHeight * scale)) & ~1;
         if (width < 320 || height < 200) throw new IOException("영상 크기가 너무 작습니다.");
         send(transport, READY, new byte[]{(byte) width, (byte)(width >> 8), (byte) height, (byte)(height >> 8)});
+        if ((capabilities & CAPABILITY_VIDEO_DATAGRAM) != 0) transport.configureVideoHost(plain != relayClient);
         var message = new byte[5];
         receiveMessage(transport, message);
         int initialRate = requestedRate(message);
@@ -398,7 +400,7 @@ public final class RemoteHost extends Service {
                     width, height, initialRate, ending, message),
                 "FW3 Android remote input");
             reader.start();
-            encode(transport, plain, encoder);
+            encode(transport, plain, encoder, (capabilities & CAPABILITY_INPUT_STATUS) != 0);
         } catch (Exception problem) {
             if (!stopped && reader == null && !plain.isClosed()) reportScreenFailure(transport);
             throw problem;
@@ -519,7 +521,7 @@ public final class RemoteHost extends Service {
         }
     }
 
-    private void encode(Transport transport, Socket plain, MediaCodec encoder) throws IOException {
+    private void encode(Transport transport, Socket plain, MediaCodec encoder, boolean reportInput) throws Exception {
         var info = new MediaCodec.BufferInfo();
         var config = new AvcParameters();
         byte[] packet = EMPTY;
@@ -529,8 +531,27 @@ public final class RemoteHost extends Service {
         long firstFramePts = 0;
         long previousSendMicros = 0;
         long nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
+        int reportedInput = -1;
         while (!stopped && !plain.isClosed()) {
-            int index = encoder.dequeueOutputBuffer(info, 20000);
+            if (reportInput) {
+                int input = RemoteInput.isConnected() ? 0 : 3;
+                if (input != reportedInput) {
+                    send(transport, INPUT_STATUS, new byte[]{(byte)input});
+                    reportedInput = input;
+                }
+            }
+            if (transport.videoNeedsKeyFrame()) {
+                var request = new android.os.Bundle();
+                request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                encoder.setParameters(request);
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now >= nextKeepAlive) {
+                transport.videoCheckpoint();
+                send(transport, 9, EMPTY);
+                nextKeepAlive = now + 2000;
+            }
+            int index = encoder.dequeueOutputBuffer(info, transport.videoEncoderWaitMicros());
             if (stopped || plain.isClosed()) {
                 if (index >= 0) encoder.releaseOutputBuffer(index, false);
                 return;
@@ -540,14 +561,7 @@ public final class RemoteHost extends Service {
                 config.update(format.getByteBuffer("csd-0"));
                 config.update(format.getByteBuffer("csd-1"));
             }
-            if (index < 0) {
-                long now = SystemClock.elapsedRealtime();
-                if (now >= nextKeepAlive) {
-                    send(transport, 9, EMPTY);
-                    nextKeepAlive = now + 2000;
-                }
-                continue;
-            }
+            if (index < 0) continue;
             long outputReady = System.nanoTime();
             int length = 0;
             try {
@@ -572,14 +586,15 @@ public final class RemoteHost extends Service {
             if (length != 0) {
                 if (first) firstFramePts = info.presentationTimeUs;
                 final long captureElapsed = Math.max(0, info.presentationTimeUs - firstFramePts);
-                synchronized (output) {
-                    long sending = System.nanoTime();
-                    prepareTimedFrame(packet, length, ++sequence, captureElapsed,
-                        (sending - outputReady) / 1000, previousSendMicros);
-                    transport.write(packet, length);
-                    previousSendMicros = (System.nanoTime() - sending) / 1000;
+                long sending = System.nanoTime();
+                prepareTimedFrame(packet, length, ++sequence, captureElapsed,
+                    (sending - outputReady) / 1000, previousSendMicros);
+                if (!transport.sendVideoDatagram(packet, length,
+                        (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0)) {
+                    synchronized (output) { transport.write(packet, length); }
+                    nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
                 }
-                nextKeepAlive = SystemClock.elapsedRealtime() + 2000;
+                previousSendMicros = (System.nanoTime() - sending) / 1000;
                 if (first) {
                     first = false;
                     Log.i("FW3Host", "Sent first Android video frame");

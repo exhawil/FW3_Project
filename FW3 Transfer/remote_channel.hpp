@@ -58,7 +58,6 @@ enum class View { extended, current, control, game, guestDisplay };
 [[nodiscard]] constexpr bool uses_virtual_display(View view) noexcept {
     return view == View::extended || view == View::guestDisplay;
 }
-enum class Codec { hevc, h264 };
 enum class CursorShape : unsigned char {
     arrow, text, wait, cross, up, diagonalDown, diagonalUp, horizontal, vertical, move, forbidden, hand,
     progress, help, hidden
@@ -67,7 +66,6 @@ enum class CursorShape : unsigned char {
 struct Mode {
     std::uint16_t width{}, height{};
     View view{View::extended};
-    Codec codec{Codec::hevc};
     std::uint16_t displayScale{};
     bool singleDisplay{};
     bool remoteLogin{};
@@ -77,10 +75,10 @@ struct Mode {
 };
 
 enum class Message : unsigned char {
-    ready = 1, denied, pointer = 4, button, wheel, key, release, keepAlive, status, switchCodec, cursorShape,
+    ready = 1, denied, pointer = 4, button, wheel, key, release, keepAlive, status, cursorShape = 12,
     audioControl, audioSamples, audioStatus, videoRate, mediaKey = 18, clipboard, inputStatus = inputStatusMessageId,
     gameCatalog, gameSelect, gamepad, gamepadStatus, gameClockProbe, gameClockReply, timedFrame = timedFrameMessageId,
-    linuxText = 28, sourceFps
+    linuxText = 28, sourceFps, videoRecovery
 };
 
 inline std::int64_t monotonic_microseconds(std::chrono::steady_clock::time_point time) {
@@ -101,12 +99,16 @@ public:
                     const ReceiveBuffer& buffer = {});
     void send_timed_frame(std::span<const char> payload, const FrameMeasurements& measurements,
                           std::chrono::steady_clock::time_point sendStart);
+    void configure_video_transport();
+    [[nodiscard]] bool uses_video_datagrams() const noexcept;
+    [[nodiscard]] bool video_needs_key_frame();
+    [[nodiscard]] void* video_feedback_event() const noexcept;
+    void receive_video_datagrams(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver);
     [[nodiscard]] Mode receive_ready(Mode requested);
     void stop() noexcept;
     [[nodiscard]] std::stop_token stop_token() const noexcept;
     [[nodiscard]] ConnectionPath connection_path() const noexcept;
     [[nodiscard]] int round_trip_millis() const noexcept;
-    [[nodiscard]] bool can_switch_codec() const noexcept;
     [[nodiscard]] bool can_switch_source_fps() const noexcept;
     [[nodiscard]] bool can_receive_cursor() const noexcept;
     [[nodiscard]] bool can_stream_audio() const noexcept;

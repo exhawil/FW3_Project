@@ -89,10 +89,9 @@ final class GamepadInput {
         if (last != null) publish();
     }
 
-    byte[] resetForFocusLoss() {
+    void resetForFocusLoss() {
         clearState();
         last = report();
-        return last;
     }
 
     private void clearState() {
