@@ -7,6 +7,12 @@ namespace fw3::guard {
 namespace {
 constexpr std::size_t tokenLength = 5;
 
+std::uint16_t token_hash(std::string_view token) {
+    std::uint32_t hash = 0;
+    for (unsigned char c : token) hash = hash * 131u + c;
+    return static_cast<std::uint16_t>(hash ^ (hash >> 16));
+}
+
 bool alnum(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
@@ -185,11 +191,31 @@ bool import_network_rule(std::string_view line, unsigned source, std::vector<Net
     return true;
 }
 
+void NetworkTokenIndex::rebuild(const std::vector<NetworkRule>& rules) {
+    bits_.reset();
+    for (const auto& rule : rules) {
+        if (!rule.key.starts_with('!')) break;
+        bits_.set(token_hash(std::string_view(rule.key).substr(1)));
+    }
+}
+
+bool NetworkTokenIndex::may_contain(std::string_view token) const {
+    return bits_[token_hash(token)];
+}
+
 NetworkMatch match_network_rules(const std::vector<NetworkRule>& rules, std::string_view host,
-                                 std::string_view target, bool secure, const RequestContext& context) {
+                                 std::string_view target, bool secure, const RequestContext& context,
+                                 const NetworkTokenIndex& index) {
     NetworkMatch result;
     if (rules.empty()) return result;
-    const auto lowerTarget = ascii_lower(target);
+    const bool generic = rules.front().key.starts_with('!');
+    std::string url;
+    if (generic) {
+        url.reserve(8 + host.size() + target.size());
+        url.append(secure ? "https://" : "http://").append(host).append(target);
+    }
+    const auto lower = ascii_lower(generic ? std::string_view(url) : target);
+    const auto lowerTarget = std::string_view(lower).substr(lower.size() - target.size());
     const auto visit = [&](std::string_view key, const auto& callback) {
         auto match = std::ranges::lower_bound(rules, key, std::less<>{}, &NetworkRule::key);
         while (match != rules.end() && match->key == key) callback(*match++);
@@ -214,15 +240,12 @@ NetworkMatch match_network_rules(const std::vector<NetworkRule>& rules, std::str
         if (dot == site.npos) break;
         site.remove_prefix(dot + 1);
     }
-    if (rules.front().key.starts_with('!')) {
-        std::string url = secure ? "https://" : "http://";
-        url.append(host).append(target);
-        const auto lower = ascii_lower(url);
+    if (generic) {
         std::array<char, tokenLength + 1> key{};
         key[0] = '!';
         for (std::size_t i = 0; i + tokenLength <= lower.size(); ++i) {
             const auto token = std::string_view(lower).substr(i, tokenLength);
-            if (!std::ranges::all_of(token, alnum)) continue;
+            if (!index.may_contain(token) || !std::ranges::all_of(token, alnum)) continue;
             std::ranges::copy(token, key.begin() + 1);
             visit({key.data(), key.size()}, [&](const auto& rule) {
                 if (matches_destination(rule, host) && matches_context(rule, context) &&

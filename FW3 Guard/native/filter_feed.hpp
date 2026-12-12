@@ -45,6 +45,7 @@ struct DownloadedRules {
     std::vector<RuleOrigin> origins;
     std::vector<std::string> sourceNames;
     std::vector<NetworkRule> networkRules;
+    NetworkTokenIndex networkTokens;
     std::vector<ScopedElementRule> scopedElements;
     std::vector<std::string> scopedHostExceptions;
     bool globalNetworkExceptions = false;

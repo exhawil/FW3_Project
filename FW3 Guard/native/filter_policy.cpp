@@ -391,7 +391,7 @@ std::string FilterPolicy::element_style(std::string_view host) const {
     };
     collect(downloaded_->shownElements, excluded, true, true);
     if (excluded.contains("!all")) return {};
-    collect(downloaded_->hiddenElements, included, !excluded.contains("!generic"), !excluded.contains("!specific"));
+    collect(downloaded_->hiddenElements, included, false, !excluded.contains("!specific"));
     const auto same_site = [&](const auto& host) { return domain_matches(name, host); };
     for (const auto& rule : downloaded_->scopedElements) {
         if (std::ranges::any_of(rule.excludedSites, same_site) ||
@@ -401,15 +401,28 @@ std::string FilterPolicy::element_style(std::string_view host) const {
     }
     std::string style;
     unsigned batch = 0;
-    for (const auto selector : included) {
-        if (excluded.contains(selector)) continue;
+    const auto append = [&](std::string_view selector) {
+        if (excluded.contains(selector)) return;
         style += batch ? ",\n" : ":is(";
         style += selector;
         if (++batch == 64) {
             style += "){display:none!important}\n";
             batch = 0;
         }
+    };
+    // The empty-host range is already sorted and unique. Merge it directly instead of
+    // allocating a tree node per generic selector for each document.
+    auto specific = included.begin();
+    if (!excluded.contains("!generic")) {
+        for (const auto& rule : downloaded_->hiddenElements) {
+            if (!rule.host.empty()) break;
+            const std::string_view selector = rule.pathPrefix;
+            while (specific != included.end() && *specific < selector) append(*specific++);
+            if (specific != included.end() && *specific == selector) ++specific;
+            append(selector);
+        }
     }
+    while (specific != included.end()) append(*specific++);
     if (batch) style += "){display:none!important}\n";
     return style;
 }
@@ -427,7 +440,8 @@ RequestDecision FilterPolicy::request_decision(std::string_view host, std::strin
     if (!requestTarget.starts_with('/') || connect_action(host) != ConnectAction::inspect) return {};
     const auto name = normalize_host(host);
     const auto path = requestTarget.substr(0, requestTarget.find('?'));
-    if (downloaded_ && std::ranges::binary_search(downloaded_->dangerUrls, PathRule{name, std::string(requestTarget)})) {
+    if (downloaded_ && !downloaded_->dangerUrls.empty() &&
+        std::ranges::binary_search(downloaded_->dangerUrls, PathRule{name, std::string(requestTarget)})) {
         return {{BlockReason::threatUrl, source_for(*downloaded_, 'T', name + ' ' + std::string(requestTarget), "Threat subscriptions"),
                  name + std::string(path)}};
     }
@@ -438,7 +452,8 @@ RequestDecision FilterPolicy::request_decision(std::string_view host, std::strin
         return rule.secure == secure && rule.host == name && rule.target == path;
     }); rule != requestInspectionExceptions_.end()) return {{}, "Site settings", inspection_request_url(*rule)};
     if (!downloaded_) return {};
-    const auto match = match_network_rules(downloaded_->networkRules, name, requestTarget, secure, context);
+    const auto match = match_network_rules(downloaded_->networkRules, name, requestTarget, secure, context,
+                                           downloaded_->networkTokens);
     const auto source = [&](const NetworkRule& rule) -> std::string_view {
         if (rule.source < downloaded_->sourceNames.size()) return downloaded_->sourceNames[rule.source];
         return "Filter subscriptions";

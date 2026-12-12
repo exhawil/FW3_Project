@@ -286,6 +286,7 @@ void sort_filter_rules(DownloadedRules& rules) {
     sort_unique(rules.dangerUrls);
     sort_unique(rules.origins);
     sort_unique(rules.networkRules);
+    rules.networkTokens.rebuild(rules.networkRules);
     sort_unique(rules.scopedElements);
     rules.scopedHostExceptions.clear();
     rules.globalNetworkExceptions = false;

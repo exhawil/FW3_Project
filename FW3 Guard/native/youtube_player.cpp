@@ -49,8 +49,11 @@ public:
 
 private:
     void whitespace() {
-        const auto first = remaining_.find_first_not_of(" \t\r\n");
-        remaining_.remove_prefix(first == remaining_.npos ? remaining_.size() : first);
+        while (!remaining_.empty()) {
+            const char c = remaining_.front();
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+            remaining_.remove_prefix(1);
+        }
     }
 
     bool take(char token) {
@@ -159,16 +162,25 @@ bool ad_member(std::string_view key) {
 
 bool player_shape(const std::vector<Member>& fields) {
     return std::ranges::any_of(fields, [](const auto& field) {
-        return field.key == "playabilityStatus" || field.key == "videoDetails" || field.key == "streamingData";
+        return field.value.starts_with('{') &&
+            (field.key == "playabilityStatus" || field.key == "videoDetails" || field.key == "streamingData");
     });
 }
 
-std::string_view member_value(std::string_view object, std::string_view key) {
+std::vector<Member> object_fields(std::string_view object) {
     JsonReader reader(object);
-    const auto fields = reader.members();
+    auto fields = reader.members();
     if (!fields || !trim_left(reader.tail()).empty()) return {};
-    const auto member = std::ranges::find(*fields, key, &Member::key);
-    return member == fields->end() ? std::string_view{} : member->value;
+    return std::move(*fields);
+}
+
+std::string_view member_value(const std::vector<Member>& fields, std::string_view key) {
+    const auto member = std::ranges::find(fields, key, &Member::key);
+    return member == fields.end() ? std::string_view{} : member->value;
+}
+
+std::string_view member_value(std::string_view object, std::string_view key) {
+    return member_value(object_fields(object), key);
 }
 
 std::string_view player_json(std::string_view body) {
@@ -265,7 +277,7 @@ std::optional<std::string> rewrite_object(const std::vector<Member>& fields, uns
     constexpr std::array wrappers{"playerResponse", "endpoint", "watchEndpoint", "unserializedPrefetchData", "response",
                                   "reelWatchSequenceResponse"};
     for (const auto& field : fields) {
-        if (player && ad_member(field.key)) {
+        if (player && ad_member(field.key) && field.value.starts_with('[')) {
             changed = true;
             continue;
         }
@@ -287,7 +299,15 @@ std::optional<std::string> rewrite_object(const std::vector<Member>& fields, uns
     return rewritten;
 }
 
+// This is only a rejection test. The parser still checks the structure and scope of each key.
+bool rewrite_candidate(std::string_view input, bool tunedWatch) {
+    return input.find("\"adPlacements\"") != input.npos || input.find("\"playerAds\"") != input.npos ||
+        input.find("\"adSlots\"") != input.npos || input.find("\"isAd\"") != input.npos ||
+        (tunedWatch && input.find("\"muteOnStart\"") != input.npos);
+}
+
 std::optional<std::string> rewrite_json(std::string_view input, unsigned depth, bool tunedWatch) {
+    if (!rewrite_candidate(input, tunedWatch)) return std::nullopt;
     JsonReader parser(input);
     if (trim_left(input).starts_with('{')) {
         const auto fields = parser.members();
@@ -313,12 +333,16 @@ std::optional<std::string> rewrite_json(std::string_view input, unsigned depth, 
 }
 
 bool rewrite_initial_json(std::string& response, std::size_t offset) {
-    const std::string_view input = std::string_view(response).substr(offset);
+    const auto end = response.find("</script>", offset);
+    if (end == response.npos) return false;
+    const auto input = std::string_view(response).substr(offset, end - offset);
+    if (!rewrite_candidate(input, false)) return false;
     JsonReader parser(input);
     const auto fields = parser.members();
     if (!fields) return false;
     const auto tail = trim_left(parser.tail());
-    if (!tail.starts_with(';') || !trim_left(tail.substr(1)).starts_with("</script>")) return false;
+    // YouTube may append referrer metadata after the assignment in the same script.
+    if (!tail.starts_with(';')) return false;
     const auto replacement = rewrite_object(*fields, 1, player_shape(*fields));
     if (!replacement) return false;
     response.replace(offset, parser.consumed(input), *replacement);
@@ -487,10 +511,11 @@ std::string tune_youtube_watch_request(std::string_view body, bool gzip) {
 bool playable_youtube_watch_response(std::string_view body) {
     const auto json = player_json(body);
     const auto playable = [](std::string_view object) {
-        const auto response = member_value(object, "playerResponse");
-        const auto player = response.empty() ? object : response;
+        auto player = object_fields(object);
+        const auto response = member_value(player, "playerResponse");
+        if (!response.empty()) player = object_fields(response);
         if (member_value(member_value(player, "playabilityStatus"), "status") != R"("OK")") return false;
-        const auto streams = member_value(player, "streamingData");
+        const auto streams = object_fields(member_value(player, "streamingData"));
         const auto abr = member_value(streams, "serverAbrStreamingUrl");
         const auto hasFormats = [](std::string_view formats) {
             return formats.starts_with('[') && trim_left(formats.substr(1)).starts_with('{');

@@ -265,11 +265,15 @@ int main() {
                        "||assets.example/ads/warn$script,important\n"
                        "@@||assets.example/ads/*$script\n"
                        "genericBanner*$image\n"
+                       "BannerWidget*$match-case,script\n"
                        "store.example,~checkout.store.example##.scoped-ad\n", *contextual, 0);
     sort_filter_rules(*contextual);
     const FilterPolicy scoped({}, {}, true, contextual, true);
     const auto script = RequestContext{"sub.store.example", ResourceType::script, RequestParty::third};
     const auto image = RequestContext{"sub.store.example", ResourceType::image, RequestParty::third};
+    const auto longQuery = "/video?" + std::string(2048, 'x');
+    require(static_cast<bool>(scoped.request_decision("assets.example", longQuery + "BannerWidget", true, script).block));
+    require(!scoped.request_decision("assets.example", longQuery + "bannerWidget", true, script).block);
     const auto changed = scoped.request_decision("blocked.example", "/login/widget.js", true, script);
     require(!changed.block && changed.source == "EasyList fixture" && has(changed.rule, "$script,domain="));
     require(static_cast<bool>(scoped.request_decision("blocked.example", "/login/widget.js", true, image).block));
@@ -289,6 +293,13 @@ int main() {
     require(!scoped.request_decision("trusted.assets.example", "/pixel", true, image).block);
     require(has(scoped.element_style("store.example"), ".scoped-ad"));
     require(!has(scoped.element_style("checkout.store.example"), ".scoped-ad"));
+    auto merged = std::make_shared<DownloadedRules>();
+    import_filter_feed("##.bbb\n##.ccc\n##.ddd\nstore.example##.aaa\nstore.example##.bbb\n"
+                       "store.example#@#.ccc\nstore.example##.eee\n", *merged);
+    sort_filter_rules(*merged);
+    const FilterPolicy cosmeticPolicy({}, {}, true, merged, true);
+    require(cosmeticPolicy.element_style("store.example") ==
+            ":is(.aaa,\n.bbb,\n.ddd,\n.eee){display:none!important}\n");
 
     require(youtube_payload("www.youtube.com", "GET", "/watch?v=example") == YouTubePayload::document);
     require(youtube_payload("www.youtube.com", "GET", "/shorts/example") == YouTubePayload::shortsDocument);
@@ -340,6 +351,17 @@ int main() {
     require(!prune_youtube_ads(incomplete, YouTubePayload::player) && incomplete == metadata.substr(0, metadata.size() - 1));
     std::string unrelated = R"({"adPlacements":[],"test":true})";
     require(!prune_youtube_ads(unrelated, YouTubePayload::player));
+    const std::string suffix = ";var meta = document.createElement('meta'); meta.name = 'referrer';</script>";
+    const auto prefix = "<script>" + std::string(initialYouTubePlayer);
+    auto withMeta = prefix + metadata + suffix;
+    require(prune_youtube_ads(withMeta, YouTubePayload::document) && withMeta == prefix + wanted + suffix);
+    auto partial = prefix + metadata + ";var meta";
+    require(!prune_youtube_ads(partial, YouTubePayload::document) && partial == prefix + metadata + ";var meta");
+    for (std::string other : {R"({"videoDetails":"title","adSlots":[1]})",
+                              R"({"videoDetails":{},"playerAds":"description","adSlots":{"name":"keep"}})"}) {
+        const auto original = other;
+        require(!prune_youtube_ads(other, YouTubePayload::player) && other == original);
+    }
     auto watch = "{\"playerResponse\":" + metadata + ",\"nextResponse\":{\"adSlots\":[1]}}";
     require(prune_youtube_ads(watch, YouTubePayload::player));
     require(watch == "{\"playerResponse\":" + wanted + ",\"nextResponse\":{\"adSlots\":[1]}}");

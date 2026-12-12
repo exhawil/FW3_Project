@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bitset>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -35,6 +36,15 @@ struct NetworkRule {
     auto operator<=>(const NetworkRule&) const = default;
 };
 
+// Negative lookups only. Hash collisions still require an exact rule lookup.
+class NetworkTokenIndex {
+    std::bitset<65536> bits_;
+public:
+    void rebuild(const std::vector<NetworkRule>& rules);
+    [[nodiscard]] bool may_contain(std::string_view token) const;
+    bool operator==(const NetworkTokenIndex&) const = default;
+};
+
 struct NetworkMatch {
     const NetworkRule* block = nullptr;
     const NetworkRule* allow = nullptr;
@@ -42,7 +52,7 @@ struct NetworkMatch {
 
 [[nodiscard]] bool import_network_rule(std::string_view line, unsigned source, std::vector<NetworkRule>& rules);
 [[nodiscard]] NetworkMatch match_network_rules(const std::vector<NetworkRule>& rules, std::string_view host,
-    std::string_view target, bool secure, const RequestContext& context);
+    std::string_view target, bool secure, const RequestContext& context, const NetworkTokenIndex& index);
 [[nodiscard]] ResourceType filter_resource(std::string_view destination, std::string_view mode);
 [[nodiscard]] std::string filter_initiator(std::string_view address);
 

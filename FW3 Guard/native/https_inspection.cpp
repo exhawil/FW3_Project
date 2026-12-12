@@ -625,6 +625,7 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         std::size_t playerStart = std::string::npos;
         std::size_t reelsStart = std::string::npos;
         std::size_t headEndCandidate = std::string::npos;
+        bool playerComplete = false, reelsComplete = !shortsDocument;
         bool headProcessed = youtubeDocument && pageStyle.empty() && stylesheetUrl.empty();
         while (firstBytes.size() <= limit) {
             DWORD received = 0;
@@ -632,22 +633,24 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
             if (timing && firstBytes.empty() && received) timing->first = timing->elapsed();
             if (!received) { complete = true; break; }
             firstBytes.append(body.data(), received);
+            if (playerJson) continue;
+            const auto recent = std::string_view(firstBytes).substr(markerSearch);
+            if (!headProcessed && headEndCandidate == firstBytes.npos) {
+                const auto found = ascii_lower(recent).find("</head");
+                if (found != firstBytes.npos) headEndCandidate = markerSearch + found;
+            }
             if (videoPayload == YouTubePayload::none) {
-                headTag = head_end(ascii_lower(firstBytes));
+                if (headEndCandidate != firstBytes.npos) headTag = head_end(ascii_lower(firstBytes));
                 if (headTag != firstBytes.npos) break;
             } else if (youtubeDocument) {
                 if (playerStart == firstBytes.npos) playerStart = firstBytes.find(initialYouTubePlayer, markerSearch);
                 if (shortsDocument && reelsStart == firstBytes.npos) reelsStart = firstBytes.find(initialYouTubeReels, markerSearch);
                 const auto scriptComplete = [&](std::size_t start) {
-                    return start != firstBytes.npos && firstBytes.find("</script>", start) != firstBytes.npos;
+                    return start != firstBytes.npos && firstBytes.find("</script>", std::max(start, markerSearch)) != firstBytes.npos;
                 };
-                if (scriptComplete(playerStart) && (!shortsDocument || scriptComplete(reelsStart))) break;
-            }
-            if (streamPrefix) {
-                if (!headProcessed && headEndCandidate == firstBytes.npos) {
-                    const auto found = ascii_lower(std::string_view(firstBytes).substr(markerSearch)).find("</head");
-                    if (found != firstBytes.npos) headEndCandidate = markerSearch + found;
-                }
+                playerComplete = playerComplete || scriptComplete(playerStart);
+                reelsComplete = reelsComplete || scriptComplete(reelsStart);
+                if (playerComplete && reelsComplete) break;
             }
             const auto overlap = shortsDocument ? initialYouTubeReels.size() - 1 :
                 youtubeDocument ? initialYouTubePlayer.size() - 1 : sizeof("</head") - 2;
@@ -676,6 +679,7 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
             if (headTag == firstBytes.npos && youtubeDocument) {
                 headTag = head_end(ascii_lower(firstBytes));
             }
+            if (headTag < forwardedBytes) headTag = firstBytes.npos;
             const auto markup = style_markup(headTag);
             if (!markup.empty()) firstBytes.insert(headTag, markup);
         }
