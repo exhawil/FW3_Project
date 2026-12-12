@@ -1,0 +1,25 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="FW3 WSL2" Manufacturer="FW3" Version="$(var.Version)" Scope="perMachine" UpgradeCode="D67FC86E-BAFB-44BE-8D52-6249DDAE3139">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 WSL2 is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FW3 WSL2">
+        <Component Id="Gui">
+          <File Id="GuiExe" Source="$(var.GUI)" KeyPath="yes">
+            <Shortcut Id="StartMenuApp" Name="FW3 WSL2" Directory="ProgramMenuFolder" Advertise="no" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+          </File>
+        </Component>
+        <Component Id="Cli">
+          <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main">
+      <ComponentRef Id="Gui" />
+      <ComponentRef Id="Cli" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,228 @@
+<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--text);font:var(--body,14px)/1.45 "Segoe UI","Malgun Gothic",sans-serif;height:100vh;display:flex;flex-direction:column}
+main{display:grid;grid-template-columns:minmax(0,1fr) 372px;flex:1;min-height:0}
+nav,aside{min-width:0;min-height:0}
+nav{display:flex;flex-direction:column;border-right:1px solid var(--line)}
+nav header{padding:18px 18px 10px;justify-content:flex-start;gap:8px}
+#count{font-variant-numeric:tabular-nums}
+#system{justify-content:flex-start;margin-top:auto;padding:12px 18px;display:flex;align-items:center;gap:7px}
+aside,footer,#track{background:var(--surface)}
+aside{padding:16px 18px;overflow:auto}
+header,.row,.buttons,footer{display:flex;gap:8px;align-items:center}
+header,.row{justify-content:space-between}
+.buttons{flex-wrap:wrap}
+h1,h2,p{margin:0}
+h1{font-size:var(--title,20px);overflow-wrap:anywhere}
+h2{font-size:1.05em;font-weight:600}
+small,footer,p,.tag{color:var(--muted);font-size:inherit}
+.tag{font-size:.92em}
+p{margin:6px 0;overflow-wrap:anywhere}
+button,select{font:inherit;border:1px solid var(--line);color:inherit;background:var(--surface);border-radius:5px;min-height:32px;cursor:pointer}
+button{padding:4px 10px}
+button.primary{background:var(--accent);color:var(--on);border-color:transparent;min-width:78px;font-weight:600}
+button:hover:not(:disabled),select:hover:not(:disabled){border-color:var(--accent)}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:disabled,select:disabled{cursor:default;opacity:.55}
+select{padding:3px 6px;min-width:0;max-width:100%;text-overflow:ellipsis}
+#cards{display:grid;grid-template-columns:repeat(auto-fill,100px);gap:6px 8px;padding:4px 14px 14px;overflow:auto;align-content:start}
+.card{position:relative;display:flex;align-items:center;flex-direction:column;gap:7px;padding:10px 5px 6px;border:1px solid transparent;background:transparent;border-radius:8px;height:96px;min-width:0}
+.card b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;max-width:100%;line-height:1.34;overflow:hidden;overflow-wrap:anywhere;font-weight:500}
+.card:hover:not(:disabled){background:var(--surface);border-color:var(--line)}
+.card[aria-pressed=true],.card[aria-pressed=true]:hover:not(:disabled){border-color:color-mix(in srgb,var(--accent) 48%,transparent);background:color-mix(in srgb,var(--accent) 9%,var(--canvas))}
+.card[aria-pressed=true] b{font-weight:600}
+.card.running:after{content:"";position:absolute;left:calc(50% + 11px);top:40px;border-radius:50%;width:9px;height:9px;background:var(--positive);border:2px solid var(--canvas)}
+.card svg,.tile{width:40px;height:40px;flex:none;border-radius:9px}
+.tile{display:grid;place-items:center;background:#143744;color:#c5f7df;font-size:17px;font-weight:600}
+.glyph{width:var(--icon,16px);height:var(--icon,16px);flex:none;fill:none;stroke:currentColor;stroke-width:16;stroke-linejoin:round;stroke-linecap:round}
+[data-icon]{display:inline-flex;align-items:center;justify-content:center;gap:8px}
+label .glyph,.manage .glyph,summary .glyph,.option .glyph{color:var(--accent)}
+.manage{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.manage button{justify-content:flex-start}
+#repair{grid-column:1/-1}
+section,details{border-top:1px solid var(--line);padding-top:11px;margin-top:11px}
+.row{margin-top:8px;min-height:26px}
+.row>label{flex-shrink:0}
+.row select{min-width:126px}
+#source{width:100%;flex:1;min-width:0}
+#launchRow{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+#launchRow .buttons button{flex:1}
+#status{display:block;overflow-wrap:anywhere}
+#reload{min-width:32px;padding:0}
+#modelInfo{white-space:pre-line;font-size:.94em;background:var(--canvas);border-radius:5px;padding:7px 10px;margin-top:8px}
+#conversion summary{display:flex;justify-content:flex-start;list-style:none}
+summary [data-icon=down]{margin-left:auto;color:var(--muted)}
+details[open] [data-icon=down]{transform:rotate(180deg)}
+.row label{min-width:65px;justify-content:flex-start}
+#source,#recipe{flex:1;min-width:0}
+
+#launchRow>div{min-width:0}
+#launchRow .buttons{flex:none}
+summary{cursor:pointer;font-weight:600}
+.switch{position:relative;padding:0;min-height:20px;height:20px;width:38px;border-radius:12px;background:var(--canvas);border-color:var(--muted)}
+.switch:before{content:"";position:absolute;top:3px;left:4px;width:12px;height:12px;border-radius:50%;background:var(--muted)}
+.switch[aria-checked=true]{background:var(--accent);border-color:var(--accent)}
+.switch[aria-checked=true]:before{left:20px;background:var(--on)}
+.option{display:block;width:100%;text-align:left;padding:14px;margin-top:12px}
+.option small{display:block;margin-top:4px}
+.option:first-of-type{border-color:var(--accent)}
+footer,#track{padding:10px 20px;overflow-wrap:anywhere;border-top:1px solid var(--line)}
+footer{min-height:42px}
+.live{color:var(--positive)}.error{color:var(--error)}
+#amount{color:var(--accent)}
+progress{display:block;width:100%;height:7px;appearance:none;margin:8px 0}
+progress::-webkit-progress-bar{background:var(--line);border-radius:6px}
+progress::-webkit-progress-value{background:var(--accent);border-radius:6px}
+[hidden]{display:none!important}
+</style>
+<main>
+<nav aria-label="Linux 앱"><header><h2>Linux 앱</h2><span id="count" class="tag"></span></header>
+<div id="cards"><button class="card" id="comfyui" aria-pressed="true"><svg viewBox="0 0 52 52" aria-hidden="true"><rect width="52" height="52" fill="#143744"/>
+<path d="M16 16H25Q31 16 31 23V29Q31 36 37 36M16 36H20Q25 36 25 29V23Q25 16 36 16" stroke="#6bd6c3" stroke-width="3" fill="none"/>
+<g fill="#c5f7df"><rect x="9" y="11" width="11" height="10" rx="3"/><rect x="32" y="31" width="11" height="10" rx="3"/></g>
+<g fill="#6bd6c3"><circle cx="14" cy="36" r="5"/><circle cx="38" cy="16" r="5"/></g></svg>
+<b>ComfyUI</b></button></div>
+<small class="tag" id="system" data-icon="system"><span id="systemName"></span></small></nav>
+<aside>
+<header id="launchRow"><div><h1 id="title">ComfyUI</h1><small id="status"></small></div>
+<div id="actions" class="buttons" hidden><button class="primary" id="launch" data-icon="play"><span id="launchLabel">실행</span></button><button id="stop" data-icon="stop" onclick="send('stop')">중지</button></div></header>
+<section hidden id="presets"><h2>설치 프리셋</h2>
+<button class="option" onclick="send('preset-auto')"><b data-icon="install">자동 설치 · 권장</b><small>지원되는 NVIDIA GPU에 CUDA와 Fast 적용 · 여유 공간 15 GB</small></button>
+<button class="option" onclick="send('preset-cpu')"><b data-icon="cpu">CPU 전용 설치</b><small>GPU 패키지 제외 · 여유 공간 5 GB</small></button>
+</section>
+<section id="options" hidden><h2>실행 설정</h2>
+<div id="devices">
+<div class="row"><label for="device" data-icon="device">실행 장치</label><select id="device" onchange="send('device '+this.value)"><option value="auto">GPU 자동 선택</option><option value="cpu">CPU</option></select></div>
+<div class="row"><label for="fast" data-icon="fast">GPU Fast 모드</label><button id="fast" role="switch" class="switch" aria-checked="true" aria-label="GPU Fast 모드" onclick="send('mode '+(checked(this)?'standard':'fast'))"></button></div>
+</div>
+<div class="row"><label for="mini" data-icon="mini">실행 후 런처 최소화</label><button id="mini" role="switch" class="switch" aria-label="실행 후 런처 최소화" aria-checked="false" onclick="send('minimize '+(checked(this)?'0':'1'))"></button></div>
+</section>
+<div id="comfyOptions" hidden>
+<details id="conversion"><summary data-icon="convert">SDXL 모델 변환<span data-icon="down"></span></summary>
+<div class="row"><label for="source" data-icon="source">원본</label><select id="source" onchange="describe()"></select><button id="reload" data-icon="reload" title="모델 목록 갱신" aria-label="모델 목록 갱신" onclick="send('models')"></button></div>
+<div class="row"><label for="recipe" data-icon="recipe">프리셋</label><select id="recipe" onchange="describe()"><option value="fast">NVFP4 Fast</option><option value="balanced">NVFP4 Balanced</option><option value="compact">NVFP4 Compact</option></select></div>
+<p id="modelInfo"></p>
+<div class="row"><button data-icon="checkpoints" onclick="send('folder-checkpoints')">체크포인트 폴더</button><button class="primary" id="convert" data-icon="convert"><span id="convertLabel">변환 시작</span></button></div>
+</details>
+<section><h2>ComfyUI 관리</h2><div class="manage"><button data-icon="folder" onclick="send('folder-models')">모델 폴더</button><button data-icon="output" onclick="send('folder-output')">출력 폴더</button><button id="repair" data-icon="repair" onclick="send('repair')">설치 점검 및 복구</button></div></section>
+</div>
+</aside></main>
+<div hidden id="track"><header><strong id="stage"></strong><b id="amount"></b></header>
+<progress max="100" value="0" aria-label="단계별 진행률"></progress><small id="detail" role="status"></small></div>
+<footer role="status" aria-live="polite"></footer>
+<script>
+const get=id=>document.getElementById(id),send=cmd=>chrome.webview.postMessage(cmd);
+const paths=new Map();
+let iconSize=256;
+function icon(el,name){
+ el.dataset.icon=name;
+ if(!paths.has(name))return;
+ const ns='http://www.w3.org/2000/svg';
+ let svg=el.querySelector(':scope > svg.glyph');
+ if(!svg){
+  svg=document.createElementNS(ns,'svg');svg.setAttribute('class','glyph');svg.setAttribute('aria-hidden','true');
+  svg.setAttribute('viewBox','0 0 '+iconSize+' '+iconSize);
+  svg.append(document.createElementNS(ns,'path'));el.prepend(svg);
+ }
+ svg.firstChild.setAttribute('d',paths.get(name));
+}
+const checked=e=>e.getAttribute('aria-checked')==='true';
+const completed=new Map();
+const done=name=>Boolean((completed.get(name)||0)&(1<<get('recipe').selectedIndex));
+let selected='comfyui',available=false,installed=false,live=false,busy=true;
+const cards=new Map([['comfyui',get('comfyui')]]);
+function enable(){
+ document.querySelectorAll('button,select').forEach(e=>e.disabled=busy||!available);
+ get('fast').disabled=busy||!available||get('device').value==='cpu';
+ get('repair').disabled=busy||!available||live;
+ get('repair').title=live?'ComfyUI를 중지한 후 복구할 수 있습니다.':'';
+ get('convert').disabled=busy||!available||!get('source').value||done(get('source').value);
+}
+function show(){
+ const comfy=selected==='comfyui';
+ for(const [id,b] of cards)b.setAttribute('aria-pressed',String(id===selected));
+ get('title').textContent=cards.get(selected).querySelector('b').textContent;
+ get('status').textContent=comfy?(live?'실행 중 · 127.0.0.1:8188':installed?'설치됨':'설치 전'):'WSLg · '+selected;
+ get('actions').hidden=get('options').hidden=comfy&&!installed;
+ get('devices').hidden=!comfy;
+ get('comfyOptions').hidden=!comfy||!installed;
+ get('presets').hidden=!comfy||installed;
+ get('launchLabel').textContent=comfy&&live?'열기':'실행';
+ icon(get('launch'),comfy&&live?'open':'play');
+ get('stop').hidden=!comfy||!live;
+ enable();
+}
+function selectApp(id){
+ selected=id;send('select '+id);show();document.querySelector('aside').scrollTop=0;
+ document.querySelector('footer').textContent=id==='comfyui'?'장치와 Fast 설정은 다음 실행부터 적용됩니다.':'선택한 앱을 별도 창에서 실행합니다.';
+}
+get('comfyui').onclick=()=>selectApp('comfyui');
+get('launch').onclick=()=>send(selected==='comfyui'?'open':'run '+selected);
+get('conversion').ontoggle=()=>{if(get('conversion').open&&!busy)send('models')};
+get('convert').onclick=()=>send('convert '+get('recipe').value+' '+get('source').value);
+function describe(){
+ const [hint,suffix]={fast:['FFN 확장 70개 · 속도 우선','FFNin_NVFP4'],balanced:['FFN 확장 70개 + FP8 축소 60개','Mix_FFN'],compact:['FFN과 Attention에 FP8 추가 · 용량 우선','Mix_FFN_Attn']}[get('recipe').value];
+ const name=get('source').value;
+ get('modelInfo').textContent=hint+' · 원본 유지'+(name?'\n저장 파일  '+name.slice(0,-12).replace(/_?$/,'_')+suffix+'.safetensors':' · FP16/BF16 통합 체크포인트');
+ for(const opt of get('source').options)if(opt.value)opt.textContent=(done(opt.value)?'✓ 완료 · ':'')+opt.value;
+ get('convertLabel').textContent=done(name)?'변환 완료':'변환 시작';
+ icon(get('convert'),done(name)?'done':'convert');
+ get('source').title=name;enable();
+}
+chrome.webview.addEventListener('message',({data})=>{
+ const [type,...a]=data.split('|'),footer=document.querySelector('footer');
+ if(type==='icons'){
+  iconSize=Number(a[0]);document.body.style.setProperty('--icon',a[1]+'px');
+  for(const entry of a.slice(2)){const [key,d]=entry.split('=');paths.set(key,d)}
+  document.querySelectorAll('[data-icon]').forEach(e=>icon(e,e.dataset.icon));
+ }else if(type==='theme'){
+  for(const entry of a){const [key,val]=entry.split('=');document.body.style.setProperty('--'+key,val)}
+ }else if(type==='mode'){
+  get('device').value=a[0];get('fast').setAttribute('aria-checked',String(a[1]==='fast'));get('mini').setAttribute('aria-checked',String(a[2]==='1'));enable();
+ }else if(type==='models'){
+  const s=get('source'),old=s.value;s.replaceChildren();
+  completed.clear();
+  for(const row of a[0].split('\n').filter(Boolean)){
+   const name=row.slice(2);completed.set(name,Number(row[0]));s.add(new Option(name,name));
+  }
+  if(!s.length)s.add(new Option('지원하는 원본 없음',''));
+  if(completed.has(old))s.value=old;
+  else if(s.value)s.value=[...completed.keys()].find(name=>!done(name))||s.value;
+  describe();
+ }else if(type==='progress'){
+  get('track').hidden=false;get('stage').textContent=a[1];get('detail').textContent=a.slice(2).join('|');
+  get('amount').textContent=a[0]+'%';document.querySelector('progress').value=Number(a[0]);
+  footer.textContent='단계별 예상 진행률입니다. 창을 닫으면 최소화되고 작업은 계속됩니다.';
+ }else if(type==='state'){
+  const [platform,ready,running,...apps]=a;
+  available=platform==='1';installed=ready==='1';live=running==='1';
+  get('systemName').textContent=available?'WSL2 · Debian Slim':'WSL2 준비 필요';
+  get('comfyui').classList.toggle('running',live);
+  get('comfyui').title='ComfyUI · '+(live?'실행 중':installed?'설치됨':'설치 전');
+  for(const [id,b] of cards)if(id!=='comfyui'&&!apps.includes(id)){b.remove();cards.delete(id)}
+  for(const id of apps){
+   if(cards.has(id))continue;
+   const b=document.createElement('button'),name=id.split('.').pop()||id;
+   b.className='card';b.title=id;b.innerHTML='<span class="tile"></span><b></b>';
+   b.firstChild.setAttribute('aria-hidden','true');
+   const initials=name.match(/[A-Z0-9]/g)||[];
+   b.firstChild.textContent=(initials.length>1?initials.slice(0,2).join(''):name.slice(0,2)).toUpperCase();
+   b.querySelector('b').textContent=name.replace(/([a-z])([A-Z])/g,'$1 $2');
+   b.onclick=()=>selectApp(id);cards.set(id,b);get('cards').append(b);
+  }
+  const order=new Intl.Collator('ko',{numeric:true,sensitivity:'base'});
+  const sorted=apps.slice().sort((a,b)=>order.compare(cards.get(a).lastChild.textContent,cards.get(b).lastChild.textContent));
+  sorted.forEach((id,i)=>{const list=get('cards'),b=cards.get(id);if(list.children[i+1]!==b)list.insertBefore(b,list.children[i+1]||null)});
+  get('count').textContent=cards.size+'개';
+  if(!cards.has(selected)){selected='comfyui';send('select comfyui')}
+  show();
+ }else{
+  busy=type==='busy';footer.className=type;footer.textContent=a.join('|');
+  if(!busy)get('track').hidden=true;
+  enable();
+ }
+});
+describe();send('ready');
+</script></html>
