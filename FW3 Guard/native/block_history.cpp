@@ -300,6 +300,10 @@ std::optional<std::vector<BlockEntry>> read_recent_blocks(DWORD wait) {
 }
 } // namespace
 
+std::wstring_view current_request_app() noexcept {
+    return currentClient ? currentClient->executable() : std::wstring_view{};
+}
+
 std::vector<BlockEntry> recent_blocks() {
     return read_recent_blocks(100).value_or(std::vector<BlockEntry>{});
 }

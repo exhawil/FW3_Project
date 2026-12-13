@@ -17,6 +17,20 @@
     <span>이 사이트 허용<small id="site"></small></span>
     <input id="exception" type="checkbox" role="switch" aria-describedby="site" disabled>
   </label>
+  <label class="control">
+    <span>드래그·우클릭 제한 해제<small id="dragHint">이 사이트에서만 적용</small></span>
+    <input id="dragFree" type="checkbox" role="switch" aria-describedby="dragHint" disabled>
+  </label>
+  <button id="reloadPage" hidden>현재 페이지 새로고침</button>
+  <section>
+    <button type="button" id="pick" disabled>광고 표시 모드</button>
+    <small>영역 클릭 · 휠로 범위 변경 · Esc 종료</small>
+    <label class="control"><span>개인 모델 자동 숨김<small>검증 통과 후 95점 이상인 일부 요소</small></span>
+      <input id="auto" type="checkbox" role="switch" disabled>
+    </label>
+    <div id="learn" role="status">Guard AI 연결 확인 중…</div>
+    <button type="button" id="train" disabled>지금 학습</button>
+  </section>
   <p id="status" role="status"></p>
 </body>
 </html>

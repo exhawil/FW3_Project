@@ -27,12 +27,12 @@ public:
     void initialize_interpolation();
     void initialize_enhancement();
     void prepare_draw(bool intermediate);
-    void begin_frame(bool enhance);
-    [[nodiscard]] bool nvidia_history_advanced() const noexcept;
+    void begin_frame(bool enhance, bool interpolate);
+    [[nodiscard]] bool has_history() const noexcept;
     [[nodiscard]] bool enhancement_applied() const noexcept;
     [[nodiscard]] bool remember();
-    enum class Intermediate { unavailable, ready, nvidiaRepeated };
-    [[nodiscard]] Intermediate prepare_intermediate();
+    enum class Intermediate { unavailable, ready, timedOut };
+    [[nodiscard]] Intermediate prepare_intermediate(std::chrono::steady_clock::time_point expires);
 
 private:
     struct State;
@@ -43,7 +43,7 @@ class DisplayPresenter {
 public:
     struct Presentation {
         bool original{}, intermediate{}, interpolationCandidate{}, interpolationUnavailable{};
-        bool preparationTimedOut{}, presentationTimedOut{}, nvidiaRepeated{}, enhanced{};
+        bool preparationTimedOut{}, presentationTimedOut{}, enhanced{};
         std::chrono::steady_clock::time_point intermediateAt{}, originalAt{};
     };
     DisplayPresenter(HWND window, DisplaySize size, std::stop_token stop);

@@ -51,7 +51,7 @@ inline constexpr int activeBarGap = 3;
 inline constexpr int toolbarFieldResizeGrip = 12;
 inline constexpr int paneDivider = 6;
 inline constexpr int compactToolbarControl = 24;
-inline constexpr int controlCorner = 4;
+inline constexpr int controlCorner = 5;
 inline constexpr int floatingToolbarHeader = 30;
 inline constexpr int floatingToolbarGap = 3;
 }
@@ -117,6 +117,29 @@ private:
     HFONT previousFonts_[6]{};
     HBRUSH surface_ = nullptr;
 };
+
+enum class IndicatorTone { red, orange, yellow, violet, green };
+inline void paint_indicator(HDC dc, const Context& ui, POINT center, IndicatorTone tone, COLORREF foreground) noexcept {
+    const bool dark = ui.theme() == Theme::dark;
+    COLORREF color = foreground;
+    if (!ui.high_contrast()) {
+        switch (tone) {
+            case IndicatorTone::red: color = ui.colors().error; break;
+            case IndicatorTone::orange: color = dark ? RGB(255,155,80) : RGB(199,78,0); break;
+            case IndicatorTone::yellow: color = dark ? RGB(255,220,83) : RGB(164,126,0); break;
+            case IndicatorTone::violet: color = dark ? RGB(201,159,255) : RGB(121,65,191); break;
+            case IndicatorTone::green: color = ui.colors().positive; break;
+        }
+    }
+    const int r = ui.px(4);
+    const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    const auto previous = SetDCBrushColor(dc, color);
+    Ellipse(dc, center.x-r, center.y-r, center.x+r+1, center.y+r+1);
+    SetDCBrushColor(dc, previous);
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
+}
 
 void fill(HDC dc, RECT area, COLORREF color) noexcept;
 bool copy_text(HWND owner, std::wstring_view text) noexcept;

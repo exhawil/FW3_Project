@@ -1,5 +1,7 @@
 #include "cloudflare_dns.hpp"
 #include "app_ports.hpp"
+#include "ai_detection.hpp"
+#include <filesystem>
 #include "filter_policy.hpp"
 #include "gui_messages.hpp"
 #include "host_name.hpp"
@@ -22,6 +24,8 @@ namespace {
 void help(std::ostream& output) {
     output << "FW3 Guard\n"
               "  fw3guard --help\n"
+              "  fw3guard ai status|on|off|list|extension|learning|train\n"
+              "  fw3guard ai ad|normal|reset ID  (reset all clears feedback)\n"
               "  fw3guard check HOST\n"
               "  fw3guard filters status\n"
               "  fw3guard filters update\n"
@@ -29,6 +33,7 @@ void help(std::ostream& output) {
               "  fw3guard filters elements HOST\n"
               "  fw3guard filters catalog|list|add URL|remove URL|reset\n"
               "  fw3guard threats catalog|list|add URL|remove URL|update|reset\n"
+              "  fw3guard dpi status|on|off\n"
               "  fw3guard detection status|on|off\n"
               "  fw3guard kakao-banner status|on|off\n"
               "  fw3guard allowlist list|status|on|off\n"
@@ -37,6 +42,7 @@ void help(std::ostream& output) {
               "  fw3guard inspection-exceptions list|add HOST EXE_PATH|remove HOST EXE_PATH\n"
               "  fw3guard request-exceptions list|add URL|remove URL\n"
               "  fw3guard history [--apps]\n"
+              "  fw3guard compatibility status|on|off\n"
               "  fw3guard requests [watch SECONDS]\n"
               "  fw3guard exceptions list|add HOST|remove HOST\n"
               "  fw3guard exceptions add-domain DOMAIN|remove-domain DOMAIN\n"
@@ -153,6 +159,50 @@ const char* network_error(fw3::guard::NetworkResult result) {
 
 int main(int argc, char* argv[]) {
     using namespace fw3::guard;
+    if (argc>=3 && std::string_view(argv[1])=="ai") {
+        namespace det=fw3::guard::detection;
+        const std::string_view action=argv[2];
+        if (argc==3 && (action=="learning" || action=="train")) {
+            const auto report=det::learning(action=="train");
+            if (!report.valid) { std::cerr<<"Check the FW3 Guard AI installation and learning database.\n"; return 1; }
+            std::cout<<"personal="<<report.personal<<" total="<<report.total<<" ads="<<report.ads
+                     <<" normal="<<report.total-report.ads<<" pending="<<report.pending<<" last="<<report.last<<"\n";
+            return 0;
+        }
+        if (argc==3 && action=="extension") {
+            auto folder=det::extension_folder();
+            if (folder.empty()) { std::cerr << "Repair the FW3 Guard installation to restore the extension.\n"; return 1; }
+            auto utf8=std::filesystem::path(folder).u8string();
+            std::cout.write(reinterpret_cast<const char*>(utf8.data()),utf8.size()) << '\n';
+            return 0;
+        }
+        if (argc==3 && (action=="status" || action=="list")) {
+            const auto state=det::snapshot(action=="status");
+            if (action=="status") {
+                const auto status=state.status==det::Status::ready?"ready":state.status==det::Status::starting?"starting":
+                    state.status==det::Status::failed?"unavailable":"stopped";
+                std::cout<<"installed="<<state.installed<<" enabled="<<state.enabled<<" npu="<<status
+                         <<" scans="<<state.scans<<" cacheHits="<<state.hits<<"\n";
+            } else for(const auto& r:state.rows) {
+                std::cout<<r.id<<'\t'<<r.score/10.0<<"%\t"<<r.site<<'\t'<<r.host<<'/'<<r.file<<'\t'
+                         <<r.width<<'x'<<r.height<<'\t'<<(r.html?"html":"image")<<'\t'
+                         <<(r.choice==det::Choice::ad?"ad":r.choice==det::Choice::normal?"normal":"detect")<<'\n';
+            }
+            return 0;
+        }
+        if (argc==3 && (action=="on" || action=="off")) {
+            if(det::enable(action=="on")) return 0;
+            std::cerr<<"Check the FW3 Guard installation and data folder.\n";
+            return 1;
+        }
+        if (argc==4 && (action=="ad" || action=="normal" || action=="reset")) {
+            if(det::feedback(argv[3],action=="ad"?det::Choice::ad:action=="normal"?det::Choice::normal:det::Choice::reset)) return 0;
+            std::cerr<<"Unknown image ID or unable to save feedback.\n";
+            return 1;
+        }
+        std::cerr<<"Invalid AI command. See --help.\n";
+        return 2;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "kakao-banner") {
         const std::string_view action(argv[2]);
         if (action == "status") {
@@ -246,7 +296,7 @@ int main(int argc, char* argv[]) {
                 if (generation != cursor.generation) lastId = 0;
                 for (auto row = rows->rbegin(); row != rows->rend(); ++row) {
                     if (row->id <= lastId) continue;
-                    std::cout << row->time << '\t' << (row->reason == BlockReason::none ? "pass" : "block") << '\t'
+                    std::cout << row->time << '\t' << (row->reason == BlockReason::none || row->reason == BlockReason::siteDenied ? "pass" : "block") << '\t'
                               << (row->secure ? "https://" : "http://") << row->host << row->target << '\t'
                               << row->source << '\t' << row->rule << '\n';
                     lastId = row->id;
@@ -351,15 +401,18 @@ int main(int argc, char* argv[]) {
             return 0;
         }
     }
-    if (argc == 3 && std::string_view(argv[1]) == "detection") {
+    if (argc == 3 && (std::string_view(argv[1]) == "detection" || std::string_view(argv[1]) == "dpi" ||
+                      std::string_view(argv[1]) == "compatibility")) {
+        const bool compat = std::string_view(argv[1]) == "compatibility";
+        const bool dpi = std::string_view(argv[1]) == "dpi";
         const std::string_view action(argv[2]);
         if (action == "status") {
-            std::cout << (read_network_settings().defuseDetectors ? "on" : "off") << '\n';
+            std::cout << ((compat ? read_network_settings().autoCompatibility : dpi ? read_network_settings().dpiProtection : read_network_settings().defuseDetectors) ? "on" : "off") << '\n';
             return 0;
         }
         if (action == "on" || action == "off") {
-            if (!set_adblock_detection_guard(action == "on")) {
-                std::cerr << "Could not save detection settings.\n";
+            if (!(compat ? set_auto_compatibility : dpi ? set_dpi_protection : set_adblock_detection_guard)(action == "on")) {
+                std::cerr << "Could not save network settings.\n";
                 return 1;
             }
             notify_filter_cache();

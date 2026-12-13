@@ -227,43 +227,8 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     using Clock = std::chrono::steady_clock;
     struct ProbeOutput {
         HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-        HMODULE runtime{};
-        HANDLE reportHandle{};
-        int saved{-1};
-        int (__cdecl *duplicateTo)(int, int){};
-        int (__cdecl *closeDescriptor)(int){};
-        int (__cdecl *flush)(FILE*){};
-
-        explicit ProbeOutput(bool vendorDiagnostics) {
-            if (!vendorDiagnostics) return;
-            // NvOFFRUC uses the shared CRT, while fw3lan links its CRT statically.
-            runtime = LoadLibraryExW(L"ucrtbase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if (!runtime) return;
-            const auto duplicate = std::bit_cast<int (__cdecl *)(int)>(GetProcAddress(runtime, "_dup"));
-            duplicateTo = std::bit_cast<decltype(duplicateTo)>(GetProcAddress(runtime, "_dup2"));
-            closeDescriptor = std::bit_cast<decltype(closeDescriptor)>(GetProcAddress(runtime, "_close"));
-            flush = std::bit_cast<decltype(flush)>(GetProcAddress(runtime, "fflush"));
-            const auto process = GetCurrentProcess();
-            if (!duplicate || !duplicateTo || !closeDescriptor || !flush ||
-                !DuplicateHandle(process, output, process, &reportHandle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
-            const int descriptor = duplicate(1);
-            if (descriptor < 0) return;
-            if (duplicateTo(2, 1) == 0) {
-                saved = descriptor;
-                output = reportHandle;
-            } else closeDescriptor(descriptor);
-        }
-        ~ProbeOutput() {
-            if (saved >= 0) {
-                flush(nullptr);
-                duplicateTo(saved, 1);
-                closeDescriptor(saved);
-            }
-            if (reportHandle) CloseHandle(reportHandle);
-            if (runtime) FreeLibrary(runtime);
-        }
         void report(std::wstring_view line) const { write_output(output, line); }
-    } output(interpolate || enhance);
+    } output;
     using namespace std::chrono_literals;
     const transfer::Network network;
     const auto started = Clock::now();
@@ -383,7 +348,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     });
     remote::RemotePlayout playout(mode.framesPerSecond);
     std::uint64_t received{}, decoded{}, shown{}, generated{}, bytes{}, lateDrops{}, expiredBeforeDecode{}, swapDrops{};
-    std::uint64_t interpolationCandidates{}, preparationTimeouts{}, presentationTimeouts{}, nvidiaRepeated{},
+    std::uint64_t interpolationCandidates{}, preparationTimeouts{}, presentationTimeouts{},
         enhanced{};
     std::uint64_t decodedAtSwitch{};
     bool fpsAcknowledged{};
@@ -473,10 +438,9 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
                 interpolationCandidates += presentation.interpolationCandidate;
                 preparationTimeouts += presentation.preparationTimedOut;
                 presentationTimeouts += presentation.presentationTimedOut;
-                nvidiaRepeated += presentation.nvidiaRepeated;
                 enhanced += presentation.enhanced;
                 if (presentation.interpolationUnavailable)
-                    throw transfer::Error{L"이 비디오 장치에서 프레임 보간을 초기화할 수 없습니다."};
+                    throw transfer::Error{L"MediaPlay 0.9.18 이상 및 NVIDIA GPU 공유 텍스처 지원을 확인하세요."};
                 if (presentation.intermediate) {
                     ++generated;
                     intermediateAt = presentation.intermediateAt;
@@ -485,7 +449,6 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
                 if (presentation.interpolationCandidate) {
                     if (presentation.preparationTimedOut) interpolationResult = "preparation_timeout";
                     else if (presentation.presentationTimedOut) interpolationResult = "presentation_timeout";
-                    else if (presentation.nvidiaRepeated) interpolationResult = "nvidia_repeat";
                     else if (presentation.intermediate) interpolationResult = "nvidia";
                     else interpolationResult = "skipped";
                 }
@@ -552,19 +515,18 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
               probe_percentile(L"present_p95_us", displayTimes) +
               probe_frame_cadence(L"present", displayGaps, shown ? tail(lastShown) : us(deadline - sampling)));
     if (interpolate)
-        output.report(L"interpolated_frames\t" + std::to_wstring(generated) +
+        output.report(L"interpolation_engine\tmediaplay_d3d11_v1\ninterpolated_frames\t" + std::to_wstring(generated) +
               L"\nnvidia_interpolated_frames\t" + std::to_wstring(generated) +
               L"\ninterpolation_timeouts\t" + std::to_wstring(preparationTimeouts + presentationTimeouts) +
-              L"\nnvidia_repeated_frames\t" + std::to_wstring(nvidiaRepeated) +
+              L"\nnvidia_repeated_frames\t" + std::to_wstring(0) +
               L"\ninterpolation_candidate_pairs\t" + std::to_wstring(interpolationCandidates) +
               L"\ninterpolation_other_skips\t" +
-                  std::to_wstring(interpolationCandidates - generated - preparationTimeouts - presentationTimeouts -
-                                 nvidiaRepeated) +
+                  std::to_wstring(interpolationCandidates - generated - preparationTimeouts - presentationTimeouts) +
               L"\ntotal_display_frames\t" + std::to_wstring(shown + generated) +
               L"\ninterpolation_preparation_timeouts\t" + std::to_wstring(preparationTimeouts) +
               L"\ninterpolation_presentation_timeouts\t" + std::to_wstring(presentationTimeouts) + L"\n");
     if (enhance)
-        output.report(L"nvidia_enhanced_originals\t" + std::to_wstring(enhanced) + L"\n");
+        output.report(L"enhancement_engine\tmediaplay_clean_detail\nnvidia_enhanced_originals\t" + std::to_wstring(enhanced) + L"\n");
     if (display && details)
         output.report(L"present_expired_before_decode\t" + std::to_wstring(expiredBeforeDecode) + L"\n" +
               L"present_swap_drops\t" + std::to_wstring(swapDrops) + L"\n" +

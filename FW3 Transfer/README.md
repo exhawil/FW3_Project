@@ -203,11 +203,11 @@ fw3lan remote-probe <IPv4> <host-key> [--login] [--4k] [--extend] [--fps 30|60] 
 
 **원격 로그인**은 FW3 Transfer에서 Linux의 GNOME 로그인 화면을 엽니다. Windows와 Android의 기기 목록에서 Linux 서버를 선택합니다. 첫 연결에서는 SSH로 서버의 FW3 공개 지문을 확인합니다. 이후에는 기기 광고의 주소와 저장된 지문으로 연결합니다. 접속 기기를 FW3 키로 인증한 후 Ubuntu 로그인 화면에서 Linux 계정으로 로그인합니다. [Linux 원격 로그인 호스트 설정](Linux/README.md)
 
-Windows 원격 창의 **프레임 보간 · 2배 (NVIDIA)**는 모든 송신 해상도에서 Optical Flow SDK 5.0.7의 NvOFFRUC를 사용합니다. 수신 모니터에 원본과 보간 프레임을 모두 표시할 시간이 있을 때 중간 프레임을 만듭니다. GPU나 런타임이 보간을 지원하지 않으면 메뉴에 **사용할 수 없음**이 표시됩니다.
+Windows 원격 창의 **프레임 보간 · 2배 (MediaPlay)**는 수신 PC에 설치된 FW3 MediaPlay 0.9.18 이상의 fw3media.exe와 동일 NVIDIA GPU의 D3D11 텍스처를 공유합니다. 원본 두 장과 중간 출력 한 장을 세션 동안 재사용합니다. 4K까지 원본 해상도로 분석하고 모니터 표시 간격이 충분할 때만 중간 영상을 표시합니다. 작업자 준비 중이거나 기한을 넘기면 원본을 우선 표시합니다. MediaPlay나 GPU를 사용할 수 없으면 보간이 꺼집니다.
 
 플로팅 메뉴의 **원본 프레임률**에서 30 FPS 또는 60 FPS를 선택합니다. Linux로 원격 로그인할 때는 연결 중에 적용되며, Windows 호스트에서는 선택한 프레임률로 다시 연결합니다. 다음 원본이 늦으면 마지막 화면을 유지합니다. `remote-probe --fps 30 --interpolate`는 보간 프레임을 별도로 집계합니다.
 
-**NVIDIA 화질 개선**은 RTX Video 1.1로 압축 흔적을 완화하고, 수신 화면이 원본보다 크면 업스케일합니다. 두 기능을 켜면 수신기에서 영상만 후처리합니다. 런타임은 MSI와 별도로 `내 문서\FW3 Data\FW3 Transfer\Nvidia Tools`의 `Optical Flow 5.0.7`과 `RTX Video 1.1` 폴더에서 읽습니다. 빌드 시 SDK 경로가 다르면 CMake의 `FW3_NVIDIA_SDK_DIR`을 지정합니다. `remote-probe --interpolate --enhance`에서 NVIDIA 생성 프레임과 화질 개선이 적용된 원본 프레임 수를 확인할 수 있습니다.
+**MediaPlay 화질 개선**은 수신 PC에서 MediaPlay의 FW3Clean 약한 단계와 FW3Detail 셰이더를 사용합니다. 디코더의 YUV를 RGB로 변환할 때 잡티를 줄이고, 원본과 보간 결과를 표시할 때 윤곽을 보정합니다. 두 셰이더는 Transfer에 포함돼 보간 없이도 사용할 수 있습니다. 이전의 별도 NVIDIA 보간 및 화질 개선 SDK는 필요 없습니다. remote-probe --interpolate --enhance 출력에 사용 엔진을 표시합니다. 기존 nvidia_repeated_frames 필드는 호환성을 위해 0으로 유지합니다.
 
 관리자 권한 터미널에서 `remote-host`를 실행하려면 **기기 설정 → 관리자 창 제어 승인**에서 상대 기기를 승인해야 합니다. 승인 철회는 실행 중인 관리자 원격 제어에도 적용됩니다.
 

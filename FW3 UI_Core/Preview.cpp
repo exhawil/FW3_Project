@@ -447,6 +447,30 @@ LRESULT CALLBACK Preview::window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM
     return preview ? preview->message(message, wp, lp) : DefWindowProcW(hwnd, message, wp, lp);
 }
 
+bool verify_grip(const ui::Context& core) noexcept {
+    const auto dc = CreateCompatibleDC(nullptr);
+    if (!dc) return false;
+    const RECT area{0,0,ui::ToolbarLayout::grip_width(core),core.px(32)};
+    const auto bitmap = CreateBitmap(area.right,area.bottom,1,1,nullptr);
+    const auto original = bitmap ? SelectObject(dc,bitmap) : nullptr;
+    bool left = false, right = false;
+    if (original && original != HGDI_ERROR) {
+        ui::fill(dc,area,RGB(0,0,0));
+        ui::ToolbarLayout::paint_grip(dc,area,core,RGB(255,255,255));
+        for (LONG y=0; y<area.bottom && !(left && right); ++y) {
+            for (LONG x=0; x<area.right; ++x) {
+                if (GetPixel(dc,x,y) != RGB(255,255,255)) continue;
+                if (x < core.px(7)) left = true;
+                else right = true;
+            }
+        }
+        SelectObject(dc,original);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    return left && right;
+}
+
 int Preview::verify() noexcept {
     if (visibleFiles != static_cast<int>(std::size(files))) return 10;
     SetWindowTextW(search, L"zip");
@@ -471,6 +495,7 @@ int Preview::verify() noexcept {
     constexpr UINT dpis[]{96, 120, 144, 168, 192, 240, 288};
     for (const auto dpi : dpis) {
         if (!core.update_resources(dpi, theme)) return 20;
+        if (!verify_grip(core)) return 45;
         update_style();
         for (const Layout grid : {Layout{minimumWidth, minimumHeight}, Layout{initialWidth, initialHeight}}) {
             layout(grid);
@@ -527,7 +552,23 @@ int Preview::verify() noexcept {
                       core.px(8), core.px(275), true);
         const auto last = toolbar.group(4);
         const bool bottom = toolbar.rows() == 3 && last.bottom == core.px(104) + core.px(2);
+        // Some hosts supply the whole toolbar row, including its separator.
+        const auto button = CreateWindowW(WC_BUTTONW,L"",WS_CHILD,0,0,0,0,host,nullptr,nullptr,nullptr);
+        const int row = core.px(metrics::toolbarRow);
+        bool contained = button != nullptr;
+        for (const bool docked : {false,true}) {
+            toolbar.place({0,row,core.px(150),2*row}, {command,{{button,118}}},0,core.px(150),docked);
+            RECT actual{};
+            GetWindowRect(button,&actual);
+            MapWindowPoints(HWND_DESKTOP,host,reinterpret_cast<POINT*>(&actual),2);
+            const auto group = toolbar.group(1), item = toolbar.item(1,0);
+            const auto top = docked ? row : 2*row;
+            contained = contained && toolbar.rows() == 2 && EqualRect(&actual,&item) &&
+                item.bottom-item.top == core.px(metrics::toolbarButton) &&
+                group.top >= top+core.px(1) && group.bottom <= top+row-core.px(1);
+        }
         DestroyWindow(host);
+        if (!contained) return 46;
         if (!wrapped || !wide || !bottom) return 29;
     }
     wchar_t tempPath[MAX_PATH]{};

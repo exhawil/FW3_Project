@@ -289,6 +289,15 @@ FilterPolicy FilterPolicy::with_request_inspection_exceptions(std::vector<Reques
     return copy;
 }
 
+bool FilterPolicy::permits_temporary_tunnel(std::string_view host) const {
+    const auto name = normalize_host(host);
+    if (!supports_inspection(name) || connect_action(name) != ConnectAction::inspect ||
+        has_threat_url(name, downloaded_) ||
+        (downloaded_ && domain_list_matches(name, downloaded_->blockedHosts))) return false;
+    return std::ranges::none_of(pathRules_, [&](const auto& rule) { return rule.host == name; }) &&
+           std::ranges::none_of(inspectedDomains_, [&](const auto& domain) { return domain_matches(name, domain); });
+}
+
 bool FilterPolicy::has_app_inspection_exception(std::string_view host) const {
     if (appInspectionExceptions_.empty()) return false;
     const auto name = normalize_host(host);
@@ -482,7 +491,7 @@ RequestDecision FilterPolicy::request_decision(std::string_view host, std::strin
              "||" + blocked->host + blocked->pathPrefix}};
 }
 
-std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
+std::string FilterPolicy::proxy_auto_config(std::uint16_t port, bool dpiProtection) const {
     const bool feed = enabled_ && downloaded_ && !downloaded_->blockedHosts.empty();
     const bool danger = enabled_ && downloaded_ && !downloaded_->dangerHosts.empty();
     const bool defaults = enabled_ && inspectAll_ && defaultAllowedSites_;
@@ -528,19 +537,28 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
             script += "var fw3DangerUrlHosts = fw3Decode('" + encode_domains(dangerUrlHosts) + "');\n";
         }
     }
+    const auto proxyRoute = "'PROXY 127.0.0.1:" + std::to_string(port) + "'";
+    // A filtering exception still needs the CONNECT tunnel for DPI protection.
+    // Leave plain HTTP, nonstandard ports, local names and IP literals alone.
+    const std::string exceptionRoute = dpiProtection ? "fw3Exception(url, host)" : "'DIRECT'";
+    if (enabled_ && dpiProtection) {
+        script += "function fw3Exception(url, host) {\n"
+                  "  return /^https:\\/\\/[^/:]+(?::443)?(?:\\/|$)/i.test(url) && /^[a-z0-9.-]+$/.test(host)"
+                  " && host.indexOf('.') !== -1 && !/^[0-9.]+$/.test(host)"
+                  " && !/\\.(local|localhost|home\\.arpa)$/.test(host) ? " + proxyRoute + " : 'DIRECT';\n}\n";
+    }
     script += "function FindProxyForURL(url, host) {\n";
     if (enabled_) {
         script += "  if (url.indexOf('https:') !== 0 && url.indexOf('http:') !== 0) return 'DIRECT';\n"
                   "  host = host.toLowerCase().replace(/\\.$/, '');\n";
-        const auto writeDomainException = [&script](const std::string& host) {
-            script += "  if (host === '" + host + "' || dnsDomainIs(host, '." + host + "')) return 'DIRECT';\n";
+        const auto writeDomainException = [&script, &exceptionRoute](const std::string& host) {
+            script += "  if (host === '" + host + "' || dnsDomainIs(host, '." + host + "')) return " + exceptionRoute + ";\n";
         };
         for (const auto& exception : quickHosts_) {
             if (exception.starts_with(domainExceptionPrefix)) writeDomainException(exception.substr(domainExceptionPrefix.size()));
-            else script += "  if (host === '" + exception + "') return 'DIRECT';\n";
+            else script += "  if (host === '" + exception + "') return " + exceptionRoute + ";\n";
         }
         for (const auto& host : allowedHosts_) writeDomainException(host);
-        const auto proxyRoute = "'PROXY 127.0.0.1:" + std::to_string(port) + "'";
         const auto proxy = proxyRoute + ";\n";
         const auto inspect = "'PROXY 127.0.0.1:" + std::to_string(port) + "; DIRECT';\n";
         if (feed || danger || defaults) script += "  var reversed = host.split('').reverse().join('');\n";
@@ -555,10 +573,10 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port) const {
         if (inspectAll_) {
             for (const auto host : youtubeAssetHosts) {
                 if (connect_action(host) == ConnectAction::tunnel)
-                    script += "  if (host === '" + std::string(host) + "') return 'DIRECT';\n";
+                    script += "  if (host === '" + std::string(host) + "') return " + exceptionRoute + ";\n";
             }
             const auto direct = feed ? "fw3Matches(fw3DirectBlocks, reversed) && !fw3Matches(fw3Allow, reversed) ? " +
-                proxyRoute + " : 'DIRECT';\n" : "'DIRECT';\n";
+                proxyRoute + " : " + exceptionRoute + ";\n" : exceptionRoute + ";\n";
             script += "  if (host === 'googlevideo.com' || dnsDomainIs(host, '.googlevideo.com')) return " + direct;
             if (defaults) {
                 script += "  if (fw3Matches(fw3Defaults, reversed)";

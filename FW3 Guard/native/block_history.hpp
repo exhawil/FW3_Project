@@ -16,6 +16,18 @@ struct BlockDecision {
     explicit operator bool() const { return reason != BlockReason::none; }
 };
 
+// Preserve the history file/CLI reason codes, including existing AI userPath entries.
+enum class EventKind { pass, guardBlock, siteDenied, connectionFailure, aiBlock };
+constexpr EventKind event_kind(BlockReason reason, std::string_view source) {
+    if (reason == BlockReason::none) return EventKind::pass;
+    if (reason == BlockReason::siteDenied) return EventKind::siteDenied;
+    if (reason == BlockReason::inspectionFailure) return EventKind::connectionFailure;
+    if (reason == BlockReason::userPath && source == "Guard AI") return EventKind::aiBlock;
+    return EventKind::guardBlock;
+}
+
+[[nodiscard]] BlockDecision site_response(std::string_view headers, bool navigation);
+
 struct RequestDecision {
     BlockDecision block;
     std::string_view source;
@@ -78,6 +90,8 @@ private:
 };
 
 void record_block(std::string_view host, BlockDecision decision) noexcept;
+inline constexpr std::string_view compatibilitySource = "Cloudflare HTTP 403 (auto)";
+[[nodiscard]] std::wstring_view current_request_app() noexcept;
 [[nodiscard]] std::vector<BlockEntry> recent_blocks();
 [[nodiscard]] std::optional<std::vector<BlockEntry>> try_recent_blocks();
 [[nodiscard]] std::vector<std::string> quick_exceptions();

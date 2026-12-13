@@ -87,6 +87,8 @@ bool write_network_settings(const NetworkSettings& settings) {
     for (const auto& value : settings.filters) output << "filter=" << value << '\n';
     for (const auto& value : settings.threats) output << "threat=" << value << '\n';
     for (const auto& value : settings.resolvers) output << "dns=" << value << '\n';
+    if (!settings.autoCompatibility) output << "auto-compatibility=0\n";
+    output << "dpi=" << (settings.dpiProtection ? '1' : '0') << '\n';
     output << "active=" << settings.activeResolver << "\ndefuse-detectors=" << (settings.defuseDetectors ? '1' : '0') << '\n';
     if (!settings.defaultAllowedSites) output << "default-allowed-sites=0\n";
     for (const auto& domain : settings.inspectedDomains) output << "inspect-domain=" << domain << '\n';
@@ -161,6 +163,14 @@ NetworkSettings read_network_settings() {
         const auto key = std::string_view(line).substr(0, separator);
         auto url = line.substr(separator + 1);
         if (key == "active") { result.activeResolver = std::move(url); continue; }
+        if (key == "auto-compatibility" && (url == "0" || url == "1")) {
+            result.autoCompatibility = url == "1";
+            continue;
+        }
+        if (key == "dpi" && (url == "0" || url == "1")) {
+            result.dpiProtection = url == "1";
+            continue;
+        }
         if (key == "defuse-detectors" && (url == "0" || url == "1")) {
             result.defuseDetectors = url == "1";
             continue;
@@ -275,6 +285,20 @@ NetworkResult update_network_options(const auto& update) {
 }
 
 } // namespace
+
+bool set_auto_compatibility(bool enabled) {
+    return update_network_options([enabled](auto& settings) {
+        settings.autoCompatibility = enabled;
+        return NetworkResult::ok;
+    }) == NetworkResult::ok;
+}
+
+bool set_dpi_protection(bool enabled) {
+    return update_network_options([enabled](auto& settings) {
+        settings.dpiProtection = enabled;
+        return NetworkResult::ok;
+    }) == NetworkResult::ok;
+}
 
 bool set_adblock_detection_guard(bool enabled) {
     return update_network_options([enabled](auto& settings) {

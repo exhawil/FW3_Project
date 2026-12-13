@@ -5,6 +5,9 @@
 #include "youtube_player.hpp"
 #include "network_settings.hpp"
 #include "adblock_detection.hpp"
+#include "dpi.hpp"
+#include "browser_compatibility.hpp"
+#include "ai_detection.hpp"
 
 #include <windows.h>
 #include <wininet.h>
@@ -26,6 +29,54 @@ bool has(std::string_view text, std::string_view item) { return text.find(item) 
 }
 
 int main() {
+    using namespace std::literals;
+    require(event_kind(BlockReason::subscription, "List-KR") == EventKind::guardBlock);
+    require(event_kind(BlockReason::userPath, "Site settings") == EventKind::guardBlock);
+    require(event_kind(BlockReason::userPath, "Guard AI") == EventKind::aiBlock);
+    require(event_kind(BlockReason::inspectionFailure, "FW3 Guard HTTP 502") == EventKind::connectionFailure);
+    require(event_kind(BlockReason::none, "Guard AI") == EventKind::pass);
+    const auto cf = site_response("HTTP/2 403\r\nCF-Ray: sample\r\n\r\n", true);
+    require(event_kind(cf.reason, cf.source) == EventKind::siteDenied && cf.source == "Cloudflare HTTP 403");
+    require(site_response("HTTP/1.1 403 Forbidden\r\n\r\n", true).source == "HTTP 403");
+    require(site_response("HTTP/2 403\r\nCf-Mitigated: challenge\r\n\r\n", false).rule == "Cloudflare challenge");
+    require(!site_response("HTTP/1.1 200 OK\r\nServer: cloudflare\r\n\r\n", true));
+    require(!site_response("HTTP/1.1 403 Forbidden\r\n\r\n", false));
+    require(default_network_settings().autoCompatibility);
+    require(retryable_navigation("GET", "document", "navigate", true, false, false, false));
+    require(!retryable_navigation("POST", "document", "navigate", true, false, false, false));
+    require(!retryable_navigation("GET", "iframe", "navigate", true, false, false, false));
+    require(!retryable_navigation("GET", "document", "navigate", false, false, false, false));
+    require(!retryable_navigation("GET", "document", "navigate", true, true, false, false));
+    require(!retryable_navigation("GET", "document", "navigate", true, false, true, false));
+    require(!retryable_navigation("GET", "document", "navigate", true, false, false, true));
+    {
+        BrowserCompatibility cache;
+        BlockHistoryClient app(0, [](std::uintptr_t) { return std::wstring(L"chrome.exe"); });
+        BlockHistoryClient other(0, [](std::uintptr_t) { return std::wstring(L"msedge.exe"); });
+        require(!cache.begin("test.example", app.executable(), 100));
+        cache.configure(true);
+        require(!cache.begin("test.example", {}, 100));
+        require(cache.begin("test.example", app.executable(), 100));
+        require(!cache.begin("test.example", app.executable(), 101));
+        require(cache.matches("test.example", app, 102));
+        require(!cache.matches("test.example", other, 102));
+        require(!cache.matches("sub.test.example", app, 102));
+        require(!cache.matches("test.example", app, 600100));
+        require(cache.begin("test.example", app.executable(), 600101));
+        cache.configure(false);
+        require(!cache.matches("test.example", app, 600102));
+    }
+    const auto hello = "\x16\x03\x01\x00\x0c\x01" "example.org"sv;
+    require(hello_boundary(hello, "example.org") == 11);
+    require(!hello_boundary(hello.substr(0, 8), "example.org"));
+    require(!hello_boundary("GET /example.org", "example.org"));
+    require(!hello_boundary(hello, "other.org"));
+    {
+        const auto report = detection::parse_learning(R"({"ok":true,"pending":7,"version":36,"personal":0,"total":7,"ads":5,"last":"changed"})");
+        require(report.valid && report.total == 7 && report.ads == 5 && !report.personal && report.pending == 7);
+        require(!detection::parse_learning("{}").valid);
+        require(!detection::parse_learning(R"({"ok":true,"pending":7,"version":36,"personal":1,"total":3,"ads":5,"last":"changed"})").valid);
+    }
     const auto endpoint = parse_https_endpoint("https://Dns.Example:8443/dns-query?profile=home");
     require(endpoint && endpoint->host == L"dns.example" && endpoint->port == 8443 &&
             endpoint->path == L"/dns-query?profile=home");
@@ -167,6 +218,12 @@ int main() {
     const auto customPath = FilterPolicy({}, {{"example.com", "/ads"}})
         .with_app_inspection_exceptions({{"example.com", std::wstring(browser)}});
     require(!customPath.skips_inspection_for_app("example.com", browser));
+    require(!customPath.permits_temporary_tunnel("example.com"));
+    require(!compatibility.permits_temporary_tunnel("files.oaiusercontent.com"));
+    require(!global.permits_temporary_tunnel("googleads.g.doubleclick.net"));
+    require(!global.permits_temporary_tunnel("localhost"));
+    require(global.permits_temporary_tunnel("ordinary.example"));
+    require(!global.with_inspected_domains({"ordinary.example"}).permits_temporary_tunnel("www.ordinary.example"));
     require(compatibility.block_path("files.oaiusercontent.com", "/bad?x=1"));
     require(!compatibility.block_path("files.oaiusercontent.com", "/good"));
     require(compatibility.connect_action("sub.files.oaiusercontent.com") == ConnectAction::tunnel);
@@ -253,6 +310,18 @@ int main() {
     const auto exceptionPac = domainExceptions.proxy_auto_config(31234);
     require(has(exceptionPac, "host === 'phishing.example' || dnsDomainIs(host, '.phishing.example')"));
     require(has(exceptionPac, "if (host === 'delivery.example') return 'DIRECT';"));
+
+    const auto dpiPac = domainExceptions.proxy_auto_config(31234, true);
+    require(!has(exceptionPac, "fw3Exception("));
+    require(has(dpiPac, "function fw3Exception(url, host)"));
+    require(has(dpiPac, "if (host === 'delivery.example') return fw3Exception(url, host);"));
+    require(has(dpiPac, "dnsDomainIs(host, '.phishing.example')) return fw3Exception(url, host);"));
+    require(has(dpiPac, "dnsDomainIs(host, '.allowed.example')) return fw3Exception(url, host);"));
+    require(has(dpiPac, "fw3Matches(fw3Defaults, reversed)"));
+    require(has(dpiPac, " : fw3Exception(url, host);"));
+    require(has(dpiPac, " ? 'PROXY 127.0.0.1:31234' : 'DIRECT';"));
+    require(domainExceptions.connect_action("delivery.example") == ConnectAction::tunnel);
+    require(!has(FilterPolicy({}, {}, false).proxy_auto_config(31234, true), "fw3Exception("));
 
     const auto contextual = std::make_shared<DownloadedRules>();
     contextual->sourceNames = {"EasyList fixture"};

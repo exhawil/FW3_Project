@@ -70,6 +70,12 @@ input[role="switch"]:disabled {
   cursor: default;
 }
 
+section {border-top:1px solid color-mix(in srgb,CanvasText 18%,transparent);padding-top:12px;margin-top:10px}
+button {background:#143744;color:#c5f7df;border-radius:8px;font:inherit;padding:9px 12px;border:1px solid #369fa5;width:100%;cursor:pointer}
+button:disabled {opacity:.5;cursor:default}
+button:hover:not(:disabled){background:#215464}
+section small,#learn {display:block;line-height:1.55;font-size:12px;margin-top:6px;opacity:.85}
+#train {background:Canvas;color:CanvasText;padding:6px;margin-top:8px}
 #status {
   margin: 10px 0 0;
   overflow-wrap: anywhere;

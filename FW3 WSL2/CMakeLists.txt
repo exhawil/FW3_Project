@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FW3WSL2 VERSION 0.4.1 LANGUAGES CXX RC)
+project(FW3WSL2 VERSION 0.4.3 LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 include(FetchContent)

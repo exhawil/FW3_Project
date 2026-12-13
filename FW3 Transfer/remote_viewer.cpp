@@ -249,7 +249,7 @@ struct Viewer::State {
     HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
     HWND fpsWindow{}, inputNotice{}, qualityWindow{};
     const wchar_t* inputNoticeText{};
-    std::atomic<unsigned> preparationTimeouts{}, presentationTimeouts{}, nvidiaRepeatedFrames{};
+    std::atomic<unsigned> preparationTimeouts{}, presentationTimeouts{};
     std::atomic_bool recordFps{}, fpsRefreshPending{};
     std::mutex fpsLock;
     FpsMeter fpsMeter;
@@ -405,7 +405,6 @@ struct Viewer::State {
         }
         preparationTimeouts.store(0, std::memory_order_relaxed);
         presentationTimeouts.store(0, std::memory_order_relaxed);
-        nvidiaRepeatedFrames.store(0, std::memory_order_relaxed);
         interpolationUnavailable.store(false);
         videoEnhanced.store(false);
         videoReady.store(false);
@@ -850,17 +849,16 @@ struct Viewer::State {
         }
         AppendMenuW(menu, MF_STRING | (interpolateFrames.load() ? MF_CHECKED : 0) |
             (interpolationUnavailable.load() ? MF_GRAYED : 0), toggleInterpolation,
-            interpolationUnavailable.load() ? L"프레임 보간 · 사용할 수 없음" :
-            L"프레임 보간 · 2배 (NVIDIA)");
+            interpolationUnavailable.load() ? L"프레임 보간 · MediaPlay/GPU 확인" :
+            L"프레임 보간 · 2배 (MediaPlay)");
         if (interpolateFrames.load() && !interpolationUnavailable.load()) {
             const auto counts = L"세션 누계 · 준비 지연 " + std::to_wstring(preparationTimeouts.load()) +
-                                L" · 표시 지연 " + std::to_wstring(presentationTimeouts.load()) +
-                                L" · NVIDIA 반복 " + std::to_wstring(nvidiaRepeatedFrames.load());
+                                L" · 표시 지연 " + std::to_wstring(presentationTimeouts.load());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, counts.c_str());
         }
         AppendMenuW(menu, MF_STRING | (enhanceVideo.load() ? MF_CHECKED : 0), toggleEnhancement,
             enhanceVideo.load() && videoReady.load() && !videoEnhanced.load()
-                ? L"NVIDIA 화질 개선 · 미적용" : L"NVIDIA 화질 개선");
+                ? L"MediaPlay 화질 개선 · 미적용" : L"MediaPlay 화질 개선");
         const auto buffers = CreatePopupMenu();
         if (!buffers) return;
         for (unsigned i = 0; i <= bufferHighest - bufferLowest; ++i) {
@@ -1491,8 +1489,6 @@ struct Viewer::State {
                     preparationTimeouts.fetch_add(1, std::memory_order_relaxed);
                 if (presentation.presentationTimedOut)
                     presentationTimeouts.fetch_add(1, std::memory_order_relaxed);
-                if (presentation.nvidiaRepeated)
-                    nvidiaRepeatedFrames.fetch_add(1, std::memory_order_relaxed);
                 if (recordFps.load(std::memory_order_relaxed)) {
                     std::lock_guard hold(fpsLock);
                     fpsMeter.presented(presentation.intermediateAt, false);

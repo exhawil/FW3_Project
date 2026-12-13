@@ -4,7 +4,46 @@ const protection = document.querySelector("#protection");
 const exception = document.querySelector("#exception");
 const site = document.querySelector("#site");
 const status = document.querySelector("#status");
-let hostname;
+let hostname, tabId, online=false;
+const pick=document.querySelector("#pick"), auto=document.querySelector("#auto");
+const learn=document.querySelector("#learn"), train=document.querySelector("#train");
+function updatePicker() {
+  pick.disabled=!online || !hostname || exception.checked || !protection.checked;
+}
+async function report(action="status") {
+  train.disabled=true;
+  const result=await chrome.runtime.sendMessage({action});
+  online=!!result?.ok;
+  updatePicker();
+  if(!online) {
+    learn.textContent=result?.error==="inactive"?"Guard 보호와 Intel NPU 분석을 켜세요.":"Guard AI 모듈에 연결할 수 없습니다.";
+    return;
+  }
+  auto.disabled=false;
+  const note={accepted:"검증 통과 · 적용 완료",retained:"검증 후 기존 모델 유지",
+    more_data:"서로 다른 광고와 정상 사례가 더 필요합니다."}[result.last] ||
+    (result.pending>=100?"PC 유휴 시 학습 예정":"새 판정 "+result.pending+"/100");
+  learn.textContent=(result.personal?"개인 모델":"기본 모델")+" · 광고 "+result.ads+" · 정상 "+(result.total-result.ads)+" · "+note;
+  train.disabled=result.total<100;
+}
+pick.onclick=async()=>{
+  const reply=await chrome.tabs.sendMessage(tabId,{action:"pick"},{frameId:0}).catch(()=>null);
+  if(reply?.ok || reply===true) return window.close();
+  if (reply==null) return disconnected();
+  status.textContent=({
+    inactive:"Guard 보호와 Intel NPU 분석을 켜세요.",
+    disabled:"차단이 일시 중지되었거나 사이트 예외가 적용되어 있습니다.",
+    incognito:"시크릿 탭에서는 AI 광고 표시를 사용하지 않습니다.",
+    timeout:"Guard AI 응답이 지연되고 있습니다. 잠시 후 다시 시도하세요.",
+    missing:"Guard AI 모듈과 연결되지 않았습니다.",
+    busy:"페이지 상태가 바뀌었습니다. 다시 시도하세요."
+  })[reply.error] || "광고 표시를 시작할 수 없습니다. Guard AI 연결을 확인하세요.";
+};
+train.onclick=async()=>{learn.textContent="학습 및 검증 중…";await report("train");};
+auto.onchange=async()=>{
+  await chrome.storage.local.set({autoHide:auto.checked});
+  await chrome.runtime.sendMessage({action:"changed"});
+};
 
 function siteHostname(url) {
   if (!url) {
@@ -14,6 +53,46 @@ function siteHostname(url) {
   if (parsed.protocol === "https:" || parsed.protocol === "http:") {
     return parsed.hostname.replace(/\.$/, "");
   }
+}
+
+const reloadPage = document.querySelector("#reloadPage");
+function disconnected() {
+  reloadPage.hidden=false;
+  document.querySelector("#dragHint").textContent="탭 연결이 없습니다. 새로고침 후에도 안 되면 확장 사이트 액세스를 확인하세요.";
+}
+reloadPage.onclick=async()=>{
+  try { await chrome.tabs.reload(tabId); window.close(); }
+  catch { status.textContent="현재 탭을 직접 새로고침해 주세요."; }
+};
+
+async function initDragFree() {
+  const toggle = document.querySelector("#dragFree");
+  const hint = document.querySelector("#dragHint");
+  if (!hostname) {
+    hint.textContent = "일반 웹페이지에서 사용 가능";
+    return;
+  }
+  const key = "dragFree:" + hostname;
+  const available = await chrome.tabs.sendMessage(tabId, {action:"dragFreeReady"}, {frameId:0}).catch(() => false);
+  if (available !== key) {
+    disconnected();
+    return;
+  }
+  toggle.checked = (await chrome.storage.local.get(key))[key] === true;
+  toggle.disabled = false;
+  toggle.onchange = async () => {
+    toggle.disabled = true;
+    try {
+      if (toggle.checked) await chrome.storage.local.set({[key]:true});
+      else await chrome.storage.local.remove(key);
+      hint.textContent = "이 사이트에서만 적용";
+    } catch {
+      toggle.checked = !toggle.checked;
+      hint.textContent = "설정을 저장하지 못했습니다.";
+    } finally {
+      toggle.disabled = false;
+    }
+  };
 }
 
 async function refresh() {
@@ -28,6 +107,7 @@ async function refresh() {
   exception.checked = matchingSites.length > 0;
   exception.disabled = !hostname || (!matchingSites.includes(hostname) && Boolean(inheritedFrom));
   site.textContent = hostname ?? "웹 페이지에서 사용할 수 있습니다.";
+  updatePicker();
   status.textContent = inheritedFrom
     ? `상위 사이트(${inheritedFrom})의 예외가 적용됩니다.`
     : protection.checked ? "" : "차단이 일시 중지되었습니다.";
@@ -37,6 +117,7 @@ async function apply(change) {
   protection.disabled = exception.disabled = true;
   try {
     await change();
+    await chrome.runtime.sendMessage({action:"changed"});
     await refresh();
   } catch (error) {
     console.error(error);
@@ -90,8 +171,14 @@ exception.addEventListener("change", () => {
 
 try {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  tabId=tab?.id;
   hostname = siteHostname(tab?.url);
+  void initDragFree().catch(() => {
+    document.querySelector("#dragHint").textContent = "설정을 읽지 못했습니다.";
+  });
   await refresh();
+  auto.checked=(await chrome.storage.local.get({autoHide:false})).autoHide;
+  await report();
 } catch (error) {
   console.error(error);
   status.textContent = "차단 상태를 읽지 못했습니다. 팝업을 다시 열어 주세요.";

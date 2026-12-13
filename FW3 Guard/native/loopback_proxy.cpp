@@ -1,10 +1,13 @@
 #include <winsock2.h>
 #include "loopback_proxy.hpp"
+#include "ai_detection.hpp"
 #include "connect_request.hpp"
 #include "host_name.hpp"
 #include "https_inspection.hpp"
 #include "inspection_identity.hpp"
 #include "network_settings.hpp"
+#include "dpi.hpp"
+#include "browser_compatibility.hpp"
 #include "process_image.hpp"
 #include "youtube_player.hpp"
 
@@ -24,7 +27,9 @@ namespace fw3::guard {
 namespace {
 
 constexpr unsigned maxConnections = 32;
+constexpr unsigned maxRelays = 48;
 constexpr unsigned maxInspectionTunnels = 16;
+constexpr unsigned maxDpiTunnels = 96;
 constexpr DWORD headerTimeoutMs = 3000;
 
 class Socket {
@@ -57,23 +62,27 @@ struct ProxyState {
     PCCERT_CONTEXT certificate;
     InspectionAuthority* authority;
     HANDLE stop;
-    std::atomic<unsigned> active = 0;
+    std::atomic<unsigned> active = 0, relays = 0;
+    std::atomic_bool dpi = false;
     std::atomic<unsigned> tunnels = 0;
     std::mutex clientMutex;
-    std::array<std::optional<SOCKET>, maxConnections> clients{};
+    std::array<std::optional<SOCKET>, maxConnections + maxRelays + maxDpiTunnels> clients{};
 };
 
 struct Connection {
     Socket socket;
     ProxyState& state;
-    Connection(SOCKET owned, ProxyState& server) : socket(owned), state(server) {
+    bool internal;
+    bool tunnel = false;
+    Connection(SOCKET owned, ProxyState& server, bool relay) : socket(owned), state(server), internal(relay) {
         const std::lock_guard lock(state.clientMutex);
         *std::ranges::find(state.clients, std::optional<SOCKET>{}) = owned;
     }
     ~Connection() {
         const std::lock_guard lock(state.clientMutex);
         *std::ranges::find(state.clients, std::optional{socket.get()}) = std::nullopt;
-        --state.active;
+        if (tunnel) --state.tunnels;
+        else --(internal ? state.relays : state.active);
     }
 };
 
@@ -104,7 +113,7 @@ void respond(SOCKET socket, std::string_view status, std::string_view type = "te
     send_all(socket, response);
 }
 
-std::wstring client_image_path(SOCKET socket) {
+DWORD client_pid(SOCKET socket) {
     sockaddr_in client{}, proxy{};
     int clientBytes = sizeof(client), proxyBytes = sizeof(proxy);
     if (getpeername(socket, reinterpret_cast<sockaddr*>(&client), &clientBytes) == SOCKET_ERROR ||
@@ -124,12 +133,17 @@ std::wstring client_image_path(SOCKET socket) {
             if (row.dwLocalAddr == client.sin_addr.s_addr && row.dwRemoteAddr == proxy.sin_addr.s_addr &&
                 static_cast<unsigned short>(row.dwLocalPort) == client.sin_port &&
                 static_cast<unsigned short>(row.dwRemotePort) == proxy.sin_port && row.dwOwningPid) {
-                return process_image_path(row.dwOwningPid);
+                return row.dwOwningPid;
             }
         }
         break;
     }
     return {};
+}
+
+std::wstring client_image_path(SOCKET socket) {
+    const auto pid = client_pid(socket);
+    return pid ? process_image_path(pid) : std::wstring{};
 }
 
 bool public_origin(const sockaddr* address) {
@@ -196,6 +210,8 @@ struct RelayBuffer {
     int begin = 0;
     int end = 0;
     bool eof = false;
+    std::string_view firstHost;
+    int boundary = 0;
     bool empty() const { return begin == end; }
 };
 
@@ -213,20 +229,31 @@ bool forward_buffer(SOCKET source, SOCKET destination, bool readable, bool writa
         }
     }
     if (writable) {
-        const int sent = send(destination, buffer.data.data() + buffer.begin, buffer.end - buffer.begin, 0);
+        if (!buffer.firstHost.empty()) {
+            buffer.boundary = hello_boundary({buffer.data.data(), size_t(buffer.end)}, buffer.firstHost);
+            buffer.firstHost = {};
+        }
+        const int end = buffer.boundary > buffer.begin ? buffer.boundary : buffer.end;
+        const int sent = send(destination, buffer.data.data() + buffer.begin, end - buffer.begin, 0);
         if (sent == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) return false;
         if (sent > 0) {
             buffer.begin += sent;
+            if (buffer.begin >= buffer.boundary) buffer.boundary = 0;
             progress = true;
         }
     }
     return true;
 }
 
-void relay_tls(SOCKET client, SOCKET origin, std::string_view initialBytes, HANDLE stop) {
+void relay_tls(SOCKET client, SOCKET origin, std::string_view initialBytes, HANDLE stop, std::string_view splitHost) {
     u_long nonblocking = 1;
     if (ioctlsocket(client, FIONBIO, &nonblocking) == SOCKET_ERROR) return;
     RelayBuffer upload{}, download{};
+    if (!splitHost.empty()) {
+        const int on = 1;
+        setsockopt(origin, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+        upload.firstHost = splitHost;
+    }
     if (initialBytes.size() > upload.data.size()) return;
     std::ranges::copy(initialBytes, upload.data.begin());
     upload.end = static_cast<int>(initialBytes.size());
@@ -249,18 +276,18 @@ void relay_tls(SOCKET client, SOCKET origin, std::string_view initialBytes, HAND
     }
 }
 
-void tunnel_https(SOCKET client, const ConnectRequest& request, std::string_view bytes, ProxyState& state,
-                  bool appException) {
-    struct TunnelSlot {
-        std::atomic<unsigned>& count;
-        ~TunnelSlot() { --count; }
-    };
-    const auto occupied = state.tunnels.fetch_add(1);
-    const TunnelSlot slot{state.tunnels};
-    if (occupied >= maxInspectionTunnels) {
+void tunnel_https(Connection& connection, const ConnectRequest& request, std::string_view bytes, bool appException, bool temporary = false) {
+    const SOCKET client = connection.socket.get();
+    auto& state = connection.state;
+    const bool dpi = state.dpi.load();
+    // Long-lived exception tunnels must not consume all browser request slots.
+    if (state.tunnels.fetch_add(1) >= (dpi ? maxDpiTunnels : maxInspectionTunnels)) {
+        --state.tunnels;
         respond(client, "503 Service Unavailable");
         return;
     }
+    connection.tunnel = true;
+    --state.active;
     const Socket origin(connect_to_origin(request.host, request.port, state.stop, !appException));
     if (origin.get() == INVALID_SOCKET) {
         const BlockDecision failure{BlockReason::inspectionFailure, "FW3 Guard"};
@@ -270,8 +297,9 @@ void tunnel_https(SOCKET client, const ConnectRequest& request, std::string_view
         return;
     }
     send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
-    record_request(request.host, {}, true, {{}, "FW3 Guard", appException ? "Application HTTPS exception" : "HTTPS tunnel"});
-    relay_tls(client, origin.get(), bytes.substr(request.headerBytes), state.stop);
+    record_request(request.host, {}, true, {{}, "FW3 Guard", temporary ? "Temporary HTTPS compatibility" : appException ? "Application HTTPS exception" : "HTTPS tunnel"});
+    relay_tls(client, origin.get(), bytes.substr(request.headerBytes), state.stop,
+              dpi ? std::string_view(request.host) : std::string_view{});
 }
 
 bool is_pac_request(std::string_view bytes, std::string_view authority) {
@@ -306,7 +334,7 @@ bool is_pac_request(std::string_view bytes, std::string_view authority) {
     }
 }
 
-void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
+void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE instance, void* context) {
     const std::unique_ptr<Connection> connection(static_cast<Connection*>(context));
     if (WaitForSingleObject(connection->state.stop, 0) != WAIT_TIMEOUT) return;
     const auto client = connection->socket.get();
@@ -330,7 +358,23 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
         bytes.append(input.data(), static_cast<std::size_t>(received));
         request = parse_connect_request(bytes);
     }
-    const auto rules = connection->state.rules.load();
+    if (connection->internal) {
+        // Only WinHTTP in this process may use the post-filter relay.
+        if (request.status != ConnectParseStatus::ready || request.port != 443 ||
+            !valid_hostname(request.host) || client_pid(client) != GetCurrentProcessId()) return;
+        CallbackMayRunLong(instance);
+        auto stop = connection->state.stop;
+        for (const auto& address : inspection_addresses(request.host)) {
+            Socket origin(connect_to_origin(address, request.port, stop, true));
+            if (origin.get() == INVALID_SOCKET) continue;
+            send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
+            relay_tls(client, origin.get(), bytes.substr(request.headerBytes), stop, request.host);
+            return;
+        }
+        respond(client, "502 Bad Gateway");
+        return;
+    }
+    auto rules = connection->state.rules.load();
     if (request.status == ConnectParseStatus::otherMethod &&
         is_pac_request(bytes, connection->state.pacAuthority)) {
         respond(client, "200 OK", "application/x-ns-proxy-autoconfig", rules->pac);
@@ -347,12 +391,21 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
             respond(client, "403 Forbidden");
         } else if (action == ConnectAction::tunnel && request.port == 443 && valid_hostname(request.host) &&
                    request.host.find('.') != request.host.npos && request.host.find_first_not_of("0123456789.") != request.host.npos) {
-            tunnel_https(client, request, bytes, connection->state, false);
+            rules.reset();
+            CallbackMayRunLong(instance);
+            tunnel_https(*connection, request, bytes, false);
         } else if (action == ConnectAction::inspect && request.port == 443) {
-            auto& state = connection->state;
+            if (browserCompatibility.matches(request.host, historyClient, GetTickCount64()) && rules->policy.permits_temporary_tunnel(request.host)) {
+                rules.reset();
+                CallbackMayRunLong(instance);
+                tunnel_https(*connection, request, bytes, false, true);
+                return;
+            }
             if (rules->policy.has_app_inspection_exception(request.host) &&
                 rules->policy.skips_inspection_for_app(request.host, historyClient.executable())) {
-                tunnel_https(client, request, bytes, state, true);
+                rules.reset();
+                CallbackMayRunLong(instance);
+                tunnel_https(*connection, request, bytes, true);
                 return;
             }
             const auto leaf = connection->state.authority
@@ -378,11 +431,7 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE, void* context) {
     }
 }
 
-bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT certificate,
-                     InspectionAuthority* authority, HANDLE stop,
-                     const std::function<bool(std::uint16_t)>& ready, HANDLE refresh,
-                     const std::function<bool()>& refreshBrowser) {
-    Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+std::uint16_t bind_listener(Socket& listener, std::uint16_t port) {
     if (listener.get() == INVALID_SOCKET) return false;
     int exclusive = 1;
     if (setsockopt(listener.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
@@ -396,6 +445,16 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
         getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &addressBytes) == SOCKET_ERROR ||
         listen(listener.get(), SOMAXCONN) == SOCKET_ERROR) return false;
 
+    return ntohs(address.sin_port);
+}
+
+bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT certificate,
+                     InspectionAuthority* authority, HANDLE stop,
+                     const std::function<bool(std::uint16_t)>& ready, HANDLE refresh,
+                     const std::function<bool()>& refreshBrowser) {
+    Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    const auto actualPort = bind_listener(listener, port);
+    if (!actualPort) return false;
     const auto acceptSignal = WSACreateEvent();
     if (acceptSignal == WSA_INVALID_EVENT) return false;
     const auto group = CreateThreadpoolCleanupGroup();
@@ -406,38 +465,62 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
     TP_CALLBACK_ENVIRON environment{};
     InitializeThreadpoolEnvironment(&environment);
     SetThreadpoolCallbackCleanupGroup(&environment, group, nullptr);
-    const auto actualPort = ntohs(address.sin_port);
     const auto startupSettings = read_network_settings();
     configure_inspection_dns(startupSettings);
+    browserCompatibility.configure(startupSettings.autoCompatibility);
     policy = policy.with_default_allowed_sites(startupSettings.defaultAllowedSites)
         .with_inspected_domains(startupSettings.inspectedDomains)
         .with_app_inspection_exceptions(startupSettings.appInspectionExceptions)
         .with_request_inspection_exceptions(startupSettings.requestInspectionExceptions);
     if (refresh) policy = policy.with_quick_exceptions(quick_exceptions());
-    auto pac = policy.proxy_auto_config(actualPort);
+    auto pac = policy.proxy_auto_config(actualPort, startupSettings.dpiProtection);
     if (pac.size() >= maxPacBytes) {
         policy = policy.with_downloaded({});
-        pac = policy.proxy_auto_config(actualPort);
+        pac = policy.proxy_auto_config(actualPort, startupSettings.dpiProtection);
     }
     ProxyState state{std::atomic<std::shared_ptr<const LivePolicy>>{
                          std::make_shared<LivePolicy>(LivePolicy{std::move(policy), std::move(pac)})},
                      "127.0.0.1:" + std::to_string(actualPort), certificate, authority, stop};
-    const std::array<HANDLE, 3> signals{stop, acceptSignal, refresh};
+    const std::unique_ptr<void,decltype(&CloseHandle)> aiChange(refresh?detection::change_event():nullptr,CloseHandle);
+    std::unique_ptr<Socket> relay;
+    const std::unique_ptr<void,decltype(&CloseHandle)> relayEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr),CloseHandle);
+    std::uint16_t relayPort = 0;
+    auto setDpi = [&](bool enabled) {
+        if (enabled == state.dpi) return true;
+        if (enabled && !relay) {
+            auto candidate = std::make_unique<Socket>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+            relayPort = bind_listener(*candidate, 0);
+            if (!relayPort || !relayEvent || WSAEventSelect(candidate->get(), relayEvent.get(), FD_ACCEPT)) return false;
+            relay = std::move(candidate);
+        }
+        if (!configure_dpi_relay(enabled ? relayPort : 0)) return false;
+        state.dpi = enabled;
+        return true;
+    };
+    std::array<HANDLE, 6> signals{stop, acceptSignal, relayEvent.get(), refresh, aiChange.get(), nullptr};
     bool success = WSAEventSelect(listener.get(), acceptSignal, FD_ACCEPT) == 0;
-    if (success) success = ready(actualPort);
+    if (success) success = relayEvent && setDpi(startupSettings.dpiProtection) && ready(actualPort);
+    if (success && refresh) detection::refresh();
     while (success) {
-        const auto signal = WaitForMultipleObjects(refresh ? 3 : 2, signals.data(), FALSE, INFINITE);
+        signals[5]=detection::worker_handle();
+        const DWORD count=aiChange ? (signals[5]?6:5) : (refresh?4:3);
+        const auto signal = WaitForMultipleObjects(count, signals.data(), FALSE, INFINITE);
         if (signal == WAIT_OBJECT_0) break;
-        if (signal == WAIT_OBJECT_0 + 2) {
+        if (signal == WAIT_OBJECT_0+5) {detection::worker_exited();continue;}
+        if (signal == WAIT_OBJECT_0+4) {detection::refresh();continue;}
+        if (signal == WAIT_OBJECT_0 + 3) {
             ResetEvent(refresh);
+            if (!aiChange) detection::refresh();
             const auto settings = read_network_settings();
             configure_inspection_dns(settings);
+            browserCompatibility.configure(settings.autoCompatibility);
+            const bool previousDpi = state.dpi.load();
             const auto previous = state.rules.load();
             const auto replacement = read_filter_cache().rules;
             const auto oldRules = previous->policy.downloaded();
             const auto exceptions = quick_exceptions();
             const bool changed = replacement && (!oldRules || *replacement != *oldRules);
-            if (!changed && exceptions == previous->policy.quick_hosts() &&
+            if (!changed && previousDpi == settings.dpiProtection && exceptions == previous->policy.quick_hosts() &&
                 settings.defaultAllowedSites == previous->policy.uses_default_allowed_sites() &&
                 settings.inspectedDomains == previous->policy.inspected_domains() &&
                 settings.appInspectionExceptions == previous->policy.app_inspection_exceptions() &&
@@ -447,33 +530,43 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
                 .with_inspected_domains(settings.inspectedDomains)
                 .with_app_inspection_exceptions(settings.appInspectionExceptions)
                 .with_request_inspection_exceptions(settings.requestInspectionExceptions);
-            auto newPac = updated.proxy_auto_config(actualPort);
+            auto newPac = updated.proxy_auto_config(actualPort, settings.dpiProtection);
             if (newPac.size() >= maxPacBytes) continue;
             if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) break;
+            if (!setDpi(settings.dpiProtection)) continue;
             const bool pacChanged = previous->pac != newPac;
             state.rules.store(std::make_shared<LivePolicy>(LivePolicy{std::move(updated), std::move(newPac)}));
-            if (pacChanged && !refreshBrowser()) state.rules.store(previous);
+            if (pacChanged && !refreshBrowser()) {
+                state.rules.store(previous);
+                setDpi(previousDpi);
+            }
             continue;
         }
         WSANETWORKEVENTS events{};
-        if (signal != WAIT_OBJECT_0 + 1 || WSAEnumNetworkEvents(listener.get(), acceptSignal, &events) != 0) {
+        const bool internal = signal == WAIT_OBJECT_0 + 2 && relay;
+        auto& source = internal ? *relay : listener;
+        if ((!internal && signal != WAIT_OBJECT_0 + 1) ||
+            WSAEnumNetworkEvents(source.get(), internal ? relayEvent.get() : acceptSignal, &events) != 0) {
             success = false;
             break;
         }
-        Socket client(accept(listener.get(), nullptr, nullptr));
-        if (client.get() == INVALID_SOCKET || state.active >= maxConnections) continue;
+        Socket client(accept(source.get(), nullptr, nullptr));
+        auto& active = internal ? state.relays : state.active;
+        if (client.get() == INVALID_SOCKET || active >= (internal ? maxRelays : maxConnections)) continue;
         // Accepted sockets inherit the listener's event selection.
         if (WSAEventSelect(client.get(), nullptr, 0) == SOCKET_ERROR) continue;
-        ++state.active;
-        Connection* pending = new (std::nothrow) Connection(client.release(), state);
+        ++active;
+        Connection* pending = new (std::nothrow) Connection(client.release(), state, internal);
         if (!pending) {
-            --state.active;
+            --active;
         } else if (!TrySubmitThreadpoolCallback(handle_connection, pending, &environment)) {
             delete pending;
         }
     }
     WSAEventSelect(listener.get(), nullptr, 0);
     listener.close();
+    configure_dpi_relay(0);
+    relay.reset();
     WSACloseEvent(acceptSignal);
     {
         const std::lock_guard lock(state.clientMutex);
@@ -482,6 +575,8 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
         }
     }
     CloseThreadpoolCleanupGroupMembers(group, FALSE, nullptr);
+    browserCompatibility.configure(false);
+    if (refresh) detection::shutdown();
     CloseThreadpoolCleanupGroup(group);
     DestroyThreadpoolEnvironment(&environment);
     return success;

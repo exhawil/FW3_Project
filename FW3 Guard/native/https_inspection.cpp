@@ -1,4 +1,6 @@
 #include "https_inspection.hpp"
+#include "ai_detection.hpp"
+#include "browser_compatibility.hpp"
 #include "adblock_detection.hpp"
 #include "cloudflare_dns.hpp"
 #include "host_name.hpp"
@@ -143,8 +145,9 @@ struct RequestHeaders {
     RequestParty party = RequestParty::unknown;
     DWORD bodyBytes = 0;
     bool expectContinue = false;
-    bool acceptsDocument = false;
+    bool acceptsDocument = false, browserNavigation = false;
     bool classicScript = false;
+    bool privateRequest = false;
     bool rangeRequest = false;
     bool jsonBody = false;
     bool signedBody = false;
@@ -173,7 +176,7 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
     std::string destination;
     std::string fetchMode;
     std::string origin;
-    bool acceptsHtml = false;
+    bool acceptsHtml = false, activated = false, authorization = false;
     while (!input.empty()) {
         const auto end = input.find("\r\n");
         if (end == input.npos) return std::nullopt;
@@ -207,6 +210,8 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
                 value.remove_prefix(separator + 1);
             }
         } else if (!hop_header(name) && name != "alt-used") {
+            if (name == "sec-fetch-user" && value == "?1") activated = true;
+            if (name == "authorization") authorization = true;
             if (name == "sec-fetch-dest") destination = ascii_lower(value);
             if (name == "sec-fetch-mode") fetchMode = ascii_lower(value);
             if (name == "sec-fetch-site") {
@@ -214,6 +219,11 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
                 else if (value == "cross-site") result.party = RequestParty::third;
             }
             if (name == "referer") result.initiator = filter_initiator(value);
+            if (name == "authorization" || name == "cookie" || name == "sec-gpc" ||
+                (name == "referer" && detection::running() &&
+                 (!value.starts_with("https://") || result.initiator.empty() || value.size()<=8+result.initiator.size() ||
+                  !detection::eligible(result.initiator,connect.host,value.substr(8+result.initiator.size())))))
+                result.privateRequest = true;
             if (name == "origin") origin = filter_initiator(value);
             if (name == "accept") acceptsHtml = ascii_lower(value).find("text/html") != std::string::npos;
             if (name == "range" || name == "if-range") result.rangeRequest = true;
@@ -224,6 +234,8 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
     if (result.initiator.empty()) result.initiator = std::move(origin);
     if (result.party == RequestParty::unknown && !result.initiator.empty() && result.initiator == connect.host)
         result.party = RequestParty::first;
+    result.browserNavigation = retryable_navigation(get ? "GET" : "", destination, fetchMode, activated,
+        result.bodyBytes != 0 || result.expectContinue, result.rangeRequest, authorization);
     result.resource = filter_resource(destination, fetchMode);
     result.classicScript = get && destination == "script" && fetchMode == "no-cors";
     result.acceptsDocument = get && (destination == "document" || destination == "iframe" ||
@@ -279,7 +291,8 @@ bool can_clean_response(std::string_view headers, bool json) {
             expectedType = trim_header_value(value.substr(0, value.find(';'))) == media &&
                 (value.find("charset") == value.npos || value.find("charset=utf-8") != value.npos ||
                  value.find("charset=\"utf-8\"") != value.npos);
-        } else if ((name == "content-encoding" && value != "identity") ||
+        } else if ((name == "cf-mitigated" && value == "challenge") ||
+                   (name == "content-encoding" && value != "identity") ||
                    name == "content-disposition" || representation_bound_header(name)) {
             return false;
         }
@@ -477,12 +490,14 @@ std::string read_upstream_headers(HINTERNET request) {
     return narrow;
 }
 
-void record_site_denial(std::string_view host, std::string_view headers, bool navigation) {
+} // namespace
+
+BlockDecision site_response(std::string_view headers, bool navigation) {
     const auto statusLine = headers.substr(0, headers.find("\r\n"));
     const auto space = statusLine.find(' ');
-    if (space == statusLine.npos) return;
+    if (space == statusLine.npos) return {};
     const auto status = statusLine.substr(space + 1);
-    if (status != "403" && !status.starts_with("403 ")) return;
+    if (status != "403" && !status.starts_with("403 ")) return {};
     bool cloudflare = false;
     while (!headers.empty()) {
         const auto end = headers.find("\r\n");
@@ -494,13 +509,15 @@ void record_site_denial(std::string_view host, std::string_view headers, bool na
         const auto name = ascii_lower(line.substr(0, colon));
         const auto value = trim_header_value(line.substr(colon + 1));
         if (name == "cf-mitigated" && ascii_lower(value) == "challenge") {
-            record_block(host, {BlockReason::siteDenied, "Cloudflare HTTP 403"});
-            return;
+            return {BlockReason::siteDenied, "Cloudflare HTTP 403", "Cloudflare challenge"};
         }
         if (name == "cf-ray" || (name == "server" && ascii_lower(value) == "cloudflare")) cloudflare = true;
     }
-    if (navigation) record_block(host, {BlockReason::siteDenied, cloudflare ? "Cloudflare HTTP 403" : "HTTP 403"});
+    if (!navigation) return {};
+    return {BlockReason::siteDenied, cloudflare ? "Cloudflare HTTP 403" : "HTTP 403", "Server response"};
 }
+
+namespace {
 
 bool needs_identity_response(std::string_view headers) {
     if (headers.starts_with("HTTP/1.1 206 ") || headers.starts_with("HTTP/2 206 ")) return true;
@@ -570,7 +587,8 @@ std::string downstream_headers(std::string_view headers, bool cleaned, std::stri
 
 bool relay_response(auto& stream, HINTERNET request, std::string_view headers, bool head, std::string_view pageStyle,
                     YouTubePayload videoPayload, bool decompressionEnabled, bool streamDocument,
-                    std::string_view stylesheetUrl, bool requirePlayableWatch, WatchTiming* timing, const auto& responseStarted) {
+                    std::string_view stylesheetUrl, bool requirePlayableWatch, WatchTiming* timing,
+                    detection::Observer& observer, const auto& responseStarted) {
     std::array<char, 16384> body{};
     std::string firstBytes;
     std::string hashes;
@@ -578,6 +596,7 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
     bool stylesheetLinked = false;
     bool headersSent = false;
     std::size_t forwardedBytes = 0;
+    std::size_t insertedAt = 0, insertedLength = 0;
     if (youtube_document(videoPayload) && can_clean_response(headers, true)) {
         videoPayload = YouTubePayload::player;
         pageStyle = {};
@@ -681,7 +700,11 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
             }
             if (headTag < forwardedBytes) headTag = firstBytes.npos;
             const auto markup = style_markup(headTag);
-            if (!markup.empty()) firstBytes.insert(headTag, markup);
+            if (!markup.empty()) {
+                insertedAt = headTag;
+                insertedLength = markup.size();
+                firstBytes.insert(headTag, markup);
+            }
         }
         if (timing) {
             timing->body = timing->elapsed();
@@ -702,10 +725,13 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         if (timing) timing->published = timing->elapsed();
     }
     if (firstBytes.size() > forwardedBytes && !stream.write(std::string_view(firstBytes).substr(forwardedBytes))) return true;
+    observer.feed_original(firstBytes, insertedAt, insertedLength);
     for (;;) {
         DWORD received = 0;
         if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received) ||
-            received == 0 || !stream.write({body.data(), received})) return true;
+            (received && !stream.write({body.data(), received}))) return true;
+        if (!received) { observer.finish(); return true; }
+        observer.feed({body.data(), received});
     }
 }
 
@@ -728,8 +754,10 @@ bool send_body(HINTERNET upstream, auto& stream, const Request& incoming, const 
     return true;
 }
 
-HttpHandle make_upstream_session() {
-    HttpHandle session(WinHttpOpen(nullptr, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+std::atomic<std::shared_ptr<void>> dpiSession;
+
+HttpHandle make_upstream_session(const wchar_t* proxy = nullptr) {
+    HttpHandle session(WinHttpOpen(nullptr, proxy ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY, proxy,
                                    WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
     if (session && !WinHttpSetTimeouts(session.get(), 3000, 5000, 5000, 5000)) session.reset();
     return session;
@@ -738,7 +766,7 @@ HttpHandle make_upstream_session() {
 bool configure_upstream(HINTERNET request, std::wstring& resolutionName, bool secure, bool http2) {
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     if (!WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
-        (secure && !WinHttpSetOption(request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, resolutionName.data(),
+        (secure && !resolutionName.empty() && !WinHttpSetOption(request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, resolutionName.data(),
                                       static_cast<DWORD>((resolutionName.size() + 1) * sizeof(wchar_t))))) return false;
     if (http2) {
         DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
@@ -840,15 +868,15 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     const std::wstring target(incoming.target.begin(), incoming.target.end());
     static const auto session = make_upstream_session();
     if (!session) return false;
-    const auto resolver = inspectionResolver.load();
-    if (!resolver) return false;
-    auto addresses = resolver->resolve(connect.host, DnsRecordType::ipv4).addresses;
-    if (addresses.empty()) addresses = resolver->resolve(connect.host, DnsRecordType::ipv6).addresses;
+    // Keep WinHTTP responsible for TLS, pooling, HTTP/2 and certificate validation.
+    const auto relay = secure && connect.port == 443 ? dpiSession.load() : nullptr;
+    auto addresses = relay ? std::vector<std::string>{""} : inspection_addresses(connect.host);
     if (time) time->dns = time->elapsed();
     const auto plainHeaders = secure ? std::wstring{} : L"Host: " + host + L"\r\n" + headers.forwarded;
     const auto& forwarding = secure ? headers.forwarded : plainHeaders;
     const bool naverHome = inspect && clean_naver_home(connect, incoming);
-    const bool useHttp2 = secure && (is_naver_resource_host(connect.host) || is_youtube_resource_host(connect.host));
+    const bool useHttp2 = secure && (headers.acceptsDocument || is_naver_resource_host(connect.host) ||
+                                     is_youtube_resource_host(connect.host));
     const bool streamDocument = youtube_document(videoPayload) || naverHome;
     // YouTube's read-only player RPCs can be retried with identity encoding using the same small request body.
     const bool bufferPlayerRequest = videoPayload == YouTubePayload::player && !headers.expectContinue &&
@@ -868,7 +896,7 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     const bool compressResponse = bufferPlayerRequest || (streamDocument && !headers.rangeRequest && headers.bodyBytes == 0);
     for (const auto& address : addresses) {
         std::wstring resolutionName(address.begin(), address.end());
-        const HttpHandle connection(WinHttpConnect(session.get(), secure ? host.c_str() : resolutionName.c_str(),
+        const HttpHandle connection(WinHttpConnect(relay ? relay.get() : session.get(), secure ? host.c_str() : resolutionName.c_str(),
                                                    connect.port, 0), WinHttpCloseHandle);
         if (!connection) continue;
         if (!split.player.empty() && !split.next.empty() &&
@@ -926,9 +954,24 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                 offerCompression = false;
                 continue;
             }
+            // A new CONNECT lets the browser perform its own TLS handshake. Do
+            // not follow the retry in WinHTTP, change the URL or replay a body.
+            const auto denial = site_response(responseHeaders, headers.acceptsDocument);
+            if (secure && inspect && headers.browserNavigation && connect.port == 443 &&
+                denial.source == "Cloudflare HTTP 403" && policy.permits_temporary_tunnel(connect.host) &&
+                browserCompatibility.begin(connect.host, current_request_app(), GetTickCount64())) {
+                const BlockDecision retry{BlockReason::siteDenied, compatibilitySource, "Browser TLS retry"};
+                record_block(connect.host, retry);
+                record_request(connect.host, incoming.target, true, {retry});
+                std::string redirect = "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://";
+                redirect.append(connect.host).append(incoming.target);
+                redirect += "\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n";
+                stream.write(redirect);
+                return true;
+            }
             std::string style;
             std::string stylesheetUrl;
-            if (inspect && headers.acceptsDocument) {
+            if (inspect && headers.acceptsDocument && can_clean_response(responseHeaders, false)) {
                 const auto sheet = secure && streamDocument ? generated_stylesheet(policy, connect.host) : nullptr;
                 if (sheet && !sheet->path.empty() && may_link_stylesheet(responseHeaders) &&
                     !policy.path_block(connect.host, sheet->path)) {
@@ -939,11 +982,28 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                 }
                 if (naverHome) style += naver_home_style(policy);
             }
+            detection::Observer observer;
+            if (detection::running() && secure && inspect && incoming.method=="GET" && !headers.privateRequest &&
+                !headers.rangeRequest && !headers.bodyBytes && videoPayload==YouTubePayload::none &&
+                (headers.resource==ResourceType::image || headers.resource==ResourceType::document)) {
+                const auto lower=ascii_lower(responseHeaders);
+                const bool doc=headers.resource==ResourceType::document;
+                const bool valid=doc?can_clean_response(responseHeaders,false):
+                    (lower.starts_with("http/1.1 200 ") || lower.starts_with("http/2 200 ")) &&
+                    lower.find("\r\ncontent-type: image/")!=lower.npos && lower.find("content-encoding:")==lower.npos;
+                if (valid && lower.find("no-store")==lower.npos && lower.find("private")==lower.npos &&
+                    lower.find("set-cookie:")==lower.npos && lower.find("content-disposition:")==lower.npos)
+                    observer.begin(doc?connect.host:headers.initiator,connect.host,incoming.target,doc);
+            }
             const bool relayed = relay_response(stream, request.get(), responseHeaders, incoming.method == "HEAD", style, videoPayload,
                                                 decoding, streamDocument, stylesheetUrl, !tunedWatch.empty(),
-                                                time ? &*time : nullptr, [&] {
-                                                    record_site_denial(connect.host, responseHeaders, headers.acceptsDocument);
-                                                    record_request(connect.host, incoming.target, secure, decision);
+                                                time ? &*time : nullptr, observer, [&] {
+                                                    if (denial) {
+                                                        record_block(connect.host, denial);
+                                                        record_request(connect.host, incoming.target, secure, {denial});
+                                                    } else {
+                                                        record_request(connect.host, incoming.target, secure, decision);
+                                                    }
                                                 });
             if (time && (relayed || tunedWatch.empty())) std::fprintf(stderr,
                 "watch dns=%d request=%d sending=%d sent=%d headers=%d first=%d body=%d filtered=%d published=%d bytes=%lu protocol=%u attempts=%u tuned=%d\n",
@@ -976,6 +1036,15 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
         reply(stream, "403 Forbidden", true);
         return;
     }
+    if (secure && inspect && request.method=="GET" && headers->resource==ResourceType::image &&
+        !headers->privateRequest && !headers->rangeRequest && !headers->bodyBytes && decision.source.empty() &&
+        detection::blocked(headers->initiator,connect.host,request.target)) {
+        const BlockDecision ad{BlockReason::userPath,"Guard AI","User-confirmed image"};
+        record_block(connect.host,ad);
+        record_request(connect.host,request.target,true,{ad});
+        reply(stream,"403 Forbidden",true);
+        return;
+    }
     if (inspect && inspectionDetectorGuard.load() && headers->classicScript && known_adblock_detector(request.target)) {
         record_request(connect.host, request.target, secure, {{}, "FW3 Guard", "Ad-block detection script response"});
         const auto script = adblock_detector_response();
@@ -1005,6 +1074,25 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
 }
 
 } // namespace
+
+std::vector<std::string> inspection_addresses(std::string_view host) {
+    const auto resolver = inspectionResolver.load();
+    if (!resolver) return {};
+    auto addresses = resolver->resolve(host, DnsRecordType::ipv4).addresses;
+    if (addresses.empty()) addresses = resolver->resolve(host, DnsRecordType::ipv6).addresses;
+    return addresses;
+}
+
+bool configure_dpi_relay(std::uint16_t port) {
+    std::shared_ptr<void> session;
+    if (port) {
+        const auto proxy = L"127.0.0.1:" + std::to_wstring(port);
+        session = make_upstream_session(proxy.c_str());
+        if (!session) return false;
+    }
+    dpiSession.store(std::move(session));
+    return true;
+}
 
 void configure_inspection_dns(const NetworkSettings& settings) {
     inspectionResolver.store(std::make_shared<CloudflareDns>(settings.activeResolver));

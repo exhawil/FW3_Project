@@ -29,6 +29,8 @@ struct NetworkSettings {
     std::vector<std::string> inspectedDomains;
     std::vector<AppInspectionException> appInspectionExceptions;
     std::vector<RequestInspectionException> requestInspectionExceptions;
+    bool dpiProtection = false;
+    bool autoCompatibility = true;
 };
 
 struct FilterPreset {
@@ -49,6 +51,8 @@ enum class NetworkResult { ok, invalid, duplicate, missing, limit, saveFailed, u
 [[nodiscard]] std::string_view endpoint_label(std::string_view url);
 [[nodiscard]] std::span<const FilterPreset> filter_catalog();
 [[nodiscard]] std::span<const FilterPreset> threat_catalog();
+[[nodiscard]] bool set_auto_compatibility(bool enabled);
+[[nodiscard]] bool set_dpi_protection(bool enabled);
 [[nodiscard]] bool set_adblock_detection_guard(bool enabled);
 [[nodiscard]] bool set_default_allowed_sites(bool enabled);
 [[nodiscard]] NetworkResult set_domain_inspection(std::string_view domain, bool enabled);

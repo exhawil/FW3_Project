@@ -37,6 +37,7 @@ public:
     [[nodiscard]] const std::vector<std::string>& inspected_domains() const { return inspectedDomains_; }
     [[nodiscard]] const std::vector<AppInspectionException>& app_inspection_exceptions() const { return appInspectionExceptions_; }
     [[nodiscard]] const std::vector<RequestInspectionException>& request_inspection_exceptions() const { return requestInspectionExceptions_; }
+    [[nodiscard]] bool permits_temporary_tunnel(std::string_view host) const;
     [[nodiscard]] bool has_app_inspection_exception(std::string_view host) const;
     [[nodiscard]] bool skips_inspection_for_app(std::string_view host, std::wstring_view executable) const;
     [[nodiscard]] const std::vector<std::string>& quick_hosts() const { return quickHosts_; }
@@ -49,7 +50,7 @@ public:
     [[nodiscard]] bool block_path(std::string_view host, std::string_view requestTarget) const;
     [[nodiscard]] std::string element_style(std::string_view host) const;
     [[nodiscard]] bool inspects_all() const { return inspectAll_; }
-    [[nodiscard]] std::string proxy_auto_config(std::uint16_t port) const;
+    [[nodiscard]] std::string proxy_auto_config(std::uint16_t port, bool dpiProtection = false) const;
 
 private:
     std::vector<std::string> allowedHosts_;

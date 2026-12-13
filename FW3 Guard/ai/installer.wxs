@@ -1,0 +1,51 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Directory Id="AI" Name="AI">
+        <Component Id="Detector" Guid="CC68DD27-1362-4F64-BB74-38428CD25FE9">
+          <File Id="AIExe" Source="$(var.EXE)" KeyPath="yes"/>
+          <RemoveFolder Id="RemoveAI" On="uninstall"/>
+        </Component>
+        <Component Id="NativeHost" Guid="5E298629-A1BA-4578-A415-9D74837823B0">
+          <File Id="HostJson" Source="$(var.Source)\host.json" KeyPath="yes"/>
+          <RegistryValue Root="HKCU" Key="Software\Google\Chrome\NativeMessagingHosts\com.fw3.guard" Type="string" Value="[#HostJson]"/>
+          <RegistryValue Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.fw3.guard" Type="string" Value="[#HostJson]"/>
+        </Component>
+        <Directory Id="WebExtension" Name="Extension">
+          <Component Id="BrowserFiles" Guid="A9BEC81F-4D5C-4FA7-BB42-7624BA82F935">
+            <File Source="$(var.Ext)\manifest.json" KeyPath="yes"/>
+            <File Source="$(var.Ext)\popup.js"/>
+            <File Source="$(var.Ext)\popup.html"/>
+            <File Source="$(var.Ext)\popup.css"/>
+            <File Source="$(var.Ext)\bridge.js"/>
+            <File Source="$(var.Ext)\review.js"/>
+            <File Source="$(var.Ext)\drag-free.js"/>
+            <RemoveFolder Id="RemoveBrowserFiles" On="uninstall"/>
+          </Component>
+          <Directory Id="IconFolder" Name="icons"><Component Id="BrowserIcons" Guid="66F0899D-4182-4160-A36A-8679942496D8">
+            <File Source="$(var.Ext)\icons\guard-16.png" KeyPath="yes"/>
+            <File Source="$(var.Ext)\icons\guard-32.png"/>
+            <File Source="$(var.Ext)\icons\guard-48.png"/>
+            <File Source="$(var.Ext)\icons\guard-128.png"/>
+            <RemoveFolder Id="RemoveBrowserIcons" On="uninstall"/>
+          </Component></Directory>
+          <Directory Id="RuleFolder" Name="rules"><Component Id="BrowserRules" Guid="08231F22-8F14-4F31-BB23-80985170E6F6">
+            <File Source="$(var.Ext)\rules\basic.json" KeyPath="yes"/>
+            <RemoveFolder Id="RemoveBrowserRules" On="uninstall"/>
+          </Component></Directory>
+        </Directory>
+        <Component Id="Notice" Guid="E300562B-ACB4-4429-BB09-D04F53102BB8">
+          <File Source="$(var.Notice)" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </DirectoryRef>
+    <ComponentGroup Id="GuardAI">
+      <ComponentRef Id="Detector"/>
+      <ComponentRef Id="NativeHost"/>
+      <ComponentRef Id="BrowserFiles"/>
+      <ComponentRef Id="BrowserIcons"/>
+      <ComponentRef Id="BrowserRules"/>
+      <ComponentRef Id="Notice"/>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

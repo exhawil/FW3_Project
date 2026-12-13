@@ -2,6 +2,12 @@
   <Package Name="FW3 Guard" Manufacturer="FW3" Version="$(var.Version)" Scope="perUser"
            UpgradeCode="C1567AE7-DDD8-48CC-B5A8-D6B70B0AB42D">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of FW3 Guard is already installed." />
+    <!-- Retire the former per-user AI product in the same upgrade transaction. -->
+    <Upgrade Id="B9B3AA8D-A47C-4DDC-9554-4C582C20A5B6">
+      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" Maximum="$(var.Version)" IncludeMaximum="yes" Property="LEGACY_GUARD_AI" />
+      <UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="NEWER_GUARD_AI" />
+    </Upgrade>
+    <Launch Condition="Installed OR NOT NEWER_GUARD_AI" Message="A newer version of FW3 Guard AI is installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="GuardIcon" SourceFile="$(var.IconFile)" />
     <Property Id="ARPPRODUCTICON" Value="GuardIcon" />
@@ -53,6 +59,7 @@
       <Custom Action="PauseGuardUpgrade" Before="RemoveFiles" Condition='REMOVE~="ALL" AND UPGRADINGPRODUCTCODE' />
     </InstallExecuteSequence>
     <Feature Id="Main" Title="FW3 Guard">
+      <ComponentGroupRef Id="GuardAI" />
       <ComponentRef Id="Gui" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="LibdeflateNotice" />

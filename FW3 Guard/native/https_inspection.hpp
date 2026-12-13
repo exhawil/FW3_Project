@@ -25,6 +25,8 @@ private:
     return host == "naver.com" || host.ends_with(".naver.com") || host == "pstatic.net" || host.ends_with(".pstatic.net");
 }
 struct NetworkSettings;
+bool configure_dpi_relay(std::uint16_t port);
+std::vector<std::string> inspection_addresses(std::string_view host);
 void configure_inspection_dns(const NetworkSettings& settings);
 [[nodiscard]] bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& policy);
 void inspect_https(SOCKET client, const ConnectRequest& connect, std::string_view initialBytes,

@@ -1,4 +1,5 @@
 #include "Fw3Ui.hpp"
+#include "Fw3Paint.hpp"
 #include "Fw3Data.hpp"
 
 #include <dwmapi.h>
@@ -18,6 +19,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <vector>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -57,16 +59,16 @@ constexpr COLORREF hex(unsigned rgb) noexcept {
 }
 
 constexpr Palette light{
-    hex(0xF4F6FA), hex(0xFFFFFF), hex(0xF7F8FC), hex(0x182337), hex(0x526078),
+    hex(0xEFF4F9), hex(0xFFFFFF), hex(0xF6F9FC), hex(0x152739), hex(0x485F75),
     hex(0xDCE2ED), hex(0x78869D), hex(0x2452CD), hex(0x1B43AE), hex(0x18378C),
     hex(0xFFFFFF), hex(0x2452CD), hex(0xEAF0FC), hex(0xDDE7FA), hex(0x627089),
     hex(0x1A664E), hex(0xAE2D40), hex(0xECF0F7)
 };
 
 constexpr Palette dark{
-    hex(0x111722), hex(0x1B2433), hex(0x202B3C), hex(0xEFF4FF), hex(0xB2BFD5),
-    hex(0x354259), hex(0x8292B0), hex(0xA8BFFF), hex(0xBED0FF), hex(0x90AEFF),
-    hex(0x101C43), hex(0xB4C8FF), hex(0x2A3850), hex(0x354767), hex(0xA2AFC5),
+    hex(0x101721), hex(0x192331), hex(0x202D3D), hex(0xF2F7FF), hex(0xBACBDD),
+    hex(0x3B4D61), hex(0x869DB5), hex(0x92D4FF), hex(0xB5E4FF), hex(0x78BFEF),
+    hex(0x0C2941), hex(0x9EDBFF), hex(0x2B4056), hex(0x304F6B), hex(0xA0B2C6),
     hex(0x8EDDCA), hex(0xFFACB8), hex(0x171F2D)
 };
 
@@ -127,10 +129,14 @@ void fill_rounded(HDC dc, RECT bounds, COLORREF color, int radius) noexcept {
     SelectObject(dc,pen);
 }
 
+void paint_rounded_frame(HDC dc, RECT area, COLORREF face, COLORREF edge, int radius, int stroke) noexcept;
+
 void paint_control_face(HDC dc, RECT bounds, const Context& ui, COLORREF body, COLORREF outline,
                         bool square = false) noexcept {
     const int radius = square || ui.high_contrast() ? 0 : ui.px(metrics::controlCorner);
-    if (outline != body) {
+    if (radius) {
+        paint_rounded_frame(dc,bounds,body,outline,radius,ui.px(1));
+    } else if (outline != body) {
         fill_rounded(dc,bounds,outline,radius);
         const int stroke = ui.px(1);
         InflateRect(&bounds,-stroke,-stroke);
@@ -343,8 +349,46 @@ BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
     return TRUE;
 }
 
+double smooth_step(double progress) noexcept;
+RECT interpolate_rect(const RECT& from, const RECT& to, double progress) noexcept;
+
+bool client_motion_enabled() noexcept {
+    BOOL enabled{};
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && enabled;
+}
+
+constexpr wchar_t revealProperty[] = L"FW3.Core.ButtonReveal";
+constexpr DWORD revealDuration = 140;
+
+void end_reveal(HWND hwnd) noexcept {
+    if (RemovePropW(hwnd,revealProperty)) {
+        KillTimer(hwnd,reinterpret_cast<UINT_PTR>(revealProperty));
+        InvalidateRect(hwnd,nullptr,FALSE);
+    }
+}
+
 LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                               UINT_PTR id, DWORD_PTR flags) noexcept {
+    const auto timer = reinterpret_cast<UINT_PTR>(revealProperty);
+    if (message == WM_ERASEBKGND && (GetWindowLongPtrW(hwnd,GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW)
+        return 1;
+    if (message == WM_SHOWWINDOW) {
+        end_reveal(hwnd);
+        if (wParam && !lParam && IsWindowVisible(GetParent(hwnd)) && client_motion_enabled()) {
+            const auto start = static_cast<UINT_PTR>(GetTickCount()) + 1;
+            if (SetPropW(hwnd,revealProperty,reinterpret_cast<HANDLE>(start)) &&
+                !SetTimer(hwnd,timer,USER_TIMER_MINIMUM,nullptr)) end_reveal(hwnd);
+        }
+    } else if (message == WM_TIMER && wParam == timer) {
+        const auto start = reinterpret_cast<UINT_PTR>(GetPropW(hwnd,revealProperty));
+        if (start && GetTickCount() - static_cast<DWORD>(start-1) < revealDuration && IsWindowVisible(hwnd))
+            InvalidateRect(hwnd,nullptr,FALSE);
+        else end_reveal(hwnd);
+        return 0;
+    } else if (message == WM_SETFOCUS || message == WM_LBUTTONDOWN || message == WM_KEYDOWN ||
+               message == WM_NCDESTROY || message == WM_THEMECHANGED) {
+        end_reveal(hwnd);
+    }
     if (message == WM_GETDLGCODE && lParam) {
         const auto& key = *reinterpret_cast<const MSG*>(lParam);
         if (key.message == WM_KEYDOWN && key.wParam == VK_RETURN)
@@ -1193,46 +1237,73 @@ void paint_rounded_frame(HDC dc, RECT area, COLORREF face, COLORREF edge, int ra
                       static_cast<int>(area.bottom - area.top) / 2});
     struct CornerRaster {
         HDC dc = CreateCompatibleDC(nullptr);
-        ToolIconBitmap bitmap;
-        int stride{};
         ~CornerRaster() { if (dc) DeleteDC(dc); }
     };
-    thread_local CornerRaster raster;
-    if (radius >= std::max(1, stroke) && raster.dc) {
+    // Keep the common faces resident. A cache hit only reads the DIB, so no GDI flush is needed.
+    struct Entry {
+        ToolIconBitmap bitmap;
+        int stride{};
+        int radius{}, stroke{};
+        COLORREF edge{}, face{};
+    };
+    if (radius < std::max(1,stroke) || radius > 64) {
+        fill_rounded(dc,area,edge,radius);
+        InflateRect(&area,-stroke,-stroke);
+        fill_rounded(dc,area,face,std::max(0,radius-stroke));
+        return;
+    }
+    thread_local CornerRaster source;
+    thread_local Entry cache[8];
+    thread_local unsigned next{};
+    auto* match = std::find_if(std::begin(cache),std::end(cache),[&](const Entry& item) {
+        return item.radius == radius && item.stroke == stroke && item.edge == edge && item.face == face;
+    });
+    const bool cached = match != std::end(cache);
+    auto& raster = cached ? *match : cache[next++ % std::size(cache)];
+    if (!cached) {
+        if (raster.radius) GdiFlush();
+        raster.radius = 0;
+    }
+    if (source.dc) {
         if (raster.stride < 2 * radius)
             raster.stride = raster.bitmap.resize(2 * radius) ? 2 * radius : 0;
         if (raster.stride) {
-            const auto previous = SelectObject(raster.dc, raster.bitmap.handle);
+            const auto previous = SelectObject(source.dc, raster.bitmap.handle);
             if (previous && previous != HGDI_ERROR) {
-                GdiFlush();
-                for (int y = 0; y < radius; ++y) {
-                    for (int x = 0; x < radius; ++x) {
-                        const auto dx = radius - x - 0.5, dy = radius - y - 0.5;
-                        const auto distance = std::sqrt(dx * dx + dy * dy);
-                        const auto outer = edge_coverage(distance, radius);
-                        const auto inner = edge_coverage(distance, radius - stroke);
-                        const auto channel = [&](unsigned border, unsigned fill) {
-                            return static_cast<DWORD>(border * (outer - inner) + fill * inner + 0.5);
-                        };
-                        const auto pixel = (static_cast<DWORD>(outer * 255 + 0.5) << 24) |
-                            (channel(GetRValue(edge), GetRValue(face)) << 16) |
-                            (channel(GetGValue(edge), GetGValue(face)) << 8) |
-                            channel(GetBValue(edge), GetBValue(face));
-                        const auto right = 2 * radius - 1 - x, bottom = 2 * radius - 1 - y;
-                        raster.bitmap.pixels[y * raster.stride + x] = pixel;
-                        raster.bitmap.pixels[y * raster.stride + right] = pixel;
-                        raster.bitmap.pixels[bottom * raster.stride + x] = pixel;
-                        raster.bitmap.pixels[bottom * raster.stride + right] = pixel;
+                if (!cached) {
+                    raster.radius = radius;
+                    raster.stroke = stroke;
+                    raster.face = face;
+                    raster.edge = edge;
+                    for (int y = 0; y < radius; ++y) {
+                        for (int x = 0; x < radius; ++x) {
+                            const auto dx = radius - x - 0.5, dy = radius - y - 0.5;
+                            const auto distance = std::sqrt(dx * dx + dy * dy);
+                            const auto outer = edge_coverage(distance, radius);
+                            const auto inner = edge_coverage(distance, radius - stroke);
+                            const auto channel = [&](unsigned border, unsigned fill) {
+                                return static_cast<DWORD>(border * (outer - inner) + fill * inner + 0.5);
+                            };
+                            const auto pixel = (static_cast<DWORD>(outer * 255 + 0.5) << 24) |
+                                (channel(GetRValue(edge), GetRValue(face)) << 16) |
+                                (channel(GetGValue(edge), GetGValue(face)) << 8) |
+                                channel(GetBValue(edge), GetBValue(face));
+                            const auto right = 2 * radius - 1 - x, bottom = 2 * radius - 1 - y;
+                            raster.bitmap.pixels[y * raster.stride + x] = pixel;
+                            raster.bitmap.pixels[y * raster.stride + right] = pixel;
+                            raster.bitmap.pixels[bottom * raster.stride + x] = pixel;
+                            raster.bitmap.pixels[bottom * raster.stride + right] = pixel;
+                        }
                     }
                 }
                 constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
                 const auto corner = [&](LONG x, LONG y, int srcX, int srcY) {
-                    return AlphaBlend(dc, x, y, radius, radius, raster.dc, srcX, srcY, radius, radius, blend);
+                    return AlphaBlend(dc, x, y, radius, radius, source.dc, srcX, srcY, radius, radius, blend);
                 };
                 const auto right = area.right - radius, bottom = area.bottom - radius;
                 const bool drawn = corner(area.left, area.top, 0, 0) && corner(right, area.top, radius, 0) &&
                     corner(area.left, bottom, 0, radius) && corner(right, bottom, radius, radius);
-                SelectObject(raster.dc, previous);
+                SelectObject(source.dc, previous);
                 if (drawn) {
                     // The corners cover the arcs. Solid spans meet them on pixel-aligned tangents.
                     const auto left = area.left + radius, top = area.top + radius;
@@ -1264,19 +1335,31 @@ void paint_toggle_track(HDC dc, RECT area, COLORREF track, COLORREF edge, COLORR
         HDC dc = CreateCompatibleDC(nullptr);
         ToolIconBitmap bitmap;
         int width{}, height{};
+        int stroke{}, dot{}, left{};
+        COLORREF track{}, edge{}, marker{};
         ~Raster() { if (dc) DeleteDC(dc); }
     };
-    thread_local Raster raster;
+    thread_local Raster states[2];
+    auto& raster = states[checked ? 1 : 0];
     const int width = area.right - area.left, height = area.bottom - area.top;
     if (width <= 0 || height <= 0) return;
     const int left = checked ? width - inset - dot : inset;
     const auto radius = height / 2.0;
+    const bool cached = raster.width == width && raster.height == height && raster.stroke == stroke &&
+        raster.dot == dot && raster.left == left && raster.track == track && raster.edge == edge && raster.marker == marker;
+    if (!cached && raster.bitmap.handle) GdiFlush();
     if (raster.width != width || raster.height != height) {
         const bool resized = raster.bitmap.resize(width, height);
         raster.width = resized ? width : 0;
         raster.height = resized ? height : 0;
     }
-    if (raster.dc && raster.bitmap.handle) {
+    if (raster.dc && raster.bitmap.handle && !cached) {
+        raster.stroke = stroke;
+        raster.dot = dot;
+        raster.left = left;
+        raster.track = track;
+        raster.edge = edge;
+        raster.marker = marker;
         for (int y = 0; y < height; ++y) {
             const double dy = y + 0.5 - radius;
             for (int x = 0; x < width; ++x) {
@@ -1296,6 +1379,8 @@ void paint_toggle_track(HDC dc, RECT area, COLORREF track, COLORREF edge, COLORR
                     channel(GetBValue(edge), GetBValue(track), GetBValue(marker));
             }
         }
+    }
+    if (raster.dc && raster.bitmap.handle) {
         const auto previous = SelectObject(raster.dc, raster.bitmap.handle);
         if (previous && previous != HGDI_ERROR) {
             constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -1310,6 +1395,149 @@ void paint_toggle_track(HDC dc, RECT area, COLORREF track, COLORREF edge, COLORR
     fill_rounded(dc, inside, track, height / 2 - stroke);
     const auto top = area.top + (height - dot) / 2;
     fill_rounded(dc, {area.left + left, top, area.left + left + dot, top + dot}, marker, (dot + 1) / 2);
+}
+
+constexpr wchar_t barMotionProperty[] = L"FW3.Core.BarMotion";
+constexpr wchar_t barVisibleProperty[] = L"FW3.Core.BarVisible";
+constexpr DWORD barDuration = 180;
+
+bool has_bar(ToolLabel label) noexcept {
+    return label == ToolLabel::segmentWithActiveBar || label == ToolLabel::navigation;
+}
+
+ToolLabel button_label(HWND button) noexcept {
+    const auto tag = reinterpret_cast<UINT_PTR>(GetPropW(button,toolButtonProperty));
+    return tag ? static_cast<ToolLabel>((tag-1) & ((1u << toolLabelBits)-1)) : ToolLabel::besideIcon;
+}
+
+struct BarMotion {
+    struct Part { HWND button; RECT bounds; };
+    std::vector<Part> parts;
+    HWND target{};
+    RECT from{}, to{}, current{};
+    ULONGLONG started{};
+    bool vertical{};
+    int strip{};
+
+    void repaint(const RECT* previous = nullptr) const noexcept {
+        for (const auto& part : parts) {
+            RECT overlap{};
+            if (previous && !IntersectRect(&overlap,&part.bounds,previous) && !IntersectRect(&overlap,&part.bounds,&current))
+                continue;
+            RECT r{0,0,part.bounds.right-part.bounds.left,part.bounds.bottom-part.bounds.top};
+            if (vertical) r.right = strip;
+            else r.top = r.bottom-strip;
+            InvalidateRect(part.button,&r,FALSE);
+        }
+    }
+};
+
+BarMotion* bar_motion(HWND hwnd) noexcept {
+    return static_cast<BarMotion*>(GetPropW(hwnd,barMotionProperty));
+}
+
+void stop_bar(HWND hwnd) noexcept {
+    if (auto* motion = bar_motion(hwnd)) {
+        KillTimer(motion->target,reinterpret_cast<UINT_PTR>(barMotionProperty));
+        for (const auto& part : motion->parts) RemovePropW(part.button,barMotionProperty);
+        motion->repaint();
+        delete motion;
+    }
+}
+
+// A row of independently painted buttons shares a single timer. Work in parent
+// coordinates so a change in window position cannot displace the indicator.
+void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
+    if (!has_bar(label) || !IsWindowVisible(target)) return;
+    const auto* running = bar_motion(target);
+    if (running && running->target == target) return;
+    if (ui.high_contrast() || !client_motion_enabled()) {
+        stop_bar(target);
+        return;
+    }
+    const HWND parent = GetParent(target);
+    const bool vertical = label == ToolLabel::navigation;
+    auto bounds = [parent](HWND child) {
+        RECT r{};
+        GetClientRect(child,&r);
+        MapWindowPoints(child,parent,reinterpret_cast<POINT*>(&r),2);
+        return r;
+    };
+    const auto to = bounds(target);
+    if (IsRectEmpty(&to)) return;
+    auto motion = std::make_unique<BarMotion>();
+    auto& parts = motion->parts;
+    for (HWND h = GetWindow(parent,GW_CHILD); h; h = GetWindow(h,GW_HWNDNEXT)) {
+        if (button_label(h) != label || !IsWindowVisible(h)) continue;
+        const auto r = bounds(h);
+        if (!IsRectEmpty(&r) && (vertical ? r.left == to.left : r.bottom == to.bottom))
+            parts.push_back({h,r});
+    }
+    const auto start = [vertical](RECT r) { return vertical ? r.top : r.left; };
+    const auto end = [vertical](RECT r) { return vertical ? r.bottom : r.right; };
+    std::sort(parts.begin(),parts.end(),[&](const auto& a,const auto& b) {
+        return start(a.bounds) < start(b.bounds);
+    });
+    // Keep separate command groups on the same row independent.
+    auto first = std::find_if(parts.begin(),parts.end(),[target](const auto& p){ return p.button == target; });
+    if (first == parts.end()) return;
+    auto last = first+1;
+    const auto adjacent = [&](RECT a,RECT b) {
+        const auto gap = start(b)-end(a);
+        return gap >= 0 && gap <= ui.px(space::sm);
+    };
+    while (first != parts.begin() && adjacent((first-1)->bounds,first->bounds)) --first;
+    while (last != parts.end() && adjacent((last-1)->bounds,last->bounds)) ++last;
+    const auto offset = first-parts.begin();
+    parts.erase(last,parts.end());
+    parts.erase(parts.begin(),parts.begin()+offset);
+    RECT from{};
+    if (running) from = running->current;
+    else {
+        for (const auto& part : parts) {
+            if (part.button != target && GetPropW(part.button,barVisibleProperty)) {
+                from = part.bounds;
+                break;
+            }
+        }
+    }
+    if (IsRectEmpty(&from)) return;
+    for (const auto& part : parts) {
+        stop_bar(part.button);
+        RemovePropW(part.button,barVisibleProperty);
+    }
+    motion->vertical = vertical;
+    motion->strip = ui.px(vertical ? 9 : metrics::activeBarHeight);
+    motion->target = target;
+    motion->current = motion->from = from;
+    motion->to = to;
+    motion->started = GetTickCount64();
+    if (!SetTimer(target,reinterpret_cast<UINT_PTR>(barMotionProperty),USER_TIMER_MINIMUM,nullptr)) return;
+    for (const auto& part : parts) {
+        if (!SetPropW(part.button,barMotionProperty,motion.get())) {
+            for (const auto& p : parts) RemovePropW(p.button,barMotionProperty);
+            KillTimer(target,reinterpret_cast<UINT_PTR>(barMotionProperty));
+            return;
+        }
+    }
+    motion->repaint();
+    motion.release();
+} catch (...) {
+    stop_bar(target);
+}
+
+void paint_bar(HWND hwnd, HDC dc, const Context& ui, RECT area, bool vertical, bool checked, bool enabled) noexcept {
+    RECT strip = vertical ? RECT{ui.px(3),area.top,ui.px(6),area.bottom} :
+        RECT{area.left,std::max(area.top,area.bottom-ui.px(metrics::activeBarHeight)),area.right,area.bottom};
+    if (const auto* motion = bar_motion(hwnd)) {
+        POINT origin{};
+        MapWindowPoints(hwnd,GetParent(hwnd),&origin,1);
+        auto r = motion->current;
+        OffsetRect(&r,-origin.x,-origin.y);
+        if (!IntersectRect(&strip,&strip,&r)) return;
+    } else if (!checked) return;
+    const auto& c = ui.colors();
+    fill(dc,strip,vertical ? c.focus : enabled ? c.accent : c.disabledText);
 }
 
 void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, ToolLabel label) noexcept {
@@ -1357,21 +1585,21 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
             bar.top = std::max(area.top, area.bottom - ui.px(metrics::activeBarHeight));
             area.bottom = std::max(area.top, bar.top - ui.px(metrics::activeBarGap));
             fill(dc, {area.left, area.bottom, area.right, bar.bottom}, c.subtle);
-            if (checked) fill(dc, bar, enabled ? c.accent : c.disabledText);
+            paint_bar(control,dc,ui,bar,false,checked,enabled);
         }
         auto face = area;
         face.left += navigationInset;
         if (navigation) fill(dc,area,c.surface);
         fill(dc,face,c.subtle);
         if (body != c.subtle || outline != c.subtle) paint_control_face(dc,face,ui,body,outline,gridCell);
-        if (checked && navigation) {
-            fill(dc,{area.left,area.top,area.left+ui.px(3),area.bottom},c.focus);
+        if (navigation) {
+            paint_bar(control,dc,ui,area,true,checked,enabled);
         } else if (checked && enabled && !toggle && !gridCell && !detachedActiveBar && !ui.high_contrast()) {
             const LONG center = (area.left + area.right) / 2;
             const LONG half = std::min(LONG(ui.px(5)), (area.right - area.left) / 3);
             const int bottom = ui.px(2), height = ui.px(2);
             if (area.right - area.left >= ui.px(18) && area.bottom - area.top >= ui.px(metrics::compactToolbarControl))
-                fill(dc,{center-half,area.bottom-bottom-height,center+half,area.bottom-bottom},c.focus);
+                fill_rounded(dc,{center-half,area.bottom-bottom-height,center+half,area.bottom-bottom},c.focus,height/2);
         }
     }
 
@@ -1437,23 +1665,53 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     const auto& ui = *reinterpret_cast<const Context*>(ref);
     const auto icon = static_cast<ToolIcon>(id >> toolLabelBits);
     const auto label = static_cast<ToolLabel>(id & ((1 << toolLabelBits) - 1));
+    if (has_bar(label)) {
+        if (message == WM_TIMER && wp == reinterpret_cast<UINT_PTR>(barMotionProperty)) {
+            auto* motion = bar_motion(hwnd);
+            if (!motion || motion->target != hwnd) return 0;
+            const auto elapsed = GetTickCount64()-motion->started;
+            if (elapsed >= barDuration || !IsWindowVisible(hwnd)) stop_bar(hwnd);
+            else {
+                const auto next = interpolate_rect(motion->from,motion->to,smooth_step(double(elapsed)/barDuration));
+                if (!EqualRect(&next,&motion->current)) {
+                    const auto previous = std::exchange(motion->current,next);
+                    motion->repaint(&previous);
+                }
+            }
+            return 0;
+        }
+        if (message == WM_NCDESTROY || message == WM_THEMECHANGED || message == WM_SIZE ||
+            message == WM_MOVE || (message == WM_SHOWWINDOW && !wp)) {
+            stop_bar(hwnd);
+            RemovePropW(hwnd,barVisibleProperty);
+        }
+    }
     switch (message) {
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
         RECT area{};
         GetClientRect(hwnd,&area);
-        if(!IsRectEmpty(&area)) {
-            const auto buffer=CreateCompatibleDC(dc);
-            const auto bitmap=buffer?CreateCompatibleBitmap(dc,area.right,area.bottom):nullptr;
-            if(bitmap) {
-                const auto old=SelectObject(buffer,bitmap);
-                paint_tool_button(hwnd,buffer,ui,icon,label);
-                BitBlt(dc,0,0,area.right,area.bottom,buffer,0,0,SRCCOPY);
-                SelectObject(buffer,old);
-                DeleteObject(bitmap);
-            } else paint_tool_button(hwnd,dc,ui,icon,label);
-            if(buffer) DeleteDC(buffer);
+        if (!IsRectEmpty(&paint.rcPaint) && !IsRectEmpty(&area)) {
+            thread_local detail::PaintBuffer buffer;
+            const bool vertical = label == ToolLabel::navigation;
+            const bool stripOnly = has_bar(label) && bar_motion(hwnd) &&
+                (vertical ? paint.rcPaint.right <= ui.px(9) :
+                            paint.rcPaint.top >= area.bottom-ui.px(metrics::activeBarHeight));
+            buffer.draw(dc,paint.rcPaint,[&](HDC target) {
+                if (!stripOnly) {
+                    paint_tool_button(hwnd,target,ui,icon,label);
+                    return;
+                }
+                const auto& c = ui.colors();
+                fill(target,paint.rcPaint,vertical ? c.surface : c.subtle);
+                paint_bar(hwnd,target,ui,area,vertical,false,IsWindowEnabled(hwnd) != FALSE);
+            });
+            if (has_bar(label) && !stripOnly) {
+                if (GetPropW(hwnd,toolActiveProperty) || SendMessageW(hwnd,BM_GETCHECK,0,0) == BST_CHECKED)
+                    SetPropW(hwnd,barVisibleProperty,reinterpret_cast<HANDLE>(1));
+                else RemovePropW(hwnd,barVisibleProperty);
+            }
         }
         EndPaint(hwnd, &paint);
         return 0;
@@ -1483,6 +1741,8 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
         const auto result = DefSubclassProc(hwnd, message, wp, lp);
         if (IsWindow(hwnd)) {
             if (suppress) DefSubclassProc(hwnd, WM_SETREDRAW, TRUE, 0);
+            if (message == BM_SETCHECK && wp == BST_CHECKED && has_bar(label) &&
+                SendMessageW(hwnd,BM_GETCHECK,0,0) == BST_CHECKED) slide_bar(hwnd,label,ui);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return result;
@@ -1649,7 +1909,7 @@ void paint_scrollbar(HDC dc, const Context& ui, const SCROLLBARINFO& info, RECT 
     }
     if (IsRectEmpty(&thumb)) return;
     const auto length = vertical ? thumb.bottom - thumb.top : thumb.right - thumb.left;
-    const auto width = std::min({thickness, static_cast<LONG>(ui.px(hot || tracking ? 8 : 6)), std::max(1L, length / 2)});
+    const auto width = std::min({thickness, static_cast<LONG>(ui.px(7)), std::max(1L, length / 2)});
     const auto inset = (thickness - width) / 2;
     if (vertical) {
         thumb.left += inset;
@@ -1658,14 +1918,7 @@ void paint_scrollbar(HDC dc, const Context& ui, const SCROLLBARINFO& info, RECT 
         thumb.top += inset;
         thumb.bottom = thumb.top + width;
     }
-    const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    const auto previous = SetDCBrushColor(dc, tracking ? c.accent : hot ? c.muted : c.border);
-    const int curve = ui.px(6);
-    RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, curve, curve);
-    SetDCBrushColor(dc, previous);
-    SelectObject(dc, brush);
-    SelectObject(dc, pen);
+    fill_rounded(dc, thumb, tracking ? c.accent : hot ? c.muted : c.border, ui.px(4));
 }
 
 enum class ScrollbarHover { none, track, firstArrow, lastArrow };
@@ -1692,6 +1945,8 @@ struct ListStyle {
     bool richEdit = false;
     bool trackingNonClientLeave = false;
     int alertColumn = -1;
+    UINT trackingScroll = 0;
+    SCROLLINFO trackingRange{};
 };
 
 bool scrollbar_hover_changed(ScrollbarView& view, const POINT* pointer) noexcept {
@@ -1712,7 +1967,9 @@ void paint_view(HWND hwnd, HDC dc, const ScrollbarView& view) noexcept {
     GetClientRect(hwnd, &client);
     POINT pointer{-1, -1};
     if (GetCursorPos(&pointer)) ScreenToClient(hwnd, &pointer);
-    fill(dc, client, view.ui->colors().canvas);
+    const auto canvas = view.ui->colors().canvas;
+    if (client.left < view.bar.left) fill(dc, {client.left, client.top, view.bar.left, client.bottom}, canvas);
+    if (view.bar.right < client.right) fill(dc, {view.bar.right, client.top, client.right, client.bottom}, canvas);
     paint_scrollbar(dc, *view.ui, view.info, view.bar, pointer, view.vertical, view.tracking);
 }
 
@@ -1730,7 +1987,12 @@ LRESULT CALLBACK scrollbar_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) n
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
-        if (view) paint_view(hwnd, dc, *view);
+        const auto& r = paint.rcPaint;
+        if (view && !IsRectEmpty(&r)) {
+            // Separate axes keep the backing stores narrow even on a large monitor.
+            thread_local detail::PaintBuffer buffers[2];
+            buffers[view->vertical ? 1 : 0].draw(dc,r,[&](HDC target) { paint_view(hwnd,target,*view); });
+        }
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -1765,6 +2027,7 @@ void update_scrollbar_view(ScrollbarView& view, HWND parent, const Context& ui,
     if (!info) {
         view.hoverPart = ScrollbarHover::none;
         view.info = {};
+        view.tracking = false;
         if (view.window && (GetWindowLongPtrW(view.window, GWL_STYLE) & WS_VISIBLE)) {
             if (placingWindows)
                 SetWindowPos(view.window,nullptr,0,0,0,0,SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER |
@@ -1784,9 +2047,9 @@ void update_scrollbar_view(ScrollbarView& view, HWND parent, const Context& ui,
     }
     auto bar = info->rcScrollBar;
     OffsetRect(&bar, -bounds.left, -bounds.top);
-    const bool changed = !EqualRect(&view.bar, &bar) || view.info.xyThumbTop != info->xyThumbTop ||
-        view.info.xyThumbBottom != info->xyThumbBottom || view.info.dxyLineButton != info->dxyLineButton ||
+    const bool changed = !EqualRect(&view.bar, &bar) || view.info.dxyLineButton != info->dxyLineButton ||
         view.tracking != tracking || std::memcmp(view.info.rgstate, info->rgstate, sizeof(info->rgstate)) != 0;
+    const auto oldStart = view.info.xyThumbTop, oldEnd = view.info.xyThumbBottom;
     view.bar = bar;
     view.info = *info;
     view.tracking = tracking;
@@ -1805,12 +2068,23 @@ void update_scrollbar_view(ScrollbarView& view, HWND parent, const Context& ui,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS | layoutFlags);
     }
     if (move || changed || repaint) InvalidateRect(view.window, nullptr, FALSE);
-    if ((move || (tracking && changed)) && !placingWindows && parent != paneLayoutOwner) UpdateWindow(view.window);
+    else if (oldStart != info->xyThumbTop || oldEnd != info->xyThumbBottom) {
+        auto dirty = bar;
+        const auto start = std::min(oldStart,info->xyThumbTop);
+        const auto end = std::max(oldEnd,info->xyThumbBottom);
+        if (view.vertical) {
+            dirty.top = bar.top + start;
+            dirty.bottom = bar.top + end;
+        } else {
+            dirty.left = bar.left + start;
+            dirty.right = bar.left + end;
+        }
+        InvalidateRect(view.window,&dirty,FALSE);
+    }
+    if (move && !placingWindows && parent != paneLayoutOwner) UpdateWindow(view.window);
 }
 
-void track_thumb(HWND control,int bar,SCROLLBARINFO& thumb) noexcept {
-    SCROLLINFO range{sizeof(range),SIF_RANGE | SIF_PAGE | SIF_TRACKPOS};
-    if (!GetScrollInfo(control,bar,&range)) return;
+void track_thumb(const SCROLLINFO& range, int bar, SCROLLBARINFO& thumb) noexcept {
     const auto limit = static_cast<long long>(range.nMax) - std::max(0LL,static_cast<long long>(range.nPage) - 1);
     const auto span = limit - range.nMin;
     const int track = (bar == SB_VERT ? thumb.rcScrollBar.bottom-thumb.rcScrollBar.top :
@@ -1822,7 +2096,7 @@ void track_thumb(HWND control,int bar,SCROLLBARINFO& thumb) noexcept {
     thumb.xyThumbBottom = thumb.xyThumbTop + size;
 }
 
-void update_scrollbars(HWND list, ListStyle& state, UINT thumbTracking = 0, bool repaint = false) noexcept {
+void update_scrollbars(HWND list, ListStyle& state, bool repaint = false) noexcept {
     const auto parent = GetParent(list);
     if (!parent) return;
     const auto style = GetWindowLongPtrW(list, GWL_STYLE);
@@ -1831,12 +2105,14 @@ void update_scrollbars(HWND list, ListStyle& state, UINT thumbTracking = 0, bool
     const bool vertical = show && (style & WS_VSCROLL) && scrollbar_info(list, OBJID_VSCROLL, v);
     const bool horizontal = show && (style & WS_HSCROLL) && scrollbar_info(list, OBJID_HSCROLL, h);
     const bool capture = GetCapture() == list;
-    if (capture && vertical && thumbTracking == WM_VSCROLL) track_thumb(list,SB_VERT,v);
-    if (capture && horizontal && thumbTracking == WM_HSCROLL) track_thumb(list,SB_HORZ,h);
+    const bool verticalDrag = capture && vertical && state.trackingScroll == WM_VSCROLL;
+    const bool horizontalDrag = capture && horizontal && state.trackingScroll == WM_HSCROLL;
+    if (verticalDrag) track_thumb(state.trackingRange, SB_VERT, v);
+    if (horizontalDrag) track_thumb(state.trackingRange, SB_HORZ, h);
     update_scrollbar_view(state.vertical, parent, *state.ui, vertical ? &v : nullptr, nullptr,
-                          thumbTracking == WM_VSCROLL || (capture && (v.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
+                          verticalDrag || (capture && (v.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
     update_scrollbar_view(state.horizontal, parent, *state.ui, horizontal ? &h : nullptr, vertical ? &v : nullptr,
-                          thumbTracking == WM_HSCROLL || (capture && (h.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
+                          horizontalDrag || (capture && (h.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
 }
 
 LRESULT CALLBACK list_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR) noexcept;
@@ -1859,9 +2135,11 @@ void print_scrollbars(HWND list, HDC dc, const ListStyle& state) noexcept {
         RECT bounds{};
         GetWindowRect(view->window, &bounds);
         OffsetRect(&bounds, -window.left, -window.top);
-        fill(dc, bounds, state.ui->colors().canvas);
         auto bar = view->bar;
         OffsetRect(&bar, bounds.left, bounds.top);
+        const auto canvas = state.ui->colors().canvas;
+        if (bounds.left < bar.left) fill(dc, {bounds.left, bounds.top, bar.left, bounds.bottom}, canvas);
+        if (bar.right < bounds.right) fill(dc, {bar.right, bounds.top, bounds.right, bounds.bottom}, canvas);
         paint_scrollbar(dc, *state.ui, view->info, bar, {-1, -1}, view->vertical, false);
     }
 }
@@ -2040,16 +2318,26 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
     }
     if (message == WM_TIMER && !state.richEdit)
         return DefSubclassProc(hwnd, message, wParam, lParam);
+    // Paint and accessibility callbacks can arrive during the native drag loop.
+    if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) state.trackingScroll = 0;
+    if ((message == WM_VSCROLL || message == WM_HSCROLL) && !lParam) {
+        const auto command = LOWORD(wParam);
+        if (command == SB_THUMBTRACK) {
+            state.trackingRange = {sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_TRACKPOS};
+            state.trackingScroll = GetScrollInfo(hwnd, message == WM_VSCROLL ? SB_VERT : SB_HORZ,
+                                               &state.trackingRange) ? message : 0;
+        } else if (state.trackingScroll == message && (command == SB_THUMBPOSITION || command == SB_ENDSCROLL)) {
+            state.trackingScroll = 0;
+        }
+    }
     const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
-    if ((message == LVM_ENABLEGROUPVIEW && wParam && result != -1) ||
-        (message == LVM_SETIMAGELIST && wParam == LVSIL_SMALL))
-        resize_group_headers(hwnd, state);
     // The opaque siblings clip native scrollbar painting while forwarding hit tests.
     switch (message) {
     case WM_PAINT: case WM_WINDOWPOSCHANGED: case WM_SHOWWINDOW: case WM_TIMER:
     case WM_KEYDOWN: case WM_CHAR: case WM_SETTEXT:
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_NCMOUSEMOVE: case WM_NCMOUSELEAVE:
-    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: case WM_CAPTURECHANGED:
+    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: case WM_CAPTURECHANGED: case WM_CANCELMODE:
+    case LVM_ENABLEGROUPVIEW: case LVM_SETIMAGELIST:
     case LVM_SETITEMCOUNT: case LVM_DELETEALLITEMS: case LVM_SETGROUPINFO: case LVM_SCROLL: case LVM_ENSUREVISIBLE:
     case TVM_DELETEITEM: case TVM_EXPAND: case TVM_SELECTITEM: case TVM_ENSUREVISIBLE:
     case LB_SETTOPINDEX: case LB_SETCURSEL: case LB_SETCOLUMNWIDTH: case LB_RESETCONTENT:
@@ -2061,16 +2349,19 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
     }
     DWORD_PTR current{};
     if (!GetWindowSubclass(hwnd, list_proc, id, &current) || current != ref) return result;
-    const bool tracking = (message == WM_VSCROLL || message == WM_HSCROLL) && LOWORD(wParam) == SB_THUMBTRACK;
-    bool hoverChanged = false;
+    if ((message == LVM_ENABLEGROUPVIEW && wParam && result != -1) ||
+        (message == LVM_SETIMAGELIST && wParam == LVSIL_SMALL))
+        resize_group_headers(hwnd, state);
     if (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE || message == WM_CAPTURECHANGED) {
         const POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
         const auto* position = message == WM_NCMOUSEMOVE ? &point : nullptr;
-        const bool verticalChanged = scrollbar_hover_changed(state.vertical,position);
-        const bool horizontalChanged = scrollbar_hover_changed(state.horizontal,position);
-        hoverChanged = verticalChanged || horizontalChanged;
+        for (auto* view : {&state.vertical, &state.horizontal}) {
+            if (scrollbar_hover_changed(*view, position) && view->window)
+                InvalidateRect(view->window, nullptr, FALSE);
+        }
+        if (message != WM_CAPTURECHANGED) return result;
     }
-    update_scrollbars(hwnd,state,tracking ? message : 0,hoverChanged);
+    update_scrollbars(hwnd, state);
     if (message == WM_PRINT && (lParam & PRF_NONCLIENT))
         print_scrollbars(hwnd, reinterpret_cast<HDC>(wParam), state);
     return result;
@@ -2082,7 +2373,7 @@ bool attach_scrollbars(const Context& ui, HWND control, bool report) noexcept {
         auto& state = *reinterpret_cast<ListStyle*>(data);
         state.ui = &ui;
         state.report = state.report || report;
-        update_scrollbars(control, state, 0, true);
+        update_scrollbars(control, state, true);
     } else {
         auto* state = new (std::nothrow) ListStyle{&ui, report};
         if (!state) return false;
@@ -2352,6 +2643,11 @@ void fill(HDC dc, RECT area, COLORREF color) noexcept {
     SetDCBrushColor(dc, previous);
 }
 
+void detail::rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge,
+                          int radius, int stroke) noexcept {
+    paint_rounded_frame(dc,area,face,edge,ui.high_contrast() ? 0 : radius,stroke);
+}
+
 void frame(HDC dc, RECT r, COLORREF color, int n) noexcept {
     if (r.right - r.left < 2 * n || r.bottom - r.top < 2 * n) return;
     fill(dc, {r.left, r.top, r.right, r.top + n}, color);
@@ -2420,11 +2716,8 @@ bool style_button(HWND control, Button role, ToolIcon icon, ButtonIconPlacement 
     return styled;
 }
 
-bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
-    DWORD_PTR flags{};
-    if (item.CtlType != ODT_BUTTON || !GetWindowSubclass(item.hwndItem, button_proc, subclassId, &flags))
-        return false;
-
+static void paint_action_button(const Context& ui, const DRAWITEMSTRUCT& item, DWORD_PTR flags,
+                                unsigned opacity) noexcept {
     const auto& c = ui.colors();
     const bool primary = (flags & primaryFlag) != 0;
     const bool hover = (flags & hoverFlag) != 0;
@@ -2445,8 +2738,12 @@ bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
     } else if (down || hover) {
         background = down ? c.pressed : c.hover;
     }
-    fill(item.hDC,item.rcItem,c.surface);
-    paint_control_face(item.hDC,item.rcItem,ui,background,soft_outline(ui,background,outline,56));
+    const auto tint = [&](COLORREF color) {
+        return opacity == 100 ? color : soft_outline(ui,c.canvas,color,opacity);
+    };
+    fill(item.hDC,item.rcItem,tint(c.surface));
+    paint_control_face(item.hDC,item.rcItem,ui,tint(background),tint(soft_outline(ui,background,outline,56)));
+    foreground = tint(foreground);
     if (focus && !disabled) {
         auto inner = item.rcItem;
         InflateRect(&inner, -ui.px(3), -ui.px(3));
@@ -2462,7 +2759,7 @@ bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
         fill(item.hDC, {x - arm, y - half, x + arm, y - half + stroke}, foreground);
         if (icon == ButtonIcon::zoomIn)
             fill(item.hDC, {x - half, y - arm, x - half + stroke, y + arm}, foreground);
-        return true;
+        return;
     }
     wchar_t caption[256]{};
     GetWindowTextW(item.hwndItem, caption, static_cast<int>(std::size(caption)));
@@ -2484,10 +2781,28 @@ bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
         label.left = x + size + gap;
         ui.text(item.hDC, label, caption, Type::strong, foreground,
                 mnemonic | DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        return true;
+        return;
     }
     ui.text(item.hDC, label, caption, Type::strong, foreground,
             mnemonic | DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
+    DWORD_PTR flags{};
+    if (item.CtlType != ODT_BUTTON || !GetWindowSubclass(item.hwndItem, button_proc, subclassId, &flags))
+        return false;
+    const auto start = reinterpret_cast<UINT_PTR>(GetPropW(item.hwndItem,revealProperty));
+    unsigned opacity = 100;
+    if (start && !ui.high_contrast() && !(item.itemState & (ODS_FOCUS | ODS_SELECTED))) {
+        const auto elapsed = GetTickCount() - static_cast<DWORD>(start-1);
+        opacity = static_cast<unsigned>(100 * smooth_step(std::min(1.0,double(elapsed)/revealDuration)));
+    }
+    thread_local detail::PaintBuffer buffer;
+    buffer.draw(item.hDC,item.rcItem,[&](HDC dc) {
+        auto copy = item;
+        copy.hDC = dc;
+        paint_action_button(ui,copy,flags,opacity);
+    });
     return true;
 }
 
@@ -2507,7 +2822,11 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
         if (previous != id + 1) RemoveWindowSubclass(control, tool_button_proc, id);
         return false;
     }
-    if (previous && previous != id + 1) RemoveWindowSubclass(control, tool_button_proc, previous - 1);
+    if (previous && previous != id + 1) {
+        stop_bar(control);
+        RemovePropW(control,barVisibleProperty);
+        RemoveWindowSubclass(control, tool_button_proc, previous - 1);
+    }
     if(field) SetPropW(control,toolFieldProperty,reinterpret_cast<HANDLE>(1));
     else RemovePropW(control,toolFieldProperty);
     InvalidateRect(control, nullptr, FALSE);
@@ -3214,6 +3533,12 @@ void set_tool_button_active(HWND control, bool active) noexcept {
     if ((GetPropW(control, toolActiveProperty) != nullptr) == active) return;
     if (active) SetPropW(control, toolActiveProperty, reinterpret_cast<HANDLE>(1));
     else RemovePropW(control, toolActiveProperty);
+    if (active && has_bar(button_label(control))) {
+        const auto tag = reinterpret_cast<UINT_PTR>(GetPropW(control,toolButtonProperty));
+        DWORD_PTR ref{};
+        if (GetWindowSubclass(control,tool_button_proc,tag-1,&ref))
+            slide_bar(control,button_label(control),*reinterpret_cast<const Context*>(ref));
+    }
     InvalidateRect(control, nullptr, FALSE);
 }
 
@@ -3245,6 +3570,8 @@ void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept 
 void unstyle_tool_button(HWND control, ToolIcon icon, ToolLabel label) noexcept {
     const auto id = (static_cast<UINT_PTR>(icon) << toolLabelBits) | static_cast<UINT_PTR>(label);
     if (RemoveWindowSubclass(control, tool_button_proc, id)) {
+        stop_bar(control);
+        RemovePropW(control,barVisibleProperty);
         RemovePropW(control, toolHotProperty);
         RemovePropW(control, toolActiveProperty);
         RemovePropW(control, toolFieldProperty);
@@ -3712,6 +4039,14 @@ void ToolbarLayout::place_dynamic(RECT area, std::span<const std::span<const But
         if (!IsRectEmpty(&oldArea)) InvalidateRect(owner_, &oldArea, TRUE);
         return;
     }
+    // A full row includes the toolbar separator. Center the controls before
+    // expanding their frame, allowing for independently rounded DIP endpoints.
+    const LONG height = area_.bottom - area_.top;
+    if (std::abs(height - ui_->px(metrics::toolbarRow)) <= 1) {
+        const int buttonHeight = ui_->px(metrics::toolbarButton);
+        area_.top += (height - buttonHeight) / 2;
+        area_.bottom = area_.top + buttonHeight;
+    }
     InflateRect(&area_, 0, ui_->px(groupPadding));
 
     for (unsigned i = 0; i < count_; ++i) {
@@ -3963,6 +4298,8 @@ void ToolbarLayout::plan_animation(unsigned movingGroup) noexcept {
 
 void ToolbarLayout::animate_frame() noexcept {
     const auto oldArea = occupied_area();
+    RECT previous[capacity]{};
+    std::copy_n(positions_, count_, previous);
     const auto elapsed = GetTickCount64() - started_;
     const auto duration = count_ > 1 ? reorderDuration : slideDuration;
     if (elapsed >= duration) {
@@ -3980,7 +4317,9 @@ void ToolbarLayout::animate_frame() noexcept {
                                       : interpolate_rect(arrival_[i], targets_[i], phase);
         }
     }
-    place_buttons(true, oldArea);
+    if (!std::equal(previous, previous + count_, positions_, [](const RECT& a, const RECT& b) {
+            return EqualRect(&a, &b) != FALSE;
+        })) place_buttons(false, oldArea);
     if (!timer_ && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
 }
 
@@ -4015,7 +4354,8 @@ int ToolbarLayout::grip_width(const Context& ui) noexcept { return ui.px(groupGr
 
 void ToolbarLayout::paint_grip(HDC dc, RECT area, const Context& ui, COLORREF color) noexcept {
     constexpr int spacing = 4;
-    const auto dot = ui.px(2);
+    const bool squared = ui.high_contrast();
+    const auto dot = ui.px(squared ? 2 : 3);
     const auto x = area.left + ui.px(3);
     const auto rightColumn = x + ui.px(spacing);
     if (x + dot > rightColumn || rightColumn + dot > area.right) return;
@@ -4027,11 +4367,27 @@ void ToolbarLayout::paint_grip(HDC dc, RECT area, const Context& ui, COLORREF co
     while (rows > 0 && dots_height(rows) > available) --rows;
     if (!rows) return;
     const auto y = area.top + (area.bottom - area.top - dots_height(rows)) / 2;
+    const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    const auto solid = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const auto brush = SelectObject(dc, solid);
+    const auto previous = SetDCBrushColor(dc, color);
     for (int row = 0; row < rows; ++row) {
         const auto top = y + ui.px(row * spacing);
-        fill(dc, {x, top, x + dot, top + dot}, color);
-        fill(dc, {rightColumn, top, rightColumn + dot, top + dot}, color);
+        for (const auto left : {x, rightColumn}) {
+            if (!squared && dot == 3) {
+                // GDI can discard a 3px ellipse with NULL_PEN on a memory DC.
+                const RECT across{left,top+1,left+3,top+2}, down{left+1,top,left+2,top+3};
+                FillRect(dc,&across,solid);
+                FillRect(dc,&down,solid);
+            } else if (squared || dot < 3) {
+                const RECT square{left, top, left + dot, top + dot};
+                FillRect(dc, &square, solid);
+            } else Ellipse(dc, left, top, left + dot, top + dot);
+        }
     }
+    SetDCBrushColor(dc, previous);
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
 }
 
 void ToolbarLayout::paint(HDC dc) const noexcept {
@@ -4053,6 +4409,9 @@ void ToolbarLayout::paint(HDC dc) const noexcept {
             }
             continue;
         }
+        if (!ui_->high_contrast())
+            paint_rounded_frame(dc, area, colors.subtle, dragging ? colors.focus : colors.line,
+                                ui_->px(metrics::controlCorner + groupPadding), ui_->px(1));
         if (dragging || hot) {
             const auto inset = ui_->px(1);
             fill_rounded(dc,{area.left + inset,area.top + inset,group_x(i,ui_->px(groupGrip)),area.bottom - inset},
@@ -4060,14 +4419,7 @@ void ToolbarLayout::paint(HDC dc) const noexcept {
         }
         const auto color = dragging ? (ui_->high_contrast() ? colors.onAccent : colors.focus)
                                     : hot ? colors.text : colors.border;
-        if (dragging || ui_->high_contrast()) frame(dc,area,dragging ? colors.focus : colors.line,ui_->px(1));
-        else {
-            const int inset = ui_->px(space::sm);
-            const int stroke = ui_->px(1);
-            if (area.bottom - area.top > 2 * inset)
-                fill(dc,{area.right-stroke,area.top+inset,area.right,area.bottom-inset},
-                     soft_outline(*ui_,colors.subtle,colors.line,72));
-        }
+        if (ui_->high_contrast()) frame(dc,area,dragging ? colors.focus : colors.line,ui_->px(1));
         paint_grip(dc, grip, *ui_, color);
     }
 }
@@ -4844,7 +5196,10 @@ LRESULT draw_compact_tree(const Context& ui, NMTVCUSTOMDRAW& draw,int percent,Tr
         label.top = area.top = rowTop;
     }
     const auto background = accent ? colors.accent : selected ? (focused ? colors.pressed : colors.hover) : colors.surface;
-    fill(item.hdc,area,background);
+    if (selected && !accent && !ui.high_contrast()) {
+        fill(item.hdc,area,colors.surface);
+        paint_rounded_frame(item.hdc,area,background,background,ui.px(metrics::controlCorner),ui.px(1));
+    } else fill(item.hdc,area,background);
     wchar_t caption[4097]{};
     TVITEMW info{};
     info.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_CHILDREN | TVIF_STATE;

@@ -1,5 +1,6 @@
 #include "remote_presenter.hpp"
-#include "remote_nvidia_video.hpp"
+#include "gpu_client.hpp"
+#include <shlobj.h>
 #include "remote_playout.hpp"
 #include "wait_stop.hpp"
 
@@ -71,18 +72,24 @@ float4 scale_pixel(ScaledVertex fragment) : SV_Target {
 
 )";
 
-enum class Shader { vertex, scaledVertex, nv12, scaledNv12, scaler };
+constexpr char effects[] =
+#include "gpu_quality.inc"
+;
+
+enum class Shader { vertex, scaledVertex, nv12, scaledNv12, scaler, clean, detail };
 
 const ComPtr<ID3DBlob>& bytecode(Shader kind) {
     static constexpr auto entries = std::to_array<const char*>({
-        "vertex", "scale_vertex", "pixel_nv12", "pixel_scaled_interleaved", "scale_pixel"});
+        "vertex", "scale_vertex", "pixel_nv12", "pixel_scaled_interleaved", "scale_pixel", "clean_pixel", "detail_pixel"});
     static std::array<ComPtr<ID3DBlob>, entries.size()> codes;
     static std::array<std::once_flag, entries.size()> compiled;
     const auto index = static_cast<std::size_t>(kind);
     std::call_once(compiled[index], [index] {
         ComPtr<ID3DBlob> code, error;
         const auto target = index <= static_cast<std::size_t>(Shader::scaledVertex) ? "vs_4_0" : "ps_4_0";
-        if (FAILED(D3DCompile(shader, sizeof(shader) - 1, "FW3 remote display", nullptr, nullptr, entries[index], target,
+        std::string combined;
+        if (index >= static_cast<std::size_t>(Shader::clean)) combined = std::string(shader) + effects;
+        if (FAILED(D3DCompile(combined.empty() ? shader : combined.data(), combined.empty() ? sizeof(shader)-1 : combined.size(), "FW3 remote display", nullptr, nullptr, entries[index], target,
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error))) {
             throw std::runtime_error(error ? static_cast<const char*>(error->GetBufferPointer()) : "Cannot compile display shader");
         }
@@ -275,7 +282,7 @@ DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& pres
     auto& state = *state_;
     Presentation result{};
     if (!interpolate) discard_history();
-    presenter.begin_frame(enhance);
+    presenter.begin_frame(enhance, interpolate);
     const auto gap = state.interpolation_gap(captureTime);
     if (interpolate && gap.count() && deadline != steady_clock::time_point{}) {
         result.interpolationCandidate = true;
@@ -288,8 +295,8 @@ DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& pres
         constexpr auto preparationBudget = 6ms;
         if (now >= expires - preparationBudget || midpoint >= expires) result.preparationTimedOut = true;
         else {
-            const auto prepared = presenter.prepare_intermediate();
-            result.nvidiaRepeated = prepared == FramePresenter::Intermediate::nvidiaRepeated;
+            const auto prepared = presenter.prepare_intermediate(expires);
+            result.preparationTimedOut = prepared == FramePresenter::Intermediate::timedOut;
             if (prepared == FramePresenter::Intermediate::ready) {
                 const auto shown = state.show(presenter, midpoint, true, expires);
                 result.presentationTimedOut = shown == State::PresentResult::timedOut;
@@ -302,12 +309,15 @@ DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& pres
     if (result.original) result.originalAt = steady_clock::now();
     result.enhanced = result.original && presenter.enhancement_applied();
     if (result.original && interpolate) {
-        if (presenter.remember()) state.previousCapture = captureTime;
+        if (presenter.remember()) {
+            if (presenter.has_history()) state.previousCapture = captureTime;
+            else discard_history();
+        }
         else {
             discard_history();
             result.interpolationUnavailable = true;
         }
-    } else if (presenter.nvidia_history_advanced()) discard_history();
+    } else discard_history();
     return result;
 }
 
@@ -318,11 +328,11 @@ struct FramePresenter::State {
         ComPtr<ID3D11RenderTargetView> target;
     };
     struct Rgb {
-        Surface source, intermediate, enhanced;
+        Surface source;
         ComPtr<ID3D11VertexShader> vertex;
-        ComPtr<ID3D11PixelShader> yuv, blit;
+        ComPtr<ID3D11PixelShader> yuv, blit, clean, detail;
         ComPtr<ID3D11SamplerState> sampler;
-        bool current{};
+
     };
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11VertexShader> vertex;
@@ -330,18 +340,15 @@ struct FramePresenter::State {
     std::array<ComPtr<ID3D11ShaderResourceView>, 2> views;
     ComPtr<ID3D11SamplerState> sampler;
     std::unique_ptr<Rgb> rgb;
-    std::unique_ptr<NvidiaInterpolation> nvidiaFruc;
-    std::unique_ptr<NvidiaEnhancement> nvidiaVsr;
-    DisplaySize sourceSize{}, pictureSize{};
-    bool frucAttempted{}, frucFed{};
-    bool enhancementEnabled{}, enhancementAttempted{}, enhanced{};
+    using Client=fw3::media::gpu::Client;
+    std::unique_ptr<Client> worker;
+    DisplaySize sourceSize{};
+    bool history{}, shared{}, continuous{}, submitted{}, enhanced{}, enhancementAttempted{};
     bool padded{};
     D3D11_VIEWPORT viewport{};
 
     Surface surface(DisplaySize size, UINT flags) const;
     Rgb& rgb_surfaces();
-    Surface& rgb_intermediate();
-    ID3D11Texture2D& rgb_source();
     void draw_yuv(ID3D11RenderTargetView& target, const D3D11_VIEWPORT& area, bool nativeSize);
     void blit(ID3D11RenderTargetView& target, ID3D11ShaderResourceView& source);
 };
@@ -365,7 +372,6 @@ FramePresenter::FramePresenter(ID3D11Device& device, const std::array<ID3D11Text
     if (!output.width || !output.height) output = {first.Width, first.Height};
     const auto picture = fit_picture({first.Width, first.Height}, output);
     state.sourceSize = {first.Width, first.Height};
-    state.pictureSize = {picture.width, picture.height};
     state.viewport = {static_cast<float>(picture.x), static_cast<float>(picture.y),
                       static_cast<float>(picture.width), static_cast<float>(picture.height), 0.0f, 1.0f};
     state.padded = picture.width != output.width || picture.height != output.height;
@@ -398,10 +404,10 @@ FramePresenter::State::Surface FramePresenter::State::surface(DisplaySize size, 
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
     desc.BindFlags = flags | D3D11_BIND_SHADER_RESOURCE;
     Surface result;
-    check(device->CreateTexture2D(&desc, nullptr, &result.texture), "Cannot allocate NVIDIA video surface");
-    check(device->CreateShaderResourceView(result.texture.Get(), nullptr, &result.view), "Cannot bind NVIDIA video surface");
+    check(device->CreateTexture2D(&desc, nullptr, &result.texture), "Cannot allocate MediaPlay video surface");
+    check(device->CreateShaderResourceView(result.texture.Get(), nullptr, &result.view), "Cannot bind MediaPlay video surface");
     if (flags & D3D11_BIND_RENDER_TARGET)
-        check(device->CreateRenderTargetView(result.texture.Get(), nullptr, &result.target), "Cannot render NVIDIA video surface");
+        check(device->CreateRenderTargetView(result.texture.Get(), nullptr, &result.target), "Cannot render MediaPlay video surface");
     return result;
 }
 
@@ -410,88 +416,106 @@ FramePresenter::State::Rgb& FramePresenter::State::rgb_surfaces() {
         auto result = std::make_unique<Rgb>();
         ComPtr<ID3D11Device> device;
         context->GetDevice(&device);
-        result->source = surface(sourceSize, D3D11_BIND_RENDER_TARGET);
         const auto& scale = bytecode(Shader::scaledVertex);
         const auto& sample = bytecode(Shader::scaler);
         const auto& convert = bytecode(Shader::nv12);
         check(device->CreateVertexShader(scale->GetBufferPointer(), scale->GetBufferSize(), nullptr, &result->vertex),
-              "Cannot create NVIDIA video vertex shader");
+              "Cannot create MediaPlay video vertex shader");
         check(device->CreatePixelShader(sample->GetBufferPointer(), sample->GetBufferSize(), nullptr, &result->blit),
-              "Cannot create NVIDIA video blit shader");
+              "Cannot create MediaPlay video blit shader");
         check(device->CreatePixelShader(convert->GetBufferPointer(), convert->GetBufferSize(), nullptr, &result->yuv),
-              "Cannot create NVIDIA video conversion shader");
+              "Cannot create MediaPlay video conversion shader");
         D3D11_SAMPLER_DESC sampling{};
         sampling.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         sampling.AddressU = sampling.AddressV = sampling.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sampling.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        check(device->CreateSamplerState(&sampling, &result->sampler), "Cannot create NVIDIA video sampler");
+        check(device->CreateSamplerState(&sampling, &result->sampler), "Cannot create MediaPlay video sampler");
         rgb = std::move(result);
     }
     return *rgb;
 }
 
-ID3D11Texture2D& FramePresenter::State::rgb_source() {
-    auto& textures = rgb_surfaces();
-    if (!textures.current) {
-        const D3D11_VIEWPORT area{0, 0, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height), 0, 1};
-        draw_yuv(*textures.source.target.Get(), area, true);
-        textures.current = true;
-    }
-    return *textures.source.texture.Get();
-}
-
-FramePresenter::State::Surface& FramePresenter::State::rgb_intermediate() {
-    auto& textures = rgb_surfaces();
-    if (!textures.intermediate.texture) textures.intermediate = surface(sourceSize, D3D11_BIND_RENDER_TARGET);
-    return textures.intermediate;
-}
-
-void FramePresenter::begin_frame(bool enhance) {
+void FramePresenter::initialize_interpolation() {
     auto& s = *state_;
-    s.frucFed = s.enhanced = false;
-    if (s.rgb) s.rgb->current = false;
-    if (s.enhancementEnabled && !enhance) {
-        s.nvidiaVsr.reset();
-        s.enhancementAttempted = false;
-        if (s.rgb) s.rgb->enhanced = {};
+    if (s.worker) return;
+    s.worker = std::make_unique<State::Client>();
+    PWSTR root{};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &root))) return;
+    std::wstring exe(root);
+    CoTaskMemFree(root);
+    exe += L"\\FW3 MediaPlay\\fw3media.exe";
+    ComPtr<ID3D11Device> device;
+    s.context->GetDevice(&device);
+    if (s.worker->open(*device.Get(), s.sourceSize.width, s.sourceSize.height, exe)) {
+        try { s.rgb_surfaces(); }
+        catch (const std::runtime_error&) { s.worker = std::make_unique<State::Client>(); }
     }
-    s.enhancementEnabled = enhance;
 }
 
-bool FramePresenter::nvidia_history_advanced() const noexcept { return state_->frucFed; }
+void FramePresenter::initialize_enhancement() {
+    auto& s = *state_;
+    if (s.enhancementAttempted) return;
+    s.enhancementAttempted = true;
+    try {
+        auto& rgb = s.rgb_surfaces();
+        ComPtr<ID3D11Device> device;
+        s.context->GetDevice(&device);
+        const auto& clean = bytecode(Shader::clean);
+        const auto& detail = bytecode(Shader::detail);
+        if (FAILED(device->CreatePixelShader(clean->GetBufferPointer(), clean->GetBufferSize(), nullptr, &rgb.clean)) ||
+            FAILED(device->CreatePixelShader(detail->GetBufferPointer(), detail->GetBufferSize(), nullptr, &rgb.detail)))
+            rgb.clean.Reset();
+    } catch (const std::runtime_error&) {
+        // The ordinary NV12 shader remains usable.
+    }
+}
+
+void FramePresenter::begin_frame(bool enhance, bool interpolate) {
+    auto& s = *state_;
+    const bool lastEnhanced = s.enhanced;
+    s.enhanced = s.shared = false;
+    if (!interpolate) s.worker.reset();
+    else {
+        initialize_interpolation();
+        s.shared = s.worker->poll() == State::Client::Status::ready;
+    }
+    if (enhance) {
+        initialize_enhancement();
+        s.enhanced = s.rgb && s.rgb->clean && s.rgb->detail;
+    }
+    if (!s.shared || lastEnhanced != s.enhanced) s.history = false;
+    s.continuous = s.submitted && s.history;
+    s.submitted = false;
+    if (s.shared) {
+        const D3D11_VIEWPORT area{0, 0, float(s.sourceSize.width), float(s.sourceSize.height), 0, 1};
+        // Decode planes -> shared BGRA, no intermediate copy or frame readback.
+        s.draw_yuv(*s.worker->next(), area, true);
+    }
+}
+
+bool FramePresenter::has_history() const noexcept { return state_->history; }
 bool FramePresenter::enhancement_applied() const noexcept { return state_->enhanced; }
 
-void FramePresenter::initialize_interpolation() {
-    auto& state = *state_;
-    if (state.frucAttempted) return;
-    state.frucAttempted = true;
-    ComPtr<ID3D11Device> device;
-    state.context->GetDevice(&device);
-    state.nvidiaFruc = NvidiaInterpolation::open(*device.Get(), state.sourceSize);
-}
-
 bool FramePresenter::remember() {
-    auto& state = *state_;
-    initialize_interpolation();
-    if (state.nvidiaFruc && !state.frucFed) {
-        state.frucFed = state.nvidiaFruc->submit(state.rgb_source(), false) != NvidiaInterpolation::Result::failed;
-        if (!state.frucFed) state.nvidiaFruc.reset();
-    }
-    return state.frucFed;
+    auto& s = *state_;
+    s.history = s.shared;
+    return s.worker && s.worker->poll() != State::Client::Status::failed;
 }
 
-FramePresenter::Intermediate FramePresenter::prepare_intermediate() {
-    auto& state = *state_;
-    if (!state.nvidiaFruc) return Intermediate::unavailable;
-    const auto result = state.nvidiaFruc->submit(state.rgb_source(), true);
-    if (result == NvidiaInterpolation::Result::failed) {
-        state.nvidiaFruc.reset();
-        return Intermediate::unavailable;
+FramePresenter::Intermediate FramePresenter::prepare_intermediate(std::chrono::steady_clock::time_point expires) {
+    using namespace std::chrono;
+    auto& s = *state_;
+    if (!s.shared || !s.history) return Intermediate::unavailable;
+    const auto ms = duration_cast<milliseconds>(expires - steady_clock::now()).count();
+    if (ms <= 0) return Intermediate::timedOut;
+    const auto status = s.worker->submit(!s.continuous, DWORD(std::min<std::int64_t>(ms, 24)));
+    if (status == State::Client::Status::ready) {
+        s.submitted = true;
+        return Intermediate::ready;
     }
-    state.frucFed = true;
-    if (result == NvidiaInterpolation::Result::repeated) return Intermediate::nvidiaRepeated;
-    state.context->CopyResource(state.rgb_intermediate().texture.Get(), &state.nvidiaFruc->output());
-    return Intermediate::ready;
+    // Until the worker releases both endpoints, present directly from decoder planes.
+    s.shared = s.history = false;
+    return status == State::Client::Status::busy ? Intermediate::timedOut : Intermediate::unavailable;
 }
 
 void FramePresenter::State::draw_yuv(ID3D11RenderTargetView& target, const D3D11_VIEWPORT& area,
@@ -504,7 +528,7 @@ void FramePresenter::State::draw_yuv(ID3D11RenderTargetView& target, const D3D11
     gpu.IASetInputLayout(nullptr);
     gpu.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     gpu.VSSetShader(nativeSize ? rgb->vertex.Get() : vertex.Get(), nullptr, 0);
-    gpu.PSSetShader(nativeSize ? rgb->yuv.Get() : pixel.Get(), nullptr, 0);
+    gpu.PSSetShader(nativeSize ? (enhanced ? rgb->clean.Get() : rgb->yuv.Get()) : pixel.Get(), nullptr, 0);
     gpu.PSSetShaderResources(0, 2, inputs);
     if (auto* sampling = sampler.Get()) {
         gpu.PSSetSamplers(0, 1, &sampling);
@@ -524,7 +548,7 @@ void FramePresenter::State::blit(ID3D11RenderTargetView& target, ID3D11ShaderRes
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(rgb->vertex.Get(), nullptr, 0);
-    context->PSSetShader(rgb->blit.Get(), nullptr, 0);
+    context->PSSetShader(enhanced ? rgb->detail.Get() : rgb->blit.Get(), nullptr, 0);
     context->PSSetShaderResources(3, 1, &view);
     context->PSSetSamplers(0, 1, &sampling);
     context->Draw(3, 0);
@@ -533,29 +557,17 @@ void FramePresenter::State::blit(ID3D11RenderTargetView& target, ID3D11ShaderRes
     context->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
-void FramePresenter::initialize_enhancement() {
-    auto& s = *state_;
-    if (s.enhancementAttempted) return;
-    s.enhancementAttempted = true;
-    ComPtr<ID3D11Device> device;
-    s.context->GetDevice(&device);
-    s.nvidiaVsr = NvidiaEnhancement::open(*device.Get());
-}
-
 void FramePresenter::prepare_draw(bool intermediate) {
     auto& s = *state_;
-    s.enhanced = false;
-    if (!s.enhancementEnabled) return;
-    initialize_enhancement();
-    if (!s.nvidiaVsr) return;
-    auto& input = intermediate ? *s.rgb->intermediate.texture.Get() : s.rgb_source();
-    const DisplaySize enhancedSize{std::max(s.pictureSize.width, s.sourceSize.width),
-                                   std::max(s.pictureSize.height, s.sourceSize.height)};
-    if (!s.rgb->enhanced.texture)
-        s.rgb->enhanced = s.surface(enhancedSize, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET);
-    s.enhanced = s.nvidiaVsr->process(input, *s.rgb->enhanced.texture.Get(), s.sourceSize, enhancedSize);
-    if (s.enhanced) s.context->Flush();
-    else s.nvidiaVsr.reset();
+    if (intermediate || !s.enhanced || s.shared) return;
+    try {
+        auto& local = s.rgb->source;
+        if (!local.texture) local = s.surface(s.sourceSize, D3D11_BIND_RENDER_TARGET);
+        const D3D11_VIEWPORT area{0, 0, float(s.sourceSize.width), float(s.sourceSize.height), 0, 1};
+        s.draw_yuv(*local.target.Get(), area, true);
+    } catch (const std::runtime_error&) {
+        s.enhanced = false;
+    }
 }
 
 void FramePresenter::draw(ID3D11RenderTargetView& target, bool intermediate) {
@@ -564,8 +576,8 @@ void FramePresenter::draw(ID3D11RenderTargetView& target, bool intermediate) {
         constexpr float black[]{0, 0, 0, 1};
         s.context->ClearRenderTargetView(&target, black);
     }
-    if (s.enhanced) s.blit(target, *s.rgb->enhanced.view.Get());
-    else if (intermediate) s.blit(target, *s.rgb->intermediate.view.Get());
+    if (s.shared) s.blit(target, *s.worker->picture(intermediate));
+    else if (s.enhanced) s.blit(target, *s.rgb->source.view.Get());
     else s.draw_yuv(target, s.viewport, false);
 }
 

@@ -1,24 +1,16 @@
 #include "Fw3Tabs.hpp"
+#include "Fw3Paint.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cmath>
 #include <cwchar>
-#include <numbers>
 #include <uxtheme.h>
 #include <windowsx.h>
 
 namespace fw3::ui {
 namespace {
 constexpr int tabWidth = 156;
-constexpr int tabCorner = 12;
 constexpr int closeInset = 10;
 constexpr UINT_PTR tabSubclass = 1;
-
-std::array<POINT, 5> tab_outline(RECT face, int cut) {
-    return {{{face.left, face.top}, {face.right - cut, face.top},
-             {face.right, face.top + cut}, {face.right, face.bottom}, {face.left, face.bottom}}};
-}
 }
 
 bool Tabs::create(HWND owner, HINSTANCE instance, UINT id, const Context& ui, TabKind kind) noexcept {
@@ -137,41 +129,17 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     const auto background = active && enabled ? (contrast ? c.accent : c.pressed) : over ? c.hover :
         section ? c.surface : c.subtle;
     const auto foreground = !enabled ? c.disabledText : active && contrast ? c.onAccent : active || over ? c.text : c.muted;
-    const int cut=ui_->px(tabCorner);
-    auto face=bounds;
-    if(section) face.bottom-=ui_->px(metrics::activeBarGap)+ui_->px(metrics::activeBarHeight);
-    const auto shape = tab_outline(face, cut);
-    const auto previousPen=SelectObject(dc,GetStockObject(NULL_PEN));
-    const auto previousBrush=SelectObject(dc,GetStockObject(DC_BRUSH));
-    const auto previousColor=SetDCBrushColor(dc,background);
-    if (section) {
-        if (active) {
-            SetDCBrushColor(dc, contrast ? c.focus : c.accent);
-            const POINT marker[]{shape[1], {face.right, face.top}, shape[2]};
-            Polygon(dc, marker, static_cast<int>(std::size(marker)));
-        }
-        SetDCBrushColor(dc, focused ? c.focus : active ? c.accent : c.border);
-        Polygon(dc, shape.data(), static_cast<int>(shape.size()));
-        auto inner = face;
-        const auto thickness = ui_->px(focused ? 2 : 1);
-        InflateRect(&inner, -thickness, -thickness);
-        if (!IsRectEmpty(&inner)) {
-            // Inset the bevel by the same perpendicular distance as the straight edges.
-            const auto insetCut = static_cast<int>(std::lround((2.0 - std::numbers::sqrt2) * thickness));
-            const auto interior = tab_outline(inner, std::max(0, cut - insetCut));
-            SetDCBrushColor(dc, background);
-            Polygon(dc, interior.data(), static_cast<int>(interior.size()));
-        }
-    } else {
-        Polygon(dc, shape.data(), static_cast<int>(shape.size()));
-    }
-    if(active && section) {
-        fill(dc,{bounds.left,bounds.bottom-ui_->px(metrics::activeBarHeight),bounds.right,bounds.bottom},
-             enabled?c.accent:c.disabledText);
-    } else if (active && (!contrast || !enabled)) {
-        const int inset = ui_->px(space::xs);
-        fill(dc,{bounds.left+inset,bounds.bottom-ui_->px(2),bounds.right-inset,bounds.bottom},
-             enabled ? c.accent : c.disabledText);
+    auto face = bounds;
+    if (section) face.bottom -= ui_->px(metrics::activeBarGap) + ui_->px(metrics::activeBarHeight);
+    const auto edge = focused ? c.focus : active && enabled && !contrast ? c.accent :
+                      section || over ? c.line : background;
+    detail::rounded_face(dc,face,*ui_,background,edge,ui_->px(metrics::controlCorner + 1),ui_->px(focused ? 2 : 1));
+    if (active && (section || !contrast || !enabled)) {
+        const int inset = ui_->px(space::sm);
+        const auto color = enabled ? c.accent : c.disabledText;
+        const int height = ui_->px(metrics::activeBarHeight);
+        detail::rounded_face(dc,{bounds.left+inset,bounds.bottom-height,bounds.right-inset,bounds.bottom},
+                             *ui_,color,color,height/2,1);
     }
     TCITEMW text{};
     text.mask = TCIF_TEXT | TCIF_PARAM;
@@ -184,13 +152,10 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
         const bool modified = status == TabStatus::modified;
         const auto color = !enabled ? c.disabledText : contrast ? (modified ? c.text : c.accent)
                                                                : (modified ? c.error : c.positive);
-        const POINT corner[]{shape[1],{bounds.right,bounds.top},shape[2]};
-        SetDCBrushColor(dc,color);
-        Polygon(dc,corner,static_cast<int>(std::size(corner)));
+        const int radius = ui_->px(3);
+        const auto x = bounds.right - ui_->px(6), y = bounds.top + ui_->px(6);
+        detail::rounded_face(dc,{x-radius,y-radius,x+radius,y+radius},*ui_,color,color,radius,1);
     }
-    SetDCBrushColor(dc,previousColor);
-    SelectObject(dc,previousBrush);
-    SelectObject(dc,previousPen);
     const bool closable = kind_ == TabKind::documents && active;
     const auto close = close_rect(bounds);
     auto label = face;
@@ -214,6 +179,8 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
 
     const bool hot = enabled && index == hoverClose_;
     const bool pressed = hot && index == pressedClose_;
+    if (hot && !contrast)
+        detail::rounded_face(dc,close,*ui_,pressed ? c.surface : c.hover,c.border,ui_->px(metrics::controlCorner),ui_->px(1));
     const auto closeColor = !enabled ? c.disabledText : contrast ? c.onAccent
         : pressed ? c.accentPressed : hot ? c.text : c.muted;
     const int size = ui_->px(metrics::commandIcon);
@@ -272,7 +239,8 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
-        tabs.paint(dc);
+        thread_local detail::PaintBuffer buffer;
+        buffer.draw(dc,paint.rcPaint,[&](HDC target) { tabs.paint(target); });
         EndPaint(hwnd, &paint);
         return 0;
     }

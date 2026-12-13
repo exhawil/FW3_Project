@@ -10,9 +10,12 @@ import { fileURLToPath } from "node:url";
 
 const chromePath = process.argv[2] ??
   join(process.env.ProgramFiles, "Google", "Chrome", "Application", "chrome.exe");
-const sampleMs = Number(process.argv[3] ?? 150) * 1000;
+const review = process.argv[3] === "--review";
+const drag = process.argv[3] === "--drag";
+const privacy = process.argv[3] === "--privacy";
+const sampleMs = review || drag || privacy ? 1 : Number(process.argv[3] ?? 150) * 1000;
 assert(Number.isFinite(sampleMs) && sampleMs > 0, "Sample duration must be positive");
-const sourcePath = fileURLToPath(new URL("./extension", import.meta.url));
+const sourcePath = review ? join(process.env.LOCALAPPDATA,"FW3 Guard","AI","Extension") : fileURLToPath(new URL("./extension", import.meta.url));
 const tempRoot = tmpdir();
 const testRoot = await mkdtemp(join(tempRoot, "fw3guard-chrome-"));
 const profile = join(testRoot, "profile");
@@ -21,6 +24,24 @@ const server = createServer((request, response) => {
   response.setHeader("Cache-Control", "no-store");
   response.setHeader("Access-Control-Allow-Origin", "*");
   response.setHeader("Content-Type", "text/html; charset=utf-8");
+  if (privacy) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
+    <style>section,article{width:200px;height:80px}</style>
+    <div id="wrapper">
+      <form hidden><input type="password"></form>
+      <section id="eligible">banner</section>
+      <form><article id="private">login</article><input type="password"></form>
+      <div role="dialog"><article id="billing">payment</article><input autocomplete="cc-number"></div>
+      <article id="other">other</article>
+    </div>`);
+  if (drag) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
+    <style>body,p{user-select:none}p{font:24px sans-serif}</style>
+    <script>for(const type of ["mousedown","pointerdown","selectstart","contextmenu","dragstart"])
+      window.addEventListener(type,e=>{if(e.target.tagName==="P")e.preventDefault()},true)</script>
+    <p>Selection test text</p><input><button onclick="this.textContent='ok'">Test</button>`);
+  if(review) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
+    <section id="slot"><img id="creative" style="display:block;width:300px;height:150px" alt="fixture"></section>
+    <iframe srcdoc="local" id="frame" width="240" height="80"></iframe>
+    <article id="story">unrelated article</article>`);
   response.end(request.url === "/resource" ? "fixture" : "<!doctype html><title>FW3 Guard fixture</title>");
 });
 server.listen(0, "127.0.0.1");
@@ -33,6 +54,7 @@ function launchChrome() {
   const hosts = ["*.test", "doubleclick.net"];
   const mapping = [...hosts.map(host => `MAP ${host} 127.0.0.1`), "MAP * ~NOTFOUND"].join(", ");
   const child = spawn(chromePath, [
+    ...(review || drag || privacy?["--headless=new","--window-size=1100,800"]:[]),
     `--user-data-dir=${profile}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
     "--no-first-run", "--no-default-browser-check", "--no-proxy-server",
     "--disable-background-networking", "--disable-component-update", "--disable-session-crashed-bubble",
@@ -214,10 +236,69 @@ try {
     recursive: true,
     filter: path => basename(path) !== "_metadata"
   });
+  if (privacy) {
+    // Record candidates in the disposable profile only. Never write real training labels.
+    const {readFile,writeFile}=await import("node:fs/promises");
+    const script=join(extensionPath,"review.js");
+    const src=await readFile(script,"utf8");
+    await writeFile(script,src.replace(/  const send = .*;/,`  const send = async (action,rows) => {
+      if (action==="state") return {ok:true};
+      if (action!=="scan") throw Error("unexpected training");
+      for (const row of rows) document.body.dataset.scans=(document.body.dataset.scans||"")+"|"+row.key;
+      return {ok:true,scores:rows.map(()=>[5,0])};
+    };
+    window.addEventListener("fixture-pick",()=>refresh(true));`));
+  }
   browser = launchChrome();
   const { product } = await send("Browser.getVersion");
   const { id } = await send("Extensions.loadUnpacked", { path: extensionPath });
   const publisher = await open(fixture("publisher.test"));
+  if (privacy) {
+    const {evaluate,targetId}=publisher;
+    await until(()=>evaluate("document.body.dataset.scans?.includes('eligible') && document.body.dataset.scans.includes('other')"));
+    assert.doesNotMatch(await evaluate("document.body.dataset.scans"),/wrapper|private|billing/);
+    const {sessionId}=await send("Target.attachToTarget",{targetId,flatten:true});
+    await evaluate("window.dispatchEvent(new Event('fixture-pick'))");
+    await until(()=>evaluate("!!document.querySelector('[data-fw3-review]')"));
+    const click=async selector=>{
+      const y=await evaluate("document.querySelector('"+selector+"').getBoundingClientRect().top+20");
+      for(const type of ["mousePressed","mouseReleased"])
+        await send("Input.dispatchMouseEvent",{type,x:30,y,button:"left",clickCount:1},sessionId);
+    };
+    await evaluate("document.body.dataset.scans=''");
+    await click("#private");
+    await click("#billing");
+    await click("#eligible");
+    await until(()=>evaluate("document.body.dataset.scans.includes('eligible')"));
+    assert.doesNotMatch(await evaluate("document.body.dataset.scans"),/private|billing|wrapper/);
+    console.log(product,"hidden login, scan and picker isolation passed");
+  } else if (drag) {
+    const other = await open(fixture("other.test"));
+    const unlocked = async page => page.evaluate(`(() => {
+      const p = document.querySelector("p");
+      const allow = type => p.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true}));
+      return getComputedStyle(p).userSelect === "text" && ["mousedown","selectstart","contextmenu","dragstart"].every(allow);
+    })()`);
+    assert.equal(await unlocked(publisher),false);
+    await changeSwitch(id,publisher,"#dragFree",true);
+    await until(() => unlocked(publisher));
+    assert.equal(await unlocked(other),false);
+    const {sessionId} = await send("Target.attachToTarget",{targetId:publisher.targetId,flatten:true});
+    for (const [type,x,buttons] of [["mousePressed",9,1],["mouseMoved",190,1],["mouseReleased",190,0]])
+      await send("Input.dispatchMouseEvent",{type,x,y:35,button:"left",buttons,clickCount:1},sessionId);
+    assert.match(await publisher.evaluate("getSelection().toString()"), /Selection/);
+    const again = await open(fixture("publisher.test")+"again");
+    await until(() => unlocked(again));
+    await changeSwitch(id,again,"#dragFree",false);
+    await until(async () => !await unlocked(publisher) && !await unlocked(again));
+    assert.equal(await publisher.evaluate('getComputedStyle(document.querySelector("p")).userSelect'),"none");
+    assert.equal(await publisher.evaluate('document.querySelector("p").dispatchEvent(new MouseEvent("contextmenu",{cancelable:true}))'),false);
+    console.log(product, "drag selection, context menu, persistence, isolation and restore passed");
+  } else if(review) {
+    console.log(product);
+    const {verifyReview}=await import("./verify-review.mjs");
+    await verifyReview({send,attach,until,id,page:publisher,changeSwitch});
+  } else {
   const other = await open(fixture("other.test"));
   await checkRequest(publisher.evaluate, "other.test", true);
   await checkRequest(publisher.evaluate, "doubleclick.net", false);
@@ -269,6 +350,7 @@ try {
     enabledPercent: averages[1],
     differencePercentagePoints: averages[1] - averages[0]
   }));
+  }
 } finally {
   try {
     await browser?.close();

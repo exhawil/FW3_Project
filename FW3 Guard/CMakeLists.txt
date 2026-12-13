@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FW3Guard VERSION 0.2.39 LANGUAGES C CXX RC)
+project(FW3Guard VERSION 0.2.53 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -15,7 +15,7 @@ add_library(guard_core STATIC native/filter_policy.cpp native/filter_feed.cpp na
     native/loopback_proxy.cpp native/schannel_stream.cpp native/https_inspection.cpp native/windows_proxy.cpp
     native/proxy_journal.cpp native/protection.cpp native/preferences.cpp native/inspection_identity.cpp native/youtube_player.cpp
     native/network_settings.cpp native/adblock_detection.cpp native/block_history.cpp native/app_ports.cpp native/startup.cpp
-    native/network_filter.cpp native/kakao_banner.cpp)
+    native/network_filter.cpp native/kakao_banner.cpp native/ai_detection.cpp)
 target_compile_features(guard_core PUBLIC cxx_std_20)
 target_include_directories(guard_core PUBLIC native)
 target_compile_definitions(guard_core PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32)
@@ -34,7 +34,7 @@ target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32)
 target_compile_options(fw3_ui PRIVATE /utf-8 /W4 /permissive- /Gy /Gw)
 target_compile_definitions(fw3_ui PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_executable(FW3GuardApp WIN32 native/window.cpp native/guard.rc)
-target_link_libraries(FW3GuardApp PRIVATE guard_core fw3_ui comdlg32)
+target_link_libraries(FW3GuardApp PRIVATE guard_core fw3_ui comdlg32 ole32)
 target_compile_definitions(FW3GuardApp PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(FW3GuardApp PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy;/Gw>)
 target_link_options(FW3GuardApp PRIVATE /OPT:REF /OPT:ICF
@@ -44,10 +44,10 @@ find_program(FW3_WIX wix HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 Compress/buil
 if(FW3_WIX)
     add_custom_target(FW3GuardMsi
         COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>" "-DWIX=${FW3_WIX}"
-            "-DGUI=$<TARGET_FILE:FW3GuardApp>" "-DCLI=$<TARGET_FILE:fw3guard>"
+            "-DAI=$<TARGET_FILE:FW3GuardAI>" "-DGUI=$<TARGET_FILE:FW3GuardApp>" "-DCLI=$<TARGET_FILE:fw3guard>"
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" "-DBUILD=${CMAKE_CURRENT_BINARY_DIR}"
             "-DVERSION=${PROJECT_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/package.cmake"
-        DEPENDS FW3GuardApp fw3guard
+        DEPENDS FW3GuardApp fw3guard FW3GuardAI
         VERBATIM)
 endif()
 
@@ -58,3 +58,4 @@ if(BUILD_TESTING)
     target_link_libraries(FW3GuardCoreTests PRIVATE guard_core)
     add_test(NAME FW3GuardCoreTests COMMAND FW3GuardCoreTests)
 endif()
+add_subdirectory(ai)

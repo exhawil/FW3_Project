@@ -118,7 +118,7 @@ try {
     Wait-For { [GuardUi]::FindWindow('FW3Guard.Options', $title) -ne [IntPtr]::Zero } 'the separate options window'
     $options = [GuardUi]::FindWindow('FW3Guard.Options', $title)
     Save-Window $options 'FW3Guard-filter-options.png'
-    [void][GuardUi]::SendMessage($options, 0x111, 203, 0)
+    [void][GuardUi]::SendMessage($options, 0x111, 512, 0)
     Save-Window $options 'FW3Guard-threat-options.png'
     [void][GuardUi]::SendMessage($options, 0x111, 204, 0)
     Save-Window $options 'FW3Guard-dns-options.png'
@@ -130,7 +130,7 @@ try {
     $historyRefresh = [GuardUi]::GetDlgItem($options, 433)
     Wait-For { [GuardUi]::IsWindowVisible($historyRefresh) -and [GuardUi]::IsWindowEnabled($historyRefresh) } 'recent block history from the tray command'
     if ($before -eq 'inactive') { Save-Window $options 'FW3Guard-history-options.png' }
-    [void][GuardUi]::SendMessage($options, 0x111, 432, 0)
+    [void][GuardUi]::SendMessage($options, 0x111, 501, 0)
     if (-not (& $cli exceptions list)) { Save-Window $options 'FW3Guard-history-exceptions.png' }
     [void][GuardUi]::SendMessage($options, 0x111, 207, 0)
     $portRefresh = [GuardUi]::GetDlgItem($options, 435)
@@ -146,7 +146,7 @@ try {
         Wait-For {
             (Test-Path -LiteralPath $preferencesPath) -and
                 ((Get-Content -LiteralPath $preferencesPath -TotalCount 1) -eq 'theme=dark') -and
-                [GuardUi]::IsWindowEnabled([GuardUi]::GetDlgItem($options, 205))
+                [GuardUi]::IsWindowEnabled([GuardUi]::GetDlgItem($options, 505))
         } 'dark theme to apply'
         $scale = [GuardUi]::GetDpiForWindow($options) / 96
         if (-not [GuardUi]::SetWindowPos($options, 0, 0, 0, [int](660 * $scale), [int](530 * $scale), 6)) {
