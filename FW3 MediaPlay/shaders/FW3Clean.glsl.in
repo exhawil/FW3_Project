@@ -1,0 +1,31 @@
+//!DESC FW3 adaptive cleanup @LEVEL@
+//!HOOK MAIN
+//!BIND HOOKED
+// Smooth near-equal neighbours and reject outliers only in uniform surroundings.
+vec4 hook() {
+    const float sigma = @SIGMA@;
+    const float amount = @AMOUNT@;
+    vec4 base = HOOKED_tex(HOOKED_pos);
+    vec3 total = base.rgb;
+    float weight = 1.0;
+    vec3 lo = vec3(1e4), hi = vec3(-1e4);
+    for (int y=-1; y<=1; y++) {
+        for (int x=-1; x<=1; x++) {
+            if (x==0 && y==0) continue;
+            vec3 s = HOOKED_tex(HOOKED_pos + vec2(x,y) * HOOKED_pt).rgb;
+            lo = min(lo,s);
+            hi = max(hi,s);
+            vec3 delta = s-base.rgb;
+            float d = dot(delta*delta, vec3(.25,.60,.15));
+            float w = exp2(-d/(sigma*sigma)) * (x*y==0?1.0:0.65);
+            total += w*s;
+            weight += w;
+        }
+    }
+    vec3 result = mix(base.rgb,total/weight,amount);
+    vec3 range = hi-lo;
+    float flatness = 1.0-smoothstep(.035,.105,max(max(range.r,range.g),range.b));
+    vec3 trimmed = clamp(result,lo,hi);
+    float speck = smoothstep(.04,.17,length(result-trimmed));
+    return vec4(mix(result,trimmed,flatness*speck*amount),base.a);
+}

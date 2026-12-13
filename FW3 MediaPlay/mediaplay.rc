@@ -4,6 +4,9 @@
 
 1 ICON "FW3MediaPlay.ico"
 121 ICON "FW3MediaPlayFile.ico"
+#ifdef FW3_MEDIA_GUI
+122 RCDATA "lake.jpg"
+#endif
 
 MEDIA_SHORTCUTS DIALOGEX 0, 0, 372, 217
 STYLE DS_MODALFRAME | DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
@@ -21,11 +24,11 @@ BEGIN
     RTEXT "M", -1, 103, 60, 71, 10
     LTEXT "전체 화면 / 종료", -1, 16, 73, 85, 10
     RTEXT "F / F11 / Esc", -1, 103, 73, 71, 10
-    LTEXT "전체 화면에서 재생 막대", -1, 16, 86, 90, 10
+    LTEXT "재생 정보 및 통계", -1, 16, 86, 90, 10
     RTEXT "Tab", -1, 108, 86, 66, 10
 
     GROUPBOX "이동과 반복", -1, 190, 7, 174, 96
-    LTEXT "5초 뒤로 / 앞으로", -1, 198, 21, 86, 10
+    LTEXT "키프레임 빠른 이동", -1, 198, 21, 86, 10
     RTEXT "← / →", -1, 286, 21, 70, 10
     LTEXT "5초 정확히 이동", -1, 198, 34, 86, 10
     RTEXT "Shift+← / →", -1, 286, 34, 70, 10
@@ -59,8 +62,9 @@ BEGIN
     RTEXT "Ctrl+B", -1, 285, 149, 71, 10
     LTEXT "현재 화면 저장", -1, 198, 162, 85, 10
     RTEXT "Ctrl+Shift+S", -1, 285, 162, 71, 10
-    LTEXT "재생 통계", -1, 198, 175, 85, 10
-    RTEXT "F4", -1, 285, 175, 71, 10
+    LTEXT "화질 개선 전후 비교", -1, 198, 175, 96, 10
+    RTEXT "J", -1, 295, 175, 61, 10
+    LTEXT "재생 막대 탐색    Ctrl+Tab / Shift+Tab", -1, 12, 199, 250, 12
     DEFPUSHBUTTON "닫기", IDCANCEL, 309, 196, 55, 15
 END
 

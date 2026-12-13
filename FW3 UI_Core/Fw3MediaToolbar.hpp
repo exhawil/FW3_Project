@@ -8,6 +8,23 @@
 
 namespace fw3::ui {
 
+class MediaHome final {
+public:
+    bool create(HWND owner, HINSTANCE instance, int artwork, int open, int playlist, int settings);
+    void layout(const Context& ui, RECT area, bool visible);
+    void paint(HDC dc, const Context& ui, RECT area, const wchar_t* message);
+    bool draw(const Context& ui, const DRAWITEMSTRUCT& item) const;
+    HWND open{}, playlist{}, settings{};
+private:
+    void load_artwork();
+    void background(HDC dc, const Context& ui, POINT offset) const;
+    int artwork_{};
+    RECT area_{};
+    LONG left_{}, center_{};
+    BITMAPINFO info_{};
+    std::vector<BYTE> pixels_;
+};
+
 void format_media_time(wchar_t (&buffer)[24], double seconds) noexcept;
 
 // Owns the presentation and native controls. Playback and command handling stay with the host.
@@ -15,11 +32,11 @@ class MediaToolbar final {
 public:
     static constexpr int minimumWidth = 460;
     struct Commands {
-        int open, play, fullscreen, settings, timeline, volume, subtitles, jumpToTime, playlist, forward, back;
+        int open, play, fullscreen, settings, timeline, volume, subtitles, jumpToTime, playlist, forward, back, mute, audio, speed;
     };
     struct Controls {
         HWND open{}, play{}, fullscreen{}, settings{}, timeline{}, volume{}, time{}, subtitles{}, playlist{};
-        HWND forward{}, back{};
+        HWND forward{}, back{}, mute{}, audio{}, speed{};
     };
     struct ChapterMark {
         int step;
@@ -32,6 +49,7 @@ public:
     [[nodiscard]] const Controls& controls() const noexcept { return controls_; }
     void update_theme() const noexcept;
     void show(bool visible) const noexcept;
+    void layout_editor(RECT row,double speed,bool frames) noexcept;
     [[nodiscard]] bool show_overlay(HWND video, bool visible) noexcept;
     [[nodiscard]] bool contains(POINT clientPoint) const noexcept;
     void set_playing(bool playing) noexcept;
@@ -60,6 +78,7 @@ private:
     void show_timeline_tip(LONG x, double seconds = -1, const ChapterMark* mark = nullptr) noexcept;
     const Context* ui_{};
     Controls controls_;
+    ToolbarLayout groups_;
     HWND overlay_{}, timelineTooltip_{};
     RECT bounds_{};
     int volumePercent_ = 100;

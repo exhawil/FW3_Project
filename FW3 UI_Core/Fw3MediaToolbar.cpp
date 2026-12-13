@@ -1,6 +1,8 @@
 #include "Fw3MediaToolbar.hpp"
 
 #include <windowsx.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -66,6 +68,163 @@ void pill(HDC dc, RECT area, COLORREF color) noexcept {
     SelectObject(dc, oldPen);
 }
 } // namespace
+
+bool MediaHome::create(HWND owner, HINSTANCE instance, int artwork, int openId, int playlistId, int settingsId) {
+    artwork_ = artwork;
+    const auto button = [&](const wchar_t* text, int id) {
+        HWND window = CreateWindowExW(0, WC_BUTTONW, text, WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW,
+            0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+        if (window) SetWindowSubclass(window, button_mouse, 1, 0);
+        return window;
+    };
+    open = button(L"파일 열기", openId);
+    playlist = button(L"재생 목록", playlistId);
+    settings = button(L"설정", settingsId);
+    if (!open || !playlist || !settings) return false;
+    add_tooltip(open, L"파일 열기 (Ctrl+O)");
+    add_tooltip(playlist, L"재생 목록 (F6)");
+    add_tooltip(settings, L"설정");
+    return true;
+}
+
+void MediaHome::layout(const Context& ui, RECT area, bool visible) {
+    area_ = area;
+    const int width = ui.px(area.right < ui.px(600) ? 108 : 126);
+    const int gap = ui.px(10);
+    const int height = ui.px(area.bottom < ui.px(300) ? 34 : 42);
+    left_ = std::min(area.right / 11, std::max(0L, area.right - 2 * width - gap));
+    center_ = area.bottom / 2;
+    const LONG y = center_ + ui.px(area.bottom < ui.px(300) ? 23 : 33);
+    const LONG x = left_ + width + gap;
+    const LONG edge = ui.px(18), size = ui.px(34);
+    const int state = visible ? 1 : -1;
+    const WindowPlacement items[] = {
+        {open, {left_, y, left_ + width, y + height}, state},
+        {playlist, {x, y, x + width, y + height}, state},
+        {settings, {area.right - edge - size, area.bottom - edge - size,
+                    area.right - edge, area.bottom - edge}, state}
+    };
+    place_windows(items);
+    for (auto control : {open, playlist, settings}) InvalidateRect(control, nullptr, FALSE);
+    if (!visible) std::vector<BYTE>().swap(pixels_);
+}
+
+void MediaHome::load_artwork() {
+    using Microsoft::WRL::ComPtr;
+    const auto resource = FindResourceW(nullptr, MAKEINTRESOURCEW(artwork_), RT_RCDATA);
+    if (!resource) return;
+    auto data = static_cast<BYTE*>(LockResource(LoadResource(nullptr, resource)));
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> image;
+    ComPtr<IWICFormatConverter> converter;
+    UINT width{}, height{};
+    if (!data || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(data, SizeofResource(nullptr, resource))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &image)) || FAILED(image->GetSize(&width, &height)) ||
+        !width || !height || width > 4096 || height > 4096 ||
+        FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(image.Get(), GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone,
+                                     nullptr, 0, WICBitmapPaletteTypeCustom))) return;
+    pixels_.resize(width * height * 4);
+    if (FAILED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels_.size()), pixels_.data()))) {
+        pixels_.clear();
+        return;
+    }
+    info_.bmiHeader = {sizeof(BITMAPINFOHEADER), static_cast<LONG>(width), -static_cast<LONG>(height), 1, 32, BI_RGB};
+}
+
+void MediaHome::background(HDC dc, const Context& ui, POINT offset) const {
+    if (pixels_.empty() || ui.high_contrast()) {
+        fill(dc, {-offset.x, -offset.y, area_.right - offset.x, area_.bottom - offset.y},
+             ui.high_contrast() ? ui.colors().canvas : RGB(4, 22, 30));
+        return;
+    }
+    const LONG w = info_.bmiHeader.biWidth, h = -info_.bmiHeader.biHeight;
+    const LONG width = std::max(area_.right, LONG(MulDiv(area_.bottom, w, h)));
+    const LONG height = std::max(area_.bottom, LONG(MulDiv(area_.right, h, w)));
+    const LONG dx = (area_.right - width) * 3 / 4;
+    const LONG dy = (area_.bottom - height) * 2 / 5;
+    const auto previous = SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, -offset.x, -offset.y, nullptr);
+    StretchDIBits(dc, dx - offset.x, dy - offset.y, width, height, 0, 0, w, h,
+                  pixels_.data(), &info_, DIB_RGB_COLORS, SRCCOPY);
+    SetStretchBltMode(dc, previous);
+}
+
+void MediaHome::paint(HDC dc, const Context& ui, RECT area, const wchar_t* message) {
+    if (pixels_.empty() && !ui.high_contrast()) load_artwork();
+    background(dc, ui, {});
+    const bool compact = area.right < ui.px(650) || area.bottom < ui.px(300);
+    const int size = compact ? 34 : std::clamp(ui.dip(area.right) / 18, 42, 68);
+    const LONG y = center_ - ui.px(size * 4 / 5);
+    const auto ink = ui.high_contrast() ? ui.colors().text : RGB(248, 253, 252);
+    const auto font = CreateFontW(-ui.px(size), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    const auto old = SelectObject(dc, font ? font : ui.font(Type::title));
+    const auto mode = SetBkMode(dc, TRANSPARENT);
+    const auto previous = SetTextColor(dc, ink);
+    const LONG pitch = ui.px(size / 7);
+    const LONG stroke = std::max(2L, pitch * 2 / 3);
+    constexpr int heights[] = {32, 73, 92, 66, 43, 20};
+    for (int i = 0; i < 6; ++i) {
+        const auto half = MulDiv(ui.px(size), heights[i], 200);
+        const LONG x = left_ + i * pitch;
+        pill(dc, {x, y - half, x + stroke, y + half}, ui.high_contrast() ? ink : RGB(106, 227, 196));
+    }
+    RECT heading{left_ + pitch * 6 + ui.px(10), y - ui.px(size), area.right, y + ui.px(size)};
+    DrawTextW(dc, L"MediaPlay", -1, &heading, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(dc, previous);
+    SetBkMode(dc, mode);
+    SelectObject(dc, old);
+    if (font) DeleteObject(font);
+    RECT hint{left_ + ui.px(2), center_, area.right - ui.px(16), center_ + ui.px(20)};
+    ui.text(dc, hint, message, Type::body, ui.high_contrast() ? ink : RGB(203, 221, 225));
+    for (auto button : {open, playlist, settings}) InvalidateRect(button, nullptr, FALSE);
+}
+
+bool MediaHome::draw(const Context& ui, const DRAWITEMSTRUCT& item) const {
+    const HWND button = item.hwndItem;
+    if (button != open && button != playlist && button != settings) return false;
+    POINT offset{};
+    MapWindowPoints(button, GetParent(button), &offset, 1);
+    const auto dc = item.hDC;
+    background(dc, ui, offset);
+    DWORD_PTR hot{};
+    GetWindowSubclass(button, button_mouse, 1, &hot);
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool primary = button == open;
+    const auto body = primary ? (pressed ? RGB(64, 184, 160) : hot ? RGB(150, 245, 218) : RGB(110, 228, 199))
+                              : (pressed ? RGB(18, 48, 57) : hot ? RGB(45, 75, 85) : RGB(24, 47, 57));
+    const auto ink = ui.high_contrast() ? ui.colors().onAccent : primary ? RGB(4, 36, 38) : RGB(243, 251, 252);
+    const auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    const auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    const auto color = SetDCBrushColor(dc, ui.high_contrast() ? ui.colors().accent : body);
+    auto area = item.rcItem;
+    const int radius = ui.px(18);
+    RoundRect(dc, 0, 0, area.right, area.bottom, radius, radius);
+    SetDCBrushColor(dc, color);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    const LONG icon = ui.px(metrics::commandIcon);
+    const auto symbol = primary ? ToolIcon::folder : button == settings ? ToolIcon::settings : ToolIcon::playlist;
+    const LONG x = (area.right - icon - (button == settings ? 0 : ui.px(61))) / 2;
+    draw_tool_icon(dc, ui, symbol, {x, (area.bottom - icon) / 2}, ink);
+    if (button != settings) {
+        area.left = x + icon + ui.px(9);
+        ui.text(dc, area, primary ? L"파일 열기" : L"재생 목록", Type::strong, ink);
+    }
+    if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
+        auto focus = item.rcItem;
+        InflateRect(&focus, -ui.px(4), -ui.px(4));
+        DrawFocusRect(dc, &focus);
+    }
+    return true;
+}
 
 void format_media_time(wchar_t (&buffer)[24], double seconds) noexcept {
     const auto whole = static_cast<unsigned long long>(std::clamp(seconds, 0.0, 999999999.0));
@@ -277,7 +436,11 @@ bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
         SetWindowSubclass(window, track_mouse, 1, id == commands.timeline);
         return window;
     };
+    controls_.speed=button(L"1×",commands.speed,L"재생 속도");
+    if(!controls_.speed)return false;
+    ShowWindow(controls_.speed,SW_HIDE);
     controls_.open = child(WC_BUTTONW, L"열기", commands.open, WS_TABSTOP | BS_PUSHBUTTON);
+    controls_.mute = child(WC_BUTTONW, L"음소거", commands.mute, WS_TABSTOP | BS_PUSHBUTTON);
     controls_.volume = slider(L"볼륨", commands.volume, 100);
     controls_.forward = child(WC_BUTTONW, L"5초 앞으로", commands.forward, WS_TABSTOP | BS_PUSHBUTTON);
     controls_.play = child(WC_BUTTONW, playLabel, commands.play, WS_TABSTOP | BS_PUSHBUTTON);
@@ -285,15 +448,18 @@ bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
     controls_.timeline = slider(L"재생 위치", commands.timeline, seekSteps);
     controls_.time = button(L"0:00 / 0:00", commands.jumpToTime,
                             L"시각으로 이동 (Ctrl+G) · 우클릭으로 챕터, 북마크 및 구간 반복");
+    controls_.audio = child(WC_BUTTONW, L"편집하기", commands.audio, WS_TABSTOP | BS_PUSHBUTTON);
     controls_.subtitles = child(WC_BUTTONW, L"자막", commands.subtitles, WS_TABSTOP | BS_PUSHBUTTON);
     controls_.playlist = child(WC_BUTTONW, L"재생 목록", commands.playlist, WS_TABSTOP | BS_PUSHBUTTON);
     controls_.fullscreen = child(WC_BUTTONW, L"전체 화면 (F / F11)", commands.fullscreen, WS_TABSTOP | BS_PUSHBUTTON);
     controls_.settings = child(WC_BUTTONW, L"설정", commands.settings, WS_TABSTOP | BS_PUSHBUTTON);
     const auto& c = controls_;
     if (!c.open || !c.play || !c.fullscreen || !c.settings || !c.timeline || !c.volume || !c.time ||
-        !c.subtitles || !c.playlist || !c.forward || !c.back)
+        !c.subtitles || !c.playlist || !c.forward || !c.back || !c.mute || !c.audio)
         return false;
     add_tooltip(c.open, L"열기 (Ctrl+O)");
+    add_tooltip(c.audio, L"편집하기 (F7)");
+    add_tooltip(c.mute, L"음소거 (M)");
     add_tooltip(c.fullscreen, L"전체 화면 (F / F11)");
     add_tooltip(c.settings, L"설정");
     add_tooltip(c.play, L"재생 / 일시 정지 (Space) · 우클릭 또는 Shift+F10으로 재생 속도");
@@ -304,6 +470,8 @@ bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
     add_tooltip(c.volume, volume_tooltip());
     if (!SetWindowSubclass(c.timeline, timeline_mouse, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
     if (!style_tool_button(c.open, ui, ToolIcon::folder, ToolLabel::iconOnly) ||
+        !style_tool_button(c.audio, ui, ToolIcon::histogram, ToolLabel::iconOnly) ||
+        !style_tool_button(c.mute, ui, ToolIcon::volume, ToolLabel::iconOnly) ||
         !style_tool_button(c.subtitles, ui, ToolIcon::subtitles, ToolLabel::iconOnly) ||
         !style_tool_button(c.playlist, ui, ToolIcon::playlist, ToolLabel::iconOnly) ||
         !style_tool_button(c.forward, ui, ToolIcon::forwardFive, ToolLabel::iconOnly) ||
@@ -314,6 +482,8 @@ bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
     SendMessageW(c.volume, TBM_SETPOS, TRUE, 100);
     set_seek_enabled(false);
     EnableWindow(c.subtitles, FALSE);
+    groups_.attach(owner, ui, L"FW3 MediaPlay");
+    groups_.set_flat_groups(true);
     return true;
 }
 
@@ -328,14 +498,42 @@ void MediaToolbar::update_theme() const noexcept {
     const auto& c = controls_;
     ui_->set_font(c.time, Type::caption);
     if (overlay_) InvalidateRect(overlay_, nullptr, FALSE);
-    for (HWND control : {c.open, c.volume, c.forward, c.play, c.back, c.timeline, c.time, c.subtitles, c.playlist,
+    for (HWND control : {c.open, c.mute, c.volume, c.forward, c.play, c.back, c.timeline, c.time, c.audio, c.subtitles, c.playlist,
                          c.fullscreen, c.settings})
         InvalidateRect(control, nullptr, FALSE);
 }
 
+void MediaToolbar::layout_editor(RECT row,double speed,bool frames) noexcept {
+    const auto& ui=*ui_;
+    const auto& c=controls_;
+    bounds_=row;
+    for(HWND h:{c.open,c.back,c.forward,c.timeline,c.time,c.audio,c.subtitles,c.playlist,c.settings})
+        if(GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE)ShowWindow(h,SW_HIDE);
+    const int size=ui.px(metrics::toolbarButton),pad=ui.px(4);
+    const int mid=(row.left+row.right)/2;
+    const int top=(row.top+row.bottom-size)/2;
+    const int offset=frames?size*3/2:size/2;
+    auto put=[&](HWND h,int x,int w){
+        place(h,{x,top,x+w,top+size});
+        if(!(GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE))ShowWindow(h,SW_SHOWNA);
+    };
+    put(c.mute,row.left+pad,size);
+    const int start=row.left+pad+size;
+    put(c.volume,start,std::clamp(mid-offset-start-pad,ui.px(36),ui.px(108)));
+    put(c.play,mid-size/2,size);
+    const int right=row.right-pad-size;
+    put(c.fullscreen,right,size);
+    const int x=mid+offset+pad;
+    put(c.speed,x,std::min(ui.px(76),right-x-pad));
+    wchar_t label[24]{};
+    swprintf_s(label,L"%.3g× ▾",speed);
+    SetWindowTextW(c.speed,label);
+}
+
 void MediaToolbar::show(bool visible) const noexcept {
+    ShowWindow(controls_.speed,SW_HIDE);
     const auto& c = controls_;
-    for (HWND control : {c.open, c.volume, c.forward, c.play, c.back, c.timeline, c.time, c.subtitles, c.playlist,
+    for (HWND control : {c.open, c.mute, c.volume, c.forward, c.play, c.back, c.timeline, c.time, c.audio, c.subtitles, c.playlist,
                          c.fullscreen, c.settings})
         ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
 }
@@ -422,7 +620,7 @@ bool MediaToolbar::is_button(HWND control) const noexcept {
     const auto& c = controls_;
     return control && (control == c.open || control == c.play || control == c.fullscreen ||
                        control == c.settings || control == c.subtitles || control == c.time ||
-                       control == c.playlist || control == c.forward || control == c.back);
+                       control == c.playlist || control == c.forward || control == c.back || control == c.mute || control == c.audio || control == c.speed);
 }
 
 const wchar_t* MediaToolbar::volume_tooltip() noexcept {
@@ -434,71 +632,60 @@ const wchar_t* MediaToolbar::volume_tooltip() noexcept {
 void MediaToolbar::set_volume(int percent) noexcept {
     percent = std::clamp(percent, 0, 100);
     if (percent == volumePercent_) return;
+    if ((percent == 0) != (volumePercent_ == 0)) {
+        const auto label = percent ? L"음소거 (M)" : L"음소거 해제 (M)";
+        SetWindowTextW(controls_.mute, label);
+        update_tooltip(controls_.mute, label);
+        (void)style_tool_button(controls_.mute, *ui_, percent ? ToolIcon::volume : ToolIcon::volumeMuted, ToolLabel::iconOnly);
+    }
     volumePercent_ = percent;
     update_tooltip(controls_.volume, volume_tooltip());
 }
 
 LONG MediaToolbar::layout(RECT client) noexcept {
     clear_hover();
-    const auto px = [&](int dip) { return ui_->px(dip); };
-    const LONG width = client.right - client.left;
-    const LONG margin = px(8);
-    const LONG gap = px(3);
-    const LONG compact = px(metrics::compactToolbarControl);
-    const LONG action = compact + MulDiv(std::clamp<LONG>(width - px(500), 0, px(160)),
-                                         px(metrics::toolbarButton) - compact, px(160));
-    const LONG clock = px(118);
-    const LONG slider = std::clamp<LONG>(width / 9, px(54), px(94));
-    const LONG height = px(metrics::toolbarRow + 2);
-    const LONG top = client.bottom - height;
-    const LONG controlTop = top + (height - action) / 2;
-    const LONG right = client.right - margin;
-    LONG x = client.left + margin;
-    const auto slot = [&](LONG controlWidth) {
-        const RECT area{x, controlTop, x + controlWidth, controlTop + action};
-        x += controlWidth + gap;
-        return area;
-    };
-
+    const auto& ui = *ui_;
     const auto& c = controls_;
-    bounds_ = {client.left, top, client.right, client.bottom};
-    const bool overlayVisible = overlay_ && IsWindowVisible(overlay_);
-    const struct { HWND window; RECT area; } placements[] = {
-        {c.open, slot(action)},
-        {c.volume, slot(slider)},
-        {c.forward, slot(action)},
-        {c.play, slot(action)},
-        {c.back, slot(action)},
-        {c.timeline, slot(std::max(0L, right - x - clock - 4 * action - 5 * gap))},
-        {c.time, slot(clock)},
-        {c.subtitles, slot(action)},
-        {c.playlist, slot(action)},
-        {c.fullscreen, slot(action)},
-        {c.settings, slot(action)},
-        {overlayVisible ? overlay_ : nullptr, bounds_},
-    };
-    auto batch = BeginDeferWindowPos(ARRAYSIZE(placements));
-    for (const auto& [window, area] : placements) {
-        if (!batch) break;
-        if (!window) continue;
-        batch = DeferWindowPos(batch, window, nullptr, area.left, area.top,
-                               area.right - area.left, area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    const int width = ui.dip(client.right - client.left);
+    const bool compact = width < 620;
+    const int action = compact ? metrics::compactToolbarControl : metrics::toolbarButton + 2;
+    const int margin = compact ? 4 : 12;
+    const int volume = std::clamp(width / 9, 44, 112);
+    const int clock = compact ? 88 : 114;
+    const LONG height = ui.px(metrics::toolbarRow + (compact ? 6 : 16));
+    bounds_ = {client.left, client.bottom - height, client.right, client.bottom};
+    const LONG top = bounds_.top + (height - ui.px(action)) / 2;
+    const LONG bottom = top + ui.px(action);
+    const LONG left = client.left + ui.px(margin);
+    const LONG right = client.right - ui.px(margin);
+    place(c.open, {left, top, left + ui.px(action), bottom});
+    place(c.settings, {right - ui.px(action), top, right, bottom});
+    const LONG inset = ui.px(action + space::xs);
+    const RECT middle{left + inset, top, right - inset, bottom};
+    const int overhead = 2 * ToolbarLayout::group_overhead(ui, 2) +
+                         ToolbarLayout::group_overhead(ui, 3) + ToolbarLayout::group_overhead(ui, 4);
+    const int room = ui.dip(middle.right - middle.left - overhead - ui.px(3 * space::xs));
+    const int seek = std::max(44, room - 8 * action - volume - clock);
+    groups_.place(middle, {
+        {{c.mute, action}, {c.volume, volume}},
+        {{c.back, action}, {c.play, action}, {c.forward, action}},
+        {{c.timeline, seek}, {c.time, clock}},
+        {{c.audio, action}, {c.subtitles, action}, {c.playlist, action}, {c.fullscreen, action}}
+    }, middle.left, middle.right, true, 4);
+    if (overlay_ && IsWindowVisible(overlay_)) {
+        place(overlay_, bounds_);
+        InvalidateRect(overlay_, nullptr, FALSE);
     }
-    if (!batch || !EndDeferWindowPos(batch)) {
-        for (const auto& [window, area] : placements) {
-            if (window) place(window, area);
-        }
-    }
-    if (overlayVisible) InvalidateRect(overlay_, nullptr, FALSE);
     return bounds_.top;
 }
 
 void MediaToolbar::paint(HDC dc) const noexcept {
     paint_toolbar(dc, bounds_, *ui_, {}, true);
+    groups_.paint(dc);
 }
 
 bool MediaToolbar::draw_button(const DRAWITEMSTRUCT& item) const noexcept {
-    if (item.CtlType != ODT_BUTTON || item.hwndItem != controls_.time) return false;
+    if (item.CtlType != ODT_BUTTON || (item.hwndItem != controls_.time && item.hwndItem != controls_.speed)) return false;
     const auto& colors = ui_->colors();
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
@@ -509,14 +696,14 @@ bool MediaToolbar::draw_button(const DRAWITEMSTRUCT& item) const noexcept {
     RECT inset = item.rcItem;
     InflateRect(&inset, -ui_->px(2), -ui_->px(2));
     if (!disabled) {
-        pill(item.hDC, inset, pressed ? colors.pressed : hot ? colors.hover : colors.surface);
+        if (pressed || hot) pill(item.hDC, inset, pressed ? colors.pressed : colors.hover);
         if (focused) frame(item.hDC, inset, colors.focus, ui_->px(1));
     }
     wchar_t text[60]{};
     GetWindowTextW(item.hwndItem, text, ARRAYSIZE(text));
     InflateRect(&inset, -ui_->px(5), 0);
     ui_->text(item.hDC, inset, text, Type::caption, disabled ? colors.muted : colors.text,
-              DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+              DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
     return true;
 }
 
@@ -535,7 +722,7 @@ LRESULT MediaToolbar::customize(const NMHDR& item) const noexcept {
     const LONG y = (area.top + area.bottom) / 2;
     const LONG x = (thumb.left + thumb.right) / 2;
     const bool timeline = item.hwndFrom == controls_.timeline;
-    const LONG thickness = ui_->px(timeline ? 4 : 3);
+    const LONG thickness = ui_->px(timeline ? 4 : 2);
     RECT rail{channel.left, y - thickness / 2, channel.right, y - thickness / 2 + thickness};
     pill(draw.hdc, rail, colors.line);
     if (enabled) {
@@ -556,7 +743,7 @@ LRESULT MediaToolbar::customize(const NMHDR& item) const noexcept {
             const LONG mark = std::clamp(hoverX_, channel.left, channel.right);
             fill(draw.hdc, {mark, y - ui_->px(5), mark + ui_->px(1), y + ui_->px(5)}, colors.muted);
         }
-        const LONG radius = ui_->px(GetCapture() == item.hwndFrom ? 6 : 5);
+        const LONG radius = ui_->px(GetCapture() == item.hwndFrom || (timeline && hoverX_ >= 0) ? 6 : 4);
         pill(draw.hdc, {x - radius, y - radius, x + radius, y + radius}, colors.accent);
         if (timeline && loopStartStep_ >= 0 && channel.right > channel.left) {
             const auto mark_x = [&](int step) {

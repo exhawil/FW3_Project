@@ -620,6 +620,21 @@ bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF co
         box(1,4,15,11); box(3,6,7,9); box(9,6,13,9);
         for(int pin:{3,6,9,12}) line({{pin,11},{pin,13}});
         break;
+    case ToolIcon::microphone:
+        curve({{5,5},{5,1},{11,1},{11,5}}); line({{5,5},{5,8}}); line({{11,5},{11,8}});
+        curve({{5,8},{5,12},{11,12},{11,8}}); curve({{2,7},{2,15},{14,15},{14,7}});
+        line({{8,13},{8,15}}); break;
+    case ToolIcon::recordOutput: {
+        box(1,2,15,12); line({{5,14},{11,14}}); const auto a=point(6,5), b=point(10,9);
+        Ellipse(dc,a.x,a.y,b.x,b.y); break;
+    }
+    case ToolIcon::splitClip:
+        box(1,4,6,12); box(10,4,15,12); line({{8,1},{8,15}}); break;
+    case ToolIcon::motionFrames:
+        line({{4,3},{1,3},{1,13},{4,13}}); line({{12,3},{15,3},{15,13},{12,13}});
+        line({{6,4},{11,8},{6,12},{6,4}}); break;
+    case ToolIcon::solo:
+        curve({{12,4},{4,-1},{1,7},{8,8}}); curve({{8,8},{15,9},{12,17},{4,12}}); break;
     case ToolIcon::graphicsCard: {
         box(3,4,15,12);
         const auto a=point(6,5), b=point(12,11);
@@ -2220,6 +2235,29 @@ bool Context::update_resources(UINT dpi, Theme theme, int bodyTextSize) noexcept
     return true;
 }
 
+bool Context::update_media_resources(UINT dpi, Theme theme) noexcept {
+    if (!update_resources(dpi, theme, 13)) return false;
+    if (highContrast_) return true;
+    if (theme == Theme::dark) {
+        colors_.subtle = hex(0x101A20);
+        colors_.surface = hex(0x0B151C);
+        colors_.line = hex(0x30414A);
+        colors_.muted = hex(0x9EB1BA);
+        colors_.accent = hex(0x70E1C4);
+        colors_.hover = hex(0x22343B);
+        colors_.pressed = hex(0x27484B);
+        colors_.focus = hex(0x92EDD5);
+        const auto brush = CreateSolidBrush(colors_.surface);
+        if (!brush) return false;
+        DeleteObject(surface_);
+        surface_ = brush;
+    } else {
+        colors_.accent = hex(0x007867);
+        colors_.focus = hex(0x007867);
+    }
+    return true;
+}
+
 void Context::apply_window_theme(HWND window) const noexcept {
     const BOOL darkTitle = !highContrast_ && theme_ == Theme::dark;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitle, sizeof(darkTitle));
@@ -3640,6 +3678,17 @@ void enable_toolbar_tooltips(HWND owner, bool enabled) noexcept {
 
 void ToolbarLayout::place(RECT area, std::initializer_list<Group> groups, LONG rowLeft,
                           LONG rowRight, bool bottomDocked, unsigned groupsPerRow) noexcept {
+    std::span<const Button> views[capacity];
+    size_t count=0;
+    for(auto group:groups){
+        if(count==capacity)break;
+        views[count++]={group.begin(),group.size()};
+    }
+    place_dynamic(area,{views,count},rowLeft,rowRight,bottomDocked,groupsPerRow);
+}
+
+void ToolbarLayout::place_dynamic(RECT area, std::span<const std::span<const Button>> groups,
+                                  LONG rowLeft,LONG rowRight,bool bottomDocked,unsigned groupsPerRow) noexcept {
     if (!ui_) return;
     const auto oldArea = occupied_area();
     const bool wasAnimating = timer_ != 0;
@@ -3994,6 +4043,16 @@ void ToolbarLayout::paint(HDC dc) const noexcept {
         const auto& colors = ui_->colors();
         const bool dragging = static_cast<int>(i) == dragging_;
         const bool hot = static_cast<int>(i) == hot_;
+        if (flatGroups_ && !dragging && !hot && !ui_->high_contrast()) {
+            const LONG x = (grip.left + grip.right) / 2;
+            const LONG y = (grip.top + grip.bottom) / 2;
+            const LONG dot = ui_->px(2);
+            for (const int offset : {-4, 0, 4}) {
+                const LONG top = y + ui_->px(offset) - dot / 2;
+                fill(dc, {x, top, x + dot, top + dot}, colors.line);
+            }
+            continue;
+        }
         if (dragging || hot) {
             const auto inset = ui_->px(1);
             fill_rounded(dc,{area.left + inset,area.top + inset,group_x(i,ui_->px(groupGrip)),area.bottom - inset},

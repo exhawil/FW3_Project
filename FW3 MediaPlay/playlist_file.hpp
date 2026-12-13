@@ -13,7 +13,7 @@
 
 namespace fw3::media {
 
-struct PlaylistEntry { std::wstring path, subtitle; };
+struct PlaylistEntry { std::wstring path, subtitle, description{}; };
 
 inline constexpr UINT playlist_loaded = WM_APP + 16;
 bool is_playlist_file(std::wstring_view path) noexcept;

@@ -5,6 +5,11 @@
 #include <fstream>
 #include <limits>
 #include <utility>
+#include <algorithm>
+#include <shobjidl.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <wrl/client.h>
 
 namespace fw3::media {
 namespace {
@@ -39,10 +44,55 @@ bool is_playlist_file(std::wstring_view path) noexcept {
             static_cast<int>(extension.size()), extension.data(), static_cast<int>(extension.size()), TRUE) == CSTR_EQUAL;
 }
 
+static std::wstring music_label(const std::filesystem::path& file) {
+    Microsoft::WRL::ComPtr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreFromParsingName(file.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(&store)))) return {};
+    std::wstring result;
+    for (const auto& key : {PKEY_Music_Artist,PKEY_Music_AlbumTitle,PKEY_Title,PKEY_Music_Genre}) {
+        PROPVARIANT value{};
+        PWSTR text{};
+        if (SUCCEEDED(store->GetValue(key, &value)) && SUCCEEDED(PropVariantToStringAlloc(value,&text))) {
+            if (text && *text) {
+                if (!result.empty()) result += L" · ";
+                result += text;
+            }
+            CoTaskMemFree(text);
+        }
+        PropVariantClear(&value);
+    }
+    std::replace(result.begin(), result.end(), L'/', L'／');
+    std::replace(result.begin(), result.end(), L'\\', L'＼');
+    return result.empty() ? result : result + L"  —  " + file.filename().wstring();
+}
+
 static std::optional<std::vector<PlaylistEntry>> read_playlist(const wchar_t* path,
     const std::atomic<WPARAM>& generation, WPARAM expected) noexcept {
     try {
         const auto file = std::filesystem::absolute(path);
+        if (std::filesystem::is_directory(file)) {
+            namespace fs = std::filesystem;
+            std::vector<PlaylistEntry> songs;
+            std::error_code ec;
+            fs::recursive_directory_iterator it(file,fs::directory_options::skip_permission_denied,ec);
+            for (; it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                if (generation != expected) return {};
+                if (GetFileAttributesW(it->path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                if (!it->is_regular_file(ec)) continue;
+                const auto ext = it->path().extension().wstring();
+                for (auto format : {L".mp3",L".flac",L".m4a",L".aac",L".ogg",L".opus",L".wav",L".wma",
+                                    L".aiff",L".ape",L".wv",L".alac",L".mka",L".dsf",L".mpc",L".aif"}) {
+                    if (_wcsicmp(ext.c_str(),format)) continue;
+                    songs.push_back({it->path().wstring(),{},music_label(it->path())});
+                    break;
+                }
+            }
+            if (songs.empty()) return {};
+            std::sort(songs.begin(),songs.end(),[](const auto& a,const auto& b) { return a.path < b.path; });
+            return songs;
+        }
         std::ifstream stream(file, std::ios::binary | std::ios::ate);
         const auto size = stream.tellg();
         if (size <= 0 || size > (std::numeric_limits<int>::max)()) return {};
@@ -119,6 +169,7 @@ std::optional<PlaylistLoader::Result> PlaylistLoader::take(WPARAM generation) {
 }
 
 void PlaylistLoader::run(std::stop_token stop) {
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     while (!stop.stop_requested()) {
         std::optional<Request> job;
@@ -134,6 +185,7 @@ void PlaylistLoader::run(std::stop_token stop) {
         ready_ = Result{std::move(entries), std::move(job->endpoint), job->append};
         if (!PostMessageW(job->window, playlist_loaded, job->generation, 0)) ready_.reset();
     }
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 bool write_playlist(const wchar_t* path, std::span<const PlaylistEntry> entries) noexcept {

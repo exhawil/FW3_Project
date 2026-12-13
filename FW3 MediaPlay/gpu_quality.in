@@ -1,0 +1,28 @@
+R"FW3(
+#define vec2 float2
+#define vec3 float3
+#define vec4 float4
+#define mix lerp
+float4 decoded(float2 p) {
+    uint w,h;
+    luma.GetDimensions(w,h);
+    int2 i = clamp(int2(floor(p)), int2(0,0), int2(w,h)-1);
+    return rgb(luma.Load(int3(i,0)),chroma.Load(int3(i/2,0)));
+}
+#define HOOKED_tex decoded
+#define HOOKED_pos pos.xy
+#define HOOKED_pt 1.0
+@clean@
+#undef HOOKED_tex
+#undef HOOKED_pos
+#undef HOOKED_pt
+float2 stepSize(){
+    uint w,h;
+    desktop.GetDimensions(w,h);
+    return 1.0/float2(w,h);
+}
+#define HOOKED_tex(q) desktop.SampleLevel(linearClamp,q,0)
+#define HOOKED_pos fragment.uv
+#define HOOKED_pt stepSize()
+@detail@
+)FW3"

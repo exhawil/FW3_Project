@@ -87,6 +87,7 @@ public:
 
     // Apply new fonts to child controls before discarding the previous handles.
     [[nodiscard]] bool update_resources(UINT dpi, Theme theme, int bodyTextSize = metrics::bodyText) noexcept;
+    [[nodiscard]] bool update_media_resources(UINT dpi, Theme theme) noexcept;
     void release_previous_fonts() noexcept;
     void apply_window_theme(HWND window) const noexcept;
     [[nodiscard]] UINT dpi() const noexcept { return dpi_; }
@@ -260,9 +261,13 @@ public:
     [[nodiscard]] static int group_overhead(const Context& ui, int visibleItems) noexcept;
     [[nodiscard]] static int grip_width(const Context& ui) noexcept;
     static void paint_grip(HDC dc, RECT area, const Context& ui, COLORREF color) noexcept;
+    void set_flat_groups(bool flat) noexcept { flatGroups_ = flat; }
+    // Pass button bounds or a full toolbarRow to center standard-height buttons inside the row.
     // Button widths are in DIPs. A nonzero groupsPerRow fixes row breaks and fits each row to its available width.
     void place(RECT area, std::initializer_list<Group> groups, LONG rowLeft = 0,
                LONG rowRight = 0, bool bottomDocked = false, unsigned groupsPerRow = 0) noexcept;
+    void place_dynamic(RECT area, std::span<const std::span<const Button>> groups, LONG rowLeft,
+                       LONG rowRight, bool bottomDocked=false, unsigned groupsPerRow=0) noexcept;
     [[nodiscard]] RECT group(unsigned index) const noexcept;
     [[nodiscard]] RECT item(unsigned groupIndex, unsigned itemIndex) const noexcept;
     [[nodiscard]] unsigned rows() const noexcept { return rows_; }
@@ -285,6 +290,7 @@ private:
     unsigned count_{}, rows_ = 1, groupsPerRow_{};
     LONG rowLeft_{}, rowRight_{};
     bool animate_ = true, bottomDocked_{};
+    bool flatGroups_{};
     int dragging_ = -1, hot_ = -1, grabOffset_{};
     POINT lastPointer_{};
 

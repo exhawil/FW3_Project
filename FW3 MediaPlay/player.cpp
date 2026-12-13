@@ -1,23 +1,29 @@
+#include "Fw3MediaInfo.hpp"
+#include "Fw3AudioPane.hpp"
+#include "audio_tools.hpp"
+#include "composition.hpp"
+#include <random>
 #include "Fw3MediaToolbar.hpp"
 #include "audio_output.hpp"
-#include "embedded_subtitles.hpp"
-#include "frame_capture.hpp"
+#include "mpv_engine.hpp"
+#include "motion.hpp"
+#include "video_quality.hpp"
+#include "Fw3Data.hpp"
 #include "play_options.hpp"
 #include "playlist_dialog.hpp"
 #include "playlist_file.hpp"
-#include "playback.hpp"
-#include "playback_statistics.h"
-#include "seek_preview.hpp"
+#include <thread>
+
 #include "seek_dialog.hpp"
-#include "subtitles.hpp"
+
 #include "subtitle_text.hpp"
 
-#include <mferror.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cwchar>
@@ -40,25 +46,18 @@ namespace media = fw3::media;
 constexpr wchar_t title[] = L"FW3 MediaPlay";
 constexpr wchar_t videoClass[] = L"FW3.MediaPlay.Video";
 constexpr wchar_t renderClass[] = L"FW3.MediaPlay.Render";
+constexpr UINT_PTR encodingTimer=84;
+constexpr UINT_PTR auditionTimer=71;
+constexpr UINT_PTR infoTimer=72;
+constexpr UINT_PTR qualityStartTimer = 83;
 constexpr UINT_PTR progressTimer = 1;
-constexpr UINT_PTR subtitleTimer = 2;
-constexpr UINT_PTR sidecarTimer = 3;
-constexpr UINT_PTR scrubTimer = 4;
-constexpr UINT_PTR startTimer = 5;
-constexpr UINT_PTR frameStepTimer = 6;
-constexpr UINT_PTR seekKeyTimer = 7;
-constexpr UINT_PTR previewTimer = 8;
-constexpr UINT_PTR previewWarmTimer = 9;
+
 constexpr UINT_PTR fullscreenToolbarTimer = 10;
 constexpr UINT_PTR frameCaptureTimer = 11;
-constexpr UINT_PTR playlistPrefetchTimer = 12;
-constexpr UINT playlistRetireDelay = 50;
-constexpr UINT playlistPrefetchReleaseDelay = 400;
-constexpr double playlistPrefetchKeepSeconds = 2.0;
-constexpr UINT_PTR statisticsRefreshTimer = 1;
-constexpr UINT statisticsRefreshInterval = 500;
-constexpr ULONGLONG seekPreviewInterval = 155;
-constexpr UINT seekKeyTimeout = 180;
+
+constexpr uint64_t screenshotTag = UINT64_MAX;
+constexpr uint64_t subtitleTag = UINT64_MAX - 1;
+constexpr UINT refreshTools=WM_APP+82;
 constexpr UINT qa_statistic = WM_APP + 3;
 constexpr UINT qa_seek = WM_APP + 4;
 constexpr UINT playlist_saved = WM_APP + 15;
@@ -66,38 +65,25 @@ constexpr ULONG_PTR qa_open_file = 0x465733;
 constexpr int seekSteps = 10000;
 constexpr int volumeStep = 5;
 enum Command { openFile = 100, playPause, fullscreen, settings, seekBar, volumeBar, themeLight, themeDark,
-               openSubtitle, subtitleOff, subtitleExternal, subtitleEarlier, subtitleLater, subtitleReset,
-               playbackStatistics, markLoopStart, markLoopEnd, clearLoop, nextFrame, playbackRateBase,
+               openSubtitle, subtitleOff, subtitleEarlier = 111, subtitleLater, subtitleReset,
+               markLoopStart = 115, markLoopEnd, clearLoop, nextFrame, playbackRateBase,
                resumePosition = 200, toggleMute, previousChapter, nextChapter, showFullscreenToolbar, toggleAlwaysOnTop,
                jumpToTime, toggleSubtitleVisibility, addBookmark, audioOutputSettings, subtitleMenu, revealMediaFile,
                previousFile, nextFile, choosePlaylistItem, enqueueFiles, togglePlaylistRepeat, saveFrame, openFrameFolder,
-               savePlaylist, showShortcuts, chooseChapter, openFromVideo, seekForward, seekBack,
+               savePlaylist, showShortcuts, chooseChapter, openFromVideo, seekForward, seekBack, showInfo, toggleMotion,
+               editPrevious,editNext,editSpeed,pointIn,pointOut,clearPoints,equalTracks,
+               scaleBase=400, noiseBase=404, toggleBand=408, compareQuality, resetQuality, qualityPopup, scaleFsr, flowBase,
                audioTrackBase = 1000, embeddedTrackBase = 2000,
                chapterBase = 3000, bookmarkBase = 5000, removeBookmarkBase = 6000 };
 enum class FullscreenToolbar { hidden, pointer, keyboard };
 enum class FileSelection { media, subtitle, enqueue };
-enum class VideoContainer { mp4, mkv, webm, other };
 
-VideoContainer video_container(const wchar_t* path) noexcept {
-    const auto ext = std::wcsrchr(path, L'.');
-    if (!ext) return VideoContainer::other;
-    if (_wcsicmp(ext, L".mp4") == 0 || _wcsicmp(ext, L".m4v") == 0) return VideoContainer::mp4;
-    if (_wcsicmp(ext, L".mkv") == 0) return VideoContainer::mkv;
-    if (_wcsicmp(ext, L".webm") == 0) return VideoContainer::webm;
-    return VideoContainer::other;
-}
-enum class OpenStage : size_t {
-    metadata, format, canPlay, firstFrame, frameStep, playing, clockRequest, outputProbeStart, outputProbeEnd,
-    positionSaveStart, positionSaveEnd, count
-};
-constexpr UINT qa_open_stage_base = 20;
 struct VolumePreference {
     DWORD active = 100;
     DWORD lastAudible = 100;
     bool operator==(const VolumePreference&) const = default;
 };
-constexpr int externalTrack = -2;
-constexpr int noTrack = -1;
+
 constexpr int subtitleStepMs = 100;
 constexpr size_t maxBookmarks = 12;
 struct BookmarkList {
@@ -125,42 +111,6 @@ private:
 };
 constexpr double playbackRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 constexpr UINT playbackRateCount = static_cast<UINT>(std::size(playbackRates));
-
-const wchar_t* playback_error_message(HRESULT detail, USHORT category, const std::wstring& path) {
-    if (category == MF_MEDIA_ENGINE_ERR_NETWORK || category == MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED) {
-        // Some handlers report an unsupported source when the file itself could not be opened.
-        const DWORD attributes = GetFileAttributesW(path.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES) detail = HRESULT_FROM_WIN32(GetLastError());
-        else if (attributes & FILE_ATTRIBUTE_DIRECTORY) return L"폴더가 선택되었습니다. 재생할 파일을 선택하세요.";
-    }
-    switch (detail) {
-    case HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND):
-    case HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND):
-        return L"파일을 찾을 수 없습니다.";
-    case E_ACCESSDENIED:
-    case HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION):
-        return L"파일에 접근할 수 없습니다. 권한이나 다른 앱의 사용 여부를 확인하세요.";
-    case MF_E_INVALID_FILE_FORMAT:
-        return L"파일이 손상되었거나 형식이 올바르지 않습니다.";
-    case MF_E_TOPO_CODEC_NOT_FOUND:
-        return L"이 파일을 재생하는 데 필요한 코덱이 없습니다.";
-    case MF_E_UNSUPPORTED_BYTESTREAM_TYPE:
-    case MF_E_UNSUPPORTED_FORMAT:
-        return L"이 파일 형식은 지원되지 않습니다.";
-    }
-    switch (category) {
-    case MF_MEDIA_ENGINE_ERR_DECODE:
-        return L"영상 또는 음성을 해독할 수 없습니다.";
-    case MF_MEDIA_ENGINE_ERR_ENCRYPTED:
-        return L"보호된 미디어를 재생할 수 없습니다.";
-    case MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED:
-        return L"파일이 손상되었거나 형식 또는 코덱이 지원되지 않습니다.";
-    case MF_MEDIA_ENGINE_ERR_NETWORK:
-        return L"파일을 읽을 수 없습니다. 저장 위치를 확인하세요.";
-    default:
-        return L"파일을 재생할 수 없습니다.";
-    }
-}
 
 std::wstring position_key(const wchar_t* path) {
     const HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -263,37 +213,29 @@ public:
     void open(const wchar_t* path, const wchar_t* subtitle = nullptr, const wchar_t* endpoint = nullptr);
     void open_selection(std::vector<std::wstring> paths, bool enqueue = false, HWND owner = nullptr);
     void update_open_prompt();
+    std::optional<unsigned> launchQuality,launchFlow;
+    std::optional<bool> launchInterpolation;
     bool handle_input(const MSG& message);
-    bool translate_statistics_dialog(MSG& message);
 
 private:
     static LRESULT CALLBACK window_proc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK video_proc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK render_proc(HWND, UINT, WPARAM, LPARAM);
-    static INT_PTR CALLBACK statistics_proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT dispatch(UINT, WPARAM, LPARAM);
     bool create_controls();
     void apply_theme();
     void layout();
-    void layout_open_prompt(RECT area);
-    void fit_video(bool formatChanged = false);
-    void update_video_format(bool formatChanged = false);
+
     void paint(HDC dc);
     void paint_video(HDC dc, RECT area);
     void browse(FileSelection selection = FileSelection::media, HWND owner = nullptr);
     void reveal_media_file();
     void load_subtitle(const wchar_t* path);
-    void apply_external_subtitle(WPARAM generation);
+
     void open_drop(HDROP drop);
-    void open_item(const wchar_t* path, const wchar_t* subtitle, const wchar_t* requestedEndpoint = nullptr,
-                   bool allowPreviewDevice = true);
-    bool retry_preview_device_open();
+    void open_item(const wchar_t* path, const wchar_t* subtitle, const wchar_t* requestedEndpoint = nullptr, bool edited = false);
     bool open_playlist_item(size_t index, const wchar_t* requestedEndpoint = nullptr);
-    void arm_playlist_prefetch();
-    void update_playlist_prefetch();
-    void cancel_playlist_prefetch();
-    [[nodiscard]] bool use_composition(const wchar_t* path, VideoContainer container) const;
-    [[nodiscard]] size_t next_playlist_index() const noexcept;
+
     bool move_playlist(int direction);
     void append_playlist_menu(HMENU menu, bool inlineCommands = false) const;
     void playlist_menu();
@@ -301,10 +243,7 @@ private:
     void open_playlist_file(const wchar_t* path, bool append, const media::PlayOptions& options = {});
     void set_playlist(std::vector<media::PlaylistEntry> entries, bool append, const wchar_t* requestedEndpoint = nullptr);
     void save_playlist();
-    void refresh_subtitle(bool force = false);
-    void set_subtitle_interval(UINT delay);
     void reset_file_metadata();
-    void update_file_metadata(WPARAM generation);
     bool subtitle_command(UINT command);
     void append_subtitle_menu(HMENU menu, bool inlineSync = false);
     void update_subtitle_button();
@@ -319,8 +258,10 @@ private:
     void preferences();
     void show_shortcuts();
     void choose_audio_output(HWND anchor = nullptr);
-    void show_playback_statistics();
-    void refresh_playback_statistics(bool toggleMeasurement = false);
+    ui::MediaInfoOverlay infoOverlay_;
+    bool infoEnabled_{};
+    void toggle_info();
+    void refresh_info(bool measure=false);
     void append_loop_menu(HMENU menu);
     void append_loop_commands(HMENU menu);
     void append_frame_menu(HMENU menu);
@@ -328,7 +269,6 @@ private:
     void append_rate_menu(HMENU menu);
     void append_rate_commands(HMENU menu, bool available);
     void append_audio_tracks(HMENU menu);
-    bool apply_pending_audio_track();
     void append_chapter_menu(HMENU menu);
     void show_chapters();
     void append_bookmark_menu(HMENU menu);
@@ -350,8 +290,8 @@ private:
     bool can_step_frame() const;
     bool loop_command(UINT command);
     void reset_loop();
-    void arm_loop();
-    void toggle_play();
+    void toggle_play(bool points=false);
+    unsigned previewCycle_{};
     void restore_volume();
     void save_volume();
     void change_volume(int percent);
@@ -367,26 +307,19 @@ private:
     void set_playing(bool playing);
     void update_progress_timer();
     void schedule_fullscreen_toolbar_check();
-    void schedule_preview_warmup();
+
     void progress();
     void scrub(unsigned action);
-    void queue_scrub(double target);
+
     void finish_drag_seek();
-    void resume_drag_playback();
+
     bool can_jump_to_time() const;
     void jump_to_time();
-    void seek(double to, bool approximate = false, bool continuePreview = false);
-    void seek_relative(double delta, WPARAM key, bool repeated, bool exact);
-    void finish_key_seek(bool resumePreview = true);
-    bool stop_key_seek(bool keepPreview = false);
-    void update_seek_preview(WPARAM generation);
-    void hide_seek_preview();
-    bool seek_preview_can_handoff();
-    void seek_completed();
-    void on_media(DWORD event);
-    void record_open_stage(OpenStage stage) noexcept;
-    void start_clock();
-    void fail(HRESULT detail = S_OK);
+    void seek(double to, bool approximate = false);
+    void seek_relative(double delta, bool exact);
+    void start_file();
+    void process_events();
+    void fail(const wchar_t* message);
     void set_video_message(const wchar_t* message);
     void caption(const wchar_t* state);
     void save_frame();
@@ -395,18 +328,109 @@ private:
     const bool backgroundTest_;
     const bool visibleTest_;
     const bool saveResumePosition_;
-    bool qaSeekPending_{};
-    LARGE_INTEGER qaSeekedAt_{};
-    media::Playback::OpenTiming qaOpenTiming_{};
-    LARGE_INTEGER qaOpenStarted_{};
-    std::array<LARGE_INTEGER, static_cast<size_t>(OpenStage::count)> qaOpenStages_{};
-    ULONG qaAspectReads_{};
-    ULONG qaFullscreenToolbarChecks_{};
-    ULONG qaDeferredAudioTracks_{};
+
     std::wstring name_;
     std::vector<media::PlaylistEntry> playlist_;
     size_t playlistIndex_{};
     size_t playlistRevision_{};
+    ui::AudioPane pane_;
+    media::AudioWorker audioWorker_;
+    std::shared_ptr<media::EncodeState> encoding_;
+    int lastPercent_=-2;
+    using Mix=std::vector<media::Layer>;
+    Mix layers_;
+    std::filesystem::path projectFile_;
+    std::deque<Mix> mixUndo_,mixRedo_;
+    bool mixing_{};
+    media::LiveMix live_;
+    std::optional<media::Layer> clipBoard_;
+    Mix monitor_;
+    media::ScenePreview scene_;
+    media::SceneHit objectDrag_;
+    POINT objectStart_{};
+    bool object_input(UINT,LPARAM);
+    void finish_object(bool);
+    HWND sceneWindow_{};
+    bool sceneDirty_=true;
+    void close_scene(){
+        objectDrag_={};
+        scene_.stop();
+        if(sceneWindow_){DestroyWindow(sceneWindow_);sceneWindow_=nullptr;}
+    }
+    media::MpvEngine preview_;
+    HWND previewWindow_{};
+    std::filesystem::path previewFile_;
+    size_t previewIndex_=SIZE_MAX;
+    double previewSpeed_{},previewOrigin_{};
+    bool previewReverse_{},previewPlaying_{},previewLoaded_{};
+    bool alignedPreview_{};
+    void align_preview(){
+        if(!preview_||alignedPreview_==!fullScreen_)return;
+        alignedPreview_=!fullScreen_;
+        preview_.set("video-align-x","0");
+        preview_.set("video-align-y",alignedPreview_?"-1":"0");
+    }
+    uint64_t previewTag_{},previewAccepted_{},lastCheck_{};
+    void sync_picture(bool force=false);
+    void picture_events();
+    unsigned track_count() const {
+        unsigned n=0;
+        for (const auto& c:layers_) n=std::max(n,c.track+1);
+        return n;
+    }
+    void leave_mix(bool resumeMotion=true) {
+        if (!mixing_) return;
+        live_.stop();
+        close_scene();
+        mixing_=false;
+        ShowWindow(render_,SW_SHOWNA);
+        if(resumeMotion&&ready_&&wantMotion_)update_motion();
+        monitor_.clear();
+        if (previewWindow_) {
+            preview_.close();
+            alignedPreview_=false;
+            DestroyWindow(previewWindow_);
+            previewWindow_=nullptr;
+            previewFile_.clear();
+            ShowWindow(render_,SW_SHOWNA);
+        }
+        set_playing(false);
+        progress();
+    }
+    void append_clip(media::Layer clip,int destination) {
+        auto next=layers_;
+        if(!media::append_media(next,std::move(clip),destination)){
+            pane_.status(L"클립 종류와 빈 트랙을 확인하세요. 영상과 소리를 함께 넣으려면 트랙 두 개가 필요합니다.");
+            return;
+        }
+        if (!layers_.empty()) remember_mix();
+        layers_=std::move(next);
+        mixing_=true;
+        refresh_layers(layers_.size()-1);
+    }
+    void refresh_layers(size_t selected,std::wstring hint={},bool keepPoints=false);
+    void remember_mix();
+    void layer_command(UINT id);
+    void track_popup(HWND button,bool exporting);
+    media::Recorder recorder_;
+    bool audioVisible_{},frequency_{},writing_{},gain_{},editOpen_{};
+    UINT equalizer_=media::eqFlat;
+    size_t writeRevision_{};
+    std::vector<media::PlaylistEntry> undo_,redo_;
+    std::optional<media::AudioJob> clipboard_;
+    std::optional<double> auditionEnd_,clickOrigin_;
+    void music_folder(bool previous);
+    void scan_music(const std::wstring& path);
+    bool editWhenReady_{};
+    void graph_menu(bool pointer);
+    bool contains_video()const {
+        return mixing_?std::any_of(layers_.begin(),layers_.end(),[](const auto& c){return bool(c.picture);}):hasVideo_;
+    }
+    void apply_sound();
+    void analyze(double from=0,double to=0);
+    int audio_stream() const;
+    void audio_command_menu(UINT id);
+    void audio_finished(WPARAM id);
     size_t mediaRevision_{};
     std::optional<bool> playlistRepeat_;
     HWND playlistDialog_{};
@@ -420,54 +444,41 @@ private:
     PositionWrites positionWrites_;
     ui::Context ui_;
     ui::MediaToolbar bar_;
-    media::Playback playback_;
-    media::Playback prefetchedPlayback_;
-    std::wstring prefetchedPath_;
-    std::wstring prefetchedEndpoint_;
-    WIN32_FILE_ATTRIBUTE_DATA prefetchedFile_{};
-    HWND prefetchedRender_{};
-    enum class PrefetchState { opening, stepping, ready, retiring };
-    PrefetchState prefetchState_{};
-    bool qaPrefetchedOpen_{};
-    media::FrameCapture frameCapture_;
-    media::SeekPreview seekPreview_;
-    WPARAM previewGeneration_{};
-    bool previewAllowed_{}, previewVisible_{}, previewContinuing_{}, previewWarmRequested_{}, previewWarm_{};
-    ULONGLONG previewRelease_{};
-    bool verifyPreviewHandoff_{};
-    struct PreviewHandoff {
-        std::optional<ULONG> before;
-        std::optional<ULONG> firstAfterSeek;
-        ULONGLONG frameSequenceReadyAt{};
-    };
-    std::optional<PreviewHandoff> previewHandoff_;
-    ULONG qaPreviews_{};
-    LARGE_INTEGER qaPreviewHiddenAt_{};
-    LONGLONG qaPreviewSubmittedAt_{};
-    media::Subtitles subtitles_;
-    media::SubtitleLoader subtitleLoader_;
-    media::SubtitleLoader externalSubtitleLoader_{media::external_subtitle_ready_message};
-    std::vector<media::EmbeddedTrack> embeddedTracks_;
-    std::vector<media::SubtitleFont> embeddedFonts_;
+    media::MpvEngine mpv_;
+    media::Motion motion_;
+    media::VideoQuality quality_;
+    media::QualityFilter qualityFilter_;
+    bool comparing_{},qualityHdr_{},waitingQuality_{};
+    void finish_quality_start(bool resume){
+        if(!std::exchange(waitingQuality_,false))return;
+        KillTimer(window_,qualityStartTimer);
+        if(resume&&ready_&&!startPending_&&!mixing_&&!editOpen_&&!dragSeek_)
+            mpv_.set("pause","no");
+    }
+    void apply_quality();
+    void quality_menu(HMENU menu) const;
+    void quality_command(UINT id,HWND anchor);
+    static constexpr const wchar_t* flowNames[]={L"자동 · 1080p 기준",L"50% · 속도",L"75% · 균형",L"100% · 세부 움직임"};
+    unsigned flowMode_{};
+    bool wantMotion_{},motionError_{};
+    HMONITOR motionMonitor_{};
+    const wchar_t* motionStatus_=L"원본 출력";
+    void update_motion();
+    void stop_motion();
+    std::atomic<HMODULE> pendingModule_{};
+    std::jthread moduleWorker_;
+    bool loadingModule_{}, loadAccepted_{};
     std::vector<media::Chapter> chapters_;
-    std::wstring pendingSidecar_;
-    std::wstring pendingMetadataPath_;
     std::wstring externalSubtitle_;
-    int activeSubtitle_ = noTrack;
     long long subtitleDelayMs_{};
-    bool explicitSidecar_{};
-    bool autoEmbedded_{};
-    bool embeddedLoading_{}, externalLoading_{}, subtitleHidden_{};
-    HWND window_{}, video_{}, render_{}, openPrompt_{};
+    ui::MediaHome home_;
+    HWND window_{}, video_{}, render_{};
     HWND fullscreenPointerWindow_{};
     bool fullscreenToolbarCheckPending_{};
     ui::Theme theme_ = ui::Theme::dark;
-    ui::DialogAppearance statisticsAppearance_{ui::Theme::dark};
-    HWND statisticsWindow_{};
-    std::wstring statisticsText_;
     struct FrameSample {
         ULONGLONG time;
-        std::optional<ULONG> rendered, dropped;
+        std::optional<ULONG> rendered, dropped, decoder;
     };
     struct FrameMeasurement {
         FrameSample first;
@@ -475,49 +486,30 @@ private:
     };
     std::optional<FrameMeasurement> statisticsMeasurement_;
     WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};
-    RECT renderBounds_{};
-    SIZE videoAspect_{};
+
     LONG_PTR windowStyle_{};
     double duration_{};
     double playbackRate_ = 1.0;
-    struct KeySeek {
-        double target{};
-        ULONGLONG lastInput{};
-        ULONGLONG lastPreview{};
-        double submitted = -1;
-        WPARAM key{};
-        bool frozen{};
-        bool single{};
-        bool preview{};
-    };
-    std::optional<KeySeek> keySeek_;
-    struct DragSeek {
-        double target{};
-        std::optional<double> submitted;
-        std::optional<double> shown;
-        bool gpu{}, frozen{};
-    };
+    struct DragSeek { double target; bool resume; };
     std::optional<DragSeek> dragSeek_;
-    bool dragResumePending_{};
     std::optional<double> activeSeek_;
-    std::optional<double> scrubTarget_;
-    bool activeSeekApproximate_{};
+    struct ForwardSeek { double from, target; };
+    std::optional<ForwardSeek> forwardSeek_;
+    LRESULT qaRestartCount_{};
     std::optional<double> loopStart_, loopEnd_;
     VolumePreference volume_;
     VolumePreference savedVolume_;
     int volumeWheelRemainder_{};
     std::optional<media::AudioOutput> audioOutput_;
-    std::optional<UINT> pendingAudioTrack_;
+
     FullscreenToolbar fullscreenToolbar_{FullscreenToolbar::hidden};
     bool fullScreen_{}, minimized_{}, playing_{}, ready_{};
     bool hasVideo_{};
-    bool startPending_{}, firstFrameReady_{}, stepping_{};
-    bool frameStepPending_{};
+    bool startPending_{};
     std::optional<POINT> videoPress_;
     std::optional<bool> videoClickWasPaused_;
-    UINT subtitleInterval_{};
-    std::optional<ULONG> prerollDropped_;
-    const wchar_t* videoMessage_ = L"파일을 여기에 끌어 놓으세요";
+
+    const wchar_t* videoMessage_ = L"동영상이나 음악 파일을 여기에 끌어다 놓으세요.";
 };
 
 bool Player::create(int show) {
@@ -574,31 +566,34 @@ bool Player::create(int show) {
 }
 
 bool Player::create_controls() {
+    gain_ = ui::read_setting(title,L"ReplayGain",0)!=0;
+    equalizer_=std::clamp<UINT>(ui::read_setting(title,L"Equalizer",media::eqFlat),media::eqFlat,media::eqTreble);
     if (!ui::read_setting(title, L"DarkTheme", 1))
         theme_ = ui::Theme::light;
     video_ = CreateWindowExW(0, videoClass, videoMessage_, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         0, 0, 0, 0, window_, nullptr, instance_, this);
     if (!video_) return false;
-    render_ = CreateWindowExW(0, renderClass, nullptr, WS_CHILD,
+    render_ = CreateWindowExW(0, renderClass, nullptr, WS_CHILD | WS_CLIPCHILDREN,
         0, 0, 0, 0, video_, nullptr, instance_, nullptr);
     if (!render_ || !bar_.create(window_, instance_, ui_,
         {openFile, playPause, fullscreen, settings, seekBar, volumeBar, subtitleMenu, jumpToTime,
-         choosePlaylistItem, seekForward, seekBack},
+         choosePlaylistItem, seekForward, seekBack, toggleMute, media::audioMenu,editSpeed},
         seekSteps)) return false;
+    if (!home_.create(window_, instance_, 122, openFromVideo, choosePlaylistItem, settings)) return false;
+    SetWindowPos(video_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    bar_.show(false);
     DragAcceptFiles(window_, TRUE);
     apply_theme();
     return true;
 }
 
 void Player::apply_theme() {
-    if (!ui_.update_resources(GetDpiForWindow(window_), theme_)) return;
+    if (!ui_.update_media_resources(GetDpiForWindow(window_), theme_)) return;
     ui_.apply_window_theme(window_);
     bar_.update_theme();
-    if (openPrompt_) InvalidateRect(openPrompt_, nullptr, FALSE);
-    if (statisticsWindow_) {
-        statisticsAppearance_.theme = theme_;
-        statisticsAppearance_.apply(statisticsWindow_, GetDpiForWindow(statisticsWindow_));
-    }
+    if(audioVisible_)layout();
+    if (pane_.window) RedrawWindow(pane_.window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+    if (videoMessage_) update_open_prompt();
     ui_.release_previous_fonts();
     InvalidateRect(window_, nullptr, FALSE);
     InvalidateRect(video_, nullptr, FALSE);
@@ -609,128 +604,74 @@ void Player::layout() {
     RECT area{};
     GetClientRect(window_, &area);
     if (IsIconic(window_) || IsRectEmpty(&area)) return;
-    const LONG toolbarTop = !fullScreen_ || fullscreenToolbar_ != FullscreenToolbar::hidden ? bar_.layout(area) : area.bottom;
-    const LONG videoBottom = fullScreen_ ? area.bottom : toolbarTop;
-    ui::place(video_, {0, 0, area.right, videoBottom});
-    if (openPrompt_ && videoMessage_) layout_open_prompt({0, 0, area.right, videoBottom});
-    fit_video();
-    if (!hasVideo_ && subtitles_.loaded()) refresh_subtitle(true);
+    const bool showBar = !audioVisible_ && !videoMessage_ && (!fullScreen_ || fullscreenToolbar_ != FullscreenToolbar::hidden);
+    const bool showAudio=audioVisible_ && !fullScreen_ && !videoMessage_;
+    const bool film=mixing_&&contains_video();
+    const LONG toolbarTop=std::max(0L,showBar?bar_.layout(area):area.bottom);
+    const LONG wanted=mixing_ ? std::max<LONG>(toolbarTop*2/3,ui_.px(100+int(track_count())*32)) : toolbarTop/2;
+    const LONG defaultPanel = showAudio ? std::min<LONG>(film?toolbarTop/2:toolbarTop,std::clamp<LONG>(wanted,ui_.px(144),ui_.px(mixing_?490:340))) : 0;
+    const LONG panelHeight=showAudio?std::min(std::max(0L,toolbarTop-ui_.px(ui::metrics::toolbarRow)),
+        mixing_?pane_.panel_height(toolbarTop,defaultPanel,film,area.right):defaultPanel):0;
+    const LONG videoBottom=fullScreen_?area.bottom:toolbarTop-panelHeight;
+    const bool inspector=film&&showAudio&&area.right>=ui_.px(540)&&videoBottom>=ui_.px(78);
+    pane_.place_panel({0,videoBottom,area.right,toolbarTop},showAudio,
+        {ready_&&!writing_,mixing_?film:hasVideo_,inspector,!mixUndo_.empty(),!mixRedo_.empty()});
+    const auto screen=pane_.preview({0,0,area.right,videoBottom},film,showAudio);
+    if(showAudio)bar_.layout_editor(pane_.transport(),playbackRate_,film);
+    ui::place(video_,screen);
+    const RECT local{0,0,screen.right-screen.left,screen.bottom-screen.top};
+    if (videoMessage_) home_.layout(ui_, {0,0,area.right,toolbarTop}, true);
+    ui::place(render_,local);
+    motion_.resize(local.right,local.bottom);
+    if(sceneWindow_&&mixing_){
+        ui::place(sceneWindow_,local);
+        if(local.right&&local.bottom)sync_picture();
+    }
+    if (previewWindow_) {ui::place(previewWindow_,local);align_preview();}
+    if (infoEnabled_) infoOverlay_.layout();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void Player::fit_video(bool formatChanged) {
-    if (!render_) return;
-    RECT area{};
-    GetClientRect(video_, &area);
-    if (videoAspect_.cx && videoAspect_.cy) {
-        const int fittedWidth = MulDiv(area.bottom, videoAspect_.cx, videoAspect_.cy);
-        const int fittedHeight = MulDiv(area.right, videoAspect_.cy, videoAspect_.cx);
-        if (fittedWidth < area.right) {
-            area.left = (area.right - fittedWidth) / 2;
-            area.right = area.left + fittedWidth;
-        } else {
-            area.top = (area.bottom - fittedHeight) / 2;
-            area.bottom = area.top + fittedHeight;
-        }
-    }
-    const bool visible = (GetWindowLongPtrW(render_, GWL_STYLE) & WS_VISIBLE) != 0;
-    const bool moved = hasVideo_ && !EqualRect(&area, &renderBounds_);
-    if (moved && SetWindowPos(render_, nullptr, area.left, area.top, area.right - area.left,
-                              area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE))
-        renderBounds_ = area;
-    if (visible != hasVideo_) ShowWindow(render_, hasVideo_ ? SW_SHOWNA : SW_HIDE);
-    if (hasVideo_) playback_.resize(renderBounds_, videoAspect_, formatChanged);
-    if (moved || visible != hasVideo_ || videoMessage_) InvalidateRect(video_, nullptr, FALSE);
-    if (moved || formatChanged) refresh_subtitle(true);
-}
-
-void Player::layout_open_prompt(RECT area) {
-    const bool show = videoMessage_ && !fullScreen_ && !IsRectEmpty(&area);
-    if (show) {
-        const LONG width = std::min<LONG>(ui_.px(132), area.right - area.left);
-        const LONG x = (area.left + area.right - width) / 2;
-        const LONG y = (area.top + area.bottom) / 2 + ui_.px(ui::space::sm);
-        ui::place(openPrompt_, {x, y, x + width, y + ui_.px(ui::space::control)});
-    }
-    if (show == ((GetWindowLongPtrW(openPrompt_, GWL_STYLE) & WS_VISIBLE) != 0)) return;
-    if (!show && GetFocus() == openPrompt_) SetFocus(window_);
-    ShowWindow(openPrompt_, show ? SW_SHOWNA : SW_HIDE);
-}
-
 void Player::update_open_prompt() {
-    if (!openPrompt_) {
-        if (!videoMessage_) return;
-        const HWND button = CreateWindowExW(0, WC_BUTTONW, L"파일 열기",
-            WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
-            0, 0, 0, 0, window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(openFromVideo)), instance_, nullptr);
-        if (!button) return;
-        if (!ui::style_button(button, ui::Button::primary)) {
-            DestroyWindow(button);
-            return;
-        }
-        openPrompt_ = button;
-    }
     RECT area{};
-    GetClientRect(video_, &area);
-    layout_open_prompt(area);
-}
-
-void Player::update_video_format(bool formatChanged) {
-    if (formatChanged) hide_seek_preview();
-    const auto& engine = playback_.engine;
-    hasVideo_ = engine && engine->HasVideo();
-    EnableWindow(bar_.controls().subtitles, ready_ && engine);
-    videoAspect_ = {};
-    if (hasVideo_) {
-        DWORD width{}, height{};
-        if (backgroundTest_) ++qaAspectReads_;
-        if (SUCCEEDED(engine->GetVideoAspectRatio(&width, &height)) &&
-            width <= static_cast<DWORD>(LONG_MAX) && height <= static_cast<DWORD>(LONG_MAX))
-            videoAspect_ = {static_cast<LONG>(width), static_cast<LONG>(height)};
-    }
-    fit_video(formatChanged);
+    GetClientRect(window_, &area);
+    if (!videoMessage_ && (GetFocus() == home_.open || GetFocus() == home_.playlist || GetFocus() == home_.settings))
+        SetFocus(window_);
+    home_.layout(ui_, area, videoMessage_ != nullptr);
+    bar_.show(!videoMessage_ && !fullScreen_ && !audioVisible_);
 }
 
 void Player::paint(HDC dc) {
-    if (!fullScreen_) bar_.paint(dc);
+    if (!fullScreen_ && !videoMessage_) {if(audioVisible_)pane_.paint_preview(dc);else bar_.paint(dc);}
 }
 
 void Player::paint_video(HDC dc, RECT area) {
-    if (!videoMessage_) {
-        FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        return;
-    }
-    ui::fill(dc, area, ui_.colors().canvas);
-    InflateRect(&area, -ui_.px(ui::space::lg), 0);
-    constexpr UINT format = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
-    RECT measured = area;
-    const auto previous = SelectObject(dc, ui_.font());
-    DrawTextW(dc, videoMessage_, -1, &measured, format | DT_CALCRECT);
-    SelectObject(dc, previous);
-    const LONG center = (area.top + area.bottom) / 2;
-    const LONG textHeight = measured.bottom - measured.top;
-    area.top = std::max(area.top, center - (fullScreen_ ? textHeight / 2 : textHeight));
-    ui_.text(dc, area, videoMessage_, ui::Type::body, ui_.colors().muted, format);
+    if (videoMessage_) home_.paint(dc, ui_, area, videoMessage_);
+    else FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
 }
 
 void Player::caption(const wchar_t* state) {
-    if (name_.empty()) return;
-    std::wstring caption = name_ + L" — " + title;
+    std::wstring caption = name_.empty() ? title : name_ + L" — " + title;
+    if (recorder_.active()) caption += L" · ● 녹음 중 · Ctrl+Shift+R로 중지";
     if (state) caption += std::wstring(L" · ") + state;
     SetWindowTextW(window_, caption.c_str());
 }
 
+static std::filesystem::path capture_folder() {
+    auto path = fw3::data::directory(title);
+    if (path.empty()) return {};
+    path /= L"Captures";
+    std::error_code error;
+    std::filesystem::create_directories(path, error);
+    return error ? std::filesystem::path{} : path;
+}
+
 void Player::save_frame() {
-    if (!ready_ || !hasVideo_ || minimized_ || activeSeek_ || keySeek_ || previewVisible_) return;
-    BOOL protectedVideo{};
-    media::ComPtr<IMFMediaEngineEx> extended;
-    if (SUCCEEDED(playback_.engine.As(&extended)) && SUCCEEDED(extended->IsProtected(&protectedVideo)) && protectedVideo) {
-        MessageBoxW(window_, L"보호된 영상은 화면을 저장할 수 없습니다.", title, MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    hide_fullscreen_toolbar();
-    if (!frameCapture_.start(window_, render_))
-        MessageBoxW(window_, L"현재 화면을 저장할 수 없습니다.", title, MB_OK | MB_ICONWARNING);
+    if (!ready_ || !hasVideo_ || minimized_) return;
+    const auto folder = capture_folder();
+    const auto file = folder / (std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(GetCurrentProcessId()) + L".png");
+    if (folder.empty() || !mpv_.command({"screenshot-to-file", media::utf8(file.wstring()), "subtitles"}, screenshotTag))
+        MessageBoxW(window_, L"현재 화면을 저장할 수 없습니다.", title, MB_ICONWARNING);
 }
 
 void Player::open(const wchar_t* path, const wchar_t* subtitle, const wchar_t* requestedEndpoint) {
@@ -747,134 +688,242 @@ void Player::open(const wchar_t* path, const wchar_t* subtitle, const wchar_t* r
     open_item(path, subtitle, requestedEndpoint);
 }
 
-void Player::open_item(const wchar_t* path, const wchar_t* subtitle, const wchar_t* requestedEndpoint,
-                       bool allowPreviewDevice) {
-    if (!path || !*path) return;
-    KillTimer(window_, playlistPrefetchTimer);
-    WIN32_FILE_ATTRIBUTE_DATA file{};
-    const bool usePrefetch = prefetchState_ == PrefetchState::ready && prefetchedPath_ == path &&
-        !requestedEndpoint && playback_.engine && !playlist_.empty() &&
-        (audioOutput_ ? prefetchedEndpoint_ == audioOutput_->id && audioOutput_->available()
-                      : prefetchedEndpoint_.empty()) &&
-        GetFileAttributesExW(path, GetFileExInfoStandard, &file) &&
-        CompareFileTime(&file.ftLastWriteTime, &prefetchedFile_.ftLastWriteTime) == 0 &&
-        file.nFileSizeHigh == prefetchedFile_.nFileSizeHigh && file.nFileSizeLow == prefetchedFile_.nFileSizeLow;
-    qaPrefetchedOpen_ = usePrefetch;
-    if (!usePrefetch) cancel_playlist_prefetch();
-    frameCapture_.cancel();
-    KillTimer(window_, frameCaptureTimer);
-    if (backgroundTest_) {
-        QueryPerformanceCounter(&qaOpenStarted_);
-        qaOpenStages_ = {};
+void Player::open_item(const wchar_t* path, const wchar_t* subtitle, const wchar_t* requestedEndpoint, bool edited) {
+    if (audioVisible_ && !writing_) audioWorker_.cancel();
+    if (!edited) {
+        const bool hadMix=mixing_;
+        undo_.clear(); redo_.clear();
+        leave_mix(false);
+        if (hadMix) layout();
     }
+    editOpen_=edited;
+    auditionEnd_.reset();clickOrigin_.reset();
+    KillTimer(window_,auditionTimer);
+    if (!path || !*path) return;
     if (requestedEndpoint) {
         if (std::wstring_view(requestedEndpoint) == L"default") audioOutput_.reset();
         else audioOutput_ = media::find_audio_output(requestedEndpoint);
     }
-    record_open_stage(OpenStage::positionSaveStart);
     save_position();
-    record_open_stage(OpenStage::positionSaveEnd);
+    reset_loop();
+    reset_file_metadata();
     sourcePath_ = path;
     sourceSubtitle_ = subtitle ? subtitle : L"";
+    name_ = std::filesystem::path(sourcePath_).filename().wstring();
     positionKey_.clear();
     bookmarkKey_.clear();
     bookmarks_.reset();
     savedPosition_.reset();
-    qaSeekPending_ = false;
-    qaSeekedAt_ = {};
-    playbackRate_ = 1.0;
-    frameStepPending_ = false;
-    pendingAudioTrack_.reset();
-    KillTimer(window_, frameStepTimer);
-    KillTimer(window_, startTimer);
+    playbackRate_ = 1;
+    live_.speed(1.);
+    finish_quality_start(false);
     startPending_ = true;
-    firstFrameReady_ = stepping_ = false;
-    prerollDropped_.reset();
-    reset_loop();
-    ready_ = false;
+    ready_ = hasVideo_ = false;
+    if (infoEnabled_) infoOverlay_.hide();
     dragSeek_.reset();
-    dragResumePending_ = false;
-    hasVideo_ = false;
-    EnableWindow(bar_.controls().subtitles, FALSE);
-    videoAspect_ = {};
     activeSeek_.reset();
-    stop_key_seek();
-    seekPreview_.set_file(path);
-    KillTimer(window_, previewWarmTimer);
-    previewWarmRequested_ = previewWarm_ = false;
-    qaPreviewSubmittedAt_ = 0;
-    previewAllowed_ = true;
-    qaPreviews_ = 0;
-    qaPreviewHiddenAt_ = {};
-    scrubTarget_.reset();
-    KillTimer(window_, scrubTimer);
+    forwardSeek_.reset();
     duration_ = 0;
     set_playing(false);
-    reset_file_metadata();
-    explicitSidecar_ = subtitle != nullptr;
-    pendingSidecar_ = explicitSidecar_ ? subtitle : path;
-    if (media::SubtitleLoader::metadata_for(path) != media::SubtitleLoader::Metadata::none)
-        pendingMetadataPath_ = path;
-    autoEmbedded_ = true;
+    EnableWindow(bar_.controls().subtitles, FALSE);
     bar_.set_seek_enabled(false);
     SendMessageW(bar_.controls().timeline, TBM_SETPOS, TRUE, 0);
     bar_.set_times(0, 0);
-    name_ = path;
-    const auto slash = name_.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) name_.erase(0, slash + 1);
     caption(L"여는 중");
-    set_video_message(nullptr);
-    InvalidateRect(video_, nullptr, FALSE);
-    ShowWindow(render_, SW_HIDE);
-    const auto container = video_container(path);
-    verifyPreviewHandoff_ = container == VideoContainer::mp4;
-    record_open_stage(OpenStage::outputProbeStart);
-    const bool useComposition = !usePrefetch && use_composition(path, container);
-    record_open_stage(OpenStage::outputProbeEnd);
-    if (usePrefetch) {
-        playback_.swap_session(prefetchedPlayback_);
-        std::swap(render_, prefetchedRender_);
-        renderBounds_ = {};
-        qaOpenTiming_ = {};
-        LARGE_INTEGER retiring{};
-        if (backgroundTest_) QueryPerformanceCounter(&retiring);
-        const auto& previous = prefetchedPlayback_.engine;
-        const bool quiet = previous->IsEnded() ||
-            (SUCCEEDED(previous->SetMuted(TRUE)) && (previous->IsPaused() || SUCCEEDED(previous->SetPlaybackRate(0))));
-        if (quiet && SetTimer(window_, playlistPrefetchTimer, playlistRetireDelay, nullptr)) {
-            prefetchState_ = PrefetchState::retiring;
-        } else {
-            cancel_playlist_prefetch();
-            if (backgroundTest_) {
-                LARGE_INTEGER retired{}, frequency{};
-                QueryPerformanceCounter(&retired);
-                QueryPerformanceFrequency(&frequency);
-                qaOpenTiming_.shutdownUs = (retired.QuadPart - retiring.QuadPart) * 1000000 / frequency.QuadPart;
-            }
-        }
-        playback_.engine->SetVolume(volume_.active / 100.0);
-        on_media(MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA);
-        on_media(MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY);
-        start_clock();
-        return;
+    if (audioVisible_) pane_.reset(0,0,frequency_,0,L"파일 여는 중…");
+    if (mpv_) {
+        start_file();
+    } else if (!loadingModule_) {
+        loadingModule_ = true;
+        moduleWorker_ = std::jthread([this, owner = window_] {
+            const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const auto module = media::load_mpv(owner);
+            if (SUCCEEDED(com)) CoUninitialize();
+            pendingModule_.store(module);
+            PostMessageW(owner, media::mpv_ready, 0, 0);
+        });
     }
-    const auto endpoint = audioOutput_ && audioOutput_->available() ? audioOutput_->id.c_str() : nullptr;
-    const auto result = playback_.open(window_, render_, path, volume_.active / 100.0,
-        backgroundTest_ ? &qaOpenTiming_ : nullptr, useComposition, endpoint, nullptr,
-        allowPreviewDevice && container == VideoContainer::mp4);
-    if (FAILED(result)) fail(result);
 }
 
-bool Player::retry_preview_device_open() {
-    if (firstFrameReady_ || !playback_.reused_preview_device()) return false;
-    const auto path = sourcePath_;
-    const auto subtitle = sourceSubtitle_;
-    open_item(path.c_str(), subtitle.empty() ? nullptr : subtitle.c_str(), nullptr, false);
-    return true;
+static std::string wasapi_device(std::wstring_view id) {
+    constexpr std::wstring_view prefix = L"{0.0.0.00000000}.";
+    if (id.starts_with(prefix)) id.remove_prefix(prefix.size());
+    return "wasapi/" + media::utf8(id);
+}
+
+void Player::stop_motion(){
+    if(!motion_.active())return;
+    mpv_.set("vo","gpu-next");
+    mpv_.set("audio-delay","0");
+    motion_.stop();
+    finish_quality_start(true);
+}
+void Player::update_motion(){
+    stop_motion();
+    motionError_=false;
+    motionStatus_=L"원본 출력";
+    if(!wantMotion_||!ready_||!hasVideo_||mixing_||mpv_.flag("current-tracks/video/albumart"))return;
+    const double fps=mpv_.number("container-fps")*playbackRate_;
+    const auto gamma=mpv_.text("video-params/gamma");
+    if(gamma==L"pq"||gamma==L"hlg"){motionStatus_=L"HDR · 원본 출력";return;}
+    if(!std::isfinite(fps)||fps<=0){motionStatus_=L"프레임률 미확인 · 원본 출력";return;}
+    motionMonitor_=MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW monitor{};monitor.cbSize=sizeof(monitor);
+    DEVMODEW mode{};mode.dmSize=sizeof(mode);
+    double hz=mpv_.number("display-fps");
+    if(GetMonitorInfoW(motionMonitor_,&monitor)&&
+        EnumDisplaySettingsW(monitor.szDevice,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmDisplayFrequency>1)
+        hz=mode.dmDisplayFrequency;
+    if(!std::isfinite(hz)||hz<=1){motionStatus_=L"주사율 미확인 · 원본 출력";return;}
+    if(fps>=hz){motionStatus_=L"화면 주사율 이상 · 원본 출력";return;}
+    motionError_=!motion_.start(mpv_,window_,render_,fps,hz,media::flowValues[flowMode_]);
+    // mpv audio-delay is expressed in media time, the renderer runs in wall time.
+    const double delay=std::min(1./fps,media::Motion::maxTransitionSeconds)*playbackRate_;
+    if(!motionError_)mpv_.set("audio-delay",std::to_string(delay));
+    else caption(L"NVIDIA 보간을 시작할 수 없어 원본 재생을 유지합니다");
+}
+
+void Player::start_file() {
+    // FILE_LOADED selects the renderer. Do not advance video during device setup.
+    if(wantMotion_||quality_.enabled())mpv_.set("pause","yes");
+    comparing_=false;
+    stop_motion();
+    motionError_=false;
+    set_video_message(nullptr);
+    ShowWindow(render_, SW_SHOWNA);
+    mpv_.set("volume", std::to_string(volume_.active));
+    mpv_.set("speed", "1");
+    mpv_.set("sub-delay", "0");
+    mpv_.set("sub-visibility", "yes");
+    mpv_.set("sid", "auto");
+    mpv_.set("aid", "auto");
+    mpv_.set("audio-device", audioOutput_ && audioOutput_->available()
+        ? wasapi_device(audioOutput_->id) : "auto");
+    std::error_code error;
+    const auto path = std::filesystem::absolute(sourcePath_, error);
+    if (error || !mpv_.command({"loadfile", media::utf8(path.wstring()), "replace"}, mediaRevision_))
+        fail(L"파일을 열 수 없습니다.");
+}
+
+void Player::fail(const wchar_t* message) {
+    finish_quality_start(false);
+    if (infoEnabled_) toggle_info();
+    editWhenReady_ = ready_ = startPending_ = hasVideo_ = false;
+    set_playing(false);
+    ShowWindow(render_, SW_HIDE);
+    caption(L"재생할 수 없음");
+    set_video_message(message);
+}
+
+void Player::process_events() {
+    while (const auto event = mpv_.poll()) {
+        if (event->event_id == MPV_EVENT_COMMAND_REPLY) {
+            if (event->reply_userdata == mediaRevision_) {
+                if (event->error < 0) fail(L"파일을 열 수 없습니다.");
+                else loadAccepted_ = true;
+            } else if (event->reply_userdata == screenshotTag) {
+                if (event->error < 0) MessageBoxW(window_, L"현재 화면을 저장할 수 없습니다.", title, MB_ICONWARNING);
+                else if (SetTimer(window_, frameCaptureTimer, 1600, nullptr)) caption(L"화면 저장됨");
+            } else if (event->reply_userdata == subtitleTag && event->error < 0) {
+                MessageBoxW(window_, L"자막 파일을 읽을 수 없습니다.", title, MB_ICONWARNING);
+            }
+        } else if (event->event_id == MPV_EVENT_END_FILE) {
+            const auto end = static_cast<mpv_event_end_file*>(event->data);
+            if (end->reason == MPV_END_FILE_REASON_ERROR && loadAccepted_)
+                fail(L"파일을 재생할 수 없습니다. 파일 형식과 접근 권한을 확인하세요.");
+        } else if (event->event_id == MPV_EVENT_FILE_LOADED && loadAccepted_) {
+            ready_ = true;
+            startPending_ = false;
+            EnableWindow(bar_.controls().subtitles, TRUE);
+            duration_ = mpv_.number("duration");
+            bar_.set_seek_enabled(duration_ > 0);
+            hasVideo_ = mpv_.number("vid") > 0;
+            apply_quality();
+            update_motion();
+            if(audioVisible_)PostMessageW(window_,refreshTools,0,0);
+            chapters_ = mpv_.chapters();
+            update_chapter_marks();
+            if (!sourceSubtitle_.empty()) load_subtitle(sourceSubtitle_.c_str());
+            update_subtitle_button();
+            const bool startPlaying=!editWhenReady_&&!editOpen_&&!(backgroundTest_&&GetEnvironmentVariableW(L"FW3_MEDIA_QA_PAUSE",nullptr,0));
+            // Cold shader compilation happens in the render thread. Start the clock
+            // only after the first source frame reaches the swap chain.
+            waitingQuality_=startPlaying&&motion_.active()&&quality_.enabled()&&!qualityHdr_&&
+                !qualityFilter_.failed()&&SetTimer(window_,qualityStartTimer,2500,nullptr);
+            mpv_.set("pause",startPlaying&&!waitingQuality_?"no":"yes");
+            set_playing(startPlaying);
+            if (gain_ || equalizer_!=media::eqFlat) apply_sound();
+            if (infoEnabled_) refresh_info();
+            if(std::exchange(editWhenReady_,false))audio_command_menu(media::panel);
+            else if (audioVisible_ && mixing_) refresh_layers(pane_.lane());
+            else if (audioVisible_) analyze();
+            caption(nullptr);
+            progress();
+        } else if(ready_&&event->event_id==MPV_EVENT_VIDEO_RECONFIG&&quality_.enabled()){
+            // Some decoders report the transfer function only after the first frame.
+            const auto gamma=mpv_.text("video-params/gamma");
+            if(!gamma.empty()&&qualityHdr_!=(gamma==L"pq"||gamma==L"hlg"))apply_quality();
+        } else if(event->event_id==MPV_EVENT_SEEK){
+            motion_.reset();
+        } else if (ready_ && event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+            if(motion_.active()&&mpv_.text("hwdec-current")!=L"d3d11va"){
+                stop_motion();
+                motionError_=true;
+            }
+            const auto pending=std::exchange(forwardSeek_,std::nullopt);
+            activeSeek_.reset();
+            // Some demuxers ignore forward seeks and return the previous keyframe.
+            // Pay the exact-decode cost only when a forward request made no progress.
+            if (pending && !mixing_ && !dragSeek_ && !mpv_.flag("seeking") &&
+                mpv_.number("time-pos",pending->target)<=pending->from+.001 &&
+                pending->target>pending->from+.001 && !mpv_.flag("eof-reached")) {
+                seek(pending->target);
+                continue;
+            }
+            if (backgroundTest_) ++qaRestartCount_;
+            progress();
+        } else if (ready_ && event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            const std::string_view key = static_cast<mpv_event_property*>(event->data)->name;
+            if (mixing_ && (key=="pause" || key=="eof-reached")) {
+                if (!mpv_.flag("pause")) mpv_.set("pause","yes");
+                continue;
+            }
+            if (key == "pause") {
+                if(waitingQuality_&&mpv_.flag("pause"))continue;
+                finish_quality_start(false);
+                if(mpv_.flag("pause"))motion_.reset();
+                set_playing(!mpv_.flag("pause"));
+                progress();
+            } else if (key == "eof-reached" && mpv_.flag("eof-reached") && !dragSeek_ && !loopEnd_) {
+                if (auditionEnd_ || editOpen_ || mixing_) {
+                    const auto origin=clickOrigin_;
+                    mpv_.set("pause","yes");
+                    auditionEnd_.reset();clickOrigin_.reset();
+                    if(origin&&!mixing_)mpv_.command({"seek",std::to_string(*origin),"absolute+exact"});
+                    KillTimer(window_,auditionTimer);
+                    set_playing(false);
+                    progress();
+                } else if (!move_playlist(1) && !(playlistRepeat_.value_or(false) && open_playlist_item(0))) {
+                    save_position();
+                    set_playing(false);
+                    progress();
+                }
+            } else if (key == "sid") update_subtitle_button();
+            else if (key == "vid") hasVideo_ = mpv_.number("vid") > 0;
+            else if (key == "duration") {
+                duration_ = mpv_.number("duration");
+                bar_.set_seek_enabled(duration_ > 0);
+                update_chapter_marks();
+            } else if (key == "chapter-list") {
+                chapters_ = mpv_.chapters();
+                update_chapter_marks();
+            }
+        }
+    }
 }
 
 void Player::browse(FileSelection selection, HWND owner) {
-    media::ComPtr<IFileOpenDialog> dialog;
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(dialog.GetAddressOf())))) return;
     constexpr COMDLG_FILTERSPEC filters[] = {
@@ -891,7 +940,7 @@ void Player::browse(FileSelection selection, HWND owner) {
     };
     const bool subtitle = selection == FileSelection::subtitle;
     constexpr DWORD appendChoice = 100;
-    media::ComPtr<IFileDialogCustomize> customization;
+    Microsoft::WRL::ComPtr<IFileDialogCustomize> customization;
     if (selection == FileSelection::media && SUCCEEDED(dialog.As(&customization)) &&
         FAILED(customization->AddCheckButton(appendChoice, L"재생 목록에 추가", FALSE)))
         customization.Reset();
@@ -907,19 +956,19 @@ void Player::browse(FileSelection selection, HWND owner) {
     if (!sourcePath_.empty()) {
         std::error_code error;
         const auto path = std::filesystem::absolute(sourcePath_, error);
-        media::ComPtr<IShellItem> folder;
+        Microsoft::WRL::ComPtr<IShellItem> folder;
         if (!error && SUCCEEDED(SHCreateItemFromParsingName(path.parent_path().c_str(), nullptr, IID_PPV_ARGS(&folder))))
             dialog->SetFolder(folder.Get());
     }
     if (FAILED(dialog->Show(owner ? owner : window_)) || (owner && !IsWindowVisible(owner))) return;
     if (!subtitle) {
-        media::ComPtr<IShellItemArray> results;
+        Microsoft::WRL::ComPtr<IShellItemArray> results;
         DWORD count{};
         if (FAILED(dialog->GetResults(&results)) || FAILED(results->GetCount(&count))) return;
         std::vector<std::wstring> paths;
         paths.reserve(count);
         for (DWORD index = 0; index < count; ++index) {
-            media::ComPtr<IShellItem> item;
+            Microsoft::WRL::ComPtr<IShellItem> item;
             PWSTR path{};
             if (SUCCEEDED(results->GetItemAt(index, &item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
                 paths.emplace_back(path);
@@ -931,7 +980,7 @@ void Player::browse(FileSelection selection, HWND owner) {
         open_selection(std::move(paths), selection == FileSelection::enqueue || append, owner);
         return;
     }
-    media::ComPtr<IShellItem> result;
+    Microsoft::WRL::ComPtr<IShellItem> result;
     PWSTR path{};
     if (SUCCEEDED(dialog->GetResult(&result)) && SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
         load_subtitle(path);
@@ -977,6 +1026,11 @@ void Player::open_drop(HDROP drop) {
 
 void Player::open_selection(std::vector<std::wstring> paths, bool enqueue, HWND owner) {
     const bool append = enqueue && (!sourcePath_.empty() || !playlist_.empty());
+    std::error_code directoryError;
+    if (paths.size()==1 && std::filesystem::is_directory(paths.front(),directoryError)) {
+        scan_music(paths.front());
+        return;
+    }
     if (paths.size() == 1 && media::is_playlist_file(paths.front())) {
         open_playlist_file(paths.front().c_str(), append);
         return;
@@ -1000,11 +1054,10 @@ void Player::open_selection(std::vector<std::wstring> paths, bool enqueue, HWND 
         if (enqueue) {
             MessageBoxW(owner ? owner : window_, L"재생 목록에 추가할 동영상 또는 오디오 파일을 선택하세요.",
                         title, MB_OK | MB_ICONINFORMATION);
-        } else if (ready_ && playback_.engine) {
+        } else if (ready_ && mpv_) {
             load_subtitle(subtitlePaths.front().c_str());
-        } else if (startPending_ && playback_.engine) {
-            pendingSidecar_ = std::move(subtitlePaths.front());
-            explicitSidecar_ = true;
+        } else if (startPending_) {
+            sourceSubtitle_ = std::move(subtitlePaths.front());
         } else {
             set_video_message(L"영상이나 음악 파일을 먼저 열거나 자막과 함께 끌어 놓으세요.");
         }
@@ -1048,14 +1101,14 @@ void Player::open_playlist_file(const wchar_t* path, bool append, const media::P
     try {
         playlistLoader_.start(window_, path, options.subtitle, options.audioOutput, append);
     } catch (...) {
-        MessageBoxW(window_, L"로컬 재생 목록을 읽을 수 없습니다.", title, MB_OK | MB_ICONWARNING);
+        caption(nullptr);
+        MessageBoxW(window_, L"재생 목록 또는 음악 폴더를 읽을 수 없습니다.", title, MB_OK | MB_ICONWARNING);
     }
 }
 
 void Player::set_playlist(std::vector<media::PlaylistEntry> entries, bool append, const wchar_t* requestedEndpoint) {
     playlistLoader_.cancel();
     if (!append) media::close_playlist_for_update(playlistDialog_);
-    cancel_playlist_prefetch();
     if (append) {
         media::prepare_playlist_append(playlistDialog_);
         if (playlist_.empty()) {
@@ -1071,13 +1124,12 @@ void Player::set_playlist(std::vector<media::PlaylistEntry> entries, bool append
     ++playlistRevision_;
     if (append) {
         media::notify_playlist_append(playlistDialog_, playlist_.size());
-        arm_playlist_prefetch();
     } else open_playlist_item(0, requestedEndpoint);
 }
 
 void Player::save_playlist() {
     if (playlist_.empty() || playlistSaving_) return;
-    media::ComPtr<IFileSaveDialog> dialog;
+    Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return;
     constexpr COMDLG_FILTERSPEC format{L"재생 목록 (*.m3u8)", L"*.m3u8"};
     dialog->SetFileTypes(1, &format);
@@ -1089,7 +1141,7 @@ void Player::save_playlist() {
         dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_STRICTFILETYPES |
                            FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR);
     if (FAILED(dialog->Show(window_))) return;
-    media::ComPtr<IShellItem> result;
+    Microsoft::WRL::ComPtr<IShellItem> result;
     PWSTR path{};
     if (FAILED(dialog->GetResult(&result)) || FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) return;
     const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> ownedPath(path, CoTaskMemFree);
@@ -1115,107 +1167,6 @@ bool Player::open_playlist_item(size_t index, const wchar_t* requestedEndpoint) 
     const auto item = playlist_[index];
     open_item(item.path.c_str(), item.subtitle.empty() ? nullptr : item.subtitle.c_str(), requestedEndpoint);
     return true;
-}
-
-size_t Player::next_playlist_index() const noexcept {
-    if (!playlist_.empty() && playlistIndex_ + 1 < playlist_.size()) return playlistIndex_ + 1;
-    if (playlist_.size() > 1 && playlistRepeat_.value_or(false)) return 0;
-    return playlist_.size();
-}
-
-void Player::arm_playlist_prefetch() {
-    if (prefetchState_ == PrefetchState::retiring) return;
-    if (!prefetchedRender_ && next_playlist_index() == playlist_.size()) return;
-    if (activeSeek_ || keySeek_ || dragSeek_ || scrubTarget_) return;
-    if (!playing_ || minimized_ || !ready_ || startPending_) {
-        if (prefetchedRender_) SetTimer(window_, playlistPrefetchTimer, playlistPrefetchReleaseDelay, nullptr);
-        else KillTimer(window_, playlistPrefetchTimer);
-        return;
-    }
-    if (loopStart_) return;
-    const double seconds = (duration_ - playback_.engine->GetCurrentTime()) / playbackRate_;
-    if (prefetchedRender_) {
-        if (!std::isfinite(seconds) || seconds > playlistPrefetchKeepSeconds)
-            SetTimer(window_, playlistPrefetchTimer, playlistPrefetchReleaseDelay, nullptr);
-        else KillTimer(window_, playlistPrefetchTimer);
-    } else if (std::isfinite(seconds) && seconds >= 0.35) {
-        SetTimer(window_, playlistPrefetchTimer,
-                 static_cast<UINT>(std::clamp((seconds - 0.85) * 1000, 15.0, 3600000.0)), nullptr);
-    }
-}
-
-void Player::update_playlist_prefetch() {
-    if (prefetchState_ == PrefetchState::retiring) {
-        cancel_playlist_prefetch();
-        arm_playlist_prefetch();
-        return;
-    }
-    if (keySeek_ || activeSeek_ || dragSeek_ || scrubTarget_) return;
-    if (!playing_ || minimized_ || !ready_ || startPending_ || playback_.engine->IsPaused()) {
-        cancel_playlist_prefetch();
-        return;
-    }
-    if (playback_.engine->IsSeeking()) return;
-    const double seconds = (duration_ - playback_.engine->GetCurrentTime()) / playbackRate_;
-    if (prefetchedRender_) {
-        if (!std::isfinite(seconds) || seconds > playlistPrefetchKeepSeconds) {
-            cancel_playlist_prefetch();
-            arm_playlist_prefetch();
-        }
-        return;
-    }
-    const auto next = next_playlist_index();
-    if (loopStart_ || next == playlist_.size()) return;
-    if (seconds > 1.0) { arm_playlist_prefetch(); return; }
-    if (!std::isfinite(seconds) || seconds < 0.25) return;
-    if (audioOutput_ && !audioOutput_->available()) return;
-    const auto& path = playlist_[next].path;
-    const auto container = video_container(path.c_str());
-    if (path.size() < 7 || path[1] != L':' || path[2] != L'\\' || container == VideoContainer::other) return;
-    const wchar_t drive[]{path[0], L':', L'\\', L'\0'};
-    if (GetDriveTypeW(drive) != DRIVE_FIXED ||
-        !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &prefetchedFile_) ||
-        (prefetchedFile_.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE |
-                                             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))) return;
-    RECT area{};
-    GetClientRect(video_, &area);
-    prefetchedRender_ = CreateWindowExW(0, renderClass, nullptr, WS_CHILD,
-        0, 0, area.right, area.bottom, video_, nullptr, instance_, nullptr);
-    if (!prefetchedRender_) return;
-    const bool composition = use_composition(path.c_str(), container);
-    const auto endpoint = audioOutput_ ? audioOutput_->id.c_str() : nullptr;
-    if (FAILED(prefetchedPlayback_.open(window_, prefetchedRender_, path.c_str(), 0, nullptr,
-                                        composition, endpoint, &playback_))) {
-        cancel_playlist_prefetch();
-        return;
-    }
-    prefetchedPath_ = path;
-    if (endpoint) prefetchedEndpoint_ = endpoint;
-}
-
-bool Player::use_composition(const wchar_t* path, VideoContainer container) const {
-    return container != VideoContainer::mp4 &&
-        (!backgroundTest_ || !GetEnvironmentVariableW(L"FW3_MEDIA_QA_WINDOW_OUTPUT", nullptr, 0)) &&
-        (container != VideoContainer::webm || !media::webm_requires_window_output(path));
-}
-
-void Player::cancel_playlist_prefetch() {
-    KillTimer(window_, playlistPrefetchTimer);
-    if (!prefetchedRender_) return;
-    const bool measureRetirement = backgroundTest_ && prefetchState_ == PrefetchState::retiring;
-    LARGE_INTEGER begin{};
-    if (measureRetirement) QueryPerformanceCounter(&begin);
-    prefetchedPlayback_.close();
-    DestroyWindow(std::exchange(prefetchedRender_, nullptr));
-    prefetchedPath_.clear();
-    prefetchedEndpoint_.clear();
-    prefetchState_ = PrefetchState::opening;
-    if (measureRetirement) {
-        LARGE_INTEGER end{}, frequency{};
-        QueryPerformanceCounter(&end);
-        QueryPerformanceFrequency(&frequency);
-        qaOpenTiming_.shutdownUs = (end.QuadPart - begin.QuadPart) * 1000000 / frequency.QuadPart;
-    }
 }
 
 void Player::append_playlist_menu(HMENU menu, bool inlineCommands) const {
@@ -1260,7 +1211,8 @@ void Player::show_playlist() {
     const auto selected = media::choose_playlist_item(window_, instance_, theme_, playlist_.size(), playlistIndex_, playlistDialog_,
         [this](size_t index) -> std::wstring_view {
             if (index >= playlist_.size()) return {};
-            return playlist_[index].path;
+            const auto& entry=playlist_[index];
+            return entry.description.empty()?entry.path:entry.description;
         },
         [this](size_t index, std::optional<size_t> swapWith) {
             if (index >= playlist_.size()) return false;
@@ -1275,67 +1227,32 @@ void Player::show_playlist() {
                 if (index < playlistIndex_) --playlistIndex_;
             }
             ++playlistRevision_;
-            cancel_playlist_prefetch();
-            arm_playlist_prefetch();
             return true;
         },
         [this](HWND owner) { browse(FileSelection::enqueue, owner); });
-    if (selected && (*selected != playlistIndex_ || !playback_.engine) && open_playlist_item(*selected))
+    if (selected && (*selected != playlistIndex_ || !mpv_) && open_playlist_item(*selected))
         playlistLoader_.cancel();
 }
 
 void Player::load_subtitle(const wchar_t* path) {
-    pendingSidecar_.clear();
-    try {
-        externalSubtitleLoader_.start(window_, path, media::SubtitleLoader::Metadata::none,
-                                      media::SubtitleLoader::SidecarMode::explicitFile);
-        externalLoading_ = true;
-    } catch (...) {
-        externalLoading_ = false;
-        MessageBoxW(window_, L"자막 파일을 읽을 수 없습니다.", title, MB_OK | MB_ICONWARNING);
-    }
-}
-
-void Player::apply_external_subtitle(WPARAM generation) {
-    auto update = externalSubtitleLoader_.take(generation);
-    if (!update) return;
-    externalLoading_ = false;
-    if (update->sidecar && subtitles_.use_prepared(*update->sidecar->track)) {
-        autoEmbedded_ = false;
-        subtitleHidden_ = false;
-        externalSubtitle_ = std::move(update->sidecar->path);
-        activeSubtitle_ = externalTrack;
-        update_subtitle_button();
-        refresh_subtitle(true);
-    } else {
-        MessageBoxW(window_, L"자막 파일을 읽을 수 없습니다.", title, MB_OK | MB_ICONWARNING);
-    }
-}
-
-void Player::refresh_subtitle(bool force) {
-    if (minimized_) {
-        subtitles_.hide();
-        set_subtitle_interval(0);
+    if (!ready_) {
+        if (startPending_) sourceSubtitle_ = path;
         return;
     }
-    if (subtitleHidden_ || !subtitles_.loaded() || !playback_.engine) {
-        set_subtitle_interval(0);
-        return;
+    std::error_code error;
+    const auto full = std::filesystem::absolute(path, error);
+    if (error) return;
+    const auto tracks = mpv_.tracks("sub");
+    for (const auto& track : tracks) {
+        if (!track.external.empty() && std::filesystem::equivalent(full, track.external, error)) {
+            mpv_.set("sid", std::to_string(track.id));
+            mpv_.set("sub-visibility", "yes");
+            update_subtitle_button();
+            return;
+        }
     }
-    const double time = activeSeek_ || previewVisible_ ? std::numeric_limits<double>::quiet_NaN() :
-        playback_.engine->GetCurrentTime() - static_cast<double>(subtitleDelayMs_) / 1000.0;
-    const auto delay = subtitles_.display(video_, hasVideo_ ? render_ : video_, time, playbackRate_, force);
-    set_subtitle_interval(playing_ ? delay : 0);
-}
-
-void Player::set_subtitle_interval(UINT delay) {
-    if (delay == subtitleInterval_) return;
-    if (delay && SetTimer(window_, subtitleTimer, delay, nullptr)) {
-        subtitleInterval_ = delay;
-    } else {
-        KillTimer(window_, subtitleTimer);
-        subtitleInterval_ = 0;
-    }
+    mpv_.set("sub-visibility", "yes");
+    mpv_.command({"sub-add", media::utf8(full.wstring()), "select"}, subtitleTag);
 }
 
 void Player::reset_file_metadata() {
@@ -1343,154 +1260,58 @@ void Player::reset_file_metadata() {
     videoPress_.reset();
     if (video_ && GetCapture() == video_) ReleaseCapture();
     ++mediaRevision_;
+    loadAccepted_ = false;
     statisticsMeasurement_.reset();
-    KillTimer(window_, sidecarTimer);
-    set_subtitle_interval(0);
-    subtitleLoader_.cancel();
-    externalSubtitleLoader_.cancel();
-    subtitles_.reset();
-    embeddedTracks_.clear();
-    embeddedFonts_.clear();
     chapters_.clear();
     bar_.set_chapter_marks({});
-    pendingMetadataPath_.clear();
-    pendingSidecar_.clear();
     externalSubtitle_.clear();
-    activeSubtitle_ = noTrack;
     subtitleDelayMs_ = 0;
-    autoEmbedded_ = embeddedLoading_ = externalLoading_ = subtitleHidden_ = false;
-    update_subtitle_button();
+    bar_.set_subtitle_status(false, true, 0);
 }
 
 void Player::update_subtitle_button() {
-    bar_.set_subtitle_status(subtitles_.loaded(), !subtitleHidden_, subtitleDelayMs_);
+    const bool loaded = mpv_.number("sid") > 0;
+    externalSubtitle_ = mpv_.text("current-tracks/sub/external-filename");
+    bar_.set_subtitle_status(loaded, mpv_.flag("sub-visibility"), subtitleDelayMs_);
 }
 
 bool Player::subtitle_command(UINT command) {
-    if (externalLoading_ && (command == subtitleOff || command == subtitleExternal ||
-        (command >= embeddedTrackBase && command - embeddedTrackBase < embeddedTracks_.size()))) {
-        externalSubtitleLoader_.cancel();
-        externalLoading_ = false;
+    if (command == openSubtitle) {
+        if (ready_) browse(FileSelection::subtitle);
+        return true;
     }
-    if (command >= embeddedTrackBase && command - embeddedTrackBase < embeddedTracks_.size()) {
-        const auto index = static_cast<int>(command - embeddedTrackBase);
-        if (index == activeSubtitle_ || subtitles_.load_embedded(embeddedTracks_[static_cast<size_t>(index)], embeddedFonts_)) {
-            activeSubtitle_ = index;
-            subtitleHidden_ = false;
-        }
-    } else {
-        switch (command) {
-        case openSubtitle:
-            if (playback_.engine) browse(FileSelection::subtitle);
-            return true;
-        case toggleSubtitleVisibility:
-            if (subtitles_.loaded()) {
-                subtitleHidden_ = !subtitleHidden_;
-                if (subtitleHidden_) subtitles_.hide();
-                update_subtitle_button();
-                refresh_subtitle(true);
-            }
-            return true;
-        case subtitleOff:
-            subtitles_.clear();
-            subtitleHidden_ = false;
-            pendingSidecar_.clear();
-            activeSubtitle_ = noTrack;
-            break;
-        case subtitleExternal:
-            if (activeSubtitle_ == externalTrack) {
-                subtitleHidden_ = false;
-                update_subtitle_button();
-                refresh_subtitle(true);
-            } else if (!externalSubtitle_.empty()) load_subtitle(externalSubtitle_.c_str());
-            return true;
-        case subtitleEarlier:
-        case subtitleLater:
-        case subtitleReset:
-            if (subtitles_.loaded()) {
-                if (command == subtitleReset) subtitleDelayMs_ = 0;
-                else subtitleDelayMs_ += command == subtitleLater ? subtitleStepMs : -subtitleStepMs;
-                update_subtitle_button();
-                refresh_subtitle(true);
-            }
-            return true;
-        default:
-            return false;
-        }
-    }
-    autoEmbedded_ = false;
+    if (!ready_) return false;
+    if (command >= embeddedTrackBase && command < chapterBase) {
+        const auto tracks = mpv_.tracks("sub");
+        const size_t index = command - embeddedTrackBase;
+        if (index >= tracks.size()) return true;
+        mpv_.set("sid", std::to_string(tracks[index].id));
+        mpv_.set("sub-visibility", "yes");
+    } else if (command == subtitleOff) mpv_.set("sid", "no");
+    else if (command == toggleSubtitleVisibility) {
+        mpv_.set("sub-visibility", mpv_.flag("sub-visibility") ? "no" : "yes");
+    } else if (command == subtitleEarlier || command == subtitleLater || command == subtitleReset) {
+        if (command == subtitleReset) subtitleDelayMs_ = 0;
+        else subtitleDelayMs_ += command == subtitleLater ? subtitleStepMs : -subtitleStepMs;
+        mpv_.set("sub-delay", std::to_string(static_cast<double>(subtitleDelayMs_) / 1000));
+    } else return false;
     update_subtitle_button();
-    refresh_subtitle(true);
     return true;
 }
 
-void Player::update_file_metadata(WPARAM generation) {
-    auto update = subtitleLoader_.take(generation);
-    if (!update) return;
-    if (update->done) embeddedLoading_ = false;
-    if (!update->chapters.empty()) {
-        chapters_ = std::move(update->chapters);
-        update_chapter_marks();
-    }
-    if (autoEmbedded_ && !subtitles_.loaded() && update->sidecar &&
-        subtitles_.use_prepared(*update->sidecar->track)) {
-        externalSubtitle_ = std::move(update->sidecar->path);
-        autoEmbedded_ = false;
-        activeSubtitle_ = externalTrack;
-        update_subtitle_button();
-        refresh_subtitle(true);
-    }
-    if (!update->tracks.empty()) {
-        embeddedTracks_ = std::move(update->tracks);
-        embeddedFonts_ = std::move(update->fonts);
-        if (autoEmbedded_ && activeSubtitle_ == noTrack) {
-            const auto preferred = std::find_if(embeddedTracks_.begin(), embeddedTracks_.end(),
-                [](const auto& track) { return track.preferred; });
-            const auto index = preferred == embeddedTracks_.end() ? 0 : preferred - embeddedTracks_.begin();
-            if (subtitles_.load_embedded(embeddedTracks_[static_cast<size_t>(index)], embeddedFonts_))
-                activeSubtitle_ = static_cast<int>(index);
-            autoEmbedded_ = false;
-            update_subtitle_button();
-            refresh_subtitle(true);
-        }
-    }
-    bool repaint = false;
-    for (auto& packet : update->packets) {
-        if (packet.track >= embeddedTracks_.size()) continue;
-        if (activeSubtitle_ >= 0 && packet.track == static_cast<size_t>(activeSubtitle_)) {
-            subtitles_.append(packet.cue);
-            repaint = true;
-        }
-        embeddedTracks_[packet.track].cues.push_back(std::move(packet.cue));
-    }
-    if (repaint) refresh_subtitle();
-}
-
 void Player::append_subtitle_menu(HMENU menu, bool inlineSync) {
-    AppendMenuW(menu, MF_STRING | (playback_.engine ? 0 : MF_GRAYED), openSubtitle, L"자막 열기\tCtrl+L");
+    AppendMenuW(menu, MF_STRING, openSubtitle, L"자막 열기\tCtrl+L");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    const auto firstTrack = static_cast<UINT>(GetMenuItemCount(menu));
-    AppendMenuW(menu, MF_STRING, subtitleOff, L"자막 트랙 끄기");
-    if (!externalSubtitle_.empty()) {
-        const auto lastSlash = externalSubtitle_.find_last_of(L"\\/");
-        auto leaf = externalSubtitle_.substr(lastSlash == std::wstring::npos ? 0 : lastSlash + 1);
-        std::replace(leaf.begin(), leaf.end(), L'&', L'＆');
-        const auto label = L"외부 자막 — " + leaf;
-        AppendMenuW(menu, MF_STRING, subtitleExternal, label.c_str());
+    const bool loaded = mpv_.number("sid") > 0;
+    AppendMenuW(menu, MF_STRING | (loaded ? 0 : MF_CHECKED), subtitleOff, L"자막 트랙 끄기");
+    const auto tracks = mpv_.tracks("sub");
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        const auto& track = tracks[i];
+        const auto label = (track.external.empty() ? L"내장 " : L"외부 ") + std::to_wstring(i+1) + L" · " + track.name;
+        AppendMenuW(menu, MF_STRING | (track.selected ? MF_CHECKED : 0), embeddedTrackBase + i, label.c_str());
     }
-    for (size_t i = 0; i < embeddedTracks_.size(); ++i)
-        AppendMenuW(menu, MF_STRING, embeddedTrackBase + i, embeddedTracks_[i].name.c_str());
-    const auto lastTrack = static_cast<UINT>(GetMenuItemCount(menu) - 1);
-    const auto selectedTrack = static_cast<UINT>(activeSubtitle_ < 0 ? (activeSubtitle_ == noTrack ? 0 : 1) :
-        (externalSubtitle_.empty() ? 1 : 2) + activeSubtitle_);
-    CheckMenuRadioItem(menu, firstTrack, lastTrack, firstTrack + selectedTrack, MF_BYPOSITION);
-    if (embeddedLoading_ && embeddedTracks_.empty())
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"내장 자막 확인 중");
-    if (externalLoading_)
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"외부 자막 읽는 중");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    const bool loaded = subtitles_.loaded();
-    const UINT visibility = !loaded ? MF_GRAYED : subtitleHidden_ ? MF_UNCHECKED : MF_CHECKED;
+    const UINT visibility = !loaded ? MF_GRAYED : mpv_.flag("sub-visibility") ? MF_CHECKED : MF_UNCHECKED;
     AppendMenuW(menu, MF_STRING | visibility,
                 toggleSubtitleVisibility, L"자막 표시\tV");
     const auto appendSync = [](HMENU sync, const wchar_t* resetLabel) {
@@ -1514,7 +1335,7 @@ void Player::append_subtitle_menu(HMENU menu, bool inlineSync) {
 }
 
 void Player::show_subtitle_menu() {
-    if (!ready_ || !playback_.engine) return;
+    if (!ready_ || !mpv_) return;
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
     append_subtitle_menu(menu, true);
@@ -1541,6 +1362,1187 @@ UINT Player::track_media_menu(HMENU menu, UINT flags, int x, int y, HWND trigger
     return mediaRevision == mediaRevision_ && playlistRevision == playlistRevision_ ? command : 0;
 }
 
+namespace fs = std::filesystem;
+
+static fs::path audio_folder(const wchar_t* name) {
+    auto root = fw3::data::directory(title);
+    if (root.empty()) return {};
+    root /= name;
+    std::error_code error;
+    fs::create_directories(root,error);
+    return error ? fs::path{} : root;
+}
+
+static fs::path project_dialog(HWND owner,bool save,const fs::path& current) {
+    Microsoft::WRL::ComPtr<IFileDialog> dialog;
+    if(FAILED(CoCreateInstance(save?CLSID_FileSaveDialog:CLSID_FileOpenDialog,nullptr,
+        CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog))))return {};
+    const COMDLG_FILTERSPEC type{L"FW3 멀티트랙 작업",L"*.fw3mix"};
+    dialog->SetTitle(save?L"멀티트랙 작업 저장":L"멀티트랙 작업 열기");
+    dialog->SetFileTypes(1,&type);
+    dialog->SetDefaultExtension(L"fw3mix");
+    if(FAILED(dialog->SetOptions(FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR|
+        (save?FOS_OVERWRITEPROMPT|FOS_STRICTFILETYPES:FOS_FILEMUSTEXIST))))return {};
+    if(!current.empty()){
+        Microsoft::WRL::ComPtr<IShellItem> folder;
+        if(SUCCEEDED(SHCreateItemFromParsingName(current.parent_path().c_str(),nullptr,IID_PPV_ARGS(&folder))))
+            dialog->SetFolder(folder.Get());
+        if(save)dialog->SetFileName(current.filename().c_str());
+    }
+    if(FAILED(dialog->Show(owner)))return {};
+    Microsoft::WRL::ComPtr<IShellItem> file;
+    PWSTR value{};
+    if(FAILED(dialog->GetResult(&file))||FAILED(file->GetDisplayName(SIGDN_FILESYSPATH,&value)))return {};
+    fs::path chosen(value);
+    CoTaskMemFree(value);
+    return chosen;
+}
+
+static fs::path audio_destination(HWND owner, bool png, bool video=false) {
+    Microsoft::WRL::ComPtr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) return {};
+    const COMDLG_FILTERSPEC formats[] = {{L"FLAC",L"*.flac"},{L"WAV",L"*.wav"},{L"MP3",L"*.mp3"},{L"AAC",L"*.m4a"}};
+    const COMDLG_FILTERSPEC image{L"PNG",L"*.png"};
+    const COMDLG_FILTERSPEC movie[]={{L"MP4",L"*.mp4"},{L"Matroska",L"*.mkv"}};
+    dialog->SetFileTypes(video?2:png ? 1 : ARRAYSIZE(formats),video ? movie : png ? &image : formats);
+    dialog->SetDefaultExtension(video ? L"mp4" : png ? L"png" : L"flac");
+    dialog->SetOptions(FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_STRICTFILETYPES|FOS_OVERWRITEPROMPT|FOS_NOCHANGEDIR);
+    if (FAILED(dialog->Show(owner))) return {};
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    PWSTR value{};
+    if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&value))) return {};
+    fs::path result(value);
+    CoTaskMemFree(value);
+    return result;
+}
+
+void Player::music_folder(bool previous) {
+    std::wstring path;
+    if (previous) {
+        wchar_t stored[32768]{};
+        if (!ui::read_setting_text(title,L"MusicFolder",stored,sizeof(stored)) || !*stored) {
+            music_folder(false);
+            return;
+        }
+        path = stored;
+    } else {
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) return;
+        dialog->SetTitle(L"음악 폴더 선택 · 하위 폴더 포함");
+        dialog->SetOptions(FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR);
+        if (FAILED(dialog->Show(window_))) return;
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        PWSTR value{};
+        if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&value))) return;
+        path = value;
+        CoTaskMemFree(value);
+    }
+    scan_music(path);
+}
+
+void Player::scan_music(const std::wstring& path) {
+    ui::write_setting_text(title,L"MusicFolder",path.c_str());
+    caption(L"음악 폴더 읽는 중");
+    open_playlist_file(path.c_str(),false);
+}
+
+void Player::graph_menu(bool pointer){
+    using namespace fw3::media;
+    if(mixing_||!ready_||writing_)return;
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return;
+    const bool range=pane_.selected();
+    const auto item=[&](UINT id,const wchar_t* label,bool enabled=true){
+        AppendMenuW(menu,MF_STRING|(enabled?0:MF_GRAYED),id,label);
+    };
+    item(undoAudio,L"실행 취소\tCtrl+Z",!undo_.empty());
+    item(redoAudio,L"다시 실행\tCtrl+Y",!redo_.empty());
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    item(preciseRange,L"시작·끝 시각 입력…");
+    item(selectAll,L"전체 선택\tCtrl+A");
+    item(zoom,L"선택 구간 확대",range);
+    item(zoomReset,L"전체 보기");
+    item(saveGraph,L"그래프 PNG 저장…",!pane_.pixels().empty());
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    item(cutAudio,L"잘라내기\tCtrl+X",range);
+    item(copyAudio,L"복사\tCtrl+C",range);
+    item(pasteAudio,L"붙여넣기\tCtrl+V",bool(clipboard_));
+    item(deleteAudio,L"삭제\tDel",range);
+    item(cropAudio,L"선택 구간만 남기기",range);
+    item(insertSilence,L"무음 삽입…");
+    item(mixAudio,L"다른 음원 믹스…");
+    if(auto effects=CreatePopupMenu()){
+        if(AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(effects),L"오디오 효과")){
+            AppendMenuW(effects,MF_STRING,adjustAudio,L"속도·음높이·음량 및 효과 조합…");
+            AppendMenuW(effects,MF_STRING,silence,L"무음");
+            AppendMenuW(effects,MF_STRING,fadeIn,L"페이드 인");
+            AppendMenuW(effects,MF_STRING,fadeOut,L"페이드 아웃");
+            AppendMenuW(effects,MF_STRING,amplify,L"증폭 +3 dB");
+            AppendMenuW(effects,MF_STRING,attenuate,L"감쇠 −3 dB");
+            AppendMenuW(effects,MF_STRING,normalize,L"음량 정규화 (−16 LUFS)");
+            AppendMenuW(effects,MF_STRING,denoise,L"잡음 감소");
+            AppendMenuW(effects,MF_STRING,reverseAudio,L"역방향");
+        }else DestroyMenu(effects);
+    }
+    RECT box{};GetWindowRect(pane_.edit,&box);
+    POINT pt{box.left,box.top};
+    if(pointer)GetCursorPos(&pt);
+    const auto id=track_media_menu(menu,TPM_RIGHTALIGN|TPM_RIGHTBUTTON,pt.x,pt.y,pointer?nullptr:pane_.edit);
+    if(id)audio_command_menu(id);
+}
+
+void Player::apply_sound() {
+    using namespace fw3::media;
+    const char* filters[] = {"","lavfi=[bass=g=5:f=110]","lavfi=[equalizer=f=1800:t=q:w=1:g=4]","lavfi=[treble=g=4:f=5000]"};
+    mpv_.set("replaygain",gain_ ? "track" : "no");
+    mpv_.set("af",filters[equalizer_ - eqFlat]);
+}
+
+void Player::analyze(double from, double to) {
+    if (!ready_ || !audioVisible_ || writing_ || mixing_) return;
+    audioWorker_.cancel();
+    if (to <= from) to = duration_;
+    const int rate = std::clamp(static_cast<int>(mpv_.number("audio-params/samplerate",48000)),8000,384000);
+    pane_.reset(from,to,frequency_,rate,L"오디오 분석 중 · 처음 사용할 때 FFmpeg를 설치합니다.");
+    if (mpv_.tracks("audio").empty() || to <= from) {
+        pane_.status(L"분석할 오디오 트랙이 없습니다.");
+        return;
+    }
+    media::AudioJob job;
+    job.action = frequency_ ? media::spectrum : media::waveform;
+    job.input = sourcePath_;
+    job.stream = audio_stream();
+    job.begin = from;
+    job.end = to;
+    job.rate = rate;
+    audioWorker_.start(window_,std::move(job));
+}
+
+int Player::audio_stream() const {
+    const auto tracks = mpv_.tracks("audio");
+    for (size_t i = 0; i < tracks.size(); ++i)
+        if (tracks[i].selected) return static_cast<int>(i);
+    return 0;
+}
+
+static fs::path unique_audio(const wchar_t* folder, const wchar_t* extension) {
+    auto path = audio_folder(folder);
+    if (path.empty()) return {};
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t name[96]{};
+    swprintf_s(name,L"%04u-%02u-%02u_%02u-%02u-%02u-%03u_%lu.%ls",now.wYear,now.wMonth,now.wDay,
+               now.wHour,now.wMinute,now.wSecond,now.wMilliseconds,GetCurrentProcessId(),extension);
+    return path/name;
+}
+
+void Player::sync_picture(bool force) {
+    if (!mixing_) return;
+    const auto& clips=monitor_.empty()?layers_:monitor_;
+    const auto cycle=live_.cycle();
+    if(previewCycle_!=cycle){force=true;previewCycle_=cycle;}
+    const auto now=live_.position();
+    if(std::any_of(clips.begin(),clips.end(),media::styled)){
+        RECT rect{};GetClientRect(video_,&rect);
+        if(!rect.right||!rect.bottom)return;
+        if(!sceneWindow_){
+            sceneWindow_=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,renderClass,nullptr,WS_CHILD|WS_VISIBLE,
+                0,0,rect.right,rect.bottom,video_,nullptr,instance_,nullptr);
+            if(!sceneWindow_){pane_.status(L"합성 화면을 열 수 없습니다.");return;}
+            update_progress_timer();
+            if(previewPlaying_&&preview_)preview_.set("pause","yes");
+            previewPlaying_=false;previewIndex_=SIZE_MAX;
+            if(previewWindow_)ShowWindow(previewWindow_,SW_HIDE);
+            ShowWindow(render_,SW_HIDE);
+        }
+        scene_.request(sceneWindow_,clips,std::min(now,std::max(0.,media::mix_duration(clips)-.00001)),
+            rect.right,rect.bottom,std::exchange(sceneDirty_,false));
+        return;
+    }
+    if(sceneWindow_){close_scene();update_progress_timer();force=true;}
+    const auto* clip=media::picture_at(clips,std::min(now,std::max(0.,media::mix_duration(clips)-.00001)));
+    if (!clip) {
+        if (preview_ && previewPlaying_) preview_.set("pause","yes");
+        previewPlaying_=false;
+        if (previewWindow_ && IsWindowVisible(previewWindow_)) ShowWindow(previewWindow_,SW_HIDE);
+        if(IsWindowVisible(render_))ShowWindow(render_,SW_HIDE);
+        previewIndex_=SIZE_MAX;
+        return;
+    }
+    if (!previewWindow_) {
+        RECT rect{};
+        GetClientRect(video_,&rect);
+        previewWindow_=CreateWindowExW(0,renderClass,nullptr,WS_CHILD|WS_CLIPCHILDREN,
+            0,0,rect.right,rect.bottom,video_,nullptr,instance_,nullptr);
+        if (!previewWindow_ || !preview_.preview_from(mpv_,window_,previewWindow_)) {
+            pane_.status(L"영상 미리보기를 초기화하지 못했습니다.");
+            return;
+        }
+    }
+    if (!preview_) return;
+    align_preview();
+    if (IsWindowVisible(render_)) ShowWindow(render_,SW_HIDE);
+    const auto index=size_t(clip-clips.data());
+    if (previewFile_!=clip->file) {
+        preview_.set("pause","yes");
+        preview_.set("play-direction","forward");
+        previewPlaying_=false;
+        previewLoaded_=false;
+        previewFile_=clip->file;
+        previewIndex_=SIZE_MAX;
+        preview_.command({"loadfile",media::utf8(clip->file.wstring()),"replace"},++previewTag_);
+        return;
+    }
+    if (!previewLoaded_) return;
+    if (!IsWindowVisible(previewWindow_)) ShowWindow(previewWindow_,SW_SHOWNA);
+    const auto target=std::min(media::source_time(*clip,now),std::max(0.,clip->out-.001));
+    const bool playing=live_.active();
+    const auto tick=GetTickCount64();
+    const auto origin=clip->reverse?clip->out+clip->offset*clip->tempo:clip->in-clip->offset*clip->tempo;
+    const double speed=clip->tempo*playbackRate_;
+    const bool change=previewIndex_==SIZE_MAX || std::abs(previewOrigin_-origin)>.00001 ||
+        previewSpeed_!=speed || previewReverse_!=clip->reverse;
+    if (change) {
+        preview_.set("speed",std::to_string(speed));
+        preview_.set("play-direction",clip->reverse?"backward":"forward");
+        previewIndex_=index;
+        previewOrigin_=origin;
+        previewSpeed_=speed;
+        previewReverse_=clip->reverse;
+    }
+    const bool drift=playing && tick-lastCheck_>=180 && !preview_.flag("seeking");
+    if (drift) lastCheck_=tick;
+    if (force || change || (previewPlaying_ && !playing) || (drift && std::abs(preview_.number("time-pos",target)-target)>.09*clip->tempo)) {
+        preview_.command({"seek",std::to_string(target),"absolute+exact"});
+        lastCheck_=tick;
+    }
+    if (force || change || previewPlaying_!=playing) {
+        preview_.set("pause",playing?"no":"yes");
+        previewPlaying_=playing;
+    }
+}
+
+void Player::picture_events() {
+    while (const auto ev=preview_.poll()) {
+        if (ev->event_id==MPV_EVENT_COMMAND_REPLY && ev->reply_userdata==previewTag_) {
+            previewAccepted_=previewTag_;
+            if (ev->error<0) pane_.status(L"영상 클립을 열 수 없습니다.");
+        } else if (ev->event_id==MPV_EVENT_FILE_LOADED && previewAccepted_==previewTag_) {
+            previewLoaded_=true;
+            sync_picture(true);
+        } else if (ev->event_id==MPV_EVENT_END_FILE && ev->data &&
+                   static_cast<const mpv_event_end_file*>(ev->data)->reason==MPV_END_FILE_REASON_ERROR)
+            pane_.status(L"영상 클립을 재생할 수 없습니다.");
+    }
+}
+
+void Player::refresh_layers(size_t selected, std::wstring hint,bool keepPoints) {
+    if (!mixing_ || layers_.empty()) return;
+    scene_.select();
+    media::order_tracks(layers_);
+    stop_motion();
+    const bool solo=std::any_of(layers_.begin(),layers_.end(),[](const auto& l){return !l.disabled&&l.solo;});
+    std::vector<ui::AudioPane::Lane> rows;
+    pane_.decode=media::timeline_frame;
+    pane_.timestamps=media::frame_times;
+    std::array<std::wstring,8> names;
+    unsigned video=0,audio=0,titles=0;
+    for(unsigned track=0;track<names.size();++track){
+        auto it=std::find_if(layers_.begin(),layers_.end(),[&](const auto& l){return l.track==track;});
+        if(it!=layers_.end())names[track]=it->empty()?L"빈 트랙":it->titleOnly?L"텍스트"+std::to_wstring(++titles):it->picture?
+            L"영상"+std::to_wstring(++video):L"오디오"+std::to_wstring(++audio);
+    }
+    for(const auto& l:layers_){
+        ui::AudioPane::Lane row{};
+        row.track=l.track;
+        row.name=names.at(l.track);
+        row.disabled=l.disabled;
+        row.folded=l.folded;row.titleOnly=l.titleOnly;
+        row.source=l.titleOnly?l.visual.text:l.file.wstring();
+        if(!l.empty()){
+            row.offset=l.offset;row.length=l.length();
+            row.duration=l.duration;row.from=l.in/l.duration;row.to=l.out/l.duration;
+            row.reverse=l.reverse;row.video=bool(l.picture);
+            row.tempo=l.tempo;row.fadeIn=l.fadeInSec;row.fadeOut=l.fadeOutSec;
+            row.width=l.picture.width;row.height=l.picture.height;
+            row.mute=l.mute;row.solo=l.solo;
+            row.muted=l.pcm&&(l.mute||(solo&&!l.solo));
+            row.peaks=l.peaks;
+            if(l.pcm){
+                row.stereo=std::shared_ptr<const float>(l.pcm,l.pcm->data);
+                row.frames=l.pcm->frames;
+            }
+            if(l.picture){
+                row.aspect=double(l.picture.width)/l.picture.height;
+                row.fps=l.picture.fps;
+                if(l.visual!=media::Visual{}){
+                    const auto& v=l.visual;
+                    row.effectSummary=std::to_wstring(v.scale)+L"%  ·  불투명도 "+std::to_wstring(v.alpha)+L"%";
+                    if(!v.text.empty())row.effectSummary+=L"  ·  글자";
+                    if(v.shape)row.effectSummary+=L"  ·  도형";
+                    if(v.enter||v.exit)row.effectSummary+=L"  ·  전환";
+                }
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+    pane_.lanes(std::move(rows),std::min(selected,layers_.size()-1),std::move(hint),keepPoints);
+    monitor_.clear();
+    sceneDirty_=true;
+    live_.update(layers_);
+    live_.volume(volume_.active);
+    if (live_.position()>media::mix_duration(layers_)) live_.seek(0);
+    set_playing(live_.active());
+    layout();
+    sync_picture(!live_.active());
+    progress();
+}
+
+void Player::remember_mix() {
+    if (mixUndo_.size()>=64) mixUndo_.pop_front();
+    mixUndo_.push_back(layers_);
+    mixRedo_.clear();
+
+}
+
+void Player::track_popup(HWND button,bool exporting){
+    using namespace fw3::media;
+    if(!mixing_||writing_||pane_.lane()>=layers_.size())return;
+    const auto& c=layers_[pane_.lane()];
+    const bool clip=!c.empty();
+    const double at=live_.position();
+    const bool inside=clip&&at>=c.offset+.005&&at<=c.offset+c.length()-.005;
+    const auto menu=CreatePopupMenu();
+    if(!menu)return;
+    HMENU group=menu;
+    const auto submenu=[&](const wchar_t* label){
+        group=CreatePopupMenu();
+        if(!group||!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(group),label)){
+            if(group)DestroyMenu(group);
+            group=menu;
+        }
+    };
+    const auto item=[&](UINT command,const wchar_t* text,bool enabled=true,bool checked=false){
+        AppendMenuW(group,MF_STRING|(enabled?0:MF_GRAYED)|(checked?MF_CHECKED:0),command,text);
+    };
+    const auto divider=[&]{AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
+    if(exporting){
+        item(exportTrack,c.picture?L"이 영상 트랙만 인코딩…":L"이 오디오 트랙만 내보내기…",clip);
+        divider();
+        if(contains_video())item(exportVideo,L"전체 영상 인코딩…\tCtrl+E");
+        item(exportAudio,L"오디오 믹스 내보내기…");
+    }else{
+        if(!clip)item(addTitle,L"텍스트 추가…");
+        if(clip){
+            if(c.picture)item(visualEdit,L"영상 합성 및 효과…");
+            submenu(L"분할 및 다듬기");
+            item(splitClip,L"재생 위치에서 분할\tCtrl+K",inside);
+            item(splitAcross,L"모든 트랙 분할\tCtrl+Shift+K");
+            item(trimBefore,L"재생 위치 앞부분 자르기",inside);
+            item(trimAfter,L"재생 위치 뒷부분 자르기",inside);
+            item(trimRange,L"선택 구간만 남기기",pane_.selected()&&pane_.end()>c.offset&&pane_.begin()<c.offset+c.length());
+            group=menu;
+            item(fitSelection,L"선택 구간에 맞춰 확대",pane_.selected());
+            divider();
+            item(cutAudio,L"잘라내기\tCtrl+X");
+            item(copyAudio,L"복사\tCtrl+C");
+        }
+        item(pasteAudio,L"재생 위치에 붙여넣기\tCtrl+V",bool(clipBoard_));
+        if(clip){
+            item(cloneClip,L"클립 복제\tCtrl+D");
+            item(removeClip,L"클립 삭제\tDel");
+            item(rippleDelete,L"클립 삭제 후 간격 닫기\tShift+Del");
+            divider();
+            submenu(L"재생 및 효과");
+            item(reverseClip,L"역방향 재생",true,c.reverse);
+            if(c.pcm){
+                item(quickFade,L"양끝 페이드 0.5초");
+                item(clearFades,L"페이드 해제",c.fadeInSec>0||c.fadeOutSec>0);
+                item(muteLayer,L"음소거",true,c.mute);
+                item(soloLayer,L"솔로",true,c.solo);
+            }
+            item(editLayer,c.picture?L"원본 구간 및 배속…":L"클립 속성 및 효과…");
+            group=menu;
+        }
+        divider();
+        submenu(L"트랙 관리");
+        if(!c.titleOnly)item(addClip,L"트랙 끝에 클립 추가…");
+        auto peer=[&](unsigned track){
+            return std::any_of(layers_.begin(),layers_.end(),[&](const auto& other){
+                return other.track==track&&bool(other.pcm&&!other.picture)==bool(c.pcm&&!c.picture);
+            });
+        };
+        item(raiseTrack,L"트랙 위로 이동",c.track>0&&peer(c.track-1));
+        item(lowerTrack,L"트랙 아래로 이동",peer(c.track+1));
+        item(closeGaps,L"이 트랙의 모든 간격 닫기",clip);
+        item(cloneLayer,L"트랙 복제",track_count()<8);
+        item(removeLayer,L"트랙 제거",track_count()>1);
+    }
+    RECT rect{};GetWindowRect(button,&rect);
+    const auto chosen=track_media_menu(menu,TPM_TOPALIGN|(exporting?TPM_RIGHTALIGN:TPM_LEFTALIGN),
+        exporting?rect.right:rect.left,rect.bottom,button);
+    if(chosen&&mixing_)audio_command_menu(chosen);
+}
+
+void Player::layer_command(UINT id) {
+    using namespace fw3::media;
+    if (writing_) { refresh_layers(pane_.lane(),L"처리 중입니다."); return; }
+    const auto revision=mediaRevision_;
+    if (id==previewMix) return toggle_play();
+    if (id==saveSession || id==loadSession) {
+        AudioJob job;
+        job.action=static_cast<AudioAction>(id);
+        const auto path=project_dialog(window_,id==saveSession,projectFile_);
+        if(path.empty()||revision!=mediaRevision_||writing_)return;
+        if(id==saveSession){
+            if(layers_.empty())return;
+            job.output=path;
+            job.layers=layers_;
+        }else job.input=path;
+        pane_.status(id==saveSession ? L"작업 저장 중…" : L"저장한 트랙 복원 중…");
+        if (id==loadSession) mpv_.set("pause","yes");
+        writing_=true;
+        writeRevision_=revision;
+        audioWorker_.start(window_,std::move(job));
+        return;
+    }
+    if (id==tracksView && !layers_.empty()) {
+        if(mixing_)return;
+        mixing_=true;
+        mpv_.set("pause","yes");
+        audioWorker_.cancel();
+        refresh_layers(0);
+        return;
+    }
+    if(id==addLayer){
+        const auto next=track_count();
+        if(next>=8||layers_.size()>=512){pane_.status(L"트랙 8개 또는 클립 수 제한에 도달했습니다.");return;}
+        remember_mix();
+        for(auto& c:layers_)++c.track;
+        layers_.emplace_back();
+        refresh_layers(layers_.size()-1,L"빈 트랙의 T로 텍스트를, +로 미디어를 추가하세요.");
+        return;
+    }
+    if(id==trackContext){
+        if(pane_.lane()>=layers_.size())return;
+        const auto menu=CreatePopupMenu();
+        if(!menu)return;
+        const UINT flag=pane_.has_click()?MF_STRING:MF_GRAYED;
+        AppendMenuW(menu,flag,pointIn,L"시작 포인트 지정");
+        AppendMenuW(menu,flag,pointOut,L"종료 포인트 지정");
+        AppendMenuW(menu,pane_.marked()?MF_STRING:MF_GRAYED,clearPoints,L"포인트 해제");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(menu,MF_STRING,equalTracks,L"트랙 높이 균등하게");
+        const auto track=layers_[pane_.lane()].track;
+        const auto at=pane_.context_time();
+        if(at>=0&&std::any_of(layers_.begin(),layers_.end(),[&](const auto& c){return c.track==track&&c.offset>at;})&&
+           std::none_of(layers_.begin(),layers_.end(),[&](const auto& c){return c.track==track&&at>=c.offset&&at<c.offset+c.length();}))
+            AppendMenuW(menu,MF_STRING,closeGap,L"이 간격 닫기");
+        POINT pt{};GetCursorPos(&pt);
+        const auto chosen=track_media_menu(menu,TPM_RIGHTBUTTON,pt.x,pt.y);
+        if(chosen&&mixing_){
+            if(chosen==equalTracks){pane_.equalize();layout();}
+            else if(chosen==closeGap)layer_command(closeGap);
+            else if(chosen==pointIn||chosen==pointOut||chosen==clearPoints){
+                if(chosen==clearPoints&&live_.active()&&pane_.point(1)>=0)live_.seek(live_.position());
+                pane_.mark(chosen==pointIn?0:chosen==pointOut?1:-1);
+            }
+        }
+        return;
+    }
+    if(id==addClip&&pane_.lane()<layers_.size()&&layers_[pane_.lane()].titleOnly)return;
+    if (id==newMix || id==tracksView || id==addClip || id==exportAudio || id==exportVideo || id==exportTrack) {
+        AudioJob job;
+        job.input=sourcePath_;
+        job.stream=audio_stream();
+        job.end=std::max(duration_,1.);
+        job.rate=48000;
+        if (id!=exportAudio && id!=exportVideo && id!=exportTrack) {
+            if (id==addClip) {
+                job.destination=int(layers_.at(pane_.lane()).track);
+                Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+                if (FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) return;
+                dialog->SetTitle(L"선택한 트랙 끝에 추가할 클립");
+                if (FAILED(dialog->Show(window_)) || revision!=mediaRevision_) return;
+                Microsoft::WRL::ComPtr<IShellItem> item;
+                PWSTR value{};
+                if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&value))) return;
+                job.input=value;
+                job.stream=0;
+                CoTaskMemFree(value);
+                // When both streams are cached, appending a movie needs no second decode.
+                Layer cached;
+                for(const auto& c:layers_)if(c.file==job.input&&!c.stream){
+                    if(c.picture)cached.picture=c.picture;
+                    if(c.pcm){
+                        cached.file=c.file;cached.pcm=c.pcm;cached.peaks=c.peaks;
+                        cached.out=cached.duration=c.duration;
+                    }
+                }
+                if(cached.picture&&cached.pcm)return append_clip(std::move(cached),job.destination);
+            }
+            job.action=scanLayer;
+            job.replace=id==newMix;
+            pane_.status(L"트랙 파형 읽는 중…");
+        } else {
+            const bool one=id==exportTrack;
+            if(one&&(pane_.lane()>=layers_.size()||layers_[pane_.lane()].empty()))return;
+            const unsigned track=one?layers_[pane_.lane()].track:0;
+            for(auto c:layers_){
+                if(c.empty()||(one&&c.track!=track))continue;
+                if(!one&&c.disabled)continue;
+                if(one)c.disabled=c.mute=c.solo=false;
+                job.layers.push_back(std::move(c));
+            }
+            const bool video=id==exportVideo||(one&&bool(layers_[pane_.lane()].picture));
+            const bool solo=std::any_of(job.layers.begin(),job.layers.end(),[](const auto& l){return l.solo;});
+            if(video&&std::none_of(job.layers.begin(),job.layers.end(),[](const auto& c){return bool(c.picture);})){
+                pane_.status(L"활성화된 영상 트랙이 없습니다.");return;
+            }
+            if(!video&&std::none_of(job.layers.begin(),job.layers.end(),[solo](const auto& l){return l.pcm&&!l.mute&&(!solo||l.solo);})){
+                pane_.status(L"소리가 켜진 트랙이 없습니다.");return;
+            }
+            job.action=renderMix;
+            job.singleTrack=one;
+            job.replace=true;
+            if(video&&(!choose_encoding(window_,instance_,theme_,job)||revision!=mediaRevision_))return;
+            job.output=audio_destination(window_,false,video);
+            if(job.output.empty()||revision!=mediaRevision_)return;
+            std::error_code ec;
+            for(const auto& c:layers_)if(!c.empty()&&fs::equivalent(c.file,job.output,ec)){
+                pane_.status(L"트랙 원본과 다른 이름으로 저장하세요.");return;
+            }
+            if(video){
+                const auto ext=job.output.extension().wstring();
+                if(_wcsicmp(ext.c_str(),L".mp4")&&_wcsicmp(ext.c_str(),L".mkv")){
+                    pane_.status(L"MP4 또는 MKV 파일을 선택하세요.");return;
+                }
+                if(live_.active())toggle_play();
+                job.encoding.state=encoding_=std::make_shared<EncodeState>();
+                lastPercent_=-2;SetTimer(window_,encodingTimer,200,nullptr);
+            }
+            if(one)pane_.select(0,0);
+            pane_.status(one?L"선택한 트랙 내보내는 중…":L"믹스 내보내는 중…");
+        }
+        mpv_.set("pause","yes");
+        writing_=true;
+        writeRevision_=revision;
+        audioWorker_.start(window_,std::move(job));
+        return;
+    }
+    if (layers_.empty()) return;
+    const auto index=std::min(pane_.lane(),layers_.size()-1);
+    auto l=layers_[index];
+    if(id==foldTrack){
+        for(auto& c:layers_)if(c.track==l.track)c.folded=!l.folded;
+        return refresh_layers(index,{},true);
+    }
+    if(id==raiseTrack||id==lowerTrack){
+        const unsigned other=id==raiseTrack?l.track-1:l.track+1;
+        if(std::none_of(layers_.begin(),layers_.end(),[&](const auto& c){
+            return c.track==other&&bool(c.pcm&&!c.picture)==bool(l.pcm&&!l.picture);
+        }))return;
+        remember_mix();
+        for(auto& c:layers_){
+            if(c.track==other)c.track=l.track;
+            else if(c.track==l.track)c.track=other;
+        }
+        return refresh_layers(index,{},true);
+    }
+    if(id==addTitle){
+        if(!l.empty())return;
+        if(live_.active())toggle_play();
+        l.titleOnly=true;l.duration=86400;l.picture={1920,1080,30,0};
+        l.offset=std::min(86400.,pane_.selected()?pane_.begin():live_.position());
+        l.out=pane_.selected()?std::clamp(pane_.end()-l.offset,.005,86400.):5.;
+        l.visual.ty=50;
+        l.folded=false;
+        id=visualEdit;
+    }
+    if(id==fitSelection)return pane_.fit_selection();
+    if(id==splitClip||id==splitAcross){
+        auto next=layers_;
+        const auto selected=split_at(next,index,live_.position(),id==splitAcross);
+        if(selected==SIZE_MAX){pane_.status(L"클립 안쪽에서 분할하세요. 최대 512개까지 편집할 수 있습니다.");return;}
+        remember_mix();layers_=std::move(next);
+        return refresh_layers(selected);
+    }
+    if(id==closeGaps||id==closeGap){
+        auto next=layers_;
+        if(!close_gaps(next,l.track,id==closeGap?pane_.context_time():-1))return;
+        remember_mix();layers_=std::move(next);
+        return refresh_layers(index);
+    }
+    if(l.empty()&&(id==cutAudio||id==copyAudio||id==cloneClip||id==splitClip||id==removeClip||
+        id==deleteAudio||id==moveLayer||id==editLayer||id>=trimEdge))return;
+    if(!l.pcm&&(id==muteLayer||id==soloLayer))return;
+    if (id==zoomIn || id==zoomOut || id==zoomReset) return pane_.zoom(id==zoomIn?1:id==zoomOut?-1:0);
+    if ((id==copyAudio || id==cutAudio) && pane_.selected()) {
+        const auto a=std::clamp(pane_.begin()-l.offset,0.,l.length());
+        const auto b=std::clamp(pane_.end()-l.offset,0.,l.length());
+        if (b<=a) return;
+        const auto slice=[&](double start,double end,double at) {
+            auto part=l;
+            part.offset=at;
+            part.in=l.reverse?l.out-end*l.tempo:l.in+start*l.tempo;
+            part.out=l.reverse?l.out-start*l.tempo:l.in+end*l.tempo;
+            part.fadeInSec=start<=.00001?std::min(l.fadeInSec,part.length()):0;
+            part.fadeOutSec=end>=l.length()-.00001?std::min(l.fadeOutSec,part.length()-part.fadeInSec):0;
+            return part;
+        };
+        clipBoard_=slice(a,b,0);
+        if (id==copyAudio) {
+            pane_.select(0,0);
+            pane_.status(L"구간을 복사했습니다. 눈금에서 삽입할 위치를 클릭하세요.");
+            return;
+        }
+        if (a>.00001 || b<l.length()-.00001) {
+            if (a>.00001 && b<l.length()-.00001 && layers_.size()>=512) {
+                pane_.select(0,0);
+                pane_.status(L"클립 수 제한으로 잘라내지 못했습니다.");
+                return;
+            }
+            remember_mix();
+            for (auto& other:layers_) if (other.track==l.track && other.offset>=l.offset+l.length()-.00001)
+                other.offset=std::max(0.,other.offset-(b-a));
+            if (a>.00001) {
+                layers_[index]=slice(0,a,l.offset);
+                if (b<l.length()-.00001) layers_.push_back(slice(b,l.length(),l.offset+a));
+            } else layers_[index]=slice(b,l.length(),l.offset);
+            live_.seek(l.offset+a);
+            return refresh_layers(index,L"선택 구간을 잘라냈습니다. Ctrl+V로 다시 삽입할 수 있습니다.");
+        }
+    }
+    if (id==copyAudio || id==cutAudio) {
+
+        clipBoard_=l;
+        if (id==copyAudio) { pane_.status(L"클립을 복사했습니다. 눈금에서 위치를 고르고 Ctrl+V로 삽입하세요."); return; }
+        remember_mix();
+        layers_.erase(layers_.begin()+index);
+        bool remains=false;
+        for (auto& c:layers_) if (c.track==l.track) {
+            remains=true;
+            if (c.offset>=l.offset+l.length()-.00001) c.offset=std::max(0.,c.offset-l.length());
+        }
+        if(!remains){
+            Layer empty;empty.track=l.track;empty.folded=l.folded;empty.disabled=l.disabled;
+            layers_.insert(layers_.begin()+index,empty);
+        }
+        live_.seek(l.offset);
+        return refresh_layers(index,L"클립을 잘라냈습니다. 붙여넣을 위치를 선택하세요.");
+    }
+    if (id==pasteAudio) {
+        if (!clipBoard_) return;
+        auto inserted=*clipBoard_;
+        if(!l.empty()&&(l.titleOnly!=inserted.titleOnly||bool(l.picture)!=bool(inserted.picture))){
+            pane_.status(L"같은 종류의 트랙이나 빈 트랙에 붙여넣으세요.");return;
+        }
+        const double pos=std::min(live_.position(),mix_duration(layers_));
+        inserted.offset=pos;
+        inserted.track=l.track;
+        inserted.disabled=l.disabled;
+        inserted.folded=l.folded;
+        inserted.mute=l.mute;
+        inserted.solo=l.solo;
+        Mix next;
+        for (auto c:layers_) {
+            if(c.track==l.track&&c.empty())continue;
+            if (c.track==l.track) {
+                const double delta=pos-c.offset;
+                if (delta<=.00001) c.offset+=inserted.length();
+                else if (delta<c.length()-.00001) {
+                    auto tail=c;
+                    if (c.reverse) { c.in=c.out-delta*c.tempo; tail.out=c.in; }
+                    else { c.out=c.in+delta*c.tempo; tail.in=c.out; }
+                    c.fadeOutSec=tail.fadeInSec=0;
+                    c.fadeInSec=std::min(c.fadeInSec,c.length());
+                    tail.fadeOutSec=std::min(tail.fadeOutSec,tail.length());
+                    tail.offset=pos+inserted.length();
+                    next.push_back(std::move(tail));
+                }
+            }
+            next.push_back(std::move(c));
+        }
+        next.push_back(std::move(inserted));
+        if (next.size()>512 || std::any_of(next.begin(),next.end(),[](const auto& c){return c.offset>86400.;})) {
+            pane_.status(L"클립 수 또는 타임라인 길이 제한을 초과합니다.");
+            return;
+        }
+        remember_mix();
+        layers_=std::move(next);
+        return refresh_layers(layers_.size()-1);
+    }
+
+    if (id==undoAudio || id==redoAudio) {
+        auto& from=id==undoAudio?mixUndo_:mixRedo_;
+        auto& to=id==undoAudio?mixRedo_:mixUndo_;
+        if (from.empty()) return;
+        to.push_back(std::move(layers_));
+        layers_=std::move(from.back());
+        from.pop_back();
+    } else if (id==removeLayer || id==removeClip || id==deleteAudio||id==rippleDelete) {
+        if (id==removeLayer && track_count()==1) return;
+        remember_mix();
+        if (id==removeLayer) std::erase_if(layers_,[&](const auto& c){return c.track==l.track;});
+        else layers_.erase(layers_.begin()+index);
+        if(id==rippleDelete){
+            // Collapse only the part of the deleted interval not occupied by other clips.
+            double start=l.offset,end=l.offset+l.length();
+            for(const auto& other:layers_)if(other.track==l.track){
+                if(other.offset<=l.offset)start=std::max(start,other.offset+other.length());
+                else end=std::min(end,other.offset);
+            }
+            if(end>start)for(auto& other:layers_)if(other.track==l.track&&other.offset>=end)
+                other.offset-=end-start;
+        }
+        if(id==removeLayer){
+            for(auto& c:layers_)if(c.track>l.track)--c.track;
+        }else if(std::none_of(layers_.begin(),layers_.end(),[&](const auto& c){return c.track==l.track;})){
+            Layer empty;empty.track=l.track;empty.folded=l.folded;empty.disabled=l.disabled;
+            layers_.insert(layers_.begin()+index,empty);
+        }
+    } else if (id==cloneLayer) {
+        const auto next=track_count();
+        if (next>=8) return;
+        Mix copies;
+        for (auto c:layers_) if (c.track==l.track) {
+            c.track=next;
+            copies.push_back(std::move(c));
+        }
+        if (copies.size()+layers_.size()>512) { pane_.status(L"클립 수 제한을 초과합니다."); return; }
+        remember_mix();
+        layers_.insert(layers_.end(),copies.begin(),copies.end());
+        return refresh_layers(layers_.size()-1);
+    } else if (id==cloneClip) {
+        return append_clip(l,int(l.track));
+    } else if (id==toggleTrack) {
+        remember_mix();
+        for(auto& c:layers_)if(c.track==l.track)c.disabled=!l.disabled;
+    } else if (id==muteLayer || id==soloLayer) {
+        remember_mix();
+        const bool enable=id==muteLayer?!l.mute:!l.solo;
+        for (auto& c:layers_) if (c.track==l.track) {
+            if (id==muteLayer) { c.mute=enable; if (c.mute) c.solo=false; }
+            else { c.solo=enable; if (c.solo) c.mute=false; }
+        }
+    } else {
+        if (id==moveLayer) l.offset=std::min(86400.,pane_.offset());
+        else if(id==trimRange){
+            if(!pane_.selected()||!trim_clip(l,std::max(l.offset,pane_.begin()),std::min(l.offset+l.length(),pane_.end())))return;
+        }else if(id==trimEdge||id==trimBefore||id==trimAfter){
+            const double from=id==trimEdge?pane_.offset():id==trimBefore?live_.position():l.offset;
+            const double to=id==trimEdge?pane_.drag_end():id==trimAfter?live_.position():l.offset+l.length();
+            if(!trim_clip(l,from,to))return;
+        }else if(id==reverseClip)l.reverse=!l.reverse;
+        else if(id==quickFade||id==clearFades){
+            if(!l.pcm)return;
+            l.fadeInSec=l.fadeOutSec=id==quickFade?std::min(.5,l.length()/2):0.;
+        }
+        else if (id==editLayer||id==visualEdit) {
+            if(id==visualEdit){
+                if(!l.picture)return;
+                if(!live_.active()&&(live_.position()<l.offset||live_.position()>=l.offset+l.length()))
+                    seek(l.offset+std::min(.5,l.length()/2));
+            }
+            auto listen=[&](const Layer& value,bool toggle) {
+                if (mediaRevision_!=revision || !mixing_ || index>=layers_.size()) return;
+                auto edited=layers_;
+                edited[index]=value;
+                media::order_tracks(edited);
+                monitor_=std::move(edited);
+                sceneDirty_=true;
+                if(id!=visualEdit)live_.update(monitor_);
+                sync_picture(!live_.active());
+                if (toggle) {
+                    if (!live_.active()) live_.seek(value.offset);
+                    toggle_play();
+                }
+            };
+            const bool accepted=id==visualEdit?change_visual(window_,instance_,theme_,l,listen):
+                change_layer(window_,instance_,theme_,l,EditMode::layer,listen);
+            if(!accepted||revision!=mediaRevision_||!mixing_||index>=layers_.size()){
+                sceneDirty_=true;
+                monitor_.clear();
+                live_.update(layers_);
+                sync_picture(!live_.active());
+                return;
+            }
+        } else return;
+        remember_mix();
+        layers_[index]=std::move(l);
+    }
+    refresh_layers(index,{},id==trimEdge||id==toggleTrack||id==muteLayer||id==soloLayer);
+}
+
+void Player::audio_command_menu(UINT id) {
+    using namespace fw3::media;
+    const auto action = static_cast<AudioAction>(id);
+    if (action == audioMenu) return audio_command_menu(panel);
+    if((action==waveform||action==spectrum)&&contains_video())return;
+    if (action==panel && !ready_ && !audioVisible_) {
+        if(!startPending_)browse(FileSelection::media);
+        if(!ready_){editWhenReady_=startPending_;return;}
+    }
+    if(audioVisible_&&action!=graphSeek)PostMessageW(window_,refreshTools,0,0);
+    if (action == library || action == lastLibrary) return music_folder(action == lastLibrary);
+    if (action == shuffleList && playlistIndex_ < playlist_.size()) {
+        close_playlist_for_update(playlistDialog_);
+        std::shuffle(playlist_.begin()+playlistIndex_+1,playlist_.end(),std::mt19937(std::random_device{}()));
+        ++playlistRevision_;
+        return;
+    }
+    if (action == stopRecord) {
+        recorder_.stop();
+        return;
+    }
+    if (action == recordMic || action == recordSystem) {
+        if (recorder_.active()) return;
+        const auto path = unique_audio(L"Recordings",L"wav");
+        if (path.empty()) return;
+        recorder_.start(window_,action == recordSystem,path);
+        caption(nullptr);
+        return;
+    }
+    if (action == panel && audioVisible_ && !writing_) {
+        leave_mix();
+        audioVisible_ = false;
+        bar_.show(!videoMessage_&&!fullScreen_);
+        ui::set_tool_button_active(bar_.controls().audio,false);
+        SetFocus(bar_.controls().audio);
+        audioWorker_.cancel();
+        pane_.reset(0,0,false,0,{});
+
+        layout();
+        return;
+    }
+    if (action == replayGain || (action >= eqFlat && action <= eqTreble)) {
+        if (action == replayGain) gain_ = !gain_;
+        else equalizer_ = action;
+        if(ready_)apply_sound();
+        ui::write_setting(title,L"ReplayGain",gain_);
+        ui::write_setting(title,L"Equalizer",equalizer_);
+        return;
+    }
+    if (!ready_) return;
+    if(action==graphSeek){
+        if(mixing_&&pane_.scrubbing())return seek(pane_.scrub_time());
+        const auto at=pane_.begin();
+        const bool cue=mixing_?!live_.active():(clickOrigin_.has_value()||!playing_);
+        seek(at);
+        if(cue&&mixing_&&at<media::mix_duration(layers_)){
+            live_.start(window_,audioOutput_&&audioOutput_->available()?audioOutput_->id:L"",true);
+        }else if(cue&&!mixing_&&at<duration_){
+            clickOrigin_=at;
+            auditionEnd_=std::min(at+.2,duration_);
+            if(SetTimer(window_,auditionTimer,15,nullptr))mpv_.set("pause","no");
+            else {auditionEnd_.reset();clickOrigin_.reset();}
+        }
+        return;
+    }
+    if (writing_) {
+        if (mixing_ && action==moveLayer) refresh_layers(pane_.lane(),L"처리 중입니다.");
+        return;
+    }
+
+    if (!audioVisible_) {
+        if (!pane_.window && !pane_.create(window_,ui_,{waveform,spectrum,audition,audioMenu,exportAudio,panel,graphSeek,tracksView,moveLayer,editLayer,addLayer,trackContext,refreshTools,addClip,exportTrack,muteLayer,soloLayer,editPrevious,editNext,loadSession,saveSession,splitClip,toggleTrack,cloneLayer,removeLayer,cutAudio,copyAudio,pasteAudio,cloneClip,removeClip,exportVideo,exportAudio,newMix,undoAudio,redoAudio,trackMore,exportOptions,trimEdge,foldTrack,addTitle})) return;
+        if (fullScreen_) toggle_fullscreen();
+        audioVisible_ = true;
+        bar_.clear_hover();
+        bar_.show(false);
+        ui::set_tool_button_active(bar_.controls().audio,true);
+
+        layout();
+        if (action == spectrum || action == waveform) frequency_ = action == spectrum;
+        if (action==panel) return layer_command(tracksView);
+        if (action!=tracksView && action!=loadSession) analyze();
+        if (action == spectrum || action == waveform) return;
+    }
+    if (action==tracksView || action==loadSession) return layer_command(id);
+    if (mixing_) {
+        if (action==newMix) {
+            if (MessageBoxW(window_,L"현재 트랙 배치와 편집 기록을 비우고 새 믹스를 시작할까요?",title,
+                            MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) return;
+            return layer_command(newMix);
+        }
+        if (action==waveform || action==spectrum) {
+            leave_mix();
+            layout();
+            frequency_=action==spectrum;
+            return analyze();
+        }
+        return layer_command(action==audition ? previewMix : id);
+    }
+    const bool selected = pane_.selected();
+    switch (action) {
+    case panel: return;
+    case waveform:
+    case spectrum:
+        frequency_ = action == spectrum;
+        {
+            const double a=pane_.begin(), b=pane_.end();
+            analyze(pane_.start(),pane_.limit());
+            pane_.select(a,b);
+        }
+        return;
+    case zoom:
+        if (selected) analyze(pane_.begin(),pane_.end());
+        return;
+    case zoomReset: return analyze();
+    case selectAll: pane_.select(0,duration_); return;
+    case audition:
+        if (selected) {
+            reset_loop();
+            seek(pane_.begin());
+            auditionEnd_ = pane_.end();
+            mpv_.set("pause","no");
+            SetTimer(window_,auditionTimer,15,nullptr);
+        }
+        return;
+    case saveGraph: {
+        const auto path = audio_destination(window_,true);
+        if (path.empty()) return;
+        if (_wcsicmp(path.extension().c_str(),L".png") || !save_graph(path,pane_.pixels()))
+            MessageBoxW(window_,L"그래프를 저장할 수 없습니다.",title,MB_ICONWARNING);
+        return;
+    }
+    case undoAudio:
+    case redoAudio: {
+        auto& from = action == undoAudio ? undo_ : redo_;
+        auto& to = action == undoAudio ? redo_ : undo_;
+        if (from.empty()) return;
+        to.push_back({sourcePath_,sourceSubtitle_});
+        auto item = std::move(from.back());
+        from.pop_back();
+        open_item(item.path.c_str(),item.subtitle.c_str(),nullptr,true);
+        return;
+    }
+    default: break;
+    }
+    if ((action == copyAudio || action == cutAudio || action == cropAudio || action == deleteAudio) && !selected) return;
+    AudioJob job;
+    job.action = action;
+    job.input = sourcePath_;
+    job.stream = audio_stream();
+    job.rate = static_cast<int>(mpv_.number("audio-params/samplerate",48000));
+    job.duration = duration_;
+    job.begin = selected ? pane_.begin() : 0;
+    job.end = selected ? pane_.end() : duration_;
+    if (action==preciseRange || action==insertSilence || action==adjustAudio) {
+        Layer l;
+        l.duration=duration_;
+        l.in=action==insertSilence ? pane_.begin() : job.begin;
+        l.out=action==insertSilence ? 1. : job.end;
+        const auto mode=action==preciseRange?EditMode::range:action==insertSilence?EditMode::silence:EditMode::effects;
+        const auto before=mediaRevision_;
+        if (!change_layer(window_,instance_,theme_,l,mode) || before!=mediaRevision_) return;
+        job.begin=l.in;
+        job.end=l.out;
+        if (action==preciseRange) {
+            if (l.in<pane_.start() || l.out>pane_.limit()) analyze();
+            pane_.select(l.in,l.out);
+            pane_.status({});
+            return;
+        }
+        if (action==insertSilence) { job.extraEnd=l.out; job.end=duration_; }
+        else job.layers.push_back(l);
+    }
+    if ((action == deleteAudio || action == cutAudio) && job.begin<=0 && job.end>=duration_) {
+        pane_.status(L"전체 구간을 지우려면 대신 무음 효과를 사용하세요.");
+        return;
+    }
+    if (action == copyAudio) {
+        clipboard_ = job;
+        pane_.status(L"선택 구간을 복사했습니다.");
+        return;
+    }
+    const auto revision = mediaRevision_;
+    if (action == exportAudio) {
+        job.output = audio_destination(window_,false);
+        if (job.output.empty() || revision != mediaRevision_) return;
+        const auto protectedSource = [&](const auto& item) {
+            std::error_code error;
+            return fs::equivalent(item.path,job.output,error);
+        };
+        if (std::any_of(undo_.begin(),undo_.end(),protectedSource) ||
+            std::any_of(redo_.begin(),redo_.end(),protectedSource)) {
+            MessageBoxW(window_,L"원본과 편집 기록을 보존하려면 새 이름으로 저장하세요.",title,MB_ICONWARNING);
+            return;
+        }
+        job.replace = true;
+    } else {
+        if (action == pasteAudio) {
+            if (!clipboard_) return;
+            job.extra = clipboard_->input;
+            job.extraStream = clipboard_->stream;
+            job.extraBegin = clipboard_->begin;
+            job.extraEnd = clipboard_->end;
+            job.begin = pane_.begin();
+            job.end = duration_;
+        } else if (action == mixAudio) {
+            Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+            if (FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog))) ||
+                FAILED(dialog->Show(window_))) return;
+            Microsoft::WRL::ComPtr<IShellItem> item;
+            PWSTR value{};
+            if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&value))) return;
+            job.extra = value;
+            CoTaskMemFree(value);
+            job.begin = pane_.begin();
+        }
+        job.output = unique_audio(L"Edits",L"flac");
+    }
+    if (revision != mediaRevision_ || job.output.empty()) return;
+    if (action != exportAudio) {
+        mpv_.set("pause","yes");
+        auditionEnd_.reset();clickOrigin_.reset();
+        KillTimer(window_,auditionTimer);
+    }
+    writing_ = true;
+    writeRevision_ = mediaRevision_;
+    pane_.status(action == exportAudio ? L"오디오 내보내는 중…" : L"편집본 만드는 중…");
+    audioWorker_.start(window_,std::move(job));
+}
+
+void Player::audio_finished(WPARAM id) {
+    auto result = audioWorker_.take(id);
+    if (!result) return;
+    const bool write = std::exchange(writing_,false);
+    if(encoding_){
+        KillTimer(window_,encodingTimer);
+        if(encoding_->cancel&&!result->error.empty())result->error=L"인코딩을 취소했습니다.";
+        encoding_.reset();
+    }
+    if (write && writeRevision_ != mediaRevision_) {
+        if (!result->error.empty()) MessageBoxW(window_,result->error.c_str(),title,MB_ICONWARNING);
+        analyze();
+        return;
+    }
+    if (!result->error.empty()) {
+        pane_.status(result->error);
+        return;
+    }
+    const auto& job=result->job;
+    if (job.action==media::saveSession) {
+        projectFile_=job.output;
+        pane_.status(L"작업 저장 완료 · "+projectFile_.filename().wstring());
+        return;
+    }
+    if (job.action==media::loadSession) {
+        if (!layers_.empty()) remember_mix();
+        pane_.mark(-1);
+        projectFile_=job.input;
+        layers_=job.layers;
+        live_.stop();
+        live_.seek(0);
+        mixing_=true;
+        refresh_layers(0);
+        return;
+    }
+    if (job.action==media::scanLayer) {
+        if (job.replace) {
+            pane_.mark(-1);
+            projectFile_.clear();
+            layers_.clear();
+            mixUndo_.clear();
+            mixRedo_.clear();
+            live_.stop();
+            live_.seek(0);
+        }
+        return append_clip(job.layers.front(),job.destination);
+    }
+    if (job.action==media::renderMix) {
+        if(job.encoding.state){
+            const auto device=job.encoding.state->device.load();
+            constexpr const wchar_t* names[]={L"자동",L"NVENC",L"Quick Sync",L"CPU",L"영상 복사"};
+            pane_.status(std::wstring(names[std::clamp(device,0,4)])+(job.encoding.state->gpuFrames?L" · Zero Copy 완료 · ":L" 완료 · ")+job.output.filename().wstring());
+            return;
+        }
+        pane_.status((job.singleTrack?L"트랙 저장 완료 · ":L"믹스 저장 완료 · ")+job.output.filename().wstring());
+        return;
+    }
+    if (job.action==media::cutAudio) clipboard_=job;
+    if (!write) {
+        pane_.display(std::move(result->pixels),media::graphWidth,media::graphHeight);
+        progress();
+    } else if (result->job.action == media::exportAudio) {
+        pane_.status(L"저장 완료 · " + result->job.output.filename().wstring());
+        if (pane_.pixels().empty()) analyze();
+    } else {
+        undo_.push_back({sourcePath_,sourceSubtitle_});
+        redo_.clear();
+        open_item(result->job.output.c_str(),nullptr,nullptr,true);
+    }
+}
+
+void Player::apply_quality(){
+    if(!mpv_)return;
+    motion_.reset();
+    const bool video=ready_&&hasVideo_&&!mpv_.flag("current-tracks/video/albumart");
+    const auto gamma=video&&quality_.enabled()?mpv_.text("video-params/gamma"):L"";
+    qualityHdr_=gamma==L"pq"||gamma==L"hlg";
+    if(!qualityFilter_.apply(mpv_,video&&!qualityHdr_&&!comparing_?quality_:media::VideoQuality{}))
+        caption(L"화질 개선을 적용하지 못해 기본 출력으로 전환했습니다");
+}
+
+void Player::quality_menu(HMENU menu) const {
+    for(unsigned i=0;i<4;++i)AppendMenuW(menu,MF_STRING,scaleBase+i,media::scales[i]);
+    AppendMenuW(menu,MF_STRING,scaleFsr,media::scales[4]);
+    CheckMenuRadioItem(menu,scaleBase,scaleFsr,quality_.scale==4?scaleFsr:scaleBase+quality_.scale,MF_BYCOMMAND);
+    if(auto flow=CreatePopupMenu()){
+        for(unsigned i=0;i<4;i++)AppendMenuW(flow,MF_STRING,flowBase+i,flowNames[i]);
+        CheckMenuRadioItem(flow,flowBase,flowBase+3,flowBase+flowMode_,MF_BYCOMMAND);
+        if(!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(flow),L"보간 · 움직임 분석 해상도"))DestroyMenu(flow);
+    }
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    if(auto noise=CreatePopupMenu()){
+        for(unsigned i=0;i<4;++i)AppendMenuW(noise,MF_STRING,noiseBase+i,media::strengths[i]);
+        CheckMenuRadioItem(noise,noiseBase,noiseBase+3,noiseBase+quality_.noise,MF_BYCOMMAND);
+        const auto label=std::wstring(L"노이즈·잡티 제거  ·  ")+media::strengths[quality_.noise];
+        if(!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(noise),label.c_str()))DestroyMenu(noise);
+    }
+    AppendMenuW(menu,MF_STRING|(quality_.deband?MF_CHECKED:0),toggleBand,L"색상 띠 제거 (디밴딩)");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(menu,MF_STRING|(comparing_?MF_CHECKED:0)|(quality_.enabled()?0:MF_GRAYED),compareQuality,L"원본과 비교\tJ");
+    AppendMenuW(menu,MF_STRING|(quality_.enabled()?0:MF_GRAYED),resetQuality,L"모든 화질 개선 끄기");
+}
+void Player::quality_command(UINT id,HWND anchor){
+    if(!ready_||!hasVideo_||mixing_)return;
+    if(id==qualityPopup){
+        auto menu=CreatePopupMenu();
+        if(!menu)return;
+        quality_menu(menu);
+        RECT r{};GetWindowRect(anchor,&r);
+        id=track_media_menu(menu,TPM_RIGHTBUTTON|TPM_BOTTOMALIGN,r.left,r.top,anchor);
+        if(!id)return;
+    }
+    if(id>=flowBase&&id<flowBase+4){
+        if(flowMode_==id-flowBase)return;
+        flowMode_=id-flowBase;
+        if(!backgroundTest_)ui::write_setting(title,L"MotionFlowMode",flowMode_);
+        if(wantMotion_)update_motion();
+        if(infoEnabled_)refresh_info();
+        return;
+    }
+    if(id==compareQuality){
+        if(!quality_.enabled())return;
+        comparing_=!comparing_;
+    }else{
+        comparing_=false;
+        if(id==resetQuality)quality_={};
+        else if(id==toggleBand)quality_.deband=!quality_.deband;
+        else if(id==scaleFsr)quality_.scale=4;
+        else if(id>=noiseBase&&id<toggleBand)quality_.noise=id-noiseBase;
+        else if(id>=scaleBase&&id<noiseBase)quality_.scale=id-scaleBase;
+        else return;
+    }
+    apply_quality();
+    if(!backgroundTest_&&id!=compareQuality&&!qualityFilter_.failed())
+        ui::write_setting(title,L"VideoQuality",(quality_.scale==4?32u:quality_.scale)|(quality_.noise<<2)|(quality_.deband?16u:0u));
+    if(audioVisible_)layout();
+    if(infoEnabled_)refresh_info();
+}
+
 void Player::append_playback_menu(HMENU menu) {
     const auto add_group = [&](const wchar_t* label, auto populate) {
         const HMENU group = CreatePopupMenu();
@@ -1549,7 +2551,9 @@ void Player::append_playback_menu(HMENU menu) {
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(group), label)) DestroyMenu(group);
     };
     append_rate_menu(menu);
-    if (ready_ && playback_.engine) {
+    if(ready_&&hasVideo_&&!mixing_)add_group(L"화질 개선",[&](HMENU group){quality_menu(group);});
+    AppendMenuW(menu,MF_STRING|(wantMotion_?MF_CHECKED:0),toggleMotion,L"NVIDIA 프레임 보간 (SDR · 화면 주사율에 맞춤)");
+    if (ready_ && mpv_) {
         add_group(L"자막", [&](HMENU group) { append_subtitle_menu(group); });
     }
     add_group(L"음성", [&](HMENU group) { append_volume_menu(group); });
@@ -1564,22 +2568,23 @@ void Player::append_playback_menu(HMENU menu) {
             AppendMenuW(group, MF_STRING, openFrameFolder, L"캡처 폴더 열기");
         });
     }
-    AppendMenuW(menu, MF_STRING, playbackStatistics, L"재생 통계\tF4");
+    AppendMenuW(menu, MF_STRING | (infoEnabled_?MF_CHECKED:0), showInfo, L"재생 정보 표시\tTab");
 }
 
 void Player::video_menu(LPARAM location) {
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
+    AppendMenuW(menu,MF_STRING|(audioVisible_?MF_CHECKED:0),media::audioMenu,L"편집하기\tF7");
     AppendMenuW(menu, MF_STRING, openFile, L"열기…\tCtrl+O");
-    if (playback_.engine) {
-        AppendMenuW(menu, MF_STRING | (ready_ && !startPending_ && !frameStepPending_ ? 0 : MF_GRAYED),
+    if (mpv_) {
+        AppendMenuW(menu, MF_STRING | (ready_ && !startPending_ ? 0 : MF_GRAYED),
                     playPause, playing_ ? L"일시 정지\tSpace" : L"재생\tSpace");
     }
     AppendMenuW(menu, MF_STRING, fullscreen, fullScreen_ ? L"전체 화면 종료\tF" : L"전체 화면\tF");
-    if (playback_.engine) {
+    if (mpv_) {
         if (!sourcePath_.empty()) AppendMenuW(menu, MF_STRING, revealMediaFile, L"파일 위치 열기");
         if (fullScreen_)
-            AppendMenuW(menu, MF_STRING, showFullscreenToolbar, L"재생 막대로 이동\tTab");
+            AppendMenuW(menu, MF_STRING, showFullscreenToolbar, L"재생 막대로 이동\tCtrl+Tab");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         append_playback_menu(menu);
     }
@@ -1614,7 +2619,30 @@ void Player::timeline_menu(HWND anchor, LPARAM location) {
 void Player::preferences() {
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    if (!playback_.engine) AppendMenuW(menu, MF_STRING, audioOutputSettings, L"오디오 출력 장치…");
+    AppendMenuW(menu,MF_STRING|(audioVisible_?MF_CHECKED:0),media::audioMenu,L"편집하기\tF7");
+    if(const HMENU effects=CreatePopupMenu()){
+        AppendMenuW(effects,MF_STRING|(gain_?MF_CHECKED:0),media::replayGain,L"ReplayGain 트랙 음량 보정");
+        AppendMenuW(effects,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(effects,MF_STRING,media::eqFlat,L"이퀄라이저 기본");
+        AppendMenuW(effects,MF_STRING,media::eqBass,L"저음 강화");
+        AppendMenuW(effects,MF_STRING,media::eqVoice,L"목소리 강조");
+        AppendMenuW(effects,MF_STRING,media::eqTreble,L"고음 강화");
+        CheckMenuRadioItem(effects,media::eqFlat,media::eqTreble,equalizer_,MF_BYCOMMAND);
+        if(!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(effects),L"음향 효과"))DestroyMenu(effects);
+    }
+    if(const HMENU music=CreatePopupMenu()){
+        AppendMenuW(music,MF_STRING,media::library,L"음악 폴더 열기…\tCtrl+Shift+L");
+        AppendMenuW(music,MF_STRING,media::lastLibrary,L"최근 음악 폴더 다시 읽기");
+        AppendMenuW(music,MF_STRING|(playlist_.size()>1?0:MF_GRAYED),media::shuffleList,L"현재 곡 다음부터 섞기");
+        AppendMenuW(music,MF_SEPARATOR,0,nullptr);
+        if(recorder_.active())AppendMenuW(music,MF_STRING,media::stopRecord,L"녹음 중지 및 저장\tCtrl+Shift+R");
+        else{
+            AppendMenuW(music,MF_STRING,media::recordMic,L"마이크 녹음 시작\tCtrl+Shift+R");
+            AppendMenuW(music,MF_STRING,media::recordSystem,L"시스템 소리 녹음 시작");
+        }
+        if(!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(music),L"음악 및 녹음"))DestroyMenu(music);
+    }
+    if (!mpv_) AppendMenuW(menu, MF_STRING, audioOutputSettings, L"오디오 출력 장치…");
     append_always_on_top_menu(menu);
     if (const HMENU themes = CreatePopupMenu()) {
         AppendMenuW(themes, MF_STRING, themeLight, L"밝은 테마");
@@ -1623,13 +2651,13 @@ void Player::preferences() {
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"테마")) DestroyMenu(themes);
     }
     append_playlist_menu(menu);
-    if (playback_.engine) {
+    if (mpv_) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         append_playback_menu(menu);
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, showShortcuts, L"키보드 단축키\tF1");
-    const HWND button = bar_.controls().settings;
+    const HWND button = videoMessage_ ? home_.settings : bar_.controls().settings;
     RECT area{};
     GetWindowRect(button, &area);
     const UINT command = track_media_menu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN, area.right, area.top, button);
@@ -1705,26 +2733,16 @@ void Player::choose_audio_output(HWND anchor) {
     DestroyMenu(menu);
     if (!command || command > outputs.size() + 1) return;
     if ((command == 1 && !audioOutput_) || (command != 1 && command == selected)) return;
-    if (playback_.engine) {
-        // Switching the live stream back requires the current default device's ID.
-        const auto defaultId = command == 1 ? media::default_audio_endpoint() : std::wstring{};
-        const auto& endpoint = command == 1 ? defaultId : outputs[command - 2].id;
-        if (endpoint.empty() || FAILED(playback_.set_audio_endpoint(endpoint.c_str()))) {
-            MessageBoxW(window_, L"선택한 오디오 장치로 전환할 수 없습니다.", title, MB_OK | MB_ICONWARNING);
-            return;
-        }
+    if (mpv_ && !mpv_.set("audio-device", command == 1 ? "auto" : wasapi_device(outputs[command - 2].id))) {
+        MessageBoxW(window_, L"선택한 오디오 장치로 전환할 수 없습니다.", title, MB_ICONWARNING);
+        return;
     }
     if (command == 1) audioOutput_.reset();
     else audioOutput_ = std::move(outputs[command - 2]);
-    cancel_playlist_prefetch();
-    arm_playlist_prefetch();
 }
 
-
 bool Player::can_step_frame() const {
-    const auto& engine = playback_.engine;
-    return engine && ready_ && !startPending_ && !frameStepPending_ && !activeSeek_ && !scrubTarget_ && !keySeek_ &&
-           engine->IsPaused() && engine->HasVideo();
+    return ready_ && !activeSeek_ && !dragSeek_ && !playing_ && hasVideo_;
 }
 
 void Player::append_frame_menu(HMENU menu) {
@@ -1734,7 +2752,7 @@ void Player::append_frame_menu(HMENU menu) {
 void Player::append_rate_menu(HMENU menu) {
     const HMENU rates = CreatePopupMenu();
     if (!rates) return;
-    const bool available = ready_ && !startPending_ && !frameStepPending_;
+    const bool available = ready_ && !startPending_;
     append_rate_commands(rates, available);
     if (!AppendMenuW(menu, MF_POPUP | (available ? 0 : MF_GRAYED), reinterpret_cast<UINT_PTR>(rates), L"재생 속도"))
         DestroyMenu(rates);
@@ -1747,7 +2765,7 @@ void Player::append_rate_commands(HMENU menu, bool available) {
         wchar_t label[16]{};
         swprintf_s(label, L"%.3g×", rate);
         const UINT command = playbackRateBase + index;
-        const UINT state = available && playback_.supports_rate(rate) ? 0 : MF_GRAYED;
+        const UINT state = available ? 0 : MF_GRAYED;
         AppendMenuW(menu, MF_STRING | state, command, label);
         if (rate == playbackRate_) selected = command;
     }
@@ -1757,7 +2775,7 @@ void Player::append_rate_commands(HMENU menu, bool available) {
 void Player::transport_menu() {
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    append_rate_commands(menu, ready_ && !startPending_ && !frameStepPending_);
+    append_rate_commands(menu, ready_ && !startPending_);
     if (hasVideo_) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         append_frame_menu(menu);
@@ -1773,18 +2791,19 @@ void Player::transport_menu() {
 bool Player::rate_command(UINT command) {
     if (command < playbackRateBase || command - playbackRateBase >= playbackRateCount) return false;
     const double rate = playbackRates[command - playbackRateBase];
-    if (ready_ && !startPending_ && !frameStepPending_ && rate != playbackRate_ && playback_.set_rate(rate)) {
+    if (ready_ && !startPending_ && rate != playbackRate_ && mpv_.set("speed", std::to_string(rate))) {
         playbackRate_ = rate;
-        refresh_subtitle();
-        arm_loop();
-        arm_playlist_prefetch();
+        live_.speed(rate);
+        if(mixing_)sync_picture(true);
+        else update_motion();
+        if(audioVisible_)layout();
     }
     return true;
 }
 
 void Player::append_audio_tracks(HMENU menu) {
-    if (!playback_.engine || !ready_ || startPending_ || !playback_.engine->HasAudio()) return;
-    const auto tracks = playback_.audio_tracks(true);
+    if (!ready_) return;
+    const auto tracks = mpv_.tracks("audio");
     if (tracks.size() < 2) return;
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     const auto count = std::min(static_cast<size_t>(embeddedTrackBase - audioTrackBase), tracks.size());
@@ -1800,21 +2819,10 @@ void Player::append_audio_tracks(HMENU menu) {
 bool Player::audio_command(UINT command) {
     if (command < audioTrackBase || command >= embeddedTrackBase) return false;
     if (!ready_ || startPending_) return true;
-    pendingAudioTrack_ = command - audioTrackBase;
-    if (backgroundTest_ && (activeSeek_ || frameStepPending_)) ++qaDeferredAudioTracks_;
-    if (apply_pending_audio_track()) {
-        progress();
-        refresh_subtitle();
-        arm_loop();
-    }
+    const auto tracks = mpv_.tracks("audio");
+    const auto index = command - audioTrackBase;
+    if (index < tracks.size() && mpv_.set("aid", std::to_string(tracks[index].id))) analyze();
     return true;
-}
-
-bool Player::apply_pending_audio_track() {
-    if (!pendingAudioTrack_ || activeSeek_ || frameStepPending_) return false;
-    const auto index = *std::exchange(pendingAudioTrack_, std::nullopt);
-    const auto tracks = playback_.audio_tracks(false);
-    return index < tracks.size() && playback_.select_audio_track(tracks, tracks[index].index);
 }
 
 double Player::saved_position() {
@@ -1827,10 +2835,9 @@ double Player::saved_position() {
 }
 
 void Player::save_position() {
-    const auto& engine = playback_.engine;
-    if (!saveResumePosition_ || !engine || !ready_ || startPending_ || engine->IsSeeking() || sourcePath_.empty()) return;
-    const bool ended = engine->IsEnded();
-    const double seconds = ended ? 0 : engine->GetCurrentTime();
+    if (!saveResumePosition_ || !ready_ || mpv_.flag("seeking") || sourcePath_.empty()) return;
+    const bool ended = mpv_.flag("eof-reached");
+    const double seconds = ended ? 0 : mpv_.number("time-pos");
     if (!ended && (!std::isfinite(seconds) || seconds < 1 || seconds >= duration_)) return;
     if (positionKey_.empty()) positionKey_ = position_key(sourcePath_.c_str());
     if (positionKey_.empty()) return;
@@ -1857,14 +2864,11 @@ void Player::append_resume_menu(HMENU menu) {
 }
 
 void Player::resume_position() {
-    if (!ready_ || startPending_ || frameStepPending_) return;
+    if (!ready_ || startPending_) return;
     const double seconds = saved_position();
     if (seconds < 1 || seconds >= duration_) return;
     seek(seconds);
-    if (playback_.engine->IsPaused()) {
-        const auto result = playback_.engine->Play();
-        if (FAILED(result)) fail(result);
-    }
+    mpv_.set("pause", "no");
 }
 
 std::span<const media::Chapter> Player::available_chapters() const {
@@ -1874,9 +2878,7 @@ std::span<const media::Chapter> Player::available_chapters() const {
 }
 
 size_t Player::next_chapter_index(std::span<const media::Chapter> chapters) const {
-    const double position = keySeek_ ? keySeek_->target :
-                            scrubTarget_ ? *scrubTarget_ :
-                            activeSeek_ ? *activeSeek_ : playback_.engine->GetCurrentTime();
+    const double position = activeSeek_ ? *activeSeek_ : mpv_.number("time-pos");
     const auto next = std::upper_bound(chapters.begin(), chapters.end(), position * 1000 + 0.5,
         [](double cursor, const media::Chapter& chapter) { return cursor < static_cast<double>(chapter.startMs); });
     return static_cast<size_t>(next - chapters.begin());
@@ -2010,21 +3012,21 @@ void Player::show_chapters() {
     if (chapters.empty()) return;
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
     if (!InitCommonControlsEx(&controls)) return;
-    const auto engine = playback_.engine;
+    const auto revision = mediaRevision_;
     const auto next = next_chapter_index(chapters);
     // A playlist can open the next file while its owner is in the modal loop.
     const std::vector<media::Chapter> snapshot(chapters.begin(), chapters.end());
     ChapterDialog dialog{ui::DialogAppearance(theme_), snapshot, next ? next - 1 : 0};
     const auto row = DialogBoxParamW(instance_, L"MEDIA_CHAPTERS", window_, chapter_dialog,
                                     reinterpret_cast<LPARAM>(&dialog));
-    if (row > 0 && static_cast<size_t>(row) <= snapshot.size() && playback_.engine.Get() == engine.Get())
+    if (row > 0 && static_cast<size_t>(row) <= snapshot.size() && mediaRevision_ == revision)
         seek(static_cast<double>(snapshot[static_cast<size_t>(row - 1)].startMs) / 1000);
 }
 
 bool Player::chapter_command(UINT command) {
     const bool relative = command == previousChapter || command == nextChapter;
     if (!relative && command < chapterBase) return false;
-    if (!ready_ || startPending_ || frameStepPending_) return relative;
+    if (!ready_ || startPending_) return relative;
     const auto chapters = available_chapters();
     if (chapters.empty()) return relative;
     size_t index{};
@@ -2091,7 +3093,7 @@ bool Player::bookmark_command(UINT command) {
 
     std::int64_t time{};
     if (add) {
-        const double current = playback_.engine->GetCurrentTime();
+        const double current = mpv_.number("time-pos");
         if (!std::isfinite(current) || current < 0 || current >= duration_ || current > 999999999) return true;
         time = std::llround(current * 1000);
     } else {
@@ -2133,153 +3135,217 @@ bool Player::bookmark_command(UINT command) {
 }
 
 void Player::step_frame() {
-    if (!can_step_frame() || !SetTimer(window_, frameStepTimer, 1500, nullptr)) return;
-    frameStepPending_ = playback_.step_frame();
-    if (!frameStepPending_) KillTimer(window_, frameStepTimer);
+    if (can_step_frame()) mpv_.command({"frame-step"});
 }
 
-void Player::show_playback_statistics() {
-    if (statisticsWindow_) {
-        SetActiveWindow(statisticsWindow_);
+static std::wstring info_number(double value,int digits,const wchar_t* suffix) {
+    if (!std::isfinite(value)) return {};
+    wchar_t buf[80]{};
+    swprintf_s(buf,L"%.*f%ls",digits,value,suffix);
+    return buf;
+}
+
+static std::wstring info_join(std::initializer_list<std::wstring> parts) {
+    std::wstring value;
+    for (const auto& part:parts) if (!part.empty() && part!=L"unknown" && part!=L"unavailable") {
+        if (!value.empty()) value+=L"  ·  ";
+        value+=part;
+    }
+    return value;
+}
+
+void Player::toggle_info() {
+    if (infoEnabled_) {
+        KillTimer(window_,infoTimer);
+        infoEnabled_=false;
+        statisticsMeasurement_.reset();
+        mpv_.monitor_clock(false);
+        preview_.monitor_clock(false);
+        infoOverlay_.hide();
+    } else if (ready_) {
+        infoEnabled_=true;
+        refresh_info();
+        if (infoEnabled_) SetTimer(window_,infoTimer,500,nullptr);
+    }
+}
+
+void Player::refresh_info(bool measure) {
+    if (!infoEnabled_ || minimized_) return;
+    if (!ready_ || startPending_ || videoMessage_) {
+        infoOverlay_.hide();
         return;
     }
-    if (!playback_.engine) return;
-    const HWND dialog = CreateDialogParamW(instance_, MAKEINTRESOURCEW(IDD_PLAYBACK_STATISTICS), window_,
-                                           statistics_proc, reinterpret_cast<LPARAM>(this));
-    if (!dialog) return;
-    RECT owner{}, box{};
-    MONITORINFO monitor{sizeof(monitor)};
-    if (GetWindowRect(window_, &owner) && GetWindowRect(dialog, &box) &&
-        GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        const LONG width = box.right - box.left, height = box.bottom - box.top;
-        const auto& area = monitor.rcWork;
-        const LONG x = std::clamp<LONG>(owner.right - width - ui_.px(16), area.left,
-                                       std::max(area.left, area.right - width));
-        const LONG y = std::clamp<LONG>(owner.top + ui_.px(50), area.top, std::max(area.top, area.bottom - height));
-        SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ui::MediaInfo info;
+    const auto add=[&](const wchar_t* label,std::wstring value) {
+        if (!value.empty()) info.rows.emplace_back(label,std::move(value));
+    };
+    const auto bitrate=[](double n) {
+        return n<=0 ? std::wstring{} : n>=1000000 ? info_number(n/1000000.,2,L" Mbps") : info_number(n/1000.,0,L" kbps");
+    };
+    const auto clock=[](double s) {
+        wchar_t buf[24]{};
+        ui::format_media_time(buf,s);
+        return std::wstring(buf);
+    };
+    const auto& clips=monitor_.empty()?layers_:monitor_;
+    const double pos=mixing_?live_.position():mpv_.number("time-pos");
+    const double duration=mixing_?media::mix_duration(clips):duration_;
+    const auto* picture=mixing_?media::picture_at(clips,pos):nullptr;
+    auto& engine=mixing_?preview_:mpv_;
+    const bool video=mixing_ ? picture && previewLoaded_ && preview_ :
+        hasVideo_ && !mpv_.flag("current-tracks/video/albumart");
+    if(mixing_||!video)statisticsMeasurement_.reset();
+    mpv_.monitor_clock(video && !mixing_);
+    preview_.monitor_clock(video && mixing_);
+    info.title=mixing_ ? (picture?(picture->titleOnly?picture->visual.text:picture->file.filename().wstring()):L"멀티트랙 믹스") : name_;
+    info.clock=clock(pos)+L"  /  "+(duration>0?clock(duration):L"—");
+    info.progress=duration>0?pos/duration:0;
+    info.state=info_join({mixing_?L"편집":video?L"영상":L"음악",playing_?L"재생 중":L"일시 정지",
+        std::to_wstring(volume_.active)+L"%"});
+    if (mixing_) {
+        add(L"타임라인",std::to_wstring(track_count())+L" 트랙  ·  "+std::to_wstring(std::count_if(clips.begin(),clips.end(),[](const auto& c){return !c.empty();}))+L" 클립");
+        add(L"믹스 출력",L"48 kHz  ·  스테레오  ·  WASAPI");
+        if (picture) add(L"원본 시각",info_join({clock(media::source_time(*picture,pos)),
+            info_number(picture->tempo,2,L"×"),picture->reverse?L"역방향":L""}));
+    } else {
+        const auto tag=[&](const char* key) {
+            auto str=mpv_.text(key);
+            if (str.size()>512) str.resize(512);
+            std::replace(str.begin(),str.end(),L'\n',L' ');
+            std::replace(str.begin(),str.end(),L'\r',L' ');
+            return str;
+        };
+        const auto titleTag=tag("metadata/by-key/title");
+        if (!titleTag.empty() && titleTag!=name_) add(video?L"제목":L"곡명",titleTag);
+        add(L"아티스트",tag("metadata/by-key/artist"));
+        add(L"앨범",info_join({tag("metadata/by-key/album"),tag("metadata/by-key/track")}));
+        add(L"발매 · 장르",info_join({tag("metadata/by-key/date"),tag("metadata/by-key/genre")}));
+        const double bytes=mpv_.number("file-size");
+        auto format=mpv_.text("file-format");
+        if (format.find(L',')!=format.npos) {
+            auto ext=std::filesystem::path(name_).extension().wstring();
+            if (ext.size()>1) {
+                ext.erase(0,1);
+                CharLowerBuffW(ext.data(),static_cast<DWORD>(ext.size()));
+                if ((L","+format+L",").find(L","+ext+L",")!=std::wstring::npos) {
+                    CharUpperBuffW(ext.data(),static_cast<DWORD>(ext.size()));
+                    format=ext;
+                }
+            }
+        }
+        add(L"파일",info_join({format,bytes>=1e9?info_number(bytes/1e9,2,L" GB"):
+            bytes>0?info_number(bytes/1e6,2,L" MB"):L"",duration>0?bitrate(bytes*8/duration):L""}));
     }
-    ShowWindow(dialog, SW_SHOW);
-}
-
-bool Player::translate_statistics_dialog(MSG& message) {
-    return statisticsWindow_ && GetAncestor(message.hwnd, GA_ROOT) == statisticsWindow_ &&
-           IsDialogMessageW(statisticsWindow_, &message);
-}
-
-void Player::refresh_playback_statistics(bool toggleMeasurement) {
-    const auto& engine = playback_.engine;
-    bool canMeasure = false;
-    auto text = name_ + L"\r\n\r\n";
-    if (!engine) text += L"재생 중인 파일이 없습니다.";
-    else if (!ready_ || startPending_) text += L"재생을 준비하고 있습니다.";
-    else {
-        wchar_t elapsed[24]{}, total[24]{}, rate[24]{};
-        const auto seconds = engine->GetCurrentTime();
-        ui::format_media_time(elapsed, std::isfinite(seconds) ? seconds : 0);
-        ui::format_media_time(total, duration_);
-        swprintf_s(rate, L"%g배속", playbackRate_);
-        text += std::wstring(L"재생 시각  ") + elapsed + L" / " + total + L"   ·   " + rate +
-                L"   ·   볼륨 " + std::to_wstring(volume_.active) + L"%";
-        if (!engine->HasAudio()) text += L"\r\n오디오 트랙 없음";
-        else if (audioOutput_ && !audioOutput_->name.empty()) text += L"\r\n오디오 장치 설정  " + audioOutput_->name;
-        else text += L"\r\n오디오 장치 설정  Windows 기본 장치";
-        if (hasVideo_) {
-            DWORD width{}, height{};
-            if (SUCCEEDED(engine->GetNativeVideoSize(&width, &height)) && width && height)
-                text += L"\r\n영상 크기  " + std::to_wstring(width) + L" × " + std::to_wstring(height);
-            text += playback_.uses_composition_output() ? L"\r\n영상 출력  DirectComposition" : L"\r\n영상 출력  Windows 창";
-            const auto label = [](std::optional<ULONG> count) {
-                return count ? std::to_wstring(*count) : std::wstring(L"확인할 수 없음");
+    if (video) {
+        const double fps=engine.number("container-fps");
+        const auto w=engine.text("width"), h=engine.text("height");
+        add(L"영상",info_join({w.empty()||h.empty()?L"":w+L" × "+h,
+            fps>0?info_number(fps,3,L" fps"):L"",engine.text("video-format")}));
+        add(L"디코딩",info_join({engine.text("hwdec-current"),engine.text("video-params/pixelformat"),
+            bitrate(engine.number("video-bitrate"))}));
+        const auto count=[&](const char* key) {
+            const auto n=engine.count(key);
+            return n?std::to_wstring(*n):L"—";
+        };
+        const FrameSample sample{GetTickCount64(),engine.count("estimated-frame-number"),
+            engine.count("frame-drop-count"),engine.count("decoder-frame-drop-count")};
+        const auto label=[](std::optional<ULONG> n){return n?std::to_wstring(*n):std::wstring(L"—");};
+        add(L"누락 프레임",L"출력 "+label(sample.dropped)+L"  ·  디코더 "+label(sample.decoder));
+        if(!mixing_&&quality_.enabled()){
+            add(L"화질 개선",qualityHdr_?L"HDR · 기본 출력":comparing_?L"원본 비교 중 (J)":qualityFilter_.description());
+            if(!qualityHdr_&&!comparing_&&!qualityFilter_.failed()&&quality_.scale>=2){
+                const auto passes=engine.text("vo-passes");
+                if(!passes.empty()&&passes.find(L"\"desc\"")!=passes.npos){
+                    if(quality_.scale==4){
+                        const bool active=passes.find(L"EASU -")!=passes.npos&&passes.find(L"RCAS -")!=passes.npos;
+                        add(L"FSR",active?L"EASU + RCAS":L"대기 · 현재 배율 또는 영상 형식");
+                    }else{
+                        const bool anime=quality_.scale==2;
+                        const bool doubled=passes.find(anime?L"Upscale-CNN-x2":L"CuNNy-fast-SOFT")!=passes.npos;
+                        add(L"2배 확대",doubled?(anime?L"Anime4K · RGB":L"CuNNy · 밝기 채널"):L"대기 · 현재 배율 또는 영상 형식");
+                    }
+                }
+            }
+        }
+        if(wantMotion_&&!mixing_){
+            if(motion_.active()){
+                const auto size=motion_.analysisSize.load();
+                add(L"움직임 분석",std::to_wstring(LOWORD(size))+L" × "+std::to_wstring(HIWORD(size))+
+                    (motion_.costActive.load()?L" · 양방향 신뢰도":L" · 왕복 검증"));
+                if(const auto n=motion_.protectedPairs.load())
+                    add(L"보간 보호",std::to_wstring(n)+L"개 프레임 쌍 · 영역별 보정");
+                const auto hints=motion_.hintPairs.load();
+                if(hints)add(L"Temporal Hints",std::to_wstring(hints)+L"개 프레임 쌍에 적용");
+                const auto output=motion_.fps10.load();
+                auto source=info_number(fps,3,L"");
+                if(playbackRate_!=1)source+=L" × "+info_number(playbackRate_,2,L"");
+                const auto result=!playing_?std::wstring(L"일시 정지"):
+                    output?info_number(output/10.,1,L" fps"):std::wstring(L"측정 중");
+                add(L"원본 → 보간",source+L" → "+result);
+                add(L"NVIDIA 보간",L"GPU "+info_number(motion_.gpuUs.load()/1000.,2,L" ms")+
+                    L"  ·  중간 시점 출력 "+std::to_wstring(motion_.generated.load())+L"  ·  지연 "+std::to_wstring(motion_.missed.load()));
+            }else add(L"NVIDIA 보간",motionError_?L"사용 불가 · 원본 출력":motionStatus_);
+        }
+        info.canMeasure=!mixing_&&(sample.rendered||sample.dropped||sample.decoder||statisticsMeasurement_);
+        if(measure&&info.canMeasure){
+            if(statisticsMeasurement_&&!statisticsMeasurement_->last)statisticsMeasurement_->last=sample;
+            else statisticsMeasurement_=FrameMeasurement{sample,std::nullopt};
+        }
+        if(statisticsMeasurement_){
+            const auto& span=*statisticsMeasurement_;
+            info.measuring=!span.last;
+            const auto& end=span.last?*span.last:sample;
+            const auto diff=[&](auto field){
+                const auto a=span.first.*field,b=end.*field;
+                return a&&b&&*b>=*a?std::to_wstring(*b-*a):std::wstring(L"—");
             };
-            const FrameSample sample{GetTickCount64(),
-                playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED),
-                playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED)};
-            canMeasure = sample.rendered.has_value() || sample.dropped.has_value();
-            text += L"\r\n표시된 프레임  " + label(sample.rendered) +
-                    L"\r\n누락된 프레임  " + label(sample.dropped) +
-                    L"\r\n시작 준비 누락  " + label(prerollDropped_);
-            if (toggleMeasurement) {
-                if (statisticsMeasurement_ && !statisticsMeasurement_->last) statisticsMeasurement_->last = sample;
-                else if (canMeasure) statisticsMeasurement_ = FrameMeasurement{sample, std::nullopt};
-            }
-            if (statisticsMeasurement_) {
-                const auto& measurement = *statisticsMeasurement_;
-                const auto& end = measurement.last ? *measurement.last : sample;
-                const auto difference = [](std::optional<ULONG> first, std::optional<ULONG> last) -> std::optional<ULONG> {
-                    if (!first || !last || *last < *first) return {};
-                    return *last - *first;
-                };
-                wchar_t interval[24]{};
-                ui::format_media_time(interval, static_cast<double>(end.time - measurement.first.time) / 1000.0);
-                text += std::wstring(L"\r\n\r\n구간 측정 ") + (measurement.last ? L"완료" : L"중") +
-                        L"  ·  경과 " + interval +
-                        L"\r\n표시 " + label(difference(measurement.first.rendered, end.rendered)) +
-                        L"  ·  누락 " + label(difference(measurement.first.dropped, end.dropped));
-            }
-        } else {
-            text += L"\r\n영상 트랙 없음";
+            add(info.measuring?L"측정 중":L"측정 완료",clock(double(end.time-span.first.time)/1000.)+
+                L"  ·  프레임 차이 약 "+diff(&FrameSample::rendered));
+            add(L"구간 누락",L"출력 "+diff(&FrameSample::dropped)+L"  ·  디코더 "+diff(&FrameSample::decoder));
+        }
+        const auto jitter=engine.clock_jitter_ms();
+        const double vsync=engine.number("vsync-jitter",-1);
+        const bool synced=engine.flag("display-sync-active");
+        const auto vsyncText=vsync>=0?info_number(vsync*100,2,L"%"):L"—";
+        add(L"지터",info_join({L"시계 "+(jitter?info_number(*jitter,2,L" ms"):std::wstring(L"—")),
+            std::wstring(L"VSync ")+vsyncText}));
+        add(L"출력 타이밍",synced ? L"지연 "+count("vo-delayed-frame-count")+L"  ·  시점 오류 "+count("mistimed-frame-count")
+            : info_join({engine.text("video-sync"),fps>0?info_number(1000./fps,2,L" ms/프레임"):L""}));
+        add(L"색상",info_join({engine.text("video-params/primaries"),engine.text("video-params/gamma"),
+            engine.text("video-params/colorlevels")}));
+        const double hz=engine.number("display-fps");
+        const auto frame=label(sample.rendered);
+        add(L"화면 출력",info_join({engine.text("current-vo"),hz>0?info_number(hz,2,L" Hz"):L"",
+            frame==L"—"?L"":L"약 "+frame+L" 프레임"}));
+        if (!mixing_ && mpv_.number("aid")>0) {
+            const auto offset=mpv_.number("avsync",NAN);
+            add(L"영상·음성 차",std::isfinite(offset)?info_number(offset*1000,1,L" ms"):L"—");
         }
     }
-    const bool measuring = statisticsMeasurement_ && !statisticsMeasurement_->last;
-    const HWND measure = GetDlgItem(statisticsWindow_, IDC_PLAYBACK_STATISTICS_MEASURE);
-    const wchar_t* buttonText = measuring ? L"측정 끝내기" : L"구간 측정 시작";
-    wchar_t previousButtonText[24]{};
-    GetWindowTextW(measure, previousButtonText, ARRAYSIZE(previousButtonText));
-    if (std::wstring_view(previousButtonText) != buttonText) SetWindowTextW(measure, buttonText);
-    EnableWindow(measure, canMeasure || measuring);
-    if (text == statisticsText_) return;
-    statisticsText_ = std::move(text);
-    SetDlgItemTextW(statisticsWindow_, IDC_PLAYBACK_STATISTICS_TEXT, statisticsText_.c_str());
-}
-
-INT_PTR CALLBACK Player::statistics_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
-    if (message == WM_INITDIALOG) {
-        auto& player = *reinterpret_cast<Player*>(lp);
-        SetWindowLongPtrW(window, DWLP_USER, lp);
-        player.statisticsWindow_ = window;
-        player.statisticsAppearance_.theme = player.theme_;
-        player.statisticsAppearance_.apply(window, GetDpiForWindow(window));
-        const auto close = GetDlgItem(window, IDCANCEL);
-        (void)ui::style_button(close, ui::Button::primary);
-        (void)ui::style_button(GetDlgItem(window, IDC_PLAYBACK_STATISTICS_COPY), ui::Button::secondary);
-        (void)ui::style_button(GetDlgItem(window, IDC_PLAYBACK_STATISTICS_MEASURE), ui::Button::secondary);
-        SendMessageW(window, DM_SETDEFID, IDCANCEL, 0);
-        SetFocus(close);
-        player.refresh_playback_statistics();
-        if (!player.minimized_) SetTimer(window, statisticsRefreshTimer, statisticsRefreshInterval, nullptr);
-        return FALSE;
-    }
-    const auto player = reinterpret_cast<Player*>(GetWindowLongPtrW(window, DWLP_USER));
-    if (!player) return FALSE;
-    switch (message) {
-    case WM_DRAWITEM:
-        return ui::draw_button(player->statisticsAppearance_.core, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDC_PLAYBACK_STATISTICS_MEASURE) {
-            player->refresh_playback_statistics(true);
-            return TRUE;
+    if (!mixing_) {
+        if(!video)add(L"영상",L"영상 트랙 없음");
+        const auto sampleRate=mpv_.number("audio-params/samplerate");
+        const auto codec=mpv_.text("audio-codec-name");
+        if (sampleRate>0 || !codec.empty()) {
+            const auto channels=mpv_.text("audio-params/channel-count");
+            add(L"오디오",info_join({codec,sampleRate>0?info_number(sampleRate/1000.,sampleRate==std::floor(sampleRate/1000.)*1000?0:1,L" kHz"):L"",
+                channels.empty()?L"":channels+L" ch",
+                bitrate(mpv_.number("audio-bitrate"))}));
+            add(L"음성 트랙",info_join({mpv_.text("current-tracks/audio/title"),mpv_.text("current-tracks/audio/lang"),
+                mpv_.text("audio-params/format"),mpv_.text("current-ao")}));
         }
-        if (LOWORD(wp) == IDC_PLAYBACK_STATISTICS_COPY) {
-            if (!ui::copy_text(window, player->statisticsText_)) MessageBeep(MB_ICONWARNING);
-            return TRUE;
-        }
-        if (LOWORD(wp) != IDCANCEL) break;
-        [[fallthrough]];
-    case WM_CLOSE:
-        DestroyWindow(window);
-        return TRUE;
-    case WM_TIMER:
-        if (wp != statisticsRefreshTimer) break;
-        if (!player->minimized_ && IsWindowVisible(window)) player->refresh_playback_statistics();
-        return TRUE;
-    case WM_NCDESTROY:
-        KillTimer(window, statisticsRefreshTimer);
-        player->statisticsWindow_ = nullptr;
-        player->statisticsText_.clear();
-        player->statisticsMeasurement_.reset();
-        break;
+        else add(L"오디오",L"오디오 트랙 없음");
+        if (mpv_.number("sid")>0) add(L"자막",info_join({mpv_.text("current-tracks/sub/codec"),
+            mpv_.text("current-tracks/sub/lang"),mpv_.flag("sub-visibility")?L"표시":L"숨김",
+            info_number(mpv_.number("sub-delay")*1000,0,L" ms")}));
+        add(L"챕터",mpv_.text("chapter-metadata/by-key/title"));
     }
-    return FALSE;
+    add(L"재생",info_join({duration>0?clock(std::max(0.,duration-pos))+L" 남음":L"",
+        mixing_?L"":info_number(mpv_.number("speed",1),2,L"×"),playlist_.empty()?L"":
+        L"목록 "+std::to_wstring(playlistIndex_+1)+L" / "+std::to_wstring(playlist_.size())}));
+    if (mixing_ || mpv_.number("audio-params/samplerate")>0)
+        add(L"출력 장치",audioOutput_&&!audioOutput_->name.empty()?audioOutput_->name:L"Windows 기본 장치");
+    if (!infoOverlay_.show(video_,ui_,std::move(info))) toggle_info();
 }
 
 void Player::append_loop_menu(HMENU menu) {
@@ -2309,37 +3375,34 @@ void Player::append_loop_commands(HMENU menu) {
 bool Player::loop_command(UINT command) {
     if (command == clearLoop) {
         reset_loop();
-        arm_playlist_prefetch();
         return true;
     }
     if (command != markLoopStart && command != markLoopEnd) return false;
-    if (!ready_ || duration_ <= 0 || activeSeek_ || dragSeek_ || scrubTarget_) return true;
-    const double position = playback_.engine->GetCurrentTime();
+    if (!ready_ || duration_ <= 0 || activeSeek_ || dragSeek_) return true;
+    const double position = mpv_.number("time-pos");
     if (!std::isfinite(position)) return true;
     if (command == markLoopStart) {
         reset_loop();
-        cancel_playlist_prefetch();
         loopStart_ = position;
         bar_.set_loop_marks(loopStart_, loopEnd_, duration_);
     } else if (loopStart_ && position > *loopStart_) {
         loopEnd_ = position;
         bar_.set_loop_marks(loopStart_, loopEnd_, duration_);
+        mpv_.set("ab-loop-a", std::to_string(*loopStart_));
+        mpv_.set("ab-loop-b", std::to_string(*loopEnd_));
         seek(*loopStart_);
     }
     return true;
 }
 
 void Player::reset_loop() {
-    if (loopEnd_) playback_.set_timeline_marker(std::nullopt);
+    if (loopEnd_) {
+        mpv_.set("ab-loop-a", "no");
+        mpv_.set("ab-loop-b", "no");
+    }
     loopStart_.reset();
     loopEnd_.reset();
     bar_.set_loop_marks({}, {}, duration_);
-}
-
-void Player::arm_loop() {
-    if (!playing_ || !loopEnd_ || activeSeek_ || scrubTarget_ || keySeek_ || dragSeek_) return;
-    if (playback_.engine->GetCurrentTime() >= *loopEnd_) seek(*loopStart_);
-    else if (!playback_.set_timeline_marker(loopEnd_)) reset_loop();
 }
 
 void Player::restore_volume() {
@@ -2372,26 +3435,43 @@ void Player::change_volume(int percent) {
     if (SendMessageW(slider, TBM_GETPOS, 0, 0) != percent)
         SendMessageW(slider, TBM_SETPOS, TRUE, percent);
     bar_.set_volume(percent);
-    if (playback_.engine) playback_.engine->SetVolume(level / 100.0);
+    live_.volume(level);
+    if (mpv_) mpv_.set("volume", std::to_string(level));
 }
 
 void Player::toggle_mute() {
     change_volume(volume_.active > 0 ? 0 : static_cast<int>(volume_.lastAudible));
 }
 
-void Player::toggle_play() {
+void Player::toggle_play(bool points) {
+    if(waitingQuality_){
+        finish_quality_start(false);
+        set_playing(false);
+        return;
+    }
+    if(clickOrigin_){
+        clickOrigin_.reset();auditionEnd_.reset();KillTimer(window_,auditionTimer);
+        mpv_.set("pause","no");return;
+    }
+    if (mixing_ && ready_) {
+        if (live_.active()) live_.stop();
+        else {
+            const bool marked=points&&pane_.marked();
+            live_.start(window_,audioOutput_ && audioOutput_->available()?audioOutput_->id:L"",false,
+                marked?pane_.point(0):-1,marked?pane_.point(1):-1);
+            if(marked)sync_picture(true);
+        }
+        set_playing(live_.active());
+        progress();
+        return;
+    }
     videoClickWasPaused_.reset();
     finish_drag_seek();
-    const auto& engine = playback_.engine;
-    if (!engine || startPending_ || frameStepPending_) return;
-    finish_key_seek();
-    if (engine->IsEnded()) {
+    if (!ready_) return;
+    if (mpv_.flag("eof-reached")) {
         seek(0);
-    } else if (engine->IsPaused()) {
-        if (const auto result = engine->Play(); FAILED(result)) fail(result);
-    } else {
-        engine->Pause();
-    }
+        mpv_.set("pause", "no");
+    } else mpv_.command({"cycle", "pause"});
 }
 
 bool Player::always_on_top() const {
@@ -2432,7 +3512,7 @@ void Player::toggle_fullscreen() {
         SetWindowPlacement(window_, &placement_);
         SetWindowPos(window_, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        bar_.show(true);
+        bar_.show(!videoMessage_&&!audioVisible_);
     }
     bar_.set_fullscreen(fullScreen_);
     layout();
@@ -2441,7 +3521,7 @@ void Player::toggle_fullscreen() {
 }
 
 bool Player::show_fullscreen_toolbar(FullscreenToolbar mode) {
-    if (!fullScreen_) return false;
+    if (!fullScreen_ || videoMessage_ || audioVisible_) return false;
     if (fullscreenToolbar_ == mode) return true;
     const bool wasHidden = fullscreenToolbar_ == FullscreenToolbar::hidden;
     if (wasHidden) {
@@ -2490,449 +3570,130 @@ void Player::schedule_fullscreen_toolbar_check() {
 }
 
 void Player::update_progress_timer() {
-    if (playing_ && !minimized_ && (!fullScreen_ || fullscreenToolbar_ != FullscreenToolbar::hidden))
-        SetTimer(window_, progressTimer, 200, nullptr);
+    if (playing_ && (mixing_ || (!minimized_ && (!fullScreen_ || fullscreenToolbar_ != FullscreenToolbar::hidden))))
+        SetTimer(window_, progressTimer, mixing_?(sceneWindow_?15:33):200, nullptr);
     else KillTimer(window_, progressTimer);
 }
 
-void Player::schedule_preview_warmup() {
-    if (!minimized_ && playing_ && !previewWarmRequested_ && previewAllowed_ && playback_.supports_preview())
-        SetTimer(window_, previewWarmTimer, 850, nullptr);
-}
-
 void Player::set_playing(bool playing) {
-    const bool started = !std::exchange(playing_, playing) && playing;
+    playing_ = playing;
     update_progress_timer();
-    if (!playing) set_subtitle_interval(0);
-    else if (started) refresh_subtitle();
     bar_.set_playing(playing);
 }
 
 void Player::progress() {
+    if (mixing_) sync_picture();
     if (minimized_ || (fullScreen_ && fullscreenToolbar_ == FullscreenToolbar::hidden) ||
-        !ready_ || !playback_.engine) return;
+        !ready_ || !mpv_) return;
     const auto slider = SendMessageW(bar_.controls().timeline, TBM_GETPOS, 0, 0);
-    const auto target = keySeek_ ? std::optional{keySeek_->target} : scrubTarget_ ? scrubTarget_ : activeSeek_;
-    const double position = dragSeek_ ? dragSeek_->target : target ? *target : playback_.engine->GetCurrentTime();
+    if (mixing_) {
+        const auto t=live_.position(), length=media::mix_duration(layers_);
+        const auto step=length>0 ? int(std::clamp(t/length,0.,1.)*seekSteps) : 0;
+        if (slider!=step) SendMessageW(bar_.controls().timeline,TBM_SETPOS,TRUE,step);
+        bar_.set_times(t,length);
+        pane_.set_position(t);
+        return;
+    }
+    const double position = dragSeek_ ? dragSeek_->target :
+        activeSeek_ ? *activeSeek_ : mpv_.number("time-pos");
     if (!std::isfinite(position)) return;
     if (!dragSeek_ && duration_ > 0) {
         const auto step = static_cast<int>(std::clamp(position / duration_, 0.0, 1.0) * seekSteps);
         if (step != slider) SendMessageW(bar_.controls().timeline, TBM_SETPOS, TRUE, step);
     }
     bar_.set_times(position, duration_);
+    if (audioVisible_) pane_.set_position(position);
 }
 
 bool Player::can_jump_to_time() const {
-    return ready_ && !startPending_ && !frameStepPending_ && duration_ > 0 && playback_.engine;
+    return ready_ && !startPending_ && duration_ > 0 && mpv_;
 }
 
 void Player::jump_to_time() {
     if (!can_jump_to_time()) return;
-    finish_key_seek();
-    const auto engine = playback_.engine;
+    const auto revision = mediaRevision_;
     const HWND clock = bar_.controls().time;
     const bool restoreClockFocus = GetFocus() == clock;
     const auto toolbarMode = fullscreenToolbar_;
-    if (const auto target = media::choose_seek_time(window_, instance_, theme_, engine->GetCurrentTime(), duration_);
-        target && playback_.engine.Get() == engine.Get()) seek(*target);
+    if (const auto target = media::choose_seek_time(window_, instance_, theme_, mixing_?live_.position():mpv_.number("time-pos"), mixing_?media::mix_duration(layers_):duration_);
+        target && mediaRevision_ == revision) seek(*target);
     if (restoreClockFocus && GetForegroundWindow() == window_ && IsWindowEnabled(clock)) {
         if (fullScreen_ && toolbarMode != FullscreenToolbar::hidden) show_fullscreen_toolbar(toolbarMode);
         if (IsWindowVisible(clock)) SetFocus(clock);
     }
 }
 
-void Player::seek(double to, bool approximate, bool continuePreview) {
-    if (startPending_ || frameStepPending_ || !ready_ || duration_ <= 0 || !std::isfinite(to)) return;
-    if (!approximate && !continuePreview && std::exchange(previewContinuing_, false)) seekPreview_.cancel();
-    const bool restoreRate = !approximate && stop_key_seek(true);
-    if (scrubTarget_) {
-        scrubTarget_.reset();
-        KillTimer(window_, scrubTimer);
-    }
-    const double target = std::clamp(to, 0.0, duration_);
-    if (loopEnd_ && (target < *loopStart_ || target >= *loopEnd_)) reset_loop();
-    const auto& engine = playback_.engine;
-    const bool fromEnd = !approximate && engine->IsEnded() && target < duration_;
-    if (fromEnd) engine->Pause();
-    if (!approximate && previewVisible_) {
-        previewHandoff_.reset();
-        if (verifyPreviewHandoff_ && continuePreview)
-            previewHandoff_ = PreviewHandoff{playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED), {}, 0};
-    }
-    const bool wasSeeking = activeSeek_ && engine->IsSeeking();
-    if (wasSeeking ? (*activeSeek_ != target || activeSeekApproximate_ != approximate)
-                   : std::abs(engine->GetCurrentTime() - target) >= 0.001) {
-        if (SUCCEEDED(playback_.seek(target, approximate))) {
-            activeSeek_ = target;
-            activeSeekApproximate_ = approximate;
-            // Reapply the HWND destination while the engine is preparing the new frame.
-            if (verifyPreviewHandoff_ && playing_ && hasVideo_ && !approximate && !previewVisible_)
-                playback_.resize(renderBounds_, videoAspect_, true);
-        } else if (!wasSeeking) activeSeek_.reset();
-    } else if (!wasSeeking) {
-        activeSeek_.reset();
-    }
-    if (restoreRate) engine->SetPlaybackRate(playbackRate_);
-    if (fromEnd && activeSeek_) {
-        fit_video(true);
-        if (const auto result = engine->Play(); FAILED(result)) {
-            fail(result);
-            return;
-        }
-    }
-    if (!approximate && previewVisible_) {
-        previewRelease_ = GetTickCount64();
-        if (!SetTimer(window_, previewTimer, 16, nullptr)) hide_seek_preview();
-    }
-    if (!wasSeeking) refresh_subtitle();
-    progress();
-    if (apply_pending_audio_track()) arm_loop();
-}
-
-void Player::seek_relative(double delta, WPARAM key, bool repeated, bool exact) {
-    if (!ready_ || startPending_ || frameStepPending_ || dragSeek_ || duration_ <= 0) return;
-    const auto pending = scrubTarget_ ? scrubTarget_ : activeSeek_;
-    const double position = keySeek_ ? keySeek_->target :
-                            pending ? *pending : playback_.engine->GetCurrentTime();
-    const double target = std::clamp(position + delta, 0.0, duration_);
-    const bool fastTap = !repeated && playing_ && previewWarm_ &&
-                         target > 0 && target < duration_ - 0.2;
-    if (exact || !hasVideo_ || (!repeated && !fastTap)) {
-        seek(target);
-        return;
-    }
-    const auto now = GetTickCount64();
-    if (!keySeek_) {
-        keySeek_ = KeySeek{};
-        keySeek_->preview = previewAllowed_ && playback_.supports_preview();
-        keySeek_->frozen = !fastTap && playing_ && SUCCEEDED(playback_.engine->SetPlaybackRate(0));
-        if (keySeek_->preview) {
-            ++previewGeneration_;
-            previewContinuing_ = false;
-            KillTimer(window_, previewTimer);
-        }
-    }
-    keySeek_->target = target;
-    keySeek_->single = fastTap;
-    keySeek_->key = key;
-    keySeek_->lastInput = now;
-    if (!SetTimer(window_, seekKeyTimer, fastTap ? 120 : seekKeyTimeout, nullptr)) {
-        finish_key_seek();
-        return;
-    }
-    // SEEKED can arrive before the video surface is visible. Give each preview time to appear.
-    if (keySeek_->preview) {
-        const double preview = std::min(keySeek_->target, std::max(0.0, duration_ - 0.050));
-        if (preview != keySeek_->submitted) {
-            keySeek_->submitted = preview;
-            const double rate = playing_ && keySeek_->target > 0 && keySeek_->target < duration_ - 0.2
-                ? playbackRate_ : 0.0;
-            if (!seekPreview_.request(window_, previewGeneration_, preview, rate)) {
-                keySeek_->preview = false;
-                seekPreview_.cancel();
-                hide_seek_preview();
-                seek(keySeek_->target, true);
-            }
-        }
+void Player::seek(double to, bool approximate) {
+    forwardSeek_.reset();
+    if (mixing_) {
+        live_.seek(std::clamp(to,0.,media::mix_duration(layers_)));
+        sync_picture(true);
         progress();
         return;
     }
-    if (now - keySeek_->lastPreview >= seekPreviewInterval &&
-        (!activeSeek_ || !playback_.engine->IsSeeking())) {
-        keySeek_->lastPreview = now;
-        seek(keySeek_->target, true);
-        return;
+    if (!can_jump_to_time()) return;
+    if (auditionEnd_) {
+        auditionEnd_.reset();clickOrigin_.reset();
+        KillTimer(window_,auditionTimer);
     }
+    const double target = std::clamp(to, 0.0, std::max(0.0, duration_ - 0.001));
+    const bool restart = !dragSeek_ && mpv_.flag("eof-reached");
+    motion_.reset();
+    if (!mpv_.command({"seek", std::to_string(target), approximate ? "absolute+keyframes" : "absolute+exact"})) return;
+    activeSeek_ = target;
+    if (restart) mpv_.set("pause", "no");
     progress();
 }
 
-void Player::finish_key_seek(bool resumePreview) {
-    if (!keySeek_) return;
-    const auto target = keySeek_->target;
-    const auto current = resumePreview && playing_ && keySeek_->preview && previewVisible_ && target < duration_ - 0.2
-        ? seekPreview_.resume(previewGeneration_, target, verifyPreviewHandoff_) : std::nullopt;
-    previewContinuing_ = current && *current >= 0 && *current < duration_ &&
-                         (!loopEnd_ || (*current >= *loopStart_ && *current < *loopEnd_));
-    seek(previewContinuing_ ? *current : target, false, previewContinuing_);
-}
-
-bool Player::stop_key_seek(bool keepPreview) {
-    if (!keepPreview) hide_seek_preview();
-    if (!keySeek_) return false;
-    if (keySeek_->preview && !previewContinuing_) seekPreview_.cancel();
-    const bool frozen = keySeek_->frozen;
-    keySeek_.reset();
-    KillTimer(window_, seekKeyTimer);
-    return frozen;
-}
-
-void Player::update_seek_preview(WPARAM generation) {
-    if (generation != previewGeneration_) return;
-    auto result = seekPreview_.take(generation);
-    if (!result) return;
-    if (dragSeek_ && dragSeek_->gpu) {
-        if (result->output && (previewVisible_ || playback_.show_preview(result->output.Get()))) {
-            dragSeek_->shown = result->requested;
-            previewWarm_ = true;
-            if (!std::exchange(previewVisible_, true)) refresh_subtitle(true);
-            if (backgroundTest_) ++qaPreviews_;
-        } else {
-            dragSeek_->gpu = false;
-            seekPreview_.cancel();
-            hide_seek_preview();
-            queue_scrub(dragSeek_->target);
-        }
-        return;
+void Player::seek_relative(double delta, bool exact) {
+    if (mixing_) return seek(live_.position()+delta);
+    if (!can_jump_to_time()) return;
+    const auto current=activeSeek_ ? *activeSeek_ : mpv_.number("time-pos");
+    const auto target=std::clamp(current+delta,0.,std::max(0.,duration_-.001));
+    if (exact || dragSeek_) return seek(target);
+    if (auditionEnd_) {
+        auditionEnd_.reset();clickOrigin_.reset();
+        KillTimer(window_,auditionTimer);
     }
-    if (result->warmup) {
-        previewWarm_ = !keySeek_ && result->output && playback_.prepare_preview(result->output.Get());
-        if (!result->output) previewAllowed_ = false;
-        return;
-    }
-    if (!keySeek_ || !keySeek_->preview || (keySeek_->single && keySeek_->target != result->requested)) return;
-    if (result->output && (previewVisible_ || playback_.show_preview(result->output.Get()))) {
-        if (backgroundTest_) {
-            ++qaPreviews_;
-            qaPreviewSubmittedAt_ = result->submittedAt;
-        }
-        previewWarm_ |= playback_.supports_preview();
-        const bool first = !std::exchange(previewVisible_, true);
-        if (keySeek_->single) finish_key_seek();
-        else if (first) refresh_subtitle(true);
-    } else {
-        if (keySeek_->single) {
-            previewWarm_ = false;
-            seek(keySeek_->target);
-            return;
-        }
-        seekPreview_.cancel();
-        keySeek_->preview = false;
-        hide_seek_preview();
-        seek(keySeek_->target, true);
-    }
-}
-
-void Player::hide_seek_preview() {
-    KillTimer(window_, previewTimer);
-    previewContinuing_ = false;
-    previewHandoff_.reset();
-    if (std::exchange(previewVisible_, false)) {
-        if (!keySeek_) seekPreview_.cancel();
-        playback_.hide_preview();
-        if (backgroundTest_) QueryPerformanceCounter(&qaPreviewHiddenAt_);
-    }
-}
-
-bool Player::seek_preview_can_handoff() {
-    if (!playback_.engine || playback_.engine->IsSeeking()) return false;
-    const auto count = playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED);
-    if (!count || !*count) return false;
-    if (!previewHandoff_) return !previewContinuing_;
-    auto& handoff = *previewHandoff_;
-    if (!handoff.firstAfterSeek) {
-        if (count == handoff.before) return false;
-        handoff.firstAfterSeek = count;
-        return false;
-    }
-    if (*count < *handoff.firstAfterSeek) {
-        handoff.firstAfterSeek = count;
-        handoff.frameSequenceReadyAt = 0;
-        return false;
-    }
-    if (*count - *handoff.firstAfterSeek < 3) return false;
-    const auto now = GetTickCount64();
-    if (!handoff.frameSequenceReadyAt) handoff.frameSequenceReadyAt = now;
-    // Leave the preview moving while the compositor publishes the new frame sequence.
-    return now - handoff.frameSequenceReadyAt >= 32 && now - previewRelease_ >= 160;
-}
-
-void Player::seek_completed() {
-    if (playback_.engine->IsSeeking()) return;
-    if (std::exchange(qaSeekPending_, false)) QueryPerformanceCounter(&qaSeekedAt_);
-    activeSeek_.reset();
-    if (dragResumePending_) {
-        resume_drag_playback();
-        if (!playback_.engine) return;
-    }
-    if (previewVisible_ && !keySeek_ && !dragSeek_ && playing_ && seek_preview_can_handoff()) hide_seek_preview();
-    apply_pending_audio_track();
+    // Preserve the sign for mpv's relative seek queue and forward keyframe selection.
+    // No additional absolute seek on release: resume from the displayed frame.
+    const bool restart=delta<0 && mpv_.flag("eof-reached");
+    motion_.reset();
+    if (!mpv_.command({"seek",std::to_string(delta),"relative"})) return;
+    if (delta>0) {
+        const auto from=forwardSeek_ ? forwardSeek_->from : current;
+        forwardSeek_=ForwardSeek{from,target};
+    } else forwardSeek_.reset();
+    activeSeek_=target;
+    if (restart) mpv_.set("pause","no");
     progress();
-    refresh_subtitle();
-    arm_loop();
-    arm_playlist_prefetch();
 }
 
 void Player::scrub(unsigned action) {
-    if (!can_jump_to_time()) return;
-    if (action == TB_ENDTRACK && !dragSeek_) return;
+    if (!can_jump_to_time() || (action == TB_ENDTRACK && !dragSeek_)) return;
     const auto step = static_cast<double>(SendMessageW(bar_.controls().timeline, TBM_GETPOS, 0, 0));
+    if (mixing_) return seek(media::mix_duration(layers_)*step/seekSteps);
     const auto target = duration_ * step / seekSteps;
     if (action == TB_THUMBTRACK) {
         if (!dragSeek_) {
-            const bool keyFrozen = stop_key_seek();
-            scrubTarget_.reset();
-            KillTimer(window_, scrubTimer);
-            KillTimer(window_, previewWarmTimer);
-            ++previewGeneration_;
-            dragSeek_.emplace();
-            dragSeek_->gpu = hasVideo_ && previewAllowed_ && playback_.supports_preview();
-            const bool alreadyFrozen = std::exchange(dragResumePending_, false);
-            // Some video-only streams do not restart their clock after a zero-rate seek.
-            dragSeek_->frozen = hasVideo_ && (keyFrozen || alreadyFrozen || playing_) &&
-                SUCCEEDED(playback_.engine->Pause());
-            if (keyFrozen && !dragSeek_->frozen) playback_.engine->SetPlaybackRate(playbackRate_);
+            finish_quality_start(false);
+            dragSeek_ = DragSeek{target, playing_};
+            mpv_.set("pause", "yes");
         }
-        auto& drag = *dragSeek_;
-        drag.target = target;
-        if (drag.gpu) {
-            const auto preview = std::min(target, std::max(0.0, duration_ - 0.050));
-            if (drag.submitted != preview) {
-                drag.submitted = preview;
-                drag.gpu = seekPreview_.request(window_, previewGeneration_, preview, 0);
-                if (!drag.gpu) {
-                    seekPreview_.cancel();
-                    hide_seek_preview();
-                }
-            }
-        }
-        if (!drag.gpu && hasVideo_) queue_scrub(target);
-        progress();
+        dragSeek_->target = target;
+        seek(target, true);
     } else if (dragSeek_) {
         dragSeek_->target = target;
         finish_drag_seek();
-    } else queue_scrub(target);
-}
-
-void Player::queue_scrub(double target) {
-    // Retain only the latest position while the native decoder is seeking.
-    const bool pending = scrubTarget_.has_value();
-    scrubTarget_ = target;
-    if (pending || SetTimer(window_, scrubTimer, dragSeek_ ? 32 : USER_TIMER_MINIMUM, nullptr)) {
-        progress();
     } else seek(target);
 }
 
 void Player::finish_drag_seek() {
-    const auto drag = std::exchange(dragSeek_, std::nullopt);
-    if (!drag || !playback_.engine) return;
-    KillTimer(window_, scrubTimer);
-    scrubTarget_.reset();
-    seekPreview_.cancel();
-    const bool keepPreview = previewVisible_ && drag->shown == drag->target;
-    if (!keepPreview) hide_seek_preview();
-    const auto engine = playback_.engine;
-    seek(drag->target, false, keepPreview);
-    if (drag->frozen && playback_.engine.Get() == engine.Get()) {
-        dragResumePending_ = activeSeek_.has_value();
-        if (!dragResumePending_) resume_drag_playback();
-    }
-    arm_loop();
-    arm_playlist_prefetch();
-}
-
-void Player::resume_drag_playback() {
-    dragResumePending_ = false;
-    const auto& engine = playback_.engine;
-    engine->SetPlaybackRate(playbackRate_);
-    if (!engine->IsEnded()) {
-        if (const auto result = engine->Play(); FAILED(result)) fail(result);
-    }
-}
-
-void Player::record_open_stage(OpenStage stage) noexcept {
-    if (!backgroundTest_ || !qaOpenStarted_.QuadPart) return;
-    auto& time = qaOpenStages_[static_cast<size_t>(stage)];
-    if (!time.QuadPart) QueryPerformanceCounter(&time);
-}
-
-void Player::on_media(DWORD event) {
-    const auto& engine = playback_.engine;
-    switch (event) {
-    case MF_MEDIA_ENGINE_EVENT_ERROR:
-        if (!retry_preview_device_open()) fail();
-        break;
-    case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
-        record_open_stage(OpenStage::metadata);
-        duration_ = engine->GetDuration();
-        if (!std::isfinite(duration_) || duration_ < 0) duration_ = 0;
-        ready_ = true;
-        bar_.set_seek_enabled(duration_ > 0);
-        update_chapter_marks();
-        progress();
-        update_video_format();
-        break;
-    case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE:
-        record_open_stage(OpenStage::format);
-        update_video_format(true);
-        break;
-    case MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH:
-        record_open_stage(OpenStage::canPlay);
-        if (!startPending_ || stepping_) break;
-        if (!engine->HasVideo() || firstFrameReady_) {
-            start_clock();
-            break;
-        }
-        stepping_ = SetTimer(window_, startTimer, 350, nullptr) &&
-            playback_.prime_video(video_container(sourcePath_.c_str()) == VideoContainer::mp4);
-        if (!stepping_) start_clock();
-        break;
-    case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
-        record_open_stage(OpenStage::firstFrame);
-        firstFrameReady_ = true;
-        if (!hasVideo_) update_video_format();
-        break;
-    case MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED:
-        if (stepping_) {
-            record_open_stage(OpenStage::frameStep);
-            start_clock();
-        } else if (std::exchange(frameStepPending_, false)) {
-            KillTimer(window_, frameStepTimer);
-            apply_pending_audio_track();
-            progress();
-            refresh_subtitle();
-        }
-        break;
-    case MF_MEDIA_ENGINE_EVENT_PLAYING:
-        if (startPending_) break;
-        record_open_stage(OpenStage::playing);
-        if (hasVideo_ && (!videoAspect_.cx || !videoAspect_.cy)) update_video_format();
-        caption(nullptr);
-        set_playing(true);
-        arm_playlist_prefetch();
-        schedule_preview_warmup();
-        arm_loop();
-        if (!pendingMetadataPath_.empty() || !pendingSidecar_.empty())
-            SetTimer(window_, sidecarTimer, 20, nullptr);
-        break;
-    case MF_MEDIA_ENGINE_EVENT_ENDED:
-        if (!loopEnd_ && (move_playlist(1) || (playlistRepeat_.value_or(false) && open_playlist_item(0)))) break;
-        save_position();
-        [[fallthrough]];
-    case MF_MEDIA_ENGINE_EVENT_PAUSE:
-        if (previewContinuing_) hide_seek_preview();
-        set_playing(false);
-        arm_playlist_prefetch();
-        progress();
-        refresh_subtitle();
-        break;
-    case MF_MEDIA_ENGINE_EVENT_SEEKED:
-        seek_completed();
-        break;
-    case MF_MEDIA_ENGINE_EVENT_TIMELINE_MARKER:
-        arm_loop();
-        break;
-    }
-}
-
-void Player::start_clock() {
-    record_open_stage(OpenStage::clockRequest);
-    KillTimer(window_, startTimer);
-    startPending_ = stepping_ = false;
-    const auto& engine = playback_.engine;
-    if (engine->HasVideo()) prerollDropped_ = playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED);
-    engine->SetDefaultPlaybackRate(1.0);
-    engine->SetPlaybackRate(1.0);
-    if (const auto result = engine->Play(); FAILED(result) && !retry_preview_device_open()) fail(result);
+    if (!dragSeek_) return;
+    const auto drag = *dragSeek_;
+    seek(drag.target);
+    dragSeek_.reset();
+    if (drag.resume) mpv_.set("pause", "no");
 }
 
 void Player::set_video_message(const wchar_t* message) {
@@ -2940,51 +3701,8 @@ void Player::set_video_message(const wchar_t* message) {
     videoMessage_ = message;
     SetWindowTextW(video_, message ? message : L"영상");
     update_open_prompt();
+    layout();
     InvalidateRect(video_, nullptr, FALSE);
-}
-
-void Player::fail(HRESULT detail) {
-    cancel_playlist_prefetch();
-    frameCapture_.cancel();
-    KillTimer(window_, frameCaptureTimer);
-    USHORT category = MF_MEDIA_ENGINE_ERR_NOERROR;
-    if (playback_.engine) {
-        media::ComPtr<IMFMediaError> error;
-        if (SUCCEEDED(playback_.engine->GetError(&error)) && error) {
-            category = error->GetErrorCode();
-            if (SUCCEEDED(detail)) detail = error->GetExtendedErrorCode();
-        }
-    }
-    const auto message = playback_error_message(detail, category, sourcePath_);
-    frameStepPending_ = false;
-    KillTimer(window_, frameStepTimer);
-    KillTimer(window_, startTimer);
-    startPending_ = firstFrameReady_ = stepping_ = false;
-    reset_loop();
-    stop_key_seek();
-    seekPreview_.set_file(nullptr);
-    KillTimer(window_, previewWarmTimer);
-    previewAllowed_ = false;
-    previewWarmRequested_ = previewWarm_ = false;
-    playback_.close();
-    pendingAudioTrack_.reset();
-    sourcePath_.clear();
-    sourceSubtitle_.clear();
-    ready_ = false;
-    dragSeek_.reset();
-    dragResumePending_ = false;
-    duration_ = 0;
-    activeSeek_.reset();
-    scrubTarget_.reset();
-    KillTimer(window_, scrubTimer);
-    bar_.set_seek_enabled(false);
-    SendMessageW(bar_.controls().timeline, TBM_SETPOS, TRUE, 0);
-    bar_.set_times(0, 0);
-    set_playing(false);
-    reset_file_metadata();
-    caption(L"재생할 수 없음");
-    set_video_message(message);
-    update_video_format();
 }
 
 bool Player::handle_volume_wheel(const MSG& message) {
@@ -3010,6 +3728,12 @@ bool Player::handle_volume_wheel(const MSG& message) {
 }
 
 bool Player::handle_input(const MSG& message) {
+    if(objectDrag_.index!=SIZE_MAX&&message.message==WM_KEYDOWN){
+        if(message.wParam==VK_ESCAPE)finish_object(false);
+        return true;
+    }
+    if(audioVisible_&&!mixing_&&message.message==WM_LBUTTONUP&&message.hwnd==pane_.window)
+        PostMessageW(window_,refreshTools,0,0);
     if (message.message == WM_MOUSELEAVE && message.hwnd == fullscreenPointerWindow_) {
         fullscreenPointerWindow_ = nullptr;
         schedule_fullscreen_toolbar_check();
@@ -3019,19 +3743,57 @@ bool Player::handle_input(const MSG& message) {
     }
     if (message.message != WM_KEYDOWN && message.message != WM_KEYUP && message.message != WM_MOUSEWHEEL) return false;
     if (GetAncestor(message.hwnd, GA_ROOT) != window_) return false;
-    if (message.message == WM_MOUSEWHEEL) return handle_volume_wheel(message);
-    if (message.message == WM_KEYUP) {
-        if (!keySeek_ || message.wParam != keySeek_->key) return false;
-        if (!keySeek_->single) finish_key_seek();
+    if (message.message == WM_MOUSEWHEEL) {
+        if (mixing_ && !fullScreen_ && pane_.wheel({GET_X_LPARAM(message.lParam),GET_Y_LPARAM(message.lParam)},
+                GET_WHEEL_DELTA_WPARAM(message.wParam),(GET_KEYSTATE_WPARAM(message.wParam)&MK_SHIFT)==0)) return true;
+        return handle_volume_wheel(message);
+    }
+    if (message.message == WM_KEYUP) return false;
+    UINT audioId=0;
+    const bool ctrl=GetKeyState(VK_CONTROL)<0;
+    if(message.wParam==VK_ESCAPE&&encoding_){encoding_->cancel=true;pane_.status(L"인코딩 취소 중…");return true;}
+    if (message.wParam==VK_F7) audioId=media::panel;
+    else if (ctrl && GetKeyState(VK_SHIFT)<0) {
+        if (message.wParam=='K'&&mixing_) audioId=media::splitAcross;
+        if (message.wParam=='L') audioId=media::library;
+        if (message.wParam=='R') audioId=recorder_.active()?media::stopRecord:media::recordMic;
+    } else if (audioVisible_ && !fullScreen_) {
+        if(message.wParam==VK_ESCAPE&&pane_.editing_clip()){ReleaseCapture();return true;}
+        if (message.wParam==VK_DELETE) audioId=mixing_&&GetKeyState(VK_SHIFT)<0?media::rippleDelete:media::deleteAudio;
+        else if (ctrl) switch(message.wParam) {
+        case VK_OEM_PLUS: case VK_ADD: if (mixing_) audioId=media::zoomIn; break;
+        case VK_OEM_MINUS: case VK_SUBTRACT: if (mixing_) audioId=media::zoomOut; break;
+        case '0': if (mixing_) audioId=media::zoomReset; break;
+        case 'E': if(mixing_)audioId=contains_video()?media::exportVideo:media::exportAudio;break;
+        case 'D': if(mixing_)audioId=media::cloneClip;break;
+        case 'K': if (mixing_) audioId=media::splitClip; break;
+        case 'A': audioId=media::selectAll; break;
+        case 'Z': audioId=media::undoAudio; break;
+        case 'Y': audioId=media::redoAudio; break;
+        case 'X': audioId=media::cutAudio; break;
+        case 'C': audioId=media::copyAudio; break;
+        case 'V': audioId=media::pasteAudio; break;
+        }
+    }
+    if (audioId) {
+        if (!(message.lParam & (1L<<30))) audio_command_menu(audioId);
         return true;
     }
-    if (fullScreen_ && message.wParam == VK_TAB && GetKeyState(VK_CONTROL) >= 0) {
+    if (message.wParam==VK_TAB && ready_ && !ctrl && GetKeyState(VK_SHIFT)>=0) {
+        if (!(message.lParam & (1L<<30))) toggle_info();
+        return true;
+    }
+    if (fullScreen_ && message.wParam == VK_TAB) {
         if (fullscreenToolbar_ == FullscreenToolbar::hidden || GetFocus() == window_) {
             focus_fullscreen_toolbar();
             return true;
         }
         show_fullscreen_toolbar(FullscreenToolbar::keyboard);
         return false;
+    }
+    if(message.wParam=='J'&&!ctrl&&ready_&&hasVideo_&&!mixing_){
+        if(!(message.lParam&(1L<<30)))quality_command(compareQuality,nullptr);
+        return true;
     }
     if (message.wParam == 'S' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) < 0) {
         if (!(message.lParam & (1L << 30))) save_frame();
@@ -3040,22 +3802,20 @@ bool Player::handle_input(const MSG& message) {
     } else if ((message.wParam == 'G' && GetKeyState(VK_CONTROL) < 0) ||
                (message.wParam == VK_RETURN && message.hwnd == bar_.controls().time)) {
         if (!(message.lParam & (1L << 30))) jump_to_time();
-    } else if (message.wParam == VK_RETURN && message.hwnd == openPrompt_) {
+    } else if (message.wParam == VK_RETURN && message.hwnd == home_.open) {
         if (!(message.lParam & (1L << 30))) browse();
     } else if (message.wParam == 'R' && GetKeyState(VK_CONTROL) < 0) {
         if (!(message.lParam & (1L << 30))) resume_position();
     } else if (message.wParam == 'O' && GetKeyState(VK_CONTROL) < 0) {
         if (!(message.lParam & (1L << 30)))
             browse(GetKeyState(VK_SHIFT) < 0 ? FileSelection::enqueue : FileSelection::media);
-    } else if (message.wParam == 'L' && GetKeyState(VK_CONTROL) < 0 && playback_.engine) browse(FileSelection::subtitle);
+    } else if (message.wParam == 'L' && GetKeyState(VK_CONTROL) < 0 && mpv_) browse(FileSelection::subtitle);
     else if (GetKeyState(VK_CONTROL) < 0 &&
              (message.wParam == VK_LEFT || message.wParam == VK_RIGHT || message.wParam == '0')) {
         subtitle_command(message.wParam == VK_LEFT ? subtitleEarlier : message.wParam == VK_RIGHT ? subtitleLater : subtitleReset);
     }
     else if (message.wParam == VK_F1) {
         if (!(message.lParam & (1L << 30))) show_shortcuts();
-    } else if (message.wParam == VK_F4) {
-        if (!(message.lParam & (1L << 30))) show_playback_statistics();
     } else if (message.wParam == VK_F6) {
         if (!(message.lParam & (1L << 30))) show_playlist();
     } else if ((message.wParam == VK_PRIOR || message.wParam == VK_NEXT) && GetKeyState(VK_CONTROL) < 0 &&
@@ -3065,6 +3825,8 @@ bool Player::handle_input(const MSG& message) {
     } else if ((message.wParam == VK_PRIOR || message.wParam == VK_NEXT) && !chapters_.empty()) {
         if (!(message.lParam & (1L << 30)))
             chapter_command(message.wParam == VK_PRIOR ? previousChapter : nextChapter);
+    } else if(mixing_&&!ctrl&&(message.wParam==VK_OEM_4||message.wParam==VK_OEM_6)){
+        SendMessageW(window_,WM_COMMAND,message.wParam==VK_OEM_4?editPrevious:editNext,0);
     } else if (message.wParam == VK_OEM_PERIOD) {
         step_frame();
     } else if (message.wParam == VK_OEM_4 || message.wParam == VK_OEM_6 || message.wParam == VK_OEM_5) {
@@ -3073,17 +3835,17 @@ bool Player::handle_input(const MSG& message) {
     } else if (message.wParam == VK_F11 || (message.wParam == 'F' && GetKeyState(VK_CONTROL) >= 0) ||
                (message.wParam == VK_ESCAPE && fullScreen_)) {
         if (!(message.lParam & (1L << 30))) toggle_fullscreen();
-    } else if (message.wParam == VK_SPACE && message.hwnd != openPrompt_ && !bar_.is_button(message.hwnd)) {
-        if (!(message.lParam & (1L << 30))) toggle_play();
+    } else if (message.wParam == VK_SPACE && (mixing_ || (message.hwnd != home_.open && message.hwnd != home_.playlist &&
+               message.hwnd != home_.settings && !bar_.is_button(message.hwnd)))) {
+        if (!(message.lParam & (1L << 30))) toggle_play(true);
     } else if ((message.wParam == VK_UP || message.wParam == VK_DOWN) && GetKeyState(VK_CONTROL) >= 0) {
         const int increment = GetKeyState(VK_SHIFT) < 0 ? 1 : volumeStep;
         const int direction = message.wParam == VK_UP ? 1 : -1;
         change_volume(static_cast<int>(volume_.active) + direction * increment * std::max<WORD>(1, LOWORD(message.lParam)));
     } else if ((message.wParam == VK_LEFT || message.wParam == VK_RIGHT) &&
-               message.hwnd != bar_.controls().volume && playback_.engine) {
+               message.hwnd != bar_.controls().volume && mpv_) {
         const double delta = (message.wParam == VK_LEFT ? -5.0 : 5.0) * std::max<WORD>(1, LOWORD(message.lParam));
-        seek_relative(delta, message.wParam, (message.lParam & (1L << 30)) != 0,
-                      GetKeyState(VK_SHIFT) < 0);
+        seek_relative(delta,GetKeyState(VK_SHIFT)<0);
     } else if (message.wParam == 'V' && GetKeyState(VK_CONTROL) >= 0) {
         if (!(message.lParam & (1L << 30))) subtitle_command(toggleSubtitleVisibility);
     } else if (message.wParam == 'M') {
@@ -3103,15 +3865,17 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_CLOSE:
+        if (infoEnabled_) toggle_info();
+        live_.stop();
         playlistLoader_.cancel();
-        cancel_playlist_prefetch();
-        frameCapture_.cancel();
         save_volume();
         save_position();
-        stop_key_seek();
         if (!backgroundTest_) ui::save_window_placement(window_, title, fullScreen_ ? &placement_ : nullptr);
         reset_file_metadata();
-        playback_.close();
+        close_scene();
+        preview_.close();
+        motion_.stop();
+        mpv_.close();
         DestroyWindow(window_);
         return 0;
     case WM_DESTROY:
@@ -3123,35 +3887,36 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
         layout();
         if (changed) {
             if (minimized_) {
-                frameCapture_.cancel();
                 finish_drag_seek();
-                if (previewVisible_) hide_seek_preview();
-                finish_key_seek(false);
             }
             update_progress_timer();
-            refresh_subtitle(true);
             if (minimized_) {
-                KillTimer(window_, previewWarmTimer);
-                if (statisticsWindow_) KillTimer(statisticsWindow_, statisticsRefreshTimer);
+                if (infoEnabled_) {
+                    KillTimer(window_,infoTimer);
+                    mpv_.monitor_clock(false);
+                    preview_.monitor_clock(false);
+                }
             } else {
                 progress();
-                schedule_preview_warmup();
-                if (statisticsWindow_) {
-                    refresh_playback_statistics();
-                    SetTimer(statisticsWindow_, statisticsRefreshTimer, statisticsRefreshInterval, nullptr);
-                }
+                if (infoEnabled_) { refresh_info(); SetTimer(window_,infoTimer,500,nullptr); }
             }
-            arm_playlist_prefetch();
         }
         return 0;
     }
     case WM_GETMINMAXINFO: {
         const UINT dpi = GetDpiForWindow(window_);
         auto& limits = *reinterpret_cast<MINMAXINFO*>(lp);
-        const auto minimum = ui::window_size(window_, dpi, ui::MediaToolbar::minimumWidth, 200);
+        const auto minimum = ui::window_size(window_, dpi, ui::MediaToolbar::minimumWidth, audioVisible_?320:200);
         limits.ptMinTrackSize = {minimum.cx, minimum.cy};
         return 0;
     }
+    case WM_EXITSIZEMOVE:
+        if(ready_&&wantMotion_&&motionMonitor_!=MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST))
+            update_motion();
+        break;
+    case WM_DISPLAYCHANGE:
+        if(ready_&&wantMotion_)update_motion();
+        break;
     case WM_DPICHANGED:
         apply_theme();
         if (!fullScreen_) ui::apply_dpi_rect(window_, *reinterpret_cast<const RECT*>(lp));
@@ -3164,8 +3929,6 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) {
             finish_drag_seek();
-            // Key-up may go to the newly active window.
-            finish_key_seek(false);
             volumeWheelRemainder_ = 0;
             bar_.clear_hover();
             hide_fullscreen_toolbar(false);
@@ -3177,18 +3940,69 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
     case WM_CONTEXTMENU: {
         const HWND control = reinterpret_cast<HWND>(wp);
         const auto& controls = bar_.controls();
-        if (control == controls.volume) volume_menu(control);
-        else if (control == controls.play && playback_.engine) transport_menu();
+        if (control == controls.volume || control == controls.mute) volume_menu(control);
+        else if (control == controls.play && mpv_) transport_menu();
+        else if (control == controls.audio) audio_command_menu(media::panel);
         else if (control == controls.playlist) playlist_menu();
         else if ((control == controls.timeline || control == controls.time) && can_jump_to_time())
             timeline_menu(control, lp);
         else video_menu(lp);
         return 0;
     }
+    case refreshTools:
+        if((audioVisible_||mixing_)&&!fullScreen_)layout();
+        return 0;
+    case media::mixDone:
+        if (wp==live_.serial()) {
+            live_.stop();
+            set_playing(false);
+            if (!lp) pane_.status(L"믹스 재생 실패 · 오디오 출력 장치를 확인하세요.");
+            progress();
+        }
+        return 0;
+    case media::audio_done: audio_finished(wp); if(audioVisible_)layout(); return 0;
+    case media::recording_done: {
+        const auto path=recorder_.finish();
+        if(audioVisible_)layout();
+        caption(nullptr);
+        if (path.empty()) MessageBoxW(window_,L"녹음 장치와 저장 공간을 확인해 주세요.",title,MB_ICONWARNING);
+        else open(path.c_str());
+        return 0;
+    }
     case WM_COMMAND:
+        if(LOWORD(wp)>=scaleBase&&LOWORD(wp)<flowBase+4){
+            quality_command(LOWORD(wp),reinterpret_cast<HWND>(lp));
+            return 0;
+        }
+        if(LOWORD(wp)==media::audioMenu&&lp&&audioVisible_&&
+           (lp==reinterpret_cast<LPARAM>(pane_.window)||lp==reinterpret_cast<LPARAM>(pane_.edit))){
+            graph_menu(lp==reinterpret_cast<LPARAM>(pane_.window));
+            return 0;
+        }
+        if(LOWORD(wp)==media::trackMore||LOWORD(wp)==media::exportOptions){
+            track_popup(reinterpret_cast<HWND>(lp),LOWORD(wp)==media::exportOptions);
+            return 0;
+        }
+        if(LOWORD(wp)==media::editLayer&&mixing_&&pane_.lane()<layers_.size()&&layers_[pane_.lane()].picture){
+            audio_command_menu(media::visualEdit);
+            return 0;
+        }
+        if (LOWORD(wp)>=media::audioMenu && LOWORD(wp)<=media::lowerTrack) {
+            audio_command_menu(LOWORD(wp));
+            return 0;
+        }
         switch (LOWORD(wp)) {
+        case toggleMotion:
+            wantMotion_=!wantMotion_;
+            motionError_=false;
+            update_motion();
+            if(audioVisible_)layout();
+            if(!backgroundTest_)ui::write_setting(title,L"NvidiaMotion",wantMotion_);
+            if(infoEnabled_)refresh_info();
+            return 0;
         case saveFrame: save_frame(); return 0;
-        case openFrameFolder: media::open_frames_folder(window_); return 0;
+        case openFrameFolder: if (const auto folder = capture_folder(); !folder.empty())
+            ShellExecuteW(window_, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); return 0;
         case openFile:
         case openFromVideo: browse(); return 0;
         case enqueueFiles: browse(FileSelection::enqueue); return 0;
@@ -3201,20 +4015,40 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
         case togglePlaylistRepeat:
             if (!playlist_.empty()) {
                 playlistRepeat_ = !playlistRepeat_.value_or(false);
-                cancel_playlist_prefetch();
-                arm_playlist_prefetch();
                 ui::write_setting(title, L"PlaylistRepeat", *playlistRepeat_ ? 1 : 0);
             }
             return 0;
         case revealMediaFile: reveal_media_file(); return 0;
-        case playPause: toggle_play(); return 0;
-        case seekForward: seek_relative(5.0, VK_RIGHT, false, true); return 0;
-        case seekBack: seek_relative(-5.0, VK_LEFT, false, true); return 0;
+        case editSpeed:{
+            const HMENU menu=CreatePopupMenu();
+            if(!menu)return 0;
+            append_rate_commands(menu,ready_&&!startPending_);
+            RECT rect{};
+            const auto button=bar_.controls().speed;
+            GetWindowRect(button,&rect);
+            const auto id=track_media_menu(menu,TPM_LEFTALIGN|TPM_TOPALIGN,rect.left,rect.bottom,button);
+            SetFocus(window_);
+            if(id)rate_command(id);
+            return 0;
+        }
+        case editPrevious: case editNext:{
+            if(!mixing_)return 0;
+            if(live_.active())toggle_play();
+            const double at=live_.position();
+            const auto* clip=media::picture_at(layers_,at);
+            const double fps=clip&&clip->picture.fps>0?clip->picture.fps*clip->tempo:30.;
+            seek(at+(LOWORD(wp)==editPrevious?-1.:1.)/fps);
+            SetFocus(window_);
+            return 0;
+        }
+        case playPause: if(audioVisible_)SetFocus(window_);toggle_play(); return 0;
+        case seekForward: seek_relative(5.0, true); return 0;
+        case seekBack: seek_relative(-5.0, true); return 0;
         case fullscreen: toggle_fullscreen(); return 0;
         case settings: preferences(); return 0;
         case showShortcuts: show_shortcuts(); return 0;
         case subtitleMenu: show_subtitle_menu(); return 0;
-        case playbackStatistics: show_playback_statistics(); return 0;
+        case showInfo: toggle_info(); return 0;
         case chooseChapter: show_chapters(); return 0;
         case nextFrame: step_frame(); return 0;
         case resumePosition: resume_position(); return 0;
@@ -3234,14 +4068,39 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
             chapter_command(LOWORD(wp)) ||
             loop_command(LOWORD(wp)) || rate_command(LOWORD(wp))) return 0;
         break;
-    case media::subtitles_ready_message:
-        update_file_metadata(wp);
+    case media::mpv_downloading:
+        set_video_message(L"재생 모듈 다운로드 중 (32.2 MB)…");
         return 0;
-    case media::external_subtitle_ready_message:
-        apply_external_subtitle(wp);
+    case media::motionReady:
+        if(motion_.owns(reinterpret_cast<HWND>(lp)))finish_quality_start(true);
         return 0;
-    case media::seek_preview_ready:
-        update_seek_preview(wp);
+    case media::motionFailed:
+        if(motion_.owns(reinterpret_cast<HWND>(lp))){
+            stop_motion();motionError_=true;
+            caption(L"GPU 보간 오류 · 원본으로 재생합니다");
+        }
+        return 0;
+    case media::mpv_ready:
+        if (!loadingModule_) return 0;
+        loadingModule_ = false;
+        {
+            const auto saved=backgroundTest_?0u:ui::read_setting(title,L"VideoQuality",0);
+            flowMode_=backgroundTest_?0u:(ui::read_setting(title,L"MotionFlowMode",0)&3u);
+            quality_={(saved&32u)?4u:(saved&3u),(saved>>2)&3u,(saved&16u)!=0};
+            if(launchFlow)flowMode_=*launchFlow;
+            if(launchQuality)quality_={*launchQuality,0,false};
+        }
+        wantMotion_=backgroundTest_?GetEnvironmentVariableW(L"FW3_MEDIA_QA_FLOW",nullptr,0)!=0:
+            ui::read_setting(title,L"NvidiaMotion",0)!=0;
+        if(launchInterpolation)wantMotion_=*launchInterpolation;
+        if (!mpv_.initialize(pendingModule_.exchange(nullptr), window_, render_)) {
+            mpv_.close();
+            fail(L"재생 모듈을 준비할 수 없습니다. 인터넷 연결을 확인한 뒤 파일을 다시 열어 주세요.");
+        } else if (startPending_) start_file();
+        return 0;
+    case media::mpv_wakeup:
+        process_events();
+        if (preview_) picture_events();
         return 0;
     case WM_HSCROLL:
         if (reinterpret_cast<HWND>(lp) == bar_.controls().timeline) {
@@ -3283,97 +4142,65 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
         playlistSaving_ = false;
         if (!wp) MessageBoxW(window_, L"재생 목록을 저장할 수 없습니다.", title, MB_OK | MB_ICONWARNING);
         return 0;
-    case media::frame_capture_ready:
-        if (!ready_ || !hasVideo_ || minimized_) return 0;
-        if (!wp) MessageBoxW(window_, L"현재 화면을 저장할 수 없습니다.", title, MB_OK | MB_ICONWARNING);
-        else if (SetTimer(window_, frameCaptureTimer, 1600, nullptr)) caption(L"화면 저장됨");
-        return 0;
-    case media::seek_preview_finished:
-        if (wp == previewGeneration_ && previewContinuing_) {
-            previewContinuing_ = false;
-            if (playing_ && seek_preview_can_handoff()) {
-                hide_seek_preview();
-                refresh_subtitle(true);
-            }
-        }
-        return 0;
-    case media::media_event:
-        if (playback_.matches(wp)) on_media(static_cast<DWORD>(lp));
-        else if (prefetchState_ != PrefetchState::retiring && prefetchedPlayback_.matches(wp)) {
-            if (lp == MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH && prefetchState_ == PrefetchState::opening) {
-                if (!prefetchedPlayback_.engine->HasVideo()) {
-                    prefetchState_ = PrefetchState::ready;
-                } else {
-                    if (prefetchedPlayback_.uses_composition_output()) {
-                        DWORD width{}, height{};
-                        SIZE aspect{};
-                        if (SUCCEEDED(prefetchedPlayback_.engine->GetVideoAspectRatio(&width, &height)) &&
-                            width <= LONG_MAX && height <= LONG_MAX)
-                            aspect = {static_cast<LONG>(width), static_cast<LONG>(height)};
-                        RECT bounds{};
-                        GetClientRect(prefetchedRender_, &bounds);
-                        prefetchedPlayback_.resize(bounds, aspect, false);
-                    }
-                    if (prefetchedPlayback_.prime_video(video_container(prefetchedPath_.c_str()) == VideoContainer::mp4))
-                        prefetchState_ = PrefetchState::stepping;
-                }
-            } else if (lp == MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED && prefetchState_ == PrefetchState::stepping) {
-                prefetchState_ = PrefetchState::ready;
-            } else if (lp == MF_MEDIA_ENGINE_EVENT_ERROR) cancel_playlist_prefetch();
-        }
-        return 0;
     case qa_statistic:
-        if (backgroundTest_) {
-            if (wp >= qa_open_stage_base && wp - qa_open_stage_base < qaOpenStages_.size()) {
-                const auto ticks = qaOpenStages_[wp - qa_open_stage_base].QuadPart;
-                if (!ticks) return -1;
-                LARGE_INTEGER frequency{};
-                QueryPerformanceFrequency(&frequency);
-                return static_cast<LRESULT>((ticks - qaOpenStarted_.QuadPart) * 1000000 / frequency.QuadPart);
-            }
-            if (wp == 4) return static_cast<LRESULT>(qaSeekedAt_.QuadPart);
-            if (wp == 6) return static_cast<LRESULT>(qaOpenTiming_.shutdownUs);
-            if (wp == 7) return qaOpenTiming_.agile;
-            if (wp == 44) return playback_.reused_preview_device() ? S_OK : S_FALSE;
-            if (wp == 14) return static_cast<LRESULT>(qaPreviewSubmittedAt_);
-            if (wp == 13) return previewWarm_;
-            if (wp == 33) return pendingAudioTrack_.has_value();
-            if (wp == 34) return qaPrefetchedOpen_;
-            if (wp == 35) return prefetchState_ == PrefetchState::ready;
-            if (wp == 12) return static_cast<LRESULT>(qaPreviewHiddenAt_.QuadPart);
-            if (wp == 11) return static_cast<LRESULT>(seekPreview_.resume_present_time());
-            if (wp == 5 && playback_.engine) {
-                const double seconds = playback_.engine->GetCurrentTime();
-                return std::isfinite(seconds) && seconds >= 0 && seconds <= 999999999
-                    ? static_cast<LRESULT>(std::llround(seconds * 1000000)) : -1;
-            }
-            std::optional<ULONG> count;
-            switch (wp) {
-            case 0: count = playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED); break;
-            case 1: count = playback_.frame_count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED); break;
-            case 2: count = prerollDropped_; break;
-            case 3: count = subtitleInterval_; break;
-            case 8: count = qaAspectReads_; break;
-            case 9: count = static_cast<ULONG>(chapters_.size()); break;
-            case 10: count = qaPreviews_; break;
-            case 31: count = qaFullscreenToolbarChecks_; break;
-            case 32: count = qaDeferredAudioTracks_; break;
-            }
-            return count ? static_cast<LRESULT>(*count) : -1;
+        if (!backgroundTest_ || !ready_) return -1;
+        if (wp == 0) return static_cast<LRESULT>(mpv_.number("estimated-frame-number", -1));
+        if (wp == 1) return static_cast<LRESULT>(mpv_.number("frame-drop-count", -1));
+        if (wp == 2) return static_cast<LRESULT>(mpv_.number("decoder-frame-drop-count", -1));
+        if (wp == 5) return static_cast<LRESULT>(mpv_.number("time-pos") * 1000000);
+        if (wp == 8) return static_cast<LRESULT>(mpv_.clock_jitter_ms().value_or(-1)*1000);
+        if (wp == 9) return static_cast<LRESULT>(chapters_.size());
+        if (wp == 14) return qaRestartCount_;
+        if (wp == 15) return motion_.active()?static_cast<LRESULT>(motion_.generated.load()):-1;
+        if (wp == 16) return motion_.presented.load();
+        if (wp == 17) return motion_.gpuUs.load();
+        if (wp == 18) return motion_.missed.load();
+        if (wp == 19) return mpv_.text("hwdec-current")==L"d3d11va";
+        if (wp == 20) return mpv_.text("current-vo")==L"libmpv";
+        if (wp == 21) return motionError_;
+        if (wp == 22) return motion_.active()&&motion_.costActive.load();
+        if (wp == 23) return motion_.active()?motion_.analysisSize.load():0;
+        if (wp == 26) return motion_.active()?motion_.protectedPairs.load():0;
+        if (wp == 25) return motion_.active()?motion_.hintPairs.load():0;
+        if (wp == 24) {
+            const auto passes=mpv_.text("vo-passes");
+            if(passes.find(L"\"desc\"")==passes.npos)return -1;
+            return passes.find(L"EASU -")!=passes.npos&&passes.find(L"RCAS -")!=passes.npos;
         }
-        break;
+        if (wp == 27 && mixing_)return scene_.presents.load();
+        if (wp == 10 && mixing_) return static_cast<LRESULT>(live_.position()*1000000);
+        if (wp == 11 && previewLoaded_ && preview_) return static_cast<LRESULT>(preview_.number("time-pos",-1)*1000000);
+        if (wp == 12 && mixing_) return static_cast<LRESULT>(layers_.size());
+        if (wp == 13 && mixing_) return static_cast<LRESULT>((pane_.limit()-pane_.start())*1000000);
+        return -1;
     case qa_seek:
-        if (backgroundTest_ && ready_ && !startPending_ && duration_ > 0) {
-            qaSeekedAt_ = {};
-            seek(static_cast<double>(wp) / 1000);
-            qaSeekPending_ = activeSeek_.has_value();
-            return 1;
-        }
+        if (!backgroundTest_ || !can_jump_to_time()) return 0;
+        seek(static_cast<double>(wp) / 1000);
+        return 1;
+    case media::sceneError:
+        if(sceneWindow_)pane_.status(L"합성 미리보기를 처리하지 못했습니다. 영상 원본과 GPU를 확인하세요.");
         return 0;
     case WM_TIMER:
-        if (wp == playlistPrefetchTimer) {
-            KillTimer(window_, playlistPrefetchTimer);
-            update_playlist_prefetch();
+        if(wp==encodingTimer&&encoding_){
+            const int percent=encoding_->progress.load();
+            if(!encoding_->cancel&&percent!=lastPercent_){
+                lastPercent_=percent;
+                constexpr const wchar_t* names[]={L"자동",L"NVENC",L"Quick Sync",L"CPU",L"영상 복사"};
+                const int device=std::clamp(encoding_->device.load(),0,4);
+                pane_.status((percent<0?std::wstring(L"인코더 준비 중"):std::wstring(names[device])+L"  "+std::to_wstring(percent)+L"%")+L"  ·  Esc 취소");
+            }
+            return 0;
+        }
+        if(wp==qualityStartTimer){finish_quality_start(true);return 0;}
+        if (wp==infoTimer) { refresh_info(); return 0; }
+        if (wp == auditionTimer) {
+            if (!ready_ || !auditionEnd_ || (!activeSeek_ && mpv_.number("time-pos")>=*auditionEnd_)) {
+                const auto origin=clickOrigin_;
+                if (ready_ && auditionEnd_) mpv_.set("pause","yes");
+                auditionEnd_.reset();clickOrigin_.reset();
+                KillTimer(window_,auditionTimer);
+                if(ready_&&origin&&!mixing_)seek(*origin);
+            }
             return 0;
         }
         if (wp == frameCaptureTimer) {
@@ -3381,55 +4208,11 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
             if (ready_) caption(nullptr);
             return 0;
         }
-        if (wp == previewWarmTimer) {
-            KillTimer(window_, previewWarmTimer);
-            if (!minimized_ && !previewWarmRequested_ && playing_ && !keySeek_ && !dragSeek_ && !previewVisible_ &&
-                previewAllowed_ && playback_.supports_preview()) {
-                previewWarmRequested_ = seekPreview_.request(window_, ++previewGeneration_, 0, 0, true);
-            }
-            return 0;
-        }
-        if (wp == previewTimer) {
-            const auto elapsed = GetTickCount64() - previewRelease_;
-            const auto& engine = playback_.engine;
-            const bool ready = playing_ ? seek_preview_can_handoff() :
-                               elapsed >= 65 && engine && !engine->IsSeeking();
-            if (ready || elapsed >= (previewHandoff_ ? media::seek_preview_handoff_ms : 220)) {
-                hide_seek_preview();
-                refresh_subtitle(true);
-            }
-            return 0;
-        }
-        if (wp == seekKeyTimer) {
-            if (keySeek_ && (keySeek_->single ||
-                (GetTickCount64() - keySeek_->lastInput >= seekKeyTimeout &&
-                 GetAsyncKeyState(static_cast<int>(keySeek_->key)) >= 0))) finish_key_seek();
-            return 0;
-        }
-        if (wp == frameStepTimer) {
-            KillTimer(window_, frameStepTimer);
-            frameStepPending_ = false;
-            if (apply_pending_audio_track()) {
-                progress();
-                refresh_subtitle();
-            }
-            return 0;
-        }
-        if (wp == startTimer) {
-            if (startPending_) start_clock();
-            return 0;
-        }
-        if (wp == scrubTimer) {
-            if (dragSeek_ && activeSeek_ && playback_.engine->IsSeeking()) return 0;
-            KillTimer(window_, scrubTimer);
-            if (const auto target = std::exchange(scrubTarget_, std::nullopt)) seek(*target);
-            return 0;
-        }
+
         if (wp == fullscreenToolbarTimer) {
             KillTimer(window_, fullscreenToolbarTimer);
             fullscreenToolbarCheckPending_ = false;
             if (fullscreenToolbar_ != FullscreenToolbar::pointer) return 0;
-            if (backgroundTest_) ++qaFullscreenToolbarChecks_;
             GUITHREADINFO info{sizeof(info)};
             if (GetGUIThreadInfo(GetCurrentThreadId(), &info) &&
                 (info.hwndCapture || (info.flags & GUI_INMENUMODE))) {
@@ -3455,27 +4238,11 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == progressTimer) progress();
-        if (wp == subtitleTimer) refresh_subtitle();
-        if (wp == sidecarTimer) {
-            KillTimer(window_, sidecarTimer);
-            auto path = std::exchange(pendingSidecar_, {});
-            auto metadataPath = std::exchange(pendingMetadataPath_, {});
-            const bool loadSidecar = playback_.engine && !path.empty() && !subtitles_.loaded();
-            const bool scanSidecar = loadSidecar && !explicitSidecar_;
-            if (scanSidecar || !metadataPath.empty()) {
-                using Loader = media::SubtitleLoader;
-                const auto metadata = Loader::metadata_for(metadataPath.c_str());
-                const auto sidecar = scanSidecar ? Loader::SidecarMode::adjacent : Loader::SidecarMode::none;
-                embeddedLoading_ = metadata == Loader::Metadata::matroska;
-                subtitleLoader_.start(window_, scanSidecar ? std::move(path) : std::move(metadataPath),
-                                      metadata, sidecar);
-            }
-            if (loadSidecar && explicitSidecar_) load_subtitle(path.c_str());
-        }
+
         return 0;
     case WM_DRAWITEM:
         if (const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-            item.hwndItem == openPrompt_ ? ui::draw_button(ui_, item) : bar_.draw_button(item)) return TRUE;
+            home_.draw(ui_, item) || bar_.draw_button(item)) return TRUE;
         break;
     case WM_NOTIFY:
         return bar_.customize(*reinterpret_cast<const NMHDR*>(lp));
@@ -3501,6 +4268,73 @@ LRESULT CALLBACK Player::window_proc(HWND window, UINT message, WPARAM wp, LPARA
     return self ? self->dispatch(message, wp, lp) : DefWindowProcW(window, message, wp, lp);
 }
 
+void Player::finish_object(bool commit){
+    auto hit=std::exchange(objectDrag_,media::SceneHit{});
+    if(hit.index==SIZE_MAX)return;
+    if(GetCapture()==video_)ReleaseCapture();
+    if(!mixing_||hit.index>=layers_.size()||monitor_.size()!=layers_.size())return;
+    auto value=monitor_[hit.index].visual;
+    monitor_.clear();
+    if(commit&&value!=layers_[hit.index].visual){
+        remember_mix();
+        layers_[hit.index].visual=std::move(value);
+    }
+    sceneDirty_=true;
+    if(commit)refresh_layers(hit.index,{},true);
+    else sync_picture(true);
+    scene_.select(hit.index,hit.text);
+}
+
+bool Player::object_input(UINT msg,LPARAM lp){
+    if(!mixing_||!sceneWindow_||writing_)return false;
+    if(msg==WM_CANCELMODE||msg==WM_CAPTURECHANGED){
+        finish_object(false);return false;
+    }
+    if(msg==WM_SETCURSOR&&LOWORD(lp)==HTCLIENT){
+        POINT pt{};GetCursorPos(&pt);ScreenToClient(video_,&pt);
+        auto h=scene_.hit(pt);
+        if(h.index==SIZE_MAX||infoOverlay_.action_at(pt)!=ui::MediaInfoOverlay::Action::none)return false;
+        SetCursor(LoadCursorW(nullptr,!h.horizontal?IDC_SIZEALL:h.horizontal==h.vertical?IDC_SIZENWSE:IDC_SIZENESW));
+        return true;
+    }
+    POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+    if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONDBLCLK){
+        if(infoOverlay_.action_at(pt)!=ui::MediaInfoOverlay::Action::none)return false;
+        const auto hit=scene_.hit(pt);
+        if(hit.index>=layers_.size()){scene_.select();return false;}
+        auto& l=layers_[hit.index];
+        if(l.disabled||!l.picture||(hit.text?l.visual.text.empty():!l.visual.shape))return false;
+        if(live_.active())toggle_play();
+        videoPress_.reset();videoClickWasPaused_.reset();
+        SetFocus(window_);SetCapture(video_);
+        objectDrag_=hit;objectStart_=pt;monitor_=layers_;
+        scene_.select(hit.index,hit.text);
+        return true;
+    }
+    auto& hit=objectDrag_;
+    if(hit.index==SIZE_MAX||(msg!=WM_MOUSEMOVE&&msg!=WM_LBUTTONUP))return false;
+    if(hit.index>=layers_.size()||monitor_.size()!=layers_.size()){finish_object(false);return true;}
+    const float dx=float(pt.x-objectStart_.x),dy=float(pt.y-objectStart_.y);
+    const float u=dx*hit.xx+dy*hit.xy,v=dx*hit.yx+dy*hit.yy;
+    auto next=layers_[hit.index].visual;
+    if(!hit.horizontal){
+        auto& x=hit.text?next.tx:next.sx;
+        auto& y=hit.text?next.ty:next.sy;
+        x=std::clamp(x+int(std::lround(100*u)),0,100);
+        y=std::clamp(y+int(std::lround(100*v)),0,100);
+    }else if(hit.text){
+        const float scale=1+(u*hit.horizontal*hit.rx+v*hit.vertical*hit.ry)/(hit.rx*hit.rx+hit.ry*hit.ry);
+        next.size=std::clamp(int(std::lround(next.size*scale)),1,40);
+    }else{
+        next.sw=std::clamp(next.sw+int(std::lround(200*u*hit.horizontal)),1,100);
+        next.sh=std::clamp(next.sh+int(std::lround(200*v*hit.vertical)),1,100);
+    }
+    auto& value=monitor_[hit.index].visual;
+    if(value!=next){value=std::move(next);sceneDirty_=true;sync_picture();}
+    if(msg==WM_LBUTTONUP)finish_object(true);
+    return true;
+}
+
 LRESULT CALLBACK Player::video_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_NCCREATE)
         SetWindowLongPtrW(window, GWLP_USERDATA,
@@ -3508,6 +4342,14 @@ LRESULT CALLBACK Player::video_proc(HWND window, UINT message, WPARAM wp, LPARAM
     const auto self = reinterpret_cast<Player*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (self) {
         if (message == WM_ERASEBKGND) return 1;
+        if(self->object_input(message,lp))return message==WM_SETCURSOR?TRUE:0;
+        using Action=ui::MediaInfoOverlay::Action;
+        if(message==WM_SETCURSOR&&self->infoEnabled_){
+            POINT pt{};GetCursorPos(&pt);ScreenToClient(window,&pt);
+            if(self->infoOverlay_.action_at(pt)!=Action::none){
+                SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
+            }
+        }
         if (message == WM_MOUSEMOVE && self->fullScreen_) {
             const POINT cursor{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (self->fullscreenToolbar_ == FullscreenToolbar::hidden) {
@@ -3540,23 +4382,24 @@ LRESULT CALLBACK Player::video_proc(HWND window, UINT message, WPARAM wp, LPARAM
             if (!PtInRect(&area, end) ||
                 std::abs(end.x - start->x) >= GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
                 std::abs(end.y - start->y) >= GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return 0;
-            const auto engine = self->playback_.engine;
-            std::optional<bool> wasPaused;
-            if (engine && !self->startPending_ && !self->frameStepPending_ && !engine->IsEnded())
-                wasPaused = engine->IsPaused() != FALSE;
+            const auto action=self->infoOverlay_.action_at(end);
+            if(action!=self->infoOverlay_.action_at(*start))return 0;
+            if(action==Action::measure){self->refresh_info(true);return 0;}
+            if(action==Action::next){self->infoOverlay_.next_page();return 0;}
+            if(action==Action::copy){
+                if(!ui::copy_text(self->window_,self->infoOverlay_.text()))MessageBeep(MB_ICONWARNING);
+                return 0;
+            }
+            const bool paused = self->mpv_.flag("pause");
             self->toggle_play();
-            if (engine.Get() == self->playback_.engine.Get())
-                self->videoClickWasPaused_ = wasPaused;
+            self->videoClickWasPaused_ = paused;
             return 0;
         }
         if (message == WM_LBUTTONDBLCLK) {
+            if(self->infoOverlay_.action_at({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)})!=Action::none)return 0;
             // The first click already took effect. Restore playback for fullscreen.
             const auto wasPaused = std::exchange(self->videoClickWasPaused_, std::nullopt);
-            const auto engine = self->playback_.engine;
-            if (wasPaused && engine) {
-                if (*wasPaused) engine->Pause();
-                else if (const auto result = engine->Play(); FAILED(result)) self->fail(result);
-            }
+            if (wasPaused) self->mpv_.set("pause", *wasPaused ? "yes" : "no");
             SendMessageW(self->window_, WM_COMMAND, fullscreen, 0);
             return 0;
         }
@@ -3606,6 +4449,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                     player.open_selection(std::vector<std::wstring>(argv + 2, argv + argc));
                 } else {
                     const auto options = media::parse_play_options(argc - 2, argv + 2).value_or(media::PlayOptions{});
+                    player.launchQuality=options.quality;
+                    player.launchFlow=options.flow;
+                    player.launchInterpolation=options.interpolation;
                     player.open(argv[1], options.subtitle, options.audioOutput);
                 }
             }
@@ -3614,7 +4460,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             MSG message{};
             BOOL status;
             while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-                if (player.translate_statistics_dialog(message)) continue;
                 if (player.handle_input(message)) continue;
                 if (message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
                     IsDialogMessageW(GetAncestor(message.hwnd, GA_ROOT), &message)) continue;

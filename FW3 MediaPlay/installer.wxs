@@ -3,7 +3,7 @@
   <?define Capabilities = "Software\FW3MediaPlay\Capabilities" ?>
   <?define MediaProgId = "FW3MediaPlay.Media" ?>
   <?define PlayerApplication = "Software\Classes\Applications\FW3MediaPlay.exe" ?>
-  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.4.114" Scope="perMachine"
+  <Package Name="FW3 MediaPlay" Manufacturer="FW3" Version="0.9.33" Scope="perMachine"
            UpgradeCode="30FF4325-A8DD-4758-B3B9-4345553AD0BE">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 MediaPlay is installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -11,6 +11,13 @@
     <Property Id="ARPPRODUCTICON" Value="MediaPlayIcon.ico" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="FW3 MediaPlay">
+        <Directory Id="ShaderDirectory" Name="Shaders">
+          <?foreach Shader in $(var.ShaderList) ?>
+            <Component Id="$(var.Shader)" Guid="*">
+              <File Source="$(var.Shaders)\$(var.Shader).glsl" KeyPath="yes" />
+            </Component>
+          <?endforeach?>
+        </Directory>
         <Component Id="Player" Guid="*">
           <File Id="PlayerExe" Source="$(var.GUI)" KeyPath="yes">
             <Shortcut Id="StartMenuPlayer" Name="FW3 MediaPlay" Directory="ProgramMenuFolder"
@@ -20,29 +27,8 @@
         <Component Id="Cli" Guid="*">
           <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" />
         </Component>
-        <Component Id="AvCodec" Guid="*">
-          <File Source="$(var.Runtime)\avcodec-62.dll" KeyPath="yes" />
-        </Component>
-        <Component Id="AvUtil" Guid="*">
-          <File Source="$(var.Runtime)\avutil-60.dll" KeyPath="yes" />
-        </Component>
-        <Component Id="AvFormat" Guid="*">
-          <File Source="$(var.Runtime)\avformat-62.dll" KeyPath="yes" />
-        </Component>
-        <Component Id="SwResample" Guid="*">
-          <File Source="$(var.Runtime)\swresample-6.dll" KeyPath="yes" />
-        </Component>
-        <Component Id="LibAss" Guid="*">
-          <File Source="$(var.Runtime)\libass-9.dll" KeyPath="yes" />
-        </Component>
-        <Component Id="FriBidi" Guid="*">
-          <File Source="$(var.Runtime)\fribidi-0.dll" KeyPath="yes" />
-        </Component>
         <Component Id="ThirdPartyNotices" Guid="*">
           <File Name="THIRD-PARTY-NOTICES.txt" Source="$(var.Notices)" KeyPath="yes" />
-        </Component>
-        <Component Id="AvFormatSourcePatch" Guid="*">
-          <File Source="$(var.FfmpegPatch)" KeyPath="yes" />
         </Component>
         <Component Id="CliRegistration" Guid="*">
           <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3media.exe"
@@ -79,18 +65,14 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <Feature Id="Main" Title="FW3 MediaPlay">
+      <?foreach Shader in $(var.ShaderList) ?>
+        <ComponentRef Id="$(var.Shader)" />
+      <?endforeach?>
       <ComponentRef Id="Player" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="CliRegistration" />
       <ComponentRef Id="FileAssociations" />
-      <ComponentRef Id="AvCodec" />
-      <ComponentRef Id="AvUtil" />
-      <ComponentRef Id="AvFormat" />
-      <ComponentRef Id="SwResample" />
-      <ComponentRef Id="LibAss" />
-      <ComponentRef Id="FriBidi" />
       <ComponentRef Id="ThirdPartyNotices" />
-      <ComponentRef Id="AvFormatSourcePatch" />
     </Feature>
   </Package>
 </Wix>

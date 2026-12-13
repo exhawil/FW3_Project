@@ -43,14 +43,8 @@ inline bool read(const wchar_t* group, const wchar_t* name, void* data, DWORD& b
     } catch (...) { return false; }
 }
 
-inline bool write(const wchar_t* group, const wchar_t* name, const void* data, DWORD bytes) noexcept {
+inline bool write_file_atomic(const std::filesystem::path& path,const void* data,DWORD bytes) noexcept {
     try {
-        const auto folder = directory(group);
-        if (folder.empty()) return false;
-        std::error_code error;
-        std::filesystem::create_directories(folder, error);
-        if (error) return false;
-        const auto path = folder / (std::wstring(name) + L".bin");
         static volatile LONG counter = 0;
         auto temporary = path;
         temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
@@ -66,6 +60,18 @@ inline bool write(const wchar_t* group, const wchar_t* name, const void* data, D
                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
         DeleteFileW(temporary.c_str());
         return false;
+    } catch (...) { return false; }
+}
+
+inline bool write(const wchar_t* group, const wchar_t* name, const void* data, DWORD bytes) noexcept {
+    try {
+        const auto folder = directory(group);
+        if (folder.empty()) return false;
+        std::error_code error;
+        std::filesystem::create_directories(folder, error);
+        if (error) return false;
+        const auto path = folder / (std::wstring(name) + L".bin");
+        return write_file_atomic(path,data,bytes);
     } catch (...) { return false; }
 }
 

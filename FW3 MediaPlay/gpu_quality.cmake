@@ -1,0 +1,20 @@
+# Reuse the actual mpv hook bodies in D3D11. The host supplies rgb(), luma,
+# chroma, desktop, linearClamp and ScaledVertex in the containing shader.
+set(SIGMA 0.033)
+set(AMOUNT 0.42)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_LIST_DIR}/shaders/FW3Clean.glsl.in" "${CMAKE_CURRENT_LIST_DIR}/shaders/FW3Detail.glsl")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/shaders/FW3Clean.glsl.in" clean)
+string(CONFIGURE "${clean}" clean @ONLY)
+string(REPLACE "vec3(1e4)" "1e4" clean "${clean}")
+string(REPLACE "vec3(-1e4)" "-1e4" clean "${clean}")
+string(REPLACE "vec4 hook()" "float4 clean_pixel(float4 pos:SV_Position):SV_Target" clean "${clean}")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/shaders/FW3Detail.glsl" detail)
+string(REPLACE "vec4 hook()" "float4 detail_pixel(ScaledVertex fragment):SV_Target" detail "${detail}")
+string(REPLACE "fw3Y(vec2 offset)" "fw3Y(float2 uv,vec2 offset)" detail "${detail}")
+string(REPLACE "fw3Y(vec2(" "fw3Y(fragment.uv,vec2(" detail "${detail}")
+string(REPLACE "HOOKED_pos+offset" "uv+offset" detail "${detail}")
+foreach(v IN ITEMS y .015 .075 .20 .52)
+    string(REPLACE "vec2(${v})" "vec2(${v},${v})" detail "${detail}")
+endforeach()
+configure_file("${CMAKE_CURRENT_LIST_DIR}/gpu_quality.in" "gpu_quality.inc" @ONLY)

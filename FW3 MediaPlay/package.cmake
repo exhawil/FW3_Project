@@ -2,11 +2,14 @@ if(NOT CONFIG STREQUAL "Release")
     message(FATAL_ERROR "Build FW3MediaPlayMsi with --config Release.")
 endif()
 
-set(notices "${SOURCE}/dependencies/THIRD-PARTY-NOTICES.txt")
+set(notices "${SOURCE}/dependencies/mpv-notice.txt")
 set(installedBytes 0)
-foreach(file "${GUI}" "${CLI}" "${notices}" "${RUNTIME}/avcodec-62.dll" "${RUNTIME}/avutil-60.dll"
-        "${RUNTIME}/avformat-62.dll" "${RUNTIME}/swresample-6.dll" "${RUNTIME}/libass-9.dll"
-        "${RUNTIME}/fribidi-0.dll" "${SOURCE}/dependencies/ffmpeg-matroska-skip.patch")
+set(shaderDir "${BUILD}/${CONFIG}/Shaders")
+set(payload "")
+foreach(shader IN LISTS SHADERS)
+    list(APPEND payload "${shaderDir}/${shader}.glsl")
+endforeach()
+foreach(file ${payload} "${GUI}" "${CLI}" "${notices}")
     file(SIZE "${file}" bytes)
     math(EXPR installedBytes "${installedBytes} + ${bytes}")
 endforeach()
@@ -17,8 +20,8 @@ endif()
 set(package "${BUILD}/FW3MediaPlay-Setup.msi")
 execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
-        -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Runtime=${RUNTIME}" -d "Notices=${notices}"
-        -d "FfmpegPatch=${SOURCE}/dependencies/ffmpeg-matroska-skip.patch"
+        -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Notices=${notices}"
+        -d "Shaders=${shaderDir}" -d "ShaderList=${SHADERS}"
         -d "IconFile=${SOURCE}/FW3MediaPlay.ico"
         -o "${package}"
     COMMAND_ERROR_IS_FATAL ANY)
