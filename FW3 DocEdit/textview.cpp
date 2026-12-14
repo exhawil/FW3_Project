@@ -88,6 +88,12 @@ void write_output(DWORD stream, std::string_view utf8) {
 }
 
 fs::path find_textview() {
+    wchar_t module[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, module, 32768);
+    if (length && length < 32768) {
+        const auto local = fs::path(module).replace_filename(L"fw3text.exe");
+        if (fs::is_regular_file(local)) return local;
+    }
     constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\fw3text.exe";
     wchar_t value[32768];
     DWORD size = sizeof(value);
@@ -101,7 +107,7 @@ fs::path find_textview() {
 }
 
 void launch_editor(const fs::path& executable, const fs::path& file) {
-    const auto args = file.empty() ? std::wstring{} : fw3::app::quote(fs::absolute(file).native());
+    const auto args = file.empty() ? std::wstring{} : L"--edit " + fw3::app::quote(fs::absolute(file).native());
     const auto result = ShellExecuteW(nullptr, L"open", executable.c_str(),
                                      args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(result) <= 32) throw Error(L"편집기 창을 열 수 없습니다.");

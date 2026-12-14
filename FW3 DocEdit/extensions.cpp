@@ -46,7 +46,7 @@ std::wstring normalized(std::wstring_view value) {
     std::transform(result.begin(), result.end(), result.begin(), [](wchar_t ch) {
         return static_cast<wchar_t>(std::towlower(ch));
     });
-    if (is_pdf(fs::path(L"file" + result))) return {};
+    if (is_read_only_format(fs::path(L"file" + result))) return {};
     try { require_text_path(fs::path(L"file" + result)); }
     catch (const Error&) { return {}; }
     return result;

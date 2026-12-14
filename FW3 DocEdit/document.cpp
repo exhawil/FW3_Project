@@ -170,12 +170,12 @@ bool extension_is(const fs::path& path, const wchar_t* extension) {
 
 } // namespace
 
-bool is_pdf(const fs::path& path) {
-    return extension_is(path, L".pdf");
+bool is_read_only_format(const fs::path& path) {
+    return extension_is(path, L".pdf") || extension_is(path, L".epub");
 }
 
 void require_text_path(const fs::path& path) {
-    if (is_pdf(path)) throw Error(L"PDF는 FW3 TextView에서 열 수 있습니다.");
+    if (is_read_only_format(path)) throw Error(L"PDF와 EPUB은 읽기 전용입니다.");
     for (const auto extension : {L".doc", L".docx", L".docm", L".dot", L".dotx", L".dotm",
                                  L".xls", L".xlsx", L".xlsm", L".xlsb", L".xlt", L".xltx", L".xltm"})
         if (extension_is(path, extension)) throw Error(L"Word 및 Excel 문서 편집은 후속 버전에서 지원할 예정입니다.");

@@ -28,6 +28,19 @@ ui::SyntaxColor cpp_color(const StyleSpec& style) noexcept {
 
 } // namespace
 
+void set_source_wrap(HWND view, bool enabled) {
+    const auto mode = enabled ? SC_WRAP_WORD : SC_WRAP_NONE;
+    if (!view || SendMessageW(view, SCI_GETWRAPMODE, 0, 0) == mode) return;
+    const auto first = SendMessageW(view, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    const auto line = SendMessageW(view, SCI_DOCLINEFROMVISIBLE, first, 0);
+    SendMessageW(view, SCI_SETWRAPINDENTMODE, SC_WRAPINDENT_SAME, 0);
+    SendMessageW(view, SCI_SETWRAPMODE, mode, 0);
+    SendMessageW(view, SCI_SETHSCROLLBAR, !enabled, 0);
+    if (enabled) SendMessageW(view, SCI_SETXOFFSET, 0, 0);
+    const auto top = SendMessageW(view, SCI_VISIBLEFROMDOCLINE, line, 0);
+    SendMessageW(view, SCI_SETFIRSTVISIBLELINE, top, 0);
+}
+
 bool set_source_lexer(HWND view, const SyntaxProfile* syntax, const char* name) {
     const auto send = [view](UINT message, WPARAM wp = 0, LPARAM lp = 0) {
         return SendMessageW(view, message, wp, lp);

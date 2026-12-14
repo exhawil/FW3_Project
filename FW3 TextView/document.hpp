@@ -11,7 +11,7 @@
 
 namespace fw3::text {
 
-enum class Format { plain, markdown, csv, tsv, json, markup, config, code, diff, log, psv, subtitle };
+enum class Format { plain, markdown, csv, tsv, json, markup, config, code, diff, log, psv, subtitle, epub };
 
 enum Ink : unsigned {
     normal = 0, bold = 1, italic = 2, strike = 4, mono = 8,

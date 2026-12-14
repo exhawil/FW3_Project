@@ -1,7 +1,10 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="0.9.78" Scope="perMachine"
+  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="2.1.0" Scope="perMachine"
            UpgradeCode="1DF86C4E-8018-4A4F-AC07-2FBA605D0851">
-    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Document Edit is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of FW3 Document Edit is already installed." />
+    <Upgrade Id="F6732EAA-9E5A-474F-BCF2-7661A5BB7228">
+      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" Maximum="2.1.0" IncludeMaximum="no" Property="OLDTEXTVIEW" />
+    </Upgrade>
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="DocEditIcon.ico" SourceFile="FW3DocEdit.ico" />
     <Property Id="ARPPRODUCTICON" Value="DocEditIcon.ico" />
@@ -20,6 +23,41 @@
           <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3docedit.exe"
                          Type="string" Value="[#DocEditCli]" />
         </Component>
+        <Component Id="Registrations" Guid="929F1B0F-90C1-4F29-AB1A-22FB47E8E876" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="FW3 Document Edit"
+                         Type="string" Value="Software\FW3TextView\Capabilities" KeyPath="yes" />
+          <RegistryKey Root="HKLM" Key="Software\FW3TextView\Capabilities">
+            <RegistryValue Name="ApplicationName" Type="string" Value="FW3 Document Edit" />
+            <RegistryValue Name="ApplicationDescription" Type="string" Value="Text editor and document viewer" />
+            <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#DocEditGui]&quot;,0" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="Software\Classes\FW3TextView.Document">
+            <RegistryValue Type="string" Value="FW3 Document Edit Document" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#DocEditGui]&quot;,-121" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#DocEditGui]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="Software\Classes\Applications\FW3DocumentEdit.exe">
+            <RegistryValue Name="FriendlyAppName" Type="string" Value="FW3 Document Edit" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#DocEditGui]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3text.exe"
+                         Type="string" Value="[#CliExe]" />
+          <?foreach Extension in txt;md;markdown;mdown;mkd;csv;tsv;tab;psv;log;json;jsonc;jsonl;ndjson;xml;html;htm;yaml;yml;toml;ini;conf;diff;patch;py;pyw;pyi;ps1;psm1;psd1;js;mjs;ts;tsx;css;rs;go;sh;sql;srt;vtt;pdf;epub ?>
+            <RegistryValue Root="HKLM" Key="Software\FW3TextView\Capabilities\FileAssociations" Name=".$(var.Extension)"
+                           Type="string" Value="FW3TextView.Document" />
+            <RegistryValue Root="HKLM" Key="Software\Classes\.$(var.Extension)\OpenWithProgids"
+                           Name="FW3TextView.Document" Type="string" Value="" />
+          <?endforeach?>
+        </Component>
+        <Component Id="ReaderCli" Guid="*">
+          <File Id="CliExe" Source="$(var.Binaries)/fw3text.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="BookLicense" Guid="*">
+          <File Source="../FW3 Compress/vendor/miniz/LICENSE" Name="MINIZ-LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="MarkdownLicense" Guid="*">
+          <File Source="../FW3 TextView/vendor/md4c/LICENSE.md" Name="MD4C-LICENSE.txt" KeyPath="yes" />
+        </Component>
         <Component Id="LexerLicense" Guid="*">
           <File Source="$(var.License)" Name="SCINTILLA-LEXILLA-LICENSE.txt" KeyPath="yes" />
         </Component>
@@ -31,6 +69,10 @@
     <StandardDirectory Id="ProgramMenuFolder" />
     <Feature Id="Main">
       <ComponentRef Id="Editor" />
+      <ComponentRef Id="Registrations" />
+      <ComponentRef Id="ReaderCli" />
+      <ComponentRef Id="BookLicense" />
+      <ComponentRef Id="MarkdownLicense" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="LexerLicense" />
       <ComponentRef Id="ProfileLicense" />

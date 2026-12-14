@@ -1,5 +1,7 @@
 # FW3 TextView
 
+FW3 Document Edit에 통합된 보기 모드와 fw3text CLI입니다. 파일을 열고 **편집** 또는 Ctrl+E를 누르면 편집기로 전환합니다. PDF와 EPUB은 읽기 전용입니다.
+
 Windows용 읽기 전용 텍스트·PDF 뷰어입니다. 텍스트 파일을 열거나 창으로 끌어 놓으면 왼쪽에 원본 줄 번호가 표시됩니다. `Ctrl+O`로 파일을 열고 `Ctrl+M`으로 미리보기와 원본 보기를 전환합니다. 툴바의 −·+로 원본과 미리보기의 본문 및 줄 번호 크기를 바꾸고 `Ctrl+0`으로 기본 크기를 복원합니다.
 
 툴바의 전체 화면 버튼이나 `F11`로 문서만 넓게 표시하고, `Esc` 또는 `F11`로 돌아옵니다.
@@ -72,7 +74,7 @@ cmake -S . -B build -G 'Visual Studio 17 2022' -A x64
 cmake --build build --config Release --target FW3TextViewMsi
 ```
 
-설치 파일 합계와 MSI가 각각 10,000,000바이트 이하일 때 프로젝트 루트의 `FW3TextView-Setup.msi`를 교체합니다.
+설치 파일 합계와 MSI가 각각 10,000,000바이트 이하일 때 프로젝트 루트의 `FW3DocEdit-Setup.msi`를 교체합니다.
 
 Markdown 파서는 MIT 라이선스의 MD4C 0.5.3을 정적 링크합니다. 포함된 소스의 UTF-16 문자열 리터럴을 수정하고 수평 구분선과 코드 블록의 원본 줄 번호에 필요한 오프셋을 추가했습니다. [MD4C 0.5.3](https://github.com/mity/md4c/releases/tag/release-0.5.3)
 

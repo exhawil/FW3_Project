@@ -273,7 +273,7 @@ size_t Document::line_at(size_t offset) const noexcept {
 
 std::wstring_view name(Format format) noexcept {
     constexpr std::wstring_view names[]{L"Text", L"Markdown", L"CSV", L"TSV", L"JSON",
-        L"HTML / XML", L"Configuration", L"Code", L"Diff", L"Log", L"PSV", L"Subtitles"};
+        L"HTML / XML", L"Configuration", L"Code", L"Diff", L"Log", L"PSV", L"Subtitles", L"EPUB"};
     return names[static_cast<size_t>(format)];
 }
 
@@ -289,7 +289,7 @@ std::wstring encoding_name(unsigned page) {
 }
 
 bool has_preview(Format format) noexcept {
-    return format == Format::markdown || format == Format::csv || format == Format::tsv ||
+    return format == Format::epub || format == Format::markdown || format == Format::csv || format == Format::tsv ||
            format == Format::json || format == Format::psv || format == Format::subtitle;
 }
 
@@ -302,12 +302,15 @@ size_t parse_line_number(std::wstring_view value) noexcept {
     return number;
 }
 
+void read_epub(Document&, Bytes, bool, std::stop_token);
+
 Document load(const std::filesystem::path& path, unsigned codePage, bool preview, std::stop_token stop) {
     Document doc;
     {
         File file;
         file.open(path);
-        doc.encoding = encoding_name(decode({file.data, file.size}, codePage, doc.text, stop));
+        if (!_wcsicmp(path.extension().c_str(), L".epub")) read_epub(doc, {file.data, file.size}, preview, stop);
+        else doc.encoding = encoding_name(decode({file.data, file.size}, codePage, doc.text, stop));
     }
     index(doc, stop, codePage != 0);
     doc.extension = path.extension().wstring();
@@ -315,7 +318,8 @@ Document load(const std::filesystem::path& path, unsigned codePage, bool preview
     const auto lower = [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); };
     std::transform(doc.extension.begin(), doc.extension.end(), doc.extension.begin(), lower);
     std::transform(filename.begin(), filename.end(), filename.begin(), lower);
-    doc.format = file_format(doc.extension, filename, doc.text);
+    doc.format = doc.extension == L".epub" ? Format::epub : file_format(doc.extension, filename, doc.text);
+    if (doc.format == Format::epub) return doc;
     if (preview && has_preview(doc.format)) {
         try {
             if (doc.format == Format::markdown) doc.preview = markdown(doc, stop);
@@ -335,6 +339,10 @@ Document load(const std::filesystem::path& path, unsigned codePage, bool preview
 
 void stream_source(const std::filesystem::path& path, unsigned codePage,
                    const std::function<void(std::wstring_view)>& write) {
+    if (!_wcsicmp(path.extension().c_str(), L".epub")) {
+        write(load(path, 0, false).text);
+        return;
+    }
     File file;
     file.open(path);
     if (!file.size) return;

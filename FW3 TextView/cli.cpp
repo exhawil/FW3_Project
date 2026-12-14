@@ -55,7 +55,7 @@ private:
 constexpr std::wstring_view help =
     L"FW3 TextView\n"
     L"Usage: fw3text <command> [--encoding ENCODING] [--numbers] [--] <file>\n"
-    L"  open    Open the viewer window (omit file for an empty window).\n"
+    L"  open    Open a text, PDF or EPUB viewer window (omit file for an empty window).\n"
     L"  cat     Write the original text as UTF-8.\n"
     L"  render  Write Markdown, formatted JSON, tables, or subtitle cues.\n"
     L"  info    Print JSON with the detected format, encoding and source line count.\n"
@@ -97,9 +97,9 @@ void launch(const std::filesystem::path& path, unsigned encoding, bool encodingS
     const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
     if (!length || length >= module.size()) throw std::runtime_error("Cannot find the viewer executable.");
     module.resize(length);
-    const auto viewer = std::filesystem::path(module).replace_filename(L"FW3TextView.exe");
-    std::wstring parameters;
-    if (encodingSpecified) parameters = L"--encoding " + std::to_wstring(encoding);
+    const auto viewer = std::filesystem::path(module).replace_filename(L"FW3DocumentEdit.exe");
+    std::wstring parameters = L"--view ";
+    if (encodingSpecified) parameters += L"--encoding " + std::to_wstring(encoding);
     if (line) parameters += L" --line " + std::to_wstring(line);
     if (page) parameters += L" --page " + std::to_wstring(page);
     if (!path.empty()) {
@@ -201,6 +201,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (command == L"formats" && argc == 2) {
             out.write(L"language\tlexer\tpatterns\n");
+            out.write(L"EPUB\t\t*.epub\nPDF\t\t*.pdf\n");
             for (const auto& profile : tv::syntax_profiles()) {
                 const std::string_view lexer(profile.lexer);
                 out.write(std::wstring(profile.title) + L"\t" + std::wstring(lexer.begin(), lexer.end()) +

@@ -15,6 +15,7 @@
 #include <unordered_set>
 
 namespace fw3::text {
+HMODULE load_pdf_engine();
 namespace {
 constexpr double spreadGutter = 16;
 struct Pdfium {
@@ -61,11 +62,7 @@ struct Pdfium {
     decltype(&FPDFLink_GetAction) linkAction{};
 
     Pdfium() {
-        std::array<wchar_t, 32768> path{};
-        const auto count = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-        if (!count || count == path.size()) throw std::runtime_error("Could not locate the PDF engine.");
-        const auto library = std::filesystem::path(path.data()).replace_filename(L"pdfium.dll");
-        module = LoadLibraryExW(library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        module = load_pdf_engine();
         if (!module) throw std::runtime_error("Could not load the PDF engine.");
         const auto bind = [this](auto& function, const char* name) {
             function = std::bit_cast<std::remove_reference_t<decltype(function)>>(GetProcAddress(module, name));

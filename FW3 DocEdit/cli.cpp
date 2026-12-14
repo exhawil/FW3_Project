@@ -10,7 +10,7 @@ namespace fs = std::filesystem;
 constexpr std::string_view help =
     "FW3 Document Edit\n"
     "Usage: fw3docedit <command> [--] FILE\n"
-    "  open [FILE]  Open the editor window. PDF opens in FW3 TextView.\n"
+    "  open [FILE]  Open the editor window. PDF and EPUB open read-only.\n"
     "  cat FILE     Stream original text in UTF-8 via FW3 TextView.\n"
     "  render FILE  Stream the formatted text preview via FW3 TextView.\n"
     "  info FILE    Print format and encoding metadata via FW3 TextView.\n"
@@ -93,7 +93,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         auto file = hasFile ? fs::absolute(argv[index]) : fs::path{};
         if (command == L"open") {
-            if (de::is_pdf(file)) {
+            if (de::is_read_only_format(file)) {
                 de::open_in_textview(cli, file);
             } else {
                 if (!file.empty()) de::require_text_path(file);
@@ -115,7 +115,6 @@ int wmain(int argc, wchar_t** argv) {
                 (void)de::save(file, text, original.encoding, exists, exists ? &original.stamp : nullptr);
             de::write_output(STD_OUTPUT_HANDLE, de::to_utf8(file.native() + L"\n"));
         } else {
-            if (command != L"info" || !de::is_pdf(file)) de::require_text_path(file);
             const std::wstring args[]{std::wstring(command), L"--", file.native()};
             return forward(cli, args);
         }

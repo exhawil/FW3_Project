@@ -42,8 +42,8 @@ constexpr ui::SaveFormat formats[]{{1, L"텍스트 문서", L"*.*", L"txt"}};
 constexpr ui::SaveDialogConfig saveDialog{formats, de::settings};
 enum Command { openFile = 100, saveFile, saveAs, settingsMenu, newFile, editView, previewView, viewInTextView,
                zoomOut, zoomIn, chooseExtension, toggleHistory, markdownBold, markdownItalic, markdownUnderline,
-               markdownStrikethrough, recentMode, recoveryMode, lightTheme, darkTheme, togglePreview, resetZoom,
-               toggleLineSeparators, closeTab, nextTab, previousTab, newText, newMail };
+               markdownStrikethrough, toggleWrap, toggleFind, findPrevious, findNext, recentMode, recoveryMode, lightTheme, darkTheme, togglePreview, resetZoom,
+               toggleLineSeparators, closeTab, nextTab, previousTab, newText, newMail, jumpLine, toggleWhitespace, toggleIndent, findField, focusFind };
 enum class Action { open, save, preview, viewer, history, recover, restore, removeRecovery, exit };
 
 struct InlineFormat {
@@ -77,8 +77,8 @@ constexpr Tool tools[]{
     {settingsMenu, L"설정", L"설정", Icon::settings},
     {newFile, L"새 문서 유형", L"새 텍스트 또는 메일 문서", Icon::newFile, Label::iconMenu},
     {editView, L"편집", L"원본 편집 (Ctrl+M)", Icon::edit, Label::segment},
-    {previewView, L"미리보기", L"TextView CLI 미리보기 (Ctrl+M)", Icon::preview, Label::segment},
-    {viewInTextView, L"TextView에서 열기", L"저장된 파일을 TextView에서 열기", Icon::explorer},
+    {previewView, L"미리보기", L"문서 미리보기 (Ctrl+M)", Icon::preview, Label::segment},
+    {viewInTextView, L"보기 모드로 열기", L"저장된 파일을 보기 모드로 열기", Icon::explorer},
     {zoomOut, L"글자 크기 줄이기", L"글자 크기 줄이기 (Ctrl+-)", Icon::zoomOut},
     {zoomIn, L"글자 크기 키우기", L"글자 크기 키우기 (Ctrl++)", Icon::zoomIn},
     {chooseExtension, L"확장자 선택", L"문서 확장자 선택", Icon::files, Label::menu},
@@ -86,7 +86,11 @@ constexpr Tool tools[]{
     {markdownBold, L"굵게", L"굵게 (Ctrl+B)", Icon::textBold},
     {markdownItalic, L"기울임", L"기울임 (Ctrl+I)", Icon::textItalic},
     {markdownUnderline, L"밑줄", L"밑줄", Icon::textUnderline},
-    {markdownStrikethrough, L"취소선", L"취소선", Icon::textStrikethrough}
+    {markdownStrikethrough, L"취소선", L"취소선", Icon::textStrikethrough},
+    {toggleWrap, L"자동 줄바꿈", L"자동 줄바꿈 (Alt+Z)", Icon::wrap, Label::toggle},
+    {toggleFind, L"문서에서 찾기", L"문서에서 찾기 (Ctrl+F)", Icon::search},
+    {findPrevious, L"이전 결과", L"이전 결과 (Shift+F3)", Icon::previous},
+    {findNext, L"다음 결과", L"다음 결과 (F3)", Icon::next}
 };
 static_assert([] {
     for (size_t i = 0; i < std::size(tools); ++i)
@@ -337,6 +341,14 @@ private:
     int lineDigits_{};
     int zoom_ = read_zoom();
     bool applyingZoom_{};
+    bool wrap_ = tv::word_wrap();
+    bool whitespace_ = ui::read_setting(de::settings, L"Whitespace", 0) != 0;
+    bool indent_ = ui::read_setting(de::settings, L"AutoIndent", 1) != 0;
+    HWND findField_{};
+    bool findOpen_{}, noMatch_{};
+    void show_find(bool show);
+    void find_match(bool backwards);
+    void apply_preferences();
     bool lineSeparators_ = ui::read_setting(de::settings, L"LineSeparators", 0) != 0;
     de::BackupWriter backupWriter_;
     uint64_t nextBackupRevision_{};
@@ -424,6 +436,9 @@ int Window::run(int show, const fs::path& file) {
     SetFocus(editor_);
     restore_session(file);
     ACCEL shortcuts[]{
+        {FVIRTKEY | FALT, 'Z', toggleWrap}, {FVIRTKEY | FCONTROL, 'G', jumpLine},
+        {FVIRTKEY | FCONTROL, 'F', focusFind}, {FVIRTKEY, VK_F3, findNext},
+        {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
         {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'S', saveFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveAs}, {FVIRTKEY | FCONTROL, 'N', newText},
         {FVIRTKEY | FCONTROL | FSHIFT, 'N', newMail},
@@ -439,6 +454,13 @@ int Window::run(int show, const fs::path& file) {
     MSG message{};
     BOOL result{};
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (findOpen_ && message.message == WM_KEYDOWN) {
+            if (message.wParam == VK_ESCAPE) { show_find(false); continue; }
+            if (message.hwnd == findField_ && message.wParam == VK_RETURN) {
+                command(GetKeyState(VK_SHIFT) < 0 ? findPrevious : findNext);
+                continue;
+            }
+        }
         if (accel && TranslateAcceleratorW(hwnd_, accel, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
@@ -448,14 +470,19 @@ int Window::run(int show, const fs::path& file) {
 }
 
 bool Window::init() {
-    if (!Scintilla_RegisterClasses(instance_)) return false;
+    WNDCLASSW scintillaClass{};
+    if (!GetClassInfoW(instance_, L"Scintilla", &scintillaClass) && !Scintilla_RegisterClasses(instance_)) return false;
     for (size_t i = 0; i < std::size(tools); ++i) {
         const auto& tool = tools[i];
-        buttons_[i] = CreateWindowExW(0, L"BUTTON", tool.label, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        buttons_[i] = CreateWindowExW(0, L"BUTTON", tool.label, WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+            (tool.id == toggleWrap ? BS_CHECKBOX : 0),
             0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(tool.id)), instance_, nullptr);
         if (!buttons_[i] || !ui::style_tool_button(buttons_[i], core_, tool.icon, tool.form)) return false;
         ui::add_tooltip(buttons_[i], tool.hint);
     }
+    SendMessageW(button(toggleWrap), BM_SETCHECK, wrap_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    ShowWindow(button(findPrevious), SW_HIDE);
+    ShowWindow(button(findNext), SW_HIDE);
     if (!tabs_.create(hwnd_, instance_, documentTabsId, core_)) return false;
     toolbar_.attach(hwnd_, core_, de::settings);
     DragAcceptFiles(hwnd_, TRUE);
@@ -470,6 +497,8 @@ HWND Window::create_view(bool editing) {
     sci(view, SCI_SETCODEPAGE, SC_CP_UTF8);
     sci(view, SCI_SETFONTQUALITY, SC_EFF_QUALITY_ANTIALIASED);
     sci(view, SCI_SETTABWIDTH, 4);
+    tv::set_source_wrap(view, wrap_);
+    sci(view, SCI_SETVIEWWS, whitespace_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
     sci(view, SCI_SETSCROLLWIDTHTRACKING, TRUE);
     sci(view, SCI_SETMARGINS, editing ? 1 : 0);
     if (editing) {
@@ -479,7 +508,7 @@ HWND Window::create_view(bool editing) {
         }
         sci(view, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
         sci(view, SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE);
-        sci(view, SCI_FW3_SETAUTOINDENT, TRUE);
+        sci(view, SCI_FW3_SETAUTOINDENT, indent_);
         sci(view, SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
     } else {
         sci(view, SCI_SETREADONLY, TRUE);
@@ -519,6 +548,7 @@ void Window::activate_tab(int index) {
         preview_ = active().preview;
         if (active().appearanceGeneration != appearanceGeneration_) style_views();
         else apply_line_separators();
+        apply_preferences();
         apply_zoom();
         lineDigits_ = 0;
         update_margin();
@@ -580,6 +610,7 @@ void Window::appearance() {
         core_.set_font(control);
         InvalidateRect(control, nullptr, FALSE);
     }
+    if (findField_) core_.set_font(findField_);
     tabs_.appearance();
     ++appearanceGeneration_;
     if (editor_) style_views();
@@ -629,10 +660,14 @@ void Window::layout(bool placeToolbar) {
     ui::place(button(toggleHistory), core_.rect(right, top, right + b, top + b));
     ui::place(button(settingsMenu), core_.rect(right + b, top, right + 2 * b, top + b));
     if (placeToolbar) {
+        const ui::ToolbarLayout::Group search{
+            {findField_, std::clamp(width - 190, 90, 190), {6, 5, 6, 5}},
+            {button(findPrevious), b}, {button(findNext), b}};
         toolbar_.place(core_.rect(left + edge, top, right - extensionWidth - edge, top + b),
             {{{button(editView), 62}, {button(previewView), 82}}, {{button(zoomOut), b}, {button(zoomIn), b}},
              {{button(viewInTextView), b}}, {{button(markdownBold), b}, {button(markdownItalic), b},
-              {button(markdownUnderline), b}, {button(markdownStrikethrough), b}}}, core_.px(edge), core_.px(width - edge));
+              {button(markdownUnderline), b}, {button(markdownStrikethrough), b}},
+             {{button(toggleWrap), 119}}, {{button(toggleFind), b}}, findOpen_ ? search : ui::ToolbarLayout::Group{}}, core_.px(edge), core_.px(width - edge));
     }
     barHeight_ = core_.px(row * static_cast<int>(toolbar_.rows()));
     contentTop_ = barHeight_ + core_.px(ui::tab_strip_height);
@@ -665,6 +700,7 @@ void Window::paint() {
     GetClientRect(hwnd_, &client);
     ui::paint_toolbar(dc, {0, 0, client.right, barHeight_}, core_, {});
     toolbar_.paint(dc);
+    if (findOpen_) ui::paint_toolbar_field(dc, toolbar_.item(6, 0), core_, GetFocus() == findField_, true);
     if (historyOpen_) {
         RECT panel{historyLeft_, contentTop_, client.right, status_.top};
         FillRect(dc, &panel, core_.surface_brush());
@@ -684,7 +720,9 @@ void Window::paint() {
         EndPaint(hwnd_, &paint);
         return;
     }
-    const auto* text = !active().statusNote.empty() ? active().statusNote.c_str() : active().previewing ? L"TextView 미리보기" : active().document.details.c_str();
+    const auto* text = !active().statusNote.empty() ? active().statusNote.c_str()
+        : noMatch_ ? L"일치하는 항목이 없습니다."
+        : active().previewing ? L"미리보기" : active().document.details.c_str();
     core_.text(dc, left, text, ui::Type::caption, core_.colors().muted);
     if (!active().previewing) {
         const auto position = sci(editor_, SCI_GETCURRENTPOS);
@@ -771,6 +809,7 @@ void Window::set_zoom(int points) {
 }
 
 void Window::show_preview(bool show) {
+    noMatch_ = false;
     active().previewing = show;
     ShowWindow(editor_, show ? SW_HIDE : SW_SHOWNA);
     if (preview_) ShowWindow(preview_, show ? SW_SHOWNA : SW_HIDE);
@@ -821,6 +860,7 @@ void Window::choose_extension() {
 }
 
 void Window::note_edit() {
+    noMatch_ = false;
     const bool first = !active().backupDeadline;
     active().revision = ++nextBackupRevision_;
     active().backupDeadline = GetTickCount64() + backupDelay;
@@ -1271,7 +1311,7 @@ void Window::open_next() {
 }
 
 void Window::open(fs::path path) {
-    if (de::is_pdf(path)) {
+    if (de::is_read_only_format(path)) {
         start(Action::viewer, [cli = cli_, path = std::move(path)](Result&) { de::open_in_textview(cli, path); });
         return;
     }
@@ -1364,6 +1404,73 @@ void Window::save(bool as) {
     });
 }
 
+void Window::apply_preferences() {
+    for (auto view : {editor_, preview_}) {
+        if (!view) continue;
+        tv::set_source_wrap(view, wrap_);
+        sci(view, SCI_SETVIEWWS, whitespace_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
+    }
+    sci(editor_, SCI_FW3_SETAUTOINDENT, indent_);
+}
+
+void Window::show_find(bool show) {
+    const auto view = active().previewing ? preview_ : editor_;
+    if (show && !findField_) {
+        findField_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+            0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(findField), instance_, nullptr);
+        if (!findField_) return;
+        core_.set_font(findField_);
+        SendMessageW(findField_, EM_SETLIMITTEXT, 32767, 0);
+        SendMessageW(findField_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"문서에서 찾기"));
+    }
+    noMatch_ = false;
+    findOpen_ = show;
+    ui::set_tool_button_active(button(toggleFind), show);
+    layout();
+    for (const auto control : {findField_, button(findPrevious), button(findNext)})
+        ShowWindow(control, show ? SW_SHOWNA : SW_HIDE);
+    if (!show) {
+        SetFocus(view);
+        return;
+    }
+    const auto length = sci(view, SCI_GETSELTEXT);
+    if (length > 1 && length <= 32768 && sci(view, SCI_GETSELECTIONS) == 1) {
+        std::string selected(length, '\0');
+        sci(view, SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(selected.data()));
+        selected.pop_back();
+        if (selected.find_first_of("\r\n") == std::string::npos)
+            SetWindowTextW(findField_, de::from_utf8(selected).c_str());
+    }
+    SetFocus(findField_);
+    SendMessageW(findField_, EM_SETSEL, 0, -1);
+}
+
+void Window::find_match(bool backwards) {
+    if (!findField_ || !GetWindowTextLengthW(findField_)) {
+        show_find(true);
+        return;
+    }
+    std::wstring query(GetWindowTextLengthW(findField_) + 1, L'\0');
+    query.resize(GetWindowTextW(findField_, query.data(), static_cast<int>(query.size())));
+    const auto needle = de::to_utf8(query);
+    const auto view = active().previewing ? preview_ : editor_;
+    const auto start = sci(view, backwards ? SCI_GETSELECTIONSTART : SCI_GETSELECTIONEND);
+    const auto length = sci(view, SCI_GETLENGTH);
+    const auto search = [&](LRESULT from, LRESULT to) {
+        sci(view, SCI_SETTARGETRANGE, from, to);
+        return sci(view, SCI_SEARCHINTARGET, needle.size(), reinterpret_cast<LPARAM>(needle.data())) >= 0;
+    };
+    sci(view, SCI_SETSEARCHFLAGS, 0);
+    const auto end = backwards ? 0 : length;
+    const auto beginning = backwards ? length : 0;
+    noMatch_ = !search(start, end) && (start == beginning || !search(beginning, end));
+    if (!noMatch_) {
+        sci(view, SCI_SETSEL, sci(view, SCI_GETTARGETSTART), sci(view, SCI_GETTARGETEND));
+        sci(view, SCI_SCROLLCARET);
+    }
+    status();
+}
+
 void Window::command(Command id) {
     if (action_ || documents_.empty()) return;
     switch (id) {
@@ -1408,6 +1515,35 @@ void Window::command(Command id) {
         populate_history();
         SetFocus(historyList_);
         break;
+    case toggleWrap:
+        wrap_ = !wrap_;
+        SendMessageW(button(toggleWrap), BM_SETCHECK, wrap_ ? BST_CHECKED : BST_UNCHECKED, 0);
+        apply_preferences();
+        if (!ui::write_setting(tv::wrapSettings, L"WordWrap", wrap_)) report(L"자동 줄바꿈 설정을 저장할 수 없습니다.");
+        SetFocus(active().previewing ? preview_ : editor_);
+        break;
+    case toggleIndent:
+        indent_ = !indent_;
+        apply_preferences();
+        if (!ui::write_setting(de::settings, L"AutoIndent", indent_)) report(L"들여쓰기 설정을 저장할 수 없습니다.");
+        break;
+    case toggleWhitespace:
+        whitespace_ = !whitespace_;
+        apply_preferences();
+        if (!ui::write_setting(de::settings, L"Whitespace", whitespace_)) report(L"공백 표시 설정을 저장할 수 없습니다.");
+        break;
+    case toggleFind: show_find(!findOpen_); break;
+    case focusFind: show_find(true); break;
+    case findPrevious: case findNext: find_match(id == findPrevious); break;
+    case jumpLine: {
+        const auto view = active().previewing ? preview_ : editor_;
+        const auto current = sci(view, SCI_LINEFROMPOSITION, sci(view, SCI_GETCURRENTPOS)) + 1;
+        if (const auto line = ui::choose_line_number(hwnd_, theme_, current, sci(view, SCI_GETLINECOUNT))) {
+            sci(view, SCI_GOTOLINE, *line - 1);
+            SetFocus(view);
+        }
+        break;
+    }
     case zoomOut: set_zoom(zoom_ - 1); break;
     case zoomIn: set_zoom(zoom_ + 1); break;
     case resetZoom: set_zoom(0); break;
@@ -1443,6 +1579,10 @@ void Window::command(Command id) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (lineSeparators_ ? MF_CHECKED : 0),
                     toggleLineSeparators, L"라인에 줄 표시");
+        AppendMenuW(menu, MF_STRING | (whitespace_ ? MF_CHECKED : 0), toggleWhitespace, L"공백과 탭 표시");
+        AppendMenuW(menu, MF_STRING | (indent_ ? MF_CHECKED : 0), toggleIndent, L"자동 들여쓰기");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, jumpLine, L"줄로 이동\tCtrl+G");
         RECT anchor{};
         GetWindowRect(button(settingsMenu), &anchor);
         const auto selected = ui::track_popup_menu(core_, menu, TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -1665,7 +1805,22 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     case WM_SETFOCUS:
         if (editor_) SetFocus(active().previewing ? preview_ : editor_);
         return 0;
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == findField_)
+            return reinterpret_cast<LRESULT>(ui::edit_colors(core_, reinterpret_cast<HDC>(wp)));
+        break;
     case WM_COMMAND: {
+        if (LOWORD(wp) == findField) {
+            if (HIWORD(wp) == EN_CHANGE && noMatch_) {
+                noMatch_ = false;
+                status();
+            }
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) {
+                const auto field = toolbar_.item(6, 0);
+                InvalidateRect(hwnd_, &field, FALSE);
+            }
+            return 0;
+        }
         const auto id = static_cast<Command>(LOWORD(wp));
         if (!inline_command(id) || HIWORD(wp) != 1 || GetFocus() == editor_) command(id);
         return 0;
@@ -1741,6 +1896,8 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
+int run_viewer(HINSTANCE instance, int show, fs::path& editPath);
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     try {
         const auto hr = OleInitialize(nullptr);
@@ -1756,8 +1913,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             return de::run_mail_document(instance, std::span(argv+2, static_cast<size_t>(count-2)), show);
         auto cli = de::find_textview();
         if (cli.empty()) throw de::Error(de::installTextView);
-        if (count > 2) throw de::Error(L"한 번에 파일 하나를 열 수 있습니다.");
-        return Window(instance, std::move(cli)).run(show, count == 2 ? fs::path(argv[1]) : fs::path{});
+        fs::path file;
+        if (count == 3 && std::wstring_view(argv[1]) == L"--edit") file = argv[2];
+        else if (count > 1) {
+            const int result = run_viewer(instance, show, file);
+            if (file.empty()) return result;
+        }
+        return Window(instance, std::move(cli)).run(show, file);
     } catch (const de::Error& error) {
         MessageBoxW(nullptr, error.message.c_str(), de::appName, MB_OK | MB_ICONERROR);
     } catch (const std::exception&) {

@@ -60,7 +60,6 @@ bool SourceView::create(HWND parent, HINSTANCE instance) {
     send(SCI_SETSCROLLWIDTHTRACKING, TRUE);
     send(SCI_SETENDATLASTLINE, TRUE);
     send(SCI_SETTABWIDTH, 4);
-    send(SCI_SETWRAPINDENTMODE, SC_WRAPINDENT_SAME);
     send(SCI_SETMARGINLEFT, 0, ui_.px(ui::space::sm));
     send(SCI_SETMARGINS, 2);
     send(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
@@ -160,12 +159,7 @@ size_t SourceView::first_line() const {
 }
 
 void SourceView::set_wrap(bool enabled) {
-    if (!hwnd_ || send(SCI_GETWRAPMODE) == (enabled ? SC_WRAP_WORD : SC_WRAP_NONE)) return;
-    const auto line = first_line();
-    send(SCI_SETWRAPMODE, enabled ? SC_WRAP_WORD : SC_WRAP_NONE);
-    send(SCI_SETHSCROLLBAR, !enabled);
-    if (enabled) send(SCI_SETXOFFSET, 0);
-    go_to_line(line);
+    set_source_wrap(hwnd_, enabled);
 }
 
 void SourceView::go_to_line(size_t line) {

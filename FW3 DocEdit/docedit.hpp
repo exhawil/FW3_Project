@@ -15,7 +15,7 @@ using Sink = std::function<void(std::string_view)>;
 
 inline constexpr auto appName = L"FW3 Document Edit";
 inline constexpr auto settings = L"FW3 Document Edit";
-inline constexpr auto installTextView = L"FW3 TextView를 설치한 다음 다시 실행하세요.";
+inline constexpr auto installTextView = L"FW3 Document Edit 설치를 복구해 주세요.";
 inline constexpr size_t maxTextBytes = 256 * 1024 * 1024;
 
 class Error : public std::runtime_error {
@@ -55,7 +55,7 @@ struct Document {
     bool exact = true;
 };
 
-bool is_pdf(const fs::path& path);
+bool is_read_only_format(const fs::path& path);
 void require_text_path(const fs::path& path);
 Document load(const fs::path& cli, const fs::path& path);
 FileStamp save(const fs::path& path, std::string_view text, Encoding encoding,
