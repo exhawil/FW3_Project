@@ -1275,7 +1275,7 @@ int sync_gmail_folder(Store& store,Client& imap,const std::string& account,const
 }
 }
 
-GmailCheck gmail_check(std::string_view requested,std::string_view selected,std::stop_token stop) {
+static GmailCheck check_gmail(std::string_view requested,std::string_view selected,std::stop_token stop,bool sample) {
     const auto account = choose_account(requested);
     Imap imap(account,access(account,stop),stop);
     const auto folders = imap_folders(imap);
@@ -1292,7 +1292,7 @@ GmailCheck gmail_check(std::string_view requested,std::string_view selected,std:
         if (receivedCount) break;
     }
     if (!receivedCount) throw std::runtime_error("Gmail did not return the mailbox message count");
-    if (!result.messages) return result;
+    if (!sample || !result.messages) return result;
     for (const auto& reply : imap.command("UID FETCH * (UID BODY.PEEK[])")) {
         if (reply.literal.empty() || number_after(reply.line,"UID ").empty()) continue;
         const auto message = parse_attachment_metadata(reply.literal);
@@ -1302,6 +1302,14 @@ GmailCheck gmail_check(std::string_view requested,std::string_view selected,std:
         return result;
     }
     throw std::runtime_error("Gmail did not return the requested sample message");
+}
+
+GmailCheck gmail_check(std::string_view requested,std::string_view selected,std::stop_token stop) {
+    return check_gmail(requested,selected,stop,true);
+}
+
+GmailCheck gmail_check_connection(std::string_view requested,std::stop_token stop) {
+    return check_gmail(requested,{},stop,false);
 }
 
 GmailIdleCheck gmail_idle_check(std::string_view requested,std::stop_token stop) {

@@ -94,6 +94,7 @@ constexpr UINT folderExpansionChanged = WM_APP + 180;
 constexpr UINT mailboxOpenDone = WM_APP + 181;
 constexpr UINT localMessageStateDone = WM_APP + 182;
 constexpr UINT trayEvent = WM_APP + 183;
+constexpr UINT gmailConnectionDone = WM_APP + 185;
 constexpr ULONG_PTR draftHandoff = 0x46573344;
 constexpr ULONG_PTR trayHandoff = 0x46573354;
 constexpr UINT trayIconId = 1;
@@ -131,7 +132,7 @@ enum Command : int {
     emptyTrashFolder, editServerAccount, restoreGoogleClient, undoTrash, saveAllAttachments, focusSearch, nextPane, previousPane,
     copyMailboxMail, readerFindEdit, readerFindNext, readerFindPrevious, readerFindClose,
     folderOrderUp, folderOrderDown, toggleNewMailSound, hideWebFolder, restoreWebFolders,
-    trayOpen, exitApplication, toggleAdditional, moveMailboxMail,
+    trayOpen, exitApplication, toggleAdditional, moveMailboxMail, checkGmailConnection,
     accountChoice = 4000, folderChoice = 10000
 };
 struct Tool {
@@ -414,7 +415,7 @@ struct App {
     struct InboxUpdate {
         int count{};
         bool changed{}, progressChanged{};
-        std::string error;
+        std::string error, lastSuccess;
         std::optional<InboxProgress> progress;
     };
     struct InboxUpdates {
@@ -425,6 +426,7 @@ struct App {
     std::shared_ptr<InboxUpdates> inboxUpdates;
     std::map<std::string,std::jthread> gmailReceivers;
     std::map<std::string,std::string> gmailReceiveErrors;
+    std::map<std::string,std::string> gmailLastInboxSync;
     std::map<std::string,InboxProgress,std::less<>> gmailReceiveProgress;
     MessageList messageList;
     PreviewDocument preview, receivedPreview;
@@ -509,6 +511,9 @@ struct App {
     ULONGLONG folderHoverStarted{};
     HWND mailboxDialog{}, googleDialog{}, addressBookDialog{};
     std::optional<ui::DialogAppearance> googleAppearance;
+    std::string gmailConnectionAccount;
+    std::wstring gmailConnectionError;
+    std::jthread gmailConnectionWorker;
     HANDLE historyProcess{};
     std::map<int,ViewPage> pages;
     struct SearchRequest {
@@ -3764,6 +3769,10 @@ INT_PTR CALLBACK google_connection_proc(HWND dialog,UINT message,WPARAM wp,LPARA
     if (!app) return FALSE;
     if (message == WM_NCDESTROY) {
         app->googleDialog = nullptr;
+        if (!app->gmailConnectionAccount.empty()) {
+            app->gmailConnectionAccount.clear();
+            app->gmailConnectionWorker.request_stop();
+        }
         return FALSE;
     }
     if (message == WM_CLOSE || (message == WM_COMMAND && (LOWORD(wp) == IDCANCEL || LOWORD(wp) == IDOK))) {
@@ -3776,6 +3785,61 @@ INT_PTR CALLBACK google_connection_proc(HWND dialog,UINT message,WPARAM wp,LPARA
         return TRUE;
     }
     return FALSE;
+}
+
+void show_gmail_connection_status(App& a,bool checking) {
+    const auto& account = a.gmailConnectionAccount;
+    auto details = wide(account);
+    details += L"\n자동 수신  ";
+    if (a.namedMailbox) details += L"기본 창에서 관리";
+    else if (!a.autoReceiveEnabled) details += L"꺼짐";
+    else if (a.gmailReceiveProgress.contains(account)) details += L"받은 편지함 동기화 중";
+    else if (a.gmailReceiveErrors.contains(account)) details += L"실패 · 재시도 대기";
+    else details += a.gmailReceivers.contains(account) ? L"켜짐" : L"시작 대기";
+    if (!a.namedMailbox) {
+        details += L"\n이번 실행 중 마지막 받은 편지함 자동 동기화  ";
+        if (const auto last = a.gmailLastInboxSync.find(account); last != a.gmailLastInboxSync.end())
+            details += display_date(last->second);
+        else details += L"성공 기록 없음";
+    }
+    if (!checking) {
+        if (!a.gmailConnectionError.empty()) details += L"\n\n" + a.gmailConnectionError;
+        else if (const auto error = a.gmailReceiveErrors.find(account); error != a.gmailReceiveErrors.end())
+            details += L"\n\n자동 수신 오류  " + wide(error->second);
+    }
+    set_google_connection(a,checking ? L"Gmail 서버 연결 확인 중…" :
+        (a.gmailConnectionError.empty() ? L"Gmail 서버 연결 정상" : L"Gmail 서버 연결 실패"),details.c_str(),checking);
+}
+
+void check_gmail_connection(App& a,const std::vector<std::string>& accounts) {
+    if (a.signingIn || a.gmailConnectionWorker.joinable()) {
+        if (a.googleDialog) SetForegroundWindow(a.googleDialog);
+        return;
+    }
+    const auto selected = account_folder_root(a.folder);
+    const auto account = std::ranges::find(accounts,selected) == accounts.end()
+        ? choose_account(a,a.button(refresh),accounts) : std::string(selected);
+    if (account.empty()) return;
+    if (a.googleDialog) DestroyWindow(a.googleDialog);
+    const auto dialog = CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_GOOGLE_CONNECTION),
+        a.window,google_connection_proc,reinterpret_cast<LPARAM>(&a));
+    if (!dialog) throw std::runtime_error("Gmail 연결 상태 창을 열 수 없습니다.");
+    a.gmailConnectionAccount = account;
+    SetWindowTextW(dialog,L"Gmail 연결 상태");
+    show_gmail_connection_status(a,true);
+    ShowWindow(dialog,SW_SHOW);
+    try {
+        a.gmailConnectionWorker = std::jthread([&a,account,window = a.window](std::stop_token stop) {
+            std::wstring error;
+            try { (void)gmail_check_connection(account,stop); }
+            catch (const std::exception& exception) { error = wide(exception.what()); }
+            a.gmailConnectionError = std::move(error);
+            PostMessageW(window,gmailConnectionDone,0,0);
+        });
+    } catch (...) {
+        DestroyWindow(dialog);
+        throw;
+    }
 }
 
 void sign_in(App& a, Id draftToKeep = 0) {
@@ -3927,7 +3991,7 @@ void start_gmail_receivers(App& a,const std::vector<std::string>& accounts) {
         if (a.gmailReceivers.contains(account)) continue;
         a.gmailReceivers.emplace(account,std::jthread([updates=a.inboxUpdates,account](std::stop_token stop) {
             const auto publish = [&](int count,bool changed,std::string_view error,bool progressChanged,
-                                     std::optional<App::InboxProgress> progress) {
+                                     std::optional<App::InboxProgress> progress,std::string success = {}) {
                 if (stop.stop_requested()) return;
                 const std::lock_guard guard(updates->mutex);
                 if (!updates->window || stop.stop_requested()) return;
@@ -3940,13 +4004,13 @@ void start_gmail_receivers(App& a,const std::vector<std::string>& accounts) {
                     result.progress = progress;
                 }
                 if (!progress || !error.empty()) result.error = error;
+                if (!success.empty()) result.lastSuccess = std::move(success);
                 if (post && !PostMessageW(updates->window,gmailInboxChanged,0,0)) updates->pending.clear();
             };
             ULONGLONG lastProgress = 0;
             const auto complete = [&](int count,bool changed,std::string_view error) {
                 const auto hadProgress = std::exchange(lastProgress,0) != 0;
-                if (count || changed || !error.empty() || hadProgress)
-                    publish(count,changed,error,hadProgress,std::nullopt);
+                publish(count,changed,error,hadProgress,std::nullopt,error.empty() ? now_date() : std::string{});
             };
             const auto progress = [&](std::string_view,size_t done,std::optional<size_t> total) {
                 if (!total || !*total) return;
@@ -4011,19 +4075,21 @@ void finish_gmail_receive(App& a) {
     bool refreshTree = false, refreshList = false, progressChanged = false;
     for (const auto& [account,result] : pending) {
         if (!a.gmailReceivers.contains(account)) continue;
+        if (!result.lastSuccess.empty()) a.gmailLastInboxSync[account] = result.lastSuccess;
         if (result.progressChanged) {
             progressChanged = true;
             if (result.progress) a.gmailReceiveProgress[account] = *result.progress;
             else a.gmailReceiveProgress.erase(account);
         }
-        const auto database = google_store_path(account);
         if (!result.error.empty()) {
             auto& previous = a.gmailReceiveErrors[account];
             if (previous != result.error) {
                 previous = result.error;
                 if (!a.worker.joinable()) show_job_status(a,L"Gmail 자동 수신을 다시 시도합니다. · " + wide(result.error));
             }
-        } else if (!result.progress) a.gmailReceiveErrors.erase(account);
+        } else if (!result.lastSuccess.empty()) a.gmailReceiveErrors.erase(account);
+        if (!result.changed && result.count <= 0) continue;
+        const auto database = google_store_path(account);
         if (result.changed) {
             refreshTree |= !a.folderItems.contains({database,account + "/INBOX"});
             queue_folder_unread(a,database);
@@ -4032,6 +4098,8 @@ void finish_gmail_receive(App& a) {
         notify_new_mail(a,database,account,result.count);
     }
     if (progressChanged) update_folder_status(a);
+    if (!a.gmailConnectionWorker.joinable() && pending.contains(a.gmailConnectionAccount))
+        show_gmail_connection_status(a,false);
     if (refreshTree) refresh_folders(a,true);
     if (refreshList) {
         const auto version = a.store->try_view_revision();
@@ -4056,7 +4124,8 @@ void receive_automatically(App& a) {
     start_gmail_receivers(a,google);
     const auto accounts = server_accounts();
     if (accounts.empty()) { schedule_receive(a,30000); return; }
-    if (a.worker.joinable() || a.activePreviewRead || !a.previewReads.empty() || a.pendingMailboxOpen || a.mailboxDialog || a.googleDialog ||
+    if (a.worker.joinable() || a.activePreviewRead || !a.previewReads.empty() || a.pendingMailboxOpen || a.mailboxDialog ||
+        (a.googleDialog && a.gmailConnectionAccount.empty()) ||
         !IsWindowEnabled(a.window) || a.resizing != ResizeTarget::none) {
         schedule_receive(a,30000);
         return;
@@ -6611,22 +6680,26 @@ void settings_menu(App& a) {
 
 void sync_menu(App& a) {
     Menu menu;
+    const auto google = gmail_accounts();
     if (a.worker.joinable()) {
         menu.add(cancelJob,L"작업 취소");
     } else {
         menu.add(syncAccount,L"최근 메일 동기화");
         menu.add(syncAll,L"폴더의 모든 메일 동기화");
-        if (!gmail_accounts().empty()) menu.add(syncGmailAll,L"Gmail 전체 폴더 동기화");
+        if (!google.empty()) menu.add(syncGmailAll,L"Gmail 전체 폴더 동기화");
     }
+    if (!google.empty()) menu.add(checkGmailConnection,L"Gmail 연결 상태…");
     if (!a.namedMailbox) {
         menu.separator();
         menu.add(toggleAutoReceive,L"받은 편지함 자동 확인",a.autoReceiveEnabled ? MF_CHECKED : 0);
     }
     switch (menu.show(a.window,a.button(refresh),a.core,{{syncAccount,ToolIcon::refresh},
-                         {syncAll,ToolIcon::archive},{syncGmailAll,ToolIcon::mailAccount},{cancelJob,ToolIcon::stop}})) {
+                         {syncAll,ToolIcon::archive},{syncGmailAll,ToolIcon::mailAccount},
+                         {checkGmailConnection,ToolIcon::mailAccount},{cancelJob,ToolIcon::stop}})) {
     case syncAccount: sync(a,true); break;
     case syncAll: sync(a,true,0); break;
     case syncGmailAll: sync_all_google(a); break;
+    case checkGmailConnection: check_gmail_connection(a,google); break;
     case cancelJob:
         a.worker.request_stop();
         SetWindowTextW(a.status,L"작업을 취소하는 중…");
@@ -7577,6 +7650,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case previewReadQueued: start_preview_read(*a); return 0;
         case localMessageStateDone: finish_local_message_state(*a); return 0;
         case gmailInboxChanged: finish_gmail_receive(*a); return 0;
+        case gmailConnectionDone:
+            if (a->gmailConnectionWorker.joinable()) a->gmailConnectionWorker.join();
+            if (!a->gmailConnectionAccount.empty()) show_gmail_connection_status(*a,false);
+            return 0;
         case htmlImageReady: a->htmlPreview.finish_image_requests(); return 0;
         case quoteToggle:
             if (a->previewId && a->previewId == static_cast<Id>(lp) && a->preview.toggle(wp))
@@ -8008,6 +8085,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             remove_tray_icon(*a);
             stop_gmail_receivers(*a);
+            a->gmailConnectionWorker.request_stop();
             a->receiveToasts.clear();
             if (a->addressBookDialog) DestroyWindow(a->addressBookDialog);
             cancel_startup_folders(*a);

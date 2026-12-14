@@ -102,6 +102,7 @@ Usage: fw3mail [--store <database.fw3mail>] <command>
   copy-google-mailbox <account> <source.fw3mail>    Copy a legacy Google cache into the explicit --store
   gmail-sync [account|-] [folder|-] [limit|--all]
   gmail-check [account|-] [folder|-]    Test read-only Gmail access and decode one message (JSON)
+  gmail-check --connection [account|-]  Test Gmail authentication and inbox access (JSON)
   gmail-check --idle [account|-]        Test read-only Gmail IDLE and reconnect (JSON)
   gmail-sync-all [account]        Sync every selectable Gmail folder to the account mailbox
   server-account-add <imap|pop3> <email> <user> <receive-host> <port> <tls|starttls>
@@ -682,6 +683,13 @@ int run(Arguments a) {
     }
     if (command == "gmail-check") {
         a.count(0,2);
+        if (a.size() && a[0] == "--connection") {
+            const ConsoleCancellation cancellation;
+            const auto result = gmail_check_connection(optional(a,1),cancellation.token);
+            output("{\"folders\":" + std::to_string(result.folders) + ",\"messages\":" +
+                std::to_string(result.messages) + "}\n");
+            return 0;
+        }
         if (a.size() && a[0] == "--idle") {
             const ConsoleCancellation cancellation;
             const auto result = gmail_idle_check(optional(a,1),cancellation.token);

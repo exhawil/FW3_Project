@@ -43,6 +43,7 @@ struct GmailCheck {
     bool hasBody{};
 };
 GmailCheck gmail_check(std::string_view account,std::string_view folder,std::stop_token stop = {});
+GmailCheck gmail_check_connection(std::string_view account,std::stop_token stop = {});
 struct GmailIdleCheck {
     bool advertised{}, acknowledged{};
     std::int64_t connectionMs{}, idleMs{}, reconnectMs{};
