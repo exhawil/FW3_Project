@@ -3,6 +3,7 @@
 #include "Fw3Toast.hpp"
 #include "control.hpp"
 #include <windows.h>
+#include <shellapi.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -1195,6 +1196,15 @@ struct Window {
         if(item>=0 && static_cast<size_t>(item)<rowIds.size() && !rowIds[item].empty())
             SetWindowTextW(edits[first],rowIds[item].c_str());
     }
+    void open_billing(int row){
+        const auto item=record_index(row);
+        if(!editing_translation() || !showingRows || item<0 || static_cast<size_t>(item)>=rowIds.size()) return;
+        const auto& id=rowIds[item];
+        const auto url=id==L"openai-billing"?L"https://platform.openai.com/settings/organization/billing/overview":
+            id==L"deepseek-billing"?L"https://platform.deepseek.com/usage":nullptr;
+        if(url && reinterpret_cast<INT_PTR>(ShellExecuteW(handle,L"open",url,nullptr,nullptr,SW_SHOWNORMAL))<=32)
+            MessageBoxW(handle,L"기본 브라우저를 열 수 없습니다.",L"API 결제",MB_OK|MB_ICONWARNING);
+    }
     void pick_account(int item){
         item=record_index(item);
         const std::wstring_view command=selected().command;
@@ -1509,6 +1519,29 @@ struct Window {
         add_row({}, {L"번역 공급자",providerItem==0?L"OpenAI":providerItem==1?L"DeepSeek":L"확인 불가"});
         add_row({}, {L"OpenAI 키",credentials.GetNamedBoolean(L"openai",false)?L"등록됨":L"미등록"});
         add_row({}, {L"DeepSeek 키",credentials.GetNamedBoolean(L"deepseek",false)?L"등록됨":L"미등록"});
+        const auto metrics=snapshot.GetNamedObject(L"metrics",json::JsonObject{});
+        if(metrics.HasKey(L"usage")){
+            const auto usage=metrics.GetNamedObject(L"usage");
+            const auto since=json_text(usage,L"since");
+            add_row({}, {L"서버 집계 (UTC)",json_text(usage,L"month")+
+                (since.empty()?L" · 사용 기록 없음":L" · 최초 집계 "+since)});
+            const auto count=[](const json::JsonObject& entry,const wchar_t* key){
+                return std::to_wstring(static_cast<unsigned long long>(entry.GetNamedNumber(key,0)));
+            };
+            for(const auto key:{L"openai",L"deepseek"}){
+                const auto entry=usage.GetNamedObject(key);
+                auto detail=count(entry,L"requests")+L"건 · "+count(entry,L"tokens")+L" 토큰";
+                if(entry.GetNamedNumber(L"missing",0)>0) detail+=L" (토큰 미제공 "+count(entry,L"missing")+L"건)";
+                add_row({}, {std::wstring_view(key)==L"openai"?L"OpenAI 텍스트":L"DeepSeek 텍스트",detail});
+            }
+            add_row({}, {L"OpenAI 음성 통역",L"연결 "+count(usage.GetNamedObject(L"openai"),L"connections")+L"회"});
+        }else add_row({}, {L"서버 집계",L"조회 불가"});
+        if(metrics.GetNamedBoolean(L"incomplete",false)) add_row({}, {L"집계 주의",L"일부 사용 기록 누락 가능"});
+        const auto balance=json_text(metrics,L"deepseekBalance");
+        add_row({}, {L"DeepSeek 잔액",!credentials.GetNamedBoolean(L"deepseek",false)?L"키 미등록":
+            balance.empty()?L"조회 불가 · 새로 고침으로 재시도":balance});
+        add_row(L"openai-billing",{L"OpenAI 잔액·만료일",L"공식 결제 페이지 열기 ↗ (더블클릭 또는 Enter)"});
+        add_row(L"deepseek-billing",{L"DeepSeek 사용·만료",L"공식 계정 페이지 열기 ↗ (더블클릭 또는 Enter)"});
         return true;
     }
     void observe_devices(const json::JsonArray& records){
@@ -1863,6 +1896,8 @@ LRESULT CALLBACK window_proc(HWND handle,UINT message,WPARAM wParam,LPARAM lPara
             window->update_release_buttons();
             window->update_device_buttons();
         }
+        if(event->idFrom==rowsId && event->code==LVN_ITEMACTIVATE)
+            window->open_billing(reinterpret_cast<const NMITEMACTIVATE*>(lParam)->iItem);
         if(event->idFrom==rowsId && event->code==NM_DBLCLK)
             window->pick_account(reinterpret_cast<const NMITEMACTIVATE*>(lParam)->iItem);
         if(event->idFrom==operationId && event->code==TCN_SELCHANGE) window->select_operation();
