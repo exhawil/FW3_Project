@@ -30,7 +30,7 @@ constexpr ULONGLONG resultLifetimeMs=5000;
 constexpr std::wstring_view accountSessions=L"account-sessions";
 enum Id {startId=100,stopId,restartId,logsId,statusId,themeId,executeId,keyId,hostsId,operationId,connectId,rowsId,
     disableAccountId,stageReleaseId,applyReleaseId,translationModeId,translationProviderId,removeCredentialId,serviceChoiceId,
-    translationStartId,translationStopId,translationRemoveId,fieldId=200,pageId=230};
+    translationStartId,translationStopId,translationRemoveId,initializeId,backupNextId,fieldId=200,pageId=230};
 enum Field {address,port,identity,knownHosts,admin,password,first,second,third};
 enum class Page { overview, users, sessions, history, backup, settings };
 enum class ServiceState { unknown, running, stopped, changing };
@@ -80,7 +80,14 @@ constexpr Operation actions[]{
     {L"로컬 백업 목록",L"backups",{},-1,Page::backup,nullptr,true,ToolIcon::archive},
     {L"백업 만들기",L"backup",{},-1,Page::backup,L"서버를 중지한 뒤 백업을 실행하세요.",false,ToolIcon::save},
     {L"백업 검증",L"verify-backup",{L"백업 ID"},-1,Page::backup,nullptr,false,ToolIcon::shield},
-    {L"백업 복원",L"restore-backup",{L"백업 ID"},-1,Page::backup,L"복원 데이터는 별도 경로에 저장됩니다.",false,ToolIcon::restore}
+    {L"백업 복원",L"restore-backup",{L"백업 ID"},-1,Page::backup,L"복원 데이터는 별도 경로에 저장됩니다.",false,ToolIcon::restore},
+    {L"공유 폴더 설정",L"remote-backup-connect",{L"서버에 마운트된 공유 폴더의 절대 경로"},-1,Page::backup,nullptr,false,ToolIcon::settings},
+    {L"공유 폴더 백업",L"remote-backup-create",{},-1,Page::backup,L"서버를 중지한 뒤 공유 폴더에 백업합니다.",false,ToolIcon::save},
+    {L"공유 폴더 복원",L"remote-backup-restore",{L"스냅샷 ID"},-1,Page::backup,L"목록에서 스냅샷을 선택하면 별도 경로로 복원할 수 있습니다.",false,ToolIcon::restore},
+    {L"HTTPS 백업 설정",L"push-backup-connect",{L"수신 서버 HTTPS 주소",L"TLS 지문",L"수신 서버 토큰"},2,Page::backup,nullptr,false,ToolIcon::settings},
+    {L"자동 백업 설정",L"push-backup-schedule",{L"백업 주기 (분, 0이면 끄기)"},-1,Page::backup,L"서버가 실행 중일 때 HTTPS로 백업합니다.",false,ToolIcon::clock},
+    {L"HTTPS 백업 실행",L"push-backup-run",{},-1,Page::backup,L"백업은 백그라운드에서 실행됩니다. 상태를 보려면 새로 고침하세요.",false,ToolIcon::play},
+    {L"HTTPS 백업 복원",L"push-backup-restore",{L"스냅샷 ID"},-1,Page::backup,L"목록에서 스냅샷을 선택하면 별도 경로로 복원할 수 있습니다.",false,ToolIcon::restore}
 };
 constexpr std::wstring_view serviceSections[]{L"network",L"continuity-configure",L"stun-configure",L"turn-configure"};
 std::wstring text(HWND handle){
@@ -150,6 +157,9 @@ std::wstring join_addresses(const json::JsonArray& addresses){
 const wchar_t* request_error(std::wstring_view detail){
     constexpr std::pair<std::wstring_view,const wchar_t*> messages[]{
         {L"INVALID_CREDENTIALS",L"Nexus 관리자 아이디와 비밀번호를 확인하세요."},
+        {L"REMOTE_BACKUP_CONFIG_REQUIRED",L"먼저 원격 백업 연결을 설정하세요."},
+        {L"SERVER_NOT_RUNNING",L"HTTPS 백업을 사용하려면 서버를 시작하세요."},
+        {L"CERTIFICATE_UNTRUSTED",L"백업 수신 서버의 TLS 지문을 확인하세요."},
         {L"ADMIN_REQUIRED",L"서버 관리 권한이 있는 Nexus 계정으로 접속하세요."},
         {L"PASSWORD_CHANGE_REQUIRED",L"Nexus에서 임시 비밀번호를 변경한 뒤 접속하세요."},
         {L"LOGIN_RATE_LIMITED",L"로그인 시도가 너무 많습니다. 5분 뒤 다시 시도하세요."},
@@ -260,10 +270,11 @@ struct ReadResult{
     ULONGLONG elapsed{};
 };
 struct Window {
-    HWND handle{}, heading{}, state{}, operationHint{}, execute{}, disableAccount{}, stageRelease{}, applyRelease{}, output{}, connect{}, rows{};
+    HWND handle{}, heading{}, state{}, operationHint{}, execute{}, disableAccount{}, stageRelease{}, applyRelease{}, output{}, connect{}, rows{}, initializeServer{}, backupNext{};
     HWND translationMode{}, translationProvider{}, removeCredential{}, serviceChoice{};
     std::array<HWND,3> translationControls{};
     std::wstring translationState;
+    std::wstring backupCursor, nextBackupCursor;
     std::array<HWND,9> labels{}, edits{};
     std::array<HWND,2> browse{};
     std::array<HWND,6> tools{};
@@ -394,6 +405,11 @@ struct Window {
         if(editing_ice_or_relay()) return L"services";
         if(editing_translation()) return L"translation-status";
         if(managing_devices()) return L"devices";
+        const std::wstring_view action=operation.command;
+        if(action==L"remote-backup-connect") return L"remote-backup-status";
+        if(action==L"remote-backup-restore") return L"remote-backup-list";
+        if(action==L"push-backup-restore") return L"push-backup-list";
+        if(action==L"push-backup-connect" || action==L"push-backup-schedule" || action==L"push-backup-run") return L"push-backup-status";
         return operation.automatic?std::wstring_view(operation.command):std::wstring_view{};
     }
     bool configuring_logs() const{ return std::wstring_view(selected().command)==L"configure-logs"; }
@@ -483,6 +499,10 @@ struct Window {
             ui::set_tool_button_active(navigation[index],index==static_cast<size_t>(page));
         }
         set_visible(rows,connected&&showingRows);
+        set_visible(initializeServer,!connected);
+        ui::set_tool_button_enabled(initializeServer,!foreground_task());
+        set_visible(backupNext,connected&&view_query()==L"push-backup-list");
+        ui::set_tool_button_enabled(backupNext,!nextBackupCursor.empty()&&!task);
         set_visible(output,(!connected||!showingRows)&&!(logs&&logSettingsReady)&&!(editing_network()&&settingsFormReady));
         for(auto option:logOptions){
             set_visible(option,connected&&logs);
@@ -609,7 +629,7 @@ struct Window {
         context.set_font(heading,ui::Type::title);
         context.set_font(state,ui::Type::strong);
         context.set_font(operationHint,ui::Type::caption);
-        for(auto item:{execute,disableAccount,stageRelease,applyRelease,output}) context.set_font(item);
+        for(auto item:{execute,disableAccount,stageRelease,applyRelease,output,initializeServer,backupNext}) context.set_font(item);
         operationTabs.appearance();
         context.release_previous_fonts();
     }
@@ -666,6 +686,10 @@ struct Window {
         operationHint=control(WC_STATICW,L"",SS_LEFT);
         execute=control(WC_BUTTONW,L"",WS_TABSTOP|BS_OWNERDRAW,executeId);
         (void)ui::style_button(execute,ui::Button::primary);
+        initializeServer=control(WC_BUTTONW,L"최초 관리자 만들기",WS_TABSTOP|BS_OWNERDRAW,initializeId);
+        (void)ui::style_button(initializeServer,ui::Button::secondary);
+        backupNext=control(WC_BUTTONW,L"다음 페이지",WS_TABSTOP|BS_OWNERDRAW,backupNextId);
+        (void)ui::style_button(backupNext,ui::Button::secondary);
         disableAccount=control(WC_BUTTONW,L"비활성화",WS_TABSTOP|BS_OWNERDRAW,disableAccountId);
         (void)ui::style_button(disableAccount,ui::Button::secondary);
         stageRelease=control(WC_BUTTONW,L"업데이트 준비",WS_TABSTOP|BS_OWNERDRAW,stageReleaseId);
@@ -723,7 +747,8 @@ struct Window {
             field(knownHosts,left,right,top+162,true);
             field(admin,left,center,top+216);
             field(password,center+16,right,top+216);
-            resultTop=top+284;
+            ui::place(initializeServer,context.rect(right-156,top+277,right,top+305));
+            resultTop=top+316;
         }else{
             for(size_t index=0;index<navigation.size();++index){
                 const int y=top+18+static_cast<int>(index)*36;
@@ -756,8 +781,10 @@ struct Window {
                 y+=36;
             }
             if(op.hint){
-                ui::place(operationHint,context.rect(content,y,right,y+20));
-                y+=24;
+                const bool paging=view_query()==L"push-backup-list";
+                ui::place(operationHint,context.rect(content,y,paging?right-112:right,y+20));
+                if(paging) ui::place(backupNext,context.rect(right-105,y,right,y+25));
+                y+=paging?30:24;
             }
             if(configuring_logs()){
                 const int middle=(content+right)/2;
@@ -861,6 +888,14 @@ struct Window {
         }
         else if(action==L"create-account") value="{\"username\":"+nexus::json_string(a)+",\"displayName\":"+nexus::json_string(b)+",\"password\":"+nexus::json_string(c)+"}";
         else if(action==L"reset-password") value="{\"id\":"+nexus::json_string(a)+",\"password\":"+nexus::json_string(b)+"}";
+        else if(action==L"remote-backup-connect") value="{\"directory\":"+nexus::json_string(a)+"}";
+        else if(action==L"push-backup-connect") value="{\"url\":"+nexus::json_string(a)+",\"fingerprint\":"+nexus::json_string(b)+",\"token\":"+nexus::json_string(c)+"}";
+        else if(action==L"push-backup-schedule"){
+            if(a.empty() || a.size()>5 || a.find_first_not_of(L"0123456789")!=std::wstring::npos) return {};
+            const auto minutes=std::stoul(a);
+            if(minutes>10080) return {};
+            value=std::string("{\"enabled\":")+(minutes?"true":"false")+",\"intervalMs\":"+std::to_string(std::max(1ul,minutes)*60000)+"}";
+        }
         else if(action==L"update-account"){
             if(!enable || a.find_first_not_of(L" \t\r\n")==std::wstring::npos) return {};
             value="{\"id\":"+nexus::json_string(a)+",\"enabled\":"+(*enable?"true":"false")+"}";
@@ -876,7 +911,8 @@ struct Window {
             value="{\"urls\":"+json_urls(a)+",\"secret\":"+nexus::json_string(b)+
                 (c.empty()?"":",\"ttlSeconds\":"+nexus::to_utf8(c))+"}";
         }else if(action==L"approve-device" || action==L"revoke-device") value="{\"deviceId\":"+nexus::json_string(a)+"}";
-        else if(action==L"revoke-user" || action==L"drop-session" || action==L"verify-backup" || action==L"restore-backup") value="{\"id\":"+nexus::json_string(a)+"}";
+        else if(action==L"revoke-user" || action==L"drop-session" || action==L"verify-backup" || action==L"restore-backup" ||
+                action==L"remote-backup-restore" || action==L"push-backup-restore") value="{\"id\":"+nexus::json_string(a)+"}";
         return authorize(value);
     }
     std::string authorize(std::string_view value) const{
@@ -941,7 +977,7 @@ struct Window {
                     if(!sessions.exitCode) result.text=L"{\"accounts\":"+result.text+L",\"sessions\":"+sessions.text+L"}";
                     else result=std::move(sessions);
                 }
-                if(!result.exitCode && current->connecting){
+                if(!result.exitCode && current->connecting && action!=L"initialize"){
                     current->accounts=std::move(result.text);
                     result=channel->run(connection,L"status");
                     service=read_service_state(result.text);
@@ -1044,16 +1080,22 @@ struct Window {
             return;
         }
         if(cached!=readResults.end()) readResults.erase(cached);
-        run(std::wstring(query),(nexus::privileged(query)||query==accountSessions)?input():std::string{},false,true,{},std::move(completionNotice));
+        auto payload=query==L"push-backup-list" ? authorize("{\"after\":"+nexus::json_string(backupCursor)+"}") :
+            (nexus::privileged(query)||query==accountSessions)?input():std::string{};
+        run(std::wstring(query),std::move(payload),false,true,{},std::move(completionNotice));
         if(showingPrevious && task) set_status(L"이전 결과 표시 중 · 최신 정보 조회 중…");
     }
     void open_page(Page next,int choice=0){
         if(foreground_task() || !connected) return;
         if(page==next && operationTabs.selected()==choice) return;
         choices_for(next,choice);
+        backupCursor.clear();
+        nextBackupCursor.clear();
         read_selected();
     }
     void select_operation(){
+        backupCursor.clear();
+        nextBackupCursor.clear();
         queuedRead=false;
         logSettingsReady=false;
         settingsFormReady=false;
@@ -1100,6 +1142,16 @@ struct Window {
         disconnect();
         set_status(L"서버 접속이 해제됐습니다.");
     }
+    void initialize_server(){
+        if(connected || foreground_task()) return;
+        if(MessageBoxW(handle,L"현재 SSH 대상에 최초 관리자 계정을 만들고 서버를 시작할까요?",L"Nexus Android 서버",MB_YESNO|MB_ICONQUESTION)!=IDYES) return;
+        run(L"initialize",authorize("{}"),true);
+    }
+    void next_backup_page(){
+        if(task || nextBackupCursor.empty() || view_query()!=L"push-backup-list") return;
+        backupCursor=std::exchange(nextBackupCursor,{});
+        read_selected(true);
+    }
     int record_index(int row) const{
         LVITEMW item{};
         item.mask=LVIF_PARAM;
@@ -1144,7 +1196,8 @@ struct Window {
         if(page==Page::users) return;
         const std::wstring_view command=selected().command;
         if(command!=L"drop-session" && command!=L"approve-device" && command!=L"revoke-device" &&
-           command!=L"verify-backup" && command!=L"restore-backup") return;
+           command!=L"verify-backup" && command!=L"restore-backup" &&
+           command!=L"remote-backup-restore" && command!=L"push-backup-restore") return;
         const int item=selected_record();
         if(item>=0 && static_cast<size_t>(item)<rowIds.size() && !rowIds[item].empty())
             SetWindowTextW(edits[first],rowIds[item].c_str());
@@ -1553,6 +1606,54 @@ struct Window {
             if(rowIds.empty()) value=L"등록된 로컬 백업이 없습니다.";
             return !rowIds.empty();
         }
+        if(action==L"remote-backup-list" || action==L"push-backup-list"){
+            const bool push=action==L"push-backup-list";
+            JsonArray list{nullptr};
+            if(push){
+                JsonObject pageData{nullptr};
+                if(!JsonObject::TryParse(winrt::hstring(value),pageData)) return false;
+                list=pageData.GetNamedArray(L"snapshots");
+                nextBackupCursor=json_text(pageData,L"nextCursor");
+            }else list=read_array(value);
+            if(!list) return false;
+            table({L"스냅샷 ID",L"생성 시각",L"파일 수",L"상태"});
+            for(const auto& item:list){
+                const auto record=item.GetObject();
+                const auto id=json_text(record,L"id");
+                const bool valid=record.GetNamedBoolean(L"valid",true);
+                add_row(valid?id:std::wstring{}, {id,event_time(record,L"created"),
+                    std::to_wstring(static_cast<int>(record.GetNamedNumber(L"files",0))),valid?L"복원 가능":L"검증 실패"});
+            }
+            if(rowIds.empty()) value=L"등록된 스냅샷이 없습니다.";
+            return !rowIds.empty();
+        }
+        if(action==L"remote-backup-status" || action==L"push-backup-status"){
+            JsonObject info{nullptr};
+            if(!JsonObject::TryParse(winrt::hstring(value),info)) return false;
+            table({L"항목",L"현재 설정"});
+            if(action==L"remote-backup-status"){
+                const auto folder=json_text(info,L"repository");
+                update_text(edits[first],folder.c_str());
+                add_row({}, {L"공유 폴더",folder.empty()?L"미연결":folder});
+            }else{
+                const auto url=json_text(info,L"url");
+                const bool enabled=info.GetNamedBoolean(L"enabled",false);
+                const int minutes=static_cast<int>(info.GetNamedNumber(L"intervalMs",0)/60000);
+                const std::wstring_view current=selected().command;
+                if(current==L"push-backup-connect"){
+                    update_text(edits[first],url.c_str());
+                    update_text(edits[second],json_text(info,L"fingerprint").c_str());
+                }else if(current==L"push-backup-schedule") update_text(edits[first],std::to_wstring(enabled?minutes:0).c_str());
+                add_row({}, {L"수신 서버",url.empty()?L"미연결":url});
+                add_row({}, {L"자동 백업",enabled?std::to_wstring(minutes)+L"분 간격":L"꺼짐"});
+                add_row({}, {L"실행 상태",info.GetNamedBoolean(L"running",false)?L"백업 진행 중":L"대기"});
+                add_row({}, {L"최근 성공",event_time(info,L"lastSuccess")});
+                add_row({}, {L"다음 실행",event_time(info,L"next")});
+                const auto failure=json_text(info,L"lastError");
+                if(!failure.empty()) add_row({}, {L"최근 오류",failure});
+            }
+            return true;
+        }
         if(action==L"status"){
             const auto begin=value.find(L'{');
             if(begin==std::wstring::npos) return false;
@@ -1616,6 +1717,13 @@ struct Window {
         const auto action=std::move(task->action);
         const auto notice=std::move(task->completionNotice);
         task.reset();
+        if(action==L"initialize"){
+            set_status(result.exitCode?request_error(result.text):L"최초 관리자 계정을 만들고 서버를 시작했습니다.",elapsed);
+            if(result.exitCode) update_text(output,result.text.c_str());
+            label_fields();
+            if(!result.exitCode) toggle_connection();
+            return;
+        }
         if(action==L"device-notifications"){
             if(!result.exitCode){
                 observe_device_response(result.text);
@@ -1827,6 +1935,8 @@ LRESULT CALLBACK window_proc(HWND handle,UINT message,WPARAM wParam,LPARAM lPara
         }
         switch(LOWORD(wParam)){
         case connectId: window->toggle_connection(); return 0;
+        case initializeId: window->initialize_server(); return 0;
+        case backupNextId: window->next_backup_page();return 0;
         case startId: case stopId: case restartId:
             window->control_service(LOWORD(wParam)-startId);
             return 0;

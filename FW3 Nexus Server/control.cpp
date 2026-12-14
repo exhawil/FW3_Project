@@ -16,7 +16,9 @@ constexpr std::wstring_view releaseCommand=L"bash \"$HOME/nexus-server/release-c
 constexpr std::array adminActions{L"accounts",L"sessions",L"audit",L"devices",L"approve-device",L"revoke-device",
     L"create-account",L"update-account",L"reset-password",L"revoke-user",L"drop-session",L"network",
     L"services",L"configure-services",L"continuity-configure",L"stun-configure",L"turn-configure",
-    L"translation-status",L"translation-configure",L"translation-manage",L"log-settings",L"configure-logs",L"verify-backup",L"restore-backup"};
+    L"translation-status",L"translation-configure",L"translation-manage",L"log-settings",L"configure-logs",L"verify-backup",L"restore-backup",
+    L"initialize",L"remote-backup-status",L"remote-backup-connect",L"remote-backup-create",L"remote-backup-list",L"remote-backup-restore",
+    L"push-backup-status",L"push-backup-connect",L"push-backup-schedule",L"push-backup-run",L"push-backup-list",L"push-backup-restore"};
 struct Handle {
     HANDLE value{};
     ~Handle(){ close(); }
@@ -177,8 +179,10 @@ Result run(const Connection& connection,std::wstring_view action,std::string_vie
     if(action==L"system-status") return run_remote(connection,L"bash -s",systemStatusScript,45000);
     if(action==L"release-list") return run_remote(connection,std::wstring(releaseCommand)+L"list",{},45000);
     const bool backupJob=action==L"backup" || action==L"verify-backup" || action==L"restore-backup";
+    const bool remoteJob=action==L"remote-backup-create" || action==L"remote-backup-list" ||
+        action==L"remote-backup-restore" || action==L"push-backup-restore";
     const auto remote=std::wstring(L"bash \"$HOME/nexus-server/current/Bootstrap/Templates/termux-server-control.sh\" ")+std::wstring(action);
-    return run_remote(connection,remote,input,backupJob?300000:45000);
+    return run_remote(connection,remote,input,remoteJob?905000:backupJob?300000:45000);
 }
 
 namespace {

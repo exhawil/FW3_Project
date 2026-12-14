@@ -10,7 +10,10 @@ int wmain(int argc,wchar_t** argv){
                    "revoke-user, drop-session, devices, approve-device, revoke-device,\n"
                    "network, services, configure-services, continuity-configure, stun-configure, turn-configure,\n"
                    "translation-status, translation-configure, translation-manage, log-settings, configure-logs,\n"
-                   "verify-backup, restore-backup.\n"
+                   "verify-backup, restore-backup, initialize.\n"
+                   "Remote backup operations: remote-backup-status, remote-backup-connect, remote-backup-create,\n"
+                   "remote-backup-list, remote-backup-restore, push-backup-status, push-backup-connect,\n"
+                   "push-backup-schedule, push-backup-run, push-backup-list, push-backup-restore.\n"
                    "Stage an archive or switch releases: fw3nexusctl <stage-release|activate-release> <archive|release-id> <user@host> <port> <identity> <known_hosts>\n"
                    "Authenticated operations read {username,password,value} as JSON from stdin.\n";
         return 0;
