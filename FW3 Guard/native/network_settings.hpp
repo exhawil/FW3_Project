@@ -1,4 +1,5 @@
 #pragma once
+#include "youtube_options.hpp"
 
 #include "inspection_exception.hpp"
 #include <cstdint>
@@ -31,6 +32,7 @@ struct NetworkSettings {
     std::vector<RequestInspectionException> requestInspectionExceptions;
     bool dpiProtection = false;
     bool autoCompatibility = true;
+    YouTubeOptions youtube;
 };
 
 struct FilterPreset {
@@ -51,6 +53,8 @@ enum class NetworkResult { ok, invalid, duplicate, missing, limit, saveFailed, u
 [[nodiscard]] std::string_view endpoint_label(std::string_view url);
 [[nodiscard]] std::span<const FilterPreset> filter_catalog();
 [[nodiscard]] std::span<const FilterPreset> threat_catalog();
+enum class YouTubeSetting { ads, hideShorts };
+[[nodiscard]] bool set_youtube_option(YouTubeSetting option, bool enabled);
 [[nodiscard]] bool set_auto_compatibility(bool enabled);
 [[nodiscard]] bool set_dpi_protection(bool enabled);
 [[nodiscard]] bool set_adblock_detection_guard(bool enabled);

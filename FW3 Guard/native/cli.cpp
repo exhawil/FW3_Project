@@ -42,6 +42,7 @@ void help(std::ostream& output) {
               "  fw3guard inspection-exceptions list|add HOST EXE_PATH|remove HOST EXE_PATH\n"
               "  fw3guard request-exceptions list|add URL|remove URL\n"
               "  fw3guard history [--apps]\n"
+              "  fw3guard youtube ads|hide-shorts status|on|off\n"
               "  fw3guard compatibility status|on|off\n"
               "  fw3guard requests [watch SECONDS]\n"
               "  fw3guard exceptions list|add HOST|remove HOST\n"
@@ -400,6 +401,22 @@ int main(int argc, char* argv[]) {
             notify_filter_cache();
             return 0;
         }
+    }
+    if (argc == 4 && std::string_view(argv[1]) == "youtube") {
+        const std::string_view key(argv[2]), action(argv[3]);
+        if (key != "ads" && key != "hide-shorts") { std::cerr << "Expected ads or hide-shorts.\n"; return 2; }
+        if (action == "status") {
+            const auto options = read_network_settings().youtube;
+            std::cout << ((key == "ads" ? options.ads : options.hideShorts) ? "on\n" : "off\n");
+            return 0;
+        }
+        if (action != "on" && action != "off") { std::cerr << "Expected on, off or status.\n"; return 2; }
+        if (!set_youtube_option(key == "ads" ? YouTubeSetting::ads : YouTubeSetting::hideShorts, action == "on")) {
+            std::cerr << "Could not save YouTube settings.\n";
+            return 1;
+        }
+        notify_filter_cache();
+        return 0;
     }
     if (argc == 3 && (std::string_view(argv[1]) == "detection" || std::string_view(argv[1]) == "dpi" ||
                       std::string_view(argv[1]) == "compatibility")) {

@@ -7,6 +7,31 @@
   const excluded = `form,[role="form"],${fields},${sensitive},:is(dialog,[role="dialog"],[aria-modal="true"],fieldset):has(${sensitive})`;
   const containsField = `${fields},${sensitive}`;
   const send = (action,rows) => chrome.runtime.sendMessage({action,rows}).catch(() => ({ok:false}));
+  // Player overlays can appear after a seek or navigation. CSS handles them without polling or AI.
+  const youtube = ["www.youtube.com","youtube.com","m.youtube.com","www.youtube-nocookie.com"].includes(location.hostname);
+  let shoppingSheet, currentCss="", styleRevision=0;
+  async function updateShoppingStyle() {
+    const revision=++styleRevision;
+    const state=await send("shoppingStyle");
+    if (revision!==styleRevision) return;
+    const selectors = state.ok ? [
+      state.ads && ".ytp-timely-shelf-overlay,.ytp-featured-product,yt-shopping-timely-shelf-content-view-model,#movie_player #shopping-timely-shelf",
+      state.shorts
+    ].filter(Boolean).join(",") : "";
+    if (currentCss===selectors) return;
+    currentCss=selectors;
+    if (selectors) {
+      if (!shoppingSheet) {
+        shoppingSheet=new CSSStyleSheet();
+        document.adoptedStyleSheets.push(shoppingSheet);
+      }
+      shoppingSheet.replaceSync(selectors+"{display:none!important}");
+    } else {
+      const index=document.adoptedStyleSheets.indexOf(shoppingSheet);
+      if (index>=0) document.adoptedStyleSheets.splice(index,1);
+      shoppingSheet=null;
+    }
+  }
   const clamp = x => Math.min(1,Math.max(0,x));
   const tag = node => node.localName;
   const safeToken = value => value && value.length<64 && !/\d{5}|[0-9a-f]{12}/i.test(value);
@@ -286,6 +311,7 @@
     return true;
   }
   async function refresh(pick=false) {
+    if (youtube && !pick) void updateShoppingStyle();
     const ticket=++running;
     const state=await send("state");
     if (ticket!==running) return {ok:false,error:"busy"};

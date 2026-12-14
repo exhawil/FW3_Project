@@ -469,6 +469,7 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
     configure_inspection_dns(startupSettings);
     browserCompatibility.configure(startupSettings.autoCompatibility);
     policy = policy.with_default_allowed_sites(startupSettings.defaultAllowedSites)
+        .with_youtube(startupSettings.youtube)
         .with_inspected_domains(startupSettings.inspectedDomains)
         .with_app_inspection_exceptions(startupSettings.appInspectionExceptions)
         .with_request_inspection_exceptions(startupSettings.requestInspectionExceptions);
@@ -522,11 +523,13 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
             const bool changed = replacement && (!oldRules || *replacement != *oldRules);
             if (!changed && previousDpi == settings.dpiProtection && exceptions == previous->policy.quick_hosts() &&
                 settings.defaultAllowedSites == previous->policy.uses_default_allowed_sites() &&
+                settings.youtube == previous->policy.youtube() &&
                 settings.inspectedDomains == previous->policy.inspected_domains() &&
                 settings.appInspectionExceptions == previous->policy.app_inspection_exceptions() &&
                 settings.requestInspectionExceptions == previous->policy.request_inspection_exceptions()) continue;
             auto updated = previous->policy.with_downloaded(changed ? replacement : oldRules)
                 .with_quick_exceptions(exceptions).with_default_allowed_sites(settings.defaultAllowedSites)
+                .with_youtube(settings.youtube)
                 .with_inspected_domains(settings.inspectedDomains)
                 .with_app_inspection_exceptions(settings.appInspectionExceptions)
                 .with_request_inspection_exceptions(settings.requestInspectionExceptions);

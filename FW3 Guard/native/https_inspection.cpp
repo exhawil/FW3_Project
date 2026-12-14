@@ -315,6 +315,7 @@ std::shared_ptr<const GeneratedStylesheet> generated_stylesheet(const FilterPoli
                                                                std::string_view requestedPath = {}) {
     if (!policy.downloaded() || !has_generated_stylesheet(host)) return {};
     struct CachedStylesheet {
+        YouTubeOptions youtube;
         std::weak_ptr<const DownloadedRules> rules;
         std::shared_ptr<const GeneratedStylesheet> sheet;
         std::shared_ptr<const GeneratedStylesheet> previous;
@@ -328,7 +329,7 @@ std::shared_ptr<const GeneratedStylesheet> generated_stylesheet(const FilterPoli
             if (sheet && sheet->path == requestedPath) return sheet;
         }
     }
-    if (entry.rules.lock() == policy.downloaded()) return entry.sheet;
+    if (entry.rules.lock() == policy.downloaded() && entry.youtube == policy.youtube()) return entry.sheet;
     auto sheet = std::make_shared<GeneratedStylesheet>();
     sheet->css = policy.element_style(host);
     std::array<BYTE, 32> digest{};
@@ -344,6 +345,7 @@ std::shared_ptr<const GeneratedStylesheet> generated_stylesheet(const FilterPoli
         sheet->path += ".css";
     }
     if (!entry.sheet || entry.sheet->path != sheet->path) entry.previous = std::move(entry.sheet);
+    entry.youtube = policy.youtube();
     entry.rules = policy.downloaded();
     entry.sheet = sheet;
     return sheet;
@@ -1020,7 +1022,7 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
 void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_view bytes,
                        const FilterPolicy& policy, bool secure, bool inspect = true) {
     const auto request = parse_request(bytes);
-    const auto videoPayload = secure ? youtube_payload(connect.host, request.method, request.target) : YouTubePayload::none;
+    const auto videoPayload = secure && policy.youtube().ads ? youtube_payload(connect.host, request.method, request.target) : YouTubePayload::none;
     const auto headers = request.method.empty() ? std::nullopt
         : make_upstream_headers(request.headers, connect, request.method == "GET", clean_naver_home(connect, request),
                                 videoPayload, inspect);

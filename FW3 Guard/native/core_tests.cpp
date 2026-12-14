@@ -189,6 +189,18 @@ int main() {
     require(global.connect_action("fakechatgpt.com") == ConnectAction::inspect);
     require(global.connect_action("chatgpt.com.example") == ConnectAction::inspect);
     require(global.connect_action("www.youtube.com") == ConnectAction::inspect);
+    require(!default_network_settings().youtube.hideShorts && default_network_settings().youtube.ads);
+    const auto shortsOnly = global.with_youtube({false, true});
+    const auto shortsStyle = shortsOnly.element_style("www.youtube.com");
+    require(has(shortsStyle, "ytd-reel-shelf-renderer") && !has(shortsStyle, "ytp-featured-product"));
+    require(!has(shortsOnly.element_style("other.example"), "ytd-reel-shelf-renderer"));
+    require(!shortsOnly.block_path("www.youtube.com", "/shorts/example"));
+    const auto shopping = global.element_style("www.youtube.com");
+    require(!has(shopping,"ytd-reel-shelf-renderer"));
+    require(has(shopping, ".ytp-timely-shelf-overlay") && has(shopping, ".ytp-featured-product"));
+    require(has(FilterPolicy({}, {}, true, {}, true).element_style("www.youtube.com"), "yt-shopping-timely-shelf-content-view-model"));
+    require(!has(global.element_style("www.youtube.com.example"), ".ytp-timely-shelf-overlay"));
+    require(FilterPolicy({"www.youtube.com"}, {}, true, {}, true).element_style("www.youtube.com").empty());
     require(global.connect_action("www.naver.com") == ConnectAction::inspect);
     require(global.connect_action("nam.veta.naver.com") == ConnectAction::block);
     require(global.with_default_allowed_sites(false).connect_action("namu.wiki") == ConnectAction::inspect);

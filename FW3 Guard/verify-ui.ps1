@@ -146,7 +146,7 @@ try {
         Wait-For {
             (Test-Path -LiteralPath $preferencesPath) -and
                 ((Get-Content -LiteralPath $preferencesPath -TotalCount 1) -eq 'theme=dark') -and
-                [GuardUi]::IsWindowEnabled([GuardUi]::GetDlgItem($options, 505))
+                [GuardUi]::IsWindowEnabled([GuardUi]::GetDlgItem($options, 506))
         } 'dark theme to apply'
         $scale = [GuardUi]::GetDpiForWindow($options) / 96
         if (-not [GuardUi]::SetWindowPos($options, 0, 0, 0, [int](660 * $scale), [int](530 * $scale), 6)) {

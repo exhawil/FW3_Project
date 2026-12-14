@@ -13,7 +13,9 @@ const chromePath = process.argv[2] ??
 const review = process.argv[3] === "--review";
 const drag = process.argv[3] === "--drag";
 const privacy = process.argv[3] === "--privacy";
-const sampleMs = review || drag || privacy ? 1 : Number(process.argv[3] ?? 150) * 1000;
+const shorts = process.argv[3] === "--shorts";
+const shopping = shorts || process.argv[3] === "--shopping";
+const sampleMs = review || drag || privacy || shopping ? 1 : Number(process.argv[3] ?? 150) * 1000;
 assert(Number.isFinite(sampleMs) && sampleMs > 0, "Sample duration must be positive");
 const sourcePath = review ? join(process.env.LOCALAPPDATA,"FW3 Guard","AI","Extension") : fileURLToPath(new URL("./extension", import.meta.url));
 const tempRoot = tmpdir();
@@ -24,6 +26,9 @@ const server = createServer((request, response) => {
   response.setHeader("Cache-Control", "no-store");
   response.setHeader("Access-Control-Allow-Origin", "*");
   response.setHeader("Content-Type", "text/html; charset=utf-8");
+  if (shopping) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
+    <div id="movie_player"><video></video><div class="ytp-caption-window-container">CC</div>
+    <button class="ytp-play-button">Play</button><div class="ytp-featured-product">product</div></div>`);
   if (privacy) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
     <style>section,article{width:200px;height:80px}</style>
     <div id="wrapper">
@@ -54,7 +59,7 @@ function launchChrome() {
   const hosts = ["*.test", "doubleclick.net"];
   const mapping = [...hosts.map(host => `MAP ${host} 127.0.0.1`), "MAP * ~NOTFOUND"].join(", ");
   const child = spawn(chromePath, [
-    ...(review || drag || privacy?["--headless=new","--window-size=1100,800"]:[]),
+    ...(review || drag || privacy || shopping?["--headless=new","--window-size=1100,800"]:[]),
     `--user-data-dir=${profile}`, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
     "--no-first-run", "--no-default-browser-check", "--no-proxy-server",
     "--disable-background-networking", "--disable-component-update", "--disable-session-crashed-bubble",
@@ -236,6 +241,11 @@ try {
     recursive: true,
     filter: path => basename(path) !== "_metadata"
   });
+  if (shopping) {
+    const {readFile,writeFile}=await import("node:fs/promises");
+    const path=join(extensionPath,"review.js");
+    await writeFile(path,(await readFile(path,"utf8")).replace('"www.youtube.com"','"publisher.test"'));
+  }
   if (privacy) {
     // Record candidates in the disposable profile only. Never write real training labels.
     const {readFile,writeFile}=await import("node:fs/promises");
@@ -253,7 +263,36 @@ try {
   const { product } = await send("Browser.getVersion");
   const { id } = await send("Extensions.loadUnpacked", { path: extensionPath });
   const publisher = await open(fixture("publisher.test"));
-  if (privacy) {
+  if (shopping) {
+    const {evaluate}=publisher;
+    const blocked=()=>evaluate("getComputedStyle(document.querySelector('.ytp-featured-product')).display==='none'");
+    await until(blocked);
+    if (shorts) {
+      // Requires the installed Guard native host with hide-shorts on.
+      await evaluate(`document.body.insertAdjacentHTML("beforeend",
+        '<ytd-reel-shelf-renderer class="short"></ytd-reel-shelf-renderer>'+
+        '<ytd-rich-item-renderer class="short"><a href="/shorts/x">x</a></ytd-rich-item-renderer>'+
+        '<ytd-compact-video-renderer class="short"><a href="/shorts/y">y</a></ytd-compact-video-renderer>'+
+        '<ytd-video-renderer class="short"><a href="/shorts/z">z</a></ytd-video-renderer>'+
+        '<ytd-guide-entry-renderer class="short"><a href="/shorts">Shorts</a></ytd-guide-entry-renderer>'+
+        '<ytd-rich-item-renderer class="keep"><a href="/watch?v=1">Shorts news</a></ytd-rich-item-renderer>'+
+        '<ytd-shorts class="keep"><video></video></ytd-shorts>')`);
+      assert(await evaluate(`[...document.querySelectorAll(".short,.keep")].every(el=>
+        (getComputedStyle(el).display==="none")===el.classList.contains("short"))`));
+      console.log("Shorts home, sidebar, search and recommendation cards hidden; regular videos and direct player preserved");
+    }
+    await evaluate(`document.querySelector('#movie_player').insertAdjacentHTML("beforeend",
+      '<div class="ytp-timely-shelf-overlay">product</div><yt-shopping-timely-shelf-content-view-model></yt-shopping-timely-shelf-content-view-model><div id="shopping-timely-shelf"></div>')`);
+    assert(await evaluate(`[...document.querySelectorAll("#movie_player>*")].every((el,i)=>(getComputedStyle(el).display==="none")===(i>=3))`));
+    await changeSwitch(id,publisher,"#exception",true);
+    await until(async()=>!await blocked());
+    if (shorts) assert(await evaluate(`getComputedStyle(document.querySelector(".short")).display!=="none"`));
+    await changeSwitch(id,publisher,"#exception",false);
+    await until(blocked);
+    const other=await open(fixture("other.test"));
+    assert(await other.evaluate("getComputedStyle(document.querySelector('.ytp-featured-product')).display!=='none'"));
+    console.log(product,"shopping overlay, dynamic insertion, captions, controls, site exception and isolation passed");
+  } else if (privacy) {
     const {evaluate,targetId}=publisher;
     await until(()=>evaluate("document.body.dataset.scans?.includes('eligible') && document.body.dataset.scans.includes('other')"));
     assert.doesNotMatch(await evaluate("document.body.dataset.scans"),/wrapper|private|billing/);

@@ -380,8 +380,13 @@ BlockDecision FilterPolicy::host_block(std::string_view host) const {
 }
 
 std::string FilterPolicy::element_style(std::string_view host) const {
-    if (!downloaded_ || connect_action(host) != ConnectAction::inspect) return {};
+    if (connect_action(host) != ConnectAction::inspect) return {};
     const auto name = normalize_host(host);
+    const bool youtube = name == "www.youtube.com" || name == "m.youtube.com" ||
+                         name == "youtube.com" || name == "www.youtube-nocookie.com";
+    if (!downloaded_ && !youtube) return {};
+    static const DownloadedRules emptyRules{};
+    const auto& rules = downloaded_ ? *downloaded_ : emptyRules;
     std::set<std::string_view> included, excluded;
     const auto collect = [&](const auto& filters, auto& result, bool generic, bool specific) {
         const auto add = [&](std::string_view domain) {
@@ -398,11 +403,16 @@ std::string FilterPolicy::element_style(std::string_view host) const {
             suffix.remove_prefix(dot + 1);
         }
     };
-    collect(downloaded_->shownElements, excluded, true, true);
+    collect(rules.shownElements, excluded, true, true);
     if (excluded.contains("!all")) return {};
-    collect(downloaded_->hiddenElements, included, false, !excluded.contains("!specific"));
+    collect(rules.hiddenElements, included, false, !excluded.contains("!specific"));
     const auto same_site = [&](const auto& host) { return domain_matches(name, host); };
-    for (const auto& rule : downloaded_->scopedElements) {
+    if (youtube && youtube_.hideShorts) included.insert(shortsSelectors);
+    if (youtube && youtube_.ads && !excluded.contains("!specific")) {
+        included.insert({".ytp-timely-shelf-overlay", ".ytp-featured-product",
+                         "yt-shopping-timely-shelf-content-view-model", "#movie_player #shopping-timely-shelf"});
+    }
+    for (const auto& rule : rules.scopedElements) {
         if (std::ranges::any_of(rule.excludedSites, same_site) ||
             (!rule.sites.empty() && !std::ranges::any_of(rule.sites, same_site))) continue;
         if (rule.allow) excluded.insert(rule.selector);
@@ -423,7 +433,7 @@ std::string FilterPolicy::element_style(std::string_view host) const {
     // allocating a tree node per generic selector for each document.
     auto specific = included.begin();
     if (!excluded.contains("!generic")) {
-        for (const auto& rule : downloaded_->hiddenElements) {
+        for (const auto& rule : rules.hiddenElements) {
             if (!rule.host.empty()) break;
             const std::string_view selector = rule.pathPrefix;
             while (specific != included.end() && *specific < selector) append(*specific++);

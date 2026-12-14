@@ -87,6 +87,8 @@ bool write_network_settings(const NetworkSettings& settings) {
     for (const auto& value : settings.filters) output << "filter=" << value << '\n';
     for (const auto& value : settings.threats) output << "threat=" << value << '\n';
     for (const auto& value : settings.resolvers) output << "dns=" << value << '\n';
+    if (!settings.youtube.ads) output << "youtube-ads=0\n";
+    if (settings.youtube.hideShorts) output << "youtube-hide-shorts=1\n";
     if (!settings.autoCompatibility) output << "auto-compatibility=0\n";
     output << "dpi=" << (settings.dpiProtection ? '1' : '0') << '\n';
     output << "active=" << settings.activeResolver << "\ndefuse-detectors=" << (settings.defuseDetectors ? '1' : '0') << '\n';
@@ -163,6 +165,7 @@ NetworkSettings read_network_settings() {
         const auto key = std::string_view(line).substr(0, separator);
         auto url = line.substr(separator + 1);
         if (key == "active") { result.activeResolver = std::move(url); continue; }
+        if (result.youtube.parse(key, url)) continue;
         if (key == "auto-compatibility" && (url == "0" || url == "1")) {
             result.autoCompatibility = url == "1";
             continue;
@@ -285,6 +288,14 @@ NetworkResult update_network_options(const auto& update) {
 }
 
 } // namespace
+
+bool set_youtube_option(YouTubeSetting option, bool enabled) {
+    return update_network_options([=](auto& settings) {
+        if (option == YouTubeSetting::ads) settings.youtube.ads = enabled;
+        else settings.youtube.hideShorts = enabled;
+        return NetworkResult::ok;
+    }) == NetworkResult::ok;
+}
 
 bool set_auto_compatibility(bool enabled) {
     return update_network_options([enabled](auto& settings) {

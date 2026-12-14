@@ -54,9 +54,9 @@ enum Id {
     trayOpen = 401, trayToggle, trayOptions, trayExit, trayHistory,
     addException = 430, removeException, showExceptions, refreshHistory, togglePort, refreshPorts,
     addDomainException, domainExceptionInput, cancelExceptionEdit, appInspectionFromHistory, searchHistorySite, toggleCompatibility,
-    portList = 318, sectionBase = 500, tabBase = 510, exceptionMenu = 520
+    portList = 318, sectionBase = 500, tabBase = 510, exceptionMenu = 520, toggleYouTubeAds, toggleHideShorts
 };
-enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist, startup, appInspection, requestExceptions, requestLog, ai, sites };
+enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist, startup, appInspection, requestExceptions, requestLog, ai, sites, youtube };
 struct Section {
     const wchar_t* title;
     ui::ToolIcon icon;
@@ -68,11 +68,12 @@ constexpr std::array sections{
     Section{L"예외 관리", ui::ToolIcon::files, 4, {Page::sites, Page::allowlist, Page::appInspection, Page::requestExceptions}},
     Section{L"활동 기록", ui::ToolIcon::history, 2, {Page::history, Page::requestLog}},
     Section{L"네트워크", ui::ToolIcon::network, 2, {Page::dns, Page::ports}},
+    Section{L"YouTube", ui::ToolIcon::play, 1, {Page::youtube}},
     Section{L"AI 광고 탐지", ui::ToolIcon::filter, 1, {Page::ai}},
     Section{L"일반", ui::ToolIcon::settings, 1, {Page::startup}}
 };
 constexpr std::array tabNames{L"HTTPS 검사", L"광고 필터", L"위험 사이트", L"DNS 서버", L"", L"차단 내역",
-    L"앱 포트", L"기본 허용", L"", L"앱별 HTTPS", L"URL", L"실시간 요청", L"학습 현황", L"사이트"};
+    L"앱 포트", L"기본 허용", L"", L"앱별 HTTPS", L"URL", L"실시간 요청", L"학습 현황", L"사이트", L"YouTube"};
 constexpr std::array modeNames{L"연결 차단만 사용", L"전체 사이트 검사", L"지정한 호스트 검사"};
 
 struct Snapshot {
@@ -139,6 +140,7 @@ struct Window {
     HWND allowDomain = nullptr, exceptionDomain = nullptr;
     HWND cancelException = nullptr;
     HWND compatibility = nullptr;
+    HWND youtubeAds{}, hideShorts{}, youtubeNote{};
     std::string editingException;
     HWND portEntries = nullptr, portSwitch = nullptr, portRefresh = nullptr, portPath = nullptr;
     PortUpdate ports;
@@ -397,6 +399,9 @@ void layout_options(Window& w) {
     place(w.pageHelp, c.rect(left, section.count > 1 ? 86 : 56, right, 107));
     place(w.extensionFolder, c.rect(right - 126, 12, right, 42));
     place(w.catalog, c.rect(right - 126, 12, right, 42));
+    place(w.youtubeAds, c.rect(left, 112, right, 150));
+    place(w.hideShorts, c.rect(left, 162, right, 200));
+    place(w.youtubeNote, c.rect(left, 212, right, 282));
     place(w.automaticProtection, c.rect(left, 112, right, 148));
     place(w.windowsStartup, c.rect(left, 160, right, 196));
     place(w.modeLabel, c.rect(left, 112, right, 132));
@@ -497,6 +502,9 @@ void tune_options(Window& w) {
     ui::style_dialog_field(w.requestAddress, c);
     ui::style_dialog_field(w.logDetails, c);
     ui::style_dialog_field(w.portPath, c);
+    c.set_font(w.youtubeNote);
+    for (auto item : {w.youtubeAds, w.hideShorts})
+        (void)ui::style_tool_button(item, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.compatibility, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.detectors, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.kakaoBannerButton, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
@@ -888,6 +896,7 @@ void redraw_options(Window& w, bool populate) {
     const bool appInspection = w.page == Page::appInspection;
     const bool requestExceptions = w.page == Page::requestExceptions;
     const bool requestLog = w.page == Page::requestLog;
+    const bool youtube = w.page == Page::youtube;
     const bool ai = w.page == Page::ai;
     if (ai && populate) {
         w.analysis = guard::detection::snapshot(true);
@@ -911,7 +920,15 @@ void redraw_options(Window& w, bool populate) {
         show_controls({w.tabs[i]}, visible);
     }
     label(w.pageTitle, section.title);
-    label(w.pageHelp, ai ? L"웹 확장에서 광고와 정상을 표시하면 이 PC에 학습 사례가 쌓입니다." :
+    show_controls({w.youtubeAds, w.hideShorts, w.youtubeNote}, youtube);
+    if (youtube) {
+        check_control(w.youtubeAds, w.data.network.youtube.ads);
+        check_control(w.hideShorts, w.data.network.youtube.hideShorts);
+        ui::set_tool_button_enabled(w.youtubeAds, !w.pending);
+        ui::set_tool_button_enabled(w.hideShorts, !w.pending);
+    }
+    label(w.pageHelp, youtube ? L"설정을 변경한 뒤 열려 있는 YouTube 페이지를 새로고침하세요." :
+        ai ? L"웹 확장에서 광고와 정상을 표시하면 이 PC에 학습 사례가 쌓입니다." :
         protect ? L"HTTPS 검사 설정은 보호를 다시 켜면 적용됩니다." :
         filters ? L"광고 필터를 구독합니다. 갱신 실패 시 기존 규칙을 유지합니다." :
         threats ? L"피싱 및 악성코드 사이트를 차단할 목록을 선택합니다." :
@@ -1373,6 +1390,17 @@ void option_command(Window& w, int id) {
             if (result != guard::NetworkResult::ok) return L"URL 예외를 저장하지 못했습니다.";
             guard::notify_filter_cache();
             return L"";
+        });
+        return;
+    }
+    if (w.page == Page::youtube && (id == toggleYouTubeAds || id == toggleHideShorts)) {
+        const bool ads = id == toggleYouTubeAds;
+        const bool on = !(ads ? w.data.network.youtube.ads : w.data.network.youtube.hideShorts);
+        work(w, [ads, on] {
+            if (!guard::set_youtube_option(ads ? guard::YouTubeSetting::ads : guard::YouTubeSetting::hideShorts, on))
+                return L"YouTube 설정을 저장하지 못했습니다.";
+            guard::notify_filter_cache();
+            return L"설정을 저장했습니다. YouTube 페이지를 새로고침하세요.";
         });
         return;
     }
@@ -2056,6 +2084,9 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->aiTrain=button(hwnd,L"지금 학습",trainAI);
             ui::add_tooltip(w->aiTrain,L"웹 확장의 판정으로 학습하고 검증을 통과한 모델만 적용합니다.");
             w->aiRefresh=button(hwnd,L"새로 고침",refreshAI);
+            w->youtubeAds = control(hwnd, L"BUTTON", L"동영상 광고 및 쇼핑 카드 차단", WS_TABSTOP | BS_CHECKBOX, toggleYouTubeAds);
+            w->hideShorts = control(hwnd, L"BUTTON", L"Shorts 숨기기", WS_TABSTOP | BS_CHECKBOX, toggleHideShorts);
+            w->youtubeNote = control(hwnd, L"STATIC", L"홈, 검색 결과, 추천 영상과 메뉴에서 Shorts를 숨깁니다. 직접 연 Shorts 링크는 계속 재생할 수 있습니다.", SS_LEFT);
             w->automaticProtection = control(hwnd, L"BUTTON", L"앱을 시작할 때 광고 차단 켜기",
                                              WS_TABSTOP | BS_CHECKBOX, toggleAutomaticProtection);
             w->windowsStartup = control(hwnd, L"BUTTON", L"Windows 로그인 시 트레이에서 실행",

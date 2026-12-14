@@ -1,4 +1,5 @@
 #pragma once
+#include "youtube_options.hpp"
 
 #include "filter_feed.hpp"
 #include "block_history.hpp"
@@ -33,6 +34,12 @@ public:
     [[nodiscard]] FilterPolicy with_inspected_domains(std::vector<std::string> domains) const;
     [[nodiscard]] FilterPolicy with_app_inspection_exceptions(std::vector<AppInspectionException> exceptions) const;
     [[nodiscard]] FilterPolicy with_request_inspection_exceptions(std::vector<RequestInspectionException> exceptions) const;
+    [[nodiscard]] YouTubeOptions youtube() const { return youtube_; }
+    [[nodiscard]] FilterPolicy with_youtube(YouTubeOptions options) const {
+        auto copy = *this;
+        copy.youtube_ = options;
+        return copy;
+    }
     [[nodiscard]] bool uses_default_allowed_sites() const { return defaultAllowedSites_; }
     [[nodiscard]] const std::vector<std::string>& inspected_domains() const { return inspectedDomains_; }
     [[nodiscard]] const std::vector<AppInspectionException>& app_inspection_exceptions() const { return appInspectionExceptions_; }
@@ -63,6 +70,7 @@ private:
     std::shared_ptr<const DownloadedRules> downloaded_;
     bool inspectAll_;
     bool defaultAllowedSites_ = true;
+    YouTubeOptions youtube_;
 };
 
 } // namespace fw3::guard

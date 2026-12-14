@@ -1,4 +1,6 @@
 #include "browser.hpp"
+#include "youtube_options.hpp"
+#include <fstream>
 #include "ai_channel.hpp"
 #include "weights.hpp"
 #include <shlobj.h>
@@ -334,6 +336,27 @@ std::string dispatch(const fs::path& path, std::string_view cmd) {
     return status(db);
 }
 
+// Return only built-in selectors and switches, even when the NPU is off.
+std::string youtube_style() {
+    fw3::guard::YouTubeOptions options;
+    auto path=database().parent_path()/L"network.txt";
+    std::error_code ec;
+    if (fs::file_size(path,ec)<=224*1024 && !ec) {
+        std::ifstream input(path);
+        std::string line;
+        if (std::getline(input,line) && line=="FW3 Guard network 1") {
+            while (std::getline(input,line)) {
+                const auto i=line.find('=');
+                if (i!=line.npos) options.parse(std::string_view(line).substr(0,i),std::string_view(line).substr(i+1));
+            }
+        }
+    }
+    std::ostringstream out;
+    out << R"({"ok":true,"ads":)" << (options.ads?"true":"false")
+        << R"(,"shorts":")" << (options.hideShorts?fw3::guard::shortsSelectors:std::string_view{}) << R"("})";
+    return out.str();
+}
+
 int host() {
     _setmode(_fileno(stdin),_O_BINARY);
     _setmode(_fileno(stdout),_O_BINARY);
@@ -345,7 +368,7 @@ int host() {
         std::string result;
         try {
             const auto cmd=std::string_view(request).substr(1,n-2);
-            result=active()?dispatch(database(),cmd):R"({"ok":false,"error":"inactive"})";
+            result=cmd=="youtube-style"?youtube_style():active()?dispatch(database(),cmd):R"({"ok":false,"error":"inactive"})";
         } catch (...) {
             result=R"({"ok":false,"error":"failed"})";
         }

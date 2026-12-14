@@ -82,6 +82,10 @@ async function relay(msg, sender) {
     return {ok:false,error:"disabled"};
   const url = new URL(sender.url);
   if (!await enabled(url.hostname)) return {ok:false,error:"disabled"};
+  if (msg.action === "shoppingStyle") {
+    const options = await native("youtube-style");
+    return options.ok ? options : {ok:true, ads:true};
+  }
   if (msg.action === "state") {
     const settings = await chrome.storage.local.get({autoHide:false});
     return {...await native("status"),autoHide:settings.autoHide};
