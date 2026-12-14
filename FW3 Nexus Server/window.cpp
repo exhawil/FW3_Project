@@ -29,9 +29,9 @@ constexpr UINT_PTR devicePoll=101;
 constexpr ULONGLONG resultLifetimeMs=5000;
 constexpr std::wstring_view accountSessions=L"account-sessions";
 enum Id {startId=100,stopId,restartId,logsId,statusId,themeId,executeId,keyId,hostsId,operationId,connectId,rowsId,
-    disableAccountId,stageReleaseId,applyReleaseId,translationModeId,translationProviderId,removeCredentialId,serviceChoiceId,
-    translationStartId,translationStopId,translationRemoveId,initializeId,backupNextId,fieldId=200,pageId=230};
-enum Field {address,port,identity,knownHosts,admin,password,first,second,third};
+    disableAccountId,stageReleaseId,applyReleaseId,translationProviderId,removeCredentialId,serviceChoiceId,
+    translationStartId,translationStopId,initializeId,backupNextId,fieldId=200,pageId=230};
+enum Field {address,port,identity,knownHosts,hostKeyAlias,admin,password,first,second,third};
 enum class Page { overview, users, sessions, history, backup, settings };
 enum class ServiceState { unknown, running, stopped, changing };
 constexpr std::wstring_view serviceCommands[]{L"start",L"stop",L"restart"};
@@ -75,7 +75,7 @@ constexpr Operation actions[]{
     {L"Continuity 설정",L"continuity-configure",{L"HTTPS 주소",L"릴레이 토큰 (동일 주소는 생략 가능)",L"TLS 지문 (생략 시 유지)"},1,Page::settings,L"주소를 비워 두면 서버에 내부 저장합니다."},
     {L"STUN 설정",L"stun-configure",{L"STUN URL (쉼표로 구분)"},-1,Page::settings,L"주소를 비워 두면 STUN 연결을 해제합니다."},
     {L"TURN 설정",L"turn-configure",{L"TURN URL (쉼표로 구분)",L"공유 비밀 (생략 시 유지)",L"수명 (초, 생략 시 유지)"},1,Page::settings,L"주소를 비워 두면 TURN 연결을 해제합니다."},
-    {L"서버 번역",L"translation-configure",{L"실행 방식",L"외부 공급자",L"새 API 키"},2,Page::settings,
+    {L"서버 번역",L"translation-configure",{L"번역 공급자",L"새 API 키"},1,Page::settings,
         L"새 키를 입력하지 않으면 선택한 공급자의 등록된 키를 유지합니다.",false,ToolIcon::settings},
     {L"로컬 백업 목록",L"backups",{},-1,Page::backup,nullptr,true,ToolIcon::archive},
     {L"백업 만들기",L"backup",{},-1,Page::backup,L"서버를 중지한 뒤 백업을 실행하세요.",false,ToolIcon::save},
@@ -171,11 +171,12 @@ const wchar_t* request_error(std::wstring_view detail){
         {L"STOP_SERVER_FIRST",L"서버를 중지한 뒤 다시 시도하세요."},
         {L"SERVER_ROOT_BUSY",L"서버가 데이터를 사용 중입니다. 중지한 뒤 다시 시도하세요."},
         {L"CONTINUITY_CONFIG_INVALID",L"Continuity 주소와 인증 정보를 확인하세요."},
-        {L"TRANSLATION_REQUEST_INVALID",L"번역 실행 방식, 공급자와 API 키를 확인하세요."},
+        {L"TRANSLATION_REQUEST_INVALID",L"번역 공급자와 API 키를 확인하세요."},
         {L"ICE_CONFIG_INVALID",L"STUN 또는 TURN 주소와 설정 값을 확인하세요."},
         {L"NETWORK_INVALID",L"접속 범위와 HTTPS 포트(1024–65535)를 확인하세요."},
-        {L"Host key verification failed",L"SSH 서버 키가 일치하지 않습니다. 신뢰된 known_hosts 파일을 확인하세요."},
+        {L"SSH_HOST_KEY_ALIAS_INVALID",L"SSH 키 이름은 영문 또는 숫자로 시작하고 점·밑줄·하이픈을 포함해 120자 이내로 입력하세요."},
         {L"REMOTE HOST IDENTIFICATION HAS CHANGED",L"SSH 서버 키가 변경됐습니다. 서버와 known_hosts 파일을 확인하세요."},
+        {L"Host key verification failed",L"SSH 키를 확인할 수 없습니다. 키 이름과 신뢰된 known_hosts 항목을 확인하세요."},
         {L"Permission denied (publickey",L"SSH 사용자와 개인 키를 확인하세요."},
         {L"Connection refused",L"Android의 SSH 서비스와 포트를 확인하세요."},
         {L"timed out",L"서버 응답 시간이 초과됐습니다. Android의 네트워크 연결을 확인하세요."},
@@ -271,11 +272,11 @@ struct ReadResult{
 };
 struct Window {
     HWND handle{}, heading{}, state{}, operationHint{}, execute{}, disableAccount{}, stageRelease{}, applyRelease{}, output{}, connect{}, rows{}, initializeServer{}, backupNext{};
-    HWND translationMode{}, translationProvider{}, removeCredential{}, serviceChoice{};
-    std::array<HWND,3> translationControls{};
+    HWND translationProvider{}, removeCredential{}, serviceChoice{};
+    std::array<HWND,2> translationControls{};
     std::wstring translationState;
     std::wstring backupCursor, nextBackupCursor;
-    std::array<HWND,9> labels{}, edits{};
+    std::array<HWND,10> labels{}, edits{};
     std::array<HWND,2> browse{};
     std::array<HWND,6> tools{};
     std::array<HWND,6> navigation{};
@@ -375,7 +376,7 @@ struct Window {
             std::ofstream stream(prefs,std::ios::binary);
             stream.write("\xff\xfe",2);
         }
-        constexpr const wchar_t* keys[]{L"Address",L"Port",L"Identity",L"KnownHosts",L"Admin"};
+        constexpr const wchar_t* keys[]{L"Address",L"Port",L"Identity",L"KnownHosts",L"HostKeyAlias",L"Admin"};
         for(size_t i=0;i<std::size(keys);++i)
             WritePrivateProfileStringW(L"Server",keys[i],text(edits[i]).c_str(),prefs.c_str());
         WritePrivateProfileStringW(L"Server",L"Theme",theme==ui::Theme::dark?L"Dark":L"Light",prefs.c_str());
@@ -425,10 +426,7 @@ struct Window {
         return settingsFormReady && !(task && task->reading && task->action==view_query()) && !foreground_task();
     }
     HWND operation_field(size_t index) const{
-        if(editing_translation()){
-            if(index==0) return translationMode;
-            if(index==1) return translationProvider;
-        }
+        if(editing_translation() && index==0) return translationProvider;
         return edits[first+index];
     }
     bool showing_releases() const{ return std::wstring_view(selected().command)==L"release-list"; }
@@ -471,15 +469,13 @@ struct Window {
         set_visible(execute,connected&&!operation.automatic);
         const bool logs=configuring_logs();
         const bool translation=editing_translation();
-        set_visible(translationMode,connected&&translation);
         set_visible(translationProvider,connected&&translation);
         set_visible(removeCredential,connected&&translation);
         for(auto control:translationControls) set_visible(control,connected&&translation);
         const bool translationAvailable=connected&&translation&&settings_editable()&&!translationState.empty();
-        ui::set_tool_button_enabled(translationControls[0],translationAvailable&&translationState!=L"running");
+        ui::set_tool_button_enabled(translationControls[0],translationAvailable&&
+            (translationState==L"stopped"||translationState==L"removed"));
         ui::set_tool_button_enabled(translationControls[1],translationAvailable&&translationState==L"running");
-        ui::set_tool_button_enabled(translationControls[2],translationAvailable&&translationState!=L"removed");
-        update_text(translationControls[0],translationState==L"stopped"?L"번역 시작":L"자동 설치");
         ui::set_tool_button_enabled(removeCredential,connected&&translation&&settings_editable());
         if(clear) SendMessageW(removeCredential,BM_SETCHECK,BST_UNCHECKED,0);
         const bool removingKey=SendMessageW(removeCredential,BM_GETCHECK,0,0)==BST_CHECKED;
@@ -521,9 +517,9 @@ struct Window {
                 }
             }
             set_visible(labels[field],connected&&caption);
-            set_visible(edits[field],connected&&caption&&(!translation||index==2));
+            set_visible(edits[field],connected&&caption&&(!translation||index==1));
             ui::set_tool_button_enabled(operation_field(index),!editing_settings()||
-                (settings_editable()&&!(translation&&index==2&&removingKey)));
+                (settings_editable()&&!(translation&&index==1&&removingKey)));
             const WPARAM mask=operation.secret==static_cast<int>(index)?L'\x25cf':0;
             if(static_cast<WPARAM>(SendMessageW(edits[field],EM_GETPASSWORDCHAR,0,0))!=mask)
                 SendMessageW(edits[field],EM_SETPASSWORDCHAR,mask,0);
@@ -607,7 +603,7 @@ struct Window {
             context.set_font(option);
             (void)ui::style_tool_button(option,context,ToolIcon::none,ui::ToolLabel::toggle);
         }
-        for(auto combo:{translationMode,translationProvider,serviceChoice}){
+        for(auto combo:{translationProvider,serviceChoice}){
             context.set_font(combo);
             ui::style_dialog_combo(combo,context);
         }
@@ -652,20 +648,17 @@ struct Window {
         ui::add_tooltip(connect,L"서버 접속");
         for(size_t index=0;index<navigation.size();++index)
             navigation[index]=control(WC_BUTTONW,pageNames[index],WS_TABSTOP,static_cast<int>(pageId+index));
-        constexpr const wchar_t* labelsText[]{L"SSH 주소 (사용자@호스트)",L"SSH 포트",L"SSH 개인 키",L"신뢰된 known_hosts",
+        constexpr const wchar_t* labelsText[]{L"SSH 주소 (사용자@호스트)",L"SSH 포트",L"SSH 개인 키",L"신뢰된 known_hosts",L"SSH 키 이름 (known_hosts에 등록된 이름)",
             L"Nexus 관리자 ID",L"Nexus 관리자 비밀번호",L"",L"",L""};
         const std::array values{setting(L"Address",L"127.0.0.1"),setting(L"Port",L"18022"),setting(L"Identity"),
-            setting(L"KnownHosts"),setting(L"Admin",L"admin"),std::wstring{},std::wstring{},std::wstring{},std::wstring{}};
+            setting(L"KnownHosts"),setting(L"HostKeyAlias"),setting(L"Admin",L"admin"),std::wstring{},std::wstring{},std::wstring{},std::wstring{}};
         for(size_t index=0;index<edits.size();++index){
             labels[index]=control(WC_STATICW,labelsText[index],SS_LEFT);
             const auto style=WS_TABSTOP|ES_AUTOHSCROLL|(index==password?ES_PASSWORD:0);
             edits[index]=control(WC_EDITW,values[index].c_str(),style,fieldId+static_cast<int>(index));
-            SendMessageW(edits[index],EM_SETLIMITTEXT,index==first?8192:2048,0);
-            if(index==first) translationMode=control(WC_COMBOBOXW,L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,translationModeId);
-            if(index==second) translationProvider=control(WC_COMBOBOXW,L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,translationProviderId);
+            SendMessageW(edits[index],EM_SETLIMITTEXT,index==hostKeyAlias?120:index==first?8192:2048,0);
+            if(index==first) translationProvider=control(WC_COMBOBOXW,L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,translationProviderId);
         }
-        for(const auto* name:{L"온라인",L"오프라인"})
-            SendMessageW(translationMode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
         for(const auto* name:{L"OpenAI",L"DeepSeek"})
             SendMessageW(translationProvider,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
         serviceChoice=control(WC_COMBOBOXW,L"서비스 설정 항목",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,serviceChoiceId);
@@ -673,7 +666,7 @@ struct Window {
             SendMessageW(serviceChoice,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
         SendMessageW(serviceChoice,CB_SETCURSEL,0,0);
         removeCredential=control(WC_BUTTONW,L"선택한 공급자의 등록 키 삭제",WS_TABSTOP|BS_AUTOCHECKBOX,removeCredentialId);
-        const wchar_t* lifecycleLabels[]{L"자동 설치",L"중지",L"제거"};
+        const wchar_t* lifecycleLabels[]{L"번역 시작",L"번역 중지"};
         for(size_t index=0;index<translationControls.size();++index){
             auto& item=translationControls[index];
             item=control(WC_BUTTONW,lifecycleLabels[index],WS_TABSTOP|BS_OWNERDRAW,translationStartId+static_cast<int>(index));
@@ -744,7 +737,8 @@ struct Window {
             field(address,left,right-132,top+54);
             field(port,right-116,right,top+54);
             field(identity,left,right,top+108,true);
-            field(knownHosts,left,right,top+162,true);
+            field(knownHosts,left,center,top+162,true);
+            field(hostKeyAlias,center+16,right,top+162);
             field(admin,left,center,top+216);
             field(password,center+16,right,top+216);
             ui::place(initializeServer,context.rect(right-156,top+277,right,top+305));
@@ -802,7 +796,7 @@ struct Window {
                 for(int index=0;index<number;++index){
                     const int x=content+index*step;
                     const int end=index==number-1?right:x+step-12;
-                    if(editing_translation() && index<2){
+                    if(editing_translation() && index==0){
                         ui::place(labels[first+index],context.rect(x,y,end,y+18));
                         ui::place(operation_field(index),context.rect(x,y+19,end,y+142));
                     }else field(first+index,x,end,y);
@@ -810,8 +804,7 @@ struct Window {
             }
             resultTop=y+(number?59:0);
             if(editing_translation()){
-                ui::match_dialog_combo_height(translationMode,edits[third]);
-                ui::match_dialog_combo_height(translationProvider,edits[third]);
+                ui::match_dialog_combo_height(translationProvider,edits[second]);
                 ui::place(removeCredential,context.rect(content,resultTop,right,resultTop+29));
                 resultTop+=39;
                 for(size_t index=0;index<translationControls.size();++index){
@@ -874,16 +867,15 @@ struct Window {
             value+='}';
         }
         else if(action==L"translation-configure"){
-            const auto mode=SendMessageW(translationMode,CB_GETCURSEL,0,0);
             const auto provider=SendMessageW(translationProvider,CB_GETCURSEL,0,0);
-            if(mode<0 || provider<0) return {};
+            if(provider<0) return {};
             const std::wstring_view name=provider==0?L"openai":L"deepseek";
             const auto key=nexus::json_string(name);
-            value="{\"mode\":"+nexus::json_string(mode==0?L"online":L"offline")+",\"provider\":"+key;
+            value="{\"provider\":"+key;
             if(SendMessageW(removeCredential,BM_GETCHECK,0,0)==BST_CHECKED)
                 value+=",\"removeCredential\":"+key;
-            else if(!c.empty())
-                value+=",\"credentials\":{"+key+":{\"apiKey\":"+nexus::json_string(c)+"}}";
+            else if(!b.empty())
+                value+=",\"credentials\":{"+key+":{\"apiKey\":"+nexus::json_string(b)+"}}";
             value+='}';
         }
         else if(action==L"create-account") value="{\"username\":"+nexus::json_string(a)+",\"displayName\":"+nexus::json_string(b)+",\"password\":"+nexus::json_string(c)+"}";
@@ -935,7 +927,7 @@ struct Window {
     }
     void manage_translation(size_t index){
         if(!editing_translation() || index>=translationControls.size() || !IsWindowEnabled(translationControls[index])) return;
-        constexpr const char* requests[]{"{\"action\":\"install\"}","{\"action\":\"stop\"}","{\"action\":\"remove\"}"};
+        constexpr const char* requests[]{"{\"action\":\"install\"}","{\"action\":\"stop\"}"};
         run(L"translation-manage",authorize(requests[index]));
     }
     void run(std::wstring action,std::string payload={},bool connecting=false,bool reading=false,std::wstring releaseArgument={},
@@ -955,7 +947,8 @@ struct Window {
         task->connecting=connecting;
         task->reading=reading;
         task->completionNotice=std::move(completionNotice);
-        const nexus::Connection connection{text(edits[address]),text(edits[port]),text(edits[identity]),text(edits[knownHosts])};
+        const nexus::Connection connection{text(edits[address]),text(edits[port]),text(edits[identity]),
+            text(edits[knownHosts]),text(edits[hostKeyAlias])};
         label_fields();
         if(action!=L"device-notifications")
             set_status(action==L"stage-release"?L"릴리스 파일을 전송하고 검증하는 중…":
@@ -1503,34 +1496,19 @@ struct Window {
         }
         const auto settings=snapshot.GetNamedObject(L"settings");
         const auto credentials=snapshot.GetNamedObject(L"credentialStates");
-        const auto mode=json_text(settings,L"mode");
         const auto provider=json_text(settings,L"provider");
         translationState=json_text(snapshot,L"serviceState");
-        const int modeItem=mode==L"online"?0:mode==L"offline"?1:-1;
         const int providerItem=provider==L"openai"?0:provider==L"deepseek"?1:-1;
         if(editing_translation()){
-            SendMessageW(translationMode,CB_SETCURSEL,modeItem,0);
             SendMessageW(translationProvider,CB_SETCURSEL,providerItem,0);
-            settingsFormReady=modeItem>=0&&providerItem>=0;
+            settingsFormReady=providerItem>=0;
         }
         table({L"항목",L"현재 설정"});
         add_row({}, {L"번역 서비스",translationState==L"running"?L"실행 중":translationState==L"stopped"?L"중지됨":
-            translationState==L"removed"?L"설치되지 않음":L"관리 기능 미지원"});
-        if(!snapshot.GetNamedBoolean(L"offlineComponentsSupported",false))
-            add_row({}, {L"오프라인 엔진 설치",L"이 서버 플랫폼에서는 지원되지 않습니다."});
-        add_row({}, {L"실행 방식",modeItem==0?L"온라인":modeItem==1?L"오프라인":L"확인 불가"});
-        add_row({}, {L"외부 공급자",providerItem==0?L"OpenAI":providerItem==1?L"DeepSeek":L"확인 불가"});
-        const auto engine=json_text(settings,L"offlineEngine");
-        add_row({}, {L"오프라인 엔진",engine==L"auto"?L"자동 선택":engine});
+            translationState==L"removed"?L"사용 안 함":L"확인 불가"});
+        add_row({}, {L"번역 공급자",providerItem==0?L"OpenAI":providerItem==1?L"DeepSeek":L"확인 불가"});
         add_row({}, {L"OpenAI 키",credentials.GetNamedBoolean(L"openai",false)?L"등록됨":L"미등록"});
         add_row({}, {L"DeepSeek 키",credentials.GetNamedBoolean(L"deepseek",false)?L"등록됨":L"미등록"});
-        if(const auto components=snapshot.GetNamedArray(L"components",nullptr)){
-            for(const auto& item:components){
-                const auto component=item.GetObject();
-                const auto installed=component.GetNamedBoolean(L"installed",false);
-                add_row({}, {json_text(component,L"label"),installed?L"설치됨":L"미설치"});
-            }
-        }
         return true;
     }
     void observe_devices(const json::JsonArray& records){
@@ -1958,7 +1936,7 @@ LRESULT CALLBACK window_proc(HWND handle,UINT message,WPARAM wParam,LPARAM lPara
         case removeCredentialId:
             if(HIWORD(wParam)==BN_CLICKED) window->label_fields();
             return 0;
-        case translationStartId: case translationStopId: case translationRemoveId:
+        case translationStartId: case translationStopId:
             window->manage_translation(LOWORD(wParam)-translationStartId);
             return 0;
         case fieldId+static_cast<int>(first):

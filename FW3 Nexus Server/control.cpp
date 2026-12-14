@@ -37,6 +37,11 @@ bool valid_port(std::wstring_view value){
     for(auto character:value) port=port*10+static_cast<unsigned>(character-L'0');
     return port>0 && port<=65535;
 }
+bool valid_host_key_alias(std::wstring_view alias){
+    constexpr std::wstring_view alphanumeric=L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    return alias.empty() || (alias.size()<=120 && alphanumeric.find(alias.front())!=std::wstring_view::npos &&
+        alias.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")==std::wstring_view::npos);
+}
 std::wstring quote(std::wstring_view text){
     std::wstring result=L"\"";
     size_t slashes=0;
@@ -97,6 +102,7 @@ struct RemoteProcess {
 
 std::wstring RemoteProcess::open(const Connection& connection,std::wstring_view remote,HANDLE archive){
     if(!valid_endpoint(connection.endpoint) || !valid_port(connection.port)) return L"Enter the SSH address as user@host and a valid port.";
+    if(!valid_host_key_alias(connection.hostKeyAlias)) return L"SSH_HOST_KEY_ALIAS_INVALID";
     if(!regular(connection.identity) || !regular(connection.knownHosts)) return L"Select existing absolute paths for the SSH private key and known_hosts.";
     wchar_t system[MAX_PATH]{};
     if(!GetSystemDirectoryW(system,MAX_PATH)) return L"Could not locate the Windows system folder.";
@@ -105,9 +111,10 @@ std::wstring RemoteProcess::open(const Connection& connection,std::wstring_view 
     std::wstring command=quote(ssh)+L" -T -F NUL -o BatchMode=yes -o StrictHostKeyChecking=yes"
         L" -o IdentitiesOnly=yes -o ClearAllForwardings=yes -o ConnectTimeout=6"
         L" -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o GlobalKnownHostsFile=NUL -o "+
-        quote(L"UserKnownHostsFile=\""+connection.knownHosts+L"\"")+L" -i "+quote(connection.identity)+
-        L" -p "+connection.port+L" -- "+quote(connection.endpoint)+L" "+
-        quote(remote);
+        quote(L"UserKnownHostsFile=\""+connection.knownHosts+L"\"")+L" -i "+quote(connection.identity);
+    if(!connection.hostKeyAlias.empty())
+        command+=L" -o CheckHostIP=no -o "+quote(L"HostKeyAlias="+connection.hostKeyAlias);
+    command+=L" -p "+connection.port+L" -- "+quote(connection.endpoint)+L" "+quote(remote);
     SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
     Handle writeOutput, readInput, thread;
     if(!CreatePipe(&readOutput.value,&writeOutput.value,&inheritable,65536) ||
@@ -225,7 +232,8 @@ done
 }
 
 bool same_connection(const Connection& a,const Connection& b){
-    return a.endpoint==b.endpoint && a.port==b.port && a.identity==b.identity && a.knownHosts==b.knownHosts;
+    return a.endpoint==b.endpoint && a.port==b.port && a.identity==b.identity &&
+        a.knownHosts==b.knownHosts && a.hostKeyAlias==b.hostKeyAlias;
 }
 }
 

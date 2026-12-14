@@ -9,6 +9,7 @@ struct Connection {
     std::wstring port{L"18022"};
     std::wstring identity;
     std::wstring knownHosts;
+    std::wstring hostKeyAlias;
 };
 struct Result { unsigned exitCode{}; std::wstring text; };
 class ReadChannel {
