@@ -698,6 +698,21 @@ bool same_store_path(const fs::path& first, const fs::path& second) noexcept {
     return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
+std::optional<ArchiveIdentity> archive_identity(HANDLE handle) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle,&info) || (!info.nFileIndexHigh && !info.nFileIndexLow)) return {};
+    return ArchiveIdentity{info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow};
+}
+
+std::optional<ArchiveIdentity> archive_identity(const fs::path& path) {
+    const auto handle = CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    const auto identity = archive_identity(handle);
+    CloseHandle(handle);
+    return identity;
+}
+
 namespace {
 constexpr DWORD mailboxSettingsLimit = 1024 * 1024;
 constexpr auto mailboxSettings = L"ConnectedMailboxes";
@@ -2221,25 +2236,7 @@ std::optional<std::array<Id,2>> date_groups_revision(sqlite3* db,bool unreadOnly
     return std::array{revision.number(0),unreadOnly ? revision.number(1) : Id{}};
 }
 
-std::optional<std::array<std::uint32_t,3>> browse_file_identity(const fs::path& path) {
-    const auto handle = CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                   FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
-    BY_HANDLE_FILE_INFORMATION info{};
-    const auto ok = GetFileInformationByHandle(handle,&info);
-    CloseHandle(handle);
-    if (!ok || (!info.nFileIndexHigh && !info.nFileIndexLow)) return std::nullopt;
-    return std::array<std::uint32_t,3>{info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow};
 }
-}
-
-std::vector<DayGroup> Store::summary_groups(SummaryFilter filter) const {
-    Savepoint snapshot(db_);
-    auto groups = read_summary_groups(db_,filter,date_group_plan(db_,filter));
-    snapshot.commit();
-    return groups;
-}
-Id Store::summary_position(SummaryFilter filter,Id id) const { return read_summary_position(db_,filter,id); }
 
 FolderSummary Store::browse_summaries(const fs::path& file,SummaryFilter filter,Id selected,std::stop_token stop,Id anchor,
                                      FolderBrowseCache* cache) {
@@ -2251,7 +2248,7 @@ FolderSummary Store::browse_summaries(const fs::path& file,SummaryFilter filter,
         filter.search.empty() && !filter.wholeMailbox ? date_groups_revision(db,filter.unreadOnly) : std::nullopt;
     FolderBrowseCache::Entry* cached = nullptr;
     if (groupsRevision) {
-        const auto identity = browse_file_identity(file);
+        const auto identity = archive_identity(file);
         if (cache->file != identity) {
             cache->entries.clear();
             cache->file = identity;
@@ -2302,11 +2299,11 @@ FolderSummary Store::browse_summaries(const fs::path& file,SummaryFilter filter,
 std::optional<FolderUnreadSnapshot> Store::folder_unread_snapshot(const fs::path& file,std::stop_token stop,
     bool prepareIndex,std::optional<FolderUnreadRevision> previous) {
     if (stop.stop_requested()) return std::nullopt;
-    const auto identity = prepareIndex ? browse_file_identity(file) : std::nullopt;
+    const auto identity = prepareIndex ? archive_identity(file) : std::nullopt;
     auto connection = open_summary_snapshot(file,stop);
     FolderUnreadSnapshot result;
     const auto readRevision = [&]() -> std::optional<FolderUnreadRevision> {
-        if (identity && browse_file_identity(file) == identity)
+        if (identity && archive_identity(file) == identity)
             if (const auto revision = date_groups_revision(connection.get(),true))
                 return FolderUnreadRevision{*identity,*revision};
         return std::nullopt;
@@ -2348,7 +2345,7 @@ std::optional<FolderUnreadSnapshot> Store::folder_unread_snapshot(const fs::path
 SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,std::stop_token stop,
                                      MailSearchCache* cache) {
     if (stop.stop_requested()) return {};
-    const auto identity = cache && !filter.search.empty() ? browse_file_identity(file) : std::nullopt;
+    const auto identity = cache && !filter.search.empty() ? archive_identity(file) : std::nullopt;
     auto connection = open_summary_snapshot(file,stop);
     auto* db = connection.get();
     SummarySearch result;
@@ -2358,7 +2355,7 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
     // records in storage order is cheaper than reading the body by date index.
     const auto predicate = summary_filter(db,filter,!filter.search.empty() && filter.order == SummaryOrder::date);
     result.searchIndexMissing = !filter.search.empty() && !predicate.hasIndex;
-    const bool cacheable = identity && revision && browse_file_identity(file) == identity;
+    const bool cacheable = identity && revision && archive_identity(file) == identity;
     const auto* previous = cacheable && cache->previous ? &*cache->previous : nullptr;
     const bool refine = predicate.match.empty() && previous && previous->file == *identity &&
         previous->revision == *revision && previous->folder == filter.folder && previous->unread == filter.unreadOnly &&

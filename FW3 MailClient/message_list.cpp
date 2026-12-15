@@ -14,6 +14,10 @@ namespace ui = fw3::ui;
 constexpr auto windowClass = L"FW3MailMessageList";
 constexpr UINT textFlags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
 constexpr int messageLineGap = 2;
+
+int group_title_left(const ui::Context& core) {
+    return 2 * core.px(ui::space::sm) + core.px(ui::metrics::commandIcon);
+}
 }
 
 MessageList::~MessageList() {
@@ -415,8 +419,8 @@ void MessageList::draw(HDC dc,RECT dirty) {
             ui::fill(dc,{0,heading.bottom - c.px(1),heading.right,heading.bottom},colors.line);
             ui::draw_tool_icon(dc,c,closed ? ui::ToolIcon::next : ui::ToolIcon::down,
                 {pad,(heading.top + heading.bottom - icon) / 2},colors.muted);
-            c.text(dc,{pad * 2 + icon,heading.top,heading.right - pad,heading.bottom},group.day.label.c_str(),
-                   ui::Type::smallCaption,colors.text,textFlags);
+            c.text(dc,{group_title_left(c),heading.top,heading.right - pad,heading.bottom},group.day.label.c_str(),
+                   ui::Type::strong,colors.text,textFlags);
             if (focused && focus_ == Hit{static_cast<int>(i),-1}) ui::frame(dc,heading,colors.focus,c.px(1));
         }
         if (closed) continue;
@@ -444,7 +448,8 @@ void MessageList::draw(HDC dc,RECT dirty) {
             c.text(dc,{partyEnd,textStart,right,textStart + line},item->time.c_str(),
                 ui::Type::smallCaption,colors.muted,(textFlags & ~DT_LEFT) | DT_RIGHT);
             c.text(dc,{pad,textStart + line + innerGap,right,textStart + line * 2 + innerGap},item->subject.c_str(),
-                item->unread ? ui::Type::strong : ui::Type::body,colors.text,textFlags);
+                item->unread ? ui::Type::strong : ui::Type::body,
+                item->unread && !c.high_contrast() ? colors.accent : colors.text,textFlags);
             if (showFolders_) {
                 const auto folderTop = textStart + 2 * (line + innerGap);
                 c.text(dc,{pad,folderTop,right,folderTop + line},item->folder.c_str(),
@@ -612,8 +617,14 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         pressed_ = item;
         pressedPreviewVersion_.reset();
         if (item.section < 0) return 0;
-        if (item.row < 0) toggle(item.section);
-        else {
+        if (item.row < 0) {
+            if (x < group_title_left(*core_)) toggle(item.section);
+            else {
+                const auto previous = std::exchange(focus_,item);
+                invalidate_row(previous);
+                invalidate_row(focus_);
+            }
+        } else {
             const bool extend = (wp & MK_SHIFT) != 0;
             const bool flip = (wp & MK_CONTROL) != 0;
             const auto command = selectionCount_ <= 1 && !extend && !flip ? hit_action(x,y,item) : ui::ToolIcon::none;
@@ -672,10 +683,14 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         break;
     case WM_LBUTTONDBLCLK: {
         if (pressed_.section < 0) return handle(WM_LBUTTONDOWN,wp,lp);
-        const int y = GET_Y_LPARAM(lp);
+        const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         const auto item = hit(scrollTop_ + y);
-        if (!(wp & (MK_SHIFT | MK_CONTROL)) && item.row >= 0 && item == pressed_ &&
-            hit_action(GET_X_LPARAM(lp),y,item) == ui::ToolIcon::none) {
+        if (item != pressed_) return 0;
+        if (item.row < 0) {
+            if (x >= group_title_left(*core_)) toggle(item.section);
+            return 0;
+        }
+        if (!(wp & (MK_SHIFT | MK_CONTROL)) && hit_action(x,y,item) == ui::ToolIcon::none) {
             choose(item);
             action(MessageListAction::open);
         }

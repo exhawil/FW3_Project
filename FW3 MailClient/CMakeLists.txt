@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FW3MailClient VERSION 1.0.10 LANGUAGES C CXX RC)
+project(FW3MailClient VERSION 1.0.16 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,7 +76,9 @@ if(FW3_BUILD_GUI)
         "${core}/Fw3AddressBook.cpp")
     target_include_directories(fw3_ui PUBLIC "${core}")
     target_link_libraries(fw3_ui PUBLIC comctl32 ole32 oleaut32 shell32 advapi32 uuid windowscodecs fw3_mail_store)
-    add_executable(FW3MailClient WIN32 window.cpp mail_preview.cpp mail_images.cpp html_preview.cpp external_images.cpp file_history.cpp message_list.cpp server_dialog.cpp mailbox_conversion.cpp mail.rc)
+    add_executable(FW3MailClient WIN32
+        window.cpp mail_preview.cpp mail_images.cpp html_preview.cpp external_images.cpp file_history.cpp
+        message_list.cpp folder_destination.cpp server_dialog.cpp mailbox_conversion.cpp mail.rc)
     set(docedit "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 DocEdit")
     target_sources(FW3MailClient PRIVATE "${docedit}/mail_document.cpp" "${docedit}/textview.cpp" "${core}/Fw3ColorPicker.cpp")
     target_include_directories(FW3MailClient PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps" "${webview2_SOURCE_DIR}/build/native/include" "${docedit}")

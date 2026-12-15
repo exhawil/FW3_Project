@@ -1,5 +1,6 @@
 #include "file_history.hpp"
 #include "file_history_match.hpp"
+#include "mail_window_text.hpp"
 #include "gmail.hpp"
 #include "Fw3FileNameSearch.hpp"
 #include "Fw3MailAttachment.hpp"
@@ -18,21 +19,6 @@
 #include <utility>
 
 namespace mail {
-std::optional<ArchiveIdentity> archive_identity(HANDLE handle) {
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(handle,&info) || (!info.nFileIndexHigh && !info.nFileIndexLow)) return {};
-    return ArchiveIdentity{info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow};
-}
-
-std::optional<ArchiveIdentity> archive_identity(const fs::path& path) {
-    const auto handle = CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return {};
-    const auto identity = archive_identity(handle);
-    CloseHandle(handle);
-    return identity;
-}
-
 namespace {
 namespace ui = fw3::ui;
 constexpr UINT catalogReady = WM_APP+71, filterReady = WM_APP+72;
@@ -187,12 +173,6 @@ const wchar_t* type_label(bool embedded,bool image) { return embedded ? L"본문
 
 int compare_label(const wchar_t* left,const wchar_t* right) {
     return CompareStringOrdinal(left,-1,right,-1,TRUE)-CSTR_EQUAL;
-}
-
-std::wstring field_text(HWND window) {
-    std::wstring value(GetWindowTextLengthW(window)+1,L'\0');
-    value.resize(GetWindowTextW(window,value.data(),static_cast<int>(value.size())));
-    return value;
 }
 
 struct Criteria {
@@ -650,7 +630,7 @@ struct Dialog {
     void apply_filter(bool resetPage = true) {
         if (resetPage) {
             KillTimer(window,criteriaTimer);
-            Criteria criteria{fw3::file_search::query_text(field_text(names)),fw3::file_search::extensions(field_text(ext)),
+            Criteria criteria{fw3::file_search::query_text(window_text(names)),fw3::file_search::extensions(window_text(ext)),
                 static_cast<int>(SendMessageW(kind,CB_GETCURSEL,0,0)),SendMessageW(type,CB_GETCURSEL,0,0) == 1,
                 order.column,order.ascending};
             requestedPage = 0;

@@ -59,8 +59,14 @@ struct FolderUnreadCount {
     std::string folder;
     Id count{};
 };
+struct ArchiveIdentity {
+    std::uint32_t volume{}, high{}, low{};
+    bool operator==(const ArchiveIdentity&) const = default;
+};
+std::optional<ArchiveIdentity> archive_identity(const fs::path& path);
+
 struct FolderUnreadRevision {
-    std::array<std::uint32_t,3> file;
+    ArchiveIdentity file;
     std::array<Id,2> changes;
     bool operator==(const FolderUnreadRevision&) const = default;
 };
@@ -94,13 +100,13 @@ class FolderBrowseCache {
         std::array<Id,2> revision;
         bool unread{}, ascending{}, rankByDate{}, boundRank{};
     };
-    std::optional<std::array<std::uint32_t,3>> file;
+    std::optional<ArchiveIdentity> file;
     std::vector<Entry> entries;
 };
 class MailSearchCache {
     friend class Store;
     struct Entry {
-        std::array<std::uint32_t,3> file;
+        ArchiveIdentity file;
         Id revision;
         std::string folder, search;
         bool unread, ascending, wholeMailbox;
@@ -267,8 +273,6 @@ public:
     std::vector<Summary> summaries(SummaryFilter filter, int limit, int offset, int folderCount = -1,
                                    std::optional<SummaryCursor> after = std::nullopt,
                                    std::optional<SummaryDayRange> days = std::nullopt) const;
-    std::vector<DayGroup> summary_groups(SummaryFilter filter) const;
-    Id summary_position(SummaryFilter filter, Id id) const;
     static SummarySearch search_summaries(const fs::path& file,SummaryFilter filter,std::stop_token stop = {},
                                           MailSearchCache* cache = nullptr);
     static FolderSummary browse_summaries(const fs::path& file,SummaryFilter filter,Id selected = 0,

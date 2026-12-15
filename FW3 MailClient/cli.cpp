@@ -376,6 +376,15 @@ std::string optional(const Arguments& a, size_t i) {
     return a[i];
 }
 
+fs::path receive_store(fs::path explicitStore,std::string_view account,bool googleOnly = false) {
+    if (!explicitStore.empty()) return explicitStore;
+    if (!googleOnly) {
+        const auto gmail = gmail_accounts();
+        if (std::ranges::find(gmail,account) == gmail.end()) return {};
+    }
+    return google_store_path(account);
+}
+
 void write_history_file(const HistoryFile& file,const fs::path* mailbox = nullptr) {
     auto row = "{\"id\":" + std::to_string(file.id) + ",\"part\":" + std::to_string(file.part) +
         ",\"name\":" + json_string(file.name) + ",\"bytes\":" + std::to_string(file.bytes) +
@@ -730,9 +739,7 @@ int run(Arguments a) {
         const auto account = std::string(a[0]);
         const auto accounts = mail_accounts();
         if (std::ranges::find(accounts,account) == accounts.end()) throw std::runtime_error("Mail account is not connected");
-        const auto gmail = gmail_accounts();
-        if (file.empty() && std::ranges::find(gmail,account) != gmail.end()) file = google_store_path(account);
-        Store target(file);
+        Store target(receive_store(std::move(file),account));
         const ConsoleCancellation cancellation;
         print_id(mail_receive(target,account,cancellation.token));
         return 0;
@@ -745,10 +752,8 @@ int run(Arguments a) {
         const auto account = requested.empty() && accounts.size() == 1 ? accounts.begin() :
             std::ranges::find_if(accounts,[&](const auto& item) { return _stricmp(item.c_str(),requested.c_str()) == 0; });
         if (account == accounts.end()) throw std::runtime_error("Specify one connected mail account");
-        const auto google = gmail_accounts();
-        if (file.empty() && std::ranges::find(google,*account) != google.end()) file = google_store_path(*account);
         const auto limit = a.size() < 3 ? 100 : a[2] == "--all" ? 0 : static_cast<int>(number(a[2],1,10000));
-        Store target(file);
+        Store target(receive_store(std::move(file),*account,googleOnly));
         const auto sync = googleOnly ? gmail_sync : mail_sync;
         const ConsoleCancellation cancellation;
         print_id(sync(target,*account,optional(a,1),limit,cancellation.token,{},nullptr));

@@ -1,9 +1,11 @@
 #include "mail.hpp"
 #include "mail_preview.hpp"
 #include "mail_temp.hpp"
+#include "mail_window_text.hpp"
 #include "mail_images.hpp"
 #include "mail_document.hpp"
 #include "file_history.hpp"
+#include "folder_destination.hpp"
 #include "external_images.hpp"
 #include "message_list.hpp"
 #include "gmail.hpp"
@@ -124,8 +126,9 @@ enum Command : int {
     messageMenu, searchField, foldersView, listView, openMessage, sendDraft, openReadWindow, attachmentList, openAttachment, saveAttachment,
     previewReply, previewForward, previewBody, manageStore, scanData, addressBook, showAll, showUnread, sortMessages,
     sortDirection, sortDate, sortSender, sortRecipient, sortSubject,
-    copyBodyImage, reservedBodyImageCommand,
-    themeLight, themeDark, signIn, configureGoogle, naverAccount, serverAccount, defaultSender, syncAccount, syncAll,
+    copyBodyImage,
+    // Keep the IDs of controls after the retired body-image command stable.
+    themeLight = copyBodyImage + 2, themeDark, signIn, configureGoogle, naverAccount, serverAccount, defaultSender, syncAccount, syncAll,
     readMail, archiveMail, trashMail, moveMail, cancelJob, editDraft, toggleRecipients, addLocalFolder, renameLocalFolder, fileHistory,
     deleteLocalFolder, renameMailbox, additionalFoldersView, syncGmailAll, externalImageMenu, flagMail, restoreMail,
     toggleAutoReceive, searchScopeMenu, openOriginFolder, markFolderRead, markSelectedUnread, toggleReadingFormat,
@@ -133,7 +136,7 @@ enum Command : int {
     copyMailboxMail, readerFindEdit, readerFindNext, readerFindPrevious, readerFindClose,
     folderOrderUp, folderOrderDown, toggleNewMailSound, hideWebFolder, restoreWebFolders,
     trayOpen, exitApplication, toggleAdditional, moveMailboxMail, checkGmailConnection,
-    accountChoice = 4000, folderChoice = 10000
+    accountChoice = 4000
 };
 struct Tool {
     int command;
@@ -181,11 +184,6 @@ bool recipient_column(std::string_view folder) {
     return kind == FolderKind::draft || kind == FolderKind::sent;
 }
 
-std::wstring window_text(HWND control) {
-    std::wstring result(static_cast<size_t>(GetWindowTextLengthW(control)) + 1, L'\0');
-    result.resize(GetWindowTextW(control, result.data(), static_cast<int>(result.size())));
-    return result;
-}
 std::wstring folder_label(std::string_view name) {
     if (name == localRoot) return L"기본 메일함";
     if (name == inbox) return L"받은 편지함";
@@ -304,6 +302,7 @@ struct JobResult {
     std::optional<bool> readerUnread;
     std::optional<DraftSendReview> draftReview;
     std::string previousFolder;
+    std::vector<std::pair<std::string,bool>> accountReceiveFailures;
 };
 struct ViewRow {
     Row row;
@@ -426,6 +425,7 @@ struct App {
     std::shared_ptr<InboxUpdates> inboxUpdates;
     std::map<std::string,std::jthread> gmailReceivers;
     std::map<std::string,std::string> gmailReceiveErrors;
+    std::set<std::string,std::less<>> accountReceiveFailures;
     std::map<std::string,std::string> gmailLastInboxSync;
     std::map<std::string,InboxProgress,std::less<>> gmailReceiveProgress;
     MessageList messageList;
@@ -2553,22 +2553,23 @@ bool numbered_folder(std::string_view path) {
 
 void sort_numbered_folders(App& a,HWND tree,HTREEITEM parent,const fs::path& database) {
     const auto siblings = folder_siblings(a,tree,parent,database);
-    std::vector<std::string> order;
     std::vector<size_t> numbered;
     std::vector<std::pair<std::wstring,std::string_view>> names;
-    order.reserve(siblings.size());
-    for (const auto& sibling : siblings) {
-        const auto& path = sibling.second.second;
+    for (size_t i = 0; i < siblings.size(); ++i) {
+        const auto& path = siblings[i].second.second;
         if (numbered_folder(path)) {
-            numbered.push_back(order.size());
+            numbered.push_back(i);
             names.emplace_back(wide(folder_leaf(path)),path);
         }
-        order.push_back(path);
     }
-    if (numbered.size() < 2) return;
-    std::ranges::stable_sort(names,[](const auto& left,const auto& right) {
+    const auto logical_less = [](const auto& left,const auto& right) {
         return StrCmpLogicalW(left.first.c_str(),right.first.c_str()) < 0;
-    });
+    };
+    if (std::ranges::is_sorted(names,logical_less)) return;
+    std::ranges::stable_sort(names,logical_less);
+    std::vector<std::string> order;
+    order.reserve(siblings.size());
+    for (const auto& sibling : siblings) order.push_back(sibling.second.second);
     for (size_t i = 0; i < numbered.size(); ++i) order[numbered[i]] = names[i].second;
     apply_folder_order(a,tree,parent,database,order);
 }
@@ -2717,7 +2718,20 @@ void refresh_folders(App& a,bool reloadConnected = false,bool rebuildTree = fals
         }
 
     a.loading = true;
-    if (rebuildTree || pathChange || snapshots != a.mailboxFolders) {
+    const bool updateTree = rebuildTree || pathChange || snapshots != a.mailboxFolders;
+    if (updateTree) {
+        struct PauseRedraw {
+            HWND tree;
+            bool visible = IsWindowVisible(tree) != FALSE;
+            explicit PauseRedraw(HWND control) : tree(control) {
+                if (visible) SendMessageW(tree,WM_SETREDRAW,FALSE,0);
+            }
+            ~PauseRedraw() {
+                if (!visible) return;
+                SendMessageW(tree,WM_SETREDRAW,TRUE,0);
+                RedrawWindow(tree,nullptr,nullptr,RDW_INVALIDATE | RDW_FRAME);
+            }
+        } primaryRedraw(a.folders), additionalRedraw(a.additionalFolders);
         cancel_folder_drag(a);
         cancel_mail_drag(a);
         const auto heading_open = [](HWND tree,HTREEITEM heading) {
@@ -2865,7 +2879,7 @@ void refresh_folders(App& a,bool reloadConnected = false,bool rebuildTree = fals
                     }
                     parent = node->second.item;
                     if (slash == name.npos) {
-                        if (connectedAccount && key == accountRoot) break;
+                        if (inserted || (connectedAccount && key == accountRoot)) break;
                         TVITEMW info{};
                         info.mask = TVIF_PARAM;
                         info.hItem = parent;
@@ -2891,6 +2905,8 @@ void refresh_folders(App& a,bool reloadConnected = false,bool rebuildTree = fals
                 TreeView_Expand(node->second.tree,node->second.item,TVE_EXPAND);
         if (a.primaryHeading) TreeView_Expand(a.folders,a.primaryHeading,state.primaryOpen ? TVE_EXPAND : TVE_COLLAPSE);
         a.additionalOpen = state.additionalOpen;
+    }
+    if (updateTree) {
         style_additional_header(a);
         layout_folder_trees(a);
     }
@@ -3612,6 +3628,10 @@ std::wstring gmail_sync_status(const GmailSyncResult& result) {
     return status;
 }
 
+bool update_account_receive_failure(App& a,const std::string& account,bool failed) {
+    return failed ? a.accountReceiveFailures.insert(account).second : a.accountReceiveFailures.erase(account) != 0;
+}
+
 void post_job_progress(App& a,std::wstring status) {
     const std::lock_guard lock(a.syncStatusMutex);
     a.pendingSyncStatus = std::move(status);
@@ -3664,7 +3684,9 @@ void sync_all_google(App& a) {
         int fresh{};
         try {
             result.status = gmail_sync_status(sync_google_with_progress(a,target,account,stop,&fresh));
+            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,false);
         } catch (const std::exception& error) {
+            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,true);
             result.status = stop.stop_requested() ? L"Gmail 동기화를 취소했습니다." :
                 wide(account) + L" · 동기화 실패 · " + wide(error.what());
         }
@@ -3872,14 +3894,22 @@ void sign_in(App& a, Id draftToKeep = 0) {
         const auto database = google_store_path(account);
         Store store(database);
         store.create_folder(account);
-        if (draftToKeep) return JobResult{connected + L" · 초안을 보낼 수 있습니다.",std::string(drafts),draftToKeep};
+        if (draftToKeep) {
+            JobResult result{connected + L" · 초안을 보낼 수 있습니다.",std::string(drafts),draftToKeep};
+            result.accountReceiveFailures.emplace_back(account,false);
+            return result;
+        }
         try {
             progress(GmailLoginStage::syncingMail);
-            const auto result = sync_google_with_progress(a,store,account,stop);
-            return JobResult{gmail_sync_status(result),result.folders ? account + "/INBOX" : std::string{},0,{},database};
+            const auto synced = sync_google_with_progress(a,store,account,stop);
+            JobResult result{gmail_sync_status(synced),synced.folders ? account + "/INBOX" : std::string{},0,{},database};
+            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,false);
+            return result;
         } catch (const std::exception& error) {
-            return JobResult{connected + (stop.stop_requested() ? L" · 동기화를 취소했습니다."
+            JobResult result{connected + (stop.stop_requested() ? L" · 동기화를 취소했습니다."
                 : L" · 동기화 실패\n" + wide(error.what()))};
+            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,true);
+            return result;
         }
     });
     a.signingIn = true;
@@ -4072,7 +4102,7 @@ void finish_gmail_receive(App& a) {
         const std::lock_guard guard(a.inboxUpdates->mutex);
         pending.swap(a.inboxUpdates->pending);
     }
-    bool refreshTree = false, refreshList = false, progressChanged = false;
+    bool refreshTree = false, refreshList = false, progressChanged = false, connectionChanged = false;
     for (const auto& [account,result] : pending) {
         if (!a.gmailReceivers.contains(account)) continue;
         if (!result.lastSuccess.empty()) a.gmailLastInboxSync[account] = result.lastSuccess;
@@ -4082,12 +4112,16 @@ void finish_gmail_receive(App& a) {
             else a.gmailReceiveProgress.erase(account);
         }
         if (!result.error.empty()) {
+            connectionChanged |= update_account_receive_failure(a,account,true);
             auto& previous = a.gmailReceiveErrors[account];
             if (previous != result.error) {
                 previous = result.error;
                 if (!a.worker.joinable()) show_job_status(a,L"Gmail 자동 수신을 다시 시도합니다. · " + wide(result.error));
             }
-        } else if (!result.lastSuccess.empty()) a.gmailReceiveErrors.erase(account);
+        } else if (!result.lastSuccess.empty()) {
+            a.gmailReceiveErrors.erase(account);
+            connectionChanged |= update_account_receive_failure(a,account,false);
+        }
         if (!result.changed && result.count <= 0) continue;
         const auto database = google_store_path(account);
         if (result.changed) {
@@ -4098,6 +4132,7 @@ void finish_gmail_receive(App& a) {
         notify_new_mail(a,database,account,result.count);
     }
     if (progressChanged) update_folder_status(a);
+    if (connectionChanged) InvalidateRect(a.folders,nullptr,FALSE);
     if (!a.gmailConnectionWorker.joinable() && pending.contains(a.gmailConnectionAccount))
         show_gmail_connection_status(a,false);
     if (refreshTree) refresh_folders(a,true);
@@ -4150,6 +4185,7 @@ void receive_automatically(App& a) {
         Id received = 0;
         std::wstring failure;
         bool refreshed = false;
+        std::vector<std::pair<std::string,bool>> failures;
         std::vector<fs::path> receivedMailboxes;
         std::vector<std::tuple<fs::path,std::string,int>> newMail;
         for (const auto& [database,account] : targets) {
@@ -4163,7 +4199,9 @@ void receive_automatically(App& a) {
                 if (fresh) newMail.emplace_back(database,account,fresh);
                 if (count) receivedMailboxes.push_back(database);
                 refreshed = true;
+                if (!stop.stop_requested()) failures.emplace_back(account,false);
             } catch (const std::exception& error) {
+                if (!stop.stop_requested()) failures.emplace_back(account,true);
                 receivedMailboxes.push_back(database);
                 if (failure.empty()) failure = wide(account) + L" · " + wide(error.what());
             }
@@ -4175,6 +4213,7 @@ void receive_automatically(App& a) {
         result.reloadConnected = missingFolders && refreshed;
         result.receivedMailboxes = std::move(receivedMailboxes);
         result.newMail = std::move(newMail);
+        result.accountReceiveFailures = std::move(failures);
         return result;
     });
     a.autoReceiveRunning = true;
@@ -4217,7 +4256,9 @@ void sync(App& a, bool remote, int limit = 100) {
             result.status = std::to_wstring(count) + L"개 메일 동기화";
             result.folder = account + '/' + (folder.empty() ? "INBOX" : folder);
             result.syncOriginFolder = origin;
+            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,false);
         } catch (const std::exception& error) {
+            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,true);
             result.status = stop.stop_requested() ? L"메일 동기화를 취소했습니다." :
                 wide(account) + L" · 동기화 실패 · " + wide(error.what());
         }
@@ -5511,69 +5552,54 @@ void drop_mail_selection(App& a,POINT screen) {
 
 std::optional<std::string> choose_mail_destination(App& a,const std::vector<std::string>& candidates,
                                                    std::string_view origin,bool local,bool normalizedPst,
-                                                   const POINT* context) {
-    Menu destinations;
-    std::vector<std::string> folders;
+                                                   const wchar_t* action) {
+    std::vector<FolderDestination> destinations;
     for (const auto& candidate : candidates) {
-        if (folders.size() == 10000) break;
         if (candidate == origin || !is_mailbox_folder(candidate) ||
             (!local && !own_folder(candidate)) || (!normalizedPst && !visible_folder(candidate))) continue;
-        const auto label = default_folder(candidate) ? folder_label(localRoot) + L"/" + folder_label(candidate) :
+        auto label = default_folder(candidate) ? folder_label(localRoot) + L"/" + folder_label(candidate) :
             display_folder(a,candidate);
-        destinations.add(folderChoice + static_cast<UINT>(folders.size()),label);
-        folders.push_back(candidate);
+        destinations.push_back({{},candidate,std::move(label)});
     }
-    if (folders.empty()) {
+    if (destinations.empty()) {
         MessageBoxW(a.window,L"기본 메일함을 마우스 오른쪽 버튼으로 클릭해 대상 폴더를 먼저 추가하세요.",
                     appName,MB_OK | MB_ICONINFORMATION);
         return std::nullopt;
     }
-    const auto chosen = context ? ui::track_popup_menu(a.core,destinations.handle,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,context->x,context->y,a.window,{},a.list) :
-        destinations.show(a.window,a.button(messageMenu),a.core);
-    if (chosen < folderChoice || chosen-folderChoice >= folders.size()) return std::nullopt;
-    return std::move(folders[chosen-folderChoice]);
+    if (auto chosen = pick_folder_destination(a.window,a.theme,std::move(destinations),action))
+        return std::move(chosen->folder);
+    return {};
+}
+
+bool can_transfer_to_mailbox(const App& a,const MailboxFolders& mailbox,bool move) {
+    return mailbox.googleAccount.empty() && !same_store_path(mailbox.path,a.database) &&
+        (!move || !same_store_path(mailbox.path,a.primaryDatabase)) && !store_is_read_only(mailbox.path);
 }
 
 bool has_copy_mailbox(const App& a,bool move = false) {
     return std::ranges::any_of(a.mailboxFolders,[&](const auto& mailbox) {
-        return mailbox.googleAccount.empty() && !same_store_path(mailbox.path,a.database) && !store_is_read_only(mailbox.path) &&
-            (!move || !same_store_path(mailbox.path,a.primaryDatabase));
+        return can_transfer_to_mailbox(a,mailbox,move);
     });
 }
 
-std::optional<CopyTarget> choose_copy_target(App& a,const POINT* context,bool move = false) {
-    Menu destinations;
-    std::vector<CopyTarget> targets;
+std::optional<CopyTarget> choose_copy_target(App& a,bool move) {
+    std::vector<FolderDestination> destinations;
     for (const auto& mailbox : a.mailboxFolders) {
-        if (!mailbox.googleAccount.empty() || same_store_path(mailbox.path,a.database) || store_is_read_only(mailbox.path) ||
-            (move && same_store_path(mailbox.path,a.primaryDatabase))) continue;
-        Menu folders;
-        const auto first = targets.size();
-        for (const auto& folder : mailbox.names) {
-            if (targets.size() == 10000) break;
-            if (!is_mailbox_folder(folder) || folder == drafts || folder == trash ||
-                (!mailbox.normalizedPst && !visible_folder(folder))) continue;
-            folders.add(folderChoice + static_cast<UINT>(targets.size()),
-                        own_folder(folder) ? wide(std::string_view(folder).substr(localRoot.size()+1)) : folder_label(folder));
-            targets.push_back({mailbox.path,folder,move});
-        }
-        if (targets.size() == first) continue;
+        if (!can_transfer_to_mailbox(a,mailbox,move)) continue;
         auto label = read_mailbox_label(mailbox.path);
         if (label.empty()) label = mailbox.path.stem().native();
         if (same_store_path(mailbox.path,a.primaryDatabase)) label += L" (기본)";
-        if (AppendMenuW(destinations.handle,MF_POPUP,reinterpret_cast<UINT_PTR>(folders.handle),label.c_str()))
-            folders.handle = nullptr;
-        else targets.resize(first);
+        for (const auto& folder : mailbox.names) {
+            if (!is_mailbox_folder(folder) || folder == drafts || folder == trash ||
+                (!mailbox.normalizedPst && !visible_folder(folder))) continue;
+            destinations.push_back({mailbox.path,folder,
+                own_folder(folder) ? wide(std::string_view(folder).substr(localRoot.size()+1)) : folder_label(folder),label});
+        }
     }
-    if (targets.empty()) return {};
-    const auto chosen = context ? ui::track_popup_menu(a.core,destinations.handle,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,context->x,context->y,a.window,{},a.list) :
-        destinations.show(a.window,a.button(messageMenu),a.core);
-    if (chosen < folderChoice || chosen-folderChoice >= targets.size()) return {};
-    auto target = std::move(targets[chosen-folderChoice]);
-    if (std::ranges::find(a.mailboxFolders,target.database,&MailboxFolders::path) == a.mailboxFolders.end()) return {};
-    return target;
+    auto target = pick_folder_destination(a.window,a.theme,std::move(destinations),move ? L"이동" : L"복사");
+    if (target && std::ranges::find(a.mailboxFolders,target->database,&MailboxFolders::path) != a.mailboxFolders.end())
+        return CopyTarget{std::move(target->database),std::move(target->folder),move};
+    return {};
 }
 
 void message_menu(App& a, const POINT* context = nullptr) {
@@ -5630,12 +5656,13 @@ void message_menu(App& a, const POINT* context = nullptr) {
         if (selected == restoreMail && restoreSelection) run_batch_action(a,MailChange::restore);
         if (selected == restoreMail && restoreRemoteSelection) run_batch_action(a,MailChange::restoreInbox);
         if (selected == moveMail && (restoreSelection || moveSelection)) {
-            if (auto target = choose_mail_destination(a,a.store->folders(),source,true,a.normalizedPst,context);
+            if (auto target = choose_mail_destination(a,a.store->folders(),source,true,a.normalizedPst,
+                    restoreSelection ? L"복원" : L"이동");
                 target && sameSelection())
                 run_batch_action(a,restoreSelection ? MailChange::restore : MailChange::move,std::move(*target));
         }
         if (selected == copyMailboxMail || selected == moveMailboxMail) {
-            if (auto target = choose_copy_target(a,context,selected == moveMailboxMail); target && sameSelection())
+            if (auto target = choose_copy_target(a,selected == moveMailboxMail); target && sameSelection())
                 run_batch_action(a,std::move(*target));
         }
         return;
@@ -5701,7 +5728,7 @@ void message_menu(App& a, const POINT* context = nullptr) {
     case restoreMail: change_selected_folder(a,*a.selected(),remoteTrash ? MailChange::restoreInbox : MailChange::restore); break;
     case exportMail: export_eml(a); break;
     case copyMailboxMail: case moveMailboxMail:
-        if (auto target = choose_copy_target(a,context,selected == moveMailboxMail); target && still_selected() &&
+        if (auto target = choose_copy_target(a,selected == moveMailboxMail); target && still_selected() &&
             a.messageList.selection_count() == 1)
             run_batch_action(a,std::move(*target));
         break;
@@ -5713,7 +5740,8 @@ void message_menu(App& a, const POINT* context = nullptr) {
             mailbox == a.mailboxFolders.end() ? std::vector<std::string>{} : mailbox->names;
         const bool normalized = current ? a.normalizedPst :
             mailbox != a.mailboxFolders.end() && mailbox->normalizedPst;
-        const auto target = choose_mail_destination(a,candidates,origin,canMove,normalized,context);
+        const auto target = choose_mail_destination(a,candidates,origin,canMove,normalized,
+            !canMove ? L"복사" : inTrash ? L"복원" : L"이동");
         if (target && still_selected()) {
             if (canMove) change_selected_folder(a,*a.selected(),inTrash ? MailChange::restore : MailChange::move,*target);
             else if (!current) run_batch_action(a,CopyTarget{destination,*target});
@@ -5897,6 +5925,28 @@ void keep_mailbox_root_selected(App& a,const FolderKey& target) {
         TreeView_SelectItem(root->second.tree,root->second.item);
         a.loading = false;
     }
+}
+
+bool activate_folder_node(App& a,HWND tree,HTREEITEM node) {
+    if (a.loading || !node) return false;
+    const auto index = tree_folder_index(tree,node);
+    if (index <= 0 || static_cast<size_t>(index) > a.treeFolders.size()) return false;
+    const auto target = a.treeFolders[static_cast<size_t>(index - 1)];
+    if (same_store_path(a.database,target.first) && a.folder == target.second && !a.pendingMailboxOpen) return true;
+    try {
+        if (same_store_path(a.database,target.first)) {
+            open_mailbox_folder(a,target.first,target.second);
+            keep_mailbox_root_selected(a,target);
+        } else request_mailbox_open(a,target);
+    } catch (...) {
+        if (const auto previous = a.folderItems.find({a.database,a.folder}); previous != a.folderItems.end()) {
+            const auto loading = std::exchange(a.loading,true);
+            select_folder_node(a,previous->second);
+            a.loading = loading;
+        }
+        throw;
+    }
+    return true;
 }
 
 void finish_mailbox_open(App& a) {
@@ -7032,6 +7082,7 @@ LRESULT notify(App& a, LPARAM lp) {
         auto style = ui::TreeRowStyle::normal;
         auto insert = ui::TreeInsertMark::none;
         const FolderNode* caption = nullptr;
+        auto warning = ToolIcon::none;
         if (draw.nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
             const auto node = reinterpret_cast<HTREEITEM>(draw.nmcd.dwItemSpec);
             if (tree == a.folderDragTree && node == a.folderInsertMark)
@@ -7043,13 +7094,15 @@ LRESULT notify(App& a, LPARAM lp) {
                 style = ui::TreeRowStyle::dividerAbove;
             const auto index = draw.nmcd.lItemlParam;
             if (index > 0 && static_cast<size_t>(index) <= a.treeFolders.size()) {
-                const auto found = a.folderItems.find(a.treeFolders[index - 1]);
+                const auto& key = a.treeFolders[index - 1];
+                if (tree == a.folders && a.accountReceiveFailures.contains(key.second)) warning = ToolIcon::warning;
+                const auto found = a.folderItems.find(key);
                 if (found != a.folderItems.end() && found->second.item == node && found->second.unread)
                     caption = &found->second;
             }
         }
         auto result = ui::draw_tree_selection(a.core,draw,style,caption ? caption->label.c_str() : nullptr,
-                                              caption ? caption->unreadText.c_str() : nullptr,insert);
+                                              caption ? caption->unreadText.c_str() : nullptr,insert,warning);
         if (dropPreview && draw.nmcd.dwDrawStage == CDDS_PREPAINT) result |= CDRF_NOTIFYPOSTPAINT;
         return result;
     }
@@ -7058,26 +7111,8 @@ LRESULT notify(App& a, LPARAM lp) {
     }
     if (folderTree && header->code == TVN_SELCHANGEDW) {
         const auto* change = reinterpret_cast<const NMTREEVIEWW*>(lp);
-        if (a.loading) return 0;
-        const auto index = change->itemNew.lParam;
-        if (index > 0 && static_cast<size_t>(index) <= a.treeFolders.size()) {
-            const auto target = a.treeFolders[static_cast<size_t>(index - 1)];
-            try {
-                TreeView_SelectItem(tree == a.folders ? a.additionalFolders : a.folders,nullptr);
-                if (same_store_path(a.database,target.first)) {
-                    open_mailbox_folder(a,target.first,target.second);
-                    keep_mailbox_root_selected(a,target);
-                } else request_mailbox_open(a,target);
-            }
-            catch (...) {
-                if (const auto previous = a.folderItems.find({a.database,a.folder}); previous != a.folderItems.end()) {
-                    a.loading = true;
-                    select_folder_node(a,previous->second);
-                    a.loading = false;
-                }
-                throw;
-            }
-        }
+        if (!a.loading && change->itemNew.hItem)
+            TreeView_SelectItem(tree == a.folders ? a.additionalFolders : a.folders,nullptr);
         return 0;
     }
     if (folderTree) {
@@ -7087,6 +7122,7 @@ LRESULT notify(App& a, LPARAM lp) {
         }
         if (header->code == TVN_KEYDOWN && !a.worker.joinable() && !a.closeAfterPreviewReads) {
             const auto key = reinterpret_cast<const NMTVKEYDOWN*>(lp)->wVKey;
+            if (key == VK_RETURN && activate_folder_node(a,tree,TreeView_GetSelection(tree))) return TRUE;
             if (key == VK_ESCAPE && !a.draggedFolder.first.empty()) {
                 cancel_folder_drag(a);
                 return TRUE;
@@ -7123,9 +7159,11 @@ LRESULT notify(App& a, LPARAM lp) {
             const auto mouse = GetMessagePos();
             TVHITTESTINFO hit{{GET_X_LPARAM(mouse),GET_Y_LPARAM(mouse)}};
             ScreenToClient(tree,&hit.pt);
-            const auto pst = ui::hit_test_tree(tree,hit);
-            if ((hit.flags & (TVHT_ONITEMICON | TVHT_ONITEMLABEL)) && pst_database(pst)) {
-                TreeView_EditLabel(tree,pst);
+            const auto node = ui::hit_test_tree(tree,hit);
+            if ((hit.flags & (TVHT_ONITEMICON | TVHT_ONITEMLABEL | TVHT_ONITEMRIGHT)) &&
+                activate_folder_node(a,tree,node)) return TRUE;
+            if ((hit.flags & (TVHT_ONITEMICON | TVHT_ONITEMLABEL)) && pst_database(node)) {
+                TreeView_EditLabel(tree,node);
                 return TRUE;
             }
         }
@@ -7652,7 +7690,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case gmailInboxChanged: finish_gmail_receive(*a); return 0;
         case gmailConnectionDone:
             if (a->gmailConnectionWorker.joinable()) a->gmailConnectionWorker.join();
-            if (!a->gmailConnectionAccount.empty()) show_gmail_connection_status(*a,false);
+            if (!a->gmailConnectionAccount.empty()) {
+                if (update_account_receive_failure(*a,a->gmailConnectionAccount,!a->gmailConnectionError.empty()))
+                    InvalidateRect(a->folders,nullptr,FALSE);
+                show_gmail_connection_status(*a,false);
+            }
             return 0;
         case htmlImageReady: a->htmlPreview.finish_image_requests(); return 0;
         case quoteToggle:
@@ -7905,6 +7947,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         }
         case jobDone: {
             if (a->worker.joinable()) a->worker.join();
+            bool connectionChanged = false;
+            for (const auto& [account,failed] : a->result.accountReceiveFailures)
+                connectionChanged |= update_account_receive_failure(*a,account,failed);
+            a->result.accountReceiveFailures.clear();
+            if (connectionChanged) InvalidateRect(a->folders,nullptr,FALSE);
             if (std::exchange(a->folderRelocationRunning,false)) {
                 if (std::exchange(a->closeAfterFolderRelocation,false)) PostMessageW(window,WM_CLOSE,0,0);
                 finish_folder_relocation(*a);

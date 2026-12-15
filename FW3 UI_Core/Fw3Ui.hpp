@@ -392,7 +392,8 @@ void draw_tree_drop_preview(const Context& ui,HDC dc,HWND tree,RECT area,
 [[nodiscard]] LRESULT draw_tree_selection(const Context& ui, NMTVCUSTOMDRAW& draw,
                                           TreeRowStyle style = TreeRowStyle::normal,
                                           const wchar_t* title = nullptr,const wchar_t* trailing = nullptr,
-                                          TreeInsertMark insert = TreeInsertMark::none) noexcept;
+                                          TreeInsertMark insert = TreeInsertMark::none,
+                                          ToolIcon trailingWarning = ToolIcon::none) noexcept;
 void match_dialog_combo_height(HWND combo,HWND field) noexcept;
 void align_dialog_slider(HWND slider,HWND field) noexcept;
 

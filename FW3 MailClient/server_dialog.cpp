@@ -1,4 +1,5 @@
 #include "gmail.hpp"
+#include "mail_window_text.hpp"
 #include "Fw3Ui.hpp"
 #include "server_dialog.h"
 #include <shellapi.h>
@@ -52,9 +53,7 @@ void preset(HWND dialog) {
     password_help(dialog,naver,false);
 }
 std::string read_field(HWND dialog,int id,bool trim = true) {
-    const auto field = GetDlgItem(dialog,id);
-    std::wstring value(GetWindowTextLengthW(field)+size_t(1),L'\0');
-    value.resize(GetWindowTextW(field,value.data(),static_cast<int>(value.size())));
+    auto value = window_text(GetDlgItem(dialog,id));
     if (trim) {
         const auto first = value.find_first_not_of(L" \t");
         if (first == value.npos) return {};

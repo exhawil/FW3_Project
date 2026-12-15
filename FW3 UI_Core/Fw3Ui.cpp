@@ -482,6 +482,13 @@ bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF co
         }
         break;
     }
+    case ToolIcon::warning: {
+        const auto a = point(1,1), b = point(15,15);
+        Ellipse(dc,a.x,a.y,b.x,b.y);
+        line({{8,4},{8,8}});
+        line({{8,11},{8,12}});
+        break;
+    }
     case ToolIcon::lock: case ToolIcon::unlock:
         box(3,7,13,14);
         curve({{5,7},{5,0},{11,0},{11,icon == ToolIcon::lock ? 7 : 4}});
@@ -5166,7 +5173,7 @@ LRESULT CALLBACK compact_tree_proc(HWND tree,UINT message,WPARAM wp,LPARAM lp,UI
 }
 
 LRESULT draw_compact_tree(const Context& ui, NMTVCUSTOMDRAW& draw,int percent,TreeRowStyle style,
-                          const wchar_t* title,const wchar_t* trailing,TreeInsertMark insert) noexcept {
+                          const wchar_t* title,const wchar_t* trailing,TreeInsertMark insert,ToolIcon trailingWarning) noexcept {
     const auto& item = draw.nmcd;
     if (item.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
     if (item.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
@@ -5229,6 +5236,13 @@ LRESULT draw_compact_tree(const Context& ui, NMTVCUSTOMDRAW& draw,int percent,Tr
     }
     if (!editing || !selected) {
         constexpr UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+        if (trailingWarning != ToolIcon::none) {
+            const auto size = ui.px(metrics::commandIcon);
+            const auto left = label.right - size;
+            draw_tool_icon(item.hdc,ui,trailingWarning,{left,centerY-size/2},
+                accent || ui.high_contrast() ? foreground : colors.error);
+            label.right = left - ui.px(space::xs);
+        }
         if (trailing && *trailing) {
             SIZE extent{};
             const auto font = SelectObject(item.hdc,ui.font(Type::smallCaption));
@@ -5345,10 +5359,10 @@ void style_tree(const Context& ui, HWND control, int rowHeightPercent, int inden
 }
 
 LRESULT draw_tree_selection(const Context& ui, NMTVCUSTOMDRAW& draw,TreeRowStyle style,
-                            const wchar_t* title,const wchar_t* trailing,TreeInsertMark insert) noexcept {
+                            const wchar_t* title,const wchar_t* trailing,TreeInsertMark insert,ToolIcon trailingWarning) noexcept {
     DWORD_PTR percent{};
     if (GetWindowSubclass(draw.nmcd.hdr.hwndFrom,compact_tree_proc,compactTreeId,&percent))
-        return draw_compact_tree(ui,draw,static_cast<int>(percent),style,title,trailing,insert);
+        return draw_compact_tree(ui,draw,static_cast<int>(percent),style,title,trailing,insert,trailingWarning);
     if (ui.high_contrast() || ui.theme() != Theme::dark) return CDRF_DODEFAULT;
     auto& item = draw.nmcd;
     if (item.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;

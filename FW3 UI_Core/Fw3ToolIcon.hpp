@@ -21,7 +21,7 @@ enum class ToolIcon {
     forwardFive, backFive, shield, network, minimize,
     shapeLine, shapeTriangle, shapeSquare, shapeCircle,
     home, person, star, heart, pin, download, upload, bell, help, info, lock, unlock, menu, more, externalLink,
-    groupObjects, ungroupObjects, outlineWidth, elbowArrow, processor, memory, graphicsCard, microphone, recordOutput, splitClip, motionFrames, solo, count
+    groupObjects, ungroupObjects, outlineWidth, elbowArrow, processor, memory, graphicsCard, microphone, recordOutput, splitClip, motionFrames, solo, warning, count
 };
 
 } // namespace fw3::ui
