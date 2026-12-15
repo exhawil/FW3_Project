@@ -36,7 +36,7 @@ enum Command { view_button = 1010, edit_button, delete_button, restore_button, r
                light_theme, dark_theme, task_target, task_state, service_mode, service_command, history_button,
                install_button, uninstall_button, program_scan_button, program_force_button,
                program_batch_button = program_force_button + 2, hide_button, hidden_view, program_detail_button,
-               program_trace_button, system_cleanup_view, cleanup_grid, all_services_button, service_source_button,
+               program_trace_button, system_cleanup_view, cleanup_grid, all_services_button, service_source_button, benchmark_view,
                file_audit_button, target_filter_button, target_all, target_missing, target_unknown,
                startup_audit_button, startup_capture, startup_compare, startup_search_edit, startup_search_focus,
                service_links_button, file_audit_selected, file_audit_listing, file_reveal, startup_registration };
@@ -1315,9 +1315,11 @@ void change_view(App& app) {
     if (busy(app)) return;
     const int page = popup(app, app.view,
         {{run_view, titles[0]}, {service_view, titles[1]}, {folder_view, titles[2]}, {task_view, titles[3]},
-         {program_view, titles[program_view - run_view]}, {system_cleanup_view, system_cleanup_title}},
+         {program_view, titles[program_view - run_view]}, {system_cleanup_view, system_cleanup_title},
+         {benchmark_view, L"벤치마크"}},
         in_history(app) ? 0 : app.inventory_page);
-    select_view(app, page);
+    if (page == benchmark_view) show_disk_benchmark(app.window, app.theme);
+    else select_view(app, page);
 }
 
 Text force_summary(const ProgramForceResult& result) {
@@ -2014,7 +2016,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (!elevated()) return ERROR_ELEVATION_REQUIRED;
     } catch (const Failure& error) { return static_cast<int>(error.code); }
     (void)ui::enable_per_monitor_dpi();
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
     if (!InitCommonControlsEx(&controls)) return 1;
     App app;
     app.theme = ui::read_setting(settings_key, L"Theme", 0) ? ui::Theme::dark : ui::Theme::light;

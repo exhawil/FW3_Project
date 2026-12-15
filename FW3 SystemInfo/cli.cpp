@@ -7,6 +7,7 @@
 #include "task_cleanup.hpp"
 #include "file_audit.hpp"
 #include "startup_baseline.hpp"
+#include "disk_benchmark.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -721,7 +722,7 @@ int programs_command(int argc, wchar_t** argv) {
 }
 
 void help() {
-    out(LR"(FW3 SystemInfo 0.5.17
+    out(LR"(FW3 SystemInfo 0.5.18
 
 Usage:
   fw3sysinfo list [--source SOURCE] [--service-group os|ms|other] [--missing] [--processes] [--json]
@@ -743,6 +744,9 @@ Windows service impact and details:
   fw3sysinfo services list [--automatic] [--json]
   fw3sysinfo services inspect NAME [--json]
   fw3sysinfo services dependencies NAME [--json]
+
+Disk benchmark:
+  fw3sysinfo benchmark disk [--folder PATH] [--size-mib 64|256|1024] [--json]
 
 Installed desktop programs:
   fw3sysinfo programs list [--json]
@@ -818,18 +822,58 @@ bool toggle(bool& enabled) {
     return true;
 }
 
+int benchmark_command(int argc, wchar_t** argv) {
+    if (argc < 3 || View(argv[2]) != L"disk") usage();
+    std::optional<fs::path> folder;
+    std::optional<unsigned> size;
+    bool json = false;
+    for (int i = 3; i < argc; ++i) {
+        const View option = argv[i];
+        if (option == L"--json" && !json) json = true;
+        else if (option == L"--folder" && !folder && i + 1 < argc) folder = fs::path(argv[++i]);
+        else if (option == L"--size-mib" && !size && i + 1 < argc) {
+            const View value = argv[++i];
+            if (value != L"64" && value != L"256" && value != L"1024") usage();
+            size = to_number(value);
+        } else usage();
+    }
+    const auto result = benchmark_disk(folder ? *folder : default_benchmark_folder(), size.value_or(default_disk_benchmark_mib));
+    if (json) out(L"{\"volume\":" + escaped(result.volume.native(), true) + L",\"profiles\":[\n");
+    else out(L"volume\tprofile\tblock_bytes\tbytes_per_direction\tread_mb_s\twrite_mb_s\tread_iops\twrite_iops\n");
+    constexpr const wchar_t* names[]{L"seq-1m", L"seq-4k", L"random-4k"};
+    for (unsigned i = 0; i < result.transfers.size(); ++i) {
+        const auto& t = result.transfers[i];
+        wchar_t metrics[256]{};
+        if (json) {
+            swprintf_s(metrics, L"{\"profile\":\"%s\",\"block_bytes\":%u,\"bytes_per_direction\":%llu,"
+                L"\"read_mb_s\":%.3f,\"write_mb_s\":%.3f,\"read_iops\":%.2f,\"write_iops\":%.2f}",
+                names[i], static_cast<unsigned>(t.block_bytes), t.bytes,
+                t.read_mb_s(), t.write_mb_s(), t.read_iops(), t.write_iops());
+            if (i) out(L",\n");
+        } else {
+            out(escaped(result.volume.native(), false) + L"\t");
+            swprintf_s(metrics, L"%s\t%u\t%llu\t%.3f\t%.3f\t%.2f\t%.2f\n", names[i],
+                static_cast<unsigned>(t.block_bytes), t.bytes, t.read_mb_s(), t.write_mb_s(), t.read_iops(), t.write_iops());
+        }
+        out(metrics);
+    }
+    if (json) out(L"\n]}\n");
+    return 0;
+}
+
 int run(int argc, wchar_t** argv) {
     if (argc == 1 || (argc == 2 && View(argv[1]) == L"--help")) {
         help();
         return 0;
     }
     const View command = argv[1];
+    if (command == L"benchmark") return benchmark_command(argc, argv);
     if (command == L"migrate-backups" && argc == 2) {
         migrate_system_backups();
         return 0;
     }
     if (command == L"--version" && argc == 2) {
-        out(L"0.5.17\n");
+        out(L"0.5.18\n");
         return 0;
     }
     if (command == L"programs") return programs_command(argc, argv);

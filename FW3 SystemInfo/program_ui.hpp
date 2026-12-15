@@ -20,6 +20,7 @@ void show_startup_audit(HWND owner, fw3::ui::Theme theme, bool capture);
 void show_service_links(HWND owner, fw3::ui::Theme theme, Id service);
 void show_start_menu_cleanup(HWND owner, fw3::ui::Theme theme);
 void show_storage_cleanup(HWND owner, fw3::ui::Theme theme);
+void show_disk_benchmark(HWND owner, fw3::ui::Theme theme);
 std::optional<ProgramForceSelection> show_program_removal(HWND owner, fw3::ui::Theme theme,
                                                          const ProgramForcePlan& plan);
 
