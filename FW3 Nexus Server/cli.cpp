@@ -15,6 +15,7 @@ int wmain(int argc,wchar_t** argv){
                    "remote-backup-list, remote-backup-restore, push-backup-status, push-backup-connect,\n"
                    "push-backup-schedule, push-backup-run, push-backup-list, push-backup-restore.\n"
                    "Stage an archive or switch releases: fw3nexusctl <stage-release|activate-release> <archive|release-id> <user@host> <port> <identity> <known_hosts> [host-key-name]\n"
+                   "Upload logo: fw3nexusctl company-logo <image-file> <user@host> <port> <identity> <known_hosts> [host-key-name]\n"
                    "Authenticated operations read {username,password,value} as JSON from stdin.\n";
         return 0;
     }
@@ -27,7 +28,9 @@ int wmain(int argc,wchar_t** argv){
             return static_cast<int>(result.exitCode);
         }
     }
-    if((argc!=6 && argc!=7) || !nexus::operation(argv[1])){std::cerr<<"See fw3nexusctl --help\n";return 2;}
+    const bool logo=argc>1 && std::wstring_view(argv[1])==L"company-logo";
+    const int base=logo?3:2;
+    if((argc!=base+4 && argc!=base+5) || !nexus::operation(argv[1])){std::cerr<<"See fw3nexusctl --help\n";return 2;}
     std::string input;
     if(nexus::privileged(argv[1])){
         char byte{};
@@ -36,7 +39,8 @@ int wmain(int argc,wchar_t** argv){
             if(input.size()>16384){std::cerr<<"Management input exceeds 16 KiB.\n";return 2;}
         }
     }
-    const auto result=nexus::run({argv[2],argv[3],argv[4],argv[5],argc==7?argv[6]:L""},argv[1],input);
+    const nexus::Connection connection{argv[base],argv[base+1],argv[base+2],argv[base+3],argc==base+5?argv[base+4]:L""};
+    const auto result=logo?nexus::upload_logo(connection,argv[2],input):nexus::run(connection,argv[1],input);
     (result.exitCode?std::cerr:std::cout)<<nexus::to_utf8(result.text);
     return static_cast<int>(result.exitCode);
 }

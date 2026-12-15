@@ -2,6 +2,7 @@
 #include "system_status.hpp"
 #include <windows.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -16,7 +17,7 @@ constexpr std::wstring_view releaseCommand=L"bash \"$HOME/nexus-server/release-c
 constexpr std::array adminActions{L"accounts",L"sessions",L"audit",L"devices",L"approve-device",L"revoke-device",
     L"create-account",L"update-account",L"reset-password",L"revoke-user",L"drop-session",L"network",
     L"services",L"configure-services",L"continuity-configure",L"stun-configure",L"turn-configure",
-    L"translation-status",L"translation-configure",L"translation-manage",L"log-settings",L"configure-logs",L"verify-backup",L"restore-backup",
+    L"company-logo",L"translation-status",L"translation-configure",L"translation-manage",L"log-settings",L"configure-logs",L"verify-backup",L"restore-backup",
     L"initialize",L"remote-backup-status",L"remote-backup-connect",L"remote-backup-create",L"remote-backup-list",L"remote-backup-restore",
     L"push-backup-status",L"push-backup-connect",L"push-backup-schedule",L"push-backup-run",L"push-backup-list",L"push-backup-restore"};
 struct Handle {
@@ -182,7 +183,7 @@ static Result run_remote(const Connection& connection,std::wstring_view remote,s
 }
 
 Result run(const Connection& connection,std::wstring_view action,std::string_view input){
-    if(!operation(action) || input.size()>16384 || (privileged(action) && input.empty())) return fail(L"Invalid operation or management input.");
+    if(!operation(action) || input.size()>(action==L"company-logo"?3u*1024*1024:16384u) || (privileged(action) && input.empty())) return fail(L"Invalid operation or management input.");
     if(action==L"system-status") return run_remote(connection,L"bash -s",systemStatusScript,45000);
     if(action==L"release-list") return run_remote(connection,std::wstring(releaseCommand)+L"list",{},45000);
     const bool backupJob=action==L"backup" || action==L"verify-backup" || action==L"restore-backup";
@@ -306,6 +307,28 @@ Result ReadChannel::run(const Connection& connection,std::wstring_view action,st
         impl_->remote.reset();
     }
     return nexus::run(connection,action,input);
+}
+
+Result upload_logo(const Connection& connection,std::wstring_view file,std::string_view admin){
+    if(admin.empty() || admin.size()>16384) return fail(L"관리자 정보를 확인하세요.");
+    const std::wstring filename(file);
+    if(!regular(filename)) return fail(L"이미지 파일을 선택하세요.");
+    Handle input{CreateFileW(filename.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr)};
+    LARGE_INTEGER size{};
+    if(input.value==INVALID_HANDLE_VALUE || !GetFileSizeEx(input.value,&size) || size.QuadPart<=0 || size.QuadPart>2*1024*1024)
+        return fail(L"2 MiB 이하의 PNG, JPEG 또는 WebP 파일을 선택하세요.");
+    std::string bytes(static_cast<size_t>(size.QuadPart),0);
+    DWORD count{};
+    if(!ReadFile(input.value,bytes.data(),static_cast<DWORD>(bytes.size()),&count,nullptr)||count!=bytes.size())
+        return fail(L"이미지 파일을 읽지 못했습니다.");
+    DWORD chars{};
+    constexpr DWORD flags=CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF;
+    const auto source=reinterpret_cast<const BYTE*>(bytes.data());
+    if(!CryptBinaryToStringA(source,count,flags,nullptr,&chars)) return fail(L"이미지 인코딩 실패");
+    std::string encoded(chars,0);
+    if(!CryptBinaryToStringA(source,count,flags,encoded.data(),&chars)) return fail(L"이미지 인코딩 실패");
+    encoded.resize(chars);
+    return run(connection,L"company-logo",R"({"admin":)"+std::string(admin)+R"(,"image":")"+encoded+R"("})");
 }
 
 Result stage_release(const Connection& connection,std::wstring_view archive){

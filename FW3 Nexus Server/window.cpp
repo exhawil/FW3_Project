@@ -71,6 +71,7 @@ constexpr Operation actions[]{
     {L"서버 로그",L"logs",{},-1,Page::history,nullptr,true,ToolIcon::terminal},
     {L"로그 설정",L"configure-logs",{},-1,Page::history,nullptr,false,ToolIcon::settings},
     {L"서비스 설정",L"services",{},-1,Page::settings,nullptr,true,ToolIcon::settings},
+    {L"회사 로고",L"company-logo",{},-1,Page::settings,L"파일을 선택하면 회사 로고가 바로 변경됩니다. PNG, JPEG, WebP · 최대 2 MiB"},
     {L"기기 승인",L"devices",{},-1,Page::settings,nullptr,false,ToolIcon::shield},
     {L"접속 범위·포트",L"network",{L"127.0.0.1 또는 0.0.0.0",L"HTTPS 포트"},-1,Page::settings,L"서버를 중지한 뒤 접속 설정을 변경하세요."},
     {L"Continuity 설정",L"continuity-configure",{L"HTTPS 주소",L"릴레이 토큰 (동일 주소는 생략 가능)",L"TLS 지문 (생략 시 유지)"},1,Page::settings,L"주소를 비워 두면 서버에 내부 저장합니다."},
@@ -158,6 +159,7 @@ std::wstring join_addresses(const json::JsonArray& addresses){
 const wchar_t* request_error(std::wstring_view detail){
     constexpr std::pair<std::wstring_view,const wchar_t*> messages[]{
         {L"INVALID_CREDENTIALS",L"Nexus 관리자 아이디와 비밀번호를 확인하세요."},
+        {L"COMPANY_LOGO_INVALID",L"유효한 PNG, JPEG 또는 WebP 이미지를 선택하세요. 최대 2 MiB, 1,600만 화소입니다."},
         {L"REMOTE_BACKUP_CONFIG_REQUIRED",L"먼저 원격 백업 연결을 설정하세요."},
         {L"SERVER_NOT_RUNNING",L"HTTPS 백업을 사용하려면 서버를 시작하세요."},
         {L"CERTIFICATE_UNTRUSTED",L"백업 수신 서버의 TLS 지문을 확인하세요."},
@@ -488,7 +490,7 @@ struct Window {
         set_visible(applyRelease,connected&&showing_releases());
         set_visible(disableAccount,connected&&(toggling||devices));
         if(toggling||devices) update_text(disableAccount,devices?L"승인 취소":L"비활성화");
-        if(!operation.automatic) update_text(execute,logs?L"로그 설정 저장":toggling?L"활성화":devices?L"승인":operation.label);
+        if(!operation.automatic) update_text(execute,std::wstring_view(operation.command)==L"company-logo"?L"로고 업로드":logs?L"로그 설정 저장":toggling?L"활성화":devices?L"승인":operation.label);
         update_text(operationHint,operation.hint?operation.hint:L"");
         set_visible(operationHint,connected&&operation.hint);
         for(size_t index=0;index<navigation.size();++index){
@@ -960,7 +962,8 @@ struct Window {
             auto service=ServiceState::unknown;
             const auto& action=current->action;
             try {
-                if(action==L"stage-release") result=nexus::stage_release(connection,argument);
+                if(action==L"company-logo") result=nexus::upload_logo(connection,argument,payload);
+                else if(action==L"stage-release") result=nexus::stage_release(connection,argument);
                 else if(action==L"activate-release"){
                     result=nexus::activate_release(connection,argument);
                     service=read_service_state(channel->run(connection,L"status").text);
@@ -1053,6 +1056,11 @@ struct Window {
             foreground_task() || (configuring_logs() && (!logSettingsReady || task)) ||
             (editing_settings() && !settings_editable()) ||
             (editing_network() && service!=ServiceState::stopped) || !validate_operation(operation)) return;
+        if(std::wstring_view(operation.command)==L"company-logo"){
+            const auto file=choose_file(L"회사 로고 (PNG, JPEG, WebP)\0*.png;*.jpg;*.jpeg;*.webp\0");
+            if(!file.empty()) run(L"company-logo",input(),false,false,file);
+            return;
+        }
         run(operation.command,nexus::privileged(operation.command)?input(operation,enable):std::string{});
     }
     void read_selected(bool force=false,std::wstring completionNotice={}){
@@ -1793,6 +1801,11 @@ struct Window {
             const auto* message=action==L"approve-device"?L"기기를 승인했습니다.":L"기기 승인을 취소했습니다.";
             read_selected(true,message);
             set_status(message,elapsed);
+            return;
+        }
+        if(!result.exitCode && action==L"company-logo"){
+            update_text(output,L"회사 로고를 등록했습니다. 다음 문서 출력부터 새 로고가 적용됩니다.");
+            set_status(L"회사 로고 등록 완료");
             return;
         }
         if(!result.exitCode && (action==L"stage-release" || action==L"activate-release")){

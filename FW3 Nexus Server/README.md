@@ -24,3 +24,9 @@ Windows 앱과 CLI의 소스 및 빌드는 FW3 Project가 관리합니다. 시�
 서버 번역 탭을 열거나 새로 고치면 잔액을 조회합니다. 결제 페이지 행을 더블클릭하거나 Enter를 눌러 해당 공급자 계정의 결제 내역과 만료 정보를 확인하세요. 서버 집계는 기능 적용 이후부터 시작하며 키를 변경해도 유지됩니다. 음성 연결은 재연결을 포함합니다.
 
 `fw3nexusctl --help`에서 자동화 명령을 확인할 수 있습니다. 관리 명령의 표준 입력 형식은 `{"username":"admin","password":"…","value":{}}`입니다.
+
+## 회사 로고
+
+설정 → 회사 로고 → 로고 업로드에서 PNG, JPEG 또는 WebP 파일(최대 2 MiB)을 선택하면 즉시 등록됩니다. 구매요청서와 인사 보고서에 서버 등록본을 사용합니다.
+
+명령줄에서는 `fw3nexusctl company-logo <image-file> <user@host> <port> <identity> <known_hosts> [host-key-name]`을 실행합니다. 관리자 계정의 username과 password를 JSON 객체로 표준 입력에 전달합니다.

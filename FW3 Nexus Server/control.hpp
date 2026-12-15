@@ -24,6 +24,7 @@ private:
 bool operation(std::wstring_view action) noexcept;
 bool privileged(std::wstring_view action) noexcept;
 Result run(const Connection& connection, std::wstring_view action, std::string_view input = {});
+Result upload_logo(const Connection&,std::wstring_view file,std::string_view admin);
 Result stage_release(const Connection& connection,std::wstring_view archive);
 Result activate_release(const Connection& connection,std::wstring_view release);
 std::wstring from_utf8(std::string_view value);
