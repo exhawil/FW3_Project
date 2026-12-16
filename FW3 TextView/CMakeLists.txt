@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3TextView VERSION 2.1.0 LANGUAGES C CXX RC)
+project(FW3TextView VERSION 2.1.1 LANGUAGES C CXX RC)
 add_subdirectory("../FW3 DocEdit" integrated)
 add_custom_target(FW3TextView DEPENDS FW3DocEdit fw3text)
 add_custom_target(FW3TextViewMsi DEPENDS FW3DocEditMsi)

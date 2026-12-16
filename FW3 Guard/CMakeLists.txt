@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FW3Guard VERSION 0.2.55 LANGUAGES C CXX RC)
+project(FW3Guard VERSION 0.2.56 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
