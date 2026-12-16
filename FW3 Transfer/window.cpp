@@ -1180,7 +1180,7 @@ struct App {
 #ifdef FW3_REMOTE_CONTROL
     std::set<std::string> remoteAllowed, remoteTrusted;
     const UINT appCatalogChanged = RegisterWindowMessageW(remote::app_catalog_changed_message);
-    std::atomic<bool> remoteActive{}, remoteReady{}, remoteElevated{}, appHostActive{};
+    std::atomic<bool> remoteActive{}, remoteReady{}, remoteElevated{}, standardActive{}, appHostActive{};
     std::unique_ptr<remote::Viewer> remoteViewer;
     std::string remoteViewerDevice;
     struct PendingDirectRemote {
@@ -1196,11 +1196,12 @@ struct App {
     remote::HostControl remoteControl;
     std::shared_ptr<void> remoteAdminProcess;
     std::jthread remoteAdminWorker;
+    ULONGLONG lastAdminRestart{};
     std::jthread remotePermissionWorker;
     bool remoteSetupRunning{};
 
     const wchar_t* remote_tip(bool active) const {
-        if (active) return remoteElevated.load() ? L"FW3 Transfer · 관리자 원격 제어 중"
+        if (active) return remoteElevated.load() && !standardActive.load() ? L"FW3 Transfer · 관리자 원격 제어 중"
                                                 : L"FW3 Transfer · 일반 권한 원격 제어 중";
         if (remoteReady.load()) return remoteElevated.load() ? L"FW3 Transfer · 관리자 원격 제어 준비됨"
                                                              : L"FW3 Transfer · 일반 권한 원격 제어 준비됨";
@@ -1285,20 +1286,24 @@ struct App {
         remoteElevated.store(false);
         remote_notice({}, false);
         const bool elevated = remote::process_is_elevated();
-        const auto approvedCount = !elevated && offerElevation ?
-            std::ranges::count_if(remoteAllowed, remote::managed_host_peer_approved) : 0;
-        if (approvedCount && std::cmp_equal(approvedCount, remoteAllowed.size()) && start_managed_host()) return;
-        const std::wstring adminNotice = !approvedCount ? L"" :
-            std::cmp_equal(approvedCount, remoteAllowed.size()) ?
-            L"관리자 원격 호스트를 시작하지 못했습니다. 일반 원격 제어가 준비되었습니다." :
-            L"일반 권한 기기와 관리자 승인 기기가 함께 등록되어 일반 원격 제어로 시작했습니다.";
-        remoteHost = std::jthread([this, elevated, allowed = remoteAllowed, adminNotice](std::stop_token stop) {
+        standardActive.store(false);
+        std::set<std::string> approved;
+        if (!elevated)
+            for (const auto& peer : remoteAllowed)
+                if (remote::managed_host_peer_approved(peer)) approved.insert(peer);
+        const bool managed = offerElevation && !approved.empty() && start_managed_host(approved);
+        if (managed && approved.size() == remoteAllowed.size()) return;
+        const std::wstring adminNotice = !approved.empty() && !managed ?
+            L"관리자 호스트 미준비 · 승인된 기기의 관리자 연결을 시작할 수 없습니다." : L"";
+        remoteHost = std::jthread([this, elevated, allowed = remoteAllowed, approved = std::move(approved),
+                                    control = remoteControl, adminNotice](std::stop_token stop) {
             const auto failed = [this](std::wstring_view error) {
                 post([this, message = std::wstring(error)] { remote_notice(message, false); });
             };
             remote::HostCallbacks callbacks;
-            callbacks.ready = [this, elevated, &adminNotice] {
-                remoteElevated.store(elevated);
+            callbacks.sessionMutex = control.sessionMutex.get();
+            callbacks.ready = [this, elevated, &adminNotice, &control] {
+                if (!control) remoteElevated.store(elevated);
                 remoteReady.store(true);
                 post([this, adminNotice] { remote_notice(adminNotice, remoteActive.load()); });
             };
@@ -1315,13 +1320,24 @@ struct App {
                         return;
                     }
                 }
+                standardActive.store(!remote::process_is_elevated());
                 remoteActive.store(true);
                 post([this] { remote_notice(L"등록한 PC에서 원격 제어를 시작했습니다.", true); });
                 remote::host_session(channel, mode);
+                standardActive.store(false);
                 remoteActive.store(false);
                 post([this] { remote_notice({}, false); });
             };
-            callbacks.session = [elevated, &serve](remote::Channel& channel, remote::Mode mode, std::string_view id) {
+            callbacks.session = [elevated, &serve, &approved, &control](remote::Channel& channel, remote::Mode mode, std::string_view id) {
+                const auto path = channel.connection_path();
+                if (mode.view != remote::View::control && channel.can_receive_cursor() &&
+                    path != lan::ConnectionPath::relay && path != lan::ConnectionPath::externalDirect &&
+                    approved.contains(std::string(id))) {
+                    if (!control || WaitForSingleObject(control[remote::HostControl::ready], 2500) != WAIT_OBJECT_0)
+                        channel.send(remote::Message::status, lan::utf8(L"관리자 호스트 미준비 · 호스트의 FW3 Transfer 서비스를 확인하세요."));
+                    else channel.send(remote::Message::managedRoute);
+                    return;
+                }
                 if (elevated) remote::run_approved_peer_session(channel, id, [&] { serve(channel, mode); });
                 else serve(channel, mode);
             };
@@ -1334,13 +1350,14 @@ struct App {
         });
     }
 
-    bool start_managed_host() {
+    bool start_managed_host(const std::set<std::string>& approved) {
         using Event = remote::HostControl;
         const auto control = Event::create();
         if (!control) return false;
         const std::shared_ptr<void> wake(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
         if (!wake) return false;
-        const auto process = remote::request_managed_host(control.name, remoteAllowed);
+        if (approved.size() != remoteAllowed.size() && !SetEvent(control[Event::mixed])) return false;
+        const auto process = remote::request_managed_host(control.name, approved);
         if (!process) return false;
         if (!SetEvent(control[Event::start])) {
             CloseHandle(process);
@@ -1377,9 +1394,12 @@ struct App {
                         if (remoteControl.name != control.name || exiting) return;
                         remote::restore_remote_display(data);
                         remote::restore_audio_outputs(data);
-                        start_remote_host(false);
-                        remote_notice(ready ? L"관리자 호스트가 종료되어 일반 권한으로 다시 시작했습니다."
-                                            : L"관리자 호스트가 준비되지 않아 일반 권한으로 시작했습니다.", false);
+                        const auto now = GetTickCount64();
+                        const bool retry = ready && (!lastAdminRestart || now - lastAdminRestart >= 30000);
+                        if (retry) lastAdminRestart = now;
+                        start_remote_host(retry);
+                        remote_notice(remoteControl ? L"관리자 원격 호스트를 다시 시작하고 있습니다."
+                                                   : L"관리자 호스트 미준비 · FW3 Transfer 서비스를 확인하세요.", false);
                     });
                     return;
                 }
@@ -1389,7 +1409,7 @@ struct App {
     }
 
     void disconnect_remote() {
-        if (remoteControl) SetEvent(remoteControl[remote::HostControl::disconnect]);
+        if (remoteControl && !standardActive.load()) SetEvent(remoteControl[remote::HostControl::disconnect]);
         else start_remote_host();
     }
 

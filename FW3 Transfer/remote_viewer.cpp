@@ -539,7 +539,7 @@ struct Viewer::State {
                 L"원격 입력 대기 중 · 호스트에서 잠금을 풀거나 Windows 승인을 마치세요.";
             break;
         case InputStatus::hostNeedsElevation:
-            notice = L"원격 입력 제한 · 호스트에서 관리자 원격 제어를 켜세요.";
+            notice = L"일반 권한으로 연결됨 · 호스트에서 이 기기의 관리자 창 제어를 승인하세요.";
             break;
         case InputStatus::rejected:
             notice = androidHost ? L"폰의 접근성 설정에서 FW3 Transfer 원격 입력을 켜세요." :

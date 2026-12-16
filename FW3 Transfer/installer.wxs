@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.171" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.174" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -46,6 +46,18 @@
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
               <fw:FirewallException Id="GuiRemoteVideoUdp" Name="FW3 Transfer (remote video)" Port="47640"
                                     Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiManagedTcp" Name="FW3 Transfer (approved remote control)" Port="47649"
+                                    Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiManagedUdp" Name="FW3 Transfer (approved remote video)" Port="47649"
+                                    Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiManagedDirectTcp" Name="FW3 Transfer (approved Wi-Fi Direct)" Port="47649"
+                                    Protocol="tcp" Profile="public">
+                <fw:RemoteAddress Value="fe80::/10" />
+              </fw:FirewallException>
+              <fw:FirewallException Id="GuiManagedDirectUdp" Name="FW3 Transfer (approved Wi-Fi Direct video)" Port="47649"
+                                    Protocol="udp" Profile="public">
+                <fw:RemoteAddress Value="fe80::/10" />
+              </fw:FirewallException>
               <fw:FirewallException Id="GuiAppTcp" Name="FW3 Transfer (registered apps)" Port="47646"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
               <fw:FirewallException Id="GuiAppVideoUdp" Name="FW3 Transfer (registered app video)" Port="47646"

@@ -61,8 +61,11 @@ private:
     InputStatus status_{InputStatus::available};
     ULONGLONG lastBlockCheck_{};
     bool releasePending_{};
+    DWORD foregroundPid_{};
+    bool higherIntegrity_{};
+    void check_foreground() noexcept;
     bool recover() noexcept;
-    bool inject(std::span<INPUT> events, bool confirm);
+    bool inject(std::span<INPUT> events);
     [[nodiscard]] bool pointer_targets_app() const;
     void rejected() noexcept;
     void move(std::uint16_t x, std::uint16_t y);

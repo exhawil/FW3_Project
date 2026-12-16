@@ -24,6 +24,7 @@ namespace fw3::transfer { enum class ConnectionPath; }
 namespace fw3::transfer::remote {
 
 inline constexpr unsigned short port = 47640;
+inline constexpr unsigned short managedPort = 47649;
 inline constexpr unsigned short loginPort = 47648;
 inline constexpr unsigned short gamePort = 47645;
 inline constexpr unsigned short localAppPort = 47646;
@@ -77,7 +78,7 @@ struct Mode {
 inline constexpr Mode windowsAppMode{1920, 1080, View::game};
 
 enum class Message : unsigned char {
-    ready = 1, denied, pointer = 4, button, wheel, key, release, keepAlive, status, cursorShape = 12,
+    ready = 1, denied, managedRoute, pointer = 4, button, wheel, key, release, keepAlive, status, cursorShape = 12,
     audioControl, audioSamples, audioStatus, videoRate, mediaKey = 18, clipboard, inputStatus = inputStatusMessageId,
     gameCatalog, gameSelect, gamepad, gamepadStatus, gameClockProbe, gameClockReply, timedFrame = timedFrameMessageId,
     linuxText = 28, sourceFps, videoRecovery, relativePointer,
@@ -143,6 +144,8 @@ struct HostCallbacks {
     std::function<void(std::wstring_view)> failed;
     bool gamesOnly{};
     bool localApps{};
+    bool managedOnly{};
+    void* sessionMutex{};
 };
 
 [[nodiscard]] std::string device_id(const std::filesystem::path& identityFolder);

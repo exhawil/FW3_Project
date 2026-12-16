@@ -144,7 +144,7 @@ bool SecureDesktop::read(const std::function<bool(ID3D11Texture2D&)>& consume, b
                 if (reply.state == ConsentState::frame) {
                     state.pending = state.upload(reply);
                     if (!state.pending) state.discard_frame();
-                } else if (reply.state != ConsentState::waiting) {
+                } else if (reply.state != ConsentState::waiting && (state.shown || state.pending)) {
                     state.discard_frame();
                 }
             }
@@ -167,7 +167,14 @@ std::optional<InputStatus> SecureDesktop::forward(Message message, std::span<con
     auto& state = *state_;
     std::scoped_lock lock(state.mutex);
     if (!ConsentPipeIo::owners_running(state.cancelled.get(), nullptr)) return InputStatus::desktopUnavailable;
-    if (state.desktop == ConsentState::normal) return std::nullopt;
+    // The desktop can switch between capture polls. Drop the triggering event
+    // and require a current consent frame before accepting secure input.
+    if (state.desktop == ConsentState::normal) {
+        if (user_desktop_active()) return std::nullopt;
+        state.desktop = ConsentState::blocked;
+        state.nextPoll = 0;
+        return InputStatus::desktopUnavailable;
+    }
     ConsentRequest request{ConsentCommand::input, 0, 0, state.generation, static_cast<std::uint8_t>(message)};
     if (state.shown && state.pipe && payload.size() <= request.payload.size() && is_consent_input(message)) {
         request.size = static_cast<std::uint8_t>(payload.size());
@@ -175,7 +182,10 @@ std::optional<InputStatus> SecureDesktop::forward(Message message, std::span<con
         ConsentReply reply{};
         if (state.exchange(request, reply) && reply.state == ConsentState::waiting && reply.generation == state.generation)
             state.inputStatus = remote_input_status(reply.input);
-        else state.discard_frame();
+        else {
+            state.discard_frame();
+            state.nextPoll = 0;
+        }
     }
     return state.shown ? state.inputStatus : InputStatus::desktopUnavailable;
 }

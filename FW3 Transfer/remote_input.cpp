@@ -262,7 +262,7 @@ void InputTarget::move(std::uint16_t x, std::uint16_t y) {
     pointerPosition_ = {normalize(screenX, GetSystemMetrics(SM_XVIRTUALSCREEN), width),
                         normalize(screenY, GetSystemMetrics(SM_YVIRTUALSCREEN), height)};
     position_mouse(input, pointerPosition_);
-    inject({&input, 1}, false);
+    inject({&input, 1});
 }
 
 void InputTarget::move_relative(std::int16_t x, std::int16_t y) {
@@ -273,7 +273,7 @@ void InputTarget::move_relative(std::int16_t x, std::int16_t y) {
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi = {x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE, 0, forwardedInput};
-    inject({&input, 1}, false);
+    inject({&input, 1});
 }
 
 bool InputTarget::pointer_targets_app() const {
@@ -290,7 +290,7 @@ void InputTarget::button(unsigned id, bool down) {
     if (secureDesktop_) {
         if (!SetCursorPos(pointerPosition_.x, pointerPosition_.y)) { rejected(); return; }
     } else if (!relativePointer_) position_mouse(input, pointerPosition_);
-    if (inject({&input, 1}, true)) buttons_.set(id, down);
+    if (inject({&input, 1})) buttons_.set(id, down);
 }
 
 void InputTarget::key(unsigned id, bool down) {
@@ -305,12 +305,12 @@ void InputTarget::key(unsigned id, bool down) {
         const auto layout = foreground_layout();
         if (const auto ime = ime_key(id, layout)) {
             auto events = ime_events(ime, layout);
-            inject(events, true);
+            inject(events);
             return;
         }
     }
     auto input = keyboard(id, down);
-    if (inject({&input, 1}, true)) keys_.set(id, down);
+    if (inject({&input, 1})) keys_.set(id, down);
 }
 
 void InputTarget::release() noexcept {
@@ -351,8 +351,33 @@ void InputTarget::rejected() noexcept {
     if (status_ == InputStatus::available || now - lastBlockCheck_ >= 250) {
         lastBlockCheck_ = now;
         status_ = !on_input_desktop() ? InputStatus::desktopUnavailable :
-                  elevated_ ? InputStatus::rejected : InputStatus::hostNeedsElevation;
+                  higherIntegrity_ && !elevated_ ? InputStatus::hostNeedsElevation : InputStatus::rejected;
     }
+}
+
+void InputTarget::check_foreground() noexcept {
+    if (secureDesktop_ || appOwns_) return;
+    DWORD pid{};
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (pid == foregroundPid_) return;
+    foregroundPid_ = pid;
+    higherIntegrity_ = false;
+    if (!pid) return;
+    const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return;
+    HANDLE token{};
+    if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+        DWORD size{};
+        if (GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size)) {
+            const auto sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+            const auto level = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+            const DWORD localLevel = elevated_ ? SECURITY_MANDATORY_HIGH_RID : SECURITY_MANDATORY_MEDIUM_RID;
+            higherIntegrity_ = level > localLevel;
+        }
+        CloseHandle(token);
+    }
+    CloseHandle(process);
 }
 
 bool InputTarget::recover() noexcept {
@@ -363,21 +388,26 @@ bool InputTarget::recover() noexcept {
     return !releasePending_;
 }
 
-bool InputTarget::inject(std::span<INPUT> events, bool confirm) {
+bool InputTarget::inject(std::span<INPUT> events) {
     const auto count = static_cast<UINT>(events.size());
     if (SendInput(count, events.data(), sizeof(INPUT)) != count) {
         releasePending_ = keys_.any() || buttons_.any();
         rejected();
         return false;
     }
-    if (confirm) status_ = InputStatus::available;
+    if (higherIntegrity_) status_ = elevated_ ? InputStatus::rejected : InputStatus::hostNeedsElevation;
+    else status_ = InputStatus::available;
     return true;
 }
 
 void InputTarget::apply(Message message, std::span<const char> data) {
     const auto binary = [](char value) { return value == 0 || value == 1; };
     if (message == Message::release && data.empty()) { release(); return; }
-    if (message == Message::keepAlive && data.empty()) return;
+    check_foreground();
+    if (message == Message::keepAlive && data.empty()) {
+        if (releasePending_ && recover()) status_ = InputStatus::available;
+        return;
+    }
     MONITORINFO info{sizeof(info), {}, {}, 0};
     if (!appOwns_ && (!GetMonitorInfoW(monitor_, &info) || !EqualRect(&area_, &info.rcMonitor)))
         throw std::runtime_error("The controlled display has changed");
@@ -405,7 +435,7 @@ void InputTarget::apply(Message message, std::span<const char> data) {
             input.mi.dwFlags = data[2] ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
             input.mi.mouseData = static_cast<DWORD>(std::bit_cast<std::int16_t>(at(data, 0)));
             if (appOwns_ && !relativePointer_) position_mouse(input, pointerPosition_);
-            inject({&input, 1}, true);
+            inject({&input, 1});
             return;
         }
         break;

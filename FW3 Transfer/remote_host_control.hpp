@@ -15,9 +15,10 @@ namespace fw3::transfer::remote {
 class Channel;
 
 struct HostControl {
-    enum Event { stop, disconnect, active, changed, driverMissing, ready, start, count };
+    enum Event { stop, disconnect, active, changed, driverMissing, ready, start, mixed, count };
     std::wstring name;
     std::array<std::shared_ptr<void>, count> events;
+    std::shared_ptr<void> sessionMutex;
 
     static HostControl create();
     static HostControl open(std::wstring name);

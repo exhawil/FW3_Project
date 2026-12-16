@@ -3586,6 +3586,7 @@ std::size_t payload_limit(Message type, bool fromHost) {
     switch (type) {
     case Message::audioSamples: if (fromHost) return audioPacketBytes; break;
     case Message::status: if (fromHost) return 1024; break;
+    case Message::managedRoute: if (fromHost) return 0; break;
     case Message::sourceFps:
     case Message::videoRate: return 1;
     case Message::audioControl: if (!fromHost) return 1; break;
@@ -3649,6 +3650,8 @@ struct Channel::State {
     std::optional<Clock::time_point> receiveEnd, sendEnd;
     bool server;
     bool startingGame{};
+    std::optional<Message> greeting;
+    std::vector<char> greetingData;
     unsigned char capabilities{};
     View view{View::control};
     ConnectionPath path{ConnectionPath::lan};
@@ -3813,6 +3816,12 @@ void Channel::receive_video_datagrams(std::stop_token stop, const std::function<
 }
 
 Message Channel::receive(std::vector<char>& payload, std::chrono::microseconds* bodyRead, const ReceiveBuffer& buffer) {
+    if (state_->greeting) {
+        const auto type = *std::exchange(state_->greeting, std::nullopt);
+        (buffer ? buffer(type, state_->greetingData.size()) : payload).swap(state_->greetingData);
+        if (bodyRead) *bodyRead = {};
+        return type;
+    }
     const MessageDeadline deadline(state_->receiveEnd, state_->startingGame ? 40s : stalled);
     std::array<char, 5> header{};
     state_->tls.read(header);
@@ -3874,7 +3883,7 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
     if (mode.remoteLogin && (address == L"relay" || directEndpoint || address.find(L'%') != address.npos))
         fail(L"원격 로그인은 일반 IPv4 연결을 사용합니다.");
     const DeviceKey key(identityFolder);
-    const auto targetPort = mode.remoteLogin ? loginPort : game ? (localApps ? localAppPort : gamePort) : port;
+    auto targetPort = mode.remoteLogin ? loginPort : game ? (localApps ? localAppPort : gamePort) : port;
     const auto zone = address.find(L'%');
     if (game && address == L"relay") fail(L"게임 호스트의 로컬 IPv4 주소를 입력하세요.");
     auto settings = address == L"relay" ? tunnel::read_settings(identityFolder) : std::nullopt;
@@ -3920,7 +3929,7 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
                 path = local_connection_path(*socket, target.sin_addr.s_addr, subnets());
                 return socket;
             } catch (const Error& error) {
-                if (game || !error.unavailable || stop.stop_requested()) throw;
+                if (game || targetPort == managedPort || !error.unavailable || stop.stop_requested()) throw;
                 settings = relay_settings_for_host(identityFolder);
                 if (!settings) throw;
             }
@@ -3944,12 +3953,26 @@ std::unique_ptr<Channel> connect(std::wstring_view address, std::string_view exp
             retry.wait_until(lock, stop, std::min(deadline, Clock::now() + 180ms), [] { return false; });
         }
     };
-    auto state = std::make_unique<Channel::State>(openSocket(), stop, false);
-    state->capabilities = authenticate_viewer(state->tls, key, expectedId, mode);
-    state->handshakeEnd.reset();
-    state->view = mode.view;
-    state->path = path;
-    return std::unique_ptr<Channel>(new Channel(std::move(state)));
+    const auto authenticate = [&] {
+        auto state = std::make_unique<Channel::State>(openSocket(), stop, false);
+        state->capabilities = authenticate_viewer(state->tls, key, expectedId, mode);
+        state->handshakeEnd.reset();
+        state->view = mode.view;
+        state->path = path;
+        return std::unique_ptr<Channel>(new Channel(std::move(state)));
+    };
+    auto channel = authenticate();
+    if (targetPort == port && !settings && mode.view != View::control) {
+        auto& state = *channel->state_;
+        const auto greeting = channel->receive(state.greetingData);
+        if (greeting == Message::managedRoute) {
+            channel.reset();
+            targetPort = managedPort;
+            return authenticate();
+        }
+        state.greeting = greeting;
+    }
+    return channel;
 }
 
 void listen(const fs::path& identityFolder, std::stop_token stop, const HostCallbacks& callbacks) {
@@ -3965,7 +3988,8 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
         system_error(L"원격 접속 수신 포트를 설정할 수 없습니다.", WSAGetLastError());
     sockaddr_in6 local{};
     local.sin6_family = AF_INET6;
-    const auto listenPort = callbacks.gamesOnly ? (callbacks.localApps ? localAppPort : gamePort) : port;
+    const auto listenPort = callbacks.gamesOnly ? (callbacks.localApps ? localAppPort : gamePort) :
+                            callbacks.managedOnly ? managedPort : port;
     local.sin6_port = htons(listenPort);
     if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0 || ::listen(listener, 4) != 0)
         system_error((L"수신 포트 " + std::to_wstring(listenPort) + L"을 열 수 없습니다.").c_str(), WSAGetLastError());
@@ -3998,6 +4022,19 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
                 }
                 channel.state_->path = ConnectionPath::ethernet;
             }
+            // Both listeners share a single display, input and audio session.
+            struct SessionLock {
+                HANDLE handle{};
+                ~SessionLock() { if (handle) ReleaseMutex(handle); }
+            } shared;
+            if (callbacks.sessionMutex) {
+                const auto result = WaitForSingleObject(callbacks.sessionMutex, 0);
+                if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) {
+                    channel.send(Message::denied);
+                    return;
+                }
+                shared.handle = callbacks.sessionMutex;
+            }
             authorized = true;
             callbacks.session(channel, mode, id);
         } catch (const Error& error) {
@@ -4007,7 +4044,7 @@ void listen(const fs::path& identityFolder, std::stop_token stop, const HostCall
         }
     };
     std::jthread relayHost([&](std::stop_token token) {
-        if (callbacks.gamesOnly) return;
+        if (callbacks.gamesOnly || callbacks.managedOnly) return;
         const auto id = fingerprint(key.public_key());
         tunnel::listen(identityFolder, id, relay::Service::remote, token,
             [&](tunnel::Connection& route, const tunnel::Settings&) {

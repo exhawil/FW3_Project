@@ -19,7 +19,7 @@ namespace fw3::transfer::remote {
 namespace {
 
 constexpr std::wstring_view prefix = hostEventPrefix;
-constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver", L"-ready", L"-start"};
+constexpr std::array suffixes{L"-stop", L"-disconnect", L"-active", L"-changed", L"-driver", L"-ready", L"-start", L"-mixed"};
 
 std::shared_ptr<void> owned(HANDLE handle) {
     return {handle, [](void* value) { if (value) CloseHandle(value); }};
@@ -96,6 +96,10 @@ HostControl HostControl::create() {
     if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, text, 39)) return {};
     HostControl result;
     result.name = std::wstring(prefix) + text;
+    const auto mutex = CreateMutexW(nullptr, FALSE, (result.name + L"-session").c_str());
+    const auto mutexError = GetLastError();
+    result.sessionMutex = owned(mutex);
+    if (!mutex || mutexError == ERROR_ALREADY_EXISTS) return {};
     for (unsigned i = 0; i < count; ++i) {
         const auto eventName = result.name + suffixes[i];
         const auto handle = CreateEventW(nullptr, i == stop || i == active || i == ready, FALSE, eventName.c_str());
@@ -112,6 +116,7 @@ HostControl HostControl::open(std::wstring name) {
         FAILED(CLSIDFromString(name.c_str() + prefix.size(), &id))) return {};
     HostControl result;
     result.name = std::move(name);
+    result.sessionMutex = owned(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (result.name + L"-session").c_str()));
     for (unsigned i = 0; i < count; ++i) {
         const auto eventName = result.name + suffixes[i];
         result.events[i] = owned(OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, eventName.c_str()));
@@ -120,7 +125,7 @@ HostControl HostControl::open(std::wstring name) {
 }
 
 HostControl::operator bool() const {
-    return std::ranges::all_of(events, [](const auto& event) { return static_cast<bool>(event); });
+    return sessionMutex && std::ranges::all_of(events, [](const auto& event) { return static_cast<bool>(event); });
 }
 
 HANDLE request_managed_host(std::wstring_view event, const std::set<std::string>& allowed) {
@@ -249,6 +254,8 @@ int run_managed_host(DWORD parent, std::wstring name, std::span<wchar_t* const> 
     });
     const Network network;
     HostCallbacks callbacks;
+    callbacks.managedOnly = WaitForSingleObject(events[Event::mixed], 0) == WAIT_OBJECT_0;
+    callbacks.sessionMutex = events.sessionMutex.get();
     callbacks.ready = [&] { SetEvent(events[Event::ready]); };
     callbacks.allowed = [&](std::string_view key) {
         return allowed.contains(key) && approval_enabled(HKEY_LOCAL_MACHINE, approvalPath.c_str(), wide(key).c_str());

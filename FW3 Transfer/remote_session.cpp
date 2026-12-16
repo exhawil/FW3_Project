@@ -384,7 +384,13 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     const auto hostDesktop = GetThreadDesktop(GetCurrentThreadId());
     std::jthread readInput([&] {
         // Anchor input to the same user desktop the host is streaming.
-        if (hostDesktop) SetThreadDesktop(hostDesktop);
+        if (!hostDesktop || (GetThreadDesktop(GetCurrentThreadId()) != hostDesktop &&
+                             !SetThreadDesktop(hostDesktop))) {
+            inputFailure = std::make_exception_ptr(std::runtime_error("Cannot bind remote input to the host desktop"));
+            viewerClosed.store(true);
+            captureStop.request_stop();
+            return;
+        }
         try {
             std::vector<char> payload;
             const bool padAvailable = game && (gamepad || (runner && runner->has_gamepad()));
