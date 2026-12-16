@@ -22,7 +22,6 @@ public:
         auto root=fw3::data::directory(L"FW3 MediaPlay");
         if(!root.empty())file_=(root/L"MediaTools.bin").wstring();
         groups_.attach_file(window_,ui,file_.c_str());
-        groups_.set_flat_groups(true);
         return true;
     }
     void hide(){if(window_)ShowWindow(window_,SW_HIDE);}

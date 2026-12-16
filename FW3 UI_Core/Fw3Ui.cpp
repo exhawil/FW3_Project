@@ -2708,12 +2708,6 @@ bool style_button(HWND control, Button role) noexcept {
     return SetWindowSubclass(control, button_proc, subclassId, role == Button::primary ? primaryFlag : 0) != FALSE;
 }
 
-bool style_button(HWND control, Button role, ButtonIcon icon) noexcept {
-    const auto flags = (static_cast<DWORD_PTR>(icon) << buttonIconShift) |
-                       (role == Button::primary ? primaryFlag : 0);
-    return SetWindowSubclass(control, button_proc, subclassId, flags) != FALSE;
-}
-
 bool style_button(HWND control, Button role, ToolIcon icon, ButtonIconPlacement placement) noexcept {
     const auto flags = buttonToolIconFlag | (static_cast<DWORD_PTR>(icon) << buttonIconShift) |
                        (placement == ButtonIconPlacement::leading ? buttonIconLeadingFlag : 0) |
@@ -2755,18 +2749,6 @@ static void paint_action_button(const Context& ui, const DRAWITEMSTRUCT& item, D
         auto inner = item.rcItem;
         InflateRect(&inner, -ui.px(3), -ui.px(3));
         frame(item.hDC, inner, primary ? foreground : c.focus, ui.px(1));
-    }
-    const auto icon = static_cast<ButtonIcon>((flags & ~buttonToolIconFlag) >> buttonIconShift);
-    if (!(flags & buttonToolIconFlag) && (icon == ButtonIcon::zoomIn || icon == ButtonIcon::zoomOut)) {
-        const LONG x = (item.rcItem.left + item.rcItem.right) / 2;
-        const LONG y = (item.rcItem.top + item.rcItem.bottom) / 2;
-        const LONG arm = ui.px(metrics::commandIcon / 2 - 2);
-        const LONG stroke = std::max(1, ui.px(2));
-        const LONG half = stroke / 2;
-        fill(item.hDC, {x - arm, y - half, x + arm, y - half + stroke}, foreground);
-        if (icon == ButtonIcon::zoomIn)
-            fill(item.hDC, {x - half, y - arm, x - half + stroke, y + arm}, foreground);
-        return;
     }
     wchar_t caption[256]{};
     GetWindowTextW(item.hwndItem, caption, static_cast<int>(std::size(caption)));
@@ -3321,8 +3303,7 @@ HICON copy_grayscale_icon(HICON icon) noexcept {
 }
 
 static COLORREF paint_icon_frame(HDC dc, RECT area, const Context& ui,
-                                 bool selected, bool focused, bool dropTarget, bool favorite = false,
-                                 int radiusDip = space::sm / 2) noexcept {
+                                 bool selected, bool focused, bool dropTarget, bool favorite) noexcept {
     const auto& colors = ui.colors();
     const auto outline = dropTarget || focused ? colors.focus : selected ? colors.accent : colors.border;
     auto background = dropTarget ? colors.hover : selected ? colors.pressed : colors.subtle;
@@ -3331,16 +3312,8 @@ static COLORREF paint_icon_frame(HDC dc, RECT area, const Context& ui,
             ? (selected ? RGB(82, 124, 102) : RGB(69, 106, 88))
             : (selected ? RGB(213, 241, 224) : RGB(228, 247, 236));
     }
-    paint_rounded_frame(dc, area, background, outline, ui.px(radiusDip), ui.px(1));
+    paint_rounded_frame(dc, area, background, outline, ui.px(space::md), ui.px(1));
     return background;
-}
-
-void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
-                       bool selected, bool focused, bool dropTarget) noexcept {
-    paint_icon_frame(dc, area, ui, selected, focused, dropTarget);
-    const int size = ui.px(metrics::fileIcon * 2);
-    if (icon) DrawIconEx(dc, (area.left + area.right - size) / 2, (area.top + area.bottom - size) / 2,
-                         icon, size, size, 0, nullptr, DI_NORMAL);
 }
 
 static void paint_device_glyph(HDC dc, POINT origin, int size, const Context& ui,
@@ -3420,7 +3393,7 @@ static void paint_device_glyph(HDC dc, POINT origin, int size, const Context& ui
 
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
                        bool selected, bool focused, bool dropTarget, bool favorite, bool hasGames, DeviceLogo logo) noexcept {
-    const auto background = paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite, space::md);
+    const auto background = paint_icon_frame(dc, area, ui, selected, focused, dropTarget, favorite);
     const int size = MulDiv(static_cast<int>(std::min(area.right - area.left, area.bottom - area.top)), 70, 100);
     if (size < 8) return;
     if (size < 24) logo = DeviceLogo::none;
@@ -4360,41 +4333,13 @@ int ToolbarLayout::hit(POINT point) const noexcept {
 int ToolbarLayout::grip_width(const Context& ui) noexcept { return ui.px(groupGrip); }
 
 void ToolbarLayout::paint_grip(HDC dc, RECT area, const Context& ui, COLORREF color) noexcept {
-    constexpr int spacing = 4;
-    const bool squared = ui.high_contrast();
-    const auto dot = ui.px(squared ? 2 : 3);
-    const auto x = area.left + ui.px(3);
-    const auto rightColumn = x + ui.px(spacing);
-    if (x + dot > rightColumn || rightColumn + dot > area.right) return;
-
-    constexpr int maxRows = 6;
-    const auto dots_height = [&](int rows) { return ui.px((rows - 1) * spacing) + dot; };
-    const auto available = area.bottom - area.top - 2 * ui.px(space::xs);
-    int rows = maxRows;
-    while (rows > 0 && dots_height(rows) > available) --rows;
-    if (!rows) return;
-    const auto y = area.top + (area.bottom - area.top - dots_height(rows)) / 2;
-    const auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    const auto solid = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    const auto brush = SelectObject(dc, solid);
-    const auto previous = SetDCBrushColor(dc, color);
-    for (int row = 0; row < rows; ++row) {
-        const auto top = y + ui.px(row * spacing);
-        for (const auto left : {x, rightColumn}) {
-            if (!squared && dot == 3) {
-                // GDI can discard a 3px ellipse with NULL_PEN on a memory DC.
-                const RECT across{left,top+1,left+3,top+2}, down{left+1,top,left+2,top+3};
-                FillRect(dc,&across,solid);
-                FillRect(dc,&down,solid);
-            } else if (squared || dot < 3) {
-                const RECT square{left, top, left + dot, top + dot};
-                FillRect(dc, &square, solid);
-            } else Ellipse(dc, left, top, left + dot, top + dot);
-        }
-    }
-    SetDCBrushColor(dc, previous);
-    SelectObject(dc, brush);
-    SelectObject(dc, pen);
+    const LONG dot = ui.px(2);
+    const LONG step = ui.px(4);
+    if (area.right - area.left < dot || area.bottom - area.top < 2 * step + dot) return;
+    const LONG left = area.left + (area.right - area.left - dot + 1) / 2;
+    const LONG middle = area.top + (area.bottom - area.top - dot + 1) / 2;
+    for (const LONG top : {middle - step, middle, middle + step})
+        fill(dc, {left, top, left + dot, top + dot}, color);
 }
 
 void ToolbarLayout::paint(HDC dc) const noexcept {
@@ -4406,14 +4351,8 @@ void ToolbarLayout::paint(HDC dc) const noexcept {
         const auto& colors = ui_->colors();
         const bool dragging = static_cast<int>(i) == dragging_;
         const bool hot = static_cast<int>(i) == hot_;
-        if (flatGroups_ && !dragging && !hot && !ui_->high_contrast()) {
-            const LONG x = (grip.left + grip.right) / 2;
-            const LONG y = (grip.top + grip.bottom) / 2;
-            const LONG dot = ui_->px(2);
-            for (const int offset : {-4, 0, 4}) {
-                const LONG top = y + ui_->px(offset) - dot / 2;
-                fill(dc, {x, top, x + dot, top + dot}, colors.line);
-            }
+        if (!dragging && !hot && !ui_->high_contrast()) {
+            paint_grip(dc, grip, *ui_, colors.line);
             continue;
         }
         if (!ui_->high_contrast())
@@ -4435,9 +4374,7 @@ void ToolbarLayout::set_hot(int group) noexcept {
     if (hot_ == group) return;
     for (const auto index : {hot_,group}) {
         if (index < 0 || static_cast<unsigned>(index) >= count_) continue;
-        auto grip = positions_[index];
-        grip.right = group_x(index,ui_->px(groupGrip));
-        InvalidateRect(owner_,&grip,FALSE);
+        InvalidateRect(owner_, &positions_[index], FALSE);
     }
     hot_ = group;
     if (hot_ >= 0) {

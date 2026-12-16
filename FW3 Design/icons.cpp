@@ -178,6 +178,12 @@ constexpr IconInfo icons[]{
     {Icon::processor, L"processor", L"프로세서", IconCategory::system},
     {Icon::memory, L"memory", L"메모리", IconCategory::system},
     {Icon::graphicsCard, L"graphics-card", L"그래픽 카드", IconCategory::system},
+    {Icon::microphone, L"microphone", L"마이크", IconCategory::media},
+    {Icon::recordOutput, L"record-output", L"출력 녹음", IconCategory::media},
+    {Icon::splitClip, L"split-clip", L"클립 분할", IconCategory::media},
+    {Icon::motionFrames, L"motion-frames", L"모션 프레임", IconCategory::media},
+    {Icon::solo, L"solo", L"단독 재생", IconCategory::media},
+    {Icon::warning, L"warning", L"경고", IconCategory::system},
 };
 static_assert(std::size(icons) == static_cast<std::size_t>(Icon::count));
 static_assert([] {

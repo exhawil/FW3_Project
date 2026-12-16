@@ -59,7 +59,6 @@ inline constexpr int floatingToolbarGap = 3;
 enum class Theme { light, dark };
 enum class Type { caption, body, strong, title, smallCaption, fineCaption };
 enum class Button { secondary, primary };
-enum class ButtonIcon { zoomIn = 1, zoomOut };
 enum class ButtonIconPlacement { centered, leading };
 enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation, segmentWithActiveBar };
 enum class Status { normal, positive, error };
@@ -147,8 +146,6 @@ void frame(HDC dc, RECT area, COLORREF color, int thickness) noexcept;
 [[nodiscard]] bool style_content_frame(HWND control, const Context& ui) noexcept;
 // The caller owns the returned icon.
 [[nodiscard]] HICON copy_grayscale_icon(HICON icon) noexcept;
-void paint_framed_icon(HDC dc, RECT area, const Context& ui, HICON icon,
-                       bool selected, bool focused, bool dropTarget) noexcept;
 enum class DeviceKind { computer, phone };
 enum class DeviceLogo { none, windows, linux, android };
 void paint_device_tile(HDC dc, RECT area, const Context& ui, DeviceKind device, bool online,
@@ -172,7 +169,6 @@ void apply_dpi_rect(HWND window, const RECT& suggested) noexcept;
 
 // These adapters preserve the native Windows control and its accessibility provider.
 [[nodiscard]] bool style_button(HWND control, Button role) noexcept;
-[[nodiscard]] bool style_button(HWND control, Button role, ButtonIcon icon) noexcept;
 [[nodiscard]] bool style_button(HWND control, Button role, ToolIcon icon,
                                 ButtonIconPlacement placement = ButtonIconPlacement::centered) noexcept;
 [[nodiscard]] bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept;
@@ -284,7 +280,6 @@ public:
     [[nodiscard]] static int group_overhead(const Context& ui, int visibleItems) noexcept;
     [[nodiscard]] static int grip_width(const Context& ui) noexcept;
     static void paint_grip(HDC dc, RECT area, const Context& ui, COLORREF color) noexcept;
-    void set_flat_groups(bool flat) noexcept { flatGroups_ = flat; }
     // Pass button bounds or a full toolbarRow to center standard-height buttons inside the row.
     // Button widths are in DIPs. A nonzero groupsPerRow fixes row breaks and fits each row to its available width.
     void place(RECT area, std::initializer_list<Group> groups, LONG rowLeft = 0,
@@ -313,7 +308,6 @@ private:
     unsigned count_{}, rows_ = 1, groupsPerRow_{};
     LONG rowLeft_{}, rowRight_{};
     bool animate_ = true, bottomDocked_{};
-    bool flatGroups_{};
     int dragging_ = -1, hot_ = -1, grabOffset_{};
     POINT lastPointer_{};
 

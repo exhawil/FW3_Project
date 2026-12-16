@@ -453,22 +453,63 @@ bool verify_grip(const ui::Context& core) noexcept {
     const RECT area{0,0,ui::ToolbarLayout::grip_width(core),core.px(32)};
     const auto bitmap = CreateBitmap(area.right,area.bottom,1,1,nullptr);
     const auto original = bitmap ? SelectObject(dc,bitmap) : nullptr;
-    bool left = false, right = false;
+    bool matches = false;
     if (original && original != HGDI_ERROR) {
         ui::fill(dc,area,RGB(0,0,0));
         ui::ToolbarLayout::paint_grip(dc,area,core,RGB(255,255,255));
-        for (LONG y=0; y<area.bottom && !(left && right); ++y) {
-            for (LONG x=0; x<area.right; ++x) {
-                if (GetPixel(dc,x,y) != RGB(255,255,255)) continue;
-                if (x < core.px(7)) left = true;
-                else right = true;
+        const LONG dot = core.px(2);
+        const LONG step = core.px(4);
+        matches = true;
+        for (LONG y = 0; y < area.bottom && matches; ++y) {
+            const LONG dy = y - (area.bottom - dot + 1) / 2;
+            const bool row = (dy >= -step && dy < -step + dot) || (dy >= 0 && dy < dot) ||
+                             (dy >= step && dy < step + dot);
+            for (LONG x = 0; x < area.right; ++x) {
+                const LONG dx = x - (area.right - dot + 1) / 2;
+                const auto expected = row && dx >= 0 && dx < dot ? RGB(255,255,255) : RGB(0,0,0);
+                if (GetPixel(dc,x,y) != expected) { matches = false; break; }
             }
         }
         SelectObject(dc,original);
     }
     if (bitmap) DeleteObject(bitmap);
     DeleteDC(dc);
-    return left && right;
+    return matches;
+}
+
+bool verify_toolbar_frame(HWND parent, const ui::Context& core) noexcept {
+    if (core.high_contrast()) return true; // System contrast keeps a permanent frame.
+    const auto row = core.rect(0, 0, 160, ui::metrics::toolbarRow);
+    const auto host = CreateWindowW(WC_STATICW, L"", WS_CHILD, 0, 0, row.right, row.bottom,
+                                    parent, nullptr, nullptr, nullptr);
+    if (!host) return false;
+    ui::ToolbarLayout toolbar;
+    toolbar.attach(host, core, nullptr);
+    toolbar.place(row, {{{nullptr, 96}}});
+    const RECT group = toolbar.group(0);
+    const auto screen = GetDC(host);
+    const auto dc = CreateCompatibleDC(screen);
+    const auto bitmap = CreateCompatibleBitmap(screen, row.right, row.bottom);
+    const auto original = dc && bitmap ? SelectObject(dc, bitmap) : nullptr;
+    bool ok = false;
+    if (original && original != HGDI_ERROR) {
+        const auto edge = [&] {
+            ui::paint_toolbar(dc, row, core, {});
+            toolbar.paint(dc);
+            return GetPixel(dc, (group.left + group.right) / 2, group.top);
+        };
+        const auto idle = edge();
+        SendMessageW(host, WM_MOUSEMOVE, 0, MAKELPARAM(group.left + core.px(3), row.bottom / 2));
+        const auto hover = edge();
+        SendMessageW(host, WM_MOUSELEAVE, 0, 0);
+        ok = idle == core.colors().subtle && hover != idle && edge() == idle;
+        SelectObject(dc, original);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    ReleaseDC(host, screen);
+    DestroyWindow(host);
+    return ok;
 }
 
 int Preview::verify() noexcept {
@@ -494,7 +535,10 @@ int Preview::verify() noexcept {
 
     constexpr UINT dpis[]{96, 120, 144, 168, 192, 240, 288};
     for (const auto dpi : dpis) {
+        ui::Context light;
+        if (!light.update_resources(dpi, ui::Theme::light) || !verify_toolbar_frame(window, light)) return 47;
         if (!core.update_resources(dpi, theme)) return 20;
+        if (!verify_toolbar_frame(window, core)) return 48;
         if (!verify_grip(core)) return 45;
         update_style();
         for (const Layout grid : {Layout{minimumWidth, minimumHeight}, Layout{initialWidth, initialHeight}}) {

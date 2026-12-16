@@ -53,7 +53,7 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 
 `Fw3Tabs.hpp`의 `Tabs`는 선택 탭을 아래 강조선으로 표시합니다. `update()`에 `TabStatus::modified`를 전달하면 오른쪽 위 모서리에 빨간 상태 점을, `TabStatus::saved`를 전달하면 초록 상태 점을 표시합니다. 탭 선택과 키보드 포커스는 Win32 탭 컨트롤이 관리하고, 선택 탭의 닫기 버튼은 `tab_close_requested`를 보냅니다.
 
-`ToolbarLayout`에 이동 가능한 그룹과 DIP 너비를 전달하면 Core가 컨트롤 배치와 이동을 처리합니다. 후속 줄의 좌우 경계를 지정하면 공간이 부족한 그룹을 다음 줄에 배치합니다. 앱은 `rows()`를 기준으로 작업 영역을 배치하고 `toolbar_rows_changed`에서 작업 영역의 위치를 갱신합니다. `item()`은 검색 입력 테두리와 같은 그룹 안의 그리기 영역을 반환합니다. 앱의 툴바 그리기에서 `paint`를 호출하면 그룹 외곽선과 손잡이가 표시됩니다. 그룹 순서와 위치는 앱별 설정 키에 저장됩니다. 일부 그룹이 잠시 빠졌다가 돌아와도 기존 배치가 유지됩니다. `track_popup_menu`는 네이티브 팝업과 하위 메뉴를 현재 팔레트로 그립니다.
+`ToolbarLayout`에 이동 가능한 그룹과 DIP 너비를 전달하면 Core가 컨트롤 배치와 이동을 처리합니다. 후속 줄의 좌우 경계를 지정하면 공간이 부족한 그룹을 다음 줄에 배치합니다. 앱은 `rows()`를 기준으로 작업 영역을 배치하고 `toolbar_rows_changed`에서 작업 영역의 위치를 갱신합니다. `item()`은 검색 입력 테두리와 같은 그룹 안의 그리기 영역을 반환합니다. 앱은 배경을 그린 후 `paint`를 호출합니다. 기본 손잡이는 13 DIP 영역 중앙에 2 DIP 점 세 개를 세로로 배치합니다. 손잡이에 마우스를 올리거나 드래그할 때만 그룹 테두리를 표시합니다. 고대비 모드는 테두리를 유지합니다. 떠 있는 툴바에서도 `ToolbarLayout::paint_grip`을 사용합니다. 그룹 순서와 위치는 앱별 설정 키에 저장됩니다. 일부 그룹이 잠시 빠졌다가 돌아와도 기존 배치가 유지됩니다. `track_popup_menu`는 네이티브 팝업과 하위 메뉴를 현재 팔레트로 그립니다.
 
 `style_list`는 기본 목록 스크롤바 위에 현재 팔레트의 트랙과 손잡이를 그립니다. 목록의 부모 창은 `WS_CLIPCHILDREN`으로 자식 컨트롤의 표시 영역을 보호합니다. 스크롤 입력과 접근성은 Win32 컨트롤이 처리하고, 고대비 모드에서는 Windows 기본 스크롤바를 표시합니다.
 
@@ -71,3 +71,11 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 ## 문서 탭
 
 `Fw3Tabs.hpp`와 `Fw3Tabs.cpp`의 `fw3::ui::Tabs`는 Windows 기본 탭 컨트롤에 공용 테마, DPI 크기, 닫기 버튼을 적용합니다. 앱은 탭 제목과 선택 상태를 넘기고 `TCN_SELCHANGE` 및 `ui::tab_close_requested`를 처리합니다. 탭의 그리기와 활성 탭의 닫기 버튼은 컨트롤에서 처리합니다. 문서 데이터와 닫기 확인은 앱이 관리합니다.
+
+## 공통 디자인 검증
+
+- 공통 UI의 기본값을 변경할 때는 공개 헤더, 직접 그리는 함수와 앱 호출부를 함께 조사합니다. 공용 버튼에는 `ToolIcon`을 사용합니다. 아이콘 추가 시 Design의 `icon_catalog`와 `fw3design-cli icons` 출력도 대조합니다.
+- `FW3UiPreview.exe --verify`로 96·120·144·168·192·240·288 DPI에서 손잡이, 밝은 테마와 어두운 테마의 테두리, 줄 바꿈, 하단 정렬과 배치 복원을 검사합니다. `--verify-tool-paint`로 버튼 다시 그리기를 확인합니다. 실제 앱 창에서 손잡이 강조와 해제, 드래그 후 순서를 확인합니다.
+- 이동 그룹은 Compress, Design, DocEdit과 통합 TextView, Guard, ImageEdit, ImageView, MailClient, MediaPlay, Nexus Server, Search, SystemInfo, Transfer에서 사용합니다. 메일 작성·서식과 파일 이력, 미디어 편집·재생, Transfer의 원격 화면과 Android 제어용 Windows 툴바도 포함합니다. Wallpaper와 WSL2의 고정 툴바에는 이동 손잡이를 추가하지 않습니다.
+- 기능별 표현은 용도에 맞춰 유지합니다. ImageView와 Guard의 활성 탭 밑줄, 일반 선택 버튼, MediaPlay 전용 팔레트, Design의 실시간 색상 입력, Transfer의 장치 상태와 MailClient의 경고 표시를 구분합니다. 공통 색상, 모서리, 목록·입력 테두리와 스크롤바는 Core에서 관리합니다.
+- 정적 링크를 사용하는 모든 Windows 앱의 Release 설치본을 갱신합니다. TextView는 DocEdit에 포함됩니다. 기존 MSI와 ProductVersion 및 UpgradeCode를 비교하고 MSI와 설치 파일 합계를 각각 확인합니다.

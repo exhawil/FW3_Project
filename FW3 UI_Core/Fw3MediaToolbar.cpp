@@ -483,7 +483,6 @@ bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
     set_seek_enabled(false);
     EnableWindow(c.subtitles, FALSE);
     groups_.attach(owner, ui, L"FW3 MediaPlay");
-    groups_.set_flat_groups(true);
     return true;
 }
 
