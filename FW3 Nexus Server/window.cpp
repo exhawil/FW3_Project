@@ -31,7 +31,7 @@ constexpr ULONGLONG resultLifetimeMs=5000;
 constexpr std::wstring_view accountSessions=L"account-sessions";
 enum Id {startId=100,stopId,restartId,logsId,statusId,themeId,executeId,keyId,hostsId,operationId,connectId,rowsId,
     disableAccountId,stageReleaseId,applyReleaseId,translationProviderId,removeCredentialId,serviceChoiceId,
-    translationStartId,translationStopId,initializeId,backupNextId,fieldId=200,pageId=230};
+    translationStartId,translationStopId,initializeId,backupNextId,connectionSettingsId,fieldId=200,pageId=230};
 enum Field {address,port,identity,knownHosts,hostKeyAlias,admin,password,first,second,third};
 enum class Page { overview, users, sessions, history, backup, settings };
 enum class ServiceState { unknown, running, stopped, changing };
@@ -275,7 +275,7 @@ struct ReadResult{
 };
 struct Window {
     HWND handle{}, heading{}, state{}, operationHint{}, execute{}, disableAccount{}, stageRelease{}, applyRelease{}, output{}, connect{}, rows{}, initializeServer{}, backupNext{};
-    HWND translationProvider{}, removeCredential{}, serviceChoice{};
+    HWND translationProvider{}, removeCredential{}, serviceChoice{}, connectionSettings{};
     std::array<HWND,2> translationControls{};
     std::wstring translationState;
     std::wstring backupCursor, nextBackupCursor;
@@ -320,6 +320,7 @@ struct Window {
     bool settingsFormReady{};
     bool queuedRead{};
     bool connected{};
+    bool toolbarConnected{};
     bool showingRows{};
     ~Window(){
         if(systemIcons) ImageList_Destroy(systemIcons);
@@ -461,13 +462,27 @@ struct Window {
         ui::set_tool_button_enabled(stageRelease,ready);
         ui::set_tool_button_enabled(applyRelease,ready&&(releaseState==L"previous"||releaseState==L"staged"));
     }
+    bool connection_settings_expanded() const{
+        return SendMessageW(connectionSettings,BM_GETCHECK,0,0)==BST_CHECKED;
+    }
+    void toggle_connection_settings(){
+        const bool expanded=connection_settings_expanded();
+        ui::unstyle_tool_button(connectionSettings,expanded?ToolIcon::next:ToolIcon::chevronDown);
+        (void)ui::style_tool_button(connectionSettings,context,expanded?ToolIcon::chevronDown:ToolIcon::next);
+        ui::update_tooltip(connectionSettings,expanded?L"서버 설정 접기":L"서버 설정 펼치기");
+        label_fields();
+        layout();
+        InvalidateRect(handle,nullptr,FALSE);
+    }
     void label_fields(bool clear=false){
         const auto& operation=selected();
         for(size_t index=address;index<=password;++index){
-            set_visible(labels[index],!connected);
-            set_visible(edits[index],!connected);
+            const bool visible=!connected&&(index>=admin||connection_settings_expanded());
+            set_visible(labels[index],visible);
+            set_visible(edits[index],visible);
         }
-        for(auto picker:browse) set_visible(picker,!connected);
+        for(auto picker:browse) set_visible(picker,!connected&&connection_settings_expanded());
+        set_visible(connectionSettings,!connected);
         set_visible(operationTabs.window(),connected);
         set_visible(execute,connected&&!operation.automatic);
         const bool logs=configuring_logs();
@@ -498,7 +513,7 @@ struct Window {
             ui::set_tool_button_active(navigation[index],index==static_cast<size_t>(page));
         }
         set_visible(rows,connected&&showingRows);
-        set_visible(initializeServer,!connected);
+        set_visible(initializeServer,!connected&&connection_settings_expanded());
         ui::set_tool_button_enabled(initializeServer,!foreground_task());
         set_visible(backupNext,connected&&view_query()==L"push-backup-list");
         ui::set_tool_button_enabled(backupNext,!nextBackupCursor.empty()&&!task);
@@ -598,6 +613,9 @@ struct Window {
         }
         context.set_font(connect);
         (void)ui::style_tool_button(connect,context,ui::ToolIcon::network);
+        context.set_font(connectionSettings);
+        (void)ui::style_tool_button(connectionSettings,context,
+            connection_settings_expanded()?ToolIcon::chevronDown:ToolIcon::next);
         for(size_t index=0;index<navigation.size();++index){
             context.set_font(navigation[index]);
             (void)ui::style_tool_button(navigation[index],context,pageIcons[index],ui::ToolLabel::navigation);
@@ -649,13 +667,15 @@ struct Window {
         state=control(WC_STATICW,L"출력 : 접속 정보와 관리자 계정을 입력하고 서버 접속을 누르세요.",SS_LEFT|SS_CENTERIMAGE|SS_ENDELLIPSIS,218);
         connect=control(WC_BUTTONW,L"서버 접속",WS_TABSTOP,connectId);
         ui::add_tooltip(connect,L"서버 접속");
+        connectionSettings=control(WC_BUTTONW,L"서버 설정",WS_TABSTOP|BS_AUTOCHECKBOX,connectionSettingsId);
+        ui::add_tooltip(connectionSettings,L"서버 설정 펼치기");
         for(size_t index=0;index<navigation.size();++index)
             navigation[index]=control(WC_BUTTONW,pageNames[index],WS_TABSTOP,static_cast<int>(pageId+index));
         constexpr const wchar_t* labelsText[]{L"SSH 주소 (사용자@호스트)",L"SSH 포트",L"SSH 개인 키",L"신뢰된 known_hosts",L"SSH 키 이름 (known_hosts에 등록된 이름)",
             L"Nexus 관리자 ID",L"Nexus 관리자 비밀번호",L"",L"",L""};
         const std::array values{setting(L"Address",L"127.0.0.1"),setting(L"Port",L"18022"),setting(L"Identity"),
             setting(L"KnownHosts"),setting(L"HostKeyAlias"),setting(L"Admin",L"admin"),std::wstring{},std::wstring{},std::wstring{},std::wstring{}};
-        for(size_t index=0;index<edits.size();++index){
+        for(const size_t index:{admin,password,address,port,identity,knownHosts,hostKeyAlias,first,second,third}){
             labels[index]=control(WC_STATICW,labelsText[index],SS_LEFT);
             const auto style=WS_TABSTOP|ES_AUTOHSCROLL|(index==password?ES_PASSWORD:0);
             edits[index]=control(WC_EDITW,values[index].c_str(),style,fieldId+static_cast<int>(index));
@@ -678,6 +698,11 @@ struct Window {
         browse[0]=control(WC_BUTTONW,L"찾기",WS_TABSTOP|BS_OWNERDRAW,keyId);
         browse[1]=control(WC_BUTTONW,L"찾기",WS_TABSTOP|BS_OWNERDRAW,hostsId);
         for(auto button:browse) (void)ui::style_button(button,ui::Button::secondary);
+        // Keep keyboard traversal in the same order as the login and SSH form.
+        for(const auto [item,after]:{std::pair{connect,edits[password]},
+                std::pair{connectionSettings,connect},std::pair{browse[0],edits[identity]},
+                std::pair{browse[1],edits[knownHosts]}})
+            SetWindowPos(item,after,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         if(!operationTabs.create(handle,GetModuleHandleW(nullptr),operationId,context,ui::TabKind::sections)) return false;
         operationHint=control(WC_STATICW,L"",SS_LEFT);
         execute=control(WC_BUTTONW,L"",WS_TABSTOP|BS_OWNERDRAW,executeId);
@@ -702,7 +727,7 @@ struct Window {
         if(!toolbarPrefs.empty()) toolbar.attach_file(handle,context,toolbarPrefs.c_str());
         else toolbar.attach(handle,context,L"Software\\FW3\\NexusServer");
         choices_for(Page::overview);
-        return heading && output && operationHint && execute && connect && rows;
+        return heading && output && operationHint && execute && connect && connectionSettings && rows;
     }
     void layout(){
         if(!heading || !rows) return;
@@ -712,12 +737,12 @@ struct Window {
         const int row=ui::metrics::toolbarRow;
         const int button=ui::metrics::toolbarButton;
         const int inset=(row-button)/2;
-        if(width!=toolbarWidth || toolbarDpi!=context.dpi()){
+        if(width!=toolbarWidth || toolbarDpi!=context.dpi() || toolbarConnected!=connected){
             toolbarWidth=width;
             toolbarDpi=context.dpi();
-            toolbar.place(context.rect(132,inset,width-98,inset+button),{{{tools[0],63},{tools[1],63},{tools[2],74}},{{tools[3],94}}},
+            toolbarConnected=connected;
+            toolbar.place(context.rect(connected?132:16,inset,width-98,inset+button),{{{tools[0],63},{tools[1],63},{tools[2],74}},{{tools[3],94}}},
                 context.px(16),context.px(width-16));
-            ui::place(connect,context.rect(16,inset,124,inset+button));
             ui::place(tools[4],context.rect(width-88,inset,width-56,inset+button));
             ui::place(tools[5],context.rect(width-48,inset,width-16,inset+button));
         }
@@ -725,7 +750,7 @@ struct Window {
         const bool outputOnSecondRow=width<790 || toolbar.rows()>1;
         toolbarHeight=buttonRows+(outputOnSecondRow?row:0);
         if(outputOnSecondRow) ui::place(state,context.rect(24,buttonRows,width-24,toolbarHeight-1));
-        else ui::place(state,context.rect(490,0,width-98,row-1));
+        else ui::place(state,context.rect(connected?490:374,0,width-98,row-1));
         const int top=toolbarHeight, left=24, right=width-24;
         const int content=connected?180:left;
         ui::place(heading,context.rect(content,top+12,right,top+43));
@@ -737,16 +762,24 @@ struct Window {
         int resultTop=top+310;
         if(!connected){
             const int center=(width-16)/2;
-            field(address,left,right-132,top+54);
-            field(port,right-116,right,top+54);
-            field(identity,left,right,top+108,true);
-            field(knownHosts,left,center,top+162,true);
-            field(hostKeyAlias,center+16,right,top+162);
-            field(admin,left,center,top+216);
-            field(password,center+16,right,top+216);
-            ui::place(initializeServer,context.rect(right-156,top+277,right,top+305));
-            resultTop=top+316;
+            const int loginRight=right-120;
+            const int loginCenter=(left+loginRight-16)/2;
+            field(admin,left,loginCenter,top+54);
+            field(password,loginCenter+16,loginRight,top+54);
+            ui::place(connect,context.rect(right-108,top+73,right,top+102));
+            ui::place(connectionSettings,context.rect(left,top+114,left+132,top+146));
+            resultTop=top+158;
+            if(connection_settings_expanded()){
+                field(address,left,right-132,top+158);
+                field(port,right-116,right,top+158);
+                field(identity,left,right,top+212,true);
+                field(knownHosts,left,center,top+266,true);
+                field(hostKeyAlias,center+16,right,top+266);
+                ui::place(initializeServer,context.rect(right-156,top+325,right,top+353));
+                resultTop=top+364;
+            }
         }else{
+            ui::place(connect,context.rect(16,inset,124,inset+button));
             for(size_t index=0;index<navigation.size();++index){
                 const int y=top+18+static_cast<int>(index)*36;
                 ui::place(navigation[index],context.rect(left,y,152,y+32));
@@ -1961,6 +1994,9 @@ LRESULT CALLBACK window_proc(HWND handle,UINT message,WPARAM wParam,LPARAM lPara
         }
         switch(LOWORD(wParam)){
         case connectId: window->toggle_connection(); return 0;
+        case connectionSettingsId:
+            if(HIWORD(wParam)==BN_CLICKED) window->toggle_connection_settings();
+            return 0;
         case initializeId: window->initialize_server(); return 0;
         case backupNextId: window->next_backup_page();return 0;
         case startId: case stopId: case restartId:
