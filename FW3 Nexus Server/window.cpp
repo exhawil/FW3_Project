@@ -2051,7 +2051,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show){
     const auto handle=CreateWindowExW(0,type.lpszClassName,L"FW3 Nexus Server",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         CW_USEDEFAULT,CW_USEDEFAULT,920,690,nullptr,nullptr,instance,&window);
     if(!handle) return 1;
-    ShowWindow(handle,show);
+    ui::show_window(handle, L"FW3 Nexus Server", show);
     MSG message{};
     while(GetMessageW(&message,nullptr,0,0)>0){
         if(IsDialogMessageW(handle,&message)) continue;

@@ -3,6 +3,7 @@
 #include "Fw3PasswordDialog.hpp"
 #include "source_view.hpp"
 #include "source_syntax.hpp"
+#include "wheel_scroll.hpp"
 #include "file_state.hpp"
 #include "file_watch.hpp"
 #include "pdf_view.hpp"
@@ -47,7 +48,7 @@ enum Command {
     toggleHistory, archiveHistory, showArchived,
     pdfPrevious = 170, pdfNext, pdfJump, pdfFitPage, pdfFitWidth, pdfFitHeight, pdfActual,
     pdfSingle, pdfFacing, toggleFullscreen, pdfContinuous, pdfBack, pdfForward,
-    useLight = 201, useDark, automaticSyntax, plainSyntax, encodingStart = 300, lexerStart = 1000
+    useLight = 201, useDark, automaticSyntax, plainSyntax, normalScroll, smoothScroll, encodingStart = 300, lexerStart = 1000
 };
 constexpr int defaultTextPoints = ui::metrics::bodyText * 3 / 4;
 constexpr int minimumZoom = 6 - defaultTextPoints, maximumZoom = 24 - defaultTextPoints;
@@ -261,12 +262,14 @@ private:
     std::vector<std::string> lexers_;
     unsigned encoding_{}, defaultEncoding_{};
     int zoom_{};
+    tv::ZoomSave zoomSave_;
     size_t pendingLine_{};
     bool preview_{};
     bool preferSource_{};
     bool sourceLoaded_{};
     bool showingSource_{};
     bool wrap_{};
+    bool smoothScroll_ = tv::smooth_scroll();
     bool outlineOpen_{};
     bool hasOutline_{};
     bool reloading_{};
@@ -281,6 +284,8 @@ bool Viewer::create(int show) {
                      [&](const auto& item) { return item.page == defaultEncoding_; })) defaultEncoding_ = 0;
     preferSource_ = ui::read_setting(settings, L"PreferSource", 0) != 0;
     wrap_ = tv::word_wrap();
+    canvas_.set_smooth_scroll(smoothScroll_);
+    pdfView_.set_smooth_scroll(smoothScroll_);
     outlineWidth_ = static_cast<int>(std::clamp<DWORD>(ui::read_setting(settings, L"OutlineWidth", defaultOutlineWidth),
                                                      minimumOutlineWidth, maximumOutlineWidth));
     wchar_t lexer[128]{};
@@ -302,7 +307,7 @@ bool Viewer::create(int show) {
                             CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(960, dpi), ui::scale(670, dpi),
                             nullptr, nullptr, instance_, this);
     if (!hwnd_) return false;
-    ShowWindow(hwnd_, ui::restore_window_placement(hwnd_, settings, show));
+    ui::show_window(hwnd_, settings, show);
     return true;
 }
 
@@ -367,7 +372,7 @@ void Viewer::layout(bool placeToolbar) {
                           ui_.px(8), ui_.px(width - 8));
     } else if (placeToolbar && !fullscreen_) {
         toolbar_.place(ui_.rect(40, top, width - 110, bottom),
-                       {{{edit_, 58}, {sourceButton_, 57}, {previewButton_, 67}}, {{smaller_, 28}, {bigger_, 28}},
+                       {{{edit_, 58}, {sourceButton_, 57}, {previewButton_, 57}}, {{smaller_, 28}, {bigger_, 28}},
                         {{wrapButton_, 119}}, {{outlineButton_, 28}, {highlightButton_, 34}, {findButton_, 28}},
                         find, {{fullscreenButton_, 28}}},
                        ui_.px(8), ui_.px(width - 8));
@@ -440,7 +445,7 @@ void Viewer::update_status() {
     status += L"   ·   " + doc.encoding + L"   ·   원본 " + std::to_wstring(doc.starts.size()) + L"줄";
     if (zoom_)
         status += L"   ·   " + std::to_wstring(MulDiv(defaultTextPoints + zoom_, 100, defaultTextPoints)) + L"%";
-    if (!doc.previewError.empty()) status += L"   ·   미리보기 오류  " + doc.previewError;
+    if (!doc.previewError.empty()) status += L"   ·   보기 오류  " + doc.previewError;
     if (externallyChanged_) status += L"   ·   파일이 변경됨 (F5 새로고침)";
     show_status(std::move(status));
 }
@@ -649,6 +654,7 @@ void Viewer::display(size_t sourceLine) {
     const bool keepFocus = focus == canvas_.hwnd() || (source_.hwnd() && focus == source_.hwnd());
     const bool needsSource = document_ && !preview_ && (syntax_ || !selectedLexer_.empty());
     if (needsSource && (source_.hwnd() || source_.create(hwnd_, instance_))) {
+        tv::set_source_smooth_scroll(source_.hwnd(), smoothScroll_);
         const auto* chosen = selectedLexer_.empty() ? syntax_ : tv::default_syntax(selectedLexer_);
         const char* language = selectedLexer_ == "null" ? "" :
             !selectedLexer_.empty() ? selectedLexer_.c_str() : syntax_->lexer;
@@ -690,7 +696,7 @@ void Viewer::set_zoom(int points) {
     points = std::clamp(points, minimumZoom, maximumZoom);
     if (zoom_ == points) return;
     zoom_ = points;
-    ui::write_setting(settings, L"TextPoints", defaultTextPoints + zoom_);
+    zoomSave_.schedule(hwnd_, settings, defaultTextPoints + zoom_);
     if (showingSource_) source_.set_zoom(zoom_);
     else canvas_.set_text_size(preview_text_size());
     schedule_find_paint();
@@ -1589,6 +1595,7 @@ void Viewer::menu() {
         AppendMenuW(parent, MF_STRING, pdfForward, L"다음 읽기 위치 (Alt+→)");
     }
     AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
+    tv::append_scroll_choices(parent, normalScroll, smoothScroll, smoothScroll_);
     AppendMenuW(parent, MF_STRING | (theme_ == ui::Theme::light ? MF_CHECKED : 0), useLight, L"밝은 테마");
     AppendMenuW(parent, MF_STRING | (theme_ == ui::Theme::dark ? MF_CHECKED : 0), useDark, L"어두운 테마");
     RECT rect{};
@@ -1690,6 +1697,12 @@ void Viewer::command(int id) {
         update_status();
     } else if (id == settingsMenu) {
         menu();
+    } else if (id == normalScroll || id == smoothScroll) {
+        smoothScroll_ = id == smoothScroll;
+        tv::set_source_smooth_scroll(source_.hwnd(), smoothScroll_);
+        canvas_.set_smooth_scroll(smoothScroll_);
+        pdfView_.set_smooth_scroll(smoothScroll_);
+        if (!tv::save_smooth_scroll(smoothScroll_)) show_status(L"스크롤 설정을 저장할 수 없습니다.");
     } else if (id == useLight || id == useDark) {
         theme_ = id == useDark ? ui::Theme::dark : ui::Theme::light;
         appearance(GetDpiForWindow(hwnd_));
@@ -1710,7 +1723,7 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         EnableWindow(edit_, FALSE);
         sourceButton_ = button(sourceView, L"원본", ui::ToolIcon::files, ui::ToolLabel::segment,
                                WS_GROUP | BS_AUTORADIOBUTTON);
-        previewButton_ = button(previewView, L"미리보기", ui::ToolIcon::preview, ui::ToolLabel::segment,
+        previewButton_ = button(previewView, L"보기", ui::ToolIcon::preview, ui::ToolLabel::segment,
                                 BS_AUTORADIOBUTTON);
         smaller_ = button(zoomOut, L"텍스트 크기 줄이기", ui::ToolIcon::zoomOut, ui::ToolLabel::iconOnly, WS_GROUP);
         bigger_ = button(zoomIn, L"텍스트 크기 키우기", ui::ToolIcon::zoomIn, ui::ToolLabel::iconOnly);
@@ -1820,6 +1833,7 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
+        if (wp == tv::ZoomSave::timer) zoomSave_.flush(hwnd_);
         if (wp == loadTimer) finish_loading();
         else if (wp == findDebounceTimer) start_find();
         else if (wp == findResultsTimer) finish_find();
@@ -1989,11 +2003,11 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_DESTROY:
+        zoomSave_.flush(hwnd_);
         remember_position();
         KillTimer(hwnd_, watchTimer);
         KillTimer(hwnd_, pdfOutlineTimer);
         cancel_history();
-        if (sourceButton_) ui::save_window_placement(hwnd_, settings, fullscreen_ ? &windowedPlacement_ : nullptr);
         cancel();
         clear_find();
         PostQuitMessage(0);

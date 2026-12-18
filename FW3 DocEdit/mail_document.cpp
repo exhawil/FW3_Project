@@ -2689,11 +2689,6 @@ struct TextColorDialog {
 };
 constexpr int automaticColorButton = 503;
 
-DWORD color_argb(COLORREF color) {
-    return color == CLR_INVALID ? 0 : 0xff000000u | (DWORD(GetRValue(color))<<16) |
-        (DWORD(GetGValue(color))<<8) | GetBValue(color);
-}
-
 COLORREF argb_color(DWORD argb) {
     return argb >> 24 == 255 ? RGB((argb >> 16)&255,(argb >> 8)&255,argb&255) : CLR_INVALID;
 }
@@ -2832,24 +2827,6 @@ std::optional<COLORREF> choose_text_color(HWND owner,const ui::Context& theme,CO
     if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&data.style,owner,text_color_dialog,
         reinterpret_cast<LPARAM>(&state)) != IDOK) return std::nullopt;
     return state.value;
-}
-
-std::optional<COLORREF> choose_compose_color(HWND owner,HWND anchor,const ui::Context& theme,
-    std::optional<COLORREF> selection,COLORREF fallback,const wchar_t* title,const wchar_t* automatic) {
-    const auto recent = recent_colors();
-    const auto current = selection ? std::optional<DWORD>(color_argb(*selection)) : std::nullopt;
-    const auto choice = ui::choose_palette(owner,anchor,theme,automatic,current,recent);
-    std::optional<COLORREF> color;
-    switch (choice.action) {
-    case ui::PaletteAction::automatic: color = CLR_INVALID; break;
-    case ui::PaletteAction::color: color = argb_color(choice.argb); break;
-    case ui::PaletteAction::custom:
-        color = choose_text_color(owner,theme,selection && *selection != CLR_INVALID ? *selection : fallback,title,automatic);
-        break;
-    case ui::PaletteAction::cancelled: break;
-    }
-    if (color) remember_color(*color);
-    return color;
 }
 
 struct RecipientToken { size_t first{}, last{}; };
@@ -4339,7 +4316,7 @@ struct Editor {
             const auto cells = table_cells(*range.Get(),*bounds,current.row.cCell);
             const auto found = std::ranges::find(cells,currentCell->cpMin,&CHARRANGE::cpMin);
             const auto active = found == cells.end() ? CLR_INVALID : current.cells[found-cells.begin()].crBackPat;
-            color = choose_compose_color(window,cellBackgroundButton,core,
+            color = choose_document_color(window,cellBackgroundButton,core,
                 active <= 0xffffff ? active : CLR_INVALID,
                 ui::documentPaper,L"셀 배경색",L"채우기 없음");
             if (!color) return;
@@ -4423,7 +4400,7 @@ struct Editor {
         if (!selected || worker.joinable()) return;
         if (selected == pickColor) {
             const auto automatic = paper.colors().border;
-            const auto chosen = choose_compose_color(window,tableBorderButton,core,
+            const auto chosen = choose_document_color(window,tableBorderButton,core,
                 active.crBrdrLeft <= 0xffffff ? active.crBrdrLeft : automatic,automatic,L"테두리 색상",L"기본 색상");
             if (!chosen || worker.joinable()) return;
             SetFocus(bodyEdit);
@@ -5498,7 +5475,7 @@ struct Editor {
                 current = (format.dwEffects & autoEffect) ? CLR_INVALID :
                     (highlight ? format.crBackColor : format.crTextColor);
             const auto seed = color != CLR_INVALID ? color : highlight ? RGB(255,255,0) : paper.colors().text;
-            const auto choice = choose_compose_color(window,highlight ? highlightMenuButton : colorMenuButton,
+            const auto choice = choose_document_color(window,highlight ? highlightMenuButton : colorMenuButton,
                 core,current,seed,highlight ? L"텍스트 강조 색상" : L"글자 색상",highlight ? L"강조 없음" : L"자동");
             if (!choice) return;
             color = *choice;
@@ -7234,6 +7211,29 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 }
 
+DWORD color_argb(COLORREF color) {
+    return color == CLR_INVALID ? 0 : 0xff000000u | (DWORD(GetRValue(color))<<16) |
+        (DWORD(GetGValue(color))<<8) | GetBValue(color);
+}
+
+std::optional<COLORREF> choose_document_color(HWND owner,HWND anchor,const ui::Context& theme,
+    std::optional<COLORREF> selection,COLORREF fallback,const wchar_t* title,const wchar_t* automatic) {
+    const auto recent = recent_colors();
+    const auto current = selection ? std::optional<DWORD>(color_argb(*selection)) : std::nullopt;
+    const auto choice = ui::choose_palette(owner,anchor,theme,automatic,current,recent);
+    std::optional<COLORREF> color;
+    switch (choice.action) {
+    case ui::PaletteAction::automatic: color = CLR_INVALID; break;
+    case ui::PaletteAction::color: color = argb_color(choice.argb); break;
+    case ui::PaletteAction::custom:
+        color = choose_text_color(owner,theme,selection && *selection != CLR_INVALID ? *selection : fallback,title,automatic);
+        break;
+    case ui::PaletteAction::cancelled: break;
+    }
+    if (color) remember_color(*color);
+    return color;
+}
+
 void new_mail_document() {
     const std::wstring args[]{L"--mail",L"new"};
     if (!fw3::app::launch(fw3::app::executable(),args)) throw Error(L"메일 작성 창을 시작할 수 없습니다.");
@@ -7303,7 +7303,7 @@ int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show) {
             height != bounds.bottom-bounds.top)
             SetWindowPos(hwnd,nullptr,left,top,width,height,SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    ShowWindow(hwnd,show);
+    ui::show_window(hwnd, L"FW3 DocEdit\\MailDocument", show);
     SetFocus(editor.fields[0]);
     editor.open_existing();
     const auto accelerators = create_compose_accelerators();

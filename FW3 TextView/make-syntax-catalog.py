@@ -153,7 +153,7 @@ extras = [
     make_profile("TOML", "toml", "*.toml;cargo.lock;poetry.lock;uv.lock;pipfile",
                  ("true false",)),
     extend("YAML", "*.yaml;*.yml", "*.yaml"),
-    extend("Markdown", "*.md;*.markdown;*.mdown;*.mkd;*.mkdn;*.mkdown;*.mdwn;*.rmd;*.qmd", "*.md"),
+    extend("Markdown", "*.fw3doc;*.md;*.markdown;*.mdown;*.mkd;*.mkdn;*.mkdown;*.mdwn;*.rmd;*.qmd", "*.md"),
     extend("Shell", "*.bash;*.zsh;*.sh;.bashrc;.bash_profile;.zshrc;.zprofile;.profile;.xprofile;configure", "*.sh"),
     extend("Dockerfile", "dockerfile;containerfile;dockerfile.*;containerfile.*;*.dockerfile", "*.sh",
            "ADD ARG CMD COPY ENTRYPOINT ENV EXPOSE FROM HEALTHCHECK LABEL MAINTAINER ONBUILD RUN SHELL STOPSIGNAL USER VOLUME WORKDIR"),

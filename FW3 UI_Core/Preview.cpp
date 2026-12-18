@@ -1,4 +1,5 @@
 #include "Fw3Ui.hpp"
+#include "Fw3Data.hpp"
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -717,6 +718,58 @@ int verify_tool_paint() {
     return result+(drewEarly?100:0);
 }
 
+int verify_placement() {
+    const auto profile = L"FW3 UI Core\\PlacementTest-" + std::to_wstring(GetCurrentProcessId());
+    const auto folder = fw3::data::directory(profile.c_str());
+    std::error_code error;
+    if (folder.empty() || !std::filesystem::create_directories(folder, error)) return 50;
+    struct Cleanup {
+        std::filesystem::path folder;
+        HWND window{};
+        ~Cleanup() {
+            if (window) DestroyWindow(window);
+            std::error_code ignored;
+            std::filesystem::remove(folder / L"WindowPlacement.bin", ignored);
+            std::filesystem::remove(folder, ignored);
+        }
+    } test{folder};
+    auto& window = test.window;
+    auto open = [&](int show = SW_SHOW) {
+        if (window) DestroyWindow(window);
+        window = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"FW3 Placement Test",
+            WS_OVERLAPPEDWINDOW, 30, 40, 340, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) return false;
+        ui::show_window(window, profile.c_str(), show);
+        return true;
+    };
+    RECT expected{};
+    auto restored = [&] {
+        RECT actual{};
+        return GetWindowRect(window, &actual) && EqualRect(&actual, &expected);
+    };
+    if (!open()) return 51;
+    // STARTUPINFO can override the first ShowWindow call when invoked by a hidden test runner.
+    if (!IsWindowVisible(window)) ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (!MoveWindow(window, 80, 90, 490, 310, FALSE) ||
+        !GetWindowRect(window, &expected)) return 51;
+    if (!open() || !restored()) return 52;
+    ShowWindow(window, SW_HIDE);
+    MoveWindow(window, 20, 30, 380, 250, FALSE);
+    if (!open() || !restored()) return 53;
+    SetWindowLongPtrW(window, GWL_STYLE, GetWindowLongPtrW(window, GWL_STYLE) & ~LONG_PTR(WS_OVERLAPPEDWINDOW));
+    MoveWindow(window, 0, 0, 640, 480, FALSE);
+    if (!open() || !restored()) return 54;
+    ShowWindow(window, SW_MAXIMIZE);
+    if (!open() || !IsZoomed(window)) return 55;
+    ShowWindow(window, SW_RESTORE);
+    if (!restored()) return 56;
+    ShowWindow(window, SW_MINIMIZE);
+    if (!open() || IsIconic(window) || !restored()) return 57;
+    if (!open(SW_HIDE) || IsWindowVisible(window)) return 58;
+    MoveWindow(window, 10, 15, 300, 250, FALSE);
+    return open() && restored() ? 0 : 59;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
@@ -724,6 +777,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
     if (!InitCommonControlsEx(&controls)) return 2;
     if(std::wstring_view(command)==L"--verify-tool-paint") return verify_tool_paint();
+    if (std::wstring_view(command) == L"--verify-placement") return verify_placement();
     WNDCLASSW windowType{};
     windowType.hInstance = instance;
     windowType.lpszClassName = windowClass;
@@ -744,7 +798,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
         return result;
     }
 
-    ShowWindow(window, show);
+    ui::show_window(window, L"FW3 UI Core", show);
     SetFocus(preview.search);
     ACCEL binding{FVIRTKEY | FCONTROL, 'F', focusSearchId};
     const auto accelerator = CreateAcceleratorTableW(&binding, 1);

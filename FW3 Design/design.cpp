@@ -113,6 +113,8 @@ Bounds transform_bounds(Bounds b, const auto& point) {
     return {first.x, first.y, last.x, last.y};
 }
 
+constexpr std::array<std::string_view, 4> gradientNames{"left-to-right", "right-to-left", "center-out", "outside-in"};
+
 std::string color_text(std::uint32_t argb) {
     const bool opaque = (argb >> 24) == 0xff;
     auto value = opaque ? (argb & 0xffffff) : (argb << 8) | (argb >> 24);
@@ -345,6 +347,100 @@ Point anchor(const Shape& shape, int index) {
     return shape.frameDegrees ? rotate_point(p, {x, y}, rotation_terms(shape.frameDegrees)) : p;
 }
 
+int edge_grip_count(Kind kind) {
+    return kind == Kind::triangle || kind == Kind::quadrilateral || kind == Kind::compound ? anchor_count(kind) : 0;
+}
+
+int side_count(Kind kind) {
+    if (kind == Kind::line) return 1;
+    if (kind == Kind::ellipse || kind == Kind::icon) return 4;
+    return edge_grip_count(kind);
+}
+
+Point side_midpoint(const Shape& shape, int edge) {
+    if (shape.kind == Kind::ellipse || shape.kind == Kind::icon) return anchor(shape, edge);
+    const auto a = anchor(shape, edge), b = anchor(shape, (edge + 1) % anchor_count(shape.kind));
+    return {std::midpoint(a.x, b.x), std::midpoint(a.y, b.y)};
+}
+
+std::optional<EdgeGrip> edge_grip(const Shape& shape, int edge) {
+    if ((shape.kind == Kind::ellipse || shape.kind == Kind::icon) && edge >= 0 && edge < 4) {
+        const auto center = midpoint(frame_bounds(shape));
+        const auto p = anchor(shape, edge);
+        const double length = std::hypot(p.x - center.x, p.y - center.y);
+        if (!length) return {};
+        return EdgeGrip{p, {(p.x - center.x) / length, (p.y - center.y) / length}};
+    }
+    const auto count = edge_grip_count(shape.kind);
+    if (edge < 0 || edge >= count) return {};
+    const auto a = anchor(shape, edge), b = anchor(shape, (edge + 1) % count);
+    const auto dx = b.x - a.x, dy = b.y - a.y;
+    const auto length = std::hypot(dx, dy);
+    if (!length) return {};
+    return EdgeGrip{side_midpoint(shape, edge), {-dy / length, dx / length}};
+}
+
+void scale_from_center(Shape& shape, double change) {
+    const auto frame = frame_bounds(shape);
+    const auto center = midpoint(frame);
+    const double width = frame.right - frame.left, height = frame.bottom - frame.top;
+    const double span = std::max(width, height);
+    if (!span) return;
+    if (!change) return;
+    const double minimum = shape.kind == Kind::ellipse || shape.kind == Kind::icon ? minExtent : 1.;
+    const double shortest = width && height ? std::min(width, height) : span;
+    const double factor = std::max(std::min(1., minimum / shortest), 1 + change / span);
+    for (int i = 0; i < point_count(shape.kind); ++i) {
+        auto& p = shape.points[i];
+        p = {center.x + (p.x - center.x) * factor, center.y + (p.y - center.y) * factor};
+    }
+}
+
+void move_edge(Shape& shape, int edge, double distance, bool symmetric) {
+    const auto grip = edge_grip(shape, edge);
+    if (!grip || !distance) return;
+    const auto [middle, normal] = *grip;
+    if (symmetric) {
+        const auto center = midpoint(frame_bounds(shape));
+        if (shape.kind == Kind::ellipse || shape.kind == Kind::icon) {
+            const bool vertical = edge % 2 != 0;
+            const double radius = std::hypot(middle.x - center.x, middle.y - center.y);
+            const double factor = std::max(minExtent / 2, radius + distance) / radius;
+            scale_about(shape, vertical, vertical ? center.y : center.x, factor);
+        } else {
+            // Double the one-sided displacement, then restore the original bounding center.
+            move_edge(shape, edge, 2 * distance, false);
+            const auto shifted = midpoint(frame_bounds(shape));
+            move(shape, {center.x - shifted.x, center.y - shifted.y});
+        }
+        return;
+    }
+    const auto limit = [&](Point fixed) {
+        const double depth = (fixed.x - middle.x) * normal.x + (fixed.y - middle.y) * normal.y;
+        // Keep adjacent vertices on their original side, even for concave polygons.
+        if (depth > 1e-7) distance = std::min(distance, std::max(0., depth - 1));
+        if (depth < -1e-7) distance = std::max(distance, std::min(0., depth + 1));
+    };
+    const auto count = edge_grip_count(shape.kind);
+    const auto end = (edge + 1) % count;
+    limit(anchor(shape, (edge + count - 1) % count));
+    limit(anchor(shape, (end + 1) % count));
+    const Point delta{normal.x * distance, normal.y * distance};
+    if (shape.kind == Kind::compound) {
+        switch (edge) {
+        case 0: shape.points[0].y += delta.y; break;
+        case 1: shape.points[1].x += delta.x; break;
+        case 2: shape.points[1].y += delta.y; break;
+        case 3: shape.points[0].x += delta.x; break;
+        }
+    } else {
+        for (const int index : {edge, end}) {
+            shape.points[index].x += delta.x;
+            shape.points[index].y += delta.y;
+        }
+    }
+}
+
 Bounds frame_bounds(const Shape& shape) {
     const auto first = shape.points.front();
     Bounds result{first.x, first.y, first.x, first.y};
@@ -394,6 +490,16 @@ Shape make_shape(Kind kind, Point p, double size) {
     return result;
 }
 
+Shape make_primitive(Kind kind, Point position, double size) {
+    auto shape = make_shape(kind, position, size);
+    if (is_polygon(kind) || kind == Kind::ellipse) shape.fillColor = 0xffffffffu;
+    if (shape.fillColor || kind == Kind::line) {
+        shape.strokeColor = 0xff000000u;
+        shape.strokeWidth = 1;
+    }
+    return shape;
+}
+
 Shape make_icon(ui::ToolIcon icon, Point position, double size) {
     auto shape = make_shape(Kind::icon, position, size);
     shape.icon = icon;
@@ -434,12 +540,14 @@ bool is_polygon(Kind kind) { return kind == Kind::triangle || kind == Kind::quad
 
 bool apply_style(Shape& shape, const StylePatch& patch) {
     bool changed = false;
-    if (patch.fill && has_fill(shape.kind) && shape.fillColor != *patch.fill) {
+    if (patch.fill && has_fill(shape.kind) && (shape.fillColor != *patch.fill || shape.fillGradient != patch.fillGradient)) {
         shape.fillColor = *patch.fill;
+        shape.fillGradient = patch.fillGradient;
         changed = true;
     }
-    if (patch.stroke && shape.strokeColor != *patch.stroke) {
+    if (patch.stroke && (shape.strokeColor != *patch.stroke || shape.strokeGradient != patch.strokeGradient)) {
         shape.strokeColor = *patch.stroke;
+        shape.strokeGradient = patch.strokeGradient;
         changed = true;
     }
     if (patch.radius && has_rounding(shape.kind) && shape.radius != *patch.radius) {
@@ -916,6 +1024,53 @@ std::vector<Shape> duplicate_shapes(const Document& doc, std::span<const int> in
     return shapes;
 }
 
+void round_resize(Shape& shape, Point grip, bool centered) {
+    const auto frame = frame_bounds(shape);
+    const auto center = midpoint(frame);
+    const double width = frame.right - frame.left, height = frame.bottom - frame.top;
+    const auto whole = [](double span) { return span == 0 ? 0. : std::max(1., std::round(span)); };
+    Point size{whole(width), whole(height)};
+    const auto angle = rotation_terms(shape.frameDegrees);
+    if (shape.frameDegrees) {
+        // Invert the rotated bounds calculation. Ellipse extents combine in squared units.
+        const auto visible = bounds(shape);
+        const bool ellipse = shape.kind == Kind::ellipse;
+        const auto units = [ellipse](double v) { return ellipse ? v * v : std::abs(v); };
+        const auto extent = [ellipse](double v) { return ellipse ? std::sqrt(v) : v; };
+        const double c = units(angle.x), s = units(angle.y);
+        const double determinant = c * c - s * s;
+        const double w = visible.right - visible.left, h = visible.bottom - visible.top;
+        if (std::abs(determinant) < coordinateTolerance) {
+            // At 45 degrees both visible spans are equal, so retain the local aspect ratio.
+            const double factor = std::ceil(std::max(whole(w), w * minExtent / std::min(width, height)) - coordinateTolerance) / w;
+            size = {width * factor, height * factor};
+        } else {
+            double best = HUGE_VAL;
+            for (double x = whole(w) - 1; x <= whole(w) + 1; ++x) {
+                for (double y = whole(h) - 1; y <= whole(h) + 1; ++y) {
+                    const double u = (c * units(x) - s * units(y)) / determinant;
+                    const double v = (c * units(y) - s * units(x)) / determinant;
+                    if (std::min(u, v) < units(minExtent) - coordinateTolerance) continue;
+                    const double error = std::hypot(x - w, y - h);
+                    if (error < best) {
+                        best = error;
+                        size = {extent(u), extent(v)};
+                    }
+                }
+            }
+        }
+    }
+    if (std::abs(size.x - width) < coordinateTolerance && std::abs(size.y - height) < coordinateTolerance) return;
+    const auto local = rotate_point(grip, center, rotation_terms(-shape.frameDegrees));
+    const auto shift = [centered](double position, double diff) {
+        if (centered) return 0.;
+        return position < -coordinateTolerance ? -diff / 2 : diff / 2;
+    };
+    const Point offset{shift(local.x - center.x, size.x - width), shift(local.y - center.y, size.y - height)};
+    const auto delta = rotate_point(offset, {}, angle);
+    set_bounds(shape, {center.x + delta.x - size.x / 2, center.y + delta.y - size.y / 2}, size);
+}
+
 void move_handle(Shape& shape, int index, Point to) {
     if (shape.frameDegrees) {
         const auto center = midpoint(frame_bounds(shape));
@@ -1049,6 +1204,7 @@ std::optional<MoveSnap> snap_move(Bounds b, Point delta, const std::optional<Gui
                 axis.consider(source, std::midpoint((*internal).*first, (*internal).*last), tolerance);
             if (nearArtboard) {
                 axis.consider(source, (*artboard).*first, tolerance);
+                axis.consider(source, std::midpoint((*artboard).*first, (*artboard).*last), tolerance);
                 axis.consider(source, (*artboard).*last, tolerance);
             }
         }
@@ -1100,7 +1256,8 @@ std::string json(const Document& doc) {
     const bool neon = std::ranges::any_of(doc.shapes, [](const auto& shape) { return shape.neon.has_value(); });
     const bool wrappedText = std::ranges::any_of(doc.shapes, &Shape::wrapText);
     const bool lockedObjects = std::ranges::any_of(doc.shapes, &Shape::locked);
-    const auto version = doc.artboard && doc.artboardColor ? 14 : lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
+    const bool gradients = std::ranges::any_of(doc.shapes, [](const auto& s) { return s.fillGradient || s.strokeGradient; });
+    const auto version = gradients ? 15 : doc.artboard && doc.artboardColor ? 14 : lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
                                   : extended ? 7 : components ? 6 : doc.artboard ? 5
                                   : icons ? 4 : compound ? 3 : normalized || styled ? 2 : 1;
     out << std::setprecision(17) << "{\n  \"format\": \"FW3 Design\",\n  \"version\": " << version
@@ -1175,6 +1332,12 @@ std::string json(const Document& doc) {
         if (shape.locked) out << ", \"locked\": true";
         if (shape.fillColor) out << ", \"fillColor\": \"" << color_text(*shape.fillColor) << "\"";
         if (shape.strokeColor) out << ", \"strokeColor\": \"" << color_text(*shape.strokeColor) << "\"";
+        const auto writeGradient = [&](const char* key, const Gradient& gradient) {
+            out << ", \"" << key << "\": {\"direction\": \"" << gradientNames[static_cast<size_t>(gradient.direction)]
+                << "\", \"endColor\": \"" << color_text(gradient.endColor) << "\"}";
+        };
+        if (shape.fillGradient) writeGradient("fillGradient", *shape.fillGradient);
+        if (shape.strokeGradient) writeGradient("strokeGradient", *shape.strokeGradient);
         if (shape.strokeWidth) out << ", \"strokeWidth\": " << *shape.strokeWidth;
         if (shape.rotationDegrees) out << ", \"rotationDegrees\": " << shape.rotationDegrees;
         if (shape.frameDegrees) out << ", \"frameRotationDegrees\": " << shape.frameDegrees;
@@ -1263,6 +1426,7 @@ std::string handoff_prompt(const Document& doc) {
            "- `frameRotationDegrees`가 있으면 경계 상자를 중심으로 시계 방향 회전하세요. `rotationDegrees`는 기호와 표시 문구의 시계 방향 각도이며, `flipX`와 `flipY`는 그 기호와 문구의 로컬 축 반전입니다.\n"
            "- `connector`는 직각 화살표입니다. 연결점은 대상의 `connectionId`를 참조하며 `bends`가 -1이면 자동입니다. 수동 경로의 `laneOffsetsDip`는 양끝 중점에서 각 내부 선분의 수직축까지의 오프셋입니다.\n"
            "- `imageId`는 1부터 시작하는 `images` 배열의 내장 이미지 번호입니다. 이미지 중앙을 도형 중심에 맞추고 비율을 유지한 채 도형 경계 밖을 잘라 주세요.\n"
+           "- `fillGradient`와 `strokeGradient`는 각각 fillColor와 strokeColor에서 시작해 direction 방향으로 endColor까지 변합니다. 색상은 #RRGGBB 또는 #RRGGBBAA입니다.\n"
            "- `neon`은 도형 외부에서 번지는 빛입니다. 반경은 DIP이고 색이 생략되면 도형 내부 색 또는 선 색을 사용합니다.\n"
            "- PNG를 함께 첨부한 경우 외형을 참고하고, 위치와 크기는 아래 JSON 기준으로 맞추세요.\n\n"
            "```json\n" + json(doc) + "```\n";
@@ -1287,7 +1451,7 @@ bool parse_document(std::string_view contents, Document& doc) {
         const auto root = JsonObject::Parse(winrt::to_hstring(contents));
         const auto version = root.GetNamedNumber(L"version");
         if (root.GetNamedString(L"format") != L"FW3 Design" ||
-            (version < 1 || version > 14 || version != std::floor(version))) return false;
+            (version < 1 || version > 15 || version != std::floor(version))) return false;
         const auto coordinates = version >= 2 ? root.GetNamedObject(L"coordinates")
                                               : root.GetNamedObject(L"coordinates", JsonObject{});
         const auto mode = coordinates.GetNamedString(L"mode", L"absolute");
@@ -1462,6 +1626,19 @@ bool parse_document(std::string_view contents, Document& doc) {
             }
             shape.fillColor = read_color(item, L"fillColor");
             shape.strokeColor = read_color(item, L"strokeColor");
+            const auto readGradient = [&](const wchar_t* key, std::optional<std::uint32_t> start) -> std::optional<Gradient> {
+                if (!item.HasKey(key)) return {};
+                if (version < 15 || !start) throw winrt::hresult_invalid_argument();
+                const auto gradient = item.GetNamedObject(key);
+                const auto direction = winrt::to_string(gradient.GetNamedString(L"direction"));
+                const auto it = std::ranges::find(gradientNames, direction);
+                const auto end = read_color(gradient, L"endColor");
+                if (it == gradientNames.end() || !end || (*end >> 24) != (*start >> 24))
+                    throw winrt::hresult_invalid_argument();
+                return Gradient{static_cast<GradientDirection>(it - gradientNames.begin()), *end};
+            };
+            shape.fillGradient = readGradient(L"fillGradient", shape.fillColor);
+            shape.strokeGradient = readGradient(L"strokeGradient", shape.strokeColor);
             if (item.HasKey(L"strokeWidth")) {
                 const auto width = item.GetNamedNumber(L"strokeWidth");
                 if (version < 7 || !(width >= 1 && width <= maxStrokeWidth) || width != std::floor(width))

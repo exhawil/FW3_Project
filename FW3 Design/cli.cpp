@@ -63,6 +63,15 @@ constexpr auto help =
     "  fw3design-cli flip FILE horizontal|vertical SHAPE [SHAPE ...]\n"
     "  fw3design-cli stroke-width FILE WIDTH|default SHAPE [SHAPE ...]\n"
     "  fw3design-cli console FILE \"COMMAND\" SHAPE [SHAPE ...]\n"
+    "    a [WIDTH]FROMTO (e.g. a du or a 2rl, u/d/l/r, first shape to all others, default 1 DIP)\n"
+    "    f COLOR [TRANSPARENCY]\n"
+    "    fg [l|r|c|o] COLOR COLOR [TRANSPARENCY]\n"
+    "    i [WIDTH] [COLOR [TRANSPARENCY]]\n"
+    "    ig [WIDTH] [l|r|c|o] COLOR COLOR [TRANSPARENCY]\n"
+    "    n COLOR [TRANSPARENCY]\n"
+    "    r RADIUS (corner rounding in DIP, 0-10000, e.g. r 20)\n"
+    "    s WIDTH HEIGHT (DIP or percent of each shape's current dimension, e.g. s 50% 100%)\n"
+    "    Repeat r,g,b letters for channel ratios. Transparency is 0-100 percent.\n"
     "  fw3design-cli bounds FILE SHAPE X Y WIDTH HEIGHT\n"
     "  fw3design-cli color FILE SHAPE fill|stroke '#RRGGBB[AA]'|default\n"
     "  fw3design-cli label FILE SHAPE TEXT\n"
@@ -289,7 +298,7 @@ bool edit(std::wstring_view command, Args args, design::Document& doc) {
         if (!kind || *kind == design::Kind::compound ||
             !number(args[1], p.x) || !number(args[2], p.y) || !number(args[3], size) || size < 2)
             return false;
-        const auto shape = design::make_shape(*kind, p, size);
+        const auto shape = design::make_primitive(*kind, p, size);
         if (!design::valid(shape)) return false;
         doc.shapes.push_back(shape);
         return true;
@@ -470,7 +479,9 @@ bool edit(std::wstring_view command, Args args, design::Document& doc) {
             return false;
         const auto color = design::parse_color(winrt::to_string(value));
         if (value != L"default" && !color) return false;
-        (part == L"fill" ? s.fillColor : s.strokeColor) = color;
+        design::StylePatch patch;
+        (part == L"fill" ? patch.fill : patch.stroke).emplace(color);
+        design::apply_style(s, patch);
         return true;
     }
     if (command == L"resize" && args.size() == 3) {
@@ -661,24 +672,14 @@ int wmain(int argc, wchar_t** argv) {
                     return fail("invalid console target shape.");
                 indices.push_back(index - 1);
             }
-            std::ranges::sort(indices);
-            if (std::adjacent_find(indices.begin(), indices.end()) != indices.end())
-                return fail("console target shapes must be distinct.");
             auto changes = design::prepare_console_edit(doc, indices, argv[3]);
             if (changes.status != design::ConsoleStatus::ready && changes.status != design::ConsoleStatus::unchanged) {
                 const auto message = winrt::to_string(design::console_status_text(changes.status));
                 return fail(message.c_str());
             }
-            if (changes.action == design::ConsoleAction::copy || changes.action == design::ConsoleAction::paste)
-                return fail("clipboard commands are available from the FW3 Design window console.");
-            if (changes.action == design::ConsoleAction::remove) {
-                design::sync_connector_positions(doc);
-                for (auto i = changes.indices.rbegin(); i != changes.indices.rend(); ++i)
-                    doc.shapes.erase(doc.shapes.begin() + *i);
-            } else {
-                for (std::size_t i = 0; i < changes.indices.size(); ++i)
-                    doc.shapes[changes.indices[i]] = std::move(changes.shapes[i]);
-            }
+            for (std::size_t i = 0; i < changes.indices.size(); ++i)
+                doc.shapes[changes.indices[i]] = std::move(changes.shapes[i]);
+            for (auto& arrow : changes.arrows) doc.shapes.push_back(std::move(arrow));
         } else if (command == L"align" || command == L"align-board" || command == L"distribute" || command == L"stack") {
             if (const int status = arrange(command, Args(argv + 3, argc - 3), doc)) return status;
         } else if (!(command == L"read" && argc == 3) && !edit(command, Args(argv + 3, argc - 3), doc)) {

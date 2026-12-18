@@ -891,7 +891,8 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 	subBreak(-1),
 	pdoc(pdoc_),
 	encodingFamily(pdoc_->CodePageFamily()),
-	preprs(preprs_) {
+	preprs(preprs_),
+	splitSpaces(pvsDraw && pvsDraw->spacePercent != 100) {
 
 	// Search for first visible break
 	// First find the first visible character
@@ -984,7 +985,9 @@ TextSegment BreakFinder::Next() {
 				}
 				repr = preprs->GetRepresentation(std::string_view(chars, charWidth));
 			}
-			if (((nextBreak > 0) && (ll->styles[nextBreak] != ll->styles[nextBreak - 1])) ||
+			// Keep runs of adjusted spaces separate for both measuring and drawing.
+			if ((splitSpaces && nextBreak > prev && ((ch == ' ') != (chars[-1] == ' '))) ||
+					((nextBreak > 0) && (ll->styles[nextBreak] != ll->styles[nextBreak - 1])) ||
 					repr ||
 					(nextBreak == saeNext)) {
 				while ((nextBreak >= saeNext) && (saeNext < lineRange.Last())) {

@@ -153,6 +153,7 @@ void PdfView::appearance() {
 }
 
 void PdfView::display(std::shared_ptr<const PdfDocument> document, size_t page, PdfFit fit, bool facing) {
+    motion_.cancel();
     reset_text();
     if (layoutJob_) layoutJob_->stop.request_stop();
     layoutJob_.reset();
@@ -230,6 +231,7 @@ void PdfView::remember_location() {
 }
 
 void PdfView::go_to(size_t page) {
+    motion_.cancel();
     if (!document_ || !page || page > pdf_pages(*document_)) return;
     if (!facing() ? page != this->page() : (page - 1) / 2 != page_ / 2) remember_location();
     change_page(page);
@@ -308,6 +310,7 @@ void PdfView::set_facing(bool facing) {
 }
 
 void PdfView::set_continuous(bool enabled) {
+    motion_.cancel();
     if (!document_ || continuous_ == enabled) return;
     continuous_ = enabled;
     reset_text();
@@ -344,6 +347,7 @@ void PdfView::finish_layout() {
 }
 
 void PdfView::set_fit(PdfFit fit, double zoom) {
+    motion_.cancel();
     const auto previous = options_;
     options_.fit = fit;
     options_.zoom = std::clamp(zoom, 0.125, 5.0);
@@ -355,6 +359,7 @@ void PdfView::set_fit(PdfFit fit, double zoom) {
 }
 
 void PdfView::zoom(int steps) {
+    motion_.cancel();
     if (continuous_ready()) {
         const auto current = options_.fit == PdfFit::manual ? options_.zoom : percent() / 100.0;
         set_fit(PdfFit::manual, std::clamp(current * std::pow(1.2, steps), 0.125, 5.0));
@@ -1091,6 +1096,12 @@ void PdfView::scroll(int bar, unsigned action) {
     }
 }
 
+void PdfView::scroll_pixels(int delta) {
+    if (!delta) return;
+    if (continuous_ready()) scroll_continuous(continuousTop_ + delta);
+    else move(SB_VERT, top_ + delta);
+}
+
 void PdfView::wheel(int delta, bool horizontal, bool control) {
     const auto accumulate = [](int amount, int& remainder) {
         const auto total = amount + remainder;
@@ -1106,22 +1117,22 @@ void PdfView::wheel(int delta, bool horizontal, bool control) {
         if (const auto pixels = accumulate(distance, horizontalWheel_)) move(SB_HORZ, left_ + pixels);
         return;
     }
-    if (continuous_ready()) {
-        if (const auto pixels = accumulate(distance, verticalWheel_)) scroll_continuous(continuousTop_ - pixels);
-        return;
+    if (!continuous_ready()) {
+        if (!bitmap_ || shownPage_ != page_) return;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (page_pixels().cy + ui_.px(padding) * 2 <= client.bottom) {
+            if (const auto steps = accumulate(delta, pageWheel_)) step(steps > 0 ? -1 : 1);
+            return;
+        }
     }
-    if (!bitmap_ || shownPage_ != page_) return;
-    RECT client{};
-    GetClientRect(hwnd_, &client);
-    const auto limit = page_pixels().cy + ui_.px(padding) * 2 - client.bottom;
-    if (limit > 0) {
-        if (const auto pixels = accumulate(distance, verticalWheel_)) move(SB_VERT, top_ - pixels);
-    } else if (const auto steps = accumulate(delta, pageWheel_)) {
-        step(steps > 0 ? -1 : 1);
-    }
+    const int pixels = -accumulate(distance, verticalWheel_);
+    scroll_pixels(smoothScroll_ ? motion_.start(hwnd_, pixels) : pixels);
 }
 
 LRESULT PdfView::message(UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_VSCROLL || message == WM_KEYDOWN || message == WM_LBUTTONDOWN ||
+        message == WM_SHOWWINDOW || message == WM_SIZE) motion_.cancel();
     switch (message) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
@@ -1139,7 +1150,12 @@ LRESULT PdfView::message(UINT message, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;
     case WM_SIZE: update(); schedule(); return 0;
-    case WM_TIMER: if (wp == renderTimer) render(); return 0;
+    case WM_TIMER:
+        if (wp == renderTimer) render();
+        return 0;
+    case WheelScroll::frame:
+        scroll_pixels(motion_.advance(wp));
+        return 0;
     case renderReady: render(); return 0;
     case textReady:
         update_selection();
@@ -1215,6 +1231,7 @@ LRESULT PdfView::message(UINT message, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_NCDESTROY:
+        motion_.cancel();
         reset_text();
         if (layoutJob_) layoutJob_->stop.request_stop();
         KillTimer(hwnd_, renderTimer);

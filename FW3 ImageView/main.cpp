@@ -1498,7 +1498,7 @@ public:
         if (gdiplus) Gdiplus::GdiplusShutdown(gdiplus);
     }
     int prepare_startup(int show) {
-        show = ui::restore_window_placement(hwnd, viewKey, show);
+        show = ui::prepare_window(hwnd, viewKey, show);
         const auto legacy = read_view_setting(captureKey, L"GridPercent", 5, 100);
         captureGridTenths = read_view_setting(captureKey, captureGridValue, legacy * 10, 1000);
         view.mode = static_cast<FitMode>(read_view_setting(viewKey, modeValue, static_cast<DWORD>(view.mode),
@@ -2066,7 +2066,6 @@ public:
             return 0;
         }
         case WM_DESTROY:
-            if (saveButton) ui::save_window_placement(hwnd, viewKey, fullscreen ? &windowedPlacement : nullptr);
             capture.end();
             stop_archive();
             PostQuitMessage(error ? 1 : 0);

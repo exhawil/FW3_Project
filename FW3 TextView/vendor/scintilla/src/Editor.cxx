@@ -42,6 +42,7 @@
 #include "Platform.h"
 
 #include "CharacterType.h"
+#include "ListMarker.h"
 #include "CharacterCategoryMap.h"
 #include "Position.h"
 #include "UniqueString.h"
@@ -283,7 +284,7 @@ PointDocument Editor::DocumentPointFromView(Point ptView) const {
 		ptDocument.y += ptOrigin.y;
 	} else {
 		ptDocument.x += xOffset;
-		ptDocument.y += static_cast<double>(topLine * vs.lineHeight);
+		ptDocument.y += static_cast<double>(topLine * vs.lineHeight + scrollPixels);
 	}
 	return ptDocument;
 }
@@ -360,7 +361,9 @@ Point Editor::LocationFromPosition(SelectionPosition pos, PointEnd pe) {
 	const PRectangle rcClient = GetTextRectangle();
 	RefreshStyleData();
 	AutoSurface surface(this);
-	return view.LocationFromPosition(surface, *this, pos, topLine, vs, pe, rcClient);
+	Point point = view.LocationFromPosition(surface, *this, pos, topLine, vs, pe, rcClient);
+	point.y -= scrollPixels;
+	return point;
 }
 
 Point Editor::LocationFromPosition(Sci::Position pos, PointEnd pe) {
@@ -417,7 +420,7 @@ Sci::Position Editor::PositionFromLineX(Sci::Line lineDoc, int x) {
 }
 
 Sci::Line Editor::LineFromLocation(Point pt) const noexcept {
-	return pcs->DocFromDisplay(static_cast<int>(pt.y) / vs.lineHeight + topLine);
+	return pcs->DocFromDisplay((static_cast<int>(pt.y) + scrollPixels) / vs.lineHeight + topLine);
 }
 
 void Editor::SetTopLine(Sci::Line topLineNew) {
@@ -1956,10 +1959,22 @@ void Editor::Paint(Surface *surfaceWindow, PRectangle rcArea) {
 		return;
 	}
 
+	// Width tracking normally only grows. After a deletion or scale change,
+	// remeasure the viewport once without scanning off-screen lines.
+	const bool measureAll = trackLineWidth && !Wrapping() && rcArea.top <= 0 &&
+		((remeasureWidth && rcArea.bottom >= rcClient.bottom) ||
+		 (topLine == 0 && pcs->LinesDisplayed() <= LinesOnScreen() &&
+		  rcArea.bottom >= pcs->LinesDisplayed() * vs.lineHeight));
+	if (measureAll) {
+		remeasureWidth = false;
+		view.lineWidthMaxSeen = 0;
+	}
 	view.PaintText(surfaceWindow, *this, vs, rcArea, rcClient);
 
-	if (horizontalScrollBarVisible && trackLineWidth && (view.lineWidthMaxSeen > scrollWidth)) {
-		scrollWidth = view.lineWidthMaxSeen;
+	const int measured = std::max(1, view.lineWidthMaxSeen);
+	if (horizontalScrollBarVisible && trackLineWidth && !Wrapping() &&
+		(measured > scrollWidth || (measureAll && measured < scrollWidth))) {
+		scrollWidth = measured;
 		if (!FineTickerRunning(TickReason::widen)) {
 			FineTickerStart(TickReason::widen, tickerIntervalWiden, tickerIntervalWiden/tickerToleranceFraction);
 		}
@@ -2852,6 +2867,12 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 			braces[1] = MovePositionForInsertion(braces[1], mh.position, mh.length);
 		} else if (FlagSet(mh.modificationType, ModificationFlags::DeleteText)) {
 			sel.MovePositions(false, mh.position, mh.length);
+			// A partial repaint cannot determine which remaining line is widest.
+			if (trackLineWidth && !Wrapping() && scrollWidth > GetTextRectangle().Width() &&
+				pcs->LinesDisplayed() > 1) {
+				remeasureWidth = true;
+				Redraw();
+			}
 			braces[0] = MovePositionForDeletion(braces[0], mh.position, mh.length);
 			braces[1] = MovePositionForDeletion(braces[1], mh.position, mh.length);
 		}
@@ -3350,9 +3371,28 @@ void Editor::NewLine() {
 			const Sci::Position lineStart = pdoc->LineStart(line);
 			if (positionInsert > lineStart) {
 				const Sci::Position indentEnd = std::min(positionInsert, pdoc->GetLineIndentPosition(line));
-				if (indentEnd > lineStart) {
+				const auto marker = ParseListMarker([&](int offset) {
+					return offset < positionInsert - indentEnd ? pdoc->CharAt(indentEnd + offset) : '\0';
+				});
+				const Sci::Position body = indentEnd + marker.body;
+				if (marker.body && body == positionInsert && positionInsert == pdoc->LineEnd(line)) {
+					// Enter on an empty list item terminates the list at its current indentation.
+					if (pdoc->DeleteChars(indentEnd, marker.body))
+						sel.Range(r) = SelectionRange(indentEnd);
+					continue;
+				}
+				if (body > lineStart) {
 					indentedLine = eol;
-					indentedLine += RangeText(lineStart, indentEnd);
+					indentedLine += RangeText(lineStart, body);
+					if (marker.digits) {
+						// Increment in place to retain leading zeros and the original delimiter.
+						const size_t first = eol.size() + (indentEnd - lineStart);
+						size_t digit = first + marker.digits;
+						while (digit > first && indentedLine[digit-1] == '9')
+							indentedLine[--digit] = '0';
+						if (digit == first) indentedLine.insert(first, 1, '1');
+						else ++indentedLine[digit-1];
+					}
 					insertion = indentedLine;
 				}
 			}
@@ -7249,6 +7289,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 
 	case Message::SetWrapMode:
 		if (vs.SetWrapState(static_cast<Wrap>(wParam))) {
+			remeasureWidth = true;
 			xOffset = 0;
 			ContainerNeedsUpdate(Update::HScroll);
 			InvalidateStyleRedraw();
@@ -8398,6 +8439,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 
 	case Message::SetZoom:
 		if (SetAppearance(vs.zoomLevel, static_cast<int>(wParam))) {
+			remeasureWidth = true;
 			NotifyZoom();
 		}
 		break;
@@ -8926,6 +8968,30 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 
 	case Message::GetMultipleSelection:
 		return multipleSelection;
+
+	case Message::Fw3ScrollPixels: {
+		const int height = std::max(1, vs.lineHeight);
+		const int pixels = scrollPixels + static_cast<int>(lParam);
+		const int fraction = wParam ? (pixels % height + height) % height : 0;
+		const auto line = topLine + (pixels - fraction) / height;
+		const int offset = line >= 0 && line < MaxScrollPos() ? fraction : 0;
+		const bool changed = offset != scrollPixels;
+		scrollPixels = offset;
+		if (line != topLine) ScrollTo(line);
+		if (changed) Redraw();
+		return scrollPixels;
+	}
+
+	case Message::Fw3SetSpacing: {
+		const int line = std::clamp(static_cast<int>(wParam), 100, 300);
+		const int space = std::clamp(static_cast<int>(lParam), 50, 300);
+		if (line != vs.linePercent || space != vs.spacePercent) {
+			vs.linePercent = line;
+			vs.spacePercent = space;
+			InvalidateStyleRedraw();
+		}
+		break;
+	}
 
 	case Message::Fw3SetAutoIndent:
 		fw3AutoIndent = wParam != 0;

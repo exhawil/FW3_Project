@@ -700,6 +700,8 @@ enum class Message {
 	GetMultipleSelection = 2564,
 	SetAdditionalSelectionTyping = 2565,
 	Fw3SetAutoIndent = 52000,
+	Fw3SetSpacing = 52001,
+	Fw3ScrollPixels = 52002,
 	GetAdditionalSelectionTyping = 2566,
 	SetAdditionalCaretsBlink = 2567,
 	GetAdditionalCaretsBlink = 2568,

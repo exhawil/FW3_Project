@@ -4,6 +4,7 @@
 #include "Fw3Ui.hpp"
 #include "file_state.hpp"
 #include "find.hpp"
+#include "wheel_scroll.hpp"
 #include <array>
 #include <optional>
 #include <set>
@@ -21,6 +22,7 @@ public:
     void appearance(int bodySize);
     void set_text_size(int bodySize);
     void set_wrap(bool enabled);
+    void set_smooth_scroll(bool enabled) { cancel_scroll(); smoothScroll_ = enabled; }
     size_t first_line() const;
     std::optional<TextRange> selection() const;
     void clear_selection();
@@ -52,6 +54,10 @@ private:
     void wrap_span(HDC dc, WrappedCell& cell, std::wstring_view text, unsigned ink, unsigned heading, int width,
                    size_t offset = 0);
     void scroll_wrapped(int delta);
+    void scroll_lines(int delta);
+    void scroll_pixels(int delta);
+    void cancel_scroll();
+    int pixelOffset_{};
     int draw_run(HDC dc, std::wstring_view text, unsigned ink, unsigned heading, int x,
                  int y, int right, COLORREF selection, int origin, std::optional<TextPoint> point = {});
     struct Fragment {
@@ -91,6 +97,8 @@ private:
     int top_{}, left_{}, gutter_{}, lineHeight_{}, unit_{}, charWidth_{}, monoWidth_{};
     int anchor_ = -1, selected_ = -1;
     int wheel_{}, horizontalWheel_{};
+    WheelScroll motion_;
+    bool smoothScroll_{};
     int bodySize_ = ui::metrics::bodyText;
     std::array<HFONT, 7 * 16> fonts_{};
     std::unordered_map<size_t, size_t> asciiPrefixes_;

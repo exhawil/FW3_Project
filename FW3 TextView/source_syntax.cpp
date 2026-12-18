@@ -4,6 +4,7 @@
 #include <Lexilla.h>
 #include <Scintilla.h>
 #include <SciLexer.h>
+#include <Fw3Markdown.h>
 #include <string>
 
 namespace fw3::text {
@@ -27,6 +28,27 @@ ui::SyntaxColor cpp_color(const StyleSpec& style) noexcept {
 }
 
 } // namespace
+
+void configure_source_text(HWND view) {
+    // DirectWrite measures and draws fallback glyphs at the current zoom, including Hangul.
+    SendMessageW(view, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC, 0);
+    SendMessageW(view, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
+    SendMessageW(view, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
+    SendMessageW(view, SCI_SETFONTQUALITY, SC_EFF_QUALITY_ANTIALIASED, 0);
+}
+
+void ZoomSave::schedule(HWND owner, const wchar_t* settings, int points) {
+    settings_ = settings;
+    points_ = points;
+    if (!SetTimer(owner, timer, 300, nullptr)) flush(owner);
+}
+
+void ZoomSave::flush(HWND owner) {
+    if (!settings_) return;
+    KillTimer(owner, timer);
+    (void)ui::write_setting(settings_, L"TextPoints", points_);
+    settings_ = nullptr;
+}
 
 void set_source_wrap(HWND view, bool enabled) {
     const auto mode = enabled ? SC_WRAP_WORD : SC_WRAP_NONE;
@@ -77,24 +99,44 @@ bool set_source_lexer(HWND view, const SyntaxProfile* syntax, const char* name) 
     return lexer != nullptr;
 }
 
+void set_source_selection(HWND view, const ui::Context& ui, COLORREF highlight) {
+    const auto& c = ui.colors();
+    const bool search = highlight != CLR_INVALID;
+    const auto back = ui.high_contrast() ? c.accent : search ? highlight : c.pressed;
+    const int brightness = 299 * GetRValue(back) + 587 * GetGValue(back) + 114 * GetBValue(back);
+    const auto fore = ui.high_contrast() ? c.onAccent :
+        search ? (brightness >= 128000 ? RGB(0,0,0) : RGB(255,255,255)) :
+        ui::document_color(ui, ui::SyntaxColor::normal);
+    SendMessageW(view, SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, opaque(back));
+    SendMessageW(view, SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_TEXT, opaque(fore));
+    SendMessageW(view, SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_INACTIVE_BACK, opaque(search ? back : c.subtle));
+    SendMessageW(view, search ? SCI_SETELEMENTCOLOUR : SCI_RESETELEMENTCOLOUR,
+                 SC_ELEMENT_SELECTION_INACTIVE_TEXT, opaque(fore));
+}
+
 void style_source(HWND view, const ui::Context& ui, const SyntaxProfile* profile,
-                  std::string_view lexer) {
+                  std::string_view lexer, COLORREF foreground, COLORREF background) {
     const auto send = [view](UINT message, WPARAM wp = 0, LPARAM lp = 0) {
         return SendMessageW(view, message, wp, lp);
     };
     const auto& c = ui.colors();
-    const auto text = ui::document_color(ui, ui::SyntaxColor::normal);
+    const bool customText = foreground != CLR_INVALID && !ui.high_contrast();
+    const auto text = customText ? foreground : ui::document_color(ui, ui::SyntaxColor::normal);
+    const auto paper = background != CLR_INVALID && !ui.high_contrast() ? background : c.surface;
     const auto normal = ui::document_font_style(true, false);
     const auto bold = ui::document_font_style(true, true);
     char normalFace[LF_FACESIZE]{}, boldFace[LF_FACESIZE]{};
-    WideCharToMultiByte(CP_UTF8, 0, normal.face, -1, normalFace, LF_FACESIZE, nullptr, nullptr);
+    // DirectWrite takes the family name and weight separately. The GDI semilight
+    // face name can resolve to a proportional fallback and break tab alignment.
+    const auto family = send(SCI_GETTECHNOLOGY) == SC_TECHNOLOGY_DEFAULT ? normal.face : bold.face;
+    WideCharToMultiByte(CP_UTF8, 0, family, -1, normalFace, LF_FACESIZE, nullptr, nullptr);
     WideCharToMultiByte(CP_UTF8, 0, bold.face, -1, boldFace, LF_FACESIZE, nullptr, nullptr);
     const auto setFont = [&](int style, const char* face, LONG weight) {
         send(SCI_STYLESETFONT, style, reinterpret_cast<LPARAM>(face));
         send(SCI_STYLESETWEIGHT, style, weight);
     };
     send(SCI_STYLESETFORE, STYLE_DEFAULT, text);
-    send(SCI_STYLESETBACK, STYLE_DEFAULT, c.surface);
+    send(SCI_STYLESETBACK, STYLE_DEFAULT, paper);
     setFont(STYLE_DEFAULT, normalFace, normal.weight);
     send(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, ui::metrics::bodyText * 75);
     send(SCI_STYLECLEARALL);
@@ -106,17 +148,26 @@ void style_source(HWND view, const ui::Context& ui, const SyntaxProfile* profile
     send(SCI_STYLESETFORE, STYLE_BRACEBAD, c.error);
     send(SCI_STYLESETBACK, STYLE_BRACEBAD, c.subtle);
     send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET, opaque(text));
-    send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, opaque(ui.high_contrast() ? c.accent : c.pressed));
-    send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_TEXT, opaque(ui.high_contrast() ? c.onAccent : text));
-    send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_INACTIVE_BACK, opaque(c.subtle));
+    set_source_selection(view, ui);
     const bool cpp = lexer == "cpp" && profile == default_syntax("cpp");
     for (const auto& style : syntax_styles(lexer)) {
         if (style.index == STYLE_LINENUMBER || style.index == STYLE_BRACELIGHT ||
             style.index == STYLE_BRACEBAD || style.index == STYLE_DEFAULT) continue;
-        send(SCI_STYLESETFORE, style.index, ui::document_color(ui, cpp ? cpp_color(style) : style.color,
-             cpp ? ui::SyntaxPalette::cpp : ui::SyntaxPalette::standard));
+        const auto role = cpp ? cpp_color(style) : style.color;
+        if (role != ui::SyntaxColor::normal || !customText)
+            send(SCI_STYLESETFORE, style.index, ui::document_color(ui, role,
+                 cpp ? ui::SyntaxPalette::cpp : ui::SyntaxPalette::standard));
         if (!cpp && style.bold) setFont(style.index, boldFace, bold.weight);
         send(SCI_STYLESETITALIC, style.index, style.italic);
+    }
+    if (lexer == "markdown" && !send(SCI_GETREADONLY)) {
+        for (const int marker : {SCE_MARKDOWN_HEADER1, SCE_MARKDOWN_HEADER2, SCE_MARKDOWN_HEADER3,
+                 SCE_MARKDOWN_HEADER4, SCE_MARKDOWN_HEADER5, SCE_MARKDOWN_HEADER6, SCE_MARKDOWN_ULIST_ITEM,
+                 SCE_MARKDOWN_OLIST_ITEM, SCE_MARKDOWN_BLOCKQUOTE, SCE_MARKDOWN_HRULE,
+                 SCE_MARKDOWN_FRONT_MARK, SCE_MARKDOWN_DELIMITER}) {
+            send(SCI_STYLESETFORE, marker, ui.high_contrast() ? c.onAccent : c.accent);
+            send(SCI_STYLESETBACK, marker, ui.high_contrast() ? c.accent : c.pressed);
+        }
     }
 }
 

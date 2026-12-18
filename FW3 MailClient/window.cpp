@@ -530,7 +530,8 @@ struct App {
         bool restoreBrowse{};
         std::optional<size_t> backgroundSelectionVersion;
         int browseAnchorRow{-1};
-        SummaryFilter filter() const { return {folder,text,unread,ascending,order,wholeMailbox}; }
+        SearchField field{};
+        SummaryFilter filter() const { return {folder,text,unread,ascending,order,wholeMailbox,field}; }
         bool uses_date_pages() const { return text.empty() && order == SummaryOrder::date; }
     };
     struct SearchResult {
@@ -561,6 +562,7 @@ struct App {
     int toolbarHeight{};
     bool loading{}, signingIn{}, recipientsExpanded{}, metadataScrollbar{}, compactActions{}, unreadOnly{}, ascending{};
     bool listUnread{}, listAscending{};
+    SearchField searchField{}, listField{};
     bool searchWholeMailbox{}, listWholeMailbox{}, searchIndexMissing{};
     SummaryOrder order{SummaryOrder::date}, listOrder{SummaryOrder::date};
     int dateLineHeight{}, dateTextWidth{}, bodyWheelRemainder{}, metadataLines{}, metadataMeasureWidth{-1};
@@ -685,7 +687,7 @@ struct App {
         const auto* item = view_row(messageList.selected());
         return item ? &item->row : nullptr;
     }
-    SummaryFilter summary_filter() const { return {listFolder,listQuery,listUnread,listAscending,listOrder}; }
+    SummaryFilter summary_filter() const { return {listFolder,listQuery,listUnread,listAscending,listOrder,listWholeMailbox,listField}; }
 };
 
 NOTIFYICONDATAW tray_icon(HWND window) {
@@ -1302,7 +1304,7 @@ void layout(App& a, bool panesOnly = false) {
         fixed(settings, stop);
         fixed(refresh, stop - iconButton - gap);
         const auto row = c.rect(margin,fixedY,stop - iconButton - 2 * gap,fixedY + iconButton);
-        constexpr int scopeWidth = 65;
+        const int scopeWidth = a.searchField == SearchField::all ? 65 : 132;
         a.displayedSearch = std::min(a.preferredSearch,
             std::max(minSearch,width - margin * 2 - scopeWidth - c.dip(ui::ToolbarLayout::group_overhead(c,2))));
         a.toolbar.place(row, {{{a.button(composeMail),81}},
@@ -2084,7 +2086,7 @@ void start_contact_scan(App& a) {
 bool same_view(const App& a,std::string_view search) {
     return a.listFolder == a.folder && a.listQuery == search && a.listUnread == a.unreadOnly &&
         a.listAscending == a.ascending && a.listOrder == a.order &&
-        a.listWholeMailbox == (!search.empty() && a.searchWholeMailbox);
+        (search.empty() || a.listField == a.searchField) && a.listWholeMailbox == (!search.empty() && a.searchWholeMailbox);
 }
 
 void apply_rows(App& a,std::string_view search,const std::vector<DayGroup>& days,std::vector<Id> ids,Id version,
@@ -2116,6 +2118,7 @@ void apply_rows(App& a,std::string_view search,const std::vector<DayGroup>& days
     a.listIds = std::move(ids);
     a.listFolder = a.folder;
     a.listQuery = search;
+    a.listField = a.searchField;
     a.listWholeMailbox = !search.empty() && a.searchWholeMailbox;
     a.listUnread = a.unreadOnly;
     a.listAscending = a.ascending;
@@ -2224,6 +2227,7 @@ void refresh_rows(App& a, Id reveal = 0, ActionFocus actionFocus = {},bool keepS
         }
         a.queuedSearch = App::SearchRequest{a.database,a.folder,search,a.unreadOnly,a.ascending,a.order,
             a.searchSequence,reveal,requestedSelection,anchor,std::move(actionFocus),wholeMailbox,restoreBrowse};
+        a.queuedSearch->field = a.searchField;
         a.queuedSearch->browseAnchorRow = anchorRow;
         if (background) a.queuedSearch->backgroundSelectionVersion = a.messageList.selection_version();
         if (!a.worker.joinable() && (switchingFolder || !same_view(a,search))) SetWindowTextW(a.status,search.empty() ?
@@ -5616,13 +5620,14 @@ void message_menu(App& a, const POINT* context = nullptr) {
         const auto selectionVersion = a.messageList.selection_version();
         const auto revision = a.version;
         const auto query = a.listQuery;
+        const auto field = a.listField;
         const auto order = a.listOrder;
         const auto ascending = a.listAscending;
         const auto unread = a.listUnread;
         const auto* selectionStore = a.store.get();
         const auto sameSelection = [&] {
             return a.store.get() == selectionStore && a.version == revision && a.folder == source && a.listFolder == source &&
-                a.listWholeMailbox == wholeMailbox && a.listQuery == query && a.listOrder == order && a.listAscending == ascending &&
+                a.listWholeMailbox == wholeMailbox && a.listQuery == query && a.listField == field && a.listOrder == order && a.listAscending == ascending &&
                 a.listUnread == unread && a.messageList.selection_version() == selectionVersion &&
                 a.messageList.selection_ranges() == selection;
         };
@@ -6769,10 +6774,17 @@ void sync_menu(App& a) {
 }
 
 void update_search_scope(App& a) {
-    SetWindowTextW(a.searchScope,a.searchWholeMailbox ? L"사서함" : L"폴더");
-    const auto hint = a.searchWholeMailbox ? L"현재 사서함 전체 검색" : L"현재 폴더 검색";
-    ui::update_tooltip(a.searchScope,hint);
-    SendMessageW(a.search,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(hint));
+    std::wstring caption = a.searchWholeMailbox ? L"사서함" : L"폴더";
+    std::wstring hint = a.searchWholeMailbox ? L"현재 사서함 전체" : L"현재 폴더";
+    if (a.searchField != SearchField::all) {
+        const auto label = a.searchField == SearchField::sender ? L"보낸 사람" : L"받는 사람";
+        caption.append(L" · ").append(label);
+        hint.append(L" · ").append(label);
+    }
+    hint += L" 검색";
+    SetWindowTextW(a.searchScope,caption.c_str());
+    ui::update_tooltip(a.searchScope,hint.c_str());
+    SendMessageW(a.search,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(hint.c_str()));
 }
 
 void create_main_controls(App& a) {
@@ -6786,6 +6798,8 @@ void create_main_controls(App& a) {
     a.search = child(a.window, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, searchField);
     a.searchScope = child(a.window,WC_BUTTONW,L"검색 범위",WS_TABSTOP,searchScopeMenu);
     ui::add_tooltip(a.searchScope,L"검색 범위");
+    const auto field = ui::read_setting(appName,L"SearchField",0);
+    if (field <= static_cast<DWORD>(SearchField::recipients)) a.searchField = static_cast<SearchField>(field);
     a.searchWholeMailbox = ui::read_setting(appName,L"SearchWholeMailbox",0) != 0;
     update_search_scope(a);
     a.folders = child(a.window, WC_TREEVIEWW, L"메일함", WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT |
@@ -6970,15 +6984,29 @@ LRESULT command(App& a, int id, int notification) {
         break;
     case nextPane: case previousPane: if (!a.reader) focus_mail_pane(a,id == previousPane); break;
     case searchScopeMenu: {
-        constexpr int folderScope = 1, mailboxScope = 2;
+        constexpr int folderScope = 1, mailboxScope = 2, allFields = 3, senderOnly = 4, recipientsOnly = 5;
         Menu menu;
         menu.add(folderScope,L"현재 폴더",a.searchWholeMailbox ? 0 : MF_CHECKED);
         menu.add(mailboxScope,L"현재 사서함 전체",a.searchWholeMailbox ? MF_CHECKED : 0);
+        menu.separator();
+        menu.add(allFields,L"전체 항목",a.searchField == SearchField::all ? MF_CHECKED : 0);
+        menu.add(senderOnly,L"보낸 사람",a.searchField == SearchField::sender ? MF_CHECKED : 0);
+        menu.add(recipientsOnly,L"받는 사람",a.searchField == SearchField::recipients ? MF_CHECKED : 0);
         const auto selected = menu.show(a.window,a.searchScope,a.core);
-        if (selected && a.searchWholeMailbox != (selected == mailboxScope)) {
-            a.searchWholeMailbox = selected == mailboxScope;
+        const auto oldField = a.searchField;
+        const auto oldScope = a.searchWholeMailbox;
+        switch (selected) {
+        case folderScope: a.searchWholeMailbox = false; break;
+        case mailboxScope: a.searchWholeMailbox = true; break;
+        case allFields: a.searchField = SearchField::all; break;
+        case senderOnly: a.searchField = SearchField::sender; break;
+        case recipientsOnly: a.searchField = SearchField::recipients; break;
+        }
+        if (oldField != a.searchField || oldScope != a.searchWholeMailbox) {
             ui::write_setting(appName,L"SearchWholeMailbox",a.searchWholeMailbox ? 1 : 0);
+            ui::write_setting(appName,L"SearchField",static_cast<DWORD>(a.searchField));
             update_search_scope(a);
+            if (oldField != a.searchField) layout(a);
             if (GetWindowTextLengthW(a.search)) {
                 KillTimer(a.window,searchTimer);
                 refresh_rows(a);
@@ -8073,7 +8101,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 if (add_tray_icon(*a)) {
                     if (IsWindowVisible(window)) {
                         save_folder_tree_state(*a);
-                        ui::save_window_placement(window,appName);
                         ShowWindow(window,SW_HIDE);
                     }
                     return 0;
@@ -8119,14 +8146,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 if (history && (a->exitRequested || a->closingForConversion || !IsWindowVisible(history)))
                     PostMessageW(history,WM_CLOSE,0,0);
             }
-            if (IsWindowVisible(window)) ui::save_window_placement(window,a->reader ? readerName : appName);
             DestroyWindow(window);
             return 0;
         case WM_ENDSESSION:
             if (wp) {
                 remove_tray_icon(*a);
                 save_folder_tree_state(*a);
-                if (IsWindowVisible(window)) ui::save_window_placement(window,a->reader ? readerName : appName);
             }
             return 0;
         case WM_DESTROY:
@@ -8247,7 +8272,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                             CW_USEDEFAULT, CW_USEDEFAULT, readId ? ui::scale(790,dpi) : 1200,
                                             readId ? ui::scale(650,dpi) : 760, nullptr, nullptr, instance, &app);
         if (!window) throw std::runtime_error("Could not open FW3 MailClient");
-        ShowWindow(window, ui::restore_window_placement(window,placement,show));
+        ui::show_window(window, placement, show);
         if (markRead) mark_opened_message(app);
         if (readerOption == L"--address-book" && argc == operand+1) SendMessageW(window,WM_COMMAND,addressBook,0);
         else if (draftId) show_draft(app,draftId);

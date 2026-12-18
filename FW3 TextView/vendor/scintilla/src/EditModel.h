@@ -53,6 +53,7 @@ using ModelStateShared = std::shared_ptr<ModelState>;
 class EditModel {
 public:
 	bool inOverstrike;
+	int scrollPixels = 0; // Offset within the top display line during wheel animation
 	int xOffset;		///< Horizontal scrolled amount in pixels
 	bool trackLineWidth;
 

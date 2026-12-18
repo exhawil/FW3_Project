@@ -1,4 +1,5 @@
 #include "docedit.hpp"
+#include "document.hpp"
 #include "extensions.hpp"
 #include "history.hpp"
 #include "mail_document.hpp"
@@ -8,6 +9,7 @@
 #include "Fw3Save.hpp"
 #include "Fw3Tabs.hpp"
 #include "source_syntax.hpp"
+#include "wheel_scroll.hpp"
 
 #include <Scintilla.h>
 #include <shellapi.h>
@@ -35,6 +37,7 @@ constexpr int maximumZoom = 24 - defaultTextPoints;
 constexpr auto className = L"FW3DocEdit";
 constexpr UINT completed = WM_APP + 1, backupCompleted = WM_APP + 2;
 constexpr UINT_PTR backupTimer = 1;
+constexpr auto defaultExtension = L".fw3doc";
 constexpr UINT documentTabsId = 90;
 constexpr UINT backupDelay = 3000;
 constexpr GUID openDialog{0xe2689239, 0x2649, 0x47c7, {0x8c, 0xc8, 0x64, 0xf8, 0x50, 0x7a, 0xb1, 0x50}};
@@ -42,8 +45,10 @@ constexpr ui::SaveFormat formats[]{{1, L"텍스트 문서", L"*.*", L"txt"}};
 constexpr ui::SaveDialogConfig saveDialog{formats, de::settings};
 enum Command { openFile = 100, saveFile, saveAs, settingsMenu, newFile, editView, previewView, viewInTextView,
                zoomOut, zoomIn, chooseExtension, toggleHistory, markdownBold, markdownItalic, markdownUnderline,
-               markdownStrikethrough, toggleWrap, toggleFind, findPrevious, findNext, recentMode, recoveryMode, lightTheme, darkTheme, togglePreview, resetZoom,
-               toggleLineSeparators, closeTab, nextTab, previousTab, newText, newMail, jumpLine, toggleWhitespace, toggleIndent, findField, focusFind };
+               markdownStrikethrough, toggleWrap, toggleFind, findPrevious, findNext, lineSpacing, spaceSpacing, tabSpacing, documentTextColor, documentBackColor,
+               scrollTabsLeft, scrollTabsRight, recentMode, recoveryMode, lightTheme, darkTheme, togglePreview, resetZoom,
+               toggleLineSeparators, closeTab, nextTab, previousTab, newMail, jumpLine, toggleWhitespace, toggleIndent, findField, focusFind,
+               normalScroll, smoothScroll, chooseFindHighlight };
 enum class Action { open, save, preview, viewer, history, recover, restore, removeRecovery, exit };
 
 struct InlineFormat {
@@ -75,9 +80,9 @@ constexpr Tool tools[]{
     {saveFile, L"저장", L"저장 (Ctrl+S)", Icon::save},
     {saveAs, L"다른 이름으로 저장", L"다른 이름으로 저장 (Ctrl+Shift+S)", Icon::saveAs},
     {settingsMenu, L"설정", L"설정", Icon::settings},
-    {newFile, L"새 문서 유형", L"새 텍스트 또는 메일 문서", Icon::newFile, Label::iconMenu},
-    {editView, L"편집", L"원본 편집 (Ctrl+M)", Icon::edit, Label::segment},
-    {previewView, L"미리보기", L"문서 미리보기 (Ctrl+M)", Icon::preview, Label::segment},
+    {newFile, L"새 문서", L"새 문서 (.fw3doc) (Ctrl+N)", Icon::newFile},
+    {editView, L"편집", L"원본 편집 (Ctrl+M)", Icon::edit, Label::outlined},
+    {previewView, L"보기", L"문서 보기 (Ctrl+M)", Icon::preview, Label::outlined},
     {viewInTextView, L"보기 모드로 열기", L"저장된 파일을 보기 모드로 열기", Icon::explorer},
     {zoomOut, L"글자 크기 줄이기", L"글자 크기 줄이기 (Ctrl+-)", Icon::zoomOut},
     {zoomIn, L"글자 크기 키우기", L"글자 크기 키우기 (Ctrl++)", Icon::zoomIn},
@@ -90,7 +95,14 @@ constexpr Tool tools[]{
     {toggleWrap, L"자동 줄바꿈", L"자동 줄바꿈 (Alt+Z)", Icon::wrap, Label::toggle},
     {toggleFind, L"문서에서 찾기", L"문서에서 찾기 (Ctrl+F)", Icon::search},
     {findPrevious, L"이전 결과", L"이전 결과 (Shift+F3)", Icon::previous},
-    {findNext, L"다음 결과", L"다음 결과 (F3)", Icon::next}
+    {findNext, L"다음 결과", L"다음 결과 (F3)", Icon::next},
+    {lineSpacing, L"줄 간격", L"줄 간격 조절 (%)", Icon::lineSpacing, Label::menu},
+    {spaceSpacing, L"공백 간격", L"공백 간격 조절 (%)", Icon::dimensionWidth, Label::menu},
+    {tabSpacing, L"탭 간격", L"탭 정지점 사이의 칸 수 조절", Icon::indentIncrease, Label::menu},
+    {documentTextColor, L"텍스트색", L"현재 문법의 기본 텍스트색", Icon::textTool, Label::colorIcon},
+    {documentBackColor, L"배경색", L"문서 배경색", Icon::fillBucket, Label::colorIcon},
+    {scrollTabsLeft, L"◀", L"왼쪽 문서 탭 표시", Icon::none, Label::segment},
+    {scrollTabsRight, L"▶", L"오른쪽 문서 탭 표시", Icon::none, Label::segment}
 };
 static_assert([] {
     for (size_t i = 0; i < std::size(tools); ++i)
@@ -105,6 +117,7 @@ struct Result {
     ui::SaveSelection selection;
     de::Encoding encoding;
     std::string rendered;
+    std::vector<tv::Range> formatting;
     std::string savedText;
     std::vector<de::BackupInfo> history;
     de::BackupInfo backup;
@@ -113,6 +126,7 @@ struct Result {
     std::wstring recoveredName;
     std::wstring error;
     bool saveAs{};
+    bool closeOnSave{};
     bool reencoded{};
 };
 
@@ -260,6 +274,28 @@ int read_zoom() {
     return points >= 6 && points <= 24 ? static_cast<int>(points) - defaultTextPoints : 0;
 }
 
+void render_markdown(std::string_view source, Result& result) {
+    const auto view = tv::markdown_draft(de::from_utf8(source));
+    auto& text = result.rendered;
+    for (const auto& row : view.rows) {
+        if (row.rule) text += "────────";
+        text.append(row.indent * 2, ' ');
+        for (size_t i = 0; i < row.cells.size(); ++i) {
+            if (i) text += '\t';
+            for (const auto& run : row.cells[i]) {
+                const auto start = text.size();
+                text += de::to_utf8(run.text);
+                const unsigned ink = run.ink | (row.heading || row.tableHeader ? tv::bold : 0u);
+                if ((ink & (tv::bold | tv::italic | tv::underline | tv::strike)) && text.size() > start)
+                    result.formatting.push_back({start, text.size() - start, ink});
+            }
+        }
+        text += '\n';
+        if (text.size() > de::maxTextBytes) throw de::Error(L"보기 문서가 너무 큽니다.");
+    }
+    if (!text.empty() && !source.ends_with('\n') && !source.ends_with('\r')) text.pop_back();
+}
+
 struct PreviewFile {
     fs::path directory;
     fs::path path;
@@ -275,13 +311,16 @@ std::string render_draft(const fs::path& cli, const fs::path& name, std::string_
     GUID guid{};
     wchar_t id[39]{};
     if (root.empty() || FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, id, 39))
-        throw de::Error(L"미리보기 파일을 만들 수 없습니다.");
+        throw de::Error(L"보기용 파일을 만들 수 없습니다.");
     PreviewFile file{root / (std::wstring(L".preview-") + id), {}};
-    if (!fs::create_directories(file.directory)) throw de::Error(L"미리보기 폴더를 만들 수 없습니다.");
+    if (!fs::create_directories(file.directory)) throw de::Error(L"보기용 폴더를 만들 수 없습니다.");
     file.path = file.directory / (name.empty() ? fs::path(L"제목 없음.txt") : name);
     (void)de::save(file.path, text, {CP_UTF8, true}, false);
     const std::wstring args[]{L"render", L"--", file.path.native()};
-    return de::textview_output(cli, args, de::maxTextBytes);
+    auto rendered = de::textview_output(cli, args, de::maxTextBytes);
+    // The CLI terminates formatted output with a newline even for an unterminated last line.
+    if (!text.ends_with('\n') && !text.ends_with('\r') && rendered.ends_with('\n')) rendered.pop_back();
+    return rendered;
 }
 
 struct DocumentTab {
@@ -296,7 +335,7 @@ struct DocumentTab {
 
     bool backup_discarded() const { return discardedRevision && discardedRevision == revision; }
     unsigned appearanceGeneration{};
-    bool recovered{}, previewing{};
+    bool recovered{}, previewing{}, previewValid{};
 
     bool dirty() const { return recovered || sci(editor, SCI_GETMODIFY) != 0; }
 };
@@ -326,7 +365,16 @@ private:
     ui::Context core_;
     ui::Theme theme_ = ui::read_theme(de::settings);
     ui::ToolbarLayout toolbar_;
+    int toolbarRight_{};
+    std::wstring extensionTip_;
+    HWND menuCaption_{};
+    HWND captionTrigger_{};
+    bool compactMenu_{};
+    void show_menu_caption(Command id);
+    void hide_menu_caption();
     ui::Tabs tabs_;
+    int firstTab_{};
+    void layout_tabs(int direction = 0);
     std::vector<DocumentTab> documents_;
     std::deque<fs::path> pendingOpen_;
     std::deque<de::SessionTab> pendingRestore_;
@@ -340,13 +388,36 @@ private:
     int barHeight_{};
     int lineDigits_{};
     int zoom_ = read_zoom();
+    DWORD linePercent_ = std::clamp(ui::read_setting(de::settings, L"LinePercent", 100), 100UL, 300UL);
+    DWORD spacePercent_ = std::clamp(ui::read_setting(de::settings, L"SpacePercent", 100), 50UL, 300UL);
+    DWORD tabWidth_ = std::clamp(ui::read_setting(de::settings, L"TabWidth", 4), 1UL, 16UL);
+    COLORREF documentBack_ = ui::read_setting(de::settings, L"DocumentBackground", CLR_INVALID);
+    std::wstring text_color_key() const;
+    void choose_document_color(Command id);
+    void update_color_buttons();
+    void apply_spacing();
+    void choose_spacing(Command id);
+    tv::ZoomSave zoomSave_;
     bool applyingZoom_{};
     bool wrap_ = tv::word_wrap();
+    bool smoothScroll_ = tv::smooth_scroll();
     bool whitespace_ = ui::read_setting(de::settings, L"Whitespace", 0) != 0;
     bool indent_ = ui::read_setting(de::settings, L"AutoIndent", 1) != 0;
     HWND findField_{};
     bool findOpen_{}, noMatch_{};
     void show_find(bool show);
+    static constexpr COLORREF defaultFindBack = RGB(255, 205, 64);
+    COLORREF findBack_ = ui::read_setting(de::settings, L"FindHighlight", CLR_INVALID);
+    HWND matchView_{};
+    LRESULT matchStart_{}, matchEnd_{};
+    void paint_match() {
+        if (matchView_) tv::set_source_selection(matchView_, core_, findBack_ == CLR_INVALID ? defaultFindBack : findBack_);
+    }
+    void clear_match() {
+        const auto view = matchView_;
+        matchView_ = nullptr;
+        if (view) tv::set_source_selection(view, core_);
+    }
     void find_match(bool backwards);
     void apply_preferences();
     bool lineSeparators_ = ui::read_setting(de::settings, L"LineSeparators", 0) != 0;
@@ -362,7 +433,7 @@ private:
     LRESULT message(UINT, WPARAM, LPARAM);
     bool init();
     HWND create_view(bool editing);
-    bool add_tab();
+    bool add_tab(bool blank = true);
     void activate_tab(int index);
     void close_tab(int index);
     void prepare_tab(int existing = -1);
@@ -371,6 +442,7 @@ private:
     const DocumentTab& active() const { return documents_[selectedTab_]; }
     void appearance();
     void style_views();
+    void style_preview(COLORREF text);
     void apply_line_separators();
     void layout(bool placeToolbar = true);
     void paint();
@@ -381,6 +453,7 @@ private:
     void set_syntax(const tv::SyntaxProfile* profile);
     void apply_zoom();
     void set_zoom(int points);
+    void update_zoom_buttons();
     void show_preview(bool show);
     void report(const std::wstring& error) const;
     bool dirty() const { return active().dirty(); }
@@ -413,11 +486,10 @@ private:
     static std::string buffer(HWND view);
     void reset(de::Document document, const tv::SyntaxProfile* profile = nullptr,
                de::BackupInfo backup = {}, std::wstring recoveredName = {}, bool remember = true, bool baseline = true);
-    bool confirm_discard(const DocumentTab& tab);
     void open(fs::path path);
     void open_files(std::vector<fs::path> files);
     void open_next();
-    void save(bool as);
+    void save(bool as, bool closeOnSave = false);
     void command(Command id);
     void finish();
     void start(Action action, std::function<void(Result&)> operation);
@@ -432,7 +504,7 @@ int Window::run(int show, const fs::path& file) {
     if (!CreateWindowExW(0, className, de::appName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                          CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(920, dpi), ui::scale(640, dpi),
                          nullptr, nullptr, instance_, this)) return 1;
-    ShowWindow(hwnd_, ui::restore_window_placement(hwnd_, de::settings, show));
+    ui::show_window(hwnd_, de::settings, show);
     SetFocus(editor_);
     restore_session(file);
     ACCEL shortcuts[]{
@@ -440,7 +512,7 @@ int Window::run(int show, const fs::path& file) {
         {FVIRTKEY | FCONTROL, 'F', focusFind}, {FVIRTKEY, VK_F3, findNext},
         {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
         {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'S', saveFile},
-        {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveAs}, {FVIRTKEY | FCONTROL, 'N', newText},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveAs}, {FVIRTKEY | FCONTROL, 'N', newFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'N', newMail},
         {FVIRTKEY | FCONTROL, 'B', markdownBold}, {FVIRTKEY | FCONTROL, 'I', markdownItalic}, {FVIRTKEY | FCONTROL, 'M', togglePreview}, {FVIRTKEY | FCONTROL, 'H', toggleHistory},
         {FVIRTKEY | FCONTROL, VK_OEM_MINUS, zoomOut}, {FVIRTKEY | FCONTROL, VK_SUBTRACT, zoomOut},
@@ -484,6 +556,9 @@ bool Window::init() {
     ShowWindow(button(findPrevious), SW_HIDE);
     ShowWindow(button(findNext), SW_HIDE);
     if (!tabs_.create(hwnd_, instance_, documentTabsId, core_)) return false;
+    menuCaption_ = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
+    if (!menuCaption_ || !ui::style_tool_button(menuCaption_, core_, Icon::none, Label::segment)) return false;
     toolbar_.attach(hwnd_, core_, de::settings);
     DragAcceptFiles(hwnd_, TRUE);
     appearance();
@@ -491,14 +566,14 @@ bool Window::init() {
 }
 
 HWND Window::create_view(bool editing) {
-    const auto view = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
-                                     WS_VSCROLL | WS_HSCROLL, 0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
+    const auto view = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS, 0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
     if (!view) return nullptr;
-    sci(view, SCI_SETCODEPAGE, SC_CP_UTF8);
-    sci(view, SCI_SETFONTQUALITY, SC_EFF_QUALITY_ANTIALIASED);
-    sci(view, SCI_SETTABWIDTH, 4);
+    tv::configure_source_text(view);
+    sci(view, SCI_FW3_SETSPACING, linePercent_, spacePercent_);
+    tv::set_source_smooth_scroll(view, smoothScroll_);
+    sci(view, SCI_SETTABWIDTH, tabWidth_);
     tv::set_source_wrap(view, wrap_);
-    sci(view, SCI_SETVIEWWS, whitespace_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
+    sci(view, SCI_SETSCROLLWIDTH, 1);
     sci(view, SCI_SETSCROLLWIDTHTRACKING, TRUE);
     sci(view, SCI_SETMARGINS, editing ? 1 : 0);
     if (editing) {
@@ -516,7 +591,7 @@ HWND Window::create_view(bool editing) {
     return view;
 }
 
-bool Window::add_tab() {
+bool Window::add_tab(bool blank) {
     DocumentTab tab;
     do {
         tab.defaultName = L"제목 없음";
@@ -528,6 +603,11 @@ bool Window::add_tab() {
         documents_.reserve(std::max<size_t>(1, documents_.capacity() * 2));
     tab.editor = create_view(true);
     if (!tab.editor) return false;
+    if (blank) {
+        tab.selectedExtension = defaultExtension;
+        tab.syntax = tv::default_syntax("markdown");
+        if (tv::set_source_lexer(tab.editor, tab.syntax, "markdown")) tab.lexer = "markdown";
+    }
     const auto index = static_cast<int>(documents_.size());
     if (!tabs_.insert(index, tab.defaultName.c_str())) {
         DestroyWindow(tab.editor);
@@ -541,17 +621,19 @@ bool Window::add_tab() {
 void Window::activate_tab(int index) {
     if (action_ || index < 0 || index >= static_cast<int>(documents_.size())) return;
     if (selectedTab_ != index) {
+        clear_match();
         if (editor_) ShowWindow(editor_, SW_HIDE);
         if (preview_) ShowWindow(preview_, SW_HIDE);
         selectedTab_ = index;
         editor_ = active().editor;
         preview_ = active().preview;
         if (active().appearanceGeneration != appearanceGeneration_) style_views();
-        else apply_line_separators();
+        else {
+            apply_line_separators();
+            update_color_buttons();
+        }
         apply_preferences();
         apply_zoom();
-        lineDigits_ = 0;
-        update_margin();
     }
     tabs_.select(index);
     update_title();
@@ -562,12 +644,22 @@ void Window::activate_tab(int index) {
 void Window::close_tab(int index) {
     if (action_ || index < 0 || index >= static_cast<int>(documents_.size())) return;
     auto& tab = documents_[index];
-    if (!confirm_discard(tab)) return;
+    if (tab.dirty()) {
+        if (index != selectedTab_) activate_tab(index);
+        const auto answer = MessageBoxW(hwnd_, L"변경 사항이 있습니다. 저장 하시겠습니까?",
+                                        de::appName, MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (answer == IDYES) {
+            save(false, true);
+            return;
+        }
+        if (answer != IDNO) return;
+    }
     flush_backup(tab);
     arm_backup_timer();
     const bool closingActive = index == selectedTab_;
     const auto editor = tab.editor, preview = tab.preview;
     if (closingActive) {
+        clear_match();
         editor_ = preview_ = nullptr;
         selectedTab_ = -1;
     } else if (index < selectedTab_) {
@@ -581,7 +673,10 @@ void Window::close_tab(int index) {
         if (!add_tab()) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
     } else {
         if (closingActive) activate_tab(std::min(index, static_cast<int>(documents_.size()) - 1));
-        else tabs_.select(selectedTab_);
+        else {
+            tabs_.select(selectedTab_);
+            layout_tabs();
+        }
     }
 }
 
@@ -589,8 +684,9 @@ void Window::prepare_tab(int existing) {
     if (existing >= 0) {
         activate_tab(existing);
     } else if (!active().document.path.empty() || !active().backupPath.empty() || dirty() ||
-               !active().selectedExtension.empty() || sci(editor_, SCI_GETLENGTH)) {
-        if (!add_tab()) throw de::Error(L"문서 탭을 만들 수 없습니다.");
+               (!active().selectedExtension.empty() && active().selectedExtension != defaultExtension) ||
+               sci(editor_, SCI_GETLENGTH)) {
+        if (!add_tab(false)) throw de::Error(L"문서 탭을 만들 수 없습니다.");
     }
 }
 
@@ -610,6 +706,7 @@ void Window::appearance() {
         core_.set_font(control);
         InvalidateRect(control, nullptr, FALSE);
     }
+    core_.set_font(menuCaption_);
     if (findField_) core_.set_font(findField_);
     tabs_.appearance();
     ++appearanceGeneration_;
@@ -619,9 +716,103 @@ void Window::appearance() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+std::wstring Window::text_color_key() const {
+    // Profiles such as C++ and JavaScript can share the same lexer.
+    std::wstring key = L"TextColor-";
+    key += active().syntax ? active().syntax->title : L"Plain";
+    std::replace(key.begin(), key.end(), L'/', L'_');
+    return key;
+}
+
+void Window::update_color_buttons() {
+    const auto text = static_cast<COLORREF>(sci(editor_, SCI_STYLEGETFORE, STYLE_DEFAULT));
+    const auto back = static_cast<COLORREF>(sci(editor_, SCI_STYLEGETBACK, STYLE_DEFAULT));
+    ui::set_tool_button_swatch(button(documentTextColor), de::color_argb(text));
+    ui::set_tool_button_swatch(button(documentBackColor), de::color_argb(back));
+}
+
+void Window::show_menu_caption(Command id) {
+    captionTrigger_ = button(id);
+    SetWindowTextW(menuCaption_, tools[id - openFile].label);
+    ui::set_tool_button_active(captionTrigger_, true);
+
+    // Keep the group on its current row, including after a user rearranges it.
+    const auto group = toolbar_.group(7);
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    LONG right = group.right;
+    for (unsigned i = 0; i < 7; ++i) {
+        const auto other = toolbar_.group(i);
+        if (other.top == group.top) right = std::max(right, other.right);
+    }
+    const LONG limit = group.top < core_.px(ui::metrics::toolbarRow)
+        ? core_.px(toolbarRight_) : client.right - core_.px(ui::space::sm);
+    compactMenu_ = limit - right < core_.px(68);
+    if (compactMenu_) {
+        for (auto item : {lineSpacing, spaceSpacing, tabSpacing})
+            if (item != id) (void)ui::style_tool_button(button(item), core_, tools[item - openFile].icon, Label::iconMenu);
+    }
+    layout();
+    ShowWindow(menuCaption_, SW_SHOWNA);
+    const auto area = toolbar_.group(7);
+    RedrawWindow(hwnd_, &area, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+
+void Window::hide_menu_caption() {
+    if (!captionTrigger_) return;
+    // The temporary caption occupies the original button position. Consume
+    // a dismissal click there before restoring the controls underneath it.
+    MSG pending{};
+    if (PeekMessageW(&pending, menuCaption_, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, PM_NOREMOVE) &&
+        (pending.message == WM_LBUTTONDOWN || pending.message == WM_LBUTTONDBLCLK))
+        PeekMessageW(&pending, menuCaption_, pending.message, pending.message, PM_REMOVE);
+    ui::set_tool_button_active(captionTrigger_, false);
+    captionTrigger_ = nullptr;
+    ShowWindow(menuCaption_, SW_HIDE);
+    if (compactMenu_) {
+        compactMenu_ = false;
+        for (auto item : {lineSpacing, spaceSpacing, tabSpacing})
+            (void)ui::style_tool_button(button(item), core_, tools[item - openFile].icon, Label::menu);
+    }
+    layout();
+}
+
+void Window::choose_document_color(Command id) {
+    const bool text = id == documentTextColor;
+    const auto key = text ? text_color_key() : std::wstring(L"DocumentBackground");
+    const auto current = text ? ui::read_setting(de::settings, key.c_str(), CLR_INVALID) : documentBack_;
+    const auto fallback = text ? ui::document_color(core_, ui::SyntaxColor::normal) : core_.colors().surface;
+    show_menu_caption(id);
+    const auto choice = de::choose_document_color(hwnd_, button(id), core_, current, fallback,
+        text ? L"현재 문법의 기본 텍스트색" : L"문서 배경색", L"기본 색상");
+    hide_menu_caption();
+    if (!choice || *choice == current) return;
+    if (!ui::write_setting(de::settings, key.c_str(), *choice)) {
+        report(L"문서 색상을 저장할 수 없습니다.");
+        return;
+    }
+    if (!text) documentBack_ = *choice;
+    ++appearanceGeneration_;
+    style_views();
+}
+
+void Window::style_preview(COLORREF text) {
+    tv::style_source(preview_, core_, nullptr, {}, text, documentBack_);
+    for (int style = 1; style < 8; ++style) {
+        sci(preview_, SCI_STYLESETWEIGHT, style, style & 1 ? SC_WEIGHT_BOLD : SC_WEIGHT_NORMAL);
+        sci(preview_, SCI_STYLESETITALIC, style, (style & 2) != 0);
+        sci(preview_, SCI_STYLESETUNDERLINE, style, (style & 4) != 0);
+    }
+    sci(preview_, SCI_INDICSETSTYLE, INDICATOR_CONTAINER, INDIC_STRIKE);
+    sci(preview_, SCI_INDICSETFORE, INDICATOR_CONTAINER, sci(preview_, SCI_STYLEGETFORE, STYLE_DEFAULT));
+}
+
 void Window::style_views() {
-    tv::style_source(editor_, core_, active().syntax, active().lexer);
-    if (preview_) tv::style_source(preview_, core_, nullptr, {});
+    const auto text = ui::read_setting(de::settings, text_color_key().c_str(), CLR_INVALID);
+    tv::style_source(editor_, core_, active().syntax, active().lexer, text, documentBack_);
+    if (preview_) style_preview(text);
+    update_color_buttons();
+    paint_match();
     for (auto view : {editor_, preview_}) {
         if (!view) continue;
         sci(view, SCI_SETMARGINLEFT, 0, core_.px(ui::space::sm));
@@ -644,34 +835,92 @@ void Window::apply_line_separators() {
     }
 }
 
+void Window::layout_tabs(int direction) {
+    const auto strip = tabs_.window();
+    RECT client{}, first{}, second{};
+    GetClientRect(hwnd_, &client);
+    const int count = static_cast<int>(documents_.size());
+    const int width = client.right;
+    const int inset = core_.px(ui::space::xs / 2);
+    const int buttonWidth = core_.px(ui::tab_strip_height - ui::space::xs);
+    int available = width;
+    int lastStart = 0;
+    if (count > 1 && TabCtrl_GetItemRect(strip, 0, &first) && TabCtrl_GetItemRect(strip, 1, &second)) {
+        const int pitch = std::max(1L, second.left - first.left);
+        if (count > width / pitch) {
+            available = std::max(0, width - 2 * buttonWidth - 3 * inset);
+            const int visible = std::max(1, available / pitch);
+            lastStart = count - visible;
+            if (!direction && selectedTab_ >= 0)
+                firstTab_ = std::clamp(firstTab_, selectedTab_ - visible + 1, selectedTab_);
+        }
+    }
+    firstTab_ = std::clamp(firstTab_ + direction, 0, lastStart);
+    ui::place(strip, {0, barHeight_, available, contentTop_});
+    // Use the native tab control's scrolling so hit tests and close buttons move with the tabs.
+    SendMessageW(strip, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, firstTab_), 0);
+    if (const auto spinner = FindWindowExW(strip, nullptr, UPDOWN_CLASSW, nullptr)) ShowWindow(spinner, SW_HIDE);
+    for (const auto id : {scrollTabsLeft, scrollTabsRight}) {
+        const auto control = button(id);
+        if (lastStart) {
+            const int x = available + inset + (id == scrollTabsRight ? buttonWidth + inset : 0);
+            const int top = barHeight_ + inset;
+            ui::place(control, {x, top, x + buttonWidth, top + buttonWidth});
+            ui::set_tool_button_enabled(control, id == scrollTabsLeft ? firstTab_ > 0 : firstTab_ < lastStart);
+        }
+        ShowWindow(control, lastStart ? SW_SHOWNA : SW_HIDE);
+    }
+}
+
 void Window::layout(bool placeToolbar) {
     RECT client{};
     GetClientRect(hwnd_, &client);
     const int width = core_.dip(client.right);
     constexpr int b = ui::metrics::toolbarButton, row = ui::metrics::toolbarRow;
     constexpr int top = (row - b) / 2, edge = ui::space::sm, left = edge + b * 4;
-    const int right = width - edge - 2 * b;
-    const int extensionWidth = extension_available() ? 116 : 0;
+    const int settingsLeft = width - edge - b;
+    const int historyLeft = settingsLeft - ui::space::xs - b;
+    const int extensionRight = historyLeft - ui::space::md;
+    const int extensionWidth = extension_available() ? 70 : 0;
+    toolbarRight_ = (extensionWidth ? extensionRight - extensionWidth : historyLeft) - edge;
     const Command fixed[]{newFile, openFile, saveFile, saveAs};
     for (int i = 0; i < static_cast<int>(std::size(fixed)); ++i)
         ui::place(button(fixed[i]), core_.rect(edge + b * i, top, edge + b * (i + 1), top + b));
     ShowWindow(button(chooseExtension), extensionWidth ? SW_SHOWNA : SW_HIDE);
-    if (extensionWidth) ui::place(button(chooseExtension), core_.rect(right - extensionWidth, top, right, top + b));
-    ui::place(button(toggleHistory), core_.rect(right, top, right + b, top + b));
-    ui::place(button(settingsMenu), core_.rect(right + b, top, right + 2 * b, top + b));
+    if (extensionWidth) ui::place(button(chooseExtension), core_.rect(extensionRight - extensionWidth, top, extensionRight, top + b));
+    ui::place(button(toggleHistory), core_.rect(historyLeft, top, historyLeft + b, top + b));
+    ui::place(button(settingsMenu), core_.rect(settingsLeft, top, settingsLeft + b, top + b));
     if (placeToolbar) {
         const ui::ToolbarLayout::Group search{
             {findField_, std::clamp(width - 190, 90, 190), {6, 5, 6, 5}},
             {button(findPrevious), b}, {button(findNext), b}};
-        toolbar_.place(core_.rect(left + edge, top, right - extensionWidth - edge, top + b),
-            {{{button(editView), 62}, {button(previewView), 82}}, {{button(zoomOut), b}, {button(zoomIn), b}},
+        std::array<ui::ToolbarLayout::Button, 6> display{};
+        size_t count = 0;
+        for (const auto id : {documentTextColor, documentBackColor, lineSpacing, spaceSpacing, tabSpacing}) {
+            const auto control = button(id);
+            if (captionTrigger_ == control) display[count++] = {menuCaption_, 64};
+            int size = b;
+            if (id != documentTextColor && id != documentBackColor) {
+                size = id == tabSpacing ? 68 : 72;
+                if (compactMenu_ && captionTrigger_ != control) {
+                    // Reclaim the caption and gap from the other spacing controls.
+                    const bool color = captionTrigger_ == button(documentTextColor) || captionTrigger_ == button(documentBackColor);
+                    size = color ? 48 : captionTrigger_ == button(tabSpacing) ? 38 : 36;
+                }
+            }
+            display[count++] = {control, size};
+        }
+        toolbar_.place(core_.rect(left + edge, top, toolbarRight_, top + b),
+            {{{button(editView), 68}, {button(previewView), 68}}, {{button(zoomOut), b}, {button(zoomIn), b}},
              {{button(viewInTextView), b}}, {{button(markdownBold), b}, {button(markdownItalic), b},
               {button(markdownUnderline), b}, {button(markdownStrikethrough), b}},
-             {{button(toggleWrap), 119}}, {{button(toggleFind), b}}, findOpen_ ? search : ui::ToolbarLayout::Group{}}, core_.px(edge), core_.px(width - edge));
+             {{button(toggleWrap), 119}}, {{button(toggleFind), b}}, findOpen_ ? search : ui::ToolbarLayout::Group{},
+             {display[0], display[1], display[2], display[3], display[4], display[5]}},
+            core_.px(edge), core_.px(width - edge));
     }
     barHeight_ = core_.px(row * static_cast<int>(toolbar_.rows()));
     contentTop_ = barHeight_ + core_.px(ui::tab_strip_height);
-    ui::place(tabs_.window(), {0, barHeight_, client.right, contentTop_});
+    layout_tabs();
     status_ = {0, std::max<LONG>(contentTop_, client.bottom - core_.px(ui::metrics::detailsHeader)),
                client.right, client.bottom};
     historyLeft_ = client.right;
@@ -700,6 +949,9 @@ void Window::paint() {
     GetClientRect(hwnd_, &client);
     ui::paint_toolbar(dc, {0, 0, client.right, barHeight_}, core_, {});
     toolbar_.paint(dc);
+    RECT tabBand{0, barHeight_, client.right, contentTop_};
+    SetDCBrushColor(dc, core_.colors().canvas);
+    FillRect(dc, &tabBand, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     if (findOpen_) ui::paint_toolbar_field(dc, toolbar_.item(6, 0), core_, GetFocus() == findField_, true);
     if (historyOpen_) {
         RECT panel{historyLeft_, contentTop_, client.right, status_.top};
@@ -722,7 +974,7 @@ void Window::paint() {
     }
     const auto* text = !active().statusNote.empty() ? active().statusNote.c_str()
         : noMatch_ ? L"일치하는 항목이 없습니다."
-        : active().previewing ? L"미리보기" : active().document.details.c_str();
+        : active().previewing ? L"보기" : active().document.details.c_str();
     core_.text(dc, left, text, ui::Type::caption, core_.colors().muted);
     if (!active().previewing) {
         const auto position = sci(editor_, SCI_GETCURRENTPOS);
@@ -739,8 +991,14 @@ void Window::status() { InvalidateRect(hwnd_, &status_, FALSE); }
 
 void Window::update_title() {
     const auto name = document_name();
-    const auto extensionLabel = active().selectedExtension.empty() ? L"확장자 선택" : active().selectedExtension;
-    SetWindowTextW(button(chooseExtension), extensionLabel.c_str());
+    const auto& extension = active().selectedExtension;
+    const auto extensionButton = button(chooseExtension);
+    SetWindowTextW(extensionButton, extension.empty() ? L"선택" : extension.c_str());
+    if (extension_available()) {
+        extensionTip_ = L"문서 확장자 선택";
+        if (!extension.empty()) extensionTip_ += L" (" + extension + L")";
+        ui::update_tooltip(extensionButton, extensionTip_.c_str());
+    }
     const auto title = (dirty() ? L"* " : L"") + name + L" - " + de::appName;
     SetWindowTextW(hwnd_, title.c_str());
     const auto tabTitle = (dirty() ? L"* " : L"") + name;
@@ -748,14 +1006,19 @@ void Window::update_title() {
         : active().document.path.empty() ? ui::TabStatus::none : ui::TabStatus::saved;
     tabs_.update(selectedTab_, tabTitle.c_str(), tabStatus);
     for (const auto& tool : tools) {
-        if (inline_command(tool.id)) continue;
+        if (inline_command(tool.id) || tool.id == zoomOut || tool.id == zoomIn ||
+            tool.id == scrollTabsLeft || tool.id == scrollTabsRight) continue;
         bool enabled = !action_;
         if (tool.id == viewInTextView) enabled = enabled && !active().document.path.empty();
-        if (tool.id == zoomOut) enabled = enabled && zoom_ > minimumZoom;
-        if (tool.id == zoomIn) enabled = enabled && zoom_ < maximumZoom;
         ui::set_tool_button_enabled(button(tool.id), enabled);
     }
+    update_zoom_buttons();
     update_format_buttons();
+}
+
+void Window::update_zoom_buttons() {
+    ui::set_tool_button_enabled(button(zoomOut), !action_ && zoom_ > minimumZoom);
+    ui::set_tool_button_enabled(button(zoomIn), !action_ && zoom_ < maximumZoom);
 }
 
 void Window::update_format_buttons() {
@@ -781,12 +1044,11 @@ void Window::update_margin() {
 
 void Window::set_syntax(const tv::SyntaxProfile* profile) {
     if (active().syntax == profile) return;
+    active().previewValid = false;
     active().syntax = profile;
     const auto* name = profile ? profile->lexer : "";
     active().lexer = tv::set_source_lexer(editor_, profile, name) ? name : "";
-    tv::style_source(editor_, core_, active().syntax, active().lexer);
-    lineDigits_ = 0;
-    update_margin();
+    style_views();
     InvalidateRect(editor_, nullptr, FALSE);
 }
 
@@ -800,19 +1062,23 @@ void Window::apply_zoom() {
 
 void Window::set_zoom(int points) {
     const auto zoom = std::clamp(points, minimumZoom, maximumZoom);
-    if (zoom_ != zoom) {
-        zoom_ = zoom;
-        (void)ui::write_setting(de::settings, L"TextPoints", defaultTextPoints + zoom_);
-    }
+    // Scintilla may already have zoomed past the limit on Ctrl+wheel.
+    if (zoom_ == zoom && points == zoom) return;
+    zoom_ = zoom;
     apply_zoom();
-    update_title();
+    update_zoom_buttons();
+    zoomSave_.schedule(hwnd_, de::settings, defaultTextPoints + zoom_);
 }
 
 void Window::show_preview(bool show) {
+    if (show != active().previewing) clear_match();
     noMatch_ = false;
     active().previewing = show;
-    ShowWindow(editor_, show ? SW_HIDE : SW_SHOWNA);
-    if (preview_) ShowWindow(preview_, show ? SW_SHOWNA : SW_HIDE);
+    const auto next = show ? preview_ : editor_;
+    const auto previous = show ? editor_ : preview_;
+    if (!(GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE))
+        SetWindowPos(next, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (previous && (GetWindowLongPtrW(previous, GWL_STYLE) & WS_VISIBLE)) ShowWindow(previous, SW_HIDE);
     ui::set_tool_button_active(button(editView), !show);
     ui::set_tool_button_active(button(previewView), show);
     update_format_buttons();
@@ -851,6 +1117,7 @@ void Window::choose_extension() {
         return;
     }
     if (chosen->extension == active().selectedExtension) return;
+    active().previewValid = false;
     active().selectedExtension = chosen->extension;
     de::remember_extension(active().selectedExtension);
     set_syntax(source_syntax(document_name(), buffer()));
@@ -860,6 +1127,8 @@ void Window::choose_extension() {
 }
 
 void Window::note_edit() {
+    active().previewValid = false;
+    clear_match();
     noMatch_ = false;
     const bool first = !active().backupDeadline;
     active().revision = ++nextBackupRevision_;
@@ -969,7 +1238,6 @@ void Window::save_session_and_close() {
         report(L"열려 있는 탭을 기록할 수 없습니다. 창을 열어 둡니다.");
         return;
     }
-    ui::save_window_placement(hwnd_, de::settings);
     DestroyWindow(hwnd_);
 }
 
@@ -1274,6 +1542,7 @@ void Window::reset(de::Document document, const tv::SyntaxProfile* profile, de::
     active().selectedExtension = suggested.extension().native();
     active().suggestedStem = suggested.stem().native();
     changingText_ = true;
+    active().previewValid = false;
     set_text(editor_, document.text);
     changingText_ = false;
     auto text = std::move(document.text);
@@ -1288,13 +1557,6 @@ void Window::reset(de::Document document, const tv::SyntaxProfile* profile, de::
         if (remember) de::remember_extension(active().document.path.extension().native());
         if (baseline) queue_backup(active(), std::move(text), true);
     }
-}
-
-bool Window::confirm_discard(const DocumentTab& tab) {
-    if (!tab.dirty()) return true;
-    const auto answer = MessageBoxW(hwnd_, L"원본 파일에 변경 내용을 저장하지 않고 계속하시겠습니까?",
-                                    de::appName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-    return answer == IDYES;
 }
 
 void Window::open_files(std::vector<fs::path> files) {
@@ -1343,7 +1605,7 @@ void Window::open(fs::path path) {
     });
 }
 
-void Window::save(bool as) {
+void Window::save(bool as, bool closeOnSave) {
     const bool dialog = as || active().document.path.empty() || (extension_available() && !active().selectedExtension.empty());
     if (!dialog && !dirty()) return;
     if (!dialog && !active().document.exact)
@@ -1386,12 +1648,13 @@ void Window::save(bool as) {
         CompareStringOrdinal(active().backupOriginal.c_str(), -1, selection.path.c_str(), -1, TRUE) == CSTR_EQUAL;
     const auto retainedBackup = (expected || sameOrigin || (active().backupOriginal.empty() && !selection.replace))
         ? active().backupPath : fs::path{};
-    start(Action::save, [text = buffer(), selection, encoding, expected, dialog, retainedBackup](Result& result) mutable {
+    start(Action::save, [text = buffer(), selection, encoding, expected, dialog, retainedBackup, closeOnSave](Result& result) mutable {
         result.syntax = source_syntax(selection.path, text);
         result.stamp = de::save(selection.path, text, encoding, selection.replace, expected ? &*expected : nullptr);
         result.selection = selection;
         result.encoding = encoding;
         result.saveAs = dialog;
+        result.closeOnSave = closeOnSave;
         result.reencoded = !expected;
         result.savedText = std::move(text);
         result.backup.copy = retainedBackup;
@@ -1404,16 +1667,58 @@ void Window::save(bool as) {
     });
 }
 
-void Window::apply_preferences() {
+void Window::apply_spacing() {
+    SetWindowTextW(button(lineSpacing), std::to_wstring(linePercent_).c_str());
+    SetWindowTextW(button(spaceSpacing), std::to_wstring(spacePercent_).c_str());
+    SetWindowTextW(button(tabSpacing), std::to_wstring(tabWidth_).c_str());
     for (auto view : {editor_, preview_}) {
         if (!view) continue;
-        tv::set_source_wrap(view, wrap_);
-        sci(view, SCI_SETVIEWWS, whitespace_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
+        sci(view, SCI_FW3_SETSPACING, linePercent_, spacePercent_);
+        if (sci(view, SCI_GETTABWIDTH) != tabWidth_) sci(view, SCI_SETTABWIDTH, tabWidth_);
     }
+}
+
+void Window::choose_spacing(Command id) {
+    const bool tabs = id == tabSpacing;
+    auto& current = tabs ? tabWidth_ : id == lineSpacing ? linePercent_ : spacePercent_;
+    const auto key = tabs ? L"TabWidth" : id == lineSpacing ? L"LinePercent" : L"SpacePercent";
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    const auto add = [&](UINT value) {
+        auto label = std::to_wstring(value) + (tabs ? L"칸" : L"%");
+        if (value == (tabs ? 4u : 100u)) label += L" (기본값)";
+        AppendMenuW(menu, MF_STRING | (current == value ? MF_CHECKED : 0), value, label.c_str());
+    };
+    if (tabs) {
+        for (UINT value = 1; value <= 16; ++value) add(value);
+    } else {
+        for (UINT value : {50u, 75u, 100u, 110u, 120u, 125u, 150u, 175u, 200u, 250u, 300u})
+            if (id != lineSpacing || value >= 100) add(value);
+    }
+    RECT anchor{};
+    const auto trigger = button(id);
+    show_menu_caption(id);
+    GetWindowRect(trigger, &anchor);
+    const auto choice = ui::track_popup_menu(core_, menu, TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                                              anchor.left, anchor.bottom, hwnd_, {}, trigger);
+    hide_menu_caption();
+    DestroyMenu(menu);
+    if (!choice || choice == current) return;
+    current = choice;
+    apply_spacing();
+    if (!ui::write_setting(de::settings, key, current))
+        report(L"간격 설정을 저장할 수 없습니다.");
+}
+
+void Window::apply_preferences() {
+    apply_spacing();
+    for (auto view : {editor_, preview_}) tv::set_source_wrap(view, wrap_);
+    sci(editor_, SCI_SETVIEWWS, whitespace_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
     sci(editor_, SCI_FW3_SETAUTOINDENT, indent_);
 }
 
 void Window::show_find(bool show) {
+    if (!show) clear_match();
     const auto view = active().previewing ? preview_ : editor_;
     if (show && !findField_) {
         findField_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -1464,8 +1769,13 @@ void Window::find_match(bool backwards) {
     const auto end = backwards ? 0 : length;
     const auto beginning = backwards ? length : 0;
     noMatch_ = !search(start, end) && (start == beginning || !search(beginning, end));
-    if (!noMatch_) {
-        sci(view, SCI_SETSEL, sci(view, SCI_GETTARGETSTART), sci(view, SCI_GETTARGETEND));
+    if (noMatch_) clear_match();
+    else {
+        matchStart_ = sci(view, SCI_GETTARGETSTART);
+        matchEnd_ = sci(view, SCI_GETTARGETEND);
+        sci(view, SCI_SETSEL, matchStart_, matchEnd_);
+        matchView_ = view;
+        paint_match();
         sci(view, SCI_SCROLLCARET);
     }
     status();
@@ -1474,25 +1784,15 @@ void Window::find_match(bool backwards) {
 void Window::command(Command id) {
     if (action_ || documents_.empty()) return;
     switch (id) {
-    case newFile: {
-        const auto button = GetDlgItem(hwnd_, newFile);
-        RECT bounds{};
-        GetWindowRect(button, &bounds);
-        const auto menu = CreatePopupMenu();
-        if (!menu) throw de::Error(L"문서 유형 메뉴를 열 수 없습니다.");
-        AppendMenuW(menu, MF_STRING, newText, L"텍스트 문서\tCtrl+N");
-        AppendMenuW(menu, MF_STRING, newMail, L"메일\tCtrl+Shift+N");
-        const auto selected = ui::track_popup_menu(core_, menu, TPM_LEFTALIGN | TPM_TOPALIGN,
-            bounds.left, bounds.bottom, hwnd_, {{newText,Icon::newFile},{newMail,Icon::mailForward}}, button);
-        DestroyMenu(menu);
-        if (selected) command(static_cast<Command>(selected));
-        break;
-    }
     case newMail: de::new_mail_document(); break;
-    case newText:
+    case newFile:
         if (!add_tab()) throw de::Error(L"문서 탭을 만들 수 없습니다.");
         break;
     case closeTab: close_tab(selectedTab_); break;
+    case scrollTabsLeft: case scrollTabsRight:
+        layout_tabs(id == scrollTabsLeft ? -1 : 1);
+        SetFocus(active().previewing ? preview_ : editor_);
+        break;
     case nextTab:
         activate_tab((selectedTab_ + 1) % static_cast<int>(documents_.size()));
         break;
@@ -1515,6 +1815,8 @@ void Window::command(Command id) {
         populate_history();
         SetFocus(historyList_);
         break;
+    case documentTextColor: case documentBackColor: choose_document_color(id); break;
+    case lineSpacing: case spaceSpacing: case tabSpacing: choose_spacing(id); break;
     case toggleWrap:
         wrap_ = !wrap_;
         SendMessageW(button(toggleWrap), BM_SETCHECK, wrap_ ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1562,14 +1864,21 @@ void Window::command(Command id) {
         command(active().previewing ? editView : previewView);
         break;
     case editView:
+        if (!active().previewing) break;
         active().statusNote.clear();
         show_preview(false);
         break;
     case previewView:
-        if (!active().previewing)
-            start(Action::preview, [cli = cli_, name = fs::path(document_name()), text = buffer()](Result& result) {
-                result.rendered = render_draft(cli, name, text);
-            });
+        if (active().previewing) break;
+        if (active().previewValid) {
+            show_preview(true);
+            break;
+        }
+        start(Action::preview, [cli = cli_, name = fs::path(document_name()), text = buffer(),
+                                markdown = active().lexer == "markdown"](Result& result) {
+            if (markdown) render_markdown(text, result);
+            else result.rendered = render_draft(cli, name, text);
+        });
         break;
     case settingsMenu: {
         const auto menu = CreatePopupMenu();
@@ -1577,6 +1886,8 @@ void Window::command(Command id) {
         AppendMenuW(menu, MF_STRING | (theme_ == ui::Theme::light ? MF_CHECKED : 0), lightTheme, L"밝은 테마");
         AppendMenuW(menu, MF_STRING | (theme_ == ui::Theme::dark ? MF_CHECKED : 0), darkTheme, L"어두운 테마");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        tv::append_scroll_choices(menu, normalScroll, smoothScroll, smoothScroll_);
+        AppendMenuW(menu, MF_STRING, chooseFindHighlight, L"검색 하이라이트 배경색…");
         AppendMenuW(menu, MF_STRING | (lineSeparators_ ? MF_CHECKED : 0),
                     toggleLineSeparators, L"라인에 줄 표시");
         AppendMenuW(menu, MF_STRING | (whitespace_ ? MF_CHECKED : 0), toggleWhitespace, L"공백과 탭 표시");
@@ -1586,11 +1897,30 @@ void Window::command(Command id) {
         RECT anchor{};
         GetWindowRect(button(settingsMenu), &anchor);
         const auto selected = ui::track_popup_menu(core_, menu, TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                                                  anchor.right, anchor.bottom, hwnd_);
+                                                  anchor.right, anchor.bottom, hwnd_, {}, button(settingsMenu));
         DestroyMenu(menu);
         if (selected) command(static_cast<Command>(selected));
         break;
     }
+    case chooseFindHighlight: {
+        const auto chosen = de::choose_document_color(hwnd_, button(settingsMenu), core_, findBack_,
+            defaultFindBack, L"검색 하이라이트 배경색", L"기본 색상");
+        if (chosen) {
+            findBack_ = *chosen;
+            paint_match();
+            if (!ui::write_setting(de::settings, L"FindHighlight", findBack_))
+                report(L"검색 하이라이트 배경색을 저장할 수 없습니다.");
+        }
+        break;
+    }
+    case normalScroll: case smoothScroll:
+        smoothScroll_ = id == smoothScroll;
+        for (const auto& tab : documents_) {
+            tv::set_source_smooth_scroll(tab.editor, smoothScroll_);
+            tv::set_source_smooth_scroll(tab.preview, smoothScroll_);
+        }
+        if (!tv::save_smooth_scroll(smoothScroll_)) report(L"스크롤 설정을 저장할 수 없습니다.");
+        break;
     case toggleLineSeparators:
         lineSeparators_ = !lineSeparators_;
         apply_line_separators();
@@ -1621,7 +1951,7 @@ void Window::start(Action action, std::function<void(Result&)> operation) {
     switch (action) {
     case Action::open: active().statusNote = L"파일을 여는 중…"; break;
     case Action::save: active().statusNote = L"저장 중…"; break;
-    case Action::preview: active().statusNote = L"미리보기를 만드는 중…"; break;
+    case Action::preview: active().statusNote = L"보기 화면을 준비하는 중…"; break;
     case Action::viewer: active().statusNote = L"TextView를 여는 중…"; break;
     case Action::history: active().statusNote = L"히스토리를 불러오는 중…"; break;
     case Action::recover: active().statusNote = L"복구본을 여는 중…"; break;
@@ -1630,7 +1960,7 @@ void Window::start(Action action, std::function<void(Result&)> operation) {
     case Action::exit: active().statusNote = L"복구본을 저장하는 중…"; break;
     }
     sci(editor_, SCI_SETREADONLY, TRUE);
-    update_title();
+    if (action != Action::preview) update_title();
     status();
 }
 
@@ -1656,7 +1986,7 @@ void Window::finish() {
         return;
     }
     if (action == Action::restore) {
-        if (!result_.error.empty() || (restoredCount_ && !add_tab())) {
+        if (!result_.error.empty() || (restoredCount_ && !add_tab(false))) {
             restoreFailed_ = true;
         } else {
             const auto& entry = result_.sessionTab;
@@ -1697,6 +2027,7 @@ void Window::finish() {
             reset(std::move(result_.document), result_.syntax, std::move(result_.backup));
         }
     } else if (action == Action::save) {
+        if (result_.saveAs) active().previewValid = false;
         active().document.path = result_.selection.path;
         active().document.stamp = result_.stamp;
         active().document.encoding = result_.encoding;
@@ -1715,7 +2046,8 @@ void Window::finish() {
         arm_backup_timer();
         sci(editor_, SCI_SETSAVEPOINT);
         queue_backup(active(), std::move(result_.savedText));
-        layout();
+        if (result_.closeOnSave) close_tab(selectedTab_);
+        else layout();
     } else if (action == Action::history) {
         if (history_.empty()) history_ = std::move(result_.history);
         else for (auto& info : result_.history) merge_history(std::move(info));
@@ -1727,17 +2059,28 @@ void Window::finish() {
     } else if (action == Action::preview) {
         if (!preview_) {
             preview_ = active().preview = create_view(false);
-            if (!preview_) throw de::Error(L"미리보기 창을 만들 수 없습니다.");
-            style_views();
-            apply_zoom();
-            layout();
+            if (!preview_) throw de::Error(L"보기 창을 만들 수 없습니다.");
+            style_preview(static_cast<COLORREF>(sci(editor_, SCI_STYLEGETFORE, STYLE_DEFAULT)));
+            sci(preview_, SCI_SETMARGINLEFT, 0, core_.px(ui::space::sm));
+            (void)ui::style_scrollbars(core_, preview_);
+            sci(preview_, SCI_SETZOOM, zoom_);
+            apply_line_separators();
+            ui::place(preview_, {0, contentTop_, historyLeft_, status_.top});
         }
         set_text(preview_, result_.rendered);
+        sci(preview_, SCI_SETINDICATORCURRENT, INDICATOR_CONTAINER);
+        for (const auto& span : result_.formatting) {
+            const auto style = (span.ink & (tv::bold | tv::italic)) | (span.ink & tv::underline ? 4u : 0u);
+            sci(preview_, SCI_STARTSTYLING, span.first);
+            sci(preview_, SCI_SETSTYLING, span.length, style);
+            if (span.ink & tv::strike) sci(preview_, SCI_INDICATORFILLRANGE, span.first, span.length);
+        }
+        active().previewValid = true;
         sci(preview_, SCI_SETREADONLY, TRUE);
         show_preview(true);
     }
     result_ = {};
-    update_title();
+    if (action != Action::preview) update_title();
     status();
     if (action == Action::restore && !pendingRestore_.empty()) {
         restore_next();
@@ -1772,6 +2115,10 @@ LRESULT CALLBACK Window::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp
 
 LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
+    case WM_ENABLE:
+        // The custom color picker disables its owner after closing the palette.
+        if (!wp && captionTrigger_) hide_menu_caption();
+        break;
     case WM_CREATE:
         return init() ? 0 : -1;
     case WM_SIZE:
@@ -1811,6 +2158,7 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_COMMAND: {
         if (LOWORD(wp) == findField) {
+            if (HIWORD(wp) == EN_CHANGE) clear_match();
             if (HIWORD(wp) == EN_CHANGE && noMatch_) {
                 noMatch_ = false;
                 status();
@@ -1835,6 +2183,10 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (notice.hwndFrom == historyList_) return history_notification(notice);
+        if (notice.code == SCN_UPDATEUI && matchView_ && notice.hwndFrom == matchView_ &&
+            (reinterpret_cast<const SCNotification*>(lp)->updated & SC_UPDATE_SELECTION) &&
+            (sci(matchView_, SCI_GETSELECTIONS) != 1 || sci(matchView_, SCI_GETSELECTIONSTART) != matchStart_ ||
+             sci(matchView_, SCI_GETSELECTIONEND) != matchEnd_)) clear_match();
         if (notice.code == SCN_ZOOM && !applyingZoom_ &&
             (notice.hwndFrom == editor_ || notice.hwndFrom == preview_))
             set_zoom(static_cast<int>(sci(notice.hwndFrom, SCI_GETZOOM)));
@@ -1844,10 +2196,12 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
                 note_edit();
             if (notice.code == SCN_SAVEPOINTREACHED || notice.code == SCN_SAVEPOINTLEFT) update_title();
             if (notice.code == SCN_UPDATEUI) {
-                if (reinterpret_cast<const SCNotification*>(lp)->updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION))
+                const auto updated = reinterpret_cast<const SCNotification*>(lp)->updated;
+                if (updated & SC_UPDATE_CONTENT) update_margin();
+                if (updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)) {
                     update_format_buttons();
-                update_margin();
-                status();
+                    status();
+                }
             }
         }
         break;
@@ -1869,6 +2223,7 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
+        if (wp == tv::ZoomSave::timer) zoomSave_.flush(hwnd_);
         if (wp == backupTimer && action_ != Action::removeRecovery) {
             const auto now = GetTickCount64();
             for (auto& tab : documents_)
@@ -1888,6 +2243,7 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
         else if (action_ != Action::exit) closeAfterWork_ = true;
         return 0;
     case WM_DESTROY:
+        zoomSave_.flush(hwnd_);
         PostQuitMessage(0);
         return 0;
     }

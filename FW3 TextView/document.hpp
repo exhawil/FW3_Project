@@ -15,7 +15,7 @@ enum class Format { plain, markdown, csv, tsv, json, markup, config, code, diff,
 
 enum Ink : unsigned {
     normal = 0, bold = 1, italic = 2, strike = 4, mono = 8,
-    accent = 16, muted = 32, positive = 64, error = 128
+    accent = 16, muted = 32, positive = 64, error = 128, underline = 256
 };
 
 struct Run {
@@ -69,6 +69,7 @@ std::wstring encoding_name(unsigned codePage);
 bool has_preview(Format format) noexcept;
 size_t parse_line_number(std::wstring_view value) noexcept;
 View markdown(const Document& doc, std::stop_token stop);
+View markdown_draft(std::wstring text);
 View json(const Document& doc, std::stop_token stop);
 View subtitles(const Document& doc, std::stop_token stop);
 void append(std::vector<Run>& runs, std::wstring_view text, unsigned ink = normal);

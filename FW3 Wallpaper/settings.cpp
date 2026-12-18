@@ -97,7 +97,7 @@ bool SettingsWindow::show(HINSTANCE instance, HWND controller, Preferences& pref
     const UINT dpi = GetDpiForSystem();
     CreateWindowExW(0, settingsWindowClass, L"FW3 Wallpaper", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(960, dpi), ui::scale(620, dpi), nullptr, nullptr, instance, this);
-    if (window_) ShowWindow(window_, SW_SHOW);
+    if (window_) ui::show_window(window_, L"FW3 Wallpaper");
     return window_ != nullptr;
 }
 

@@ -160,7 +160,7 @@ bool contains(std::wstring_view list, std::wstring_view word) {
 }
 
 Format file_format(std::wstring_view ext, std::wstring_view filename, std::wstring_view contents) {
-    if (contains(L".md .markdown .mdown .mkd .mkdn .mkdown .mdwn .rmd .qmd", ext)) return Format::markdown;
+    if (contains(L".fw3doc .md .markdown .mdown .mkd .mkdn .mkdown .mdwn .rmd .qmd", ext)) return Format::markdown;
     if (ext == L".csv") return Format::csv;
     if (ext == L".tsv" || ext == L".tab") return Format::tsv;
     if (ext == L".psv") return Format::psv;
@@ -259,6 +259,13 @@ View separated(const Document& doc, wchar_t delimiter, std::stop_token stop) {
 }
 
 } // namespace
+
+View markdown_draft(std::wstring text) {
+    Document doc;
+    doc.text = std::move(text);
+    index(doc, {}, true);
+    return markdown(doc, {});
+}
 
 std::wstring_view Document::line(size_t i) const noexcept {
     auto end = i + 1 < starts.size() ? starts[i + 1] : text.size();

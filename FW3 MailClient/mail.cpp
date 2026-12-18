@@ -1838,7 +1838,7 @@ std::string compact_index_match(std::string_view search) {
 }
 
 SearchFilter search_filter(sqlite3* db, std::string_view search, bool headersOnly, bool wholeMailbox,
-                           bool scanAllInRowOrder = false) {
+                           SearchField field, bool scanAllInRowOrder = false) {
     SearchFilter filter;
     if (wholeMailbox)
         filter.sql = scanAllInRowOrder
@@ -1865,7 +1865,9 @@ SearchFilter search_filter(sqlite3* db, std::string_view search, bool headersOnl
             // The index finds candidates. The exact checks below verify order, adjacency and field scope.
             filter.match = compact_index_match(indexedNeedle);
         } else {
-            if (headersOnly) filter.match = "{subject sender recipients} : ";
+            if (field == SearchField::sender) filter.match = "sender : ";
+            else if (field == SearchField::recipients) filter.match = "recipients : ";
+            else if (headersOnly) filter.match = "{subject sender recipients} : ";
             append_match_term(filter.match,indexedNeedle);
         }
         // Drive the join from FTS so broad searches do not materialize a second set of candidate IDs.
@@ -1874,6 +1876,11 @@ SearchFilter search_filter(sqlite3* db, std::string_view search, bool headersOnl
         if (!wholeMailbox) filter.sql += "locations l ON l.folder=?1 AND l.id=hit.rowid CROSS JOIN ";
         filter.sql += "messages m ON m.id=hit.rowid WHERE hit." + table + " MATCH ?5";
         if (wholeMailbox) filter.sql += " AND EXISTS(SELECT 1 FROM locations WHERE id=m.id)";
+    }
+    if (field != SearchField::all) {
+        filter.sql += field == SearchField::sender ? " AND fw3_mail_contains(m.sender,?2)"
+                                                   : " AND fw3_mail_contains(m.recipients,?2)";
+        return filter;
     }
     filter.sql += " AND (fw3_mail_contains(m.subject,?2) OR fw3_mail_contains(m.sender,?2)"
                   " OR fw3_mail_contains(m.recipients,?2)";
@@ -1884,7 +1891,7 @@ SearchFilter search_filter(sqlite3* db, std::string_view search, bool headersOnl
 }
 
 std::vector<Row> Store::list(std::string_view folder, std::string_view search, int limit, int offset,
-                             bool headersOnly, bool wholeMailbox) const {
+                             bool headersOnly, bool wholeMailbox, SearchField field) const {
     if (search.empty() && !wholeMailbox) {
         auto page = summaries({.folder=folder,.search=search},limit,offset);
         std::vector<Row> rows;
@@ -1892,7 +1899,7 @@ std::vector<Row> Store::list(std::string_view folder, std::string_view search, i
         for (auto& entry : page) rows.push_back(std::move(entry.row));
         return rows;
     }
-    const auto predicate = search_filter(db_,search,headersOnly,wholeMailbox);
+    const auto predicate = search_filter(db_,search,headersOnly,wholeMailbox,field);
     const auto sql = "WITH page AS (SELECT m.id,m.sort_date " + predicate.sql +
         " ORDER BY m.sort_date DESC,m.id DESC LIMIT ?3 OFFSET ?4) SELECT m.id,m.subject,m.sender,m.date," +
         (wholeMailbox ? mailboxFolder : "?1") + ",m.account,m.source,m.unread,m.flagged,m.recipients "
@@ -1929,7 +1936,7 @@ SearchFilter summary_filter(sqlite3* db, SummaryFilter filter,bool scanAllInRowO
             : "FROM messages m INDEXED BY message_unread CROSS JOIN locations l ON l.folder=?1 AND l.id=m.id "
               "WHERE m.unread=1 AND ?2=''"};
     }
-    auto result = search_filter(db,filter.search,false,filter.wholeMailbox,scanAllInRowOrder);
+    auto result = search_filter(db,filter.search,false,filter.wholeMailbox,filter.field,scanAllInRowOrder);
     if (filter.unreadOnly) result.sql += " AND m.unread=1";
     return result;
 }
@@ -2360,7 +2367,8 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
     const bool refine = predicate.match.empty() && previous && previous->file == *identity &&
         previous->revision == *revision && previous->folder == filter.folder && previous->unread == filter.unreadOnly &&
         previous->ascending == filter.ascending && previous->order == filter.order &&
-        previous->wholeMailbox == filter.wholeMailbox && refines_search(filter.search,previous->search);
+        previous->field == filter.field && previous->wholeMailbox == filter.wholeMailbox &&
+        refines_search(filter.search,previous->search);
     const bool byDate = filter.order == SummaryOrder::date;
     const auto key = std::string(summary_key(filter.order));
     const auto direction = filter.ascending ? " ASC" : " DESC";
@@ -2416,7 +2424,7 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
         constexpr size_t maxRefinementIds = 4096;
         if (cacheable && predicate.match.empty() && result.ids.size() <= maxRefinementIds) {
             cache->previous = MailSearchCache::Entry{*identity,*revision,std::string(filter.folder),std::string(filter.search),
-                filter.unreadOnly,filter.ascending,filter.wholeMailbox,filter.order,result.ids};
+                filter.unreadOnly,filter.ascending,filter.wholeMailbox,filter.order,filter.field,result.ids};
         } else cache->previous.reset();
     }
     return result;

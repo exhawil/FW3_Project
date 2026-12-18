@@ -67,6 +67,7 @@ void Canvas::set_text_size(int bodySize) {
 
 void Canvas::set_wrap(bool enabled) {
     if (wrap_ == enabled) return;
+    cancel_scroll();
     wrap_ = enabled;
     topPart_ = left_ = 0;
     wrappedRows_.clear();
@@ -75,6 +76,7 @@ void Canvas::set_wrap(bool enabled) {
 }
 
 void Canvas::update_font_metrics() {
+    cancel_scroll();
     clear_fonts();
     wrappedRows_.clear();
     hitRows_.clear();
@@ -92,6 +94,8 @@ void Canvas::update_font_metrics() {
 }
 
 void Canvas::display(const Document* doc, bool preview, size_t sourceLine) {
+    cancel_scroll();
+    wheel_ = 0;
     const auto line = sourceLine ? sourceLine : doc && doc == doc_ ? first_line() : 0;
     if (doc != doc_) {
         asciiPrefixes_.clear();
@@ -329,6 +333,10 @@ int Canvas::draw_run(HDC dc, std::wstring_view text, unsigned ink, unsigned head
                 if (point) annotate_fragment(dc, {*point, part, face, x, y, measured.cx, right}, glyphs,
                                              baseline, metrics.tmHeight, right, foreground);
                 else TextOutW(dc, x, baseline, glyphs, static_cast<int>(count));
+                if (ink & underline) {
+                    const int top = baseline + metrics.tmAscent + ui_.px(1);
+                    ui::fill(dc, {x, top, x + measured.cx, top + ui_.px(1)}, foreground);
+                }
             }
             x += measured.cx;
             text.remove_prefix(count);
@@ -467,7 +475,7 @@ void Canvas::paint(HDC dc, RECT area) {
     const auto oldFont = SelectObject(dc, ui_.font());
     SetBkMode(dc, TRANSPARENT);
     const auto count = rows();
-    int y = 0;
+    int y = -pixelOffset_;
     hitRows_.clear();
     for (int i = top_; i < count && y < area.bottom; ++i) {
         if (wrap_) {
@@ -494,6 +502,35 @@ void Canvas::move(int bar, int position) {
     value = SetScrollInfo(hwnd_, bar, &si, TRUE);
     if (bar == SB_VERT && wrap_ && rows() != 1) topPart_ = 0;
     if (value != before || topPart_ != beforePart) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void Canvas::cancel_scroll() {
+    motion_.cancel();
+    if (pixelOffset_) {
+        pixelOffset_ = 0;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void Canvas::scroll_pixels(int delta) {
+    if (!delta || !lineHeight_) return;
+    const int pixels = pixelOffset_ + delta;
+    const int offset = (pixels % lineHeight_ + lineHeight_) % lineHeight_;
+    const int lines = (pixels - offset) / lineHeight_;
+    const int previous = top_, part = topPart_;
+    scroll_lines(lines);
+    const bool blocked = lines < 0 && previous == top_ && part == topPart_;
+    SCROLLINFO bar{sizeof(bar), SIF_RANGE | SIF_PAGE | SIF_POS};
+    const bool atEnd = GetScrollInfo(hwnd_, SB_VERT, &bar) &&
+        bar.nPos >= bar.nMax - std::max(0, static_cast<int>(bar.nPage) - 1) && (!wrap_ || rows() == 1);
+    pixelOffset_ = blocked || atEnd || !rows() ? 0 : offset;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void Canvas::scroll_lines(int delta) {
+    if (!delta) return;
+    if (wrap_) scroll_wrapped(delta);
+    else move(SB_VERT, top_ + delta);
 }
 
 void Canvas::scroll(int bar, int action) {
@@ -526,7 +563,7 @@ void Canvas::scroll(int bar, int action) {
 }
 
 int Canvas::mouse_row(LPARAM point) const {
-    const auto visual = GET_Y_LPARAM(point) / std::max(1, lineHeight_);
+    const auto visual = (GET_Y_LPARAM(point) + pixelOffset_) / std::max(1, lineHeight_);
     if (wrap_ && !hitRows_.empty())
         return hitRows_[std::clamp(visual, 0, static_cast<int>(hitRows_.size()) - 1)];
     return std::clamp(top_ + visual, 0, std::max(0, rows() - 1));
@@ -607,6 +644,8 @@ void Canvas::copy() const {
 }
 
 LRESULT Canvas::message(UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_VSCROLL || message == WM_KEYDOWN || message == WM_LBUTTONDOWN ||
+        message == WM_SHOWWINDOW || message == WM_NCDESTROY || message == WM_SIZE) cancel_scroll();
     switch (message) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
@@ -627,6 +666,9 @@ LRESULT Canvas::message(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ERASEBKGND: return 1;
+    case WheelScroll::frame:
+        scroll_pixels(motion_.advance(wp));
+        return 0;
     case WM_SIZE: update(); return 0;
     case WM_GETDLGCODE: return DLGC_WANTARROWS | DLGC_WANTCHARS;
     case WM_KEYDOWN: key(wp); return 0;
@@ -645,8 +687,8 @@ LRESULT Canvas::message(UINT message, WPARAM wp, LPARAM lp) {
                                          static_cast<int>(std::min(100u, lines)) * unit_);
         else {
             const int delta = -steps * (lines == WHEEL_PAGESCROLL ? page() : static_cast<int>(std::min(100u, lines)));
-            if (wrap_) scroll_wrapped(delta);
-            else move(SB_VERT, top_ + delta);
+            if (smoothScroll_) scroll_pixels(motion_.start(hwnd_, delta * lineHeight_, pixelOffset_));
+            else scroll_lines(delta);
         }
         return 0;
     }

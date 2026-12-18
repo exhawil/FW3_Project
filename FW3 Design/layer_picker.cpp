@@ -17,6 +17,8 @@ struct Picker {
     HIMAGELIST images{};
     bool updating{};
     bool cleared{};
+    std::vector<unsigned> selectedAt;
+    unsigned sequence{};
 
     ~Picker() { if (images) ImageList_Destroy(images); }
 };
@@ -131,10 +133,18 @@ void commit(HWND dialog, Picker& picker, int clicked, bool edit) {
         if (picker.cleared) EndDialog(dialog, IDOK);
         return;
     }
+    // A virtual list enumerates rows by layer, independent of the user's click order.
+    std::stable_sort(indices.begin(), indices.end(), [&](int a, int b) {
+        return picker.selectedAt[a] < picker.selectedAt[b];
+    });
     int primary = indices.front();
     const int focused = ListView_GetNextItem(list, -1, LVNI_FOCUSED | LVNI_SELECTED);
     if (clicked < 0 && focused >= 0) primary = picker.visible[focused];
     else if (clicked < 0 && std::ranges::find(indices, picker.primary) != indices.end()) primary = picker.primary;
+    if (indices.size() > 1 && primary == indices.front() && !picker.doc.shapes[primary].locked) {
+        const auto last = std::find_if(indices.rbegin(), indices.rend(), [&](int i) { return !picker.doc.shapes[i].locked; });
+        primary = *last;
+    }
     std::erase(indices, primary);
     picker.result = {primary, std::move(indices), edit};
     EndDialog(dialog, IDOK);
@@ -210,6 +220,7 @@ INT_PTR CALLBACK picker_proc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (LOWORD(wp) == IDC_LAYER_CLEAR) {
             picker->hidden.clear();
+            std::ranges::fill(picker->selectedAt, 0u);
             picker->primary = -1;
             picker->cleared = true;
             picker->updating = true;
@@ -247,9 +258,28 @@ INT_PTR CALLBACK picker_proc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return TRUE;
         }
-        case LVN_ITEMCHANGED: case LVN_ODSTATECHANGED:
+        case LVN_ITEMCHANGED: case LVN_ODSTATECHANGED: {
+            if (picker->updating) return TRUE;
+            if (notice->code == LVN_ITEMCHANGED) {
+                const auto& change = *reinterpret_cast<const NMLISTVIEW*>(lp);
+                if (!((change.uOldState ^ change.uNewState) & LVIS_SELECTED)) return TRUE;
+                if (change.iItem >= 0 && static_cast<size_t>(change.iItem) < picker->visible.size()) {
+                    const int index = picker->visible[change.iItem];
+                    picker->selectedAt[index] = (change.uNewState & LVIS_SELECTED) ? ++picker->sequence : 0;
+                }
+            } else {
+                const auto& change = *reinterpret_cast<const NMLVODSTATECHANGE*>(lp);
+                if ((change.uOldState ^ change.uNewState) & LVIS_SELECTED) {
+                    for (int row = change.iFrom; row <= change.iTo && static_cast<size_t>(row) < picker->visible.size(); ++row) {
+                        auto& stamp = picker->selectedAt[picker->visible[row]];
+                        if (!(change.uNewState & LVIS_SELECTED)) stamp = 0;
+                        else if (!stamp) stamp = ++picker->sequence;
+                    }
+                }
+            }
             update_status(dialog, *picker);
             return TRUE;
+        }
         case LVN_KEYDOWN: {
             const auto key = reinterpret_cast<const NMLVKEYDOWN*>(lp)->wVKey;
             if (key == VK_F2) {
@@ -265,6 +295,8 @@ INT_PTR CALLBACK picker_proc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
             if (key == 'A' && GetKeyState(VK_CONTROL) < 0) {
                 picker->updating = true;
                 ListView_SetItemState(list, -1, LVIS_SELECTED, LVIS_SELECTED);
+                for (const int index : picker->visible)
+                    if (!picker->selectedAt[index]) picker->selectedAt[index] = ++picker->sequence;
                 picker->updating = false;
                 update_status(dialog, *picker);
                 return TRUE;
@@ -288,6 +320,8 @@ INT_PTR CALLBACK picker_proc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
 std::optional<LayerSelection> pick_layers(HINSTANCE instance, HWND owner, ui::Theme theme, const Document& doc,
                                          int primary, std::span<const int> selected) {
     Picker picker{ui::DialogAppearance(theme), doc, {}, {selected.begin(), selected.end()}, primary, {}};
+    picker.selectedAt.resize(doc.shapes.size());
+    for (const int index : selected) picker.selectedAt[index] = ++picker.sequence;
     if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_LAYERS), owner, picker_proc,
                         reinterpret_cast<LPARAM>(&picker)) != IDOK) return {};
     return std::move(picker.result);

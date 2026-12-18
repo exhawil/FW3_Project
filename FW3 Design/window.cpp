@@ -47,6 +47,7 @@ using design::StackUndo;
 using Icon = ui::ToolIcon;
 
 constexpr wchar_t windowClass[] = L"FW3Design.Window";
+constexpr wchar_t appName[] = L"FW3 Design";
 constexpr wchar_t canvasClass[] = L"FW3Design.Canvas";
 constexpr COMDLG_FILTERSPEC files[]{{L"FW3 Design JSON (*.json)", L"*.json"}, {L"모든 파일", L"*.*"}};
 constexpr COMDLG_FILTERSPEC imageFiles[]{{L"이미지 파일", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff"}};
@@ -78,7 +79,7 @@ enum Command : WORD { open = 200, save, insertLine, insertTriangle, insertSquare
                strokeWidth, groupObjects, duplicateSelection, dismissFloating, freeRotate, rotateFineLeft,
                rotateFineRight, flipHorizontal, flipVertical, insertConnector, imageFillMenu, insertShapeImage,
                clearShapeImage, neonEffect, fullscreenView, toggleObjectLock, toggleLockIndicators, shortcutSettings,
-               toggleConsole, editArtboardColor,
+               toggleConsole, editArtboardColor, showHelp,
                insertComponent = 400 };
 
 constexpr ACCEL defaultShortcuts[]{{FVIRTKEY | FCONTROL, 'N', newDoc}, {FVIRTKEY | FCONTROL, 'O', open},
@@ -148,6 +149,7 @@ constexpr Tool tools[] = {
     {groupObjects, L"객체 묶기", Icon::groupObjects},
     {ungroupComponent, L"객체 묶기 해제", Icon::ungroupObjects},
     {settings, L"설정", Icon::settings},
+    {showHelp, L"도움말", Icon::help},
     {showHistory, L"편집 기록", Icon::history},
     {zoomOutButton, L"화면 축소", Icon::zoomOut},
     {zoomResetButton, L"100%", Icon::none},
@@ -181,6 +183,7 @@ bool same_options(const Shape& a, const Shape& b) {
     return a.label == b.label && a.text == b.text && a.textPlacement == b.textPlacement && a.wrapText == b.wrapText &&
            a.points == b.points && a.icon == b.icon &&
            a.radius == b.radius && a.fillColor == b.fillColor && a.strokeColor == b.strokeColor &&
+           a.fillGradient == b.fillGradient && a.strokeGradient == b.strokeGradient &&
            a.strokeWidth == b.strokeWidth && a.image == b.image && a.neon == b.neon && (a.connector == b.connector ||
               (a.connector && b.connector && *a.connector == *b.connector));
 }
@@ -210,6 +213,18 @@ struct StrokeWidthOptions {
     ui::DialogAppearance appearance;
     std::optional<int> width;
 };
+
+INT_PTR CALLBACK help_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_INITDIALOG) {
+        reinterpret_cast<ui::DialogAppearance*>(lp)->apply(hwnd, GetDpiForWindow(hwnd));
+        return TRUE;
+    }
+    if (message == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        EndDialog(hwnd, LOWORD(wp));
+        return TRUE;
+    }
+    return FALSE;
+}
 
 INT_PTR CALLBACK stroke_width_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     auto* input = reinterpret_cast<StrokeWidthOptions*>(GetWindowLongPtrW(hwnd, DWLP_USER));
@@ -303,18 +318,38 @@ double displayed_dip(double value) {
     return rounded == 0 ? 0 : rounded / precision;
 }
 
-void set_control_number(HWND dialog, int id, double value) {
-    char buffer[64]{};
+constexpr size_t numberBufferSize = 64;
+
+winrt::hstring dip_text(double value) {
+    char buffer[numberBufferSize]{};
     const auto result = std::to_chars(buffer, buffer + sizeof(buffer), displayed_dip(value), std::chars_format::fixed);
+    return winrt::to_hstring(std::string_view(buffer, result.ptr));
+}
+
+void set_control_number(HWND dialog, int id, double value) {
     const auto field = GetDlgItem(dialog, id);
-    SetWindowTextW(field, winrt::to_hstring(std::string_view(buffer, result.ptr)).c_str());
-    SendMessageW(field, EM_SETLIMITTEXT, sizeof(buffer) - 1, 0);
+    SetWindowTextW(field, dip_text(value).c_str());
+    SendMessageW(field, EM_SETLIMITTEXT, numberBufferSize - 1, 0);
 }
 
 using GeometryFields = std::array<double, 4>;
 
 GeometryFields geometry_values(design::Bounds b) {
     return {b.left, b.top, b.right - b.left, b.bottom - b.top};
+}
+
+std::wstring geometry_status(design::Bounds bounds) {
+    const auto [x, y, width, height] = geometry_values(bounds);
+    std::wstring line = L"X ";
+    line += dip_text(x).c_str();
+    line += L"   Y ";
+    line += dip_text(y).c_str();
+    line += L"   W ";
+    line += dip_text(width).c_str();
+    line += L"   H ";
+    line += dip_text(height).c_str();
+    line += L" DIP";
+    return line;
 }
 
 std::optional<GeometryFields> read_geometry_fields(HWND parent, const GeometryFields& previous) {
@@ -601,7 +636,7 @@ INT_PTR CALLBACK options_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 fs::path settings_folder() {
     PWSTR documents = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &documents))) return {};
-    const auto folder = fs::path(documents) / L"FW3 Data" / L"FW3 Design";
+    const auto folder = fs::path(documents) / L"FW3 Data" / appName;
     CoTaskMemFree(documents);
     std::error_code error;
     fs::create_directories(folder, error);
@@ -615,6 +650,7 @@ public:
     bool floating_key(const MSG& msg);
     bool fullscreen_key(const MSG& msg);
     bool geometry_key(const MSG& msg);
+    void shift_hover(bool down);
     bool console_key(MSG& msg);
     bool translate_shortcut(MSG& msg) const { return shortcuts.translate(hwnd, msg); }
     bool floating_focus() const;
@@ -622,7 +658,7 @@ public:
     HWND hwnd{};
 
 private:
-    enum class Drag { none, shape, handle, pan, group, marquee, rotate, connector };
+    enum class Drag { none, shape, handle, edge, symmetricEdge, centerScale, pan, group, marquee, rotate, connector };
     enum class KeyPress { none, initial, repeat };
     std::optional<Command> heldGeometryEdit;
     std::optional<WINDOWPLACEMENT> windowedPlacement;
@@ -672,6 +708,10 @@ private:
     int preCopySelection = -1;
     std::optional<std::pair<int, int>> shiftRange;
     bool copyMoved{};
+    bool integerResize{};
+    LPARAM lastResizePosition{};
+    std::optional<Shape> resizeBase;
+    bool shiftHeld{};
     std::vector<int> additional, preCopyAdditional;
     int horizontalGap = 24, verticalGap = 32;
     design::History history;
@@ -715,6 +755,7 @@ private:
     void choose_arrowhead(int end);
     void update_arrowhead_button(int end);
     void update(const wchar_t* notice = nullptr, bool sceneChanged = true);
+    design::Bounds status_bounds() const;
     void update_zoom_controls();
     void remember(Edit before, int selectionBefore, std::span<const int> additionalBefore = {});
     void step_history(bool redoEdit);
@@ -749,7 +790,7 @@ private:
     void paint_rotation_handle(HDC dc, Point viewOffset) const;
     void paint_magnets(HDC dc, Point viewOffset) const;
     void place_connector_end(Shape& arrow, int end, Point point);
-    void replace_selection(std::span<const int> indices, std::vector<Shape> shapes);
+    void replace_selection(std::span<const int> indices, std::vector<Shape> shapes, std::vector<Shape> arrows = {});
     void convert(Command action);
     void choose_transform();
     void choose_rotation(HWND source);
@@ -757,6 +798,7 @@ private:
     void choose_settings();
     void choose_shortcuts();
     void toggle_console();
+    void close_console();
     bool focus_console();
     void run_console();
     std::wstring shortcut_label(const wchar_t* label, Command action) const;
@@ -772,6 +814,7 @@ private:
     void duplicate_selection();
     void remove_selection();
     void track_group_drag();
+    std::vector<int> selection_order() const;
     std::vector<int> selection_indices() const;
     void toggle_selection(int index);
     void merge_selected();
@@ -797,7 +840,10 @@ private:
     void set_hover(int index);
     void hover_at(LPARAM lp);
     void begin_drag(LPARAM lp, bool pan, WPARAM keys = 0);
-    void move_drag(LPARAM lp);
+    void move_drag(LPARAM lp, WPARAM keys);
+    bool resizing() const {
+        return drag == Drag::handle || drag == Drag::edge || drag == Drag::symmetricEdge || drag == Drag::centerScale;
+    }
     void end_drag(bool cancel);
 };
 
@@ -832,12 +878,12 @@ bool Window::create(int show, const fs::path& initial) {
         if (savedColor < std::size(multiSwatches)) multiSelectionColor = savedColor;
     }
     const auto dpi = GetDpiForSystem();
-    hwnd = CreateWindowExW(0, windowClass, L"FW3 Design", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    hwnd = CreateWindowExW(0, windowClass, appName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(1050, dpi), ui::scale(710, dpi),
                            nullptr, nullptr, instance, this);
     if (!hwnd) return false;
     DragAcceptFiles(hwnd, TRUE);
-    ShowWindow(hwnd, show);
+    ui::show_window(hwnd, appName, show);
     if (!initial.empty()) open_file(initial);
     return true;
 }
@@ -1000,10 +1046,11 @@ void Window::layout() {
     const int row = px(ui::metrics::toolbarRow), side = px(ui::metrics::toolbarButton);
     ui::place(button(open), {margin, top, margin + side, top + side});
     ui::place(button(save), {margin + side, top, margin + 2 * side, top + side});
-    ui::place(button(settings), {r.right - margin - side, top, r.right - margin, top + side});
-    ui::place(button(showHistory), {r.right - margin - 2 * side, top, r.right - margin - side, top + side});
+    ui::place(button(showHelp), {r.right - margin - side, top, r.right - margin, top + side});
+    ui::place(button(settings), {r.right - margin - 2 * side, top, r.right - margin - side, top + side});
+    ui::place(button(showHistory), {r.right - margin - 3 * side, top, r.right - margin - 2 * side, top + side});
     const auto item = [this](Command id) { return ui::ToolbarLayout::Button{button(id), width(id)}; };
-    toolbar.place({margin + 2 * side + top, top, r.right - margin - 2 * side - top, top + side},
+    toolbar.place({margin + 2 * side + top, top, r.right - margin - 3 * side - top, top + side},
                   {{item(insertLine), item(insertTriangle), item(insertSquare), item(insertCircle), item(insertConnector)},
                    {item(transform), item(rotateMenu), item(roundCorners), item(mergeSelection)},
                    {item(selectFill), item(selectStroke), item(strokeWidth), item(imageFillMenu), item(neonEffect)},
@@ -1769,6 +1816,12 @@ void Window::choose_arrowhead(int end) {
     }
 }
 
+design::Bounds Window::status_bounds() const {
+    if (connectorDraft >= 0) return design::selection_bounds(doc, std::span{&connectorDraft, 1});
+    if (additional.empty()) return design::selection_bounds(doc, std::span{&selected, 1});
+    return design::selection_bounds(doc, selection_order());
+}
+
 void Window::update(const wchar_t* notice, bool sceneChanged) {
     const auto filename = docPath.empty() ? std::wstring(L"제목 없음") : docPath.filename().wstring();
     SetWindowTextW(hwnd, (filename + (history.dirty() || floatingChanged ? L" *" : L"") + L" — FW3 Design").c_str());
@@ -1843,7 +1896,9 @@ void Window::update(const wchar_t* notice, bool sceneChanged) {
     if (notice) {
         SetWindowTextW(status, notice);
     } else {
-        std::wstring line = L"도형 " + std::to_wstring(doc.shapes.size());
+        std::wstring line;
+        if (kind) line = geometry_status(status_bounds()) + L"   ·   ";
+        line += L"도형 " + std::to_wstring(doc.shapes.size());
         if (doc.guides) {
             line += L"   ·   가로선 " + std::to_wstring(doc.guides->horizontalGap);
             line += L"   /   세로선 " + std::to_wstring(doc.guides->verticalGap);
@@ -1924,7 +1979,7 @@ Point Window::insertion_point() const {
             std::clamp(height / 2 - 83 + stagger - offset.y, -999700.0, 999700.0)};
 }
 
-void Window::insert(Kind kind) { append_shape(design::make_shape(kind, insertion_point())); }
+void Window::insert(Kind kind) { append_shape(design::make_primitive(kind, insertion_point())); }
 
 void Window::append_shape(Shape shape) {
     if (doc.shapes.size() >= design::maxShapes) {
@@ -2124,7 +2179,7 @@ void Window::choose_arrangement() {
 
 void Window::choose_layer() {
     if (doc.shapes.empty()) return;
-    auto choice = design::pick_layers(instance, hwnd, theme, doc, selected, selection_indices());
+    auto choice = design::pick_layers(instance, hwnd, theme, doc, selected, selection_order());
     if (!choice) {
         resume_floating_option();
         return;
@@ -2252,13 +2307,19 @@ void Window::apply_object(Shape shape) {
     update();
 }
 
-void Window::replace_selection(std::span<const int> indices, std::vector<Shape> shapes) {
+void Window::replace_selection(std::span<const int> indices, std::vector<Shape> shapes, std::vector<Shape> arrows) {
     BatchUndo before;
+    before.erase.reserve(indices.size() + arrows.size());
     before.erase.assign(indices.begin(), indices.end());
     before.insert.reserve(indices.size());
+    doc.shapes.reserve(doc.shapes.size() + arrows.size());
     for (std::size_t i = 0; i < indices.size(); ++i) {
         auto& shape = doc.shapes[indices[i]];
         before.insert.emplace_back(indices[i], std::exchange(shape, std::move(shapes[i])));
+    }
+    for (auto& arrow : arrows) {
+        before.erase.push_back(static_cast<int>(doc.shapes.size()));
+        doc.shapes.push_back(std::move(arrow));
     }
     remember(std::move(before), selected, additional);
 }
@@ -2480,6 +2541,11 @@ void Window::choose_shortcuts() {
 }
 
 void Window::toggle_console() {
+    if (consoleOpen) {
+        close_console();
+        update(nullptr, false);
+        return;
+    }
     if (!consoleEdit) {
         consoleEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
                                       0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CONSOLE)),
@@ -2488,13 +2554,18 @@ void Window::toggle_console() {
         SendMessageW(consoleEdit, EM_SETLIMITTEXT, 4096, 0);
         appearance.set_font(consoleEdit);
         ui::style_toolbar_edit(consoleEdit, appearance, L"콘솔 명령");
-        ui::add_tooltip(consoleEdit, L"콘솔 명령 입력. Enter로 실행, Esc로 닫기");
+        ui::add_tooltip(consoleEdit, L"Enter로 실행 후 닫기 · Esc로 실행 없이 닫기");
     }
-    consoleOpen = !consoleOpen;
+    consoleOpen = true;
     layout();
-    SetFocus(consoleOpen ? consoleEdit : canvas);
-    if (consoleOpen) update(L"콘솔 명령: size, colf, coli, text, rnd, rot, lineo, del, copy, paste", false);
-    else update(nullptr, false);
+    SetFocus(consoleEdit);
+    update(L"a du 화살표 · f 채우기 · fg 그라데이션 채우기 · i 외곽선 · ig 그라데이션 외곽선 · n 네온 · r 둥글기 · s 크기", false);
+}
+
+void Window::close_console() {
+    consoleOpen = false;
+    layout();
+    SetFocus(canvas);
 }
 
 bool Window::focus_console() {
@@ -2506,32 +2577,26 @@ bool Window::focus_console() {
 void Window::run_console() {
     const auto line = control_text(hwnd, IDC_CONSOLE);
     if (line.find_first_not_of(L" \t") == line.npos) return;
-    const auto indices = selection_indices();
-    auto changes = design::prepare_console_edit(doc, indices, line);
+    auto changes = design::prepare_console_edit(doc, selection_order(), line);
     using Status = design::ConsoleStatus;
-    if (changes.status != Status::ready) {
+    if (changes.status != Status::ready && changes.status != Status::unchanged) {
+        update(design::console_status_text(changes.status), false);
+        return;
+    }
+    SetWindowTextW(consoleEdit, L"");
+    if (changes.status == Status::unchanged) {
+        close_console();
         update(design::console_status_text(changes.status), false);
         return;
     }
     close_floating_option();
     suspendedFloatingOption.reset();
-    using Action = design::ConsoleAction;
-    if (changes.action != Action::edit) {
-        bool done = true;
-        switch (changes.action) {
-        case Action::remove: remove_selection(); break;
-        case Action::copy: done = copy_selection(); break;
-        case Action::paste: done = paste_selection(); break;
-        default: break;
-        }
-        if (done) SetWindowTextW(consoleEdit, L"");
-        focus_console();
-        return;
-    }
     const auto count = changes.indices.size();
-    replace_selection(changes.indices, std::move(changes.shapes));
-    SetWindowTextW(consoleEdit, L"");
-    const auto notice = std::to_wstring(count) + L"개 객체에 콘솔 명령을 적용했습니다.";
+    const auto arrowCount = changes.arrows.size();
+    replace_selection(changes.indices, std::move(changes.shapes), std::move(changes.arrows));
+    close_console();
+    const auto notice = arrowCount ? L"화살표 " + std::to_wstring(arrowCount) + L"개를 연결했습니다."
+                                   : std::to_wstring(count) + L"개 객체에 콘솔 명령을 적용했습니다.";
     update(notice.c_str());
 }
 
@@ -2802,9 +2867,14 @@ void Window::remove_selection() {
     update();
 }
 
-std::vector<int> Window::selection_indices() const {
+std::vector<int> Window::selection_order() const {
     auto indices = additional;
     if (selected >= 0) indices.push_back(selected);
+    return indices;
+}
+
+std::vector<int> Window::selection_indices() const {
+    auto indices = selection_order();
     std::ranges::sort(indices);
     return indices;
 }
@@ -3207,6 +3277,12 @@ void Window::command(Command action, HWND source, KeyPress key) {
         break;
     }
     case settings: choose_settings(); break;
+    case showHelp: {
+        ui::DialogAppearance dialog(theme);
+        DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_HELP), hwnd, help_proc, reinterpret_cast<LPARAM>(&dialog));
+        focus_console();
+        break;
+    }
     case shortcutSettings: choose_shortcuts(); break;
     case toggleConsole: toggle_console(); break;
     case guideTransparency: choose_guide_transparency(); break;
@@ -3419,18 +3495,22 @@ int Window::hit_at(Point point, int ignored, bool insideOnly, bool includeLocked
 int Window::hit_handle(const Shape& shape, Point point) const {
     int closest = -1;
     double best = HUGE_VAL;
-    const auto route = shape.connector ? design::route_connector(shape, design::ConnectorTargets(doc)) : design::ConnectorRoute{};
-    const auto count = shape.connector ? static_cast<int>(route.points.size()) : design::anchor_count(shape.kind);
-    for (int i = 0; i < count; ++i) {
-        const auto p = shape.connector ? (i == 0 ? route.points.front() : i == 1 ? route.points.back() : route.points[i - 1])
-                                       : design::anchor(shape, i);
+    const auto consider = [&](int i, Point p) {
         const double dx = p.x - point.x, dy = p.y - point.y;
         const double distance = dx * dx + dy * dy;
         if (std::abs(dx) <= 6 / zoom && std::abs(dy) <= 6 / zoom && distance < best) {
             closest = i;
             best = distance;
         }
+    };
+    const auto route = shape.connector ? design::route_connector(shape, design::ConnectorTargets(doc)) : design::ConnectorRoute{};
+    const auto count = shape.connector ? static_cast<int>(route.points.size()) : design::anchor_count(shape.kind);
+    for (int i = 0; i < count; ++i) {
+        consider(i, shape.connector ? (i == 0 ? route.points.front() : i == 1 ? route.points.back() : route.points[i - 1])
+                                   : design::anchor(shape, i));
     }
+    for (int i = 0; i < design::edge_grip_count(shape.kind); ++i)
+        if (const auto grip = design::edge_grip(shape, i)) consider(count + i, grip->middle);
     return closest;
 }
 
@@ -3439,6 +3519,16 @@ void Window::set_hover(int index) {
     if (hovered >= 0) invalidate_shape(doc.shapes[hovered], false);
     hovered = index;
     if (hovered >= 0) invalidate_shape(doc.shapes[hovered], false);
+}
+
+void Window::shift_hover(bool down) {
+    if (shiftHeld == down) return;
+    shiftHeld = down;
+    if (drag != Drag::none || !canvas) return;
+    if (hovered >= 0) invalidate_shape(doc.shapes[hovered], false);
+    POINT cursor{};
+    if (GetCursorPos(&cursor) && ScreenToClient(canvas, &cursor))
+        hover_at(MAKELPARAM(cursor.x, cursor.y));
 }
 
 void Window::hover_at(LPARAM lp) {
@@ -3454,7 +3544,8 @@ void Window::hover_at(LPARAM lp) {
         trackingMouse = TrackMouseEvent(&tracking) != FALSE;
     }
     const auto point = at(lp);
-    const int hit = hit_at(point, drag == Drag::none ? -1 : selected, true);
+    const bool showCenter = shiftHeld && drag == Drag::none && !connectorTool;
+    const int hit = hit_at(point, drag == Drag::none ? -1 : selected, !showCenter);
     if (connectorTool || (drag == Drag::connector && handle < 2)) {
         const auto snap = design::nearest_magnet(doc, point, 10 / zoom);
         const int preview = snap ? snap->index : hit;
@@ -3467,15 +3558,18 @@ void Window::hover_at(LPARAM lp) {
 }
 
 void Window::paint_magnets(HDC dc, Point viewOffset) const {
-    if (magnetPreview < 0 || static_cast<std::size_t>(magnetPreview) >= doc.shapes.size() ||
-        (!connectorTool && drag != Drag::connector)) return;
-    const auto& shape = doc.shapes[magnetPreview];
-    if (!design::can_attach(shape.kind)) return;
+    const bool centerOnly = shiftHeld && drag == Drag::none && !connectorTool;
+    if (!centerOnly && !connectorTool && drag != Drag::connector) return;
+    const int index = centerOnly ? hovered : magnetPreview;
+    if (index < 0 || static_cast<std::size_t>(index) >= doc.shapes.size()) return;
+    const auto& shape = doc.shapes[index];
+    if (!design::can_attach(shape.kind) || (centerOnly && shape.locked)) return;
     const auto scale = view_scale();
     const int radius = appearance.px(4);
     const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
     const auto previous = SetDCBrushColor(dc, appearance.colors().canvas);
     for (std::size_t i = 0; i < design::magnetKeys.size(); ++i) {
+        if (centerOnly && static_cast<design::Magnet>(i) != design::Magnet::center) continue;
         const auto point = design::magnet_point(shape, static_cast<design::Magnet>(i));
         const auto x = static_cast<LONG>(std::lround((point.x + viewOffset.x) * scale));
         const auto y = static_cast<LONG>(std::lround((point.y + viewOffset.y) * scale));
@@ -3537,6 +3631,34 @@ void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
         InvalidateRect(canvas, nullptr, FALSE);
         return;
     }
+    integerResize = (keys & (MK_SHIFT | MK_CONTROL)) == (MK_SHIFT | MK_CONTROL);
+    lastResizePosition = lp;
+    const int centerHit = (keys & MK_SHIFT) && !connectorTool ? hit_at(start) : -1;
+    const int centerIndex = centerHit >= 0 ? centerHit : (additional.empty() ? selected : -1);
+    if ((keys & MK_SHIFT) && !connectorTool && centerIndex >= 0 &&
+        !doc.shapes[centerIndex].locked && !doc.shapes[centerIndex].connector) {
+        const auto b = design::bounds(doc.shapes[centerIndex]);
+        const Point center{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
+        const double distance = std::hypot(start.x - center.x, start.y - center.y);
+        const double narrow = std::min(b.right - b.left, b.bottom - b.top);
+        const double span = narrow > 0 ? narrow : std::max(b.right - b.left, b.bottom - b.top);
+        if (distance <= 6 / zoom && distance <= span / 4) {
+            suspend_floating_option();
+            selected = centerIndex;
+            additional.clear();
+            floatingDismissed = false;
+            set_hover(-1);
+            update();
+            original = doc.shapes[selected];
+            handle = -1;
+            drag = Drag::centerScale;
+            dragAxis = design::DragAxis::undecided;
+            layout_floating();
+            SetCapture(canvas);
+            if (integerResize) move_drag(lp, keys);
+            return;
+        }
+    }
     const auto rotationHandle = rotation_handle(offset);
     if (!(keys & MK_CONTROL) && PtInRect(&rotationHandle, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) {
         rotationStart.clear();
@@ -3572,7 +3694,10 @@ void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
         return;
     }
     handle = selected < 0 || !additional.empty() ? -1 : hit_handle(doc.shapes[selected], start);
-    const bool duplicate = (keys & MK_CONTROL) != 0;
+    const bool symmetricEdge = (keys & MK_SHIFT) && handle >= 0 && !doc.shapes[selected].connector &&
+        (handle >= design::anchor_count(doc.shapes[selected].kind) ||
+         (handle < 4 && (doc.shapes[selected].kind == Kind::ellipse || doc.shapes[selected].kind == Kind::icon)));
+    const bool duplicate = (keys & MK_CONTROL) && !symmetricEdge;
     const bool individual = GetKeyState(VK_MENU) < 0;
     const int hit = handle >= 0 ? selected : hit_at(start);
     if (!duplicate && handle >= 0 && doc.shapes[selected].connector) {
@@ -3625,6 +3750,8 @@ void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
     }
     original = doc.shapes[hit];
     drag = handle >= 0 && !duplicate && !(keys & MK_SHIFT) ? Drag::handle : Drag::shape;
+    if (symmetricEdge) drag = Drag::symmetricEdge;
+    else if (drag == Drag::handle && handle >= design::anchor_count(original.kind)) drag = Drag::edge;
     dragAxis = design::DragAxis::free;
     if (drag == Drag::handle && GetKeyState(VK_MENU) < 0) {
         const bool cardinal = original.kind == Kind::ellipse ||
@@ -3634,6 +3761,7 @@ void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
     }
     layout_floating();
     SetCapture(canvas);
+    if (drag == Drag::symmetricEdge && integerResize) move_drag(lp, keys);
 }
 
 void Window::track_group_drag() {
@@ -3645,7 +3773,7 @@ void Window::track_group_drag() {
     drag = Drag::group;
 }
 
-void Window::move_drag(LPARAM lp) {
+void Window::move_drag(LPARAM lp, WPARAM keys) {
     if (drag == Drag::none) return;
     const auto point = at(lp);
     if (drag == Drag::connector) {
@@ -3663,6 +3791,7 @@ void Window::move_drag(LPARAM lp) {
             snapped = design::move_connector_bend(next, connectorDragRoute, vertex, guide.value_or(target)) ? guide : std::nullopt;
             arrow = std::move(next);
         }
+        SetWindowTextW(status, geometry_status(status_bounds()).c_str());
         invalidate_canvas();
         return;
     }
@@ -3678,7 +3807,8 @@ void Window::move_drag(LPARAM lp) {
         for (std::size_t i = 0; i < shapes.size(); ++i)
             doc.shapes[rotationStart[i].first] = std::move(shapes[i]);
         rotationDelta = angle;
-        SetWindowTextW(status, (std::wstring(L"회전 ") + std::to_wstring(angle) + L"°").c_str());
+        const auto line = geometry_status(status_bounds()) + L"   ·   회전 " + std::to_wstring(angle) + L"°";
+        SetWindowTextW(status, line.c_str());
         invalidate_canvas();
         return;
     }
@@ -3751,6 +3881,7 @@ void Window::move_drag(LPARAM lp) {
             if (!design::valid(moved(index, points))) return;
         for (const auto& [index, points] : groupOrigin.points) doc.shapes[index].points = moved(index, points).points;
         snapped = nextSnap;
+        SetWindowTextW(status, geometry_status(status_bounds()).c_str());
         invalidate_canvas();
         return;
     }
@@ -3763,29 +3894,88 @@ void Window::move_drag(LPARAM lp) {
             InvalidateRect(canvas, nullptr, FALSE);
         }
     } else {
-        const auto delta = design::constrain_drag({point.x - start.x, point.y - start.y}, dragAxis);
-        const auto b = design::bounds(original);
-        const auto a = handle >= 0 ? design::anchor(original, handle) :
+        if (resizing()) {
+            const bool ctrl = (keys & MK_CONTROL) != 0;
+            if (ctrl != integerResize) {
+                // Start the new sensitivity at the last rendered size. Keep original for undo and Escape.
+                resizeBase = doc.shapes[selected];
+                start = at(lastResizePosition);
+                integerResize = ctrl;
+            }
+            lastResizePosition = lp;
+        }
+        const auto& base = resizeBase ? *resizeBase : original;
+        const Point raw{point.x - start.x, point.y - start.y};
+        if (drag == Drag::centerScale && dragAxis == design::DragAxis::undecided && (raw.x || raw.y))
+            dragAxis = std::abs(raw.x) >= std::abs(raw.y) ? design::DragAxis::horizontal : design::DragAxis::vertical;
+        const auto delta = design::constrain_drag(raw, dragAxis);
+        const auto b = design::bounds(base);
+        const int edgeIndex = drag == Drag::symmetricEdge && !design::edge_grip_count(original.kind)
+            ? handle : handle - design::anchor_count(original.kind);
+        const auto edge = edgeIndex >= 0 ? design::edge_grip(base, edgeIndex) : std::nullopt;
+        if (edgeIndex >= 0 && !edge) return;
+        const auto a = edge ? edge->middle : handle >= 0 ? design::anchor(base, handle) :
             Point{(b.left + b.right) / 2, (b.top + b.bottom) / 2};
         const Point target{a.x + delta.x, a.y + delta.y};
         const auto internal = hovered >= 0 ? std::optional{design::bounds(doc.shapes[hovered])} : std::nullopt;
         const bool moving = delta.x || delta.y;
         const bool canSnap = moving && (doc.guides || internal || doc.artboard);
-        auto next = original;
+        auto next = base;
         std::optional<Point> nextSnap;
-        const auto closer = [](Point from, Point first, Point second) {
-            return std::hypot(first.x - from.x, first.y - from.y) <= std::hypot(second.x - from.x, second.y - from.y);
-        };
-        if (drag == Drag::handle) {
+        if (drag == Drag::centerScale) {
+            const double change = dragAxis == design::DragAxis::horizontal ? delta.x : -delta.y;
+            design::scale_from_center(next, integerResize ? change : 2 * change);
+        } else if (drag == Drag::edge || drag == Drag::symmetricEdge) {
+            const bool symmetric = drag == Drag::symmetricEdge;
+            const auto n = edge->normal;
+            const double projected = delta.x * n.x + delta.y * n.y;
+            const double distance = integerResize && symmetric ? projected / 2 : projected;
+            design::move_edge(next, edgeIndex, distance, symmetric);
+            const auto movedGrip = design::edge_grip(next, edgeIndex);
+            if (!movedGrip) return;
+            if (distance && !integerResize) {
+                const auto moved = movedGrip->middle;
+                const double movedDistance = (moved.x - a.x) * n.x + (moved.y - a.y) * n.y;
+                double nearest = 10 / zoom;
+                const auto try_axis = [&](design::DragAxis axis, double Point::*coord) {
+                    if (std::abs(n.*coord) < 1e-7) return;
+                    const auto guide = design::snap_to_guides(doc.guides, internal, moved, axis, nearest, doc.artboard);
+                    if (!guide) return;
+                    const double correction = ((*guide).*coord - moved.*coord) / (n.*coord);
+                    if (std::abs(correction) >= nearest) return;
+                    auto adjusted = base;
+                    design::move_edge(adjusted, edgeIndex, movedDistance + correction, symmetric);
+                    const auto grip = design::edge_grip(adjusted, edgeIndex);
+                    if (!grip || std::abs(grip->middle.*coord - (*guide).*coord) > 1e-7 || !design::valid(adjusted)) return;
+                    nearest = std::abs(correction);
+                    next = std::move(adjusted);
+                    nextSnap = grip->middle;
+                };
+                try_axis(design::DragAxis::horizontal, &Point::x);
+                try_axis(design::DragAxis::vertical, &Point::y);
+                const auto targetPoint = design::snap_to_anchor(doc.shapes, selected, moved,
+                    design::DragAxis::free, 10 / zoom, n);
+                if (targetPoint) {
+                    auto adjusted = base;
+                    const double travel = (targetPoint->x - a.x) * n.x + (targetPoint->y - a.y) * n.y;
+                    design::move_edge(adjusted, edgeIndex, travel, symmetric);
+                    const auto grip = design::edge_grip(adjusted, edgeIndex);
+                    if (grip && std::hypot(grip->middle.x - targetPoint->x, grip->middle.y - targetPoint->y)
+                        <= design::vertexTolerance && design::valid(adjusted)) {
+                        next = std::move(adjusted);
+                        nextSnap = grip->middle;
+                    }
+                }
+            }
+        } else if (drag == Drag::handle) {
             design::move_handle(next, handle, target);
             const auto free = next;
             const auto p = design::anchor(free, handle);
-            if (canSnap) nextSnap = design::snap_handle(next, handle, doc.guides, dragAxis, 10 / zoom, internal, doc.artboard);
-            if (moving && original.kind != Kind::ellipse && original.kind != Kind::compound &&
-                (original.kind != Kind::icon || handle >= design::iconFirstCorner)) {
-                const auto vertex = design::snap_to_vertex(doc.shapes, selected, p, dragAxis, 10 / zoom);
-                const auto guided = design::anchor(next, handle);
-                if (vertex && (guided == p || closer(p, *vertex, guided))) {
+            if (canSnap && !integerResize)
+                nextSnap = design::snap_handle(next, handle, doc.guides, dragAxis, 10 / zoom, internal, doc.artboard);
+            if (moving && !integerResize) {
+                const auto vertex = design::snap_to_anchor(doc.shapes, selected, p, dragAxis, 10 / zoom);
+                if (vertex) {
                     auto adjusted = free;
                     design::move_handle(adjusted, handle, *vertex);
                     if (design::anchor(adjusted, handle) == *vertex) {
@@ -3806,9 +3996,8 @@ void Window::move_drag(LPARAM lp) {
             if (moving) {
                 const auto test_vertex = [&](Point anchor) {
                     const Point movedAnchor{anchor.x + delta.x, anchor.y + delta.y};
-                    const auto vertex = design::snap_to_vertex(doc.shapes, selected, movedAnchor, dragAxis, 10 / zoom);
-                    const Point guided{anchor.x + displacement.x, anchor.y + displacement.y};
-                    if (vertex && (!nextSnap || closer(movedAnchor, *vertex, guided))) {
+                    const auto vertex = design::snap_to_anchor(doc.shapes, selected, movedAnchor, dragAxis, 10 / zoom);
+                    if (vertex) {
                         displacement = {vertex->x - anchor.x, vertex->y - anchor.y};
                         nextSnap = vertex;
                     }
@@ -3816,15 +4005,24 @@ void Window::move_drag(LPARAM lp) {
                 Point nearest = a;
                 if (handle < 0) {
                     double distance = HUGE_VAL;
-                    for (int i = 0; i < design::anchor_count(original.kind); ++i) {
-                        const auto p = design::anchor(original, i);
+                    const auto consider = [&](Point p) {
                         const double nextDistance = std::hypot(p.x - start.x, p.y - start.y);
                         if (nextDistance < distance) { distance = nextDistance; nearest = p; }
-                    }
+                    };
+                    for (int i = 0; i < design::anchor_count(original.kind); ++i)
+                        consider(design::anchor(original, i));
+                    for (int i = 0; i < design::side_count(original.kind); ++i)
+                        consider(design::side_midpoint(original, i));
                 }
                 test_vertex(nearest);
             }
             design::move(next, displacement);
+        }
+        if (integerResize && resizing() && design::valid(next)) {
+            const bool centered = drag == Drag::centerScale || drag == Drag::symmetricEdge;
+            const auto grip = drag == Drag::handle ? design::anchor(next, handle)
+                : drag == Drag::edge ? design::side_midpoint(next, edgeIndex) : a;
+            design::round_resize(next, grip, centered);
         }
         auto& current = doc.shapes[selected];
         if (!design::valid(next)) {
@@ -3838,11 +4036,13 @@ void Window::move_drag(LPARAM lp) {
             selected = static_cast<int>(doc.shapes.size()) - 1;
             snapped = nextSnap;
             invalidate_shape(next);
+            SetWindowTextW(status, geometry_status(design::bounds(next)).c_str());
         } else if (next.points != current.points || snapped != nextSnap) {
             invalidate_shape(current);
             current = next;
             snapped = nextSnap;
             invalidate_shape(current);
+            SetWindowTextW(status, geometry_status(status_bounds()).c_str());
         }
     }
 }
@@ -3942,13 +4142,14 @@ void Window::end_drag(bool cancel) {
         remember(ShapeUndo{ShapeAction::edited, selected, original}, selected);
     }
     if (shiftRange && !cancel) {
-        const auto [first, last] = std::minmax(shiftRange->first, shiftRange->second);
         selected = shiftRange->second;
         additional.clear();
-        for (int i = first; i <= last; ++i)
-            if (i != selected && !doc.shapes[i].locked) additional.push_back(i);
+        const int step = shiftRange->first < selected ? 1 : -1;
+        for (int i = shiftRange->first; i != selected; i += step)
+            if (!doc.shapes[i].locked) additional.push_back(i);
     }
     shiftRange.reset();
+    resizeBase.reset();
     drag = Drag::none;
     snapped.reset();
     if (GetCapture() == canvas) ReleaseCapture();
@@ -3960,6 +4161,7 @@ LRESULT Window::window_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: controls(); return 0;
     case WM_ACTIVATE:
+        shift_hover(LOWORD(wp) != WA_INACTIVE && GetKeyState(VK_SHIFT) < 0);
         if (LOWORD(wp) == WA_INACTIVE) heldGeometryEdit.reset();
         break;
     case WM_SIZE: case ui::toolbar_rows_changed: layout(); return 0;
@@ -4136,7 +4338,14 @@ LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_LBUTTONDBLCLK: {
-        if (connectorTool) { begin_drag(lp, false, wp); return 0; }
+        if (connectorTool || (wp & MK_SHIFT)) { begin_drag(lp, false, wp); return 0; }
+        if (selected >= 0 && additional.empty() && !doc.shapes[selected].locked) {
+            const auto& shape = doc.shapes[selected];
+            if (design::edge_grip_count(shape.kind) && hit_handle(shape, at(lp)) >= design::anchor_count(shape.kind)) {
+                begin_drag(lp, false, wp);
+                return 0;
+            }
+        }
         const int hit = hit_at(at(lp));
         if (!(wp & MK_CONTROL) && hit >= 0 && (doc.shapes[hit].component || (additional.empty() && hit == selected))) {
             if (hit != selected || !additional.empty()) suspend_floating_option();
@@ -4150,8 +4359,9 @@ LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MBUTTONDOWN: begin_drag(lp, true); return 0;
     case WM_MOUSEWHEEL: wheel(wp, lp); return 0;
     case WM_MOUSEMOVE:
+        shift_hover((wp & MK_SHIFT) != 0);
         if (drag != Drag::pan) hover_at(lp);
-        move_drag(lp);
+        move_drag(lp, wp);
         return 0;
     case WM_MOUSELEAVE:
         trackingMouse = false;
@@ -4165,7 +4375,7 @@ LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
         if ((msg == WM_MBUTTONUP && drag == Drag::pan) ||
             (msg == WM_LBUTTONUP && drag != Drag::none && drag != Drag::pan)) {
             hover_at(lp);
-            move_drag(lp);
+            move_drag(lp, wp);
             end_drag(false);
             hover_at(lp);
         }
@@ -4175,7 +4385,13 @@ LRESULT Window::canvas_message(UINT msg, WPARAM wp, LPARAM lp) {
         end_drag(false);
         if (GetFocus() == canvas && GetActiveWindow() == hwnd) focus_console();
         return 0;
+    case WM_KEYUP:
     case WM_KEYDOWN:
+        if (wp == VK_CONTROL && resizing()) {
+            move_drag(lastResizePosition, msg == WM_KEYDOWN ? MK_CONTROL : 0);
+            return 0;
+        }
+        if (msg == WM_KEYUP) break;
         if (wp == VK_ESCAPE && drag != Drag::none) { end_drag(true); return 0; }
         if (wp == VK_ESCAPE && connectorTool) { command(insertConnector); return 0; }
         if (wp == VK_ESCAPE && selected >= 0) {
@@ -4214,6 +4430,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             MSG msg{};
             BOOL result;
             while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+                if (msg.wParam == VK_SHIFT && (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP ||
+                    msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP))
+                    window.shift_hover(GetKeyState(VK_SHIFT) < 0);
                 if (window.fullscreen_key(msg)) continue;
                 if (window.console_key(msg)) continue;
                 if (window.geometry_key(msg)) continue;

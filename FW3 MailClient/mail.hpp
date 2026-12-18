@@ -76,11 +76,13 @@ struct FolderUnreadSnapshot {
 };
 inline constexpr Id unavailableMailboxRevision = -1;
 enum class SummaryOrder { date, sender, recipients, subject };
+enum class SearchField { all, sender, recipients };
 struct SummaryFilter {
     std::string_view folder, search;
     bool unreadOnly{}, ascending{};
     SummaryOrder order{SummaryOrder::date};
     bool wholeMailbox{};
+    SearchField field{};
 };
 struct SummarySearch {
     std::vector<Id> ids;
@@ -111,6 +113,7 @@ class MailSearchCache {
         std::string folder, search;
         bool unread, ascending, wholeMailbox;
         SummaryOrder order;
+        SearchField field;
         std::vector<Id> ids;
     };
     std::optional<Entry> previous;
@@ -269,7 +272,7 @@ public:
                                     std::stop_token stop = {});
     Id delete_mailbox_folder(std::string_view path,bool includeDefaultFolders = false,std::stop_token stop = {});
     std::vector<Row> list(std::string_view folder, std::string_view query = {}, int limit = 500, int offset = 0,
-                          bool headersOnly = false, bool wholeMailbox = false) const;
+                          bool headersOnly = false, bool wholeMailbox = false, SearchField field = SearchField::all) const;
     std::vector<Summary> summaries(SummaryFilter filter, int limit, int offset, int folderCount = -1,
                                    std::optional<SummaryCursor> after = std::nullopt,
                                    std::optional<SummaryDayRange> days = std::nullopt) const;

@@ -43,6 +43,7 @@
 #include "Platform.h"
 
 #include "CharacterType.h"
+#include "ListMarker.h"
 #include "CharacterCategoryMap.h"
 #include "Position.h"
 #include "UniqueString.h"
@@ -412,9 +413,9 @@ void LayoutSegments(IPositionCache *pCache,
 				positions[0] = representationWidth;
 				std::fill(positions + 1, positions + ts.length, 0.0f);
 			} else {
-				if ((ts.length == 1) && (' ' == ll->chars[ts.start])) {
+				if ((ts.length == 1 || vstyle.spacePercent != 100) && (' ' == ll->chars[ts.start])) {
 					// Over half the segments are single characters and of these about half are space characters.
-					positions[0] = static_cast<XWidth>(vstyle.styles[styleSegment].spaceWidth);
+					std::fill_n(positions, ts.length, static_cast<XWidth>(vstyle.styles[styleSegment].spaceWidth));
 				} else {
 					assert(ts.length <= lengthStartSubdivision);
 					pCache->MeasureWidths(surface, vstyle, styleSegment, textUnicode,
@@ -529,7 +530,7 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 		}
 
 		std::vector<TextSegment> segments;
-		BreakFinder bfLayout(ll, nullptr, ForwardRange(0, numCharsInLine), posLineStart, 0, BreakFinder::BreakFor::Text, model.pdoc, model.reprs.get(), nullptr);
+		BreakFinder bfLayout(ll, nullptr, ForwardRange(0, numCharsInLine), posLineStart, 0, BreakFinder::BreakFor::Text, model.pdoc, model.reprs.get(), &vstyle);
 		if (singlesState == SinglesState::valid) {
 			while (bfLayout.More()) {
 				if (!bfLayout.SetNextSingleByteWidth(singles)) {
@@ -596,17 +597,22 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 				break;
 			}
 			ll->wrapIndent = wrapAddIndent;
+			int firstText = 0;
 			if (vstyle.wrap.indentMode != WrapIndentMode::Fixed) {
-				for (int i = 0; i < ll->numCharsInLine; i++) {
-					if (!IsSpaceOrTab(ll->chars[i])) {
-						ll->wrapIndent += ll->GetPosition(i); // Add line indent
-						break;
-					}
-				}
+				while (firstText < ll->numCharsBeforeEOL && IsSpaceOrTab(ll->chars[firstText])) ++firstText;
+				if (firstText < ll->numCharsBeforeEOL)
+					ll->wrapIndent += ll->GetPosition(firstText);
 			}
 			// Check for text width minimum
 			if (ll->wrapIndent > width - (static_cast<int>(vstyle.aveCharWidth) * 15))
 				ll->wrapIndent = wrapAddIndent;
+			if (vstyle.wrap.indentMode == WrapIndentMode::Same) {
+				const int body = firstText + ParseListMarker([&](int offset) {
+					return offset < ll->numCharsBeforeEOL - firstText ? ll->chars[firstText + offset] : '\0';
+				}).body;
+				if (body != firstText && body < ll->numCharsBeforeEOL && ll->GetPosition(body) <= width - vstyle.aveCharWidth * 4)
+					ll->wrapIndent = ll->GetPosition(body);
+			}
 			// Check for wrapIndent minimum
 			if ((FlagSet(vstyle.wrap.visualFlags, WrapVisualFlag::Start)) && (ll->wrapIndent < vstyle.aveCharWidth))
 				ll->wrapIndent = vstyle.aveCharWidth; // Indent to show start visual
@@ -1916,34 +1922,43 @@ void DrawTranslucentLineState(Surface *surface, const EditModel &model, const Vi
 	}
 }
 
-void DrawTabArrow(Surface *surface, PRectangle rcTab, int ymid,
-	const ViewStyle &vsDraw, Stroke stroke) {
+enum class WhitespaceMark { Space, Tab, Bullet };
 
-	const XYPOSITION halfWidth = stroke.width / 2.0;
+// Use the measured span so a tab ending at the next stop and each individual
+// space keep their original positions, even with fractional glyph advances.
+void DrawWhitespaceMark(Surface *surface, PRectangle cell, ColourRGBA ink, WhitespaceMark mark, bool arrow = false) {
+	const XYPOSITION left = std::round(cell.left);
+	const XYPOSITION right = std::round(cell.right);
+	const XYPOSITION width = right - left;
+	if (width < 3)
+		return;
 
-	const XYPOSITION leftStroke = std::round(std::min(rcTab.left + 2, rcTab.right - 1)) + halfWidth;
-	const XYPOSITION rightStroke = std::max(leftStroke, std::round(rcTab.right) - 1.0f - halfWidth);
-	const XYPOSITION yMidAligned = ymid + halfWidth;
-	const Point arrowPoint(rightStroke, yMidAligned);
-	if (rightStroke > leftStroke) {
-		// When not enough room, don't draw the arrow shaft
-		surface->LineDraw(Point(leftStroke, yMidAligned), arrowPoint, stroke);
-	}
+	const XYPOSITION mid = std::floor(cell.Centre().y) + 0.5;
+	const XYPOSITION height = std::max(3.0, std::floor(cell.Height() * 0.34));
+	const XYPOSITION gap = width >= 6 ? 0.5 : 0;
+	const PRectangle frame(left + gap, mid - height - 0.5, right - gap, mid + height + 0.5);
+	surface->AlphaRectangle(frame, std::min(height * 0.6, frame.Width() * 0.35),
+		FillStroke(ColourRGBA(ink, 20), ColourRGBA(ink, 72)));
+	if (mark == WhitespaceMark::Bullet)
+		return; // The text run already drew the actual U+2022 glyph.
 
-	// Draw the arrow head if needed
-	if (vsDraw.tabDrawMode == TabDrawMode::LongArrow) {
-		XYPOSITION ydiff = std::floor(rcTab.Height() / 2);
-		XYPOSITION xhead = rightStroke - ydiff;
-		if (xhead <= rcTab.left) {
-			ydiff -= rcTab.left - xhead;
-			xhead = rcTab.left;
+	const XYPOSITION inset = std::min(std::floor((width - 3) / 2), std::max(1.0, std::round(width * 0.2)));
+	const XYPOSITION x1 = left + inset + 0.5;
+	const XYPOSITION x2 = right - inset - 0.5;
+	const Stroke stroke(ink, std::max(1.0, std::floor(cell.Height() / 20.0)));
+	if (mark == WhitespaceMark::Tab) {
+		surface->LineDraw(Point(x1, mid), Point(x2, mid), stroke);
+		if (arrow) {
+			const XYPOSITION head = std::min(std::round(height * 0.55), (x2 - x1) * 0.6);
+			const Point points[] = { Point(x2 - head, mid - head), Point(x2, mid), Point(x2 - head, mid + head) };
+			surface->PolyLine(points, std::size(points), stroke);
 		}
-		const Point ptsHead[] = {
-			Point(xhead, yMidAligned - ydiff),
-			arrowPoint,
-			Point(xhead, yMidAligned + ydiff)
-		};
-		surface->PolyLine(ptsHead, std::size(ptsHead), stroke);
+	} else {
+		// U+2423 OPEN BOX, drawn explicitly so fallback fonts cannot change its width.
+		const XYPOSITION depth = std::max(1.0, std::round(height * 0.28));
+		const Point points[] = { Point(x1, mid - depth), Point(x1, mid + depth),
+			Point(x2, mid + depth), Point(x2, mid - depth) };
+		surface->PolyLine(points, std::size(points), stroke);
 	}
 }
 
@@ -2242,7 +2257,7 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
 							const int segmentTop = static_cast<int>(rcSegment.top) + (vsDraw.lineHeight / 2);
 							const ColourRGBA whiteSpaceFore = vsDraw.ElementColour(Element::WhiteSpace).value_or(textFore);
 							if (!customDrawTabArrow)
-								DrawTabArrow(surface, rcTab, segmentTop, vsDraw, Stroke(whiteSpaceFore, 1.0f));
+								DrawWhitespaceMark(surface, rcSegment, whiteSpaceFore, WhitespaceMark::Tab, vsDraw.tabDrawMode == TabDrawMode::LongArrow);
 							else
 								customDrawTabArrow(surface, rcTab, segmentTop, vsDraw, Stroke(whiteSpaceFore, 1.0f));
 						}
@@ -2299,19 +2314,13 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
 							if (vsDraw.viewWhitespace != WhiteSpace::Invisible) {
 								if (vsDraw.WhiteSpaceVisible(inIndentation)) {
 									const Interval intervalSpace = ll->SpanByte(cpos + ts.start).Offset(horizontalOffset);
-									const XYPOSITION xmid = (intervalSpace.left + intervalSpace.right) / 2;
 									if ((phasesDraw == PhasesDraw::One) && drawWhitespaceBackground) {
 										textBack = vsDraw.ElementColourForced(Element::WhiteSpaceBack).Opaque();
 										const PRectangle rcSpace = rcLine.WithHorizontalBounds(intervalSpace);
 										surface->FillRectangleAligned(rcSpace, Fill(textBack));
 									}
-									const int halfDotWidth = vsDraw.whitespaceSize / 2;
-									PRectangle rcDot(xmid - halfDotWidth,
-										rcSegment.top + (vsDraw.lineHeight / 2), 0.0f, 0.0f);
-									rcDot.right = rcDot.left + vsDraw.whitespaceSize;
-									rcDot.bottom = rcDot.top + vsDraw.whitespaceSize;
 									const ColourRGBA whiteSpaceFore = vsDraw.ElementColour(Element::WhiteSpace).value_or(textFore);
-									surface->FillRectangleAligned(rcDot, Fill(whiteSpaceFore));
+									DrawWhitespaceMark(surface, rcLine.WithHorizontalBounds(intervalSpace), whiteSpaceFore, WhitespaceMark::Space);
 								}
 							}
 							if (inIndentation && vsDraw.viewIndentationGuides == IndentView::Real) {
@@ -2326,6 +2335,14 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
 								}
 							}
 						} else {
+							const int pos = cpos + ts.start;
+							if (ll->chars[pos] == '\xE2' && pos + 2 <= i && ll->chars[pos + 1] == '\x80' &&
+								ll->chars[pos + 2] == '\xA2' && model.pdoc->dbcsCodePage == CpUtf8 &&
+								vsDraw.viewWhitespace == WhiteSpace::VisibleAlways && vsDraw.styles[styleMain].visible) {
+								const Interval bullet = ll->Span(pos, pos + 3).Offset(horizontalOffset);
+								DrawWhitespaceMark(surface, rcLine.WithHorizontalBounds(bullet),
+									vsDraw.ElementColour(Element::WhiteSpace).value_or(textFore), WhitespaceMark::Bullet);
+							}
 							inIndentation = false;
 						}
 					}
@@ -2521,7 +2538,7 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
 
 		const Point ptOrigin = model.GetVisibleOriginInMain();
 
-		const int screenLinePaintFirst = static_cast<int>(rcArea.top) / vsDraw.lineHeight;
+		const int screenLinePaintFirst = (static_cast<int>(rcArea.top) + model.scrollPixels) / vsDraw.lineHeight;
 		const int xOrigin = vsDraw.textStart - model.xOffset + static_cast<int>(ptOrigin.x);
 
 		const SelectionPosition posCaret = model.posDrag.IsValid() ? model.posDrag : model.sel.RangeMain().caret;
@@ -2563,7 +2580,7 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
 			phase = DrawPhase::back;
 		}
 		for (;;) {
-			int yposScreen = screenLinePaintFirst * vsDraw.lineHeight;
+			int yposScreen = screenLinePaintFirst * vsDraw.lineHeight - model.scrollPixels;
 			int ypos = bufferedDraw ? 0 : yposScreen;
 			Sci::Line lineVisible = model.TopLineOfMain() + screenLinePaintFirst;
 			while (lineVisible < model.pcs->LinesDisplayed() && yposScreen < rcArea.bottom) {
@@ -2670,7 +2687,7 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
 		PRectangle rcBeyondEOF = (vsDraw.marginInside) ? rcClient : rcArea;
 		rcBeyondEOF.left = static_cast<XYPOSITION>(vsDraw.textStart);
 		rcBeyondEOF.right = rcBeyondEOF.right - ((vsDraw.marginInside) ? vsDraw.rightMarginWidth : 0);
-		rcBeyondEOF.top = static_cast<XYPOSITION>((model.pcs->LinesDisplayed() - model.TopLineOfMain()) * vsDraw.lineHeight);
+		rcBeyondEOF.top = static_cast<XYPOSITION>((model.pcs->LinesDisplayed() - model.TopLineOfMain()) * vsDraw.lineHeight - model.scrollPixels);
 		if (rcBeyondEOF.top < rcBeyondEOF.bottom) {
 			surfaceWindow->FillRectangleAligned(rcBeyondEOF, Fill(vsDraw.styles[StyleDefault].back));
 			if (vsDraw.edgeState == EdgeVisualStyle::Line) {

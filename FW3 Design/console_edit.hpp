@@ -3,15 +3,14 @@
 
 namespace fw3::design {
 
-enum class ConsoleStatus { ready, unchanged, syntax, size, color, text, radius, rotation, stroke,
-                           noSelection, locked, unsupported, geometry, attached, noArtboard };
-enum class ConsoleAction { edit, remove, copy, paste };
+enum class ConsoleStatus { ready, unchanged, syntax, size, radius, color, transparency, stroke, noSelection, locked, unsupported,
+                           arrowSyntax, arrowSelection, shapeLimit, duplicate };
 
 struct ConsoleChanges {
     ConsoleStatus status;
     std::vector<int> indices;
     std::vector<Shape> shapes;
-    ConsoleAction action = ConsoleAction::edit;
+    std::vector<Shape> arrows;
 };
 
 // Prepare changes before mutating the document so that a command commits as one edit.

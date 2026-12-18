@@ -7151,7 +7151,6 @@ LRESULT Window::message(UINT msg,WPARAM wp,LPARAM lp) {
     }
     case WM_CLOSE:close_document(true);return 0;
     case WM_DESTROY:
-        if(panesReady_) ui::save_window_placement(handle,profile);
         clear_recovery();
         PostQuitMessage(0);
         return 0;
@@ -7435,7 +7434,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     const HWND hwnd = CreateWindowExW(0,windowClass,profile,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         CW_USEDEFAULT,CW_USEDEFAULT,ui::scale(initialWindowWidth,dpi),ui::scale(740,dpi),nullptr,nullptr,instance,&state);
     if (!hwnd) return 1;
-    ShowWindow(hwnd,ui::restore_window_placement(hwnd,profile,show));
+    ui::show_window(hwnd, profile, show);
     UpdateWindow(hwnd);
     ACCEL keys[] = {
         {FVIRTKEY|FCONTROL,'O',open},{FVIRTKEY|FCONTROL,'S',saveFile},

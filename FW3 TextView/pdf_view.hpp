@@ -2,6 +2,7 @@
 
 #include "pdf.hpp"
 #include "Fw3Ui.hpp"
+#include "wheel_scroll.hpp"
 #include <deque>
 #include <optional>
 
@@ -22,6 +23,7 @@ public:
     void set_fit(PdfFit fit, double zoom = 1);
     void set_facing(bool facing);
     void set_continuous(bool enabled);
+    void set_smooth_scroll(bool enabled) { motion_.cancel(); smoothScroll_ = enabled; }
     bool continuous() const noexcept { return continuous_; }
     void append_matches(std::vector<PdfMatch> matches);
     const std::vector<PdfMatch>& matches() const noexcept { return matches_; }
@@ -89,6 +91,7 @@ private:
     void move(int bar, int position);
     void scroll(int bar, unsigned action);
     void wheel(int delta, bool horizontal, bool control);
+    void scroll_pixels(int delta);
     SIZE page_pixels() const noexcept;
     RECT bitmap_bounds(RECT client) const noexcept;
     RECT sheet_bounds(unsigned sheet, RECT bounds) const noexcept;
@@ -138,6 +141,8 @@ private:
     uint32_t selectionPage_{};
     uint32_t page_{};
     int left_{}, top_{}, verticalWheel_{}, horizontalWheel_{}, pageWheel_{}, zoomWheel_{};
+    WheelScroll motion_;
+    bool smoothScroll_{};
     int direction_ = 1;
     bool failed_{}, updating_{};
     bool continuous_{}, revealMatch_{};

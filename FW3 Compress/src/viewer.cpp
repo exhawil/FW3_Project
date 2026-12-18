@@ -1149,7 +1149,7 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
                 if(result==0) {
                     if(refresh) {
                         zipChanges.clear();
-                        ui::save_window_placement(w,compress_ui::settingsKey);
+                        ui::flush_window_placement(w);
                         if(!launch(w,L"view "+quote_argument(archivePath))){updateActions();return 0;}
                     }
                     PostMessageW(w,WM_CLOSE,0,0);
@@ -1185,7 +1185,6 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         pollPreviews(w);
         return 0;
     case WM_DESTROY:
-        if(status) ui::save_window_placement(w,compress_ui::settingsKey);
         if(extraction) CloseHandle(extraction);
 
         cancelListing();
@@ -1217,7 +1216,7 @@ int run_viewer(HINSTANCE instance,int show,const std::wstring& path) {
         WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,
         ui::scale(1024,GetDpiForSystem()),ui::scale(600,GetDpiForSystem()),nullptr,nullptr,instance,nullptr);
     if(!w){cancelListing();return 1;}
-    ShowWindow(w,ui::restore_window_placement(w,compress_ui::settingsKey,show));
+    ui::show_window(w, compress_ui::settingsKey, show);
     MSG msg{};
     while(GetMessageW(&msg,nullptr,0,0)>0) {
         if(splitterDragging && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE) {

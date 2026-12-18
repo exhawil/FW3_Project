@@ -4,210 +4,221 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <variant>
+#include <winrt/base.h>
 
 namespace fw3::design {
 namespace {
+using Token = std::wstring_view;
 
-struct Resize { Point size; bool relativeWidth{}, relativeHeight{}; };
-struct Rotate { int degrees; };
-using Edit = std::variant<Resize, Rotate, std::wstring_view, StylePatch, ConsoleAction>;
-using ParseResult = std::variant<Edit, ConsoleStatus>;
-
-bool blank(wchar_t c) { return c == L' ' || c == L'\t'; }
-bool separator(wchar_t c) { return blank(c) || c == L','; }
-
-std::wstring_view trim(std::wstring_view text) {
-    while (!text.empty() && blank(text.front())) text.remove_prefix(1);
-    while (!text.empty() && blank(text.back())) text.remove_suffix(1);
-    return text;
-}
-
-std::wstring_view word(std::wstring_view& text) {
-    while (!text.empty() && separator(text.front())) text.remove_prefix(1);
-    const auto space = text.find_first_of(L" \t,");
-    const auto result = text.substr(0, space);
-    text.remove_prefix(result.size());
-    while (!text.empty() && separator(text.front())) text.remove_prefix(1);
-    return result;
-}
-
-template<class Number>
-bool number(std::wstring_view value, Number& result) {
-    if (value.starts_with(L'+')) value.remove_prefix(1);
-    char ascii[64]{};
-    if (value.empty() || value.size() >= sizeof ascii) return false;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        if (value[i] > 127) return false;
-        ascii[i] = static_cast<char>(value[i]);
+std::optional<int> integer(Token token) {
+    if (token.empty()) return {};
+    int value = 0;
+    for (const auto ch : token) {
+        if (ch < L'0' || ch > L'9' || value > maxGap / 10) return {};
+        value = value * 10 + (ch - L'0');
     }
-    const auto end = ascii + value.size();
-    const auto parsed = std::from_chars(ascii, end, result);
-    return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(result);
+    return value;
 }
 
-bool dimension(std::wstring_view token, double& value, bool& relative) {
-    relative = token == L"f" || token == L"h" || token.ends_with(L'%');
-    if (token == L"f" || token == L"h") {
-        value = token == L"f" ? 100 : 50;
-        return true;
-    }
-    if (relative) token.remove_suffix(1);
-    return number(token, value) && value > 0;
-}
-
-std::optional<std::uint32_t> console_color(std::wstring_view args) {
-    const auto first = word(args);
-    if (args.empty()) {
-        const auto hex = first.starts_with(L'#') ? first.substr(1) : first;
-        if (hex.size() != 6 && hex.size() != 8) return {};
-        std::string value{"#"};
-        for (const auto ch : hex) {
-            if (ch > 127) return {};
-            value.push_back(static_cast<char>(ch));
+std::optional<std::uint32_t> color(Token token, int transparency) {
+    if (token.empty()) return {};
+    std::array<size_t, 3> counts{};
+    for (const auto ch : token) {
+        switch (ch) {
+        case L'r': ++counts[0]; break;
+        case L'g': ++counts[1]; break;
+        case L'b': ++counts[2]; break;
+        default: return {};
         }
-        return parse_color(value);
     }
-    int r{}, g{}, b{}, a = 255;
-    const auto channel = [](std::wstring_view token, int& out) {
-        return number(token, out) && out >= 0 && out <= 255;
+    const auto peak = std::ranges::max(counts);
+    std::uint32_t argb = ((100 - transparency) * 255 + 50) / 100;
+    for (const auto count : counts)
+        argb = (argb << 8) | static_cast<std::uint32_t>(std::lround(255.0 * count / peak));
+    return argb;
+}
+
+struct Dimension {
+    double value{};
+    bool percent{};
+
+    double resolve(double current) const {
+        if (!percent) return value;
+        if (value == 100) return current;
+        return std::floor(current * value / 100);
+    }
+};
+
+bool parse_dimension(Token token, Dimension& dimension) {
+    dimension.percent = token.ends_with(L'%');
+    if (dimension.percent) token.remove_suffix(1);
+    if (token.empty() || token.find_first_not_of(L"0123456789.") != Token::npos) return false;
+    const auto digits = winrt::to_string(token);
+    const auto end = digits.data() + digits.size();
+    const auto result = std::from_chars(digits.data(), end, dimension.value, std::chars_format::fixed);
+    return result.ec == std::errc{} && result.ptr == end && dimension.value > 0;
+}
+
+std::vector<Token> tokenize(Token line) {
+    std::vector<Token> args;
+    while (!line.empty()) {
+        const auto start = line.find_first_not_of(L" \t,");
+        if (start == Token::npos) break;
+        line.remove_prefix(start);
+        if (line.starts_with(L"//")) break;
+        const auto token = line.substr(0, line.find_first_of(L" \t,"));
+        args.push_back(token);
+        line.remove_prefix(token.size());
+    }
+    return args;
+}
+
+ConsoleStatus parse_style(std::vector<Token>& args, StylePatch& patch) {
+    const auto cmd = args.front();
+    if (cmd == L"r") {
+        if (args.size() != 2) return ConsoleStatus::radius;
+        patch.radius = integer(args[1]);
+        if (!patch.radius || *patch.radius > maxGap) return ConsoleStatus::radius;
+        return ConsoleStatus::ready;
+    }
+    const bool stroke = cmd == L"i" || cmd == L"ig";
+    const bool gradient = cmd == L"fg" || cmd == L"ig";
+    if (!stroke && !gradient && cmd != L"f" && cmd != L"n") return ConsoleStatus::syntax;
+    size_t first = 1;
+    if (stroke && first < args.size() && args[first].front() >= L'0' && args[first].front() <= L'9') {
+        const auto width = integer(args[first++]);
+        if (!width || *width < 1 || *width > maxStrokeWidth) return ConsoleStatus::stroke;
+        patch.strokeWidth.emplace(*width);
+        if (!gradient && first == args.size()) return ConsoleStatus::ready;
+    }
+
+    int transparency = 0;
+    if (args.size() > first + (gradient ? 2 : 1)) {
+        auto last = args.back();
+        if (last.ends_with(L'%')) last.remove_suffix(1);
+        if (const auto value = integer(last)) {
+            if (*value > 100) return ConsoleStatus::transparency;
+            transparency = *value;
+            args.pop_back();
+        }
+    }
+    // A lone r is red unless two more colors follow it.
+    auto direction = GradientDirection::leftToRight;
+    if (gradient && args.size() == first + 3) {
+        const auto token = args[first++];
+        if (token == L"r") direction = GradientDirection::rightToLeft;
+        else if (token == L"c") direction = GradientDirection::centerOut;
+        else if (token == L"o") direction = GradientDirection::outsideIn;
+        else if (token != L"l") return ConsoleStatus::syntax;
+    }
+    if (args.size() != first + (gradient ? 2 : 1)) return ConsoleStatus::syntax;
+    const auto start = color(args[first], transparency);
+    if (!start) return ConsoleStatus::color;
+    if (cmd == L"n") {
+        NeonEffect effect;
+        effect.color = start;
+        patch.neon.emplace(effect);
+    } else {
+        (stroke ? patch.stroke : patch.fill).emplace(start);
+        if (gradient) {
+            const auto end = color(args[first + 1], transparency);
+            if (!end) return ConsoleStatus::color;
+            (stroke ? patch.strokeGradient : patch.fillGradient) = Gradient{direction, *end};
+        }
+    }
+    return ConsoleStatus::ready;
+}
+std::optional<Magnet> arrow_side(wchar_t side) {
+    switch (side) {
+    case L'u': return Magnet::top;
+    case L'd': return Magnet::bottom;
+    case L'l': return Magnet::left;
+    case L'r': return Magnet::right;
+    default: return {};
+    }
+}
+
+ConsoleChanges prepare_arrows(const Document& doc, std::span<const int> order,
+                              std::vector<int> sorted, Token spec) {
+    if (spec.size() < 2) return {ConsoleStatus::arrowSyntax};
+    const auto start = arrow_side(spec[spec.size() - 2]);
+    const auto end = arrow_side(spec.back());
+    if (!start || !end) return {ConsoleStatus::arrowSyntax};
+    spec.remove_suffix(2);
+    const int width = spec.empty() ? 1 : integer(spec).value_or(0);
+    if (width < 1 || width > maxStrokeWidth) return {ConsoleStatus::stroke};
+    if (order.size() < 2) return {ConsoleStatus::arrowSelection};
+    if (doc.shapes.size() + order.size() - 1 > maxShapes) return {ConsoleStatus::shapeLimit};
+
+    // History uses layer order. The first click determines the source independently.
+    ConsoleChanges changes{ConsoleStatus::ready};
+    changes.indices = std::move(sorted);
+    changes.shapes.reserve(order.size());
+    changes.arrows.reserve(order.size() - 1);
+    for (const int index : changes.indices) {
+        const auto& shape = doc.shapes[index];
+        if (shape.locked) return {ConsoleStatus::locked};
+        if (!can_attach(shape.kind)) return {ConsoleStatus::arrowSelection};
+        changes.shapes.push_back(shape);
+    }
+    const auto target = [&](int index) {
+        const auto it = std::ranges::lower_bound(changes.indices, index);
+        return &changes.shapes[it - changes.indices.begin()];
     };
-    if (!channel(first, r) || !channel(word(args), g) || !channel(word(args), b) ||
-        (!args.empty() && !channel(word(args), a)) || !args.empty()) return {};
-    return std::uint32_t(a) << 24 | std::uint32_t(r) << 16 | std::uint32_t(g) << 8 | std::uint32_t(b);
+    auto* source = target(order.front());
+    for (const int index : order.subspan(1)) {
+        auto& arrow = changes.arrows.emplace_back(make_connector({}, {}));
+        arrow.strokeWidth = width;
+        set_connector_end(arrow, 0, {}, source, *start);
+        set_connector_end(arrow, 1, {}, target(index), *end);
+    }
+    return changes;
 }
-
-ParseResult parse(std::wstring_view line) {
-    const auto command = word(line);
-    for (auto i = line.find(L"//"); i != line.npos; i = line.find(L"//", i + 2)) {
-        if (i == 0 || blank(line[i - 1]) || (command != L"text" && separator(line[i - 1]))) {
-            line = line.substr(0, i);
-            break;
-        }
-    }
-    if (command == L"del" || command == L"copy" || command == L"paste") {
-        if (!word(line).empty()) return ConsoleStatus::syntax;
-        if (command == L"del") return Edit{ConsoleAction::remove};
-        return Edit{command == L"copy" ? ConsoleAction::copy : ConsoleAction::paste};
-    }
-    if (command == L"size") {
-        Resize size;
-        if (!dimension(word(line), size.size.x, size.relativeWidth) ||
-            !dimension(word(line), size.size.y, size.relativeHeight) || !line.empty())
-            return ConsoleStatus::size;
-        return Edit{size};
-    }
-    if (command == L"colf" || command == L"coli") {
-        const auto value = console_color(line);
-        if (!value) return ConsoleStatus::color;
-        StylePatch patch;
-        (command == L"colf" ? patch.fill : patch.stroke).emplace(*value);
-        return Edit{patch};
-    }
-    if (command == L"text") {
-        line = trim(line);
-        if (!valid_annotation(line, maxTextLength)) return ConsoleStatus::text;
-        return Edit{line};
-    }
-    if (command == L"rnd" || command == L"rot" || command == L"lineo") {
-        int value{};
-        const bool oneNumber = number(word(line), value) && line.empty();
-        if (command == L"rot") {
-            if (!oneNumber) return ConsoleStatus::rotation;
-            return Edit{Rotate{value % 360}};
-        }
-        StylePatch patch;
-        if (command == L"rnd") {
-            if (!oneNumber || value < 0 || value > maxGap) return ConsoleStatus::radius;
-            patch.radius = value;
-        } else {
-            if (!oneNumber || value < 1 || value > maxStrokeWidth) return ConsoleStatus::stroke;
-            patch.strokeWidth.emplace(value);
-        }
-        return Edit{patch};
-    }
-    return ConsoleStatus::syntax;
-}
-
-ConsoleStatus apply_console_command(Shape& shape, const Edit& edit) {
-    if (const auto style = std::get_if<StylePatch>(&edit)) {
-        if ((style->fill && !has_fill(shape.kind)) || (style->radius && !has_rounding(shape.kind)))
-            return ConsoleStatus::unsupported;
-        return apply_style(shape, *style) ? ConsoleStatus::ready : ConsoleStatus::unchanged;
-    }
-    if (const auto text = std::get_if<std::wstring_view>(&edit)) {
-        if (!has_fill(shape.kind)) return ConsoleStatus::unsupported;
-        if (shape.text == *text) return ConsoleStatus::unchanged;
-        shape.text = *text;
-        return ConsoleStatus::ready;
-    }
-    if (shape.connector && std::ranges::any_of(shape.connector->links, [](const auto& link) { return bool(link.target); }))
-        return ConsoleStatus::attached;
-    const auto frame = frame_bounds(shape);
-    if (const auto rot = std::get_if<Rotate>(&edit)) {
-        if (!rot->degrees) return ConsoleStatus::unchanged;
-        const Point center{(frame.left + frame.right) / 2, (frame.top + frame.bottom) / 2};
-        return rotate_about(shape, center, rot->degrees) ? ConsoleStatus::ready : ConsoleStatus::geometry;
-    }
-    const auto target = std::get<Resize>(edit).size;
-    const Point current{frame.right - frame.left, frame.bottom - frame.top};
-    if (current == target) return ConsoleStatus::unchanged;
-    if (set_bounds(shape, {frame.left, frame.top}, target)) {
-        if (shape.connector && shape.connector->lanes) {
-            auto connector = *shape.connector;
-            bool horizontal = connector.lanes->startsHorizontal;
-            for (auto& offset : connector.lanes->offsets) {
-                offset *= horizontal ? target.x / current.x : target.y / current.y;
-                horizontal = !horizontal;
-            }
-            shape.connector = std::make_shared<const Connector>(std::move(connector));
-            if (!valid(shape)) return ConsoleStatus::geometry;
-        }
-        return ConsoleStatus::ready;
-    }
-    if (shape.kind == Kind::line &&
-        (target.x == current.x || resize(shape, false, target.x - current.x)) &&
-        (target.y == current.y || resize(shape, true, target.y - current.y))) return ConsoleStatus::ready;
-    return ConsoleStatus::geometry;
-}
-}
+} // namespace
 
 ConsoleChanges prepare_console_edit(const Document& doc, std::span<const int> selection, std::wstring_view line) {
-    auto parsed = parse(line);
-    if (const auto error = std::get_if<ConsoleStatus>(&parsed)) return {*error};
-    auto& edit = std::get<Edit>(parsed);
-    if (const auto action = std::get_if<ConsoleAction>(&edit)) {
-        if (*action != ConsoleAction::paste && selection.empty()) return {ConsoleStatus::noSelection};
-        ConsoleChanges changes{ConsoleStatus::ready};
-        changes.action = *action;
-        if (*action == ConsoleAction::remove) {
-            changes.indices = expand_groups(doc, selection);
-            if (std::ranges::any_of(changes.indices, [&](int index) { return doc.shapes[index].locked; }))
-                return {ConsoleStatus::locked};
-        }
-        return changes;
+    auto args = tokenize(line);
+    if (args.empty()) return {ConsoleStatus::syntax};
+    std::vector<int> sorted(selection.begin(), selection.end());
+    std::ranges::sort(sorted);
+    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return {ConsoleStatus::duplicate};
+    if (args.front() == L"a") {
+        if (args.size() != 2) return {ConsoleStatus::arrowSyntax};
+        return prepare_arrows(doc, selection, std::move(sorted), args[1]);
+    }
+    const bool sizing = args.front() == L"s";
+    Dimension width, height;
+    StylePatch patch;
+    if (sizing) {
+        if (args.size() != 3 || !parse_dimension(args[1], width) || !parse_dimension(args[2], height))
+            return {ConsoleStatus::size};
+    } else {
+        const auto status = parse_style(args, patch);
+        if (status != ConsoleStatus::ready) return {status};
     }
     if (selection.empty()) return {ConsoleStatus::noSelection};
-    if (auto size = std::get_if<Resize>(&edit); size && (size->relativeWidth || size->relativeHeight)) {
-        if (!doc.artboard) return {ConsoleStatus::noArtboard};
-        const auto b = *doc.artboard;
-        if (size->relativeWidth) size->size.x = std::floor((b.right - b.left) * size->size.x / 100);
-        if (size->relativeHeight) size->size.y = std::floor((b.bottom - b.top) * size->size.y / 100);
-        if (!std::isfinite(size->size.x) || !std::isfinite(size->size.y) ||
-            size->size.x <= 0 || size->size.y <= 0) return {ConsoleStatus::geometry};
-    }
     ConsoleChanges changes{ConsoleStatus::unchanged};
-    changes.indices.reserve(selection.size());
-    changes.shapes.reserve(selection.size());
     bool applicable = false;
-    for (int index : selection) {
+    for (const int index : sorted) {
         auto shape = doc.shapes[index];
         if (shape.locked) return {ConsoleStatus::locked};
-        const auto result = apply_console_command(shape, edit);
-        if (result == ConsoleStatus::unsupported) continue;
+        if ((sizing && shape.connector) || (patch.fill && !has_fill(shape.kind)) ||
+            (patch.radius && !has_rounding(shape.kind)) || (patch.neon && !supports_neon(shape.kind))) continue;
         applicable = true;
-        if (result == ConsoleStatus::unchanged) continue;
-        if (result != ConsoleStatus::ready) return {result};
+        if (sizing) {
+            const auto frame = frame_bounds(shape);
+            const double w = frame.right - frame.left, h = frame.bottom - frame.top;
+            const double targetW = width.resolve(w), targetH = height.resolve(h);
+            if (targetW == w && targetH == h) continue;
+            if ((targetW != w && (targetW == 0 || !resize(shape, false, targetW - w))) ||
+                (targetH != h && (targetH == 0 || !resize(shape, true, targetH - h))))
+                return {ConsoleStatus::size};
+        } else if (patch.neon) {
+            auto effect = shape.neon.value_or(NeonEffect{});
+            effect.color = (*patch.neon)->color;
+            if (shape.neon == effect) continue;
+            shape.neon = effect;
+        } else if (!apply_style(shape, patch)) continue;
         changes.indices.push_back(index);
         changes.shapes.push_back(std::move(shape));
     }
@@ -218,19 +229,19 @@ ConsoleChanges prepare_console_edit(const Document& doc, std::span<const int> se
 
 const wchar_t* console_status_text(ConsoleStatus status) {
     switch (status) {
-    case ConsoleStatus::syntax: return L"명령어 또는 인수를 확인하세요. size, colf, coli, text, rnd, rot, lineo, del, copy, paste";
-    case ConsoleStatus::size: return L"가로와 세로에 양수 DIP, f, h 또는 백분율을 입력하세요.";
-    case ConsoleStatus::color: return L"RGB 또는 RGBA를 0~255, 혹은 6·8자리 16진수로 입력하세요.";
-    case ConsoleStatus::text: return L"텍스트는 최대 240자까지 입력할 수 있습니다.";
-    case ConsoleStatus::radius: return L"모서리값은 0~10000 사이의 정수 DIP로 입력하세요.";
-    case ConsoleStatus::rotation: return L"회전 각도를 정수로 입력하세요. 예: rot 90";
+    case ConsoleStatus::syntax: return L"명령과 인수를 확인하세요. a 2du · f rg · fg c rgb rb 50 · i 2 rgb 30 · ig 2 r b · n b · r 20 · s 100 100";
+    case ConsoleStatus::radius: return L"모서리 둥글기는 0~10000 사이의 정수 DIP로 입력하세요. r 20";
+    case ConsoleStatus::arrowSyntax: return L"출발 변과 도착 변을 붙여 쓰세요. a du · a 2du (u 위, d 아래, l 왼쪽, r 오른쪽)";
+    case ConsoleStatus::arrowSelection: return L"출발 도형을 먼저 선택하고 도착 도형을 하나 이상 추가로 선택하세요. 화살표는 제외하세요.";
+    case ConsoleStatus::shapeLimit: return L"화살표를 추가하면 문서의 도형 수 제한을 초과합니다.";
+    case ConsoleStatus::duplicate: return L"같은 도형을 두 번 지정할 수 없습니다.";
+    case ConsoleStatus::size: return L"도형에 적용 가능한 너비와 높이를 양수 DIP 또는 현재 크기의 비율로 입력하세요. s 100 100 · s 50% 100%";
+    case ConsoleStatus::color: return L"색상은 r, g, b를 반복해 입력하세요. 예시  rrggbbb";
+    case ConsoleStatus::transparency: return L"투명도는 0~100 사이의 정수로 입력하세요.";
     case ConsoleStatus::stroke: return L"외곽선 굵기는 1~64 사이의 정수 DIP로 입력하세요.";
     case ConsoleStatus::noSelection: return L"콘솔 명령을 적용할 객체를 선택하세요.";
     case ConsoleStatus::locked: return L"선택한 객체에 잠긴 객체가 있습니다.";
     case ConsoleStatus::unsupported: return L"선택한 객체에 적용할 수 없는 명령입니다.";
-    case ConsoleStatus::geometry: return L"크기 또는 좌표가 편집 가능한 범위를 벗어납니다.";
-    case ConsoleStatus::attached: return L"다른 객체에 연결된 화살표의 크기나 회전은 직접 변경할 수 없습니다.";
-    case ConsoleStatus::noArtboard: return L"비율로 크기를 지정하려면 먼저 아트보드를 설정하세요.";
     case ConsoleStatus::unchanged: return L"변경할 값이 없습니다.";
     default: return L"콘솔 명령을 적용했습니다.";
     }

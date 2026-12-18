@@ -47,6 +47,7 @@
 #include "ILexer.h"
 #include "Scintilla.h"
 #include "SciLexer.h"
+#include "Fw3Markdown.h"
 
 #include "WordList.h"
 #include "LexAccessor.h"
@@ -84,22 +85,24 @@ bool FollowToLineEnd(const int ch, const int state, const Sci_PositionU endPos, 
     return false;
 }
 
-// Set the state on text section from current to length characters,
-// then set the rest until the newline to default, except for any characters matching token
+// Only a whitespace-separated closing run is part of an ATX heading.
 void SetStateAndZoom(const int state, const Sci_Position length, const int token, StyleContext &sc) {
     sc.SetState(state);
     sc.Forward(length);
     sc.SetState(SCE_MARKDOWN_DEFAULT);
-    sc.Forward();
-    bool started = false;
     while (sc.More() && !IsNewline(sc.ch)) {
-        if (sc.ch == token && !started) {
-            sc.SetState(state);
-            started = true;
-        }
-        else if (sc.ch != token) {
-            sc.SetState(SCE_MARKDOWN_DEFAULT);
-            started = false;
+        if (sc.ch == token && IsASpaceOrTab(sc.chPrev)) {
+            Sci_Position run = 1;
+            while (sc.GetRelative(run) == token) ++run;
+            Sci_Position end = run;
+            while (IsASpaceOrTab(sc.GetRelative(end))) ++end;
+            if (IsNewline(sc.GetRelative(end))) {
+                sc.SetState(state);
+                sc.Forward(run);
+                sc.SetState(SCE_MARKDOWN_DEFAULT);
+                sc.Forward(end - run);
+                break;
+            }
         }
         sc.Forward();
     }
@@ -190,9 +193,6 @@ FrontMatter DetectFrontMatter(const Accessor &styler) {
     return FrontMatterFromString(styler.GetRange(0, 3));
 }
 
-constexpr std::string_view header5 = "#####";
-constexpr std::string_view header6 = "######";
-
 // Options used for LexerMarkdown
 struct OptionsMarkdown {
     bool headerEOLFill = false;
@@ -234,6 +234,7 @@ const LexicalClass lexicalClasses[] = {
     22, "SCE_MARKDOWN_FRONT_MARK", "default", "Front matter marker",
     23, "SCE_MARKDOWN_FRONT", "default", "Front matter",
     24, "SCE_MARKDOWN_FRONT_KEY", "default", "Front matter key",
+    SCE_MARKDOWN_DELIMITER, "SCE_MARKDOWN_DELIMITER", "default", "Markup delimiter",
 };
 
 class LexerMarkdown : public DefaultLexer {
@@ -283,7 +284,14 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
 
     StyleContext sc(startPos, static_cast<Sci_PositionU>(length), initStyle, styler);
 
+    const auto delimiter = [&](int size, int nextState) {
+        sc.SetState(SCE_MARKDOWN_DELIMITER);
+        sc.Forward(size);
+        sc.SetState(nextState);
+    };
+
     if (startPos == 0) {
+        sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
         frontMatter = DetectFrontMatter(styler);
         if (frontMatter != FrontMatter::None) {
             sc.SetState(SCE_MARKDOWN_FRONT_MARK);
@@ -291,29 +299,29 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
     }
 
     while (sc.More()) {
-        // Skip past escaped characters
-        if (sc.ch == '\\') {
-            sc.Forward();
-            continue;
-        }
-
-        // A blockquotes resets the line semantics
         if (sc.state == SCE_MARKDOWN_BLOCKQUOTE)
             sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
+
+        // Skip past escaped characters
+        if (sc.ch == '\\' && !IsNewline(sc.chNext)) {
+            if (sc.state == SCE_MARKDOWN_LINE_BEGIN || sc.state == SCE_MARKDOWN_PRECHAR)
+                sc.SetState(SCE_MARKDOWN_DEFAULT);
+            sc.Forward(2);
+            continue;
+        }
 
         // Conditional state-based actions
         switch (sc.state) {
         case SCE_MARKDOWN_CODE2:
             if (sc.Match("``")) {
                 const int closingSpan = (sc.GetRelative(2) == '`') ? 3 : 2;
-                sc.Forward(closingSpan);
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(closingSpan, SCE_MARKDOWN_DEFAULT);
             }
             break;
 
         case SCE_MARKDOWN_CODE:
             if (sc.ch == '`' && sc.chPrev != ' ')
-                sc.ForwardSetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(1, SCE_MARKDOWN_DEFAULT);
             break;
 
         case SCE_MARKDOWN_FRONT_MARK:
@@ -370,26 +378,30 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
 
             // Strong
         case SCE_MARKDOWN_STRONG1:
-            if ((sc.Match("**") && sc.chPrev != ' ') || IsNewline(sc.GetRelative(2))) {
-                sc.Forward(2);
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
-            }
+            if (sc.Match("**") && sc.chPrev != ' ')
+                delimiter(2, SCE_MARKDOWN_DEFAULT);
+            else if (IsNewline(sc.ch))
+                sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
             break;
         case SCE_MARKDOWN_STRONG2:
-            if ((sc.Match("__") && sc.chPrev != ' ') || IsNewline(sc.GetRelative(2))) {
-                sc.Forward(2);
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
-            }
+            if (sc.Match("__") && sc.chPrev != ' ')
+                delimiter(2, SCE_MARKDOWN_DEFAULT);
+            else if (IsNewline(sc.ch))
+                sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
             break;
 
             // Emphasis
         case SCE_MARKDOWN_EM1:
-            if ((sc.ch == '*' && sc.chPrev != ' ') || IsNewline(sc.chNext))
-                sc.ForwardSetState(SCE_MARKDOWN_DEFAULT);
+            if (sc.Match("*") && sc.chPrev != ' ')
+                delimiter(1, SCE_MARKDOWN_DEFAULT);
+            else if (IsNewline(sc.ch))
+                sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
             break;
         case SCE_MARKDOWN_EM2:
-            if ((sc.ch == '_' && sc.chPrev != ' ') || IsNewline(sc.chNext))
-                sc.ForwardSetState(SCE_MARKDOWN_DEFAULT);
+            if (sc.Match("_") && sc.chPrev != ' ')
+                delimiter(1, SCE_MARKDOWN_DEFAULT);
+            else if (IsNewline(sc.ch))
+                sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
             break;
 
         case SCE_MARKDOWN_CODEBK:
@@ -397,62 +409,43 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
                 Sci_Position i = 1;
                 while (!IsNewline(sc.GetRelative(i)) && sc.currentPos + i < endPos)
                     i++;
-                sc.Forward(i);
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(3, SCE_MARKDOWN_DEFAULT);
+                sc.Forward(i - 3);
             }
             break;
 
         case SCE_MARKDOWN_STRIKEOUT:
-            if ((sc.Match("~~") && sc.chPrev != ' ') || IsNewline(sc.GetRelative(2))) {
-                sc.Forward(2);
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
-            }
+            if (sc.Match("~~") && sc.chPrev != ' ')
+                delimiter(2, SCE_MARKDOWN_DEFAULT);
+            else if (IsNewline(sc.ch))
+                sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
             break;
 
         case SCE_MARKDOWN_LINE_BEGIN:
             // Header
-            if (sc.Match("######")) {
-                if (headerEOLFill)
-                    sc.SetState(SCE_MARKDOWN_HEADER6);
-                else
-                    SetStateAndZoom(SCE_MARKDOWN_HEADER6, header6.length(), '#', sc);
-            } else if (sc.Match("#####")) {
-                if (headerEOLFill)
-                    sc.SetState(SCE_MARKDOWN_HEADER5);
-                else
-                    SetStateAndZoom(SCE_MARKDOWN_HEADER5, header5.length(), '#', sc);
-            } else if (sc.Match("####")) {
-                if (headerEOLFill)
-                    sc.SetState(SCE_MARKDOWN_HEADER4);
-                else
-                    SetStateAndZoom(SCE_MARKDOWN_HEADER4, 4, '#', sc);
-            } else if (sc.Match("###")) {
-                if (headerEOLFill)
-                    sc.SetState(SCE_MARKDOWN_HEADER3);
-                else
-                    SetStateAndZoom(SCE_MARKDOWN_HEADER3, 3, '#', sc);
-            } else if (sc.Match("##")) {
-                if (headerEOLFill)
-                    sc.SetState(SCE_MARKDOWN_HEADER2);
-                else
-                    SetStateAndZoom(SCE_MARKDOWN_HEADER2, 2, '#', sc);
-            } else if (sc.Match("#")) {
-                // Catch the special case of an unordered list
-                if (sc.chNext == '.' && IsASpaceOrTab(sc.GetRelative(2))) {
+            if (sc.ch == '#') {
+                int hashes = 1;
+                while (hashes < 7 && sc.GetRelative(hashes) == '#') ++hashes;
+                const int after = sc.GetRelative(hashes);
+                if (hashes == 1 && after == '.' && IsASpaceOrTab(sc.GetRelative(2))) {
                     precharCount = 0;
                     sc.SetState(SCE_MARKDOWN_PRECHAR);
-                } else if (headerEOLFill) {
-                    sc.SetState(SCE_MARKDOWN_HEADER1);
+                } else if (hashes <= 6 && (IsNewline(after) || IsASpaceOrTab(after))) {
+                    const int state = SCE_MARKDOWN_HEADER1 + hashes - 1;
+                    if (headerEOLFill)
+                        sc.SetState(state);
+                    else
+                        SetStateAndZoom(state, hashes, '#', sc);
                 } else {
-                    SetStateAndZoom(SCE_MARKDOWN_HEADER1, 1, '#', sc);
+                    sc.SetState(SCE_MARKDOWN_DEFAULT);
+                    sc.Forward(hashes);
+                    continue;
                 }
             }
             // Code block
             else if (sc.Match("~~~")) {
-                if (!HasPrevLineContent(sc))
-                    sc.SetState(SCE_MARKDOWN_CODEBK);
-                else
-                    sc.SetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(3, SCE_MARKDOWN_CODEBK);
+                freezeCursor = true;
             } else if (sc.ch == '=') {
                 if (HasPrevLineContent(sc) && FollowToLineEnd('=', SCE_MARKDOWN_HEADER1, endPos, sc)) {
                     if (!headerEOLFill)
@@ -523,7 +516,7 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
                 Sci_Position digitCount = 0;
                 while (IsADigit(sc.GetRelative(++digitCount)))
                     ;
-                if (sc.GetRelative(digitCount) == '.' &&
+                if (digitCount <= 9 && AnyOf(sc.GetRelative(digitCount), '.', ')') &&
                         IsASpaceOrTab(sc.GetRelative(digitCount + 1))) {
                     sc.SetState(SCE_MARKDOWN_OLIST_ITEM);
                     sc.Forward(digitCount + 1);
@@ -547,18 +540,18 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
 
         // Any link
         if (sc.state == SCE_MARKDOWN_LINK) {
-            if (sc.Match("](") && sc.GetRelative(-1) != '\\') {
-                sc.Forward(2);
+            if (IsNewline(sc.ch)) {
+                sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
+                isLinkNameDetecting = false;
+            } else if (sc.Match("](") && sc.GetRelative(-1) != '\\') {
+                delimiter(2, SCE_MARKDOWN_LINK);
                 isLinkNameDetecting = true;
             } else if (sc.Match("]:") && sc.GetRelative(-1) != '\\') {
-                sc.Forward(2);
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(2, SCE_MARKDOWN_DEFAULT);
             } else if (!isLinkNameDetecting && sc.ch == ']' && sc.GetRelative(-1) != '\\') {
-                sc.Forward();
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(1, SCE_MARKDOWN_DEFAULT);
             } else if (isLinkNameDetecting && sc.ch == ')' && sc.GetRelative(-1) != '\\') {
-                sc.Forward();
-                sc.SetState(SCE_MARKDOWN_DEFAULT);
+                delimiter(1, SCE_MARKDOWN_DEFAULT);
                 isLinkNameDetecting = false;
             }
         }
@@ -569,40 +562,49 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
                 sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
                 freezeCursor = true;
             }
+            // Underline tags inserted by the Markdown formatting toolbar.
+            if (sc.Match("<u>") || sc.Match("</u>")) {
+                delimiter(sc.chNext == '/' ? 4 : 3, SCE_MARKDOWN_DEFAULT);
+                freezeCursor = true;
+            }
             // Links and Images
-            if (sc.Match("![")) {
-                sc.SetState(SCE_MARKDOWN_LINK);
-                sc.Forward(1);
+            else if (sc.Match("![")) {
+                delimiter(2, SCE_MARKDOWN_LINK);
+                freezeCursor = true;
             } else if (sc.ch == '[' && sc.GetRelative(-1) != '\\') {
-                sc.SetState(SCE_MARKDOWN_LINK);
+                delimiter(1, SCE_MARKDOWN_LINK);
+                freezeCursor = true;
             }
             // Code - also a special case for alternate inside spacing
             else if (sc.Match("``") && sc.GetRelative(3) != ' ' && AtTermStart(sc)) {
                 const int openingSpan = (sc.GetRelative(2) == '`') ? 2 : 1;
-                sc.SetState(SCE_MARKDOWN_CODE2);
-                sc.Forward(openingSpan);
+                delimiter(openingSpan + 1, SCE_MARKDOWN_CODE2);
+                freezeCursor = true;
             } else if (sc.ch == '`' && sc.chNext != ' ' && IsCompleteStyleRegion(sc, "`")) {
-                sc.SetState(SCE_MARKDOWN_CODE);
+                delimiter(1, SCE_MARKDOWN_CODE);
+                freezeCursor = true;
             }
             // Strong
             else if (sc.Match("**") && sc.GetRelative(2) != ' ' && IsCompleteStyleRegion(sc, "**")) {
-                sc.SetState(SCE_MARKDOWN_STRONG1);
-                sc.Forward();
+                delimiter(2, SCE_MARKDOWN_STRONG1);
+                freezeCursor = true;
             } else if (sc.Match("__") && sc.GetRelative(2) != ' ' && IsCompleteStyleRegion(sc, "__")) {
-                sc.SetState(SCE_MARKDOWN_STRONG2);
-                sc.Forward();
+                delimiter(2, SCE_MARKDOWN_STRONG2);
+                freezeCursor = true;
             }
             // Emphasis
             else if (sc.ch == '*' && sc.chNext != ' ' && IsCompleteStyleRegion(sc, "*")) {
-                sc.SetState(SCE_MARKDOWN_EM1);
+                delimiter(1, SCE_MARKDOWN_EM1);
+                freezeCursor = true;
             } else if (sc.ch == '_' && sc.chNext != ' ' && IsCompleteStyleRegion(sc, "_")) {
-                sc.SetState(SCE_MARKDOWN_EM2);
+                delimiter(1, SCE_MARKDOWN_EM2);
+                freezeCursor = true;
             }
             // Strikeout
             else if (sc.Match("~~") && !(AnyOf(sc.GetRelative(2), '~', ' ')) &&
                      IsCompleteStyleRegion(sc, "~~")) {
-                sc.SetState(SCE_MARKDOWN_STRIKEOUT);
-                sc.Forward();
+                delimiter(2, SCE_MARKDOWN_STRIKEOUT);
+                freezeCursor = true;
             }
             // Beginning of line
             else if (IsNewline(sc.ch)) {

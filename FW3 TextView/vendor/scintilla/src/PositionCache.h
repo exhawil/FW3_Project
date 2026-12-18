@@ -272,6 +272,7 @@ class BreakFinder {
 	const Document *pdoc;
 	const EncodingFamily encodingFamily;
 	const SpecialRepresentations *preprs;
+	const bool splitSpaces;
 	void Insert(Sci::Position val);
 public:
 	// Try to make each subdivided run lengthEachSubdivision or shorter.

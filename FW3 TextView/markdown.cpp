@@ -62,18 +62,49 @@ struct Markdown {
     std::vector<unsigned> spans;
     std::exception_ptr failure;
     size_t codeLine{};
+    size_t nextSourceLine = 1;
     unsigned heading{};
     unsigned quoteDepth{};
+    unsigned underlineDepth{};
     bool inCode{};
     bool inTable{};
     bool header{};
 
     Markdown(const Document& doc, std::stop_token stop) : doc(doc), stop(stop) {}
 
+    void restore_tab_indent() {
+        if (!row.line || row.line > doc.starts.size() || row.cells.front().empty()) return;
+        const auto source = doc.line(row.line - 1);
+        const auto prefix = source.substr(0, source.find_first_not_of(L" \t"));
+        if (prefix.find(L'\t') == prefix.npos) return;
+
+        // Markdown consumes leading tabs as block syntax and expands the rest
+        // into spaces. Replace that indentation once, including nested list depth.
+        auto& first = row.cells.front().front().text;
+        const auto expanded = inCode ? first.find_first_not_of(L" \t") : 0;
+        first.replace(0, expanded, prefix);
+        row.indent = 0;
+    }
+
+    void add_blank_lines_before(size_t line) {
+        while (nextSourceLine < line && nextSourceLine <= doc.starts.size()) {
+            const auto index = nextSourceLine++ - 1;
+            // A final newline already ends the preceding rendered row.
+            if (doc.starts[index] == doc.text.size()) break;
+            if (doc.line(index).find_first_not_of(L" \t") == std::wstring_view::npos)
+                view.rows.emplace_back(index + 1).cells.emplace_back();
+        }
+    }
+
     void finish() {
         if (row.cells.empty() && !row.rule) return;
+        if (row.line) {
+            add_blank_lines_before(row.line);
+            nextSourceLine = std::max(nextSourceLine, row.line + 1);
+        }
         if (inTable) measure_cells(view, row);
         else if (!row.cells.empty()) {
+            restore_tab_indent();
             size_t width = 0;
             for (const auto& run : row.cells.front())
                 for (const auto ch : run.text) width += ch == L'\t' ? 4 : (ch >= 0x2e80 ? 2 : 1);
@@ -169,6 +200,7 @@ struct Markdown {
     }
 
     void leave(MD_BLOCKTYPE block) {
+        underlineDepth = 0;
         switch (block) {
         case MD_BLOCK_P:
         case MD_BLOCK_TR:
@@ -210,7 +242,12 @@ struct Markdown {
             finish();
             return;
         }
+        if (kind == MD_TEXT_HTML) {
+            if (value == L"<u>") { ++underlineDepth; return; }
+            if (value == L"</u>" && underlineDepth) { --underlineDepth; return; }
+        }
         unsigned ink = kind == MD_TEXT_CODE ? mono : normal;
+        if (underlineDepth) ink |= underline;
         for (const auto flags : spans) ink |= flags;
         if (inCode) {
             while (!value.empty()) {
@@ -264,7 +301,7 @@ unsigned span_ink(MD_SPANTYPE type) {
 View markdown(const Document& doc, std::stop_token stop) {
     Markdown state(doc, stop);
     const MD_PARSER parser{
-        0, MD_DIALECT_GITHUB | MD_FLAG_NOHTML,
+        0, MD_DIALECT_GITHUB | MD_FLAG_NOHTMLBLOCKS,
         [](MD_BLOCKTYPE block, void* detail, void* data) {
             return Markdown::invoke(data, [&](auto& md) { md.enter(block, detail); });
         },
@@ -286,6 +323,7 @@ View markdown(const Document& doc, std::stop_token stop) {
     if (state.failure) std::rethrow_exception(state.failure);
     if (result) throw std::runtime_error("Could not render Markdown.");
     state.finish();
+    state.add_blank_lines_before(doc.starts.size() + 1);
     return std::move(state.view);
 }
 

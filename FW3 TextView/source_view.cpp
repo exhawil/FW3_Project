@@ -52,8 +52,7 @@ bool SourceView::create(HWND parent, HINSTANCE instance) {
                             0, 0, 0, 0, parent, nullptr, instance, nullptr);
     if (!hwnd_) return false;
     SetWindowSubclass(hwnd_, route_shortcuts, 1, 0);
-    send(SCI_SETFONTQUALITY, SC_EFF_QUALITY_ANTIALIASED);
-    send(SCI_SETCODEPAGE, SC_CP_UTF8);
+    configure_source_text(hwnd_);
     send(SCI_SETREADONLY, TRUE);
     send(SCI_SETUNDOCOLLECTION, FALSE);
     send(SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE);

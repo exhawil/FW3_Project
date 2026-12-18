@@ -313,6 +313,8 @@ ViewStyle::ViewStyle(const ViewStyle &source) : ViewStyle(source.styles.size()) 
 	viewEOL = source.viewEOL;
 	extraFontFlag = source.extraFontFlag;
 	extraAscent = source.extraAscent;
+	linePercent = source.linePercent;
+	spacePercent = source.spacePercent;
 	extraDescent = source.extraDescent;
 	marginStyleOffset = source.marginStyleOffset;
 	annotationVisible = source.annotationVisible;
@@ -404,6 +406,7 @@ void ViewStyle::Refresh(Surface &surface, int tabInChars) {
 	for (Style &style : styles) {
 		const FontRealised *fr = Find(style);
 		style.Copy(fr->font, fr->measurements);
+		style.spaceWidth *= spacePercent / 100.0;
 	}
 
 	indicatorsDynamic = std::any_of(indicators.cbegin(), indicators.cend(),
@@ -415,6 +418,9 @@ void ViewStyle::Refresh(Surface &surface, int tabInChars) {
 	maxAscent = 1;
 	maxDescent = 1;
 	FindMaxAscentDescent();
+	const auto leading = std::round((maxAscent + maxDescent) * (linePercent - 100) / 100.0);
+	maxAscent += std::floor(leading / 2);
+	maxDescent += std::ceil(leading / 2);
 	// Ensure reasonable values: lines less than 1 pixel high will not work
 	maxAscent = std::max(1.0, maxAscent + extraAscent);
 	maxDescent = std::max(0.0, maxDescent + extraDescent);

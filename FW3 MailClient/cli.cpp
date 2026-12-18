@@ -63,8 +63,8 @@ Usage: fw3mail [--store <database.fw3mail>] <command>
   mail-batch copy <source.fw3mail> <target-folder> Copy IDs from stdin into the --store mailbox
   mail-batch move-to <source.fw3mail> <target-folder> [source-folder]
                                   Move IDs from stdin into the --store mailbox
-  search <folder> <text> [limit] [offset]
-  search-mailbox <text> [limit] [offset]
+  search <folder> <text> [--from|--to] [limit] [offset]
+  search-mailbox <text> [--from|--to] [limit] [offset]
   search-index                   Rebuild the local full-text search index
   compact <output.fw3mail> [--progress]  Write a smaller copy of the current mailbox
   convert-storage               Upgrade the current mailbox in place and retain the original
@@ -890,12 +890,16 @@ int run(Arguments a) {
     else if (command == "copy-local") { a.count(2,2); print_id(store.copy_to_local(number(a[0]),a[1])); }
     else if (command == "list" || command == "search" || command == "search-mailbox") {
         const bool wholeMailbox = command == "search-mailbox";
-        const size_t index = command == "search" ? 2 : 1;
+        size_t index = command == "search" ? 2 : 1;
+        SearchField field{};
+        if (command != "list" && a.size() > index && (a[index] == "--from" || a[index] == "--to")) {
+            field = a[index++] == "--from" ? SearchField::sender : SearchField::recipients;
+        }
         a.count(index, index + 2);
         const auto limit = a.size() > index ? number(a[index], 1, 10000) : 500;
         const auto offset = a.size() > index + 1 ? number(a[index + 1], 0, INT_MAX) : 0;
-        array(store.list(wholeMailbox ? "" : a[0], wholeMailbox ? a[0] : index == 2 ? a[1] : "",
-                         static_cast<int>(limit), static_cast<int>(offset), false, wholeMailbox), row_json);
+        array(store.list(wholeMailbox ? "" : a[0], wholeMailbox ? a[0] : command == "search" ? a[1] : "",
+                         static_cast<int>(limit), static_cast<int>(offset), false, wholeMailbox, field), row_json);
     } else if (command == "extract-parts") {
         a.count(2,2);
         const auto directory = a.path(1);

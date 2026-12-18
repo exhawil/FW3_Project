@@ -202,6 +202,9 @@ function Assert-Payload([string]$Bin) {
     $null = New-Item -ItemType Directory -Path $attachments
     $eml = @'
 Subject: FW3 installer payload fixture
+From: Stock Team <dispatch123@example.invalid>
+To: Purchase Team <orders456@example.invalid>
+Cc: Audit Team <audit789@example.invalid>
 Message-ID: <payload-fixture@example.invalid>
 MIME-Version: 1.0
 Content-Type: multipart/mixed; boundary="fw3-qa"
@@ -221,8 +224,26 @@ RlczIGF0dGFjaG1lbnQ=
     [IO.File]::WriteAllText($message,($eml -replace '\r?\n',"`r`n") + "`r`n")
     $id = & $cli --store $store import $message
     if ($LASTEXITCODE -ne 0 -or $id -notmatch '^\d+$') { throw 'The packaged CLI could not import the fixture.' }
+    function Test-PersonSearch {
+        foreach ($scope in 'search','search-mailbox') {
+            $prefix = @($scope)
+            if ($scope -eq 'search') { $prefix += 'Inbox' }
+            foreach ($term in 'stock','dispatch123','purchase','orders456','audit789','payload') {
+                foreach ($field in '--from','--to') {
+                    $expected = if ($field -eq '--from') { $term -in 'stock','dispatch123' }
+                                else { $term -in 'purchase','orders456','audit789' }
+                    $response = & $cli --store $store @prefix $term $field 10 0
+                    if ($LASTEXITCODE -ne 0) { throw "Search failed for $scope $field $term" }
+                    $hits = @($response | ConvertFrom-Json | Where-Object { $_.id -eq [long]$id })
+                    if ($hits.Count -ne [int]$expected) { throw "Unexpected results for $scope $field $term" }
+                }
+            }
+        }
+    }
+    Test-PersonSearch
     & $cli --store $store search-index | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'The packaged CLI could not create the search index.' }
+    Test-PersonSearch
     $rows = & $cli --store $store search Inbox 'packaged search and reader'
     if ($LASTEXITCODE -ne 0 -or @(($rows | ConvertFrom-Json) | Where-Object { $_.id -eq [long]$id }).Count -ne 1) {
         throw 'The packaged CLI did not find the fixture by a phrase in the body.'

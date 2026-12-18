@@ -2724,7 +2724,7 @@ bool ScintillaWin::ChangeScrollRange(int nBar, int nMin, int nMax, UINT nPage) n
 		sci.nMin = nMin;
 		sci.nMax = nMax;
 		sci.nPage = nPage;
-		SetScrollInfo(nBar, &sci, TRUE);
+		SetScrollInfo(nBar, &sci, IsVisible());
 		return true;
 	}
 	return false;
@@ -2745,7 +2745,8 @@ HorizontalScrollRange ScintillaWin::GetHorizontalScrollRange() const {
 }
 
 bool ScintillaWin::ModifyScrollBars(Sci::Line nMax, Sci::Line nPage) {
-	if (!IsVisible()) {
+	// Hidden document panes still need correct ranges before they are shown.
+	if (!MainHWND() || nPage <= 0) {
 		return false;
 	}
 

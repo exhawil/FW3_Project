@@ -204,6 +204,8 @@ MergeResult merge_shapes(Document& doc, std::span<const int> indices) {
     auto shape = unite(doc, indices);
     if (!shape) return MergeResult::geometryError;
     shape->fillColor = doc.shapes[indices.back()].fillColor;
+    shape->fillGradient = doc.shapes[indices.back()].fillGradient;
+    shape->strokeGradient = doc.shapes[indices.back()].strokeGradient;
     shape->image = doc.shapes[indices.back()].image;
     shape->neon = doc.shapes[indices.back()].neon;
     shape->strokeColor = doc.shapes[indices.back()].strokeColor;
@@ -225,8 +227,8 @@ MergeResult merge_shapes(Document& doc, std::span<const int> indices) {
     return MergeResult::success;
 }
 
-std::optional<Point> snap_to_vertex(std::span<const Shape> shapes, int ignored, Point point, DragAxis axis,
-                                    double tolerance) {
+std::optional<Point> snap_to_anchor(std::span<const Shape> shapes, int ignored, Point point, DragAxis axis,
+                                    double tolerance, std::optional<Point> direction) {
     std::optional<Point> nearest;
     double best = tolerance * tolerance;
     for (std::size_t i = shapes.size(); i > 0; --i) {
@@ -235,8 +237,9 @@ std::optional<Point> snap_to_vertex(std::span<const Shape> shapes, int ignored, 
         const auto b = bounds(shape);
         if (point.x < b.left - tolerance || point.x > b.right + tolerance ||
             point.y < b.top - tolerance || point.y > b.bottom + tolerance) continue;
-        visit_vertices(shape, [&](Point p) {
+        const auto consider = [&](Point p) {
             const double x = p.x - point.x, y = p.y - point.y;
+            if (direction && std::abs(x * direction->y - y * direction->x) > vertexTolerance) return;
             if ((axis == DragAxis::horizontal && std::abs(y) > vertexTolerance) ||
                 (axis == DragAxis::vertical && std::abs(x) > vertexTolerance)) return;
             const double distance = x * x + y * y;
@@ -245,7 +248,10 @@ std::optional<Point> snap_to_vertex(std::span<const Shape> shapes, int ignored, 
             if (axis == DragAxis::vertical) p.x = point.x;
             nearest = p;
             best = distance;
-        });
+        };
+        visit_vertices(shape, consider);
+        for (int side = 0; side < side_count(shape.kind); ++side)
+            consider(side_midpoint(shape, side));
     }
     return nearest;
 }

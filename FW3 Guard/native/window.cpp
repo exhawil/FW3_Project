@@ -305,18 +305,8 @@ void update_tray(Window& w) {
 
 void show_dashboard(Window& w) {
     if (IsIconic(w.main)) ShowWindow(w.main, SW_RESTORE);
-    else if (!IsWindowVisible(w.main)) ShowWindow(w.main, ui::restore_window_placement(w.main, dashboardPlacement, SW_SHOW));
+    else if (!IsWindowVisible(w.main)) ui::show_window(w.main, dashboardPlacement, SW_SHOW);
     SetForegroundWindow(w.main);
-}
-
-void save_windows(Window& w) {
-    if (IsWindowVisible(w.main)) ui::save_window_placement(w.main, dashboardPlacement);
-    if (w.optionsWindow && IsWindowVisible(w.optionsWindow)) ui::save_window_placement(w.optionsWindow, optionsPlacement);
-}
-
-void destroy_dashboard(Window& w) {
-    save_windows(w);
-    DestroyWindow(w.main);
 }
 
 Snapshot read_snapshot(std::wstring message, bool appLaunch) {
@@ -2208,7 +2198,6 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             if (ui::draw_button(w->optionsUi, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
             break;
         case WM_CLOSE:
-            ui::save_window_placement(hwnd, optionsPlacement);
             DestroyWindow(hwnd);
             return 0;
         case WM_NCDESTROY:
@@ -2232,7 +2221,7 @@ void open_options(Window& w, Page page) {
         redraw_options(w, true);
         if (IsIconic(w.optionsWindow)) ShowWindow(w.optionsWindow, SW_RESTORE);
         else if (!IsWindowVisible(w.optionsWindow)) {
-            ShowWindow(w.optionsWindow, ui::restore_window_placement(w.optionsWindow, optionsPlacement, SW_SHOW));
+            ui::show_window(w.optionsWindow, optionsPlacement, SW_SHOW);
         }
         SetForegroundWindow(w.optionsWindow);
         return;
@@ -2243,7 +2232,7 @@ void open_options(Window& w, Page page) {
     const auto hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, optionsClass, L"FW3 Guard 옵션",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, owner.left + ui::scale(42, dpi), owner.top + ui::scale(42, dpi),
         ui::scale(720, dpi), ui::scale(540, dpi), w.main, nullptr, GetModuleHandleW(nullptr), &w);
-    if (hwnd) ShowWindow(hwnd, ui::restore_window_placement(hwnd, optionsPlacement, SW_SHOW));
+    if (hwnd) ui::show_window(hwnd, optionsPlacement, SW_SHOW);
 }
 
 void toggle_protection(Window& w) {
@@ -2325,7 +2314,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             const bool changesRule = ready->changesRule;
             if (changesRule) w->pending = false;
             else w->portsReading = false;
-            if (w->closing && !w->pending) { destroy_dashboard(*w); return 0; }
+            if (w->closing && !w->pending) { DestroyWindow(w->main); return 0; }
             show_ports(*w, std::move(*ready));
             if (changesRule) render(*w, false);
             else if (w->page == Page::ports) redraw_options(*w, false);
@@ -2374,10 +2363,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             w->loaded = true;
             w->pending = false;
-            if (w->closing) { destroy_dashboard(*w); return 0; }
+            if (w->closing) { DestroyWindow(w->main); return 0; }
             if (w->exitAfterStop) {
                 w->exitAfterStop = false;
-                if (w->data.protection == guard::ProtectionStatus::inactive) { destroy_dashboard(*w); return 0; }
+                if (w->data.protection == guard::ProtectionStatus::inactive) { DestroyWindow(w->main); return 0; }
                 show_dashboard(*w);
             }
             if (themeChanged) tune_main(*w);
@@ -2419,7 +2408,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case guard::closeDashboard:
             if (w->pending) w->closing = true;
-            else destroy_dashboard(*w);
+            else DestroyWindow(w->main);
             return 0;
         case trayEvent:
             switch (LOWORD(lp)) {
@@ -2497,13 +2486,9 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             break;
         case WM_CLOSE:
             if (w->trayAdded) {
-                save_windows(*w);
                 if (w->optionsWindow) ShowWindow(w->optionsWindow, SW_HIDE);
                 ShowWindow(hwnd, SW_HIDE);
             } else stop_and_exit(*w);
-            return 0;
-        case WM_ENDSESSION:
-            if (wp) save_windows(*w);
             return 0;
         case WM_DESTROY: {
             (void)w->kakaoBanner.enable(hwnd, false);
@@ -2556,7 +2541,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
     if (!hwnd) return 1;
     work(w, [] { return L""; }, true);
     PostMessageW(hwnd, guard::refreshKakaoBanner, 0, 0);
-    if (!trayStart) ShowWindow(hwnd, ui::restore_window_placement(hwnd, dashboardPlacement, show));
+    if (!trayStart) ui::show_window(hwnd, dashboardPlacement, show);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         const auto dialog = w.optionsWindow && (message.hwnd == w.optionsWindow || IsChild(w.optionsWindow, message.hwnd))

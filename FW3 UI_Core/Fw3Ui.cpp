@@ -3892,11 +3892,78 @@ bool write_setting_text(const wchar_t* key, const wchar_t* name, const wchar_t* 
            data::write(key, name, value, static_cast<DWORD>((length + 1) * sizeof(wchar_t)));
 }
 
-int restore_window_placement(HWND window, const wchar_t* key, int show) noexcept {
+namespace {
+struct WindowState {
+    std::wstring profile;
+    WINDOWPLACEMENT beforeFullscreen{};
+    bool maximizeOnShow{};
+    bool shown{};
+
+    void save(HWND window) const noexcept {
+        if (!shown) return;
+        auto placement = beforeFullscreen;
+        if (!placement.length) {
+            placement.length = sizeof(placement);
+            if (!GetWindowPlacement(window, &placement)) return;
+        }
+        if (placement.flags & WPF_RESTORETOMAXIMIZED) placement.showCmd = SW_SHOWMAXIMIZED;
+        if (!IsRectEmpty(&placement.rcNormalPosition))
+            write_setting_data(profile.c_str(), L"WindowPlacement", &placement, sizeof(placement));
+    }
+};
+
+LRESULT CALLBACK placement_proc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    auto& state = *reinterpret_cast<WindowState*>(data);
+    if (message == WM_STYLECHANGING && static_cast<int>(wp) == GWL_STYLE) {
+        const auto& style = *reinterpret_cast<const STYLESTRUCT*>(lp);
+        if ((style.styleOld & WS_CAPTION) && !(style.styleNew & WS_CAPTION)) {
+            WINDOWPLACEMENT normal{sizeof(normal)};
+            if (GetWindowPlacement(window, &normal)) {
+                if (!state.shown && state.maximizeOnShow) normal.showCmd = SW_SHOWMAXIMIZED;
+                state.beforeFullscreen = normal;
+            }
+        } else if (style.styleNew & WS_CAPTION) {
+            state.beforeFullscreen = {};
+        }
+    } else if (message == WM_WINDOWPOSCHANGED) {
+        const auto flags = reinterpret_cast<const WINDOWPOS*>(lp)->flags;
+        if (flags & SWP_SHOWWINDOW) state.shown = true;
+        if (flags & SWP_HIDEWINDOW) {
+            state.save(window);
+            state.shown = false;
+        }
+    } else if (message == WM_DESTROY || (message == WM_ENDSESSION && wp)) {
+        state.save(window);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, placement_proc, id);
+        delete &state;
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
+
+WindowState* window_state(HWND window) noexcept {
+    DWORD_PTR data{};
+    GetWindowSubclass(window, placement_proc, 0, &data);
+    return reinterpret_cast<WindowState*>(data);
+}
+}
+
+void flush_window_placement(HWND window) noexcept {
+    if (const auto state = window_state(window)) state->save(window);
+}
+
+int prepare_window(HWND window, const wchar_t* profile, int show) noexcept {
+    if (!window || !profile || !*profile || window_state(window)) return show;
+    auto state = std::unique_ptr<WindowState>(new (std::nothrow) WindowState);
+    if (!state) return show;
+    try { state->profile = profile; } catch (...) { return show; }
+    if (!SetWindowSubclass(window, placement_proc, 0, reinterpret_cast<DWORD_PTR>(state.get()))) return show;
+    auto* attached = state.release();
     WINDOWPLACEMENT placement{};
-    if (!read_setting_data(key, L"WindowPlacement", &placement, sizeof(placement)) ||
+    if (!read_setting_data(profile, L"WindowPlacement", &placement, sizeof(placement)) ||
         placement.length != sizeof(placement) || IsRectEmpty(&placement.rcNormalPosition)) return show;
     const auto maximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    attached->maximizeOnShow = maximized;
     placement.showCmd = SW_HIDE;
     placement.flags = 0;
     if (!SetWindowPlacement(window, &placement)) return show;
@@ -3904,13 +3971,8 @@ int restore_window_placement(HWND window, const wchar_t* key, int show) noexcept
         ? SW_SHOWMAXIMIZED : show;
 }
 
-void save_window_placement(HWND window, const wchar_t* key, const WINDOWPLACEMENT* windowed) noexcept {
-    WINDOWPLACEMENT placement{sizeof(placement)};
-    if (windowed) placement = *windowed;
-    else if (!GetWindowPlacement(window, &placement)) return;
-    if (placement.flags & WPF_RESTORETOMAXIMIZED) placement.showCmd = SW_SHOWMAXIMIZED;
-    if (!IsRectEmpty(&placement.rcNormalPosition))
-        write_setting_data(key, L"WindowPlacement", &placement, sizeof(placement));
+void show_window(HWND window, const wchar_t* profile, int show) noexcept {
+    ShowWindow(window, prepare_window(window, profile, show));
 }
 
 void ToolbarLayout::attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept {

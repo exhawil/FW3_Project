@@ -67,11 +67,19 @@ struct Connector {
     friend bool operator==(const Connector&, const Connector&) = default;
 };
 
+enum class GradientDirection { leftToRight, rightToLeft, centerOut, outsideIn };
+struct Gradient {
+    GradientDirection direction;
+    std::uint32_t endColor;
+    friend bool operator==(const Gradient&, const Gradient&) = default;
+};
+
 struct Shape {
     Kind kind{};
     std::array<Point, 4> points{};
     int radius{};
     std::optional<std::uint32_t> fillColor, strokeColor;
+    std::optional<Gradient> fillGradient, strokeGradient;
     // A merged shape shares its contours in local 0–1 coordinates. The two points hold its canvas bounds.
     std::shared_ptr<const Contours> contours;
     std::wstring label;
@@ -126,11 +134,19 @@ int point_count(Kind kind);
 int anchor_count(Kind kind);
 inline constexpr int iconFirstCorner = 4;
 Point anchor(const Shape& shape, int index);
+struct EdgeGrip { Point middle, normal; };
+int edge_grip_count(Kind kind);
+int side_count(Kind kind);
+Point side_midpoint(const Shape& shape, int edge);
+std::optional<EdgeGrip> edge_grip(const Shape& shape, int edge);
+void move_edge(Shape& shape, int edge, double distance, bool symmetric);
+void scale_from_center(Shape& shape, double change);
 Bounds bounds(const Shape& shape);
 Bounds frame_bounds(const Shape& shape);
 std::optional<Bounds> content_bounds(const Document& doc, bool includeGuides = true);
 bool valid_annotation(std::wstring_view text, std::size_t limit);
 Shape make_shape(Kind kind, Point position, double size = 104);
+Shape make_primitive(Kind kind, Point position, double size = 104);
 Shape make_icon(ui::ToolIcon icon, Point position, double size = 32);
 enum class UiObject { button, field, card, badge, heading, divider };
 Shape make_ui_object(UiObject object, Point position);
@@ -148,6 +164,7 @@ constexpr bool supports_neon(Kind kind) { return kind != Kind::icon; }
 constexpr bool has_rounding(Kind kind) { return kind == Kind::triangle || kind == Kind::quadrilateral || kind == Kind::connector; }
 struct StylePatch {
     std::optional<std::optional<std::uint32_t>> fill, stroke;
+    std::optional<Gradient> fillGradient, strokeGradient;
     std::optional<int> radius;
     std::optional<std::optional<int>> strokeWidth;
     std::optional<std::shared_ptr<const ShapeImage>> image;
@@ -159,8 +176,8 @@ std::uint32_t automatic_neon_color(std::uint32_t fill);
 bool can_merge(const Shape& shape);
 enum class MergeResult { success, unsupported, disconnected, geometryError };
 MergeResult merge_shapes(Document& doc, std::span<const int> indices);
-std::optional<Point> snap_to_vertex(std::span<const Shape> shapes, int ignored, Point point, DragAxis axis,
-                                    double tolerance);
+std::optional<Point> snap_to_anchor(std::span<const Shape> shapes, int ignored, Point point, DragAxis axis,
+                                    double tolerance, std::optional<Point> direction = {});
 bool valid(const Shape& shape);
 bool set_guides(Document& doc, const Shape& shape, int horizontalGap, int verticalGap);
 bool set_artboard(Document& doc, Point origin, Point size);
@@ -188,6 +205,7 @@ std::vector<int> group_members(const Document& doc, std::span<const int> indices
 std::vector<int> expand_groups(const Document& doc, std::span<const int> indices);
 std::vector<Shape> duplicate_shapes(const Document& doc, std::span<const int> indices, Point delta);
 void move_handle(Shape& shape, int index, Point to);
+void round_resize(Shape& shape, Point grip, bool centered);
 Point constrain_drag(Point delta, DragAxis& axis);
 std::optional<Point> snap_handle(Shape& shape, int index, const std::optional<Guides>& guides,
                                  DragAxis axis, double tolerance, std::optional<Bounds> internal = {},

@@ -163,6 +163,8 @@ public:
 	bool someStylesForceCase;
 	Scintilla::FontQuality extraFontFlag;
 	int extraAscent;
+	int linePercent = 100;
+	int spacePercent = 100;
 	int extraDescent;
 	int marginStyleOffset;
 	Scintilla::AnnotationVisible annotationVisible;

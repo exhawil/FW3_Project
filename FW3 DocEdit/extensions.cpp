@@ -21,7 +21,7 @@ struct Group {
 
 constexpr Group groups[]{
     {L"일반 텍스트", L".txt .text .log"},
-    {L"마크업", L".md .markdown .mdown .mkd .mkdn .mkdown .mdwn .rmd .qmd .html .htm .xhtml .xml .svg .xsl .xslt .xsd .xaml .plist .rss .atom .wsdl .adoc .tex .rst .asciidoc"},
+    {L"마크업", L".fw3doc .md .markdown .mdown .mkd .mkdn .mkdown .mdwn .rmd .qmd .html .htm .xhtml .xml .svg .xsl .xslt .xsd .xaml .plist .rss .atom .wsdl .adoc .tex .rst .asciidoc"},
     {L"데이터", L".json .jsonc .jsonl .ndjson .geojson .ipynb .webmanifest .csv .tsv .tab .psv .sql"},
     {L"설정 및 프로젝트", L".yaml .yml .toml .ini .inf .cfg .conf .properties .env .editorconfig .reg .desktop .service .gitconfig .gitignore .gitattributes .csproj .vcxproj .props .targets .cmake .ninja"},
     {L"자막", L".srt .vtt"},
@@ -125,7 +125,7 @@ std::optional<ExtensionChoice> choose_extension(HWND owner, HWND button, const f
     RECT anchor{};
     GetWindowRect(button, &anchor);
     const auto selected = fw3::ui::track_popup_menu(ui, menu, TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                                                    anchor.right, anchor.bottom, owner);
+                                                    anchor.right, anchor.bottom, owner, {}, button);
     if (selected == mailCommand) return ExtensionChoice{{}, true};
     if (!selected || selected - firstExtension >= choices.size()) return std::nullopt;
     return ExtensionChoice{std::move(choices[selected - firstExtension])};

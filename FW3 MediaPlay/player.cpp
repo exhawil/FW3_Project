@@ -560,7 +560,7 @@ bool Player::create(int show) {
     } else if (visibleTest_) {
         ShowWindow(window_, SW_SHOWMAXIMIZED);
     } else {
-        ShowWindow(window_, ui::restore_window_placement(window_, title, show));
+        ui::show_window(window_, title, show);
     }
     return true;
 }
@@ -3870,7 +3870,6 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
         playlistLoader_.cancel();
         save_volume();
         save_position();
-        if (!backgroundTest_) ui::save_window_placement(window_, title, fullScreen_ ? &placement_ : nullptr);
         reset_file_metadata();
         close_scene();
         preview_.close();

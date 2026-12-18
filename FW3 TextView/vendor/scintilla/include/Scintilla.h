@@ -1065,6 +1065,8 @@ typedef sptr_t (*SciFnDirectStatus)(sptr_t ptr, unsigned int iMessage, uptr_t wP
 #define SCI_SETADDITIONALSELECTIONTYPING 2565
 /* FW3 extension. Copy leading whitespace when inserting a newline. */
 #define SCI_FW3_SETAUTOINDENT 52000
+#define SCI_FW3_SETSPACING 52001
+#define SCI_FW3_SCROLLPIXELS 52002
 #define SCI_GETADDITIONALSELECTIONTYPING 2566
 #define SCI_SETADDITIONALCARETSBLINK 2567
 #define SCI_GETADDITIONALCARETSBLINK 2568

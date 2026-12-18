@@ -1994,7 +1994,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
-        ui::save_window_placement(window, settings_key);
         if (busy(*app)) {
             app->closing = true;
             app->worker.request_stop();
@@ -2034,7 +2033,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
         ui::scale(1020, dpi), ui::scale(650, dpi), nullptr, nullptr, instance, &app);
     if (!window) return 1;
-    ShowWindow(window, ui::restore_window_placement(window, settings_key, show));
+    ui::show_window(window, settings_key, show);
     SetFocus(app.list);
     run_job(app);
     ACCEL keys[]{{FVIRTKEY, VK_F5, refresh_button}, {FVIRTKEY | FCONTROL, 'F', startup_search_focus}};

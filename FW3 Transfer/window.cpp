@@ -934,7 +934,7 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
                                ui::ToolIcon::settings, ui::ButtonIconPlacement::leading);
         ui::style_dialog_field(edit, input->appearance.core);
         input->layout.capture(dialog);
-        (void)ui::restore_window_placement(dialog, input->placementFolder.c_str(), SW_SHOWNORMAL);
+        (void)ui::prepare_window(dialog, input->placementFolder.c_str(), SW_SHOWNORMAL);
         input->layout.resize(dialog);
         return TRUE;
     }
@@ -953,7 +953,6 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
         return FALSE;
     }
     if (message == WM_DESTROY) {
-        ui::save_window_placement(dialog, input->placementFolder.c_str());
         *input->activeDialog = nullptr;
         return FALSE;
     }
@@ -2050,11 +2049,7 @@ struct App {
         SetForegroundWindow(window);
         if (reopening) refresh_peers();
     }
-    void remember_window() const {
-        if (IsWindowVisible(window)) ui::save_window_placement(window, data.c_str());
-    }
     void close_window() {
-        remember_window();
         DestroyWindow(window);
     }
     void setup_android_tools(HWND owner, UINT connectAfter = 0) {
@@ -4258,7 +4253,6 @@ struct App {
             return;
         }
         if (exiting) return;
-        remember_window();
         exiting = true;
         update_commands();
         request_transfer_stops();
@@ -5284,7 +5278,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CLOSE:
         if (app->trayInstalled) {
-            app->remember_window();
             ShowWindow(window, SW_HIDE);
         }
         else app->close_window();
@@ -5431,7 +5424,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         SetWindowPos(window, nullptr, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOZORDER);
         app.populate_peers({});
         app.add_tray();
-        const auto restored = ui::restore_window_placement(window, app.data.c_str(), trayStart ? SW_SHOWNORMAL : show);
+        const auto restored = ui::prepare_window(window, app.data.c_str(), trayStart ? SW_SHOWNORMAL : show);
         if (trayStart && app.trayInstalled) app.deferredWindowShow = restored;
         else ShowWindow(window, restored);
         app.start_network();

@@ -351,7 +351,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     auto hwnd=CreateWindow(wc.lpszClassName,group,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         CW_USEDEFAULT,CW_USEDEFAULT,ui::scale(952,dpi),ui::scale(720,dpi),nullptr,nullptr,instance,nullptr);
     if(!hwnd) return 1;
-    ShowWindow(hwnd,show);
+    ui::show_window(hwnd, group, show);
     MSG msg{};
     while(GetMessage(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessage(&msg);}
     CoUninitialize();

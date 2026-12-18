@@ -630,6 +630,18 @@ void paint_annotations(Graphics& g, const ui::Context& ui, const Document& doc,
             g.DrawPath(&edge, &path);
         }
         SolidBrush handle(color(ui.colors().canvas));
+        const auto diamond_at = [&](Point point) {
+            const auto p = native(point);
+            const auto radius = 4.f * unit;
+            const PointF diamond[]{{p.X - radius, p.Y}, {p.X, p.Y - radius},
+                                   {p.X + radius, p.Y}, {p.X, p.Y + radius}};
+            g.FillPolygon(&handle, diamond, 4);
+            g.DrawPolygon(&edge, diamond, 4);
+        };
+        if (additional.empty() && !shape.locked) {
+            for (int i = 0; i < edge_grip_count(shape.kind); ++i)
+                if (const auto grip = edge_grip(shape, i)) diamond_at(grip->middle);
+        }
         for (int i = 0; i < anchor_count(shape.kind); ++i) {
             const auto drawing = drawing_at(selected);
             const auto p = native(drawing ? (i ? drawing->route.points.back() : drawing->route.points.front()) : anchor(shape, i));
@@ -641,12 +653,7 @@ void paint_annotations(Graphics& g, const ui::Context& ui, const Document& doc,
             const auto& points = drawing->route.points;
             for (std::size_t i = 1; i + 1 < points.size(); ++i) {
                 if (points[i] == points.front() || points[i] == points.back()) continue;
-                const auto p = native(points[i]);
-                const auto radius = 4.f * unit;
-                const PointF diamond[]{{p.X - radius, p.Y}, {p.X, p.Y - radius},
-                                       {p.X + radius, p.Y}, {p.X, p.Y + radius}};
-                g.FillPolygon(&handle, diamond, 4);
-                g.DrawPolygon(&edge, diamond, 4);
+                diamond_at(points[i]);
             }
         }
     }
@@ -654,6 +661,30 @@ void paint_annotations(Graphics& g, const ui::Context& ui, const Document& doc,
         const auto p = native(*snapped);
         g.DrawEllipse(&edge, p.X - 7.f * unit, p.Y - 7.f * unit, 14.f * unit, 14.f * unit);
     }
+}
+
+std::unique_ptr<Brush> gradient_brush(const Gradient& gradient, Color start, Bounds b, double padding = 0) {
+    Color end(gradient.endColor);
+    if (gradient.direction == GradientDirection::rightToLeft || gradient.direction == GradientDirection::outsideIn)
+        std::swap(start, end);
+    const auto cx = static_cast<REAL>((b.left + b.right) / 2);
+    const auto cy = static_cast<REAL>((b.top + b.bottom) / 2);
+    const auto rx = static_cast<REAL>(std::max(.5, (b.right - b.left) / 2 + padding));
+    const auto ry = static_cast<REAL>(std::max(.5, (b.bottom - b.top) / 2 + padding));
+    if (gradient.direction == GradientDirection::leftToRight || gradient.direction == GradientDirection::rightToLeft) {
+        auto brush = std::make_unique<LinearGradientBrush>(PointF(cx - rx, cy), PointF(cx + rx, cy), start, end);
+        brush->SetWrapMode(WrapModeTileFlipX);
+        return brush;
+    }
+    // Cover the corners too. The final color starts at the inscribed ellipse.
+    GraphicsPath extent;
+    extent.AddEllipse(cx - 1.5f * rx, cy - 1.5f * ry, 3 * rx, 3 * ry);
+    auto brush = std::make_unique<PathGradientBrush>(&extent);
+    brush->SetCenterPoint(PointF(cx, cy));
+    Color colors[]{end, end, start};
+    REAL positions[]{0.f, 1.f / 3, 1.f};
+    brush->SetInterpolationColors(colors, positions, 3);
+    return brush;
 }
 
 void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
@@ -791,9 +822,12 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
             g.TranslateTransform(static_cast<REAL>(-size / 2), static_cast<REAL>(-size / 2));
             const auto factor = static_cast<REAL>(size / ui::toolIconPathSize);
             g.ScaleTransform(factor, factor);
+            const auto gradient = shape.strokeGradient ? gradient_brush(*shape.strokeGradient, pigment,
+                {0, 0, ui::toolIconPathSize, ui::toolIconPathSize}) : nullptr;
+            ink.SetColor(pigment);
+            Brush* iconBrush = gradient ? gradient.get() : &ink;
             if (paths.interior) {
-                ink.SetColor(pigment);
-                g.FillPath(&ink, paths.interior.get());
+                g.FillPath(iconBrush, paths.interior.get());
             }
             if (paths.outline) {
                 if (!iconStroke) {
@@ -801,7 +835,7 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
                     iconStroke->SetLineCap(LineCapRound, LineCapRound, DashCapRound);
                     iconStroke->SetLineJoin(LineJoinRound);
                 }
-                iconStroke->SetColor(pigment);
+                iconStroke->SetBrush(iconBrush);
                 iconStroke->SetWidth(shape.strokeWidth ? *shape.strokeWidth / factor
                     : static_cast<REAL>(ui::toolIconPathSize) / ui::metrics::commandIcon);
                 g.DrawPath(&*iconStroke, paths.outline.get());
@@ -817,12 +851,18 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
                             nullptr, editing ? &resources.neon_cache() : nullptr);
         }
         if (shape.kind != Kind::line) {
-            ink.SetColor(shape.fillColor ? Color(*shape.fillColor) : defaultInk);
-            g.FillPath(&ink, &path);
+            const auto fill = shape.fillColor ? Color(*shape.fillColor) : defaultInk;
+            ink.SetColor(fill);
+            const auto gradient = shape.fillGradient ? gradient_brush(*shape.fillGradient, fill, b) : nullptr;
+            g.FillPath(gradient ? gradient.get() : &ink, &path);
             if (shape.image) paint_image(shape, b, path);
         }
         if (shape.kind == Kind::line || shape.strokeColor || shape.strokeWidth) {
-            stroke.SetColor(shape.strokeColor ? Color(*shape.strokeColor) : defaultInk);
+            const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) : defaultInk;
+            ink.SetColor(pigment);
+            const auto gradient = shape.strokeGradient ? gradient_brush(*shape.strokeGradient, pigment, b,
+                shape.strokeWidth.value_or(2) / 2.) : nullptr;
+            stroke.SetBrush(gradient ? gradient.get() : &ink);
             stroke.SetWidth(static_cast<REAL>(shape.strokeWidth.value_or(2)));
             stroke.SetLineJoin(join);
             g.DrawPath(&stroke, &path);
@@ -848,7 +888,10 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
                 b.bottom < visible.top - margin || b.top > visible.bottom + margin) continue;
             const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) : defaultInk;
             if (!pigment.GetA()) continue;
-            stroke.SetColor(pigment);
+            const auto gradient = shape.strokeGradient ? gradient_brush(*shape.strokeGradient, pigment, b, reach) : nullptr;
+            ink.SetColor(pigment);
+            Brush* connectorBrush = gradient ? gradient.get() : &ink;
+            stroke.SetBrush(connectorBrush);
             stroke.SetWidth(static_cast<REAL>(width));
             stroke.SetLineJoin(LineJoinRound);
             GraphicsPath path;
@@ -868,8 +911,7 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
             }
             g.DrawPath(&stroke, &path);
             if (filledHeads.GetPointCount()) {
-                ink.SetColor(pigment);
-                g.FillPath(&ink, &filledHeads);
+                g.FillPath(connectorBrush, &filledHeads);
             }
         } else draw_shape(shape);
         if (covers_background(shape)) layers.push_back(&shape);

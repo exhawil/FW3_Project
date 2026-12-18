@@ -1712,7 +1712,6 @@ class App {
             return 0;
         case WM_DESTROY:
             if (worker) {
-                ui::save_window_placement(window, settingsKey);
                 for (int i = 0; i < columnCount(); ++i) {
                     const int dip = appearance.dip(ListView_GetColumnWidth(list, i));
                     if (dip >= 24) columnWidths()[i] = dip;
@@ -1825,7 +1824,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, previousTabId}};
         auto accelerators = CreateAcceleratorTableW(shortcuts, ARRAYSIZE(shortcuts));
         app.openFolder(std::move(initial));
-        ShowWindow(window, ui::restore_window_placement(window, settingsKey, show));
+        ui::show_window(window, settingsKey, show);
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (app.activateByKeyboard(msg) || TranslateAcceleratorW(window, accelerators, &msg) ||
