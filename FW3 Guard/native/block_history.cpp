@@ -242,17 +242,37 @@ void record_block(std::string_view host, BlockDecision decision) noexcept {
     if (!data || !decision || !valid_hostname(host)) return;
     auto executable = currentClient ? currentClient->executable() : std::wstring_view{};
     if (executable.size() >= data->records[0].executable.size()) executable = {};
-    const Lock lock(session.mutex.get(), 0);
+    const bool denial = decision.reason == BlockReason::siteDenied;
+    const Lock lock(session.mutex.get(), denial ? 5 : 0);
     if (!lock) return;
     FILETIME now{};
     GetSystemTimeAsFileTime(&now);
     const auto time = (static_cast<std::uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    // A burst may be interleaved with unrelated requests. Group by host, app and
+    // provider, retaining the activation reason when older in-flight requests finish.
     const auto previous = (data->next + capacity - 1) % capacity;
-    auto& recent = data->records[previous];
-    if (data->count && recent.reason == decision.reason && stored(recent.host) == host && stored(recent.source) == decision.source &&
-        stored(recent.executable) == executable && time >= recent.time && time - recent.time < 5ULL * 10000000) {
+    const auto limit = denial ? data->count : std::min(data->count, 1u);
+    const auto span = (denial ? 30ULL : 5ULL) * 10000000;
+    for (unsigned offset = 0; offset < limit; ++offset) {
+        const auto index = (previous + capacity - offset) % capacity;
+        auto& recent = data->records[index];
+        if (recent.time > time || time - recent.time >= span) break;
+        if (recent.reason != decision.reason || stored(recent.host) != host ||
+            stored(recent.executable) != executable) continue;
+        const auto prior = stored(recent.source);
+        if (prior != decision.source) {
+            if (!denial || !prior.starts_with(cloudflare403) || !decision.source.starts_with(cloudflare403)) continue;
+            if (!activated_compatibility(prior) || decision.source == disabledSource || decision.source == policySource)
+                store(recent.source, decision.source);
+        }
         if (recent.hits < 99999) ++recent.hits;
         recent.time = time;
+        if (offset) {
+            const auto merged = recent;
+            for (auto i = index; i != previous; i = (i + 1) % capacity)
+                data->records[i] = data->records[(i + 1) % capacity];
+            data->records[previous] = merged;
+        }
         return;
     }
     auto& entry = data->records[data->next];

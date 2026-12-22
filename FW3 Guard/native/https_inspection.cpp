@@ -145,7 +145,7 @@ struct RequestHeaders {
     RequestParty party = RequestParty::unknown;
     DWORD bodyBytes = 0;
     bool expectContinue = false;
-    bool acceptsDocument = false, browserNavigation = false;
+    bool acceptsDocument = false, browserNavigation = false, compatibilityGet = false;
     bool classicScript = false;
     bool privateRequest = false;
     bool rangeRequest = false;
@@ -234,6 +234,7 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
     if (result.initiator.empty()) result.initiator = std::move(origin);
     if (result.party == RequestParty::unknown && !result.initiator.empty() && result.initiator == connect.host)
         result.party = RequestParty::first;
+    result.compatibilityGet = get && !result.bodyBytes && !result.expectContinue && !result.rangeRequest && !authorization;
     result.browserNavigation = retryable_navigation(get ? "GET" : "", destination, fetchMode, activated,
         result.bodyBytes != 0 || result.expectContinue, result.rangeRequest, authorization);
     result.resource = filter_resource(destination, fetchMode);
@@ -515,7 +516,7 @@ BlockDecision site_response(std::string_view headers, bool navigation) {
         }
         if (name == "cf-ray" || (name == "server" && ascii_lower(value) == "cloudflare")) cloudflare = true;
     }
-    if (!navigation) return {};
+    if (!navigation && !cloudflare) return {};
     return {BlockReason::siteDenied, cloudflare ? "Cloudflare HTTP 403" : "HTTP 403", "Server response"};
 }
 
@@ -958,13 +959,24 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
             }
             // A new CONNECT lets the browser perform its own TLS handshake. Do
             // not follow the retry in WinHTTP, change the URL or replay a body.
-            const auto denial = site_response(responseHeaders, headers.acceptsDocument);
-            if (secure && inspect && headers.browserNavigation && connect.port == 443 &&
-                denial.source == "Cloudflare HTTP 403" && policy.permits_temporary_tunnel(connect.host) &&
-                browserCompatibility.begin(connect.host, current_request_app(), GetTickCount64())) {
-                const BlockDecision retry{BlockReason::siteDenied, compatibilitySource, "Browser TLS retry"};
-                record_block(connect.host, retry);
-                record_request(connect.host, incoming.target, true, {retry});
+            auto denial = site_response(responseHeaders, headers.acceptsDocument);
+            if (denial.source == cloudflare403) {
+                using Trigger = BrowserCompatibility::Trigger;
+                if (!secure || !inspect || connect.port != 443 || !headers.compatibilityGet)
+                    denial.source = unsafeSource;
+                else if (!policy.permits_temporary_tunnel(connect.host))
+                    denial.source = policySource;
+                else
+                    denial.source = browserCompatibility.observe(connect.host, current_request_app(), GetTickCount64(),
+                        headers.browserNavigation ? Trigger::navigation :
+                        denial.rule == "Cloudflare challenge" ? Trigger::challenge : Trigger::response);
+            }
+            // Only a user-activated navigation may redirect. All other responses
+            // are delivered unchanged and the next CONNECT consumes the new setting.
+            if (denial.source == compatibilitySource) {
+                denial.rule = "Browser TLS retry";
+                record_block(connect.host, denial);
+                record_request(connect.host, incoming.target, true, {denial});
                 std::string redirect = "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://";
                 redirect.append(connect.host).append(incoming.target);
                 redirect += "\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n";

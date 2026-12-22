@@ -596,8 +596,24 @@ EventStyle event_style(guard::BlockReason reason, std::string_view source) {
     }
 }
 
+const wchar_t* compatibility_note(std::string_view source) {
+    using namespace guard;
+    if (source == compatibilitySource) return L"자동 호환 · 직접 연 페이지 재시도";
+    if (source == challengeSource) return L"자동 호환 · 추가 인증 요청 감지";
+    if (source == repeatedSource) return L"자동 호환 · 5초 내 403 응답 3회";
+    if (source == activeSource) return L"자동 호환 중 · 기존 연결에서 거부";
+    if (source == waitingSource) return L"호환 대기 · 5초 내 3회 미만";
+    if (source == disabledSource) return L"자동 호환 꺼짐";
+    if (source == unknownAppSource) return L"호환 제외 · 앱 확인 실패";
+    if (source == policySource) return L"호환 제외 · 차단 규칙 또는 검사 지정";
+    if (source == unsafeSource) return L"호환 제외 · 요청 방식 또는 인증 조건";
+    if (source == fullSource) return L"호환 보류 · 임시 목록 가득 참";
+    return nullptr;
+}
+
 std::wstring request_rule(const guard::RequestLogEntry& entry) {
-    if (entry.source == guard::compatibilitySource) return L"브라우저 HTTPS 연결로 자동 재시도";
+    if (entry.reason == guard::BlockReason::siteDenied)
+        if (const auto note = compatibility_note(entry.source)) return note;
     if (entry.rule == "Temporary HTTPS compatibility") return L"자동 호환 · 브라우저 HTTPS 연결";
     if (entry.reason == guard::BlockReason::siteDenied)
         return entry.rule == "Cloudflare challenge" ? L"추가 인증 요청" : L"서버 응답";
@@ -795,8 +811,11 @@ std::wstring history_status(const Window& w) {
             switch (guard::event_kind(row.reason, row.source)) {
                 case guard::EventKind::siteDenied:
                     if (has_site_exception(w, row.host)) return L"사이트가 거부한 과거 요청입니다. 현재는 예외가 적용되어 있습니다.";
-                    if (row.source == guard::compatibilitySource)
-                        return L"이 앱과 호스트만 브라우저의 HTTPS 연결로 다시 시도했습니다. 사이트 인증은 그대로 적용됩니다.";
+                    if (const auto note = compatibility_note(row.source)) {
+                        if (guard::activated_compatibility(row.source))
+                            return std::wstring(note) + L". 이 앱과 호스트의 새 연결에 10분간 적용됩니다. 사이트 인증은 유지됩니다.";
+                        return note;
+                    }
                     return L"사이트가 403을 반환했습니다. Guard의 차단 규칙으로 거부된 요청이 아닙니다.";
                 case guard::EventKind::connectionFailure:
                     return L"HTTPS 검사 또는 서버 연결에 실패했습니다. 차단 규칙으로 거부된 요청이 아닙니다.";
@@ -1832,7 +1851,7 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
             const auto style = event_style(record->reason, record->source);
             ui::paint_indicator(item.hDC, c, {box.left + c.px(17), box.top + c.px(34)}, style.tone, primary);
             detail = style.name;
-            if (record->source == guard::compatibilitySource) detail += L"  ·  자동 호환 전환";
+
             if (guard::event_kind(record->reason, record->source) == guard::EventKind::aiBlock) {
                 detail += L"  ·  사용자 지정 이미지";
             } else {
@@ -1840,7 +1859,9 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
                                              L"사용자 경로", L"위험 도메인", L"위험 주소", L"HTTPS 검사", L""};
                 const auto reason = reasons[static_cast<unsigned>(record->reason)];
                 if (*reason) detail += std::wstring(L"  ·  ") + reason;
-                if (!record->source.empty() && record->source != "FW3 Guard") detail += L"  ·  " + wide(record->source);
+                if (const auto note = compatibility_note(record->source); note && record->reason == guard::BlockReason::siteDenied)
+                    detail += std::wstring(L"  ·  Cloudflare 403  ·  ") + note;
+                else if (!record->source.empty() && record->source != "FW3 Guard") detail += L"  ·  " + wide(record->source);
             }
             detail += L"  ·  " + count_label(record->hits) + L"회";
             FILETIME utc{static_cast<DWORD>(record->time), static_cast<DWORD>(record->time >> 32)}, local{};
@@ -2034,7 +2055,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->historyRefresh = button(hwnd, L"새로 고침", refreshHistory);
             w->cancelException = button(hwnd, L"편집 취소", cancelExceptionEdit);
             w->compatibility = control(hwnd, L"BUTTON", L"자동 호환", WS_TABSTOP | BS_CHECKBOX, toggleCompatibility);
-            ui::add_tooltip(w->compatibility, L"Cloudflare가 직접 연 페이지를 거부하면 해당 앱과 호스트만 10분간 HTTPS 검사와 경로별 차단을 건너뜁니다. 도메인 차단과 DPI는 유지합니다.");
+            ui::add_tooltip(w->compatibility, L"Cloudflare가 직접 연 페이지를 거부하거나 추가 인증을 요청하거나 5초 내 3회 거부하면 해당 앱과 호스트의 새 연결에서 10분간 HTTPS 검사와 경로별 차단을 건너뜁니다. 도메인 차단과 DPI는 유지합니다.");
             w->portEntries = control(hwnd, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED |
                 LBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL | WS_BORDER, portList);
             SetWindowSubclass(w->portEntries, entries_proc, 1, reinterpret_cast<DWORD_PTR>(w));

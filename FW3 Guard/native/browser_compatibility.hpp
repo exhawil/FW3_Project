@@ -14,6 +14,9 @@ class BrowserCompatibility {
         std::uint64_t expiry{};
     };
     std::array<Entry, 32> entries{};
+    // Pending observations never consume or evict an active compatibility slot.
+    struct Pending : Entry { unsigned hits{}; };
+    std::array<Pending, 64> pending{};
     std::mutex mutex;
     std::atomic_uint64_t latest{};
     bool enabled = false;
@@ -23,23 +26,39 @@ public:
         enabled = on;
         if (!on) {
             entries = {};
+            pending = {};
             latest = 0;
         }
     }
 
-    bool begin(std::string_view host, std::wstring_view app, std::uint64_t now) {
-        if (host.empty() || app.empty() || app.size() > 512) return false;
+    enum class Trigger { navigation, challenge, response };
+
+    std::string_view observe(std::string_view host, std::wstring_view app, std::uint64_t now, Trigger trigger) {
         const std::lock_guard lock(mutex);
-        if (!enabled) return false;
+        if (!enabled) return disabledSource;
+        if (host.empty() || app.empty() || app.size() > 512) return unknownAppSource;
         Entry* free = nullptr;
         for (auto& row : entries) {
             if (row.expiry <= now) free = &row;
-            else if (row.host == host && row.app == app) return false;
+            else if (row.host == host && row.app == app) return activeSource;
         }
-        if (!free) return false;
+        if (!free) return fullSource;
+        if (trigger == Trigger::response) {
+            Pending* slot = nullptr;
+            for (auto& row : pending) {
+                if (row.expiry <= now) slot = &row;
+                else if (row.host == host && row.app == app) { slot = &row; break; }
+            }
+            if (!slot) return fullSource;
+            if (slot->expiry <= now)
+                *slot = {{std::string(host), std::wstring(app), now + 5000}, 0};
+            if (++slot->hits < 3) return waitingSource;
+            *slot = {};
+        }
         *free = {std::string(host), std::wstring(app), now + 600000};
         if (latest < free->expiry) latest = free->expiry;
-        return true;
+        return trigger == Trigger::navigation ? compatibilitySource :
+               trigger == Trigger::challenge ? challengeSource : repeatedSource;
     }
 
     bool matches(std::string_view host, BlockHistoryClient& client, std::uint64_t now) {

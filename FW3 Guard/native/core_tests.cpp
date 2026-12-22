@@ -50,19 +50,35 @@ int main() {
     require(!retryable_navigation("GET", "document", "navigate", true, false, true, false));
     require(!retryable_navigation("GET", "document", "navigate", true, false, false, true));
     {
+        using Trigger = BrowserCompatibility::Trigger;
         BrowserCompatibility cache;
         BlockHistoryClient app(0, [](std::uintptr_t) { return std::wstring(L"chrome.exe"); });
         BlockHistoryClient other(0, [](std::uintptr_t) { return std::wstring(L"msedge.exe"); });
-        require(!cache.begin("test.example", app.executable(), 100));
+        require(cache.observe("test.example", app.executable(), 100, Trigger::navigation) == disabledSource);
         cache.configure(true);
-        require(!cache.begin("test.example", {}, 100));
-        require(cache.begin("test.example", app.executable(), 100));
-        require(!cache.begin("test.example", app.executable(), 101));
+        require(cache.observe("test.example", {}, 100, Trigger::challenge) == unknownAppSource);
+        require(site_response("HTTP/2 403\r\nCF-Ray: sample\r\n\r\n", false).source == cloudflare403);
+        require(cache.observe("resource.example", app.executable(), 100, Trigger::challenge) == challengeSource);
+        require(cache.matches("resource.example", app, 101));
+        for (unsigned i=0; i<110; ++i) {
+            const auto source = cache.observe("burst.example", app.executable(), 100+i, Trigger::response);
+            require(source == (i<2 ? waitingSource : i==2 ? repeatedSource : activeSource));
+        }
+        require(!cache.matches("burst.example", other, 300));
+        require(cache.matches("burst.example", app, 600101));
+        require(!cache.matches("burst.example", app, 600102));
+        require(cache.observe("slow.example", app.executable(), 600103, Trigger::response) == waitingSource);
+        require(cache.observe("slow.example", app.executable(), 605104, Trigger::response) == waitingSource);
+        require(cache.observe("slow.example", app.executable(), 605105, Trigger::response) == waitingSource);
+        cache.configure(false);
+        cache.configure(true);
+        require(cache.observe("test.example", app.executable(), 100, Trigger::navigation) == compatibilitySource);
+        require(cache.observe("test.example", app.executable(), 101, Trigger::navigation) == activeSource);
         require(cache.matches("test.example", app, 102));
         require(!cache.matches("test.example", other, 102));
         require(!cache.matches("sub.test.example", app, 102));
         require(!cache.matches("test.example", app, 600100));
-        require(cache.begin("test.example", app.executable(), 600101));
+        require(cache.observe("test.example", app.executable(), 600101, Trigger::navigation) == compatibilitySource);
         cache.configure(false);
         require(!cache.matches("test.example", app, 600102));
     }

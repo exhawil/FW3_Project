@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "145",
   "name": "FW3 Guard",
-  "version": "0.2.55",
+  "version": "0.2.56",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnNTZxIzbrnpOXDJMv2J2ZkyfeiEDQc04d/dM9jL0pAGbzDByosJKv3QedWQeoMGsJb1an7WsGzXT4OSdyPcAV7dd1ZGTg0kzrTY+eHraODvH78rlJKpjgzKGqvlOHQwHnL0J706fMOzeCx1QIw2tTIj2d3EUHlMczT44WSceK4t0KO5LVzzswzSbSSMDY3kqbHmsHcfBcMRkqyyP3nelECc57gjLNaXX6IVvqx29S06yDplXVuSkvnG0L/B4xq5czRnXW0fGHeGKzRgTwE/140rNHyhNvkTB/snXdnHZhGdc0t7VIsU1205DPCJlgSBN1fQ97eXSn2uN5lZa+ojvewIDAQAB",
   "description": "웹 요소를 직접 광고 또는 정상으로 표시하고 Guard AI에서 로컬로 학습합니다.",
   "permissions": ["activeTab", "declarativeNetRequest", "nativeMessaging", "storage", "alarms"],

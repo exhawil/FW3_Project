@@ -90,7 +90,21 @@ private:
 };
 
 void record_block(std::string_view host, BlockDecision decision) noexcept;
+// Stable ASCII sources keep history and CLI records readable across versions.
+inline constexpr std::string_view cloudflare403 = "Cloudflare HTTP 403";
 inline constexpr std::string_view compatibilitySource = "Cloudflare HTTP 403 (auto)";
+inline constexpr std::string_view challengeSource = "Cloudflare HTTP 403 (auto challenge)";
+inline constexpr std::string_view repeatedSource = "Cloudflare HTTP 403 (auto repeated)";
+inline constexpr std::string_view activeSource = "Cloudflare HTTP 403 (already active)";
+inline constexpr std::string_view waitingSource = "Cloudflare HTTP 403 (awaiting repeat)";
+inline constexpr std::string_view disabledSource = "Cloudflare HTTP 403 (disabled)";
+inline constexpr std::string_view unknownAppSource = "Cloudflare HTTP 403 (app unknown)";
+inline constexpr std::string_view policySource = "Cloudflare HTTP 403 (policy)";
+inline constexpr std::string_view unsafeSource = "Cloudflare HTTP 403 (request excluded)";
+inline constexpr std::string_view fullSource = "Cloudflare HTTP 403 (capacity)";
+constexpr bool activated_compatibility(std::string_view source) {
+    return source == compatibilitySource || source == challengeSource || source == repeatedSource;
+}
 [[nodiscard]] std::wstring_view current_request_app() noexcept;
 [[nodiscard]] std::vector<BlockEntry> recent_blocks();
 [[nodiscard]] std::optional<std::vector<BlockEntry>> try_recent_blocks();
