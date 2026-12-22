@@ -1422,12 +1422,14 @@ void sample_transform(const Document& doc,const Selection* selection,const Affin
     const SelectionMapping mapping(doc.bounds(),selection?selection->bounds:active.content,matrix);
     const auto bitmap=!vectorGroup&&active.vector?active.vector->bitmap.get():nullptr;
     std::optional<SelectionMapping> objectMapping;
+    bool exactBitmap=false;
     if(bitmap) {
         const auto& a=active.vector->matrix;
         const auto& b=matrix;
         const Affine combined{a[0]*b[0]+a[1]*b[2],a[0]*b[1]+a[1]*b[3],
             a[2]*b[0]+a[3]*b[2],a[2]*b[1]+a[3]*b[3],a[4]*b[0]+a[5]*b[2]+b[4],a[4]*b[1]+a[5]*b[3]+b[5]};
         objectMapping.emplace(doc.bounds(),bitmap->bounds(),combined);
+        exactBitmap=preserves_pixel_size(combined);
     }
     const auto sample_pixel=[](const Layer& layer,POINT point) {
         return PtInRect(&layer.content,point)?layer.image->row(point.y)[point.x]:Pixel{};
@@ -1448,7 +1450,7 @@ void sample_transform(const Document& doc,const Selection* selection,const Affin
                     double sx{},sy{};
                     objectMapping->source_position(point.x,point.y,sx,sy);
                     if(sx>=0&&sy>=0&&sx<bitmap->width&&sy<bitmap->height)
-                        moved=interpolate(*bitmap,sx-.5,sy-.5);
+                        moved=exactBitmap?bitmap->row(int(sy))[int(sx)]:interpolate(*bitmap,sx-.5,sy-.5);
                 }
                 if(layer.vector) maskPoint=src;
                 if(!selection) value=moved;
@@ -1463,7 +1465,7 @@ void sample_transform(const Document& doc,const Selection* selection,const Affin
     }
 }
 
-void sample_gradient(const Document& doc,const Selection* selection,const Ink& ink,
+void sample_fill(const Document& doc,const Selection* selection,const Ink& ink,
                      float left,float top,float stepX,float stepY,int width,int height,Pixel* output) {
     const GradientRamp ramp(ink);
     std::array<const Layer*,layerLimit> visible;
@@ -1479,8 +1481,12 @@ void sample_gradient(const Document& doc,const Selection* selection,const Ink& i
         if(PtInRect(&bounds,point)) for(size_t i=0;i<count;++i) {
             const auto& layer=*visible[i];
             auto pixel=layer.image&&PtInRect(&layer.content,point)?layer.image->row(point.y)[point.x]:Pixel{};
-            if(&layer==&active&&(!selection||selection->contains(point.x,point.y)))
-                pixel=over(pixel,ramp.at(point.x,point.y),100,Blend::normal);
+            if(&layer==&active&&(!selection||selection->contains(point.x,point.y))) {
+                const Pixel paint=ink.kind==InkKind::bucket?ink.color:
+                    ink.kind==InkKind::pattern?pattern_pixel(ink,point.x-ink.start.x,point.y-ink.start.y):
+                    ramp.at(point.x,point.y);
+                pixel=over(pixel,paint,100,Blend::normal);
+            }
             result=over(result,masked_pixel(layer,pixel,point.x,point.y),unsigned(layer.opacity),layer.blend);
         }
         *output++=result;
@@ -1590,11 +1596,12 @@ void edit_mask(Document& doc,std::wstring_view action,const Selection* selection
     auto previous=op.points.front();
     const auto clip=selection?selection->bounds:doc.bounds();
     StrokeCoverage coverage;
-    const StrokeSource source{.coverage=feathered_brush(op)?&coverage:nullptr,
+    StrokeSource source{.coverage=feathered_brush(op)?&coverage:nullptr,
         .originalDestination=layer.mask.get(),.initialDestination=0xffffffffu,.mask=true};
     for(const auto p:op.points) {
         if(stop.stop_requested()) return;
         stroke(*mask,previous,p,op,clip,nullptr,selection,source);
+        ++source.sampleIndex;
         previous=p;
     }
     layer.mask=std::move(mask);

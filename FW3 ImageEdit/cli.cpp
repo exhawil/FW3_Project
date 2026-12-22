@@ -1,6 +1,8 @@
 #include "document.hpp"
 #include "draw.hpp"
 #include "workflow.hpp"
+#include "live.hpp"
+#include <cstring>
 #include <objbase.h>
 #include <fstream>
 #include <iostream>
@@ -10,7 +12,11 @@ namespace {
 using namespace edit;
 void help() {
     std::cout <<
-        "FW3 ImageEdit 1.0.10\n"
+        "FW3 ImageEdit 1.0.25\n"
+        "  Drawing show camera: camera:X,Y,HEIGHT,MS or camera:fit,MS (0..5000 ms)\n"
+        "  Brush diameter 1..1024 px. For variable widths use stroke:MAX,100,100,smooth:ARGB:X,Y,D;X,Y,D;...\n"
+        "  fw3imgedit show-create WIDTH HEIGHT AARRGGBB OUTPUT.fw3show RECIPE|- [MS] (default 180)\n"
+        "  Open .fw3show in FW3ImageEdit.exe to play. Use info or export for headless inspection or rendering.\n"
         "  fw3imgedit info INPUT | layers INPUT | selections INPUT\n"
         "  fw3imgedit frame INPUT NUMBER OUTPUT (1 = first frame)\n"
         "  fw3imgedit fonts\n"
@@ -18,6 +24,7 @@ void help() {
         "  fw3imgedit pick-object INPUT X Y [RADIUS] (returns a layer index or null)\n"
         "  fw3imgedit edit INPUT OUTPUT [OP ...] [--recipe FILE|-]\n"
         "  fw3imgedit new WIDTH HEIGHT RRGGBB OUTPUT [OP ...] [--recipe FILE|-]\n"
+        "    Insert --live MS immediately after OUTPUT in new or edit to show operations in ImageEdit (0..5000 ms).\n"
         "  fw3imgedit batch INPUT_FOLDER OUTPUT_FOLDER RECIPE|- [--format png|jpeg|bmp|tiff|fw3edit]\n"
         "  fw3imgedit recover-list RECOVERY_FOLDER\n"
         "  fw3imgedit recover RECOVERY_FOLDER NEW_OUTPUT.fw3edit [INDEX]\n"
@@ -86,6 +93,8 @@ void help() {
         "    PATH may be an image or a .fw3edit project (use the visible composite).\n"
         "  pixels-quality:A,B,C,D,X,Y\n"
         "  stroke:DIAMETER[,OPACITY[,HARDNESS[,smooth|pixel]]]:AARRGGBB:X,Y;X,Y;...\n"
+        "  taper:PERCENT:stroke:... (thin the end, 0 disables)\n"
+        "  stroke:D,OPACITY,HARDNESS,smooth|flat|ink,PICKUP,GRAIN:ARGB:X,Y;... (pickup and grain 0..100)\n"
         "  stabilize:STRENGTH:stroke:... (path smoothing, 0..100 percent)\n"
         "  erase:DIAMETER[,OPACITY[,HARDNESS[,smooth|pixel]]]:X,Y;X,Y;...\n"
         "    Opacity and hardness range from 0 to 100. Mask strokes and erasers use the same settings.\n"
@@ -126,6 +135,70 @@ int number(std::wstring_view arg,int minimum,int maximum) {
     if(used!=arg.size() || value<minimum || value>maximum) throw std::invalid_argument("Number out of range");
     return value;
 }
+
+class LivePreview {
+    HANDLE process_{},mapping_{};
+    HWND window_{};
+    void* pixels_{};
+    size_t capacity_{};
+    DWORD delay_{};
+    ULONGLONG next_{};
+    void release() {
+        if(pixels_) UnmapViewOfFile(pixels_);
+        if(mapping_) CloseHandle(mapping_);
+        pixels_=nullptr;
+        mapping_=nullptr;
+    }
+public:
+    ~LivePreview() { release(); if(process_) CloseHandle(process_); }
+    void start(const std::filesystem::path& output,int delay) {
+        wchar_t path[32768]{};
+        if(!GetModuleFileNameW(nullptr,path,32768)) throw std::runtime_error("Locate ImageEdit");
+        auto exe=std::filesystem::path(path).parent_path()/L"FW3ImageEdit.exe";
+        auto args=L"\""+exe.wstring()+L"\" --live-preview "+std::to_wstring(GetCurrentProcessId())+
+            L" \""+std::filesystem::absolute(output).wstring()+L"\"";
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if(!CreateProcessW(exe.c_str(),args.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi))
+            throw std::runtime_error("Start ImageEdit preview");
+        CloseHandle(pi.hThread);
+        process_=pi.hProcess;
+        delay_=delay;
+        const auto deadline=GetTickCount64()+10000;
+        do {
+            for(HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"FW3ImageEdit.Window",nullptr));) {
+                DWORD pid{};
+                GetWindowThreadProcessId(w,&pid);
+                if(pid==pi.dwProcessId&&GetPropW(w,live::ready)) {window_=w;return;}
+            }
+        } while(GetTickCount64()<deadline&&WaitForSingleObject(process_,10)==WAIT_TIMEOUT);
+        throw std::runtime_error("ImageEdit preview unavailable");
+    }
+    void show(const Document& doc) {
+        if(!window_||WaitForSingleObject(process_,0)!=WAIT_TIMEOUT) return;
+        const auto image=composite(doc);
+        const auto bytes=image->count()*sizeof(Pixel);
+        if(bytes!=capacity_) {
+            release();
+            auto name=live::mapping(GetCurrentProcessId(),bytes);
+            mapping_=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,DWORD(bytes),name.c_str());
+            if(!mapping_||GetLastError()==ERROR_ALREADY_EXISTS||
+                !(pixels_=MapViewOfFile(mapping_,FILE_MAP_WRITE,0,0,bytes)))
+                throw std::runtime_error("Allocate live preview");
+            capacity_=bytes;
+        }
+        std::memcpy(pixels_,image->pixels.get(),bytes);
+        const auto now=GetTickCount64();
+        if(next_>now&&WaitForSingleObject(process_,DWORD(next_-now))!=WAIT_TIMEOUT) return;
+        DWORD_PTR result{};
+        if(!SendMessageTimeoutW(window_,live::frame,image->width,image->height,
+            SMTO_ABORTIFHUNG|SMTO_BLOCK,5000,&result)||!result) {
+            if(WaitForSingleObject(process_,100)==WAIT_OBJECT_0) {window_=nullptr;return;}
+            throw std::runtime_error("Display live preview");
+        }
+        next_=GetTickCount64()+delay_;
+    }
+};
 
 bool read_jpeg_option(JpegOptions& jpeg,Format format,int& index,int argc,wchar_t** argv) {
     const std::wstring_view key=argv[index];
@@ -200,6 +273,20 @@ int wmain(int argc,wchar_t** argv) {
             return 0;
         }
         Apartment com(COINIT_MULTITHREADED);
+        if(command==L"show-create"&&(argc==7||argc==8)) {
+            DrawingShow show{number(argv[2],1,maxSide),number(argv[3],1,maxSide),parse_color(argv[4]),
+                argc==8?number(argv[7],0,5000):180};
+            std::ifstream file;
+            if(std::wstring_view(argv[6])!=L"-") {
+                file.open(std::filesystem::path(argv[6]),std::ios::binary);
+                if(!file) throw std::runtime_error("Open recipe file");
+            }
+            show.commands=read_recipe(file.is_open()?static_cast<std::istream&>(file):std::cin);
+            save_show(argv[5],show,true);
+            std::cout<<"{\"width\":"<<show.width<<",\"height\":"<<show.height<<",\"frames\":"<<show.frames
+                     <<",\"intervalMs\":"<<show.interval<<"}\n";
+            return 0;
+        }
         if(command==L"recover-list"&&argc==3) {
             const auto files=recovery_candidates(argv[2]);
             std::cout<<"{\"recoveries\":[";
@@ -346,7 +433,11 @@ int wmain(int argc,wchar_t** argv) {
             return 0;
         }
         if(command==L"info" && argc==3) {
-            if(is_project(argv[2])) {
+            if(is_show(argv[2])) {
+                auto show=read_show(argv[2]);
+                std::cout<<"{\"width\":"<<show.width<<",\"height\":"<<show.height<<",\"frames\":"<<show.frames
+                         <<",\"intervalMs\":"<<show.interval<<",\"commands\":"<<show.commands.size()<<"}\n";
+            } else if(is_project(argv[2])) {
                 const auto doc=inspect_project(argv[2]);
                 std::cout<<"{\"width\":"<<doc.width<<",\"height\":"<<doc.height
                          <<",\"frames\":1,\"layers\":"<<doc.layers.size()<<"}\n";
@@ -408,20 +499,32 @@ int wmain(int argc,wchar_t** argv) {
         const bool project=is_project(argv[out]);
         const auto format=project?Format::project:format_of(argv[out]);
         JpegOptions jpeg;
+        LivePreview preview;
+        const int output=out;
+        if(out+1<argc&&std::wstring_view(argv[out+1])==L"--live") {
+            if(out+2>=argc) throw std::invalid_argument("--live needs milliseconds");
+            preview.start(argv[out],number(argv[out+2],0,5000));
+            preview.show(doc);
+            out+=2;
+        }
+        auto perform=[&](const std::wstring& op) {
+            apply_operation(doc,state,op);
+            if(!op.starts_with(L"select-")) preview.show(doc);
+        };
         for(int i=out+1;i<argc;++i) {
             const std::wstring_view arg=argv[i];
             if(read_jpeg_option(jpeg,format,i,argc,argv)) continue;
-            if(arg!=L"--recipe") {apply_operation(doc,state,arg);continue;}
+            if(arg!=L"--recipe") {perform(argv[i]);continue;}
             if(++i==argc) throw std::invalid_argument("--recipe needs a path or -");
-            if(std::wstring_view(argv[i])==L"-") recipe(doc,state,std::cin);
+            if(std::wstring_view(argv[i])==L"-") recipe_lines(std::cin,perform);
             else {
                 std::ifstream file(std::filesystem::path(argv[i]),std::ios::binary);
                 if(!file) throw std::runtime_error("Open recipe file");
-                recipe(doc,state,file);
+                recipe_lines(file,perform);
             }
         }
-        if(project) save_document(doc,argv[out],true);
-        else save(*composite(doc),argv[out],format,true,jpeg);
+        if(project) save_document(doc,argv[output],true);
+        else save(*composite(doc),argv[output],format,true,jpeg);
         std::cout<<"{\"width\":"<<doc.width<<",\"height\":"<<doc.height;
         if(project) std::cout<<",\"layers\":"<<doc.layers.size();
         std::cout<<"}\n";

@@ -130,7 +130,7 @@ RECT paste_pixels(Document& doc,const std::shared_ptr<Image>& source,bool newLay
 void sample_transform(const Document& doc,const struct Selection* selection,const Affine& matrix,
                       float left,float top,float stepX,float stepY,int width,int height,Pixel* output,
                       const Pixel* vectorPreview=nullptr,uint64_t vectorGroup=0);
-void sample_gradient(const Document& doc,const Selection* selection,const Ink& ink,
+void sample_fill(const Document& doc,const Selection* selection,const Ink& ink,
                      float left,float top,float stepX,float stepY,int width,int height,Pixel* output);
 POINT parse_offset(std::wstring_view text);
 Pixel sample(const Image* image, POINT position, int radius);

@@ -100,7 +100,7 @@ void Canvas::clear_transform() {
     liveShape_={};
     sampledShape_={};
     liveSample_.Reset();
-    sampleGradient_.reset();
+    sampleFill_.reset();
     sampleGradientStops_.clear();
     shapeSampleBrush_.Reset();
     shapeSampler_.Reset();
@@ -232,13 +232,13 @@ HRESULT Canvas::draw_sampled_transform(const LiveTransform& live,RECT screen,D2D
     const auto budget=std::min<size_t>(360000,1500000/doc.layers.size());
     const auto scale=std::min(1.0,std::sqrt(double(budget)/(double(sw)*sh)));
     const int w=std::max(1,int(sw*scale)),h=std::max(1,int(sh*scale));
-    std::optional<std::array<int64_t,7>> gradientKey;
-    if(const auto ink=live.gradient) gradientKey=std::array<int64_t,7>{ink->start.x,ink->start.y,
-        ink->end.x,ink->end.y,ink->color,ink->endColor,ink->radial};
+    std::optional<std::array<int64_t,10>> fillKey;
+    if(const auto ink=live.fill) fillKey=std::array<int64_t,10>{ink->start.x,ink->start.y,
+        ink->end.x,ink->end.y,ink->color,ink->endColor,ink->radial,int(ink->kind),ink->size,int(ink->pattern)};
     HRESULT hr=S_OK;
     if(!liveSample_ || !EqualRect(&sampleView_,&visible) || !EqualRect(&sampleImage_,&screen) ||
-        sampleMatrix_!=live.matrix || sampleGradient_!=gradientKey ||
-        (live.gradient&&sampleGradientStops_!=live.gradient->gradientStops)) {
+        sampleMatrix_!=live.matrix || sampleFill_!=fillKey ||
+        (live.fill&&sampleGradientStops_!=live.fill->gradientStops)) {
         upload_.resize(size_t(w)*h);
         const auto dx=float(doc.width)/(screen.right-screen.left),dy=float(doc.height)/(screen.bottom-screen.top);
         const float left=(visible.left-screen.left)*dx,top=(visible.top-screen.top)*dy,stepX=dx*sw/w,stepY=dy*sh/h;
@@ -250,7 +250,7 @@ HRESULT Canvas::draw_sampled_transform(const LiveTransform& live,RECT screen,D2D
             if(FAILED(hr)) return hr;
             vectorPreview=shapePixels_.data();
         }
-        if(live.gradient) sample_gradient(doc,live.selection,*live.gradient,left,top,stepX,stepY,w,h,upload_.data());
+        if(live.fill) sample_fill(doc,live.selection,*live.fill,left,top,stepX,stepY,w,h,upload_.data());
         else sample_transform(doc,live.selection,live.matrix,left,top,stepX,stepY,w,h,upload_.data(),vectorPreview,
                               live.vectorGroup);
         premultiply(upload_.data(),upload_.data(),int(upload_.size()));
@@ -261,8 +261,8 @@ HRESULT Canvas::draw_sampled_transform(const LiveTransform& live,RECT screen,D2D
         }
         if(SUCCEEDED(hr)) hr=liveSample_->CopyFromMemory(nullptr,upload_.data(),UINT(w)*sizeof(Pixel));
         if(FAILED(hr)) return hr;
-        sampleMatrix_=live.matrix;sampleView_=visible;sampleImage_=screen;sampleGradient_=gradientKey;
-        if(live.gradient) sampleGradientStops_=live.gradient->gradientStops;
+        sampleMatrix_=live.matrix;sampleView_=visible;sampleImage_=screen;sampleFill_=fillKey;
+        if(live.fill) sampleGradientStops_=live.fill->gradientStops;
     }
     target_->DrawBitmap(liveSample_.Get(),rect(visible),1,
         scale<1?D2D1_BITMAP_INTERPOLATION_MODE_LINEAR:D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
@@ -298,8 +298,23 @@ bool Canvas::draw_pan_text(const Ink& ink,RECT bounds) {
 }
 
 HRESULT Canvas::draw_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U viewport) {
-    if(live.gradient||live.vectorGroup) return draw_sampled_transform(live,screen,viewport);
     const auto& doc=live.document;
+    if(live.fill&&live.fill->kind==InkKind::bucket&&live.selection&&
+       live.selection->mask.empty()&&(live.fill->color>>24)==255&&doc.active+1==doc.layers.size()) {
+        const auto& layer=doc.current();
+        const auto bounds=doc.bounds();
+        if(EqualRect(&bounds,&live.selection->bounds)&&layer.visible&&layer.opacity==100&&
+           layer.blend==Blend::normal&&!layer.effective_mask()) {
+            const auto tint=D2D1::ColorF(live.fill->color&0xffffffu,1.f);
+            if(!liveBrush_) {
+                const auto result=target_->CreateSolidColorBrush(tint,&liveBrush_);
+                if(FAILED(result)) return result;
+            } else liveBrush_->SetColor(tint);
+            target_->FillRectangle(rect(screen),liveBrush_.Get());
+            return S_OK;
+        }
+    }
+    if(live.fill||live.vectorGroup) return draw_sampled_transform(live,screen,viewport);
     if(std::any_of(doc.layers.begin(),doc.layers.end(),[](const Layer& layer) {
         return layer.visible && layer.opacity && layer.image && (layer.blend!=Blend::normal || layer.effective_mask());
     })) return draw_sampled_transform(live,screen,viewport);
@@ -388,7 +403,9 @@ HRESULT Canvas::draw_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U
             const auto& ink=*layer.vector;
             if(ink.kind==InkKind::bitmap) {
                 const Layer source{L"",ink.bitmap,ink.bitmap->bounds()};
-                draw_tiles(source,movingTiles_,matrix(ink.matrix)*transformedView,nullptr,true,opacity,true);
+                const auto object=matrix(ink.matrix)*matrix(live.matrix);
+                const bool exact=preserves_pixel_size({object._11,object._12,object._21,object._22,object._31,object._32});
+                draw_tiles(source,movingTiles_,object*view,nullptr,true,opacity,!exact);
                 continue;
             }
             if(!liveBrush_) hr=target_->CreateSolidColorBrush(D2D1::ColorF(0.f,0.f,0.f,1.f),&liveBrush_);
@@ -445,6 +462,9 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
     const auto viewport = target_->GetPixelSize();
     const float scaleX = float(r.right - r.left) / float(image.width);
     const float scaleY = float(r.bottom - r.top) / float(image.height);
+    int reduction=1;
+    while(reduction<64&&std::max(scaleX,scaleY)*reduction<=.5f) reduction*=2;
+    const auto reduced=[&](LONG n){return UINT((n+reduction-1)/reduction);};
     const auto mapped = [&](RECT a) { return D2D1::RectF(float(r.left) + float(a.left)*scaleX,
         float(r.top) + float(a.top)*scaleY, float(r.left) + float(a.right)*scaleX,
         float(r.top) + float(a.bottom)*scaleY); };
@@ -464,6 +484,11 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
             if (screen.right <= 0 || screen.bottom <= 0 || screen.left >= float(viewport.width) ||
                 screen.top >= float(viewport.height)) continue;
             auto& tile = tiles_[size_t(y) * columns_ + x];
+            if(tile.reduction!=reduction) {
+                tile.bitmap.Reset();
+                tile.reduction=reduction;
+                tile.dirty=a;
+            }
             if (!tile.bitmap) {
                 // Untouched transparent tiles already look correct over the checkerboard.
                 if(!overlay.rawMask&&!has_alpha(image,tile.transparent?tile.dirty:a)) {
@@ -472,14 +497,18 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
                     continue;
                 }
                 tile.dirty = a;
-                hr = target_->CreateBitmap(D2D1::SizeU(UINT(a.right-a.left), UINT(a.bottom-a.top)),
+                hr = target_->CreateBitmap(D2D1::SizeU(reduced(a.right-a.left), reduced(a.bottom-a.top)),
                     D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                                                              D2D1_ALPHA_MODE_PREMULTIPLIED)), &tile.bitmap);
                 if (FAILED(hr)) break;
                 tile.transparent=false;
             }
-            const auto d = tile.dirty;
+            auto d = tile.dirty;
             if (!IsRectEmpty(&d)) {
+                d.left-=d.left%reduction;
+                d.top-=d.top%reduction;
+                d.right=std::min(a.right,LONG(reduced(d.right)*reduction));
+                d.bottom=std::min(a.bottom,LONG(reduced(d.bottom)*reduction));
                 const int width = d.right - d.left;
                 upload_.resize(size_t(width) * (d.bottom-d.top));
                 for(int row=d.top;row<d.bottom;++row) {
@@ -488,9 +517,25 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
                     if(overlay.rawMask) mask_gray_row(source,output,width);
                     else premultiply(source,output,width);
                 }
-                const auto dest = D2D1::RectU(UINT(d.left-a.left), UINT(d.top-a.top),
-                                              UINT(d.right-a.left), UINT(d.bottom-a.top));
-                hr = tile.bitmap->CopyFromMemory(&dest, upload_.data(), UINT(width) * sizeof(Pixel));
+                // Average premultiplied samples before minification so hairlines survive fit view.
+                if(reduction>1) {
+                    auto output=upload_.data();
+                    const int height=d.bottom-d.top;
+                    for(int j=0;j<height;j+=reduction) for(int i=0;i<width;i+=reduction) {
+                        unsigned alpha=0,red=0,green=0,blue=0;
+                        const int h=std::min(height-j,reduction),w=std::min(width-i,reduction);
+                        for(int v=0;v<h;++v) for(int u=0;u<w;++u) {
+                            const auto p=upload_[(j+v)*width+i+u];
+                            alpha+=p>>24;red+=(p>>16)&255;green+=(p>>8)&255;blue+=p&255;
+                        }
+                        const unsigned n=w*h;
+                        const auto avg=[&](unsigned c){return (c+n/2)/n;};
+                        *output++=(avg(alpha)<<24)|(avg(red)<<16)|(avg(green)<<8)|avg(blue);
+                    }
+                }
+                const auto dest = D2D1::RectU(reduced(d.left-a.left), reduced(d.top-a.top),
+                                              reduced(d.right-a.left), reduced(d.bottom-a.top));
+                hr = tile.bitmap->CopyFromMemory(&dest, upload_.data(), reduced(width) * sizeof(Pixel));
                 if (FAILED(hr)) break;
                 tile.dirty = {};
             }

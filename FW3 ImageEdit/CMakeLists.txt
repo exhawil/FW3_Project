@@ -14,6 +14,7 @@ target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 shlwapi uxtheme dwmap
 add_library(imageedit_core STATIC raster.cpp codec.cpp document.cpp project.cpp selection.cpp draw.cpp workflow.cpp)
 target_link_libraries(imageedit_core PUBLIC fw3_ui windowscodecs cabinet d2d1 dwrite)
 add_executable(FW3ImageEdit WIN32 window.cpp canvas.cpp clipboard.cpp output_dialogs.cpp imageedit.rc)
+target_link_options(FW3ImageEdit PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 target_link_libraries(FW3ImageEdit PRIVATE imageedit_core d2d1 imm32 delayimp)
 target_link_options(FW3ImageEdit PRIVATE /DELAYLOAD:d2d1.dll)
 add_executable(fw3imageedit-cli cli.cpp imageedit.rc)

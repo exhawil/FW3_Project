@@ -77,6 +77,17 @@ struct Ink {
     std::vector<GradientStop> gradientStops;
 };
 
+inline Pixel pattern_pixel(const Ink& ink,int x,int y) {
+    const int tile=ink.size;
+    const int period=ink.pattern==PatternKind::dots?tile:2*tile;
+    x=(x%period+period)%period;
+    y=(y%period+period)%period;
+    const int dx=x*2+1-tile,dy=y*2+1-tile;
+    const bool primary=ink.pattern==PatternKind::checker?(x<tile)==(y<tile):
+        ink.pattern==PatternKind::stripes?(x+y)%period<tile:4*(dx*dx+dy*dy)<=tile*tile;
+    return primary?ink.color:ink.endColor;
+}
+
 class GradientRamp {
 public:
     explicit GradientRamp(const Ink& ink);
@@ -107,7 +118,8 @@ Ink parse_ink(std::wstring_view command);
 std::wstring describe_ink(const Ink& ink);
 RECT ink_bounds(const Ink& ink,IDWriteTextLayout* layout=nullptr);
 bool render_ink(Document& doc,const Ink& ink,const Selection* selection,const Image* merged=nullptr,
-                IDWriteTextLayout* textLayout=nullptr,std::stop_token stop={});
+                IDWriteTextLayout* textLayout=nullptr,std::stop_token stop={},
+                std::shared_ptr<const Selection>* bucketRegion=nullptr);
 void draw_shape(ID2D1RenderTarget& target,ID2D1Brush& brush,const Ink& shape,
                 const D2D1_MATRIX_3X2_F* transform=nullptr);
 Pixel default_effect_color(TextEffect effect);

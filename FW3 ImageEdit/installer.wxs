@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 ImageEdit" Manufacturer="FW3" Version="1.0.10" Scope="perMachine"
+  <Package Name="FW3 ImageEdit" Manufacturer="FW3" Version="1.0.25" Scope="perMachine"
            UpgradeCode="92DE43F3-C474-4B35-9D83-F4E8B8111C56">
     <MajorUpgrade DowngradeErrorMessage="A newer version of FW3 ImageEdit is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -15,6 +15,18 @@
         </Component>
         <Component Id="CLI" Guid="*">
           <File Source="$(var.Binaries)/fw3imgedit.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="ShowAssociation" Guid="B16C87A5-8BCF-4367-BB25-F8C542D5B11B" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="Software\Classes\.fw3show"
+                         Type="string" Value="FW3ImageEdit.Show" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\.fw3show\OpenWithProgids"
+                         Name="FW3ImageEdit.Show" Type="string" Value="" />
+          <RegistryKey Root="HKLM" Key="Software\Classes\FW3ImageEdit.Show">
+            <RegistryValue Type="string" Value="FW3 ImageEdit Drawing Show" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string"
+                           Value="&quot;[INSTALLFOLDER]FW3ImageEdit.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
         </Component>
         <Component Id="ProjectAssociation" Guid="1B07E02F-D3FE-4B1F-9ABD-75A57732BE7B" Bitness="always64">
           <RegistryValue Root="HKLM" Key="Software\Classes\.fw3edit"
@@ -35,6 +47,7 @@
       <ComponentRef Id="Editor" />
       <ComponentRef Id="CLI" />
       <ComponentRef Id="ProjectAssociation" />
+      <ComponentRef Id="ShowAssociation" />
     </Feature>
   </Package>
 </Wix>

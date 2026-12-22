@@ -128,17 +128,37 @@ D2D1::Matrix3x2F affine(const std::array<float,6>& m) {
     return {m[0],m[1],m[2],m[3],m[4],m[5]};
 }
 
-bool paint_region(Document& doc,const Ink& ink,const Selection* selection,const Image* merged,std::stop_token stop) {
+bool paint_region(Document& doc,const Ink& ink,const Selection* selection,const Image* merged,std::stop_token stop,
+                  SelectionPtr* bucketRegion) {
     if(stop.stop_requested()) return false;
     Selection region;
+    const bool recoloring=ink.kind==InkKind::bucket&&bucketRegion&&*bucketRegion;
     if(ink.kind==InkKind::bucket) {
-        const auto compositeImage=ink.merged&&!merged?composite(doc):nullptr;
-        region=match_region(doc.bounds(),ink.start,ink.tolerance,ink.global,
-            ink.merged?(merged?merged:compositeImage.get()):doc.current().image.get(),selection,stop);
-        selection=&region;
+        if(!bucketRegion||!*bucketRegion) {
+            const auto compositeImage=ink.merged&&!merged?composite(doc):nullptr;
+            region=match_region(doc.bounds(),ink.start,ink.tolerance,ink.global,
+                ink.merged?(merged?merged:compositeImage.get()):doc.current().image.get(),selection,stop);
+            if(bucketRegion) *bucketRegion=std::make_shared<Selection>(std::move(region));
+        }
+        selection=bucketRegion?bucketRegion->get():&region;
     }
     const auto area=selection?selection->bounds:doc.bounds();
     if(IsRectEmpty(&area)) return false;
+    if(recoloring&&selection->mask.empty()&&(ink.color>>24)==255) {
+        auto& layer=doc.current();
+        const auto bounds=doc.bounds();
+        if(EqualRect(&area,&bounds)) {
+            if(!layer.image) doc.require_capacity(size_t(doc.width)*doc.height);
+            layer.image=create(doc.width,doc.height,ink.color);
+        } else {
+            auto output=copy_layer(doc);
+            for(int y=area.top;y<area.bottom;++y)
+                std::fill(output->row(y)+area.left,output->row(y)+area.right,ink.color);
+            layer.image=std::move(output);
+        }
+        UnionRect(&layer.content,&layer.content,&area);
+        return true;
+    }
     const bool differentColors=ink.color!=ink.endColor;
     const bool gradient=ink.kind==InkKind::gradient&&differentColors&&
         (ink.start.x!=ink.end.x||ink.start.y!=ink.end.y);
@@ -152,10 +172,7 @@ bool paint_region(Document& doc,const Ink& ink,const Selection* selection,const 
     if(patterned) {
         texture.resize(size_t(period)*period);
         for(int y=0;y<period;++y) for(int x=0;x<period;++x) {
-            const int dotX=x*2+1-tile,dotY=y*2+1-tile;
-            const bool primary=ink.pattern==PatternKind::checker?(x<tile)==(y<tile):
-                ink.pattern==PatternKind::stripes?(x+y)%period<tile:4*(dotX*dotX+dotY*dotY)<=tile*tile;
-            texture[size_t(y)*period+x]=primary?ink.color:ink.endColor;
+            texture[size_t(y)*period+x]=pattern_pixel(ink,x,y);
         }
     }
     const int leftPhase=patterned?phase(area.left-ink.start.x):0;
@@ -598,11 +615,12 @@ void refresh_vector(Document& doc,IDWriteTextLayout* textLayout) {
             else std::copy_n(input,width,output);
         }
     } else {
+        const bool exact=preserves_pixel_size(m);
         for(int y=r.top;y<r.bottom;++y) for(int x=r.left;x<r.right;++x) {
             double sx{},sy{};
             mapping.source_position(x,y,sx,sy);
             if(sx>=0&&sy>=0&&sx<source.width&&sy<source.height)
-                image->row(y)[x]=interpolate(source,sx-.5,sy-.5);
+                image->row(y)[x]=exact?source.row(int(sy))[int(sx)]:interpolate(source,sx-.5,sy-.5);
         }
     }
     layer.image=std::move(image);
@@ -1247,13 +1265,13 @@ RECT ink_bounds(const Ink& ink,IDWriteTextLayout* layout) {
 }
 
 bool render_ink(Document& doc,const Ink& ink,const Selection* selection,const Image* merged,IDWriteTextLayout* textLayout,
-                std::stop_token stop) {
+                std::stop_token stop,SelectionPtr* bucketRegion) {
     if(!doc.current().vector) doc.current().require_unlocked();
     const bool decorated=ink.kind==InkKind::text?ink.textStyle.decorated():ink.textStyle.has_effect();
     const bool extraColor=ink.outline||ink.kind==InkKind::gradient||ink.kind==InkKind::pattern;
     const bool transparent=!decorated&&!(ink.color>>24)&&(!extraColor||!(ink.endColor>>24));
     if(transparent && !doc.current().vector) return false;
-    if(ink.kind>InkKind::text) return paint_region(doc,ink,selection,merged,stop);
+    if(ink.kind>InkKind::text) return paint_region(doc,ink,selection,merged,stop,bucketRegion);
     const auto clip=selection?selection->bounds:doc.bounds();
     TextArtwork text;
     if(ink.kind==InkKind::text) {

@@ -36,6 +36,7 @@ constexpr int pixel_brightness(Pixel value) {
     return (54*((value>>16)&255)+183*((value>>8)&255)+19*(value&255)+128)>>8;
 }
 inline constexpr int maxSide = 16384;
+inline constexpr int maxBrushSize=1024;
 inline constexpr size_t maxPixels = 64 * 1024 * 1024;
 
 struct Image {
@@ -77,6 +78,9 @@ struct Operation {
     int width{}, height{}, brush{};
     Pixel color{};
     std::vector<POINT> points;
+    std::vector<uint16_t> diameters;
+    int pickup{},grain{};
+    enum class Tip { round,flat,ink } tip{};
     bool quality{};
     int brightness{},contrast{},hue{},saturation{},black{},white{255};
     Anchor anchor=Anchor::center;
@@ -106,8 +110,9 @@ struct StrokeStabilizer {
     double x,y;
 };
 constexpr bool feathered_brush(const Operation& op) {
-    return op.brush>1&&(op.hardness<100||op.smoothStroke);
+    return !op.diameters.empty()||op.smoothStroke||(op.brush>1&&op.hardness<100);
 }
+bool taper_end(Operation& op,int percent);
 constexpr bool blended_brush(const Operation& op) {return op.strength<100||feathered_brush(op);}
 constexpr bool neutral_adjustment(const Operation& op) {
     return (op.kind==Kind::posterize&&op.levels==256)||
@@ -153,7 +158,7 @@ class Patch {
 public:
     void remember(const Image& image, RECT region);
     const Pixel* original_row(const Image& image,int x,int y) const;
-    RECT swap(Image& image);
+    RECT swap(Image& image,bool restoreOnly=false);
     size_t bytes() const { return bytes_; }
 private:
     struct Tile { RECT area; std::unique_ptr<Pixel[]> data; };
@@ -165,7 +170,10 @@ private:
 class StrokeCoverage {
 public:
     uint8_t* row(int x,int y);
+    uint16_t* edge_row(int x,int y);
+    std::optional<Pixel> pigment;
 private:
+    std::unordered_map<int,std::unique_ptr<uint16_t[]>> edges_;
     std::unordered_map<int,std::unique_ptr<uint8_t[]>> tiles_;
 };
 
@@ -177,6 +185,7 @@ struct StrokeSource {
     const Image* originalDestination{};
     Pixel initialDestination{};
     bool mask{};
+    size_t sampleIndex{};
 };
 
 RECT stroke(Image& image, POINT a, POINT b, const Operation& op, RECT clip, Patch* undo = nullptr,

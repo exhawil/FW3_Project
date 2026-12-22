@@ -25,6 +25,48 @@ function Pixel([string]$file, [int]$x, [int]$y, [string]$expected, [int]$layer=0
 }
 
 try {
+    $showPath=Join-Path $root 'drawing test.fw3show'
+    $showRecipe=Join-Path $root 'show.recipe'
+    $showResult=Join-Path $root 'show.png'
+    @('select-rect:replace:0,0,4,4','fill:FF00FF','select-clear','stroke:2,100,100,smooth:334455:6,1;6,6') | Set-Content $showRecipe -Encoding utf8
+    $null=Run @('show-create','8','8','112233',$showPath,$showRecipe,'90')
+    $meta=Run @('info',$showPath)
+    Assert ($meta.frames -eq 2 -and $meta.commands -eq 4 -and $meta.intervalMs -eq 90) 'Drawing show metadata'
+    $null=Run @('export',$showPath,$showResult)
+    Pixel $showResult 1 1 'FFFF00FF'
+    Pixel $showResult 1 6 'FF112233'
+    @('camera:50,25,40,600','stroke:1024,100,100,smooth:FFFFFF:5,25,1;50,25,25;95,25,1','camera:fit,300') | Set-Content $showRecipe -Encoding utf8
+    $null=Run @('show-create','100','50','000000',$showPath,$showRecipe,'30')
+    Assert ((Run @('info',$showPath)).frames -eq 1) 'Camera moves counted as strokes'
+    $null=Run @('export',$showPath,$showResult)
+    Pixel $showResult 50 34 'FFFFFFFF'
+    Pixel $showResult 6 34 'FF000000'
+    Pixel $showResult 94 34 'FF000000'
+    $null=Run @('new','100','100','000000',$showResult,'stroke:81,100,0,smooth:FFFFFF:50,50,81;80,50,3')
+    Pixel $showResult 80 50 'FFFFFFFF'
+    $null=Run @('new','1024','1024','FFFFFF',$showResult,'stroke:1024:123456:512,512;515,532')
+    Pixel $showResult 220 220 'FF123456'
+    $null=Run @('new','200','64','FFFFFF',$showResult,'taper:80:stroke:21:000000:15,32;180,32')
+    Pixel $showResult 30 40 'FF000000'
+    Pixel $showResult 177 38 'FFFFFFFF'
+    Pixel $showResult 177 32 'FF000000'
+    $null=Run @('new','100','64','FFFFFF',$showResult,'taper:100:stroke:21:000000:15,32')
+    Pixel $showResult 15 40 'FF000000'
+    $null=Run @('new','100','64','FFFFFF',$showResult,'stroke:21,100,100,flat:000000:45,32')
+    Pixel $showResult 51 28 'FF000000'
+    Pixel $showResult 51 36 'FFFFFFFF'
+    $null=Run @('new','100','64','FF0000',$showResult,'stroke:21,100,100,smooth,100,0:0000FF:20,32;80,32')
+    Pixel $showResult 50 32 'FFFF0000'
+    $null=Run @('new','100','64','FFFFFF',$showResult,'taper:91:stroke:23,100,100,ink,0,12:232832:10,32;90,32')
+    Pixel $showResult 86 40 'FFFFFFFF'
+    if((Run @('sample',$showResult,'15','32')).argb -eq 'FFFFFFFF'){throw 'Missing ink nib'}
+    $null=Run @('new','100','64','FFFFFF',$showResult,'stroke:1,100,100,smooth:000000:10,10;50,50')
+    if((Run @('sample',$showResult,'30','31')).argb -in 'FFFFFFFF','FF000000'){throw '1px diagonal lost coverage'}
+    foreach($bad in @("FW3SHOW 2 8 8 FFFFFF 0`nfill:FFFFFF","FW3SHOW 1 8 8 FFFFFF 20`nlayer-import:x.png","FW3SHOW 1 8 8 FFFFFF -1`nfill:000000")) {
+        [IO.File]::WriteAllText($showPath,$bad)
+        & $Executable info $showPath 2>$null | Out-Null
+        Assert ($LASTEXITCODE -ne 0) 'Malformed or external drawing show operation was accepted'
+    }
     New-Item -ItemType Directory $recoveryDir | Out-Null
     $older=Join-Path $recoveryDir 'older.fw3edit'
     $usable=Join-Path $recoveryDir 'usable.fw3edit'
@@ -654,6 +696,14 @@ try {
     Pixel $trim 4 4 'FF102030'
 
     $bitmap = Join-Path $root 'bitmap-object.fw3edit'
+    # A rotation must preserve a hard red/blue edge, even with half-pixel offsets.
+    $edgeTile = Join-Path $root 'edge.png'
+    $null=Run @('new','2','2','FFFF0000',$edgeTile,'pencil:FF0000FF:1,0;1,1')
+    foreach($matrix in '0,1,-1,0,3.5,0.5','0.8,0.6,-0.6,0.8,2,0') {
+        $null=Run @('new','6','6','00000000',$bitmap,"paste-file:object:0,0:$edgeTile","vector-transform:$matrix")
+        Pixel $bitmap 2 1 'FF0000FF'
+        Pixel $bitmap 2 0 'FFFF0000'
+    }
     $null = Run @('new','4','4','00000000',$bitmap,"paste-file:object:1,2:$scaled")
     $objectLayer = (Run @('layers',$bitmap)).layers[1]
     Assert ($objectLayer.object -eq 'matrix:1,0,0,1,1,2:bitmap:1x1') 'Image object was not saved with its original size and transform.'

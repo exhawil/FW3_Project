@@ -1,4 +1,5 @@
 #include "document.hpp"
+#include "workflow.hpp"
 #include "draw.hpp"
 #include "selection.hpp"
 #include "raster_simd.hpp"
@@ -515,6 +516,10 @@ Document open_recovery(const std::vector<std::filesystem::path>& candidates,std:
 }
 
 Document open_document(const std::filesystem::path& path,UINT* frames) {
+    if(is_show(path)) {
+        if(frames) *frames=1;
+        return render_show(read_show(path));
+    }
     if(is_project(path)) {
         if(frames) *frames=1;
         return read_project(path);

@@ -3,6 +3,7 @@
 #include "Fw3Ui.hpp"
 #include <emmintrin.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -194,7 +195,53 @@ POINT StrokeStabilizer::advance(POINT point,int strength) {
     return {LONG(std::lround(x)),LONG(std::lround(y))};
 }
 
+bool taper_end(Operation& op,int percent) {
+    if(op.kind!=Kind::stroke||!percent||op.points.size()<2||op.brush<2) return false;
+    const auto distance=[](POINT a,POINT b){return std::hypot(a.x-b.x,a.y-b.y);};
+    double total=0;
+    for(size_t i=1;i<op.points.size();++i) total+=distance(op.points[i-1],op.points[i]);
+    if(total<2) return false;
+    const double length=std::min(total*.74,std::max(3.,op.brush*(.78+.047*percent)));
+    const double step=std::max({1.,length/18, length/std::max(2.,std::sqrt(double(op.brush)))});
+    std::vector<POINT> points;
+    std::vector<uint16_t> widths;
+    points.reserve(op.points.size()+20); widths.reserve(op.points.size()+20);
+    double left=total;
+    const auto size=[&](size_t i){return op.diameters.empty()?op.brush:int(op.diameters[i]);};
+    points.push_back(op.points.front());
+    widths.push_back(uint16_t(size(0)));
+    for(size_t i=1;i<op.points.size();++i) {
+        const auto a=op.points[i-1],b=op.points[i];
+        const double span=distance(a,b),end=std::max(0.,left-span);
+        const int count=end>=length||!span?0:int(std::ceil((std::min(left,length)-end)/step));
+        for(int j=count;j>=0;--j) {
+            const double d=j?std::lerp(end,std::min(left,length),double(j)/count):end;
+            const double t=span?std::clamp((left-d)/span,0.,1.):1.;
+            const POINT p=j?POINT{LONG(std::lround(std::lerp(a.x,b.x,t))),LONG(std::lround(std::lerp(a.y,b.y,t)))}:b;
+            const double f=std::min(1.,d/length);
+            int w=int(std::lround(std::lerp(size(i-1),size(i),t)*f*(1.45-.45*f)));
+            if(d<length) w=std::min(w,int(widths.back()));
+            if(p.x!=points.back().x||p.y!=points.back().y) {
+                points.push_back(p);widths.push_back(uint16_t(std::max(1,w)));
+            }
+        }
+        left=end;
+    }
+    widths.back()=1;
+    op.points.swap(points);op.diameters.swap(widths);op.smoothStroke=true;
+    return true;
+}
+
 Operation parse_operation(std::wstring_view text) {
+    if(text.starts_with(L"taper:")) {
+        text.remove_prefix(6);
+        const auto end=text.find(L':');
+        if(end==text.npos||!text.substr(end+1).starts_with(L"stroke:"))
+            throw std::invalid_argument("Use taper:PERCENT:stroke:...");
+        auto op=parse_operation(text.substr(end+1));
+        taper_end(op,number(text.substr(0,end),0,100));
+        return op;
+    }
     if(text.starts_with(L"stabilize:")) {
         text.remove_prefix(10);
         const auto end=text.find(L':');
@@ -205,8 +252,10 @@ Operation parse_operation(std::wstring_view text) {
         if(strength) {
             StrokeStabilizer filter(op.points.front());
             for(auto& p:op.points) p=filter.advance(p,strength);
-            if(op.points.back().x!=filter.endpoint.x||op.points.back().y!=filter.endpoint.y)
+            if(op.points.back().x!=filter.endpoint.x||op.points.back().y!=filter.endpoint.y) {
                 op.points.push_back(filter.endpoint);
+                if(!op.diameters.empty()) op.diameters.push_back(op.diameters.back());
+            }
         }
         return op;
     }
@@ -383,16 +432,21 @@ Operation parse_operation(std::wstring_view text) {
         auto width=parts[1];
         if(!pencil) {
             const auto brush=split(width,L',');
-            if(brush.size()>4) throw std::invalid_argument("Expected diameter[,opacity[,hardness[,smooth|pixel]]]");
+            if(brush.size()>6||(brush.size()>4&&op.kind!=Kind::stroke)) throw std::invalid_argument("Invalid brush settings");
             width=brush[0];
             if(brush.size()>1) op.strength=number(brush[1],0,100);
             if(brush.size()>2) op.hardness=number(brush[2],0,100);
-            if(brush.size()==4) {
-                if(brush[3]!=L"smooth"&&brush[3]!=L"pixel") throw std::invalid_argument("Use smooth or pixel");
-                op.smoothStroke=brush[3]==L"smooth";
+            if(brush.size()>=4) {
+                if(op.kind==Kind::stroke&&brush[3]==L"flat") op.tip=Operation::Tip::flat;
+                else if(op.kind==Kind::stroke&&brush[3]==L"ink") op.tip=Operation::Tip::ink;
+                else if(brush[3]!=L"smooth"&&brush[3]!=L"pixel") throw std::invalid_argument("Use smooth, pixel, flat or ink");
+                op.smoothStroke=op.tip!=Operation::Tip::round||brush[3]==L"smooth";
+                if(brush.size()>4&&!op.smoothStroke) throw std::invalid_argument("Mixing and grain require smooth");
+                if(brush.size()>4) op.pickup=number(brush[4],0,100);
+                if(brush.size()>5) op.grain=number(brush[5],0,100);
             }
         }
-        op.brush = pencil ? 1 : number(width, 1, 256);
+        op.brush = pencil ? 1 : number(width, 1, maxBrushSize);
         if(clone) {
             op.cloneMerged=cloneMerged;
             const auto source=split(parts[2],L',');
@@ -401,7 +455,10 @@ Operation parse_operation(std::wstring_view text) {
         } else if(!erase) op.color=parse_color(parts[pencil?1:2]);
         for (auto point : split(parts.back(), L';')) {
             const auto xy = split(point, L',');
-            if (xy.size() != 2) throw std::invalid_argument("Expected X,Y brush points");
+            if(xy.size()==3&&op.kind==Kind::stroke&&op.smoothStroke&&op.diameters.size()==op.points.size())
+                op.diameters.push_back(uint16_t(number(xy[2],1,op.brush)));
+            else if(xy.size()!=2||!op.diameters.empty())
+                throw std::invalid_argument("Expected consistent X,Y or smooth X,Y,DIAMETER brush points");
             op.points.push_back({number(xy[0], -maxSide, maxSide * 2), number(xy[1], -maxSide, maxSide * 2)});
         }
         return op;
@@ -460,11 +517,16 @@ std::wstring describe(const Operation& op) {
                 n(op.brush);
         if(op.kind!=Kind::pencil&&(op.strength!=100||op.hardness!=100||op.smoothStroke)) result+=L","+n(op.strength);
         if(op.kind!=Kind::pencil&&(op.hardness!=100||op.smoothStroke)) result+=L","+n(op.hardness);
-        if(op.kind!=Kind::pencil&&op.smoothStroke) result+=L",smooth";
+        if(op.kind!=Kind::pencil&&op.smoothStroke) result+=op.tip==Operation::Tip::flat?L",flat":op.tip==Operation::Tip::ink?L",ink":L",smooth";
+        if(op.pickup||op.grain) result+=L","+n(op.pickup)+L","+n(op.grain);
         result+=L":";
         if(op.kind==Kind::clone) result+=n(op.cloneSource.x)+L","+n(op.cloneSource.y)+L":";
         else if(op.kind!=Kind::erase) result += color_text(op.color) + L":";
-        for (const auto point : op.points) result += n(point.x) + L"," + n(point.y) + L";";
+        for(size_t i=0;i<op.points.size();++i) {
+            result+=n(op.points[i].x)+L","+n(op.points[i].y);
+            if(!op.diameters.empty()) result+=L","+n(op.diameters.at(i));
+            result+=L";";
+        }
         if (!op.points.empty()) result.pop_back();
         return result;
     }
@@ -1143,14 +1205,22 @@ uint8_t* StrokeCoverage::row(int x,int y) {
     return found->second.get()+(y%tileSide)*tileSide+x%tileSide;
 }
 
-RECT Patch::swap(Image& image) {
+uint16_t* StrokeCoverage::edge_row(int x,int y) {
+    const int index=(y/tileSide)*(maxSide/tileSide)+x/tileSide;
+    auto& tile=edges_[index];
+    if(!tile) tile=std::make_unique<uint16_t[]>(tileSide*tileSide);
+    return tile.get()+(y%tileSide)*tileSide+x%tileSide;
+}
+
+RECT Patch::swap(Image& image,bool restoreOnly) {
     RECT changed{};
     for (auto& [index, tile] : tiles_) {
         const auto& a = tile.area;
         const auto width = a.right - a.left;
         for (int y = a.top; y < a.bottom; ++y) {
             auto begin=tile.data.get()+size_t(y-a.top)*width;
-            std::swap_ranges(begin, begin + width, image.row(y) + a.left);
+            if(restoreOnly) std::copy_n(begin,width,image.row(y)+a.left);
+            else std::swap_ranges(begin, begin + width, image.row(y) + a.left);
         }
         UnionRect(&changed, &changed, &a);
     }
@@ -1173,11 +1243,50 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
                              const Selection* selection,const StrokeSource& source,unsigned strength) {
     const int diameter=op.brush;
     const bool paintOver=!source.mask&&op.kind==Kind::stroke;
-    const float radius=diameter*.5f,bias=diameter%2?0.f:.5f;
-    const float extent=radius+(op.smoothStroke?.5f:0.f);
+    const bool variable=!op.diameters.empty();
+    const auto index=source.sampleIndex;
+    const float startRadius=variable?op.diameters.at(index?index-1:0)*.5f:diameter*.5f;
+    const float endRadius=variable?op.diameters.at(index)*.5f:startRadius;
+    const float delta=endRadius-startRadius;
+    const float radius=std::max(startRadius,endRadius),bias=diameter%2?0.f:.5f;
+    const bool aa=op.smoothStroke&&op.hardness==100;
+    const float extent=radius+(aa?.54f:op.smoothStroke?.5f:0.f);
     const float startX=a.x+bias,startY=a.y+bias,dx=float(b.x-a.x),dy=float(b.y-a.y);
-    const float lengthSquared=dx*dx+dy*dy;
+    // Project the flat nib into circular tip space. Keep the original bounds for clipping.
+    const bool angled=op.tip!=Operation::Tip::round;
+    const float aspect=op.tip==Operation::Tip::flat?3.f:op.tip==Operation::Tip::ink?1.45f:1.f;
+    const auto nibX=[&](float x,float y){return angled?.8f*x-.6f*y:x;};
+    const auto nibY=[&](float x,float y){return angled?(.6f*x+.8f*y)*aspect:y;};
+    const float tx=nibX(dx,dy),ty=nibY(dx,dy),margin=aspect*.54f;
+    const float lengthSquared=tx*tx+ty*ty;
+    // Tangency of the two end circles gives the envelope of a continuous pressure stroke.
+    const bool nested=lengthSquared<=delta*delta;
+    const float slope=nested?0.f:delta/std::sqrt(lengthSquared-delta*delta);
     const float inverseLength=lengthSquared?1.f/lengthSquared:0.f;
+    const float invDistance=op.grain?std::sqrt(inverseLength):0.f;
+    Pixel first=op.color,last=op.color;
+    if(op.pickup&&paintOver) {
+        Pixel sample=0;
+        unsigned count=0;
+        const int offset=std::max(1,int(endRadius*.5f));
+        for(int y=b.y-offset;y<=b.y+offset;y+=offset)
+            for(int x=b.x-offset;x<=b.x+offset;x+=offset) {
+                if(x<clip.left||y<clip.top||x>=clip.right||y>=clip.bottom||
+                   (selection&&!selection->mask.empty()&&!*selection->mask_row(x,y))) continue;
+                Pixel p=undo?*undo->original_row(image,x,y):
+                    source.originalDestination?source.originalDestination->row(y)[x]:source.initialDestination;
+                sample=mix_pixels(sample,p,256/++count);
+            }
+        auto& carried=source.coverage->pigment;
+        Pixel prior=carried.value_or(sample);
+        carried=mix_pixels(prior,sample,unsigned(256*(1-std::exp(-std::sqrt(lengthSquared)/(diameter*2.f)))));
+        const auto mix=[&](Pixel p){
+            unsigned ratio=((p>>24)*op.pickup*256+12750)/25500;
+            return (op.color&0xff000000u)|(mix_pixels(op.color|0xff000000u,p|0xff000000u,ratio)&0xffffffu);
+        };
+        first=mix(prior);
+        last=mix(*carried);
+    }
     const float inner=std::min(radius*op.hardness/100.f,op.smoothStroke?radius-.5f:radius);
     const float outerSquared=extent*extent;
     const float inverseFade=1.f/(outerSquared-inner*inner);
@@ -1206,16 +1315,77 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
             if(source.snapshot) length=std::min(length,tileSide-sourceX%tileSide);
             const int end=x+length;
             const auto previous=source.coverage->row(x,y);
+            // A fully covered part of this stroke cannot gain any more paint.
+            if(length>=16&&previous[0]==255&&previous[length-1]==255&&
+               std::all_of(previous,previous+length,[](uint8_t v){return v==255;})) {
+                x=end;
+                continue;
+            }
             const Pixel* sampled=nullptr;
             const Pixel* original=nullptr;
             bool changed=false;
             for(int px=x;px<end;++px) {
-                if(selected&&!selected[px-left]) continue;
-                const float column=px-startX;
-                const float t=std::clamp((column*dx+rowY*dy)*inverseLength,0.f,1.f);
-                const float u=column-t*dx,v=rowY-t*dy;
-                const float fade=std::clamp((outerSquared-u*u-v*v)*inverseFade,0.f,1.f);
-                const auto amount=uint8_t(fade*fade*(3.f-2.f*fade)*255.f+.5f);
+                if(previous[px-x]==255||(selected&&!selected[px-left])) continue;
+                const float column=nibX(px-startX,rowY),tipY=nibY(px-startX,rowY);
+                const float along=column*tx+tipY*ty;
+                const float t=delta==0?std::clamp(along*inverseLength,0.f,1.f):
+                    nested?(delta>0?1.f:0.f):std::clamp((along+slope*std::abs(column*ty-tipY*tx))*inverseLength,0.f,1.f);
+                const float u=column-t*tx,v=tipY-t*ty;
+                uint8_t amount=255;
+                if(aa) {
+                    const float rad=startRadius+t*delta,dist=u*u+v*v;
+                    if(dist>(rad+margin)*(rad+margin)) continue;
+                    if(rad<margin||dist>(rad-margin)*(rad-margin)) {
+                        // Union subsamples across segments before compositing the stroke.
+                        unsigned bits=0;
+                        for(int j=0;j<4;++j) for(int i=0;i<4;++i) {
+                            const float ox=(i-1.5f)*.25f,oy=(j-1.5f)*.25f;
+                            const float sx=column+nibX(ox,oy),sy=tipY+nibY(ox,oy);
+                            const float q=nested?(delta>0?1.f:0.f):
+                                std::clamp((sx*tx+sy*ty+startRadius*delta)/(lengthSquared-delta*delta),0.f,1.f);
+                            const float w=startRadius+q*delta,xx=sx-q*tx,yy=sy-q*ty;
+                            if(xx*xx+yy*yy<=w*w) bits|=1u<<(j*4+i);
+                        }
+                        if(!bits) continue;
+                        auto edge=source.coverage->edge_row(px,y);
+                        *edge|=uint16_t(bits);
+                        amount=uint8_t((std::popcount(unsigned(*edge))*255+8)/16);
+                    }
+                } else {
+                float fade;
+                if(delta==0) fade=std::clamp((outerSquared-u*u-v*v)*inverseFade,0.f,1.f);
+                else if(op.hardness<100) {
+                    // Soft dabs peak at the smallest distance relative to the local
+                    // radius. The outline tangent alone cuts notches into a taper.
+                    const auto coverageAt=[&](float k) {
+                        const float r=startRadius+k*delta;
+                        const float core=std::min(r*op.hardness/100.f,r-.5f);
+                        const float outer=(r+.5f)*(r+.5f);
+                        const float xDist=column-k*tx,yDist=tipY-k*ty;
+                        return (outer-xDist*xDist-yDist*yDist)/(outer-core*core);
+                    };
+                    const float denominator=(startRadius+.5f)*lengthSquared+delta*along;
+                    const float numerator=(startRadius+.5f)*along+delta*(column*column+tipY*tipY);
+                    fade=std::max(coverageAt(0),coverageAt(1));
+                    if(denominator>0&&numerator>0&&numerator<denominator)
+                        fade=std::max(fade,coverageAt(numerator/denominator));
+                    if(t>0&&t<1) fade=std::max(fade,coverageAt(t));
+                    fade=std::clamp(fade,0.f,1.f);
+                } else {
+                    const float r=startRadius+t*delta;
+                    const float core=std::min(r*op.hardness/100.f,r-.5f);
+                    const float outer=(r+.5f)*(r+.5f);
+                    fade=std::clamp((outer-u*u-v*v)/(outer-core*core),0.f,1.f);
+                }
+                amount=uint8_t(fade*fade*(3.f-2.f*fade)*255.f+.5f);
+                }
+                if(op.grain) {
+                    const float cross=lengthSquared?(column*ty-tipY*tx)*invDistance:rowY;
+                    unsigned hash=unsigned(int(std::floor(cross*.69f)))*0x9e3779b9u;
+                    hash=(hash^(hash>>16))*0x85ebca6bu;
+                    const unsigned texture=(hash>>24)*3+((unsigned(px)*731u+unsigned(y)*337u)&255u);
+                    amount=uint8_t((amount*(102400u-texture*op.grain)+51200)/102400);
+                }
                 if(amount<=previous[px-x]) continue;
                 const unsigned weight=(strength*amount+127)/255;
                 if(!weight) continue;
@@ -1233,7 +1403,7 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
                 }
                 previous[px-x]=amount;
                 dest[px]=stroke_pixel(original?original[px-x]:source.initialDestination,
-                    sampled?sampled[px-x]:op.color,weight,paintOver);
+                    sampled?sampled[px-x]:first==last?first:mix_pixels(first,last,unsigned(t*256)),weight,paintOver);
             }
             x=end;
         }
@@ -1326,7 +1496,7 @@ RECT stroke(Image& image, POINT a, POINT b, const Operation& op, RECT clip, Patc
         const int top=std::max(int(clip.top),int(std::min(a.y,b.y))-radius+offset);
         const int bottom=std::min(int(clip.bottom),int(std::max(a.y,b.y))+radius+1);
         if(top>=bottom) return {};
-        std::array<Span,256> widths;
+        std::array<Span,maxBrushSize> widths;
         for(int i=0;i<diameter;++i) widths[i]=reach(i-radius+offset);
         std::vector<Span> rows(bottom-top,{int(clip.right),int(clip.left)});
         const bool horizontal=dx>=dy;

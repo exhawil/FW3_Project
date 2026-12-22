@@ -2,16 +2,31 @@
 #include "document.hpp"
 #include "selection.hpp"
 #include <iosfwd>
+#include <functional>
 
 namespace edit {
 struct WorkflowState {
+    RECT dirty{};
     SelectionPtr selection;
     SelectionPtr deselected;
     std::optional<Operation> lastEffect;
 };
 void apply_operation(Document& doc,WorkflowState& state,std::wstring_view command,std::stop_token stop={});
-void recipe(Document& doc,WorkflowState& state,std::istream& stream);
+void recipe_lines(std::istream& stream,const std::function<void(const std::wstring&)>& consume);
 std::vector<std::wstring> read_recipe(std::istream& stream);
+struct DrawingShow {
+    int width{},height{};
+    Pixel background{};
+    int interval=180;
+    std::vector<std::wstring> commands;
+    size_t frames{};
+};
+bool is_show(const std::filesystem::path& path);
+DrawingShow read_show(const std::filesystem::path& path);
+struct ShowCamera { int x{},y{},height{},ms{}; };
+using ShowFrame=std::function<void(const Document&,size_t,size_t,int,RECT,const ShowCamera*)>;
+Document render_show(const DrawingShow& show,const ShowFrame& present={},std::stop_token stop={});
+void save_show(const std::filesystem::path& path,DrawingShow& show,bool replace);
 struct BatchResult {
     unsigned completed{},failed{};
     std::filesystem::path firstFailed;

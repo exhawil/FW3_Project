@@ -1,4 +1,7 @@
 #include "workflow.hpp"
+#include "Fw3Save.hpp"
+#include <objidl.h>
+#include <sstream>
 #include <shlwapi.h>
 #include "draw.hpp"
 #include <algorithm>
@@ -6,6 +9,122 @@
 #include <stdexcept>
 
 namespace edit {
+bool is_show(const std::filesystem::path& path) {
+    return _wcsicmp(path.extension().c_str(),L".fw3show")==0;
+}
+
+namespace {
+constexpr size_t showLimit=16*1024*1024;
+ShowCamera camera_target(std::wstring_view op,const DrawingShow& show) {
+    std::wstring args(op.substr(7));
+    std::replace(args.begin(),args.end(),L',',L' ');
+    std::wistringstream input(args);
+    ShowCamera c;
+    std::wstring extra;
+    if(op.starts_with(L"camera:fit,")) input>>extra>>c.ms;
+    else if(!(input>>c.x>>c.y>>c.height)||c.height<1||c.height>show.height||
+            c.x<0||c.x>=show.width||c.y<0||c.y>=show.height)
+        throw std::invalid_argument("Expected camera:X,Y,HEIGHT,MS");
+    else input>>c.ms;
+    if(!input||c.ms<0||c.ms>5000||(input>>extra)) throw std::invalid_argument("Invalid camera duration");
+    return c;
+}
+void validate_show(DrawingShow& show) {
+    if(!size_valid(show.width,show.height)||show.interval<0||show.interval>5000||
+       show.commands.size()>100000) throw std::invalid_argument("Invalid drawing show dimensions, interval or length");
+    // Only self-contained painting commands. Never resolve paths from a downloaded show.
+    constexpr std::wstring_view allowed[]{
+        L"stroke",L"taper",L"stabilize",L"erase",L"pencil",L"clone",L"clone-merged",L"shape",
+        L"text",L"styled-text",L"font",L"paragraph",L"ink-style",L"fill",L"gradient",L"pattern",
+        L"bucket",L"clear-pixels",L"select-rect",L"select-ellipse",L"select-lasso",L"select-wand",
+        L"select-clear",L"select-all",L"select-invert",L"select-reselect",L"select-grow",
+        L"select-shrink",L"select-border",L"select-round",L"select-fill-holes",L"select-alpha",
+        L"select-luma",L"select-layer-bounds"
+    };
+    show.frames=0;
+    for(const auto& op:show.commands) {
+        if(op.starts_with(L"camera:")) {
+            if(op.find_first_of(L"\r\n\0",0,3)!=op.npos) throw std::invalid_argument("Invalid camera");
+            (void)camera_target(op,show);
+            continue;
+        }
+        auto key=std::wstring_view(op).substr(0,op.find(L':'));
+        if(op.find_first_of(L"\r\n\0",0,3)!=op.npos||std::find(std::begin(allowed),std::end(allowed),key)==std::end(allowed))
+            throw std::invalid_argument("Unsupported drawing show command");
+        if(!key.starts_with(L"select-")) ++show.frames;
+    }
+    if(!show.frames) throw std::invalid_argument("Empty drawing show");
+}
+}
+
+DrawingShow read_show(const std::filesystem::path& path) {
+    std::ifstream file(path,std::ios::binary|std::ios::ate);
+    const auto size=file.tellg();
+    if(!file||size<=0||size>std::streamoff(showLimit)) throw std::invalid_argument("Invalid drawing show size");
+    std::string bytes(size_t(size),'\0');
+    file.seekg(0);
+    if(!file.read(bytes.data(),std::streamsize(bytes.size()))) throw std::runtime_error("Read drawing show");
+    std::istringstream input(std::move(bytes));
+    std::string line,magic,color,extra;
+    std::getline(input,line);
+    std::istringstream header(line);
+    DrawingShow show;
+    int version{};
+    if(!(header>>magic>>version>>show.width>>show.height>>color>>show.interval)||
+       magic!="FW3SHOW"||version!=1||(header>>extra)) throw std::invalid_argument("Invalid drawing show header or version");
+    show.background=parse_color(std::wstring(color.begin(),color.end()));
+    recipe_lines(input,[&](const std::wstring& op){
+        if(show.commands.size()>=100000) throw std::invalid_argument("Too many drawing show commands");
+        show.commands.push_back(op);
+    });
+    validate_show(show);
+    return show;
+}
+
+Document render_show(const DrawingShow& show,const ShowFrame& present,std::stop_token stop) {
+    auto doc=make_document(show.width,show.height,show.background);
+    WorkflowState state;
+    size_t frame=0;
+    if(present) present(doc,0,show.frames,show.interval,doc.bounds(),nullptr);
+    for(const auto& op:show.commands) {
+        if(stop.stop_requested()) break;
+        if(op.starts_with(L"camera:")) {
+            const auto camera=camera_target(op,show);
+            if(present) present(doc,frame,show.frames,0,{},&camera);
+            continue;
+        }
+        apply_operation(doc,state,op,stop);
+        if(present&&!op.starts_with(L"select-")&&!stop.stop_requested())
+            present(doc,++frame,show.frames,show.interval,state.dirty,nullptr);
+    }
+    return doc;
+}
+
+void save_show(const std::filesystem::path& path,DrawingShow& show,bool replace) {
+    if(!is_show(path)) throw std::invalid_argument("Expected .fw3show output");
+    validate_show(show);
+    std::wstring text=L"FW3SHOW 1 "+std::to_wstring(show.width)+L" "+std::to_wstring(show.height)+L" "+
+        color_text(show.background)+L" "+std::to_wstring(show.interval)+L"\n";
+    for(const auto& op:show.commands) {
+        if(text.size()+op.size()+1>showLimit) throw std::invalid_argument("Drawing show exceeds 16 MiB");
+        text+=op;
+        text+=L'\n';
+    }
+    const auto count=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0,nullptr,nullptr);
+    if(count<=0||size_t(count)>showLimit) throw std::invalid_argument("Invalid drawing show text or size");
+    std::string bytes(count,'\0');
+    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),int(text.size()),bytes.data(),count,nullptr,nullptr))
+        throw std::runtime_error("Encode drawing show");
+    (void)render_show(show); // Validate operation arguments and selection semantics before publishing.
+    fw3::ui::SaveSelection selection{std::filesystem::absolute(path),0,replace,{}};
+    auto hr=fw3::ui::write_save_file(selection,[](IStream* stream,void* data)->HRESULT {
+        const auto& value=*static_cast<std::string*>(data);
+        ULONG written{};
+        const auto result=stream->Write(value.data(),ULONG(value.size()),&written);
+        return FAILED(result)?result:written==value.size()?S_OK:STG_E_WRITEFAULT;
+    },&bytes);
+    if(FAILED(hr)) throw HResultError(hr,"Save drawing show");
+}
 std::wstring from_utf8(const std::string& src) {
     if(src.empty()) return {};
     const auto length=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,src.data(),int(src.size()),nullptr,0);
@@ -17,6 +136,7 @@ std::wstring from_utf8(const std::string& src) {
 
 void apply_operation(Document& doc,WorkflowState& state,std::wstring_view command,std::stop_token stop) {
     auto& selection=state.selection;
+    state.dirty=doc.bounds();
     if(command.starts_with(L"select-save:")) {save_selection(doc,command.substr(12),selection);return;}
     if(command.starts_with(L"select-load:")) {selection=load_selection(doc,command.substr(12));return;}
     if(command.starts_with(L"select-remove:")) {remove_selection(doc,command.substr(14));return;}
@@ -140,6 +260,8 @@ void apply_operation(Document& doc,WorkflowState& state,std::wstring_view comman
     if(repeat&&!state.lastEffect) throw std::invalid_argument("Apply an effect before repeat-effect");
     const auto op=repeat?*state.lastEffect:parse_operation(command);
     if(is_stroke(op.kind)) {
+        state.dirty={};
+        size_t sampleIndex=0;
         auto previous=op.points.front();
         Patch original;
         StrokeCoverage coverage;
@@ -149,7 +271,9 @@ void apply_operation(Document& doc,WorkflowState& state,std::wstring_view comman
             &original:nullptr;
         for(const auto point : op.points) {
             if(stop.stop_requested()) return;
-            draw_segment(doc,op,previous,point,selection.get(),snapshot,{.image=reference.get(),.coverage=soft?&coverage:nullptr});
+            const auto dirty=draw_segment(doc,op,previous,point,selection.get(),snapshot,
+                {.image=reference.get(),.coverage=soft?&coverage:nullptr,.sampleIndex=sampleIndex++});
+            UnionRect(&state.dirty,&state.dirty,&dirty);
             previous=point;
         }
     } else if(transform_document(doc,op,nullptr,selection.get(),stop)) {
@@ -172,8 +296,8 @@ static void read_recipe_lines(std::istream& stream,Consume consume) {
     if(stream.bad()) throw std::runtime_error("Read recipe");
 }
 
-void recipe(Document& doc,WorkflowState& state,std::istream& stream) {
-    read_recipe_lines(stream,[&](const std::wstring& command){apply_operation(doc,state,command);});
+void recipe_lines(std::istream& stream,const std::function<void(const std::wstring&)>& consume) {
+    read_recipe_lines(stream,consume);
 }
 
 std::vector<std::wstring> read_recipe(std::istream& stream) {

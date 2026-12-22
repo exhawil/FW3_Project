@@ -17,7 +17,7 @@ struct LiveTransform {
     const Selection* selection;
     Affine matrix;
     IDWriteTextLayout* textLayout{};
-    const Ink* gradient{};
+    const Ink* fill{};
     bool panning{};
     uint64_t vectorGroup{};
 };
@@ -73,6 +73,7 @@ private:
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         RECT dirty{};
         bool transparent{};
+        int reduction{1};
     };
     Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
     Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;
@@ -102,7 +103,7 @@ private:
     RECT sampleView_{},sampleImage_{};
     RECT imageBounds_{};
     Affine sampleMatrix_{};
-    std::optional<std::array<int64_t,7>> sampleGradient_;
+    std::optional<std::array<int64_t,10>> sampleFill_;
     std::vector<GradientStop> sampleGradientStops_;
     int columns_{}, rows_{};
     bool hardware_{},softwareOnly_{},dcOnly_{},animatedOutline_{};
