@@ -23,7 +23,7 @@ Visual Studio의 **x64 Native Tools Command Prompt**에서 이 폴더로 이동�
 mkdir build
 cl /nologo /std:c++20 /utf-8 /permissive- /EHsc /O2 /MT /W4 /WX /Gy /Gw /DUNICODE /D_UNICODE /c /Fobuild\ Fw3Ui.cpp Fw3Save.cpp Fw3Capture.cpp Fw3Preview.cpp Fw3Dock.cpp Fw3ColorPicker.cpp Fw3MediaToolbar.cpp Fw3Tabs.cpp
 lib /nologo /out:build\Fw3Ui.lib build\Fw3Ui.obj build\Fw3Save.obj build\Fw3Capture.obj build\Fw3Preview.obj build\Fw3Dock.obj build\Fw3ColorPicker.obj build\Fw3MediaToolbar.obj build\Fw3Tabs.obj
-cl /nologo /std:c++20 /utf-8 /permissive- /EHsc /O2 /MT /W4 /WX /Gy /Gw /DUNICODE /D_UNICODE /Fobuild\Preview.obj /Febuild\FW3UiPreview.exe Preview.cpp build\Fw3Ui.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /OPT:REF /OPT:ICF
+cl /nologo /std:c++20 /utf-8 /permissive- /EHsc /O2 /MT /W4 /WX /Gy /Gw /DUNICODE /D_UNICODE /Fobuild\Preview.obj /Febuild\FW3UiPreview.exe Preview.cpp build\Fw3Ui.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:controls.manifest /OPT:REF /OPT:ICF
 ```
 
 `build\FW3UiPreview.exe`를 열면 샘플 파일 검색, 열 정렬, 테마 전환, 작업 진행과 취소를 체험할 수 있습니다. `Ctrl+F`는 검색창에 포커스를 두고, 검색창에서 `Esc`는 검색어를 지웁니다. 작업 미리보기에는 실제 파일 I/O가 없습니다.
@@ -41,7 +41,7 @@ echo %ERRORLEVEL%
 
 ## 앱에 연결하기
 
-1. `Fw3Ui.hpp`를 포함하고 같은 MSVC 도구 집합과 런타임 옵션으로 빌드한 `Fw3Ui.lib`를 링크합니다. Common Controls v6 매니페스트가 EXE에 내장되도록 `/MANIFEST:EMBED`를 사용합니다.
+1. `Fw3Ui.hpp`를 포함하고 같은 MSVC 도구 집합과 런타임 옵션으로 빌드한 `Fw3Ui.lib`를 링크합니다. Common Controls v6 매니페스트가 EXE에 내장되도록 `/MANIFEST:EMBED`를 사용합니다. 반투명 자식 창을 사용하려면 실행 파일에 Windows 10 지원 선언이 필요합니다. 기존 매니페스트에 선언이 없으면 Core의 `controls.manifest`를 함께 링크합니다.
 2. 매니페스트에서 Per-Monitor V2를 선언하거나 최초 `HWND`를 만들기 전에 `fw3::ui::enable_per_monitor_dpi()`를 호출합니다. 사용하는 공용 컨트롤 클래스는 앱에서 `InitCommonControlsEx`로 등록합니다.
 3. 최상위 창마다 `Context`를 두고 `GetDpiForWindow`와 테마를 전달해 초기화합니다. 버튼은 `BS_OWNERDRAW`를 지정하고 `WM_DRAWITEM`을 `draw_button`으로 전달합니다. 입력창 색은 `WM_CTLCOLOREDIT`에서 적용하고, 목록·트리·진행률은 해당 스타일 함수로 초기화합니다.
 4. `WM_DPICHANGED`가 오면 새 DPI로 리소스를 갱신하고 컨트롤에 글꼴을 다시 적용합니다. 이후 `release_previous_fonts()`를 호출하고, Windows가 제안한 창 위치·크기를 반영한 뒤 DIP 좌표에서 다시 배치합니다. 팔레트는 테마와 시스템 색 변경 시 갱신합니다. 동일한 DIP 배치는 모니터에 맞게 픽셀 단위로 반올림됩니다.
@@ -63,11 +63,13 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 
 공용 버튼의 클릭 처리에서 `track_popup_menu`를 호출하면 같은 버튼을 다시 눌렀을 때 메뉴가 닫힙니다. 앱에서 입력 큐를 따로 처리하지 않습니다. 버튼 명령 밖에서 열거나 임시 버튼이 원래 버튼을 가릴 때만 해당 버튼을 `trigger`로 전달합니다.
 
-`Fw3Tabs.hpp`의 `Tabs`는 선택 탭을 아래 강조선으로 표시합니다. 문서 탭은 오른쪽 위만 직각으로 그리고 다른 세 모서리는 둥글게 유지합니다. `update()`에 `TabStatus::modified`를 전달하면 오른쪽 위에 빨간 삼각형을, `TabStatus::saved`를 전달하면 초록 삼각형을 표시합니다. 고대비에서는 채움과 윤곽으로 구분합니다. 탭 선택과 키보드 포커스는 Win32 탭 컨트롤이 관리하고, 선택 탭의 닫기 버튼은 `tab_close_requested`를 보냅니다.
+`Fw3Tabs.hpp`의 `Tabs`는 문서 탭, 섹션 탭과 `ToolLabel::segment` 선택 버튼에 같은 활성 표시를 사용합니다. 아래쪽에 3 DIP 간격을 두고 전체 너비에 2 DIP 두께의 강조선을 그립니다. 문서 탭은 오른쪽 위만 직각으로 그리고 다른 세 모서리는 둥글게 유지합니다. `update()`에 `TabStatus::modified`를 전달하면 오른쪽 위에 빨간 삼각형을, `TabStatus::saved`를 전달하면 초록 삼각형을 표시합니다. 고대비에서는 채움과 윤곽으로 구분합니다. 탭 선택과 키보드 포커스는 Win32 탭 컨트롤이 관리하고, 선택 탭의 닫기 버튼은 `tab_close_requested`를 보냅니다.
 
 `ToolbarLayout`에 이동 가능한 그룹과 DIP 너비를 전달하면 Core가 컨트롤 배치와 이동을 처리합니다. 후속 줄의 좌우 경계를 지정하면 공간이 부족한 그룹을 다음 줄에 배치합니다. 앱은 `rows()`를 기준으로 작업 영역을 배치하고 `toolbar_rows_changed`에서 작업 영역의 위치를 갱신합니다. `item()`은 검색 입력 테두리와 같은 그룹 안의 그리기 영역을 반환합니다. 앱은 배경을 그린 후 `paint`를 호출합니다. 기본 손잡이는 13 DIP 영역 중앙에 2 DIP 점 세 개를 세로로 배치합니다. 손잡이에 마우스를 올리거나 드래그할 때만 그룹 테두리를 표시합니다. 고대비 모드는 테두리를 유지합니다. 떠 있는 툴바에서도 `ToolbarLayout::paint_grip`을 사용합니다. 그룹 순서와 위치는 앱별 설정 키에 저장됩니다. 일부 그룹이 잠시 빠졌다가 돌아와도 기존 배치가 유지됩니다. `track_popup_menu`는 네이티브 팝업과 하위 메뉴를 현재 팔레트로 그립니다.
 
-`style_list`는 기본 목록 스크롤바 위에 현재 팔레트의 트랙과 손잡이를 그립니다. 목록의 부모 창은 `WS_CLIPCHILDREN`으로 자식 컨트롤의 표시 영역을 보호합니다. 스크롤 입력과 접근성은 Win32 컨트롤이 처리하고, 고대비 모드에서는 Windows 기본 스크롤바를 표시합니다.
+목록과 트리에는 `style_list`와 `style_tree`, 그 밖의 스크롤 창에는 `style_scrollbars`, 독립 세로 스크롤바에는 `style_vertical_scrollbar`를 적용합니다. 손잡이는 콘텐츠 위에 겹쳐 그리므로 일반 모드에서는 레이아웃에 스크롤바 공간을 따로 두지 않습니다. 평소에는 4 DIP와 불투명도 68%, 포인터가 올라오면 7 DIP와 92%를 사용하며 입력 폭은 16 DIP입니다. 고대비에서는 Windows 기본 스크롤바와 해당 공간을 유지합니다. 직접 스크롤 메시지를 처리할 때는 큰 범위의 위치가 잘리지 않도록 `scroll_track_position(hwnd, bar, info)`를 사용합니다.
+
+`Context::apply_window_theme`는 자식 창까지 다시 그리도록 요청합니다. 즉시 전환할 때는 색상과 선택 상태를 모두 바꾼 후 보이는 창에서 `RedrawWindow`에 `RDW_UPDATENOW | RDW_ALLCHILDREN`을 지정합니다.
 
 대화상자는 `DialogAppearance`에 테마를 전달하고 자식 컨트롤이 준비된 뒤 `apply(dialog, dpi)`를 호출합니다. DPI나 테마가 바뀌면 다시 호출합니다. 그룹 제목·테두리, 일반 텍스트 선택 상자와 펼친 목록, 레이블·입력란의 색을 UI Core에서 적용합니다. 네이티브 컨트롤이 선택, 키보드 입력, 접근성을 처리합니다. 오류 레이블의 컨트롤 ID를 생성자에 전달하면 팔레트의 오류색이 적용됩니다.
 
@@ -80,9 +82,17 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 `Preview.cpp`에 창 메시지 연결과 컨트롤 배치 예제가 있습니다.
 
 
+## 패널 분할선
+
+좌우 패널 경계는 `DividerDirection::vertical`, 상하 패널 경계는 `DividerDirection::horizontal`로 지정해 `create_pane_divider(parent, ui, direction)`로 만듭니다. 두께는 `ui.px(metrics::paneDivider)`로 계산하고 패널과 함께 배치합니다. Core가 손잡이 표시, 포인터 강조, 마우스 캡처와 프레임별 이동을 처리합니다. 앱은 `WM_NOTIFY`에서 `pane_resize`를 받아 `PaneResize`의 단계별로 너비와 레이아웃을 갱신합니다.
+
+- `begin`에서 원래 설정과 화면에 표시된 너비를 기록합니다.
+- `move`와 `commit`에서 시작점 기준 DIP 이동량인 `delta`를 사용합니다. 왼쪽·위 패널은 더하고 오른쪽·아래 패널은 뺍니다. 마지막 입력은 `commit`에 직접 전달되므로 이때 최종 배치를 적용하고 저장합니다.
+- `cancel`에서는 원래 설정으로 복구합니다. 드래그를 중단하려면 분할선에 `WM_CANCELMODE`를 보냅니다.
+
 ## 문서 탭
 
-`Fw3Tabs.hpp`와 `Fw3Tabs.cpp`의 `fw3::ui::Tabs`는 Windows 기본 탭 컨트롤에 공용 테마, DPI 크기, 닫기 버튼을 적용합니다. 앱은 탭 제목과 선택 상태를 넘기고 `TCN_SELCHANGE` 및 `ui::tab_close_requested`를 처리합니다. 탭의 그리기와 활성 탭의 닫기 버튼은 컨트롤에서 처리합니다. 문서 데이터와 닫기 확인은 앱이 관리합니다.
+`Fw3Tabs.hpp`와 `Fw3Tabs.cpp`의 `fw3::ui::Tabs`는 Windows 기본 탭 컨트롤에 공용 테마, DPI 크기, 닫기 버튼을 적용합니다. 앱은 탭 제목과 선택 상태를 넘기고 `TCN_SELCHANGE` 및 `ui::tab_close_requested`를 처리합니다. 탭의 그리기와 활성 탭의 닫기 버튼은 컨트롤에서 처리합니다. 같은 줄에서 탭을 전환하면 문서 탭, 섹션 탭, 선택 버튼의 밑줄이 같은 150ms 곡선으로 이동합니다. 이동 중 다시 선택하면 현재 표시 위치에서 이어집니다. 고대비이거나 Windows 애니메이션이 꺼져 있으면 즉시 이동합니다. 문서 데이터와 닫기 확인은 앱이 관리합니다.
 
 ## 애니메이션과 프레임 요청
 
@@ -90,9 +100,14 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 
 첫 요청이 Windows 스레드 풀에서 `DwmFlush`를 기다립니다. 대기가 끝나면 각 창의 UI 스레드에 메시지를 보내고, 아직 움직이는 객체만 다음 프레임을 요청합니다. 취소한 요청의 토큰은 무시합니다. 애니메이션 진행률은 `QueryPerformanceCounter`로 측정한 실제 경과 시간을 따릅니다. 입력이 밀려도 지나간 프레임을 재생하지 않습니다. 이 방식은 DWM 합성 주기를 따르며 모니터마다 별도의 수직 동기 신호를 구독하지 않습니다.
 
+WebView2를 쓰는 앱은 `Fw3WebView.hpp`의 `create_webview_environment`로 환경을 만듭니다. 가로와 세로 모두 WebView2가 제공하는 Fluent 오버레이를 사용합니다. 본문 영역을 줄이는 스크롤바 여백을 따로 잡지 않습니다.
+
 ## 공통 디자인 검증
 
-- `FW3UiPreview.exe --verify-frames`로 동시에 요청한 분할선 32개의 최신 좌표, 취소와 재요청, UI 지연 중 활성 표시줄의 대상 변경, 마지막 프레임의 색상과 종료 후 추가 알림 여부를 확인합니다.
+- 빌드 전 Core 폴더에서 `cmake -P VerifySharedUi.cmake`를 실행합니다. 앱이 탭과 WebView2를 직접 생성하거나 분할선과 스크롤바를 따로 그리는 알려진 패턴을 검사합니다.
+
+- `FW3UiPreview.exe --verify-scrollbars`로 배율별 가로·세로 스크롤 입력, 손잡이 위치, 표시 전환과 콘텐츠 폭을 확인합니다.
+- `FW3UiPreview.exe --verify-frames`로 동시에 요청한 분할선 32개의 최신 좌표, 취소와 재요청, UI 지연 중 활성 표시줄의 대상 변경, 마지막 프레임의 색상과 종료 후 추가 알림 여부를 확인합니다. 가로 및 세로 분할선 각각에서 연속 입력 120건과 마지막 좌표, 취소를 검사하고 문서 탭과 섹션 탭의 이동 중 위치와 재선택 결과를 확인합니다.
 
 - 공용 객체의 개선 사항은 기본 동작으로 구현합니다. 앱은 기존 호출을 유지하고 다시 빌드해서 적용합니다. MSVC에서 `Fw3Ui.cpp`와 `Fw3Tabs.cpp`는 디버그 빌드를 제외하고 코드 크기를 우선합니다. 앱의 다른 번역 단위에는 영향을 주지 않습니다.
 - `FW3UiPreview.exe --verify-menu`로 같은 버튼의 재클릭과 더블클릭, 다른 버튼으로의 입력 전달, 기본 툴팁과 명시한 툴팁의 우선순위를 확인합니다. `--verify`는 입력란 외곽선 대칭, 문서 탭 상태와 닫기 표시, 캡처 취소도 검사합니다. `--verify-tool-paint`는 콤보박스 선택 변경 중 잘못된 중간 화면이 드러나는지 검사합니다.

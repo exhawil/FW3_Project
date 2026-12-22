@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.179 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.184 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_R
 target_compile_definitions(transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp windowsapp)
 add_executable(FW3Transfer WIN32 window.cpp android_toolbar.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
+target_link_options(FW3Transfer PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 target_compile_definitions(FW3Transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
 add_executable(fw3lan cli.cpp android_toolbar.cpp ssh_enroll.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")

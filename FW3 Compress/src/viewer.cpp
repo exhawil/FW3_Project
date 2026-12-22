@@ -71,11 +71,11 @@ static ui::ToolbarLayout toolbarLayout;
 static ui::DetailImages detailIcons;
 static UINT imageDpi=0;
 static constexpr wchar_t folderWidthSetting[]=L"FolderPaneWidthDip";
-static constexpr int splitterWidth=7, minimumFolderWidth=88, minimumListWidth=220;
+static constexpr int splitterWidth=ui::metrics::paneDivider, minimumFolderWidth=88, minimumListWidth=220;
 static DWORD preferredFolderWidth=0, widthBeforeDrag=0;
 static RECT splitter{};
-static int splitterOffset=0, splitterStart=0;
-static bool splitterDragging=false, splitterHot=false;
+static HWND divider{};
+static int splitterStart=0;
 
 static int current = 0;
 static HANDLE extraction = nullptr;
@@ -543,8 +543,8 @@ static void layoutPanes(HWND w,const RECT& client) {
     const int right=std::min(width,side+viewUi.px(splitterWidth));
     const auto old=splitter;
     splitter={side,top,right,bottom};
-    ui::place(tree,{0,top,side,bottom});
-    ui::place(list,{right,top,width,bottom});
+    const ui::WindowPlacement panes[]{{tree,{0,top,side,bottom}}, {divider,splitter}, {list,{right,top,width,bottom}}};
+    ui::place_windows(panes);
     if(!EqualRect(&old,&splitter)) {
         InvalidateRect(w,&old,FALSE);
         InvalidateRect(w,&splitter,FALSE);
@@ -585,43 +585,25 @@ static void layout(HWND w,bool placeToolbar=true) {
     if(!placeToolbar || rows!=toolbarLayout.rows()) InvalidateRect(w,nullptr,FALSE);
 }
 
-static void pointSplitter(HWND w,POINT point) {
-    const bool hot=PtInRect(&splitter,point)!=FALSE;
-    if(hot==splitterHot) return;
-    splitterHot=hot;
-    if(hot) {
-        TRACKMOUSEEVENT event{sizeof(event),TME_LEAVE,w,0};
-        TrackMouseEvent(&event);
+static void resizeFolder(HWND w,const ui::PaneResize& event) {
+    if(event.phase==ui::PaneDrag::begin) {
+        splitterStart=splitter.left;
+        widthBeforeDrag=preferredFolderWidth;
+        return;
     }
-    InvalidateRect(w,&splitter,FALSE);
-}
-
-static void moveSplitter(HWND w,int x) {
     RECT client{};
     GetClientRect(w,&client);
-    const int width=clampFolderWidth(client.right,x-splitterOffset);
+    const int width=clampFolderWidth(client.right,splitterStart+viewUi.px(event.delta));
     const DWORD desired=width==splitterStart?widthBeforeDrag:static_cast<DWORD>(viewUi.dip(width));
-    if(preferredFolderWidth==desired) return;
-    preferredFolderWidth=desired;
-    layoutPanes(w,client);
-}
-
-static void finishSplitter(HWND w,bool commit) {
-    if(!splitterDragging) return;
-    splitterDragging=false;
-    if(GetCapture()==w) ReleaseCapture();
-    if(preferredFolderWidth!=widthBeforeDrag) {
-        if(commit) {
-            if(!ui::write_setting(compress_ui::settingsKey,folderWidthSetting,preferredFolderWidth))
-                MessageBoxW(w,L"폴더 영역 너비를 저장할 수 없습니다.",L"FW3 Compress",MB_OK|MB_ICONWARNING);
-        } else {
-            preferredFolderWidth=widthBeforeDrag;
-            RECT client{};
-            GetClientRect(w,&client);
-            layoutPanes(w,client);
-        }
+    if(preferredFolderWidth!=desired) {
+        preferredFolderWidth=desired;
+        const ui::PaneLayoutPaint paint(tree);
+        layoutPanes(w,client);
+        paint.repaint({0,splitter.top,client.right,splitter.bottom});
     }
-    InvalidateRect(w,&splitter,FALSE);
+    if(event.phase==ui::PaneDrag::commit && desired!=widthBeforeDrag &&
+       !ui::write_setting(compress_ui::settingsKey,folderWidthSetting,preferredFolderWidth))
+        MessageBoxW(w,L"폴더 영역 너비를 저장할 수 없습니다.",L"FW3 Compress",MB_OK|MB_ICONWARNING);
 }
 
 static bool styleViewer(HWND w,UINT dpi) {
@@ -888,6 +870,8 @@ static void command(HWND w,int id) {
 static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
     switch(m) {
     case WM_CREATE: {
+        divider=ui::create_pane_divider(w,viewUi,ui::DividerDirection::vertical);
+        if(!divider) return -1;
         preferredFolderWidth=compress_ui::setting(folderWidthSetting);
         const auto visibleColumns=compress_ui::setting(L"VisibleColumns",0x1e);
         for(int i=1;i<5;i++) visible[i]=(visibleColumns & (1u<<i))!=0;
@@ -949,6 +933,10 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
     }
     case WM_NOTIFY: {
         auto hdr=reinterpret_cast<NMHDR*>(b);
+        if(hdr->hwndFrom==divider && hdr->code==ui::pane_resize) {
+            resizeFolder(w,*reinterpret_cast<const ui::PaneResize*>(b));
+            return 0;
+        }
         if(hdr->hwndFrom==ListView_GetHeader(list) && hdr->code==HDN_ENDTRACKW) {
             const auto& change=*reinterpret_cast<const NMHEADERW*>(b);
             if(change.iItem>=0 && change.iItem<5 && visible[change.iItem] &&
@@ -1023,48 +1011,6 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         }
         break;
     }
-    case WM_SETCURSOR: {
-        POINT point{};
-        const bool overSplitter=reinterpret_cast<HWND>(a)==w && LOWORD(b)==HTCLIENT &&
-            GetCursorPos(&point) && ScreenToClient(w,&point) && PtInRect(&splitter,point);
-        if(splitterDragging || overSplitter) {
-            SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));
-            return TRUE;
-        }
-        break;
-    }
-    case WM_LBUTTONDOWN: {
-        const POINT point{GET_X_LPARAM(b),GET_Y_LPARAM(b)};
-        if(!PtInRect(&splitter,point)) break;
-        SetCapture(w);
-        if(GetCapture()!=w) return 0;
-        splitterDragging=true;
-        splitterStart=splitter.left;
-        splitterOffset=point.x-splitter.left;
-        widthBeforeDrag=preferredFolderWidth;
-        SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));
-        InvalidateRect(w,&splitter,FALSE);
-        return 0;
-    }
-    case WM_MOUSEMOVE:
-        if(splitterDragging) moveSplitter(w,GET_X_LPARAM(b));
-        pointSplitter(w,{GET_X_LPARAM(b),GET_Y_LPARAM(b)});
-        if(splitterHot) SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));
-        return 0;
-    case WM_MOUSELEAVE:
-        pointSplitter(w,{-1,-1});
-        return 0;
-    case WM_LBUTTONUP:
-        if(splitterDragging) {
-            moveSplitter(w,GET_X_LPARAM(b));
-            finishSplitter(w,true);
-            pointSplitter(w,{GET_X_LPARAM(b),GET_Y_LPARAM(b)});
-            return 0;
-        }
-        break;
-    case WM_CANCELMODE: case WM_CAPTURECHANGED:
-        finishSplitter(w,false);
-        break;
     case WM_ERASEBKGND: return 1;
     case WM_CTLCOLORSTATIC: {
         const auto dc=reinterpret_cast<HDC>(a);
@@ -1081,9 +1027,6 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         GetClientRect(w,&r);
         const auto& c=viewUi.colors();
         ui::fill(dc,ps.rcPaint,c.canvas);
-        const int stroke=viewUi.px(splitterDragging || splitterHot?2:1);
-        const int x=splitter.left+(splitter.right-splitter.left-stroke)/2;
-        ui::fill(dc,{x,splitter.top,x+stroke,splitter.bottom},splitterDragging?c.focus:splitterHot?c.border:c.line);
         r.bottom=viewUi.px(ui::metrics::toolbarRow*static_cast<int>(toolbarLayout.rows()));
         ui::paint_toolbar(dc,r,viewUi,{});
         toolbarLayout.paint(dc);
@@ -1104,7 +1047,7 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
     case WM_SIZE: if(list && a!=SIZE_MINIMIZED) layout(w);return 0;
     case ui::toolbar_rows_changed: layout(w,false);return 0;
     case WM_DPICHANGED: {
-        finishSplitter(w,false);
+        SendMessageW(divider,WM_CANCELMODE,0,0);
         styleViewer(w,HIWORD(a));
         ui::apply_dpi_rect(w,*reinterpret_cast<const RECT*>(b));
         layout(w);
@@ -1178,7 +1121,7 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
             MessageBoxW(w,L"저장하지 않은 ZIP 변경을 취소하고 닫을까요?",L"FW3 Compress",MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDOK)
             return 0;
         closingViewer=true;
-        finishSplitter(w,false);
+        SendMessageW(divider,WM_CANCELMODE,0,0);
         cancelListing();
         KillTimer(w,viewTimer);
         if(viewJob)viewJob->cancelled=true;
@@ -1219,8 +1162,8 @@ int run_viewer(HINSTANCE instance,int show,const std::wstring& path) {
     ui::show_window(w, compress_ui::settingsKey, show);
     MSG msg{};
     while(GetMessageW(&msg,nullptr,0,0)>0) {
-        if(splitterDragging && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE) {
-            finishSplitter(w,false);
+        if(GetCapture()==divider && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE) {
+            SendMessageW(divider,WM_CANCELMODE,0,0);
             continue;
         }
         if(loaded && msg.message==WM_KEYDOWN && msg.wParam=='F' && GetKeyState(VK_CONTROL)<0) {

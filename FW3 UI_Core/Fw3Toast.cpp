@@ -1,8 +1,10 @@
 #include "Fw3Toast.hpp"
+#include "Fw3Paint.hpp"
 
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace fw3::ui {
@@ -13,6 +15,29 @@ constexpr int closeCommand = 1, actionCommand = 2, cardHeight = 146, cardWidth =
 constexpr UINT_PTR timeout = 1;
 constexpr UINT displayTime = 5000;
 constexpr UINT messageFormat = DT_LEFT | DT_WORDBREAK | DT_NOPREFIX;
+
+// Match rounded_face's pixel centers. GDI's ellipse region can differ by one
+// pixel between reflected corners at fractional scale factors.
+HRGN toast_region(int width, int height, int radius) noexcept {
+    radius = std::min({radius, width / 2, height / 2});
+    auto region = CreateRectRgn(0, radius, width, height - radius);
+    auto band = CreateRectRgn(0, 0, 0, 0);
+    bool ok = region && band;
+    for (int y = 0; ok && y < radius; ++y) {
+        const double dy = radius - y - .5;
+        const int inset = static_cast<int>(radius - std::sqrt(radius * radius - dy * dy) + .5);
+        for (const int row : {y, height - 1 - y}) {
+            if (!SetRectRgn(band, inset, row, width - inset, row + 1) ||
+                CombineRgn(region, region, band, RGN_OR) == ERROR) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (band) DeleteObject(band);
+    if (!ok && region) DeleteObject(region);
+    return ok ? region : nullptr;
+}
 
 COLORREF tint(COLORREF base, COLORREF accent) noexcept {
     const auto channel = [](int background, int foreground) { return (background * 5 + foreground) / 6; };
@@ -49,22 +74,6 @@ bool merge_metric(CompletionNotice::Metric& metric, const CompletionNotice::Metr
     }
     format_metric(metric);
     return true;
-}
-
-void rounded_box(HDC dc, RECT bounds, int corner, COLORREF background, COLORREF outline, int stroke) noexcept {
-    const auto pen = CreatePen(PS_SOLID, stroke, outline);
-    if (!pen) {
-        fill(dc, bounds, background);
-        return;
-    }
-    const auto oldPen = SelectObject(dc, pen);
-    const auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    const auto previous = SetDCBrushColor(dc, background);
-    RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom, corner, corner);
-    SetDCBrushColor(dc, previous);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
 }
 
 } // namespace
@@ -173,7 +182,6 @@ bool CompletionToasts::layout() {
     const auto& notice = notices_.front();
     const int margin = ui_.px(space::lg);
     const int width = std::min(ui_.px(cardWidth), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left) - 2 * margin);
-    const int corner = ui_.px(24);
     if (width <= 0) return false;
     messageHeight_ = 0;
     if (!notice.message.empty()) {
@@ -189,7 +197,7 @@ bool CompletionToasts::layout() {
     }
     const int height = ui_.px(cardHeight + (notice.action ? actionHeight : 0)) + messageHeight_;
     if (!ui_.high_contrast()) {
-        const auto region = CreateRoundRectRgn(0, 0, width, height, corner, corner);
+        const auto region = toast_region(width, height, ui_.px(12));
         if (region && !SetWindowRgn(window_, region, FALSE)) DeleteObject(region);
     }
     if (close_) {
@@ -214,12 +222,13 @@ void CompletionToasts::paint(HDC dc) const noexcept {
         fill(dc, area, colors.surface);
         frame(dc, area, colors.text, ui_.px(1));
     } else {
-        rounded_box(dc, area, ui_.px(24), colors.surface, colors.border, ui_.px(1));
+        fill(dc, area, colors.border);
+        detail::rounded_face(dc, area, ui_, colors.surface, colors.border, ui_.px(12), ui_.px(1));
     }
 
     const auto badge = ui_.rect(16, 17, 56, 57);
     const auto badgeFill = ui_.high_contrast() ? colors.surface : tint(colors.surface, colors.positive);
-    rounded_box(dc, badge, ui_.px(40), badgeFill, badgeFill, ui_.px(1));
+    detail::rounded_face(dc, badge, ui_, badgeFill, badgeFill, ui_.px(20), ui_.px(1));
     if (const auto pen = CreatePen(PS_SOLID, ui_.px(2), colors.positive)) {
         const auto previous = SelectObject(dc, pen);
         const POINT check[]{{ui_.px(28), ui_.px(37)}, {ui_.px(34), ui_.px(43)}, {ui_.px(45), ui_.px(31)}};
@@ -239,7 +248,7 @@ void CompletionToasts::paint(HDC dc) const noexcept {
 
     const RECT strip{ui_.px(space::lg), ui_.px(77) + messageHeight_,
                      area.right - ui_.px(space::lg), ui_.px(130) + messageHeight_};
-    rounded_box(dc, strip, ui_.px(14), colors.subtle, colors.line, ui_.px(1));
+    detail::rounded_face(dc, strip, ui_, colors.subtle, colors.line, ui_.px(7), ui_.px(1));
     const auto count = std::ranges::count_if(notice.metrics,[](const auto& metric) {
         return !metric.label.empty() || !metric.value.empty();
     });

@@ -1952,7 +1952,7 @@ struct App {
             const int versionWidth = context.px(66), directWidth = context.px(86);
             ListView_SetColumnWidth(peerList, 0, std::max(context.px(72), context.px(width - edge * 2) -
                                     addressWidth - stateWidth - versionWidth - directWidth -
-                                    GetSystemMetricsForDpi(SM_CXVSCROLL, context.dpi())));
+                                    (context.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, context.dpi()) : 0)));
             ListView_SetColumnWidth(peerList, 1, addressWidth);
             ListView_SetColumnWidth(peerList, 2, stateWidth);
             ListView_SetColumnWidth(peerList, 3, versionWidth);

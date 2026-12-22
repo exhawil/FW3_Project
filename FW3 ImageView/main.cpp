@@ -2150,10 +2150,10 @@ public:
                 !ui::style_tool_button(previous, core, ui::ToolIcon::previous, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(next, core, ui::ToolIcon::next, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(viewButton, core, ui::ToolIcon::tiles, ui::ToolLabel::menu) ||
-                !ui::style_tool_button(localTab, core, ui::ToolIcon::folder, ui::ToolLabel::segmentWithActiveBar) ||
-                !ui::style_tool_button(remoteTab, core, ui::ToolIcon::network, ui::ToolLabel::segmentWithActiveBar) ||
-                !ui::style_tool_button(photosTab, core, ui::ToolIcon::picture, ui::ToolLabel::segmentWithActiveBar) ||
-                !ui::style_tool_button(albumsTab, core, ui::ToolIcon::tiles, ui::ToolLabel::segmentWithActiveBar) ||
+                !ui::style_tool_button(localTab, core, ui::ToolIcon::folder, ui::ToolLabel::segment) ||
+                !ui::style_tool_button(remoteTab, core, ui::ToolIcon::network, ui::ToolLabel::segment) ||
+                !ui::style_tool_button(photosTab, core, ui::ToolIcon::picture, ui::ToolLabel::segment) ||
+                !ui::style_tool_button(albumsTab, core, ui::ToolIcon::tiles, ui::ToolLabel::segment) ||
                 !ui::style_tool_button(backButton, core, ui::ToolIcon::up, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(clearFilter, core, ui::ToolIcon::close, ui::ToolLabel::iconOnly) ||
                 !ui::style_tool_button(remoteFilter, core, ui::ToolIcon::filter, ui::ToolLabel::iconOnly) ||

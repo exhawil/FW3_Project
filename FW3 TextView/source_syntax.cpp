@@ -29,7 +29,20 @@ ui::SyntaxColor cpp_color(const StyleSpec& style) noexcept {
 
 } // namespace
 
+static LRESULT CALLBACK source_scroll(HWND view,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR) {
+    if ((msg==WM_VSCROLL || msg==WM_HSCROLL) && LOWORD(wp)==SB_THUMBTRACK && !lp) {
+        const int axis=msg==WM_VSCROLL ? SB_VERT : SB_HORZ;
+        SCROLLINFO info{sizeof(info),SIF_TRACKPOS};
+        if (GetScrollInfo(view,axis,&info))
+            return SendMessageW(view,axis==SB_VERT ? SCI_SETFIRSTVISIBLELINE : SCI_SETXOFFSET,
+                                ui::scroll_track_position(view,axis,info),0);
+    }
+    if (msg==WM_NCDESTROY) RemoveWindowSubclass(view,source_scroll,id);
+    return DefSubclassProc(view,msg,wp,lp);
+}
+
 void configure_source_text(HWND view) {
+    SetWindowSubclass(view,source_scroll,0,0);
     // DirectWrite measures and draws fallback glyphs at the current zoom, including Hangul.
     SendMessageW(view, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC, 0);
     SendMessageW(view, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);

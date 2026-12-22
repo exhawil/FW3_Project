@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Wallpaper VERSION 0.1.19 LANGUAGES CXX RC)
+project(FW3Wallpaper VERSION 0.1.24 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ endforeach()
 
 add_executable(FW3Wallpaper WIN32 main.cpp desktop.cpp clock_renderer.cpp clock_art.cpp settings.cpp wallpaper.rc
     widget_art.cpp widget_data.cpp "${core}/Fw3Ui.cpp" ${shader_headers})
+target_link_options(FW3Wallpaper PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 target_include_directories(FW3Wallpaper PRIVATE "${core}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(FW3Wallpaper PRIVATE d3d11 dxgi dcomp gdiplus dwmapi wtsapi32 comctl32 ole32 shell32 advapi32
     pdh winhttp windowsapp)

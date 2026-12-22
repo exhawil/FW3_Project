@@ -2120,6 +2120,7 @@ std::optional<Signature> choose_signature(HWND owner,ui::Theme theme,Signature c
             ui::place(newMail,core.rect(12,123,408,149));
             ui::place(replies,core.rect(12,153,408,179));
             core.set_font(body);
+            (void)ui::style_scrollbars(core,body);
             SendMessageW(body,EM_SETMARGINS,EC_LEFTMARGIN | EC_RIGHTMARGIN,MAKELPARAM(core.px(6),core.px(6)));
             (void)ui::style_tool_button(newMail,core,ui::ToolIcon::none,ui::ToolLabel::toggle);
             (void)ui::style_tool_button(replies,core,ui::ToolIcon::none,ui::ToolLabel::toggle);
@@ -3295,7 +3296,7 @@ struct Editor {
     }
     bool suggestion_key(const MSG& message) {
         if (!suggestionEdit || !IsWindowVisible(suggestions)) return false;
-        if (message.message == WM_LBUTTONDOWN && message.hwnd != suggestions) {
+        if (message.message == WM_LBUTTONDOWN && message.hwnd != suggestions && !IsChild(suggestions,message.hwnd)) {
             hide_suggestions();
             return false;
         }
@@ -5538,7 +5539,7 @@ struct Editor {
     int attachment_height(int room,int tileWidth) const {
         const bool scrolling = tiles.size() > static_cast<size_t>(room/tileWidth);
         return ui::mailAttachmentTileHeight +
-            (scrolling ? core.dip(GetSystemMetricsForDpi(SM_CYHSCROLL,core.dpi())) : 0);
+            (scrolling && core.high_contrast() ? core.dip(GetSystemMetricsForDpi(SM_CYHSCROLL,core.dpi())) : 0);
     }
 
     int minimum_window_height(int proposedWidth) const {
@@ -5752,6 +5753,7 @@ struct Editor {
         (void)ui::style_scrollbars(paper,bodyEdit);
         (void)ui::style_scrollbars(paper,quoteEdit);
         (void)ui::style_scrollbars(paper,attachments);
+        (void)ui::style_scrollbars(paper,suggestions);
         core.release_previous_fonts();
         paper.release_previous_fonts();
         layout();

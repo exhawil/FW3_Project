@@ -781,7 +781,7 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         case SB_BOTTOM: scroll_to(contentHeight_); break;
         case SB_THUMBPOSITION: case SB_THUMBTRACK: {
             SCROLLINFO info{sizeof(info),SIF_TRACKPOS};
-            if (GetScrollInfo(window_,SB_VERT,&info)) scroll_to(info.nTrackPos * scrollScale_);
+            if (GetScrollInfo(window_,SB_VERT,&info)) scroll_to(ui::scroll_track_position(window_,SB_VERT,info) * scrollScale_);
             break;
         }
         }

@@ -517,6 +517,35 @@ bool verify_toolbar_frame(HWND parent, const ui::Context& core) noexcept {
                 }
             }
         }
+        const auto button = CreateWindowW(WC_BUTTONW,L"Mode",WS_CHILD|WS_VISIBLE|BS_CHECKBOX,
+            0,0,row.right,row.bottom,host,nullptr,nullptr,nullptr);
+        ok &= button && ui::style_tool_button(button,core,ui::ToolIcon::none,ui::ToolLabel::segment);
+        if (button) {
+            const auto render = [&](bool checked) {
+                Button_SetCheck(button,checked ? BST_CHECKED : BST_UNCHECKED);
+                SendMessageW(button,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT);
+            };
+            render(true);
+            const int barTop = row.bottom-core.px(metrics::activeBarHeight);
+            for (int y=barTop-core.px(metrics::activeBarGap);y<row.bottom;++y) {
+                const auto color = y<barTop ? core.colors().subtle : core.colors().accent;
+                ok &= GetPixel(dc,0,y)==color && GetPixel(dc,row.right-1,y)==color;
+            }
+            for (bool fieldStyle : {false,true}) {
+                ok &= ui::style_tool_button(button,core,ui::ToolIcon::none,ui::ToolLabel::toggle,fieldStyle);
+                const int left = core.px(fieldStyle ? 6 : space::xs);
+                const int width = core.px(23);
+                const int center = core.px(3)+core.px(7)/2;
+                for (bool checked : {false,true}) {
+                    render(checked);
+                    const auto track = GetPixel(dc,left+width/2,row.bottom/2);
+                    const auto dot = GetPixel(dc,left+(checked ? width-center : center),row.bottom/2);
+                    ok &= track==(checked ? core.colors().accent : core.colors().surface);
+                    ok &= dot==(checked ? core.colors().onAccent : core.colors().muted);
+                }
+            }
+            DestroyWindow(button);
+        }
         SelectObject(dc, original);
     }
     if (bitmap) DeleteObject(bitmap);
@@ -543,12 +572,20 @@ bool verify_document_tabs(HWND parent, const ui::Context& core) noexcept {
         if (!TabCtrl_GetItemRect(hwnd,0,&tab)) return false;
         const auto paint = [&] { SendMessageW(hwnd,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT); };
         const int x = tab.right-core.px(10)-core.px(20)/2;
-        const int y = core.px(space::xs/2)+core.px(ui::tab_strip_height-space::xs)/2;
+        const int barTop = height-core.px(metrics::activeBarHeight);
+        const int faceBottom = barTop-core.px(metrics::activeBarGap);
+        const int faceHeight = faceBottom-core.px(space::xs/2);
+        const int y = core.px(space::xs/2)+faceHeight/2;
         const auto point = MAKELPARAM(x,y);
         if (!core.high_contrast()) {
             for (auto status : {ui::TabStatus::modified,ui::TabStatus::saved}) {
                 tabs.update(0,L"Document",status);
                 paint();
+                for (int row=faceBottom; row<height; ++row) {
+                    const auto expected = row<barTop ? core.colors().canvas : core.colors().accent;
+                    if (GetPixel(dc,tab.left,row)!=expected || GetPixel(dc,x,row)!=expected ||
+                        GetPixel(dc,tab.right-1,row)!=expected) return false;
+                }
                 const auto color = status == ui::TabStatus::saved ? core.colors().positive : core.colors().error;
                 const int right = tab.right-core.px(1), top = core.px(space::xs/2)+core.px(1);
                 const int y0 = core.px(space::xs/2);
@@ -564,7 +601,7 @@ bool verify_document_tabs(HWND parent, const ui::Context& core) noexcept {
             if (GetPixel(dc,edge,y) != face) return false;
             const int size = core.px(ui::metrics::commandIcon);
             const int left = tab.right-core.px(10)-core.px(20)+(core.px(20)-size)/2;
-            const int top = core.px(space::xs/2)+(core.px(ui::tab_strip_height-space::xs)-core.px(20))/2+
+            const int top = core.px(space::xs/2)+(faceHeight-core.px(20))/2+
                             (core.px(20)-size)/2;
             bool ink = false;
             for (int j=0; j<size; ++j) for (int i=0; i<size; ++i) {
@@ -921,9 +958,113 @@ int verify_tool_paint() {
     return result+(drewEarly?100:0);
 }
 
+struct DividerProbe {
+    bool horizontal{};
+    int starts{}, moves{}, commits{}, cancels{}, delta{};
+    static LRESULT CALLBACK proc(HWND owner,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
+        if (msg == WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->code == ui::pane_resize) {
+            auto& probe = *reinterpret_cast<DividerProbe*>(data);
+            const auto& event = *reinterpret_cast<const ui::PaneResize*>(lp);
+            switch (event.phase) {
+            case ui::PaneDrag::begin: ++probe.starts; break;
+            case ui::PaneDrag::move: ++probe.moves; break;
+            case ui::PaneDrag::commit: ++probe.commits; break;
+            case ui::PaneDrag::cancel: ++probe.cancels; break;
+            }
+            probe.delta = event.delta;
+            const auto d = event.delta;
+            ui::place(event.header.hwndFrom,probe.horizontal ? RECT{180,42+d,216,48+d} : RECT{180+d,42,186+d,78});
+            return 0;
+        }
+        return DefSubclassProc(owner,msg,wp,lp);
+    }
+};
+
+int verify_controls(HWND host,const ui::Context& core) {
+    const auto frame = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
+    const auto dispatch = [frame](HWND window) {
+        const auto start = GetTickCount64();
+        MSG msg{};
+        while (GetTickCount64()-start < 600) {
+            if (PeekMessageW(&msg,window,frame,frame,PM_REMOVE)) {
+                DispatchMessageW(&msg);
+                UpdateWindow(window);
+                return true;
+            }
+            Sleep(1);
+        }
+        return false;
+    };
+    for (const auto direction : {ui::DividerDirection::vertical,ui::DividerDirection::horizontal}) {
+        DividerProbe probe{direction == ui::DividerDirection::horizontal};
+        const auto bar = ui::create_pane_divider(host,core,direction);
+        if (!bar || !SetWindowSubclass(host,DividerProbe::proc,1,reinterpret_cast<DWORD_PTR>(&probe))) return 120;
+        ui::place(bar,probe.horizontal ? RECT{180,42,216,48} : RECT{180,42,186,78});
+        const auto point = [&](int d) { return probe.horizontal ? MAKELPARAM(6,2+d) : MAKELPARAM(2+d,6); };
+        UpdateWindow(bar);
+        const auto dc = GetDC(bar);
+        const bool grip = GetPixel(dc,probe.horizontal?18:2,probe.horizontal?2:18) == core.colors().muted;
+        ReleaseDC(bar,dc);
+        SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
+        for (int i=1;i<=120;++i) SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(i/5));
+        const bool coalesced = dispatch(bar) && probe.moves == 1 && probe.delta == 24;
+        SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(28));
+        SendMessageW(bar,WM_LBUTTONUP,0,point(-40));
+        const bool committed = probe.delta == -16 && probe.commits == 1 && GetCapture() != bar;
+        SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
+        SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(32));
+        SendMessageW(bar,WM_CANCELMODE,0,0);
+        RemoveWindowSubclass(host,DividerProbe::proc,1);
+        DestroyWindow(bar);
+        if (!grip || !coalesced || !committed || probe.starts!=2 || probe.cancels!=1 || probe.delta) return 121;
+    }
+
+    for (const auto kind : {ui::TabKind::documents,ui::TabKind::sections}) {
+        ui::Tabs tabs;
+        if (!tabs.create(host,GetModuleHandleW(nullptr),991,core,kind)) return 122;
+        const auto hwnd = tabs.window();
+        struct Close { HWND w; ~Close() { DestroyWindow(w); } } close{hwnd};
+        ui::place(hwnd,{0,40,510,74});
+        for (int i=0;i<3;++i) if (!tabs.insert(i,L"Tab")) return 123;
+        tabs.select(0);
+        UpdateWindow(hwnd);
+        RECT first{},last{};
+        TabCtrl_GetItemRect(hwnd,0,&first);
+        TabCtrl_GetItemRect(hwnd,2,&last);
+        const int y = kind==ui::TabKind::documents ? ui::tab_strip_height-1 : last.bottom-1;
+        const auto left = [&] {
+            const auto dc = GetDC(hwnd);
+            int x=0;
+            while (x<510 && GetPixel(dc,x,y)!=core.colors().accent) ++x;
+            ReleaseDC(hwnd,dc);
+            return x;
+        };
+        if (left()!=first.left) return 124;
+        const auto point = MAKELPARAM(last.left+16,last.top+10);
+        SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
+        SendMessageW(hwnd,WM_LBUTTONUP,0,point);
+        UpdateWindow(hwnd);
+        if (tabs.selected()!=2) return 125;
+        if (!core.high_contrast() && ui::detail::BarSlide::enabled()) {
+            Sleep(45);
+            if (!dispatch(hwnd)) return 126;
+            const int mid = left();
+            if (mid<=first.left || mid>=last.left) return 127;
+            tabs.select(0);
+            UpdateWindow(hwnd);
+            if (left()!=mid) return 128;
+            Sleep(170);
+            // A frame for the previous target may already have been posted.
+            for (int i=0; i<2 && left()!=first.left; ++i) if (!dispatch(hwnd)) return 129;
+            if (left()!=first.left) return 129;
+        } else if (left()!=last.left) return 130;
+    }
+    return 0;
+}
+
 int verify_frames() {
     const auto host = CreateWindowExW(WS_EX_TOOLWINDOW,WC_STATICW,L"",WS_POPUP|WS_CLIPCHILDREN,
-                                      40,40,300,80,nullptr,nullptr,nullptr,nullptr);
+                                      40,40,520,80,nullptr,nullptr,nullptr,nullptr);
     if (!host) return 90;
     ui::Context core;
     const auto run = [&]() -> int {
@@ -940,7 +1081,7 @@ int verify_frames() {
             buttons[i] = CreateWindowW(WC_BUTTONW,L"Mode",WS_CHILD|WS_VISIBLE,
                 100*i,0,100,34,host,nullptr,nullptr,nullptr);
             if (!buttons[i] || !ui::style_tool_button(buttons[i],core,ui::ToolIcon::none,
-                                                       ui::ToolLabel::segmentWithActiveBar)) return 94;
+                                                       ui::ToolLabel::segment)) return 94;
         }
         ui::set_tool_button_active(buttons[0],true);
         ShowWindow(host,SW_SHOWNOACTIVATE);
@@ -982,11 +1123,54 @@ int verify_frames() {
             ReleaseDC(buttons[i],dc);
             if (color != (i == 2 ? core.colors().accent : core.colors().subtle)) return 98;
         }
-        return 0;
+        return verify_controls(host,core);
     };
     const int result = run();
     DestroyWindow(host);
     return result;
+}
+
+int verify_scrollbars() {
+    ui::Context core;
+    const auto instance = GetModuleHandleW(nullptr);
+    const auto host = CreateWindowW(WC_STATICW,L"",WS_POPUP,0,0,1024,768,nullptr,nullptr,instance,nullptr);
+    if (!host) return 100;
+    struct Cleanup { HWND window; ~Cleanup() { DestroyWindow(window); } } cleanup{host};
+    for (const auto dpi : {96u,120u,144u,168u,192u,240u,288u}) {
+        if (!core.update_resources(dpi,ui::Theme::dark)) return 101;
+        for (bool horizontal : {false,true}) {
+            const DWORD flags = horizontal ? WS_HSCROLL | LBS_MULTICOLUMN : WS_VSCROLL;
+            const auto list = CreateWindowW(WC_LISTBOXW,L"",WS_CHILD|WS_VISIBLE|LBS_NOINTEGRALHEIGHT|flags,
+                0,0,core.px(340),core.px(180),host,nullptr,instance,nullptr);
+            if (!list || !ui::style_scrollbars(core,list)) return 102;
+            if (horizontal) SendMessageW(list,LB_SETCOLUMNWIDTH,core.px(80),0);
+            RECT empty{},full{};
+            GetClientRect(list,&empty);
+            SendMessageW(list,WM_SETREDRAW,FALSE,0);
+            for (int i=0;i<300;++i) ListBox_AddString(list,L"item");
+            SendMessageW(list,WM_SETREDRAW,TRUE,0);
+            GetClientRect(list,&full);
+            const auto bar=FindWindowExW(list,nullptr,L"FW3.UI.ScrollbarView",nullptr);
+            if (core.high_contrast()) {
+                if (bar) return 103;
+            } else {
+                RECT before{},after{};
+                if (!bar || !EqualRect(&empty,&full) || !GetWindowRect(bar,&before)) return 104;
+                if ((horizontal?before.bottom-before.top:before.right-before.left)!=core.px(16)) return 105;
+                const int p=core.px(10);
+                SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(p,p));
+                SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(full.right,full.bottom));
+                SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(full.right,full.bottom));
+                if (ListBox_GetTopIndex(list)<=0 || GetCapture()==bar ||
+                    !GetWindowRect(bar,&after) || !EqualRect(&before,&after)) return 106;
+                ListBox_ResetContent(list);
+                GetClientRect(list,&after);
+                if (!EqualRect(&empty,&after) || (GetWindowLongPtrW(bar,GWL_STYLE)&WS_VISIBLE)) return 107;
+            }
+            DestroyWindow(list);
+        }
+    }
+    return 0;
 }
 
 int verify_placement() {
@@ -1056,6 +1240,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
     if(std::wstring_view(command)==L"--verify-tool-paint") return verify_tool_paint();
     if(std::wstring_view(command)==L"--verify-menu") return verify_menu();
     if(std::wstring_view(command)==L"--verify-frames") return verify_frames();
+    if(std::wstring_view(command)==L"--verify-scrollbars") return verify_scrollbars();
     if (std::wstring_view(command) == L"--verify-placement") return verify_placement();
     WNDCLASSW windowType{};
     windowType.hInstance = instance;

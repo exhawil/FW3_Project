@@ -49,7 +49,7 @@ void initialize(HWND dialog,Form& form) {
     ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     RECT area{};
     GetClientRect(list,&area);
-    const auto width = area.right - GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi());
+    const auto width = area.right - (core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi()) : 0);
     LVCOLUMNW column{LVCF_WIDTH | LVCF_TEXT};
     column.cx = showMailbox ? width * 3 / 4 : width;
     column.pszText = const_cast<wchar_t*>(L"폴더 경로");

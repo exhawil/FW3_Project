@@ -10,6 +10,8 @@ bool AudioPane::create(HWND owner, const Context& ui, Commands ids) {
     window = CreateWindowExW(0, WC_STATICW, L"오디오 분석 및 편집",
         WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_NOTIFY, 0,0,0,0,owner,nullptr,nullptr,nullptr);
     if (!window || !SetWindowSubclass(window, procedure, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
+    panelDivider_=create_pane_divider(window,ui,DividerDirection::horizontal);
+    if(!panelDivider_)return false;
     const auto add = [&](UINT id, ToolIcon icon, const wchar_t* label, bool text = false) -> HWND {
         const auto button = CreateWindowExW(0, WC_BUTTONW, label, WS_TABSTOP | WS_CHILD | WS_VISIBLE,
             0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),nullptr,nullptr);
@@ -59,7 +61,8 @@ void AudioPane::arrange() {
     const int size = ui.px(metrics::toolbarButton), inset = ui.px(4);
     bar_={};
     const bool mix=!rows_.empty();
-    const int step=size+ui.px(2),top=ui.px(8);
+    const int step=size+ui.px(2),top=ui.px(metrics::paneDivider);
+    place(panelDivider_,{0,0,area.right,mix?top:0});
     const int footer=state_.inspector?area.bottom:area.bottom-ui.px(32);
     const int right=area.right-size-inset;
     const auto button=[&](HWND h,int x,int y,bool visible,bool enabled){
@@ -822,7 +825,7 @@ int AudioPane::panel_height(int available,int normal,bool film,int width){
     const int maximum=std::max(0,available-ui_->px(film?90:metrics::toolbarRow));
     const int full=panelDip_?std::clamp(ui_->px(panelDip_),std::min(maximum,ui_->px(96)),maximum)
                             :std::min(normal,std::max(0,available-ui_->px(metrics::toolbarRow)));
-    const int ruler=ui_->px(8)+ui_->px(metrics::toolbarButton)+ui_->px(4);
+    const int ruler=ui_->px(metrics::paneDivider)+ui_->px(metrics::toolbarButton)+ui_->px(4);
     const auto measure=[&](bool inspector){
         panelChrome_=ruler+(inspector?0:ui_->px(32));
         expandedRows_=std::max(0,full-panelChrome_);
@@ -1037,9 +1040,7 @@ void AudioPane::paint_lanes(HDC dc) {
     boundaries_.clear();
     const auto& ui=*ui_;
     const auto& c=ui.colors();
-    const int grip=ui.px(8),centerX=(plot_.right+plot_.left)/2;
-    fill(dc,{0,bar_.bottom,plot_.right+ui.px(36),bar_.bottom+grip},c.canvas);
-    fill(dc,{centerX-ui.px(30),bar_.bottom+ui.px(3),centerX+ui.px(30),bar_.bottom+ui.px(5)},c.muted);
+    const int grip=ui.px(metrics::paneDivider);
     fill(dc,plot_,c.canvas);
     fill(dc,{plot_.left,plot_.top-ui.px(1),plot_.right,plot_.top},c.border);
     const int divisions=std::clamp(int((plot_.right-plot_.left)/std::max(1,ui.px(92))),1,10);
@@ -1245,6 +1246,43 @@ LRESULT CALLBACK AudioPane::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         if (update) DeleteObject(update);
         return 0;
     }
+    case WM_NOTIFY: {
+        const auto* header=reinterpret_cast<const NMHDR*>(lp);
+        if(!header||header->hwndFrom!=pane.panelDivider_||header->code!=pane_resize)break;
+        const auto& event=*reinterpret_cast<const PaneResize*>(lp);
+        if(event.phase==PaneDrag::begin){
+            RECT area{};GetClientRect(hwnd,&area);
+            pane.originalHeight_=area.bottom;
+            pane.originalDip_=pane.panelDip_;
+            pane.sizingPanel_=true;
+            return 0;
+        }
+        pane.sizingPanel_=event.phase==PaneDrag::move;
+        int next=pane.originalDip_;
+        if(event.delta){
+            // Visible height excludes folded rows. Recover the expanded preference.
+            const int target=pane.originalHeight_-pane.ui_->px(event.delta)-pane.panelChrome_;
+            RECT client{};GetClientRect(owner,&client);
+            int lo=0,hi=std::max<int>(pane.expandedRows_,client.bottom);
+            const int count=pane.track_count();
+            if(pane.visible_rows(hi,count)!=pane.visible_rows(pane.expandedRows_,count) ||
+               !std::all_of(pane.compact_.begin(),pane.compact_.begin()+count,[](bool v){return v;})){
+                while(lo<hi){
+                    const int mid=(lo+hi)/2;
+                    if(pane.visible_rows(mid,count)<target)lo=mid+1;
+                    else hi=mid;
+                }
+                next=std::max(1,pane.ui_->dip(lo+pane.panelChrome_));
+            }
+        }
+        if(next!=pane.panelDip_||!pane.sizingPanel_){
+            pane.panelDip_=next;
+            pane.rebuild_=true;
+            if(pane.ids_.changed)SendMessageW(owner,pane.ids_.changed,0,0);
+            InvalidateRect(hwnd,nullptr,FALSE);
+        }
+        return 0;
+    }
     case WM_COMMAND:
         if(LOWORD(wp)>=trackButtonBase&&LOWORD(wp)<trackButtonBase+buttonCount*8){
             const unsigned buttonIndex=LOWORD(wp)-trackButtonBase;
@@ -1286,16 +1324,12 @@ LRESULT CALLBACK AudioPane::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     case WM_SETCURSOR:
         if(!pane.rows_.empty()&&LOWORD(lp)==HTCLIENT){
             POINT pt{};GetCursorPos(&pt);ScreenToClient(hwnd,&pt);
-            if(pane.sizingPanel_||(pt.y>=pane.bar_.bottom&&pt.y<pane.bar_.bottom+pane.ui_->px(8))||pane.resize_||pane.divider(pt)){SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return TRUE;}
+            if(pane.resize_||pane.divider(pt)){SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return TRUE;}
             if(pane.scrubbing_||pane.on_playhead(pt)||pane.grip_>=0||pane.handle(pt)>=0||pane.trim_hit(pt)){SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;}
         }
         break;
     case WM_LBUTTONDOWN:
         if (!pane.rows_.empty()) {
-            if(point.y>=pane.bar_.bottom&&point.y<pane.bar_.bottom+pane.ui_->px(8)){
-                pane.sizingPanel_=true;pane.panelGrab_=point.y;
-                SetCapture(hwnd);return 0;
-            }
             if(pane.on_playhead(point)){
                 SetFocus(owner);
                 SetCapture(hwnd);
@@ -1358,25 +1392,6 @@ LRESULT CALLBACK AudioPane::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 pane.move_playhead(point.x,false);
                 return 0;
             }
-            if(pane.sizingPanel_&&GetCapture()==hwnd){
-                RECT area{};GetClientRect(hwnd,&area);
-                // The grab handle moves the visible panel. Convert back to the
-                // unfolded height before storing the user's preferred size.
-                const int target=area.bottom-point.y+pane.panelGrab_-pane.panelChrome_;
-                int lo=0,hi=pane.expandedRows_;
-                RECT client{};GetClientRect(owner,&client);
-                hi=std::max<int>(hi,client.bottom);
-                if(pane.visible_rows(hi,pane.track_count())==pane.visible_rows(pane.expandedRows_,pane.track_count())&&
-                   std::all_of(pane.compact_.begin(),pane.compact_.begin()+pane.track_count(),[](bool v){return v;}))return 0;
-                while(lo<hi){
-                    const int mid=(lo+hi)/2;
-                    if(pane.visible_rows(mid,pane.track_count())<target)lo=mid+1;
-                    else hi=mid;
-                }
-                pane.panelDip_=std::max(1,pane.ui_->dip(lo+pane.panelChrome_));
-                SendMessageW(owner,pane.ids_.changed,0,0);
-                return 0;
-            }
             if(pane.resize_&&GetCapture()==hwnd){
                 const int i=pane.resize_,height=pane.plot_.bottom-pane.plot_.top;
                 const int minimum=std::min(pane.ui_->px(34),height/std::max(1,pane.track_count()));
@@ -1433,8 +1448,7 @@ LRESULT CALLBACK AudioPane::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             pane.scrubbing_=false;
             return 0;
         }
-        if(pane.sizingPanel_||pane.resize_||pane.grip_>=0){
-            pane.sizingPanel_=false;
+        if(pane.resize_||pane.grip_>=0){
             pane.resize_=0;pane.grip_=-1;pane.rebuild_=true;
             if(pane.ids_.changed)PostMessageW(owner,pane.ids_.changed,0,0);
             InvalidateRect(hwnd,nullptr,FALSE);
@@ -1455,7 +1469,7 @@ LRESULT CALLBACK AudioPane::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             ReleaseCapture();
             return 0;
         }
-        if(pane.sizingPanel_||pane.resize_||pane.grip_>=0){ReleaseCapture();return 0;}
+        if(pane.resize_||pane.grip_>=0){ReleaseCapture();return 0;}
         if (pane.rangeDrag_) {
             pane.cursor_=pane.clip_time(point.x);
             pane.rangeDrag_=false;

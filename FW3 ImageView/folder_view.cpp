@@ -279,8 +279,8 @@ void FolderView::layout(RECT viewport) {
     const int oldColumns = columns, oldPitch = pitch;
     area = viewport;
     tiles = viewport;
-    const int barWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, ui.dpi());
-    tiles.right = std::max(0L, tiles.right - barWidth);
+    const int barWidth = ui.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, ui.dpi()) : ui.px(16);
+    if (ui.high_contrast()) tiles.right = std::max(tiles.left, tiles.right - barWidth);
     edge = ui.px(sizes[size]);
     margin = ui.px(fw3::ui::space::sm);
     gap = ui.px(fw3::ui::space::sm);
@@ -333,7 +333,7 @@ void FolderView::layout(RECT viewport) {
                                   owner, nullptr, nullptr, nullptr);
         theme_changed();
     }
-    if (scrollbar) fw3::ui::place(scrollbar, {tiles.right, area.top, area.right, area.bottom});
+    if (scrollbar) fw3::ui::place(scrollbar, {std::max(area.left,area.right-barWidth), area.top, area.right, area.bottom});
     update_scrollbar();
     queue_visible();
     InvalidateRect(owner, &area, FALSE);
@@ -558,7 +558,7 @@ bool FolderView::scroll_message(HWND control, UINT command) {
     case SB_THUMBTRACK:
     case SB_THUMBPOSITION: {
         SCROLLINFO info{sizeof(info), SIF_TRACKPOS};
-        if (GetScrollInfo(scrollbar, SB_CTL, &info)) scroll_to(info.nTrackPos);
+        if (GetScrollInfo(scrollbar, SB_CTL, &info)) scroll_to(fw3::ui::scroll_track_position(scrollbar,SB_CTL,info));
         break;
     }
     }

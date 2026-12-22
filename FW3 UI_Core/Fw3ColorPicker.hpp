@@ -8,6 +8,7 @@
 namespace fw3::ui {
 inline constexpr UINT color_picker_changed=WM_APP+63;
 inline constexpr UINT color_picker_slot_menu=WM_APP+64;
+inline constexpr UINT color_picker_drag_end=WM_APP+65;
 enum class ColorSlot : unsigned { primary, secondary };
 enum class PaletteAction { cancelled, automatic, custom, color };
 struct PaletteChoice {
@@ -21,6 +22,7 @@ PaletteChoice choose_palette(HWND owner,HWND anchor,const Context& ui,const wcha
 class ColorPicker final {
 public:
     static constexpr int compactHeight = 132;
+    static constexpr int dualWidth = 264;
     ~ColorPicker();
     bool create(HWND parent,HWND notificationTarget,const Context& ui,int id,
                 const wchar_t* primary=nullptr,const wchar_t* secondary=nullptr,bool slotMenus=false,
@@ -38,9 +40,17 @@ public:
     void swap_colors();
     HWND window() const { return window_; }
     HWND text_field() const { return hex_; }
+    bool is_text_field(HWND target) const;
 private:
     HWND window_{},notification_{},hex_{},hue_{},alpha_{};
     std::array<HWND,2> swatches_{};
+    std::array<HWND,2> alphaButtons_{};
+    std::array<HWND,4> channels_{};
+    std::array<RECT,4> channelLabels_{};
+    int openAlpha_=-1;
+    UINT sliderRelease_{};
+    HWND sliderTip_{};
+    int tipValue_=-1;
     std::array<HWND,14> quickColors_{};
     std::array<std::uint32_t,14> quickValues_{};
     std::array<std::array<wchar_t,24>,7> recentLabels_{};
@@ -71,6 +81,11 @@ private:
     void load_color(std::uint32_t argb);
     void sync_swatches();
     void write_hex();
+    void sync_channels(HWND skip=nullptr);
+    void read_channel(unsigned index,bool commit);
+    void toggle_alpha(int index);
+    void slide(HWND slider,POINT point);
+    void slider_tip(HWND slider,POINT point,int value);
     std::optional<std::uint32_t> parse_hex() const;
     bool read_hex(bool normalize = true);
     void paint_slider(HWND control,HDC dc);

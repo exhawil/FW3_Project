@@ -478,7 +478,7 @@ void tune_options(Window& w) {
     c.set_font(w.themeLabel, ui::Type::strong);
     for (std::size_t i = 0; i < w.nav.size(); ++i)
         (void)ui::style_tool_button(w.nav[i], c, sections[i].icon, ui::ToolLabel::navigation);
-    for (auto item : w.tabs) (void)ui::style_tool_button(item, c, ui::ToolIcon::none, ui::ToolLabel::segmentWithActiveBar);
+    for (auto item : w.tabs) (void)ui::style_tool_button(item, c, ui::ToolIcon::none, ui::ToolLabel::segment);
     for (auto item : w.themes) (void)ui::style_tool_button(item, c, ui::ToolIcon::none, ui::ToolLabel::segment);
     for (auto item : w.formLabel) c.set_font(item, ui::Type::strong);
     for (auto item : w.formEdit) {
@@ -505,6 +505,8 @@ void tune_options(Window& w) {
     (void)ui::style_tool_button(w.portSwitch, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     SendMessageW(w.entries, LB_SETITEMHEIGHT, 0, c.px(49));
     SendMessageW(w.portEntries, LB_SETITEMHEIGHT, 0, c.px(49));
+    (void)ui::style_scrollbars(c, w.entries);
+    (void)ui::style_scrollbars(c, w.portEntries);
     c.release_previous_fonts();
     layout_options(w);
 }
@@ -1679,11 +1681,22 @@ void option_command(Window& w, int id) {
     }
     if (id >= themeSystem && id <= themeDark) {
         const auto themeValue = static_cast<guard::ThemePreference>(id - themeSystem);
+        if (themeValue == w.data.preferences.theme) return;
         work(w, [themeValue] {
             auto prefs = guard::read_preferences();
             prefs.theme = themeValue;
             return guard::save_preferences(prefs) ? L"테마를 저장했습니다." : L"테마를 저장하지 못했습니다.";
         });
+        // The completion snapshot reconciles the preview if saving fails.
+        if (w.pending) {
+            w.data.preferences.theme = themeValue;
+            tune_main(w);
+            for (std::size_t i = 0; i < w.themes.size(); ++i)
+                check_control(w.themes[i], i == static_cast<std::size_t>(themeValue));
+            for (const auto window : {w.optionsWindow, w.main})
+                if (IsWindowVisible(window) && !IsIconic(window))
+                    RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+        }
         return;
     }
     if (id == updateLists) {

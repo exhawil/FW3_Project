@@ -64,9 +64,9 @@ constexpr COLORREF hex(unsigned rgb) noexcept {
 }
 
 constexpr Palette light{
-    hex(0xEFF4F9), hex(0xFFFFFF), hex(0xF6F9FC), hex(0x152739), hex(0x485F75),
-    hex(0xDCE2ED), hex(0x78869D), hex(0x2452CD), hex(0x1B43AE), hex(0x18378C),
-    hex(0xFFFFFF), hex(0x2452CD), hex(0xEAF0FC), hex(0xDDE7FA), hex(0x627089),
+    hex(0xE5ECF4), hex(0xFFFFFF), hex(0xF8FAFD), hex(0x102236), hex(0x40566F),
+    hex(0xB8C7D9), hex(0x637892), hex(0x204CC4), hex(0x193FAF), hex(0x143489),
+    hex(0xFFFFFF), hex(0x204CC4), hex(0xDFEBFC), hex(0xC9DDFB), hex(0x586A80),
     hex(0x1A664E), hex(0xAE2D40), hex(0xECF0F7)
 };
 
@@ -101,7 +101,6 @@ void clear_native_control_edge(HWND control) noexcept {
     if (style & WS_BORDER) SetWindowLongPtrW(control,GWL_STYLE,style & ~static_cast<LONG_PTR>(WS_BORDER));
     if (extended & nativeClientEdges) SetWindowLongPtrW(control,GWL_EXSTYLE,extended & ~nativeClientEdges);
 }
-thread_local bool placingWindows = false;
 thread_local HWND paneLayoutOwner{};
 constexpr DWORD_PTR primaryFlag = 1;
 constexpr DWORD_PTR hoverFlag = 2;
@@ -362,9 +361,14 @@ BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
             SetWindowSubclass(child, dialog_control_proc, 3, reinterpret_cast<DWORD_PTR>(&ui));
     } else if (CompareStringOrdinal(klass,-1,WC_COMBOBOXW,-1,TRUE) == CSTR_EQUAL) {
         style_dialog_combo(child, ui);
-    } else if (CompareStringOrdinal(klass,-1,WC_EDITW,-1,TRUE) == CSTR_EQUAL && has_native_control_edge(child)) {
-        if (style & ES_MULTILINE) (void)style_content_frame(child, ui);
-        else style_dialog_field(child, ui);
+    } else if (!_wcsicmp(klass,WC_LISTBOXW)) {
+        (void)style_scrollbars(ui,child);
+    } else if (!_wcsicmp(klass,WC_EDITW)) {
+        if (style & ES_MULTILINE) (void)style_scrollbars(ui,child);
+        if (has_native_control_edge(child)) {
+            if (style & ES_MULTILINE) (void)style_content_frame(child,ui);
+            else style_dialog_field(child,ui);
+        }
     }
     return TRUE;
 }
@@ -505,7 +509,7 @@ LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
 
 constexpr int iconSamples = 4;
 bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF color,
-                      int samples = 1, bool interiorOnly = false) noexcept {
+                      int samples = 1, bool interiorOnly = false, bool outlineOnly = false) noexcept {
     const auto scale = [&](int dip) {
         return samples == 1 ? ui::scale(dip, dpi) : MulDiv(dip, static_cast<int>(dpi) * samples, baseDpi);
     };
@@ -1033,9 +1037,27 @@ bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF co
         line({{8,6},{8,7}}); line({{8,9},{8,10}}); break;
     case ToolIcon::continuousPages:
         box(4,1,13,8); box(4,9,13,16); break;
-    case ToolIcon::opacity:
-        curve({{8,2},{6,5},{3,8},{3,10},{3,16},{13,16},{13,10},{13,8},{10,5},{8,2}});
-        line({{4,10},{12,10}}); break;
+    case ToolIcon::opacity: {
+        const auto a=point(1,1),b=point(15,15);
+        if(!outlineOnly) {
+            const auto brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+            const auto inkColor=SetDCBrushColor(dc,color);
+            const auto stroke=SelectObject(dc,GetStockObject(NULL_PEN));
+            const auto top=point(8,1),bottom=point(8,15);
+            Chord(dc,a.x,a.y,b.x,b.y,top.x,top.y,bottom.x,bottom.y);
+            // Entire cells inside the rim stay distinct at 16 px.
+            for(const auto cell:{POINT{8,2},POINT{10,4},POINT{8,6},POINT{12,6},
+                                 POINT{10,8},POINT{8,10},POINT{12,10},POINT{10,12}}) {
+                const auto from=point(cell.x,cell.y),to=point(cell.x+2,cell.y+2);
+                Rectangle(dc,from.x,from.y,to.x,to.y);
+            }
+            SelectObject(dc,stroke);
+            SetDCBrushColor(dc,inkColor);
+            SelectObject(dc,brush);
+        }
+        if(!interiorOnly) Ellipse(dc,a.x,a.y,b.x,b.y);
+        break;
+    }
     case ToolIcon::dockPanel:
         box(1,3,16,14);line({{11,3},{11,13}});line({{13,6},{14,6}});
         line({{13,9},{14,9}});break;
@@ -1044,15 +1066,40 @@ bool paint_tool_shape(HDC dc, UINT dpi, ToolIcon icon, POINT origin, COLORREF co
     case ToolIcon::expandPane:
         line({{4,6},{8,10},{12,6}});break;
     case ToolIcon::fillBucket: {
-        line({{1,7},{7,1},{13,7},{7,13},{1,7}});
-        line({{2,7},{12,7}});
-        curve({{14,9},{13,11},{12,12},{12,13},{12,16},{16,16},{16,13},
-            {16,12},{15,11},{14,9}});
+        // Eighths of a DIP keep the rounded corners and the small drop distinct.
+        const auto draw=[&]<size_t N>(const POINT (&path)[N],const BYTE (&types)[N]) {
+            POINT scaled[N];
+            for(size_t i=0;i<N;++i) scaled[i]={
+                origin.x+MulDiv(path[i].x,scale(16),128),
+                origin.y+MulDiv(path[i].y,scale(16),128)};
+            PolyDraw(dc,scaled,types,int(N));
+        };
+        constexpr BYTE m=PT_MOVETO,l=PT_LINETO,c=PT_BEZIERTO,end=PT_BEZIERTO|PT_CLOSEFIGURE;
+        draw({{59,16},{113,70},{100,75},{58,116},{55,119},{51,119},{48,116},
+              {9,77},{5,73},{5,69},{9,65},{59,16}},
+             {m,l,l,l,c,c,c,l,c,c,c,l|PT_CLOSEFIGURE});
+        draw({{28,46},{28,21},{28,6},{49,6},{49,21},{49,69}},{m,l,c,c,c,l});
+        draw({{112,86},{110,91},{105,97},{105,101},{105,111},{119,111},{119,101},
+              {119,97},{114,91},{112,86}},{m,c,c,c,c,c,c,c,c,end});
         break;
     }
-    case ToolIcon::gradient:
+    case ToolIcon::gradient: {
         box(1,3,16,14);
-        line({{4,5},{4,11}});line({{6,5},{6,11}});line({{9,6},{9,10}});line({{13,7},{13,9}});break;
+        // The supersampled icon mask uses white on black. Keep the outline for paths.
+        if(samples>1) {
+            const auto a=point(1,3), b=point(15,14);
+            const auto old=GetDCBrushColor(dc);
+            for(LONG x=a.x;x<b.x;++x) {
+                const int value=MulDiv(b.x-x,255,b.x-a.x);
+                SetDCBrushColor(dc,RGB(value,value,value));
+                const RECT strip{x,a.y,x+1,b.y};
+                FillRect(dc,&strip,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+            SetDCBrushColor(dc,old);
+            box(1,3,16,14);
+        }
+        break;
+    }
     case ToolIcon::grid:
         box(1,1,16,16);
         line({{6,2},{6,14}});line({{10,2},{10,14}});
@@ -1287,7 +1334,10 @@ void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COL
         thread_local ToolIconRaster raster;
         if (const auto* alpha = raster.coverage(ui.dpi(), icon, size)) {
             for (int i = 0; i < size * size; ++i) {
-                const DWORD a = alpha[i];
+                // Lift only partially covered strokes on light backgrounds.
+                const DWORD coverage = alpha[i];
+                const DWORD a = ui.theme()==Theme::light ?
+                    coverage + (coverage * (255-coverage) + 255) / 510 : coverage;
                 raster.colored.pixels[i] = (a << 24) | ((GetRValue(color) * a / 255) << 16) |
                     ((GetGValue(color) * a / 255) << 8) | (GetBValue(color) * a / 255);
             }
@@ -1527,7 +1577,7 @@ constexpr wchar_t barVisibleProperty[] = L"FW3.Core.BarVisible";
 constexpr DWORD barDuration = 150;
 
 bool has_bar(ToolLabel label) noexcept {
-    return label == ToolLabel::segmentWithActiveBar || label == ToolLabel::navigation;
+    return label == ToolLabel::segment || label == ToolLabel::navigation;
 }
 
 ToolLabel button_label(HWND button) noexcept {
@@ -1535,13 +1585,10 @@ ToolLabel button_label(HWND button) noexcept {
     return tag ? static_cast<ToolLabel>((tag-1) & ((1u << toolLabelBits)-1)) : ToolLabel::besideIcon;
 }
 
-struct BarMotion {
+struct BarMotion : detail::BarSlide {
     struct Part { HWND button; RECT bounds; };
     std::vector<Part> parts;
     HWND target{};
-    RECT from{}, to{}, current{};
-    ULONGLONG started{};
-    UINT_PTR frameToken{};
     bool vertical{};
     int strip{};
 
@@ -1634,11 +1681,7 @@ void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
     motion->vertical = vertical;
     motion->strip = ui.px(vertical ? 9 : metrics::activeBarHeight);
     motion->target = target;
-    motion->current = motion->from = from;
-    motion->to = to;
-    motion->started = motion_clock();
-    motion->frameToken = frame_token();
-    if (!request_frame(target,frame_message(),motion->frameToken)) return;
+    if (!motion->start(target,from,to)) return;
     for (const auto& part : parts) {
         if (!SetPropW(part.button,barMotionProperty,motion.get())) {
             for (const auto& p : parts) RemovePropW(p.button,barMotionProperty);
@@ -1653,7 +1696,7 @@ void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
 
 void paint_bar(HWND hwnd, HDC dc, const Context& ui, RECT area, bool vertical, bool checked, bool enabled) noexcept {
     RECT strip = vertical ? RECT{ui.px(3),area.top,ui.px(6),area.bottom} :
-        RECT{area.left,std::max(area.top,area.bottom-ui.px(metrics::activeBarHeight)),area.right,area.bottom};
+        detail::active_bar(ui,area);
     if (const auto* motion = bar_motion(hwnd)) {
         POINT origin{};
         MapWindowPoints(hwnd,GetParent(hwnd),&origin,1);
@@ -1666,7 +1709,8 @@ void paint_bar(HWND hwnd, HDC dc, const Context& ui, RECT area, bool vertical, b
 }
 
 bool hides_caption(ToolLabel label) noexcept {
-    return label == ToolLabel::iconOnly || label == ToolLabel::iconMenu || label == ToolLabel::colorMenu ||
+    return label == ToolLabel::iconOnly || label == ToolLabel::outlinedIcon ||
+           label == ToolLabel::iconMenu || label == ToolLabel::colorMenu ||
            label == ToolLabel::colorChip || label == ToolLabel::colorIcon || label == ToolLabel::gridCell;
 }
 
@@ -1692,8 +1736,8 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const bool gridCell = label == ToolLabel::gridCell;
     const bool navigation = label == ToolLabel::navigation;
     const int navigationInset = navigation ? ui.px(9) : 0;
-    const bool detachedActiveBar = label == ToolLabel::segmentWithActiveBar;
-    const bool segment = label == ToolLabel::segment || detachedActiveBar || swatch || gridCell;
+    const bool detachedActiveBar = label == ToolLabel::segment;
+    const bool segment = detachedActiveBar || swatch || gridCell;
     const bool active=enabled&&(down||(!toggle&&checked)||(field&&focused));
     const auto foreground=toolbar_field_text(ui,enabled,field?active:checked,c.text);
     if (tileToggle) {
@@ -1707,13 +1751,12 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         const bool outlined = label == ToolLabel::outlined;
         const auto body = checked&&enabled&&ui.high_contrast() ? c.accent : active ? c.pressed : hot ? c.hover :
             outlined&&enabled ? c.hover : c.subtle;
-        const bool framed = ((!toggle&&checked)||hot||down||segment||outlined)&&(!toggle||down);
+        const bool framed = ((!toggle&&checked)||hot||down||segment||outlined||label==ToolLabel::outlinedIcon)&&(!toggle||down);
         const auto edge = checked&&enabled ? c.focus : outlined&&!enabled ? c.line : c.border;
         const auto outline = framed ? soft_outline(ui,body,edge,gridCell ? 100 : checked&&enabled ? 40 : 54) : body;
         if (detachedActiveBar) {
-            RECT bar = area;
-            bar.top = std::max(area.top, area.bottom - ui.px(metrics::activeBarHeight));
-            area.bottom = std::max(area.top, bar.top - ui.px(metrics::activeBarGap));
+            const auto bar = detail::active_bar(ui,area);
+            area = detail::tab_face(ui,area);
             fill(dc, {area.left, area.bottom, area.right, bar.bottom}, c.subtle);
             paint_bar(control,dc,ui,bar,false,checked,enabled);
         }
@@ -1744,12 +1787,12 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         const LONG start = tileToggle ? area.right - ui.px(space::sm) - width : x;
         const bool contrastField = field && ui.high_contrast();
         const auto track = contrastField ? (active ? c.onAccent : foreground) :
-            checked && enabled ? c.accent : field ? c.border : c.surface;
+            checked && enabled ? c.accent : c.surface;
         const auto marker = contrastField ? (active ? c.accent : toolbar_field_background(ui, false)) :
             checked && enabled ? c.onAccent : enabled ? c.muted : c.disabledText;
         const auto edge = checked && enabled ? c.accent : c.border;
         paint_toggle_track(dc, {start, y, start + width, y + height}, track, edge, marker,
-                           field ? 0 : ui.px(1), dot, ui.px(3), checked);
+                           contrastField ? 0 : ui.px(1), dot, ui.px(3), checked);
     } else if(swatch) {
         const int chip=ui.px(swatchMenu||chipOnly?14:12),top=(area.bottom-chip)/2;
         const LONG left=chipOnly?(area.right-chip)/2:swatchMenu?ui.px(6):x+ui.px(3);
@@ -1799,16 +1842,9 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
         if (message >= 0xc000 && message == frame_message()) {
             auto* motion = bar_motion(hwnd);
             if (!motion || motion->target != hwnd || motion->frameToken != wp) return 0;
-            const auto elapsed = elapsed_ms(motion->started);
-            if (!lp || elapsed >= barDuration || !IsWindowVisible(hwnd) ||
-                !request_frame(hwnd,message,wp)) stop_bar(hwnd);
-            else {
-                const auto next = interpolate_rect(motion->from,motion->to,smooth_step(double(elapsed)/barDuration));
-                if (!EqualRect(&next,&motion->current)) {
-                    const auto previous = std::exchange(motion->current,next);
-                    motion->repaint(&previous);
-                }
-            }
+            const auto previous = motion->current;
+            if (!motion->advance(hwnd,lp)) stop_bar(hwnd);
+            else if (!EqualRect(&previous,&motion->current)) motion->repaint(&previous);
             return 0;
         }
         if (message == WM_NCDESTROY || message == WM_THEMECHANGED || message == WM_SIZE ||
@@ -1984,87 +2020,18 @@ LRESULT draw_header(const Context& ui, NMCUSTOMDRAW& view) noexcept {
     return CDRF_SKIPDEFAULT;
 }
 
-bool scrollbar_info(HWND hwnd, LONG id, SCROLLBARINFO& info) noexcept {
-    info.cbSize = sizeof(info);
-    return GetScrollBarInfo(hwnd, id, &info) && !IsRectEmpty(&info.rcScrollBar) &&
-           !(info.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN));
-}
-
-void scrollbar_arrow(HDC dc, const Context& ui, RECT area, bool vertical, bool forward, COLORREF color) noexcept {
-    const LONG x = (area.left + area.right) / 2;
-    const LONG y = (area.top + area.bottom) / 2;
-    const int width = ui.px(3), rise = ui.px(2) * (forward ? 1 : -1);
-    const POINT v[]{{x - width, y - rise}, {x, y + rise}, {x + width, y - rise}};
-    const POINT h[]{{x - rise, y - width}, {x + rise, y}, {x - rise, y + width}};
-    const auto pen = SelectObject(dc, GetStockObject(DC_PEN));
-    const auto previous = SetDCPenColor(dc, color);
-    Polyline(dc, vertical ? v : h, 3);
-    SetDCPenColor(dc, previous);
-    SelectObject(dc, pen);
-}
-
-void paint_scrollbar(HDC dc, const Context& ui, const SCROLLBARINFO& info, RECT bar,
-                     POINT pointer, bool vertical, bool tracking) noexcept {
-    const auto& c = ui.colors();
-    const bool hot = PtInRect(&bar, pointer) != FALSE;
-    fill(dc, bar, c.canvas);
-    auto first = bar, last = bar;
-    const auto button = std::clamp<LONG>(info.dxyLineButton, 0,
-        (vertical ? bar.bottom - bar.top : bar.right - bar.left) / 2);
-    if (vertical) {
-        first.bottom = bar.top + button;
-        last.top = bar.bottom - button;
-    } else {
-        first.right = bar.left + button;
-        last.left = bar.right - button;
-    }
-    const auto paintArrow = [&](RECT area, size_t part, bool forward) {
-        if (IsRectEmpty(&area)) return;
-        const auto state = info.rgstate[part];
-        const bool enabled = !(state & STATE_SYSTEM_UNAVAILABLE);
-        const bool over = enabled && PtInRect(&area, pointer);
-        if (enabled && (state & STATE_SYSTEM_PRESSED)) fill(dc,area,c.pressed);
-        else if (over) fill(dc,area,c.hover);
-        scrollbar_arrow(dc, ui, area, vertical, forward, enabled ? (over ? c.text : c.muted) : c.line);
-    };
-    paintArrow(first, 1, false);
-    paintArrow(last, 5, true);
-
-    if (info.rgstate[3] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE)) return;
-    auto thumb = bar;
-    const auto thickness = vertical ? bar.right - bar.left : bar.bottom - bar.top;
-    if (vertical) {
-        thumb.top = std::clamp<LONG>(bar.top + info.xyThumbTop, first.bottom, last.top);
-        thumb.bottom = std::clamp<LONG>(bar.top + info.xyThumbBottom, thumb.top, last.top);
-    } else {
-        thumb.left = std::clamp<LONG>(bar.left + info.xyThumbTop, first.right, last.left);
-        thumb.right = std::clamp<LONG>(bar.left + info.xyThumbBottom, thumb.left, last.left);
-    }
-    if (IsRectEmpty(&thumb)) return;
-    const auto length = vertical ? thumb.bottom - thumb.top : thumb.right - thumb.left;
-    const auto width = std::min({thickness, static_cast<LONG>(ui.px(7)), std::max(1L, length / 2)});
-    const auto inset = (thickness - width) / 2;
-    if (vertical) {
-        thumb.left += inset;
-        thumb.right = thumb.left + width;
-    } else {
-        thumb.top += inset;
-        thumb.bottom = thumb.top + width;
-    }
-    fill_rounded(dc, thumb, tracking ? c.accent : hot ? c.muted : c.border, ui.px(4));
-}
-
-enum class ScrollbarHover { none, track, firstArrow, lastArrow };
-
+// The native control owns the range, page, keyboard and wheel behavior. The
+// layered child owns only the thumb and its wider pointer target.
 struct ScrollbarView {
     bool vertical;
-    const Context* ui = nullptr;
-    HWND window = nullptr;
-    RECT position{};
-    RECT bar{};
-    SCROLLBARINFO info{};
-    bool tracking = false;
-    ScrollbarHover hoverPart = ScrollbarHover::none;
+    HWND window{}, target{};
+    const Context* ui{};
+    RECT bounds{};
+    int start{}, length{}, travel{}, grab = -1;
+    bool hot{}, standalone{};
+    COLORREF color{};
+    BYTE opacity{};
+    int thickness{};
 };
 
 struct ListStyle {
@@ -2076,176 +2043,263 @@ struct ListStyle {
     bool sizeGroupHeaders = false;
     HIMAGELIST groupHeaderImages = nullptr;
     bool richEdit = false;
-    bool trackingNonClientLeave = false;
     int alertColumn = -1;
-    UINT trackingScroll = 0;
-    SCROLLINFO trackingRange{};
+    bool updating{};
+    bool contrast{};
 };
 
-bool scrollbar_hover_changed(ScrollbarView& view, const POINT* pointer) noexcept {
-    auto part = ScrollbarHover::none;
-    const auto& rc = view.info.rcScrollBar;
-    if (pointer && PtInRect(&rc,*pointer)) {
-        const LONG position = view.vertical ? pointer->y - rc.top : pointer->x - rc.left;
-        const LONG length = view.vertical ? rc.bottom - rc.top : rc.right - rc.left;
-        const auto button = std::clamp<LONG>(view.info.dxyLineButton,0,length / 2);
-        part = position < button ? ScrollbarHover::firstArrow
-            : position >= length - button ? ScrollbarHover::lastArrow : ScrollbarHover::track;
+struct ScrollCommand { HWND target; int bar, position; };
+thread_local ScrollCommand scrollCommand{};
+
+int scroll_axis(const ScrollbarView& view) noexcept {
+    return view.standalone ? SB_CTL : view.vertical ? SB_VERT : SB_HORZ;
+}
+
+long long scroll_span(const SCROLLINFO& range) noexcept {
+    return static_cast<long long>(range.nMax) - range.nMin - (range.nPage ? range.nPage - 1 : 0);
+}
+
+// One reusable narrow pixel buffer per axis. The almost transparent track accepts
+// pointer input even where the thumb is only four logical pixels wide.
+bool render_scrollbar(const ScrollbarView& view, HDC print = nullptr, POINT origin = {}) noexcept {
+    struct Surface {
+        HDC dc = CreateCompatibleDC(nullptr);
+        ToolIconBitmap bitmap;
+        int width{}, height{};
+        ~Surface() { if (dc) DeleteDC(dc); }
+    };
+    thread_local Surface surfaces[2];
+    auto& surface = surfaces[view.vertical];
+    auto& bitmap = surface.bitmap;
+    const int w = view.bounds.right-view.bounds.left, h = view.bounds.bottom-view.bounds.top;
+    if (!surface.dc || w <= 0 || h <= 0) return false;
+    if (!bitmap.handle || w > surface.width || h > surface.height) {
+        surface.width = (w+15)&~15;
+        surface.height = (h+15)&~15;
+        if (!bitmap.resize(surface.width,surface.height)) return false;
     }
-    return std::exchange(view.hoverPart,part) != part;
-}
-
-void paint_view(HWND hwnd, HDC dc, const ScrollbarView& view) noexcept {
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    POINT pointer{-1, -1};
-    if (GetCursorPos(&pointer)) ScreenToClient(hwnd, &pointer);
-    const auto canvas = view.ui->colors().canvas;
-    if (client.left < view.bar.left) fill(dc, {client.left, client.top, view.bar.left, client.bottom}, canvas);
-    if (view.bar.right < client.right) fill(dc, {view.bar.right, client.top, client.right, client.bottom}, canvas);
-    paint_scrollbar(dc, *view.ui, view.info, view.bar, pointer, view.vertical, view.tracking);
-}
-
-LRESULT CALLBACK scrollbar_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noexcept {
-    auto* view = reinterpret_cast<ScrollbarView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (message) {
-    case WM_NCCREATE:
-        view = static_cast<ScrollbarView*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(view));
-        return TRUE;
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        const auto dc = BeginPaint(hwnd, &paint);
-        const auto& r = paint.rcPaint;
-        if (view && !IsRectEmpty(&r)) {
-            // Separate axes keep the backing stores narrow even on a large monitor.
-            thread_local detail::PaintBuffer buffers[2];
-            buffers[view->vertical ? 1 : 0].draw(dc,r,[&](HDC target) { paint_view(hwnd,target,*view); });
+    const int across = view.vertical ? w : h;
+    const int width = std::min({view.thickness, across, view.length});
+    const int offset = std::max(0,across-width-view.ui->px(4));
+    const double radius = width * .5;
+    for (int y=0; y<h; ++y) std::fill_n(bitmap.pixels+y*surface.width,w,0x01000000u);
+    for (int i=0; i<view.length; ++i) {
+        const double dy = std::max(0.,radius-.5-std::min(i,view.length-1-i));
+        for (int j=0; j<width; ++j) {
+            const double dx = j+.5-radius;
+            const DWORD a = dy ? static_cast<DWORD>(view.opacity * std::clamp(radius+.5-std::sqrt(dx*dx+dy*dy),0.,1.)) : view.opacity;
+            const int x = view.vertical ? offset+j : view.start+i;
+            const int y = view.vertical ? view.start+i : offset+j;
+            bitmap.pixels[y*surface.width+x] = (a<<24) | ((GetRValue(view.color)*a/255)<<16) |
+                ((GetGValue(view.color)*a/255)<<8) | (GetBValue(view.color)*a/255);
         }
-        EndPaint(hwnd, &paint);
-        return 0;
     }
-    case WM_PRINTCLIENT:
-        if (view) paint_view(hwnd, reinterpret_cast<HDC>(wp), *view);
-        return 0;
-    case WM_NCDESTROY:
-        if (view) view->window = nullptr;
-        break;
-    }
-    return DefWindowProcW(hwnd, message, wp, lp);
+    const auto previous = SelectObject(surface.dc,bitmap.handle);
+    if (!previous || previous == HGDI_ERROR) return false;
+    BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+    SIZE size{w,h};
+    POINT source{};
+    const bool ok = print ? AlphaBlend(print,origin.x,origin.y,w,h,surface.dc,0,0,w,h,blend) != FALSE :
+        UpdateLayeredWindow(view.window,nullptr,nullptr,&size,surface.dc,&source,0,&blend,ULW_ALPHA) != FALSE;
+    SelectObject(surface.dc,previous);
+    return ok;
 }
 
+LRESULT CALLBACK scrollbar_proc(HWND window,UINT message,WPARAM wp,LPARAM lp);
 HWND create_scrollbar_view(HWND parent, ScrollbarView& view) noexcept {
     static constexpr wchar_t name[] = L"FW3.UI.ScrollbarView";
     const auto module = GetModuleHandleW(nullptr);
     static const bool registered = [module] {
         WNDCLASSW cls{};
         cls.lpfnWndProc = scrollbar_proc;
+        cls.hCursor = LoadCursorW(nullptr,IDC_ARROW);
         cls.hInstance = module;
         cls.lpszClassName = name;
         return RegisterClassW(&cls) != 0;
     }();
-    return registered ? CreateWindowExW(WS_EX_NOINHERITLAYOUT, name, L"", WS_CHILD | WS_CLIPSIBLINGS,
-        0, 0, 0, 0, parent, nullptr, module, &view) : nullptr;
+    return registered ? CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_NOINHERITLAYOUT,name,L"",
+        WS_CHILD|WS_CLIPSIBLINGS,0,0,0,0,parent,nullptr,module,&view) : nullptr;
 }
 
-void update_scrollbar_view(ScrollbarView& view, HWND parent, const Context& ui,
-                           const SCROLLBARINFO* info, const SCROLLBARINFO* corner, bool tracking,
-                           bool repaint) noexcept {
-    const UINT layoutFlags = parent == paneLayoutOwner ? SWP_NOREDRAW : placingWindows ? SWP_DEFERERASE : 0;
-    if (!info) {
-        view.hoverPart = ScrollbarHover::none;
-        view.info = {};
-        view.tracking = false;
-        if (view.window && (GetWindowLongPtrW(view.window, GWL_STYLE) & WS_VISIBLE)) {
-            if (placingWindows)
-                SetWindowPos(view.window,nullptr,0,0,0,0,SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER |
-                             SWP_NOACTIVATE | layoutFlags | SWP_HIDEWINDOW);
-            else ShowWindow(view.window,SW_HIDE);
+void refresh_scrollbar(ScrollbarView& view, RECT bounds, bool repaint = false) noexcept {
+    SCROLLINFO range{sizeof(range),SIF_RANGE|SIF_PAGE|SIF_POS};
+    const int extent = view.vertical ? bounds.bottom-bounds.top : bounds.right-bounds.left;
+    const int pad = view.ui->px(4);
+    const int track = extent-2*pad;
+    if (IsRectEmpty(&bounds) || track<2 || !GetScrollInfo(view.target,scroll_axis(view),&range) ||
+        scroll_span(range)<=0) {
+        if (!view.standalone && view.window && !IsRectEmpty(&view.bounds)) {
+            view.bounds = {};
+            view.hot = false;
+            view.grab = -1;
+            if (GetCapture()==view.window) ReleaseCapture();
+            ShowWindow(view.window,SW_HIDE);
         }
         return;
     }
-    view.ui = &ui;
-    if (!view.window) view.window = create_scrollbar_view(parent, view);
+    if (!view.window) view.window = create_scrollbar_view(view.target,view);
     if (!view.window) return;
+    const auto span = scroll_span(range);
+    const auto total = static_cast<long long>(range.nMax)-range.nMin+1;
+    const int length = std::min(track-1,std::max(view.ui->px(32),static_cast<int>(track*static_cast<long long>(range.nPage)/total)));
+    view.travel = track-length;
+    const auto position = std::clamp(static_cast<long long>(range.nPos)-range.nMin,0LL,span);
+    const int start = pad+static_cast<int>((view.travel*position+span/2)/span);
+    const BYTE alpha = view.grab>=0 ? 255 : view.hot ? 235 : 173;
+    const int thickness = view.ui->px(view.grab>=0 || view.hot ? 7 : 4);
+    const auto color = view.grab>=0 ? view.ui->colors().accent :
+        view.ui->theme()==Theme::dark ? RGB(192,217,242) : RGB(33,65,107);
+    // ScrollWindowEx(SW_SCROLLCHILDREN) can move the layer along with the rows.
+    RECT actual{};
+    if (!view.standalone && GetWindowRect(view.window,&actual))
+        MapWindowPoints(nullptr,view.target,reinterpret_cast<POINT*>(&actual),2);
+    const bool move = !EqualRect(&view.bounds,&bounds) || (!view.standalone && !EqualRect(&actual,&bounds));
+    if (!move && !repaint && view.start==start && view.length==length && view.color==color &&
+        view.opacity==alpha && view.thickness==thickness) return;
+    view.bounds=bounds;
+    view.start=start;
+    view.length=length;
+    view.color=color;
+    view.opacity=alpha;
+    view.thickness=thickness;
+    if (move && !view.standalone)
+        SetWindowPos(view.window,HWND_TOP,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+                     SWP_NOACTIVATE|SWP_NOCOPYBITS|SWP_DEFERERASE);
+    if (render_scrollbar(view) && !view.standalone && !(GetWindowLongPtrW(view.window,GWL_STYLE)&WS_VISIBLE))
+        ShowWindow(view.window,SW_SHOWNA);
+}
 
-    RECT bounds = info->rcScrollBar;
-    if (corner) {
-        bounds.left = std::min(bounds.left, corner->rcScrollBar.left);
-        bounds.right = std::max(bounds.right, corner->rcScrollBar.right);
-    }
-    auto bar = info->rcScrollBar;
-    OffsetRect(&bar, -bounds.left, -bounds.top);
-    const bool changed = !EqualRect(&view.bar, &bar) || view.info.dxyLineButton != info->dxyLineButton ||
-        view.tracking != tracking || std::memcmp(view.info.rgstate, info->rgstate, sizeof(info->rgstate)) != 0;
-    const auto oldStart = view.info.xyThumbTop, oldEnd = view.info.xyThumbBottom;
-    view.bar = bar;
-    view.info = *info;
-    view.tracking = tracking;
-    auto position = bounds;
-    MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&position), 2);
-    const bool visible = (GetWindowLongPtrW(view.window, GWL_STYLE) & WS_VISIBLE) != 0;
-    if (visible && paneLayoutOwner == parent && !EqualRect(&view.position, &position)) {
-        GetWindowRect(view.window, &view.position);
-        MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&view.position), 2);
-    }
-    const bool move = !visible || !EqualRect(&view.position, &position);
-    if (move) {
-        view.position = position;
-        SetWindowPos(view.window, HWND_TOP, position.left, position.top,
-                     position.right - position.left, position.bottom - position.top,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS | layoutFlags);
-    }
-    if (move || changed || repaint) InvalidateRect(view.window, nullptr, FALSE);
-    else if (oldStart != info->xyThumbTop || oldEnd != info->xyThumbBottom) {
-        auto dirty = bar;
-        const auto start = std::min(oldStart,info->xyThumbTop);
-        const auto end = std::max(oldEnd,info->xyThumbBottom);
-        if (view.vertical) {
-            dirty.top = bar.top + start;
-            dirty.bottom = bar.top + end;
-        } else {
-            dirty.left = bar.left + start;
-            dirty.right = bar.left + end;
+void update_scrollbars(HWND list,ListStyle& state,bool repaint=false) noexcept {
+    if (state.updating) return;
+    state.updating=true;
+    RECT client{};
+    const auto style = GetWindowLongPtrW(list,GWL_STYLE);
+    if (!state.ui->high_contrast() && (style&WS_VISIBLE)) GetClientRect(list,&client);
+    auto v=client, h=client;
+    const int width=state.ui->px(16);
+    v.left=std::max(v.left,v.right-width);
+    h.top=std::max(h.top,h.bottom-width);
+    if ((style&WS_HSCROLL) && h.top>0) v.bottom=h.top;
+    if ((style&WS_VSCROLL) && v.left>0) h.right=v.left;
+    if (state.report && (style&WS_VSCROLL)) {
+        const auto header=ListView_GetHeader(list);
+        RECT r{};
+        if (header && (GetWindowLongPtrW(header,GWL_STYLE)&WS_VISIBLE) && GetWindowRect(header,&r)) {
+            MapWindowPoints(nullptr,list,reinterpret_cast<POINT*>(&r),2);
+            v.top=std::max(v.top,r.bottom);
         }
-        InvalidateRect(view.window,&dirty,FALSE);
     }
-    if (move && !placingWindows && parent != paneLayoutOwner) UpdateWindow(view.window);
+    for (auto* view : {&state.vertical,&state.horizontal}) {
+        view->ui=state.ui;
+        view->target=list;
+        const auto flag=view->vertical ? WS_VSCROLL : WS_HSCROLL;
+        refresh_scrollbar(*view,style&flag ? (view->vertical?v:h) : RECT{},repaint);
+    }
+    state.updating=false;
 }
 
-void track_thumb(const SCROLLINFO& range, int bar, SCROLLBARINFO& thumb) noexcept {
-    const auto limit = static_cast<long long>(range.nMax) - std::max(0LL,static_cast<long long>(range.nPage) - 1);
-    const auto span = limit - range.nMin;
-    const int track = (bar == SB_VERT ? thumb.rcScrollBar.bottom-thumb.rcScrollBar.top :
-        thumb.rcScrollBar.right-thumb.rcScrollBar.left) - 2 * thumb.dxyLineButton;
-    const int size = thumb.xyThumbBottom-thumb.xyThumbTop;
-    if (span <= 0 || size <= 0 || size >= track) return;
-    const auto pos = std::clamp(static_cast<long long>(range.nTrackPos) - range.nMin,0LL,span);
-    thumb.xyThumbTop = thumb.dxyLineButton + static_cast<int>((pos * (track-size) + span/2) / span);
-    thumb.xyThumbBottom = thumb.xyThumbTop + size;
+void scroll_to_thumb(ScrollbarView& view,int coordinate) noexcept {
+    SCROLLINFO range{sizeof(range),SIF_RANGE|SIF_PAGE|SIF_POS};
+    const int axis=scroll_axis(view);
+    const auto target=view.target;
+    if (view.travel<=0 || !GetScrollInfo(target,axis,&range) || scroll_span(range)<=0) return;
+    const auto delta=std::clamp(coordinate-view.grab-view.ui->px(4),0,view.travel);
+    const int next=static_cast<int>(range.nMin+(delta*scroll_span(range)+view.travel/2)/view.travel);
+    if (next==range.nPos) return;
+    wchar_t name[32]{};
+    GetClassNameW(target,name,32);
+    if (!_wcsicmp(name,WC_LISTBOXW)) {
+        RECT client{};
+        GetClientRect(target,&client);
+        const int rows = view.vertical ? 1 : std::max(1L,client.bottom /
+            std::max(1L,static_cast<LONG>(SendMessageW(target,LB_GETITEMHEIGHT,0,0))));
+        SendMessageW(target,LB_SETTOPINDEX,static_cast<WPARAM>(next)*rows,0);
+        return;
+    }
+    // Common controls consult the native thumb's private tracking state, which
+    // isn't populated by a client-area drag. Use their full-width scroll APIs.
+    if (!_wcsicmp(name,WC_LISTVIEWW)) {
+        int unit=1;
+        RECT row{};
+        if (view.vertical && (GetWindowLongPtrW(target,GWL_STYLE)&LVS_TYPEMASK)==LVS_REPORT &&
+            !ListView_IsGroupViewEnabled(target) && ListView_GetItemRect(target,0,&row,LVIR_BOUNDS))
+            unit=std::max(1L,row.bottom-row.top);
+        const int pixels=static_cast<int>(std::clamp((static_cast<long long>(next)-range.nPos)*unit,
+                                                    -2147483647LL,2147483647LL));
+        ListView_Scroll(target,view.vertical?0:pixels,view.vertical?pixels:0);
+        return;
+    }
+    if (view.vertical && !_wcsicmp(name,WC_TREEVIEWW)) {
+        auto node=TreeView_GetFirstVisible(target);
+        const auto direction=next>range.nPos?TVGN_NEXTVISIBLE:TVGN_PREVIOUSVISIBLE;
+        for (int count=std::abs(next-range.nPos);node && count--;)
+            node=TreeView_GetNextItem(target,node,direction);
+        if (node) TreeView_SelectSetFirstVisible(target,node);
+        return;
+    }
+    if (!_wcsnicmp(name,L"RichEdit",8)) {
+        POINT pos{};
+        SendMessageW(target,EM_GETSCROLLPOS,0,reinterpret_cast<LPARAM>(&pos));
+        (view.vertical?pos.y:pos.x)=next;
+        SendMessageW(target,EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&pos));
+        return;
+    }
+    if (view.vertical && !_wcsicmp(name,WC_EDITW)) {
+        SendMessageW(target,EM_LINESCROLL,0,next-range.nPos);
+        return;
+    }
+    const auto saved=scrollCommand;
+    scrollCommand={target,axis,next};
+    SendMessageW(view.standalone?GetParent(target):target,view.vertical?WM_VSCROLL:WM_HSCROLL,
+                 MAKEWPARAM(SB_THUMBTRACK,next),view.standalone?reinterpret_cast<LPARAM>(target):0);
+    scrollCommand=saved;
 }
 
-void update_scrollbars(HWND list, ListStyle& state, bool repaint = false) noexcept {
-    const auto parent = GetParent(list);
-    if (!parent) return;
-    const auto style = GetWindowLongPtrW(list, GWL_STYLE);
-    const bool show = !state.ui->high_contrast() && (style & WS_VISIBLE);
-    SCROLLBARINFO v{}, h{};
-    const bool vertical = show && (style & WS_VSCROLL) && scrollbar_info(list, OBJID_VSCROLL, v);
-    const bool horizontal = show && (style & WS_HSCROLL) && scrollbar_info(list, OBJID_HSCROLL, h);
-    const bool capture = GetCapture() == list;
-    const bool verticalDrag = capture && vertical && state.trackingScroll == WM_VSCROLL;
-    const bool horizontalDrag = capture && horizontal && state.trackingScroll == WM_HSCROLL;
-    if (verticalDrag) track_thumb(state.trackingRange, SB_VERT, v);
-    if (horizontalDrag) track_thumb(state.trackingRange, SB_HORZ, h);
-    update_scrollbar_view(state.vertical, parent, *state.ui, vertical ? &v : nullptr, nullptr,
-                          verticalDrag || (capture && (v.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
-    update_scrollbar_view(state.horizontal, parent, *state.ui, horizontal ? &h : nullptr, vertical ? &v : nullptr,
-                          horizontalDrag || (capture && (h.rgstate[3] & STATE_SYSTEM_PRESSED)), repaint);
+bool scrollbar_input(HWND hwnd, ScrollbarView& view, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    const int point=view.vertical?GET_Y_LPARAM(lp):GET_X_LPARAM(lp);
+    switch(msg) {
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        SendMessageW(view.standalone?GetParent(hwnd):view.target,msg,wp,lp);
+        return true;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        if (point<view.start || point>=view.start+view.length) {
+            SendMessageW(view.standalone?GetParent(hwnd):view.target,view.vertical?WM_VSCROLL:WM_HSCROLL,
+                point<view.start?SB_PAGEUP:SB_PAGEDOWN,view.standalone?reinterpret_cast<LPARAM>(hwnd):0);
+            return true;
+        }
+        SetCapture(hwnd);
+        view.grab=point-view.start;
+        break;
+    case WM_MOUSEMOVE:
+        if (view.grab>=0) { scroll_to_thumb(view,point); return true; }
+        if (view.hot) return true;
+        { TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,hwnd,0};
+          view.hot=TrackMouseEvent(&leave)!=FALSE; }
+        break;
+    case WM_MOUSELEAVE:
+        view.hot=false;
+        break;
+    case WM_LBUTTONUP: case WM_CANCELMODE:
+        if (GetCapture()==hwnd) ReleaseCapture();
+        return true;
+    case WM_CAPTURECHANGED:
+        view.grab=-1;
+        break;
+    default: return false;
+    }
+    refresh_scrollbar(view,view.bounds);
+    return true;
+}
+
+LRESULT CALLBACK scrollbar_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    auto* view=reinterpret_cast<ScrollbarView*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+    if (msg==WM_NCCREATE) {
+        view=static_cast<ScrollbarView*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(view));
+    } else if (msg==WM_NCDESTROY) {
+        if (view) view->window=nullptr;
+    } else if (view && scrollbar_input(hwnd,*view,msg,wp,lp)) return 0;
+    return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
 LRESULT CALLBACK list_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR) noexcept;
@@ -2257,24 +2311,6 @@ void CALLBACK scrollbar_value_changed(HWINEVENTHOOK,DWORD,HWND control,LONG obje
     DWORD_PTR data{};
     if (GetWindowSubclass(control,list_proc,subclassId,&data))
         update_scrollbars(control,*reinterpret_cast<ListStyle*>(data));
-}
-
-void print_scrollbars(HWND list, HDC dc, const ListStyle& state) noexcept {
-    if (state.ui->high_contrast()) return;
-    RECT window{};
-    if (!GetWindowRect(list, &window)) return;
-    for (const auto* view : {&state.vertical, &state.horizontal}) {
-        if (!view->window || !(GetWindowLongPtrW(view->window, GWL_STYLE) & WS_VISIBLE)) continue;
-        RECT bounds{};
-        GetWindowRect(view->window, &bounds);
-        OffsetRect(&bounds, -window.left, -window.top);
-        auto bar = view->bar;
-        OffsetRect(&bar, bounds.left, bounds.top);
-        const auto canvas = state.ui->colors().canvas;
-        if (bounds.left < bar.left) fill(dc, {bounds.left, bounds.top, bar.left, bounds.bottom}, canvas);
-        if (bar.right < bounds.right) fill(dc, {bar.right, bounds.top, bounds.right, bounds.bottom}, canvas);
-        paint_scrollbar(dc, *state.ui, view->info, bar, {-1, -1}, view->vertical, false);
-    }
 }
 
 RECT report_group_viewport(HWND list) noexcept {
@@ -2392,16 +2428,20 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
                             UINT_PTR id, DWORD_PTR ref) noexcept {
     auto& state = *reinterpret_cast<ListStyle*>(ref);
     const auto& ui = *state.ui;
-    // Borderless controls keep native scrollbar input. Their opaque siblings paint the frame.
-    if (message == WM_NCPAINT && paneLayoutOwner && GetParent(hwnd) == paneLayoutOwner && !ui.high_contrast()) {
-        const auto style = GetWindowLongPtrW(hwnd,GWL_STYLE);
-        const auto exStyle = GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
-        const auto covered = [style](LONG_PTR flag, const ScrollbarView& view) {
-            return !(style & flag) || (view.window && IsWindowVisible(view.window));
-        };
-        if (!(style & (WS_BORDER | WS_DLGFRAME | WS_THICKFRAME)) &&
-            !(exStyle & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME)) &&
-            covered(WS_VSCROLL,state.vertical) && covered(WS_HSCROLL,state.horizontal)) return 0;
+    if (message==WM_NCCALCSIZE && !ui.high_contrast()) {
+        auto& area=wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0] : *reinterpret_cast<RECT*>(lParam);
+        const RECT outer=area;
+        const auto style=GetWindowLongPtrW(hwnd,GWL_STYLE);
+        const auto result=DefSubclassProc(hwnd,message,wParam,lParam);
+        // Keep the native frame, giving just its scrollbar gutters back to the client.
+        if (style & WS_VSCROLL) {
+            const int width=GetSystemMetricsForDpi(SM_CXVSCROLL,ui.dpi());
+            if (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LEFTSCROLLBAR)
+                area.left=std::max(outer.left,area.left-width);
+            else area.right=std::min(outer.right,area.right+width);
+        }
+        if (style & WS_HSCROLL) area.bottom=std::min(outer.bottom,area.bottom+GetSystemMetricsForDpi(SM_CYHSCROLL,ui.dpi()));
+        return result;
     }
     if (state.report && !ui.high_contrast()) {
         if (message == WM_LBUTTONDOWN) {
@@ -2443,28 +2483,9 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
         delete &state;
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
-    if (message == WM_NCMOUSELEAVE || message == WM_CAPTURECHANGED) state.trackingNonClientLeave = false;
-    if (message == WM_NCMOUSEMOVE && (wParam == HTVSCROLL || wParam == HTHSCROLL) &&
-        !state.trackingNonClientLeave && !ui.high_contrast()) {
-        TRACKMOUSEEVENT event{sizeof(event),TME_NONCLIENT | TME_LEAVE,hwnd,0};
-        state.trackingNonClientLeave = TrackMouseEvent(&event) != FALSE;
-    }
     if (message == WM_TIMER && !state.richEdit)
         return DefSubclassProc(hwnd, message, wParam, lParam);
-    // Paint and accessibility callbacks can arrive during the native drag loop.
-    if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) state.trackingScroll = 0;
-    if ((message == WM_VSCROLL || message == WM_HSCROLL) && !lParam) {
-        const auto command = LOWORD(wParam);
-        if (command == SB_THUMBTRACK) {
-            state.trackingRange = {sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_TRACKPOS};
-            state.trackingScroll = GetScrollInfo(hwnd, message == WM_VSCROLL ? SB_VERT : SB_HORZ,
-                                               &state.trackingRange) ? message : 0;
-        } else if (state.trackingScroll == message && (command == SB_THUMBPOSITION || command == SB_ENDSCROLL)) {
-            state.trackingScroll = 0;
-        }
-    }
     const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
-    // The opaque siblings clip native scrollbar painting while forwarding hit tests.
     switch (message) {
     case WM_PAINT: case WM_WINDOWPOSCHANGED: case WM_SHOWWINDOW: case WM_TIMER:
     case WM_KEYDOWN: case WM_CHAR: case WM_SETTEXT:
@@ -2473,6 +2494,7 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
     case LVM_ENABLEGROUPVIEW: case LVM_SETIMAGELIST:
     case LVM_SETITEMCOUNT: case LVM_DELETEALLITEMS: case LVM_SETGROUPINFO: case LVM_SCROLL: case LVM_ENSUREVISIBLE:
     case TVM_DELETEITEM: case TVM_EXPAND: case TVM_SELECTITEM: case TVM_ENSUREVISIBLE:
+    case WM_SETREDRAW: case WM_SIZE: case LB_SETITEMHEIGHT:
     case LB_SETTOPINDEX: case LB_SETCURSEL: case LB_SETCOLUMNWIDTH: case LB_RESETCONTENT:
     case EM_SETSCROLLPOS: case EM_SCROLL: case EM_LINESCROLL: case EM_SCROLLCARET: case EM_STREAMIN:
     case WM_VSCROLL: case WM_HSCROLL: case WM_PRINT:
@@ -2485,18 +2507,12 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
     if ((message == LVM_ENABLEGROUPVIEW && wParam && result != -1) ||
         (message == LVM_SETIMAGELIST && wParam == LVSIL_SMALL))
         resize_group_headers(hwnd, state);
-    if (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE || message == WM_CAPTURECHANGED) {
-        const POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
-        const auto* position = message == WM_NCMOUSEMOVE ? &point : nullptr;
-        for (auto* view : {&state.vertical, &state.horizontal}) {
-            if (scrollbar_hover_changed(*view, position) && view->window)
-                InvalidateRect(view->window, nullptr, FALSE);
-        }
-        if (message != WM_CAPTURECHANGED) return result;
-    }
     update_scrollbars(hwnd, state);
-    if (message == WM_PRINT && (lParam & PRF_NONCLIENT))
-        print_scrollbars(hwnd, reinterpret_cast<HDC>(wParam), state);
+    if (message==WM_PRINT && (lParam&PRF_CLIENT) && !(lParam&PRF_CHILDREN)) {
+        for (const auto* view:{&state.vertical,&state.horizontal})
+            if (!IsRectEmpty(&view->bounds))
+                render_scrollbar(*view,reinterpret_cast<HDC>(wParam),{view->bounds.left,view->bounds.top});
+    }
     return result;
 }
 
@@ -2506,6 +2522,10 @@ bool attach_scrollbars(const Context& ui, HWND control, bool report) noexcept {
         auto& state = *reinterpret_cast<ListStyle*>(data);
         state.ui = &ui;
         state.report = state.report || report;
+        if (state.contrast!=ui.high_contrast()) {
+            state.contrast=ui.high_contrast();
+            SetWindowPos(control,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        }
         update_scrollbars(control, state, true);
     } else {
         auto* state = new (std::nothrow) ListStyle{&ui, report};
@@ -2520,12 +2540,8 @@ bool attach_scrollbars(const Context& ui, HWND control, bool report) noexcept {
         if (!styledScrollbarCount++)
             scrollbarEvents = SetWinEventHook(EVENT_OBJECT_VALUECHANGE,EVENT_OBJECT_VALUECHANGE,nullptr,
                 scrollbar_value_changed,GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT);
-        const auto style = GetWindowLongPtrW(control, GWL_STYLE);
-        if (!(style & WS_CLIPSIBLINGS)) {
-            SetWindowLongPtrW(control, GWL_STYLE, style | WS_CLIPSIBLINGS);
-            SetWindowPos(control, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        }
+        state->contrast=ui.high_contrast();
+        SetWindowPos(control,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
         update_scrollbars(control, *state);
     }
     RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
@@ -2689,7 +2705,9 @@ void Context::apply_window_theme(HWND window) const noexcept {
     const COLORREF title = darkTitle ? colors_.text : DWMWA_COLOR_DEFAULT;
     DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
     DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &title, sizeof(title));
-    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
+    // Labels can keep identical text, bounds and fonts across a palette change.
+    // Queue the entire tree together; hosts may still be updating child styles.
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 RECT Context::rect(int left, int top, int right, int bottom) const noexcept {
@@ -2792,14 +2810,15 @@ static bool at_bounds(HWND control, HWND parent, const RECT& area) noexcept {
 void place(HWND control, RECT area) noexcept {
     if (!control || ((GetWindowLongPtrW(control, GWL_STYLE) & WS_CHILD) &&
                      at_bounds(control, GetParent(control), area))) return;
+    const UINT batch = paneLayoutOwner && GetParent(control) == paneLayoutOwner
+        ? SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_DEFERERASE : 0;
     SetWindowPos(control, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
-                 std::max(0L, area.bottom - area.top), SWP_NOZORDER | SWP_NOACTIVATE);
+                 std::max(0L, area.bottom - area.top), SWP_NOZORDER | SWP_NOACTIVATE | batch);
 }
 
 void place_windows(std::span<const WindowPlacement> items) noexcept {
     constexpr UINT placementFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_DEFERERASE;
     // SWP_DEFERERASE works with SetWindowPos. DeferWindowPos rejects it and can leave the batch's USER object allocated.
-    const bool previous = std::exchange(placingWindows,true);
     for (const auto& item : items) {
         if (!item.window) continue;
         const auto& area = item.bounds;
@@ -2814,7 +2833,6 @@ void place_windows(std::span<const WindowPlacement> items) noexcept {
         SetWindowPos(item.window, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
                      std::max(0L, area.bottom - area.top), flags | visibility);
     }
-    placingWindows = previous;
 }
 
 void apply_dpi_rect(HWND window, const RECT& r) noexcept {
@@ -3043,9 +3061,10 @@ void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF
 
 bool trace_tool_icon_path(HDC dc, ToolIcon icon, bool interior) noexcept {
     if (icon == ToolIcon::none || icon == ToolIcon::count ||
-        (interior && icon != ToolIcon::palette && icon != ToolIcon::tonalSplit) || !BeginPath(dc)) return false;
+        (interior && icon != ToolIcon::palette && icon != ToolIcon::tonalSplit && icon != ToolIcon::opacity) ||
+        !BeginPath(dc)) return false;
     constexpr UINT dpi = baseDpi * toolIconPathSize / metrics::commandIcon;
-    if (paint_tool_shape(dc, dpi, icon, {}, RGB(0, 0, 0), 1, interior) &&
+    if (paint_tool_shape(dc, dpi, icon, {}, RGB(0, 0, 0), 1, interior, !interior) &&
         EndPath(dc)) return true;
     AbortPath(dc);
     return false;
@@ -3340,7 +3359,11 @@ static void attach_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,
 }
 
 void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit) noexcept {
-    attach_dialog_field(edit,ui,unit,0,0);
+    if (GetWindowLongPtrW(edit,GWL_STYLE)&ES_MULTILINE) {
+        (void)style_content_frame(edit,ui);
+        (void)style_scrollbars(ui,edit);
+        ui.set_font(edit);
+    } else attach_dialog_field(edit,ui,unit,0,0);
 }
 
 void style_dialog_combo(HWND combo,const Context& ui) noexcept {
@@ -4759,6 +4782,33 @@ bool HorizontalDrag::begin(HWND owner, int x) noexcept {
     return true;
 }
 
+bool detail::BarSlide::enabled() noexcept { return client_motion_enabled(); }
+
+UINT detail::BarSlide::message() noexcept { return frame_message(); }
+
+bool detail::BarSlide::start(HWND target, RECT origin, RECT destination) noexcept {
+    current = from = origin;
+    to = destination;
+    started = motion_clock();
+    frameToken = frame_token();
+    if (request_frame(target,message(),frameToken)) return true;
+    frameToken = 0;
+    current = to;
+    return false;
+}
+
+bool detail::BarSlide::advance(HWND target, LPARAM available) noexcept {
+    const auto elapsed = elapsed_ms(started);
+    if (!available || elapsed >= barDuration || !IsWindowVisible(target) ||
+        !request_frame(target,message(),frameToken)) {
+        frameToken = 0;
+        current = to;
+        return false;
+    }
+    current = interpolate_rect(from,to,smooth_step(double(elapsed)/barDuration));
+    return true;
+}
+
 bool PaneFrameRequest::request(HWND owner, UINT message, int x) noexcept {
     x_ = x;
     if (token_) return true;
@@ -4792,7 +4842,7 @@ PaneLayoutPaint::~PaneLayoutPaint() {
 void PaneLayoutPaint::repaint(const RECT& bounds) const noexcept {
     if (!owner_ || IsRectEmpty(&bounds)) return;
     // Position changes skipped repainting while controls were being moved. Repaint
-    // the workspace, including the areas previously covered by scrollbar siblings.
+    // the workspace, including the old pane boundaries.
     RedrawWindow(owner_, &bounds, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
@@ -4802,60 +4852,137 @@ void HorizontalDrag::end() noexcept {
     if (owner && GetCapture() == owner) ReleaseCapture();
 }
 
-void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active) noexcept {
+namespace {
+void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active, bool horizontal) noexcept {
     if (IsRectEmpty(&area)) return;
     const auto& colors = ui.colors();
     fill(dc, area, colors.canvas);
     const int width = std::max(1, ui.px(active ? 2 : 1));
-    const LONG x = area.left + (area.right - area.left - width) / 2;
-    fill(dc, {x,area.top,x+width,area.bottom}, active ? colors.focus : colors.line);
-    const int span = ui.px(12);
-    const LONG y = (area.top + area.bottom - span) / 2;
-    fill(dc, {x,y,x+width,y+span}, active ? colors.focus : colors.muted);
+    const LONG length = horizontal ? area.right : area.bottom;
+    const LONG offset = ((horizontal ? area.bottom : area.right)-width)/2;
+    const auto stripe = [&](LONG begin,LONG end,COLORREF color) {
+        fill(dc,horizontal ? RECT{begin,offset,end,offset+width} : RECT{offset,begin,offset+width,end},color);
+    };
+    stripe(0,length,active ? colors.focus : colors.line);
+    const LONG span = std::min<LONG>(length,ui.px(12));
+    if (!active) stripe((length-span)/2,(length-span)/2+span,colors.muted);
 }
 
-namespace {
+struct DividerConfig {
+    const Context& ui;
+    bool horizontal;
+};
+
+struct DividerState : DividerConfig {
+    PaneFrameRequest frame{};
+    int origin{}, last{};
+    bool dragging{}, hot{};
+};
+
 LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) noexcept {
     if (message == WM_NCCREATE) {
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        const auto* config = static_cast<DividerConfig*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        auto* state = new(std::nothrow) DividerState{*config};
+        if (!state) return FALSE;
+        SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(state));
         return TRUE;
     }
-    if (message == WM_NCHITTEST) return HTTRANSPARENT;
-    if (message == WM_ERASEBKGND) return 1;
-    if (message == WM_PAINT || message == WM_PRINTCLIENT) {
-        const auto* ui = reinterpret_cast<const Context*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    auto* state = reinterpret_cast<DividerState*>(GetWindowLongPtrW(window,GWLP_USERDATA));
+    if (!state) return DefWindowProcW(window,message,wp,lp);
+    auto& s = *state;
+    const auto notify = [&](PaneDrag phase,int delta) {
+        PaneResize event{{window,0,pane_resize},phase,delta};
+        SendMessageW(GetParent(window),WM_NOTIFY,0,reinterpret_cast<LPARAM>(&event));
+    };
+    const auto offset = [&] {
+        POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        // The parent itself can move when resizing a bottom-docked pane.
+        ClientToScreen(window,&point);
+        return int(s.horizontal ? point.y : point.x);
+    };
+    const auto move = [&](int position) {
+        const int delta = s.ui.dip(position-s.origin);
+        if (s.last == delta) return;
+        s.last = delta;
+        notify(PaneDrag::move,delta);
+    };
+    if (message >= 0xc000 && message == frame_message()) {
+        if (const auto x = s.frame.take(wp)) move(*x);
+        return 0;
+    }
+    switch (message) {
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr,s.horizontal ? IDC_SIZENS : IDC_SIZEWE));
+        return TRUE;
+    case WM_LBUTTONDOWN:
+        if (!s.dragging) {
+            SetCapture(window);
+            if (GetCapture() != window) return 0;
+            s.dragging = true;
+            s.origin = offset();
+            s.last = 0;
+            InvalidateRect(window,nullptr,FALSE);
+            notify(PaneDrag::begin,0);
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (s.dragging) {
+            const int x = offset();
+            if (!s.frame.request(window,frame_message(),x)) move(x);
+        } else if (!s.hot) {
+            TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,window,0};
+            s.hot = TrackMouseEvent(&leave) != FALSE;
+            InvalidateRect(window,nullptr,FALSE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        s.hot = false;
+        InvalidateRect(window,nullptr,FALSE);
+        return 0;
+    case WM_DPICHANGED_BEFOREPARENT:
+    case WM_LBUTTONUP: case WM_CAPTURECHANGED: case WM_CANCELMODE:
+        if (s.dragging) {
+            s.frame.cancel();
+            const bool commit = message == WM_LBUTTONUP;
+            const int delta = commit ? s.ui.dip(offset()-s.origin) : 0;
+            s.dragging = false;
+            if (GetCapture() == window) ReleaseCapture();
+            InvalidateRect(window,nullptr,FALSE);
+            notify(commit ? PaneDrag::commit : PaneDrag::cancel,delta);
+        }
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: case WM_PRINTCLIENT: {
         PAINTSTRUCT paint{};
         const auto dc = message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wp);
         RECT area{};
         GetClientRect(window, &area);
-        if (ui && dc) paint_pane_divider(dc,area,*ui,GetWindowLongPtrW(window,0) != 0);
+        if (dc) paint_pane_divider(dc,area,s.ui,s.dragging || s.hot,s.horizontal);
         if (message == WM_PAINT) EndPaint(window, &paint);
         return 0;
     }
-    return DefWindowProcW(window, message, wp, lp);
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(window,GWLP_USERDATA,0);
+        delete state;
+        break;
+    }
+    return DefWindowProcW(window,message,wp,lp);
 }
 }
 
-HWND create_pane_divider(HWND parent, const Context& ui) noexcept {
+HWND create_pane_divider(HWND parent, const Context& ui, DividerDirection direction) noexcept {
+    DividerConfig config{ui,direction == DividerDirection::horizontal};
     static constexpr wchar_t name[] = L"FW3.UI.PaneDivider";
     const auto instance = GetModuleHandleW(nullptr);
     static const bool registered = [instance] {
         WNDCLASSW cls{};
         cls.lpfnWndProc = pane_divider_proc;
-        cls.cbWndExtra = sizeof(LONG_PTR);
         cls.hInstance = instance;
         cls.lpszClassName = name;
         return RegisterClassW(&cls) != 0;
     }();
     return registered ? CreateWindowExW(0,name,L"",WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                                       0,0,0,0,parent,nullptr,instance,const_cast<Context*>(&ui)) : nullptr;
-}
-
-void set_pane_divider_active(HWND divider, bool active) noexcept {
-    if (!divider || (GetWindowLongPtrW(divider,0) != 0) == active) return;
-    SetWindowLongPtrW(divider,0,active);
-    InvalidateRect(divider,nullptr,FALSE);
+                                       0,0,0,0,parent,nullptr,instance,&config) : nullptr;
 }
 
 HIMAGELIST make_tool_images(HWND owner, const Context& ui, std::span<const ToolIcon> icons, int height,
@@ -4921,46 +5048,58 @@ bool style_scrollbars(const Context& ui, HWND control) noexcept {
     return attach_scrollbars(ui, control, false);
 }
 
+int scroll_track_position(HWND target,int bar,const SCROLLINFO& info) noexcept {
+    return scrollCommand.target==target && scrollCommand.bar==bar ? scrollCommand.position : info.nTrackPos;
+}
+
 namespace {
-LRESULT CALLBACK vertical_scrollbar_proc(HWND window, UINT message, WPARAM wp, LPARAM lp,
-                                        UINT_PTR id, DWORD_PTR ref) noexcept {
-    const auto& context = *reinterpret_cast<const Context*>(ref);
-    if (message == WM_NCDESTROY) {
-        RemoveWindowSubclass(window, vertical_scrollbar_proc, id);
-    } else if (!context.high_contrast()) {
-        if (message == WM_ERASEBKGND) return 1;
-        if (message == WM_PAINT || message == WM_PRINTCLIENT) {
-            SCROLLBARINFO info{};
-            if (scrollbar_info(window, OBJID_CLIENT, info)) {
-                PAINTSTRUCT paint{};
-                const auto dc = message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wp);
-                RECT bar{};
-                GetClientRect(window, &bar);
-                POINT pointer{-1, -1};
-                if (GetCursorPos(&pointer)) ScreenToClient(window, &pointer);
-                paint_scrollbar(dc, context, info, bar, pointer, true, GetCapture() == window);
-                if (message == WM_PAINT) EndPaint(window, &paint);
-                return 0;
-            }
-        }
-        if (message == WM_MOUSEMOVE) {
-            TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, window, 0};
-            TrackMouseEvent(&leave);
-            InvalidateRect(window, nullptr, FALSE);
-        } else if (message == WM_MOUSELEAVE || message == WM_CAPTURECHANGED) {
-            InvalidateRect(window, nullptr, FALSE);
-        }
+LRESULT CALLBACK vertical_scrollbar_proc(HWND window,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref) noexcept {
+    auto& view=*reinterpret_cast<ScrollbarView*>(ref);
+    if (msg==WM_NCDESTROY) {
+        RemoveWindowSubclass(window,vertical_scrollbar_proc,id);
+        delete &view;
+        return DefSubclassProc(window,msg,wp,lp);
     }
-    return DefSubclassProc(window, message, wp, lp);
+    if (view.ui->high_contrast()) return DefSubclassProc(window,msg,wp,lp);
+    if (msg==WM_ERASEBKGND) return 1;
+    if (msg==WM_PRINTCLIENT) { render_scrollbar(view,reinterpret_cast<HDC>(wp)); return 0; }
+    if (scrollbar_input(window,view,msg,wp,lp)) return 0;
+    if (msg==WM_PAINT) {
+        ValidateRect(window,nullptr);
+        RECT client{};
+        GetClientRect(window,&client);
+        refresh_scrollbar(view,client);
+        return 0;
+    }
+    const auto result=DefSubclassProc(window,msg,wp,lp);
+    if (msg==SBM_SETSCROLLINFO || msg==SBM_SETPOS || msg==WM_SIZE || msg==WM_SHOWWINDOW) {
+        RECT client{};
+        GetClientRect(window,&client);
+        refresh_scrollbar(view,client);
+    }
+    return result;
 }
 }
 
 bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept {
-    if (!control || !SetWindowSubclass(control, vertical_scrollbar_proc, subclassId,
-                                       reinterpret_cast<DWORD_PTR>(&ui))) return false;
-    InvalidateRect(control, nullptr, FALSE);
+    if (!control) return false;
+    DWORD_PTR ref{};
+    if (!GetWindowSubclass(control,vertical_scrollbar_proc,subclassId,&ref)) {
+        auto* view=new(std::nothrow) ScrollbarView{true,control,control,&ui};
+        if (!view) return false;
+        view->standalone=true;
+        ref=reinterpret_cast<DWORD_PTR>(view);
+        if (!SetWindowSubclass(control,vertical_scrollbar_proc,subclassId,ref)) { delete view; return false; }
+    }
+    auto& view=*reinterpret_cast<ScrollbarView*>(ref);
+    view.ui=&ui;
+    view.bounds={};
+    const auto style=GetWindowLongPtrW(control,GWL_EXSTYLE);
+    SetWindowLongPtrW(control,GWL_EXSTYLE,ui.high_contrast()?style&~LONG_PTR(WS_EX_LAYERED):style|WS_EX_LAYERED);
+    InvalidateRect(control,nullptr,FALSE);
     return true;
 }
+
 
 LRESULT CALLBACK DialogAppearance::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
                                                 UINT_PTR id, DWORD_PTR ref) noexcept {

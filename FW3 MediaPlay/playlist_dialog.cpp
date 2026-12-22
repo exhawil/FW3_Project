@@ -185,7 +185,7 @@ INT_PTR CALLBACK playlist_dialog(HWND window, UINT message, WPARAM wp, LPARAM lp
         GetClientRect(list, &area);
         LVCOLUMNW column{};
         column.mask = LVCF_WIDTH;
-        column.cx = std::max(1L, area.right - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi));
+        column.cx = std::max(1L, area.right - (dialog.appearance.core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0));
         if (ListView_InsertColumn(list, 0, &column) < 0 || !apply_list(window, list, dialog)) {
             EndDialog(window, IDCANCEL);
             return TRUE;

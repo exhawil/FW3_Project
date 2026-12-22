@@ -1207,6 +1207,7 @@ void Window::toggle_floating_option(Command action) {
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL, 0, 0, 0, 0,
         floatingPane, nullptr, instance, nullptr);
     if (!floatingBody) { layout_floating(); return; }
+    (void)ui::style_scrollbars(appearance,floatingBody);
     floatingOption = action;
     if (!SetWindowSubclass(floatingBody, floating_proc, 1, reinterpret_cast<DWORD_PTR>(this))) {
         close_floating_option();
@@ -1217,6 +1218,8 @@ void Window::toggle_floating_option(Command action) {
         const auto control = CreateWindowExW(0, klass, label, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0,
             floatingBody, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
         appearance.set_font(control);
+        if (!_wcsicmp(klass,L"EDIT") && (style & ES_MULTILINE))
+            (void)ui::style_scrollbars(appearance,control);
         return control;
     };
     const auto button = [&](int id, const wchar_t* label, Icon icon = Icon::none) {
@@ -1482,7 +1485,7 @@ LRESULT Window::floating_body_message(UINT msg, WPARAM wp, LPARAM lp) {
         case SB_LINEDOWN: info.nPos += appearance.px(24); break;
         case SB_PAGEUP: info.nPos -= static_cast<int>(info.nPage); break;
         case SB_PAGEDOWN: info.nPos += static_cast<int>(info.nPage); break;
-        case SB_THUMBTRACK: case SB_THUMBPOSITION: info.nPos = info.nTrackPos; break;
+        case SB_THUMBTRACK: case SB_THUMBPOSITION: info.nPos = ui::scroll_track_position(floatingBody,SB_VERT,info); break;
         case SB_TOP: info.nPos = info.nMin; break;
         case SB_BOTTOM: info.nPos = info.nMax; break;
         default: return 0;

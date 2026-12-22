@@ -2954,7 +2954,7 @@ INT_PTR CALLBACK chapter_dialog(HWND window, UINT message, WPARAM wp, LPARAM lp)
         GetClientRect(list, &bounds);
         LVCOLUMNW column{};
         column.mask = LVCF_WIDTH;
-        column.cx = std::max(1L, bounds.right - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window)));
+        column.cx = std::max(1L, bounds.right - (dialog.appearance.core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window)) : 0));
         if (ListView_InsertColumn(list, 0, &column) < 0) {
             EndDialog(window, 0);
             return TRUE;

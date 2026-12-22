@@ -4,7 +4,7 @@
 #include "Fw3MailDocument.hpp"
 #include "Fw3Ui.hpp"
 #include <objbase.h>
-#include <WebView2.h>
+#include "Fw3WebView.hpp"
 #include <wrl.h>
 #include <shlwapi.h>
 #include <shellapi.h>
@@ -64,7 +64,8 @@ struct PendingImageSave {
 
 std::string fit_media(std::string_view html) {
     constexpr std::string_view styles =
-        "<style>:root :is(img,svg,video,canvas,object,embed){"
+        "<style>@media(forced-colors:none){:root{color-scheme:only light!important}}"
+        ":root :is(img,svg,video,canvas,object,embed){"
         "max-width:min(100%,calc(100vw - 16px))!important;height:auto!important}"
         ":root table{max-width:100%}"
         ".fw3-quote-headers .fw3-quote-recipients>summary{cursor:pointer}"
@@ -737,7 +738,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
     void start() {
         const auto weak = weak_from_this();
         const auto profile = data_directory() / L"MailWebView";
-        const auto result = CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
+        const auto result = fw3::ui::create_webview_environment(profile.c_str(),
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
                 [weak](HRESULT hr,ICoreWebView2Environment* env) {
                     const auto state = weak.lock();

@@ -1090,7 +1090,7 @@ void PdfView::scroll(int bar, unsigned action) {
     case SB_LINEDOWN: move(bar, info.nPos + ui_.px(36)); break;
     case SB_PAGEUP: move(bar, info.nPos - static_cast<int>(info.nPage)); break;
     case SB_PAGEDOWN: move(bar, info.nPos + static_cast<int>(info.nPage)); break;
-    case SB_THUMBTRACK: move(bar, info.nTrackPos); break;
+    case SB_THUMBTRACK: move(bar, ui::scroll_track_position(hwnd_,bar,info)); break;
     case SB_TOP: move(bar, 0); break;
     case SB_BOTTOM: move(bar, info.nMax); break;
     }

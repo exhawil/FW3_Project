@@ -2,7 +2,7 @@
 #include "Fw3Ui.hpp"
 #include <shellapi.h>
 #include <wrl.h>
-#include <WebView2.h>
+#include "Fw3WebView.hpp"
 #include <thread>
 #include <algorithm>
 #include <memory>
@@ -109,6 +109,7 @@ void appearance() {
         swprintf_s(hex,L"#%02x%02x%02x",GetRValue(c),GetGValue(c),GetBValue(c));
         css+=Text(L"|")+key+L"="+hex;
     };
+    css+=context.theme()==ui::Theme::dark ? L"|scheme=dark" : L"|scheme=light";
     color(L"canvas",p.canvas);color(L"surface",p.surface);color(L"text",p.text);color(L"muted",p.muted);
     color(L"line",p.border);color(L"accent",p.accent);color(L"on",p.onAccent);
     color(L"positive",p.positive);color(L"error",p.error);
@@ -416,7 +417,7 @@ HRESULT initView(HRESULT hr,ICoreWebView2Controller* view) {
 }
 void startWeb() {
     auto dir=home()/L"WebView2";
-    if(FAILED(CreateCoreWebView2EnvironmentWithOptions(nullptr,dir.c_str(),nullptr,
+    if(FAILED(ui::create_webview_environment(dir.c_str(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [](HRESULT hr,ICoreWebView2Environment* env)->HRESULT {
                 if(FAILED(hr) || !env) return webError();

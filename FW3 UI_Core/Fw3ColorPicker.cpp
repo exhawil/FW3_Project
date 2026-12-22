@@ -9,6 +9,9 @@ namespace {
 constexpr wchar_t colorClass[]=L"FW3.Core.ColorPicker";
 constexpr int hueId=11,alphaId=12,hexId=13;
 constexpr int slotId=14;
+constexpr int alphaButtonId=16,channelId=40;
+constexpr unsigned shifts[]{16,8,0,24};
+constexpr const wchar_t* channelNames[]{L"Red",L"Green",L"Blue",L"Alpha"};
 constexpr int quickColorId=20;
 struct QuickColor { const wchar_t* label; std::uint32_t argb; };
 constexpr QuickColor quickPalette[]{
@@ -107,11 +110,21 @@ bool ColorPicker::create(HWND parent,HWND target,const Context& ui,int id,
             (void)style_tool_button(swatches_[i],ui,ToolIcon::palette,
                 slotMenus_?ToolLabel::colorMenu:ToolLabel::colorSegment);
             add_tooltip(swatches_[i],captions[i]);
+            if(withAlpha) {
+                const auto label=i?L"오른쪽 색상 알파":L"왼쪽 색상 알파";
+                auto& button=alphaButtons_[i];
+                button=CreateWindowExW(0,L"BUTTON",label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_CLIPSIBLINGS,
+                    0,0,0,0,window_,reinterpret_cast<HMENU>(INT_PTR(alphaButtonId+i)),cls.hInstance,nullptr);
+                if(!button) return false;
+                (void)style_tool_button(button,ui,ToolIcon::opacity,ToolLabel::outlinedIcon);
+                add_tooltip(button,label);
+            }
         }
         sync_swatches();
     }
     const auto slider=[&](int id,const wchar_t* name,int max) {
-        const auto c=CreateWindowExW(0,TRACKBAR_CLASSW,name,WS_CHILD|WS_VISIBLE|WS_TABSTOP|
+        const bool vertical=id==alphaId&&alphaButtons_[0];
+        const auto c=CreateWindowExW(0,TRACKBAR_CLASSW,name,WS_CHILD|(vertical?TBS_VERT:WS_VISIBLE)|WS_TABSTOP|
             TBS_NOTICKS,0,0,0,0,window_,reinterpret_cast<HMENU>(INT_PTR(id)),cls.hInstance,nullptr);
         SendMessageW(c,TBM_SETRANGE,TRUE,MAKELPARAM(0,max));
         SetWindowSubclass(c,slider_proc,1,reinterpret_cast<DWORD_PTR>(this));
@@ -126,6 +139,19 @@ bool ColorPicker::create(HWND parent,HWND target,const Context& ui,int id,
     style_dialog_field(hex_,ui);
     SetWindowSubclass(hex_,hex_proc,1,reinterpret_cast<DWORD_PTR>(this));
     add_tooltip(hex_,withAlpha?L"HEX 색상 · #RRGGBB 또는 #AARRGGBB":L"HEX 색상 · #RRGGBB");
+    if(alphaButtons_[0]) {
+        constexpr const wchar_t* tips[]{L"R · 빨강 (0–255)",L"G · 초록 (0–255)",L"B · 파랑 (0–255)",L"A · 알파 (0–255)"};
+        for(unsigned i=0;i<channels_.size();++i) {
+            auto& edit=channels_[i];
+            edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_NUMBER|ES_CENTER,
+                0,0,0,0,window_,reinterpret_cast<HMENU>(INT_PTR(channelId+i)),cls.hInstance,nullptr);
+            if(!edit) return false;
+            SendMessageW(edit,EM_SETLIMITTEXT,3,0);
+            style_dialog_number(edit,ui,nullptr,0,255);
+            SetWindowSubclass(edit,hex_proc,1,reinterpret_cast<DWORD_PTR>(this));
+            add_tooltip(edit,tips[i]);
+        }
+    }
     for(int i=0;i<int(hues_.size());++i) hues_[i]=hsv(i*360/(int(hues_.size())-1),100,100);
     load_color(colors_[unsigned(active_)]);
     return true;
@@ -253,12 +279,18 @@ void ColorPicker::add_quick_colors(std::span<const std::uint32_t> recent) {
 void ColorPicker::refresh_style() {
     if(!window_) return;
     ui_->set_font(hex_);
+    for(auto edit:channels_) if(edit) ui_->set_font(edit);
+    for(auto button:alphaButtons_) if(button) ui_->set_font(button);
     for(const auto swatch:swatches_) if(swatch) ui_->set_font(swatch);
     layout();
     RedrawWindow(window_,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
 
 std::uint32_t ColorPicker::color() const { return color(active_); }
+
+bool ColorPicker::is_text_field(HWND target) const {
+    return target&&(target==hex_||std::find(channels_.begin(),channels_.end(),target)!=channels_.end());
+}
 
 void ColorPicker::set_color(std::uint32_t argb) {
     if(!alpha_) argb|=0xff000000u;
@@ -269,6 +301,7 @@ void ColorPicker::set_color(std::uint32_t argb) {
 
 void ColorPicker::select_slot(ColorSlot slot) {
     if(!swatches_[0] || slot==active_) return;
+    if(openAlpha_>=0&&openAlpha_!=int(slot)) toggle_alpha(-1);
     active_=slot;
     h_=slotHues_[unsigned(slot)];
     load_color(color());
@@ -305,7 +338,7 @@ void ColorPicker::load_color(std::uint32_t argb) {
         h_=(int(std::lround(raw))+360)%360;
     }
     if(hue_) SendMessageW(hue_,TBM_SETPOS,TRUE,h_);
-    if(alpha_) SendMessageW(alpha_,TBM_SETPOS,TRUE,a_);
+    if(alpha_) SendMessageW(alpha_,TBM_SETPOS,TRUE,alphaButtons_[0]?255-a_:a_);
     write_hex();
     if(window_) {
         InvalidateRect(window_,&square_,FALSE);
@@ -318,6 +351,7 @@ void ColorPicker::load_color(std::uint32_t argb) {
 
 void ColorPicker::write_hex() {
     if(!hex_||writing_) return;
+    sync_channels(GetFocus());
     wchar_t value[12]{};
     if(a_==255) swprintf_s(value,L"#%06X",rgb_);
     else swprintf_s(value,L"#%08X",(std::uint32_t(a_)<<24)|rgb_);
@@ -333,6 +367,30 @@ void ColorPicker::write_hex() {
         InvalidateRect(hex_,nullptr,FALSE);
     }
     writing_=false;
+}
+
+void ColorPicker::sync_channels(HWND skip) {
+    if(!channels_[0]) return;
+    const auto value=(std::uint32_t(a_)<<24)|rgb_;
+    writing_=true;
+    for(unsigned i=0;i<channels_.size();++i) {
+        if(channels_[i]==skip) continue;
+        wchar_t text[4]{},current[4]{};
+        swprintf_s(text,L"%u",(value>>shifts[i])&255u);
+        GetWindowTextW(channels_[i],current,4);
+        if(lstrcmpW(text,current)) SetWindowTextW(channels_[i],text);
+    }
+    writing_=false;
+}
+
+void ColorPicker::read_channel(unsigned index,bool commit) {
+    BOOL valid{};
+    const auto number=GetDlgItemInt(window_,channelId+index,&valid,FALSE);
+    if(valid&&(commit||number<=255)) {
+        const auto shift=shifts[index];
+        set_color((color()&~(255u<<shift))|(std::min(number,255u)<<shift));
+    }
+    if(commit) sync_channels();
 }
 
 bool ColorPicker::has_valid_hex() const {
@@ -421,7 +479,7 @@ void ColorPicker::layout() {
     RECT area{};
     GetClientRect(window_,&area);
     const auto px=[&](int n){return ui_->px(n);};
-    const int left=px(compact_?8:12),right=std::max(left+1,int(area.right)-left);
+    const int left=px(compact_||channels_[0]?8:12),right=std::max(left+1,int(area.right)-left);
     const bool dual=swatches_[0]!=nullptr;
     const int quickTop=left+(dual?px(36):0);
     const int squareTop=quickTop+(quickColors_[0]?px(compact_?26:30):0)+
@@ -433,8 +491,38 @@ void ColorPicker::layout() {
     }
     if(dual) {
         const int middle=(left+right)/2,top=px(8),bottom=top+px(metrics::toolbarButton);
-        ui::place(swatches_[0],{left,top,middle-px(2),bottom});
-        ui::place(swatches_[1],{middle+px(2),top,right,bottom});
+        for(unsigned i=0;i<2;++i) {
+            const int start=i?middle+px(4):left,end=i?right:middle-px(4);
+            const int buttonWidth=alphaButtons_[i]?px(metrics::toolbarButton):0;
+            const int gap=alphaButtons_[i]?px(space::xs):0;
+            ui::place(swatches_[i],{start,top,end-buttonWidth-gap,bottom});
+            if(alphaButtons_[i]) ui::place(alphaButtons_[i],{end-buttonWidth,top,end,bottom});
+        }
+    }
+    if(channels_[0]) {
+        const int gap=px(4),width=right-left;
+        const int bottom=area.bottom-px(8),footer=bottom-px(26),labels=footer-px(19);
+        const int hueBottom=labels-px(2),hueTop=hueBottom-px(24);
+        square_={left,squareTop,right,std::max(squareTop+px(12),hueTop-gap)};
+        hueLabel_={left,hueTop,left+px(30),hueBottom};
+        ui::place(hue_,{hueLabel_.right,hueTop,right,hueBottom});
+        // Allow nine HEX characters plus four three-digit decimal values.
+        const int hexWidth=std::max(px(88),width*36/100);
+        swatch_={left,labels,left+hexWidth,footer};
+        ui::place(hex_,{left,footer,swatch_.right,bottom});
+        for(int i=0;i<4;++i) {
+            const int x=swatch_.right+MulDiv(i,width-hexWidth,4)+gap;
+            const int end=swatch_.right+MulDiv(i+1,width-hexWidth,4);
+            channelLabels_[i]={x-gap/2,labels,end+gap/2,footer};
+            ui::place(channels_[i],{x,footer,end,bottom});
+        }
+        if(openAlpha_>=0) {
+            const int edge=openAlpha_?right:(left+right)/2-px(4);
+            const int height=std::min(px(192),int(square_.bottom)-squareTop);
+            SetWindowPos(alpha_,HWND_TOP,edge-px(28),squareTop,px(28),height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        }
+        InvalidateRect(window_,nullptr,FALSE);
+        return;
     }
     const int bottom=std::min(int(area.bottom),px(316)+(squareTop-left));
     const int row=px(compact_?22:26),gap=px(compact_?3:5),footerHeight=px(compact_?22:26);
@@ -478,12 +566,43 @@ void ColorPicker::paint(HDC dc,RECT dirty) {
         if(swatches_[0]) ui_->text(dc,swatch_,L"HEX",Type::caption,c.muted);
         else paint_color_swatch(dc,swatch_,*ui_,color());
     }
+    if(channels_[0]) for(unsigned i=0;i<channels_.size();++i)
+        if(IntersectRect(&intersection,&dirty,&channelLabels_[i]))
+            ui_->text(dc,channelLabels_[i],channelNames[i],Type::caption,c.muted,DT_SINGLELINE|DT_VCENTER|DT_CENTER);
+}
+
+void ColorPicker::toggle_alpha(int index) {
+    if(openAlpha_>=0) {
+        set_tool_button_active(alphaButtons_[openAlpha_],false);
+        if(openAlpha_==index) index=-1;
+    }
+    openAlpha_=index;
+    if(index<0) {
+        ShowWindow(alpha_,SW_HIDE);
+        return;
+    }
+    select_slot(ColorSlot(index));
+    set_tool_button_active(alphaButtons_[index],true);
+    layout();
+    SetFocus(alpha_);
 }
 
 void ColorPicker::paint_slider(HWND control,HDC dc) {
     RECT area{};
     GetClientRect(control,&area);
     fill(dc,area,ui_->colors().surface);
+    if(control==alpha_&&alphaButtons_[0]) {
+        const int mid=area.right/2,pad=ui_->px(9);
+        const RECT bar{mid-ui_->px(6),pad,mid+ui_->px(6),std::max<LONG>(pad+1,area.bottom-pad)};
+        std::array<std::uint32_t,192> stops{};
+        for(unsigned y=0;y<96;++y) for(unsigned x=0;x<2;++x)
+            stops[y*2+x]=blend(rgb_,255-y*255/95,((y/3+x)&1)?151:230);
+        bitmap(dc,bar,2,96,stops.data());
+        frame(dc,bar,ui_->colors().border,ui_->px(1));
+        marker(dc,*ui_,mid,bar.top+MulDiv(255-a_,bar.bottom-bar.top-1,255),ui_->px(6));
+        frame(dc,area,ui_->colors().focus,ui_->px(1));
+        return;
+    }
     RECT thumb{},track{};
     SendMessageW(control,TBM_GETTHUMBRECT,0,reinterpret_cast<LPARAM>(&thumb));
     SendMessageW(control,TBM_GETCHANNELRECT,0,reinterpret_cast<LPARAM>(&track));
@@ -528,6 +647,9 @@ void ColorPicker::choose(POINT p,bool hueChanged) {
 
 LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
+    case WM_SHOWWINDOW:
+        if(!wp&&openAlpha_>=0) toggle_alpha(-1);
+        break;
     case WM_SIZE:layout();return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
@@ -548,18 +670,22 @@ LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
         SetTextColor(dc,ui_->colors().text);SetBkColor(dc,ui_->colors().surface);
         return reinterpret_cast<LRESULT>(ui_->surface_brush());
     }
-    case WM_HSCROLL:
+    case WM_VSCROLL:case WM_HSCROLL:
         if(reinterpret_cast<HWND>(lp)==hue_) {
             const int hue=int(SendMessageW(hue_,TBM_GETPOS,0,0));
             if(h_!=hue) {
                 h_=hue;
+                InvalidateRect(hue_,nullptr,FALSE);
                 InvalidateRect(window_,&square_,FALSE);
                 changed();
             }
         } else if(reinterpret_cast<HWND>(lp)==alpha_) {
-            const int alpha=int(SendMessageW(alpha_,TBM_GETPOS,0,0));
+            const int position=int(SendMessageW(alpha_,TBM_GETPOS,0,0));
+            const int alpha=alphaButtons_[0]?255-position:position;
             if(a_!=alpha) {
                 a_=alpha;
+                // Custom markers extend past the native thumb's dirty rectangle.
+                InvalidateRect(alpha_,nullptr,FALSE);
                 write_hex();
                 if(!swatches_[0]) InvalidateRect(window_,&swatch_,FALSE);
                 publish();
@@ -567,6 +693,15 @@ LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
         }
         return 0;
     case WM_COMMAND:
+        if(HIWORD(wp)==BN_CLICKED&&LOWORD(wp)>=alphaButtonId&&LOWORD(wp)<alphaButtonId+2) {
+            toggle_alpha(LOWORD(wp)-alphaButtonId);
+            return 0;
+        }
+        if(!writing_&&LOWORD(wp)>=channelId&&LOWORD(wp)<channelId+channels_.size()) {
+            if(HIWORD(wp)==EN_CHANGE||HIWORD(wp)==EN_KILLFOCUS)
+                read_channel(LOWORD(wp)-channelId,HIWORD(wp)==EN_KILLFOCUS);
+            return 0;
+        }
         if(HIWORD(wp)==BN_CLICKED && LOWORD(wp)>=quickColorId && LOWORD(wp)<quickColorId+quickColors_.size()) {
             const auto value=quickValues_[LOWORD(wp)-quickColorId];
             if(liveInput_ && color()==value)
@@ -590,9 +725,9 @@ LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
         if(!dragButton_ && PtInRect(&square_,p) && (msg==WM_LBUTTONDOWN || swatches_[0])) {
             SetFocus(window_);
             bool restoreHue=false;
-            if(msg==WM_RBUTTONDOWN) {
+            if(swatches_[0]) {
                 const int hue=h_;
-                select_slot(ColorSlot::secondary);
+                select_slot(msg==WM_RBUTTONDOWN?ColorSlot::secondary:ColorSlot::primary);
                 restoreHue=h_!=hue;
                 if(restoreHue) {
                     h_=hue;
@@ -610,9 +745,14 @@ LRESULT ColorPicker::message(UINT msg,WPARAM wp,LPARAM lp) {
         if(dragButton_) choose({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
         return 0;
     case WM_LBUTTONUP:case WM_RBUTTONUP:
-        if(dragButton_==msg) {choose({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});dragButton_=0;ReleaseCapture();}
+        if(dragButton_==msg) {choose({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});ReleaseCapture();}
         return 0;
-    case WM_CAPTURECHANGED:dragButton_=0;return 0;
+    case WM_CAPTURECHANGED:
+        if(dragButton_) {
+            dragButton_=0;
+            if(swatches_[0]) SendMessageW(notification_,color_picker_drag_end,id_,0);
+        }
+        return 0;
     case WM_SETFOCUS:case WM_KILLFOCUS:InvalidateRect(window_,&square_,FALSE);break;
     case WM_GETDLGCODE:return DLGC_WANTARROWS;
     case WM_KEYDOWN:
@@ -637,6 +777,7 @@ LRESULT CALLBACK ColorPicker::procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     if(!self) return DefWindowProcW(hwnd,msg,wp,lp);
     const auto result=self->message(msg,wp,lp);
     if(msg==WM_NCDESTROY) {
+        self->sliderTip_=nullptr;
         self->window_=self->hex_=self->hue_=self->alpha_=nullptr;
         self->quickColors_={};
     }
@@ -645,7 +786,16 @@ LRESULT CALLBACK ColorPicker::procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 
 LRESULT CALLBACK ColorPicker::hex_proc(HWND edit,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref){
     auto* self=reinterpret_cast<ColorPicker*>(ref);
-    if(msg==WM_PAINT && GetFocus()!=edit) {
+    if(msg==WM_NCCALCSIZE&&self->alphaButtons_[0]) {
+        auto& area=wp?reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0]:*reinterpret_cast<RECT*>(lp);
+        const auto outer=area;
+        const auto result=DefSubclassProc(edit,msg,wp,lp);
+        const int pad=self->ui_->px(4);
+        area.left=outer.left+pad;
+        area.right=std::max(area.left,outer.right-pad);
+        return result;
+    }
+    if(msg==WM_PAINT && edit==self->hex_ && GetFocus()!=edit) {
         PAINTSTRUCT ps{};
         const auto dc=BeginPaint(edit,&ps);
         RECT area{};
@@ -660,17 +810,118 @@ LRESULT CALLBACK ColorPicker::hex_proc(HWND edit,UINT msg,WPARAM wp,LPARAM lp,UI
         EndPaint(edit,&ps);
         return 0;
     }
-    if(msg==WM_ERASEBKGND && GetFocus()!=edit) return 1;
+    if(msg==WM_ERASEBKGND && edit==self->hex_ && GetFocus()!=edit) return 1;
     if(msg==WM_KEYDOWN && wp==VK_RETURN) {
-        if(!self->read_hex()) MessageBeep(MB_ICONWARNING);
+        if(edit!=self->hex_) self->read_channel(GetDlgCtrlID(edit)-channelId,true);
+        else if(!self->read_hex()) MessageBeep(MB_ICONWARNING);
         return 0;
     }
     if(msg==WM_NCDESTROY) RemoveWindowSubclass(edit,hex_proc,id);
     return DefSubclassProc(edit,msg,wp,lp);
 }
 
+void ColorPicker::slider_tip(HWND slider,POINT point,int value) {
+    TTTOOLINFOW info{sizeof(info)};
+    info.hwnd=window_;
+    info.uId=1;
+    info.uFlags=TTF_TRACK|TTF_ABSOLUTE|TTF_TRANSPARENT;
+    const auto tool=reinterpret_cast<LPARAM>(&info);
+    if(value<0) {
+        if(sliderTip_) SendMessageW(sliderTip_,TTM_TRACKACTIVATE,FALSE,tool);
+        tipValue_=-1;
+        return;
+    }
+    if(value!=tipValue_) {
+        wchar_t text[12]{};
+        swprintf_s(text,slider==alpha_?L"%d":L"%d°",value);
+        info.lpszText=text;
+        if(!sliderTip_) {
+            sliderTip_=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE,TOOLTIPS_CLASSW,nullptr,
+                WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX|TTS_NOANIMATE|TTS_NOFADE,
+                0,0,0,0,window_,nullptr,GetModuleHandleW(nullptr),nullptr);
+            if(!sliderTip_) return;
+            if(!SendMessageW(sliderTip_,TTM_ADDTOOLW,0,tool)) {
+                DestroyWindow(sliderTip_);
+                sliderTip_=nullptr;
+                return;
+            }
+        } else SendMessageW(sliderTip_,TTM_UPDATETIPTEXTW,0,tool);
+    }
+    ClientToScreen(slider,&point);
+    const int gap=ui_->px(18);
+    int x=point.x+gap,y=point.y-ui_->px(slider==hue_?36:12);
+    MONITORINFO monitor{sizeof(monitor)};
+    if(GetMonitorInfoW(MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST),&monitor)) {
+        const auto& work=monitor.rcWork;
+        if(x+ui_->px(48)>work.right) x=point.x-gap-ui_->px(48);
+        if(y<work.top&&slider==hue_) y=point.y+gap;
+        y=std::clamp(y,int(work.top),int(work.bottom)-ui_->px(28));
+    }
+    SendMessageW(sliderTip_,TTM_TRACKPOSITION,0,MAKELPARAM(x,y));
+    if(tipValue_<0) SendMessageW(sliderTip_,TTM_TRACKACTIVATE,TRUE,tool);
+    tipValue_=value;
+}
+
+void ColorPicker::slide(HWND slider,POINT point) {
+    const bool vertical=slider==alpha_;
+    RECT track{};
+    if(vertical) {
+        GetClientRect(slider,&track);
+        track.top=ui_->px(9);
+        track.bottom-=track.top;
+    } else SendMessageW(slider,TBM_GETCHANNELRECT,0,reinterpret_cast<LPARAM>(&track));
+    const int span=std::max(1L,vertical?track.bottom-track.top-1:track.right-track.left-1);
+    const int offset=vertical?point.y-track.top:point.x-track.left;
+    const int pos=MulDiv(std::clamp(offset,0,span),vertical?255:359,span);
+    SendMessageW(slider,TBM_SETPOS,!vertical,pos);
+    SendMessageW(window_,vertical?WM_VSCROLL:WM_HSCROLL,TB_THUMBTRACK,reinterpret_cast<LPARAM>(slider));
+    if(GetCapture()==slider) slider_tip(slider,point,vertical?a_:h_);
+}
+
 LRESULT CALLBACK ColorPicker::slider_proc(HWND slider,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref) {
     auto* self=reinterpret_cast<ColorPicker*>(ref);
+    if(self->alphaButtons_[0]) {
+        switch(msg) {
+        case WM_LBUTTONDOWN:case WM_RBUTTONDOWN:
+            if(self->sliderRelease_) return 0;
+            SetFocus(slider);
+            if(slider==self->hue_)
+                self->select_slot(msg==WM_RBUTTONDOWN?ColorSlot::secondary:ColorSlot::primary);
+            self->sliderRelease_=msg==WM_RBUTTONDOWN?WM_RBUTTONUP:WM_LBUTTONUP;
+            SetCapture(slider);
+            self->slide(slider,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+            return 0;
+        case WM_MOUSEMOVE:
+            if(self->sliderRelease_&&GetCapture()==slider)
+                self->slide(slider,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+            return 0;
+        case WM_LBUTTONUP:case WM_RBUTTONUP:
+            if(self->sliderRelease_==msg&&GetCapture()==slider) {
+                self->slide(slider,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if(self->sliderRelease_) {
+                self->sliderRelease_=0;
+                self->slider_tip(slider,{},-1);
+                SendMessageW(self->notification_,color_picker_drag_end,self->id_,0);
+            }
+            break;
+        case WM_KILLFOCUS:
+            if(GetCapture()==slider) ReleaseCapture();
+            if(slider==self->alpha_&&self->openAlpha_>=0&&
+               reinterpret_cast<HWND>(wp)!=self->alphaButtons_[self->openAlpha_])
+                self->toggle_alpha(-1);
+            break;
+        case WM_KEYDOWN:
+            if(slider==self->alpha_&&(wp==VK_ESCAPE||wp==VK_RETURN)) {
+                SetFocus(self->window_);
+                return 0;
+            }
+            break;
+        }
+    }
     switch(msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};

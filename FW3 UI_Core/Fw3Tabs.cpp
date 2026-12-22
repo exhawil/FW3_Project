@@ -37,6 +37,8 @@ bool Tabs::create(HWND owner, HINSTANCE instance, UINT id, const Context& ui, Ta
 
 void Tabs::appearance() noexcept {
     if (!window_) return;
+    bar_ = {};
+    barIndex_ = -1;
     (void)SetWindowTheme(window_, ui_->high_contrast() ? nullptr : L"", nullptr);
     ui_->set_font(window_);
     const int height=kind_==TabKind::sections?tab_strip_height:tab_strip_height-space::xs;
@@ -89,8 +91,8 @@ int Tabs::selected() const noexcept {
 int Tabs::height() const noexcept {
     int height = ui_->px(tab_strip_height);
     // Document tabs occupy a single fixed-height row, even when scrolled.
-    const int count = kind_ == TabKind::documents ? std::min(1,TabCtrl_GetItemCount(window_))
-                                                 : TabCtrl_GetItemCount(window_);
+    if (kind_ == TabKind::documents) return height;
+    const int count = TabCtrl_GetItemCount(window_);
     for (int index = 0; index < count; ++index) {
         RECT bounds{};
         if (tab_rect(index, bounds)) height = std::max(height, int(bounds.bottom) + ui_->px(space::xs));
@@ -102,16 +104,41 @@ bool Tabs::tab_rect(int index, RECT& bounds) const noexcept {
     if (!TabCtrl_GetItemRect(window_, index, &bounds)) return false;
     if (kind_ == TabKind::documents) {
         bounds.top = ui_->px(space::xs / 2);
-        bounds.bottom = bounds.top + ui_->px(tab_strip_height - space::xs);
+        bounds.bottom = ui_->px(tab_strip_height);
     }
     return true;
 }
 
 RECT Tabs::close_rect(RECT tab) const noexcept {
+    tab = detail::tab_face(*ui_,tab);
     const int extent = ui_->px(20);
     const LONG top = tab.top + (tab.bottom - tab.top - extent) / 2;
     const LONG right = tab.right - ui_->px(closeInset);
     return {right - extent, top, right, top + extent};
+}
+
+// Resolve the final selection after the owner has handled TCN_SELCHANGE.
+void Tabs::sync_bar() noexcept {
+    const int index = selected();
+    RECT bounds{};
+    if (index < 0 || !tab_rect(index,bounds)) {
+        barIndex_ = -1;
+        bar_ = {};
+        return;
+    }
+    const auto dest = detail::active_bar(*ui_,bounds);
+    if (index == barIndex_ && EqualRect(&dest,&bar_.to)) return;
+    const int previous = barIndex_;
+    barIndex_ = index;
+    // A scroll, wrap or DPI change invalidates the old coordinate space.
+    if (previous >= 0 && previous != index && dest.top == bar_.to.top &&
+        tab_rect(previous,bounds) && bounds.left == bar_.to.left &&
+        IsWindowVisible(window_) && !ui_->high_contrast() && detail::BarSlide::enabled()) {
+        bar_.start(window_,bar_.current,dest);
+    } else {
+        bar_.frameToken = 0;
+        bar_.current = bar_.to = dest;
+    }
 }
 
 void Tabs::paint(HDC dc, const RECT& dirty) const noexcept {
@@ -133,6 +160,13 @@ void Tabs::paint(HDC dc, const RECT& dirty) const noexcept {
         if (IntersectRect(&visible, &bounds, &clip))
             paint_tab(dc,index,bounds,index == active,index == focused,enabled);
     }
+    RECT bar{};
+    if (active >= 0 && tab_rect(active,bar)) {
+        bar = bar_.frameToken && active == barIndex_ ? bar_.current : detail::active_bar(*ui_,bar);
+        RECT visible{};
+        if (IntersectRect(&visible,&bar,&clip))
+            fill(dc,visible,enabled ? ui_->colors().accent : ui_->colors().disabledText);
+    }
 }
 
 void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, bool enabled) const noexcept {
@@ -143,8 +177,7 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     const auto background = active && enabled ? (contrast ? c.accent : c.pressed) : over ? c.hover :
         section ? c.surface : c.subtle;
     const auto foreground = !enabled ? c.disabledText : active && contrast ? c.onAccent : active || over ? c.text : c.muted;
-    auto face = bounds;
-    if (section) face.bottom -= ui_->px(metrics::activeBarGap) + ui_->px(metrics::activeBarHeight);
+    const auto face = detail::tab_face(*ui_,bounds);
     const auto edge = focused ? c.focus : active && enabled && !contrast ? c.accent :
                       section || over ? c.line : background;
     const int radius = ui_->px(metrics::controlCorner + 1);
@@ -155,13 +188,6 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
         fill(dc,{face.right-radius,face.top,face.right,face.top+radius},outline);
         if (outline != background)
             fill(dc,{face.right-radius,face.top+stroke,face.right-stroke,face.top+radius},background);
-    }
-    if (active && (section || !contrast || !enabled)) {
-        const int inset = ui_->px(space::sm);
-        const auto color = enabled ? c.accent : c.disabledText;
-        const int height = ui_->px(metrics::activeBarHeight);
-        detail::rounded_face(dc,{bounds.left+inset,bounds.bottom-height,bounds.right-inset,bounds.bottom},
-                             *ui_,color,color,height/2,1);
     }
     TCITEMW text{};
     text.mask = TCIF_TEXT | TCIF_PARAM;
@@ -261,10 +287,24 @@ void Tabs::request_close(int index) const noexcept {
 
 LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR reference) noexcept {
     auto& tabs = *reinterpret_cast<Tabs*>(reference);
+    if (message >= 0xc000 && message == detail::BarSlide::message()) {
+        auto& bar = tabs.bar_;
+        if (wp && wp == bar.frameToken) {
+            const auto old = bar.current;
+            bar.advance(hwnd,lp);
+            if (!EqualRect(&old,&bar.current)) {
+                RECT dirty{};
+                UnionRect(&dirty,&old,&bar.current);
+                InvalidateRect(hwnd,&dirty,FALSE);
+            }
+        }
+        return 0;
+    }
     switch (message) {
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
+        tabs.sync_bar();
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
         thread_local detail::PaintBuffer buffer;
@@ -279,7 +319,11 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         return 0;
     }
     case TCM_INSERTITEMW: case TCM_INSERTITEMA: case TCM_DELETEITEM: case TCM_DELETEALLITEMS:
-    case TCM_SETCURSEL: case TCM_SETCURFOCUS: case WM_HSCROLL: case WM_SIZE:
+    case WM_HSCROLL: case WM_SIZE: case WM_THEMECHANGED: case WM_SHOWWINDOW:
+        tabs.bar_ = {};
+        tabs.barIndex_ = -1;
+        [[fallthrough]];
+    case TCM_SETCURSEL: case TCM_SETCURFOCUS:
         tabs.reset_pointer();
         break;
     case WM_MOUSEMOVE: {
@@ -334,6 +378,8 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, procedure, id);
         tabs.reset_pointer();
+        tabs.bar_ = {};
+        tabs.barIndex_ = -1;
         tabs.window_ = nullptr;
         break;
     }

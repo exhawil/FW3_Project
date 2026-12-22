@@ -1,0 +1,38 @@
+cmake_minimum_required(VERSION 3.20)
+# Scan versioned source paths, including new application files but excluding build trees.
+find_package(Git REQUIRED)
+execute_process(COMMAND "${GIT_EXECUTABLE}" ls-files --cached --others --exclude-standard --
+    "*.cpp" "*.hpp" "*.html" "*.css"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/.."
+    OUTPUT_VARIABLE sources OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+string(REPLACE "\n" ";" sources "${sources}")
+set(checked 0)
+foreach(source IN LISTS sources)
+    if(NOT source MATCHES "^FW3 [^/]+/" OR source MATCHES "^FW3 UI_Core/")
+        continue()
+    endif()
+    set(path "${CMAKE_CURRENT_LIST_DIR}/../${source}")
+    if(NOT EXISTS "${path}")
+        continue()
+    endif()
+    math(EXPR checked "${checked}+1")
+    file(READ "${path}" code)
+    if(code MATCHES "CreateCoreWebView2Environment(WithOptions)?[ \t\r\n]*\\(")
+        message(SEND_ERROR "${source} - use Fw3WebView.hpp and create_webview_environment")
+    endif()
+    if(code MATCHES "WC_TABCONTROL[AW]?[, \t]|SysTabControl32")
+        message(SEND_ERROR "${source} - use fw3::ui::Tabs")
+    endif()
+    if(code MATCHES "::-webkit-scrollbar|scrollbar-gutter:[ \t]*stable" OR
+       (code MATCHES "SBS_VERT" AND NOT code MATCHES "style_vertical_scrollbar"))
+        message(SEND_ERROR "${source} - use the shared overlay scrollbar")
+    endif()
+    if(code MATCHES "ui::(fill|stroke|outline)\\([^;\n]*(splitter|[pP]aneDivider|additionalGrip|outlineGrip|historyGrip)" OR
+       (code MATCHES "(splitterWidth|panelGripWidth|additionalBar)" AND NOT code MATCHES "create_pane_divider"))
+        message(SEND_ERROR "${source} - use create_pane_divider")
+    endif()
+endforeach()
+if(checked EQUAL 0)
+    message(FATAL_ERROR "No FW3 application sources found")
+endif()
+message(STATUS "Shared UI checks ran on ${checked} application files")

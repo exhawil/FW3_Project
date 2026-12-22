@@ -104,7 +104,8 @@ private:
     int edge(int i)const;
     int divider(POINT pt)const;
     int handle(POINT pt)const;
-    int panelDip_{},panelGrab_{},expandedRows_{},panelChrome_{};
+    HWND panelDivider_{};
+    int panelDip_{},originalDip_{},originalHeight_{},expandedRows_{},panelChrome_{};
     int visible_rows(int height,int count)const;
     bool sizingPanel_{};
     int resize_{},grip_{-1};

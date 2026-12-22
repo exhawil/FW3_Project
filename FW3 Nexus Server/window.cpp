@@ -633,6 +633,7 @@ struct Window {
         (void)ui::style_list(context,rows);
         (void)ui::style_content_frame(rows,context);
         (void)ui::style_content_frame(output,context);
+        (void)ui::style_scrollbars(context,output);
         const auto images=ui::make_tool_images(rows,context,systemGroupIcons);
         if(images){
             ListView_SetImageList(rows,systemTable?images:nullptr,LVSIL_SMALL);

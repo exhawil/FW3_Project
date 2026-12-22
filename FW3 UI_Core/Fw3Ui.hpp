@@ -60,7 +60,7 @@ enum class Theme { light, dark };
 enum class Type { caption, body, strong, title, smallCaption, fineCaption };
 enum class Button { secondary, primary };
 enum class ButtonIconPlacement { centered, leading };
-enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation, segmentWithActiveBar };
+enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation, outlinedIcon };
 enum class Status { normal, positive, error };
 
 struct Palette {
@@ -199,9 +199,27 @@ void paint_floating_toolbar(HDC dc,RECT area,const Context& ui,const wchar_t* ti
 void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon) noexcept;
 [[nodiscard]] RECT toolbar_field_resize_grip(const Context& ui, RECT field) noexcept;
 void paint_toolbar_field_resize_grip(HDC dc, RECT grip, const Context& ui) noexcept;
-void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active = false) noexcept;
-[[nodiscard]] HWND create_pane_divider(HWND parent, const Context& ui) noexcept;
-void set_pane_divider_active(HWND divider, bool active) noexcept;
+inline constexpr UINT pane_resize = static_cast<UINT>(-861);
+enum class DividerDirection { vertical, horizontal };
+enum class PaneDrag { begin, move, commit, cancel };
+struct PaneResize {
+    NMHDR header;
+    PaneDrag phase;
+    int delta; // Movement perpendicular to the divider in DIP, relative to capture.
+};
+[[nodiscard]] HWND create_pane_divider(HWND parent, const Context& ui, DividerDirection direction) noexcept;
+
+namespace detail {
+struct BarSlide {
+    RECT from{}, to{}, current{};
+    ULONGLONG started{};
+    UINT_PTR frameToken{};
+    bool start(HWND target, RECT origin, RECT destination) noexcept;
+    bool advance(HWND target, LPARAM available) noexcept;
+    static bool enabled() noexcept;
+    static UINT message() noexcept;
+};
+}
 
 class PaneFrameRequest final {
 public:
@@ -331,6 +349,8 @@ private:
     static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR) noexcept;
 };
 [[nodiscard]] HBRUSH edit_colors(const Context& ui, HDC dc) noexcept;
+// Read full precision thumb positions for both overlay and system scroll events.
+[[nodiscard]] int scroll_track_position(HWND target, int bar, const SCROLLINFO& info) noexcept;
 [[nodiscard]] bool style_scrollbars(const Context& ui, HWND control) noexcept;
 [[nodiscard]] bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept;
 [[nodiscard]] bool style_list(const Context& ui, HWND control) noexcept;

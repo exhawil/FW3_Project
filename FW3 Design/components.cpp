@@ -89,25 +89,11 @@ struct Parts {
     }
 
     void scrollbar(int x, int y, int length, bool vertical) {
-        box(x, y, vertical ? 16 : length, vertical ? length : 16, L"스크롤 트랙", canvas);
         const int start = length / 4;
-        const int thumb = length / 3;
-        if (vertical) box(x + 5, y + start, 6, thumb, L"세로 스크롤 손잡이", border, 3);
-        else box(x + start, y + 5, thumb, 6, L"가로 스크롤 손잡이", border, 3);
-        for (const bool forward : {false, true}) {
-            const int rise = forward ? 2 : -2;
-            const auto label = forward ? (vertical ? L"아래로 스크롤" : L"오른쪽으로 스크롤")
-                                       : (vertical ? L"위로 스크롤" : L"왼쪽으로 스크롤");
-            const int cx = x + (!vertical && forward ? length - 8 : 8);
-            const int cy = y + (vertical && forward ? length - 8 : 8);
-            if (vertical) {
-                segment(cx - 3, cy - rise, cx, cy + rise, label);
-                segment(cx, cy + rise, cx + 3, cy - rise, label);
-            } else {
-                segment(cx - rise, cy - 3, cx + rise, cy, label);
-                segment(cx + rise, cy, cx - rise, cy + 3, label);
-            }
-        }
+        const int thumb = std::max(32,length / 3);
+        constexpr std::uint32_t overlay = 0xad21416b;
+        if (vertical) box(x + 8, y + start, 4, thumb, L"세로 스크롤 손잡이", overlay, 2);
+        else box(x + start, y + 8, thumb, 4, L"가로 스크롤 손잡이", overlay, 2);
     }
 };
 } // namespace

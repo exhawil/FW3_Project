@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3DocEdit VERSION 2.1.25 LANGUAGES C CXX RC)
+project(FW3DocEdit VERSION 2.1.30 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +48,7 @@ add_library(docedit_core STATIC document.cpp textview.cpp)
 target_link_libraries(docedit_core PUBLIC fw3_ui)
 add_executable(FW3DocEdit WIN32 window.cpp extensions.cpp history.cpp session.cpp mail_document.cpp docedit.rc
     ${viewer_sources} "${core}/Fw3PasswordDialog.rc")
+target_link_options(FW3DocEdit PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 target_include_directories(FW3DocEdit PRIVATE "${textview}")
 set_target_properties(FW3DocEdit PROPERTIES OUTPUT_NAME FW3DocumentEdit)
 target_link_libraries(FW3DocEdit PRIVATE docedit_core textview_core scintilla lexilla bcrypt)

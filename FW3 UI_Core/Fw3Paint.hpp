@@ -5,6 +5,16 @@
 
 namespace fw3::ui::detail {
 
+inline RECT active_bar(const Context& ui, RECT bounds) noexcept {
+    bounds.top = std::max(bounds.top, bounds.bottom - ui.px(metrics::activeBarHeight));
+    return bounds;
+}
+
+inline RECT tab_face(const Context& ui, RECT bounds) noexcept {
+    bounds.bottom = std::max(bounds.top, active_bar(ui,bounds).top - ui.px(metrics::activeBarGap));
+    return bounds;
+}
+
 // Return the actual stroke color for adjoining edges at fractional scales.
 COLORREF rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge,
                       int radius, int stroke) noexcept;

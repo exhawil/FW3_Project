@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FW3Design VERSION 0.2.66 LANGUAGES CXX RC)
+project(FW3Design VERSION 0.2.71 LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -22,6 +22,7 @@ target_link_libraries(design_canvas PUBLIC design_model fw3_ui gdiplus)
 
 add_executable(FW3DesignApp WIN32 window.cpp canvas_navigation.cpp icon_picker.cpp layer_picker.cpp
     design_clipboard.cpp shortcuts.cpp design.rc)
+target_link_options(FW3DesignApp PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 set_target_properties(FW3DesignApp PROPERTIES OUTPUT_NAME FW3Design)
 target_link_libraries(FW3DesignApp PRIVATE design_canvas imm32)
 target_link_options(FW3DesignApp PRIVATE /DELAYLOAD:imm32.dll)

@@ -582,7 +582,7 @@ void Canvas::scroll(int bar, int action) {
     case SB_PAGEUP: position -= static_cast<int>(si.nPage); break;
     case SB_PAGEDOWN: position += static_cast<int>(si.nPage); break;
     case SB_THUMBPOSITION:
-    case SB_THUMBTRACK: position = si.nTrackPos; break;
+    case SB_THUMBTRACK: position = ui::scroll_track_position(hwnd_,bar,si); break;
     case SB_TOP: position = 0; break;
     case SB_BOTTOM: position = si.nMax; break;
     default: return;

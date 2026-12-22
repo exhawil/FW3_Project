@@ -49,7 +49,7 @@ void PreviewPane::layout() noexcept {
                std::max(0L, bounds.bottom - margin - ui_->px(26)), TRUE);
     const auto size = columnWidths_[1] ? ui_->px(columnWidths_[1]) : std::min<LONG>(width / 3, ui_->px(110));
     const auto name = columnWidths_[0] ? ui_->px(columnWidths_[0]) :
-        width - size - GetSystemMetricsForDpi(SM_CXVSCROLL, ui_->dpi());
+        width - size - ((*ui_).high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, ui_->dpi()) : 0);
     if (ListView_GetColumnWidth(list_, 0) != std::max(1L, name)) ListView_SetColumnWidth(list_, 0, std::max(1L, name));
     if (ListView_GetColumnWidth(list_, 1) != std::max(1L, size)) ListView_SetColumnWidth(list_, 1, std::max(1L, size));
 }

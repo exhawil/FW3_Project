@@ -32,6 +32,9 @@ private:
     HWND window_{};
     const Context* ui_{};
     TabKind kind_{TabKind::documents};
+    detail::BarSlide bar_{};
+    int barIndex_ = -1;
+    void sync_bar() noexcept;
     int hoverTab_ = -1, hoverClose_ = -1, pressedClose_ = -1;
 
     bool tab_rect(int index, RECT& bounds) const noexcept;

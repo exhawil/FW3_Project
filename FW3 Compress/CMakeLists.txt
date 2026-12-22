@@ -28,6 +28,7 @@ target_compile_options(fw3 PRIVATE /utf-8 /O2)
 add_custom_command(TARGET fw3 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
  "${CMAKE_CURRENT_SOURCE_DIR}/7z.dll" "$<TARGET_FILE_DIR:fw3>")
 add_executable(FW3Compress WIN32 src/gui.cpp src/viewer.cpp src/app.rc)
+target_link_options(FW3Compress PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 target_compile_options(FW3Compress PRIVATE /utf-8)
 target_link_libraries(FW3Compress PRIVATE fw3_ui shell32 ole32 advapi32)
 foreach(target IN ITEMS fw3 FW3Compress)

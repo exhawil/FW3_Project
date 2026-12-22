@@ -76,7 +76,6 @@ constexpr UINT contactsDone = WM_APP + 157;
 constexpr UINT contactsStarted = WM_APP + 158;
 constexpr UINT attachmentsReady = WM_APP + 159;
 constexpr UINT startPreviewAssets = WM_APP + 160;
-constexpr UINT paneFrameReady = WM_APP + 161;
 constexpr UINT googleLoginProgress = WM_APP + 162;
 constexpr UINT folderDragPress = WM_APP + 163;
 constexpr UINT separateGoogleMailboxes = WM_APP + 164;
@@ -461,7 +460,6 @@ struct App {
     bool previewQueued{}, compactListControls{};
     ui::ToolbarLayout toolbar;
     ui::HorizontalDrag horizontalDrag;
-    ui::PaneFrameRequest paneFrame;
     HIMAGELIST folderIcons{};
     HMODULE richEdit{};
     ui::Theme theme = ui::read_theme(appName);
@@ -497,7 +495,7 @@ struct App {
     HTREEITEM primaryHeading{};
     HWND additionalHeader{};
     bool additionalOpen{true};
-    RECT additionalGrip{};
+    HWND additionalBar{};
     std::optional<MailSelectionDrag> mailDrag;
     bool folderLayoutQueued{};
     HWND folderDragTree{};
@@ -1041,7 +1039,7 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     const int available = cellsRight - cellsLeft;
     const int tileWidth = std::min(c.px(ui::mailAttachmentTileWidth),available);
     const bool scrollingFiles = attachments && a.previewImages.attachments.size() > static_cast<size_t>(available / tileWidth);
-    const int attachmentHeight = itemHeight + (scrollingFiles ? GetSystemMetricsForDpi(SM_CYHSCROLL,c.dpi()) : 0);
+    const int attachmentHeight = itemHeight + (scrollingFiles && c.high_contrast() ? GetSystemMetricsForDpi(SM_CYHSCROLL,c.dpi()) : 0);
     const bool imageOptions = hasMessage && a.imageOptionsVisible && a.previewImages.html.externalImages;
     const bool readingFormat = hasMessage && !a.previewImages.html.body.empty();
     const int formatHeight = c.px(ui::metrics::toolbarButton);
@@ -1218,7 +1216,7 @@ void layout_folder_trees(App& a) {
         const LONG row = std::max(1,TreeView_GetItemHeight(a.additionalFolders));
         const LONG available = bottom - top;
         headerHeight = std::min(row,available);
-        gripHeight = a.additionalOpen ? std::min<LONG>(a.core.px(4),available-headerHeight) : 0;
+        gripHeight = a.additionalOpen ? std::min<LONG>(a.core.px(ui::metrics::paneDivider),available-headerHeight) : 0;
         const LONG primaryRows = visible_folder_rows(a.folders,a.primaryHeading,10);
         const LONG primarySpace = primaryRows * TreeView_GetItemHeight(a.folders);
         const LONG rowsAvailable = std::max(0L,(available-primarySpace-headerHeight-gripHeight)/row);
@@ -1232,16 +1230,20 @@ void layout_folder_trees(App& a) {
         split -= std::min(available,height);
     }
     a.displayedAdditionalHeight = a.core.dip(bottom-split);
-    a.additionalGrip = {0,split,width,split+gripHeight};
+    const bool resizing = a.resizing == ResizeTarget::additional;
+    const ui::PaneLayoutPaint primary(resizing ? a.folders : nullptr);
+    const ui::PaneLayoutPaint secondary(resizing ? a.additionalFolders : nullptr);
     const LONG headerBottom = split+gripHeight+headerHeight;
     const ui::WindowPlacement trees[]{
         {a.folders,{0,top,width,split}},
+        {a.additionalBar,{0,split,width,split+gripHeight},gripHeight ? 1 : -1},
         {a.additionalHeader,{0,split+gripHeight,width,headerBottom},headerHeight ? 1 : -1},
         {a.additionalFolders,{0,headerBottom,width,bottom},headerBottom < bottom ? 1 : -1}
     };
     ui::place_windows(trees);
     RECT damage{0,top,width,bottom};
-    InvalidateRect(a.window,&damage,FALSE);
+    if (resizing) primary.repaint(damage);
+    else if (a.resizing != ResizeTarget::navigation) InvalidateRect(a.window,&damage,FALSE);
 }
 
 void layout_mail_status(App& a) {
@@ -1364,8 +1366,8 @@ void layout(App& a, bool panesOnly = false) {
         {a.dateOrder,{sortRight - (compact ? c.px(88) : sortWidth),filterTop,sortRight,filterBottom}},
         {a.direction,{directionLeft,filterTop,orderRight,filterBottom}}
     };
-    layout_mail_status(a);
-    layout_folder_trees(a);
+    if (!panesOnly) layout_mail_status(a);
+    if (!panesOnly || a.resizing == ResizeTarget::navigation) layout_folder_trees(a);
     if (panesOnly && a.resizing == ResizeTarget::navigation) ui::place_windows(panes);
     else layout_reading(a,panes);
     if (panesOnly) {
@@ -3346,7 +3348,7 @@ INT_PTR CALLBACK hidden_web_folder_proc(HWND dialog,UINT message,WPARAM wp,LPARA
         RECT bounds{};
         GetClientRect(list,&bounds);
         LVCOLUMNW column{LVCF_WIDTH};
-        column.cx = bounds.right - GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi());
+        column.cx = bounds.right - (core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi()) : 0);
         ListView_InsertColumn(list,0,&column);
         for (int i = 0; i < static_cast<int>(form->paths.size()); ++i) {
             auto label = wide(std::string_view(form->paths[i]).substr(form->account.size()+1));
@@ -6323,7 +6325,7 @@ void layout_mailbox_dialog(HWND dialog,const ui::Context& core) {
     const int fixed[]{core.px(110),core.px(94),core.px(128)};
     RECT listClient{};
     GetClientRect(list,&listClient);
-    const int scroll = GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi());
+    const int scroll = (core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi()) : 0);
     const int widths[]{std::max(core.px(60),static_cast<int>(listClient.right)-fixed[0]-fixed[1]-fixed[2]-scroll),
                        fixed[0],fixed[1],fixed[2]};
     for (int i = 0; i < static_cast<int>(std::size(widths)); ++i)
@@ -6788,8 +6790,10 @@ void update_search_scope(App& a) {
 }
 
 void create_main_controls(App& a) {
-    a.navigationBar = ui::create_pane_divider(a.window,a.core);
-    a.readingBar = ui::create_pane_divider(a.window,a.core);
+    a.navigationBar = ui::create_pane_divider(a.window,a.core,ui::DividerDirection::vertical);
+    a.readingBar = ui::create_pane_divider(a.window,a.core,ui::DividerDirection::vertical);
+    a.additionalBar = ui::create_pane_divider(a.window,a.core,ui::DividerDirection::horizontal);
+    if (!a.navigationBar || !a.readingBar || !a.additionalBar) throw std::runtime_error("Could not create pane dividers");
     for (size_t i = 0; i < std::size(tools); ++i) {
         const auto& tool = tools[i];
         a.buttons[i] = child(a.window, WC_BUTTONW, tool.name, WS_TABSTOP, tool.command);
@@ -7261,9 +7265,6 @@ bool forward_draft(const fs::path& database, std::wstring_view id) {
 
 ResizeTarget resize_target(const App& a, POINT point) {
     if (a.reader) return ResizeTarget::none;
-    if (PtInRect(&a.additionalGrip,point)) return ResizeTarget::additional;
-    if (PtInRect(&a.navigationDivider,point)) return ResizeTarget::navigation;
-    if (PtInRect(&a.readingDivider,point)) return ResizeTarget::reading;
     const auto grip = ui::toolbar_field_resize_grip(a.core,a.toolbar.item(fieldGroup,0));
     return PtInRect(&grip,point) ? ResizeTarget::search : ResizeTarget::none;
 }
@@ -7273,21 +7274,15 @@ int& preferred_size(App& a, ResizeTarget target) {
     if (target == ResizeTarget::additional) return a.preferredAdditionalHeight;
     return a.preferredSearch;
 }
-bool begin_resize(App& a,POINT point,ResizeTarget target = ResizeTarget::none) {
-    if (target == ResizeTarget::none) target = resize_target(a,point);
-    const bool vertical = target == ResizeTarget::additional;
-    if (target == ResizeTarget::none || !a.horizontalDrag.begin(a.window,vertical ? point.y : point.x)) return false;
-    a.resizing = target;
-    a.resizeOriginal = preferred_size(a,target);
-    a.resizeStart = target == ResizeTarget::navigation ? a.displayedLeft :
-        target == ResizeTarget::reading ? a.displayedRight : vertical ? a.displayedAdditionalHeight : a.displayedSearch;
-    SetCursor(LoadCursorW(nullptr,vertical ? IDC_SIZENS : IDC_SIZEWE));
-    if (target == ResizeTarget::navigation) ui::set_pane_divider_active(a.navigationBar,a.resizing == target);
-    if (target == ResizeTarget::reading) ui::set_pane_divider_active(a.readingBar,a.resizing == target);
+bool begin_resize(App& a,POINT point) {
+    if (resize_target(a,point) != ResizeTarget::search || !a.horizontalDrag.begin(a.window,point.x)) return false;
+    a.resizing = ResizeTarget::search;
+    a.resizeOriginal = a.preferredSearch;
+    a.resizeStart = a.displayedSearch;
+    SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));
     return true;
 }
-void drag_resize(App& a,int coordinate) {
-    const auto delta = a.horizontalDrag.delta(a.core,coordinate);
+void drag_resize(App& a,int delta) {
     if (a.resizing == ResizeTarget::additional) {
         const auto row = a.core.dip(TreeView_GetItemHeight(a.additionalFolders));
         const auto available = a.core.dip(a.statusArea.top-a.navigationHeader.bottom);
@@ -7321,7 +7316,13 @@ void drag_resize(App& a,int coordinate) {
 void finish_resize(App& a, bool save) {
     const auto target = a.resizing;
     if (target == ResizeTarget::none) return;
-    a.paneFrame.cancel();
+    const auto bar = target == ResizeTarget::navigation ? a.navigationBar :
+                     target == ResizeTarget::reading ? a.readingBar :
+                     target == ResizeTarget::additional ? a.additionalBar : nullptr;
+    if (bar && GetCapture() == bar) {
+        SendMessageW(bar,WM_CANCELMODE,0,0);
+        return;
+    }
     auto& value = preferred_size(a,target);
     if (save) {
         const auto key = target == ResizeTarget::navigation ? L"NavigationWidth" :
@@ -7335,8 +7336,6 @@ void finish_resize(App& a, bool save) {
     }
     a.resizing = ResizeTarget::none;
     a.horizontalDrag.end();
-    if (target == ResizeTarget::navigation) ui::set_pane_divider_active(a.navigationBar,a.resizing == target);
-    if (target == ResizeTarget::reading) ui::set_pane_divider_active(a.readingBar,a.resizing == target);
 }
 
 void check_mailbox_view(App& a) {
@@ -7438,10 +7437,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND: return 1;
         case WM_SETCURSOR: {
             POINT point{};
-            if (a->resizing != ResizeTarget::none || (LOWORD(lp) == HTCLIENT && GetCursorPos(&point)
+            if (a->resizing == ResizeTarget::search || (LOWORD(lp) == HTCLIENT && GetCursorPos(&point)
                 && ScreenToClient(window,&point) && resize_target(*a,point) != ResizeTarget::none)) {
-                const auto target = a->resizing != ResizeTarget::none ? a->resizing : resize_target(*a,point);
-                SetCursor(LoadCursorW(nullptr,target == ResizeTarget::additional ? IDC_SIZENS : IDC_SIZEWE)); return TRUE;
+                SetCursor(LoadCursorW(nullptr,IDC_SIZEWE)); return TRUE;
             }
             break;
         }
@@ -7502,17 +7500,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 update_folder_drag(*a,point);
                 return 0;
             }
-            if (a->resizing != ResizeTarget::none) {
-                const int x = GET_X_LPARAM(lp);
-                if (a->resizing == ResizeTarget::additional) drag_resize(*a,GET_Y_LPARAM(lp));
-                else if (a->resizing == ResizeTarget::search || !a->paneFrame.request(window,paneFrameReady,x))
-                    drag_resize(*a,x);
+            if (a->resizing == ResizeTarget::search) {
+                drag_resize(*a,a->horizontalDrag.delta(a->core,GET_X_LPARAM(lp)));
                 return 0;
             }
             break;
-        case paneFrameReady:
-            if (const auto x = a->paneFrame.take(wp)) drag_resize(*a,*x);
-            return 0;
         case WM_LBUTTONUP:
             if (!a->draggedFolder.first.empty()) {
                 if (a->folderDragOrigin) {
@@ -7532,8 +7524,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 move_dragged_folder(*a,point);
                 return 0;
             }
-            if (a->resizing != ResizeTarget::none) {
-                drag_resize(*a,a->resizing == ResizeTarget::additional ? GET_Y_LPARAM(lp) : GET_X_LPARAM(lp));
+            if (a->resizing == ResizeTarget::search) {
+                drag_resize(*a,a->horizontalDrag.delta(a->core,GET_X_LPARAM(lp)));
                 finish_resize(*a,true);
                 return 0;
             }
@@ -7574,12 +7566,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                         {a->dateBand.left + gap,a->dateBand.top + gap + (a->dateLineHeight - iconSize) / 2},paper.colors().muted);
             }
             ui::paint_section_header(dc,a->navigationHeader,c,L"메일함");
-            if (!IsRectEmpty(&a->additionalGrip))
-                ui::fill(dc,a->additionalGrip,c.colors().line);
             ui::paint_section_header(dc,a->listHeader,c,L"",true);
             ui::paint_section_header(dc,a->readingHeader,c,L"메일");
-            if (!a->navigationBar) ui::paint_pane_divider(dc,a->navigationDivider,c,a->resizing == ResizeTarget::navigation);
-            if (!a->readingBar) ui::paint_pane_divider(dc,a->readingDivider,c,a->resizing == ResizeTarget::reading);
             ui::paint_status_bar(dc,a->statusArea,c);
             r.bottom = c.px(a->toolbarHeight);
             ui::paint_toolbar(dc, r, c, {});
@@ -7708,7 +7696,23 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             restore_mail_window(window);
             return TRUE;
         }
-        case WM_NOTIFY: return notify(*a, lp);
+        case WM_NOTIFY:
+            if (lp && reinterpret_cast<const NMHDR*>(lp)->code == ui::pane_resize) {
+                const auto& event = *reinterpret_cast<const ui::PaneResize*>(lp);
+                if (event.phase == ui::PaneDrag::begin) {
+                    const bool left = event.header.hwndFrom == a->navigationBar;
+                    const bool bottom = event.header.hwndFrom == a->additionalBar;
+                    a->resizing = bottom ? ResizeTarget::additional : left ? ResizeTarget::navigation : ResizeTarget::reading;
+                    a->resizeOriginal = preferred_size(*a,a->resizing);
+                    a->resizeStart = bottom ? a->displayedAdditionalHeight : left ? a->displayedLeft : a->displayedRight;
+                } else if (event.phase == ui::PaneDrag::cancel) finish_resize(*a,false);
+                else {
+                    drag_resize(*a,event.delta);
+                    if (event.phase == ui::PaneDrag::commit) finish_resize(*a,true);
+                }
+                return 0;
+            }
+            return notify(*a, lp);
         case searchDone: finish_search(*a); return 0;
         case mailboxOpenDone: finish_mailbox_open(*a); return 0;
         case folderUnreadDone: finish_folder_unread(*a); return 0;

@@ -2,7 +2,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:var(--canvas);color:var(--text);font:var(--body,14px)/1.45 "Segoe UI","Malgun Gothic",sans-serif;height:100vh;display:flex;flex-direction:column}
+body{color-scheme:var(--scheme,normal);margin:0;background:var(--canvas);color:var(--text);font:var(--body,14px)/1.45 "Segoe UI","Malgun Gothic",sans-serif;height:100vh;display:flex;flex-direction:column}
 main{display:grid;grid-template-columns:minmax(0,1fr) 372px;flex:1;min-height:0}
 nav,aside{min-width:0;min-height:0}
 nav{display:flex;flex-direction:column;border-right:1px solid var(--line)}
@@ -161,7 +161,7 @@ progress::-webkit-progress-value{background:var(--accent);border-radius:6px}
 #summary{display:flex;align-items:center;gap:2px 12px;flex:1 1 290px;min-width:0;flex-wrap:wrap}
 #workspace>header{gap:4px 12px}
 #probeBack{margin-left:auto}
-#probeTable{overflow-anchor:none;scrollbar-gutter:stable}
+#probeTable{overflow-anchor:none}
 #probeTable td{height:var(--row,30px);padding:0 7px;line-height:1.2}
 #probeTable .space td{padding:0;border:0}
 #probeTable th{padding:5px 7px;z-index:1}

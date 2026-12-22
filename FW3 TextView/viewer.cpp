@@ -53,7 +53,7 @@ enum Command {
 };
 constexpr int defaultTextPoints = ui::metrics::bodyText * 3 / 4;
 constexpr int minimumZoom = 6 - defaultTextPoints, maximumZoom = 24 - defaultTextPoints;
-constexpr int panelGripWidth = 6, defaultOutlineWidth = 248, minimumOutlineWidth = 112;
+constexpr int panelGripWidth = ui::metrics::paneDivider, defaultOutlineWidth = 248, minimumOutlineWidth = 112;
 constexpr int minimumDocumentWidth = 112, maximumOutlineWidth = 8192;
 
 enum class PanelGrip { none, outline, history };
@@ -230,7 +230,8 @@ private:
     std::vector<HistoryRow> historyRows_;
     std::shared_ptr<HistoryJob> historyJob_;
     std::shared_ptr<ArchiveJob> archiveJob_;
-    int historyWidth_ = 296, outlineWidth_ = defaultOutlineWidth, panelDragOffset_{};
+    int historyWidth_ = 296, outlineWidth_ = defaultOutlineWidth, panelOriginal_{}, panelStart_{};
+    HWND outlineBar_{}, historyBar_{};
     PanelGrip draggingPanel_ = PanelGrip::none;
     bool historyOpen_{};
     bool viewingArchived_{}, historyError_{};
@@ -429,8 +430,10 @@ void Viewer::layout(bool placeToolbar) {
         if (source_.hwnd()) ui::place(source_.hwnd(), area);
         if (pdf_) ui::place(pdfView_.hwnd(), area);
     }
+    const ui::WindowPlacement bars[]{{outlineBar_,outlineGrip_},{historyBar_,historyGrip_}};
+    ui::place_windows(bars);
     schedule_find_paint();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (draggingPanel_ == PanelGrip::none) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void Viewer::show_status(std::wstring status) {
@@ -1730,6 +1733,9 @@ void Viewer::command(int id) {
 LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_CREATE:
+        outlineBar_ = ui::create_pane_divider(hwnd_,ui_,ui::DividerDirection::vertical);
+        historyBar_ = ui::create_pane_divider(hwnd_,ui_,ui::DividerDirection::vertical);
+        if (!outlineBar_ || !historyBar_) return -1;
         open_ = button(openFile, L"파일 열기", ui::ToolIcon::folder, ui::ToolLabel::iconOnly);
         sourceButton_ = button(sourceView, L"원본", ui::ToolIcon::files, ui::ToolLabel::segment,
                                WS_GROUP | BS_AUTORADIOBUTTON);
@@ -1785,6 +1791,38 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         break;
     case WM_NOTIFY: {
         const auto& header = *reinterpret_cast<const NMHDR*>(lp);
+        if (header.code == ui::pane_resize) {
+            const auto& event = *reinterpret_cast<const ui::PaneResize*>(lp);
+            const bool outline = header.hwndFrom == outlineBar_;
+            auto& preferred = outline ? outlineWidth_ : historyWidth_;
+            RECT client{};
+            GetClientRect(hwnd_, &client);
+            const auto width = ui_.dip(client.right);
+            if (event.phase == ui::PaneDrag::begin) {
+                draggingPanel_ = outline ? PanelGrip::outline : PanelGrip::history;
+                panelOriginal_ = preferred;
+                panelStart_ = outline ? ui_.dip(outlineGrip_.left) : width-ui_.dip(historyGrip_.left)-panelGripWidth;
+                return 0;
+            }
+            int next = panelOriginal_;
+            if (event.delta && outline) {
+                const int limit = outline_width_limit(IsRectEmpty(&historyGrip_) ? width : ui_.dip(historyGrip_.left));
+                next = std::max(minimumOutlineWidth,std::min(panelStart_+event.delta,limit));
+            } else if (event.delta) {
+                next = std::clamp(panelStart_-event.delta,192,std::max(192,width-minimumDocumentWidth));
+            }
+            if (preferred != next) {
+                const ui::PaneLayoutPaint frame(header.hwndFrom);
+                const auto grip = outline ? outlineGrip_ : historyGrip_;
+                preferred = next;
+                layout(false);
+                frame.repaint({0,grip.top,client.right,grip.bottom});
+            }
+            if (event.phase != ui::PaneDrag::move) draggingPanel_ = PanelGrip::none;
+            if (event.phase == ui::PaneDrag::commit && preferred != panelOriginal_)
+                (void)ui::write_setting(settings,outline ? L"OutlineWidth" : L"HistoryWidth",static_cast<DWORD>(preferred));
+            return 0;
+        }
         if (header.hwndFrom == historyList_) {
             if (header.code == NM_CUSTOMDRAW) {
                 const auto& draw = *reinterpret_cast<const NMLVCUSTOMDRAW*>(lp);
@@ -1865,69 +1903,6 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
     case WM_MOUSEHWHEEL:
         if (pdf_) return SendMessageW(pdfView_.hwnd(), message, wp, lp);
         return showingSource_ ? 0 : SendMessageW(canvas_.hwnd(), message, wp, lp);
-    case WM_SETCURSOR:
-        if (LOWORD(lp) == HTCLIENT && reinterpret_cast<HWND>(wp) == hwnd_) {
-            POINT point{};
-            GetCursorPos(&point);
-            ScreenToClient(hwnd_, &point);
-            if (draggingPanel_ != PanelGrip::none || PtInRect(&outlineGrip_, point) || PtInRect(&historyGrip_, point)) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                return TRUE;
-            }
-        }
-        break;
-    case WM_LBUTTONDOWN: {
-        const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (PtInRect(&outlineGrip_, point)) {
-            draggingPanel_ = PanelGrip::outline;
-            panelDragOffset_ = point.x - outlineGrip_.left;
-        } else if (PtInRect(&historyGrip_, point)) {
-            draggingPanel_ = PanelGrip::history;
-            panelDragOffset_ = point.x - historyGrip_.left;
-        } else break;
-        SetCapture(hwnd_);
-        return 0;
-    }
-    case WM_MOUSEMOVE:
-        if (draggingPanel_ != PanelGrip::none) {
-            const auto& grip = draggingPanel_ == PanelGrip::outline ? outlineGrip_ : historyGrip_;
-            if (IsRectEmpty(&grip)) { ReleaseCapture(); return 0; }
-            const auto position = ui_.dip(GET_X_LPARAM(lp) - panelDragOffset_);
-            if (position == ui_.dip(grip.left)) return 0;
-            RECT client{};
-            GetClientRect(hwnd_, &client);
-            const auto width = ui_.dip(client.right);
-            if (draggingPanel_ == PanelGrip::outline) {
-                const auto contentWidth = IsRectEmpty(&historyGrip_) ? width : ui_.dip(historyGrip_.left);
-                const auto limit = outline_width_limit(contentWidth);
-                const auto target = std::clamp(position, std::min(minimumOutlineWidth, limit), limit);
-                if (target == ui_.dip(grip.left)) return 0;
-                outlineWidth_ = std::max(minimumOutlineWidth, target);
-            } else {
-                const auto target = std::clamp(width - position - panelGripWidth, 192,
-                                               std::max(192, width - minimumDocumentWidth));
-                if (target == historyWidth_) return 0;
-                historyWidth_ = target;
-            }
-            layout(false);
-            return 0;
-        }
-        break;
-    case WM_LBUTTONUP:
-        if (draggingPanel_ != PanelGrip::none) {
-            ReleaseCapture();
-            return 0;
-        }
-        break;
-    case WM_CAPTURECHANGED: {
-        const auto panel = draggingPanel_;
-        draggingPanel_ = PanelGrip::none;
-        if (panel == PanelGrip::outline)
-            (void)ui::write_setting(settings, L"OutlineWidth", static_cast<DWORD>(outlineWidth_));
-        else if (panel == PanelGrip::history)
-            (void)ui::write_setting(settings, L"HistoryWidth", static_cast<DWORD>(historyWidth_));
-        break;
-    }
     case WM_GETMINMAXINFO: {
         auto& minimum = reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize;
         minimum.x = ui_.px(332);
@@ -1963,12 +1938,6 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         if (findOpen_) {
             ui::paint_toolbar_field(dc, find_toolbar_item(1), ui_, GetFocus() == findEdit_, true);
             ui_.text(dc, find_toolbar_item(4), findStatus_.c_str(), ui::Type::caption, c.muted);
-        }
-        for (const auto grip : {outlineGrip_, historyGrip_}) {
-            if (IsRectEmpty(&grip)) continue;
-            ui::fill(dc, grip, c.subtle);
-            const auto center = (grip.left + grip.right) / 2;
-            ui::fill(dc, {center, grip.top, center + ui_.px(1), grip.bottom}, c.line);
         }
         if (!IsRectEmpty(&historyArea_)) {
             RECT button{};
