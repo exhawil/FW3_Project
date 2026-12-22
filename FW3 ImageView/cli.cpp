@@ -16,6 +16,7 @@ constexpr char help[] =
     "FW3 ImageView\n"
     "  fw3image open FILE [--page N | --entry NAME]\n"
     "  fw3image open FOLDER\n"
+    "  fw3image follow FILE.png|FOLDER (pipe UTF-8 PNG filenames, @progress 0..100, @status PERCENT ELAPSED_MS STAGE or @idle)\n"
     "  fw3image list ARCHIVE\n"
     "  fw3image info FILE [--page N | --entry NAME]\n"
     "  fw3image preview FILE WIDTH HEIGHT\n"
@@ -371,7 +372,10 @@ int wmain(int argc, wchar_t** argv) {
         if (command == L"immich") return immich_command(argc - 2, argv + 2);
         const bool listing = command == L"list", metadata = command == L"info", opening = command == L"open";
         if (command.starts_with(L"-")) throw UsageError{L"Unknown option. Run fw3image --help."};
-        const int skip = listing || metadata || opening ? 2 : 1;
+        const bool follow = command == L"follow";
+        if (follow && (argc != 3 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE))
+            throw UsageError{L"follow needs a PNG or folder and a pipe on stdin."};
+        const int skip = listing || metadata || opening || follow ? 2 : 1;
         auto target = parse_target(argc - skip, argv + skip);
         target.path = fs::absolute(target.path).lexically_normal();
         const auto attributes = GetFileAttributesW(long_path(target.path).c_str());
@@ -379,7 +383,9 @@ int wmain(int argc, wchar_t** argv) {
         target.folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (target.folder && (listing || metadata)) throw Error{L"File not found."};
         if (target.folder && target.selection.specified()) throw UsageError{L"Folder view takes a path only."};
-        if (!listing && !metadata) return run_viewer(GetModuleHandleW(nullptr), SW_SHOWNORMAL, std::move(target));
+        if (follow && !target.folder && _wcsicmp(target.path.extension().c_str(), L".png"))
+            throw UsageError{L"follow requires a PNG or folder."};
+        if (!listing && !metadata) return run_viewer(GetModuleHandleW(nullptr), SW_SHOWNORMAL, std::move(target), {}, follow);
 
         if (listing && (!is_archive(target.path) || target.selection.specified()))
             throw UsageError{L"Use fw3image list ARCHIVE."};

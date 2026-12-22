@@ -3,13 +3,14 @@ if(NOT CONFIG STREQUAL "Release")
 endif()
 file(SIZE "${GUI}" guiBytes)
 file(SIZE "${CLI}" cliBytes)
-math(EXPR installedBytes "${guiBytes} + ${cliBytes}")
+file(SIZE "${SOURCE}/dictionary.tsv" dictionaryBytes)
+math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${dictionaryBytes}")
 if(installedBytes GREATER 10000000)
     message(FATAL_ERROR "Installed files exceed 10,000,000 bytes: ${installedBytes}")
 endif()
 set(package "${BUILD}/FW3WSL2-Setup.msi")
 execute_process(COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
-    -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Version=${VERSION}" -d "Icon=${SOURCE}/WSL2.ico"
+    -d "Dictionary=${SOURCE}/dictionary.tsv" -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Version=${VERSION}" -d "Icon=${SOURCE}/WSL2.ico"
     -o "${package}" COMMAND_ERROR_IS_FATAL ANY)
 file(SIZE "${package}" packageBytes)
 if(packageBytes GREATER 10000000)

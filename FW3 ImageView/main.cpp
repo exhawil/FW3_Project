@@ -1,5 +1,6 @@
 #include "loader.hpp"
 #include "Fw3Ui.hpp"
+#include "Fw3Paint.hpp"
 #include "Fw3Capture.hpp"
 #include "associations.hpp"
 #include "folder_view.hpp"
@@ -8,6 +9,7 @@
 #include "immich_ui.hpp"
 #include "neural_view.hpp"
 #include "viewer.hpp"
+#include "image_clipboard.hpp"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -15,8 +17,10 @@
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <cwchar>
 #include <new>
+#include <mutex>
 #include <unordered_set>
 #include <utility>
 
@@ -152,6 +156,21 @@ bool recycle_file(const fs::path& path) {
         SUCCEEDED(transfer->RecycleItem(item.Get(), bin.Get(), TSF_NORMAL, &recycled)) && recycled;
 }
 
+constexpr UINT followMessage = WM_APP + 87, progressMessage = WM_APP + 88, statusMessage = WM_APP + 89;
+constexpr UINT activateFollowMessage = WM_APP + 90;
+constexpr UINT_PTR generationTimer = 77;
+struct GenerationStatus {
+    std::wstring stage;
+    ULONGLONG elapsed=0, received=0;
+    int percent=-2;
+};
+struct FollowState {
+    std::mutex mutex;
+    HWND launcher{};
+    fs::path latest;
+    GenerationStatus status;
+};
+
 class Window {
     HWND hwnd, previous = nullptr, next = nullptr, openButton = nullptr, openHome = nullptr, saveButton = nullptr,
         optionsButton = nullptr, gpuCanvas = nullptr, viewButton = nullptr, smaller = nullptr, larger = nullptr;
@@ -177,7 +196,98 @@ class Window {
     UINT toastDpi = 0;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowedStyle = 0;
-    bool fullscreen = false;
+    bool fullscreen = false, revealBar = false;
+    int generation = -1;
+    GenerationStatus details;
+    ui::detail::PaintBuffer statusBuffer;
+    ULONGLONG elapsedTenths=0;
+    struct StatusLayout {
+        RECT strip, elapsed, percent, stage, step, track;
+    };
+    StatusLayout status_layout() const {
+        RECT s{};GetClientRect(hwnd,&s);s.top=s.bottom-progress_height();
+        const bool full=!details.stage.empty();
+        const LONG right=std::max(0L,s.right-core.px(full?10:64));
+        auto slot=[&](int a,int b){return RECT{core.px(a),s.top,core.px(b),s.bottom};};
+        return {s,slot(35,67),full?slot(95,119):RECT{right,s.top,s.right,s.bottom},
+                slot(149,257),slot(187,208),
+                {std::min(right,LONG(core.px(full?266:10))),s.top+core.px(8),right,s.top+core.px(14)}};
+    }
+    static LONG filled(const RECT& track,int percent){
+        return track.left+MulDiv(track.right-track.left,percent,100);
+    }
+    static bool sampling(const std::wstring& stage){
+        return stage.starts_with(L"샘플링 ") && stage.find(L" / ",4)!=std::wstring::npos;
+    }
+    void refresh_clock(){
+        if(details.stage.empty())return;
+        const auto time=(details.elapsed+(generation==100?0:GetTickCount64()-details.received))/100;
+        if(time==elapsedTenths)return;
+        elapsedTenths=time;
+        const auto r=status_layout().elapsed;
+        InvalidateRect(hwnd,&r,FALSE);
+    }
+    void paint_status(HDC target,const RECT& dirty){
+        const auto r=status_layout();
+        RECT part{};
+        if(!IntersectRect(&part,&dirty,&r.strip))return;
+        const auto& p=core.colors();
+        // Buffer the caption separately, even when a 4K+ progress track is invalid.
+        RECT caption=r.strip;
+        if(!details.stage.empty())caption.right=r.track.left;
+        else caption.left=r.track.right;
+        RECT clip{};
+        if(IntersectRect(&clip,&part,&caption)&&RectVisible(target,&clip)){
+            statusBuffer.draw(target,clip,[&](HDC dc){
+                ui::fill(dc,clip,p.surface);
+                auto label=[&](RECT box,const wchar_t* text,UINT align=DT_LEFT){
+                    if(RectVisible(target,&box))
+                        core.text(dc,box,text,ui::Type::caption,p.text,align|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+                };
+                auto slot=[&](int a,int b){return RECT{core.px(a),caption.top,core.px(b),caption.bottom};};
+                wchar_t value[32];
+                if(details.stage.empty()){
+                    swprintf_s(value,L"%d%%",generation);
+                    label(r.percent,value,DT_CENTER);
+                    return;
+                }
+                label(slot(10,35),L"생성");
+                if(elapsedTenths>=10000)swprintf_s(value,L"%llu",elapsedTenths/10);
+                else swprintf_s(value,L"%llu.%llu",elapsedTenths/10,elapsedTenths%10);
+                label(r.elapsed,value,DT_RIGHT);
+                label(slot(67,95),L"초   ·");
+                swprintf_s(value,L"%d",generation);
+                label(r.percent,value,DT_RIGHT);
+                label(slot(119,149),L"%   ·");
+                if(sampling(details.stage)){
+                    const auto sep=details.stage.find(L" / ",4);
+                    label(slot(149,187),L"샘플링");
+                    label(r.step,details.stage.substr(4,sep-4).c_str(),DT_RIGHT);
+                    label(slot(208,257),details.stage.c_str()+sep);
+                }else label(r.stage,details.stage.c_str());
+            });
+        }
+        RECT bar=r.strip;
+        if(details.stage.empty())bar.right=caption.left;
+        else bar.left=caption.right;
+        if(!IntersectRect(&clip,&part,&bar))return;
+        // Never clear the track before painting its new fill.
+        RECT margins[4]={{bar.left,bar.top,bar.right,r.track.top},
+            {bar.left,r.track.bottom,bar.right,bar.bottom},
+            {bar.left,r.track.top,r.track.left,r.track.bottom},
+            {r.track.right,r.track.top,bar.right,r.track.bottom}};
+        for(auto box:margins)if(!IsRectEmpty(&box))ui::fill(target,box,p.surface);
+        const auto x=filled(r.track,generation);
+        if(x>r.track.left)ui::fill(target,{r.track.left,r.track.top,x,r.track.bottom},p.accent);
+        if(x<r.track.right)ui::fill(target,{x,r.track.top,r.track.right,r.track.bottom},p.line);
+    }
+    int progress_height() const {return generation < 0 ? 0 : core.px(22);}
+    void reveal(bool on) {
+        if(on==revealBar)return;
+        revealBar=on;
+        if(on)SetTimer(hwnd, 76, 140, nullptr);else KillTimer(hwnd,76);
+        layout();update_visibility();repaint_view();
+    }
     POINT dragPoint{};
     PanDrag panDrag = PanDrag::none;
     bool gpuVisible = false, firstImagePaint = true;
@@ -212,10 +322,11 @@ class Window {
     OriginalAction afterOriginal = OriginalAction::none;
     immich::Worker remoteBrowse, remoteAction;
 
-    bool toolbar_visible() const { return !fullscreen || folder.active(); }
+    bool toolbar_visible() const { return !fullscreen || revealBar || folder.active(); }
     RECT viewport() const {
         RECT rect{};
         GetClientRect(hwnd, &rect);
+        rect.bottom=std::max(0L,rect.bottom-progress_height());
         if (toolbar_visible())
             rect.bottom = std::max(0L, rect.bottom - core.px(barHeight * static_cast<int>(toolbarLayout.rows())));
         return rect;
@@ -322,7 +433,7 @@ class Window {
         const bool remote = remoteView != RemoteView::none;
         const bool albums = remote && (remoteView == RemoteView::albums || !remoteQuery.album.empty());
         ShowWindow(openButton, toolbar ? SW_SHOWNA : SW_HIDE);
-        ShowWindow(openHome, documentOpen ? SW_HIDE : SW_SHOWNA);
+        ShowWindow(openHome, documentOpen || generation>=0 ? SW_HIDE : SW_SHOWNA);
         ShowWindow(saveButton, toolbar ? SW_SHOWNA : SW_HIDE);
         ShowWindow(optionsButton, toolbar ? SW_SHOWNA : SW_HIDE);
         ShowWindow(viewButton, toolbar && !remote ? SW_SHOWNA : SW_HIDE);
@@ -354,7 +465,7 @@ class Window {
         if (placeToolbar) {
             if (!toolbar_visible()) toolbarLayout.place({}, {});
             else {
-                const int rowTop = static_cast<int>(client.bottom) - core.px(barHeight);
+                const int rowTop = static_cast<int>(client.bottom) - progress_height() - core.px(barHeight);
                 const int nameWidth = std::clamp(core.dip(client.right) - 205, 112, 230);
                 const RECT row{left + 2 * button + 2 * gap, rowTop + core.px(buttonTop),
                                refreshLeft - gap, rowTop + core.px(buttonTop + ui::metrics::toolbarButton)};
@@ -446,7 +557,8 @@ class Window {
     void repaint_view() {
         if (image && !capture.active()) view.limit(bounds(), *image);
         SetTimer(hwnd, resizeTimer, 120, nullptr);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (gpuVisible && fullscreen) refresh_picture();
+        else InvalidateRect(hwnd, nullptr, FALSE);
     }
     void magnify(POINT point, double factor) {
         if (!image) return;
@@ -523,6 +635,7 @@ class Window {
                      monitor.bottom - monitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     }
     void toggle_fullscreen(bool save = true) {
+        revealBar=false;KillTimer(hwnd,76);
         const bool visible = IsWindowVisible(hwnd) != FALSE;
         if (!fullscreen) {
             MONITORINFO monitor{sizeof(MONITORINFO)};
@@ -1423,6 +1536,28 @@ class Window {
                            float(region.sourceRight - region.sourceLeft), float(region.sourceBottom - region.sourceTop),
                            UnitPixel);
     }
+    void refresh_picture() {
+        // A fullscreen swap chain can occupy the entire client area. WS_CLIPCHILDREN
+        // then leaves no parent WM_PAINT region, even when a new frame is ready.
+        if (gpuVisible && image && !IsIconic(hwnd)) {
+            const auto area = viewport();
+            const SIZE size{area.right, area.bottom};
+            if (size.cx && size.cy) {
+                const auto transform = view.transform(size);
+                if (!paint_gpu(area, view.region(size, *image, transform), transform, core.colors().canvas))
+                    show_gpu(false);
+                else {
+                    RECT footer{};
+                    GetClientRect(hwnd, &footer);
+                    footer.top = area.bottom;
+                    if (footer.bottom > footer.top) InvalidateRect(hwnd, &footer, FALSE);
+                    update_capture();
+                    return;
+                }
+            }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     void paint() {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
@@ -1430,17 +1565,38 @@ class Window {
         const auto area = viewport();
         RECT client{};
         GetClientRect(hwnd, &client);
+        const LONG barTop=client.bottom-progress_height();
+        if(generation>=0 && paint.rcPaint.bottom>barTop)paint_status(dc,paint.rcPaint);
+        if(paint.rcPaint.top>=barTop){EndPaint(hwnd,&paint);return;}
         if (folder.active()) {
             folder.paint(dc, paint.rcPaint);
-        } else if (image && area.right && area.bottom) {
+        } else if (image && area.right && area.bottom && paint.rcPaint.top < area.bottom) {
             const SIZE size{area.right, area.bottom};
             const auto transform = view.transform(size);
             const auto region = view.region(size, *image, transform);
             if (!paint_gpu(area, region, transform, palette.canvas)) {
                 show_gpu(false);
                 if (transform.active()) paint_transformed_cpu(dc, area, region, transform, palette.canvas);
-                else paint_gdi(dc, area, region, palette.canvas);
+                else if (feed && image->alpha) {
+                    // Composite transparent frames off screen so the background clear
+                    // cannot be presented separately from the new image.
+                    auto back = CreateCompatibleDC(dc);
+                    auto surface = back ? CreateCompatibleBitmap(dc, area.right, area.bottom) : nullptr;
+                    if (surface) {
+                        auto old = SelectObject(back, surface);
+                        paint_gdi(back, area, region, palette.canvas);
+                        BitBlt(dc, 0, 0, area.right, area.bottom, back, 0, 0, SRCCOPY);
+                        SelectObject(back, old);
+                        DeleteObject(surface);
+                    } else paint_gdi(dc, area, region, palette.canvas);
+                    if (back) DeleteDC(back);
+                } else paint_gdi(dc, area, region, palette.canvas);
             }
+        } else if (image) {
+            // Only the toolbar or progress indicator needs repainting.
+        } else if (source.empty() && generation>=0) {
+            show_gpu(false);ui::fill(dc,area,palette.canvas);
+            core.text(dc,area,L"이미지 생성 중…",ui::Type::body,palette.muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         } else if (source.empty()) {
             show_gpu(false);
             ui::fill(dc, area, palette.canvas);
@@ -1464,7 +1620,7 @@ class Window {
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
         if (toolbar_visible() && paint.rcPaint.bottom > area.bottom) {
-            const RECT toolbar{0, area.bottom, client.right, client.bottom};
+            const RECT toolbar{0, area.bottom, client.right, barTop};
             ui::paint_toolbar(dc, toolbar, core, {}, true);
             toolbarLayout.paint(dc);
             if (folder.active()) {
@@ -1489,6 +1645,47 @@ class Window {
     }
 
 public:
+    std::shared_ptr<FollowState> feed;
+    void set_progress(int value,GenerationStatus status={}){
+        // FW3 also sends the legacy percentage before each detailed status.
+        // Keep the active caption across that message, including split pipe reads.
+        if(value>=0 && status.stage.empty() && !details.stage.empty()){
+            if(value==generation)return;
+            status=details;
+            status.percent=value;
+        }
+        if(value==generation && status.stage.empty() && details.stage.empty())return;
+        bool ticking=!details.stage.empty()&&generation<100;
+        const auto priorStatus=std::move(details);
+        const int oldValue=generation;
+        details=std::move(status);
+        bool animate=!details.stage.empty()&&value<100;
+        if(animate&&!ticking)SetTimer(hwnd,generationTimer,100,nullptr);
+        if(!animate&&ticking)KillTimer(hwnd,generationTimer);
+        bool relayout=(generation<0)!=(value<0);
+        generation=value;
+        refresh_clock();
+        if(relayout){layout();update_visibility();repaint_view();return;}
+        const auto r=status_layout();
+        if(priorStatus.stage.empty()!=details.stage.empty()){InvalidateRect(hwnd,&r.strip,FALSE);return;}
+        if(value!=oldValue){
+            InvalidateRect(hwnd,&r.percent,FALSE);
+            RECT delta=r.track;
+            delta.left=filled(r.track,std::min(oldValue,value));
+            delta.right=filled(r.track,std::max(oldValue,value));
+            if(!IsRectEmpty(&delta))InvalidateRect(hwnd,&delta,FALSE);
+        }
+        if(priorStatus.stage!=details.stage){
+            const bool stepOnly=sampling(priorStatus.stage)&&sampling(details.stage)&&
+                priorStatus.stage.substr(priorStatus.stage.find(L" / "))==details.stage.substr(details.stage.find(L" / "));
+            InvalidateRect(hwnd,stepOnly?&r.step:&r.stage,FALSE);
+        }
+    }
+    void copy_current(){
+        if(!image || folder.active() || image->preview || pending){show_toast(L"이미지 복사",L"이미지를 먼저 불러오세요.");return;}
+        const auto hold=image;
+        show_toast(L"이미지 복사",copy_pixels::copy(hwnd,*hold)?L"클립보드에 복사했습니다.":L"클립보드를 확인하세요.");
+    }
     explicit Window(HWND window) : hwnd(window), loader(window), folder(window, core), neural(window),
         remoteBrowse(window, immichBrowseMessage), remoteAction(window, immichActionMessage) {}
     ~Window() {
@@ -1513,7 +1710,7 @@ public:
         }
         return fullscreen ? SW_SHOW : show;
     }
-    void open(Target target) {
+    void open(Target target, bool replaceFrame = false) {
         if (remoteView != RemoteView::none) leave_remote();
         end_pan();
         capture.end();
@@ -1542,9 +1739,11 @@ public:
         wheel = 0;
         catalog = false;
         neural.cancel();
-        image.reset();
-        firstImagePaint = true;
-        gpu.release_image();
+        if (!replaceFrame || !image) {
+            image.reset();
+            firstImagePaint = true;
+            gpu.release_image();
+        }
         view.reset_image();
         archive = is_archive(path);
         error = nullptr;
@@ -1613,6 +1812,37 @@ public:
 
     LRESULT message(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
+        // Move/resize and menu loops dispatch directly to the window procedure.
+        // A missed wakeup here would leave latest populated and block every later frame.
+        case activateFollowMessage:
+            if(feed){
+                if(IsIconic(hwnd))ShowWindow(hwnd,SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return 0;
+        case progressMessage:
+            if(feed && !(wp==102 && generation==100))set_progress(wp > 100 ? -1 : int(wp));
+            return 0;
+        case statusMessage:
+            if(feed){
+                GenerationStatus status;
+                {std::lock_guard guard(feed->mutex);std::swap(status,feed->status);}
+                if(status.percent>=-1){
+                    const int percent=status.percent;
+                    set_progress(percent,std::move(status));
+                }
+            }
+            return 0;
+        case followMessage: {
+            if (!feed) return 0;
+            fs::path nextFile;
+            { std::lock_guard guard(feed->mutex); nextFile.swap(feed->latest); }
+            if (!nextFile.empty()) {
+                if (IsIconic(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                open(Target{std::move(nextFile), {}, false}, true);
+            }
+            return 0;
+        }
         case WM_CREATE: {
             const auto buttonStyle = WS_CHILD | WS_TABSTOP;
             openButton = CreateWindowW(L"BUTTON", L"파일 열기", buttonStyle | WS_VISIBLE, 0, 0, 0, 0, hwnd,
@@ -1728,6 +1958,17 @@ public:
             update_capture();
             break;
         case WM_TIMER:
+            if(wp==generationTimer){
+                if(generation<100&&!IsIconic(hwnd))refresh_clock();
+                return 0;
+            }
+            if(wp==76){
+                POINT p{};GetCursorPos(&p);ScreenToClient(hwnd,&p);
+                auto area=viewport();
+                if(!GetCapture() && (p.x<0 || p.x>=area.right || p.y<area.bottom-core.px(12) ||
+                    p.y>=area.bottom+core.px(barHeight*int(toolbarLayout.rows()))+progress_height()))reveal(false);
+                return 0;
+            }
             if (wp == toastTimer) {
                 const auto now = GetTickCount64();
                 if (now < toastUntil) SetTimer(hwnd, toastTimer, static_cast<UINT>(toastUntil - now), nullptr);
@@ -1855,6 +2096,8 @@ public:
             begin_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, PanDrag::middle);
             return 0;
         case WM_MOUSEMOVE:
+            if(fullscreen&&!toolbar_visible()&&!capture.active()&&panDrag==PanDrag::none &&
+               GET_Y_LPARAM(lp)>=viewport().bottom-core.px(10))reveal(true);
             if (panDrag != PanDrag::none) {
                 move_pan({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
@@ -2062,7 +2305,7 @@ public:
             if (!navigationUntil && (fullscreen || view.mode != FitMode::proportional || view.zoom != 1.0 ||
                                     view.halfDegrees))
                 SetTimer(hwnd, resizeTimer, 120, nullptr);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            refresh_picture();
             return 0;
         }
         case WM_DESTROY:
@@ -2092,7 +2335,92 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 }
 
-int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote) {
+// Only the dedicated CLI process consumes its inherited pipe. No polling or global window lookup.
+static void read_follow(HWND hwnd, fs::path folder, std::shared_ptr<FollowState> state) noexcept {
+    try {
+        char buf[1024];
+        std::string line;
+        auto update=[&](GenerationStatus status){
+            std::lock_guard guard(state->mutex);
+            const bool notify=state->status.percent==-2;
+            state->status=std::move(status);
+            if(notify)PostMessageW(hwnd,statusMessage,0,0);
+        };
+        DWORD got;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, sizeof(buf), &got, nullptr) && got) {
+            for (DWORD i = 0; i < got; ++i) {
+                if (buf[i] != '\n') {
+                    if (line.size() >= 2048) return;
+                    line += buf[i];
+                    continue;
+                }
+                if (line.ends_with('\r')) line.pop_back();
+                if(line=="@activate"){
+                    PostMessageW(hwnd,activateFollowMessage,0,0);
+                    line.clear();continue;
+                }
+                if(line.starts_with("@owner ")){
+                    uintptr_t id{};
+                    auto end=line.data()+line.size();
+                    auto [next,ec]=std::from_chars(line.data()+7,end,id);
+                    if(ec==std::errc{} && next==end){
+                        std::lock_guard guard(state->mutex);
+                        state->launcher=reinterpret_cast<HWND>(id);
+                    }
+                    line.clear();
+                    continue;
+                }
+                if(line.starts_with("@status ")){
+                    GenerationStatus status;
+                    const char* cursor=line.data()+8;
+                    auto end=line.data()+line.size();
+                    auto field=[&](auto& value){
+                        auto [next,ec]=std::from_chars(cursor,end,value);
+                        if(ec!=std::errc{}||next==end||*next!=' ')return false;
+                        cursor=next+1;
+                        return true;
+                    };
+                    wchar_t text[96];
+                    if(field(status.percent)&&status.percent>=0&&status.percent<=100&&field(status.elapsed)&&status.elapsed<86400000){
+                        int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,cursor,int(end-cursor),text,96);
+                        if(n>0 && std::none_of(text,text+n,[](wchar_t c){return c<32;})){
+                            status.stage.assign(text,n);
+                            status.received=GetTickCount64();
+                            update(std::move(status));
+                        }
+                    }
+                    line.clear();continue;
+                }
+                if(line.starts_with("@progress ")){
+                    const auto value=line.substr(10);
+                    if(!value.empty()&&value.size()<=3&&value.find_first_not_of("0123456789")==value.npos)
+                        update({{},0,0,std::min(100,std::stoi(value))});
+                    line.clear();continue;
+                }
+                if(line=="@idle"){update({{},0,0,-1});line.clear();continue;}
+                std::wstring name(line.size(), 0);
+                name.resize(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(),
+                    int(line.size()), name.data(), int(name.size())));
+                line.clear();
+                if (name.empty() || name.find_first_of(L"/\\:") != name.npos || name.find(L'\0') != name.npos ||
+                    _wcsicmp(fs::path(name).extension().c_str(), L".png")) continue;
+                auto path = folder / name;
+                std::error_code ec;
+                if (!fs::is_regular_file(path, ec)) continue;
+                std::lock_guard guard(state->mutex);
+                bool notify = state->latest.empty();
+                state->latest = std::move(path);
+                if (notify && !PostMessageW(hwnd, followMessage, 0, 0)) return;
+            }
+        }
+    } catch (...) {}
+    PostMessageW(hwnd,progressMessage,102,0);
+}
+
+int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote, bool follow) {
+    const auto folder = follow ? (target.folder?target.path:target.path.parent_path()) : fs::path{};
+    const bool waiting=follow&&target.folder;
+    if(waiting)target={};
     (void)ui::enable_per_monitor_dpi();
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
@@ -2125,6 +2453,7 @@ int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote
     if (!hwnd) return 1;
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     show = window->prepare_startup(show);
+    if(waiting)window->set_progress(0);
     if (!remote.photo.empty() || !target.path.empty()) {
         try {
             if (!remote.photo.empty()) window->open_remote_id(std::move(remote.photo));
@@ -2140,9 +2469,34 @@ int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote
         }
     }
     ShowWindow(hwnd, show);
+    if (follow) {
+        window->feed = std::make_shared<FollowState>();
+        std::thread(read_follow, hwnd, folder, window->feed).detach();
+    }
     if (!remote.loginUrl.empty()) window->login_remote(std::move(remote.loginUrl));
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if(follow && message.message==WM_KEYDOWN && message.wParam==VK_SPACE &&
+           (message.hwnd==hwnd || IsChild(hwnd,message.hwnd)) &&
+           GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_MENU)>=0 && GetKeyState(VK_SHIFT)>=0){
+            HWND owner{};
+            {std::lock_guard guard(window->feed->mutex);owner=window->feed->launcher;}
+            wchar_t name[64]{};
+            if(owner && GetClassNameW(owner,name,64) && !wcscmp(name,L"FW3WSL2Window")){
+                if(!(message.lParam&(1LL<<30))){
+                    DWORD pid{};
+                    GetWindowThreadProcessId(owner,&pid);
+                    if(pid)AllowSetForegroundWindow(pid);
+                    PostMessageW(owner,WM_APP+57,GetCurrentProcessId(),0);
+                }
+                continue;
+            }
+        }
+        if(message.message==WM_KEYDOWN&&message.wParam=='C'&&GetKeyState(VK_CONTROL)<0&&
+            (message.hwnd==hwnd||IsChild(hwnd,message.hwnd))){
+            if(!(message.lParam&(1LL<<30)))window->copy_current();
+            continue;
+        }
         if (message.message == WM_KEYDOWN && (message.wParam == 'O' || message.wParam == 'S') &&
             GetKeyState(VK_CONTROL) < 0) {
             if (!(message.lParam & (1LL << 30)))

@@ -15,7 +15,7 @@ HWND win,refresh,settings;
 ui::Context context;
 ui::Theme theme=ui::Theme::light;
 bool busy=false,cpu=false;
-bool ready=false;
+bool ready=false,probing=false,generating=false;
 Text selected=L"comfyui";
 Text minimizeKey() {return L"minimize-"+selected;}
 bool minimizeOnLaunch() {
@@ -25,6 +25,12 @@ bool minimizeOnLaunch() {
 ComPtr<ICoreWebView2Controller> controller;
 ComPtr<ICoreWebView2> web;
 constexpr UINT update=WM_APP+5;
+constexpr UINT finishClose=WM_APP+6;
+constexpr UINT_PTR closeTimeout=516;
+constexpr DWORD maxSettings=2*1024*1024;
+constexpr wchar_t layerKey[]=L"layer-ui";
+Text lastSettings;
+bool closing=false;
 
 Text resource(int id) {
     auto res=FindResource(nullptr,MAKEINTRESOURCE(id),RT_RCDATA);
@@ -37,17 +43,26 @@ Text resource(int id) {
 void send(const Text& msg) {
     if(web) web->PostWebMessageAsString(msg.c_str());
 }
+void saveLayerSettings(const Text& value) {
+    if(value==lastSettings||value.empty()||value.front()!=L'{'||value.back()!=L'}'||value.size()>maxSettings/sizeof(wchar_t))return;
+    if(fw3::data::write(group,layerKey,value.data(),DWORD(value.size()*sizeof(wchar_t))))lastSettings=value;
+    else send(L"layer-settings-error");
+}
 // Keep WebView glyphs in sync with the native FW3 toolbar at every DPI.
 void sendIcons() {
     using I=ui::ToolIcon;
     const struct {const wchar_t* name; I glyph;} icons[]={
-        {L"play",I::play},{L"stop",I::stop},{L"open",I::externalLink},
+        {L"copy",I::clipboard},{L"play",I::play},{L"stop",I::stop},{L"open",I::externalLink},
         {L"device",I::graphicsCard},{L"fast",I::sparkles},{L"mini",I::minimize},
         {L"convert",I::layerMerge},{L"source",I::files},{L"recipe",I::settings},
         {L"folder",I::folder},{L"output",I::picture},{L"checkpoints",I::database},
         {L"repair",I::shield},{L"reload",I::refresh},{L"install",I::download},
         {L"cpu",I::processor},{L"done",I::apply},{L"down",I::chevronDown},
-        {L"system",I::terminal}
+        {L"guide",I::wand},{L"layers",I::layerAdd},{L"weight",I::strokeWidth},
+        {L"opacity",I::opacity},{L"resolution",I::imageResize},{L"steps",I::playlist},
+        {L"cfg",I::exposure},{L"rescale",I::toneCurve},{L"seed",I::pin},
+        {L"batch",I::tiles},{L"negative",I::hide},
+        {L"system",I::terminal},{L"probe",I::histogram},{L"back",I::previous},{L"next",I::next},{L"search",I::search},{L"history",I::history}
     };
     auto dc=CreateCompatibleDC(nullptr);
     if(!dc) return;
@@ -76,7 +91,7 @@ void sendIcons() {
     send(message);
 }
 void showMode() {
-    send(Text(L"mode|")+(cpu?L"cpu":L"auto")+(fastMode()?L"|fast":L"|standard")+(minimizeOnLaunch()?L"|1":L"|0"));
+    send(Text(L"mode|")+(cpu?L"cpu":L"auto")+(fastMode()?L"|fast":L"|standard")+(minimizeOnLaunch()?L"|1":L"|0")+(dynamicVram()?L"|1":L"|0"));
 }
 void appearance() {
     (void)context.update_resources(GetDpiForWindow(win),theme);
@@ -116,23 +131,73 @@ void openPath(const Text& path) {
 void task(Text action) {
     if(busy) return;
     busy=true;
+    generating=action.starts_with(L"layer-view ");
+    if(generating){
+        resetLayers();
+        // Transfer focus while the launcher's own input thread is still foreground.
+        // Only the current follow process can own the destination window.
+        if(GetForegroundWindow()==win)EnumWindows([](HWND target,LPARAM)->BOOL{
+            DWORD pid{};
+            GetWindowThreadProcessId(target,&pid);
+            if(!layerViewer(pid)||!IsWindowVisible(target))return TRUE;
+            wchar_t cls[64]{};
+            if(!GetClassName(target,cls,64)||wcscmp(cls,L"FW3ImageView"))return TRUE;
+            if(IsIconic(target))ShowWindowAsync(target,SW_RESTORE);
+            SetForegroundWindow(target);
+            return FALSE;
+        },0);
+    }
+    probing=action.starts_with(L"probe ");
     EnableWindow(refresh,FALSE);
-    send(action==L"models"?L"busy|모델 목록 확인 중":action.starts_with(L"convert ")?L"busy|모델 변환 준비 중":L"busy|상태 확인 중");
+    send(probing?L"busy|분석 준비 중":action==L"probe-dict"?L"busy|태그 사전 읽는 중":action==L"models"?L"busy|모델 목록 확인 중":action.starts_with(L"convert ")?L"busy|모델 변환 준비 중":L"busy|상태 확인 중");
     std::thread([action] {
         auto post=[](Text msg,int done=0) {
             auto s=new Text(std::move(msg));
             if(!PostMessage(win,update,done,reinterpret_cast<LPARAM>(s))) delete s;
         };
         auto report=[&](int percent,const Text& stage,const Text& detail){
+            if(action.starts_with(L"layer-view ") && percent==100)post(L"layer-done|"+detail);
             post(L"progress|"+std::to_wstring(percent)+L"|"+stage+L"|"+detail);
         };
         Text message;
         bool launch=false;
         try {
-            if(action!=L"ready" && !(action==L"scan" && !installed())) {
+            if(action.starts_with(L"probe-read ")) {
+                post(L"probe-result|"+probeResult(action.substr(11)));
+                message=L"저장된 분석 결과를 열었습니다.";
+            } else if(action!=L"ready" && !(action==L"scan" && !installed())) {
                 auto preset=action==L"preset-cpu"?Preset::cpu:Preset::automatic;
                 bool first=action.starts_with(L"preset-");
-                message=perform(first?L"open":action==L"models"?L"catalog":action,report,preset);
+                if(action==L"probe-dict" || action==L"probe-refresh") {
+                    auto publish=[&](Text data){post(L"probe-dict|"+std::move(data));};
+                    auto fresh=probeDictionary(action==L"probe-refresh",publish);
+                    if(!fresh.empty())publish(std::move(fresh));
+                    post(L"probe-models|"+perform(L"models",report));
+                    post(L"probe-history|"+probeIndex());
+                    message=L"사전 빈도는 Autocomplete Plus의 집계이며 학습 횟수와 다릅니다.";
+                }else message=perform(first?L"open":action==L"models"?L"catalog":action,report,preset);
+                if(action.starts_with(L"probe ")) {
+                    post(L"probe-history|"+probeIndex());
+                    post(L"probe-result|"+probeResult(message));
+                    message=L"분석 완료 · CSV와 JSON을 결과 폴더에 저장했습니다.";
+                }
+                if(action.starts_with(L"disk")){
+                    post(L"disk|"+message);
+                    message=action==L"disk-clean"?L"패키지 캐시 정리 완료 · 실제 공간 회수에는 압축이 필요할 수 있습니다.":action==L"disk-compact-ui"?L"압축 완료 · FW3-WSL2는 다음 앱 실행 시 다시 시작합니다.":L"회수 예상치는 실제 압축 결과와 다를 수 있습니다.";
+                }
+                if(action==L"layer-models"){
+                    post(L"layer-models|"+message);
+                    bool offline=false;
+                    try{post(L"layer-sampling|"+samplingOptions());}
+                    catch(const Text&){offline=true;}
+                    try{
+                        auto publish=[&](Text data){post(L"layer-tags|"+std::move(data));};
+                        auto fresh=probeDictionary(false,publish);
+                        if(!fresh.empty())publish(std::move(fresh));
+                    }catch(...){post(L"layer-tags|[]");}
+                    message=message.empty()?L"ComfyUI에 체크포인트를 추가하세요.":offline?L"저장된 샘플링 목록 사용 중 · 서버 실행 후 새로 고침할 수 있습니다.":L"체크포인트와 샘플링 목록을 갱신했습니다.";
+                }
+                if(action.starts_with(L"layer-view "))message=message.empty()?L"생성을 중지했습니다.":L"저장 완료 · "+message;
                 if(action==L"models") {
                     post(L"models|"+message);
                     message=message.empty()?L"지원하는 SDXL 원본을 checkpoints 폴더에 넣고 목록을 새로 고치세요.":L"원본과 같은 폴더에 변환본을 저장합니다.";
@@ -147,6 +212,7 @@ void task(Text action) {
             }
         } catch(const Text& e) {message=L"error|"+e;}
           catch(...) {message=L"error|파일 작업 실패 · 문서 폴더와 디스크 공간을 확인하세요.";}
+        if(action.starts_with(L"probe")){post(message.starts_with(L"error|")?message:L"info|"+message,1);return;}
         if(action.starts_with(L"convert ")) {
             try {post(L"models|"+perform(L"catalog",report));} catch(...) {}
         }
@@ -193,15 +259,88 @@ void menu() {
 
 }
 void command(const Text& s) {
-    if(busy) return;
-    if(s==L"ready") {appearance();sendIcons();task(s);return;}
+    if(s==L"updates"){
+        std::thread([]{
+            Text reply=L"updates|";
+            try{reply+=checkUpdates();}
+            catch(const Text& e){reply=L"updates-error|"+e;}
+            catch(...){reply=L"updates-error|업데이트 정보를 가져오지 못했습니다.";}
+            auto msg=new Text(std::move(reply));
+            if(!PostMessage(win,update,0,reinterpret_cast<LPARAM>(msg)))delete msg;
+        }).detach();
+        return;
+    }
+    if(s.starts_with(L"layer-text|")){if(generating)updateLayerText(s.substr(11));return;}
+    if(s.starts_with(L"save-layer|")){saveLayerSettings(s.substr(11));return;}
+    if(generating && s==L"layer-stop"){stopLayers();return;}
+    if(selected==L"@layer" && s==L"layer-folder"){
+        try{
+            auto folder=home()/L"LayerDiffuse";
+            std::filesystem::create_directories(folder);openPath(folder.native());
+        }catch(...){send(L"error|결과 폴더를 열 수 없습니다.");}
+        return;
+    }
+    if(selected==L"@probe" && s.starts_with(L"copy-tag ") && s.size()>9 && s.size()<2048){
+        auto tag=s.substr(9);
+        send(ui::copy_text(win,tag)?L"probe-copied|"+tag:L"probe-copied|");
+        return;
+    }
+    if(selected==L"@probe" && (s.starts_with(L"alias ") || s.starts_with(L"category "))){
+        if(busy){send(L"probe-save-error|작업이 끝난 뒤 저장하세요.");return;}
+        try{send((s.starts_with(L"category ")?L"probe-category|":L"probe-alias|")+perform(s,[](int,const Text&,const Text&){}));}
+        catch(const Text& e){send(L"probe-save-error|"+e);}
+        catch(...){send(L"probe-save-error|태그 변경을 저장할 수 없습니다.");}
+        return;
+    }
+    if(busy) {
+        if(probing && s==L"probe-cancel") {
+            try {cancelProbe();send(L"busy|다음 연산 배치에서 취소합니다.");}
+            catch(...) {send(L"busy|분석 준비가 끝난 뒤 다시 취소하세요.");}
+        }
+        return;
+    }
+    if(s==L"ready") {
+        appearance();sendIcons();
+        DWORD bytes=0;
+        if(fw3::data::read(group,layerKey,nullptr,bytes)&&bytes&&bytes<=maxSettings&&bytes%sizeof(wchar_t)==0){
+            Text value(bytes/sizeof(wchar_t),0);
+            if(fw3::data::read(group,layerKey,value.data(),bytes))lastSettings=std::move(value);
+        }
+        send(L"layer-settings|"+lastSettings);
+        DWORD value=1,n=sizeof(value);
+        fw3::data::read(group,L"tagSpaces",&value,n);
+        send(value?L"probe-spaces|1":L"probe-spaces|0");
+        task(s);return;
+    }
     if(s.starts_with(L"select ")) {
         auto id=s.substr(7);
         auto list=apps();
-        if(id==L"comfyui" || std::find(list.begin(),list.end(),id)!=list.end()) {
+        if(id==L"comfyui" || id==L"@layer" || id==L"@probe" || id==L"@disk" || std::find(list.begin(),list.end(),id)!=list.end()) {
             selected=id;
             showMode();
         }
+        return;
+    }
+    if(selected==L"@disk"){if(s==L"disk"||s==L"disk-clean"||s==L"disk-compact-ui")task(s);return;}
+    if(selected==L"@layer"){
+        if(s==L"layer-models"||s.starts_with(L"layer-view ")||s==L"stop")task(s);
+        else if(s.starts_with(L"layer-show ")){
+            auto name=s.substr(11);
+            if(name.starts_with(L"FW3_")&&name.ends_with(L".png")&&name.find_first_not_of(L"FW3_HRV0123456789.png")==Text::npos){
+                try{if(!viewLayer(home()/L"LayerDiffuse"/name))send(L"error|ImageView를 열 수 없습니다.");}
+                catch(...){send(L"error|결과 파일을 찾을 수 없습니다.");}
+            }
+        }
+        return;
+    }
+    if(selected==L"@probe") {
+        if(s==L"tag-spaces 0" || s==L"tag-spaces 1"){
+            DWORD value=s.back()==L'1';
+            if(fw3::data::write(group,L"tagSpaces",&value,sizeof(value)))send(value?L"probe-spaces|1":L"probe-spaces|0");
+            else send(L"error|복사 설정을 저장하지 못했습니다.");
+        }
+        else if(s==L"probe-folder")openPath((home()/L"KeywordProbe").wstring());
+        else if(s==L"probe-refresh" || s==L"probe-dict" || s.starts_with(L"probe ") || s.starts_with(L"probe-read "))task(s);
         return;
     }
     if(s==L"minimize 0" || s==L"minimize 1") {
@@ -216,6 +355,14 @@ void command(const Text& s) {
     }
     if(s==L"preset-auto" || s==L"preset-cpu" || s==L"open") {task(s);return;}
     if(!ready) return;
+    if(s==L"rollback"||s.starts_with(L"upgrade ")){task(s);return;}
+    if(s==L"vram 0" || s==L"vram 1"){
+        DWORD value=s.back()==L'1';
+        const bool saved=fw3::data::write(group,L"dynamicVram",&value,sizeof(value));
+        showMode();
+        send(saved?L"info|다음 ComfyUI 시작부터 적용됩니다. 실행 중이면 중지 후 다시 실행하세요.":L"error|설정을 저장할 수 없습니다.");
+        return;
+    }
     if(s==L"device auto" || s==L"device cpu" || s==L"mode fast" || s==L"mode standard") {
         const bool useCpu=s==L"device cpu";
         const DWORD fast=s==L"mode fast";
@@ -281,6 +428,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_CREATE: {
         win=hwnd;
+        layerWindow(hwnd);
         auto tool=[&](INT_PTR id,const wchar_t* label) {
             auto b=CreateWindow(L"BUTTON",label,WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,0,hwnd,
                                 reinterpret_cast<HMENU>(id),GetModuleHandle(nullptr),nullptr);
@@ -291,6 +439,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         settings=tool(2,L"설정");
         appearance();layout();startWeb();return 0;
     }
+    case WM_APP+57:
+        if(layerViewer(DWORD(wp))){
+            if(generating){interruptLayer();send(L"layer-interrupt");}
+            if(IsIconic(hwnd))ShowWindow(hwnd,SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            if(web)web->ExecuteScript(L"document.getElementById('layerPrompt')?.focus()",nullptr);
+        }
+        return 0;
     case WM_GETMINMAXINFO:
         reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={context.px(550),context.px(440)};return 0;
     case WM_DPICHANGED:
@@ -316,7 +472,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         std::unique_ptr<Text> s(reinterpret_cast<Text*>(lp));
         if(s->starts_with(L"state|")) ready=s->starts_with(L"state|1|1|");
         if(wp) {
-            busy=false;EnableWindow(refresh,TRUE);
+            busy=false;probing=false;generating=false;EnableWindow(refresh,TRUE);
             DWORD n=sizeof(cpu);fw3::data::read(group,L"cpu",&cpu,n);
             showMode();
         }
@@ -326,14 +482,37 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     case WM_CLOSE:
         if(busy) {ShowWindow(hwnd,SW_MINIMIZE);return 0;}
+        if(closing)return 0;
+        if(web){
+            closing=true;
+            // Flush edits even if the web form's debounce timer hasn't fired yet.
+            if(SUCCEEDED(web->ExecuteScript(L"window.layerSnapshot?.()",
+                Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                    [hwnd](HRESULT hr,LPCWSTR json)->HRESULT{
+                        if(IsWindow(hwnd)){
+                            if(SUCCEEDED(hr)&&json)saveLayerSettings(json);
+                            PostMessage(hwnd,finishClose,0,0);
+                        }
+                        return S_OK;
+                    }).Get()))){
+                SetTimer(hwnd,closeTimeout,1200,nullptr);
+                return 0;
+            }
+        }
+        [[fallthrough]];
+    case finishClose:
+        KillTimer(hwnd,closeTimeout);
         if(controller) controller->Close();
         web.Reset();controller.Reset();DestroyWindow(hwnd);return 0;
+    case WM_TIMER:
+        if(wp==closeTimeout&&closing){PostMessage(hwnd,finishClose,0,0);return 0;}
+        break;
     case WM_DESTROY: PostQuitMessage(0);return 0;
     }
     return DefWindowProc(hwnd,msg,wp,lp);
 }
 }
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show) {
     if(auto old=FindWindow(L"FW3WSL2Window",group)) {
         ShowWindow(old,SW_RESTORE);SetForegroundWindow(old);return 0;
     }
@@ -352,6 +531,12 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         CW_USEDEFAULT,CW_USEDEFAULT,ui::scale(952,dpi),ui::scale(720,dpi),nullptr,nullptr,instance,nullptr);
     if(!hwnd) return 1;
     ui::show_window(hwnd, group, show);
+    // Reconnect an existing generation result after upgrading both apps.
+    const Text resume=L"--resume-layer ";
+    if(args && Text(args).starts_with(resume)){
+        selected=L"@layer";
+        command(L"layer-show "+Text(args+resume.size()));
+    }
     MSG msg{};
     while(GetMessage(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessage(&msg);}
     CoUninitialize();

@@ -14,12 +14,16 @@
         <Component Id="Cli">
           <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes" />
         </Component>
+        <Component Id="Dictionary">
+          <File Id="DictionaryFile" Source="$(var.Dictionary)" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <Feature Id="Main">
       <ComponentRef Id="Gui" />
       <ComponentRef Id="Cli" />
+      <ComponentRef Id="Dictionary" />
     </Feature>
   </Package>
 </Wix>

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <memory>
 #include <sstream>
+#include <array>
+#include <cstdlib>
 
 namespace fs = std::filesystem;
 static bool reachable();
@@ -151,7 +153,7 @@ bool registered() {
     }
     return false;
 }
-bool checkHash(const fs::path& path) {
+bool checkHash(const fs::path& path,std::string_view expected="40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861") {
     BCRYPT_ALG_HANDLE alg{};
     if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)) return false;
     BCRYPT_HASH_HANDLE hash{};
@@ -167,7 +169,7 @@ bool checkHash(const fs::path& path) {
     BCryptCloseAlgorithmProvider(alg,0);
     std::string hex;
     for(auto c:digest) { hex+="0123456789abcdef"[c>>4]; hex+="0123456789abcdef"[c&15]; }
-    return ok && hex=="40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861";
+    return ok && hex==expected;
 }
 constexpr auto owns=LR"sh(cd /home/fw3/ComfyUI
 pid=$(cat .fw3.pid 2>/dev/null) || exit 1
@@ -259,7 +261,8 @@ export PIP_TIMEOUT=60 PIP_RETRIES=5 PIP_PROGRESS_BAR=raw PYTHONUNBUFFERED=1
 venv/bin/pip install )sh";
     Packages torch{report,25,68,selected.title,Text(selected.index)==L"cpu"?210000000ULL:4000000000ULL};
     report(25,torch.title,L"실행 장치에 맞는 라이브러리 확인 중");
-    if(linuxRun(pip+selected.wheels+L" --index-url https://download.pytorch.org/whl/"+selected.index,
+    const bool keepRuntime=repair&&!linuxRun(L"cd /home/fw3 && venv/bin/python -I -c 'import torch, torchvision'");
+    if(!keepRuntime&&linuxRun(pip+selected.wheels+L" --index-url https://download.pytorch.org/whl/"+selected.index,
                 false,true,false,&torch)) throw Text(L"PyTorch 설치 실패");
     Packages deps{report,73,88,L"ComfyUI 패키지",800000000ULL};
     report(73,deps.title,L"필수 패키지 확인 중");
@@ -278,6 +281,7 @@ test -s ComfyUI/main.py
 mkdir -p ComfyUI/models/checkpoints ComfyUI/input ComfyUI/output
 )sh")) throw Text(L"설치 검사 실패");
     if(!repair && !fw3::data::write(group,L"cpu",&cpu,sizeof(cpu))) throw Text(L"실행 설정 저장 실패");
+    if(repair)return;
     std::ofstream marker(home()/L"ready");
     if(!(marker<<"0.48.0\n"<<(cpu?"cpu":"auto")<<"\n"<<std::flush)) throw Text(L"설치 기록 저장 실패");
 }
@@ -303,6 +307,7 @@ void launch(const Progress& report) {
         DWORD n=sizeof(cpu);
         fw3::data::read(group,L"cpu",&cpu,n);
         Text options=cpu?L"mode=cpu\n":fastMode()?L"mode=fast\n":L"mode=standard\n";
+        options+=dynamicVram()?L"dynamic=1\n":L"dynamic=0\n";
         linuxRun(options+LR"sh(cd /home/fw3/ComfyUI
 echo $$ > .fw3.pid
 set --
@@ -328,6 +333,9 @@ elif [ "$device" = ck ]; then
 elif [ "$mode" = fast ]; then
     set -- --fast
 fi
+if [ "$device" != cpu ] && [ "$dynamic" = 0 ]; then
+    set -- "$@" --disable-dynamic-vram
+fi
 echo "[FW3] ComfyUI options: $*"
 exec ../venv/bin/python -u main.py --listen 127.0.0.1 --port 8188 "$@"
 )sh",false,false);
@@ -344,10 +352,18 @@ DWORD torchAdapter(const Text& script,const Text& argument,const LineHandler& li
     return process(systemTool(L"wsl.exe"),{L"-d",distro,L"-u",L"fw3",L"--cd",L"/home/fw3/ComfyUI/models/checkpoints",
         L"--exec",L"/home/fw3/venv/bin/python",L"-I",L"-u",L"-c",script,argument},true,false,nullptr,line);
 }
+DWORD probeAdapter(const Text& script,const Text& argument,const LineHandler& receive) {
+    return process(systemTool(L"wsl.exe"),{L"-d",distro,L"-u",L"fw3",L"--cd",(home()/L"KeywordProbe").wstring(),
+        L"--exec",L"/home/fw3/venv/bin/python",L"-I",L"-u",L"-c",script,argument},true,false,nullptr,receive);
+}
 fs::path home() {
     auto dir=fw3::data::directory(group);
     if(dir.empty()) throw Text(L"문서 폴더를 찾을 수 없습니다.");
     return dir;
+}
+bool dynamicVram() {
+    DWORD value=1,bytes=sizeof(value);
+    return !fw3::data::read(group,L"dynamicVram",&value,bytes) || bytes!=sizeof(value) || value!=0;
 }
 bool fastMode() {
     DWORD value=1,bytes=sizeof(value);
@@ -386,12 +402,21 @@ std::vector<Text> apps() {
         if(valid(s) && s!=L"comfyui" && std::find(list.begin(),list.end(),s)==list.end()) list.push_back(s);
     return list;
 }
+void prepareLayer(const Progress& report){
+    const bool live=running();
+    if(!live)launch([&](int,const Text& title,const Text& detail){report(4,title,detail);});
+}
+#include "updates.hpp"
+#include "disk.hpp"
 Text perform(const Text& action,const Progress& report,Preset preset) {
+    if(action==L"probe-dict")return probeCommand(action,report);
     fs::create_directories(home());
     Handle lock{CreateMutex(nullptr,FALSE,L"Local\\FW3.WSL2.Runtime")};
     if(!lock.h || WaitForSingleObject(lock.h,0)>=WAIT_TIMEOUT) throw Text(L"다른 작업이 진행 중입니다.");
     struct Unlock { HANDLE h; ~Unlock(){ReleaseMutex(h);} } unlock{lock.h};
+    if(action.starts_with(L"alias ") || action.starts_with(L"category "))return probeCommand(action,report);
     if(!platform()) throw Text(L"Windows를 재시작하고 가상 머신 플랫폼을 확인하세요.");
+    if(action==L"rollback"||action.starts_with(L"upgrade "))return manageUpdate(action,report);
     if(action==L"install" || action==L"start" || action==L"open" || action==L"repair") {
         setup(report,preset,action==L"repair");
         if(action==L"repair") {report(100,L"검사 완료",L"ComfyUI"); return L"설치 점검 완료";}
@@ -401,6 +426,13 @@ Text perform(const Text& action,const Progress& report,Preset preset) {
         return url;
     }
     if(!installed()) throw Text(L"먼저 ComfyUI를 설치하세요.");
+    if(action.starts_with(L"disk"))return manageDisk(action,report);
+    if(action==L"layer-models")return generationModels();
+    if(action==L"layer-sampling")return samplingOptions();
+    if(action.starts_with(L"layer ")||action.starts_with(L"layer-view ")){
+        return generateLayers(action.substr(action.find(L' ')+1),report,action.starts_with(L"layer-view "));
+    }
+    if(action==L"probe-list" || action.starts_with(L"probe ")) return probeCommand(action,report);
     if(action==L"models" || action==L"catalog" || action.starts_with(L"convert ")) return modelCommand(action,report);
     if(action==L"stop") {
         if(linuxRun(Text(owns)+LR"sh(kill -TERM $pid
