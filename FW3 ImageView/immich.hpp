@@ -20,6 +20,7 @@ struct Asset {
 };
 struct Album {
     std::wstring id, name, cover;
+    size_t count = 0;
 };
 struct Query {
     std::wstring name, from, through, album, smart, city, person, personId;
@@ -44,6 +45,7 @@ bool valid_date(std::wstring_view date);
 fs::path suggested_name(std::wstring_view name);
 
 class Client {
+    friend class Original;
     struct Connection;
     std::unique_ptr<Connection> connection;
 public:
@@ -67,6 +69,7 @@ public:
 // Owns the staged file until the decoder or encoder has finished.
 class Original {
     fs::path path_;
+    FileHandle cached_;
 public:
     Original(Client& client, const Asset& asset, const Cancel& canceled = {});
     ~Original();

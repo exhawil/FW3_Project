@@ -15,7 +15,8 @@ inline constexpr UINT folderReadyMessage = WM_APP + 8;
 class FolderView {
 public:
     struct RemoteTile {
-        std::wstring name, asset, date;
+        std::wstring name, asset, date, detail;
+        bool favorite = false;
     };
 private:
     struct Catalog {
@@ -53,6 +54,12 @@ private:
     std::optional<size_t> selection;
     std::shared_ptr<const immich::Profile> remoteProfile;
     std::vector<RemoteTile> remoteItems;
+    struct Section {
+        size_t first, end;
+        int top, imagesTop;
+    };
+    std::vector<Section> sections;
+    UINT sectionDpi = 0;
     const wchar_t* remoteStatus = nullptr;
     std::atomic<uint64_t> visibleGeneration{0};
     RECT area{}, tiles{};
@@ -83,7 +90,8 @@ private:
     void update_scrollbar();
     void scroll_to(int position);
     void select(size_t index, bool reveal);
-    void remember(Result result);
+    void remember(Result result, size_t first, size_t last);
+    const Section& section_for(size_t index) const;
     [[nodiscard]] RECT tile(size_t index) const;
     [[nodiscard]] std::pair<size_t, size_t> visible() const;
 public:
@@ -93,6 +101,7 @@ public:
     void open_remote(std::shared_ptr<const immich::Profile> profile);
     void close_remote();
     void append_remote(std::vector<RemoteTile> items);
+    void mark_remote_favorite(size_t index, bool favorite);
     void remote_status(const wchar_t* status);
     void resume_remote(std::optional<size_t> index);
     void folder_changed(const fs::path& path);

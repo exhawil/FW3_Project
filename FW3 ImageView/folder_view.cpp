@@ -41,6 +41,7 @@ void FolderView::ensure_workers() {
 void FolderView::reset_items() {
     catalog.reset();
     remoteItems.clear();
+    sections.clear();
     remoteStatus = nullptr;
     cache.clear();
     cacheBytes = 0;
@@ -103,6 +104,12 @@ void FolderView::append_remote(std::vector<RemoteTile> items) {
     for (auto& item : items) remoteItems.push_back(std::move(item));
     remoteStatus = nullptr;
     if (shown) layout(area);
+}
+
+void FolderView::mark_remote_favorite(size_t index, bool favorite) {
+    if (!remoteProfile || index >= remoteItems.size()) return;
+    remoteItems[index].favorite = favorite;
+    if (shown) InvalidateRect(owner, &area, FALSE);
 }
 
 void FolderView::remote_status(const wchar_t* status) {
@@ -201,9 +208,14 @@ void FolderView::run(size_t worker) {
         bool interrupted = false;
         try {
             if (work.profile) {
-                const auto visibleStamp = visibleGeneration.load();
+                auto visibleStamp = visibleGeneration.load();
                 const auto canceled = [&] {
-                    interrupted = work.generation != generation || visibleStamp != visibleGeneration;
+                    interrupted = work.generation != generation;
+                    if (!interrupted && visibleStamp != visibleGeneration) {
+                        const std::lock_guard guard(lock);
+                        visibleStamp = visibleGeneration.load();
+                        interrupted = work.generation != generation || work.index < wantedFirst || work.index >= wantedLast;
+                    }
                     return interrupted;
                 };
                 if (!work.asset.empty()) {
@@ -273,16 +285,42 @@ void FolderView::layout(RECT viewport) {
     margin = ui.px(fw3::ui::space::sm);
     gap = ui.px(fw3::ui::space::sm);
     labelHeight = ui.px(fw3::ui::metrics::captionText + fw3::ui::space::sm);
+    if (remoteProfile && !remoteItems.empty() && !remoteItems.front().detail.empty())
+        labelHeight += ui.px(fw3::ui::metrics::captionText);
     const int available = std::max(0L, tiles.right - tiles.left - 2 * margin);
     edge = std::max(1, std::min(edge, available));
     pitch = edge + labelHeight + gap;
     columns = std::max(1, (available + gap) / (edge + gap));
     left = (tiles.right - tiles.left - columns * (edge + gap) + gap) / 2;
     const auto rows = (count() + columns - 1) / columns;
-    const auto total = rows ? rows * pitch + 2 * margin - gap : 0;
+    size_t total = rows ? rows * pitch + 2 * margin - gap : 0;
+    if (remoteProfile && !remoteItems.empty()) {
+        // A new page can continue the last date. Keep earlier section offsets on append.
+        if (oldColumns != columns || oldPitch != pitch || sectionDpi != ui.dpi()) sections.clear();
+        sectionDpi = ui.dpi();
+        size_t first = sections.empty() ? 0 : sections.back().end;
+        int top = sections.empty() ? margin : sections.back().imagesTop +
+            static_cast<int>((first - sections.back().first + columns - 1) / columns) * pitch;
+        if (first && first < remoteItems.size() && remoteItems[first].date.empty()) {
+            auto& last = sections.back();
+            while (first < remoteItems.size() && remoteItems[first].date.empty()) ++first;
+            last.end = first;
+            top = last.imagesTop + static_cast<int>((first - last.first + columns - 1) / columns) * pitch;
+        }
+        while (first < remoteItems.size()) {
+            auto end = first + 1;
+            while (end < remoteItems.size() && remoteItems[end].date.empty()) ++end;
+            const int heading = remoteItems[first].date.empty() ? 0 : ui.px(30);
+            sections.push_back({first, end, top, top + heading});
+            top += heading + static_cast<int>((end - first + columns - 1) / columns) * pitch;
+            first = end;
+        }
+        total = top + margin - gap;
+    }
     maxScroll = static_cast<int>(std::min<size_t>(INT_MAX, total)) - (tiles.bottom - tiles.top);
     maxScroll = std::max(0, maxScroll);
-    if (oldColumns != columns || oldPitch != pitch) scroll = static_cast<int>(anchor / columns) * pitch;
+    if ((oldColumns != columns || oldPitch != pitch) && anchor < count())
+        scroll += tile(anchor).top - tiles.top - margin;
     if (revealSelection && selection) {
         const auto rect = tile(*selection);
         if (rect.top < tiles.top) scroll += rect.top - tiles.top - margin;
@@ -312,13 +350,39 @@ void FolderView::update_scrollbar() {
 }
 
 RECT FolderView::tile(size_t index) const {
-    const int x = tiles.left + left + static_cast<int>(index % columns) * (edge + gap);
-    const int y = tiles.top + margin + static_cast<int>(index / columns) * pitch - scroll;
+    const auto* section = sections.empty() ? nullptr : &section_for(index);
+    const size_t offset = section ? index - section->first : index;
+    const int x = tiles.left + left + static_cast<int>(offset % columns) * (edge + gap);
+    const int y = tiles.top + (section ? section->imagesTop : margin) + static_cast<int>(offset / columns) * pitch - scroll;
     return {x, y, x + edge, y + edge + labelHeight};
+}
+
+const FolderView::Section& FolderView::section_for(size_t index) const {
+    return *std::prev(std::upper_bound(sections.begin(), sections.end(), index,
+        [](size_t value, const Section& section) { return value < section.first; }));
 }
 
 std::pair<size_t, size_t> FolderView::visible() const {
     if (!count() || IsRectEmpty(&tiles)) return {};
+    if (remoteProfile) {
+        if (sections.empty()) return {};
+        // Locate the first row whose bottom is strictly below the requested pixel.
+        const auto at = [&](int y) {
+            const auto next = std::upper_bound(sections.begin(), sections.end(), y,
+                [](int offset, const Section& section) { return offset < section.top; });
+            if (next == sections.begin()) return size_t{0};
+            const auto& section = *std::prev(next);
+            const auto rows = std::max(0, (y - section.imagesTop + gap) / pitch);
+            return std::min(section.end, section.first + static_cast<size_t>(rows) * columns);
+        };
+        const auto bottom = scroll + tiles.bottom - tiles.top;
+        const auto next = std::lower_bound(sections.begin(), sections.end(), bottom,
+            [](const Section& section, int y) { return section.imagesTop < y; });
+        if (next == sections.begin()) return {};
+        const auto& last = *std::prev(next);
+        const size_t rows = (bottom - last.imagesTop + pitch - 1) / pitch;
+        return {at(scroll), std::min(last.end, last.first + rows * columns)};
+    }
     const int height = tiles.bottom - tiles.top;
     const auto firstRow = std::max(0, (scroll - margin) / pitch);
     const auto lastRow = std::max(0, (scroll + height - margin - 1) / pitch + 1);
@@ -354,7 +418,7 @@ void FolderView::queue_visible() {
     ready.notify_all();
 }
 
-void FolderView::remember(Result result) {
+void FolderView::remember(Result result, size_t first, size_t last) {
     const auto found = cache.find(result.work.index);
     if (found != cache.end()) {
         if (found->second.edge >= result.work.edge || (found->second.image && !result.image)) return;
@@ -363,7 +427,6 @@ void FolderView::remember(Result result) {
     }
     if (result.image) cacheBytes += result.image->bytes();
     cache.emplace(result.work.index, Thumbnail{std::move(result.image), result.work.edge, ++useClock});
-    const auto [first, last] = visible();
     const size_t maxEntries = std::max(cacheEntries, last - first + columns);
     while (cacheBytes > cacheLimit || cache.size() > maxEntries) {
         const auto oldest = std::min_element(cache.begin(), cache.end(), [&](const auto& a, const auto& b) {
@@ -395,7 +458,7 @@ void FolderView::collect() {
     for (auto& result : results) {
         if (result.work.generation != generation) continue;
         const auto index = result.work.index;
-        remember(std::move(result));
+        remember(std::move(result), first, last);
         if (!shown || index < first || index >= last) continue;
         const auto rect = tile(index);
         RECT clipped{};
@@ -419,6 +482,18 @@ void FolderView::paint(HDC dc, RECT dirty) {
     } else {
         if (!bitmapDc) bitmapDc = CreateCompatibleDC(dc);
         const auto [first, last] = visible();
+        if (!sections.empty()) {
+            const auto from = std::lower_bound(sections.begin(), sections.end(), scroll,
+                [](const Section& section, int offset) { return section.imagesTop <= offset; });
+            for (auto section = from; section != sections.end(); ++section) {
+                const int top = tiles.top + section->top - scroll;
+                if (top >= tiles.bottom) break;
+                const RECT heading{tiles.left + left, top, tiles.right - left,
+                    tiles.top + section->imagesTop - scroll - ui.px(4)};
+                if (IntersectRect(&clipped, &heading, &dirty))
+                    fw3::ui::paint_section_header(dc, heading, ui, remoteItems[section->first].date.c_str());
+            }
+        }
         for (size_t i = first; i < last; ++i) {
             const auto card = tile(i);
             if (!IntersectRect(&clipped, &card, &dirty) || !RectVisible(dc, &clipped)) continue;
@@ -426,16 +501,22 @@ void FolderView::paint(HDC dc, RECT dirty) {
             const Image* image = found != cache.end() ? found->second.image.get() : nullptr;
             if (found != cache.end()) found->second.lastUse = ++useClock;
             const LONG bottom = card.top + edge;
+            const RemoteTile* remote = remoteProfile ? &remoteItems[i] : nullptr;
+            const int detailHeight = remote && !remote->detail.empty() ? ui.px(fw3::ui::metrics::captionText) : 0;
             fw3::ui::paint_thumbnail_tile(dc, bitmapDc, {card.left, card.top, card.right, bottom},
-                {card.left, bottom, card.right, card.bottom}, ui, image ? image->bitmap : nullptr,
+                {card.left, bottom, card.right, card.bottom - detailHeight}, ui, image ? image->bitmap : nullptr,
                 image ? SIZE{image->width, image->height} : SIZE{}, image && image->alpha,
-                remoteProfile ? remoteItems[i].name.c_str() : catalog->items[i].name.c_str(), i == selection);
-            if (remoteProfile && !remoteItems[i].date.empty()) {
-                const RECT label{card.left + ui.px(4), card.top + ui.px(4),
-                                 card.right - ui.px(4), card.top + ui.px(23)};
-                fw3::ui::fill(dc, label, colors.surface);
-                ui.text(dc, label, remoteItems[i].date.c_str(), fw3::ui::Type::caption, colors.text,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                remote ? remote->name.c_str() : catalog->items[i].name.c_str(), i == selection);
+            if (detailHeight) {
+                ui.text(dc, {card.left, card.bottom - detailHeight, card.right, card.bottom},
+                    remote->detail.c_str(), fw3::ui::Type::caption, colors.muted,
+                    DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            if (remote && remote->favorite) {
+                const int pad = ui.px(4), icon = ui.px(fw3::ui::metrics::commandIcon);
+                RECT badge{card.right - icon - 2 * pad, card.top + pad, card.right - pad, card.top + icon + 2 * pad};
+                fw3::ui::fill(dc, badge, colors.surface);
+                fw3::ui::draw_tool_icon(dc, ui, fw3::ui::ToolIcon::heart, {badge.left + pad / 2, badge.top + pad / 2}, colors.accent);
             }
         }
     }
@@ -447,7 +528,10 @@ void FolderView::scroll_to(int position) {
     if (scroll == position) return;
     const int delta = scroll - position;
     scroll = position;
-    update_scrollbar();
+    if (scrollbar) {
+        SetScrollPos(scrollbar, SB_CTL, scroll, ui.high_contrast());
+        if (!ui.high_contrast()) InvalidateRect(scrollbar, nullptr, FALSE);
+    }
     if (std::abs(delta) < tiles.bottom - tiles.top)
         ScrollWindowEx(owner, 0, delta, &tiles, &tiles, nullptr, nullptr, SW_INVALIDATE);
     else InvalidateRect(owner, &tiles, FALSE);
@@ -500,10 +584,24 @@ void FolderView::select(size_t index, bool reveal) {
 bool FolderView::pointer(POINT point) {
     if (!PtInRect(&tiles, point)) return false;
     const int x = point.x - tiles.left - left, y = point.y - tiles.top + scroll - margin;
-    if (x < 0 || y < 0 || x % (edge + gap) >= edge || y % pitch >= edge + labelHeight) return false;
+    if (x < 0 || y < 0 || x % (edge + gap) >= edge) return false;
     const int column = x / (edge + gap);
-    const auto index = static_cast<size_t>(y / pitch) * columns + column;
-    if (column >= columns || index >= count()) return false;
+    if (column >= columns) return false;
+    size_t index;
+    if (!sections.empty()) {
+        const auto next = std::upper_bound(sections.begin(), sections.end(), y + margin,
+            [](int offset, const Section& section) { return offset < section.top; });
+        if (next == sections.begin()) return false;
+        const auto& section = *std::prev(next);
+        const auto relative = y + margin - section.imagesTop;
+        if (relative < 0 || relative % pitch >= edge + labelHeight) return false;
+        index = section.first + static_cast<size_t>(relative / pitch) * columns + column;
+        if (index >= section.end) return false;
+    } else {
+        if (y % pitch >= edge + labelHeight) return false;
+        index = static_cast<size_t>(y / pitch) * columns + column;
+        if (index >= count()) return false;
+    }
     select(index, false);
     return true;
 }
@@ -512,6 +610,25 @@ bool FolderView::key(WPARAM key) {
     if (!count()) return false;
     const auto current = selection.value_or(visible().first);
     size_t index = current;
+    if (!sections.empty() && (key == VK_UP || key == VK_DOWN)) {
+        const auto& section = section_for(current);
+        const size_t column = (current - section.first) % columns;
+        const size_t row = current - column;
+        if (key == VK_UP) {
+            if (row > section.first) index -= columns;
+            else if (&section != sections.data()) {
+                const auto& prior = *(&section - 1);
+                const size_t lastRow = prior.first + ((prior.end - prior.first - 1) / columns) * columns;
+                index = std::min(lastRow + column, prior.end - 1);
+            }
+        } else if (row + columns < section.end) index = std::min(index + columns, section.end - 1);
+        else if (&section != &sections.back()) {
+            const auto& next = *(&section + 1);
+            index = std::min(next.first + column, next.end - 1);
+        }
+        select(index, true);
+        return true;
+    }
     switch (key) {
     case VK_LEFT: if (index) --index; break;
     case VK_RIGHT: ++index; break;

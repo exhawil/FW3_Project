@@ -79,10 +79,18 @@ struct ViewGeometry {
         panX = std::clamp(panX, -maxX, maxX);
         panY = std::clamp(panY, -maxY, maxY);
     }
+    void replace_preview(SIZE area, const Image& preview, const Image& original, bool actualRequested) {
+        // Fit modes already express zoom relative to the viewport. At 100% the
+        // preview's pixels are a different unit, so keep its displayed size.
+        if (mode == FitMode::actual && !actualRequested)
+            zoom *= std::min(rotated_width(preview) / rotated_width(original),
+                             rotated_height(preview) / rotated_height(original));
+        limit(area, original);
+    }
     void magnify(SIZE area, const Image& image, POINT anchor, double factor, bool constrain = true,
                  double maximum = 64.0) {
         const auto old = zoom;
-        zoom = std::clamp(zoom * factor, 0.05, maximum);
+        zoom = std::clamp(zoom * factor, std::min(0.05, old), maximum);
         const auto change = zoom / old;
         const auto x = anchor.x - area.cx / 2.0;
         const auto y = anchor.y - area.cy / 2.0;

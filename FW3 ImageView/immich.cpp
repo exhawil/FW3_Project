@@ -19,6 +19,10 @@ using namespace winrt::Windows::Data::Json;
 using Internet = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 constexpr DWORD jsonLimit = 32 * 1024 * 1024;
 constexpr DWORD previewLimit = 24 * 1024 * 1024;
+constexpr uint64_t cacheLimit = 512ull * 1024 * 1024;
+constexpr uint64_t originalCacheLimit = 128ull * 1024 * 1024;
+constexpr size_t cacheFiles = 2048;
+constexpr uint64_t cacheLifetime = 7ull * 24 * 60 * 60 * 10000000;
 
 struct Apartment {
     HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
@@ -61,14 +65,97 @@ fs::path data_directory() {
 }
 
 class ProfileLock {
-    FileHandle mutex{CreateMutexW(nullptr, FALSE, L"Local\\FW3.ImageView.Immich.Profile")};
+    FileHandle mutex;
 public:
-    ProfileLock() {
+    explicit ProfileLock(const wchar_t* name = L"Local\\FW3.ImageView.Immich.Profile")
+        : mutex(CreateMutexW(nullptr, FALSE, name)) {
         const auto wait = mutex ? WaitForSingleObject(mutex.value, 3000) : WAIT_FAILED;
         if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) throw Error{L"Immich 설정을 잠글 수 없습니다."};
     }
     ~ProfileLock() { ReleaseMutex(mutex.value); }
 };
+
+uint64_t file_ticks(FILETIME value) {
+    return (uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+}
+
+std::wstring cache_namespace(const Profile& profile) {
+    auto identity = profile.url + L'\n' + (profile.session ? L"S" : L"K") + profile.key;
+    BYTE hash[32]{};
+    DWORD size = sizeof(hash);
+    const bool hashed = CryptHashCertificate2(L"SHA256", 0, nullptr, reinterpret_cast<const BYTE*>(identity.data()),
+        static_cast<DWORD>(identity.size() * sizeof(wchar_t)), hash, &size) != FALSE;
+    SecureZeroMemory(identity.data(), identity.size() * sizeof(wchar_t));
+    if (!hashed || size != sizeof(hash)) return {};
+    constexpr wchar_t digits[] = L"0123456789abcdef";
+    std::wstring result;
+    for (const auto byte : hash) {
+        result += digits[byte >> 4];
+        result += digits[byte & 15];
+    }
+    return result;
+}
+
+fs::path cache_file(std::wstring_view scope, std::wstring_view id, std::wstring_view suffix) {
+    if (scope.empty() || !valid_id(id)) return {};
+    try {
+        static const auto directory = data_directory() / L"Cache";
+        return directory / (std::wstring(scope) + L"-" + std::wstring(id) + std::wstring(suffix));
+    }
+    catch (...) { return {}; }
+}
+
+HANDLE open_cached(const fs::path& path, uint64_t limit, DWORD* length = nullptr) {
+    if (path.empty()) return nullptr;
+    const auto file = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    LARGE_INTEGER size{};
+    FILETIME written{}, now{};
+    GetSystemTimeAsFileTime(&now);
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || uint64_t(size.QuadPart) > limit ||
+        !GetFileTime(file, nullptr, nullptr, &written) || file_ticks(now) > file_ticks(written) + cacheLifetime) {
+        CloseHandle(file);
+        return nullptr;
+    }
+    if (length) *length = static_cast<DWORD>(size.QuadPart);
+    return file;
+}
+
+bool make_cache_room(const fs::path& path, uint64_t bytes) {
+    struct Entry { std::wstring name; uint64_t bytes, time; };
+    const auto directory = path.parent_path();
+    WIN32_FIND_DATAW row{};
+    const auto find = FindFirstFileExW(long_path(directory / L"*").c_str(), FindExInfoBasic, &row,
+                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    struct Find { HANDLE handle; ~Find() { FindClose(handle); } } close{find};
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    std::vector<Entry> files;
+    uint64_t total = 0;
+    do {
+        const std::wstring_view name(row.cFileName);
+        if ((row.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || name.size() < 103 || name[64] != L'-') continue;
+        const auto time = file_ticks(row.ftLastWriteTime);
+        if (file_ticks(now) > time + cacheLifetime && DeleteFileW(long_path(directory / name).c_str())) continue;
+        const uint64_t size = (uint64_t(row.nFileSizeHigh) << 32) | row.nFileSizeLow;
+        total += size;
+        files.push_back({std::wstring(name), size, time});
+    } while (FindNextFileW(find, &row));
+    if (GetLastError() != ERROR_NO_MORE_FILES) return false;
+    size_t count = files.size();
+    if (total + bytes <= cacheLimit && count < cacheFiles) return true;
+    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.time < b.time; });
+    for (const auto& entry : files) {
+        if (DeleteFileW(long_path(directory / entry.name).c_str())) {
+            total -= entry.bytes;
+            --count;
+            if (total + bytes <= cacheLimit && count < cacheFiles) return true;
+        }
+    }
+    return false;
+}
 
 std::wstring unique_name() {
     GUID guid{};
@@ -299,25 +386,36 @@ struct Client::Connection {
     Apartment apartment;
     Endpoint target;
     std::wstring authorization;
+    std::wstring cacheScope;
     bool authenticating;
     Internet session{nullptr, WinHttpCloseHandle}, server{nullptr, WinHttpCloseHandle};
 
     explicit Connection(const Profile& profile, bool login = false)
         : target(endpoint(profile, login)),
           authorization(login ? L"" : (profile.session ? L"Authorization: Bearer " : L"x-api-key: ") + profile.key + L"\r\n"),
-          authenticating(login) {
+          cacheScope(login ? std::wstring{} : cache_namespace(profile)), authenticating(login) {
         if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE)
             throw Error{L"Windows JSON 런타임을 초기화할 수 없습니다."};
+    }
+
+    // Cached tiles and previews do not need a WinHTTP session.
+    void connect() {
+        if (server) return;
         session.reset(WinHttpOpen(L"FW3 ImageView", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC));
         if (!session || !WinHttpSetTimeouts(session.get(), 3000, 5000, 5000, 5000)) transport_error();
         server.reset(WinHttpConnect(session.get(), target.host.c_str(), target.port, 0));
         if (!server) transport_error();
     }
 
+    fs::path cached(std::wstring_view id, std::wstring_view suffix) const {
+        return cache_file(cacheScope, id, suffix);
+    }
+
     using Send = std::function<void(HttpRequest&)>;
     void request(const wchar_t* method, const std::wstring& route, const std::wstring& headers,
                  DWORD length, const Send& send, const Write& write, const Cancel& canceled) {
         ensure_running(canceled);
+        connect();
         HttpRequest request(server.get(), method, target.base + route, target.secure, canceled);
         request.send(authorization + headers, length);
         if (send) send(request);
@@ -518,6 +616,10 @@ std::vector<Album> Client::albums(const Cancel& canceled) {
     for (const auto& item : array) {
         const auto row = item.GetObject();
         Album entry{string(row, L"id"), string(row, L"albumName"), string(row, L"albumThumbnailAssetId")};
+        if (const auto count = row.TryLookup(L"assetCount"); count && count.ValueType() == JsonValueType::Number) {
+            const auto value = count.GetNumber();
+            if (value >= 0 && value <= UINT32_MAX) entry.count = static_cast<size_t>(value);
+        }
         if (valid_id(entry.id)) result.push_back(std::move(entry));
     }
     return result;
@@ -641,6 +743,15 @@ Asset Client::info(std::wstring_view id, const Cancel& canceled) {
 }
 
 Content Client::preview(std::wstring_view id, bool tile, const Cancel& canceled) {
+    ensure_running(canceled);
+    const auto path = connection->cached(id, tile ? L".tile" : L".preview");
+    DWORD length{};
+    if (const FileHandle cached(open_cached(path, previewLimit, &length)); cached) {
+        auto bytes = std::make_unique_for_overwrite<unsigned char[]>(length);
+        DWORD received{};
+        if (ReadFile(cached.value, bytes.get(), length, &received, nullptr) && received == length)
+            return {std::move(bytes), length};
+    }
     std::vector<unsigned char> buffer;
     connection->request(L"GET", asset_route(id) + (tile ? L"/thumbnail?size=thumbnail" : L"/thumbnail?size=preview"),
         {}, 0, {}, [&](std::span<const unsigned char> bytes) {
@@ -648,6 +759,17 @@ Content Client::preview(std::wstring_view id, bool tile, const Cancel& canceled)
             buffer.insert(buffer.end(), bytes.begin(), bytes.end());
         }, canceled);
     if (buffer.empty()) throw Error{L"Immich 미리보기가 비어 있습니다."};
+    if (!path.empty()) {
+        try {
+            const ProfileLock lock(L"Local\\FW3.ImageView.Immich.Cache");
+            fs::create_directories(path.parent_path());
+            if (make_cache_room(path, buffer.size())) {
+                StagingFile file(path.parent_path());
+                write_bytes(file.file.value, buffer);
+                file.commit(path, true);
+            }
+        } catch (...) {} // The downloaded image is still usable if local caching fails.
+    }
     auto bytes = std::make_unique_for_overwrite<unsigned char[]>(buffer.size());
     std::memcpy(bytes.get(), buffer.data(), buffer.size());
     return {std::move(bytes), static_cast<DWORD>(buffer.size())};
@@ -732,11 +854,31 @@ Asset Client::upload(const fs::path& file, const Cancel& canceled) {
 }
 
 Original::Original(Client& client, const Asset& asset, const Cancel& canceled) {
+    ensure_running(canceled);
+    const auto extension = suggested_name(asset.name).extension().native();
+    const auto cached = client.connection->cached(asset.id, L".original" + extension);
+    cached_.reset(open_cached(cached, originalCacheLimit));
+    if (cached_) {
+        path_ = cached;
+        return;
+    }
     const auto directory = data_directory() / L"Temporary";
     fs::create_directories(directory);
-    path_ = directory / (unique_name() + suggested_name(asset.name).extension().native());
+    path_ = directory / (unique_name() + extension);
     client.download(asset.id, path_, false, canceled);
+    try {
+        std::error_code error;
+        const auto bytes = fs::file_size(path_, error);
+        if (cached.empty() || error || bytes > originalCacheLimit) return;
+        auto destination = cached;
+        const ProfileLock lock(L"Local\\FW3.ImageView.Immich.Cache");
+        fs::create_directories(cached.parent_path());
+        if (make_cache_room(cached, bytes) && MoveFileExW(long_path(path_).c_str(), long_path(cached).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            path_.swap(destination);
+            cached_.reset(open_cached(path_, originalCacheLimit));
+        }
+    } catch (...) {} // Keep using the downloaded temporary file.
 }
 
-Original::~Original() { DeleteFileW(long_path(path_).c_str()); }
+Original::~Original() { if (!cached_) DeleteFileW(long_path(path_).c_str()); }
 }
