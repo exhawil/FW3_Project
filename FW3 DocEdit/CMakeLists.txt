@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3DocEdit VERSION 2.1.15 LANGUAGES C CXX RC)
+project(FW3DocEdit VERSION 2.1.21 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,7 +41,7 @@ target_include_directories(textview_core PUBLIC "${core}" "${textview}/vendor/pd
 target_link_libraries(textview_core PRIVATE markdown book_zip xmllite shlwapi bcrypt winhttp)
 add_executable(fw3text "${textview}/cli.cpp" docedit.rc)
 target_link_libraries(fw3text PRIVATE textview_core shell32)
-set(viewer_sources viewer.cpp canvas.cpp canvas_wrap.cpp canvas_selection.cpp source_view.cpp pdf_view.cpp
+set(viewer_sources viewer.cpp markdown_clipboard.cpp canvas.cpp canvas_wrap.cpp canvas_selection.cpp source_view.cpp pdf_view.cpp
     pdf_ocr.cpp file_state.cpp file_watch.cpp source_syntax.cpp wheel_scroll.cpp)
 list(TRANSFORM viewer_sources PREPEND "${textview}/")
 add_library(docedit_core STATIC document.cpp textview.cpp)

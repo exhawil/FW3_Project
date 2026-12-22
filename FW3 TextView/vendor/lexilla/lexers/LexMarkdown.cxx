@@ -146,7 +146,7 @@ bool IsCompleteStyleRegion(StyleContext &sc, const char *token) {
     return AtTermStart(sc) && found;
 }
 
-bool IsValidHrule(const Sci_PositionU endPos, StyleContext &sc) {
+bool IsValidHrule(const Sci_PositionU endPos, StyleContext &sc, bool dashRule) {
     int count = 1;
     Sci_Position i = 0;
     for (;;) {
@@ -158,7 +158,7 @@ bool IsValidHrule(const Sci_PositionU endPos, StyleContext &sc) {
         } else if (!IsASpaceOrTab(c) || sc.currentPos + i == endPos) {
             // Are we a valid HRULE
             if ((IsNewline(c) || sc.currentPos + i == endPos) &&
-                    count >= 3 && !HasPrevLineContent(sc)) {
+                    count >= 3 && ((dashRule && sc.ch == '-') || !HasPrevLineContent(sc))) {
                 sc.SetState(SCE_MARKDOWN_HRULE);
                 sc.Forward(i);
                 sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
@@ -196,10 +196,13 @@ FrontMatter DetectFrontMatter(const Accessor &styler) {
 // Options used for LexerMarkdown
 struct OptionsMarkdown {
     bool headerEOLFill = false;
+    bool dashRule = false;
 };
 
 struct OptionSetMarkdown : public OptionSet<OptionsMarkdown> {
     OptionSetMarkdown() {
+        DefineProperty("lexer.markdown.fw3.dash.rule", &OptionsMarkdown::dashRule,
+            "Treat three or more dashes as a document rule.");
         DefineProperty("lexer.markdown.header.eolfill", &OptionsMarkdown::headerEOLFill,
             "Set to 1 to highlight all ATX header text.");
     }
@@ -292,7 +295,7 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
 
     if (startPos == 0) {
         sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
-        frontMatter = DetectFrontMatter(styler);
+        frontMatter = options.dashRule ? FrontMatter::None : DetectFrontMatter(styler);
         if (frontMatter != FrontMatter::None) {
             sc.SetState(SCE_MARKDOWN_FRONT_MARK);
         }
@@ -454,7 +457,7 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
                     sc.SetState(SCE_MARKDOWN_DEFAULT);
                 }
             } else if (sc.ch == '-') {
-                if (HasPrevLineContent(sc) && FollowToLineEnd('-', SCE_MARKDOWN_HEADER2, endPos, sc)) {
+                if (!(options.dashRule && sc.Match("---")) && HasPrevLineContent(sc) && FollowToLineEnd('-', SCE_MARKDOWN_HEADER2, endPos, sc)) {
                     if (!headerEOLFill)
                         sc.SetState(SCE_MARKDOWN_LINE_BEGIN);
                 } else {
@@ -503,7 +506,7 @@ void SCI_METHOD LexerMarkdown::Lex(Sci_PositionU startPos, Sci_Position length, 
             */
             // HRule - Total of three or more hyphens, asterisks, or underscores
             // on a line by themselves
-            else if ((sc.ch == '-' || sc.ch == '*' || sc.ch == '_') && IsValidHrule(endPos, sc)) {
+            else if ((sc.ch == '-' || sc.ch == '*' || sc.ch == '_') && IsValidHrule(endPos, sc, options.dashRule)) {
                 ;
             }
             // Unordered list

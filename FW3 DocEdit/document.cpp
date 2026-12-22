@@ -183,7 +183,7 @@ void require_text_path(const fs::path& path) {
         throw Error(L"파일 이름이 올바르지 않습니다.");
 }
 
-Document load(const fs::path& cli, const fs::path& path) {
+Document load(const fs::path& cli, const fs::path& path, unsigned requestedEncoding) {
     require_text_path(path);
     std::error_code error;
     auto source = fs::canonical(path, error);
@@ -196,7 +196,8 @@ Document load(const fs::path& cli, const fs::path& path) {
     if (original.sizeHigh || original.sizeLow > maxTextBytes)
         throw Error(L"파일이 편집 가능한 크기를 초과합니다.");
 
-    const std::wstring infoArgs[]{L"info", L"--", source.native()};
+    const auto encodingArg = requestedEncoding == 1 ? L"ansi" : requestedEncoding ? std::to_wstring(requestedEncoding) : L"auto";
+    const std::wstring infoArgs[]{L"info", L"--encoding", encodingArg, L"--", source.native()};
     const auto info = textview_output(cli, infoArgs, 4096);
     const auto encodingName = field(info, "encoding");
     const auto page = code_page(encodingName);
@@ -205,7 +206,7 @@ Document load(const fs::path& cli, const fs::path& path) {
     if (!ReadFile(file.get(), header, sizeof(header), &read, nullptr)) throw Error(L"파일을 읽을 수 없습니다.");
     const auto bom = signature(page);
     const Encoding encoding{page, !bom.empty() && std::string_view(header, read).starts_with(bom)};
-    const std::wstring catArgs[]{L"cat", L"--", source.native()};
+    const std::wstring catArgs[]{L"cat", L"--encoding", encodingArg, L"--", source.native()};
     auto text = textview_output(cli, catArgs, maxTextBytes);
     bool exact = true;
     if (page != CP_UTF8) {

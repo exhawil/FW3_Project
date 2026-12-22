@@ -60,6 +60,7 @@ using Microsoft::WRL::ComPtr;
 
 #include "ScintillaTypes.h"
 #include "ScintillaMessages.h"
+#include "Fw3Clipboard.h"
 #include "ScintillaStructures.h"
 #include "ILoader.h"
 #include "ILexer.h"
@@ -2959,7 +2960,13 @@ std::string ScintillaWin::CaseMapString(const std::string &s, CaseMapping caseMa
 	return sConverted;
 }
 
+static bool HostClipboard(HWND view, UINT code) {
+	NMHDR notice{view, static_cast<UINT_PTR>(::GetDlgCtrlID(view)), code};
+	return ::SendMessage(::GetParent(view), WM_NOTIFY, notice.idFrom, reinterpret_cast<LPARAM>(&notice)) != 0;
+}
+
 void ScintillaWin::Copy() {
+	if (HostClipboard(MainHWND(), SCN_FW3_COPY)) return;
 	//Platform::DebugPrintf("Copy\n");
 	if (!sel.Empty()) {
 		SelectionText selectedText;
@@ -2969,6 +2976,7 @@ void ScintillaWin::Copy() {
 }
 
 bool ScintillaWin::CanPaste() {
+	if (HostClipboard(MainHWND(), SCN_FW3_CANPASTE)) return true;
 	if (!Editor::CanPaste())
 		return false;
 	return ::IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE;
@@ -3073,6 +3081,7 @@ bool SupportedFormat(const FORMATETC *pFE) noexcept {
 }
 
 void ScintillaWin::Paste() {
+	if (HostClipboard(MainHWND(), SCN_FW3_PASTE)) return;
 	bool isLine = false;
 	bool isRectangular = false;
 	bool hasUnicodeText = false;

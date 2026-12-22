@@ -62,6 +62,7 @@ struct Markdown {
     std::vector<unsigned> spans;
     std::exception_ptr failure;
     size_t codeLine{};
+    size_t shown{};
     size_t nextSourceLine = 1;
     unsigned heading{};
     unsigned quoteDepth{};
@@ -113,6 +114,7 @@ struct Markdown {
         }
         view.rows.push_back(std::move(row));
         row = Row();
+        shown = 0;
     }
 
     void start_cell() {
@@ -121,16 +123,19 @@ struct Markdown {
             row.indent = quoteDepth + static_cast<unsigned>(lists.size());
             row.tableHeader = header;
             row.tabular = inTable;
+            row.codeBlock = inCode;
+            row.quoted = quoteDepth != 0;
             row.cells.emplace_back();
-            if (quoteDepth && !inTable) append(row.cells.back(), L"│ ", muted);
             for (auto& list : lists) {
                 if (!list.prefix.empty() && !inTable) {
                     append(row.cells.back(), list.prefix, accent);
+                    shown += list.prefix.size();
                     list.prefix.clear();
                     row.line = std::max(row.line, list.line);
                 }
             }
         } else {
+            ++shown; // cell separator
             row.cells.emplace_back();
         }
     }
@@ -265,9 +270,23 @@ struct Markdown {
         }
         ensure_cell();
         note_line(value.data());
-        if (kind == MD_TEXT_ENTITY) append(row.cells.back(), entity(value), ink);
-        else if (kind == MD_TEXT_NULLCHAR) append(row.cells.back(), L"\ufffd", ink);
-        else append(row.cells.back(), value, ink);
+        if (row.line) add_blank_lines_before(row.line);
+        std::wstring decoded;
+        if (kind == MD_TEXT_ENTITY) decoded = entity(value);
+        else if (kind == MD_TEXT_NULLCHAR) decoded = L"\ufffd";
+        const auto display = decoded.empty() ? value : std::wstring_view(decoded);
+        if (row.line && row.line <= doc.starts.size()) {
+            const auto base = doc.text.data() + doc.starts[row.line - 1];
+            const auto less = std::less<const wchar_t*>{};
+            if (!less(value.data(), base) && less(value.data(), base + doc.line(row.line - 1).size())) {
+                const auto column = static_cast<size_t>(value.data() - base);
+                if (column != shown || ink || display.size() != value.size() || inTable)
+                    view.markdownSpans.push_back({uint32_t(view.rows.size()), uint32_t(shown),
+                        uint32_t(display.size()), uint32_t(column), uint32_t(value.size()), ink});
+            }
+        }
+        append(row.cells.back(), display, ink);
+        shown += display.size();
     }
 
     template <class Function>
@@ -290,7 +309,7 @@ unsigned span_ink(MD_SPANTYPE type) {
     case MD_SPAN_EM: return italic;
     case MD_SPAN_DEL: return strike;
     case MD_SPAN_CODE: return mono;
-    case MD_SPAN_A: return accent;
+    case MD_SPAN_A: return accent | underline;
     case MD_SPAN_IMG: return muted | italic;
     default: return normal;
     }
@@ -301,7 +320,8 @@ unsigned span_ink(MD_SPANTYPE type) {
 View markdown(const Document& doc, std::stop_token stop) {
     Markdown state(doc, stop);
     const MD_PARSER parser{
-        0, MD_DIALECT_GITHUB | MD_FLAG_NOHTMLBLOCKS,
+        0, MD_DIALECT_GITHUB | MD_FLAG_NOHTMLBLOCKS |
+           (doc.extension == L".fw3doc" ? MD_FLAG_FW3_DASH_RULE : 0u),
         [](MD_BLOCKTYPE block, void* detail, void* data) {
             return Markdown::invoke(data, [&](auto& md) { md.enter(block, detail); });
         },

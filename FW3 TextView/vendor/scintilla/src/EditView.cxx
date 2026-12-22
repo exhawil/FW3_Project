@@ -2573,6 +2573,7 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
 			(vsDraw.braceBadLightIndicatorSet && (model.bracesMatchStyle == StyleBraceBad)));
 
 		const ColourOptional lineSeparator = vsDraw.ElementColour(Element::Fw3LineSeparator);
+		const ColourOptional documentRule = vsDraw.ElementColour(Element::Fw3DocumentRule);
 		Sci::Line lineDocPrevious = -1;	// Used to avoid laying out one document line multiple times
 		std::shared_ptr<LineLayout> ll;
 		DrawPhase phase = DrawPhase::all;
@@ -2642,6 +2643,20 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
 						// A wrapped line shares one separator at the bottom of its last text row.
 						if (lineSeparator && subLine == ll->lines - 1) {
 							surface->FillRectangleAligned(Side(rcLine, Edge::bottom, 1.0), *lineSeparator);
+						}
+						if (documentRule && subLine == 0 && ll->numCharsBeforeEOL >= 3) {
+							int first = 0;
+							while (first < 3 && ll->chars[first] == ' ') ++first;
+							// Lexilla marks thematic breaks with SCE_MARKDOWN_HRULE.
+							constexpr int ruleStyle = 17;
+							if (first < ll->numCharsBeforeEOL && ll->styles[first] == ruleStyle) {
+								PRectangle rule = rcLine;
+								if (ll->chars[first] == '-')
+									rule.left = xOrigin + ll->XInLine(ll->numCharsBeforeEOL) + vsDraw.spaceWidth;
+								rule.top += vsDraw.lineHeight / 2;
+								rule.bottom = rule.top + 1;
+								if (rule.left < rule.right) surface->FillRectangleAligned(rule, *documentRule);
+							}
 						}
 						DrawFoldLines(surface, model, vsDraw, ll.get(), lineDoc, rcLine, subLine);
 					}

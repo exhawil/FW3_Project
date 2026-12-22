@@ -5268,6 +5268,10 @@ md_is_setext_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_level)
     while(off < ctx->size  &&  CH(off) == CH(beg))
         off++;
 
+    /* Leave the offset unchanged so the thematic break parser can consume it. */
+    if((ctx->parser.flags & MD_FLAG_FW3_DASH_RULE) && CH(beg) == _T('-') && off - beg >= 3)
+        return FALSE;
+
     /* Optionally, space(s) or tabs can follow. */
     while(off < ctx->size  &&  ISBLANK(off))
         off++;

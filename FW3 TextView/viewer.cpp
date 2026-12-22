@@ -1,4 +1,5 @@
 #include "canvas.hpp"
+#include "reader_pane.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "Fw3PasswordDialog.hpp"
 #include "source_view.hpp"
@@ -27,7 +28,7 @@ namespace tv = fw3::text;
 namespace ui = fw3::ui;
 namespace fs = std::filesystem;
 
-constexpr wchar_t windowClass[] = L"FW3TextView";
+constexpr wchar_t windowClass[] = L"FW3DocumentReaderPane";
 constexpr wchar_t appName[] = L"FW3 Document Edit · 보기";
 constexpr wchar_t settings[] = L"FW3 TextView\\View";
 constexpr wchar_t pdfSettings[] = L"FW3 TextView\\PDF";
@@ -42,7 +43,7 @@ constexpr UINT_PTR pdfOutlineTimer = 7;
 constexpr UINT repaintFind = WM_APP + 1;
 
 enum Command {
-    editDocument = 99, openFile = 101, switchView, settingsMenu, zoomIn, zoomOut, zoomReset, sourceView, previewView, toggleWrap,
+    openFile = 101, switchView, settingsMenu, zoomIn, zoomOut, zoomReset, sourceView, previewView, toggleWrap,
     jumpLine, toggleOutline, reloadFile, highlightMenu, applyHighlight, eraseHighlight, firstHighlight = 140,
     showFind = 150, findPrevious, findNext, matchCase = 154, findEdit, toggleFind,
     toggleHistory, archiveHistory, showArchived,
@@ -141,15 +142,23 @@ std::wstring history_summary(const tv::HistoryEntry& file) {
     return detail;
 }
 
-class Viewer {
+class Viewer final : public tv::ReaderPane {
+    HACCEL shortcuts_{};
 public:
-    fs::path editPath;
-public:
+    std::function<void(fs::path)> requestOpen;
+    ~Viewer() override {
+        if (hwnd_) DestroyWindow(hwnd_);
+        if (shortcuts_) DestroyAcceleratorTable(shortcuts_);
+    }
+    bool translate(MSG& message) override {
+        return route_document_key(message) || TranslateAcceleratorW(hwnd_, shortcuts_, &message);
+    }
+    void leave_fullscreen() override { if (fullscreen_) toggle_fullscreen(); }
     explicit Viewer(HINSTANCE instance)
         : instance_(instance), canvas_(ui_), source_(ui_), pdfView_(ui_), theme_(ui::read_theme(settings)) {}
-    bool create(int show);
+    bool create(HWND parent);
     void open(fs::path path, std::optional<unsigned> encoding = {}, size_t line = 0, bool reload = false);
-    HWND hwnd() const noexcept { return hwnd_; }
+    HWND hwnd() const noexcept override { return hwnd_; }
     bool route_document_key(const MSG& key);
 
 private:
@@ -212,7 +221,7 @@ private:
     std::wstring pdf_page_label() const;
 
     HINSTANCE instance_;
-    HWND hwnd_{}, open_{}, edit_{}, sourceButton_{}, previewButton_{}, options_{}, bigger_{}, smaller_{}, wrapButton_{};
+    HWND hwnd_{}, open_{}, sourceButton_{}, previewButton_{}, options_{}, bigger_{}, smaller_{}, wrapButton_{};
     HWND outlineButton_{}, highlightButton_{}, outline_{}, fullscreenButton_{};
     HWND findButton_{}, findEdit_{}, findPrev_{}, findNext_{}, findCase_{}, reloadButton_{};
     HWND historyButton_{}, historyList_{}, archiveButton_{}, archivedButton_{};
@@ -223,7 +232,7 @@ private:
     std::shared_ptr<ArchiveJob> archiveJob_;
     int historyWidth_ = 296, outlineWidth_ = defaultOutlineWidth, panelDragOffset_{};
     PanelGrip draggingPanel_ = PanelGrip::none;
-    bool historyOpen_{}, closeAfterArchive_{};
+    bool historyOpen_{};
     bool viewingArchived_{}, historyError_{};
     ui::Context ui_;
     ui::ToolbarLayout toolbar_, pdfToolbar_;
@@ -276,7 +285,7 @@ private:
     bool externallyChanged_{};
 };
 
-bool Viewer::create(int show) {
+bool Viewer::create(HWND parent) {
     const auto points = ui::read_setting(settings, L"TextPoints", defaultTextPoints);
     if (points >= 6 && points <= 24) zoom_ = static_cast<int>(points) - defaultTextPoints;
     defaultEncoding_ = ui::read_setting(settings, L"Encoding", 0);
@@ -301,13 +310,24 @@ bool Viewer::create(int show) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(101));
     wc.style = CS_DBLCLKS;
-    if (!RegisterClassW(&wc)) return false;
-    const auto dpi = GetDpiForSystem();
-    hwnd_ = CreateWindowExW(0, windowClass, appName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                            CW_USEDEFAULT, CW_USEDEFAULT, ui::scale(960, dpi), ui::scale(670, dpi),
-                            nullptr, nullptr, instance_, this);
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    hwnd_ = CreateWindowExW(WS_EX_CONTROLPARENT, windowClass, appName,
+                            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                            0, 0, 0, 0, parent, nullptr, instance_, this);
     if (!hwnd_) return false;
-    ui::show_window(hwnd_, settings, show);
+    ACCEL shortcuts[]{{FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'M', switchView},
+                      {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', toggleHistory},
+                      {FVIRTKEY, VK_F3, findNext},
+                      {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
+                      {FVIRTKEY | FCONTROL, VK_OEM_PLUS, zoomIn}, {FVIRTKEY | FCONTROL, VK_ADD, zoomIn},
+                      {FVIRTKEY | FCONTROL, VK_OEM_MINUS, zoomOut}, {FVIRTKEY | FCONTROL, VK_SUBTRACT, zoomOut},
+                      {FVIRTKEY | FCONTROL, '0', zoomReset}, {FVIRTKEY | FALT, 'Z', toggleWrap},
+                      {FVIRTKEY | FCONTROL, 'G', jumpLine}, {FVIRTKEY, VK_F5, reloadFile},
+                      {FVIRTKEY, VK_F11, toggleFullscreen},
+                      {FVIRTKEY | FALT, VK_LEFT, pdfBack}, {FVIRTKEY | FALT, VK_RIGHT, pdfForward},
+                      {FVIRTKEY | FCONTROL | FSHIFT, 'O', toggleOutline},
+                      {FVIRTKEY | FCONTROL | FSHIFT, 'H', applyHighlight}};
+    shortcuts_ = CreateAcceleratorTableW(shortcuts, static_cast<int>(std::size(shortcuts)));
     return true;
 }
 
@@ -325,7 +345,7 @@ HWND Viewer::button(int id, const wchar_t* label, ui::ToolIcon icon, ui::ToolLab
 void Viewer::appearance(UINT dpi) {
     if (!ui_.update_resources(dpi, theme_)) return;
     ui_.apply_window_theme(hwnd_);
-    for (const auto control : {open_, edit_, sourceButton_, previewButton_, options_, bigger_, smaller_, wrapButton_,
+    for (const auto control : {open_, sourceButton_, previewButton_, options_, bigger_, smaller_, wrapButton_,
                                outlineButton_, highlightButton_, findButton_, findEdit_, findPrev_, findNext_,
                                findCase_, reloadButton_, historyButton_, historyList_, archiveButton_, archivedButton_,
                                pdfPrev_, pdfNext_, pdfNumber_, fitPage_, fitWidth_, fitHeight_, actual_,
@@ -372,7 +392,7 @@ void Viewer::layout(bool placeToolbar) {
                           ui_.px(8), ui_.px(width - 8));
     } else if (placeToolbar && !fullscreen_) {
         toolbar_.place(ui_.rect(40, top, width - 110, bottom),
-                       {{{edit_, 58}, {sourceButton_, 57}, {previewButton_, 57}}, {{smaller_, 28}, {bigger_, 28}},
+                       {{{sourceButton_, 57}, {previewButton_, 57}}, {{smaller_, 28}, {bigger_, 28}},
                         {{wrapButton_, 119}}, {{outlineButton_, 28}, {highlightButton_, 34}, {findButton_, 28}},
                         find, {{fullscreenButton_, 28}}},
                        ui_.px(8), ui_.px(width - 8));
@@ -458,6 +478,10 @@ void Viewer::cancel() {
 
 void Viewer::open(fs::path path, std::optional<unsigned> encoding, size_t line, bool reload) {
     if (path.empty()) return;
+    if (!path_.empty() && path != path_) {
+        requestOpen(std::move(path));
+        return;
+    }
     cancel();
     pendingLine_ = line;
     reloading_ = reload;
@@ -609,7 +633,7 @@ void Viewer::finish_loading() {
         ShowWindow(canvas_.hwnd(), SW_HIDE);
         ShowWindow(pdfView_.hwnd(), SW_SHOWNA);
         if (findOpen_) queue_find();
-        else if (!historyOpen_ || GetFocus() != historyList_) SetFocus(pdfView_.hwnd());
+        else if (IsWindowVisible(hwnd_) && (!historyOpen_ || GetFocus() != historyList_)) SetFocus(pdfView_.hwnd());
         update_pdf_buttons();
         if (historyOpen_ && !viewingArchived_ && job->history) refresh_history(std::move(job->history));
         return;
@@ -706,7 +730,6 @@ void Viewer::set_zoom(int points) {
 }
 
 void Viewer::sync_view_buttons(bool canPreview) {
-    EnableWindow(edit_, document_ && document_->extension != L".epub");
     EnableWindow(sourceButton_, document_ != nullptr);
     EnableWindow(previewButton_, canPreview);
     Button_SetCheck(sourceButton_, document_ && !preview_ ? BST_CHECKED : BST_UNCHECKED);
@@ -1359,10 +1382,6 @@ void Viewer::finish_archive() {
     KillTimer(hwnd_, archiveTimer);
     const auto job = std::move(archiveJob_);
     enable_archive_button();
-    if (closeAfterArchive_) {
-        DestroyWindow(hwnd_);
-        return;
-    }
     if (!job->destination.empty()) {
         const auto label = job->destination.parent_path().filename() == L"Archive" ?
             job->destination.filename() : job->destination.parent_path().filename() / job->destination.filename();
@@ -1420,7 +1439,7 @@ bool Viewer::create_pdf_view() {
 
 void Viewer::switch_pdf_toolbar(bool pdf) {
     (pdf ? toolbar_ : pdfToolbar_).place({}, {});
-    for (const auto control : {edit_, sourceButton_, previewButton_, wrapButton_})
+    for (const auto control : {sourceButton_, previewButton_, wrapButton_})
         ShowWindow(control, !pdf && !fullscreen_ ? SW_SHOWNA : SW_HIDE);
     for (const auto control : {highlightButton_, findButton_})
         ShowWindow(control, !fullscreen_ ? SW_SHOWNA : SW_HIDE);
@@ -1512,11 +1531,12 @@ bool Viewer::pdf_command(int id) {
 }
 
 void Viewer::toggle_fullscreen() {
+    const auto host = GetParent(hwnd_);
     MONITORINFO monitor{sizeof(MONITORINFO)};
     if (!fullscreen_) {
-        if (!GetWindowPlacement(hwnd_, &windowedPlacement_) ||
-            !GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-        windowedStyle_ = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+        if (!GetWindowPlacement(host, &windowedPlacement_) ||
+            !GetMonitorInfoW(MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        windowedStyle_ = GetWindowLongPtrW(host, GWL_STYLE);
     }
     if (draggingPanel_ != PanelGrip::none) ReleaseCapture();
     fullscreen_ = !fullscreen_;
@@ -1530,14 +1550,14 @@ void Viewer::toggle_fullscreen() {
     for (const auto control : {historyList_, archiveButton_, archivedButton_})
         if (control) ShowWindow(control, !fullscreen_ && historyOpen_ ? SW_SHOWNA : SW_HIDE);
     if (fullscreen_) {
-        SetWindowLongPtrW(hwnd_, GWL_STYLE, windowedStyle_ & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW));
+        SetWindowLongPtrW(host, GWL_STYLE, windowedStyle_ & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW));
         const auto& rect = monitor.rcMonitor;
-        SetWindowPos(hwnd_, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+        SetWindowPos(host, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                      SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
     } else {
-        SetWindowLongPtrW(hwnd_, GWL_STYLE, windowedStyle_);
-        SetWindowPlacement(hwnd_, &windowedPlacement_);
-        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+        SetWindowLongPtrW(host, GWL_STYLE, windowedStyle_);
+        SetWindowPlacement(host, &windowedPlacement_);
+        SetWindowPos(host, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
     }
     layout();
@@ -1606,13 +1626,6 @@ void Viewer::menu() {
 }
 
 void Viewer::command(int id) {
-    if (id == editDocument) {
-        if (document_ && !pdf_ && document_->extension != L".epub") {
-            editPath = path_;
-            DestroyWindow(hwnd_);
-        }
-        return;
-    }
     if (id == toggleFullscreen) { toggle_fullscreen(); return; }
     if (fullscreen_ && (id == toggleHistory || (id == toggleOutline && has_outline()) || id == showFind ||
                         id == toggleFind || id == findPrevious || id == findNext))
@@ -1718,9 +1731,6 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_CREATE:
         open_ = button(openFile, L"파일 열기", ui::ToolIcon::folder, ui::ToolLabel::iconOnly);
-        edit_ = button(editDocument, L"편집", ui::ToolIcon::files, ui::ToolLabel::segment);
-        ui::add_tooltip(edit_, L"이 문서 편집 (Ctrl+E)");
-        EnableWindow(edit_, FALSE);
         sourceButton_ = button(sourceView, L"원본", ui::ToolIcon::files, ui::ToolLabel::segment,
                                WS_GROUP | BS_AUTORADIOBUTTON);
         previewButton_ = button(previewView, L"보기", ui::ToolIcon::preview, ui::ToolLabel::segment,
@@ -1756,7 +1766,6 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         EnableWindow(smaller_, zoom_ > minimumZoom);
         EnableWindow(bigger_, zoom_ < maximumZoom);
         EnableWindow(reloadButton_, FALSE);
-        DragAcceptFiles(hwnd_, TRUE);
         appearance(GetDpiForWindow(hwnd_));
         SendMessageW(wrapButton_, BM_SETCHECK, wrap_ ? BST_CHECKED : BST_UNCHECKED, 0);
         canvas_.set_wrap(wrap_);
@@ -1852,16 +1861,6 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
     case tv::pdf_view_changed:
         update_pdf_buttons();
         return 0;
-    case WM_DROPFILES: {
-        const auto drop = reinterpret_cast<HDROP>(wp);
-        const auto length = DragQueryFileW(drop, 0, nullptr, 0);
-        std::wstring path(static_cast<size_t>(length) + 1, L'\0');
-        const auto copied = DragQueryFileW(drop, 0, path.data(), length + 1);
-        DragFinish(drop);
-        path.resize(copied);
-        if (copied) open(std::move(path));
-        return 0;
-    }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
         if (pdf_) return SendMessageW(pdfView_.hwnd(), message, wp, lp);
@@ -1941,16 +1940,7 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
     case ui::toolbar_rows_changed:
         layout(false);
         return 0;
-    case WM_DPICHANGED: {
-        appearance(HIWORD(wp));
-        auto rect = *reinterpret_cast<const RECT*>(lp);
-        MONITORINFO monitor{sizeof(MONITORINFO)};
-        if (fullscreen_ && GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &monitor))
-            rect = monitor.rcMonitor;
-        ui::apply_dpi_rect(hwnd_, rect);
-        layout();
-        return 0;
-    }
+    case WM_DPICHANGED_AFTERPARENT:
     case WM_THEMECHANGED:
     case WM_SYSCOLORCHANGE:
     case WM_SETTINGCHANGE:
@@ -1996,12 +1986,13 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd_, &ps);
         return 0;
     }
-    case WM_CLOSE:
-        if (archiveJob_) {
-            closeAfterArchive_ = true;
-            return 0;
-        }
-        break;
+    case WM_SETFOCUS:
+        SetFocus(pdf_ ? pdfView_.hwnd() : showingSource_ ? source_.hwnd() : canvas_.hwnd());
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+        hwnd_ = nullptr;
+        return 0;
     case WM_DESTROY:
         zoomSave_.flush(hwnd_);
         remember_position();
@@ -2010,7 +2001,6 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         cancel_history();
         cancel();
         clear_find();
-        PostQuitMessage(0);
         return 0;
     default:
         break;
@@ -2035,58 +2025,11 @@ LRESULT CALLBACK Viewer::procedure(HWND window, UINT message, WPARAM wp, LPARAM 
 
 } // namespace
 
-int run_viewer(HINSTANCE instance, int show, fs::path& editPath) {
-    if (!ui::enable_per_monitor_dpi()) return 1;
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES};
-    InitCommonControlsEx(&controls);
-    BufferedPaintInit();
-
-    Viewer viewer(instance);
-    if (!viewer.create(show)) {
-        BufferedPaintUnInit();
-        return 1;
-    }
-    int count{};
-    const auto args = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (args) {
-        std::optional<unsigned> encoding;
-        size_t line = 0;
-        int i = count > 1 && std::wstring_view(args[1]) == L"--view" ? 2 : 1;
-        while (i + 1 < count) {
-            const std::wstring_view option(args[i]);
-            if (option == L"--encoding") encoding = wcstoul(args[i + 1], nullptr, 10);
-            else if (option == L"--line" || option == L"--page") line = tv::parse_line_number(args[i + 1]);
-            else break;
-            i += 2;
-        }
-        if (i < count && std::wstring_view(args[i]) == L"--") ++i;
-        if (i < count) viewer.open(args[i], encoding, line);
-        LocalFree(args);
-    }
-    ACCEL shortcuts[]{{FVIRTKEY | FCONTROL, 'E', editDocument}, {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'M', switchView},
-                      {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', toggleHistory},
-                      {FVIRTKEY, VK_F3, findNext},
-                      {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
-                      {FVIRTKEY | FCONTROL, VK_OEM_PLUS, zoomIn}, {FVIRTKEY | FCONTROL, VK_ADD, zoomIn},
-                      {FVIRTKEY | FCONTROL, VK_OEM_MINUS, zoomOut}, {FVIRTKEY | FCONTROL, VK_SUBTRACT, zoomOut},
-                      {FVIRTKEY | FCONTROL, '0', zoomReset}, {FVIRTKEY | FALT, 'Z', toggleWrap},
-                      {FVIRTKEY | FCONTROL, 'G', jumpLine}, {FVIRTKEY, VK_F5, reloadFile},
-                      {FVIRTKEY, VK_F11, toggleFullscreen},
-                      {FVIRTKEY | FALT, VK_LEFT, pdfBack}, {FVIRTKEY | FALT, VK_RIGHT, pdfForward},
-                      {FVIRTKEY | FCONTROL | FSHIFT, 'O', toggleOutline},
-                      {FVIRTKEY | FCONTROL | FSHIFT, 'H', applyHighlight}};
-    const auto accelerators = CreateAcceleratorTableW(shortcuts, static_cast<int>(std::size(shortcuts)));
-    MSG message{};
-    BOOL received{};
-    while ((received = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-        if (!viewer.route_document_key(message) && !TranslateAcceleratorW(viewer.hwnd(), accelerators, &message) &&
-            !IsDialogMessageW(viewer.hwnd(), &message)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    editPath = std::move(viewer.editPath);
-    DestroyAcceleratorTable(accelerators);
-    BufferedPaintUnInit();
-    return received < 0 ? 1 : static_cast<int>(message.wParam);
+std::unique_ptr<fw3::text::ReaderPane> fw3::text::create_reader(HWND parent, HINSTANCE instance,
+    const std::filesystem::path& path, size_t page, std::function<void(std::filesystem::path)> openFile) {
+    auto pane = std::make_unique<Viewer>(instance);
+    pane->requestOpen = std::move(openFile);
+    if (!pane->create(parent)) return {};
+    pane->open(path, {}, page);
+    return pane;
 }

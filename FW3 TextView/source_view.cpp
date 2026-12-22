@@ -46,7 +46,8 @@ std::vector<std::string> available_lexers() {
 }
 
 bool SourceView::create(HWND parent, HINSTANCE instance) {
-    static const bool registered = Scintilla_RegisterClasses(instance) != FALSE;
+    WNDCLASSW cls{};
+    const bool registered = GetClassInfoW(instance, L"Scintilla", &cls) || Scintilla_RegisterClasses(instance);
     if (!registered) return false;
     hwnd_ = CreateWindowExW(0, L"Scintilla", L"원본 문서", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
                             0, 0, 0, 0, parent, nullptr, instance, nullptr);

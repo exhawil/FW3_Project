@@ -1,4 +1,5 @@
 #include "canvas.hpp"
+#include "markdown_clipboard.hpp"
 #include "Fw3DocumentUi.hpp"
 
 #include <windowsx.h>
@@ -75,6 +76,22 @@ void Canvas::set_wrap(bool enabled) {
     update();
 }
 
+void Canvas::set_colors(COLORREF foreground, COLORREF background, COLORREF highlight) {
+    foreground_ = foreground;
+    background_ = background;
+    highlight_ = highlight;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void Canvas::set_spacing(unsigned percent, unsigned tab, bool separators) {
+    if (linePercent_ == percent && tabWidth_ == tab && separators_ == separators) return;
+    linePercent_ = percent;
+    tabWidth_ = tab;
+    separators_ = separators;
+    update_font_metrics();
+    update();
+}
+
 void Canvas::update_font_metrics() {
     cancel_scroll();
     clear_fonts();
@@ -90,7 +107,7 @@ void Canvas::update_font_metrics() {
     monoWidth_ = static_cast<int>(measured.cx);
     charWidth_ = std::max(ui_.px(5), monoWidth_);
     unit_ = std::max(charWidth_, ui_.px(MulDiv(8, bodySize_, ui::metrics::bodyText)));
-    lineHeight_ = std::max(1, ui_.px(MulDiv(ui::metrics::detailsRow, bodySize_, ui::metrics::bodyText)));
+    lineHeight_ = std::max(1, ui_.px(MulDiv(ui::metrics::detailsRow * linePercent_, bodySize_, 100 * ui::metrics::bodyText)));
 }
 
 void Canvas::display(const Document* doc, bool preview, size_t sourceLine) {
@@ -153,7 +170,7 @@ int Canvas::page() const {
 
 void Canvas::fit_wrapped_columns() {
     wrappedColumns_.clear();
-    if (!wrap_ || !preview_ || !doc_ || !doc_->preview.table) return;
+    if (!wrap_ || !preview_ || !doc_ || doc_->preview.columnWidths.empty()) return;
 
     const auto minimum = ui_.px(72);
     const auto padding = ui_.px(24);
@@ -220,7 +237,7 @@ int Canvas::content_width(HDC dc, const std::vector<Run>& runs, unsigned ink, in
             width += measured.cx;
             text.remove_prefix(length);
             if (!text.empty() && text.front() == L'\t') {
-                const auto tabWidth = charWidth_ * 4;
+                const auto tabWidth = charWidth_ * static_cast<int>(tabWidth_);
                 width += tabWidth - width % tabWidth;
                 text.remove_prefix(1);
             }
@@ -308,7 +325,8 @@ int Canvas::draw_run(HDC dc, std::wstring_view text, unsigned ink, unsigned head
                      int right, COLORREF selection, int origin, std::optional<TextPoint> point) {
     const auto face = font(ink, heading);
     SelectObject(dc, face);
-    const auto foreground = color(ui_, ink, selection);
+    const auto foreground = foreground_ != CLR_INVALID && selection == noSelection && !ui_.high_contrast() &&
+        !(ink & (accent | muted | positive | error)) ? foreground_ : color(ui_, ink, selection);
     SetTextColor(dc, foreground);
     TEXTMETRICW metrics{};
     GetTextMetricsW(dc, &metrics);
@@ -343,7 +361,7 @@ int Canvas::draw_run(HDC dc, std::wstring_view text, unsigned ink, unsigned head
             if (point) point->offset += static_cast<uint32_t>(count);
         }
         if (!text.empty() && text.front() == L'\t') {
-            const auto tabWidth = charWidth_ * 4;
+            const auto tabWidth = charWidth_ * static_cast<int>(tabWidth_);
             const auto advance = tabWidth - (x - origin) % tabWidth;
             if (point && x + advance > gutter_ && x < right)
                 annotate_fragment(dc, {*point, text.substr(0, 1), face, x, y, advance, right}, nullptr,
@@ -364,6 +382,12 @@ COLORREF Canvas::draw_row_base(HDC dc, RECT area, size_t index, bool showNumber)
                           static_cast<int>(index) <= std::max(anchor_, selected_);
     const auto selection = selected ? (ui_.high_contrast() ? c.onAccent : c.text) : noSelection;
     if (selected) ui::fill(dc, area, ui_.high_contrast() ? c.accent : c.pressed);
+    if (preview_ && doc_ && doc_->format == Format::markdown) {
+        const auto& row = doc_->preview.rows[preview_index(index)];
+        const auto x = gutter_ + ui_.px(6) - left_;
+        if (!selected && row.codeBlock) ui::fill(dc, {x, y, area.right - ui_.px(6), area.bottom}, c.subtle);
+        if (row.quoted) ui::fill(dc, {x, y, x + ui_.px(3), area.bottom}, c.accent);
+    }
     if (label && showNumber) {
         const auto number = std::to_wstring(label);
         const bool foldable = preview_ && doc_->preview.rows[preview_index(index)].foldEnd;
@@ -385,6 +409,8 @@ void Canvas::draw_row(HDC dc, RECT area, size_t index) {
     const auto& c = ui_.colors();
     const auto y = area.top;
     const auto selection = draw_row_base(dc, area, index, true);
+    if (separators_ && preview_ && !doc_->preview.rows[preview_index(index)].tabular)
+        ui::fill(dc, {gutter_, area.bottom - ui_.px(1), area.right, area.bottom}, c.line);
     const bool selected = selection != noSelection;
     const auto saved = SaveDC(dc);
     IntersectClipRect(dc, gutter_, y, area.right, area.bottom);
@@ -436,6 +462,8 @@ void Canvas::draw_row(HDC dc, RECT area, size_t index) {
                     if (table) {
                         const auto stroke = ui_.px(1);
                         if (row.tableHeader && !selected) ui::fill(dc, {x, y, right, area.bottom}, c.subtle);
+                        if (!i) ui::fill(dc, {x, y, x + stroke, area.bottom}, c.line);
+                        if (row.tableHeader) ui::fill(dc, {x, y, right, y + stroke}, c.line);
                         ui::fill(dc, {x, area.bottom - stroke, right, area.bottom}, c.line);
                         ui::fill(dc, {right - stroke, y, right, area.bottom}, c.line);
                     }
@@ -469,7 +497,7 @@ void Canvas::paint(HDC dc, RECT area) {
     fragments_.clear();
     const auto& c = ui_.colors();
     const auto stroke = ui_.px(1);
-    ui::fill(dc, area, c.surface);
+    ui::fill(dc, area, background_ == CLR_INVALID || ui_.high_contrast() ? c.surface : background_);
     ui::fill(dc, {0, 0, gutter_, area.bottom}, c.subtle);
     if (!doc_) return;
     const auto oldFont = SelectObject(dc, ui_.font());
@@ -573,13 +601,9 @@ void Canvas::key(WPARAM key) {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (!rows()) return;
-    if (control && key == 'C') { copy(); return; }
+    if (control && (key == 'C' || key == VK_INSERT)) { copy(); return; }
     if (control && key == 'A') {
-        textAnchor_.reset();
-        textEnd_.reset();
-        anchor_ = 0;
-        selected_ = rows() - 1;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        SendMessageW(hwnd_, EM_SETSEL, 0, -1);
         return;
     }
     if (preview_ && (key == VK_RETURN || key == VK_SPACE)) {
@@ -618,10 +642,63 @@ void Canvas::key(WPARAM key) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+std::wstring Canvas::selected_content() const {
+    const auto range = selection();
+    return range && range->first.row == range->last.row ? selected_text(*range) : std::wstring{};
+}
+
+Canvas::SourceSelection Canvas::markdown_selection(bool paste) const {
+    SourceSelection result;
+    if (!doc_ || !preview_ || doc_->format != Format::markdown) return result;
+    const auto& rows = doc_->preview.rows;
+    auto range = selection();
+    const bool caret = paste && !range && textEnd_.has_value();
+    if (caret) range = TextRange{*textEnd_, *textEnd_};
+    if (!range && selected_ < 0) return result;
+    const size_t first = range ? range->first.row : preview_index(std::min(anchor_, selected_));
+    const size_t last = range ? range->last.row : preview_index(std::max(anchor_, selected_));
+    if (last >= rows.size() || first > last) return result;
+    if (!range && !first && last + 1 == rows.size()) {
+        result.last = doc_->text.size();
+        return result;
+    }
+    const auto edge = [&](size_t index, bool end, std::wstring& extra) {
+        const auto& row = rows[index];
+        const auto line = std::min(row.line ? row.line - 1 : index, doc_->starts.size() - 1);
+        const auto raw = doc_->line(line);
+        if (!range) return doc_->starts[line] + (end ? raw.size() : 0);
+        const auto& point = end ? range->last : range->first;
+        const auto& opposite = end ? range->first : range->last;
+        size_t offset = point.offset, width = 0, other = raw.npos;
+        for (size_t i = 0; i < row.cells.size(); ++i) {
+            if (i) ++width;
+            if (i == point.cell) offset += width;
+            if (paste && first == last && i == opposite.cell) other = width + opposite.offset;
+            for (const auto& run : row.cells[i]) width += run.text.size();
+        }
+        const bool cell = row.tabular && first == last && point.cell == opposite.cell;
+        auto boundary = markdown_edge(doc_->preview.markdownSpans, index, raw, offset, width, end, caret, other, cell);
+        extra = std::move(boundary.extra);
+        return doc_->starts[line] + boundary.column;
+    };
+    result.first = edge(first, false, result.prefix);
+    result.last = caret ? result.first : edge(last, true, result.suffix);
+    return result;
+}
+
 void Canvas::copy() const {
     const auto range = selection();
     if (!doc_ || (!range && selected_ < 0)) return;
     std::wstring value;
+    if (preview_ && doc_->format == Format::markdown) {
+        auto selected = markdown_selection(false);
+        if (selected.last > selected.first) {
+            selected.prefix.append(doc_->text, selected.first, selected.last - selected.first);
+            selected.prefix += selected.suffix;
+            copy_markdown(hwnd_, selected.prefix);
+        }
+        return;
+    }
     if (range) value = selected_text(*range);
     else {
         const auto first = std::min(anchor_, selected_);
@@ -665,13 +742,58 @@ LRESULT Canvas::message(UINT message, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd_, &ps);
         return 0;
     }
+    case WM_PRINTCLIENT: {
+        RECT area{};
+        GetClientRect(hwnd_, &area);
+        const auto dc = reinterpret_cast<HDC>(wp);
+        const int saved = SaveDC(dc);
+        paint(dc, area);
+        RestoreDC(dc, saved);
+        return 0;
+    }
     case WM_ERASEBKGND: return 1;
     case WheelScroll::frame:
         scroll_pixels(motion_.advance(wp));
         return 0;
     case WM_SIZE: update(); return 0;
     case WM_GETDLGCODE: return DLGC_WANTARROWS | DLGC_WANTCHARS;
-    case WM_KEYDOWN: key(wp); return 0;
+    case WM_CONTEXTMENU: {
+        if (!pasteMarkdown) return DefWindowProcW(hwnd_, message, wp, lp);
+        POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (at.x == -1 && at.y == -1) {
+            at = {gutter_, lineHeight_};
+            ClientToScreen(hwnd_, &at);
+        }
+        const auto menu = CreatePopupMenu();
+        if (!menu) return 0;
+        AppendMenuW(menu, selection() || selected_ >= 0 ? MF_STRING : MF_GRAYED, 1, L"복사\tCtrl+C");
+        AppendMenuW(menu, has_markdown() || IsClipboardFormatAvailable(CF_UNICODETEXT) ? MF_STRING : MF_GRAYED,
+                    2, L"붙여넣기\tCtrl+V");
+        AppendMenuW(menu, MF_STRING, 3, L"모두 선택\tCtrl+A");
+        const auto selected = ui::track_popup_menu(ui_, menu, TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                                                    at.x, at.y, hwnd_);
+        DestroyMenu(menu);
+        if (selected == 1) copy();
+        else if (selected == 2) pasteMarkdown();
+        else if (selected == 3) SendMessageW(hwnd_, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    case EM_SETSEL:
+        if (!wp && lp == -1 && rows()) {
+            clear_selection();
+            anchor_ = 0;
+            selected_ = rows() - 1;
+        }
+        return 0;
+    case WM_COPY: copy(); return 0;
+    case WM_PASTE:
+        if (pasteMarkdown) pasteMarkdown();
+        return 0;
+    case WM_KEYDOWN:
+        if (pasteMarkdown && ((wp == 'V' && GetKeyState(VK_CONTROL) < 0) ||
+                              (wp == VK_INSERT && GetKeyState(VK_SHIFT) < 0))) pasteMarkdown();
+        else key(wp);
+        return 0;
     case WM_HSCROLL: scroll(SB_HORZ, LOWORD(wp)); return 0;
     case WM_VSCROLL: scroll(SB_VERT, LOWORD(wp)); return 0;
     case WM_MOUSEWHEEL:

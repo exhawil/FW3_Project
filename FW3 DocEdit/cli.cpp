@@ -93,16 +93,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         auto file = hasFile ? fs::absolute(argv[index]) : fs::path{};
         if (command == L"open") {
-            if (de::is_read_only_format(file)) {
-                de::open_in_textview(cli, file);
-            } else {
-                if (!file.empty()) de::require_text_path(file);
-                std::wstring module(32768, L'\0');
-                const auto count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
-                if (!count || count == module.size()) throw de::Error(L"편집기 실행 파일을 찾을 수 없습니다.");
-                module.resize(count);
-                de::launch_editor(fs::path(module).replace_filename(L"FW3DocumentEdit.exe"), file);
-            }
+            if (!file.empty() && !de::is_read_only_format(file)) de::require_text_path(file);
+            std::wstring module(32768, L'\0');
+            const auto count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+            if (!count || count == module.size()) throw de::Error(L"편집기 실행 파일을 찾을 수 없습니다.");
+            module.resize(count);
+            de::launch_editor(fs::path(module).replace_filename(L"FW3DocumentEdit.exe"), file);
         } else if (command == L"write") {
             de::require_text_path(file);
             const bool exists = fs::exists(file);

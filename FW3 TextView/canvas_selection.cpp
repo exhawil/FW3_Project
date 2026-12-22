@@ -80,19 +80,20 @@ void Canvas::annotate_fragment(HDC dc, const Fragment& part, const wchar_t* glyp
     }
     SetTextColor(dc, foreground);
     if (glyphs) TextOutW(dc, part.x, baseline, glyphs, static_cast<int>(part.text.size()));
-    const auto drawAccent = [&](const RECT& box) {
+    const auto drawAccent = [&](const RECT& box, COLORREF fill) {
         if (!IsRectEmpty(&box)) {
-            ui::fill(dc, box, c.accent);
+            ui::fill(dc, box, fill);
             if (glyphs) {
-                SetTextColor(dc, c.onAccent);
+                const auto bright = 299 * GetRValue(fill) + 587 * GetGValue(fill) + 114 * GetBValue(fill) > 145000;
+                SetTextColor(dc, fill == c.accent ? c.onAccent : (bright ? RGB(0,0,0) : RGB(255,255,255)));
                 ExtTextOutW(dc, part.x, baseline, ETO_CLIPPED, &box, glyphs,
                             static_cast<UINT>(part.text.size()), nullptr);
                 SetTextColor(dc, foreground);
             }
         }
     };
-    drawAccent(current);
-    if (const auto selected = selection()) drawAccent(intersect(*selected));
+    drawAccent(current, highlight_ == CLR_INVALID || ui_.high_contrast() ? c.accent : highlight_);
+    if (const auto selected = selection()) drawAccent(intersect(*selected), c.accent);
 }
 
 size_t Canvas::first_row() const noexcept {

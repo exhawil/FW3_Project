@@ -34,7 +34,6 @@ fs::path find_textview();
 int run_textview(const fs::path& cli, std::span<const std::wstring> args, const Sink& output,
                  std::string& diagnostics);
 std::string textview_output(const fs::path& cli, std::span<const std::wstring> args, size_t limit);
-void open_in_textview(const fs::path& cli, const fs::path& file);
 
 struct Encoding {
     UINT codePage = CP_UTF8;
@@ -57,7 +56,7 @@ struct Document {
 
 bool is_read_only_format(const fs::path& path);
 void require_text_path(const fs::path& path);
-Document load(const fs::path& cli, const fs::path& path);
+Document load(const fs::path& cli, const fs::path& path, unsigned requestedEncoding = 0);
 FileStamp save(const fs::path& path, std::string_view text, Encoding encoding,
                bool replace, const FileStamp* expected = nullptr);
 

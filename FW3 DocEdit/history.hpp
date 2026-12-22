@@ -19,6 +19,7 @@ struct BackupInfo {
     FILETIME updated{};
     bool edited{};
     bool available = true;
+    std::optional<FileStamp> originalStamp;
 };
 
 struct BackupJob {

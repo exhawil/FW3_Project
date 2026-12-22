@@ -203,6 +203,7 @@ enum class Element {
 	FoldLine = 80,
 	HiddenLine = 81,
 	Fw3LineSeparator = 1000,
+	Fw3DocumentRule = 1001,
 };
 
 enum class Layer {

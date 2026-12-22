@@ -1,10 +1,13 @@
 #include "docedit.hpp"
 #include "document.hpp"
+#include "reader_pane.hpp"
+#include "canvas.hpp"
+#include "markdown_clipboard.hpp"
+#include <Fw3Clipboard.h>
 #include "extensions.hpp"
 #include "history.hpp"
 #include "mail_document.hpp"
 #include "session.hpp"
-#include "Fw3Data.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "Fw3Save.hpp"
 #include "Fw3Tabs.hpp"
@@ -13,6 +16,7 @@
 
 #include <Scintilla.h>
 #include <shellapi.h>
+#include <ole2.h>
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -43,13 +47,13 @@ constexpr UINT backupDelay = 3000;
 constexpr GUID openDialog{0xe2689239, 0x2649, 0x47c7, {0x8c, 0xc8, 0x64, 0xf8, 0x50, 0x7a, 0xb1, 0x50}};
 constexpr ui::SaveFormat formats[]{{1, L"텍스트 문서", L"*.*", L"txt"}};
 constexpr ui::SaveDialogConfig saveDialog{formats, de::settings};
-enum Command { openFile = 100, saveFile, saveAs, settingsMenu, newFile, editView, previewView, viewInTextView,
+enum Command { openFile = 100, saveFile, saveAs, settingsMenu, newFile, editView, previewView,
                zoomOut, zoomIn, chooseExtension, toggleHistory, markdownBold, markdownItalic, markdownUnderline,
                markdownStrikethrough, toggleWrap, toggleFind, findPrevious, findNext, lineSpacing, spaceSpacing, tabSpacing, documentTextColor, documentBackColor,
                scrollTabsLeft, scrollTabsRight, recentMode, recoveryMode, lightTheme, darkTheme, togglePreview, resetZoom,
                toggleLineSeparators, closeTab, nextTab, previousTab, newMail, jumpLine, toggleWhitespace, toggleIndent, findField, focusFind,
                normalScroll, smoothScroll, chooseFindHighlight };
-enum class Action { open, save, preview, viewer, history, recover, restore, removeRecovery, exit };
+enum class Action { open, save, preview, history, recover, restore, removeRecovery, exit };
 
 struct InlineFormat {
     Command command;
@@ -83,7 +87,6 @@ constexpr Tool tools[]{
     {newFile, L"새 문서", L"새 문서 (.fw3doc) (Ctrl+N)", Icon::newFile},
     {editView, L"편집", L"원본 편집 (Ctrl+M)", Icon::edit, Label::outlined},
     {previewView, L"보기", L"문서 보기 (Ctrl+M)", Icon::preview, Label::outlined},
-    {viewInTextView, L"보기 모드로 열기", L"저장된 파일을 보기 모드로 열기", Icon::explorer},
     {zoomOut, L"글자 크기 줄이기", L"글자 크기 줄이기 (Ctrl+-)", Icon::zoomOut},
     {zoomIn, L"글자 크기 키우기", L"글자 크기 키우기 (Ctrl++)", Icon::zoomIn},
     {chooseExtension, L"확장자 선택", L"문서 확장자 선택", Icon::files, Label::menu},
@@ -110,14 +113,34 @@ static_assert([] {
     return true;
 }());
 
+struct MarkdownPreview {
+    explicit MarkdownPreview(const ui::Context& core) : canvas(core) {}
+    ~MarkdownPreview() {
+        if (IsWindow(canvas.hwnd())) DestroyWindow(canvas.hwnd());
+    }
+    tv::Document document;
+    std::optional<tv::FindIndex> matches;
+    size_t match{};
+    tv::Canvas canvas;
+};
+
+struct OpenRequest {
+    fs::path path;
+    bool preview = true;
+    size_t line{};
+    unsigned encoding{};
+};
+
 struct Result {
+    bool previewReady{};
+    size_t line{};
+    std::optional<tv::Document> markdown;
     de::Document document;
     const tv::SyntaxProfile* syntax{};
     de::FileStamp stamp;
     ui::SaveSelection selection;
     de::Encoding encoding;
     std::string rendered;
-    std::vector<tv::Range> formatting;
     std::string savedText;
     std::vector<de::BackupInfo> history;
     de::BackupInfo backup;
@@ -274,56 +297,44 @@ int read_zoom() {
     return points >= 6 && points <= 24 ? static_cast<int>(points) - defaultTextPoints : 0;
 }
 
-void render_markdown(std::string_view source, Result& result) {
-    const auto view = tv::markdown_draft(de::from_utf8(source));
-    auto& text = result.rendered;
-    for (const auto& row : view.rows) {
-        if (row.rule) text += "────────";
+void render_markdown(std::string_view source, const fs::path& name, Result& result) {
+    result.markdown = tv::markdown_draft(de::from_utf8(source), name.extension().native());
+}
+
+// Render the buffer directly. A document path is only a format hint and
+// must never be used as a temporary file or passed to file cleanup.
+std::string render_draft(const fs::path& name, std::string_view source) {
+    const auto doc = tv::preview_draft(name.filename(), de::from_utf8(source));
+    if (!tv::has_preview(doc.format) || doc.preview.rows.empty()) return std::string(source);
+    std::string text;
+    for (const auto& row : doc.preview.rows) {
         text.append(row.indent * 2, ' ');
         for (size_t i = 0; i < row.cells.size(); ++i) {
             if (i) text += '\t';
             for (const auto& run : row.cells[i]) {
-                const auto start = text.size();
-                text += de::to_utf8(run.text);
-                const unsigned ink = run.ink | (row.heading || row.tableHeader ? tv::bold : 0u);
-                if ((ink & (tv::bold | tv::italic | tv::underline | tv::strike)) && text.size() > start)
-                    result.formatting.push_back({start, text.size() - start, ink});
+                const auto value = de::to_utf8(run.text);
+                if (doc.preview.table && value.find_first_of("\"\t\r\n") != value.npos) {
+                    text += '"';
+                    for (auto ch : value) {
+                        if (ch == '"') text += '"';
+                        text += ch;
+                    }
+                    text += '"';
+                } else text += value;
             }
         }
         text += '\n';
         if (text.size() > de::maxTextBytes) throw de::Error(L"보기 문서가 너무 큽니다.");
     }
     if (!text.empty() && !source.ends_with('\n') && !source.ends_with('\r')) text.pop_back();
-}
-
-struct PreviewFile {
-    fs::path directory;
-    fs::path path;
-    ~PreviewFile() {
-        std::error_code ignored;
-        fs::remove(path, ignored);
-        fs::remove(directory, ignored);
-    }
-};
-
-std::string render_draft(const fs::path& cli, const fs::path& name, std::string_view text) {
-    const auto root = fw3::data::directory(de::settings);
-    GUID guid{};
-    wchar_t id[39]{};
-    if (root.empty() || FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, id, 39))
-        throw de::Error(L"보기용 파일을 만들 수 없습니다.");
-    PreviewFile file{root / (std::wstring(L".preview-") + id), {}};
-    if (!fs::create_directories(file.directory)) throw de::Error(L"보기용 폴더를 만들 수 없습니다.");
-    file.path = file.directory / (name.empty() ? fs::path(L"제목 없음.txt") : name);
-    (void)de::save(file.path, text, {CP_UTF8, true}, false);
-    const std::wstring args[]{L"render", L"--", file.path.native()};
-    auto rendered = de::textview_output(cli, args, de::maxTextBytes);
-    // The CLI terminates formatted output with a newline even for an unterminated last line.
-    if (!text.ends_with('\n') && !text.ends_with('\r') && rendered.ends_with('\n')) rendered.pop_back();
-    return rendered;
+    return text;
 }
 
 struct DocumentTab {
+    std::unique_ptr<tv::ReaderPane> reader;
+    std::unique_ptr<MarkdownPreview> markdown;
+    HWND display() const { return markdown ? markdown->canvas.hwnd() : preview; }
+    bool followPaste{};
     HWND editor{}, preview{};
     de::Document document;
     fs::path backupPath, backupOriginal;
@@ -348,7 +359,7 @@ bool same_path(const fs::path& first, const fs::path& second) {
 class Window {
 public:
     Window(HINSTANCE instance, fs::path cli) : instance_(instance), cli_(std::move(cli)) {}
-    int run(int show, const fs::path& file);
+    int run(int show, OpenRequest file);
 
 private:
     HINSTANCE instance_;
@@ -376,7 +387,8 @@ private:
     int firstTab_{};
     void layout_tabs(int direction = 0);
     std::vector<DocumentTab> documents_;
-    std::deque<fs::path> pendingOpen_;
+    std::deque<OpenRequest> pendingOpen_;
+    bool readerLayout_{};
     std::deque<de::SessionTab> pendingRestore_;
     int restoredSelection_ = -1;
     unsigned restoredCount_{};
@@ -414,6 +426,10 @@ private:
         if (matchView_) tv::set_source_selection(matchView_, core_, findBack_ == CLR_INVALID ? defaultFindBack : findBack_);
     }
     void clear_match() {
+        if (selectedTab_ >= 0 && active().markdown) {
+            active().markdown->canvas.set_find(nullptr);
+            active().markdown->matches.reset();
+        }
         const auto view = matchView_;
         matchView_ = nullptr;
         if (view) tv::set_source_selection(view, core_);
@@ -442,7 +458,7 @@ private:
     const DocumentTab& active() const { return documents_[selectedTab_]; }
     void appearance();
     void style_views();
-    void style_preview(COLORREF text);
+    void style_markdown();
     void apply_line_separators();
     void layout(bool placeToolbar = true);
     void paint();
@@ -455,6 +471,8 @@ private:
     void set_zoom(int points);
     void update_zoom_buttons();
     void show_preview(bool show);
+    void style_document_rule();
+    bool clipboard(HWND view, UINT code);
     void report(const std::wstring& error) const;
     bool dirty() const { return active().dirty(); }
     bool extension_available() const { return !active().document.path.has_extension(); }
@@ -467,7 +485,7 @@ private:
     void save_backup_now(DocumentTab& tab);
     void close_window();
     void save_session_and_close();
-    void restore_session(const fs::path& file);
+    void restore_session(OpenRequest file);
     void restore_next();
     void queue_backup(DocumentTab& tab, std::string text, bool baseline = false);
     void collect_backups();
@@ -486,7 +504,10 @@ private:
     static std::string buffer(HWND view);
     void reset(de::Document document, const tv::SyntaxProfile* profile = nullptr,
                de::BackupInfo backup = {}, std::wstring recoveredName = {}, bool remember = true, bool baseline = true);
-    void open(fs::path path);
+    void open(OpenRequest request);
+    void open_reader(const fs::path& path, size_t page);
+    void display_preview();
+    void focus_document();
     void open_files(std::vector<fs::path> files);
     void open_next();
     void save(bool as, bool closeOnSave = false);
@@ -495,7 +516,7 @@ private:
     void start(Action action, std::function<void(Result&)> operation);
 };
 
-int Window::run(int show, const fs::path& file) {
+int Window::run(int show, OpenRequest file) {
     const WNDCLASSEXW cls{sizeof(cls), CS_HREDRAW | CS_VREDRAW, procedure, 0, 0, instance_,
                           LoadIconW(instance_, MAKEINTRESOURCEW(101)), LoadCursorW(nullptr, IDC_ARROW),
                           nullptr, nullptr, className, nullptr};
@@ -506,12 +527,12 @@ int Window::run(int show, const fs::path& file) {
                          nullptr, nullptr, instance_, this)) return 1;
     ui::show_window(hwnd_, de::settings, show);
     SetFocus(editor_);
-    restore_session(file);
+    restore_session(std::move(file));
     ACCEL shortcuts[]{
         {FVIRTKEY | FALT, 'Z', toggleWrap}, {FVIRTKEY | FCONTROL, 'G', jumpLine},
         {FVIRTKEY | FCONTROL, 'F', focusFind}, {FVIRTKEY, VK_F3, findNext},
         {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
-        {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'S', saveFile},
+        {FVIRTKEY | FCONTROL, 'E', editView}, {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'S', saveFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveAs}, {FVIRTKEY | FCONTROL, 'N', newFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'N', newMail},
         {FVIRTKEY | FCONTROL, 'B', markdownBold}, {FVIRTKEY | FCONTROL, 'I', markdownItalic}, {FVIRTKEY | FCONTROL, 'M', togglePreview}, {FVIRTKEY | FCONTROL, 'H', toggleHistory},
@@ -526,6 +547,7 @@ int Window::run(int show, const fs::path& file) {
     MSG message{};
     BOOL result{};
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (selectedTab_ >= 0 && active().reader && active().reader->translate(message)) continue;
         if (findOpen_ && message.message == WM_KEYDOWN) {
             if (message.wParam == VK_ESCAPE) { show_find(false); continue; }
             if (message.hwnd == findField_ && message.wParam == VK_RETURN) {
@@ -621,9 +643,17 @@ bool Window::add_tab(bool blank) {
 void Window::activate_tab(int index) {
     if (action_ || index < 0 || index >= static_cast<int>(documents_.size())) return;
     if (selectedTab_ != index) {
+        if (documents_[index].reader) {
+            if (findOpen_) show_find(false);
+            if (historyOpen_) toggle_history(false);
+        }
         clear_match();
+        if (selectedTab_ >= 0 && active().reader) {
+            active().reader->leave_fullscreen();
+            ShowWindow(active().reader->hwnd(), SW_HIDE);
+        }
         if (editor_) ShowWindow(editor_, SW_HIDE);
-        if (preview_) ShowWindow(preview_, SW_HIDE);
+        if (selectedTab_ >= 0 && active().display()) ShowWindow(active().display(), SW_HIDE);
         selectedTab_ = index;
         editor_ = active().editor;
         preview_ = active().preview;
@@ -637,8 +667,9 @@ void Window::activate_tab(int index) {
     }
     tabs_.select(index);
     update_title();
-    show_preview(active().previewing);
+    if (!active().reader) show_preview(active().previewing);
     layout();
+    if (active().reader) focus_document();
 }
 
 void Window::close_tab(int index) {
@@ -657,6 +688,8 @@ void Window::close_tab(int index) {
     flush_backup(tab);
     arm_backup_timer();
     const bool closingActive = index == selectedTab_;
+    if (tab.reader) tab.reader->leave_fullscreen();
+    tab.reader.reset();
     const auto editor = tab.editor, preview = tab.preview;
     if (closingActive) {
         clear_match();
@@ -796,21 +829,19 @@ void Window::choose_document_color(Command id) {
     style_views();
 }
 
-void Window::style_preview(COLORREF text) {
-    tv::style_source(preview_, core_, nullptr, {}, text, documentBack_);
-    for (int style = 1; style < 8; ++style) {
-        sci(preview_, SCI_STYLESETWEIGHT, style, style & 1 ? SC_WEIGHT_BOLD : SC_WEIGHT_NORMAL);
-        sci(preview_, SCI_STYLESETITALIC, style, (style & 2) != 0);
-        sci(preview_, SCI_STYLESETUNDERLINE, style, (style & 4) != 0);
-    }
-    sci(preview_, SCI_INDICSETSTYLE, INDICATOR_CONTAINER, INDIC_STRIKE);
-    sci(preview_, SCI_INDICSETFORE, INDICATOR_CONTAINER, sci(preview_, SCI_STYLEGETFORE, STYLE_DEFAULT));
+void Window::style_markdown() {
+    auto& canvas = active().markdown->canvas;
+    canvas.set_colors(ui::read_setting(de::settings, text_color_key().c_str(), CLR_INVALID), documentBack_,
+                      findBack_ == CLR_INVALID ? defaultFindBack : findBack_);
+    canvas.appearance(MulDiv(defaultTextPoints + zoom_, 4, 3));
 }
 
 void Window::style_views() {
     const auto text = ui::read_setting(de::settings, text_color_key().c_str(), CLR_INVALID);
     tv::style_source(editor_, core_, active().syntax, active().lexer, text, documentBack_);
-    if (preview_) style_preview(text);
+    style_document_rule();
+    if (preview_) tv::style_source(preview_, core_, nullptr, {}, text, documentBack_);
+    if (active().markdown) style_markdown();
     update_color_buttons();
     paint_match();
     for (auto view : {editor_, preview_}) {
@@ -825,6 +856,7 @@ void Window::style_views() {
 }
 
 void Window::apply_line_separators() {
+    if (active().markdown) active().markdown->canvas.set_spacing(linePercent_, tabWidth_, lineSeparators_);
     for (auto view : {editor_, preview_}) {
         if (lineSeparators_) {
             const auto color = core_.high_contrast() ? core_.colors().text : core_.colors().line;
@@ -875,6 +907,24 @@ void Window::layout_tabs(int direction) {
 void Window::layout(bool placeToolbar) {
     RECT client{};
     GetClientRect(hwnd_, &client);
+    const bool reader = selectedTab_ >= 0 && active().reader;
+    if (reader != readerLayout_) {
+        readerLayout_ = reader;
+        for (const auto& tool : tools) {
+            if (tool.id == findPrevious || tool.id == findNext || tool.id == chooseExtension) continue;
+            ShowWindow(button(tool.id), reader ? SW_HIDE : SW_SHOWNA);
+        }
+        if (reader) toolbar_.place({}, {});
+        placeToolbar = true;
+    }
+    if (reader) {
+        barHeight_ = 0;
+        contentTop_ = core_.px(ui::tab_strip_height);
+        layout_tabs();
+        SetWindowPos(active().reader->hwnd(), HWND_TOP, 0, contentTop_, client.right,
+                     std::max<LONG>(0, client.bottom - contentTop_), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        return;
+    }
     const int width = core_.dip(client.right);
     constexpr int b = ui::metrics::toolbarButton, row = ui::metrics::toolbarRow;
     constexpr int top = (row - b) / 2, edge = ui::space::sm, left = edge + b * 4;
@@ -891,7 +941,8 @@ void Window::layout(bool placeToolbar) {
     ui::place(button(toggleHistory), core_.rect(historyLeft, top, historyLeft + b, top + b));
     ui::place(button(settingsMenu), core_.rect(settingsLeft, top, settingsLeft + b, top + b));
     if (placeToolbar) {
-        const ui::ToolbarLayout::Group search{
+        using Button = ui::ToolbarLayout::Button;
+        const Button search[]{
             {findField_, std::clamp(width - 190, 90, 190), {6, 5, 6, 5}},
             {button(findPrevious), b}, {button(findNext), b}};
         std::array<ui::ToolbarLayout::Button, 6> display{};
@@ -910,13 +961,16 @@ void Window::layout(bool placeToolbar) {
             }
             display[count++] = {control, size};
         }
-        toolbar_.place(core_.rect(left + edge, top, toolbarRight_, top + b),
-            {{{button(editView), 68}, {button(previewView), 68}}, {{button(zoomOut), b}, {button(zoomIn), b}},
-             {{button(viewInTextView), b}}, {{button(markdownBold), b}, {button(markdownItalic), b},
-              {button(markdownUnderline), b}, {button(markdownStrikethrough), b}},
-             {{button(toggleWrap), 119}}, {{button(toggleFind), b}}, findOpen_ ? search : ui::ToolbarLayout::Group{},
-             {display[0], display[1], display[2], display[3], display[4], display[5]}},
-            core_.px(edge), core_.px(width - edge));
+        const Button modes[]{{button(editView), 68}, {button(previewView), 68}};
+        const Button zoom[]{{button(zoomOut), b}, {button(zoomIn), b}};
+        const Button formatting[]{{button(markdownBold), b}, {button(markdownItalic), b},
+                               {button(markdownUnderline), b}, {button(markdownStrikethrough), b}};
+        const Button wrap[]{{button(toggleWrap), 119}}, find[]{{button(toggleFind), b}};
+        // Leave the retired viewer group empty so saved positions still refer to the same commands.
+        const std::span<const Button> groups[]{modes, zoom, {}, formatting, wrap, find,
+            {search, findOpen_ ? std::size(search) : 0}, {display.data(), count}};
+        toolbar_.place_dynamic(core_.rect(left + edge, top, toolbarRight_, top + b), groups,
+                               core_.px(edge), core_.px(width - edge));
     }
     barHeight_ = core_.px(row * static_cast<int>(toolbar_.rows()));
     contentTop_ = barHeight_ + core_.px(ui::tab_strip_height);
@@ -937,7 +991,7 @@ void Window::layout(bool placeToolbar) {
         if (ListView_GetColumnWidth(historyList_, 0) != list.right)
             ListView_SetColumnWidth(historyList_, 0, list.right);
     }
-    for (auto view : {editor_, preview_})
+    for (auto view : {editor_, active().display()})
         if (view) ui::place(view, {0, contentTop_, historyLeft_, status_.top});
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -947,6 +1001,11 @@ void Window::paint() {
     const auto dc = BeginPaint(hwnd_, &paint);
     RECT client{};
     GetClientRect(hwnd_, &client);
+    if (readerLayout_) {
+        FillRect(dc, &client, core_.surface_brush());
+        EndPaint(hwnd_, &paint);
+        return;
+    }
     ui::paint_toolbar(dc, {0, 0, client.right, barHeight_}, core_, {});
     toolbar_.paint(dc);
     RECT tabBand{0, barHeight_, client.right, contentTop_};
@@ -1009,7 +1068,6 @@ void Window::update_title() {
         if (inline_command(tool.id) || tool.id == zoomOut || tool.id == zoomIn ||
             tool.id == scrollTabsLeft || tool.id == scrollTabsRight) continue;
         bool enabled = !action_;
-        if (tool.id == viewInTextView) enabled = enabled && !active().document.path.empty();
         ui::set_tool_button_enabled(button(tool.id), enabled);
     }
     update_zoom_buttons();
@@ -1042,8 +1100,23 @@ void Window::update_margin() {
     sci(editor_, SCI_SETMARGINWIDTHN, 0, width + core_.px(ui::space::md));
 }
 
+void Window::style_document_rule() {
+    const bool enabled = active().lexer == "markdown" &&
+        !_wcsicmp(fs::path(document_name()).extension().c_str(), defaultExtension);
+    if (active().lexer == "markdown")
+        sci(editor_, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("lexer.markdown.fw3.dash.rule"),
+            reinterpret_cast<LPARAM>(enabled ? "1" : "0"));
+    if (enabled)
+        sci(editor_, SCI_SETELEMENTCOLOUR, SC_ELEMENT_FW3_DOCUMENT_RULE, sci(editor_, SCI_STYLEGETFORE, STYLE_DEFAULT) | 0xff000000u);
+    else
+        sci(editor_, SCI_RESETELEMENTCOLOUR, SC_ELEMENT_FW3_DOCUMENT_RULE);
+}
+
 void Window::set_syntax(const tv::SyntaxProfile* profile) {
-    if (active().syntax == profile) return;
+    if (active().syntax == profile) {
+        style_document_rule();
+        return;
+    }
     active().previewValid = false;
     active().syntax = profile;
     const auto* name = profile ? profile->lexer : "";
@@ -1055,6 +1128,7 @@ void Window::set_syntax(const tv::SyntaxProfile* profile) {
 void Window::apply_zoom() {
     applyingZoom_ = true;
     for (auto view : {editor_, preview_}) if (view) sci(view, SCI_SETZOOM, zoom_);
+    if (active().markdown) active().markdown->canvas.set_text_size(MulDiv(defaultTextPoints + zoom_, 4, 3));
     applyingZoom_ = false;
     lineDigits_ = 0;
     update_margin();
@@ -1070,19 +1144,83 @@ void Window::set_zoom(int points) {
     zoomSave_.schedule(hwnd_, de::settings, defaultTextPoints + zoom_);
 }
 
+std::wstring text_range(HWND view, LRESULT start, LRESULT end) {
+    if (end <= start) return {};
+    const auto data = reinterpret_cast<const char*>(sci(view, SCI_GETRANGEPOINTER, start, end - start));
+    if (!data) throw de::Error(L"선택한 내용을 읽을 수 없습니다.");
+    return de::from_utf8({data, static_cast<size_t>(end - start)});
+}
+
+bool Window::clipboard(HWND view, UINT code) {
+    if (selectedTab_ < 0 || active().lexer != "markdown") return false;
+    const bool preview = active().markdown && view == active().display() && active().previewing && active().previewValid;
+    if (!preview && view != editor_) return false;
+    if (code != SCN_FW3_COPY && (action_ || sci(editor_, SCI_GETREADONLY))) return false;
+    if (code == SCN_FW3_CANPASTE) return tv::has_markdown();
+    LRESULT from{}, to{};
+    if (preview) {
+        const auto& md = *active().markdown;
+        const auto range = md.canvas.markdown_selection(true);
+        const auto position = [&](size_t offset) {
+            const auto line = md.document.line_at(offset) - 1;
+            return sci(editor_, SCI_POSITIONRELATIVECODEUNITS, sci(editor_, SCI_POSITIONFROMLINE, line),
+                       offset - md.document.starts[line]);
+        };
+        from = position(range.first);
+        to = position(range.last);
+        if (from < 0 || to < from) return true;
+    } else {
+        if (sci(view, SCI_GETSELECTIONS) != 1 || sci(view, SCI_SELECTIONISRECTANGLE)) return false;
+        from = sci(view, SCI_GETSELECTIONSTART);
+        to = sci(view, SCI_GETSELECTIONEND);
+        if (code == SCN_FW3_COPY) {
+            if (from == to) return false;
+            return tv::copy_markdown(view, text_range(editor_, from, to));
+        }
+        if (!tv::has_markdown()) return false;
+    }
+    const auto pasted = tv::read_markdown(view, preview);
+    if (pasted.empty()) return false;
+    const auto eol = sci(editor_, SCI_GETEOLMODE);
+    const auto newline = eol == SC_EOL_LF ? "\n" : eol == SC_EOL_CR ? "\r" : "\r\n";
+    std::string replacement;
+    const auto bytes = de::to_utf8(pasted);
+    replacement.reserve(bytes.size());
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (bytes[i] == '\r' || bytes[i] == '\n') {
+            replacement += newline;
+            if (bytes[i] == '\r' && i + 1 < bytes.size() && bytes[i+1] == '\n') ++i;
+        } else replacement += bytes[i];
+    }
+    if (replacement.size() + sci(editor_, SCI_GETLENGTH) - (to - from) > de::maxTextBytes)
+        throw de::Error(L"파일이 편집 가능한 크기를 초과합니다.");
+    if (preview) show_preview(false);
+    sci(editor_, SCI_SETSEL, from, to);
+    sci(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(replacement.c_str()));
+    if (preview) {
+        active().followPaste = true;
+        command(previewView);
+    }
+    return true;
+}
+
+void Window::focus_document() {
+    SetFocus(active().reader ? active().reader->hwnd() : active().previewing ? active().display() : editor_);
+}
+
 void Window::show_preview(bool show) {
     if (show != active().previewing) clear_match();
     noMatch_ = false;
     active().previewing = show;
-    const auto next = show ? preview_ : editor_;
-    const auto previous = show ? editor_ : preview_;
+    const auto next = show ? active().display() : editor_;
+    const auto previous = show ? editor_ : active().display();
     if (!(GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE))
         SetWindowPos(next, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     if (previous && (GetWindowLongPtrW(previous, GWL_STYLE) & WS_VISIBLE)) ShowWindow(previous, SW_HIDE);
     ui::set_tool_button_active(button(editView), !show);
     ui::set_tool_button_active(button(previewView), show);
     update_format_buttons();
-    SetFocus(show ? preview_ : editor_);
+    SetFocus(next);
     status();
 }
 
@@ -1170,7 +1308,8 @@ void Window::queue_backup(DocumentTab& tab, std::string text, bool baseline) {
         if (tab.backupPath.empty())
             tab.backupPath = tab.backupOriginal.empty() ? de::new_backup_path() : de::named_backup_path(tab.backupOriginal);
         backupWriter_.submit(hwnd_, backupCompleted,
-            {{tab.backupPath, tab.backupOriginal, document_name(tab), {}, tab.dirty()},
+            {{tab.backupPath, tab.backupOriginal, document_name(tab), {}, tab.dirty(), true,
+              tab.document.path.empty() ? std::nullopt : std::optional(tab.document.stamp)},
              std::move(text), baseline, baseline ? 0 : tab.revision});
         if (!baseline) tab.queuedRevision = tab.revision;
     } catch (const std::exception&) {
@@ -1241,18 +1380,34 @@ void Window::save_session_and_close() {
     DestroyWindow(hwnd_);
 }
 
-void load_recovery(const fs::path& copy, Result& result) {
+void load_recovery(const fs::path& cli, const fs::path& copy, Result& result) {
     auto saved = de::read_backup(copy);
+    const auto& info = saved.info;
+    if (!info.original.empty()) {
+        try {
+            auto original = de::load(cli, info.original);
+            const FILETIME modified{original.stamp.timeLow, original.stamp.timeHigh};
+            const bool unchanged = !info.originalStamp
+                ? CompareFileTime(&modified, &info.updated) <= 0
+                : original.stamp == *info.originalStamp;
+            if (unchanged && same_path(original.path, info.original)) {
+                result.document = std::move(original);
+            } else {
+                result.document.details = L"원본이 변경되어 복구본을 다른 이름으로 저장합니다.";
+            }
+        } catch (const de::Error&) {
+            result.document.details = L"원본을 열 수 없어 복구본을 다른 이름으로 저장합니다.";
+        }
+    } else result.document.details = L"복구본  ·  UTF-8";
     result.document.text = std::move(saved.text);
     result.backup = std::move(saved.info);
-    result.document.details = L"복구본  ·  UTF-8";
     result.recoveredName = fs::path(result.backup.name).filename().native();
     if (result.recoveredName.empty()) result.recoveredName = L"복구한 문서";
     result.syntax = source_syntax(result.recoveredName, result.document.text);
 }
 
-void Window::restore_session(const fs::path& file) {
-    if (!file.empty()) pendingOpen_.push_back(file);
+void Window::restore_session(OpenRequest file) {
+    if (!file.path.empty()) pendingOpen_.push_back(std::move(file));
     try {
         for (auto& tab : de::read_session()) pendingRestore_.push_back(std::move(tab));
     } catch (const std::exception&) {
@@ -1281,11 +1436,13 @@ void Window::restore_next() {
         result.sessionTab = std::move(tab);
         const auto& entry = result.sessionTab;
         if (entry.recovery) {
-            load_recovery(entry.backup, result);
+            load_recovery(cli, entry.backup, result);
+        } else if (de::is_read_only_format(entry.original)) {
+            result.document.path = entry.original;
         } else if (!entry.original.empty()) {
             std::error_code error;
             if (!entry.backup.empty() && !fs::exists(entry.original, error) && !error) {
-                load_recovery(entry.backup, result);
+                load_recovery(cli, entry.backup, result);
                 return;
             }
             result.document = de::load(cli, entry.original);
@@ -1347,7 +1504,7 @@ void Window::toggle_history(bool show) {
     for (auto child : {historyList_, recentMode_, recoveryMode_}) ShowWindow(child, show ? SW_SHOWNA : SW_HIDE);
     layout();
     if (!show) {
-        SetFocus(active().previewing ? preview_ : editor_);
+        focus_document();
         return;
     }
     populate_history();
@@ -1415,7 +1572,7 @@ void Window::activate_history(int row) {
     if (action_ || row < 0 || static_cast<size_t>(row) >= historyRows_.size()) return;
     auto entry = history_[historyRows_[row]];
     if (recoveryModeActive_) recover(std::move(entry));
-    else open(std::move(entry.original));
+    else open({std::move(entry.original)});
 }
 
 RECT Window::history_remove_rect(int row) const {
@@ -1522,9 +1679,9 @@ void Window::recover(de::BackupInfo info) {
         }
         break;
     }
-    start(Action::recover, [info = std::move(info), existing](Result& result) {
+    start(Action::recover, [cli = cli_, info = std::move(info), existing](Result& result) {
         result.existingTab = existing;
-        load_recovery(info.copy, result);
+        load_recovery(cli, info.copy, result);
     });
 }
 
@@ -1538,7 +1695,7 @@ void Window::reset(de::Document document, const tv::SyntaxProfile* profile, de::
     active().revision = ++nextBackupRevision_;
     active().queuedRevision = 0;
     active().savedRevision = active().recovered ? active().revision : 0;
-    const fs::path suggested(recoveredName);
+    const fs::path suggested(document.path.has_extension() ? std::wstring{} : recoveredName);
     active().selectedExtension = suggested.extension().native();
     active().suggestedStem = suggested.stem().native();
     changingText_ = true;
@@ -1555,12 +1712,12 @@ void Window::reset(de::Document document, const tv::SyntaxProfile* profile, de::
     layout();
     if (!active().document.path.empty()) {
         if (remember) de::remember_extension(active().document.path.extension().native());
-        if (baseline) queue_backup(active(), std::move(text), true);
+        if (baseline && !active().recovered) queue_backup(active(), std::move(text), true);
     }
 }
 
 void Window::open_files(std::vector<fs::path> files) {
-    for (auto& file : files) pendingOpen_.push_back(std::move(file));
+    for (auto& file : files) pendingOpen_.push_back({std::move(file)});
     open_next();
 }
 
@@ -1572,32 +1729,61 @@ void Window::open_next() {
     }
 }
 
-void Window::open(fs::path path) {
-    if (de::is_read_only_format(path)) {
-        start(Action::viewer, [cli = cli_, path = std::move(path)](Result&) { de::open_in_textview(cli, path); });
-        return;
-    }
-    path = fs::absolute(path).lexically_normal();
+void Window::open_reader(const fs::path& path, size_t page) {
+    auto pane = tv::create_reader(hwnd_, instance_, path, page,
+        [this](fs::path other) { open_files({std::move(other)}); });
+    if (!pane) throw de::Error(L"문서 보기 탭을 만들 수 없습니다.");
+    if (findOpen_) show_find(false);
+    if (historyOpen_) toggle_history(false);
+    ShowWindow(editor_, SW_HIDE);
+    if (active().display()) ShowWindow(active().display(), SW_HIDE);
+    active().document.path = path;
+    active().reader = std::move(pane);
+    update_title();
+    layout();
+    focus_document();
+}
+
+void Window::open(OpenRequest request) {
+    auto path = fs::absolute(request.path).lexically_normal();
     if (const auto existing = find_document(path); existing >= 0) {
         activate_tab(existing);
+        if (!active().reader) command(request.preview ? previewView : editView);
+        return;
+    }
+    if (de::is_read_only_format(path)) {
+        prepare_tab();
+        open_reader(path, request.line);
         return;
     }
     std::vector<fs::path> openFiles;
     openFiles.reserve(documents_.size());
     for (const auto& tab : documents_)
         openFiles.push_back(tab.recovered ? tab.backupOriginal : tab.document.path);
-    start(Action::open, [cli = cli_, path = std::move(path), openFiles = std::move(openFiles)](Result& result) {
+    start(Action::open, [cli = cli_, path = std::move(path), request, openFiles = std::move(openFiles)](Result& result) {
+        result.line = request.line;
         std::error_code error;
         const auto canonical = fs::canonical(path, error);
         if (!error) {
             for (size_t i = 0; i < openFiles.size(); ++i) {
                 if (!same_path(openFiles[i], canonical)) continue;
                 result.existingTab = static_cast<int>(i);
+                result.previewReady = request.preview;
                 return;
             }
         }
-        result.document = de::load(cli, path);
+        result.document = de::load(cli, path, request.encoding);
         result.syntax = source_syntax(result.document.path, result.document.text);
+        if (request.preview) {
+            try {
+                if (result.syntax && std::string_view(result.syntax->lexer) == "markdown")
+                    render_markdown(result.document.text, result.document.path, result);
+                else result.rendered = render_draft(result.document.path, result.document.text);
+                result.previewReady = true;
+            } catch (const std::exception&) {
+                result.previewReady = false; // Keep the original accessible when rendering fails.
+            }
+        }
         try {
             result.backup.copy = de::named_backup_path(result.document.path);
         } catch (const std::exception&) {
@@ -1668,6 +1854,7 @@ void Window::save(bool as, bool closeOnSave) {
 }
 
 void Window::apply_spacing() {
+    if (active().markdown) active().markdown->canvas.set_spacing(linePercent_, tabWidth_, lineSeparators_);
     SetWindowTextW(button(lineSpacing), std::to_wstring(linePercent_).c_str());
     SetWindowTextW(button(spaceSpacing), std::to_wstring(spacePercent_).c_str());
     SetWindowTextW(button(tabSpacing), std::to_wstring(tabWidth_).c_str());
@@ -1713,6 +1900,7 @@ void Window::choose_spacing(Command id) {
 void Window::apply_preferences() {
     apply_spacing();
     for (auto view : {editor_, preview_}) tv::set_source_wrap(view, wrap_);
+    if (active().markdown) active().markdown->canvas.set_wrap(wrap_);
     sci(editor_, SCI_SETVIEWWS, whitespace_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
     sci(editor_, SCI_FW3_SETAUTOINDENT, indent_);
 }
@@ -1735,10 +1923,15 @@ void Window::show_find(bool show) {
     for (const auto control : {findField_, button(findPrevious), button(findNext)})
         ShowWindow(control, show ? SW_SHOWNA : SW_HIDE);
     if (!show) {
-        SetFocus(view);
+        focus_document();
         return;
     }
-    const auto length = sci(view, SCI_GETSELTEXT);
+    const bool markdown = active().previewing && active().markdown;
+    if (markdown) {
+        const auto text = active().markdown->canvas.selected_content();
+        if (!text.empty() && text.size() <= 32767) SetWindowTextW(findField_, text.c_str());
+    }
+    const auto length = markdown ? 0 : sci(view, SCI_GETSELTEXT);
     if (length > 1 && length <= 32768 && sci(view, SCI_GETSELECTIONS) == 1) {
         std::string selected(length, '\0');
         sci(view, SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(selected.data()));
@@ -1757,6 +1950,22 @@ void Window::find_match(bool backwards) {
     }
     std::wstring query(GetWindowTextLengthW(findField_) + 1, L'\0');
     query.resize(GetWindowTextW(findField_, query.data(), static_cast<int>(query.size())));
+    if (active().previewing && active().markdown) {
+        auto& md = *active().markdown;
+        const bool fresh = !md.matches;
+        if (fresh) md.matches.emplace(md.document, tv::TextQuery(query, false), true, std::stop_token{});
+        const auto count = md.matches->count();
+        noMatch_ = !count;
+        if (count) {
+            if (fresh) md.match = (md.matches->at_or_after(md.canvas.first_row()) + count - backwards) % count;
+            else md.match = (md.match + (backwards ? count - 1 : 1)) % count;
+            const auto hit = md.matches->match(md.document, md.match);
+            md.canvas.set_find(&*md.matches, hit);
+            md.canvas.reveal_match(hit);
+        }
+        status();
+        return;
+    }
     const auto needle = de::to_utf8(query);
     const auto view = active().previewing ? preview_ : editor_;
     const auto start = sci(view, backwards ? SCI_GETSELECTIONSTART : SCI_GETSELECTIONEND);
@@ -1783,6 +1992,8 @@ void Window::find_match(bool backwards) {
 
 void Window::command(Command id) {
     if (action_ || documents_.empty()) return;
+    if (active().reader && id != openFile && id != newFile && id != newMail && id != closeTab &&
+        id != scrollTabsLeft && id != scrollTabsRight && id != nextTab && id != previousTab) return;
     switch (id) {
     case newMail: de::new_mail_document(); break;
     case newFile:
@@ -1791,7 +2002,7 @@ void Window::command(Command id) {
     case closeTab: close_tab(selectedTab_); break;
     case scrollTabsLeft: case scrollTabsRight:
         layout_tabs(id == scrollTabsLeft ? -1 : 1);
-        SetFocus(active().previewing ? preview_ : editor_);
+        focus_document();
         break;
     case nextTab:
         activate_tab((selectedTab_ + 1) % static_cast<int>(documents_.size()));
@@ -1822,7 +2033,7 @@ void Window::command(Command id) {
         SendMessageW(button(toggleWrap), BM_SETCHECK, wrap_ ? BST_CHECKED : BST_UNCHECKED, 0);
         apply_preferences();
         if (!ui::write_setting(tv::wrapSettings, L"WordWrap", wrap_)) report(L"자동 줄바꿈 설정을 저장할 수 없습니다.");
-        SetFocus(active().previewing ? preview_ : editor_);
+        focus_document();
         break;
     case toggleIndent:
         indent_ = !indent_;
@@ -1838,6 +2049,13 @@ void Window::command(Command id) {
     case focusFind: show_find(true); break;
     case findPrevious: case findNext: find_match(id == findPrevious); break;
     case jumpLine: {
+        if (active().previewing && active().markdown) {
+            auto& md = *active().markdown;
+            if (const auto line = ui::choose_line_number(hwnd_, theme_, md.canvas.first_line(), md.document.starts.size()))
+                md.canvas.display(&md.document, true, *line);
+            focus_document();
+            break;
+        }
         const auto view = active().previewing ? preview_ : editor_;
         const auto current = sci(view, SCI_LINEFROMPOSITION, sci(view, SCI_GETCURRENTPOS)) + 1;
         if (const auto line = ui::choose_line_number(hwnd_, theme_, current, sci(view, SCI_GETLINECOUNT))) {
@@ -1856,10 +2074,6 @@ void Window::command(Command id) {
             SetFocus(editor_);
         }
         break;
-    case viewInTextView:
-        if (!active().document.path.empty())
-            start(Action::viewer, [cli = cli_, path = active().document.path](Result&) { de::open_in_textview(cli, path); });
-        break;
     case togglePreview:
         command(active().previewing ? editView : previewView);
         break;
@@ -1874,10 +2088,10 @@ void Window::command(Command id) {
             show_preview(true);
             break;
         }
-        start(Action::preview, [cli = cli_, name = fs::path(document_name()), text = buffer(),
+        start(Action::preview, [name = fs::path(document_name()), text = buffer(),
                                 markdown = active().lexer == "markdown"](Result& result) {
-            if (markdown) render_markdown(text, result);
-            else result.rendered = render_draft(cli, name, text);
+            if (markdown) render_markdown(text, name, result);
+            else result.rendered = render_draft(name, text);
         });
         break;
     case settingsMenu: {
@@ -1907,6 +2121,7 @@ void Window::command(Command id) {
             defaultFindBack, L"검색 하이라이트 배경색", L"기본 색상");
         if (chosen) {
             findBack_ = *chosen;
+            if (active().markdown) style_markdown();
             paint_match();
             if (!ui::write_setting(de::settings, L"FindHighlight", findBack_))
                 report(L"검색 하이라이트 배경색을 저장할 수 없습니다.");
@@ -1918,6 +2133,7 @@ void Window::command(Command id) {
         for (const auto& tab : documents_) {
             tv::set_source_smooth_scroll(tab.editor, smoothScroll_);
             tv::set_source_smooth_scroll(tab.preview, smoothScroll_);
+            if (tab.markdown) tab.markdown->canvas.set_smooth_scroll(smoothScroll_);
         }
         if (!tv::save_smooth_scroll(smoothScroll_)) report(L"스크롤 설정을 저장할 수 없습니다.");
         break;
@@ -1952,7 +2168,6 @@ void Window::start(Action action, std::function<void(Result&)> operation) {
     case Action::open: active().statusNote = L"파일을 여는 중…"; break;
     case Action::save: active().statusNote = L"저장 중…"; break;
     case Action::preview: active().statusNote = L"보기 화면을 준비하는 중…"; break;
-    case Action::viewer: active().statusNote = L"TextView를 여는 중…"; break;
     case Action::history: active().statusNote = L"히스토리를 불러오는 중…"; break;
     case Action::recover: active().statusNote = L"복구본을 여는 중…"; break;
     case Action::restore: active().statusNote = L"이전 탭을 복원하는 중…"; break;
@@ -1964,9 +2179,53 @@ void Window::start(Action action, std::function<void(Result&)> operation) {
     status();
 }
 
+void Window::display_preview() {
+    if (result_.markdown) {
+        auto& md = active().markdown;
+        if (!md) {
+            md = std::make_unique<MarkdownPreview>(core_);
+            if (!md->canvas.create(hwnd_, instance_)) {
+                md.reset();
+                throw de::Error(L"문서 보기 창을 만들 수 없습니다.");
+            }
+            md->canvas.pasteMarkdown = [this] { SendMessageW(hwnd_, WM_PASTE, 0, 0); };
+            style_markdown();
+            md->canvas.set_smooth_scroll(smoothScroll_);
+            md->canvas.set_spacing(linePercent_, tabWidth_, lineSeparators_);
+            md->canvas.set_wrap(wrap_);
+        }
+        const auto line = active().followPaste ? size_t(sci(editor_, SCI_LINEFROMPOSITION,
+            sci(editor_, SCI_GETCURRENTPOS)) + 1) : md->canvas.first_line();
+        active().followPaste = false;
+        md->canvas.set_find(nullptr);
+        md->matches.reset();
+        md->canvas.display(nullptr, false);
+        md->document = std::move(*result_.markdown);
+        ui::place(md->canvas.hwnd(), {0, contentTop_, historyLeft_, status_.top});
+        md->canvas.display(&md->document, true, line);
+    } else {
+        active().markdown.reset();
+        if (!preview_) {
+            preview_ = active().preview = create_view(false);
+            if (!preview_) throw de::Error(L"보기 창을 만들 수 없습니다.");
+            tv::style_source(preview_, core_, nullptr, {}, static_cast<COLORREF>(sci(editor_, SCI_STYLEGETFORE, STYLE_DEFAULT)), documentBack_);
+            sci(preview_, SCI_SETMARGINLEFT, 0, core_.px(ui::space::sm));
+            (void)ui::style_scrollbars(core_, preview_);
+            sci(preview_, SCI_SETZOOM, zoom_);
+            apply_line_separators();
+        }
+        ui::place(preview_, {0, contentTop_, historyLeft_, status_.top});
+        set_text(preview_, result_.rendered);
+        sci(preview_, SCI_SETREADONLY, TRUE);
+    }
+    active().previewValid = true;
+    show_preview(true);
+}
+
 void Window::finish() {
     worker_.join();
     const auto action = *action_;
+    std::optional<Command> requestedMode;
     action_.reset();
     sci(editor_, SCI_SETREADONLY, FALSE);
     active().statusNote.clear();
@@ -1990,8 +2249,9 @@ void Window::finish() {
             restoreFailed_ = true;
         } else {
             const auto& entry = result_.sessionTab;
-            reset(std::move(result_.document), result_.syntax, std::move(result_.backup),
-                  std::move(result_.recoveredName), false, !entry.noBackup);
+            if (de::is_read_only_format(result_.document.path)) open_reader(result_.document.path, 0);
+            else reset(std::move(result_.document), result_.syntax, std::move(result_.backup),
+                       std::move(result_.recoveredName), false, !entry.noBackup);
             if (entry.noBackup) active().discardedRevision = active().revision;
             if (!active().recovered && active().document.path.empty() && !entry.name.empty()) {
                 const fs::path name(entry.name);
@@ -2021,10 +2281,20 @@ void Window::finish() {
     } else if (!result_.error.empty()) {
         report(result_.error);
     } else if (action == Action::open) {
-        if (result_.existingTab >= 0) activate_tab(result_.existingTab);
-        else {
+        if (result_.existingTab >= 0) {
+            activate_tab(result_.existingTab);
+            requestedMode = result_.previewReady ? previewView : editView;
+        } else {
             prepare_tab();
             reset(std::move(result_.document), result_.syntax, std::move(result_.backup));
+            if (result_.previewReady) display_preview();
+            if (result_.line) {
+                const auto row = result_.line - 1;
+                sci(editor_, SCI_GOTOLINE, row);
+                if (active().previewing && active().markdown)
+                    active().markdown->canvas.display(&active().markdown->document, true, result_.line);
+                else if (active().previewing) sci(preview_, SCI_GOTOLINE, row);
+            }
         }
     } else if (action == Action::save) {
         if (result_.saveAs) active().previewValid = false;
@@ -2057,31 +2327,12 @@ void Window::finish() {
         prepare_tab(result_.existingTab);
         reset(std::move(result_.document), result_.syntax, std::move(result_.backup), std::move(result_.recoveredName));
     } else if (action == Action::preview) {
-        if (!preview_) {
-            preview_ = active().preview = create_view(false);
-            if (!preview_) throw de::Error(L"보기 창을 만들 수 없습니다.");
-            style_preview(static_cast<COLORREF>(sci(editor_, SCI_STYLEGETFORE, STYLE_DEFAULT)));
-            sci(preview_, SCI_SETMARGINLEFT, 0, core_.px(ui::space::sm));
-            (void)ui::style_scrollbars(core_, preview_);
-            sci(preview_, SCI_SETZOOM, zoom_);
-            apply_line_separators();
-            ui::place(preview_, {0, contentTop_, historyLeft_, status_.top});
-        }
-        set_text(preview_, result_.rendered);
-        sci(preview_, SCI_SETINDICATORCURRENT, INDICATOR_CONTAINER);
-        for (const auto& span : result_.formatting) {
-            const auto style = (span.ink & (tv::bold | tv::italic)) | (span.ink & tv::underline ? 4u : 0u);
-            sci(preview_, SCI_STARTSTYLING, span.first);
-            sci(preview_, SCI_SETSTYLING, span.length, style);
-            if (span.ink & tv::strike) sci(preview_, SCI_INDICATORFILLRANGE, span.first, span.length);
-        }
-        active().previewValid = true;
-        sci(preview_, SCI_SETREADONLY, TRUE);
-        show_preview(true);
+        display_preview();
     }
     result_ = {};
     if (action != Action::preview) update_title();
     status();
+    if (requestedMode && !closeAfterWork_) command(*requestedMode);
     if (action == Action::restore && !pendingRestore_.empty()) {
         restore_next();
     } else if (closeAfterWork_) {
@@ -2115,6 +2366,10 @@ LRESULT CALLBACK Window::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp
 
 LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
+    case WM_PASTE:
+        if (selectedTab_ >= 0 && active().previewing && active().markdown)
+            clipboard(active().display(), SCN_FW3_PASTE);
+        return 0;
     case WM_ENABLE:
         // The custom color picker disables its owner after closing the palette.
         if (!wp && captionTrigger_) hide_menu_caption();
@@ -2150,7 +2405,7 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_SETFOCUS:
-        if (editor_) SetFocus(active().previewing ? preview_ : editor_);
+        if (editor_) focus_document();
         return 0;
     case WM_CTLCOLOREDIT:
         if (reinterpret_cast<HWND>(lp) == findField_)
@@ -2175,6 +2430,8 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     }
     case WM_NOTIFY: {
         const auto& notice = *reinterpret_cast<NMHDR*>(lp);
+        if (notice.code == SCN_FW3_COPY || notice.code == SCN_FW3_PASTE || notice.code == SCN_FW3_CANPASTE)
+            return clipboard(notice.hwndFrom, notice.code);
         if (notice.hwndFrom == tabs_.window()) {
             if (notice.code == TCN_SELCHANGING) return action_ ? TRUE : FALSE;
             if (notice.code == TCN_SELCHANGE) activate_tab(tabs_.selected());
@@ -2252,14 +2509,12 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-int run_viewer(HINSTANCE instance, int show, fs::path& editPath);
-
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     try {
         const auto hr = OleInitialize(nullptr);
         if (FAILED(hr)) throw de::Error(L"Windows 문서 편집 기능을 초기화할 수 없습니다.");
         struct Ole { ~Ole() { OleUninitialize(); } } ole;
-        const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES};
+        const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES};
         InitCommonControlsEx(&controls);
         int count{};
         const auto argv = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -2269,13 +2524,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             return de::run_mail_document(instance, std::span(argv+2, static_cast<size_t>(count-2)), show);
         auto cli = de::find_textview();
         if (cli.empty()) throw de::Error(de::installTextView);
-        fs::path file;
-        if (count == 3 && std::wstring_view(argv[1]) == L"--edit") file = argv[2];
-        else if (count > 1) {
-            const int result = run_viewer(instance, show, file);
-            if (file.empty()) return result;
+        OpenRequest request;
+        int i = 1;
+        if (i < count && std::wstring_view(argv[i]) == L"--edit") {
+            request.preview = false;
+            ++i;
+        } else if (i < count && std::wstring_view(argv[i]) == L"--view") ++i;
+        while (i + 1 < count) {
+            const std::wstring_view option(argv[i]);
+            if (option == L"--encoding") request.encoding = wcstoul(argv[i + 1], nullptr, 10);
+            else if (option == L"--line" || option == L"--page") request.line = tv::parse_line_number(argv[i + 1]);
+            else break;
+            i += 2;
         }
-        return Window(instance, std::move(cli)).run(show, file);
+        if (i < count && std::wstring_view(argv[i]) == L"--") ++i;
+        if (i < count) request.path = argv[i];
+        return Window(instance, std::move(cli)).run(show, std::move(request));
     } catch (const de::Error& error) {
         MessageBoxW(nullptr, error.message.c_str(), de::appName, MB_OK | MB_ICONERROR);
     } catch (const std::exception&) {

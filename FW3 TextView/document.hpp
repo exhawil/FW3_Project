@@ -33,12 +33,20 @@ struct Row {
     bool rule{};
     bool tableHeader{};
     bool tabular{};
+    bool codeBlock{}, quoted{};
     size_t foldEnd{}; // One past the final row in this JSON container.
     std::vector<std::vector<Run>> cells;
     std::vector<Alignment> alignments;
 };
 
+// UTF-16 offsets within a row, before the editor adds its visual indent.
+struct MarkdownSpan {
+    uint32_t row, shown, length, source, sourceLength;
+    unsigned ink;
+};
+
 struct View {
+    std::vector<MarkdownSpan> markdownSpans;
     bool table{};
     std::vector<Row> rows;
     std::vector<size_t> columnWidths;
@@ -69,7 +77,8 @@ std::wstring encoding_name(unsigned codePage);
 bool has_preview(Format format) noexcept;
 size_t parse_line_number(std::wstring_view value) noexcept;
 View markdown(const Document& doc, std::stop_token stop);
-View markdown_draft(std::wstring text);
+Document preview_draft(const std::filesystem::path& name, std::wstring text);
+Document markdown_draft(std::wstring text, std::wstring extension = {});
 View json(const Document& doc, std::stop_token stop);
 View subtitles(const Document& doc, std::stop_token stop);
 void append(std::vector<Run>& runs, std::wstring_view text, unsigned ink = normal);

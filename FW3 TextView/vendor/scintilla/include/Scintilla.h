@@ -321,6 +321,7 @@ typedef sptr_t (*SciFnDirectStatus)(sptr_t ptr, unsigned int iMessage, uptr_t wP
 #define SC_ELEMENT_HIDDEN_LINE 81
 /* FW3 extension. An unset colour leaves document line separators hidden. */
 #define SC_ELEMENT_FW3_LINE_SEPARATOR 1000
+#define SC_ELEMENT_FW3_DOCUMENT_RULE 1001
 #define SCI_SETELEMENTCOLOUR 2753
 #define SCI_GETELEMENTCOLOUR 2754
 #define SCI_RESETELEMENTCOLOUR 2755

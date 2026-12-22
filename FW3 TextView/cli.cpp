@@ -148,6 +148,7 @@ void render(const Output& out, const tv::Document& doc, bool numbered) {
         if (numbered) number(chunk, row.line);
         if (row.rule) chunk += L"────────";
         chunk.append(row.indent * 2, L' ');
+        if (row.quoted && !row.tabular) chunk += L"│ ";
         bool first = true;
         for (const auto& cell : row.cells) {
             if (!first) chunk += L'\t';

@@ -14,6 +14,8 @@ namespace {
 
 constexpr uint32_t maxMetadata = 256 * 1024;
 
+constexpr uint32_t stampedDraft = 0x32445746; // FWD2
+
 struct Header {
     uint32_t magic = 0x31445746; // FWD1
     uint32_t pathBytes{};
@@ -55,15 +57,20 @@ BackupJob read_copy(const fs::path& copy, bool body) {
     Header header;
     read_exact(file.get(), &header, sizeof(header));
     LARGE_INTEGER size{};
-    const auto expected = sizeof(header) + static_cast<uint64_t>(header.pathBytes) + header.nameBytes + header.textBytes;
-    if (header.magic != Header{}.magic || header.pathBytes > maxMetadata || header.nameBytes > maxMetadata ||
+    const bool stamped = header.magic == stampedDraft;
+    const auto expected = sizeof(header) + static_cast<uint64_t>(header.pathBytes) + header.nameBytes +
+                          header.textBytes + (stamped ? sizeof(FileStamp) : 0);
+    if ((!stamped && header.magic != Header{}.magic) || header.pathBytes > maxMetadata || header.nameBytes > maxMetadata ||
         header.textBytes > maxTextBytes || !GetFileSizeEx(file.get(), &size) ||
         size.QuadPart < 0 || static_cast<uint64_t>(size.QuadPart) != expected)
         throw Error(L"복구본 형식을 읽을 수 없습니다.");
+    FileStamp originalStamp{};
+    if (stamped) read_exact(file.get(), &originalStamp, sizeof(originalStamp));
     std::string path(header.pathBytes, '\0'), name(header.nameBytes, '\0');
     read_exact(file.get(), path.data(), header.pathBytes);
     read_exact(file.get(), name.data(), header.nameBytes);
     BackupJob result{{copy, from_utf8(path), from_utf8(name), header.updated, header.edited != 0}, {}};
+    if (stamped) result.info.originalStamp = originalStamp;
     if (body) {
         result.text.resize(header.textBytes);
         read_exact(file.get(), result.text.data(), header.textBytes);
@@ -87,8 +94,13 @@ HRESULT write_backup(IStream* stream, void* context) {
     header.textBytes = static_cast<uint32_t>(job.text.size());
     header.edited = job.info.edited;
     header.updated = job.info.updated;
+    std::string_view stamp;
+    if (!job.info.original.empty() && job.info.originalStamp) {
+        header.magic = stampedDraft;
+        stamp = {reinterpret_cast<const char*>(&*job.info.originalStamp), sizeof(FileStamp)};
+    }
     for (auto part : {std::string_view(reinterpret_cast<const char*>(&header), sizeof(header)),
-                      std::string_view(path), std::string_view(name), std::string_view(job.text)}) {
+                      stamp, std::string_view(path), std::string_view(name), std::string_view(job.text)}) {
         while (!part.empty()) {
             const auto count = static_cast<ULONG>(std::min<size_t>(part.size(), 1024 * 1024));
             ULONG written{};

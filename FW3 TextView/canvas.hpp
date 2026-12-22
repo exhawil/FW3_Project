@@ -26,6 +26,15 @@ public:
     size_t first_line() const;
     std::optional<TextRange> selection() const;
     void clear_selection();
+    struct SourceSelection {
+        size_t first{}, last{};
+        std::wstring prefix, suffix;
+    };
+    SourceSelection markdown_selection(bool paste) const;
+    std::function<void()> pasteMarkdown;
+    std::wstring selected_content() const;
+    void set_spacing(unsigned percent, unsigned tab, bool separators);
+    void set_colors(COLORREF foreground, COLORREF background, COLORREF highlight);
     void set_marks(std::span<const Mark> marks);
     void set_find(const FindIndex* index, std::optional<FindMatch> active = {});
     size_t first_row() const noexcept;
@@ -99,6 +108,9 @@ private:
     int wheel_{}, horizontalWheel_{};
     WheelScroll motion_;
     bool smoothScroll_{};
+    COLORREF foreground_ = CLR_INVALID, background_ = CLR_INVALID, highlight_ = CLR_INVALID;
+    unsigned linePercent_ = 100, tabWidth_ = 4;
+    bool separators_{};
     int bodySize_ = ui::metrics::bodyText;
     std::array<HFONT, 7 * 16> fonts_{};
     std::unordered_map<size_t, size_t> asciiPrefixes_;

@@ -21,7 +21,7 @@ void Canvas::wrap_span(HDC dc, WrappedCell& cell, std::wstring_view text, unsign
             continue;
         }
         if (text.front() == L'\t') {
-            const int tab = charWidth_ * 4;
+            const int tab = charWidth_ * static_cast<int>(tabWidth_);
             const int advance = tab - (line.indent + line.width) % tab;
             if (line.width && line.indent + line.width + advance > width) soft_break();
             else {
@@ -122,6 +122,8 @@ void Canvas::draw_wrapped_row(HDC dc, RECT area, int index, int first, const Wra
         const auto saved = SaveDC(dc);
         IntersectClipRect(dc, gutter_, area.top, area.right, bottom);
         int x = gutter_ + ui_.px(12) + indent - left_;
+        if (separators_ && !table && part + 1 == layout.height)
+            ui::fill(dc, {gutter_, bottom - stroke, area.right, bottom}, c.line);
         if (row && row->rule)
             ui::fill(dc, {x, area.top + lineHeight_ / 2, area.right - ui_.px(12),
                          area.top + lineHeight_ / 2 + stroke}, c.line);
@@ -130,6 +132,8 @@ void Canvas::draw_wrapped_row(HDC dc, RECT area, int index, int first, const Wra
             if (right > gutter_) {
                 if (table) {
                     if (row->tableHeader && selection == CLR_INVALID) ui::fill(dc, {x, area.top, right, bottom}, c.subtle);
+                    if (!i) ui::fill(dc, {x, area.top, x + stroke, bottom}, c.line);
+                    if (!part && row->tableHeader) ui::fill(dc, {x, area.top, right, area.top + stroke}, c.line);
                     ui::fill(dc, {right - stroke, area.top, right, bottom}, c.line);
                     if (part + 1 == layout.height) ui::fill(dc, {x, bottom - stroke, right, bottom}, c.line);
                 }

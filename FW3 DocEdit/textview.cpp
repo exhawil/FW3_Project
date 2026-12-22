@@ -219,9 +219,4 @@ std::string textview_output(const fs::path& cli, std::span<const std::wstring> a
     return out;
 }
 
-void open_in_textview(const fs::path& cli, const fs::path& file) {
-    const std::wstring args[]{L"open", L"--", fs::absolute(file).native()};
-    (void)textview_output(cli, args, 4096);
-}
-
 } // namespace docedit
