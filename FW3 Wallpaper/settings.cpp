@@ -374,8 +374,7 @@ LRESULT SettingsWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING | (prefs_->theme == ui::Theme::dark ? MF_CHECKED : 0), darkId, L"어두운 테마");
             RECT area{};
             GetWindowRect(settingsButton_, &area);
-            const UINT pick = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
-                area.right, area.bottom, 0, window_, nullptr));
+            const UINT pick = ui::track_popup_menu(ui_,menu,TPM_RIGHTALIGN,area.right,area.bottom,window_);
             DestroyMenu(menu);
             if (pick == lightId || pick == darkId) {
                 prefs_->theme = pick == darkId ? ui::Theme::dark : ui::Theme::light;

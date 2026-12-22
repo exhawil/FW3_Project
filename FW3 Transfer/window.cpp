@@ -5424,9 +5424,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         SetWindowPos(window, nullptr, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOZORDER);
         app.populate_peers({});
         app.add_tray();
-        const auto restored = ui::prepare_window(window, app.data.c_str(), trayStart ? SW_SHOWNORMAL : show);
-        if (trayStart && app.trayInstalled) app.deferredWindowShow = restored;
-        else ShowWindow(window, restored);
+        if (trayStart && app.trayInstalled)
+            app.deferredWindowShow = ui::prepare_window(window, app.data.c_str(), SW_SHOWNORMAL);
+        else
+            ui::show_window(window, app.data.c_str(), trayStart ? SW_SHOWNORMAL : show);
         app.start_network();
         if (app.wifiDirectOnStartup) app.set_wifi_direct_enabled(true, false);
         MSG message{};

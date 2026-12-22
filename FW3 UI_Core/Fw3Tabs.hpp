@@ -36,7 +36,8 @@ private:
 
     bool tab_rect(int index, RECT& bounds) const noexcept;
     RECT close_rect(RECT tab) const noexcept;
-    void paint(HDC dc) const noexcept;
+    void reset_pointer() noexcept;
+    void paint(HDC dc, const RECT& dirty) const noexcept;
     void paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, bool enabled) const noexcept;
     int hit_close(POINT point) const noexcept;
     void set_tab_hover(int index) noexcept;

@@ -103,7 +103,6 @@ public:
     void set_font(HWND control, Type type = Type::body) const noexcept;
     void text(HDC dc, RECT area, const wchar_t* value, Type type, COLORREF color,
               UINT format = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX) const noexcept;
-    void search_icon(HDC dc, POINT origin, COLORREF color) const noexcept;
     [[nodiscard]] COLORREF status_color(Status status) const noexcept;
 
 private:
@@ -190,7 +189,6 @@ inline constexpr int toolIconPathSize = 256;
 [[nodiscard]] bool trace_tool_icon_path(HDC dc, ToolIcon icon, bool interior = false) noexcept;
 [[nodiscard]] HIMAGELIST make_tool_images(HWND owner, const Context& ui, std::span<const ToolIcon> icons,
                                           int height = metrics::commandIcon, bool selectedImages = false) noexcept;
-void unstyle_tool_button(HWND control, ToolIcon icon, ToolLabel label = ToolLabel::besideIcon) noexcept;
 // Separator positions are in pixels in the same coordinate space as area.
 void paint_toolbar(HDC dc, RECT area, const Context& ui, std::initializer_list<int> separators,
                    bool bottomDocked = false) noexcept;
@@ -198,8 +196,7 @@ void paint_toolbar_separator(HDC dc, RECT row, const Context& ui, int x) noexcep
 [[nodiscard]] RECT floating_toolbar_bounds(RECT viewport,POINT anchor,SIZE size,const Context& ui,
                                           bool followAnchor=true,const RECT* avoid=nullptr) noexcept;
 void paint_floating_toolbar(HDC dc,RECT area,const Context& ui,const wchar_t* title,int actionsWidth) noexcept;
-void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon,
-                         bool outline = true) noexcept;
+void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon) noexcept;
 [[nodiscard]] RECT toolbar_field_resize_grip(const Context& ui, RECT field) noexcept;
 void paint_toolbar_field_resize_grip(HDC dc, RECT grip, const Context& ui) noexcept;
 void paint_pane_divider(HDC dc, RECT area, const Context& ui, bool active = false) noexcept;
@@ -249,7 +246,8 @@ private:
 [[nodiscard]] HBRUSH toolbar_edit_colors(const Context& ui,HDC dc,HWND edit) noexcept;
 void paint_thumbnail_tile(HDC dc, HDC bitmapDc, RECT square, RECT label, const Context& ui,
                           HBITMAP bitmap, SIZE bitmapSize, bool alpha, const wchar_t* name, bool selected) noexcept;
-// Keeps the native menu loop, command IDs and submenus.
+// Tool button commands bind their own dismissal click. Pass a trigger only
+// for a separate visual anchor or a menu opened outside button dispatch.
 struct MenuIcon { UINT command; ToolIcon icon; };
 struct MenuSwatch { UINT command; DWORD argb; };
 UINT track_popup_menu_swatches(const Context& ui, HMENU menu, UINT flags, int x, int y, HWND owner,
@@ -305,7 +303,7 @@ private:
     const wchar_t* file_{};
     RECT area_{}, positions_[capacity]{}, origin_[capacity]{}, targets_[capacity]{};
     RECT departure_[capacity]{}, arrival_[capacity]{};
-    UINT_PTR timer_{};
+    UINT_PTR frameToken_{};
     ULONGLONG started_{};
     unsigned count_{}, rows_ = 1, groupsPerRow_{};
     LONG rowLeft_{}, rowRight_{};
@@ -325,7 +323,7 @@ private:
     void stop_animation() noexcept;
     void start_animation(unsigned movingGroup) noexcept;
     void plan_animation(unsigned movingGroup) noexcept;
-    void animate_frame() noexcept;
+    void animate_frame(bool ready) noexcept;
     void set_hot(int group) noexcept;
     void move(POINT point) noexcept;
     void finish(bool save) noexcept;

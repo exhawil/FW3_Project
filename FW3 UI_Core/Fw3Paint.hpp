@@ -5,8 +5,9 @@
 
 namespace fw3::ui::detail {
 
-void rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge,
-                  int radius, int stroke) noexcept;
+// Return the actual stroke color for adjoining edges at fractional scales.
+COLORREF rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge,
+                      int radius, int stroke) noexcept;
 
 class PaintBuffer {
     HDC dc{};

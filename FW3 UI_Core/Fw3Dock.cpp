@@ -147,7 +147,6 @@ void DockPane::remember_float() {
 void DockPane::set_collapsed(bool collapsed) {
     if(collapsed_==collapsed) return;
     if(placement_.side==DockSide::floating) remember_float();
-    unstyle_tool_button(collapse_,collapsed_?ToolIcon::expandPane:ToolIcon::collapsePane,ToolLabel::iconOnly);
     collapsed_=collapsed;
     (void)style_tool_button(collapse_,ui_,collapsed_?ToolIcon::expandPane:ToolIcon::collapsePane,ToolLabel::iconOnly);
     if(placement_.side==DockSide::floating) place_float();

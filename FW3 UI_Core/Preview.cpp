@@ -1,4 +1,5 @@
 #include "Fw3Ui.hpp"
+#include "Fw3Tabs.hpp"
 #include "Fw3Data.hpp"
 #include <shellapi.h>
 #include <windowsx.h>
@@ -504,12 +505,89 @@ bool verify_toolbar_frame(HWND parent, const ui::Context& core) noexcept {
         const auto hover = edge();
         SendMessageW(host, WM_MOUSELEAVE, 0, 0);
         ok = idle == core.colors().subtle && hover != idle && edge() == idle;
+        const auto field = core.rect(0,0,100,24);
+        for (bool focus : {false,true}) {
+            ui::paint_toolbar_field(dc,field,core,focus,false);
+            const auto outline = GetPixel(dc,field.right/2,0);
+            ok &= outline != core.colors().surface && outline != CLR_INVALID;
+            for (int y=0; y<field.bottom/2; ++y) {
+                for (int x=0; x<field.right/2; ++x) {
+                    const auto pixel = GetPixel(dc,x,y);
+                    ok &= pixel == GetPixel(dc,field.right-1-x,y) && pixel == GetPixel(dc,x,field.bottom-1-y);
+                }
+            }
+        }
         SelectObject(dc, original);
     }
     if (bitmap) DeleteObject(bitmap);
     if (dc) DeleteDC(dc);
     ReleaseDC(host, screen);
     DestroyWindow(host);
+    return ok;
+}
+
+bool verify_document_tabs(HWND parent, const ui::Context& core) noexcept {
+    ui::Tabs tabs;
+    if (!tabs.create(parent,GetModuleHandleW(nullptr),940,core)) return false;
+    const auto hwnd = tabs.window();
+    const int width = core.px(340), height = core.px(ui::tab_strip_height);
+    ui::place(hwnd,{0,0,width,height});
+    const auto screen = GetDC(hwnd);
+    const auto dc = CreateCompatibleDC(screen);
+    const auto bitmap = CreateCompatibleBitmap(screen,width,height);
+    const auto old = dc && bitmap ? SelectObject(dc,bitmap) : nullptr;
+    const bool ok = old && old != HGDI_ERROR && [&] {
+        if (!tabs.insert(0,L"Document") || !tabs.insert(1,L"Second")) return false;
+        tabs.select(0);
+        RECT tab{};
+        if (!TabCtrl_GetItemRect(hwnd,0,&tab)) return false;
+        const auto paint = [&] { SendMessageW(hwnd,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT); };
+        const int x = tab.right-core.px(10)-core.px(20)/2;
+        const int y = core.px(space::xs/2)+core.px(ui::tab_strip_height-space::xs)/2;
+        const auto point = MAKELPARAM(x,y);
+        if (!core.high_contrast()) {
+            for (auto status : {ui::TabStatus::modified,ui::TabStatus::saved}) {
+                tabs.update(0,L"Document",status);
+                paint();
+                const auto color = status == ui::TabStatus::saved ? core.colors().positive : core.colors().error;
+                const int right = tab.right-core.px(1), top = core.px(space::xs/2)+core.px(1);
+                const int y0 = core.px(space::xs/2);
+                if (GetPixel(dc,tab.right-1,y0) != GetPixel(dc,tab.right-core.px(16),y0) ||
+                    GetPixel(dc,tab.left,y0) != core.colors().canvas ||
+                    GetPixel(dc,right-1,top) != color ||
+                    GetPixel(dc,right-core.px(6),top+core.px(6)) == color) return false;
+            }
+            const int edge = x-core.px(9);
+            const auto face = GetPixel(dc,edge,y);
+            SendMessageW(hwnd,WM_MOUSEMOVE,0,point);
+            paint();
+            if (GetPixel(dc,edge,y) != face) return false;
+            const int size = core.px(ui::metrics::commandIcon);
+            const int left = tab.right-core.px(10)-core.px(20)+(core.px(20)-size)/2;
+            const int top = core.px(space::xs/2)+(core.px(ui::tab_strip_height-space::xs)-core.px(20))/2+
+                            (core.px(20)-size)/2;
+            bool ink = false;
+            for (int j=0; j<size; ++j) for (int i=0; i<size; ++i) {
+                const auto pixel = GetPixel(dc,left+i,top+j);
+                ink |= pixel != face;
+                if (pixel != GetPixel(dc,left+size-1-i,top+j) ||
+                    pixel != GetPixel(dc,left+i,top+size-1-j)) return false;
+            }
+            if (!ink) return false;
+        }
+        SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
+        if (GetCapture() != hwnd || !tabs.insert(0,L"Inserted") || GetCapture() == hwnd) return false;
+        tabs.select(0);
+        SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
+        if (GetCapture() != hwnd) return false;
+        SendMessageW(hwnd,WM_CANCELMODE,0,0);
+        return GetCapture() != hwnd;
+    }();
+    if (old && old != HGDI_ERROR) SelectObject(dc,old);
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    ReleaseDC(hwnd,screen);
+    DestroyWindow(hwnd);
     return ok;
 }
 
@@ -540,6 +618,7 @@ int Preview::verify() noexcept {
         if (!light.update_resources(dpi, ui::Theme::light) || !verify_toolbar_frame(window, light)) return 47;
         if (!core.update_resources(dpi, theme)) return 20;
         if (!verify_toolbar_frame(window, core)) return 48;
+        if (!verify_document_tabs(window,light) || !verify_document_tabs(window,core)) return 49;
         if (!verify_grip(core)) return 45;
         update_style();
         for (const Layout grid : {Layout{minimumWidth, minimumHeight}, Layout{initialWidth, initialHeight}}) {
@@ -657,12 +736,112 @@ int Preview::verify() noexcept {
     return restored && visibleOrder && preserved && reordered ? 0 : 44;
 }
 
+// Exercise the native modal menu loop and its queued dismissal input without
+// injecting desktop input or moving the user's cursor.
+struct MenuCheck {
+    ui::Context core;
+    HWND button{}, other{}, replay{};
+    UINT press{};
+    bool posted{}, timedOut{};
+    int opened{}, exited{};
+
+    static LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                      UINT_PTR, DWORD_PTR data) noexcept {
+        auto& check = *reinterpret_cast<MenuCheck*>(data);
+        if (msg == WM_COMMAND && HWND(lp) == check.button && HIWORD(wp) == BN_CLICKED) {
+            const auto menu = CreatePopupMenu();
+            if (!menu) return 0;
+            AppendMenuW(menu,MF_STRING,1,L"Menu test");
+            RECT anchor{};
+            GetWindowRect(check.button,&anchor);
+            ++check.opened;
+            if (SetTimer(hwnd,1,1000,nullptr)) {
+                ui::track_popup_menu(check.core,menu,TPM_LEFTALIGN,anchor.left,anchor.bottom,hwnd);
+                KillTimer(hwnd,1);
+            }
+            DestroyMenu(menu);
+            return 0;
+        }
+        if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !check.posted) {
+            check.posted = true;
+            if (check.replay && check.press == WM_LBUTTONDOWN)
+                PostMessageW(check.replay,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(5,5));
+            else EndMenu();
+        }
+        if (msg == WM_TIMER && wp == 1) {
+            check.timedOut = true;
+            EndMenu();
+        }
+        if (msg == WM_EXITMENULOOP) {
+            ++check.exited;
+            // A double-click is classified on dispatch to the button.
+            if (check.replay && check.press == WM_LBUTTONDBLCLK)
+                PostMessageW(check.replay,WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(5,5));
+        }
+        return DefSubclassProc(hwnd,msg,wp,lp);
+    }
+};
+
+int verify_menu() {
+    MenuCheck check;
+    const auto host = CreateWindowExW(WS_EX_TOOLWINDOW,WC_STATICW,L"",WS_POPUP,
+        40,40,200,48,nullptr,nullptr,nullptr,nullptr);
+    if (!host) return 60;
+    const auto run = [&]() -> int {
+        if (!check.core.update_resources(GetDpiForWindow(host),ui::Theme::light) ||
+            !SetWindowSubclass(host,MenuCheck::procedure,1,reinterpret_cast<DWORD_PTR>(&check))) return 61;
+        const auto make = [&](int x) {
+            return CreateWindowW(WC_BUTTONW,L"Menu",WS_CHILD|WS_VISIBLE,x,4,88,36,host,nullptr,nullptr,nullptr);
+        };
+        check.button = make(4);
+        check.other = make(100);
+        if (!check.other || !ui::style_tool_button(check.button,check.core,ui::ToolIcon::settings,
+                                                   ui::ToolLabel::menu)) return 62;
+        if (!ui::style_tool_button(check.other,check.core,ui::ToolIcon::folder,ui::ToolLabel::iconOnly)) return 66;
+        const auto tip = reinterpret_cast<HWND>(GetPropW(host,L"FW3.Core.Tooltips"));
+        const auto matches = [&](std::wstring_view expected) {
+            wchar_t text[256]{};
+            TTTOOLINFOW info{sizeof(info)};
+            info.hwnd = host;
+            info.uId = reinterpret_cast<UINT_PTR>(check.other);
+            info.uFlags = TTF_IDISHWND;
+            info.lpszText = text;
+            SendMessageW(tip,TTM_GETTEXTW,std::size(text),reinterpret_cast<LPARAM>(&info));
+            return expected == text && SendMessageW(tip,TTM_GETTOOLCOUNT,0,0) == 1;
+        };
+        if (!tip || !matches(L"Menu")) return 67;
+        SetWindowTextW(check.other,L"&Open && edit");
+        if (!matches(L"Open & edit")) return 68;
+        ui::add_tooltip(check.other,L"Open (Ctrl+O)");
+        if (!ui::style_tool_button(check.other,check.core,ui::ToolIcon::folder,ui::ToolLabel::iconMenu) ||
+            !matches(L"Open (Ctrl+O)")) return 69;
+        ShowWindow(host,SW_SHOWNOACTIVATE);
+        for (auto target : {check.button,check.other,HWND{}}) {
+            for (auto press : {WM_LBUTTONDOWN,WM_LBUTTONDBLCLK}) {
+                check.replay = target;
+                check.press = press;
+                check.posted = false;
+                SendMessageW(check.button,BM_CLICK,0,0);
+                if (check.timedOut || !check.posted) return 65;
+                MSG pending{};
+                const bool queued = PeekMessageW(&pending,nullptr,WM_LBUTTONDOWN,WM_LBUTTONDBLCLK,PM_REMOVE) != FALSE;
+                if (queued != (target == check.other) ||
+                    (queued && (pending.hwnd != check.other || pending.message != check.press))) return 70 + check.opened;
+            }
+        }
+        return check.opened == 6 && check.exited == 6 ? 0 : 64;
+    };
+    const int result = run();
+    DestroyWindow(host);
+    return result;
+}
+
 int verify_tool_paint() {
     const auto host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,WC_STATICW,L"",WS_POPUP|WS_CLIPCHILDREN,
         40,40,160,75,nullptr,nullptr,nullptr,nullptr);
     if(!host) return 30;
     ui::Context appearance;
-    const auto button=CreateWindowW(WC_BUTTONW,L"Toggle",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+    auto button=CreateWindowW(WC_BUTTONW,L"Toggle",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
         8,8,130,48,host,nullptr,nullptr,nullptr);
     if(!button||!appearance.update_resources(GetDpiForWindow(host),ui::Theme::dark)||
        !ui::style_tool_button(button,appearance,ui::ToolIcon::settings,ui::ToolLabel::toggle,true)) {
@@ -675,7 +854,9 @@ int verify_tool_paint() {
         std::uint64_t hash=0;
         if(dc) {
             GdiFlush();
-            for(int y=3;y<45;y+=3) for(int x=3;x<127;x+=3)
+            RECT r{};
+            GetClientRect(button,&r);
+            for(int y=3;y<r.bottom-3;y+=3) for(int x=3;x<r.right-3;x+=3)
                 hash=hash*1099511628211ull+GetPixel(dc,x,y);
             ReleaseDC(button,dc);
         }
@@ -714,8 +895,98 @@ int verify_tool_paint() {
     SetWindowTextW(button,L"Hidden");
     EnableWindow(button,FALSE);
     if(!result&&IsWindowVisible(button)) result=38;
+    DestroyWindow(button);
+    ui::DialogAppearance dialog(ui::Theme::dark);
+    button=CreateWindowW(WC_COMBOBOXW,L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,
+                         8,8,130,100,host,nullptr,nullptr,nullptr);
+    if (!button) result=80;
+    if (!result) {
+        dialog.apply(host,GetDpiForWindow(host));
+        SendMessageW(button,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"First"));
+        SendMessageW(button,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"Second"));
+        SendMessageW(button,CB_SETCURSEL,0,0);
+        if (!dialog.core.high_contrast()) {
+            UpdateWindow(button);
+            const auto before = pixels();
+            SendMessageW(button,CB_SETCURSEL,1,0);
+            const auto immediate = pixels();
+            UpdateWindow(button);
+            const auto after = pixels();
+            // A combo can synchronously finish painting on focus changes.
+            // No intermediate native frame may be exposed.
+            if (!before || before == after || (immediate != before && immediate != after)) result=81;
+        }
+    }
     DestroyWindow(host);
     return result+(drewEarly?100:0);
+}
+
+int verify_frames() {
+    const auto host = CreateWindowExW(WS_EX_TOOLWINDOW,WC_STATICW,L"",WS_POPUP|WS_CLIPCHILDREN,
+                                      40,40,300,80,nullptr,nullptr,nullptr,nullptr);
+    if (!host) return 90;
+    ui::Context core;
+    const auto run = [&]() -> int {
+        if (!core.update_resources(96,ui::Theme::dark)) return 91;
+        constexpr UINT first = WM_APP + 500;
+        std::array<ui::PaneFrameRequest,32> requests{};
+        for (UINT i=0; i<requests.size(); ++i) {
+            if (!requests[i].request(host,first+i,-1) || !requests[i].request(host,first+i,int(i))) return 92;
+        }
+        requests[0].cancel();
+        if (!requests[0].request(host,first,0)) return 93;
+        HWND buttons[3]{};
+        for (int i=0; i<3; ++i) {
+            buttons[i] = CreateWindowW(WC_BUTTONW,L"Mode",WS_CHILD|WS_VISIBLE,
+                100*i,0,100,34,host,nullptr,nullptr,nullptr);
+            if (!buttons[i] || !ui::style_tool_button(buttons[i],core,ui::ToolIcon::none,
+                                                       ui::ToolLabel::segmentWithActiveBar)) return 94;
+        }
+        ui::set_tool_button_active(buttons[0],true);
+        ShowWindow(host,SW_SHOWNOACTIVATE);
+        RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        const auto select = [&](int index) {
+            for (int i=0; i<3; ++i) ui::set_tool_button_active(buttons[i],i==index);
+        };
+        select(1);
+        Sleep(50); // Stall only this test thread. Retarget before dispatching its queued frame.
+        select(2);
+        const auto frame = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
+        const auto start = GetTickCount64();
+        unsigned received = 0, cancelled = 0;
+        bool idle = false;
+        while (GetTickCount64()-start < 1500) {
+            MSG message{};
+            while (PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
+                if (message.hwnd == host && message.message >= first && message.message < first+requests.size()) {
+                    const auto index = message.message-first;
+                    const auto x = requests[index].take(message.wParam);
+                    if (!x && index == 0) ++cancelled;
+                    else if (x && *x == int(index) && !requests[index].take(message.wParam)) ++received;
+                    else return 95;
+                } else {
+                    if (idle && message.message == frame) return 96;
+                    DispatchMessageW(&message);
+                }
+            }
+            if (received == requests.size() && cancelled == 1 && GetTickCount64()-start > 300) {
+                if (idle) break;
+                idle = true;
+                Sleep(80);
+            } else MsgWaitForMultipleObjectsEx(0,nullptr,20,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        }
+        if (!idle) return 97;
+        for (int i=0; i<3; ++i) {
+            const auto dc = GetDC(buttons[i]);
+            const auto color = GetPixel(dc,50,33);
+            ReleaseDC(buttons[i],dc);
+            if (color != (i == 2 ? core.colors().accent : core.colors().subtle)) return 98;
+        }
+        return 0;
+    };
+    const int result = run();
+    DestroyWindow(host);
+    return result;
 }
 
 int verify_placement() {
@@ -739,8 +1010,14 @@ int verify_placement() {
         window = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"FW3 Placement Test",
             WS_OVERLAPPEDWINDOW, 30, 40, 340, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!window) return false;
+        const auto child = CreateWindowW(L"STATIC", L"Ready", WS_VISIBLE | WS_CHILD,
+            0, 0, 80, 20, window, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!child) return false;
+        InvalidateRect(child, nullptr, TRUE);
         ui::show_window(window, profile.c_str(), show);
-        return true;
+        // No message pump yet. The initial frame must include the children.
+        return !IsWindowVisible(window) || IsIconic(window) ||
+               (!GetUpdateRect(window, nullptr, FALSE) && !GetUpdateRect(child, nullptr, FALSE));
     };
     RECT expected{};
     auto restored = [&] {
@@ -774,9 +1051,11 @@ int verify_placement() {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
     if (!ui::enable_per_monitor_dpi()) return 1;
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_TAB_CLASSES};
     if (!InitCommonControlsEx(&controls)) return 2;
     if(std::wstring_view(command)==L"--verify-tool-paint") return verify_tool_paint();
+    if(std::wstring_view(command)==L"--verify-menu") return verify_menu();
+    if(std::wstring_view(command)==L"--verify-frames") return verify_frames();
     if (std::wstring_view(command) == L"--verify-placement") return verify_placement();
     WNDCLASSW windowType{};
     windowType.hInstance = instance;

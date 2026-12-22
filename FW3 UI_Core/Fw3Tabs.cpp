@@ -1,3 +1,8 @@
+// Size tuning stays inside the statically linked UI translation unit.
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", on)
+#endif
+
 #include "Fw3Tabs.hpp"
 #include "Fw3Paint.hpp"
 
@@ -62,10 +67,13 @@ void Tabs::update(int index, const wchar_t* title, TabStatus status) noexcept {
     if (tab_rect(index, bounds)) InvalidateRect(window_, &bounds, FALSE);
 }
 
-void Tabs::erase(int index) noexcept {
+void Tabs::reset_pointer() noexcept {
     const bool captured = pressedClose_ >= 0 && GetCapture() == window_;
     hoverTab_ = hoverClose_ = pressedClose_ = -1;
     if (captured) ReleaseCapture();
+}
+
+void Tabs::erase(int index) noexcept {
     TabCtrl_DeleteItem(window_, index);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -80,7 +88,10 @@ int Tabs::selected() const noexcept {
 
 int Tabs::height() const noexcept {
     int height = ui_->px(tab_strip_height);
-    for (int index = 0, count = TabCtrl_GetItemCount(window_); index < count; ++index) {
+    // Document tabs occupy a single fixed-height row, even when scrolled.
+    const int count = kind_ == TabKind::documents ? std::min(1,TabCtrl_GetItemCount(window_))
+                                                 : TabCtrl_GetItemCount(window_);
+    for (int index = 0; index < count; ++index) {
         RECT bounds{};
         if (tab_rect(index, bounds)) height = std::max(height, int(bounds.bottom) + ui_->px(space::xs));
     }
@@ -103,11 +114,12 @@ RECT Tabs::close_rect(RECT tab) const noexcept {
     return {right - extent, top, right, top + extent};
 }
 
-void Tabs::paint(HDC dc) const noexcept {
+void Tabs::paint(HDC dc, const RECT& dirty) const noexcept {
     RECT client{}, clip{};
     GetClientRect(window_, &client);
-    if (GetClipBox(dc, &clip) == NULLREGION) return;
-    fill(dc, client, ui_->colors().canvas);
+    // The reusable bitmap can be much larger than this update.
+    if (!IntersectRect(&clip, &client, &dirty)) return;
+    fill(dc, clip, ui_->colors().canvas);
     const int active = selected(), count = TabCtrl_GetItemCount(window_);
     const bool enabled = IsWindowEnabled(window_) != FALSE;
     const int focused = enabled && GetFocus() == window_ && !(SendMessageW(window_,WM_QUERYUISTATE,0,0) & UISF_HIDEFOCUS)
@@ -115,6 +127,8 @@ void Tabs::paint(HDC dc) const noexcept {
     for (int index = 0; index < count; ++index) {
         RECT bounds{};
         if (!tab_rect(index, bounds)) continue;
+        if (kind_ == TabKind::documents && bounds.left >= clip.right &&
+            !(GetWindowLongPtrW(window_, GWL_EXSTYLE) & WS_EX_LAYOUTRTL)) break;
         RECT visible{};
         if (IntersectRect(&visible, &bounds, &clip))
             paint_tab(dc,index,bounds,index == active,index == focused,enabled);
@@ -133,7 +147,15 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     if (section) face.bottom -= ui_->px(metrics::activeBarGap) + ui_->px(metrics::activeBarHeight);
     const auto edge = focused ? c.focus : active && enabled && !contrast ? c.accent :
                       section || over ? c.line : background;
-    detail::rounded_face(dc,face,*ui_,background,edge,ui_->px(metrics::controlCorner + 1),ui_->px(focused ? 2 : 1));
+    const int radius = ui_->px(metrics::controlCorner + 1);
+    const int stroke = ui_->px(focused ? 2 : 1);
+    const auto outline = detail::rounded_face(dc,face,*ui_,background,edge,radius,stroke);
+    if (!section && !contrast) {
+        // The document status flag shares a square corner with the top and right edges.
+        fill(dc,{face.right-radius,face.top,face.right,face.top+radius},outline);
+        if (outline != background)
+            fill(dc,{face.right-radius,face.top+stroke,face.right-stroke,face.top+radius},background);
+    }
     if (active && (section || !contrast || !enabled)) {
         const int inset = ui_->px(space::sm);
         const auto color = enabled ? c.accent : c.disabledText;
@@ -150,11 +172,19 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
     const auto status = kind_==TabKind::documents ? static_cast<TabStatus>(text.lParam) : TabStatus::none;
     if (status == TabStatus::modified || status == TabStatus::saved) {
         const bool modified = status == TabStatus::modified;
-        const auto color = !enabled ? c.disabledText : contrast ? (modified ? c.text : c.accent)
+        const auto color = !enabled ? c.disabledText : contrast ? foreground
                                                                : (modified ? c.error : c.positive);
-        const int radius = ui_->px(3);
-        const auto x = bounds.right - ui_->px(6), y = bounds.top + ui_->px(6);
-        detail::rounded_face(dc,{x-radius,y-radius,x+radius,y+radius},*ui_,color,color,radius,1);
+        const int side = ui_->px(7);
+        const LONG right = bounds.right - stroke, top = bounds.top + stroke;
+        const auto diagonal = ((color & 0xfefefe) >> 1) + ((background & 0xfefefe) >> 1);
+        for (int row = 0; row < side; ++row) {
+            const LONG left = right-side+row;
+            fill(dc,{left,top+row,right,top+row+1},color);
+            if (!contrast) fill(dc,{left,top+row,left+1,top+row+1},diagonal);
+        }
+        if (contrast && !modified)
+            for (int row = 0; row < side-3; ++row)
+                fill(dc,{right-side+row+2,top+row+1,right-1,top+row+2},background);
     }
     const bool closable = kind_ == TabKind::documents && active;
     const auto close = close_rect(bounds);
@@ -179,10 +209,8 @@ void Tabs::paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, 
 
     const bool hot = enabled && index == hoverClose_;
     const bool pressed = hot && index == pressedClose_;
-    if (hot && !contrast)
-        detail::rounded_face(dc,close,*ui_,pressed ? c.surface : c.hover,c.border,ui_->px(metrics::controlCorner),ui_->px(1));
     const auto closeColor = !enabled ? c.disabledText : contrast ? c.onAccent
-        : pressed ? c.accentPressed : hot ? c.text : c.muted;
+        : pressed ? c.accentPressed : hot ? c.error : c.muted;
     const int size = ui_->px(metrics::commandIcon);
     draw_tool_icon(dc,*ui_,ToolIcon::close,
         {close.left+(close.right-close.left-size)/2,close.top+(close.bottom-close.top-size)/2},closeColor);
@@ -240,13 +268,20 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
         thread_local detail::PaintBuffer buffer;
-        buffer.draw(dc,paint.rcPaint,[&](HDC target) { tabs.paint(target); });
+        buffer.draw(dc,paint.rcPaint,[&](HDC target) { tabs.paint(target,paint.rcPaint); });
         EndPaint(hwnd, &paint);
         return 0;
     }
-    case WM_PRINTCLIENT:
-        tabs.paint(reinterpret_cast<HDC>(wp));
+    case WM_PRINTCLIENT: {
+        RECT clip{};
+        const auto dc = reinterpret_cast<HDC>(wp);
+        if (GetClipBox(dc,&clip) > NULLREGION) tabs.paint(dc,clip);
         return 0;
+    }
+    case TCM_INSERTITEMW: case TCM_INSERTITEMA: case TCM_DELETEITEM: case TCM_DELETEALLITEMS:
+    case TCM_SETCURSEL: case TCM_SETCURFOCUS: case WM_HSCROLL: case WM_SIZE:
+        tabs.reset_pointer();
+        break;
     case WM_MOUSEMOVE: {
         TCHITTESTINFO hit{{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)},0};
         const int close = tabs.hit_close(hit.pt);
@@ -289,14 +324,16 @@ LRESULT CALLBACK Tabs::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, 
         }
         break;
     case WM_CANCELMODE:
-        if (tabs.pressedClose_ >= 0 && GetCapture() == hwnd) ReleaseCapture();
-        break;
     case WM_CAPTURECHANGED:
-        tabs.invalidate_close(tabs.pressedClose_);
-        tabs.pressedClose_ = -1;
+        if (tabs.pressedClose_ >= 0) {
+            tabs.set_tab_hover(-1);
+            tabs.invalidate_close(tabs.pressedClose_);
+            tabs.reset_pointer();
+        }
         break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, procedure, id);
+        tabs.reset_pointer();
         tabs.window_ = nullptr;
         break;
     }

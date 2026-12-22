@@ -793,12 +793,6 @@ void Window::show_menu_caption(Command id) {
 
 void Window::hide_menu_caption() {
     if (!captionTrigger_) return;
-    // The temporary caption occupies the original button position. Consume
-    // a dismissal click there before restoring the controls underneath it.
-    MSG pending{};
-    if (PeekMessageW(&pending, menuCaption_, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, PM_NOREMOVE) &&
-        (pending.message == WM_LBUTTONDOWN || pending.message == WM_LBUTTONDBLCLK))
-        PeekMessageW(&pending, menuCaption_, pending.message, pending.message, PM_REMOVE);
     ui::set_tool_button_active(captionTrigger_, false);
     captionTrigger_ = nullptr;
     ShowWindow(menuCaption_, SW_HIDE);
@@ -1887,7 +1881,7 @@ void Window::choose_spacing(Command id) {
     show_menu_caption(id);
     GetWindowRect(trigger, &anchor);
     const auto choice = ui::track_popup_menu(core_, menu, TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                                              anchor.left, anchor.bottom, hwnd_, {}, trigger);
+                                              anchor.left, anchor.bottom, hwnd_, {}, menuCaption_);
     hide_menu_caption();
     DestroyMenu(menu);
     if (!choice || choice == current) return;

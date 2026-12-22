@@ -467,7 +467,6 @@ struct Window {
     }
     void toggle_connection_settings(){
         const bool expanded=connection_settings_expanded();
-        ui::unstyle_tool_button(connectionSettings,expanded?ToolIcon::next:ToolIcon::chevronDown);
         (void)ui::style_tool_button(connectionSettings,context,expanded?ToolIcon::chevronDown:ToolIcon::next);
         ui::update_tooltip(connectionSettings,expanded?L"서버 설정 접기":L"서버 설정 펼치기");
         label_fields();

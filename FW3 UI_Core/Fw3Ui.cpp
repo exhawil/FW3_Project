@@ -1,3 +1,8 @@
+// Size tuning stays inside the statically linked UI translation unit.
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#pragma optimize("s", on)
+#endif
+
 #include "Fw3Ui.hpp"
 #include "Fw3Paint.hpp"
 #include "Fw3Data.hpp"
@@ -134,14 +139,7 @@ void paint_rounded_frame(HDC dc, RECT area, COLORREF face, COLORREF edge, int ra
 void paint_control_face(HDC dc, RECT bounds, const Context& ui, COLORREF body, COLORREF outline,
                         bool square = false) noexcept {
     const int radius = square || ui.high_contrast() ? 0 : ui.px(metrics::controlCorner);
-    if (radius) {
-        paint_rounded_frame(dc,bounds,body,outline,radius,ui.px(1));
-    } else if (outline != body) {
-        fill_rounded(dc,bounds,outline,radius);
-        const int stroke = ui.px(1);
-        InflateRect(&bounds,-stroke,-stroke);
-        fill_rounded(dc,bounds,body,std::max(0,radius-stroke));
-    } else fill_rounded(dc,bounds,body,radius);
+    detail::rounded_face(dc,bounds,ui,body,outline,radius,ui.px(1));
 }
 
 void paint_chevron(HDC dc, const Context& ui, POINT center, COLORREF color, bool up = false) noexcept {
@@ -209,7 +207,9 @@ void paint_combo(HWND control, HDC dc, const Context& ui) noexcept {
     info.cbSize = sizeof(info);
     if (!GetComboBoxInfo(control, &info)) return;
     auto button = info.rcButton;
-    if (IsRectEmpty(&button)) button = {area.right - ui.px(20), 0, area.right, area.bottom};
+    const bool rtl = (GetWindowLongPtrW(control, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    const auto width = std::min(area.right,std::max(button.right-button.left,LONG(ui.px(22))));
+    button = rtl ? RECT{0,0,width,area.bottom} : RECT{area.right-width,0,area.right,area.bottom};
     const bool hot = enabled && GetPropW(control,dialogHotProperty);
     const auto text = enabled ? c.text : c.disabledText;
     fill(dc,area,c.surface);
@@ -219,11 +219,11 @@ void paint_combo(HWND control, HDC dc, const Context& ui) noexcept {
     if (enabled && (open || hot)) {
         auto indicator = button;
         InflateRect(&indicator,-ui.px(2),-ui.px(2));
-        fill_rounded(dc,indicator,open ? c.pressed : c.hover,ui.px(metrics::controlCorner-1));
+        const auto tint = open ? c.pressed : c.hover;
+        detail::rounded_face(dc,indicator,ui,tint,tint,ui.px(metrics::controlCorner-1),1);
     }
     wchar_t selected[512]{};
     GetWindowTextW(control, selected, static_cast<int>(std::size(selected)));
-    const bool rtl = (GetWindowLongPtrW(control, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
     RECT caption{ui.px(8), 0, button.left - ui.px(4), area.bottom};
     if (rtl) caption = {button.right + ui.px(4), 0, area.right - ui.px(8), area.bottom};
     ui.text(dc, caption, selected, Type::body, text,
@@ -280,6 +280,19 @@ void paint_dialog_button(HWND control, HDC dc, const Context& ui) noexcept {
     }
 }
 
+// Some native controls draw synchronously while accepting state changes.
+// Let the control update its state, then present only the Core frame.
+LRESULT apply_control_state(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noexcept {
+    const bool visible = IsWindowVisible(hwnd) != FALSE;
+    if (visible) DefSubclassProc(hwnd,WM_SETREDRAW,FALSE,0);
+    const auto result = DefSubclassProc(hwnd,message,wp,lp);
+    if (IsWindow(hwnd)) {
+        if (visible) DefSubclassProc(hwnd,WM_SETREDRAW,TRUE,0);
+        InvalidateRect(hwnd,nullptr,FALSE);
+    }
+    return result;
+}
+
 LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref) noexcept {
     const auto& ui = *reinterpret_cast<const Context*>(ref);
@@ -302,18 +315,25 @@ LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM 
     case WM_PAINT: {
         PAINTSTRUCT region{};
         const auto dc = BeginPaint(hwnd, &region);
-        paint(hwnd, dc, ui);
+        // Group boxes leave the child area transparent.
+        if (id == 1) paint(hwnd,dc,ui);
+        else {
+            thread_local detail::PaintBuffer buffer;
+            buffer.draw(dc,region.rcPaint,[&](HDC target) { paint(hwnd,target,ui); });
+        }
         EndPaint(hwnd, &region);
         return 0;
     }
     case WM_PRINTCLIENT: paint(hwnd, reinterpret_cast<HDC>(wp), ui); return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_ENABLE: case WM_SETTEXT: case CB_SETCURSEL: case CB_RESETCONTENT:
+    case BM_SETSTYLE: case BM_SETCHECK: case BM_SETSTATE:
+        return apply_control_state(hwnd,message,wp,lp);
     }
     const auto result = DefSubclassProc(hwnd, message, wp, lp);
     switch (message) {
-    case WM_ENABLE: case WM_SETTEXT: case WM_SETFOCUS: case WM_KILLFOCUS: case WM_UPDATEUISTATE:
-    case CB_SETCURSEL: case CB_RESETCONTENT: case CB_SHOWDROPDOWN:
-    case BM_SETSTYLE: case BM_SETCHECK: case BM_SETSTATE: case WM_KEYUP:
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_UPDATEUISTATE:
+    case CB_SHOWDROPDOWN: case WM_KEYUP:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_CAPTURECHANGED:
         InvalidateRect(hwnd, nullptr, FALSE);
         break;
@@ -357,31 +377,103 @@ bool client_motion_enabled() noexcept {
     return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && enabled;
 }
 
+// A single outstanding compositor wait serves all UI threads. Only HWNDs and
+// tokens cross threads: controls can be destroyed or retargeted during a wait.
+struct FrameBatch {
+    struct Target { HWND window; UINT message; UINT_PTR token; };
+    Target targets[16];
+    unsigned count{};
+    FrameBatch* next{};
+};
+SRWLOCK frameLock = SRWLOCK_INIT;
+FrameBatch pendingFrames{};
+
+UINT frame_message() noexcept {
+    static const UINT message = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
+    return message;
+}
+
+UINT_PTR frame_token() noexcept {
+    static std::atomic<UINT_PTR> next{1};
+    auto token = next.fetch_add(1,std::memory_order_relaxed);
+    if (!token) token = next.fetch_add(1,std::memory_order_relaxed);
+    return token;
+}
+
+ULONGLONG motion_clock() noexcept {
+    LARGE_INTEGER ticks{};
+    QueryPerformanceCounter(&ticks);
+    return ticks.QuadPart;
+}
+
+double elapsed_ms(ULONGLONG start) noexcept {
+    static const double millisecondsPerTick = [] {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        return 1000.0 / static_cast<double>(frequency.QuadPart);
+    }();
+    return static_cast<double>(motion_clock()-start) * millisecondsPerTick;
+}
+
+void CALLBACK deliver_frame(PTP_CALLBACK_INSTANCE, void*) noexcept {
+    const bool ready = SUCCEEDED(DwmFlush());
+    AcquireSRWLockExclusive(&frameLock);
+    FrameBatch batch = pendingFrames;
+    pendingFrames.count = 0;
+    pendingFrames.next = nullptr;
+    ReleaseSRWLockExclusive(&frameLock);
+    for (auto* block = &batch; block;) {
+        for (unsigned i = 0; i < block->count; ++i) {
+            const auto& target = block->targets[i];
+            PostMessageW(target.window,target.message,target.token,ready);
+        }
+        auto* next = block->next;
+        if (block != &batch) delete block;
+        block = next;
+    }
+}
+
+bool request_frame(HWND hwnd, UINT message, UINT_PTR token) noexcept {
+    if (!message || !hwnd) return false;
+    AcquireSRWLockExclusive(&frameLock);
+    auto* block = &pendingFrames;
+    if (!block->count && !TrySubmitThreadpoolCallback(deliver_frame,nullptr,nullptr)) {
+        ReleaseSRWLockExclusive(&frameLock);
+        return false;
+    }
+    while (block->count == std::size(block->targets)) {
+        if (!block->next) block->next = new(std::nothrow) FrameBatch{};
+        block = block->next;
+        if (!block) break;
+    }
+    if (block) block->targets[block->count++] = {hwnd,message,token};
+    ReleaseSRWLockExclusive(&frameLock);
+    return block != nullptr;
+}
+
 constexpr wchar_t revealProperty[] = L"FW3.Core.ButtonReveal";
 constexpr DWORD revealDuration = 140;
 
 void end_reveal(HWND hwnd) noexcept {
-    if (RemovePropW(hwnd,revealProperty)) {
-        KillTimer(hwnd,reinterpret_cast<UINT_PTR>(revealProperty));
-        InvalidateRect(hwnd,nullptr,FALSE);
-    }
+    if (RemovePropW(hwnd,revealProperty)) InvalidateRect(hwnd,nullptr,FALSE);
 }
 
 LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                               UINT_PTR id, DWORD_PTR flags) noexcept {
-    const auto timer = reinterpret_cast<UINT_PTR>(revealProperty);
     if (message == WM_ERASEBKGND && (GetWindowLongPtrW(hwnd,GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW)
         return 1;
     if (message == WM_SHOWWINDOW) {
         end_reveal(hwnd);
         if (wParam && !lParam && IsWindowVisible(GetParent(hwnd)) && client_motion_enabled()) {
-            const auto start = static_cast<UINT_PTR>(GetTickCount()) + 1;
+            const auto start = static_cast<UINT_PTR>(motion_clock());
             if (SetPropW(hwnd,revealProperty,reinterpret_cast<HANDLE>(start)) &&
-                !SetTimer(hwnd,timer,USER_TIMER_MINIMUM,nullptr)) end_reveal(hwnd);
+                !request_frame(hwnd,frame_message(),start)) end_reveal(hwnd);
         }
-    } else if (message == WM_TIMER && wParam == timer) {
+    } else if (message >= 0xc000 && message == frame_message()) {
         const auto start = reinterpret_cast<UINT_PTR>(GetPropW(hwnd,revealProperty));
-        if (start && GetTickCount() - static_cast<DWORD>(start-1) < revealDuration && IsWindowVisible(hwnd))
+        if (!start || start != wParam) return 0;
+        if (lParam && elapsed_ms(start) < revealDuration && IsWindowVisible(hwnd) &&
+            request_frame(hwnd,message,start))
             InvalidateRect(hwnd,nullptr,FALSE);
         else end_reveal(hwnd);
         return 0;
@@ -1148,6 +1240,22 @@ struct ToolIconRaster {
         auto alpha = std::unique_ptr<BYTE[]>(new (std::nothrow) BYTE[size * size]);
         if (!alpha) return nullptr;
 
+        // Center both diagonals on the pixel grid, including half-pixel centers.
+        if (icon == ToolIcon::close) {
+            const int extent = MulDiv(size, 10, 16);
+            const int weight = MulDiv(size, 12, 16);
+            for (int y = 0; y < size; ++y) {
+                const int dy = std::abs(2*y + 1 - size);
+                for (int x = 0; x < size; ++x) {
+                    const int dx = std::abs(2*x + 1 - size);
+                    const int distance = std::max(5*std::abs(dx-dy),10*(std::max(dx,dy)-extent));
+                    alpha[y*size+x] = static_cast<BYTE>(std::clamp((weight+5-distance)*255/10,0,255));
+                }
+            }
+            mask = std::move(alpha);
+            return mask.get();
+        }
+
         const auto previous = SelectObject(dc, sampled.handle);
         if (!previous || previous == HGDI_ERROR) return nullptr;
         std::fill_n(sampled.pixels, stride * stride, 0);
@@ -1204,8 +1312,18 @@ constexpr wchar_t toolFieldProperty[] = L"FW3.Core.ToolField";
 constexpr wchar_t toolButtonProperty[] = L"FW3.Core.ToolButton";
 constexpr wchar_t tooltipsProperty[] = L"FW3.Core.Tooltips";
 
+// Only valid during synchronous command dispatch. Nested commands restore their caller.
+thread_local HWND commandButton{};
+
 LRESULT CALLBACK tool_button_parent_proc(HWND parent, UINT message, WPARAM wp, LPARAM lp,
                                          UINT_PTR id, DWORD_PTR) noexcept {
+    if (message == WM_COMMAND && lp && HIWORD(wp) == BN_CLICKED) {
+        const auto button = reinterpret_cast<HWND>(lp);
+        const auto previous = std::exchange(commandButton,GetPropW(button,toolButtonProperty) ? button : nullptr);
+        const auto result = DefSubclassProc(parent,message,wp,lp);
+        commandButton = previous;
+        return result;
+    }
     if (message == WM_NOTIFY && lp) {
         const auto& header = *reinterpret_cast<const NMHDR*>(lp);
         if (header.code == NM_CUSTOMDRAW && GetPropW(header.hwndFrom, toolButtonProperty)) {
@@ -1406,7 +1524,7 @@ void paint_toggle_track(HDC dc, RECT area, COLORREF track, COLORREF edge, COLORR
 
 constexpr wchar_t barMotionProperty[] = L"FW3.Core.BarMotion";
 constexpr wchar_t barVisibleProperty[] = L"FW3.Core.BarVisible";
-constexpr DWORD barDuration = 180;
+constexpr DWORD barDuration = 150;
 
 bool has_bar(ToolLabel label) noexcept {
     return label == ToolLabel::segmentWithActiveBar || label == ToolLabel::navigation;
@@ -1423,6 +1541,7 @@ struct BarMotion {
     HWND target{};
     RECT from{}, to{}, current{};
     ULONGLONG started{};
+    UINT_PTR frameToken{};
     bool vertical{};
     int strip{};
 
@@ -1445,14 +1564,13 @@ BarMotion* bar_motion(HWND hwnd) noexcept {
 
 void stop_bar(HWND hwnd) noexcept {
     if (auto* motion = bar_motion(hwnd)) {
-        KillTimer(motion->target,reinterpret_cast<UINT_PTR>(barMotionProperty));
         for (const auto& part : motion->parts) RemovePropW(part.button,barMotionProperty);
         motion->repaint();
         delete motion;
     }
 }
 
-// A row of independently painted buttons shares a single timer. Work in parent
+// A row of independently painted buttons shares one frame request. Work in parent
 // coordinates so a change in window position cannot displace the indicator.
 void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
     if (!has_bar(label) || !IsWindowVisible(target)) return;
@@ -1518,12 +1636,12 @@ void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
     motion->target = target;
     motion->current = motion->from = from;
     motion->to = to;
-    motion->started = GetTickCount64();
-    if (!SetTimer(target,reinterpret_cast<UINT_PTR>(barMotionProperty),USER_TIMER_MINIMUM,nullptr)) return;
+    motion->started = motion_clock();
+    motion->frameToken = frame_token();
+    if (!request_frame(target,frame_message(),motion->frameToken)) return;
     for (const auto& part : parts) {
         if (!SetPropW(part.button,barMotionProperty,motion.get())) {
             for (const auto& p : parts) RemovePropW(p.button,barMotionProperty);
-            KillTimer(target,reinterpret_cast<UINT_PTR>(barMotionProperty));
             return;
         }
     }
@@ -1545,6 +1663,11 @@ void paint_bar(HWND hwnd, HDC dc, const Context& ui, RECT area, bool vertical, b
     } else if (!checked) return;
     const auto& c = ui.colors();
     fill(dc,strip,vertical ? c.focus : enabled ? c.accent : c.disabledText);
+}
+
+bool hides_caption(ToolLabel label) noexcept {
+    return label == ToolLabel::iconOnly || label == ToolLabel::iconMenu || label == ToolLabel::colorMenu ||
+           label == ToolLabel::colorChip || label == ToolLabel::colorIcon || label == ToolLabel::gridCell;
 }
 
 void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, ToolLabel label) noexcept {
@@ -1579,7 +1702,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
                                    focused ? c.focus : soft_outline(ui, c.surface, c.border, 76));
     } else if(field) {
         if(hot&&!active&&!ui.high_contrast()) fill(dc,area,c.hover);
-        else paint_toolbar_field(dc,area,ui,active,false,false);
+        else fill(dc,area,toolbar_field_background(ui,active));
     } else {
         const bool outlined = label == ToolLabel::outlined;
         const auto body = checked&&enabled&&ui.high_contrast() ? c.accent : active ? c.pressed : hot ? c.hover :
@@ -1610,7 +1733,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         }
     }
 
-    const bool iconOnly = label == ToolLabel::iconOnly || label == ToolLabel::iconMenu || swatchMenu || chipOnly || colorIcon || gridCell;
+    const bool iconOnly = hides_caption(label);
     const int size = ui.px(metrics::commandIcon);
     const bool iconMenuArrow=label==ToolLabel::iconMenu&&area.right>=size+ui.px(8);
     const LONG x = iconOnly ? std::max(0L,(area.right-size-ui.px(iconMenuArrow?10:0))/2) :
@@ -1673,11 +1796,12 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     const auto icon = static_cast<ToolIcon>(id >> toolLabelBits);
     const auto label = static_cast<ToolLabel>(id & ((1 << toolLabelBits) - 1));
     if (has_bar(label)) {
-        if (message == WM_TIMER && wp == reinterpret_cast<UINT_PTR>(barMotionProperty)) {
+        if (message >= 0xc000 && message == frame_message()) {
             auto* motion = bar_motion(hwnd);
-            if (!motion || motion->target != hwnd) return 0;
-            const auto elapsed = GetTickCount64()-motion->started;
-            if (elapsed >= barDuration || !IsWindowVisible(hwnd)) stop_bar(hwnd);
+            if (!motion || motion->target != hwnd || motion->frameToken != wp) return 0;
+            const auto elapsed = elapsed_ms(motion->started);
+            if (!lp || elapsed >= barDuration || !IsWindowVisible(hwnd) ||
+                !request_frame(hwnd,message,wp)) stop_bar(hwnd);
             else {
                 const auto next = interpolate_rect(motion->from,motion->to,smooth_step(double(elapsed)/barDuration));
                 if (!EqualRect(&next,&motion->current)) {
@@ -1731,6 +1855,7 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS:
     case BM_SETSTATE: case BM_SETCHECK: case BM_SETSTYLE:
     case WM_UPDATEUISTATE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: {
+        if (message == WM_ENABLE && !wp) RemovePropW(hwnd,toolHotProperty);
         if (message == BM_SETCHECK && SendMessageW(hwnd, BM_GETCHECK, 0, 0) == LRESULT(wp)) return 0;
         if (message == BM_SETSTATE && bool(SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED) == bool(wp))
             return 0;
@@ -1741,17 +1866,9 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
             if (length < static_cast<int>(std::size(caption)) - 1 && std::wcscmp(caption, next) == 0)
                 return TRUE;
         }
-        // Some state messages (including WM_ENABLE and WM_SETTEXT) have a
-        // native paint path that doesn't send NM_CUSTOMDRAW.
-        const bool suppress = IsWindowVisible(hwnd) != FALSE;
-        if (suppress) DefSubclassProc(hwnd, WM_SETREDRAW, FALSE, 0);
-        const auto result = DefSubclassProc(hwnd, message, wp, lp);
-        if (IsWindow(hwnd)) {
-            if (suppress) DefSubclassProc(hwnd, WM_SETREDRAW, TRUE, 0);
-            if (message == BM_SETCHECK && wp == BST_CHECKED && has_bar(label) &&
-                SendMessageW(hwnd,BM_GETCHECK,0,0) == BST_CHECKED) slide_bar(hwnd,label,ui);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
+        const auto result = apply_control_state(hwnd,message,wp,lp);
+        if (message == BM_SETCHECK && wp == BST_CHECKED && has_bar(label) && IsWindow(hwnd) &&
+            SendMessageW(hwnd,BM_GETCHECK,0,0) == BST_CHECKED) slide_bar(hwnd,label,ui);
         return result;
     }
     case WM_GETDLGCODE:
@@ -1767,16 +1884,25 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
             return 0;
         }
         break;
-    case WM_MOUSEMOVE:
-        if (!GetPropW(hwnd, toolHotProperty)) {
+    case WM_MOUSEMOVE: {
+        if (GetCapture() != hwnd && GetPropW(hwnd,toolHotProperty)) break;
+        RECT client{};
+        GetClientRect(hwnd,&client);
+        if (!PtInRect(&client,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}) || !IsWindowEnabled(hwnd)) {
+            if (RemovePropW(hwnd, toolHotProperty)) InvalidateRect(hwnd,nullptr,FALSE);
+        } else if (!GetPropW(hwnd, toolHotProperty)) {
             TRACKMOUSEEVENT request{sizeof(request), TME_LEAVE, hwnd, 0};
             if (TrackMouseEvent(&request)) SetPropW(hwnd, toolHotProperty, reinterpret_cast<HANDLE>(1));
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         break;
+    }
+    case WM_SHOWWINDOW:
+        if (wp) break;
+        [[fallthrough]];
+    case WM_CANCELMODE:
     case WM_MOUSELEAVE:
-        RemovePropW(hwnd, toolHotProperty);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (RemovePropW(hwnd, toolHotProperty)) InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_NCDESTROY:
         RemovePropW(hwnd, toolHotProperty);
@@ -2625,19 +2751,6 @@ void Context::text(HDC dc, RECT area, const wchar_t* value, Type type, COLORREF 
     SelectObject(dc, oldFont);
 }
 
-void Context::search_icon(HDC dc, POINT origin, COLORREF color) const noexcept {
-    const auto pen = CreatePen(PS_SOLID, px(1), color);
-    if (!pen) return;
-    const auto previousPen = SelectObject(dc, pen);
-    const auto previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Ellipse(dc, origin.x + px(2), origin.y + px(2), origin.x + px(12), origin.y + px(12));
-    MoveToEx(dc, origin.x + px(10), origin.y + px(10), nullptr);
-    LineTo(dc, origin.x + px(15), origin.y + px(15));
-    SelectObject(dc, previousBrush);
-    SelectObject(dc, previousPen);
-    DeleteObject(pen);
-}
-
 COLORREF Context::status_color(Status status) const noexcept {
     if (status == Status::positive) return colors_.positive;
     if (status == Status::error) return colors_.error;
@@ -2650,9 +2763,15 @@ void fill(HDC dc, RECT area, COLORREF color) noexcept {
     SetDCBrushColor(dc, previous);
 }
 
-void detail::rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge,
-                          int radius, int stroke) noexcept {
-    paint_rounded_frame(dc,area,face,edge,ui.high_contrast() ? 0 : radius,stroke);
+COLORREF detail::rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLORREF edge,
+                              int radius, int stroke) noexcept {
+    // A 1 DIP outline rounds to two whole pixels at 150%. Keep its visual
+    // weight continuous without placing the straight edges between pixels.
+    if (!ui.high_contrast() && face != edge && stroke == ui.px(1) && stroke > 1)
+        edge = soft_outline(ui,face,edge,std::min(100,MulDiv(100,ui.dpi(),baseDpi*stroke)));
+    if (!radius && face == edge) fill(dc,area,face);
+    else paint_rounded_frame(dc,area,face,edge,ui.high_contrast() ? 0 : radius,stroke);
+    return edge;
 }
 
 void frame(HDC dc, RECT r, COLORREF color, int n) noexcept {
@@ -2663,7 +2782,16 @@ void frame(HDC dc, RECT r, COLORREF color, int n) noexcept {
     fill(dc, {r.right - n, r.top + n, r.right, r.bottom - n}, color);
 }
 
+static bool at_bounds(HWND control, HWND parent, const RECT& area) noexcept {
+    RECT current{};
+    if (!GetWindowRect(control, &current)) return false;
+    MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&current), 2);
+    return EqualRect(&current, &area) != FALSE;
+}
+
 void place(HWND control, RECT area) noexcept {
+    if (!control || ((GetWindowLongPtrW(control, GWL_STYLE) & WS_CHILD) &&
+                     at_bounds(control, GetParent(control), area))) return;
     SetWindowPos(control, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
                  std::max(0L, area.bottom - area.top), SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -2679,11 +2807,8 @@ void place_windows(std::span<const WindowPlacement> items) noexcept {
         UINT visibility{};
         if (item.visibility > 0 && !(style & WS_VISIBLE)) visibility = SWP_SHOWWINDOW;
         if (item.visibility < 0 && (style & WS_VISIBLE)) visibility = SWP_HIDEWINDOW;
-        RECT current{};
-        GetWindowRect(item.window, &current);
         const auto parent = GetParent(item.window);
-        MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&current), 2);
-        if (!visibility && EqualRect(&current, &area)) continue;
+        if (!visibility && at_bounds(item.window, parent, area)) continue;
         const bool resizingPane = parent && parent == paneLayoutOwner;
         const auto flags = placementFlags | (resizingPane ? SWP_NOREDRAW : 0);
         SetWindowPos(item.window, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
@@ -2783,7 +2908,7 @@ bool draw_button(const Context& ui, const DRAWITEMSTRUCT& item) noexcept {
     const auto start = reinterpret_cast<UINT_PTR>(GetPropW(item.hwndItem,revealProperty));
     unsigned opacity = 100;
     if (start && !ui.high_contrast() && !(item.itemState & (ODS_FOCUS | ODS_SELECTED))) {
-        const auto elapsed = GetTickCount() - static_cast<DWORD>(start-1);
+        const auto elapsed = elapsed_ms(start);
         opacity = static_cast<unsigned>(100 * smooth_step(std::min(1.0,double(elapsed)/revealDuration)));
     }
     thread_local detail::PaintBuffer buffer;
@@ -2818,6 +2943,8 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
     }
     if(field) SetPropW(control,toolFieldProperty,reinterpret_cast<HANDLE>(1));
     else RemovePropW(control,toolFieldProperty);
+    if (hides_caption(label) && previous != id + 1)
+        add_tooltip(control,LPSTR_TEXTCALLBACKW);
     InvalidateRect(control, nullptr, FALSE);
     return true;
 }
@@ -2829,6 +2956,29 @@ bool style_device_tile_toggle(HWND control, const Context& ui) noexcept {
 
 namespace {
 LRESULT CALLBACK tooltip_owner_proc(HWND owner, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) noexcept {
+    if (message == WM_NOTIFY && lp) {
+        const auto* header = reinterpret_cast<const NMHDR*>(lp);
+        if (header->code == TTN_GETDISPINFOW && header->hwndFrom == GetPropW(owner,tooltipsProperty)) {
+            auto& tip = *reinterpret_cast<NMTTDISPINFOW*>(lp);
+            const auto control = reinterpret_cast<HWND>(header->idFrom);
+            tip.szText[0] = 0;
+            if (hides_caption(button_label(control))) {
+                GetWindowTextW(control,tip.szText,static_cast<int>(std::size(tip.szText)));
+                // TTS_NOPREFIX displays literal ampersands. Strip mnemonic prefixes.
+                auto* out = tip.szText;
+                for (auto* p = tip.szText; *p; ++p) {
+                    if (*p == L'&' && p[1]) {
+                        if (p[1] != L'&') continue;
+                        ++p;
+                    }
+                    *out++ = *p;
+                }
+                *out = 0;
+            }
+            tip.lpszText = tip.szText;
+            return 0;
+        }
+    }
     if (message == WM_NCDESTROY) {
         RemoveWindowSubclass(owner, tooltip_owner_proc, id);
         if (const auto tooltip = reinterpret_cast<HWND>(RemovePropW(owner, tooltipsProperty)))
@@ -2875,6 +3025,7 @@ void add_tooltip(HWND control, const wchar_t* text) noexcept {
     info.lpszText = const_cast<wchar_t*>(text);
     DWORD_PTR ref{};
     if (GetWindowSubclass(control, tooltip_control_proc, 0, &ref)) {
+        if (text == LPSTR_TEXTCALLBACKW) return; // Preserve an explicit description across restyles.
         SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
     } else if (SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info)) &&
                !SetWindowSubclass(control, tooltip_control_proc, 0, reinterpret_cast<DWORD_PTR>(owner))) {
@@ -2883,16 +3034,7 @@ void add_tooltip(HWND control, const wchar_t* text) noexcept {
 }
 
 void update_tooltip(HWND control, const wchar_t* text) noexcept {
-    const auto owner = GetParent(control);
-    if (!owner) return;
-    const auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty));
-    if (!tooltip) return;
-    TTTOOLINFOW info{sizeof(info)};
-    info.hwnd = owner;
-    info.uId = reinterpret_cast<UINT_PTR>(control);
-    info.uFlags = TTF_IDISHWND;
-    info.lpszText = const_cast<wchar_t*>(text);
-    SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
+    add_tooltip(control,text);
 }
 
 void draw_tool_icon(HDC dc,const Context& ui,ToolIcon icon,POINT origin,COLORREF color) noexcept {
@@ -2992,7 +3134,7 @@ void paint_dialog_field_frame(HWND edit,HDC dc,const DialogField& field) noexcep
     const bool focused=enabled&&GetFocus()==edit;
     const auto hint=toolbar_field_text(ui,enabled,field.label&&focused,c.muted);
     if(field.label) {
-        paint_toolbar_field(dc,full,ui,focused,false,false);
+        fill(dc,full,toolbar_field_background(ui,focused));
         ui.text(dc,{ui.px(6),client.top,client.left,client.bottom},field.label,Type::body,
             hint,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
     } else {
@@ -3547,19 +3689,6 @@ void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept 
     frame(dc,area,ui.colors().border,ui.px(1));
 }
 
-void unstyle_tool_button(HWND control, ToolIcon icon, ToolLabel label) noexcept {
-    const auto id = (static_cast<UINT_PTR>(icon) << toolLabelBits) | static_cast<UINT_PTR>(label);
-    if (RemoveWindowSubclass(control, tool_button_proc, id)) {
-        stop_bar(control);
-        RemovePropW(control,barVisibleProperty);
-        RemovePropW(control, toolHotProperty);
-        RemovePropW(control, toolActiveProperty);
-        RemovePropW(control, toolFieldProperty);
-        RemovePropW(control, toolButtonProperty);
-        InvalidateRect(control, nullptr, FALSE);
-    }
-}
-
 void paint_toolbar_separator(HDC dc, RECT row, const Context& ui, int x) noexcept {
     const int size = ui.px(1);
     const LONG center = row.top + (row.bottom - row.top) / 2;
@@ -3829,6 +3958,7 @@ public:
 
 static UINT track_menu(const Context& ui,HMENU menu,UINT flags,int x,int y,HWND owner,
                        std::span<const MenuIcon> icons,std::span<const MenuSwatch> swatches,HWND trigger) noexcept {
+    const auto source = std::exchange(commandButton,nullptr);
     const auto track=[&]() -> UINT {
         if (!ui.high_contrast()) {
             try {
@@ -3840,14 +3970,21 @@ static UINT track_menu(const Context& ui,HMENU menu,UINT flags,int x,int y,HWND 
         return TrackPopupMenuEx(menu, flags | TPM_RETURNCMD, x, y, owner, nullptr);
     };
     const auto selected=track();
-    if(!selected&&trigger) {
-        // Windows can replay the click that dismissed the popup back to its button.
+    commandButton = source;
+    if (!selected && (source || trigger)) {
+        // The native loop leaves the dismissing press queued. Only consume the
+        // first press on the invoking button or its temporary replacement.
         MSG pending{};
-        RECT area{};
-        if(GetWindowRect(trigger,&area)&&
-           PeekMessageW(&pending,trigger,WM_LBUTTONDOWN,WM_LBUTTONDBLCLK,PM_NOREMOVE)&&
-           (pending.message==WM_LBUTTONDOWN||pending.message==WM_LBUTTONDBLCLK)&&PtInRect(&area,pending.pt))
-            PeekMessageW(&pending,trigger,pending.message,pending.message,PM_REMOVE);
+        wchar_t kind[16]{};
+        if (PeekMessageW(&pending,nullptr,WM_LBUTTONDOWN,WM_LBUTTONDBLCLK,PM_NOREMOVE) &&
+            pending.hwnd && (pending.hwnd == source || (pending.hwnd == trigger &&
+                GetClassNameW(trigger,kind,static_cast<int>(std::size(kind))) && !lstrcmpiW(kind,WC_BUTTONW))) &&
+            (pending.message == WM_LBUTTONDOWN || pending.message == WM_LBUTTONDBLCLK)) {
+            RECT client{};
+            const POINT point{GET_X_LPARAM(pending.lParam),GET_Y_LPARAM(pending.lParam)};
+            if (GetClientRect(pending.hwnd,&client) && PtInRect(&client,point))
+                PeekMessageW(&pending,pending.hwnd,pending.message,pending.message,PM_REMOVE);
+        }
     }
     return selected;
 }
@@ -3972,7 +4109,22 @@ int prepare_window(HWND window, const wchar_t* profile, int show) noexcept {
 }
 
 void show_window(HWND window, const wchar_t* profile, int show) noexcept {
-    ShowWindow(window, prepare_window(window, profile, show));
+    if (!window) return;
+    const bool first = !window_state(window) && !IsWindowVisible(window);
+    const int command = prepare_window(window, profile, show);
+    // Skip only the initial desktop entrance effect. Keep minimize/restore and
+    // subsequent tray shows under the normal window manager policy.
+    const bool opening = first && (command == SW_SHOW || command == SW_SHOWNORMAL ||
+                                   command == SW_SHOWDEFAULT || command == SW_SHOWMAXIMIZED);
+    const BOOL disable = TRUE, enable = FALSE;
+    const bool changed = opening && SUCCEEDED(DwmSetWindowAttribute(window,
+        DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable)));
+    const bool wasVisible = ShowWindow(window, command) != FALSE;
+    if (changed)
+        DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &enable, sizeof(enable));
+    // Drain the initial damage together, before queued work can delay child paints.
+    if (!wasVisible && IsWindowVisible(window) && !IsIconic(window))
+        RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
 void ToolbarLayout::attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept {
@@ -4001,29 +4153,29 @@ void ToolbarLayout::attach_impl(HWND owner, const Context& ui) noexcept {
             CloseHandle(file);
         }
     } else {
-        loaded = read_setting_data(key_, L"ToolbarLayout", &value, sizeof(value));
+        DWORD bytes = sizeof(value);
+        if (data::read(key_, L"ToolbarLayout", &value, bytes)) {
+            // Both layouts store the position immediately after the saved order.
+            constexpr unsigned shortCount = 4;
+            if (bytes == (shortCount + 1) * sizeof(DWORD)) {
+                value.position = value.order[shortCount];
+                value.order[shortCount] = shortCount;
+                loaded = std::all_of(value.order, value.order + shortCount,
+                                     [](DWORD index) { return index < shortCount; });
+            } else loaded = bytes == sizeof(value);
+        }
     }
     if (loaded) {
         unsigned seen = 0;
         for (const auto index : value.order) if (index < capacity) seen |= 1u << index;
         if (seen == (1u << capacity) - 1 && value.position <= 1000) layout_ = value;
-    } else if (key_) {
-        struct PreviousPreference { DWORD order[4]; DWORD position; } previous{};
-        if (read_setting_data(key_, L"ToolbarLayout", &previous, sizeof(previous))) {
-            unsigned seen = 0;
-            for (const auto index : previous.order) if (index < 4) seen |= 1u << index;
-            if (seen == 15 && previous.position <= 1000) {
-                std::copy_n(previous.order, 4, layout_.order);
-                layout_.position = previous.position;
-            }
-        }
     }
     SetWindowSubclass(owner_, procedure, reinterpret_cast<UINT_PTR>(this), reinterpret_cast<DWORD_PTR>(this));
 }
 
 namespace {
 constexpr int groupGrip = 13, groupPadding = 2, buttonGap = 4, groupGap = 4;
-constexpr ULONGLONG slideDuration = 140, reorderDuration = 220;
+constexpr ULONGLONG slideDuration = 120, reorderDuration = 180;
 
 RECT interpolate_rect(const RECT& from, const RECT& to, double progress) noexcept {
     const auto interpolate = [progress](LONG a, LONG b) {
@@ -4060,7 +4212,7 @@ void ToolbarLayout::place_dynamic(RECT area, std::span<const std::span<const But
                                   LONG rowLeft,LONG rowRight,bool bottomDocked,unsigned groupsPerRow) noexcept {
     if (!ui_) return;
     const auto oldArea = occupied_area();
-    const bool wasAnimating = timer_ != 0;
+    const bool wasAnimating = frameToken_ != 0;
     stop_animation();
     if (wasAnimating && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
     area_ = area;
@@ -4126,7 +4278,7 @@ int ToolbarLayout::group_width(unsigned index) const noexcept {
 
 LONG ToolbarLayout::group_x(unsigned index,int offset) const noexcept {
     const auto& area=positions_[index];
-    return area.left + ((groupsPerRow_ || timer_)
+    return area.left + ((groupsPerRow_ || frameToken_)
         ? MulDiv(offset, area.right - area.left, group_width(index)) : offset);
 }
 
@@ -4209,7 +4361,7 @@ void ToolbarLayout::place_buttons(bool immediate, RECT previousArea) const noexc
         const auto& area = positions_[i];
         if (area.top >= area.bottom) continue;
         const auto& controls = controls_[i];
-        const int naturalWidth = groupsPerRow_ || timer_ ? group_width(i) : 0;
+        const int naturalWidth = groupsPerRow_ || frameToken_ ? group_width(i) : 0;
         const auto position = [&](int offset) {
             return area.left + (naturalWidth ? MulDiv(offset,area.right - area.left,naturalWidth) : offset);
         };
@@ -4225,16 +4377,8 @@ void ToolbarLayout::place_buttons(bool immediate, RECT previousArea) const noexc
                 const int innerWidth = std::max(0L,to-from);
                 const int innerHeight = std::max(0, height - top - ui_->px(button.inset.bottom));
                 const LONG y = area.top + padding + top;
-                RECT previous{};
-                if (GetWindowRect(button.window,&previous)) {
-                    MapWindowPoints(HWND_DESKTOP,GetParent(button.window),reinterpret_cast<POINT*>(&previous),2);
-                    const RECT destination{from,y,from+innerWidth,y+innerHeight};
-                    if (EqualRect(&previous,&destination)) {
-                        x += width + gap;
-                        continue;
-                    }
-                }
-                SetWindowPos(button.window,nullptr,from,y,innerWidth,innerHeight,flags);
+                if (!at_bounds(button.window,GetParent(button.window),{from,y,from+innerWidth,y+innerHeight}))
+                    SetWindowPos(button.window,nullptr,from,y,innerWidth,innerHeight,flags);
             }
             x += width + gap;
         }
@@ -4255,15 +4399,12 @@ void ToolbarLayout::redraw(bool immediate, RECT previousArea) const noexcept {
     auto dirty = occupied_area();
     UnionRect(&dirty, &dirty, &previousArea);
     if (IsRectEmpty(&dirty)) return;
-    RedrawWindow(owner_, &dirty, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN |
+    RedrawWindow(owner_, &dirty, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN |
                                           (immediate ? RDW_UPDATENOW : 0));
 }
 
 void ToolbarLayout::stop_animation() noexcept {
-    if (timer_) {
-        KillTimer(owner_, timer_);
-        timer_ = 0;
-    }
+    frameToken_ = 0;
 }
 
 void ToolbarLayout::start_animation(unsigned movingGroup) noexcept {
@@ -4282,9 +4423,11 @@ void ToolbarLayout::start_animation(unsigned movingGroup) noexcept {
         stop_animation();
         return;
     }
-    if (animate_ && !timer_)
-        timer_ = SetTimer(owner_, reinterpret_cast<UINT_PTR>(this), USER_TIMER_MINIMUM, nullptr);
-    if (!animate_ || !timer_) {
+    if (animate_ && !frameToken_) {
+        const auto token = frame_token();
+        if (request_frame(owner_,frame_message(),token)) frameToken_ = token;
+    }
+    if (!animate_ || !frameToken_) {
         stop_animation();
         std::copy_n(targets_, count_, positions_);
         place_buttons(true, oldArea);
@@ -4292,7 +4435,7 @@ void ToolbarLayout::start_animation(unsigned movingGroup) noexcept {
     }
     std::copy_n(positions_, count_, origin_);
     if (count_ > 1) plan_animation(movingGroup);
-    started_ = GetTickCount64();
+    started_ = motion_clock();
 }
 
 void ToolbarLayout::plan_animation(unsigned movingGroup) noexcept {
@@ -4338,22 +4481,25 @@ void ToolbarLayout::plan_animation(unsigned movingGroup) noexcept {
     }
 }
 
-void ToolbarLayout::animate_frame() noexcept {
+void ToolbarLayout::animate_frame(bool ready) noexcept {
     const auto oldArea = occupied_area();
     RECT previous[capacity]{};
     std::copy_n(positions_, count_, previous);
-    const auto elapsed = GetTickCount64() - started_;
+    const auto elapsed = elapsed_ms(started_);
     const auto duration = count_ > 1 ? reorderDuration : slideDuration;
-    if (elapsed >= duration) {
+    if (!ready || elapsed >= duration || !IsWindowVisible(owner_) ||
+        !request_frame(owner_,frame_message(),frameToken_)) {
         stop_animation();
         std::copy_n(targets_, count_, positions_);
     } else if (count_ == 1) {
         const double remaining = 1 - static_cast<double>(elapsed) / duration;
         positions_[0] = interpolate_rect(origin_[0], targets_[0], 1 - remaining * remaining * remaining);
     } else {
-        const double progress = static_cast<double>(elapsed) / duration;
+        // Ease once across the exchange. Easing each half separately stalls
+        // the moving group at zero width and looks like a blink.
+        const double progress = smooth_step(static_cast<double>(elapsed) / duration);
         const bool departing = progress < 0.5;
-        const double phase = smooth_step(departing ? progress * 2 : (progress - 0.5) * 2);
+        const double phase = departing ? progress * 2 : (progress - 0.5) * 2;
         for (unsigned i = 0; i < count_; ++i) {
             positions_[i] = departing ? interpolate_rect(origin_[i], departure_[i], phase)
                                       : interpolate_rect(arrival_[i], targets_[i], phase);
@@ -4362,7 +4508,7 @@ void ToolbarLayout::animate_frame() noexcept {
     if (!std::equal(previous, previous + count_, positions_, [](const RECT& a, const RECT& b) {
             return EqualRect(&a, &b) != FALSE;
         })) place_buttons(false, oldArea);
-    if (!timer_ && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
+    if (!frameToken_ && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
 }
 
 RECT ToolbarLayout::group(unsigned index) const noexcept {
@@ -4418,7 +4564,7 @@ void ToolbarLayout::paint(HDC dc) const noexcept {
             continue;
         }
         if (!ui_->high_contrast())
-            paint_rounded_frame(dc, area, colors.subtle, dragging ? colors.focus : colors.line,
+            detail::rounded_face(dc, area, *ui_, colors.subtle, dragging ? colors.focus : colors.line,
                                 ui_->px(metrics::controlCorner + groupPadding), ui_->px(1));
         if (dragging || hot) {
             const auto inset = ui_->px(1);
@@ -4505,11 +4651,15 @@ void ToolbarLayout::finish(bool save) noexcept {
         start_animation(movingGroup);
     }
     redraw(true);
-    if (!timer_) enable_toolbar_tooltips(owner_, true);
+    if (!frameToken_) enable_toolbar_tooltips(owner_, true);
 }
 
 LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) noexcept {
     auto& bar = *reinterpret_cast<ToolbarLayout*>(ref);
+    if (msg >= 0xc000 && msg == frame_message() && wp && wp == bar.frameToken_) {
+        bar.animate_frame(lp != 0);
+        return 0;
+    }
     switch (msg) {
     case WM_SETCURSOR: {
         POINT point{};
@@ -4531,9 +4681,7 @@ LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             for (unsigned i = 0; i < bar.count_; ++i)
                 for (unsigned j = 0; j < bar.controls_[i].count; ++j)
                     RemovePropW(bar.controls_[i].buttons[j].window, toolHotProperty);
-            BOOL animate = TRUE;
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
-            bar.animate_ = animate != FALSE;
+            bar.animate_ = !bar.ui_->high_contrast() && client_motion_enabled();
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             SetFocus(hwnd);
             SetCapture(hwnd);
@@ -4565,9 +4713,6 @@ LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         bar.finish(false);
         bar.set_hot(-1);
         break;
-    case WM_TIMER:
-        if (bar.timer_ && wp == bar.timer_) { bar.animate_frame(); return 0; }
-        break;
     case WM_NCDESTROY:
         bar.stop_animation();
         RemoveWindowSubclass(hwnd, procedure, id);
@@ -4576,24 +4721,13 @@ LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon,bool outline) noexcept {
+void paint_toolbar_field(HDC dc, RECT area, const Context& ui, bool focused, bool searchIcon) noexcept {
     if (IsRectEmpty(&area)) return;
     const auto& c = ui.colors();
-    if (outline) {
-        if (focused && ui.high_contrast()) {
-            fill(dc,area,c.surface);
-            frame(dc,area,c.focus,ui.px(1));
-        } else {
-            if (!ui.high_contrast()) fill(dc,area,c.subtle);
-            paint_control_face(dc,area,ui,c.surface,soft_outline(ui,c.surface,focused ? c.focus : c.border,focused ? 54 : 78));
-        }
-        if (focused && !ui.high_contrast()) {
-            const int inset = ui.px(metrics::controlCorner);
-            fill(dc,{area.left+inset,area.bottom-ui.px(2),area.right-inset,area.bottom-ui.px(1)},c.focus);
-        }
-    } else fill(dc,area,toolbar_field_background(ui,focused));
+    if (!ui.high_contrast()) fill(dc,area,c.subtle);
+    paint_control_face(dc,area,ui,c.surface,focused ? c.focus : soft_outline(ui,c.surface,c.border,78));
     if (searchIcon && area.right - area.left >= ui.px(space::sm) + ui.px(metrics::commandIcon))
-        ui.search_icon(dc, {area.left + ui.px(space::sm),
+        paint_tool_icon(dc,ui,ToolIcon::search,{area.left + ui.px(space::sm),
             (area.top + area.bottom - ui.px(metrics::commandIcon)) / 2}, focused ? c.focus : c.muted);
 }
 
@@ -4625,33 +4759,11 @@ bool HorizontalDrag::begin(HWND owner, int x) noexcept {
     return true;
 }
 
-namespace {
-struct PaneFrameNotification {
-    HWND owner;
-    UINT message;
-    UINT_PTR token;
-};
-
-void CALLBACK notify_pane_frame(PTP_CALLBACK_INSTANCE, void* context) noexcept {
-    const std::unique_ptr<const PaneFrameNotification> request(static_cast<PaneFrameNotification*>(context));
-    DwmFlush();
-    PostMessageW(request->owner,request->message,request->token,0);
-}
-}
-
 bool PaneFrameRequest::request(HWND owner, UINT message, int x) noexcept {
     x_ = x;
     if (token_) return true;
-
-    static std::atomic<UINT_PTR> next{1};
-    auto token = next.fetch_add(1,std::memory_order_relaxed);
-    if (!token) token = next.fetch_add(1,std::memory_order_relaxed);
-    auto* notification = new (std::nothrow) PaneFrameNotification{owner,message,token};
-    if (!notification) return false;
-    if (!TrySubmitThreadpoolCallback(notify_pane_frame,notification,nullptr)) {
-        delete notification;
-        return false;
-    }
+    const auto token = frame_token();
+    if (!request_frame(owner,message,token)) return false;
     token_ = token;
     return true;
 }
