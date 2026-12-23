@@ -88,6 +88,13 @@ int Tabs::selected() const noexcept {
     return TabCtrl_GetCurSel(window_);
 }
 
+int Tabs::face_height() const noexcept {
+    RECT bounds{};
+    if (!window_ || !tab_rect(0,bounds)) return 0;
+    const auto face = detail::tab_face(*ui_,bounds);
+    return face.bottom - face.top;
+}
+
 int Tabs::height() const noexcept {
     int height = ui_->px(tab_strip_height);
     // Document tabs occupy a single fixed-height row, even when scrolled.
@@ -146,7 +153,7 @@ void Tabs::paint(HDC dc, const RECT& dirty) const noexcept {
     GetClientRect(window_, &client);
     // The reusable bitmap can be much larger than this update.
     if (!IntersectRect(&clip, &client, &dirty)) return;
-    fill(dc, clip, ui_->colors().canvas);
+    fill(dc, clip, ui_->colors().*background_);
     const int active = selected(), count = TabCtrl_GetItemCount(window_);
     const bool enabled = IsWindowEnabled(window_) != FALSE;
     const int focused = enabled && GetFocus() == window_ && !(SendMessageW(window_,WM_QUERYUISTATE,0,0) & UISF_HIDEFOCUS)

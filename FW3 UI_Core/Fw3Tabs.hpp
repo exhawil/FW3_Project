@@ -17,6 +17,10 @@ struct TabCloseNotification {
 
 class Tabs final {
 public:
+    // Match the containing panel across theme changes.
+    Tabs() = default;
+    explicit Tabs(COLORREF Palette::*background) noexcept : background_(background) {}
+    [[nodiscard]] int face_height() const noexcept;
     bool create(HWND owner, HINSTANCE instance, UINT id, const Context& ui,
                 TabKind kind = TabKind::documents) noexcept;
     [[nodiscard]] HWND window() const noexcept { return window_; }
@@ -29,6 +33,7 @@ public:
     [[nodiscard]] int height() const noexcept;
 
 private:
+    COLORREF Palette::*background_ = &Palette::canvas;
     HWND window_{};
     const Context* ui_{};
     TabKind kind_{TabKind::documents};

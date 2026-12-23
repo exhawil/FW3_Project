@@ -10,6 +10,9 @@
 #include <set>
 #include <sstream>
 #include <iomanip>
+#include <emmintrin.h>
+#include <wincrypt.h>
+#pragma comment(lib,"crypt32.lib")
 
 namespace fs=std::filesystem;
 namespace {
@@ -84,10 +87,21 @@ bool validCategory(const std::string& value){
     return tab!=value.npos && ids.contains(value.substr(0,tab)) &&
         value.find_first_not_of(' ',tab+1)!=value.npos && value.find_first_of("\t|:",tab+1)==value.npos;
 }
-enum class Kind{Base,Alias,Category};
+fs::path customFile(){return folder()/L"user-tags.tsv";}
+fs::path tagSource();
+void writeTags(const Table& table,const fs::path& path){
+    auto temp=path;
+    temp.replace_extension(L".tmp");
+    std::ofstream out(temp,std::ios::binary);
+    for(const auto& [k,s]:table)out<<k<<'\t'<<s<<'\n';
+    out.close();
+    if(!out || !MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+        throw Text(L"저장 실패 · 폴더 권한과 디스크 공간을 확인하세요.");
+}
+enum class Kind{Base,Alias,Category,Custom};
 Table readTable(Kind kind){
     bool base=kind==Kind::Base;
-    auto path=base?baseFile():userFile(kind==Kind::Category);
+    auto path=kind==Kind::Custom?customFile():base?baseFile():userFile(kind==Kind::Category);
     if(!base && !fs::exists(path))return {};
     std::ifstream data(path,std::ios::binary);
     if(!data)throw Text(L"열기 실패 · ")+path.wstring();
@@ -102,7 +116,7 @@ Table readTable(Kind kind){
         auto tab=value.find('\t');
         if(!split || split==line.npos || value.empty() || wide(line).empty() ||
            line.find('\r')!=line.npos || line.find('\0')!=line.npos ||
-           (base && (tab==value.npos || !validCategory(value.substr(tab+1)))) ||
+           ((base||kind==Kind::Custom) && (tab==value.npos || !validCategory(value.substr(tab+1)))) ||
            (kind==Kind::Category && !validCategory(value)) ||
            (kind==Kind::Alias && tab!=value.npos) ||
            !map.emplace(line.substr(0,split),value).second)
@@ -119,6 +133,24 @@ Text changeTag(const Text& action){
     if(sep==Text::npos)throw Text(L"태그 이름이 필요합니다.");
     auto name=action.substr(start,sep-start),value=action.substr(sep+1);
     auto key=utf8(name),v=utf8(value);
+    if(action.starts_with(L"add-tag ")){
+        auto split=v.find('\t');
+        if(key.empty()||name.size()>512||name.find_first_of(L"\r\n")!=Text::npos||
+           split==v.npos||value.size()>2300||value.find_first_of(L"\r\n")!=Text::npos||
+           !validCategory(v.substr(split+1)))throw Text(L"태그 이름, 별칭과 분류를 확인하세요.");
+        auto custom=readTable(Kind::Custom);
+        if(custom.contains(key))throw Text(L"이미 등록한 태그입니다.");
+        std::ifstream source(tagSource(),std::ios::binary);
+        std::string line;
+        while(std::getline(source,line)){
+            std::istringstream row(line);
+            if(field(row)==key)throw Text(L"이미 사전에 있는 태그입니다.");
+        }
+        if(!source.eof())throw Text(L"태그 사전을 읽을 수 없습니다.");
+        custom.emplace(key,v);
+        writeTags(custom,customFile());
+        return name+L"\t"+value;
+    }
     if(key.empty() || name.size()>512 || name.find_first_of(L"\n\r")!=Text::npos ||
        value.size()>2048 || value.find_first_of(L"\r\n")!=Text::npos ||
        (!value.empty() && (v.empty() || (category?!validCategory(v):v.find('\t')!=v.npos))))
@@ -126,7 +158,7 @@ Text changeTag(const Text& action){
     auto table=readTable(category?Kind::Category:Kind::Alias);
     if(v.empty()){
         ensureDictionary();
-        auto base=readTable(Kind::Base);
+        auto base=readTable(Kind::Custom);base.merge(readTable(Kind::Base));
         if(auto it=base.find(key);it!=base.end()){
             auto tab=it->second.find('\t');
             value=wide(category?it->second.substr(tab+1):it->second.substr(0,tab));
@@ -136,19 +168,13 @@ Text changeTag(const Text& action){
         }
         table.erase(key);
     }else table[key]=v;
-    auto path=userFile(category),temp=path;
-    temp.replace_extension(L".tmp");
-    std::ofstream out(temp,std::ios::binary);
-    for(const auto& [k,s]:table)out<<k<<'\t'<<s<<'\n';
-    out.close();
-    if(!out || !MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-        throw Text(L"저장 실패 · 폴더 권한과 디스크 공간을 확인하세요.");
+    writeTags(table,userFile(category));
     return name+L"\t"+value;
 }
 fs::path tagSource(){return fs::path(LR"(\\wsl.localhost\FW3-WSL2\home\fw3\ComfyUI\custom_nodes\ComfyUI-Autocomplete-Plus\data\danbooru_tags.csv)");}
 std::string dictionaryKey(bool localOnly=false){
     std::string key="dict-v3-" FW3_VERSION;
-    for(auto& p:{baseFile(),userFile(false),userFile(true),tagSource()}) {
+    for(auto& p:{baseFile(),userFile(false),userFile(true),customFile(),tagSource()}) {
         if(localOnly && p==tagSource())break;
         std::error_code ec;
         auto stamp=fs::last_write_time(p,ec);
@@ -189,6 +215,19 @@ std::vector<Tag> dictionary(const Text& query,bool defaults) {
         if(auto edit=user.find(t.name);edit!=user.end())t.ko=edit->second;
         if(!needle.empty()) {
             Text hay=wide(t.name+","+t.alias+","+t.ko);
+            std::replace(hay.begin(),hay.end(),L' ',L'_');
+            if(FindStringOrdinal(FIND_FROMSTART,hay.c_str(),int(hay.size()),needle.c_str(),int(needle.size()),TRUE)<0)continue;
+        }
+        tags.push_back(std::move(t));
+    }
+    for(const auto& [name,v]:readTable(Kind::Custom)){
+        if(seen.contains(name))continue;
+        Tag t;
+        auto tab=v.find('\t');
+        t.name=name;t.ko=user.contains(name)?user.at(name):v.substr(0,tab);
+        t.groupName=categories.contains(name)?categories.at(name):v.substr(tab+1);
+        if(!needle.empty()){
+            auto hay=wide(name+","+t.ko);
             std::replace(hay.begin(),hay.end(),L' ',L'_');
             if(FindStringOrdinal(FIND_FROMSTART,hay.c_str(),int(hay.size()),needle.c_str(),int(needle.size()),TRUE)<0)continue;
         }
@@ -239,13 +278,60 @@ struct Work {
             fs::remove(folder()/name,ec);
     }
 };
+// Conditions are ordered (seed, timestep, prompt prefix). Keep all coordinates.
+constexpr size_t coordinates=4*48*48;
+using Direction=std::array<signed char,4*coordinates>;
+constexpr uint64_t noDirection=UINT64_MAX;
+
+// Equal weight per condition. Per-vector quantization scales cancel in cosine.
+double responseCosine(const Direction& a,const Direction& b){
+    double total=0;
+    for(size_t c=0;c<4;++c){
+        auto aa=_mm_setzero_si128(),bb=aa,ab=aa;
+        for(size_t i=c*coordinates;i<(c+1)*coordinates;i+=8){
+            auto extend=[](const signed char* p){
+                auto t=_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+                return _mm_unpacklo_epi8(t,_mm_cmpgt_epi8(_mm_setzero_si128(),t));
+            };
+            auto x=extend(a.data()+i),y=extend(b.data()+i);
+            aa=_mm_add_epi32(aa,_mm_madd_epi16(x,x));
+            bb=_mm_add_epi32(bb,_mm_madd_epi16(y,y));
+            ab=_mm_add_epi32(ab,_mm_madd_epi16(x,y));
+        }
+        auto sum=[](__m128i v){
+            int w[4];_mm_storeu_si128(reinterpret_cast<__m128i*>(w),v);
+            return double(w[0]+w[1]+w[2]+w[3]);
+        };
+        double norm=std::sqrt(sum(aa)*sum(bb));
+        if(!norm)return NAN;
+        total+=sum(ab)/norm;
+    }
+    return std::clamp(total/4,-1.,1.);
+}
 struct Sample {
+    uint64_t offset=noDirection;
     double clip=0;
     std::array<double,4> rms{};
     bool encoded=false,tested=false;
 };
 // Append complete records only. A truncated line after an interruption is ignored.
 struct ModelCache {
+    bool writeback=true;
+    fs::path directions;
+    std::ofstream vectors;
+    Direction queryVector{};
+    uint64_t length=0;
+    std::string inspectKey;
+    bool saveQuery=false;
+    void storeVector(const std::string& tag,Sample& sample,const Direction& direction){
+        if(tag==inspectKey){queryVector=direction;if(!saveQuery)return;}
+        if(!writeback || sample.offset!=noDirection)return;
+        if(!vectors.is_open())vectors.open(directions,std::ios::binary|std::ios::app);
+        if(!vectors.write(reinterpret_cast<const char*>(direction.data()),sizeof(direction)))
+            throw Text(L"반응 벡터 저장 실패 · 디스크 공간을 확인하세요.");
+        sample.offset=length;
+        length+=sizeof(direction);
+    }
     std::map<std::string,Sample> rows;
     std::ofstream log;
     fs::path path;
@@ -262,6 +348,7 @@ struct ModelCache {
         log<<" ;\n";
     }
     void flush() {
+        if(vectors.is_open()&&!vectors.flush())throw Text(L"반응 벡터 저장 실패 · 디스크 공간을 확인하세요.");
         log.flush();
         if(!log)throw Text(L"분석 캐시를 저장할 수 없습니다. 디스크 공간을 확인하세요.");
     }
@@ -316,6 +403,9 @@ struct ModelCache {
         uint64_t key=14695981039346656037ull;
         for(auto c:name)key=(key^c)*1099511628211ull;
         auto file=dir/(std::to_wstring(key)+L"-"+std::to_wstring(bytes)+L"-"+std::to_wstring(stamp.time_since_epoch().count())+L".tsv");
+        directions=file;
+        directions.replace_extension(L".delta-v1.i8");
+        if(fs::exists(directions))length=fs::file_size(directions);
         std::ifstream in(file);
         bool imported=false;
         for(std::string line;std::getline(in,line);){
@@ -329,6 +419,9 @@ struct ModelCache {
             if(type=='C'){
                 double v;
                 if(r>>v && std::isfinite(v)){s.clip=v;s.encoded=true;}
+            }else if(type=='V'){
+                uint64_t offset;
+                if((r>>offset)&&offset<=length&&length-offset>=sizeof(Direction))s.offset=offset;
             }else if(type=='U'){
                 std::array<double,4> values;
                 bool ok=true;
@@ -377,6 +470,53 @@ struct Estimate {
         return msg;
     }
 };
+// Compare signed UNet responses, keeping RMS for the independent strength column.
+Text inspectResponse(const ModelCache& cache,const Tag& query,const Text& model,
+                     const std::array<double,4>& totals,size_t count){
+    struct Match{double similarity,score;const std::string* name;};
+    std::vector<Match> matches;
+    std::vector<const decltype(cache.rows)::value_type*> candidates;
+    size_t missing=0;
+    for(const auto& entry:cache.rows){
+        const auto& [name,s]=entry;
+        if(!s.tested||name==query.name)continue;
+        if(s.offset==noDirection){++missing;continue;}
+        candidates.push_back(&entry);
+    }
+    std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){return a->second.offset<b->second.offset;});
+    std::ifstream file(cache.directions,std::ios::binary);
+    uint64_t pos=0;
+    Direction vector;
+    bool valid=std::isfinite(responseCosine(cache.queryVector,cache.queryVector));
+    if(valid)for(auto entry:candidates){
+        const auto& [name,s]=*entry;
+        if((matches.size()&255)==0)checkCancel();
+        if(s.offset!=pos)file.seekg(s.offset);
+        if(!file.read(reinterpret_cast<char*>(vector.data()),sizeof(vector)))
+            throw Text(L"반응 벡터 캐시를 읽지 못했습니다.");
+        pos=s.offset+sizeof(vector);
+        double similarity=responseCosine(cache.queryVector,vector);
+        if(!std::isfinite(similarity))continue;
+        double sum=0;
+        for(size_t k=0;k<4;++k)if(totals[k]>0)sum+=s.rms[k]*100.0*count/totals[k];
+        matches.push_back({similarity,sum/4,&name});
+    }
+    const auto limit=std::min<size_t>(20,matches.size());
+    std::partial_sort(matches.begin(),matches.begin()+limit,matches.end(),[](const Match& a,const Match& b){
+        return a.similarity==b.similarity?*a.name<*b.name:a.similarity>b.similarity;
+    });
+    std::ostringstream out;
+    out<<std::setprecision(10)<<"{\"model\":"<<json(utf8(model))<<",\"tag\":"<<json(query.name)
+       <<",\"referenceCount\":"<<count<<",\"value\":"<<query.score[0]<<",\"rms\":[";
+    for(int k=0;k<4;++k)out<<(k?",":"")<<query.rms[0][k];
+    out<<"],\"metric\":\"mean_cosine_delta_v1\",\"vectorCount\":"<<matches.size()<<",\"missingVectors\":"<<missing<<",\"validDirection\":"<<(valid?"true":"false")<<",\"matches\":[";
+    for(size_t i=0;i<limit;++i){
+        const auto& m=matches[i];
+        out<<(i?",":"")<<"{\"tag\":"<<json(*m.name)<<",\"value\":"<<m.score<<",\"distance\":"<<(1-m.similarity)<<",\"similarity\":"<<m.similarity<<"}";
+    }
+    out<<"]}";
+    return wide(out.str());
+}
 bool measure(const Text& name,const std::vector<Tag>& tags,const std::vector<size_t>& ids,bool unet,int m,
              const Progress& report,ModelCache& cache,Estimate& eta) {
     checkCancel();cache.verify();
@@ -394,10 +534,21 @@ bool measure(const Text& name,const std::vector<Tag>& tags,const std::vector<siz
     eta.begin();
     report(percent(),label,eta.detail());
     size_t received=0;
+    std::vector<Direction> batchVectors;
+    size_t parts=0;
     auto code=probeAdapter(probeTorch,unet?L"unet":L"clip",[&](const std::string& line){
         if(line=="graph"){label+=L" · CUDA Graph";report(percent(),label,eta.detail());}
         if(line=="encoding")report(percent(),label,L"CLIP 조건 생성 중 · "+eta.detail());
         if(line=="loading")report(percent(),label,L"UNet 로딩 중 · "+eta.detail());
+        if(unet&&line.starts_with("dir1 ")){
+            if(parts>=64||line.size()!=5+coordinates/3*4)throw Text(L"잘못된 UNet 벡터 길이");
+            if(parts%4==0)batchVectors.emplace_back();
+            DWORD bytes=DWORD(coordinates);
+            auto dst=reinterpret_cast<BYTE*>(batchVectors.back().data()+(parts%4)*coordinates);
+            if(!CryptStringToBinaryA(line.data()+5,DWORD(line.size()-5),CRYPT_STRING_BASE64,dst,&bytes,nullptr,nullptr)||bytes!=coordinates)
+                throw Text(L"UNet 벡터 수신 오류");
+            ++parts;return;
+        }
         if(!line.starts_with("values "))return;
         std::istringstream row(line.substr(7));
         size_t n=0;
@@ -406,12 +557,20 @@ bool measure(const Text& name,const std::vector<Tag>& tags,const std::vector<siz
             const auto& key=tags[ids[received++]].name;
             auto& s=cache.rows[key];
             if(unet){
+                if(n>=batchVectors.size()||parts%4)throw Text(L"UNet 벡터 누락");
                 s.rms[0]=d;
                 for(int i=1;i<4;++i)if(!(row>>s.rms[i])||!std::isfinite(s.rms[i]))throw Text(L"분석 조건 누락");
                 s.tested=true;
+                cache.storeVector(key,s,batchVectors[n]);
             }else{s.clip=d;s.encoded=true;}
-            cache.save(key,s,unet);++n;
+            if(cache.writeback&&(key!=cache.inspectKey||cache.saveQuery)){
+                cache.save(key,s,unet);
+                if(unet)cache.log<<key<<'\t'<<"V "<<s.offset<<" ;\n";
+            }
+            ++n;
         }
+        if(unet&&parts!=n*4)throw Text(L"UNet 벡터 수 불일치");
+        batchVectors.clear();parts=0;
         cache.flush();
         eta.advance(n);
         if(eta.done==eta.total || Clock::now()-eta.last>=std::chrono::seconds(1))
@@ -527,7 +686,7 @@ Text probeDictionary(bool refresh,const std::function<void(Text)>& publish){
 Text probeCommand(const Text& action,const Progress& report) {
     auto start=Clock::now();
     fs::create_directories(folder());
-    if(action.starts_with(L"alias ") || action.starts_with(L"category "))return changeTag(action);
+    if(action.starts_with(L"add-tag ") || action.starts_with(L"alias ") || action.starts_with(L"category "))return changeTag(action);
     if(action==L"probe-dict")return probeDictionary(false,{});
     const Text models=modelCommand(L"models",report);
     if(action==L"probe-list") {
@@ -541,8 +700,12 @@ Text probeCommand(const Text& action,const Progress& report) {
     std::wistringstream args(action.substr(6));
     Text mode,model[2],filter,category;
     std::getline(args,mode,L'|');std::getline(args,model[0],L'|');std::getline(args,model[1],L'|');
-    std::getline(args,category,L'|');std::getline(args,filter);
-    if(mode!=L"fast" && mode!=L"standard" && mode!=L"full" && mode!=L"all") throw Text(L"분석 범위를 확인하세요.");
+    std::getline(args,category,L'|');
+    const bool buildVectors=mode==L"inspect-build";
+    const bool inspect=buildVectors||mode==L"inspect";
+    const bool current=inspect||mode==L"prompt";
+    if(!current)std::getline(args,filter);
+    if(!current && mode!=L"fast" && mode!=L"standard" && mode!=L"full" && mode!=L"all") throw Text(L"분석 범위를 확인하세요.");
     int count=model[1].empty()?1:2;
     if(model[0]==model[1])throw Text(L"서로 다른 모델을 선택하세요.");
     for(int i=0;i<count;++i)
@@ -551,8 +714,31 @@ Text probeCommand(const Text& action,const Progress& report) {
     Work cleanup;
     fs::remove(folder()/L"cancel.flag");
     std::ofstream(folder()/L"active.flag")<<"active";
-    report(1,L"사전 분류",L"Autocomplete Plus");
-    auto tags=dictionary(filter);
+    std::vector<Tag> tags;
+    if(current){
+        report(1,inspect?L"UNet 반응도 검사":L"현재 프롬프트",L"측정 항목 확인 중");
+        std::set<std::string> seen;
+        for(Text line;std::getline(args,line);){
+            if(line.empty())continue;
+            if(line.size()>8000||line.find_first_of(L"\r\t\v\f\u0085\u2028\u2029")!=Text::npos)
+                throw Text(L"프롬프트 문구의 길이 또는 줄바꿈을 확인하세요.");
+            auto name=utf8(line);
+            std::replace(name.begin(),name.end(),' ','_');
+            if(!seen.insert(name).second)continue;
+            Tag t;t.name=name;t.groupName="other";t.sub="기타";tags.push_back(std::move(t));
+        }
+        if(tags.empty()||model[1].size()||!category.empty())throw Text(L"측정할 프롬프트를 확인하세요.");
+        if(inspect&&tags.size()!=1)throw Text(L"검사할 문구를 한 줄로 입력하세요.");
+        // Enrichment is optional. Prompt probes work without Autocomplete Plus.
+        try{
+            std::map<std::string,Tag*> wanted;
+            for(auto& t:tags)wanted.emplace(t.name,&t);
+            if(!inspect)for(auto& t:dictionary({}))if(auto it=wanted.find(t.name);it!=wanted.end())*it->second=std::move(t);
+        }catch(const Text&){}
+    }else{
+        report(1,L"사전 분류",L"Autocomplete Plus");
+        tags=dictionary(filter);
+    }
     auto key=utf8(category);
     if(!key.empty())std::erase_if(tags,[&](const Tag& t){return t.groupName!=key && t.groupName+":"+t.sub!=key;});
     if(tags.empty())throw Text(L"조건에 맞는 태그가 없습니다.");
@@ -564,7 +750,8 @@ Text probeCommand(const Text& action,const Progress& report) {
     tags=std::move(chosen);
     for(size_t i=0;i<ids.size();++i)ids[i]=i;
     ModelCache cache[2];
-    size_t reused[2]{};
+    std::array<double,4> totals{};
+    size_t reused[2]{},referenceCount=0;
     auto run=[&](bool unet){
         std::vector<size_t> missing[2];
         Estimate eta;
@@ -572,17 +759,18 @@ Text probeCommand(const Text& action,const Progress& report) {
         eta.load=unet?15:10;
         eta.clip=!unet;
         for(int m=0;m<count;++m){
-            if(!unet)cache[m].open(model[m]);
+            if(!unet){cache[m].open(model[m]);cache[m].writeback=!current;}
             for(auto i:ids){
                 auto& s=cache[m].rows[tags[i].name];
-                if(!(unet?s.tested:s.encoded))missing[m].push_back(i);
+                if(current||!(unet?s.tested&&s.offset!=noDirection:s.encoded))missing[m].push_back(i);
             }
             eta.total+=missing[m].size();
             eta.blocks+=!missing[m].empty();
             if(unet)reused[m]=ids.size()-missing[m].size();
+            else if(current)eta.following=ids.size()*0.060+15;
             else if(mode==L"all"){
                 size_t remaining=0;
-                for(auto i:ids)if(!cache[m].rows.at(tags[i].name).tested)++remaining;
+                for(auto i:ids)if(cache[m].rows.at(tags[i].name).offset==noDirection)++remaining;
                 if(remaining)eta.following+=remaining*0.060+15;
             }
         }
@@ -604,14 +792,45 @@ Text probeCommand(const Text& action,const Progress& report) {
                 if(unet)for(int k=0;k<4;++k)values[k*ids.size()+i]=s.rms[k];
                 else tag.clip[m]=s.clip;
             }
-            if(unet)normalize(tags,ids,m,values);
+            if(unet&&current){
+                // Normalize against all available model measurements, not just a small prompt.
+                totals.fill(0);
+                size_t samples=0;
+                for(auto& [name,sample]:cache[m].rows)if(sample.tested){
+                    for(int k=0;k<4;k++)totals[k]+=sample.rms[k];
+                    ++samples;
+                }
+                referenceCount=samples;
+                for(auto i:ids){
+                    auto& tag=tags[i];tag.tested=true;tag.rms[m]=cache[m].rows.at(tag.name).rms;
+                    for(int k=0;k<4;k++)if(totals[k]>0)tag.score[m]+=25*tag.rms[m][k]*samples/totals[k];
+                }
+            }else if(unet)normalize(tags,ids,m,values);
         }
     };
-    run(false);
+    if(inspect){
+        auto& c=cache[0];c.open(model[0]);c.writeback=buildVectors;
+        c.inspectKey=tags.front().name;
+        if(buildVectors){
+            c.saveQuery=c.rows.contains(c.inspectKey)&&c.rows.at(c.inspectKey).tested&&c.rows.at(c.inspectKey).offset==noDirection;
+            for(const auto& [name,s]:c.rows)if(s.tested&&s.offset==noDirection&&name!=c.inspectKey){
+                ids.push_back(tags.size());
+                Tag tag;tag.name=name;tags.push_back(std::move(tag));
+            }
+            if(fs::space(folder()).available<(ids.size()-1+c.saveQuery)*sizeof(Direction))
+                throw Text(L"반응 벡터를 저장할 디스크 공간이 부족합니다.");
+        }
+    }
+    else run(false);
     auto clipEnd=Clock::now();
     auto priority=[&](size_t i){return std::max(tags[i].clip[0],tags[i].clip[1]);};
-    if(mode!=L"all")ids=shortlist(tags,mode==L"fast"?96:mode==L"standard"?384:1024,[&](auto i,auto j){return priority(i)>priority(j);});
+    if(!current && mode!=L"all")ids=shortlist(tags,mode==L"fast"?96:mode==L"standard"?384:1024,[&](auto i,auto j){return priority(i)>priority(j);});
     run(true);
+    if(inspect){
+        checkCancel();
+        report(99,L"코사인 유사도 비교",L"네 조건의 UNet 출력 차이");
+        return inspectResponse(cache[0],tags.front(),model[0],totals,referenceCount);
+    }
     auto end=Clock::now();
     auto seconds=[](auto a,auto b){return std::chrono::duration<double>(b-a).count();};
     report(99,L"결과 저장",L"CSV · JSON");
@@ -619,7 +838,7 @@ Text probeCommand(const Text& action,const Progress& report) {
     std::stable_sort(tags.begin(),tags.end(),[](auto& a,auto& b){return a.score[0]>b.score[0];});
     std::ofstream j(folder()/L"result.tmp",std::ios::binary),f(folder()/L"table.tmp",std::ios::binary);
     j<<std::setprecision(8)<<"{\"id\":"<<json(utf8(id))<<",\"model\":"<<json(utf8(model[0]))<<",\"other\":"<<json(utf8(model[1]))
-        <<",\"cacheVersion\":1,\"mode\":"<<json(utf8(mode))<<",\"category\":"<<json(utf8(category))<<",\"filter\":"<<json(utf8(filter))
+        <<",\"referenceCount\":"<<referenceCount<<",\"cacheVersion\":1,\"mode\":"<<json(utf8(mode))<<",\"category\":"<<json(utf8(category))<<",\"filter\":"<<json(utf8(filter))
         <<",\"reusedA\":"<<reused[0]<<",\"reusedB\":"<<reused[1]<<",\"matched\":"<<found<<",\"tested\":"<<ids.size()<<",\"seconds\":"<<seconds(start,end)
         <<",\"clipSeconds\":"<<seconds(start,clipEnd)<<",\"unetSeconds\":"<<seconds(clipEnd,end)<<",\"rows\":[";
     f<<std::setprecision(12)<<"\xef\xbb\xbf" "tag,group,source_category,frequency,clip_A,clip_B,score_A,score_B,group_A,group_B,diff_A_B,common,rms_A1,rms_A2,rms_A3,rms_A4,rms_B1,rms_B2,rms_B3,rms_B4,subgroup,korean\r\n";
@@ -635,7 +854,7 @@ Text probeCommand(const Text& action,const Progress& report) {
         };
         value("ca",t.clip[0],true);value("cb",t.clip[1],count==2);
         value("a",t.score[0],t.tested);value("b",t.score[1],t.tested && count==2);
-        value("ga",t.relative[0],t.tested);value("gb",t.relative[1],t.tested && count==2);
+        value("ga",t.relative[0],t.tested&&!current);value("gb",t.relative[1],t.tested && count==2);
         value("delta",t.score[0]-t.score[1],t.tested && count==2);
         value("common",std::min(t.score[0],t.score[1]),t.tested && count==2);
         for(int m=0;m<2;++m)for(auto x:t.rms[m]) {f<<',';if(t.tested && m<count) f<<x;}

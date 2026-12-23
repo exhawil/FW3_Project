@@ -32,6 +32,9 @@ Text probeDictionary(bool refresh,const std::function<void(Text)>& publish);
 Text probeResult(const Text& id);
 void cancelProbe();
 
+std::filesystem::path imageFolder();
+std::filesystem::path defaultImageFolder();
+void setImageFolder(const std::filesystem::path& folder);
 Text generationModels();
 Text samplingOptions();
 void prepareLayer(const Progress& report);

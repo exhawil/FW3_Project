@@ -16,7 +16,7 @@ constexpr char help[] =
     "FW3 ImageView\n"
     "  fw3image open FILE [--page N | --entry NAME]\n"
     "  fw3image open FOLDER\n"
-    "  fw3image follow FILE.png|FOLDER (pipe UTF-8 PNG filenames, @progress 0..100, @status PERCENT ELAPSED_MS STAGE or @idle)\n"
+    "  fw3image follow FILE.png|FOLDER (pipe UTF-8 PNG filenames, @progress 0..100, @status PERCENT ELAPSED_MS STAGE or @idle, @preview JPEG hex with @preview+ chunks and @preview-end)\n"
     "  fw3image list ARCHIVE\n"
     "  fw3image info FILE [--page N | --entry NAME]\n"
     "  fw3image preview FILE WIDTH HEIGHT\n"

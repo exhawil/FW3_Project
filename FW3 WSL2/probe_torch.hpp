@@ -56,7 +56,7 @@ if phase=='clip':
         pool=encode(tags[i:i+48],False)
         emit(1-torch.nn.functional.cosine_similarity(pool.float(),origin.float(),dim=-1))
     sys.exit()
-import gc
+import gc,base64
 batch=4
 net=None
 conditions=[]
@@ -105,15 +105,28 @@ def encode_block(block):
 def measure_block(n):
     refs=[]
     pending=[]
+    directions=[]
     for i in range(0,n,batch):
         if not pending:check()
         values=[]
+        deltas=[]
         for j,(x,ts,c) in enumerate(conditions):
             z=op(x,ts,v[c,i:i+batch],adm[c,i:i+batch])
             if i==0:refs.append(z[:1].clone())
-            values.append((z[:n-i]-refs[j]).square().mean((1,2,3)).sqrt()[int(i==0):])
+            delta=(z[:n-i]-refs[j])[int(i==0):]
+            values.append(delta.square().mean((1,2,3)).sqrt())
+            deltas.append(delta.flatten(1))
+        directions.append(torch.stack(deltas,dim=1))
         pending.append(torch.stack(values,dim=1))
         if len(pending)==4 or i+batch>=n:
+            d=torch.cat(directions)
+            scale=d.abs().amax(dim=2,keepdim=True).clamp_min_(1e-30)
+            packed=(d/scale*127).round_().to(torch.int8).cpu().numpy()
+            # Each line is below the host's 16 KiB pipe limit.
+            for record in packed:
+                for condition in record:
+                    print('dir1',base64.b64encode(condition).decode('ascii'))
+            directions.clear()
             emit(torch.cat(pending).flatten())
             pending.clear()
 

@@ -64,7 +64,7 @@ constexpr COLORREF hex(unsigned rgb) noexcept {
 }
 
 constexpr Palette light{
-    hex(0xE5ECF4), hex(0xFFFFFF), hex(0xF8FAFD), hex(0x102236), hex(0x40566F),
+    hex(0xFFFFFF), hex(0xFFFFFF), hex(0xF8FAFD), hex(0x102236), hex(0x40566F),
     hex(0xB8C7D9), hex(0x637892), hex(0x204CC4), hex(0x193FAF), hex(0x143489),
     hex(0xFFFFFF), hex(0x204CC4), hex(0xDFEBFC), hex(0xC9DDFB), hex(0x586A80),
     hex(0x1A664E), hex(0xAE2D40), hex(0xECF0F7)

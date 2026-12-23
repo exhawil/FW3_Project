@@ -16,6 +16,8 @@
 #include <shobjidl.h>
 #include <windowsx.h>
 #include <gdiplus.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <charconv>
@@ -38,7 +40,8 @@ constexpr int remotePhotosId = 116, remoteAlbumsId = 117, remoteSettingsId = 118
     remoteRefreshId = 120, remoteOriginalId = 121, remoteFavoriteId = 122, remoteAddId = 123, remoteUploadId = 124,
     remoteLoginId = 125, remoteLogoutId = 126, localTabId = 127, remoteTabId = 128;
 constexpr int backId = 129, clearFilterId = 130, copyId = 131, shortcutsId = 132,
-    rotateLeftId = 133, rotateRightId = 134, flipXId = 135, flipYId = 136, resetRotationId = 137;
+    rotateLeftId = 133, rotateRightId = 134, flipXId = 135, flipYId = 136, resetRotationId = 137,
+    imageInfoId = 138, shortcutHelpId = 139;
 constexpr UINT actualId = 210, verticalId = 211, horizontalId = 212, proportionalId = 213;
 constexpr UINT nearestId = 220, spanv2Id = 225;
 constexpr UINT registerId = 230, unregisterId = 231, zoomInId = 240, zoomOutId = 241, fullscreenId = 242;
@@ -46,6 +49,19 @@ constexpr UINT backgroundId = 250;
 constexpr UINT_PTR resizeTimer = 1, toastTimer = 2, navigationTimer = 3;
 constexpr UINT toastDuration = 1700;
 constexpr UINT navigationDelay = 125;
+constexpr wchar_t shortcutText[] =
+    L"파일 열기  Ctrl+O     폴더 열기  Ctrl+Shift+O\n"
+    L"저장  Ctrl+S     복사  Ctrl+C     영역 캡처  S\n"
+    L"목록과 이미지 전환  G     항목 열기  Enter\n"
+    L"이전 / 다음  ← / →     처음 / 마지막  Home / End\n"
+    L"전체화면  F / F11     즐겨찾기  Shift+F\n"
+    L"이미지 정보  Tab     단축키 도움말  ?\n"
+    L"이미지 또는 타일 크기  + / −     보기 모드 순환  0\n"
+    L"원래 크기  1     세로 / 가로 / 비율 채우기  2 / 3 / 4\n"
+    L"회전  Q / W     초기화  R     좌우 / 상하 반전  [ / ]\n"
+    L"투명 배경  B     확대 보간  I\n"
+    L"Immich 검색  Ctrl+F     새로 고침  F5     상위 목록  Backspace\n"
+    L"Esc  전체화면에서 바로 닫기 · 일반 창에서는 확대 초기화 또는 뒤로";
 enum class PanDrag { none, left, middle };
 constexpr UINT qualityPaintMessage = WM_APP + 2, panMessage = WM_APP + 11;
 constexpr UINT imageSavedMessage = WM_APP + 4;
@@ -170,7 +186,40 @@ struct GenerationStatus {
     ULONGLONG elapsed=0, received=0;
     int percent=-2;
 };
+constexpr UINT previewMessage=WM_APP+91;
+struct GenerationPreview {
+    BITMAPINFO bitmap{};
+    std::vector<DWORD> pixels;
+    bool decode(IWICImagingFactory* factory,std::vector<BYTE>& bytes){
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICFormatConverter> converter;
+        UINT w=0,h=0;
+        if(!factory||bytes.empty()||FAILED(factory->CreateStream(&stream))||
+           FAILED(stream->InitializeFromMemory(bytes.data(),DWORD(bytes.size())))||
+           FAILED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder))||
+           FAILED(decoder->GetFrame(0,&frame))||FAILED(frame->GetSize(&w,&h))||!w||!h||w>2048||h>2048||
+           FAILED(factory->CreateFormatConverter(&converter))||
+           FAILED(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppBGR,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))return false;
+        bitmap.bmiHeader={sizeof(BITMAPINFOHEADER),LONG(w),-LONG(h),1,32,BI_RGB};
+        pixels.resize(w*h);
+        return SUCCEEDED(converter->CopyPixels(nullptr,w*4,w*h*4,reinterpret_cast<BYTE*>(pixels.data())));
+    }
+    void draw(HDC dc,RECT area,COLORREF background)const{
+        int w=bitmap.bmiHeader.biWidth,h=-bitmap.bmiHeader.biHeight;
+        double scale=std::min(double(area.right)/w,double(area.bottom)/h);
+        int dx=int(w*scale),dy=int(h*scale),x=(area.right-dx)/2,y=(area.bottom-dy)/2;
+        int saved=SaveDC(dc);
+        SetStretchBltMode(dc,HALFTONE);SetBrushOrgEx(dc,0,0,nullptr);
+        StretchDIBits(dc,x,y,dx,dy,0,0,w,h,pixels.data(),&bitmap,DIB_RGB_COLORS,SRCCOPY);
+        ExcludeClipRect(dc,x,y,x+dx,y+dy);ui::fill(dc,area,background);
+        RestoreDC(dc,saved);
+    }
+};
 struct FollowState {
+    GenerationPreview preview;
     std::mutex mutex;
     HWND launcher{};
     fs::path latest;
@@ -194,6 +243,12 @@ class Window {
     ViewGeometry view;
     ViewGeometry captureInitialView;
     HWND toast = nullptr;
+    HWND imageInfo = nullptr;
+    bool imageInfoEnabled = false;
+    RECT imageInfoBounds{};
+    std::wstring imageInfoText;
+    HWND shortcutHelp = nullptr;
+    bool shortcutHelpEnabled = false;
     std::wstring toastCategory, toastValue;
     static constexpr int toastRadius = 6;
     wchar_t rotationText[24]{};
@@ -205,6 +260,7 @@ class Window {
     bool fullscreen = false, revealBar = false;
     int generation = -1;
     GenerationStatus details;
+    GenerationPreview generationPreview;
     ui::detail::PaintBuffer statusBuffer;
     ULONGLONG elapsedTenths=0;
     struct StatusLayout {
@@ -471,12 +527,14 @@ class Window {
             layout_toast();
             InvalidateRect(toast, nullptr, FALSE);
         }
+        if (imageInfo) InvalidateRect(imageInfo, nullptr, FALSE);
+        if (shortcutHelp) InvalidateRect(shortcutHelp, nullptr, FALSE);
     }
     void layout_toast(bool show = false) {
         if (!toast || (!show && !toastUntil)) return;
         const auto area = viewport();
         const int margin = core.px(ui::space::lg);
-        const int width = std::min(core.px(218), int(area.right) - 2 * margin);
+        const int width = std::min(core.px(feed && toastValue.size()>20?640:218), int(area.right) - 2 * margin);
         const int height = core.px(55);
         if (width <= 0 || area.bottom < height + 2 * margin) {
             ShowWindow(toast, SW_HIDE);
@@ -520,6 +578,80 @@ class Window {
         const int left = core.px(25), right = r.right - core.px(12);
         core.text(dc, {left, core.px(7), right, core.px(27)}, toastCategory.c_str(), ui::Type::caption, c.muted);
         core.text(dc, {left, core.px(25), right, core.px(48)}, toastValue.c_str(), ui::Type::strong, c.text);
+    }
+    bool can_show_image_info() const {
+        return image && !folder.active() && !capture.active() && generationPreview.pixels.empty();
+    }
+    void format_image_info(wchar_t (&summary)[96]) const {
+        const auto scale = view.scale(bounds(), *image) * 100.0;
+        const auto* prefix = remoteView == RemoteView::photo && !remoteOriginal ? L"미리보기 " : L"";
+        swprintf_s(summary, L"%ls%u × %u px   ·   %.1f%%", prefix, image->sourceWidth, image->sourceHeight, scale);
+    }
+    void update_image_info() {
+        if (!imageInfo) return;
+        const auto area = viewport();
+        const int margin = core.px(ui::space::md), height = core.px(55);
+        const int width = std::min(core.px(304), int(area.right) - 2 * margin);
+        if (!imageInfoEnabled || !can_show_image_info() || width <= 0 || area.bottom < height + 2 * margin) {
+            if (IsWindowVisible(imageInfo)) ShowWindow(imageInfo, SW_HIDE);
+            return;
+        }
+        const RECT panel{margin, margin, margin + width, margin + height};
+        if (!IsWindowVisible(imageInfo) || !EqualRect(&panel, &imageInfoBounds)) {
+            SetWindowPos(imageInfo, HWND_TOP, panel.left, panel.top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            imageInfoBounds = panel;
+        }
+        wchar_t summary[96]{};
+        format_image_info(summary);
+        auto text = filename + L"\n" + summary;
+        if (text != imageInfoText) {
+            imageInfoText = std::move(text);
+            SetWindowTextW(imageInfo, imageInfoText.c_str());
+            InvalidateRect(imageInfo, nullptr, FALSE);
+        }
+    }
+    void draw_image_info(const DRAWITEMSTRUCT& item) const {
+        const auto& palette = core.colors();
+        const auto area = item.rcItem;
+        ui::fill(item.hDC, area, palette.surface);
+        ui::frame(item.hDC, area, core.high_contrast() ? palette.border : palette.line, core.px(1));
+        if (!can_show_image_info()) return;
+        wchar_t summary[96]{};
+        format_image_info(summary);
+        const int inset = core.px(ui::space::md);
+        core.text(item.hDC, {inset, core.px(5), area.right - inset, core.px(28)},
+                  filename.c_str(), ui::Type::strong, palette.text);
+        core.text(item.hDC, {inset, core.px(28), area.right - inset, core.px(49)},
+                  summary, ui::Type::caption, palette.muted);
+    }
+    void layout_shortcut_help() {
+        if (!shortcutHelp) return;
+        const auto area = viewport();
+        const int margin = core.px(ui::space::md);
+        const int width = std::min(core.px(448), int(area.right) - 2 * margin);
+        if (!shortcutHelpEnabled || capture.active() || width <= 2 * margin || area.bottom <= 2 * margin) {
+            ShowWindow(shortcutHelp, SW_HIDE);
+            return;
+        }
+        RECT text{0, 0, width - 2 * margin, 0};
+        if (const auto dc = GetDC(hwnd)) {
+            const auto font = SelectObject(dc, core.font(ui::Type::body));
+            DrawTextW(dc, shortcutText, -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, font);
+            ReleaseDC(hwnd, dc);
+        }
+        const int height = std::min(int(area.bottom) - 2 * margin, int(text.bottom) + 2 * margin);
+        SetWindowPos(shortcutHelp, HWND_TOP, area.right - width - margin, margin, width, height,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    void draw_shortcut_help(const DRAWITEMSTRUCT& item) const {
+        const auto& palette = core.colors();
+        ui::fill(item.hDC, item.rcItem, palette.surface);
+        ui::frame(item.hDC, item.rcItem, core.high_contrast() ? palette.border : palette.line, core.px(1));
+        auto text = item.rcItem;
+        const int inset = core.px(ui::space::md);
+        InflateRect(&text, -inset, -inset);
+        core.text(item.hDC, text, shortcutText, ui::Type::body, palette.text, DT_WORDBREAK | DT_NOPREFIX);
     }
     void update_visibility() {
         const bool tiles = folder.active(), toolbar = toolbar_visible();
@@ -600,6 +732,7 @@ class Window {
             folder.layout(grid);
         }
         layout_toast();
+        layout_shortcut_help();
         if (source.empty() && !folder.active()) {
             const auto panel = start_panel(content);
             const int width = core.px(120);
@@ -812,18 +945,7 @@ class Window {
         }
     }
     void shortcuts() {
-        MessageBoxW(hwnd,
-            L"파일 열기  Ctrl+O     폴더 열기  Ctrl+Shift+O\n"
-            L"다른 이름으로 저장  Ctrl+S     이미지 복사  Ctrl+C\n\n"
-            L"목록과 이미지 전환  G     선택한 항목 열기  Enter\n"
-            L"이전 / 다음  ← / →     처음 / 마지막  Home / End\n"
-            L"이미지 또는 타일 크기  + / −     전체화면  F 또는 F11\n"
-            L"보기 모드 순환  0     원래 크기  1     세로 / 가로 / 비율 채우기  2 / 3 / 4\n"
-            L"회전  Q / W     회전 초기화  R     좌우 / 상하 반전  [ / ]\n"
-            L"투명 배경  B     확대 보간  I     영역 캡처  S\n\n"
-            L"Immich 사진 검색  Ctrl+F     새로 고침  F5     상위 목록  Backspace\n"
-            L"Esc  확대·이동 초기화 → 전체화면 해제 → 상위 목록 또는 닫기",
-            L"FW3 ImageView · 단축키", MB_OK);
+        MessageBoxW(hwnd, shortcutText, L"FW3 ImageView · 단축키", MB_OK);
     }
     void reset_rotation() {
         if (!image) return;
@@ -896,7 +1018,7 @@ class Window {
             if (remoteView == RemoteView::photo && page < remotePhotos.size()) {
                 AppendMenuW(remote, enabled, remoteOriginalId, L"원본 다운로드…");
                 AppendMenuW(remote, enabled, remoteFavoriteId,
-                            remotePhotos[page].favorite ? L"즐겨찾기 해제" : L"즐겨찾기에 추가");
+                            remotePhotos[page].favorite ? L"즐겨찾기 해제\tShift+F" : L"즐겨찾기에 추가\tShift+F");
                 AppendMenuW(remote, enabled, remoteAddId, L"앨범에 추가…");
             }
             AppendMenuW(remote, enabled, remoteUploadId, L"사진 업로드…");
@@ -1567,7 +1689,7 @@ class Window {
         }
     }
     void recycle_image() {
-        if (!image || archive || remoteView == RemoteView::photo || shownPage != page || capture.active() || saveThread.joinable()) return;
+        if ((feed && pending) || !image || archive || remoteView == RemoteView::photo || shownPage != page || capture.active() || saveThread.joinable()) return;
         const auto selected = documentPath.parent_path() / filename;
         if (!ui::confirm_recycle(hwnd, filename.c_str())) return;
         if (!recycle_file(selected)) {
@@ -1627,6 +1749,8 @@ class Window {
         }
         end_pan();
         if (toast) ShowWindow(toast, SW_HIDE);
+        if (imageInfo) ShowWindow(imageInfo, SW_HIDE);
+        if (shortcutHelp) ShowWindow(shortcutHelp, SW_HIDE);
         SetFocus(hwnd);
         captureInitialView = view;
         if (capture.begin(hwnd) && capture.update(core, capture_plane())) return;
@@ -1637,6 +1761,7 @@ class Window {
         end_pan();
         capture.end();
         view = captureInitialView;
+        layout_shortcut_help();
         repaint_view();
     }
     void capture_options() {
@@ -1804,6 +1929,7 @@ class Window {
                            UnitPixel);
     }
     void refresh_picture(bool redrawFooter = true) {
+        if (redrawFooter) update_image_info();
         // A fullscreen swap chain can occupy the entire client area. WS_CLIPCHILDREN
         // then leaves no parent WM_PAINT region, even when a new frame is ready.
         if (gpuVisible && image && !IsIconic(hwnd)) {
@@ -1836,7 +1962,10 @@ class Window {
         const LONG barTop=client.bottom-progress_height();
         if(generation>=0 && paint.rcPaint.bottom>barTop)paint_status(dc,paint.rcPaint);
         if(paint.rcPaint.top>=barTop){EndPaint(hwnd,&paint);return;}
-        if (folder.active()) {
+        if (!generationPreview.pixels.empty()&&!folder.active()&&area.right>0&&area.bottom>0){
+            show_gpu(false);
+            generationPreview.draw(dc,area,palette.canvas);
+        } else if (folder.active()) {
             if (remoteView != RemoteView::none) paint_gallery_header(dc, paint.rcPaint);
             folder.paint(dc, paint.rcPaint);
         } else if (image && area.right && area.bottom && paint.rcPaint.top < toolbar.top) {
@@ -1895,11 +2024,53 @@ class Window {
             if (!folder.active()) core.text(dc, toolbarLayout.item(0, 0), filename.c_str(), ui::Type::body, palette.text);
         }
         EndPaint(hwnd, &paint);
+        update_image_info();
         update_capture();
     }
 
 public:
+    void toggle_shortcut_help() {
+        if (capture.active()) return;
+        if (!shortcutHelp) {
+            shortcutHelp = CreateWindowW(L"STATIC", shortcutText, WS_CHILD | WS_CLIPSIBLINGS | SS_OWNERDRAW,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(INT_PTR(shortcutHelpId)), GetModuleHandleW(nullptr), nullptr);
+            if (!shortcutHelp) return;
+        }
+        shortcutHelpEnabled = !shortcutHelpEnabled;
+        layout_shortcut_help();
+    }
+    bool image_info_tab(bool repeat) {
+        if (!can_show_image_info()) return false;
+        if (repeat) return true;
+        if (!imageInfo) {
+            imageInfo = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_CLIPSIBLINGS | SS_OWNERDRAW,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(INT_PTR(imageInfoId)), GetModuleHandleW(nullptr), nullptr);
+            if (!imageInfo) return true;
+        }
+        imageInfoEnabled = !imageInfoEnabled;
+        update_image_info();
+        return true;
+    }
     std::shared_ptr<FollowState> feed;
+    bool studio_key(WPARAM key,bool repeat){
+        if(!feed||key>127||!key||!wcschr(L"SFRUI",wchar_t(key)))return false;
+        HWND owner{};
+        {std::lock_guard guard(feed->mutex);owner=feed->launcher;}
+        wchar_t cls[64]{};
+        if(!owner||!GetClassNameW(owner,cls,64)||wcscmp(cls,L"FW3WSL2Window"))return false;
+        if(repeat)return true;
+        if(pending||folder.active()||archive||!image||shownPage!=page||!filename.starts_with(L"FW3_")){
+            show_toast(L"이미지 생성",L"저장된 결과를 선택하세요.");return true;
+        }
+        DWORD pid{};GetWindowThreadProcessId(owner,&pid);
+        if(key=='S'&&pid)AllowSetForegroundWindow(pid);
+        auto cmd=std::wstring(1,wchar_t(key))+L"|"+filename;
+        COPYDATASTRUCT data{0x46573341,DWORD(cmd.size()*sizeof(wchar_t)),cmd.data()};
+        DWORD_PTR ok{};
+        if(!SendMessageTimeoutW(owner,WM_COPYDATA,WPARAM(hwnd),LPARAM(&data),SMTO_ABORTIFHUNG,500,&ok)||!ok)
+            show_toast(L"이미지 생성",L"런처 연결을 확인하세요.");
+        return true;
+    }
     void set_progress(int value,GenerationStatus status={}){
         // FW3 also sends the legacy percentage before each detailed status.
         // Keep the active caption across that message, including split pipe reads.
@@ -1918,6 +2089,9 @@ public:
         if(!animate&&ticking)KillTimer(hwnd,generationTimer);
         bool relayout=(generation<0)!=(value<0);
         generation=value;
+        if((value<0||value==100||value==0)&&!generationPreview.pixels.empty()){
+            generationPreview={};InvalidateRect(hwnd,nullptr,FALSE);
+        }
         refresh_clock();
         if(relayout){layout();update_visibility();repaint_view();return;}
         const auto r=status_layout();
@@ -2095,7 +2269,22 @@ public:
                 }
             }
             return 0;
+        case WM_COPYDATA:{
+            auto data=reinterpret_cast<const COPYDATASTRUCT*>(lp);
+            if(!feed||!data||!data->lpData||data->dwData!=0x46573342||data->cbData>2048)return FALSE;
+            {std::lock_guard guard(feed->mutex);if(HWND(wp)!=feed->launcher)return FALSE;}
+            std::wstring text(static_cast<const wchar_t*>(data->lpData),data->cbData/sizeof(wchar_t));
+            auto cut=text.find(L'|');
+            show_toast(text.substr(0,cut).c_str(),text.substr(cut+1).c_str());return TRUE;
+        }
+        case previewMessage:{
+            if(!feed)return 0;
+            {std::lock_guard guard(feed->mutex);generationPreview=std::move(feed->preview);feed->preview={};}
+            show_gpu(false);InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        }
         case followMessage: {
+            generationPreview={};
             if (!feed) return 0;
             fs::path nextFile;
             { std::lock_guard guard(feed->mutex); nextFile.swap(feed->latest); }
@@ -2308,6 +2497,8 @@ public:
         case WM_DRAWITEM: {
             const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             if (item.CtlID == toastId) { draw_toast(item); return TRUE; }
+            if (item.CtlID == imageInfoId) { draw_image_info(item); return TRUE; }
+            if (item.CtlID == shortcutHelpId) { draw_shortcut_help(item); return TRUE; }
             if (ui::draw_button(core, item)) return TRUE;
             break;
         }
@@ -2483,6 +2674,13 @@ public:
                 else filter_remote();
                 return 0;
             }
+            if (wp == 'F') {
+                if (!repeat) {
+                    if (GetKeyState(VK_SHIFT) >= 0) toggle_fullscreen();
+                    else if (remoteView == RemoteView::photo) favorite_remote();
+                }
+                return 0;
+            }
             if (wp == 'G') {
                 if (!repeat) {
                     if (folder.active()) open_selected_tile();
@@ -2492,9 +2690,8 @@ public:
             }
             if (folder.active()) {
                 if (wp == VK_RETURN && !repeat) open_selected_tile();
-                else if (wp == 'F' && !repeat) toggle_fullscreen();
                 else if (wp == VK_ESCAPE && !repeat) {
-                    if (fullscreen) toggle_fullscreen();
+                    if (fullscreen) PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     else if (can_go_back()) go_back();
                     else PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
@@ -2519,7 +2716,6 @@ public:
                 if (!repeat) set_filter(static_cast<Filter>((static_cast<size_t>(view.filter) + std::size(filterNames) - 1) %
                                                            std::size(filterNames)));
                 return 0;
-            case 'F': if (!repeat) toggle_fullscreen(); return 0;
             case 'Q': rotate_image(false); return 0;
             case 'W': rotate_image(true); return 0;
             case VK_OEM_4: case VK_OEM_6:
@@ -2535,12 +2731,12 @@ public:
             case VK_END: if (count && page + 1 < count) request(count - 1, 1); return 0;
             case VK_ESCAPE:
                 if (!repeat) {
-                    if (view.zoom != 1.0 || view.panX || view.panY) {
+                    if (fullscreen) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    else if (view.zoom != 1.0 || view.panX || view.panY) {
                         end_pan();
                         view.reset();
                         repaint_view();
-                    } else if (fullscreen) toggle_fullscreen();
-                    else if (can_go_back()) go_back();
+                    } else if (can_go_back()) go_back();
                     else PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 return 0;
@@ -2635,7 +2831,13 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 // Only the dedicated CLI process consumes its inherited pipe. No polling or global window lookup.
 static void read_follow(HWND hwnd, fs::path folder, std::shared_ptr<FollowState> state) noexcept {
     try {
-        char buf[1024];
+        struct Apartment {
+            HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            ~Apartment(){if(SUCCEEDED(result))CoUninitialize();}
+        } apartment;
+        Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+        std::vector<BYTE> jpeg;
+        char buf[4096];
         std::string line;
         auto update=[&](GenerationStatus status){
             std::lock_guard guard(state->mutex);
@@ -2652,6 +2854,31 @@ static void read_follow(HWND hwnd, fs::path folder, std::shared_ptr<FollowState>
                     continue;
                 }
                 if (line.ends_with('\r')) line.pop_back();
+                if(line.starts_with("@preview ")||line.starts_with("@preview+ ")){
+                    if(line[8]==' ')jpeg.clear();
+                    auto start=line.find(' ')+1;
+                    if((line.size()-start)%2||jpeg.size()+line.size()/2>525312)jpeg.clear();
+                    else for(size_t j=start;j<line.size();j+=2){
+                        unsigned int byte=0;
+                        auto p=line.data()+j;
+                        auto result=std::from_chars(p,p+2,byte,16);
+                        if(result.ptr!=p+2||result.ec!=std::errc{}){jpeg.clear();break;}
+                        jpeg.push_back(BYTE(byte));
+                    }
+                    line.clear();continue;
+                }
+                if(line=="@preview-end"){
+                    if(!factory&&SUCCEEDED(apartment.result))
+                        CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));
+                    GenerationPreview frame;
+                    if(frame.decode(factory.Get(),jpeg)){
+                        std::lock_guard guard(state->mutex);
+                        bool notify=state->preview.pixels.empty();
+                        state->preview=std::move(frame);
+                        if(notify)PostMessageW(hwnd,previewMessage,0,0);
+                    }
+                    jpeg.clear();line.clear();continue;
+                }
                 if(line=="@activate"){
                     PostMessageW(hwnd,activateFollowMessage,0,0);
                     line.clear();continue;
@@ -2773,6 +3000,15 @@ int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote
     if (!remote.loginUrl.empty()) window->login_remote(std::move(remote.loginUrl));
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if(follow && message.message==WM_KEYDOWN && (message.hwnd==hwnd || IsChild(hwnd,message.hwnd)) &&
+           GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_MENU)>=0 &&
+           ((message.wParam=='F') == (GetKeyState(VK_SHIFT)<0)) &&
+           window->studio_key(message.wParam,(message.lParam&(1LL<<30))!=0))continue;
+        if (message.message == WM_CHAR && message.wParam == L'?' &&
+            (message.hwnd == hwnd || IsChild(hwnd, message.hwnd))) {
+            if (!(message.lParam & (1LL << 30))) window->toggle_shortcut_help();
+            continue;
+        }
         if(follow && message.message==WM_KEYDOWN && message.wParam==VK_SPACE &&
            (message.hwnd==hwnd || IsChild(hwnd,message.hwnd)) &&
            GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_MENU)>=0 && GetKeyState(VK_SHIFT)>=0){
@@ -2800,7 +3036,12 @@ int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote
                 SendMessageW(hwnd, WM_COMMAND, message.wParam == 'O' ? (GetKeyState(VK_SHIFT) < 0 ? pickFolderId : openId) : saveId, 0);
             continue;
         }
-        if (message.message == WM_KEYDOWN && message.wParam == VK_TAB && IsDialogMessageW(hwnd, &message)) continue;
+        if (message.message == WM_KEYDOWN && message.wParam == VK_TAB) {
+            if ((message.hwnd == hwnd || IsChild(hwnd, message.hwnd)) &&
+                GetKeyState(VK_SHIFT) >= 0 && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+                window->image_info_tab((message.lParam & (1LL << 30)) != 0)) continue;
+            if (IsDialogMessageW(hwnd, &message)) continue;
+        }
         if (message.message == WM_KEYDOWN && message.hwnd != hwnd &&
             (message.wParam == VK_F1 || message.wParam == VK_F5 || message.wParam == VK_F11 ||
              message.wParam == VK_BACK || message.wParam == '4' || message.wParam == VK_LEFT || message.wParam == VK_RIGHT || message.wParam == VK_UP ||

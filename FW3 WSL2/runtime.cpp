@@ -414,7 +414,7 @@ Text perform(const Text& action,const Progress& report,Preset preset) {
     Handle lock{CreateMutex(nullptr,FALSE,L"Local\\FW3.WSL2.Runtime")};
     if(!lock.h || WaitForSingleObject(lock.h,0)>=WAIT_TIMEOUT) throw Text(L"다른 작업이 진행 중입니다.");
     struct Unlock { HANDLE h; ~Unlock(){ReleaseMutex(h);} } unlock{lock.h};
-    if(action.starts_with(L"alias ") || action.starts_with(L"category "))return probeCommand(action,report);
+    if(action.starts_with(L"add-tag ") || action.starts_with(L"alias ") || action.starts_with(L"category "))return probeCommand(action,report);
     if(!platform()) throw Text(L"Windows를 재시작하고 가상 머신 플랫폼을 확인하세요.");
     if(action==L"rollback"||action.starts_with(L"upgrade "))return manageUpdate(action,report);
     if(action==L"install" || action==L"start" || action==L"open" || action==L"repair") {

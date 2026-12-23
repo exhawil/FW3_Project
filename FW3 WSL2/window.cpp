@@ -1,9 +1,15 @@
 #include "runtime.hpp"
 #include "Fw3Ui.hpp"
+#include "Fw3Save.hpp"
+#include "Fw3WebControls.hpp"
+#include "Fw3Tabs.hpp"
 #include <shellapi.h>
 #include <wrl.h>
 #include "Fw3WebView.hpp"
 #include <thread>
+#include <fstream>
+#include <sstream>
+#include <wincrypt.h>
 #include <algorithm>
 #include <memory>
 
@@ -43,6 +49,29 @@ Text resource(int id) {
 void send(const Text& msg) {
     if(web) web->PostWebMessageAsString(msg.c_str());
 }
+ui::Tabs toolTabs{&ui::Palette::surface};
+constexpr const wchar_t* toolLabels[]={L"생성 이력",L"프리셋",L"비교",L"UNet 반응도 검사기"};
+void placeToolTabs(const Text& value){
+    int x,y,width,index;
+    if(swscanf_s(value.c_str(),L"%d %d %d %d",&x,&y,&width,&index)!=4||
+        index<0||index>=int(std::size(toolLabels))||width<=0||!controller){
+        if(toolTabs.window())ShowWindow(toolTabs.window(),SW_HIDE);
+        return;
+    }
+    if(!toolTabs.window()){
+        if(!toolTabs.create(win,GetModuleHandle(nullptr),402,context,ui::TabKind::sections))return;
+        for(int i=0;i<int(std::size(toolLabels));++i)toolTabs.insert(i,toolLabels[i]);
+    }
+    RECT rc{};
+    controller->get_Bounds(&rc);
+    const auto tabs=toolTabs.window();
+    toolTabs.select(index);
+    const int h=toolTabs.height();
+    SetWindowPos(tabs,HWND_TOP,rc.left+x,rc.top+y,width,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    const int height=toolTabs.height();
+    if(height!=h)SetWindowPos(tabs,nullptr,0,0,width,height,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER);
+    send(L"tool-height|"+std::to_wstring(height)+L"|"+std::to_wstring(toolTabs.face_height()));
+}
 void saveLayerSettings(const Text& value) {
     if(value==lastSettings||value.empty()||value.front()!=L'{'||value.back()!=L'}'||value.size()>maxSettings/sizeof(wchar_t))return;
     if(fw3::data::write(group,layerKey,value.data(),DWORD(value.size()*sizeof(wchar_t))))lastSettings=value;
@@ -52,7 +81,7 @@ void saveLayerSettings(const Text& value) {
 void sendIcons() {
     using I=ui::ToolIcon;
     const struct {const wchar_t* name; I glyph;} icons[]={
-        {L"copy",I::clipboard},{L"play",I::play},{L"stop",I::stop},{L"open",I::externalLink},
+        {L"remove",I::remove},{L"close",I::close},{L"copy",I::clipboard},{L"play",I::play},{L"stop",I::stop},{L"open",I::externalLink},
         {L"device",I::graphicsCard},{L"fast",I::sparkles},{L"mini",I::minimize},
         {L"convert",I::layerMerge},{L"source",I::files},{L"recipe",I::settings},
         {L"folder",I::folder},{L"output",I::picture},{L"checkpoints",I::database},
@@ -62,7 +91,7 @@ void sendIcons() {
         {L"opacity",I::opacity},{L"resolution",I::imageResize},{L"steps",I::playlist},
         {L"cfg",I::exposure},{L"rescale",I::toneCurve},{L"seed",I::pin},
         {L"batch",I::tiles},{L"negative",I::hide},
-        {L"system",I::terminal},{L"probe",I::histogram},{L"back",I::previous},{L"next",I::next},{L"search",I::search},{L"history",I::history}
+        {L"system",I::terminal},{L"probe",I::histogram},{L"back",I::previous},{L"next",I::next},{L"search",I::search},{L"history",I::history},{L"filter",I::filter}
     };
     auto dc=CreateCompatibleDC(nullptr);
     if(!dc) return;
@@ -100,6 +129,7 @@ void appearance() {
     context.set_font(settings);
     (void)ui::style_tool_button(refresh,context,ui::ToolIcon::refresh,ui::ToolLabel::iconOnly);
     (void)ui::style_tool_button(settings,context,ui::ToolIcon::settings,ui::ToolLabel::iconOnly);
+    if(toolTabs.window())toolTabs.appearance();
     context.release_previous_fonts();
     InvalidateRect(win,nullptr,TRUE);
     const auto& p=context.colors();
@@ -177,7 +207,13 @@ void task(Text action) {
                     post(L"probe-history|"+probeIndex());
                     message=L"사전 빈도는 Autocomplete Plus의 집계이며 학습 횟수와 다릅니다.";
                 }else message=perform(first?L"open":action==L"models"?L"catalog":action,report,preset);
-                if(action.starts_with(L"probe ")) {
+                if(action.starts_with(L"probe inspect|")||action.starts_with(L"probe inspect-build|")) {
+                    post(L"studio-inspected|"+message);
+                    message=L"UNet 반응도 검사 완료";
+                }else if(action.starts_with(L"probe prompt|")) {
+                    post(L"studio-measured|"+probeResult(message));
+                    message=L"현재 프롬프트 재측정 완료";
+                }else if(action.starts_with(L"probe ")) {
                     post(L"probe-history|"+probeIndex());
                     post(L"probe-result|"+probeResult(message));
                     message=L"분석 완료 · CSV와 JSON을 결과 폴더에 저장했습니다.";
@@ -213,6 +249,11 @@ void task(Text action) {
             }
         } catch(const Text& e) {message=L"error|"+e;}
           catch(...) {message=L"error|파일 작업 실패 · 문서 폴더와 디스크 공간을 확인하세요.";}
+        if(action.starts_with(L"add-tag ")){
+            if(message.starts_with(L"error|"))post(L"probe-save-error|"+message.substr(6));
+            else {post(L"studio-added|"+message);message=L"사용자 사전에 추가했습니다.";}
+            post(message.starts_with(L"error|")?message:L"info|"+message,1);return;
+        }
         if(action.starts_with(L"probe")){post(message.starts_with(L"error|")?message:L"info|"+message,1);return;}
         if(action.starts_with(L"convert ")) {
             try {post(L"models|"+perform(L"catalog",report));} catch(...) {}
@@ -239,6 +280,9 @@ void menu() {
     item(10,L"밝은 테마",theme==ui::Theme::light);
     item(11,L"어두운 테마",theme==ui::Theme::dark);
     AppendMenu(m,MF_SEPARATOR,0,nullptr);
+    item(19,L"UNet 강조 기준…");
+    item(20,L"이미지 저장 폴더 지정…",false,!busy);
+    item(21,L"이미지 저장 폴더 기본값 복원",false,!busy);
     item(16,L"데이터 폴더");
     item(17,L"실행 로그",false,GetFileAttributes((home()/L"launcher.log").c_str())!=INVALID_FILE_ATTRIBUTES);
     item(18,L"WebView2 라이선스");
@@ -256,10 +300,166 @@ void menu() {
         if(GetFileAttributes(log.c_str())==INVALID_FILE_ATTRIBUTES) send(L"info|아직 실행 기록이 없습니다.");
         else openPath(log.wstring());
     }
+    else if((id==20||id==21)&&!busy)try{
+        std::filesystem::path next;
+        if(id==20){
+            std::filesystem::path initial;
+            try{initial=imageFolder();}catch(...){}
+            auto hr=ui::choose_folder(win,L"이미지 저장 폴더 지정",initial,next);
+            if(hr==S_FALSE)return;
+            if(FAILED(hr)||next.empty())throw Text(L"폴더 선택 창을 열 수 없습니다.");
+        }
+        setImageFolder(next);
+        send(L"image-folder|"+imageFolder().native());
+    }catch(const Text& e){send(L"error|"+e);}
+    catch(...){send(L"error|이미지 저장 폴더를 확인하세요.");}
+    else if(id==19) send(L"edit-unet-threshold");
     else if(id==18) MessageBox(win,resource(103).c_str(),L"WebView2",MB_OK);
 
 }
+HWND studioViewer{};
+bool outputName(const Text& file){
+    return file.size()<240&&file.starts_with(L"FW3_")&&file.ends_with(L".png")&&
+           file.find_first_not_of(L"FW3_HRV0123456789.png")==Text::npos;
+}
+// History reads ComfyUI's text chunks before IDAT, never the compressed pixel stream.
+Text pngHeader(const std::filesystem::path& dir,const Text& name){
+    if(!outputName(name))return {};
+    const auto path=dir/name;
+    if(GetFileAttributesW(path.c_str())&FILE_ATTRIBUTE_REPARSE_POINT)return {};
+    std::ifstream in(path,std::ios::binary);
+    std::string bytes(8,0);
+    if(!in.read(bytes.data(),8)||bytes!="\x89PNG\r\n\x1a\n")return {};
+    unsigned char h[8];
+    for(int i=0;i<256&&in.read(reinterpret_cast<char*>(h),8);++i){
+        auto n=DWORD(h[0])<<24|DWORD(h[1])<<16|DWORD(h[2])<<8|h[3];
+        std::string_view type(reinterpret_cast<char*>(h+4),4);
+        if(type=="IDAT"||type=="IEND"||n>32000000)break;
+        if(type!="tEXt"&&type!="iTXt"){in.seekg(n+4,std::ios::cur);continue;}
+        if(bytes.size()+12+n>2000000)break;
+        bytes.append(reinterpret_cast<char*>(h),8);
+        const auto start=bytes.size();
+        bytes.resize(start+n+4);
+        if(!in.read(bytes.data()+start,n+4))return {};
+    }
+    if(bytes.size()==8)return {};
+    DWORD len{},flags=CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF;
+    auto data=reinterpret_cast<const BYTE*>(bytes.data());
+    if(!CryptBinaryToStringW(data,DWORD(bytes.size()),flags,nullptr,&len))return {};
+    Text result(len,0);
+    if(!CryptBinaryToStringW(data,DWORD(bytes.size()),flags,result.data(),&len))return {};
+    result.resize(len);
+    return result;
+}
+Text studioData(const Text& query){
+    namespace fs=std::filesystem;
+    auto dir=imageFolder();
+    if(query.starts_with(L"preset")){
+        auto folder=home()/L"GenerationPresets";
+        fs::create_directories(folder);
+        if(query==L"presets"){
+            Text list;
+            for(auto& e:fs::directory_iterator(folder)){
+                auto p=e.path();
+                if(p.extension()==L".json"&&p.stem().wstring().starts_with(L"FW3-")&&e.is_regular_file()&&!e.is_symlink())
+                    list+=p.stem().wstring().substr(4)+L"\n";
+            }
+            return list;
+        }
+        if(query==L"preset-folder"){
+            ShellExecute(nullptr,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);return {};
+        }
+        auto end=query.find(L'|');
+        auto name=query.substr(7,end-7);
+        if(name.empty()||name.size()>80||name.find_first_of(L"\\/:*?\"<>|\r\n")!=Text::npos)throw Text(L"프리셋 이름을 확인하세요.");
+        auto p=folder/(L"FW3-"+name+L".json");
+        if(end==Text::npos){
+            if(fs::is_symlink(p)||fs::file_size(p)>4000000)throw Text(L"설정 파일을 확인하세요.");
+            std::ifstream in(p,std::ios::binary);
+            std::string data((std::istreambuf_iterator<char>(in)),{});
+            Text out(data.size(),0);
+            out.resize(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,data.data(),int(data.size()),out.data(),int(out.size())));
+            return out;
+        }
+        auto json=query.substr(end+1);
+        if(json.empty()||json.front()!=L'{'||json.size()>maxSettings/2)throw Text(L"설정 파일 크기를 확인하세요.");
+        std::string bytes(json.size()*4,0);
+        bytes.resize(WideCharToMultiByte(CP_UTF8,0,json.data(),int(json.size()),bytes.data(),int(bytes.size()),nullptr,nullptr));
+        auto temp=p.wstring()+L"."+std::to_wstring(GetTickCount64())+L".tmp";
+        auto handle=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(handle==INVALID_HANDLE_VALUE)throw Text(L"설정 파일을 만들 수 없습니다.");
+        DWORD n{};
+        bool ok=WriteFile(handle,bytes.data(),DWORD(bytes.size()),&n,nullptr)&&n==bytes.size();
+        CloseHandle(handle);
+        if(!ok||!MoveFileExW(temp.c_str(),p.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
+            DeleteFileW(temp.c_str());throw Text(L"설정 저장 실패");
+        }
+        return name;
+    }
+    if(query==L"history"){
+        std::vector<std::pair<fs::file_time_type,Text>> list;
+        if(fs::exists(dir))for(auto& entry:fs::directory_iterator(dir)){
+            auto name=entry.path().filename().wstring();
+            std::error_code ec;
+            if(outputName(name)&&entry.is_regular_file(ec)&&!entry.is_symlink(ec))
+                list.emplace_back(entry.last_write_time(ec),name);
+        }
+        std::sort(list.rbegin(),list.rend());
+        Text lines;
+        for(auto& item:list)lines+=item.second+L"\t"+std::to_wstring(item.first.time_since_epoch().count())+L"\n";
+        return lines;
+    }
+    if(query.starts_with(L"headers ")){
+        Text headers;
+        std::wistringstream files(query.substr(8));
+        Text name;
+        while(files>>name && headers.size()<2000000)headers+=pngHeader(dir,name)+L"\n";
+        return headers;
+    }
+    if(query==L"index")return probeIndex();
+    if(query.starts_with(L"probe "))return probeResult(query.substr(6));
+    bool preview=query.starts_with(L"preview ");
+    auto file=query.substr(query.find(L' ')+1);
+    if(!outputName(file))throw Text(L"파일 이름을 확인하세요.");
+    auto path=dir/file;
+    if((GetFileAttributesW(path.c_str())&FILE_ATTRIBUTE_REPARSE_POINT))throw Text(L"결과 파일이 없습니다.");
+    std::ifstream f(path,std::ios::binary);
+    if(!f)throw Text(L"파일을 읽을 수 없습니다.");
+    auto size=fs::file_size(path);
+    if(size>32000000)throw Text(L"파일이 너무 큽니다.");
+    std::vector<BYTE> bytes(size_t(preview?size:std::min<uintmax_t>(size,2000000)),0);
+    if(!f.read(reinterpret_cast<char*>(bytes.data()),bytes.size()))throw Text(L"파일 읽기 실패");
+    DWORD len=0,flags=CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF;
+    if(!CryptBinaryToStringW(bytes.data(),DWORD(bytes.size()),flags,nullptr,&len))throw Text(L"데이터 변환 실패");
+    Text encoded(len,0);
+    if(!CryptBinaryToStringW(bytes.data(),DWORD(bytes.size()),flags,encoded.data(),&len))throw Text(L"데이터 변환 실패");
+    encoded.resize(len);return encoded;
+}
+void studioCommand(const Text& s){
+    if(s.starts_with(L"studio-toast|")){
+        DWORD pid{};
+        GetWindowThreadProcessId(studioViewer,&pid);
+        if(layerViewer(pid)&&s.size()<1024){
+            COPYDATASTRUCT data{0x46573342,DWORD((s.size()-13)*sizeof(wchar_t)),const_cast<wchar_t*>(s.data()+13)};
+            SendMessageTimeoutW(studioViewer,WM_COPYDATA,WPARAM(win),LPARAM(&data),SMTO_ABORTIFHUNG,100,nullptr);
+        }
+        return;
+    }
+    auto pos=s.find(L'|',7);
+    if(pos==Text::npos||pos>20||s.size()>maxSettings/2+128)return;
+    std::thread([id=s.substr(7,pos-7),query=s.substr(pos+1)]{
+        Text reply=L"studio-data|"+id+L"|";
+        try{reply+=L"ok|"+studioData(query);}
+        catch(const Text& error){reply+=L"error|"+error;}
+        catch(...){reply+=L"error|작업 데이터를 읽지 못했습니다.";}
+        auto msg=new Text(std::move(reply));
+        if(!PostMessage(win,update,0,reinterpret_cast<LPARAM>(msg)))delete msg;
+    }).detach();
+}
 void command(const Text& s) {
+    if(s.starts_with(L"tool-tabs ")){placeToolTabs(s.substr(10));return;}
+    if(s==L"tool-focus"){if(IsWindowVisible(toolTabs.window()))SetFocus(toolTabs.window());return;}
+    if(s.starts_with(L"studio-")){studioCommand(s);return;}
     if(s==L"updates"){
         std::thread([]{
             Text reply=L"updates|";
@@ -272,11 +472,19 @@ void command(const Text& s) {
         return;
     }
     if(s.starts_with(L"layer-text|")){if(generating)updateLayerText(s.substr(11));return;}
+    if(s.starts_with(L"unet-threshold ")){
+        auto text=s.substr(15);
+        if(text.empty()||text.size()>4||text.find_first_not_of(L"0123456789")!=Text::npos)return;
+        DWORD v=std::stoul(text);
+        if(!fw3::data::write(group,L"unetThreshold",&v,sizeof(v)))send(L"error|UNet 강조 기준을 저장하지 못했습니다.");
+        else send(L"unet-threshold|"+std::to_wstring(v));
+        return;
+    }
     if(s.starts_with(L"save-layer|")){saveLayerSettings(s.substr(11));return;}
     if(generating && s==L"layer-stop"){stopLayers();return;}
     if(selected==L"@layer" && s==L"layer-folder"){
         try{
-            auto folder=home()/L"LayerDiffuse";
+            auto folder=imageFolder();
             std::filesystem::create_directories(folder);openPath(folder.native());
         }catch(...){send(L"error|결과 폴더를 열 수 없습니다.");}
         return;
@@ -301,6 +509,9 @@ void command(const Text& s) {
         return;
     }
     if(s==L"ready") {
+        DWORD threshold=80,thresholdBytes=sizeof(threshold);
+        if(fw3::data::read(group,L"unetThreshold",&threshold,thresholdBytes)&&threshold<=9999)
+            send(L"unet-threshold|"+std::to_wstring(threshold));
         appearance();sendIcons();
         DWORD bytes=0;
         if(fw3::data::read(group,layerKey,nullptr,bytes)&&bytes&&bytes<=maxSettings&&bytes%sizeof(wchar_t)==0){
@@ -308,6 +519,7 @@ void command(const Text& s) {
             if(fw3::data::read(group,layerKey,value.data(),bytes))lastSettings=std::move(value);
         }
         send(L"layer-settings|"+lastSettings);
+        try{send(L"image-folder|"+imageFolder().native());}catch(...){send(L"error|이미지 저장 위치를 다시 지정하세요.");}
         DWORD value=1,n=sizeof(value);
         fw3::data::read(group,L"tagSpaces",&value,n);
         send(value?L"probe-spaces|1":L"probe-spaces|0");
@@ -324,11 +536,13 @@ void command(const Text& s) {
     }
     if(selected==L"@disk"){if(s==L"disk"||s==L"disk-clean"||s==L"disk-compact-ui")task(s);return;}
     if(selected==L"@layer"){
+        if(s.starts_with(L"add-tag ")){task(s);return;}
+        if(s.starts_with(L"probe prompt|")||s.starts_with(L"probe inspect|")||s.starts_with(L"probe inspect-build|")){task(s);return;}
         if(s==L"layer-models"||s.starts_with(L"layer-view ")||s==L"stop")task(s);
         else if(s.starts_with(L"layer-show ")){
             auto name=s.substr(11);
             if(name.starts_with(L"FW3_")&&name.ends_with(L".png")&&name.find_first_not_of(L"FW3_HRV0123456789.png")==Text::npos){
-                try{if(!viewLayer(home()/L"LayerDiffuse"/name))send(L"error|ImageView를 열 수 없습니다.");}
+                try{if(!viewLayer(imageFolder()/name))send(L"error|ImageView를 열 수 없습니다.");}
                 catch(...){send(L"error|결과 파일을 찾을 수 없습니다.");}
             }
         }
@@ -413,7 +627,9 @@ HRESULT initView(HRESULT hr,ICoreWebView2Controller* view) {
             return S_OK;
         }).Get(),&token);
     layout();
-    return web->NavigateToString(resource(102).c_str());
+    auto page=resource(102);
+    ui::install_web_controls(page);
+    return web->NavigateToString(page.c_str());
 }
 void startWeb() {
     auto dir=home()/L"WebView2";
@@ -440,12 +656,23 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         settings=tool(2,L"설정");
         appearance();layout();startWeb();return 0;
     }
+    case WM_COPYDATA:{
+        auto data=reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        DWORD pid{};GetWindowThreadProcessId(HWND(wp),&pid);
+        if(!data||data->dwData!=0x46573341||!layerViewer(pid)||data->cbData>512||data->cbData<10||!data->lpData)return FALSE;
+        Text key(static_cast<const wchar_t*>(data->lpData),data->cbData/sizeof(wchar_t));
+        if(key[1]!=L'|'||Text(L"SFRUI").find(key[0])==Text::npos||!outputName(key.substr(2)))return FALSE;
+        studioViewer=HWND(wp);
+        if(key[0]==L'S')PostMessage(hwnd,WM_APP+57,pid,0);
+        send(L"studio-key|"+key);return TRUE;
+    }
     case WM_APP+57:
         if(layerViewer(DWORD(wp))){
             if(generating){interruptLayer();send(L"layer-interrupt");}
             if(IsIconic(hwnd))ShowWindow(hwnd,SW_RESTORE);
             SetForegroundWindow(hwnd);
-            if(web)web->ExecuteScript(L"document.getElementById('layerPrompt')?.focus()",nullptr);
+            if(controller)controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            send(L"layer-return");
         }
         return 0;
     case WM_GETMINMAXINFO:
@@ -464,6 +691,13 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         r.left=context.px(ui::space::md);
         context.text(dc,r,L"앱 라이브러리",ui::Type::strong,context.colors().text);
         EndPaint(hwnd,&ps);return 0;
+    }
+    case WM_NOTIFY:{
+        const auto header=reinterpret_cast<const NMHDR*>(lp);
+        if(header&&header->hwndFrom==toolTabs.window()&&header->code==TCN_SELCHANGE){
+            send(L"tool-page|"+std::to_wstring(toolTabs.selected()));return 0;
+        }
+        break;
     }
     case WM_COMMAND:
         if(LOWORD(wp)==1) task(L"scan");
@@ -539,7 +773,13 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show) {
         command(L"layer-show "+Text(args+resume.size()));
     }
     MSG msg{};
-    while(GetMessage(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessage(&msg);}
+    while(GetMessage(&msg,nullptr,0,0)>0) {
+        if(msg.hwnd && msg.hwnd==toolTabs.window() && msg.message==WM_KEYDOWN &&
+           (msg.wParam==VK_ESCAPE||msg.wParam==VK_TAB)){
+            controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            send(msg.wParam==VK_ESCAPE?L"tool-close":L"tool-content");continue;
+        }
+        TranslateMessage(&msg);DispatchMessage(&msg);}
     CoUninitialize();
     return 0;
 }
