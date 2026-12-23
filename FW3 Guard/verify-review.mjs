@@ -44,6 +44,8 @@ export async function verifyReview({send,attach,until,id,page,changeSwitch}) {
     if(first)assert.match(await p('document.querySelector("#learn").textContent'),/광고 0 · 정상 0/);
     await p('document.querySelector("#pick").click();undefined').catch(()=>{});
     await until(overlay);
+    if (await evaluate('!document.querySelector("'+selector+'").getClientRects().length'))
+      await button("id","reveal");
     const [x,y]=await evaluate('(()=>{let r=document.querySelector("'+selector+'").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()');
     await click(x,y);
     if(parent && first) {

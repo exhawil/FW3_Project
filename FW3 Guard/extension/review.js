@@ -7,6 +7,109 @@
   const excluded = `form,[role="form"],${fields},${sensitive},:is(dialog,[role="dialog"],[aria-modal="true"],fieldset):has(${sensitive})`;
   const containsField = `${fields},${sensitive}`;
   const send = (action,rows) => chrome.runtime.sendMessage({action,rows}).catch(() => ({ok:false}));
+  const civitai = /^(www\.)?civitai\.(red|com)$/.test(location.hostname);
+  const slot = "[data-ad-slot],[data-ad-unit],ins.adsbygoogle";
+  const banner = "img,iframe,video";
+  const formats = [[300,250],[300,600],[160,600],[728,90],[970,90],[970,250],[320,50],[320,100]];
+  let siteSheet, siteObserver, siteRevision=0;
+  function checkBanner(el) {
+    if (!el.matches(banner)) return;
+    el.removeAttribute("data-fw3-banner");
+    if (!valid(el) || el.closest("article,.ProseMirror,[data-lexical-editor]")) return;
+    const link=el.closest("a[href]");
+    const dest=resource(link || el);
+    const external=dest && dest.hostname!==location.hostname && !/(^|\.)civitai\.(red|com)$/i.test(dest.hostname);
+    const promo=/your ad could be here/i.test(el.getAttribute("alt") || "") ||
+      (dest && /^\/(advertise|advertising|ads)(\/|$)/i.test(dest.pathname));
+    if (!promo && !(external && (link || el.matches("iframe"))) &&
+        !el.closest('[style*="position: fixed"],[style*="position:fixed"],.fixed')) return;
+    const w=el.naturalWidth || el.width, h=el.naturalHeight || el.height;
+    const rect=el.getBoundingClientRect();
+    if (promo || formats.some(([x,y]) => (w>=x && Math.abs(h-w*y/x)<=1) ||
+        (Math.abs(rect.width-x)<=1 && Math.abs(rect.height-y)<=1)))
+      el.setAttribute("data-fw3-banner","");
+  }
+  function bannerLoaded(e) {
+    if (e.target instanceof Element && e.target.matches(banner)) {
+      checkBanner(e.target);
+      if (ready && !editing) revisitRow(e.target.parentElement);
+    }
+  }
+  // ResizeObserver runs after layout but before paint. Preserve dimensions for scoring.
+  const pendingRows=new Map();
+  function releaseRow(el) {
+    clearTimeout(pendingRows.get(el));
+    pendingRows.delete(el);
+    el.removeAttribute("data-fw3-pending");
+  }
+  const rowsObserver=civitai && new ResizeObserver(entries=>{
+    const batch=[];
+    for (const {target:el,borderBoxSize:[box]} of entries) {
+      rowsObserver.unobserve(el);
+      if (!siteSheet || editing || !box || box.inlineSize<728 || Math.abs(box.blockSize-250)>1 ||
+          pendingRows.size>=16 || pendingRows.has(el) || hidden.has(el) || !valid(el) || !wideBanner(el)) continue;
+      const desc=describe(el);
+      const timer=setTimeout(()=>{
+        releaseRow(el);
+        if (ready && !editing && valid(el)) visible.observe(el);
+      },650);
+      pendingRows.set(el,timer);
+      el.setAttribute("data-fw3-pending","");
+      batch.push({el,desc,timer});
+    }
+    if (!batch.length) return;
+    send("scan",batch.map(x=>x.desc)).then(reply=>{
+      batch.forEach(({el,desc,timer},i)=>{
+        if (pendingRows.get(el)!==timer) return;
+        releaseRow(el);
+        if (!reply.ok || editing || !valid(el) || identity(el)!==desc.key) return;
+        applyScore(el,reply,i);
+      });
+    });
+  });
+  async function updateSiteStyle() {
+    const revision=++siteRevision;
+    if (revision===1 && !chrome.extension.inIncognitoContext) setSiteStyle(true);
+    const state=await send("siteStyle");
+    if (revision===siteRevision) setSiteStyle(!!state.ok);
+  }
+  function setSiteStyle(enabled) {
+    if (!!siteSheet===enabled) return;
+    if (!enabled) {
+      rowsObserver.disconnect();
+      for (const el of pendingRows.keys()) releaseRow(el);
+      siteObserver.disconnect();
+      document.removeEventListener("load",bannerLoaded,true);
+      document.adoptedStyleSheets=document.adoptedStyleSheets.filter(s=>s!==siteSheet);
+      siteSheet=null;
+      for (const el of document.querySelectorAll("[data-fw3-banner]")) el.removeAttribute("data-fw3-banner");
+      return;
+    }
+    siteSheet=new CSSStyleSheet();
+    siteSheet.replaceSync(`:is(${slot},[data-fw3-banner],a:has(> [data-fw3-banner],> picture > [data-fw3-banner])):not(:has(input,textarea,select,form,video[controls])){display:none!important}`);
+    siteSheet.insertRule("[data-fw3-pending]{visibility:hidden!important}");
+    document.adoptedStyleSheets.push(siteSheet);
+    const inspect=root=>{
+      if (root.nodeType!==1) return;
+      const inspectOne=el=>{
+        if (el.matches("div")) rowsObserver.observe(el,{box:"border-box"});
+        else checkBanner(el);
+      };
+      inspectOne(root);
+      for (const el of root.querySelectorAll("div,"+banner)) inspectOne(el);
+      for (let el=root.parentElement,i=0;el && i<4;i++,el=el.parentElement)
+        if (el.matches("div")) rowsObserver.observe(el,{box:"border-box"});
+    };
+    siteObserver=new MutationObserver(records=>{
+      for (const rec of records) {
+        if (rec.type==="attributes") inspect(rec.target);
+        else for (const child of rec.addedNodes) inspect(child);
+      }
+    });
+    document.addEventListener("load",bannerLoaded,true);
+    siteObserver.observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:["src","href","alt","srcset"]});
+    if (document.body) inspect(document.body);
+  }
   // Player overlays can appear after a seek or navigation. CSS handles them without polling or AI.
   const youtube = ["www.youtube.com","youtube.com","m.youtube.com","www.youtube-nocookie.com"].includes(location.hostname);
   let shoppingSheet, currentCss="", styleRevision=0;
@@ -43,6 +146,10 @@
   // Anchored slots survive rotating creatives. Unanchored media use a resource path
   // instead of hiding unrelated images at the same list index.
   function identity(el) {
+    const anchor=el.closest("[data-ad-slot],[data-ad-unit]");
+    const unit=anchor?.dataset.adSlot || anchor?.dataset.adUnit;
+    if (unit && unit.length<=80 && /^[\w./:-]+$/.test(unit))
+      return JSON.stringify(["ad-slot",unit,tag(el)]);
     const path = [];
     let node = el;
     for (let i=0; node && node !== document.body && i<7; ++i,node=node.parentElement) {
@@ -83,15 +190,57 @@
   let host, shadow, selected, row, stack=[], level=0, editing=false, busy=false, generation=0;
   let stamp="", auto=false, pinned=false, ready=false, scanning=false, scheduled=false, running=0;
   const hidden = new Map(), scores = new WeakMap(), queue=new Set();
+  // Civitai centers a single creative in a full-width, fixed-height row.
+  function wideBanner(el) {
+    if (!civitai || !el.matches("div") ||
+        el.closest("article,header,nav,dialog,[role=dialog],.ProseMirror,[data-lexical-editor]")) return false;
+    const {width,height}=el.getBoundingClientRect();
+    if (width<728 || Math.abs(height-250)>1 || el.childElementCount>5 ||
+        el.querySelector("form,button,video,canvas,article,h1,h2,h3,[role=button]") ||
+        el.textContent.trim().length>24) return false;
+    const media=el.querySelectorAll("img,iframe");
+    if (media.length>1) return false;
+    const link=el.closest("a[href]") || el.querySelector("a[href]");
+    if (link && /^\/(models|images|posts|user|articles|collections)(\/|$)/i.test(link.pathname)) return false;
+    if (!media.length) return getComputedStyle(el).backgroundImage.includes("url(");
+    const rect=media[0].getBoundingClientRect();
+    return media[0].hasAttribute("data-fw3-banner") ||
+      (rect.width>=600 && Math.abs(rect.height-250)<=2);
+  }
+  function decision(el,{score,label,personal}) {
+    if (label===1) return "rule";
+    if (label===2) return "정상 지정";
+    if (score>=995 && wideBanner(el)) return "banner";
+    if (!auto) return "개인 모델 자동 숨김 꺼짐";
+    if (!personal) return "개인 모델 검증 전";
+    if (score<950) return "기준 점수 미만";
+    if (!el.matches("img,iframe,ins") || el.closest("main article,form") ||
+        el.getBoundingClientRect().width>=innerWidth*.95) return "자동 숨김 대상 밖";
+    return "model";
+  }
+  function applyScore(el,reply,i) {
+    const [score,label,code]=reply.scores[i];
+    const result={score,label,code,personal:reply.personal};
+    scores.set(el,result);
+    const reason=decision(el,result);
+    if (["rule","banner","model"].includes(reason)) hide(el,reason);
+  }
   function hide(el,reason) {
     if (hidden.has(el) || !valid(el) || el.contains(document.activeElement) ||
         el.querySelector("input,textarea,[contenteditable=true]")) return;
-    hidden.set(el,{display:el.style.getPropertyValue("display"),priority:el.style.getPropertyPriority("display"),reason});
+    const observer=new MutationObserver(()=>{
+      if (el.isConnected && valid(el) && el.style.display!=="none")
+        el.style.setProperty("display","none","important");
+    });
+    hidden.set(el,{display:el.style.getPropertyValue("display"),priority:el.style.getPropertyPriority("display"),reason,observer});
     el.style.setProperty("display","none","important");
+    observer.observe(el,{attributes:true,attributeFilter:["style"]});
   }
   function restore() {
     for (const [el,old] of hidden) {
+      old.observer.disconnect();
       if (el.style.display==="none") el.style.setProperty("display",old.display,old.priority);
+      if (siteSheet && el.isConnected && el.matches("div")) rowsObserver.observe(el,{box:"border-box"});
     }
     hidden.clear();
   }
@@ -114,8 +263,13 @@
     if (root.matches(candidates)) visible.observe(root);
     for(const el of root.querySelectorAll(candidates)) visible.observe(el);
   }
+  function revisitRow(node) {
+    for (let i=0;node && i<4;i++,node=node.parentElement)
+      if (node.matches("div") && scores.get(node)?.score>=995 && !hidden.has(node)) visible.observe(node);
+  }
   const changes=new MutationObserver(records=>{
     for (const rec of records) {
+      if (civitai) revisitRow(rec.target);
       if (rec.type==="attributes") {
         if (rec.target.matches(candidates)) visible.observe(rec.target);
       } else {
@@ -127,8 +281,8 @@
       }
     }
     for (const [el,old] of hidden) {
-      if (!el.isConnected) hidden.delete(el);
-      else if (!valid(el)) {
+      if (!valid(el) || (old.reason==="banner" && el.querySelector("button,article,video,h1,h2,h3,a[href^='/models/']"))) {
+        old.observer.disconnect();
         if (el.style.display==="none") el.style.setProperty("display",old.display,old.priority);
         hidden.delete(el);
       }
@@ -149,7 +303,7 @@
     const batch=[], gen=generation;
     for (const el of queue) {
       queue.delete(el);
-      if (!valid(el)) continue;
+      if (pendingRows.has(el) || !valid(el)) continue;
       const r=el.getBoundingClientRect();
       if (r.width<8 || r.height<8) continue;
       batch.push([el,describe(el)]);
@@ -163,12 +317,7 @@
         if (!reply.ok) {ready=false;stopScan();restore();return;}
         batch.forEach(([el,desc],i)=>{
           if (!valid(el) || identity(el)!==desc.key) return;
-          const [score,label]=reply.scores[i];
-          scores.set(el,{score,label});
-          if (label===1) hide(el,"rule");
-          else if (!label && auto && reply.personal && score>=950 && el.matches("img,iframe,ins") &&
-                   !el.closest("main article,form") && el.getBoundingClientRect().width<innerWidth*.95)
-            hide(el,"model");
+          applyScore(el,reply,i);
         });
       }
     }
@@ -192,7 +341,12 @@
     row=describe(selected);
     const r=selected.getBoundingClientRect(), score=scores.get(selected);
     const info=tag(selected)+" · "+Math.round(r.width)+"×"+Math.round(r.height);
-    const explain=s=>s.label===1?"광고 지정":s.label===2?"정상 지정":"NPU "+Math.round(s.score/10)+"점";
+    const explain=s=>{
+      if (s.label) return (s.label===1?"광고 지정":"정상 지정")+(s.code?" #"+s.code:"");
+      const reason=decision(selected,s);
+      return "NPU "+Math.round(s.score/10)+"점 · "+
+        (reason==="banner"?"사이트 배너 숨김 대상":reason==="model"?"자동 숨김 대상":reason);
+    };
     text(info+" · "+(score?explain(score):"분석 중…"));
     get("parent").disabled=level===stack.length-1;
     get("child").disabled=!level;
@@ -201,8 +355,8 @@
     const current=row;
     send("scan",[row]).then(result=>{
       if(row!==current || !result.ok || busy) return;
-      const [value,label]=result.scores[0];
-      scores.set(selected,{score:value,label});
+      const [value,label,code]=result.scores[0];
+      scores.set(selected,{score:value,label,code,personal:result.personal});
       text(info+" · "+explain(scores.get(selected)));
     });
   }
@@ -252,7 +406,8 @@
   }
   function open() {
     if (editing || !ready || !document.body) return false;
-    stopScan();restore();editing=true;pinned=false;
+    for (const el of pendingRows.keys()) releaseRow(el);
+    stopScan();editing=true;pinned=false;
     host=document.createElement("div");
     host.dataset.fw3Review="";
     host.style.cssText="all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important;display:block!important";
@@ -274,7 +429,8 @@
     <p id="detail" aria-live="polite">영역 클릭 · 휠로 범위 변경 · Esc 종료</p>
     <nav style="clear:both"><button id="parent" disabled>상위</button><button id="child" disabled>하위</button>
     <button data-label="ad" disabled>광고 확인</button><button data-label="normal" disabled>정상 콘텐츠</button>
-    <button data-label="reset" disabled>판정 취소</button><button id="close">종료</button></nav></section>`;
+    <button data-label="reset" disabled>판정 취소</button><button id="reveal">숨긴 항목 보기</button><button id="close">종료</button></nav></section>`;
+    get("reveal").hidden=!hidden.size;
     document.documentElement.append(host);
     get("bar").style.left=Math.max(8,innerWidth-get("bar").offsetWidth-16)+"px";
     let frame=0;
@@ -301,6 +457,11 @@
         pinned=true;
         bar.style.top=(bar.getBoundingClientRect().top<innerHeight/2 ? Math.max(8,innerHeight-bar.offsetHeight-16) : 16)+"px";
       } else if(e.target.id==="close") close();
+      else if(e.target.id==="reveal") {
+        restore();
+        e.target.hidden=true;
+        text("숨긴 항목을 임시로 표시합니다. 종료하면 다시 적용됩니다.");
+      }
       else if(e.target.id==="parent") select(level+1);
       else if(e.target.id==="child") select(level-1);
       else if(e.target.dataset.label) void mark(e.target.dataset.label);
@@ -311,6 +472,7 @@
     return true;
   }
   async function refresh(pick=false) {
+    if (civitai && !pick) void updateSiteStyle();
     if (youtube && !pick) void updateShoppingStyle();
     const ticket=++running;
     const state=await send("state");
@@ -320,12 +482,13 @@
       if (queue.size && !scheduled && !scanning) {scheduled=true;requestIdleCallback(process,{timeout:500});}
       return true;
     }
+    const initial=!stamp;
     stamp=next;
     ready=state.ok;
     auto=state.autoHide;
     stopScan();
     if (editing) {ready=false;close();ready=state.ok;}
-    restore();
+    if ((!initial && !pick) || !ready) restore();
     if (pick) return ready ? {ok:open()} : {ok:false,error:state.error};
     startScan();
     return ready;
@@ -337,5 +500,8 @@
   });
   document.addEventListener("visibilitychange",()=>{if(!document.hidden && !editing) void refresh();});
   window.addEventListener("pageshow",e=>{if(e.persisted) void refresh();});
-  if (!document.hidden) void refresh();
+  if (civitai && !document.body) {
+    void updateSiteStyle();
+    document.addEventListener("DOMContentLoaded",()=>{if (!document.hidden) void refresh();},{once:true});
+  } else if (!document.hidden) void refresh();
 })();

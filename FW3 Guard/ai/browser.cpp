@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <optional>
 #include <map>
+#include <charconv>
 
 namespace browser {
 namespace fs = std::filesystem;
@@ -122,8 +123,37 @@ Item parse(std::string_view raw) {
         result.data[i]=static_cast<unsigned char>(digit(raw[65+2*i])*16+digit(raw[66+2*i]));
     return result;
 }
-void update(Db& db, std::string_view action, std::string_view raw) {
-    auto item=parse(raw);
+void invalidate(Db& db) {
+    db.exec("UPDATE state SET weights=NULL,version=version+1,pending=(SELECT count(*) FROM labels),last='changed' WHERE id=1");
+}
+std::string labels(Db& db, std::string_view arg) {
+    int page{};
+    auto rc=std::from_chars(arg.data(),arg.data()+arg.size(),page);
+    check(rc.ec==std::errc{} && rc.ptr==arg.data()+arg.size() && page>=0 && page<2500);
+    db.exec("BEGIN");
+    auto result=status(db);
+    result.pop_back();
+    std::ostringstream out;
+    out<<result<<R"(,"items":[)";
+    Statement q(db.db,"SELECT id,label,features FROM labels ORDER BY rowid DESC LIMIT 8 OFFSET ?");
+    check(sqlite3_bind_int(q.q,1,page*8)==SQLITE_OK);
+    bool first=true;
+    while(q.next()) {
+        check(sqlite3_column_bytes(q.q,0)==64);
+        std::string_view id(reinterpret_cast<const char*>(sqlite3_column_text(q.q,0)),64);
+        check(hex(id));
+        Packed x;
+        q.read(2,x);
+        if (!first) out<<',';
+        first=false;
+        out<<R"({"id":")"<<id<<R"(","label":)"<<q.number(1)
+           <<R"(,"kind":)"<<(x[17]?1:x[18]?2:x[19]?3:x[31]?4:0)
+           <<R"(,"w":)"<<int(x[2])<<R"(,"h":)"<<int(x[3])<<'}';
+    }
+    db.exec("COMMIT");
+    return out.str()+"]}";
+}
+void update(Db& db, std::string_view action, const Item& item) {
     db.exec("BEGIN IMMEDIATE");
     bool existed=false;
     {
@@ -151,8 +181,7 @@ void update(Db& db, std::string_view action, std::string_view raw) {
         up.next();
     }
     // Never keep a model trained on a deleted or corrected label.
-    if (existed)
-        db.exec("UPDATE state SET weights=NULL,version=version+1,pending=(SELECT count(*) FROM labels),last='changed' WHERE id=1");
+    if (existed) invalidate(db);
     else if (action!="reset") db.exec("UPDATE state SET pending=pending+1,last='changed' WHERE id=1");
     db.exec("COMMIT");
 }
@@ -324,7 +353,14 @@ std::string dispatch(const fs::path& path, std::string_view cmd) {
     auto action=cmd.substr(0,pos);
     auto args=pos==cmd.npos?std::string_view{}:cmd.substr(pos+1);
     if (action=="scan") return scan(db,args);
-    if (action=="ad" || action=="normal" || action=="reset") update(db,action,args);
+    if (action=="labels" && !args.empty()) return labels(db,args);
+    if (action=="forget" && hex(args)) update(db,"reset",Item{args,{}});
+    else if (cmd=="clear-labels confirm") {
+        db.exec("BEGIN IMMEDIATE; DELETE FROM labels");
+        invalidate(db);
+        db.exec("UPDATE state SET last='new' WHERE id=1; COMMIT");
+    }
+    else if (action=="ad" || action=="normal" || action=="reset") update(db,action,parse(args));
     else if (cmd=="train") return train(db);
     else if (cmd=="idle") {
         Statement s(db.db,"SELECT pending FROM state WHERE id=1");
@@ -368,7 +404,8 @@ int host() {
         std::string result;
         try {
             const auto cmd=std::string_view(request).substr(1,n-2);
-            result=cmd=="youtube-style"?youtube_style():active()?dispatch(database(),cmd):R"({"ok":false,"error":"inactive"})";
+            const bool manage=cmd.starts_with("labels ") || cmd.starts_with("forget ") || cmd=="clear-labels confirm";
+            result=cmd=="youtube-style"?youtube_style():(manage || active())?dispatch(database(),cmd):R"({"ok":false,"error":"inactive"})";
         } catch (...) {
             result=R"({"ok":false,"error":"failed"})";
         }

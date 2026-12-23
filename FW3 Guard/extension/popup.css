@@ -75,7 +75,16 @@ button {background:#143744;color:#c5f7df;border-radius:8px;font:inherit;padding:
 button:disabled {opacity:.5;cursor:default}
 button:hover:not(:disabled){background:#215464}
 section small,#learn {display:block;line-height:1.55;font-size:12px;margin-top:6px;opacity:.85}
-#train {background:Canvas;color:CanvasText;padding:6px;margin-top:8px}
+#train,#back,#cancel,#prev,#next,#entries button {background:Canvas;color:CanvasText;padding:6px}
+.actions,.entry {display:flex;align-items:center;gap:8px;margin-top:8px}
+.actions button {flex:1;padding:6px}
+body:has(#history:not([hidden])) {width:340px}
+.entry {justify-content:space-between;border-top:1px solid GrayText;padding-top:6px}
+.entry button {width:auto}
+.entry small {display:block;opacity:.8}
+#entries {max-height:320px;overflow:auto}
+#clear,#confirm {background:#892d29;color:white;border-color:#bc615b}
+#warning,#counts {font-size:13px;line-height:1.5}
 #status {
   margin: 10px 0 0;
   overflow-wrap: anywhere;

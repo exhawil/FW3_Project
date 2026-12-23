@@ -50,5 +50,15 @@ int main() try {
     require(run("scan "+row(1,true)).find(",2]")!=std::string::npos);
     require(run("reset "+row(1,true)).find("\"total\":239")!=std::string::npos);
     require(run("scan "+row(1,true)).find(",0]")!=std::string::npos);
+    require(run("labels 0").find("\"items\":[{")!=std::string::npos);
+    require(run("labels 30").find("\"items\":[]")!=std::string::npos);
+    require(run("forget "+row(2,true).substr(0,64)).find("\"total\":238")!=std::string::npos);
+    for (auto bad:{"forget test","labels -1","labels 1x","clear-labels"}) {
+        bool rejected=false;
+        try {run(bad);} catch (const std::exception&) {rejected=true;}
+        require(rejected);
+    }
+    require(run("clear-labels confirm").find("\"pending\":0")!=std::string::npos);
+    require(run("labels 0").find("\"total\":0")!=std::string::npos);
     return 0;
 } catch (const std::exception& e) {std::cerr<<e.what()<<"\n";return 1;}

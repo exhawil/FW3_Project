@@ -67,6 +67,18 @@ async function enabled(host) {
 }
 async function relay(msg, sender) {
   const popup = sender.url === chrome.runtime.getURL("popup.html");
+  if (popup && msg.action==="labels" && Number.isInteger(msg.page) && msg.page>=0 && msg.page<2500)
+    return native("labels "+msg.page);
+  if (popup && (msg.action==="forget" || msg.action==="clearLabels")) {
+    if (msg.confirm!==true || (msg.action==="forget" && !/^[0-9a-f]{64}$/.test(msg.id))) return {ok:false};
+    const reply=await native(msg.action==="forget"?"forget "+msg.id:"clear-labels confirm");
+    if (reply.ok) {
+      await schedule(reply);
+      for (const tab of await chrome.tabs.query({}))
+        chrome.tabs.sendMessage(tab.id,{action:"refresh"}).catch(()=>{});
+    }
+    return reply;
+  }
   if (popup && msg.action === "changed") {
     rules = null;
     await Promise.allSettled((await chrome.tabs.query({})).map(t => chrome.tabs.sendMessage(t.id,{action:"refresh"})));
@@ -82,6 +94,7 @@ async function relay(msg, sender) {
     return {ok:false,error:"disabled"};
   const url = new URL(sender.url);
   if (!await enabled(url.hostname)) return {ok:false,error:"disabled"};
+  if (msg.action === "siteStyle") return {ok:true};
   if (msg.action === "shoppingStyle") {
     const options = await native("youtube-style");
     return options.ok ? options : {ok:true, ads:true};
@@ -94,6 +107,8 @@ async function relay(msg, sender) {
       !msg.rows.length || msg.rows.length > (msg.action==="scan"?128:1)) return {ok:false};
   const rows = await Promise.all(msg.rows.map(r => pack(r,url.origin)));
   const result = await native(msg.action + " " + rows.join(" "));
+  if (result.ok && msg.action==="scan")
+    result.scores.forEach((s,i)=>{if (s[1]) s.push(rows[i].slice(0,8));});
   if (msg.action !== "scan") await schedule(result);
   return result;
 }

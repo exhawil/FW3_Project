@@ -12,7 +12,8 @@ const chromePath = process.argv[2] ??
   join(process.env.ProgramFiles, "Google", "Chrome", "Application", "chrome.exe");
 const review = process.argv[3] === "--review";
 const drag = process.argv[3] === "--drag";
-const privacy = process.argv[3] === "--privacy";
+const civitai = process.argv[3] === "--civitai";
+const privacy = civitai || process.argv[3] === "--privacy";
 const shorts = process.argv[3] === "--shorts";
 const shopping = shorts || process.argv[3] === "--shopping";
 const sampleMs = review || drag || privacy || shopping ? 1 : Number(process.argv[3] ?? 150) * 1000;
@@ -29,6 +30,32 @@ const server = createServer((request, response) => {
   if (shopping) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
     <div id="movie_player"><video></video><div class="ytp-caption-window-container">CC</div>
     <button class="ytp-play-button">Play</button><div class="ytp-featured-product">product</div></div>`);
+  if (civitai) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
+    <script>
+      window.flashes=0; window.samples=0;
+      function sample(){
+        setTimeout(()=>{
+          const row=document.getElementById("wideBanner");
+          if (!row || document.body.dataset.off) return;
+          samples++;
+          if (row.getClientRects().length && getComputedStyle(row).visibility==="visible") flashes++;
+        },0);
+        requestAnimationFrame(sample);
+      }
+      requestAnimationFrame(sample);
+    </script>
+    <div id="manual">user marked</div>
+    <style>.wide{width:1697px;height:250px;background-image:url("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")}</style>
+    <div class="wide ad" id="wideBanner"></div>
+    <div class="wide ad" style="background:none" id="wideImage"><img class="ad" width="970" height="250"></div>
+    <div class="wide" id="wideNormal"></div>
+    <div class="wide" id="wideStory"><a href="/models/17">model</a></div>
+    <div class="wide" id="wideLow"></div>
+    <a href="/models/1"><img width="300" height="600"></a>
+    <article><a href="https://other.test/"><img width="300" height="250"></a></article>
+    <a href="https://other.test/"><img class="ad" width="300" height="600"></a>
+    <img class="ad" alt="Your ad could be here">
+    <div data-ad-slot="rail" class="ad">slot</div>`);
   if (privacy) return response.end(`<!doctype html><title>FW3 Guard fixture</title>
     <style>section,article{width:200px;height:80px}</style>
     <div id="wrapper">
@@ -250,13 +277,37 @@ try {
     // Record candidates in the disposable profile only. Never write real training labels.
     const {readFile,writeFile}=await import("node:fs/promises");
     const script=join(extensionPath,"review.js");
-    const src=await readFile(script,"utf8");
+    if (!civitai) {
+      const worker=join(extensionPath,"bridge.js");
+      const fake=(await readFile(worker,"utf8")).replace(/function native\(command\) \{[\s\S]*?\n\}/,`
+        let items=Array.from({length:9},(_,i)=>({id:i.toString().repeat(64),kind:4,w:75,h:62,label:i?1:2}));
+        async function native(cmd) {
+          if (cmd==="clear-labels confirm") items=[];
+          if (cmd.startsWith("forget ")) items=items.filter(x=>x.id!==cmd.slice(7));
+          const start=Number(cmd.split(" ")[1])*8;
+          return {ok:true,total:items.length,ads:items.filter(x=>x.label===1).length,pending:items.length,
+            items:items.slice(start,start+8)};
+        }`);
+      assert(!fake.includes("connectNative"));
+      await writeFile(worker,fake);
+    }
+    let src=await readFile(script,"utf8");
+    if (civitai) {
+      src=src.replace(/const civitai = .*;/,'const civitai = location.hostname==="publisher.test";');
+      const manifest=join(extensionPath,"manifest.json");
+      await writeFile(manifest,(await readFile(manifest,"utf8")).replaceAll("://civitai.red/","://publisher.test/"));
+    }
     await writeFile(script,src.replace(/  const send = .*;/,`  const send = async (action,rows) => {
-      if (action==="state") return {ok:true};
+      if (action==="siteStyle" || action==="state") return {ok:!document.body?.dataset.off};
       if (action!=="scan") throw Error("unexpected training");
+      if (civitai && rows.some(r=>r.key.includes("slowFixture"))) await new Promise(resolve=>setTimeout(resolve,900));
+      if (civitai) await new Promise(resolve=>setTimeout(resolve,180));
       for (const row of rows) document.body.dataset.scans=(document.body.dataset.scans||"")+"|"+row.key;
-      return {ok:true,scores:rows.map(()=>[5,0])};
+      return {ok:true,personal:0,scores:rows.map(r=>[
+        r.key.includes('"wide') && !r.key.includes('wideLow') ? 999 : 5,
+        r.key.includes("wideNormal") ? 2 : Number(r.key.includes('"manual"'))])};
     };
+    window.addEventListener("fixture-refresh",()=>refresh());
     window.addEventListener("fixture-pick",()=>refresh(true));`));
   }
   browser = launchChrome();
@@ -292,6 +343,34 @@ try {
     const other=await open(fixture("other.test"));
     assert(await other.evaluate("getComputedStyle(document.querySelector('.ytp-featured-product')).display!=='none'"));
     console.log(product,"shopping overlay, dynamic insertion, captions, controls, site exception and isolation passed");
+  } else if (civitai) {
+    const {evaluate}=publisher;
+    const check=()=>evaluate(`[...document.querySelectorAll('img,.ad,#manual,.wide')].every(el=>
+      (el.getClientRects().length===0)===(el.matches('.ad,#manual')))`);
+    await until(check);
+    await until(()=>evaluate("samples>2"));
+    assert.equal(await evaluate("flashes"),0);
+    await evaluate(`document.querySelector('#wideBanner').outerHTML='<div class="wide ad" id=wideBanner></div>'`);
+    await until(check);
+    assert.equal(await evaluate("flashes"),0);
+    console.log("Visible banner samples with 180ms scan delay:",await evaluate("[flashes,samples]"));
+    await evaluate(`document.body.insertAdjacentHTML("afterbegin",'<div class="wide" id="slowFixture"></div>')`);
+    await until(()=>evaluate("getComputedStyle(document.querySelector('#slowFixture')).visibility==='hidden'"));
+    await until(()=>evaluate("getComputedStyle(document.querySelector('#slowFixture')).visibility==='visible'"));
+    await evaluate("document.querySelector('#slowFixture').remove()");
+    await evaluate(`document.querySelector("#wideImage").innerHTML='<a href="/models/42">Model</a>'`);
+    await until(()=>evaluate("!!document.querySelector('#wideImage').getClientRects().length"));
+    await evaluate("document.querySelector('#wideImage').remove()");
+    await evaluate(`document.querySelector('a:has(.ad)').outerHTML='<a href="https://other.test/new"><img class="ad" width="300" height="250"></a>';
+      document.body.insertAdjacentHTML("beforeend",'<a href="https://other.test/footer"><img class="ad" width="728" height="90"></a>');
+      window.dispatchEvent(new Event("fixture-pick"))`);
+    await until(()=>evaluate("!!document.querySelector('[data-fw3-review]')"));
+    assert(await check());
+    await evaluate("document.body.dataset.off='1'; window.dispatchEvent(new Event('fixture-refresh'))");
+    await until(()=>evaluate("[...document.querySelectorAll('.ad,#manual')].every(el=>el.getClientRects().length)"));
+    await evaluate("delete document.body.dataset.off; window.dispatchEvent(new Event('fixture-refresh'))");
+    await until(check);
+    console.log(product,"rotating banners, picker, exceptions and creator content passed");
   } else if (privacy) {
     const {evaluate,targetId}=publisher;
     await until(()=>evaluate("document.body.dataset.scans?.includes('eligible') && document.body.dataset.scans.includes('other')"));
@@ -311,6 +390,26 @@ try {
     await until(()=>evaluate("document.body.dataset.scans.includes('eligible')"));
     assert.doesNotMatch(await evaluate("document.body.dataset.scans"),/private|billing|wrapper/);
     console.log(product,"hidden login, scan and picker isolation passed");
+    const {evaluate:p}=await open("chrome-extension://"+id+"/popup.html");
+    await until(()=>p("document.querySelector('#learn')?.textContent.includes('광고 8')"));
+    const press=selector=>p(`document.querySelector("${selector}").click()`);
+    await press("#manage");
+    await until(()=>p("document.querySelectorAll('.entry').length===8"));
+    await press("#next");
+    await until(()=>p("document.querySelector('#page').textContent==='2 / 2'"));
+    await press(".entry button");
+    await press("#confirm");
+    await until(()=>p("document.querySelector('#page').textContent==='1 / 1'"));
+    assert(await p("document.querySelector('#counts').textContent.includes('광고 7')"));
+    await press("#clear");
+    await press("#cancel");
+    await until(()=>p("document.querySelectorAll('.entry').length===8"));
+    await press("#clear");
+    await press("#confirm");
+    await until(()=>p("document.querySelector('#counts').textContent.includes('없습니다')"));
+    await press("#back");
+    await until(()=>p("document.querySelector('#learn').textContent.includes('광고 0')"));
+    console.log("Mock profile history pagination, deletion, cancel, reset and summary passed");
   } else if (drag) {
     const other = await open(fixture("other.test"));
     const unlocked = async page => page.evaluate(`(() => {

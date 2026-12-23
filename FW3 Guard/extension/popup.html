@@ -9,6 +9,7 @@
 </head>
 <body>
   <h1>FW3 Guard</h1>
+  <main id="settings">
   <label class="control">
     <span>광고 및 추적 차단</span>
     <input id="protection" type="checkbox" role="switch" disabled>
@@ -29,8 +30,20 @@
       <input id="auto" type="checkbox" role="switch" disabled>
     </label>
     <div id="learn" role="status">Guard AI 연결 확인 중…</div>
-    <button type="button" id="train" disabled>지금 학습</button>
+    <div class="actions"><button type="button" id="train" disabled>지금 학습</button>
+      <button id="manage">판정 관리</button></div>
   </section>
+  </main>
+  <div id="history" hidden>
+    <div class="actions"><button id="back">← 돌아가기</button><button id="clear">전체 초기화</button></div>
+    <p id="counts" role="status"></p>
+    <div id="confirmBox" hidden>
+      <p id="warning" role="alert"></p>
+      <div class="actions"><button id="cancel">취소</button><button id="confirm"></button></div>
+    </div>
+    <div id="entries"></div>
+    <div class="actions"><button id="prev">이전</button><span id="page"></span><button id="next">다음</button></div>
+  </div>
   <p id="status" role="status"></p>
 </body>
 </html>

@@ -107,6 +107,11 @@ int serve(DWORD pid) {
 } // namespace
 int main(int argc, char** argv) try {
     if (argc >= 2 && std::string_view(argv[1]) == browser::origin) return browser::host();
+    if (argc==3 && (std::string_view(argv[1])=="--labels" || std::string_view(argv[1])=="--forget" ||
+                    std::string_view(argv[1])=="--clear-labels")) {
+        std::cout<<browser::dispatch(browser::database(),std::string(argv[1]+2)+" "+argv[2])<<'\n';
+        return 0;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "--browser-status" || std::string_view(argv[1]) == "--train")) {
         std::cout << browser::dispatch(browser::database(), std::string_view(argv[1])=="--train"?"train":"status") << '\n';
         return 0;
@@ -117,7 +122,7 @@ int main(int argc, char** argv) try {
         std::string_view arg(argv[2]);
         if (std::from_chars(arg.data(), arg.data() + arg.size(), pid).ec == std::errc{} && pid) return serve(pid);
     }
-    std::cout << "FW3GuardAI --self-test | --browser-status | --train\n";
+    std::cout << "FW3GuardAI --self-test | --browser-status | --train | --labels PAGE_FROM_ZERO | --forget ID | --clear-labels confirm\n";
     return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
 } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";

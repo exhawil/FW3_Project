@@ -10,6 +10,80 @@ const learn=document.querySelector("#learn"), train=document.querySelector("#tra
 function updatePicker() {
   pick.disabled=!online || !hostname || exception.checked || !protection.checked;
 }
+const ui=id=>document.getElementById(id);
+let historyPage=0, pendingDelete=null;
+const size=n=>n===255?"1024+":Math.round(n*1024/255);
+function confirmDeletion(item) {
+  pendingDelete=item?{action:"forget",id:item.id}:{action:"clearLabels"};
+  ui("entries").inert=true;
+  ui("confirmBox").hidden=false;
+  ui("clear").disabled=ui("prev").disabled=ui("next").disabled=true;
+  ui("warning").textContent=item?
+    (item.label===1?"광고":"정상")+" #"+item.id.slice(0,8)+" 판정을 삭제할까요? 개인 모델은 초기화되고 나머지 판정은 유지됩니다.":
+    "모든 브라우저 프로필의 광고·정상 판정과 개인 모델을 삭제합니다. 되돌릴 수 없습니다. 사이트 예외는 유지됩니다.";
+  ui("confirm").textContent=item?"삭제":"전체 초기화";
+  ui("cancel").focus();
+}
+async function showHistory(page) {
+  pendingDelete=null;
+  ui("settings").hidden=true;
+  ui("history").hidden=false;
+  ui("confirmBox").hidden=true;
+  ui("entries").inert=false;
+  ui("entries").replaceChildren();
+  ui("counts").textContent="판정 불러오는 중…";
+  ui("page").textContent="";
+  ui("clear").disabled=ui("prev").disabled=ui("next").disabled=true;
+  const data=await chrome.runtime.sendMessage({action:"labels",page}).catch(()=>null);
+  if (!data?.ok) {
+    ui("counts").textContent="판정을 불러올 수 없습니다. Guard AI 설치를 확인하세요.";
+    return;
+  }
+  const pages=Math.max(1,Math.ceil(data.total/8));
+  if (page>=pages) return showHistory(pages-1);
+  historyPage=page;
+  ui("counts").textContent=data.total?
+    "광고 "+data.ads+" · 정상 "+(data.total-data.ads)+" · 최근 판정순":"저장된 판정이 없습니다.";
+  for (const item of data.items) {
+    const row=document.createElement("div"), info=document.createElement("div");
+    const detail=document.createElement("small"), remove=document.createElement("button");
+    row.className="entry";
+    info.textContent=(item.label===1?"광고":"정상")+" #"+item.id.slice(0,8);
+    detail.textContent=["기타","프레임","영역","동영상·개체","이미지"][item.kind]+" · 약 "+size(item.w)+"×"+size(item.h);
+    remove.textContent="삭제";
+    remove.setAttribute("aria-label",info.textContent+" 삭제");
+    remove.onclick=()=>confirmDeletion(item);
+    info.append(detail);
+    row.append(info,remove);
+    ui("entries").append(row);
+  }
+  ui("clear").disabled=!data.total;
+  ui("prev").disabled=!page;
+  ui("next").disabled=page+1>=pages;
+  ui("page").textContent=(page+1)+" / "+pages;
+}
+ui("manage").onclick=()=>{status.textContent="";void showHistory(0);};
+ui("prev").onclick=()=>showHistory(historyPage-1);
+ui("next").onclick=()=>showHistory(historyPage+1);
+ui("cancel").onclick=()=>showHistory(historyPage);
+ui("back").onclick=()=>{
+  pendingDelete=null;
+  ui("history").hidden=true;
+  ui("settings").hidden=false;
+  status.textContent="";
+  void report();
+};
+ui("confirm").onclick=async()=>{
+  if (!pendingDelete) return;
+  const command=pendingDelete;
+  pendingDelete=null;
+  ui("confirm").disabled=ui("cancel").disabled=ui("back").disabled=true;
+  const reply=await chrome.runtime.sendMessage({...command,confirm:true}).catch(()=>null);
+  ui("confirm").disabled=ui("cancel").disabled=ui("back").disabled=false;
+  await showHistory(command.id?historyPage:0);
+  status.textContent=reply?.ok?(command.id?"판정을 삭제했습니다.":"판정을 모두 초기화했습니다."):"삭제 결과를 확인하지 못했습니다. 목록을 확인하세요.";
+};
+ui("clear").onclick=()=>confirmDeletion(null);
 async function report(action="status") {
   train.disabled=true;
   const result=await chrome.runtime.sendMessage({action});

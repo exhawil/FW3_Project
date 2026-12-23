@@ -44,8 +44,13 @@ features, through Native Messaging. The Windows SQLite database
 `Documents/FW3 Data/FW3 Guard/browser-learning.sqlite3` holds up to 20,000
 labels and one active model shared by the user's browser profiles. It has
 no columns for page text, raw URLs, screenshots or image bytes. Removing the
-extension may discard the profile salt. Back up the database before removing
-it with all Guard and browser processes stopped if a full reset is needed.
+extension may discard the profile salt. Open 판정 관리 in the extension to
+review saved labels, remove one or reset all profiles' labels and model.
+The picker shows the same eight-character ID prefix for saved labels.
+Dimensions are estimates from quantized features, capped at 1024 pixels.
+Removing one label discards trained weights and retains the remaining examples.
+The AI module CLI supports `FW3GuardAI --labels 0` (eight records per page),
+`--forget ID` (full ID) and `--clear-labels confirm` (irreversible).
 
 The separate DOM model starts with the legacy network and zero weights for
 the layout-specific slots. These describe frame and container types, placement,
