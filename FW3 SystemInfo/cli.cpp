@@ -8,6 +8,7 @@
 #include "file_audit.hpp"
 #include "startup_baseline.hpp"
 #include "disk_benchmark.hpp"
+#include "network_map.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -722,7 +723,8 @@ int programs_command(int argc, wchar_t** argv) {
 }
 
 void help() {
-    out(LR"(FW3 SystemInfo 0.5.20
+    out(L"FW3 SystemInfo " FW3_SYSTEMINFO_VERSION L"\n");
+    out(LR"(
 
 Usage:
   fw3sysinfo list [--source SOURCE] [--service-group os|ms|other] [--missing] [--processes] [--json]
@@ -739,6 +741,10 @@ Usage:
   fw3sysinfo migrate-backups
   fw3sysinfo --help
   fw3sysinfo --version
+  fw3sysinfo network scan [<IPv4|CIDR|first-last>]
+  fw3sysinfo network range [<IPv4|CIDR|first-last>]
+  fw3sysinfo network name <IPv4|MAC> <name>   (empty name clears it)
+  fw3sysinfo network ports <IPv4> [common|<ports and ranges>]
 
 Windows service impact and details:
   fw3sysinfo services list [--automatic] [--json]
@@ -861,19 +867,50 @@ int benchmark_command(int argc, wchar_t** argv) {
     return 0;
 }
 
+int network_command(int argc, wchar_t** argv) {
+    if (argc < 3) usage();
+    const View action = argv[2];
+    if (action == L"range" && argc == 3) {
+        const auto profile = network::load_profile();
+        if (!profile.range.empty()) out(profile.range + L"\n");
+    } else if (action == L"range" && argc == 4) {
+        out(network::save_range(network::parse_range(argv[3])).range + L"\n");
+    } else if (action == L"name" && argc == 5) {
+        (void)network::save_name(argv[3], argv[4]);
+    } else if (action == L"scan" && (argc == 3 || argc == 4)) {
+        const auto profile = network::load_profile();
+        if (argc == 3 && profile.range.empty()) usage();
+        const auto range = network::parse_range(argc == 4 ? View(argv[3]) : View(profile.range));
+        const auto devices = network::discover(range);
+        out(L"ip\tmac\tlocal\tname\n");
+        for (const auto& device : devices) {
+            out(network::address_text(device.address) + L"\t" + device.mac + L"\t" +
+                (device.local ? L"1" : L"0") + L"\t" + escaped(profile.name(device), false) + L"\n");
+        }
+    } else if (action == L"ports" && (argc == 4 || argc == 5)) {
+        const auto ip = network::address(argv[3]);
+        const auto ports = network::scan_ports(ip, network::parse_ports(argc == 5 ? argv[4] : L"common"));
+        out(L"ip\ttcp_port\n");
+        const auto host = network::address_text(ip);
+        for (const auto port : ports) out(host + L"\t" + number(port) + L"\n");
+    } else usage();
+    return 0;
+}
+
 int run(int argc, wchar_t** argv) {
     if (argc == 1 || (argc == 2 && View(argv[1]) == L"--help")) {
         help();
         return 0;
     }
     const View command = argv[1];
+    if (command == L"network") return network_command(argc, argv);
     if (command == L"benchmark") return benchmark_command(argc, argv);
     if (command == L"migrate-backups" && argc == 2) {
         migrate_system_backups();
         return 0;
     }
     if (command == L"--version" && argc == 2) {
-        out(L"0.5.20\n");
+        out(FW3_SYSTEMINFO_VERSION L"\n");
         return 0;
     }
     if (command == L"programs") return programs_command(argc, argv);
