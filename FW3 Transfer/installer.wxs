@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.185" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.186" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -33,12 +33,16 @@
                       Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="TransferIcon.ico" IconIndex="0" />
             <fw:FirewallException Id="GuiTcp" Name="FW3 Transfer (file transfer)" Port="47639"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiPublicTcp" Name="FW3 Transfer (public LAN file transfer)" Port="47639"
+                                  Protocol="tcp" Scope="localSubnet" Profile="public" />
             <fw:FirewallException Id="GuiUdp" Name="FW3 Transfer (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiPublicUdp" Name="FW3 Transfer (public LAN discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="public" />
             <fw:FirewallException Id="GuiFolderSync" Name="FW3 Transfer (folder sync)" Port="47647"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiPublicFolderSync" Name="FW3 Transfer (public LAN folder sync)" Port="47647"
+                                  Protocol="tcp" Scope="localSubnet" Profile="public" />
             <fw:FirewallException Id="GuiRelayTcp" Name="FW3 Transfer (hosted relay)" Port="47641"
                                   Protocol="tcp" Scope="any" Profile="private" />
             <fw:FirewallException Id="GuiRelayEnrollment" Name="FW3 Transfer (relay invitations)" Port="47642"
@@ -46,12 +50,20 @@
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="GuiRemoteTcp" Name="FW3 Transfer (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiPublicRemoteTcp" Name="FW3 Transfer (public LAN remote control)" Port="47640"
+                                    Protocol="tcp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="GuiRemoteVideoUdp" Name="FW3 Transfer (remote video)" Port="47640"
                                     Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiPublicRemoteVideoUdp" Name="FW3 Transfer (public LAN remote video)" Port="47640"
+                                    Protocol="udp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="GuiManagedTcp" Name="FW3 Transfer (approved remote control)" Port="47649"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiPublicManagedTcp" Name="FW3 Transfer (public LAN approved remote control)" Port="47649"
+                                    Protocol="tcp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="GuiManagedUdp" Name="FW3 Transfer (approved remote video)" Port="47649"
                                     Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiPublicManagedUdp" Name="FW3 Transfer (public LAN approved remote video)" Port="47649"
+                                    Protocol="udp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="GuiManagedDirectTcp" Name="FW3 Transfer (approved Wi-Fi Direct)" Port="47649"
                                     Protocol="tcp" Profile="public">
                 <fw:RemoteAddress Value="fe80::/10" />
@@ -62,8 +74,12 @@
               </fw:FirewallException>
               <fw:FirewallException Id="GuiAppTcp" Name="FW3 Transfer (registered apps)" Port="47646"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiPublicAppTcp" Name="FW3 Transfer (public LAN registered apps)" Port="47646"
+                                    Protocol="tcp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="GuiAppVideoUdp" Name="FW3 Transfer (registered app video)" Port="47646"
                                     Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="GuiPublicAppVideoUdp" Name="FW3 Transfer (public LAN registered app video)" Port="47646"
+                                    Protocol="udp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="GuiDirectAppTcp" Name="FW3 Transfer (Wi-Fi Direct registered apps)" Port="47646"
                                     Protocol="tcp" Profile="public">
                 <fw:RemoteAddress Value="fe80::/10" />
@@ -89,11 +105,17 @@
           <File Id="CliExe" Source="$(var.CLI)" KeyPath="yes">
             <fw:FirewallException Id="CliTcp" Name="FW3 Transfer CLI (file transfer)" Port="47639"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="CliPublicTcp" Name="FW3 Transfer CLI (public LAN file transfer)" Port="47639"
+                                  Protocol="tcp" Scope="localSubnet" Profile="public" />
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="CliRemoteTcp" Name="FW3 Transfer CLI (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="CliPublicRemoteTcp" Name="FW3 Transfer CLI (public LAN remote control)" Port="47640"
+                                    Protocol="tcp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="CliRemoteVideoUdp" Name="FW3 Transfer CLI (remote video)" Port="47640"
                                     Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="CliPublicRemoteVideoUdp" Name="FW3 Transfer CLI (public LAN remote video)" Port="47640"
+                                    Protocol="udp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="CliDirectRemoteTcp" Name="FW3 Transfer CLI (Wi-Fi Direct remote control)" Port="47640"
                                     Protocol="tcp" Profile="public">
                 <fw:RemoteAddress Value="fe80::/10" />
@@ -104,11 +126,17 @@
               </fw:FirewallException>
               <fw:FirewallException Id="CliGameTcp" Name="FW3 Transfer CLI (game host)" Port="47645"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="CliPublicGameTcp" Name="FW3 Transfer CLI (public LAN game host)" Port="47645"
+                                    Protocol="tcp" Scope="localSubnet" Profile="public" />
               <fw:FirewallException Id="CliGameVideoUdp" Name="FW3 Transfer CLI (game video)" Port="47645"
                                     Protocol="udp" Scope="localSubnet" Profile="private" />
+              <fw:FirewallException Id="CliPublicGameVideoUdp" Name="FW3 Transfer CLI (public LAN game video)" Port="47645"
+                                    Protocol="udp" Scope="localSubnet" Profile="public" />
             <?endif?>
             <fw:FirewallException Id="CliFolderSync" Name="FW3 Transfer CLI (folder sync)" Port="47647"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="CliPublicFolderSync" Name="FW3 Transfer CLI (public LAN folder sync)" Port="47647"
+                                  Protocol="tcp" Scope="localSubnet" Profile="public" />
             <fw:FirewallException Id="CliUdp" Name="FW3 Transfer CLI (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="CliPublicUdp" Name="FW3 Transfer CLI (public LAN discovery)" Port="47639"
