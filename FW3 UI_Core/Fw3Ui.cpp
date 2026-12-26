@@ -6,6 +6,7 @@
 #include "Fw3Ui.hpp"
 #include "Fw3Paint.hpp"
 #include "Fw3Data.hpp"
+#include "Fw3Ipc.inl"
 
 #include <dwmapi.h>
 #include <richedit.h>
@@ -4113,6 +4114,7 @@ void flush_window_placement(HWND window) noexcept {
 }
 
 int prepare_window(HWND window, const wchar_t* profile, int show) noexcept {
+    ipc::prepare(window);
     if (!window || !profile || !*profile || window_state(window)) return show;
     auto state = std::unique_ptr<WindowState>(new (std::nothrow) WindowState);
     if (!state) return show;

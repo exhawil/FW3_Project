@@ -1,6 +1,38 @@
 # FW3 CLI_Set
 
-FW3 Windows 앱의 목록 키보드 탐색을 반복 측정하는 C++ 명령 모음입니다.
+FW3 Windows 앱의 실행 중인 창을 제어하고 목록 키보드 탐색을 반복 측정하는 C++ 명령 모음입니다.
+
+## 실행 중인 앱
+
+```powershell
+$control = ".\FW3 CLI_Set\build\release\Release\fw3-control.exe"
+& $control sessions
+& $control attach 1234 windows
+& $control attach 1234 --hwnd 5678 capabilities
+& $control attach 1234 status
+& $control attach 1234 activate
+& $control attach 1234 subscribe
+```
+
+`sessions`가 반환한 PID와 창 번호로 예시의 숫자를 대체합니다. 같은 PID에 등록된 창이 여러 개면 명령 앞에 `--hwnd HWND`를 지정합니다. `info`와 `status`는 현재 창의 프로토콜 버전, 프로세스, 제목, 표시 및 활성 상태를 반환합니다. `activate`는 표시된 창에만 요청할 수 있고 Windows 전경 전환 정책을 따릅니다. `subscribe`는 최초 상태와 이후 제목, 표시, 위치, 값, 닫힘 이벤트를 JSON으로 한 줄씩 출력합니다. 창을 닫거나 Ctrl+C를 누르면 끝납니다.
+
+IPC를 포함해 빌드한 앱을 다시 실행해야 합니다. 관리자 권한 앱은 동일한 권한의 CLI에서 호출합니다. 같은 로그인과 권한을 가진 다른 로컬 프로세스도 호출할 수 있습니다.
+
+## ImageEdit
+
+```powershell
+& $control attach 1234 canvas info
+& $control attach 1234 brush 'stroke:21,100,100,smooth:167B72:20,50;270,50'
+& $control attach 1234 canvas snapshot ".\preview.png"
+& $control attach 1234 undo
+& $control attach 1234 redo
+```
+
+현재 탭의 선택 영역과 활성 레이어를 따릅니다. `brush`는 ImageEdit의 stroke, taper 또는 stabilize 획 한 개를 받습니다. GUI 실행 취소 한 단계로 기록되며 자동 저장 명령을 보내지 않습니다. `canvas snapshot`은 합성된 원본 해상도 픽셀을 공유 메모리로 받아 CLI가 새 PNG 파일로 저장합니다. 기존 파일은 덮어쓰지 않습니다. 편집 중이거나 대상을 사용할 수 없으면 오류를 반환합니다.
+
+두 프로그램의 Release 빌드 후 `pwsh -NoProfile -File ".\FW3 CLI_Set\test-ipc.ps1"`로 별도 테스트 창 두 개에서 확인할 수 있습니다.
+
+## 목록 입력 측정
 
 ```powershell
 cmake -S "FW3 CLI_Set" -B "FW3 CLI_Set/build/release" -A x64

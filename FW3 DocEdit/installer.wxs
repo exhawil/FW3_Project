@@ -1,9 +1,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="2.1.30" Scope="perMachine"
+  <Package Name="FW3 Document Edit" Manufacturer="FW3" Version="2.1.33" Scope="perMachine"
            UpgradeCode="1DF86C4E-8018-4A4F-AC07-2FBA605D0851">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of FW3 Document Edit is already installed." />
     <Upgrade Id="F6732EAA-9E5A-474F-BCF2-7661A5BB7228">
-      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" Maximum="2.1.30" IncludeMaximum="no" Property="OLDTEXTVIEW" />
+      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" Maximum="2.1.33" IncludeMaximum="no" Property="OLDTEXTVIEW" />
     </Upgrade>
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="DocEditIcon.ico" SourceFile="FW3DocEdit.ico" />

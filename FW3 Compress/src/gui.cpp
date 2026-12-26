@@ -367,7 +367,7 @@ if(!window) {
 }
 const auto size=ui::window_size(window,GetDpiForWindow(window),416,184);
 SetWindowPos(window,nullptr,0,0,size.cx,size.cy,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
-ShowWindow(window,show);
+ui::show_window(window,nullptr,show);
 MSG msg{};
 while(GetMessageW(&msg,nullptr,0,0)>0) {
     if(IsDialogMessageW(window,&msg)) continue;

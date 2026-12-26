@@ -1069,18 +1069,24 @@ std::wstring mail_link_target(HWND control,CHARRANGE bounds) {
     return result;
 }
 
-bool activate_mail_contact(HWND owner,Theme theme,std::wstring_view target) {
+std::wstring mail_contact_email(std::wstring_view target) {
     const auto pos = target.find(linkPrefix);
-    if (pos == target.npos) return false;
+    if (pos == target.npos) return {};
     target.remove_prefix(pos + linkPrefix.size());
     target = target.substr(0,target.find_first_not_of(L"0123456789abcdef"));
-    if (target.empty() || target.size() > 508 || target.size() % 2) return false;
+    if (target.empty() || target.size() > 508 || target.size() % 2) return {};
     std::wstring email;
     for (size_t i = 0; i < target.size(); i += 2) {
         const auto hex = [](wchar_t c) { return c >= L'a' ? c - L'a' + 10 : c - L'0'; };
         email += static_cast<wchar_t>(16 * hex(target[i]) + hex(target[i + 1]));
     }
-    if (!contacts::valid_email(email)) return false;
+    if (!contacts::valid_email(email)) return {};
+    return email;
+}
+
+bool activate_mail_contact(HWND owner,Theme theme,std::wstring_view target) {
+    const auto email = mail_contact_email(target);
+    if (email.empty()) return false;
     Contact contact;
     contact.email = email;
     if (auto found = contacts::find(email)) contact = std::move(*found);

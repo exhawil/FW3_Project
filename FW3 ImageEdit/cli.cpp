@@ -12,7 +12,7 @@ namespace {
 using namespace edit;
 void help() {
     std::cout <<
-        "FW3 ImageEdit 1.0.25\n"
+        "FW3 ImageEdit 1.0.26\n"
         "  Drawing show camera: camera:X,Y,HEIGHT,MS or camera:fit,MS (0..5000 ms)\n"
         "  Brush diameter 1..1024 px. For variable widths use stroke:MAX,100,100,smooth:ARGB:X,Y,D;X,Y,D;...\n"
         "  fw3imgedit show-create WIDTH HEIGHT AARRGGBB OUTPUT.fw3show RECIPE|- [MS] (default 180)\n"

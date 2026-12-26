@@ -1,4 +1,5 @@
 #include "clock_renderer.hpp"
+#include "Fw3Ui.hpp"
 #include "desktop.hpp"
 #include "settings.hpp"
 
@@ -576,6 +577,7 @@ int App::run(bool background, bool restore) {
     controller_ = CreateWindowExW(WS_EX_TOOLWINDOW, controlClass, L"", WS_POPUP,
         0, 0, 0, 0, nullptr, nullptr, instance_, this);
     if (!controller_) return 1;
+    fw3::ui::prepare_window(controller_, nullptr, SW_HIDE);
     registeredSession_ = WTSRegisterSessionNotification(controller_, sessionFlags) != FALSE;
     if (restore && FAILED(show_clock(DisplayMode::wallpaper, 0)) && background) {
         SendMessageW(controller_, WM_CLOSE, 0, 0);

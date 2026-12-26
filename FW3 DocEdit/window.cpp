@@ -19,6 +19,7 @@
 #include <ole2.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <set>
@@ -130,6 +131,51 @@ struct OpenRequest {
     size_t line{};
     unsigned encoding{};
 };
+
+constexpr UINT processLaunch = WM_APP + 3;
+constexpr ULONG_PTR launchData = 0x33444501;
+struct LaunchHeader {
+    uint64_t line;
+    uint32_t encoding;
+    uint32_t preview;
+};
+
+// Serialize discovery and creation only. A simultaneous launch waits for the
+// first window to accept requests, never for its entire lifetime.
+class StartupLock {
+    HANDLE handle_ = CreateMutexW(nullptr, FALSE, L"Local\\FW3DocEdit.Startup");
+public:
+    StartupLock() {
+        const DWORD result = WaitForSingleObject(handle_, 10000);
+        if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) {
+            if (handle_) CloseHandle(handle_);
+            throw de::Error(L"기존 편집기 창을 확인할 수 없습니다.");
+        }
+    }
+    void release() {
+        if (handle_) {
+            ReleaseMutex(handle_);
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
+    ~StartupLock() { release(); }
+};
+
+void forward_launch(HWND target, const OpenRequest& request) {
+    const auto path = request.path.empty() ? fs::path{} : fs::absolute(request.path);
+    const LaunchHeader header{request.line, request.encoding, request.preview};
+    std::vector<unsigned char> bytes(sizeof(header) + path.native().size() * sizeof(wchar_t));
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::memcpy(bytes.data() + sizeof(header), path.c_str(), bytes.size() - sizeof(header));
+    COPYDATASTRUCT data{launchData, static_cast<DWORD>(bytes.size()), bytes.data()};
+    DWORD pid{};
+    if (GetWindowThreadProcessId(target, &pid)) AllowSetForegroundWindow(pid);
+    DWORD_PTR accepted{};
+    if (!SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 5000, &accepted) || !accepted)
+        throw de::Error(L"기존 편집기 창에 요청을 전달하지 못했습니다. 잠시 후 다시 시도하세요.");
+}
 
 struct Result {
     bool previewReady{};
@@ -359,7 +405,7 @@ bool same_path(const fs::path& first, const fs::path& second) {
 class Window {
 public:
     Window(HINSTANCE instance, fs::path cli) : instance_(instance), cli_(std::move(cli)) {}
-    int run(int show, OpenRequest file);
+    int run(int show, OpenRequest file, StartupLock& startup);
 
 private:
     HINSTANCE instance_;
@@ -386,6 +432,7 @@ private:
     ui::Tabs tabs_;
     int firstTab_{};
     void layout_tabs(int direction = 0);
+    void layout_reader_tabs();
     std::vector<DocumentTab> documents_;
     std::deque<OpenRequest> pendingOpen_;
     bool readerLayout_{};
@@ -516,7 +563,7 @@ private:
     void start(Action action, std::function<void(Result&)> operation);
 };
 
-int Window::run(int show, OpenRequest file) {
+int Window::run(int show, OpenRequest file, StartupLock& startup) {
     const WNDCLASSEXW cls{sizeof(cls), CS_HREDRAW | CS_VREDRAW, procedure, 0, 0, instance_,
                           LoadIconW(instance_, MAKEINTRESOURCEW(101)), LoadCursorW(nullptr, IDC_ARROW),
                           nullptr, nullptr, className, nullptr};
@@ -528,6 +575,7 @@ int Window::run(int show, OpenRequest file) {
     ui::show_window(hwnd_, de::settings, show);
     SetFocus(editor_);
     restore_session(std::move(file));
+    startup.release();
     ACCEL shortcuts[]{
         {FVIRTKEY | FALT, 'Z', toggleWrap}, {FVIRTKEY | FCONTROL, 'G', jumpLine},
         {FVIRTKEY | FCONTROL, 'F', focusFind}, {FVIRTKEY, VK_F3, findNext},
@@ -898,6 +946,18 @@ void Window::layout_tabs(int direction) {
     }
 }
 
+void Window::layout_reader_tabs() {
+    barHeight_ = active().reader->toolbar_height();
+    contentTop_ = barHeight_ + core_.px(ui::tab_strip_height);
+    if (!barHeight_) {
+        for (auto control : {tabs_.window(), button(scrollTabsLeft), button(scrollTabsRight)})
+            ShowWindow(control, SW_HIDE);
+        return;
+    }
+    layout_tabs();
+    ShowWindow(tabs_.window(), SW_SHOWNA);
+}
+
 void Window::layout(bool placeToolbar) {
     RECT client{};
     GetClientRect(hwnd_, &client);
@@ -908,15 +968,17 @@ void Window::layout(bool placeToolbar) {
             if (tool.id == findPrevious || tool.id == findNext || tool.id == chooseExtension) continue;
             ShowWindow(button(tool.id), reader ? SW_HIDE : SW_SHOWNA);
         }
-        if (reader) toolbar_.place({}, {});
+        if (reader) {
+            ShowWindow(button(chooseExtension), SW_HIDE);
+            toolbar_.place({}, {});
+        }
         placeToolbar = true;
     }
     if (reader) {
-        barHeight_ = 0;
-        contentTop_ = core_.px(ui::tab_strip_height);
-        layout_tabs();
-        SetWindowPos(active().reader->hwnd(), HWND_TOP, 0, contentTop_, client.right,
-                     std::max<LONG>(0, client.bottom - contentTop_), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        // The reader reserves a band below its toolbar for our shared tab strip.
+        SetWindowPos(active().reader->hwnd(), HWND_BOTTOM, 0, 0, client.right, client.bottom,
+                     SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        layout_reader_tabs();
         return;
     }
     const int width = core_.dip(client.right);
@@ -2360,6 +2422,33 @@ LRESULT CALLBACK Window::procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp
 
 LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
+    case tv::readerToolbarChanged:
+        if (readerLayout_ && selectedTab_ >= 0 && active().reader &&
+            active().reader->hwnd() == reinterpret_cast<HWND>(wp)) layout_reader_tabs();
+        return 0;
+    case WM_COPYDATA: {
+        const auto data = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        if (!data || data->dwData != launchData || !data->lpData || closeAfterWork_ || action_ == Action::exit ||
+            data->cbData < sizeof(LaunchHeader) || data->cbData > sizeof(LaunchHeader) + 32768 * sizeof(wchar_t) ||
+            data->cbData % sizeof(wchar_t)) return FALSE;
+        LaunchHeader header{};
+        std::memcpy(&header, data->lpData, sizeof(header));
+        if (header.preview > 1) return FALSE;
+        std::wstring path((data->cbData - sizeof(header)) / sizeof(wchar_t), L'\0');
+        if (!path.empty()) {
+            std::memcpy(path.data(), static_cast<const unsigned char*>(data->lpData) + sizeof(header),
+                        path.size() * sizeof(wchar_t));
+            if (path.find(L'\0') != path.npos || !fs::path(path).is_absolute()) return FALSE;
+            pendingOpen_.push_back({std::move(path), header.preview != 0, static_cast<size_t>(header.line), header.encoding});
+        }
+        // Defer UI work until the launching process has received the acknowledgement.
+        return PostMessageW(hwnd_, processLaunch, 0, 0);
+    }
+    case processLaunch:
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(GetLastActivePopup(hwnd_));
+        if (IsWindowEnabled(hwnd_)) open_next();
+        return 0;
     case WM_PASTE:
         if (selectedTab_ >= 0 && active().previewing && active().markdown)
             clipboard(active().display(), SCN_FW3_PASTE);
@@ -2367,6 +2456,7 @@ LRESULT Window::message(UINT message, WPARAM wp, LPARAM lp) {
     case WM_ENABLE:
         // The custom color picker disables its owner after closing the palette.
         if (!wp && captionTrigger_) hide_menu_caption();
+        if (wp && !pendingOpen_.empty()) PostMessageW(hwnd_, processLaunch, 0, 0);
         break;
     case WM_CREATE:
         return init() ? 0 : -1;
@@ -2516,8 +2606,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         const std::unique_ptr<wchar_t*, decltype(&LocalFree)> args(argv, LocalFree);
         if (count > 1 && std::wstring_view(argv[1]) == L"--mail")
             return de::run_mail_document(instance, std::span(argv+2, static_cast<size_t>(count-2)), show);
-        auto cli = de::find_textview();
-        if (cli.empty()) throw de::Error(de::installTextView);
         OpenRequest request;
         int i = 1;
         if (i < count && std::wstring_view(argv[i]) == L"--edit") {
@@ -2533,7 +2621,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         if (i < count && std::wstring_view(argv[i]) == L"--") ++i;
         if (i < count) request.path = argv[i];
-        return Window(instance, std::move(cli)).run(show, std::move(request));
+        StartupLock startup;
+        if (const auto previous = FindWindowW(className, nullptr)) {
+            startup.release();
+            forward_launch(previous, request);
+            return 0;
+        }
+        auto cli = de::find_textview();
+        if (cli.empty()) throw de::Error(de::installTextView);
+        return Window(instance, std::move(cli)).run(show, std::move(request), startup);
     } catch (const de::Error& error) {
         MessageBoxW(nullptr, error.message.c_str(), de::appName, MB_OK | MB_ICONERROR);
     } catch (const std::exception&) {

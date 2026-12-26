@@ -1,5 +1,6 @@
 #include "canvas.hpp"
 #include "Fw3Tabs.hpp"
+#include "Fw3Ipc.hpp"
 #include "output_dialogs.hpp"
 #include <bit>
 #include "document.hpp"
@@ -1086,6 +1087,8 @@ public:
     HWND handle{};
     Path startPath;
     HANDLE liveProcess{};
+    void ipc_command(std::string_view cmd,fw3::ipc::Reply& reply);
+    size_t notifiedRevision_{},notifiedTab_{};
     unsigned liveFrames{};
     std::shared_ptr<Playback> playback;
     bool show_key(const MSG& msg) {
@@ -1431,6 +1434,7 @@ private:
     void pointer_move(LPARAM lp,WPARAM keys=0);
     void paint_stroke_point(POINT p);
     void pointer_up();
+    void finish_stroke();
     TransformFrame transform_frame() const;
     bool polygon_close_point(LPARAM lp) const;
     POINT polygon_target(LPARAM lp) const;
@@ -2236,6 +2240,11 @@ void Window::save_panes() {
 }
 
 void Window::update(bool rebuild,bool rebuildLayers) {
+    if(notifiedRevision_!=revision_||notifiedTab_!=activeTab_) {
+        notifiedRevision_=revision_;
+        notifiedTab_=activeTab_;
+        NotifyWinEvent(EVENT_OBJECT_VALUECHANGE,handle,OBJID_WINDOW,CHILDID_SELF);
+    }
     if(lastPaint_&&(lastPaint_->mode!=tool_||lastPaint_->layer!=doc_.active||editingMask_||editing_options()))
         lastPaint_.reset();
     if(tool_!=Mode::object) objectGroup_=0;
@@ -3546,6 +3555,128 @@ void Window::paint_stroke_point(POINT p) {
         }
 }
 
+void Window::finish_stroke() {
+    auto patch = std::move(*painting_);
+    painting_.reset();
+    const bool maskStroke=patch.mask;
+    Entry entry;
+    if(beforeStroke_) {
+        const auto& layer=doc_.current();
+        if(maskStroke||!IsRectEmpty(&layer.content)) {
+            entry.retained=snapshot_bytes(*beforeStroke_,doc_);
+            entry.other=std::exchange(beforeStroke_,std::nullopt);
+            // A multilayer composite has its own buffer. Only the new pixels
+            // need to be recomposed when the first raster stroke is undone.
+            entry.keepComposite=!maskStroke&&doc_.layers.size()>1;
+            if(entry.keepComposite) patch.content=layer.content;
+        } else {
+            doc_=std::move(*beforeStroke_);
+            beforeStroke_.reset();
+        }
+    }
+    if(entry.other||patch.pixels.bytes()) {
+        const bool maskAdded=maskStroke&&entry.other&&!entry.other->current().mask;
+        entry.pixels.emplace(std::move(patch));
+        entry.title=maskStroke?L"마스크 브러시":label(brushOp_.kind);
+        auto command=describe(brushOp_);
+        if(maskStroke) command.insert(0,L"mask-");
+        push(std::move(entry),with_layer(std::move(command)),true);
+        if(!maskStroke&&(brushOp_.kind==Kind::stroke||brushOp_.kind==Kind::pencil))
+            lastPaint_=LastPaint{tool_,doc_.active,paintSlot_,false,{}};
+        if(!maskAdded) update_thumbnail(doc_.active);
+        update(true,maskAdded);
+    }
+}
+
+void Window::ipc_command(std::string_view cmd,fw3::ipc::Reply& reply) {
+    auto& result=reply.json;
+    const bool blocked=busy_||playback||liveProcess||editing_options()||GetCapture()||painting_||
+        editingMask_||viewingMask_||transforming_.handle!=noHandle||!polygon_.points.empty();
+    if(cmd=="canvas info") {
+        result="{\"width\":"+std::to_string(doc_.width)+",\"height\":"+std::to_string(doc_.height)+
+            ",\"tab\":"+std::to_string(activeTab_+1)+",\"tabs\":"+std::to_string(tabs_.size())+
+            ",\"layers\":"+std::to_string(doc_.layers.size())+",\"layer\":"+std::to_string(doc_.active+1)+
+            ",\"revision\":"+std::to_string(revision_)+",\"dirty\":"+(dirty()?"true":"false")+
+            ",\"busy\":"+(blocked?"true":"false")+"}";
+        return;
+    }
+    if(blocked||!image_) {result="{\"error\":\"canvas busy or unavailable\"}";return;}
+    if(cmd=="canvas snapshot") {
+        GUID id{};
+        wchar_t token[40]{};
+        if(FAILED(CoCreateGuid(&id))||!StringFromGUID2(id,token,40)) throw std::runtime_error("GUID");
+        const auto name=std::wstring(L"Local\\FW3.Canvas.")+token;
+        const auto bytes=image_->count()*sizeof(Pixel);
+        if(bytes>MAXDWORD-8) throw std::runtime_error("Snapshot size");
+        reply.mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,DWORD(bytes+8),name.c_str()));
+        if(!reply.mapping||GetLastError()==ERROR_ALREADY_EXISTS) throw std::runtime_error("Mapping");
+        auto data=static_cast<DWORD*>(MapViewOfFile(reply.mapping.get(),FILE_MAP_WRITE,0,0,bytes+8));
+        if(!data) throw std::runtime_error("Map");
+        data[0]=image_->width;
+        data[1]=image_->height;
+        std::memcpy(data+2,image_->row(0),bytes);
+        UnmapViewOfFile(data);
+        result="{\"mapping\":"+fw3::ipc::quote(token)+"}";
+        return;
+    }
+    if(cmd=="undo"||cmd=="redo") {
+        const bool back=cmd=="undo";
+        if(back?cursor_<=dropped_:cursor_>=operations_.size()) {
+            result="{\"error\":\"history boundary\"}";return;
+        }
+        travel(back?cursor_-1:cursor_+1);
+    } else if(cmd.starts_with("brush ")) {
+        cmd.remove_prefix(6);
+        if(!(cmd.starts_with("stroke:")||cmd.starts_with("taper:")||cmd.starts_with("stabilize:"))) return;
+        if(!doc_.current().visible||doc_.current().locked||doc_.current().vector) {
+            result="{\"error\":\"select an unlocked visible pixel layer\"}";return;
+        }
+        auto op=parse_operation(std::wstring(cmd.begin(),cmd.end()));
+        if(op.kind!=Kind::stroke||op.points.empty()) return;
+        // Bound synchronous UI work, including repeated sweeps across the same region.
+        double work=0;
+        auto from=op.points.front();
+        for(auto p:op.points) {
+            work+=(std::hypot(p.x-from.x,p.y-from.y)+op.brush)*op.brush;
+            from=p;
+        }
+        if(work>64000000) {result="{\"error\":\"split long brush strokes\"}";return;}
+        PixelPatch patch;
+        patch.layer=doc_.active;
+        patch.content=doc_.current().content;
+        std::optional<Document> before;
+        if(!doc_.current().image) before=doc_;
+        StrokeCoverage coverage;
+        RECT area{};
+        from=op.points.front();
+        size_t index=0;
+        try {
+            for(auto to:op.points) {
+                const auto dirtyRect=draw_segment(doc_,op,from,to,mask_.get(),before?nullptr:&patch.pixels,
+                    {.coverage=feathered_brush(op)?&coverage:nullptr,.sampleIndex=index++});
+                UnionRect(&area,&area,&dirtyRect);
+                from=to;
+            }
+        } catch(...) {
+            if(before) doc_=std::move(*before);
+            else patch.swap(doc_);
+            throw;
+        }
+        if(IsRectEmpty(&area)) {
+            if(before) doc_=std::move(*before);
+            result="{\"error\":\"empty stroke\"}";return;
+        }
+        lastPaint_.reset();
+        brushOp_=std::move(op);
+        painting_=std::move(patch);
+        beforeStroke_=std::move(before);
+        refresh_pixels(area);
+        finish_stroke();
+        lastPaint_.reset();
+    } else return;
+    result="{\"ok\":true,\"revision\":"+std::to_string(revision_)+"}";
+}
+
 void Window::pointer_up() {
     if(std::exchange(groupChoosing_,false)) {
         if(GetCapture()==view_) ReleaseCapture();
@@ -3588,36 +3719,7 @@ void Window::pointer_up() {
         brushCoverage_=StrokeCoverage{};
         if(brushTaper_&&taper_end(brushOp_,brushTaper_))
             repaint_brush(beforeStroke_?nullptr:&painting_->pixels);
-        auto patch = std::move(*painting_);
-        painting_.reset();
-        const bool maskStroke=patch.mask;
-        Entry entry;
-        if(beforeStroke_) {
-            const auto& layer=doc_.current();
-            if(maskStroke||!IsRectEmpty(&layer.content)) {
-                entry.retained=snapshot_bytes(*beforeStroke_,doc_);
-                entry.other=std::exchange(beforeStroke_,std::nullopt);
-                // A multilayer composite has its own buffer. Only the new pixels
-                // need to be recomposed when the first raster stroke is undone.
-                entry.keepComposite=!maskStroke&&doc_.layers.size()>1;
-                if(entry.keepComposite) patch.content=layer.content;
-            } else {
-                doc_=std::move(*beforeStroke_);
-                beforeStroke_.reset();
-            }
-        }
-        if(entry.other||patch.pixels.bytes()) {
-            const bool maskAdded=maskStroke&&entry.other&&!entry.other->current().mask;
-            entry.pixels.emplace(std::move(patch));
-            entry.title=maskStroke?L"마스크 브러시":label(brushOp_.kind);
-            auto command=describe(brushOp_);
-            if(maskStroke) command.insert(0,L"mask-");
-            push(std::move(entry),with_layer(std::move(command)),true);
-            if(!maskStroke&&(brushOp_.kind==Kind::stroke||brushOp_.kind==Kind::pencil))
-                lastPaint_=LastPaint{tool_,doc_.active,paintSlot_,false,{}};
-            if(!maskAdded) update_thumbnail(doc_.active);
-            update(true,maskAdded);
-        }
+        finish_stroke();
     }
     const bool finalize=choosing_, move=moving_, shape=drawingShape_;
     const bool pan=panning_;
@@ -7963,6 +8065,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         CW_USEDEFAULT,CW_USEDEFAULT,ui::scale(initialWindowWidth,dpi),ui::scale(740,dpi),nullptr,nullptr,instance,&state);
     if (!hwnd) return 1;
     ui::show_window(hwnd, profile, show);
+    fw3::ipc::extend(hwnd,&state,R"(,"canvas info","canvas snapshot","brush","undo","redo")",
+        [](void* context,std::string_view cmd,fw3::ipc::Reply& reply) {
+            static_cast<Window*>(context)->ipc_command(cmd,reply);
+        });
     if(state.liveProcess) {ShowWindow(hwnd,SW_SHOWMAXIMIZED);SetForegroundWindow(hwnd);}
     UpdateWindow(hwnd);
     ACCEL keys[] = {

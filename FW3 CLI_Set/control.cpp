@@ -14,6 +14,10 @@
 
 namespace {
 constexpr auto help =
+    "fw3-control sessions\n"
+    "fw3-control attach PID [--hwnd HWND] info|windows|status|capabilities|activate|subscribe\n"
+    "fw3-control attach PID [--hwnd HWND] canvas info|canvas snapshot NEW.png|brush STROKE|undo|redo\n"
+    "  ImageEdit example: fw3-control attach 1234 brush \"stroke:20,100,100,smooth:167B72:10,10;80,30\"\n"
     "fw3-control list-keys (--pid PID --control-id ID | --hwnd HWND)\n"
     "    --keys down[,up,page-down,page-up,home,end] --count N --interval-ms MS\n"
     "    [--mode post|input]\n"
@@ -176,12 +180,16 @@ void run(const Options& options) {
 }
 }
 
+#include "ipc.hpp"
+
 int wmain(int argc,wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--help") {
         std::fputs(help,stdout);
         return 0;
     }
     try {
+        if(argc>=2&&(std::wstring_view(argv[1])==L"sessions"||std::wstring_view(argv[1])==L"attach"))
+            return control::execute(argc,argv);
         if (argc < 2 || std::wstring_view(argv[1]) != L"list-keys") throw std::invalid_argument("Expected list-keys");
         run(parse(argc,argv));
         return 0;

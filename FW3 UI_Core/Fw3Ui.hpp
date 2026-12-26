@@ -279,7 +279,8 @@ bool read_setting_data(const wchar_t* key, const wchar_t* name, void* data, DWOR
 bool write_setting_data(const wchar_t* key, const wchar_t* name, const void* data, DWORD size) noexcept;
 bool read_setting_text(const wchar_t* key, const wchar_t* name, wchar_t* value, DWORD size) noexcept;
 bool write_setting_text(const wchar_t* key, const wchar_t* name, const wchar_t* value) noexcept;
-// Standard first show for application windows. Use prepare_window for deferred presentation.
+// All main windows go through prepare_window, including hidden controllers.
+// show_window does this automatically. A null profile skips placement persistence.
 void show_window(HWND window, const wchar_t* profile, int show = SW_SHOW) noexcept;
 int prepare_window(HWND window, const wchar_t* profile, int show) noexcept;
 void flush_window_placement(HWND window) noexcept;

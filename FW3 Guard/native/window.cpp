@@ -2575,7 +2575,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
     if (!hwnd) return 1;
     work(w, [] { return L""; }, true);
     PostMessageW(hwnd, guard::refreshKakaoBanner, 0, 0);
-    if (!trayStart) ui::show_window(hwnd, dashboardPlacement, show);
+    ui::show_window(hwnd, dashboardPlacement, trayStart ? SW_HIDE : show);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         const auto dialog = w.optionsWindow && (message.hwnd == w.optionsWindow || IsChild(w.optionsWindow, message.hwnd))

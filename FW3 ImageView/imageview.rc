@@ -6,8 +6,8 @@
 101 ICON "FW3ImageView.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,6,36,0
-PRODUCTVERSION 1,6,36,0
+FILEVERSION 1,6,37,0
+PRODUCTVERSION 1,6,37,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -17,9 +17,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FW3"
             VALUE "FileDescription", "FW3 ImageView"
-            VALUE "FileVersion", "1.6.36"
+            VALUE "FileVersion", "1.6.37"
             VALUE "ProductName", "FW3 ImageView"
-            VALUE "ProductVersion", "1.6.36"
+            VALUE "ProductVersion", "1.6.37"
         END
     END
     BLOCK "VarFileInfo"

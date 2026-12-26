@@ -4321,12 +4321,12 @@ void hide_reading_caret(HWND control) {
     if (ole && SUCCEEDED(ole.As(&document))) document->SetCaretType(tomNullCaret);
 }
 
-bool reading_text_at(HWND control,POINT point) {
+std::optional<LONG> reading_text_at(HWND control,POINT point) {
     const auto position = SendMessageW(control,EM_CHARFROMPOS,0,reinterpret_cast<LPARAM>(&point));
-    if (position < 0) return false;
+    if (position < 0) return {};
     const auto ole = body_ole(control);
     Microsoft::WRL::ComPtr<ITextDocument> document;
-    if (!ole || FAILED(ole.As(&document))) return false;
+    if (!ole || FAILED(ole.As(&document))) return {};
 
     // The hit test returns the nearest insertion point, even in blank space.
     // Check the visible character box on either side of that point.
@@ -4338,9 +4338,9 @@ bool reading_text_at(HWND control,POINT point) {
             range->GetChar(&character) == S_OK && character >= L' ' &&
             range->GetPoint(tomStart | tomClientCoord | TA_TOP | TA_LEFT,&box.left,&box.top) == S_OK &&
             range->GetPoint(tomStart | tomClientCoord | TA_BOTTOM | TA_RIGHT,&box.right,&box.bottom) == S_OK &&
-            PtInRect(&box,point)) return true;
+            PtInRect(&box,point)) return index;
     }
-    return false;
+    return {};
 }
 
 int body_image_at(App& a, POINT point) {
@@ -4374,21 +4374,27 @@ void reading_copy_menu(App& a,HWND body,LPARAM coordinates) {
     SendMessageW(body,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));
     POINT at{GET_X_LPARAM(coordinates),GET_Y_LPARAM(coordinates)};
     int image = -1;
+    std::wstring email;
     if (coordinates == -1) {
         SendMessageW(body,EM_POSFROMCHAR,reinterpret_cast<WPARAM>(&at),selection.cpMin);
         ClientToScreen(body,&at);
-    } else if (body == a.body && selection.cpMin == selection.cpMax) {
+    } else if (selection.cpMin == selection.cpMax) {
         auto local = at;
         ScreenToClient(body,&local);
-        image = body_image_at(a,local);
+        if (body == a.body) image = body_image_at(a,local);
+        else if (const auto pos = reading_text_at(body,local))
+            email = ui::mail_contact_email(ui::mail_link_target(body,{*pos,*pos + 1}));
     }
     const auto generation = a.previewSequence;
     Menu menu;
-    menu.add(copyBodyImage,L"복사",image >= 0 || selection.cpMax > selection.cpMin ? 0 : MF_GRAYED);
+    menu.add(copyBodyImage,email.empty() ? L"복사" : L"이메일 주소 복사",
+             !email.empty() || image >= 0 || selection.cpMax > selection.cpMin ? 0 : MF_GRAYED);
     const auto selected = ui::track_popup_menu(a.paper,menu.handle,TPM_RIGHTBUTTON,at.x,at.y,a.window,
         {{copyBodyImage,ToolIcon::clipboard}},body);
     if (generation != a.previewSequence || selected != copyBodyImage) return;
-    if (image < 0) SendMessageW(body,WM_COPY,0,0);
+    if (!email.empty()) {
+        SetWindowTextW(a.status,ui::copy_text(a.window,email) ? L"이메일 주소를 복사했습니다." : L"이메일 주소를 복사하지 못했습니다.");
+    } else if (image < 0) SendMessageW(body,WM_COPY,0,0);
     else if (static_cast<size_t>(image) < a.renderedImages.size() &&
              a.renderedImages[image] < a.previewImages.items.size())
         copy_body_image(a,a.previewImages.items[a.renderedImages[image]]);

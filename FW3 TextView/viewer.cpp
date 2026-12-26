@@ -1,5 +1,6 @@
 #include "canvas.hpp"
 #include "reader_pane.hpp"
+#include <Fw3Tabs.hpp>
 #include "Fw3DocumentUi.hpp"
 #include "Fw3PasswordDialog.hpp"
 #include "source_view.hpp"
@@ -150,6 +151,7 @@ public:
         if (hwnd_) DestroyWindow(hwnd_);
         if (shortcuts_) DestroyAcceleratorTable(shortcuts_);
     }
+    int toolbar_height() const noexcept override { return toolbarHeight_; }
     bool translate(MSG& message) override {
         return route_document_key(message) || TranslateAcceleratorW(hwnd_, shortcuts_, &message);
     }
@@ -247,6 +249,7 @@ private:
     std::optional<std::vector<tv::PdfBookmark>> pdfOutline_;
     bool defaultPdfFacing_{};
     bool defaultPdfContinuous_{};
+    int toolbarHeight_{};
     bool fullscreen_{};
     WINDOWPLACEMENT windowedPlacement_{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowedStyle_{};
@@ -403,7 +406,12 @@ void Viewer::layout(bool placeToolbar) {
         ui::place(historyButton_, ui_.rect(width - 74, top, width - 46, bottom));
         ui::place(options_, ui_.rect(width - 42, top, width - 8, bottom));
     }
-    const int contentTop = fullscreen_ ? 0 : toolbar * static_cast<int>((pdf_ ? pdfToolbar_ : toolbar_).rows());
+    const int bar = fullscreen_ ? 0 : toolbar * static_cast<int>((pdf_ ? pdfToolbar_ : toolbar_).rows());
+    const int contentTop = fullscreen_ ? 0 : bar + ui::tab_strip_height;
+    if (toolbarHeight_ != ui_.px(bar)) {
+        toolbarHeight_ = ui_.px(bar);
+        SendMessageW(GetParent(hwnd_), tv::readerToolbarChanged, reinterpret_cast<WPARAM>(hwnd_), 0);
+    }
     historyArea_ = historyGrip_ = outlineGrip_ = {};
     if (width > 0 && height > contentTop + status) {
         int contentRight = width;
@@ -1932,8 +1940,7 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         ui::fill(dc, ps.rcPaint, c.canvas);
         if (fullscreen_) { EndPaint(hwnd_, &ps); return 0; }
         const auto& toolbar = pdf_ ? pdfToolbar_ : toolbar_;
-        ui::paint_toolbar(dc, {0, 0, area.right,
-            ui_.px(ui::metrics::toolbarRow * static_cast<int>(toolbar.rows()))}, ui_, {});
+        ui::paint_toolbar(dc, {0, 0, area.right, toolbarHeight_}, ui_, {});
         toolbar.paint(dc);
         if (findOpen_) {
             ui::paint_toolbar_field(dc, find_toolbar_item(1), ui_, GetFocus() == findEdit_, true);

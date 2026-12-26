@@ -20,5 +20,6 @@ struct MailAddressField { std::wstring_view prefix, addresses; };
 void show_mail_addresses(HWND control,const Context& context,std::span<const MailAddressField> fields);
 void show_mail_addresses(HWND control,const Context& context,std::wstring_view prefix,std::wstring_view header);
 std::wstring mail_link_target(HWND control,CHARRANGE range);
+std::wstring mail_contact_email(std::wstring_view target);
 bool activate_mail_contact(HWND owner,Theme theme,std::wstring_view target);
 }
