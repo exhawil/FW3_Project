@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.184" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.185" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -35,6 +35,8 @@
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiUdp" Name="FW3 Transfer (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiPublicUdp" Name="FW3 Transfer (public LAN discovery)" Port="47639"
+                                  Protocol="udp" Scope="localSubnet" Profile="public" />
             <fw:FirewallException Id="GuiFolderSync" Name="FW3 Transfer (folder sync)" Port="47647"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="GuiRelayTcp" Name="FW3 Transfer (hosted relay)" Port="47641"
@@ -109,6 +111,8 @@
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
             <fw:FirewallException Id="CliUdp" Name="FW3 Transfer CLI (PC discovery)" Port="47639"
                                   Protocol="udp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="CliPublicUdp" Name="FW3 Transfer CLI (public LAN discovery)" Port="47639"
+                                  Protocol="udp" Scope="localSubnet" Profile="public" />
           </File>
           <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\fw3lan.exe"
                          Type="string" Value="[#CliExe]" />
