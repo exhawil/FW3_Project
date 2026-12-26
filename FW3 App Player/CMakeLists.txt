@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.24)
+project(FW3AppPlayer VERSION 0.2.1 LANGUAGES CXX RC)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(core "../FW3 UI_Core")
+add_executable(FW3AppPlayer WIN32 window.cpp "${core}/Fw3Ui.cpp" app.rc)
+target_link_options(FW3AppPlayer PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/${core}/controls.manifest")
+add_executable(fw3player player.cpp app.rc)
+foreach(t FW3AppPlayer fw3player)
+ target_include_directories(${t} PRIVATE "${core}")
+ target_compile_definitions(${t} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy;/Gw>)
+ target_link_libraries(${t} PRIVATE shell32 ole32 advapi32 bcrypt)
+endforeach()
+find_program(WIX wix HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 Compress/build/wix-tools" REQUIRED)
+add_custom_target(msi
+ COMMAND "${WIX}" build -arch x64 -d "Bin=$<TARGET_FILE_DIR:FW3AppPlayer>" -d Version=${PROJECT_VERSION} -pdbtype none -o "../FW3AppPlayer-Setup.msi" installer.wxs
+ WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" DEPENDS FW3AppPlayer fw3player VERBATIM)
