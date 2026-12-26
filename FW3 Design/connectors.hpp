@@ -46,6 +46,7 @@ void set_connector_end(Shape& connector, int end, Point position, Shape* target 
 std::array<Point, 2> connector_endpoints(const Shape& shape, const ConnectorTargets& targets);
 ConnectorRoute route_connector(const Shape& shape, const ConnectorTargets& targets);
 bool move_connector_bend(Shape& shape, const ConnectorRoute& route, std::size_t vertex, Point to);
+bool remove_connector_bend(Shape& shape, const ConnectorTargets& targets, std::size_t vertex);
 void set_connector_bends(Connector& connector, int bends);
 void sync_connector_positions(Document& doc);
 double rounded_corner(const ConnectorRoute& route, std::size_t vertex, int radius);

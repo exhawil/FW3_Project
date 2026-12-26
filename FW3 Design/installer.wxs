@@ -8,10 +8,16 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="FW3 Design">
         <Component Id="App" Guid="*">
-          <File Source="$(var.Binaries)/FW3Design.exe" KeyPath="yes">
+          <File Id="DesignGui" Source="$(var.Binaries)/FW3Design.exe" KeyPath="yes">
             <Shortcut Id="StartMenuDesign" Name="FW3 Design" Directory="ProgramMenuFolder"
                       Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="DesignIcon.exe" IconIndex="0" />
           </File>
+          <RegistryValue Root="HKLM" Key="Software\Classes\.fw3design" Type="string" Value="FW3Design.Document" />
+          <RegistryKey Root="HKLM" Key="Software\Classes\FW3Design.Document">
+            <RegistryValue Type="string" Value="FW3 Design Document" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#DesignGui]&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#DesignGui]&quot; &quot;%1&quot;" />
+          </RegistryKey>
         </Component>
         <Component Id="CLI" Guid="*">
           <File Source="$(var.Binaries)/fw3design-cli.exe" KeyPath="yes" />

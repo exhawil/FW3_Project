@@ -6,5 +6,5 @@ bool copy_design_selection(HWND owner, const Document& doc, std::span<const int>
                            CanvasResources& resources, ui::Theme theme);
 enum class ClipboardImageLimit { none, count, size };
 Document read_design_clipboard(HWND owner, bool& raster, ClipboardImageLimit* limit = nullptr,
-                               std::size_t maxObjects = maxShapes);
+                               std::size_t maxObjects = maxShapes, bool imagesOnly = false);
 }

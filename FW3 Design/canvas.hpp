@@ -4,9 +4,11 @@
 #include "Fw3Ui.hpp"
 #include <functional>
 
-namespace Gdiplus { class Bitmap; }
+namespace Gdiplus { class Bitmap; class Graphics; class GraphicsPath; }
 
 namespace fw3::design {
+void paint_pattern(Gdiplus::Graphics& g, const Gdiplus::GraphicsPath& path, Bounds frame,
+                   const FillPattern& pattern, double scale);
 struct ConnectorDrawing;
 class NeonCache;
 enum class ConnectorHit { none, nearby, stroke };
@@ -44,18 +46,24 @@ void paint_canvas(HDC dc, RECT area, RECT clip, const ui::Context& ui, const Doc
                   CanvasResources& resources, int selected, int hovered, Point offset, double zoom, std::optional<Point> snapped,
                   std::span<const int> additional = {}, GuideVisibility visibility = {},
                   std::uint32_t multiSelectionArgb = defaultMultiSelectionArgb, bool editing = true,
-                  bool annotations = true);
+                  bool annotations = true, std::span<const int> only = {});
 void paint_canvas_annotations(HDC dc, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
                               CanvasResources& resources, int selected, int hovered, Point offset, double zoom,
                               std::optional<Point> snapped, std::span<const int> additional,
                               GuideVisibility visibility, std::uint32_t multiSelectionArgb);
 void paint_canvas_background(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
                              Point offset, double zoom, bool editing);
+int hit_lock_indicator(POINT point, const ui::Context& ui, const Document& doc,
+                       CanvasResources& resources, Point offset, double zoom);
 void paint_lock_indicators(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
                            CanvasResources& resources, Point offset, double zoom);
+class PdfPage;
+void paint_pdf_page(PdfPage& pdf, const ui::Context& ui, const Document& doc, CanvasResources& resources, Bounds frame);
+bool paint_print_page(HDC dc, const ui::Context& ui, const Document& doc, CanvasResources& resources,
+                      Bounds frame, bool fitObjects);
 bool paint_transparent_preview(Gdiplus::Bitmap& bitmap, RECT area, const ui::Context& ui, const Document& doc,
                                CanvasResources& resources, Point offset, double zoom,
-                               std::span<const int> only = {});
+                               std::span<const int> only = {}, bool editing = false);
 bool hit_shape(const Shape& shape, Point point, double zoom, bool insideOnly = false);
 COLORREF default_icon_color(const Document& doc, std::size_t index, const ui::Context& ui);
 

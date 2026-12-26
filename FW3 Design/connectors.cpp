@@ -310,10 +310,10 @@ ConnectorRoute route_connector(const Shape& shape, const ConnectorTargets& targe
     auto [a, b] = connector_endpoints(shape, targets);
     const auto start = targets.find(shape.connector->links[0]), end = targets.find(shape.connector->links[1]);
     const bool automatic = shape.connector->bends < 0;
-    if (!automatic || (!start && !end)) {
-        if (std::abs(a.x - b.x) < 1e-7) b.x = a.x;
-        if (std::abs(a.y - b.y) < 1e-7) b.y = a.y;
-    }
+    // Computed magnet coordinates can differ by a few ULPs. A tiny bend at
+    // the midpoint would turn a crossing into two segment endpoints.
+    if (std::abs(a.x - b.x) < 1e-7) b.x = a.x;
+    if (std::abs(a.y - b.y) < 1e-7) b.y = a.y;
     if (const auto& lanes = shape.connector->lanes) {
         const Point middle{(a.x + b.x) / 2, (a.y + b.y) / 2};
         ConnectorRoute route;
@@ -358,7 +358,7 @@ ConnectorRoute route_connector(const Shape& shape, const ConnectorTargets& targe
     const std::array targetBounds{start ? std::optional{bounds(*start)} : std::nullopt,
                                   end ? std::optional{bounds(*end)} : std::nullopt};
     if (automatic)
-        return automatic_route(a, b, normals, targetBounds, std::max(12., shape.strokeWidth.value_or(2) / 2. + 6));
+        return automatic_route(a, b, normals, targetBounds, std::max(12., shape.stroke_dip() / 2. + 6));
     for (const bool horizontal : {true, false}) {
         for (const int side : {1, -1}) {
             auto route = candidate(a, b, bends, horizontal, side);
@@ -377,6 +377,46 @@ ConnectorRoute route_connector(const Shape& shape, const ConnectorTargets& targe
 void set_connector_bends(Connector& connector, int bends) {
     if (bends != connector.bends) connector.lanes.reset();
     connector.bends = bends;
+}
+
+bool remove_connector_bend(Shape& shape, const ConnectorTargets& targets, std::size_t vertex) {
+    if (!shape.connector || shape.locked) return false;
+    const auto route = route_connector(shape, targets);
+    const auto& points = route.points;
+    if (!vertex || vertex >= points.size() - 1) return false;
+    const auto a = points.front(), b = points.back();
+    auto data = *shape.connector;
+    const auto count = points.size() - 2;
+    if (count == 1 || (count == 2 && (a.x == b.x || a.y == b.y))) {
+        if (a.x != b.x && a.y != b.y && targets.find(data.links[0]) && targets.find(data.links[1]))
+            return false;
+        data.bends = 0;
+        data.lanes.reset();
+    } else {
+        // Reorient the shorter side of the route. Unchanged runs keep their exact coordinates.
+        const bool fromStart = vertex <= count + 1 - vertex;
+        const bool firstHorizontal = data.lanes ? data.lanes->startsHorizontal : a.y == points[1].y;
+        ConnectorLanes lanes{firstHorizontal != fromStart, {}};
+        const Point middle{(a.x + b.x) / 2, (a.y + b.y) / 2};
+        for (std::size_t i = 1; i + 1 < count; ++i) {
+            const auto j = i < vertex ? i : i + 1;
+            const auto p = points[j], q = points[j + 1];
+            const bool horizontal = lanes.startsHorizontal != (i % 2 != 0);
+            lanes.offsets.push_back(horizontal ? (p.y + q.y) / 2 - middle.y : (p.x + q.x) / 2 - middle.x);
+        }
+        data.bends = static_cast<int>(count - 1);
+        data.lanes = std::move(lanes);
+    }
+    auto next = shape;
+    next.connector = std::make_shared<const Connector>(std::move(data));
+    if (!next.connector->bends) {
+        const auto straight = route_connector(next, targets);
+        next.points[0] = straight.points.front();
+        next.points[1] = straight.points.back();
+    }
+    if (!valid(next)) return false;
+    shape = std::move(next);
+    return true;
 }
 
 bool move_connector_bend(Shape& shape, const ConnectorRoute& route, std::size_t vertex, Point to) {
@@ -448,7 +488,7 @@ std::vector<ConnectorDrawing> route_connectors(const Document& doc, const Connec
         std::size_t shape, part;
         Point a, b;
         double length, firstCorner, lastCorner;
-        int width;
+        double width;
     };
     struct Event { double x; int type; std::size_t segment; };
     std::vector<Segment> segments;
@@ -460,14 +500,14 @@ std::vector<ConnectorDrawing> route_connectors(const Document& doc, const Connec
         drawing.route = route_connector(shape, targets);
         const auto& points = drawing.route.points;
         drawing.jumps.resize(points.size() - 1);
-        if (shape.strokeColor && (*shape.strokeColor >> 24) == 0) continue;
+        if (!shape.visible_stroke()) continue;
         for (std::size_t k = 1; k < points.size(); ++k) {
             const auto a = points[k - 1], b = points[k];
             if (a == b) continue;
             const auto index = segments.size();
             segments.push_back({i, k - 1, a, b, distance(a, b),
                 rounded_corner(drawing.route, k - 1, shape.radius), rounded_corner(drawing.route, k, shape.radius),
-                shape.strokeWidth.value_or(2)});
+                shape.stroke_dip()});
             if (a.y == b.y) {
                 events.push_back({std::min(a.x, b.x), 2, index});
                 events.push_back({std::max(a.x, b.x), 0, index});

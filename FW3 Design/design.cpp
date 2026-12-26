@@ -22,6 +22,11 @@
 #include <winrt/Windows.Data.Json.h>
 
 namespace fw3::design {
+double round_dip(double value) {
+    const double tenths = std::round(value * 10);
+    return tenths == 0 ? 0 : tenths / 10;
+}
+
 namespace {
 constexpr double maxCoordinate = 1000000;
 constexpr double minExtent = 2;
@@ -67,9 +72,27 @@ bool valid_reference(Bounds b) {
            has_extent(b);
 }
 
-void write_bounds(std::ostream& out, Bounds bounds) {
-    out << "{\"left\": " << bounds.left << ", \"top\": " << bounds.top
-        << ", \"right\": " << bounds.right << ", \"bottom\": " << bounds.bottom << "}";
+struct JsonCoordinate {
+    double value;
+    int decimals;
+};
+
+std::ostream& operator<<(std::ostream& out, JsonCoordinate coord) {
+    if (coord.decimals == 1) coord.value = round_dip(coord.value);
+    char buffer[48];
+    auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), coord.value,
+                                      std::chars_format::fixed, coord.decimals);
+    if (error != std::errc{}) return out << coord.value;
+    if (coord.decimals == 1) return out.write(buffer, end - buffer);
+    while (end > buffer && end[-1] == '0') --end;
+    if (end > buffer && end[-1] == '.') --end;
+    if (end == buffer + 2 && buffer[0] == '-' && buffer[1] == '0') return out << '0';
+    return out.write(buffer, end - buffer);
+}
+
+void write_bounds(std::ostream& out, Bounds bounds, int decimals) {
+    out << "{\"left\": " << JsonCoordinate{bounds.left, decimals} << ", \"top\": " << JsonCoordinate{bounds.top, decimals}
+        << ", \"right\": " << JsonCoordinate{bounds.right, decimals} << ", \"bottom\": " << JsonCoordinate{bounds.bottom, decimals} << "}";
 }
 
 Bounds normalization_frame(const Document& doc) {
@@ -312,6 +335,26 @@ std::optional<Kind> parse_kind(std::string_view value) {
     return static_cast<Kind>(found - names.begin());
 }
 
+std::optional<double> parse_stroke_width(std::wstring_view text) {
+    const auto first = text.find_first_not_of(L" \t");
+    if (first == text.npos) return {};
+    text = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
+    const bool points = text.ends_with(L"pt") || text.ends_with(L"PT");
+    const bool dip = text.ends_with(L"dip") || text.ends_with(L"DIP");
+    if (points) text.remove_suffix(2);
+    else if (dip) text.remove_suffix(3);
+    while (text.ends_with(L' ')) text.remove_suffix(1);
+    if (text.empty() || text.find_first_not_of(L"0123456789.") != text.npos) return {};
+    const auto digits = winrt::to_string(text);
+    double width{};
+    const auto result = std::from_chars(digits.data(), digits.data()+digits.size(), width, std::chars_format::fixed);
+    if (result.ec != std::errc{} || result.ptr != digits.data()+digits.size()) return {};
+    if (points) width *= 4;
+    if (dip) width *= 3;
+    if (width > maxStrokeWidth || (width > 0 && width < .000001)) return {};
+    return width;
+}
+
 std::optional<std::uint32_t> parse_color(std::string_view value) {
     if (!value.starts_with('#') || (value.size() != 7 && value.size() != 9)) return {};
     std::uint32_t hex{};
@@ -538,14 +581,38 @@ Point contour_point(const Shape& shape, Point point) {
 
 bool is_polygon(Kind kind) { return kind == Kind::triangle || kind == Kind::quadrilateral; }
 
+std::span<const int> stroke_pattern(StrokeStyle style) {
+    static constexpr int dot[]{1, 2}, shortDash[]{3, 2}, dash[]{6, 3}, longDash[]{12, 4},
+                         dashDot[]{8, 3, 1, 3}, dashDotDot[]{8, 3, 1, 3, 1, 3};
+    switch (style) {
+    case StrokeStyle::dot: return dot;
+    case StrokeStyle::shortDash: return shortDash;
+    case StrokeStyle::dash: return dash;
+    case StrokeStyle::longDash: return longDash;
+    case StrokeStyle::dashDot: return dashDot;
+    case StrokeStyle::dashDotDot: return dashDotDot;
+    default: return {};
+    }
+}
+
 bool apply_style(Shape& shape, const StylePatch& patch) {
     bool changed = false;
-    if (patch.fill && has_fill(shape.kind) && (shape.fillColor != *patch.fill || shape.fillGradient != patch.fillGradient)) {
+    if (patch.strokeStyle && shape.strokeStyle != *patch.strokeStyle) {
+        shape.strokeStyle = *patch.strokeStyle;
+        changed = true;
+    }
+    if (patch.pattern && has_fill(shape.kind) && shape.pattern != *patch.pattern) {
+        shape.pattern = *patch.pattern;
+        changed = true;
+    }
+    if (patch.fill && has_fill(shape.kind) && (shape.fillColor != *patch.fill || shape.fillGradient != patch.fillGradient || shape.fillTransparency)) {
+        shape.fillTransparency = 0;
         shape.fillColor = *patch.fill;
         shape.fillGradient = patch.fillGradient;
         changed = true;
     }
-    if (patch.stroke && (shape.strokeColor != *patch.stroke || shape.strokeGradient != patch.strokeGradient)) {
+    if (patch.stroke && (shape.strokeColor != *patch.stroke || shape.strokeGradient != patch.strokeGradient || shape.strokeTransparency)) {
+        shape.strokeTransparency = 0;
         shape.strokeColor = *patch.stroke;
         shape.strokeGradient = patch.strokeGradient;
         changed = true;
@@ -556,22 +623,30 @@ bool apply_style(Shape& shape, const StylePatch& patch) {
     }
     if (patch.strokeWidth && shape.strokeWidth != *patch.strokeWidth) {
         shape.strokeWidth = *patch.strokeWidth;
+        if (has_fill(shape.kind) && !shape.strokeWidth) shape.strokeTransparency = 0;
         changed = true;
     }
     if (patch.image && has_fill(shape.kind) && shape.image != *patch.image) {
         shape.image = *patch.image;
+        shape.fillTransparency = 0;
+        shape.stretchImage = false;
         changed = true;
     }
     if (patch.neon && supports_neon(shape.kind) && shape.neon != *patch.neon) {
-        shape.neon = *patch.neon;
-        changed = true;
+        auto effect = *patch.neon;
+        if (effect && !effect->color && shape.neon && !shape.neon->color)
+            effect->autoTransparency = shape.neon->autoTransparency;
+        if (shape.neon != effect) {
+            shape.neon = effect;
+            changed = true;
+        }
     }
     return changed;
 }
 
 double visible_outline_width(const Shape& shape) {
-    if (shape.strokeColor) return *shape.strokeColor >> 24 ? shape.strokeWidth.value_or(2) : 0;
-    return shape.strokeWidth.value_or(shape.kind == Kind::line || shape.kind == Kind::connector ? 2 : 0);
+    if (!shape.visible_stroke()) return 0;
+    return shape.stroke_dip(shape.strokeColor || shape.kind == Kind::line || shape.kind == Kind::connector ? 2 : 0);
 }
 
 std::uint32_t automatic_neon_color(std::uint32_t fill) {
@@ -583,6 +658,17 @@ std::uint32_t automatic_neon_color(std::uint32_t fill) {
 }
 
 bool valid(const Shape& shape) {
+    if (shape.textSize < 1 || shape.textSize > maxTextSize) return false;
+    if (shape.pattern && (!has_fill(shape.kind) || static_cast<size_t>(shape.pattern->kind) >= patternKeys.size() ||
+        shape.pattern->spacing < minPatternSpacing || shape.pattern->spacing > 128)) return false;
+    if (static_cast<size_t>(shape.strokeStyle) >= strokeKeys.size()) return false;
+    if (shape.transparency < 0 || shape.transparency > 100) return false;
+    if (shape.fillTransparency && (shape.fillTransparency < 0 || shape.fillTransparency > 100 ||
+        !has_fill(shape.kind) || (shape.fillColor && !shape.image))) return false;
+    if (shape.strokeTransparency && (shape.strokeTransparency < 0 || shape.strokeTransparency > 100 ||
+        shape.strokeColor || (has_fill(shape.kind) && !shape.strokeWidth))) return false;
+    if (shape.neon && shape.neon->autoTransparency && (shape.neon->color ||
+        shape.neon->autoTransparency < 0 || shape.neon->autoTransparency > 100)) return false;
     if ((shape.image || shape.wrapText) && !has_fill(shape.kind)) return false;
     if (shape.neon && (!supports_neon(shape.kind) || shape.neon->radius < 1 || shape.neon->radius > maxNeonRadius ||
                        shape.neon->intensity < 1 || shape.neon->intensity > 100)) return false;
@@ -595,7 +681,7 @@ bool valid(const Shape& shape) {
             std::ranges::any_of(lanes.offsets, [](double offset) { return !(std::abs(offset) <= 2 * maxCoordinate); }))
             return false;
     }
-    if (shape.strokeWidth && (*shape.strokeWidth < 1 || *shape.strokeWidth > maxStrokeWidth)) return false;
+    if (shape.strokeWidth && (*shape.strokeWidth < 0 || *shape.strokeWidth > maxStrokeWidth)) return false;
     if (shape.rotationDegrees < 0 || shape.rotationDegrees >= 360 || shape.frameDegrees < 0 || shape.frameDegrees >= 360 ||
         ((shape.rotationDegrees || shape.flipX || shape.flipY) && (shape.kind == Kind::line || shape.connector))) return false;
     if (shape.frameDegrees) {
@@ -612,7 +698,10 @@ bool valid(const Shape& shape) {
     if (shape.kind == Kind::icon && (shape.icon < ui::ToolIcon::folder || shape.icon >= ui::ToolIcon::count ||
         shape.icon == ui::ToolIcon::none || shape.fillColor || !shape.text.empty())) return false;
     if (shape.kind != Kind::ellipse && shape.kind != Kind::icon) return true;
-    return has_extent({shape.points[0].x, shape.points[0].y, shape.points[1].x, shape.points[1].y});
+    // The 2 DIP handle limit is for interactive editing. Uniform scaling can
+    // leave smaller parts that must remain valid even after ungrouping or saving.
+    return shape.points[1].x - shape.points[0].x > coordinateTolerance &&
+           shape.points[1].y - shape.points[0].y > coordinateTolerance;
 }
 
 bool set_guides(Document& doc, const Shape& shape, int horizontalGap, int verticalGap) {
@@ -697,9 +786,12 @@ std::size_t arrangement_unit_count(const Document& doc, std::span<const int> ind
     return arrangement_units(doc, indices, ConnectorTargets(doc), onArtboard).size();
 }
 
-ArrangeResult arrange_shapes(Document& doc, std::span<const int> indices, Arrangement arrangement, bool onArtboard) {
+ArrangeResult prepare_arrangement(const Document& doc, std::span<const int> indices, Arrangement arrangement,
+                                  ArrangementUpdates& updates, bool onArtboard, std::optional<int> referenceIndex) {
+    updates.clear();
     const bool distribute = arrangement == Arrangement::distributeX || arrangement == Arrangement::distributeY;
-    if (!valid_indices(doc, indices) || (onArtboard && (!doc.artboard || distribute)))
+    if (!valid_indices(doc, indices) || (onArtboard && (!doc.artboard || distribute)) ||
+        (referenceIndex && (onArtboard || distribute)))
         return ArrangeResult::invalidSelection;
     const ConnectorTargets targets(doc);
     const auto units = arrangement_units(doc, indices, targets, onArtboard);
@@ -745,13 +837,19 @@ ArrangeResult arrange_shapes(Document& doc, std::span<const int> indices, Arrang
             if (arrangement == Arrangement::right || arrangement == Arrangement::bottom) return high;
             return (low + high) / 2;
         };
-        const double target = onArtboard ? anchor((*doc.artboard).*firstEdge, (*doc.artboard).*lastEdge) : anchor(first, last);
+        double target = onArtboard ? anchor((*doc.artboard).*firstEdge, (*doc.artboard).*lastEdge) : anchor(first, last);
+        if (referenceIndex) {
+            const auto reference = std::ranges::find_if(elements, [&](const Element& element) {
+                return std::ranges::binary_search(element.members, *referenceIndex);
+            });
+            if (reference == elements.end()) return ArrangeResult::invalidSelection;
+            target = anchor(reference->first, reference->last);
+        }
         for (auto& element : elements)
             element.shift = target - anchor(element.first, element.last);
     }
 
     const auto delta = [vertical](double shift) { return vertical ? Point{0, shift} : Point{shift, 0}; };
-    std::vector<std::pair<int, std::array<Point, 4>>> updates;
     for (const auto& element : elements) {
         if (std::abs(element.shift) <= coordinateTolerance) continue;
         for (const int index : element.members) {
@@ -765,7 +863,13 @@ ArrangeResult arrange_shapes(Document& doc, std::span<const int> indices, Arrang
             updates.emplace_back(index, candidate.points);
         }
     }
-    if (updates.empty()) return ArrangeResult::unchanged;
+    return updates.empty() ? ArrangeResult::unchanged : ArrangeResult::changed;
+}
+
+ArrangeResult arrange_shapes(Document& doc, std::span<const int> indices, Arrangement arrangement, bool onArtboard) {
+    ArrangementUpdates updates;
+    const auto result = prepare_arrangement(doc, indices, arrangement, updates, onArtboard);
+    if (result != ArrangeResult::changed) return result;
     for (const auto& [index, points] : updates) doc.shapes[index].points = points;
     return ArrangeResult::changed;
 }
@@ -865,6 +969,31 @@ Bounds selection_bounds(const Document& doc, std::span<const int> indices) {
                   std::max(result.right, b.right), std::max(result.bottom, b.bottom)};
     }
     return result;
+}
+
+bool has_group(const Document& doc, std::span<const int> indices) {
+    return std::ranges::any_of(indices, [&](int i) { return bool(doc.shapes[i].component); });
+}
+
+std::array<Point, 9> group_grips(Bounds b) {
+    const auto c = midpoint(b);
+    return {{{b.left,b.top}, {c.x,b.top}, {b.right,b.top}, {b.right,c.y},
+             {b.right,b.bottom}, {c.x,b.bottom}, {b.left,b.bottom}, {b.left,c.y}, c}};
+}
+
+bool scale_uniform(Shape& shape, Point pivot, double factor) {
+    if (!(factor > 0) || !std::isfinite(factor) || shape.locked) return false;
+    if (factor == 1) return true;
+    for (int i = 0; i < point_count(shape.kind); ++i) {
+        auto& p = shape.points[i];
+        p = {pivot.x + (p.x - pivot.x) * factor, pivot.y + (p.y - pivot.y) * factor};
+    }
+    if (shape.connector && shape.connector->lanes) {
+        auto connector = std::make_shared<Connector>(*shape.connector);
+        for (auto& offset : connector->lanes->offsets) offset *= factor;
+        shape.connector = std::move(connector);
+    }
+    return valid(shape);
 }
 
 bool scale_about(Shape& shape, bool vertical, double pivot, double factor) {
@@ -987,6 +1116,26 @@ std::vector<int> expand_groups(const Document& doc, std::span<const int> indices
         }
     }
     return members;
+}
+
+std::vector<int> marquee_selection(const Document& doc, Bounds area) {
+    std::vector<int> hits;
+    std::unordered_set<const Component*> lockedGroups;
+    for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
+        const auto& shape = doc.shapes[i];
+        if (shape.locked) {
+            if (shape.component) lockedGroups.insert(shape.component.get());
+            continue;
+        }
+        const auto b = bounds(shape);
+        if (b.left >= area.left && b.right <= area.right && b.top >= area.top && b.bottom <= area.bottom)
+            hits.push_back(i);
+    }
+    // Never leave a partly locked group available for a partial drag.
+    if (!lockedGroups.empty())
+        std::erase_if(hits, [&](int i) { return lockedGroups.contains(doc.shapes[i].component.get()); });
+    if (!has_group(doc, hits)) return hits;
+    return expand_groups(doc, hits);
 }
 
 std::vector<Shape> duplicate_shapes(const Document& doc, std::span<const int> indices, Point delta) {
@@ -1172,6 +1321,56 @@ std::optional<Point> snap_handle(Shape& shape, int index, const std::optional<Gu
     return anchor(shape, index);
 }
 
+std::optional<EdgeTargets::Segment> EdgeTargets::segment(const Shape& shape, int side) {
+    if (shape.kind == Kind::ellipse || shape.kind == Kind::icon) return {};
+    const auto a = anchor(shape, side), b = anchor(shape, (side + 1) % anchor_count(shape.kind));
+    if (std::abs(a.y - b.y) <= vertexTolerance && std::abs(a.x - b.x) > vertexTolerance)
+        return Segment{true, a.y, std::min(a.x, b.x), std::max(a.x, b.x)};
+    if (std::abs(a.x - b.x) <= vertexTolerance && std::abs(a.y - b.y) > vertexTolerance)
+        return Segment{false, a.x, std::min(a.y, b.y), std::max(a.y, b.y)};
+    return {};
+}
+
+EdgeTargets::EdgeTargets(std::span<const Shape> shapes, std::span<const int> excluded) {
+    for (int i = 0; i < static_cast<int>(shapes.size()); ++i) {
+        if (!excluded.empty() && excluded.front() == i) {
+            excluded = excluded.subspan(1);
+            continue;
+        }
+        for (int j = 0; j < side_count(shapes[i].kind); ++j)
+            if (auto edge = segment(shapes[i], j)) segments.push_back(*edge);
+    }
+}
+
+std::optional<MoveSnap> EdgeTargets::match(const Shape& source, Point delta, double tolerance, int side) const {
+    std::optional<MoveSnap> result;
+    double bestOverlap = 0;
+    for (int i = 0; i < side_count(source.kind); ++i) {
+        if (side >= 0 && i != side) continue;
+        const auto moving = segment(source, i);
+        if (!moving) continue;
+        const bool horizontal = moving->horizontal;
+        const double along = horizontal ? delta.x : delta.y;
+        const double across = horizontal ? delta.y : delta.x;
+        if (side < 0 && !across) continue;
+        for (const auto& fixed : segments) {
+            if (horizontal != fixed.horizontal) continue;
+            const double distance = std::abs(fixed.level - (moving->level + across));
+            if (distance > tolerance) continue;
+            const double low = std::max(fixed.low, moving->low + along);
+            const double high = std::min(fixed.high, moving->high + along);
+            if (high <= low || (distance == tolerance && high - low <= bestOverlap)) continue;
+            tolerance = distance;
+            bestOverlap = high - low;
+            const double offset = fixed.level - moving->level;
+            const double middle = std::midpoint(low, high);
+            result = horizontal ? MoveSnap{{along, offset}, {middle, fixed.level}}
+                                : MoveSnap{{offset, along}, {fixed.level, middle}};
+        }
+    }
+    return result;
+}
+
 std::optional<MoveSnap> snap_move(Bounds b, Point delta, const std::optional<Guides>& guides,
                                  std::optional<Bounds> internal, double tolerance, std::optional<Bounds> artboard,
                                  DragAxis direction) {
@@ -1221,6 +1420,21 @@ std::optional<MoveSnap> snap_move(Bounds b, Point delta, const std::optional<Gui
     return MoveSnap{{delta.x + x.correction, delta.y + y.correction}, {x.marker, y.marker}};
 }
 
+// Keep a positive extent for tiny parts after snapping their bounds to tenths.
+static Bounds output_frame(const Shape& shape) {
+    auto b = frame_bounds(shape);
+    const auto preserve = [](double& low, double& high) {
+        if (low < high && round_dip(low) == round_dip(high)) {
+            const auto level = round_dip(low);
+            if (std::midpoint(low, high) < level) low = level - .1;
+            else high = level + .1;
+        }
+    };
+    preserve(b.left, b.right);
+    preserve(b.top, b.bottom);
+    return b;
+}
+
 std::string json(const Document& doc) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
@@ -1232,10 +1446,24 @@ std::string json(const Document& doc) {
         return shape.fillColor.has_value() || shape.strokeColor.has_value();
     });
     const auto frame = normalized ? normalization_frame(doc) : Bounds{};
+    constexpr int dipDecimals = 1;
+    int decimals = dipDecimals;
+    if (normalized) {
+        // A step in the last decimal should span at most 0.001 DIP.
+        const double extent = std::max(frame.right - frame.left, frame.bottom - frame.top);
+        decimals = 6;
+        for (double limit = 1000; extent > limit; limit *= 10) ++decimals;
+    }
+    const auto writePoint = [&](Point p) {
+        out << '[' << JsonCoordinate{p.x, decimals} << ", " << JsonCoordinate{p.y, decimals} << ']';
+    };
     const auto encode = [&](Point p) {
         if (!normalized) return p;
-        return Point{(p.x - frame.left) / (frame.right - frame.left),
-                     (p.y - frame.top) / (frame.bottom - frame.top)};
+        return Point{(round_dip(p.x) - frame.left) / (frame.right - frame.left),
+                     (round_dip(p.y) - frame.top) / (frame.bottom - frame.top)};
+    };
+    const auto writeFrame = [&](Bounds b) {
+        write_bounds(out, transform_bounds(b, encode), decimals);
     };
     const bool components = std::ranges::any_of(doc.shapes, [](const auto& shape) { return bool(shape.component); });
     const bool extended = std::ranges::any_of(doc.shapes, [](const auto& shape) {
@@ -1249,15 +1477,35 @@ std::string json(const Document& doc) {
     });
     std::unordered_map<const ShapeImage*, std::size_t> imageIds;
     std::vector<const ShapeImage*> images;
+    bool stretched = false;
     for (const auto& shape : doc.shapes) {
         if (!shape.image) continue;
+        stretched |= shape.stretchImage;
         if (imageIds.try_emplace(shape.image.get(), images.size() + 1).second) images.push_back(shape.image.get());
     }
     const bool neon = std::ranges::any_of(doc.shapes, [](const auto& shape) { return shape.neon.has_value(); });
     const bool wrappedText = std::ranges::any_of(doc.shapes, &Shape::wrapText);
     const bool lockedObjects = std::ranges::any_of(doc.shapes, &Shape::locked);
     const bool gradients = std::ranges::any_of(doc.shapes, [](const auto& s) { return s.fillGradient || s.strokeGradient; });
-    const auto version = gradients ? 15 : doc.artboard && doc.artboardColor ? 14 : lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
+    const bool transparency = std::ranges::any_of(doc.shapes, [](const Shape& s) {
+        return s.transparency ||
+            (s.fillGradient && s.fillColor && ((*s.fillColor ^ s.fillGradient->endColor) >> 24)) ||
+            (s.strokeGradient && s.strokeColor && ((*s.strokeColor ^ s.strokeGradient->endColor) >> 24));
+    });
+    const bool separateAlpha = std::ranges::any_of(doc.shapes, [](const Shape& s) {
+        return s.fillTransparency || s.strokeTransparency || (s.neon && s.neon->autoTransparency);
+    });
+    const bool patterned = std::ranges::any_of(doc.shapes, [](const Shape& s) { return s.pattern.has_value(); });
+    const bool textStyle = std::ranges::any_of(doc.shapes, [](const Shape& s) {
+        return s.textSize != defaultTextSize || (s.textPlacement != TextPlacement::center &&
+            s.textPlacement != TextPlacement::left && s.textPlacement != TextPlacement::topLeft);
+    });
+    const bool fractionalStroke = std::ranges::any_of(doc.shapes, [](const Shape& s) {
+        return s.strokeWidth && *s.strokeWidth != std::floor(*s.strokeWidth);
+    });
+    const bool dashed = std::ranges::any_of(doc.shapes, [](const Shape& s) { return s.strokeStyle != StrokeStyle::solid; });
+    const auto version = dashed ? 22 : fractionalStroke ? 21 : textStyle ? 20 : patterned ? 19 : separateAlpha ? 18 : transparency ? 17
+                       : stretched ? 16 : gradients ? 15 : doc.artboard && doc.artboardColor ? 14 : lockedObjects ? 13 : wrappedText ? 12 : !images.empty() || neon ? 11 : manualRoutes ? 10 : connectors ? 9 : oriented ? 8
                                   : extended ? 7 : components ? 6 : doc.artboard ? 5
                                   : icons ? 4 : compound ? 3 : normalized || styled ? 2 : 1;
     out << std::setprecision(17) << "{\n  \"format\": \"FW3 Design\",\n  \"version\": " << version
@@ -1265,7 +1513,7 @@ std::string json(const Document& doc) {
     if (normalized) {
         out << "\"mode\": \"normalized\", \"unit\": \"ratio (0 to 1)\", \"lengthUnit\": \"DIP (1/96 inch)\","
                " \"origin\": \"reference bounds top left\", \"referenceBoundsDip\": ";
-        write_bounds(out, frame);
+        write_bounds(out, frame, dipDecimals);
     } else {
         out << "\"mode\": \"absolute\", \"unit\": \"DIP (1/96 inch)\", \"origin\": \"canvas top left\"";
     }
@@ -1278,7 +1526,7 @@ std::string json(const Document& doc) {
     }
     if (doc.artboard) {
         out << "\n  \"artboard\": {\"boundsDip\": ";
-        write_bounds(out, *doc.artboard);
+        write_bounds(out, *doc.artboard, dipDecimals);
         if (doc.artboardColor) out << ", \"backgroundColor\": \"" << color_text(*doc.artboardColor) << '"';
         out << ", \"clip\": true},";
     }
@@ -1304,9 +1552,11 @@ std::string json(const Document& doc) {
         const auto& shape = doc.shapes[i];
         out << (i ? ",\n" : "\n") << "    {\"type\": \"" << name(shape.kind) << "\"";
         if (shape.image) out << ", \"imageId\": " << imageIds.at(shape.image.get());
+        if (shape.image && shape.stretchImage) out << ", \"imageFit\": \"stretch\"";
         if (shape.neon) {
             out << ", \"neon\": {\"radius\": " << shape.neon->radius << ", \"intensity\": " << shape.neon->intensity;
             if (shape.neon->color) out << ", \"color\": \"" << color_text(*shape.neon->color) << '"';
+            if (shape.neon->autoTransparency) out << ", \"transparency\": " << shape.neon->autoTransparency;
             out << '}';
         }
         if (const auto it = targetIds.find(shape.connectionTarget.get()); it != targetIds.end())
@@ -1324,11 +1574,15 @@ std::string json(const Document& doc) {
             out << ", \"text\": ";
             write_string(out, shape.text);
         }
+        if (shape.textSize != defaultTextSize) out << ", \"textSizeDip\": " << shape.textSize;
         if (shape.textPlacement != TextPlacement::center) {
             out << ", \"textPlacement\": ";
             write_string(out, textPlacementKeys[static_cast<int>(shape.textPlacement)]);
         }
         if (shape.wrapText) out << ", \"wrapText\": true";
+        if (shape.transparency) out << ", \"transparency\": " << shape.transparency;
+        if (shape.fillTransparency) out << ", \"fillTransparency\": " << shape.fillTransparency;
+        if (shape.strokeTransparency) out << ", \"strokeTransparency\": " << shape.strokeTransparency;
         if (shape.locked) out << ", \"locked\": true";
         if (shape.fillColor) out << ", \"fillColor\": \"" << color_text(*shape.fillColor) << "\"";
         if (shape.strokeColor) out << ", \"strokeColor\": \"" << color_text(*shape.strokeColor) << "\"";
@@ -1337,8 +1591,13 @@ std::string json(const Document& doc) {
                 << "\", \"endColor\": \"" << color_text(gradient.endColor) << "\"}";
         };
         if (shape.fillGradient) writeGradient("fillGradient", *shape.fillGradient);
+        if (const auto& p = shape.pattern)
+            out << ", \"fillPattern\": {\"type\": \"" << patternKeys[static_cast<size_t>(p->kind)]
+                << "\", \"spacingDip\": " << p->spacing << ", \"color\": \"" << color_text(p->color) << "\"}";
         if (shape.strokeGradient) writeGradient("strokeGradient", *shape.strokeGradient);
         if (shape.strokeWidth) out << ", \"strokeWidth\": " << *shape.strokeWidth;
+        if (shape.strokeStyle != StrokeStyle::solid)
+            out << ", \"strokeStyle\": \"" << strokeKeys[static_cast<size_t>(shape.strokeStyle)] << '"';
         if (shape.rotationDegrees) out << ", \"rotationDegrees\": " << shape.rotationDegrees;
         if (shape.frameDegrees) out << ", \"frameRotationDegrees\": " << shape.frameDegrees;
         if (shape.flipX) out << ", \"flipX\": true";
@@ -1352,7 +1611,7 @@ std::string json(const Document& doc) {
                 out << ", \"route\": {\"startsHorizontal\": " << (data.lanes->startsHorizontal ? "true" : "false")
                     << ", \"laneOffsetsDip\": [";
                 for (std::size_t lane = 0; lane < data.lanes->offsets.size(); ++lane)
-                    out << (lane ? ", " : "") << data.lanes->offsets[lane];
+                    out << (lane ? ", " : "") << JsonCoordinate{data.lanes->offsets[lane], dipDecimals};
                 out << "]}";
             }
             const char* fields[]{"startLink", "endLink"};
@@ -1362,19 +1621,26 @@ std::string json(const Document& doc) {
                         << ", \"magnet\": \"" << magnetKeys[static_cast<int>(data.links[j].magnet)] << "\"}";
             const auto ends = connector_endpoints(shape, *targets);
             const auto a = encode(ends[0]), b = encode(ends[1]);
-            out << ", \"endpoints\": [[" << a.x << ", " << a.y << "], [" << b.x << ", " << b.y << "]]}";
+            out << ", \"endpoints\": [";
+            writePoint(a);
+            out << ", ";
+            writePoint(b);
+            out << "]}";
             continue;
         }
         if (shape.kind == Kind::compound) {
             out << ", \"fillRule\": \"even-odd\", \"contours\": [";
+            const auto box = output_frame(shape);
             bool firstContour = true;
             for (const auto& contour : *shape.contours) {
                 out << (firstContour ? "[" : ", [");
                 firstContour = false;
                 bool firstPoint = true;
                 for (const auto point : contour) {
-                    const auto p = encode(contour_point(shape, point));
-                    out << (firstPoint ? "[" : ", [") << p.x << ", " << p.y << "]";
+                    const auto p = encode({std::lerp(box.left, box.right, point.x),
+                                           std::lerp(box.top, box.bottom, point.y)});
+                    if (!firstPoint) out << ", ";
+                    writePoint(p);
                     firstPoint = false;
                 }
                 out << "]";
@@ -1388,7 +1654,7 @@ std::string json(const Document& doc) {
                 write_string(out, icon_info(shape.icon).key);
             }
             out << ", \"bounds\": ";
-            write_bounds(out, transform_bounds(frame_bounds(shape), encode));
+            writeFrame(output_frame(shape));
             out << "}";
             continue;
         }
@@ -1398,7 +1664,8 @@ std::string json(const Document& doc) {
             out << ", \"endpoints\": [";
         for (int j = 0; j < point_count(shape.kind); ++j) {
             const auto p = encode(shape.points[j]);
-            out << (j ? ", [" : "[") << p.x << ", " << p.y << "]";
+            if (j) out << ", ";
+            writePoint(p);
         }
         out << "]}";
     }
@@ -1406,7 +1673,7 @@ std::string json(const Document& doc) {
     if (doc.guides) {
         const auto& g = *doc.guides;
         out << "{\"referenceBounds\": ";
-        write_bounds(out, transform_bounds(g.reference, encode));
+        writeFrame(g.reference);
         out << ", \"xGapBetweenColumns\": " << g.verticalGap << ", \"yGapBetweenRows\": " << g.horizontalGap
             << ", \"repeat\": \"both directions along each axis\"}";
     } else {
@@ -1418,15 +1685,18 @@ std::string json(const Document& doc) {
 std::string handoff_prompt(const Document& doc) {
     return "아래 FW3 Design 설계를 바탕으로 화면 레이아웃을 구현해 주세요.\n"
            "- `intent`가 있으면 화면의 목적과 배치 조건으로 사용하세요.\n"
-           "- `label`은 객체의 역할이고, `text`는 화면에 표시할 문구입니다. `textPlacement`와 `wrapText`를 문구 배치에 적용하세요.\n"
+           "- `label`은 객체의 역할이고, `text`는 화면에 표시할 문구입니다. 글자 크기는 `textSizeDip`(기본 14 DIP), 정렬은 `textPlacement`(기본 center), 줄바꿈은 `wrapText`를 적용하세요.\n"
            "- `coordinates`의 단위와 기준 영역을 적용하고, `shapes`는 뒤에서 앞으로 배치하세요.\n"
            "- `artboard`가 있으면 그 크기와 여백을 유지하고, `backgroundColor`가 지정되어 있으면 배경에 적용해 주세요. 화면 밖으로 나간 부분은 잘라 주세요.\n"
            "- `icon`은 해당 역할의 벡터 기호를 사용하고, `guides`는 정렬 기준으로만 사용하세요.\n"
-           "- 같은 `componentId`를 가진 도형은 하나의 묶음입니다. `strokeWidth`는 DIP 단위입니다.\n"
+           "- 같은 `componentId`를 가진 도형은 하나의 묶음입니다. `strokeWidth` 1은 0.25pt(1/3 DIP)이고 0은 선 없음입니다.\n"
+           "- `fillTransparency`는 이미지 포함 채우기, `strokeTransparency`는 자동 외곽선, `neon.transparency`는 자동 네온의 투명도(0~100)입니다. 객체 전체 투명도보다 먼저 적용합니다.\n"
+           "- `transparency`는 객체 전체를 합성한 뒤 적용할 투명도입니다. 0(기본)부터 100(완전 투명)까지입니다.\n"
            "- `frameRotationDegrees`가 있으면 경계 상자를 중심으로 시계 방향 회전하세요. `rotationDegrees`는 기호와 표시 문구의 시계 방향 각도이며, `flipX`와 `flipY`는 그 기호와 문구의 로컬 축 반전입니다.\n"
            "- `connector`는 직각 화살표입니다. 연결점은 대상의 `connectionId`를 참조하며 `bends`가 -1이면 자동입니다. 수동 경로의 `laneOffsetsDip`는 양끝 중점에서 각 내부 선분의 수직축까지의 오프셋입니다.\n"
-           "- `imageId`는 1부터 시작하는 `images` 배열의 내장 이미지 번호입니다. 이미지 중앙을 도형 중심에 맞추고 비율을 유지한 채 도형 경계 밖을 잘라 주세요.\n"
+           "- `imageId`는 1부터 시작하는 `images` 배열의 내장 이미지 번호입니다. imageFit이 stretch이면 원본 전체를 도형의 너비와 높이에 맞추세요. 생략하면 비율을 유지하고 중앙을 맞춰 도형 밖을 잘라 주세요.\n"
            "- `fillGradient`와 `strokeGradient`는 각각 fillColor와 strokeColor에서 시작해 direction 방향으로 endColor까지 변합니다. 색상은 #RRGGBB 또는 #RRGGBBAA입니다.\n"
+           "- `fillPattern`은 채우기와 이미지 위에 도형의 왼쪽 위부터 spacingDip 간격으로 type 무늬를 color 색상으로 반복합니다.\n"
            "- `neon`은 도형 외부에서 번지는 빛입니다. 반경은 DIP이고 색이 생략되면 도형 내부 색 또는 선 색을 사용합니다.\n"
            "- PNG를 함께 첨부한 경우 외형을 참고하고, 위치와 크기는 아래 JSON 기준으로 맞추세요.\n\n"
            "```json\n" + json(doc) + "```\n";
@@ -1451,7 +1721,7 @@ bool parse_document(std::string_view contents, Document& doc) {
         const auto root = JsonObject::Parse(winrt::to_hstring(contents));
         const auto version = root.GetNamedNumber(L"version");
         if (root.GetNamedString(L"format") != L"FW3 Design" ||
-            (version < 1 || version > 15 || version != std::floor(version))) return false;
+            (version < 1 || version > 22 || version != std::floor(version))) return false;
         const auto coordinates = version >= 2 ? root.GetNamedObject(L"coordinates")
                                               : root.GetNamedObject(L"coordinates", JsonObject{});
         const auto mode = coordinates.GetNamedString(L"mode", L"absolute");
@@ -1523,12 +1793,20 @@ bool parse_document(std::string_view contents, Document& doc) {
                     return false;
                 shape.image = images[static_cast<std::size_t>(id) - 1];
             }
+            if (item.HasKey(L"imageFit")) {
+                if (version < 16 || !shape.image || item.GetNamedString(L"imageFit") != L"stretch") return false;
+                shape.stretchImage = true;
+            }
             if (item.HasKey(L"neon")) {
                 if (version < 11 || !supports_neon(*kind)) return false;
                 const auto effect = item.GetNamedObject(L"neon");
                 const auto radius = parse_gap(effect.GetNamedNumber(L"radius"));
                 const auto intensity = parse_gap(effect.GetNamedNumber(L"intensity"));
                 shape.neon = NeonEffect{radius, intensity, read_color(effect, L"color")};
+                if (effect.HasKey(L"transparency")) {
+                    if (version < 18) return false;
+                    shape.neon->autoTransparency = parse_gap(effect.GetNamedNumber(L"transparency"));
+                }
             }
             if (item.HasKey(L"connectionId")) {
                 if (version < 9 || !can_attach(*kind)) return false;
@@ -1625,6 +1903,16 @@ bool parse_document(std::string_view contents, Document& doc) {
                 }
             }
             shape.fillColor = read_color(item, L"fillColor");
+            if (item.HasKey(L"fillPattern")) {
+                const auto pattern = item.GetNamedObject(L"fillPattern");
+                const auto key = winrt::to_string(pattern.GetNamedString(L"type"));
+                const auto kindIt = std::ranges::find(patternKeys, key);
+                const auto spacing = pattern.GetNamedNumber(L"spacingDip");
+                const auto color = read_color(pattern, L"color");
+                if (version < 19 || kindIt == patternKeys.end() || !color ||
+                    !(spacing >= minPatternSpacing && spacing <= 128) || spacing != std::floor(spacing)) return false;
+                shape.pattern = FillPattern{static_cast<PatternKind>(kindIt - patternKeys.begin()), static_cast<int>(spacing), *color};
+            }
             shape.strokeColor = read_color(item, L"strokeColor");
             const auto readGradient = [&](const wchar_t* key, std::optional<std::uint32_t> start) -> std::optional<Gradient> {
                 if (!item.HasKey(key)) return {};
@@ -1633,17 +1921,33 @@ bool parse_document(std::string_view contents, Document& doc) {
                 const auto direction = winrt::to_string(gradient.GetNamedString(L"direction"));
                 const auto it = std::ranges::find(gradientNames, direction);
                 const auto end = read_color(gradient, L"endColor");
-                if (it == gradientNames.end() || !end || (*end >> 24) != (*start >> 24))
+                if (it == gradientNames.end() || !end)
                     throw winrt::hresult_invalid_argument();
                 return Gradient{static_cast<GradientDirection>(it - gradientNames.begin()), *end};
             };
             shape.fillGradient = readGradient(L"fillGradient", shape.fillColor);
             shape.strokeGradient = readGradient(L"strokeGradient", shape.strokeColor);
+            if (item.HasKey(L"fillTransparency") || item.HasKey(L"strokeTransparency")) {
+                if (version < 18) return false;
+                shape.fillTransparency = parse_gap(item.GetNamedNumber(L"fillTransparency", 0));
+                shape.strokeTransparency = parse_gap(item.GetNamedNumber(L"strokeTransparency", 0));
+            }
+            if (item.HasKey(L"transparency")) {
+                const auto value = item.GetNamedNumber(L"transparency");
+                if (version < 17 || !(value >= 0 && value <= 100) || value != std::floor(value)) return false;
+                shape.transparency = static_cast<int>(value);
+            }
+            if (item.HasKey(L"strokeStyle")) {
+                const auto key = winrt::to_string(item.GetNamedString(L"strokeStyle"));
+                const auto it = std::ranges::find(strokeKeys, key);
+                if (version < 22 || it == strokeKeys.end()) return false;
+                shape.strokeStyle = static_cast<StrokeStyle>(it - strokeKeys.begin());
+            }
             if (item.HasKey(L"strokeWidth")) {
                 const auto width = item.GetNamedNumber(L"strokeWidth");
-                if (version < 7 || !(width >= 1 && width <= maxStrokeWidth) || width != std::floor(width))
+                if (version < 7 || !(width >= 0 && width <= maxStrokeWidth) || (version < 21 && width != std::floor(width)))
                     return false;
-                shape.strokeWidth = static_cast<int>(width);
+                shape.strokeWidth = width;
             }
             if (item.HasKey(L"rotationDegrees")) {
                 const auto angle = item.GetNamedNumber(L"rotationDegrees");
@@ -1669,6 +1973,12 @@ bool parse_document(std::string_view contents, Document& doc) {
             const auto found = std::ranges::find(textPlacementKeys, std::wstring_view(placement));
             if (found == textPlacementKeys.end()) return false;
             shape.textPlacement = static_cast<TextPlacement>(found - textPlacementKeys.begin());
+            if (item.HasKey(L"textSizeDip")) {
+                const auto size = item.GetNamedNumber(L"textSizeDip");
+                if (version < 20 || !has_fill(shape.kind) || !(size >= 1 && size <= maxTextSize) ||
+                    size != std::floor(size)) return false;
+                shape.textSize = static_cast<int>(size);
+            }
             if (item.HasKey(L"wrapText")) {
                 if (version < 12 || !has_fill(shape.kind)) return false;
                 shape.wrapText = item.GetNamedBoolean(L"wrapText");

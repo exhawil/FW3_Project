@@ -3,14 +3,26 @@
 
 namespace fw3::design {
 
-enum class ConsoleStatus { ready, unchanged, syntax, size, radius, color, transparency, stroke, noSelection, locked, unsupported,
-                           arrowSyntax, arrowSelection, shapeLimit, duplicate };
+enum class ConsoleStatus { ready, unchanged, syntax, size, radius, rotation, color, transparency, stroke, noSelection, locked, unsupported,
+                           arrowSyntax, arrowSelection, shapeLimit, duplicate, alignSyntax, alignSelection,
+                           spacingSelection, tooCrowded, outsideCanvas, placementChoices, bearingSelection, bearingCount,
+                           treadSelection, treadSyntax, treadGeometry, pattern, textStyle };
+
+struct PlacementChoice {
+    int count;
+    double inner{}, ball{}; // Bearing diameters in DIP.
+    double block{}, gap{}; // Tread lengths in DIP along the centerline.
+    Point ball_center(Point center, int index) const;
+};
 
 struct ConsoleChanges {
     ConsoleStatus status;
     std::vector<int> indices;
     std::vector<Shape> shapes;
-    std::vector<Shape> arrows;
+    std::vector<Shape> additions;
+    std::vector<PlacementChoice> choices;
+    int recommended{};
+    std::optional<TreadPath> tread;
 };
 
 // Prepare changes before mutating the document so that a command commits as one edit.

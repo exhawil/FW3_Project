@@ -134,7 +134,7 @@ std::string encode_shape_image(const ShapeImage& image) {
     return text;
 }
 
-static ImagePixels decode_shape_image(const ShapeImage& image) {
+static ImagePixels decode_shape_image(const ShapeImage& image, UINT maximumSide = 4096) {
     ImageApartment apartment;
     if (!apartment.available()) return {};
     ComPtr<IWICImagingFactory> factory;
@@ -144,7 +144,6 @@ static ImagePixels decode_shape_image(const ShapeImage& image) {
     ComPtr<IWICBitmapScaler> scaler;
     UINT width{}, height{};
     if (FAILED(source->GetSize(&width, &height))) return {};
-    constexpr UINT maximumSide = 4096;
     if (const auto longest = std::max(width, height); longest > maximumSide) {
         width = std::max(1u, static_cast<UINT>(std::lround(width * (double(maximumSide) / longest))));
         height = std::max(1u, static_cast<UINT>(std::lround(height * (double(maximumSide) / longest))));
@@ -166,6 +165,38 @@ static ImagePixels decode_shape_image(const ShapeImage& image) {
     ImagePixels result{width, height, std::vector<std::uint8_t>(std::size_t(width) * height * 4)};
     if (FAILED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(result.bgra.size()), result.bgra.data()))) return {};
     return result;
+}
+
+// Re-encode the oriented first frame without file metadata or other frames.
+std::string reference_png_base64(const ShapeImage& image) {
+    auto pixels = decode_shape_image(image, 1536);
+    if (pixels.bgra.empty()) return {};
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<IWICFormatConverter> converter;
+    auto format = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&frame,nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->SetSize(pixels.width,pixels.height)) || FAILED(frame->SetPixelFormat(&format)) ||
+        FAILED(factory->CreateBitmapFromMemory(pixels.width,pixels.height,GUID_WICPixelFormat32bppPBGRA,
+            pixels.width*4,static_cast<UINT>(pixels.bgra.size()),pixels.bgra.data(),&bitmap)) ||
+        FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(bitmap.Get(),format,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)) ||
+        FAILED(frame->WriteSource(converter.Get(),nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
+    STATSTG stat{};
+    if (FAILED(stream->Stat(&stat,STATFLAG_NONAME)) || !stat.cbSize.QuadPart || stat.cbSize.QuadPart > maxImageBytes ||
+        FAILED(stream->Seek({},STREAM_SEEK_SET,nullptr))) return {};
+    ShapeImage png;
+    png.encoded.resize(stat.cbSize.LowPart);
+    ULONG read{};
+    if (FAILED(stream->Read(png.encoded.data(),stat.cbSize.LowPart,&read)) || read!=stat.cbSize.LowPart) return {};
+    return encode_shape_image(png);
 }
 
 std::shared_ptr<ImagePixels> ShapeImage::pixels() const {

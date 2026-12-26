@@ -2,6 +2,7 @@
 #include "connectors.hpp"
 #include "shape_image.hpp"
 #include "neon.hpp"
+#include "pdf_page.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -34,7 +35,8 @@ struct CanvasResources::RoutingCache {
         std::shared_ptr<const Connector> connector;
         std::array<Point, 2> ends;
         std::array<std::optional<Bounds>, 2> targetBounds;
-        int width, radius;
+        double width;
+        int radius;
         bool visible;
         bool operator==(const Input&) const = default;
     };
@@ -74,7 +76,7 @@ std::shared_ptr<const std::vector<ConnectorDrawing>> CanvasResources::connector_
         const auto& shape = doc.shapes[i];
         if (!shape.connector) continue;
         RoutingCache::Input input{i, shape.connector, connector_endpoints(shape, targets), {},
-            shape.strokeWidth.value_or(2), shape.radius, !shape.strokeColor || (*shape.strokeColor >> 24) != 0};
+            shape.stroke_dip(), shape.radius, shape.visible_stroke()};
         for (std::size_t end = 0; end < input.targetBounds.size(); ++end)
             if (const auto target = targets.find(shape.connector->links[end])) input.targetBounds[end] = bounds(*target);
         if (count == cache.inputs.size()) {
@@ -313,9 +315,9 @@ void connector_path(GraphicsPath& path, const Shape& shape, const ConnectorDrawi
         double first = rounded_corner(route, i - 1, shape.radius);
         double last = length - rounded_corner(route, i, shape.radius);
         if (trimHeads && i == 1 && heads[0] != Arrowhead::open)
-            first = head_length(heads[0], shape.strokeWidth.value_or(2), length, points.size() == 2) * .8;
+            first = head_length(heads[0], shape.stroke_dip(), length, points.size() == 2) * .8;
         if (trimHeads && i + 1 == points.size() && heads[1] != Arrowhead::open)
-            last = length - head_length(heads[1], shape.strokeWidth.value_or(2), length, points.size() == 2) * .8;
+            last = length - head_length(heads[1], shape.stroke_dip(), length, points.size() == 2) * .8;
         double from = first;
         for (const auto jump : drawing.jumps[i - 1]) {
             if (!jump.over) {
@@ -354,7 +356,7 @@ void connector_path(GraphicsPath& path, const Shape& shape, const ConnectorDrawi
 void connector_ink_paths(GraphicsPath& path, GraphicsPath& filledHeads, const Shape& shape,
                          const ConnectorDrawing& drawing) {
     connector_path(path, shape, drawing, true);
-    const auto width = shape.strokeWidth.value_or(2);
+    const auto width = shape.stroke_dip();
     const auto& points = drawing.route.points;
     const auto& heads = shape.connector->heads;
     for (int end = 0; end < 2; ++end) {
@@ -400,7 +402,7 @@ Color contrasting_ink(double red, double green, double blue) {
 }
 
 bool covers_background(const Shape& shape) {
-    return has_fill(shape.kind) &&
+    return shape.transparency < 100 && shape.fillTransparency < 100 && has_fill(shape.kind) &&
            (!shape.fillColor || (*shape.fillColor >> 24) != 0);
 }
 
@@ -408,8 +410,8 @@ Color ink_over(std::span<const Shape* const> layers, Point at, Color top, Color 
                Color canvasColor, Color fallback) {
     // Accumulate fill from front to back until the backdrop is opaque.
     double red{}, green{}, blue{}, remaining = 1;
-    const auto composite = [&](Color layer) {
-        const double coverage = remaining * (layer.GetA() / 255.0);
+    const auto composite = [&](Color layer, int transparency = 0) {
+        const double coverage = remaining * (layer.GetA() / 255.0) * (100 - transparency) / 100;
         red += coverage * layer.GetR();
         green += coverage * layer.GetG();
         blue += coverage * layer.GetB();
@@ -419,7 +421,8 @@ Color ink_over(std::span<const Shape* const> layers, Point at, Color top, Color 
     for (auto i = layers.rbegin(); i != layers.rend() && remaining > .001; ++i) {
         const auto& behind = **i;
         if (hit_shape(behind, at, 1, true))
-            composite(behind.fillColor ? Color(*behind.fillColor) : defaultInk);
+            composite(behind.fillColor ? Color(*behind.fillColor) : defaultInk,
+                      100 - MulDiv(100 - behind.transparency, 100 - behind.fillTransparency, 100));
     }
     if (remaining == 1) return fallback;
     composite(canvasColor);
@@ -492,7 +495,7 @@ bool hit_shape(const Shape& shape, Point point, double zoom, bool insideOnly) {
     if (shape.connector) return false;
     if (insideOnly && shape.kind == Kind::line) return false;
     const auto b = bounds(shape);
-    const double slop = insideOnly ? 0 : 5 / zoom + shape.strokeWidth.value_or(2) / 2.0;
+    const double slop = insideOnly ? 0 : 5 / zoom + shape.stroke_dip() / 2.0;
     if (point.x < b.left - slop || point.x > b.right + slop ||
         point.y < b.top - slop || point.y > b.bottom + slop)
         return false;
@@ -505,9 +508,9 @@ bool hit_shape(const Shape& shape, Point point, double zoom, bool insideOnly) {
 
 ConnectorHit hit_connector(const Shape& shape, const ConnectorDrawing& drawing, Point p, double zoom,
                            bool allowNearby) {
-    const auto visible = !shape.strokeColor || (*shape.strokeColor >> 24) != 0;
+    const auto visible = shape.visible_stroke();
     if (!visible && !allowNearby) return ConnectorHit::none;
-    const double width = shape.strokeWidth.value_or(2);
+    const double width = shape.stroke_dip();
     const auto slop = allowNearby ? 6 / zoom : 0;
     const auto& heads = shape.connector->heads;
     const auto headReach = (heads[0] != Arrowhead::none || heads[1] != Arrowhead::none) ? .36 * (8 + 2.3 * width) : 0.;
@@ -546,6 +549,61 @@ ConnectorHit hit_connector(const Shape& shape, const ConnectorDrawing& drawing, 
     if (hasStroke && path.IsOutlineVisible(at, &pen)) return ConnectorHit::nearby;
     pen.SetWidth(static_cast<REAL>(2 * slop));
     return hasHeads && filledHeads.IsOutlineVisible(at, &pen) ? ConnectorHit::nearby : ConnectorHit::none;
+}
+
+// The screen, picker and PDF share a 16-unit repeating tile.
+static bool pattern_tile(GraphicsPath& tile, PatternKind kind) {
+    const auto line = [&](int x, int y, int u, int v) {
+        tile.StartFigure();
+        tile.AddLine(x,y,u,v);
+    };
+    switch (kind) {
+    case PatternKind::slash: case PatternKind::backslash: case PatternKind::mesh:
+        for (int offset : {-8,8}) {
+            if (kind != PatternKind::backslash) line(-2,18+offset,18,-2+offset);
+            if (kind != PatternKind::slash) line(-2,-2+offset,18,18+offset);
+        }
+        break;
+    case PatternKind::dots: tile.AddEllipse(6,6,4,4); return true;
+    case PatternKind::horizontal: line(-1,8,17,8); break;
+    case PatternKind::vertical: line(8,-1,8,17); break;
+    case PatternKind::grid: line(-1,8,17,8); line(8,-1,8,17); break;
+    case PatternKind::checker:
+        tile.AddRectangle(Rect(0,0,8,8)); tile.AddRectangle(Rect(8,8,8,8)); return true;
+    case PatternKind::brick:
+        line(-1,4,17,4); line(-1,12,17,12);
+        line(4,4,4,12); line(12,-1,12,4); line(12,12,12,17); break;
+    case PatternKind::zigzag:
+        tile.AddLine(-2,10,4,4); tile.AddLine(4,4,12,12); tile.AddLine(12,12,18,6); break;
+    case PatternKind::cross: line(4,8,12,8); line(8,4,8,12); break;
+    case PatternKind::rings: tile.AddEllipse(3,3,10,10); break;
+    }
+    return false;
+}
+
+void paint_pattern(Graphics& g, const GraphicsPath& path, Bounds frame, const FillPattern& pattern, double scale) {
+    const int pixels = std::clamp(static_cast<int>(std::ceil(pattern.spacing * scale)), 16, 512);
+    Bitmap bitmap(pixels, pixels, PixelFormat32bppPARGB);
+    {
+        Graphics tile(&bitmap);
+        tile.Clear(Color(0u));
+        tile.SetSmoothingMode(SmoothingModeAntiAlias);
+        tile.SetPixelOffsetMode(PixelOffsetModeHalf);
+        tile.ScaleTransform(pixels/16.f, pixels/16.f);
+        GraphicsPath motif;
+        if (pattern_tile(motif, pattern.kind)) {
+            SolidBrush brush(Color(pattern.color));
+            tile.FillPath(&brush, &motif);
+        } else {
+            Pen pen(Color(pattern.color), 1.25f);
+            tile.DrawPath(&pen, &motif);
+        }
+    }
+    TextureBrush brush(&bitmap, WrapModeTile);
+    brush.TranslateTransform(REAL(frame.left), REAL(frame.top));
+    const REAL ratio = REAL(pattern.spacing)/pixels;
+    brush.ScaleTransform(ratio,ratio);
+    g.FillPath(&brush, &path);
 }
 
 COLORREF default_icon_color(const Document& doc, std::size_t index, const ui::Context& ui) {
@@ -604,6 +662,14 @@ void paint_annotations(Graphics& g, const ui::Context& ui, const Document& doc,
             }
             g.DrawRectangle(&edge, RectF(static_cast<REAL>(frame.left), static_cast<REAL>(frame.top),
                 static_cast<REAL>(frame.right - frame.left), static_cast<REAL>(frame.bottom - frame.top)));
+            const auto grips = group_grips(frame);
+            SolidBrush fill(color(ui.colors().canvas));
+            for (int i = 0; i < 8; ++i) {
+                const auto p = native(grips[i]);
+                const RectF rect(p.X - 3.5f * unit, p.Y - 3.5f * unit, 7.f * unit, 7.f * unit);
+                g.FillRectangle(&fill, rect);
+                g.DrawRectangle(&edge, rect);
+            }
             outlinedGroup = true;
         }
     }
@@ -623,7 +689,7 @@ void paint_annotations(Graphics& g, const ui::Context& ui, const Document& doc,
     }
     if (!outlinedGroup && selected >= 0) {
         const auto& shape = doc.shapes[selected];
-        if (additional.empty() && (shape.kind == Kind::icon || !shape.strokeColor || (*shape.strokeColor >> 24) == 0)) {
+        if (additional.empty() && (shape.kind == Kind::icon || !shape.strokeColor || !shape.visible_stroke())) {
             GraphicsPath path;
             if (const auto drawing = drawing_at(selected)) connector_path(path, shape, *drawing, false);
             else shape_path(path, shape);
@@ -687,22 +753,71 @@ std::unique_ptr<Brush> gradient_brush(const Gradient& gradient, Color start, Bou
     return brush;
 }
 
-void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
+template<class Draw>
+void paint_layer(Graphics& scene, Bounds b, double margin, REAL scale, int transparency, Draw draw) {
+    // An image fill can itself be inside a tiled object layer.
+    Matrix transform;
+    scene.GetTransform(&transform);
+    const auto state = scene.Save();
+    scene.ResetTransform();
+    RectF clip;
+    scene.GetVisibleClipBounds(&clip);
+    const auto x = [&](double v) { return std::clamp(v * scale + transform.OffsetX(), double(clip.X), double(clip.GetRight())); };
+    const auto y = [&](double v) { return std::clamp(v * scale + transform.OffsetY(), double(clip.Y), double(clip.GetBottom())); };
+    margin += 2 / scale;
+    const int left = static_cast<int>(std::floor(x(b.left - margin)));
+    const int top = static_cast<int>(std::floor(y(b.top - margin)));
+    const int right = static_cast<int>(std::ceil(x(b.right + margin)));
+    const int bottom = static_cast<int>(std::ceil(y(b.bottom + margin)));
+    if (right <= left || bottom <= top) {
+        scene.Restore(state);
+        return;
+    }
+    ColorMatrix alpha{};
+    for (int i = 0; i < 5; ++i) alpha.m[i][i] = 1;
+    alpha.m[3][3] = (100 - transparency) / 100.f;
+    ImageAttributes attributes;
+    attributes.SetColorMatrix(&alpha);
+    scene.SetInterpolationMode(InterpolationModeNearestNeighbor);
+    scene.SetPixelOffsetMode(PixelOffsetModeHalf);
+    constexpr int tile = 1024;
+    for (int row = top; row < bottom; row += tile) {
+        for (int col = left; col < right; col += tile) {
+            const int w = std::min(tile, right - col), h = std::min(tile, bottom - row);
+            Bitmap image(w, h, PixelFormat32bppPARGB);
+            {
+                Graphics layer(&image);
+                layer.Clear(Color(0u));
+                layer.SetPageUnit(UnitPixel);
+                layer.SetSmoothingMode(SmoothingModeAntiAlias);
+                layer.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+                layer.TranslateTransform(static_cast<REAL>(-col), static_cast<REAL>(-row));
+                layer.MultiplyTransform(&transform);
+                draw(layer);
+            }
+            scene.DrawImage(&image, Gdiplus::Rect(col, row, w, h), 0, 0, w, h, UnitPixel, &attributes);
+        }
+    }
+    scene.Restore(state);
+}
+
+void paint_scene(Graphics& scene, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
                   CanvasResources& resources, int selected, int hovered, Point offset, double zoom, std::optional<Point> snapped,
                   std::span<const int> additional, GuideVisibility visibility,
-                  std::uint32_t multiSelectionArgb, bool editing, bool annotations, std::span<const int> only = {}) {
+                  std::uint32_t multiSelectionArgb, bool editing, bool annotations, std::span<const int> only = {},
+                  bool printing = false, PdfPage* pdf = nullptr) {
     const auto scale = static_cast<REAL>(ui.dpi() * zoom / ui::baseDpi);
-    g.SetPageUnit(UnitPixel);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    scene.SetPageUnit(UnitPixel);
+    scene.SetSmoothingMode(printing ? SmoothingModeNone : SmoothingModeAntiAlias);
     const auto unit = static_cast<REAL>(1 / zoom);
-    g.ScaleTransform(scale, scale);
-    g.TranslateTransform(static_cast<REAL>(offset.x), static_cast<REAL>(offset.y));
+    scene.ScaleTransform(scale, scale);
+    scene.TranslateTransform(static_cast<REAL>(offset.x), static_cast<REAL>(offset.y));
     std::optional<RectF> artboard;
     if (doc.artboard) {
         const auto b = *doc.artboard;
         artboard.emplace(static_cast<REAL>(b.left), static_cast<REAL>(b.top),
                          static_cast<REAL>(b.right - b.left), static_cast<REAL>(b.bottom - b.top));
-        if (!editing && only.empty()) g.SetClip(*artboard);
+        if (!editing && only.empty() && !printing) scene.SetClip(*artboard);
     }
     const Bounds visible{clip.left / scale - offset.x, clip.top / scale - offset.y,
                          clip.right / scale - offset.x, clip.bottom / scale - offset.y};
@@ -729,13 +844,14 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
     };
     const auto image_crop = [](const Shape& shape, const RectF& box, Bitmap& bitmap) {
         const auto width = static_cast<double>(bitmap.GetWidth()), height = static_cast<double>(bitmap.GetHeight());
+        if (shape.stretchImage) return RectF(0, 0, static_cast<REAL>(width), static_cast<REAL>(height));
         const double reference = image_reference_length(shape, {box.X, box.Y, box.GetRight(), box.GetBottom()});
         const double ratio = std::max({box.Width / width, box.Height / height, reference / std::max(width, height)});
         const auto cropWidth = static_cast<REAL>(box.Width / ratio), cropHeight = static_cast<REAL>(box.Height / ratio);
         return RectF(static_cast<REAL>((width - cropWidth) / 2), static_cast<REAL>((height - cropHeight) / 2),
                      cropWidth, cropHeight);
     };
-    const auto paint_image = [&](const Shape& shape, const Bounds& b, GraphicsPath& path) {
+    const auto paint_image = [&](Graphics& g, const Shape& shape, const Bounds& b, GraphicsPath& path) {
         Matrix orientation;
         const auto box = object_frame(shape, b, path, orientation);
         if (box.Width <= 0 || box.Height <= 0) return;
@@ -751,24 +867,35 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
         g.DrawImage(bitmap, box, crop.X, crop.Y, crop.Width, crop.Height, UnitPixel, &edges);
         g.Restore(state);
     };
-    const auto paint_text = [&](const Shape& shape, const Bounds& b, GraphicsPath& path) {
-        if (shape.text.empty() || zoom * 14 < 5) return;
+    const auto paint_text = [&](Graphics& g, const Shape& shape, const Bounds& b, GraphicsPath& path) {
+        if (shape.text.empty() || (editing && zoom * shape.textSize < 1)) return;
         Matrix orientation;
         const auto local = object_frame(shape, b, path, orientation);
-        if (local.Width < 18 || local.Height < 16) return;
-        if (!textFont) textFont.emplace(L"Segoe UI", 14.f, FontStyleRegular, UnitPixel);
+        if (local.Width <= 0 || local.Height <= 0) return;
+        const auto size = static_cast<REAL>(shape.textSize);
+        if (!textFont || textFont->GetSize() != size)
+            textFont.emplace(L"Segoe UI", size, FontStyleRegular, UnitPixel);
         Color fill = shape.fillColor ? Color(*shape.fillColor) : defaultInk;
         StringFormat format;
         format.SetFormatFlags(shape.wrapText ? StringFormatFlagsLineLimit : StringFormatFlagsNoWrap);
         format.SetTrimming(StringTrimmingEllipsisCharacter);
-        format.SetAlignment(shape.textPlacement == TextPlacement::center ? StringAlignmentCenter : StringAlignmentNear);
-        const bool top = shape.textPlacement == TextPlacement::topLeft;
-        PointF inkSample{local.X + local.Width / 2, local.Y + (top ? 14 : local.Height / 2)};
+        constexpr StringAlignment align[]{StringAlignmentNear, StringAlignmentCenter, StringAlignmentFar};
+        const int column = textColumn(shape.textPlacement), row = textRow(shape.textPlacement);
+        format.SetAlignment(align[column]);
+        format.SetLineAlignment(align[row]);
+        const REAL padding = std::min(12.f, local.Width / 8);
+        const REAL yPad = row == 1 ? 0.f : std::clamp(local.Height - textFont->GetHeight(&g), 0.f, 12.f);
+        const RectF box(local.X + padding, local.Y + (row == 0 ? yPad : 0),
+                        local.Width - 2 * padding, local.Height - yPad);
+        const auto sampleAt = [size](REAL span, int index) {
+            return span / 2 + (index - 1) * std::max(0.f, (span - size) / 2);
+        };
+        PointF inkSample{box.X + sampleAt(box.Width, column), box.Y + sampleAt(box.Height, row)};
         if (shape.image) {
             if (auto* bitmap = resources.image(shape.image)) {
                 const auto crop = image_crop(shape, local, *bitmap);
                 Color sample;
-                const auto x = static_cast<UINT>(crop.X + crop.Width / 2);
+                const auto x = static_cast<UINT>(crop.X + crop.Width * (inkSample.X - local.X) / local.Width);
                 const auto y = static_cast<UINT>(crop.Y + crop.Height * (inkSample.Y - local.Y) / local.Height);
                 if (bitmap->GetPixel(x, y, &sample) == Ok && sample.GetA() >= 128) fill = sample;
             }
@@ -776,11 +903,6 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
         orientation.TransformPoints(&inkSample, 1);
         const Point sample{inkSample.X, inkSample.Y};
         ink.SetColor(ink_over(layers, sample, fill, defaultInk, background_at(doc, sample, ui), defaultInk));
-        format.SetLineAlignment(top ? StringAlignmentNear : StringAlignmentCenter);
-        const REAL padding = std::min(12.f, local.Width / 8);
-        const REAL topPadding = top ? 12.f : 0.f;
-        const RectF box(local.X + padding, local.Y + topPadding,
-                        local.Width - 2 * padding, local.Height - topPadding);
         if (shape.wrapText && box.Height < textFont->GetHeight(&g))
             format.SetFormatFlags(StringFormatFlagsNoWrap);
         std::wstring normalized;
@@ -792,18 +914,74 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
         const auto state = g.Save();
         g.SetClip(&path, CombineModeIntersect);
         g.MultiplyTransform(&orientation);
-        g.DrawString(text.data(), static_cast<INT>(text.size()), &*textFont, box, &format, &ink);
+        if (pdf) {
+            GraphicsPath glyphs(FillModeWinding);
+            FontFamily family;
+            if (textFont->GetFamily(&family) != Ok ||
+                glyphs.AddString(text.data(), static_cast<INT>(text.size()), &family, FontStyleRegular,
+                                 textFont->GetSize(), box, &format) != Ok || glyphs.Transform(&orientation) != Ok) {
+                pdf->invalidate();
+                g.Restore(state);
+                return;
+            }
+            Color textColor;
+            ink.GetColor(&textColor);
+            pdf->push();
+            pdf->clip(path);
+            pdf->paint(glyphs, textColor);
+            pdf->pop();
+        } else g.DrawString(text.data(), static_cast<INT>(text.size()), &*textFont, box, &format, &ink);
         g.Restore(state);
     };
 
     std::optional<Pen> iconStroke;
-    const auto draw_shape = [&](const Shape& shape) {
+    const auto attenuate = [](Color color, int transparency) {
+        return Color(static_cast<BYTE>(MulDiv(color.GetA(), 100 - transparency, 100)),
+                     color.GetR(), color.GetG(), color.GetB());
+    };
+    const auto neon_ink = [&](const Shape& shape) {
+        const auto& effect = *shape.neon;
+        return effect.color ? Color(*effect.color) :
+            attenuate(Color(resources.neon_color(shape, defaultInk.GetValue())), effect.autoTransparency);
+    };
+    // GDI+ clamps a subpixel pen to one device pixel. Preserve its coverage
+    // without changing the document, filled arrowheads or vector output.
+    const auto raster_stroke = [&](Pen& pen, Color pigment, std::optional<Gradient> ramp,
+                                   Bounds frame, double padding, double width, StrokeStyle style, double localScale = 1.) {
+        const auto dashUnit = std::max(1., width);
+        const auto pixels = width * scale;
+        if (pixels < 1 && !printing) {
+            const auto fade = [pixels](Color c) {
+                return Color(static_cast<BYTE>(std::lround(c.GetA() * pixels)), c.GetR(), c.GetG(), c.GetB());
+            };
+            pigment = fade(pigment);
+            if (ramp) ramp->endColor = fade(Color(ramp->endColor)).GetValue();
+            width = 1. / scale;
+        }
+        if (ramp) {
+            const auto brush = gradient_brush(*ramp, pigment, frame, padding);
+            if (brush) pen.SetBrush(brush.get());
+            else pen.SetColor(pigment);
+        } else pen.SetColor(pigment);
+        pen.SetWidth(static_cast<REAL>(width / localScale));
+        // GDI+ measures dashes in pen widths. Keep their DIP lengths stable even
+        // when a subpixel stroke is widened and faded for the display.
+        const auto pattern = stroke_pattern(style);
+        if (pattern.empty()) pen.SetDashStyle(DashStyleSolid);
+        else {
+            REAL lengths[6]{};
+            for (size_t i = 0; i < pattern.size(); ++i)
+                lengths[i] = static_cast<REAL>(pattern[i] * dashUnit / width);
+            pen.SetDashPattern(lengths, static_cast<INT>(pattern.size()));
+        }
+    };
+    const auto draw_shape = [&](Graphics& g, const Shape& shape) {
         const auto b = bounds(shape);
         const auto join = shape.strokeWidth ? LineJoinRound : defaultJoin;
-        const auto outline = visible_outline_width(shape);
+        const auto outline = shape.kind == Kind::line ? shape.stroke_dip() : visible_outline_width(shape);
         const auto bleed = 1 + (shape.neon ? shape.neon->radius +
             outline / 2 * (join == LineJoinMiter || join == LineJoinMiterClipped ? stroke.GetMiterLimit() : 1.)
-            : shape.strokeWidth.value_or(2) / 2.0);
+            : shape.stroke_dip() / 2.0);
         if (b.right < visible.left - bleed || b.left > visible.right + bleed ||
             b.bottom < visible.top - bleed || b.top > visible.bottom + bleed) return;
         if (shape.kind == Kind::icon) {
@@ -811,8 +989,9 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
             const auto size = std::min(frame.right - frame.left, frame.bottom - frame.top);
             if (size * scale < 1) return;
             const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) :
-                icon_ink(layers, b, defaultInk, background_at(doc, {(b.left + b.right) / 2, (b.top + b.bottom) / 2}, ui));
-            if (!pigment.GetA()) return;
+                attenuate(icon_ink(layers, b, defaultInk, background_at(doc, {(b.left + b.right) / 2, (b.top + b.bottom) / 2}, ui)),
+                          shape.strokeTransparency);
+            if (!shape.visible_stroke()) return;
             const auto& paths = resources.get(shape.icon);
             const auto state = g.Save();
             g.TranslateTransform(static_cast<REAL>((b.left + b.right) / 2),
@@ -826,6 +1005,21 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
                 {0, 0, ui::toolIconPathSize, ui::toolIconPathSize}) : nullptr;
             ink.SetColor(pigment);
             Brush* iconBrush = gradient ? gradient.get() : &ink;
+            if (pdf) {
+                Matrix m;
+                g.GetTransform(&m);
+                m.Translate(REAL(offset.x * -1), REAL(offset.y * -1), MatrixOrderAppend);
+                const auto iconPart = [&](const auto& part, double width) {
+                    if (!part) return;
+                    std::unique_ptr<GraphicsPath> transformed(part->Clone());
+                    if (!transformed || transformed->Transform(&m) != Ok) pdf->invalidate();
+                    else pdf->paint(*transformed, pigment, width, shape.strokeGradient, b, true, shape.strokeStyle);
+                };
+                iconPart(paths.interior, 0);
+                iconPart(paths.outline, shape.strokeWidth ? shape.stroke_dip() : size / ui::metrics::commandIcon);
+                g.Restore(state);
+                return;
+            }
             if (paths.interior) {
                 g.FillPath(iconBrush, paths.interior.get());
             }
@@ -835,9 +1029,9 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
                     iconStroke->SetLineCap(LineCapRound, LineCapRound, DashCapRound);
                     iconStroke->SetLineJoin(LineJoinRound);
                 }
-                iconStroke->SetBrush(iconBrush);
-                iconStroke->SetWidth(shape.strokeWidth ? *shape.strokeWidth / factor
-                    : static_cast<REAL>(ui::toolIconPathSize) / ui::metrics::commandIcon);
+                raster_stroke(*iconStroke, pigment, shape.strokeGradient,
+                    {0,0,ui::toolIconPathSize,ui::toolIconPathSize}, 0,
+                    shape.strokeWidth ? shape.stroke_dip() : size / ui::metrics::commandIcon, shape.strokeStyle, factor);
                 g.DrawPath(&*iconStroke, paths.outline.get());
             }
             g.Restore(state);
@@ -846,54 +1040,64 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
         GraphicsPath path;
         shape_path(path, shape);
         if (const auto& effect = shape.neon) {
-            const Color hue(effect->color ? *effect->color : resources.neon_color(shape, defaultInk.GetValue()));
-            paint_neon_glow(g, path, b, viewport, visible, scale, join, outline, hue, *effect, has_fill(shape.kind),
-                            nullptr, editing ? &resources.neon_cache() : nullptr);
+            const Color hue = neon_ink(shape);
+            const auto glow = [&](Graphics& target, double sampling) {
+                paint_neon_glow(target, path, b, viewport, visible, sampling, join, outline, hue, *effect,
+                                has_fill(shape.kind), nullptr, editing ? &resources.neon_cache() : nullptr);
+            };
+            if (pdf) pdf->raster({b.left-bleed,b.top-bleed,b.right+bleed,b.bottom+bleed}, glow);
+            else glow(g, scale);
         }
-        if (shape.kind != Kind::line) {
+        if (shape.kind != Kind::line && shape.fillTransparency < 100) {
             const auto fill = shape.fillColor ? Color(*shape.fillColor) : defaultInk;
             ink.SetColor(fill);
             const auto gradient = shape.fillGradient ? gradient_brush(*shape.fillGradient, fill, b) : nullptr;
-            g.FillPath(gradient ? gradient.get() : &ink, &path);
-            if (shape.image) paint_image(shape, b, path);
+            const auto draw_fill = [&](Graphics& target) {
+                target.FillPath(gradient ? gradient.get() : &ink, &path);
+                if (shape.image) paint_image(target, shape, b, path);
+                if (shape.pattern) paint_pattern(target, path, b, *shape.pattern, scale);
+            };
+            if (pdf) {
+                if (shape.fillTransparency) pdf->begin_group();
+                pdf->paint(path, fill, 0, shape.fillGradient, b);
+                if (shape.image) pdf->raster(b, [&](Graphics& target, double) { paint_image(target, shape, b, path); });
+                if (shape.pattern) {
+                    GraphicsPath tile;
+                    const bool filled = pattern_tile(tile, shape.pattern->kind);
+                    pdf->pattern(path, b, *shape.pattern, tile, filled);
+                }
+                if (shape.fillTransparency) pdf->end_group(shape.fillTransparency);
+            } else if (shape.fillTransparency) paint_layer(g, b, 0, scale, shape.fillTransparency, draw_fill);
+            else draw_fill(g);
         }
-        if (shape.kind == Kind::line || shape.strokeColor || shape.strokeWidth) {
-            const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) : defaultInk;
-            ink.SetColor(pigment);
-            const auto gradient = shape.strokeGradient ? gradient_brush(*shape.strokeGradient, pigment, b,
-                shape.strokeWidth.value_or(2) / 2.) : nullptr;
-            stroke.SetBrush(gradient ? gradient.get() : &ink);
-            stroke.SetWidth(static_cast<REAL>(shape.strokeWidth.value_or(2)));
-            stroke.SetLineJoin(join);
-            g.DrawPath(&stroke, &path);
+        if (shape.visible_stroke() && (shape.kind == Kind::line || shape.strokeColor || shape.strokeWidth)) {
+            const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) : attenuate(defaultInk, shape.strokeTransparency);
+            const auto pad = shape.stroke_dip() / 2;
+            if (pdf) {
+                pdf->paint(path, pigment, shape.stroke_dip(), shape.strokeGradient,
+                           {b.left-pad,b.top-pad,b.right+pad,b.bottom+pad}, join == LineJoinRound, shape.strokeStyle);
+            } else {
+                raster_stroke(stroke, pigment, shape.strokeGradient, b, pad, shape.stroke_dip(), shape.strokeStyle);
+                stroke.SetLineJoin(join);
+                g.DrawPath(&stroke, &path);
+            }
         }
-        if (shape.kind != Kind::line) paint_text(shape, b, path);
+        if (shape.kind != Kind::line) paint_text(g, shape, b, path);
     };
     const auto connectorDrawings = resources.connector_drawings(doc);
     const auto drawing_at = [&](int index) -> const ConnectorDrawing* {
         return doc.shapes[index].connector ? &(*connectorDrawings)[index] : nullptr;
     };
-    for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
-        const auto& shape = doc.shapes[i];
-        if (!only.empty() && !std::ranges::binary_search(only, i)) {
-            if (covers_background(shape)) layers.push_back(&shape);
-            continue;
-        }
-        if (const auto drawing = drawing_at(i)) {
+    const auto draw_object = [&](Graphics& g, const Shape& shape, const ConnectorDrawing* drawing) {
+        if (drawing) {
             const auto b = drawing->route.bounds();
-            const auto width = shape.strokeWidth.value_or(2);
+            const auto width = shape.stroke_dip();
             const auto reach = std::max(9 + width * 2.3, drawing->jumpReach + width / 2.);
             const auto margin = reach + (shape.neon ? shape.neon->radius : 0);
             if (b.right < visible.left - margin || b.left > visible.right + margin ||
-                b.bottom < visible.top - margin || b.top > visible.bottom + margin) continue;
-            const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) : defaultInk;
-            if (!pigment.GetA()) continue;
-            const auto gradient = shape.strokeGradient ? gradient_brush(*shape.strokeGradient, pigment, b, reach) : nullptr;
-            ink.SetColor(pigment);
-            Brush* connectorBrush = gradient ? gradient.get() : &ink;
-            stroke.SetBrush(connectorBrush);
-            stroke.SetWidth(static_cast<REAL>(width));
-            stroke.SetLineJoin(LineJoinRound);
+                b.bottom < visible.top - margin || b.top > visible.bottom + margin) return;
+            const auto pigment = shape.strokeColor ? Color(*shape.strokeColor) : attenuate(defaultInk, shape.strokeTransparency);
+            if (!width || (!shape.visible_stroke() && !shape.neon)) return;
             GraphicsPath path;
             GraphicsPath filledHeads(FillModeWinding);
             connector_ink_paths(path, filledHeads, shape, *drawing);
@@ -905,23 +1109,115 @@ void paint_scene(Graphics& g, RECT area, RECT clip, const ui::Context& ui, const
                         extent = {std::min(extent.left, double(p.X)), std::min(extent.top, double(p.Y)),
                                   std::max(extent.right, double(p.GetRight())), std::max(extent.bottom, double(p.GetBottom()))};
                 }
-                const Color hue(effect->color ? *effect->color : resources.neon_color(shape, defaultInk.GetValue()));
-                paint_neon_glow(g, path, extent, viewport, visible, scale, LineJoinRound, width, hue, *effect, false,
-                                &filledHeads, editing ? &resources.neon_cache() : nullptr);
+                const Color hue = neon_ink(shape);
+                const auto glow = [&](Graphics& target, double sampling) {
+                    paint_neon_glow(target, path, extent, viewport, visible, sampling, LineJoinRound, width, hue, *effect,
+                                    false, &filledHeads, editing ? &resources.neon_cache() : nullptr);
+                };
+                if (pdf) pdf->raster({b.left-margin,b.top-margin,b.right+margin,b.bottom+margin}, glow);
+                else glow(g, scale);
             }
+            if (pdf) {
+                const Bounds box{b.left-reach,b.top-reach,b.right+reach,b.bottom+reach};
+                pdf->paint(path, pigment, width, shape.strokeGradient, box, true, shape.strokeStyle);
+                pdf->paint(filledHeads, pigment, 0, shape.strokeGradient, box);
+                return;
+            }
+            raster_stroke(stroke, pigment, shape.strokeGradient, b, reach, width, shape.strokeStyle);
+            stroke.SetLineJoin(LineJoinRound);
             g.DrawPath(&stroke, &path);
             if (filledHeads.GetPointCount()) {
-                g.FillPath(connectorBrush, &filledHeads);
+                const auto gradient = shape.strokeGradient ? gradient_brush(*shape.strokeGradient, pigment, b, reach) : nullptr;
+                ink.SetColor(pigment);
+                g.FillPath(gradient ? gradient.get() : &ink, &filledHeads);
             }
-        } else draw_shape(shape);
+        } else draw_shape(g, shape);
+    };
+    for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
+        const auto& shape = doc.shapes[i];
+        if (!only.empty() && !std::ranges::binary_search(only, i)) {
+            if (covers_background(shape)) layers.push_back(&shape);
+            continue;
+        }
+        const auto drawing = drawing_at(i);
+        if (pdf && shape.transparency > 0 && shape.transparency < 100) {
+            pdf->begin_group();
+            draw_object(scene, shape, drawing);
+            pdf->end_group(shape.transparency);
+        } else if (!shape.transparency) {
+            draw_object(scene, shape, drawing);
+        } else if (shape.transparency < 100) {
+            // Composite once so text, image, stroke and fill share the same opacity.
+            const auto b = drawing ? drawing->route.bounds() : bounds(shape);
+            const auto width = shape.stroke_dip();
+            const auto margin = (shape.neon ? shape.neon->radius : 0) +
+                (drawing ? std::max(9 + width * 2.3, drawing->jumpReach + width / 2.) :
+                 shape.kind == Kind::icon ? std::max<double>(width, b.right - b.left) : width * 5.);
+            paint_layer(scene, b, margin, scale, shape.transparency,
+                        [&](Graphics& layer) { draw_object(layer, shape, drawing); });
+        }
         if (covers_background(shape)) layers.push_back(&shape);
     }
+    if (editing) {
+        Pen hint(color(ui.high_contrast() ? ui.colors().text : ui.colors().muted), 1.f / scale);
+        hint.SetDashStyle(DashStyleDash);
+        for (int i = 0; i < static_cast<int>(doc.shapes.size()); ++i) {
+            if (!only.empty() && !std::ranges::binary_search(only, i)) continue;
+            const auto& shape = doc.shapes[i];
+            if (shape.transparency < 100) {
+                if (has_fill(shape.kind) && shape.fillTransparency < 100 && (shape.image || !shape.fillColor || (*shape.fillColor >> 24) ||
+                    (shape.pattern && (shape.pattern->color >> 24)) || (shape.fillGradient && (shape.fillGradient->endColor >> 24)))) continue;
+                if (shape.visible_stroke() && (!has_fill(shape.kind) || shape.strokeColor || shape.strokeWidth)) continue;
+            }
+            GraphicsPath path;
+            if (const auto drawing = drawing_at(i)) connector_path(path, shape, *drawing, false);
+            else shape_path(path, shape);
+            scene.DrawPath(&hint, &path);
+        }
+    }
     if (annotations)
-        paint_annotations(g, ui, doc, connectorDrawings.get(), artboard, viewport, visible, scale, unit,
+        paint_annotations(scene, ui, doc, connectorDrawings.get(), artboard, viewport, visible, scale, unit,
                           selected, hovered, snapped, additional, visibility, multiSelectionArgb, editing);
 }
 
 } // namespace
+
+void paint_pdf_page(PdfPage& pdf, const ui::Context& ui, const Document& doc, CanvasResources& resources, Bounds frame) {
+    Bitmap metrics(1, 1, PixelFormat32bppPARGB);
+    Graphics scene(&metrics);
+    const RECT area{0,0,LONG(std::ceil(frame.right-frame.left)),LONG(std::ceil(frame.bottom-frame.top))};
+    if (doc.artboardColor || ui.theme() == ui::Theme::dark) {
+        GraphicsPath background;
+        background.AddRectangle(RectF(REAL(frame.left), REAL(frame.top), REAL(frame.right-frame.left), REAL(frame.bottom-frame.top)));
+        pdf.paint(background, color(board_background(doc, ui)));
+    }
+    paint_scene(scene, area, area, ui, doc, resources, -1, -1, {-frame.left,-frame.top}, 1., {}, {}, {false,false},
+                defaultMultiSelectionArgb, false, false, {}, true, &pdf);
+}
+
+bool paint_print_page(HDC dc, const ui::Context& ui, const Document& doc, CanvasResources& resources,
+                      Bounds frame, bool fitObjects) {
+    const int w = GetDeviceCaps(dc, HORZRES), h = GetDeviceCaps(dc, VERTRES);
+    const int dx = GetDeviceCaps(dc, LOGPIXELSX), dy = GetDeviceCaps(dc, LOGPIXELSY);
+    if (w <= 0 || h <= 0 || dx <= 0 || dy <= 0) return false;
+    const double width = frame.right - frame.left, height = frame.bottom - frame.top;
+    const auto zoom = std::min(w / width, h * double(dx) / dy / height);
+    const RECT area{0, 0, w, std::lround(h * double(dx) / dy)};
+    const Point offset{(area.right / zoom - width) / 2 - frame.left,
+                       (area.bottom / zoom - height) / 2 - frame.top};
+    Graphics scene(dc);
+    scene.SetPageUnit(UnitPixel);
+    scene.ScaleTransform(1.f, static_cast<REAL>(dy) / dx);
+    const RectF page(static_cast<REAL>((frame.left + offset.x) * zoom),
+                     static_cast<REAL>((frame.top + offset.y) * zoom),
+                     static_cast<REAL>(width * zoom), static_cast<REAL>(height * zoom));
+    if (!fitObjects) scene.SetClip(page);
+    SolidBrush background(color(board_background(doc, ui)));
+    scene.FillRectangle(&background, page);
+    paint_scene(scene, area, area, ui, doc, resources, -1, -1, offset, zoom, {}, {}, {false, false},
+                defaultMultiSelectionArgb, false, false, {}, true);
+    return scene.GetLastStatus() == Ok;
+}
 
 void paint_canvas_background(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
                              Point offset, double zoom, bool editing) {
@@ -936,8 +1232,9 @@ void paint_canvas_background(HDC dc, RECT clip, const ui::Context& ui, const Doc
     }
 }
 
-void paint_lock_indicators(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
-                           CanvasResources& resources, Point offset, double zoom) {
+template<class Visit>
+static void visit_lock_indicators(const ui::Context& ui, const Document& doc, CanvasResources& resources,
+                                  Point offset, double zoom, Visit visit) {
     const double scale = ui.dpi() * zoom / ui::baseDpi;
     const int icon = ui.px(ui::metrics::commandIcon);
     const int pad = ui.px(ui::space::xs);
@@ -972,18 +1269,35 @@ void paint_lock_indicators(HDC dc, RECT clip, const ui::Context& ui, const Docum
             origin = {x(b.right) - side, y(b.top)};
         }
         const RECT badge{origin.x, origin.y, origin.x + side, origin.y + side};
+        visit(static_cast<int>(i), badge, pad);
+    }
+}
+
+int hit_lock_indicator(POINT point, const ui::Context& ui, const Document& doc,
+                       CanvasResources& resources, Point offset, double zoom) {
+    int hit = -1;
+    // Later badges cover earlier ones, including when their objects don't overlap.
+    visit_lock_indicators(ui, doc, resources, offset, zoom, [&](int index, const RECT& badge, int) {
+        if (PtInRect(&badge, point)) hit = index;
+    });
+    return hit;
+}
+
+void paint_lock_indicators(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
+                           CanvasResources& resources, Point offset, double zoom) {
+    visit_lock_indicators(ui, doc, resources, offset, zoom, [&](int, const RECT& badge, int pad) {
         RECT visible{};
-        if (!IntersectRect(&visible, &clip, &badge)) continue;
+        if (!IntersectRect(&visible, &clip, &badge)) return;
         ui::fill(dc, visible, ui.colors().surface);
         ui::frame(dc, badge, ui.colors().border, 1);
-        ui::draw_tool_icon(dc, ui, ui::ToolIcon::lock, {origin.x + pad, origin.y + pad}, ui.colors().text);
-    }
+        ui::draw_tool_icon(dc, ui, ui::ToolIcon::lock, {badge.left + pad, badge.top + pad}, ui.colors().text);
+    });
 }
 
 void paint_canvas(HDC dc, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
                   CanvasResources& resources, int selected, int hovered, Point offset, double zoom,
                   std::optional<Point> snapped, std::span<const int> additional, GuideVisibility visibility,
-                  std::uint32_t multiSelectionArgb, bool editing, bool annotations) {
+                  std::uint32_t multiSelectionArgb, bool editing, bool annotations, std::span<const int> only) {
     paint_canvas_background(dc, clip, ui, doc, offset, zoom, editing);
     if (doc.shapes.empty() && !doc.guides && !doc.artboard) {
         RECT label = area;
@@ -996,7 +1310,7 @@ void paint_canvas(HDC dc, RECT area, RECT clip, const ui::Context& ui, const Doc
     Graphics graphics(dc);
     graphics.SetClip(Gdiplus::Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
     paint_scene(graphics, area, clip, ui, doc, resources, selected, hovered, offset, zoom, snapped, additional,
-                visibility, multiSelectionArgb, editing, annotations);
+                visibility, multiSelectionArgb, editing, annotations, only);
 }
 
 void paint_canvas_annotations(HDC dc, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
@@ -1028,12 +1342,12 @@ void paint_canvas_annotations(HDC dc, RECT area, RECT clip, const ui::Context& u
 }
 
 bool paint_transparent_preview(Bitmap& bitmap, RECT area, const ui::Context& ui, const Document& doc,
-                               CanvasResources& resources, Point offset, double zoom, std::span<const int> only) {
+                               CanvasResources& resources, Point offset, double zoom, std::span<const int> only, bool editing) {
     Graphics graphics(&bitmap);
     if (graphics.GetLastStatus() != Ok || graphics.Clear(Color(0, 0, 0, 0)) != Ok) return false;
     graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     paint_scene(graphics, area, area, ui, doc, resources, -1, -1, offset, zoom, {}, {}, {false, false},
-                defaultMultiSelectionArgb, false, false, only);
+                defaultMultiSelectionArgb, editing, false, only);
     return graphics.GetLastStatus() == Ok;
 }
 } // namespace fw3::design

@@ -1,6 +1,8 @@
 #include "canvas_navigation.hpp"
 
 #include <d2d1.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <winrt/base.h>
 #include <algorithm>
 #include <chrono>
@@ -8,6 +10,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <utility>
 
@@ -77,6 +80,27 @@ struct Frame {
         old = previous;
         return true;
     }
+};
+
+struct DragLayer {
+    Frame image;
+    winrt::com_ptr<ID2D1Bitmap> texture;
+
+    bool upload(ID2D1RenderTarget& target, D2D1_ALPHA_MODE alpha) {
+        const auto format = D2D1::PixelFormat(canvasFormat.format, alpha);
+        const auto size = D2D1::SizeU(image.area.right, image.area.bottom);
+        return SUCCEEDED(target.CreateBitmap(size, image.pixels, size.width * 4u,
+            D2D1::BitmapProperties(format, 96, 96), texture.put()));
+    }
+};
+
+struct DragLayers {
+    DragLayer back, moving, front;
+    Point anchor, offset;
+    double scale{};
+    RECT viewport{};
+    LONG left{}, top{};
+    bool ready{}, hardware{};
 };
 
 struct RenderRequest {
@@ -172,6 +196,7 @@ struct CanvasNavigation::State {
     winrt::com_ptr<ID2D1Factory> factory;
     winrt::com_ptr<ID2D1DCRenderTarget> gpu;
     winrt::com_ptr<ID2D1Bitmap> texture;
+    std::unique_ptr<DragLayers> drag;
     bool triedHardware{};
     std::optional<Point> lastPanOrigin;
     RenderClock::time_point lastPanMove;
@@ -253,6 +278,13 @@ struct CanvasNavigation::State {
             factory->CreateDCRenderTarget(&properties, gpu.put());
     }
 
+    void reset_hardware() {
+        texture = nullptr;
+        gpu = nullptr;
+        factory = nullptr;
+        triedHardware = false;
+    }
+
     bool bind_texture(HDC dc, RECT clip) {
         prepare_hardware();
         if (!gpu || FAILED(gpu->BindDC(dc, &clip))) return false;
@@ -274,12 +306,7 @@ struct CanvasNavigation::State {
             static_cast<float>(dest.top - clip.top), static_cast<float>(dest.right - clip.left),
             static_cast<float>(dest.bottom - clip.top)), 1.f, mode);
         const auto hr = gpu->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) {
-            texture = nullptr;
-            gpu = nullptr;
-            factory = nullptr;
-            triedHardware = false;
-        }
+        if (hr == D2DERR_RECREATE_TARGET) reset_hardware();
         return SUCCEEDED(hr);
     }
 };
@@ -290,6 +317,7 @@ CanvasNavigation::~CanvasNavigation() = default;
 void CanvasNavigation::invalidate() {
     if (!state_) return;
     auto& s = *state_;
+    s.drag.reset();
     const std::lock_guard lock(s.mutex);
     ++s.revision;
     s.pending.reset();
@@ -299,6 +327,106 @@ void CanvasNavigation::invalidate() {
     s.document.reset();
     s.texture = nullptr;
     s.travel({}, false);
+}
+
+CanvasNavigation::PaintResult CanvasNavigation::paint_drag(HDC dc, RECT area, RECT clip, const ui::Context& ui,
+    const Document& doc, CanvasResources& resources, Point offset, double zoom, std::span<const int> indices) {
+    if (indices.empty() || pixels(area) > maxPixels || indices.back() - indices.front() + 1 != int(indices.size()))
+        return PaintResult::fallback;
+    if (!state_) state_ = std::make_unique<State>();
+    auto& s = *state_;
+    const double scale = zoom * ui.dpi() / ui::baseDpi;
+    const auto anchor = doc.shapes[indices.front()].points[0];
+    if (s.drag && (s.drag->scale != scale || s.drag->offset != offset || !EqualRect(&s.drag->viewport, &area)))
+        s.drag.reset();
+    if (!s.drag) {
+        auto& layers = *(s.drag = std::make_unique<DragLayers>());
+        layers.viewport = area;
+        layers.offset = offset;
+        layers.scale = scale;
+        // A connected endpoint may reroute other lines anywhere in the scene.
+        // Text and automatic icon colors can depend on what moves behind them.
+        for (int i = indices.front(); i < int(doc.shapes.size()); ++i) {
+            const auto& shape = doc.shapes[i];
+            if (shape.kind == Kind::icon || !shape.text.empty() ||
+                (i <= indices.back() && (shape.connectionTarget || shape.connector))) return PaintResult::fallback;
+        }
+        const auto b = selection_bounds(doc, indices);
+        double bleed = 0;
+        for (int i : indices) {
+            const auto& shape = doc.shapes[i];
+            bleed = std::max(bleed, shape.stroke_dip() * (shape.strokeWidth ? .5 : 5.) +
+                (shape.neon ? shape.neon->radius : 0));
+        }
+        const int pad = 3 + static_cast<int>(std::ceil(bleed * scale));
+        layers.left = std::lround(std::floor((b.left + offset.x) * scale)) - pad;
+        layers.top = std::lround(std::floor((b.top + offset.y) * scale)) - pad;
+        layers.anchor = anchor;
+        const RECT tile{0, 0, LONG(std::ceil((b.right - b.left) * scale)) + 2 * pad + 1,
+                              LONG(std::ceil((b.bottom - b.top) * scale)) + 2 * pad + 1};
+        const bool above = indices.back() + 1 < int(doc.shapes.size());
+        if (pixels(tile) > maxPixels || pixels(tile) + pixels(area) * (above ? 2 : 1) > 2 * maxPixels)
+            return PaintResult::fallback;
+        auto& back = layers.back.image;
+        if (!back.create(area)) return PaintResult::fallback;
+        if (indices.front()) {
+            std::vector<int> below(indices.front());
+            std::iota(below.begin(), below.end(), 0);
+            paint_canvas(back.dc, area, area, ui, doc, resources, -1, -1, offset, zoom,
+                         {}, {}, {false,false}, defaultMultiSelectionArgb, true, false, below);
+        } else paint_canvas_background(back.dc, area, ui, doc, offset, zoom, true);
+        const auto draw = [&](Frame& frame, RECT size, Point origin, std::span<const int> items) {
+            if (!frame.create(size)) return false;
+            Gdiplus::Bitmap image(size.right, size.bottom, size.right * 4, PixelFormat32bppPARGB,
+                                  static_cast<BYTE*>(frame.pixels));
+            return paint_transparent_preview(image, size, ui, doc, resources, origin, zoom, items, true);
+        };
+        if (!draw(layers.moving.image, tile, {offset.x - layers.left/scale, offset.y - layers.top/scale}, indices))
+            return PaintResult::fallback;
+        if (above) {
+            std::vector<int> rest(doc.shapes.size() - indices.back() - 1);
+            std::iota(rest.begin(), rest.end(), indices.back()+1);
+            if (!draw(layers.front.image, area, offset, rest)) return PaintResult::fallback;
+        }
+        GdiFlush();
+        s.prepare_hardware();
+        layers.hardware = s.gpu && SUCCEEDED(s.gpu->BindDC(dc, &clip)) &&
+            layers.back.upload(*s.gpu, D2D1_ALPHA_MODE_IGNORE) &&
+            layers.moving.upload(*s.gpu, D2D1_ALPHA_MODE_PREMULTIPLIED) &&
+            (!above || layers.front.upload(*s.gpu, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        layers.ready = true;
+    }
+    auto& layers = *s.drag;
+    if (!layers.ready) return PaintResult::fallback;
+    const auto x = layers.left + std::lround((anchor.x - layers.anchor.x)*scale);
+    const auto y = layers.top + std::lround((anchor.y - layers.anchor.y)*scale);
+    // Always overwrite the entire dirty region, including the previous position.
+    if (layers.hardware && s.gpu && SUCCEEDED(s.gpu->BindDC(dc, &clip))) {
+        const auto blit = [&](const DragLayer& layer, LONG left, LONG top) {
+            const float u = float(left - clip.left), v = float(top - clip.top);
+            s.gpu->DrawBitmap(layer.texture.get(), D2D1::RectF(u,v,u+layer.image.area.right,v+layer.image.area.bottom),
+                              1.f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        };
+        s.gpu->BeginDraw();
+        blit(layers.back,0,0);
+        blit(layers.moving,x,y);
+        if (layers.front.texture) blit(layers.front,0,0);
+        const auto hr = s.gpu->EndDraw();
+        if (SUCCEEDED(hr)) return PaintResult::painted;
+        layers.hardware = false;
+        if (hr == D2DERR_RECREATE_TARGET) s.reset_hardware();
+    }
+    const auto blend = [&](const Frame& frame, LONG left, LONG top) {
+        RECT r{}, dest{left,top,left+frame.area.right,top+frame.area.bottom};
+        if (!IntersectRect(&r, &dest, &clip)) return true;
+        const auto w = r.right-r.left, h = r.bottom-r.top;
+        return GdiAlphaBlend(dc,r.left,r.top,w,h,frame.dc,r.left-left,r.top-top,w,h,{AC_SRC_OVER,0,255,AC_SRC_ALPHA}) != FALSE;
+    };
+    if (!BitBlt(dc,clip.left,clip.top,clip.right-clip.left,clip.bottom-clip.top,
+                layers.back.image.dc,clip.left,clip.top,SRCCOPY) ||
+        !blend(layers.moving.image,x,y) || (layers.front.image.dc && !blend(layers.front.image,0,0)))
+        return PaintResult::fallback;
+    return PaintResult::painted;
 }
 
 CanvasNavigation::PaintResult CanvasNavigation::paint(HWND window, HDC dc, RECT area, RECT clip,

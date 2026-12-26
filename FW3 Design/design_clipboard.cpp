@@ -170,6 +170,7 @@ Shape image_rectangle(std::shared_ptr<const ShapeImage> image, Point size) {
     shape.fillColor = 0;
     shape.strokeWidth = 1;
     shape.image = std::move(image);
+    shape.stretchImage = true;
     return shape;
 }
 }
@@ -192,7 +193,7 @@ bool copy_design_selection(HWND owner, const Document& doc, std::span<const int>
     return pngPublished || dibPublished;
 }
 
-Document read_design_clipboard(HWND owner, bool& raster, ClipboardImageLimit* imageLimit, std::size_t maxObjects) {
+Document read_design_clipboard(HWND owner, bool& raster, ClipboardImageLimit* imageLimit, std::size_t maxObjects, bool imagesOnly) {
     raster = false;
     ClipboardImageLimit limit = ClipboardImageLimit::none;
     if (imageLimit) *imageLimit = limit;
@@ -201,8 +202,10 @@ Document read_design_clipboard(HWND owner, bool& raster, ClipboardImageLimit* im
     {
         Clipboard clipboard(owner);
         if (!clipboard.open) return {};
-        native = read_memory(objects_format(), maxFileBytes + 32);
-        if (native.empty()) text = read_memory(CF_UNICODETEXT, (maxFileBytes + 1) * sizeof(wchar_t));
+        if (!imagesOnly) {
+            native = read_memory(objects_format(), maxFileBytes + 32);
+            if (native.empty()) text = read_memory(CF_UNICODETEXT, (maxFileBytes + 1) * sizeof(wchar_t));
+        }
         if (native.empty()) {
             files = read_file_paths(limit);
             png = read_memory(png_format(), maxImageBytes);
