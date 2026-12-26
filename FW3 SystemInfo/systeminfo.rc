@@ -9,10 +9,11 @@
 111 ICON "AppPathsCleanup.ico"
 112 ICON "ShellExtensions.ico"
 113 ICON "TaskCleanup.ico"
+114 RCDATA "network_vendors.tsv"
 
 1 VERSIONINFO
-FILEVERSION 0,5,30,0
-PRODUCTVERSION 0,5,30,0
+FILEVERSION 0,5,32,0
+PRODUCTVERSION 0,5,32,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -22,7 +23,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FW3"
             VALUE "FileDescription", "FW3 SystemInfo"
-            VALUE "FileVersion", "0.5.30"
+            VALUE "FileVersion", "0.5.32"
             VALUE "ProductName", "FW3 SystemInfo"
         END
     END

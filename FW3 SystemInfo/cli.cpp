@@ -741,10 +741,12 @@ Usage:
   fw3sysinfo migrate-backups
   fw3sysinfo --help
   fw3sysinfo --version
-  fw3sysinfo network scan [<IPv4|CIDR|first-last>]
+  fw3sysinfo network scan [<IPv4|CIDR|first-last>] [--details]
+  fw3sysinfo network results [<IPv4>] [--json]
   fw3sysinfo network range [<IPv4|CIDR|first-last>]
   fw3sysinfo network name <IPv4|MAC> <name>   (empty name clears it)
   fw3sysinfo network ports <IPv4> [common|<ports and ranges>]
+  fw3sysinfo network detail <common|tcp:80,443;udp:53> <IPv4> [<IPv4> ...]
 
 Windows service impact and details:
   fw3sysinfo services list [--automatic] [--json]
@@ -867,32 +869,148 @@ int benchmark_command(int argc, wchar_t** argv) {
     return 0;
 }
 
+Text saved_ports_json(const std::optional<std::vector<unsigned short>>& ports) {
+    if (!ports) return L"null";
+    Text output = L"[";
+    for (const auto port : *ports) {
+        if (output.size() > 1) output += L',';
+        output += number(port);
+    }
+    output += L']';
+    return output;
+}
+
+int saved_network_results(int argc, wchar_t** argv) {
+    bool json = false;
+    std::optional<DWORD> selected;
+    for (int i = 3; i < argc; ++i) {
+        const View argument = argv[i];
+        if (argument == L"--json" && !json) json = true;
+        else if (!selected) selected = network::address(argument);
+        else usage();
+    }
+    const auto profile = network::load_profile();
+    const auto results = network::load_results();
+    const auto timestamp = [](ULONGLONG time) { return time ? escaped(format_timestamp(time, false), true) : L"null"; };
+    const auto discovered_at = format_timestamp(results.discovered_at, false);
+    if (json) {
+        out(L"{\"configured_range\":" + escaped(profile.range, true) +
+            L",\"discovery_range\":" + escaped(results.range, true) +
+            L",\"discovered_at\":" + timestamp(results.discovered_at) + L",\"devices\":[\n");
+    } else {
+        out(L"ip\tmac\tlocal\tname\tvendor\tdevice_type\tlink\thostname\ttcp_ports\tudp_ports\t"
+            L"tcp_checked_at\tudp_checked_at\ttcp_scope\tudp_scope\tdiscovery_range\tdiscovered_at\n");
+    }
+    bool first = true;
+    for (const auto& device : results.devices) {
+        if (selected && device.address != *selected) continue;
+        const auto ip = network::address_text(device.address);
+        const auto name = profile.name(device);
+        const auto type = network::kind_label(network::device_kind(device), false);
+        const auto link = network::link_label(device.link, false);
+        auto line = row({{L"ip", ip}, {L"mac", device.mac}, {L"local", device.local ? L"1" : L"0"}, {L"name", name},
+                         {L"vendor", device.vendor}, {L"device_type", type}, {L"link", link}, {L"hostname", device.hostname}}, json);
+        if (json) {
+            line.pop_back();
+            line += L",\"tcp_ports\":" + saved_ports_json(device.ports) + L",\"udp_ports\":" + saved_ports_json(device.udp_ports) +
+                L",\"tcp_checked_at\":" + timestamp(device.tcp_checked_at) +
+                L",\"udp_checked_at\":" + timestamp(device.udp_checked_at) +
+                L",\"tcp_scope\":" + escaped(device.tcp_scope, true) + L",\"udp_scope\":" + escaped(device.udp_scope, true) + L"}";
+            if (!first) out(L",\n");
+        } else {
+            line += L"\t" + (device.ports ? network::port_text(*device.ports) : L"") +
+                L"\t" + (device.udp_ports ? network::port_text(*device.udp_ports) : L"") +
+                L"\t" + format_timestamp(device.tcp_checked_at, false) + L"\t" + format_timestamp(device.udp_checked_at, false) +
+                L"\t" + escaped(device.tcp_scope, false) + L"\t" + escaped(device.udp_scope, false) +
+                L"\t" + escaped(results.range, false) + L"\t" + discovered_at + L"\n";
+        }
+        out(line);
+        first = false;
+    }
+    if (json) out(first ? L"]}\n" : L"\n]}\n");
+    return 0;
+}
+
 int network_command(int argc, wchar_t** argv) {
     if (argc < 3) usage();
     const View action = argv[2];
+    if (action == L"results") return saved_network_results(argc, argv);
     if (action == L"range" && argc == 3) {
         const auto profile = network::load_profile();
         if (!profile.range.empty()) out(profile.range + L"\n");
     } else if (action == L"range" && argc == 4) {
         out(network::save_range(network::parse_range(argv[3])).range + L"\n");
     } else if (action == L"name" && argc == 5) {
+        const View key = argv[3];
+        if (key.find_first_of(L":-") == View::npos) {
+            const auto ip = network::address(key);
+            const auto results = network::load_results();
+            const auto found = std::ranges::lower_bound(results.devices, ip, {}, &network::Device::address);
+            if (found != results.devices.end() && found->address == ip && !found->mac.empty()) {
+                (void)network::save_name(found->mac, argv[4], ip);
+                return 0;
+            }
+        }
         (void)network::save_name(argv[3], argv[4]);
-    } else if (action == L"scan" && (argc == 3 || argc == 4)) {
+    } else if (action == L"scan") {
+        bool details = false;
+        std::optional<View> specified;
+        for (int i = 3; i < argc; ++i) {
+            const View argument = argv[i];
+            if (argument == L"--details" && !details) details = true;
+            else if (!argument.starts_with(L"--") && !specified) specified = argument;
+            else usage();
+        }
         const auto profile = network::load_profile();
-        if (argc == 3 && profile.range.empty()) usage();
-        const auto range = network::parse_range(argc == 4 ? View(argv[3]) : View(profile.range));
-        const auto devices = network::discover(range);
-        out(L"ip\tmac\tlocal\tname\n");
-        for (const auto& device : devices) {
-            out(network::address_text(device.address) + L"\t" + device.mac + L"\t" +
-                (device.local ? L"1" : L"0") + L"\t" + escaped(profile.name(device), false) + L"\n");
+        if (!specified && profile.range.empty()) usage();
+        const auto range = network::parse_range(specified.value_or(profile.range));
+        const auto results = network::save_discovery(range, network::discover(range));
+        out(details ? L"ip\tmac\tlocal\tname\tvendor\tdevice_type\tlink\n" : L"ip\tmac\tlocal\tname\n");
+        for (const auto& device : results.devices) {
+            auto row = network::address_text(device.address) + L"\t" + device.mac + L"\t" +
+                (device.local ? L"1" : L"0") + L"\t" + escaped(profile.name(device), false);
+            if (details) {
+                row += L"\t" + escaped(device.vendor, false) + L"\t";
+                row += network::kind_label(network::device_kind(device), false);
+                row += L'\t';
+                row += network::link_label(device.link, false);
+            }
+            out(row + L"\n");
         }
     } else if (action == L"ports" && (argc == 4 || argc == 5)) {
         const auto ip = network::address(argv[3]);
-        const auto ports = network::scan_ports(ip, network::parse_ports(argc == 5 ? argv[4] : L"common"));
+        const auto discovery = network::load_results().discovered_at;
+        const auto result = network::scan_detail(ip, {network::parse_ports(argc == 5 ? argv[4] : L"common"), {}});
+        (void)network::save_details(discovery, std::span(&result, 1));
         out(L"ip\ttcp_port\n");
         const auto host = network::address_text(ip);
-        for (const auto port : ports) out(host + L"\t" + number(port) + L"\n");
+        for (const auto port : *result.tcp) out(host + L"\t" + number(port) + L"\n");
+    } else if (action == L"detail" && argc >= 5) {
+        const auto plan = network::detail_ports(argv[3]);
+        std::vector<DWORD> targets;
+        for (int i = 4; i < argc; ++i) targets.push_back(network::address(argv[i]));
+        std::ranges::sort(targets);
+        const auto duplicates = std::ranges::unique(targets);
+        targets.erase(duplicates.begin(), duplicates.end());
+        const auto discovery = network::load_results().discovered_at;
+        std::vector<network::PortResult> scanned;
+        scanned.reserve(targets.size());
+        bool incomplete = false;
+        for (const auto ip : targets) {
+            try { scanned.push_back(network::scan_detail(ip, plan)); }
+            catch (const Failure& error) {
+                err(network::address_text(ip) + L"\t" + error.message + L"\n");
+                incomplete = true;
+            }
+        }
+        if (!scanned.empty()) (void)network::save_details(discovery, scanned);
+        out(L"ip\tprotocol\tport\n");
+        for (const auto& result : scanned) {
+            const auto host = network::address_text(result.address);
+            if (result.tcp) for (const auto port : *result.tcp) out(host + L"\ttcp\t" + number(port) + L"\n");
+            if (result.udp) for (const auto port : *result.udp) out(host + L"\tudp\t" + number(port) + L"\n");
+        }
+        return incomplete ? 3 : 0;
     } else usage();
     return 0;
 }

@@ -25,6 +25,7 @@ constexpr UINT selection_message = WM_APP + 2;
 constexpr UINT batch_progress_message = WM_APP + 3;
 constexpr UINT uninstall_wait_message = WM_APP + 4;
 constexpr UINT install_wait_message = WM_APP + 5;
+constexpr UINT network_progress_message = WM_APP + 6;
 constexpr UINT_PTR startup_search_timer = 321;
 constexpr int icon_resource = 101, editor_resource = 102, task_editor_resource = 103;
 constexpr int service_editor_resource = 104;
@@ -72,8 +73,8 @@ struct Response {
     std::optional<ProgramForcePlan> awaiting_uninstall;
     std::vector<ProgramScanSummary> batch_results;
     std::optional<std::vector<HiddenItem>> hidden_items;
-    std::optional<std::vector<network::Device>> network_devices;
-    std::optional<std::pair<DWORD, std::vector<unsigned short>>> network_ports;
+    std::optional<network::ScanResults> network_results;
+    size_t network_ports_saved = 0;
     bool visibility_only = false;
     bool scan_requested = false;
     bool refresh_programs = false;
@@ -101,7 +102,7 @@ struct App {
     ui::ReportSort network_sort{0, true};
     int column_widths[8]{190, 118, 126, 132, 92, 64, 350, 168};
     int program_widths[8]{220, 146, 101, 114, 92, 104, 300, 104};
-    int network_widths[8]{128, 188, 170, 275};
+    int network_widths[8]{117, 126, 160, 145, 76, 136, 205};
     int service_impact_width = 100;
     ui::Theme theme = ui::Theme::light;
     std::array<std::optional<Inventory>, task_view - run_view + 1> startup_inventories;
@@ -109,8 +110,7 @@ struct App {
     std::vector<Text> history_warnings;
     ProgramList programs;
     network::Profile network_profile;
-    std::vector<network::Device> network_devices;
-    bool network_scanned = false;
+    network::ScanResults network_results;
     std::vector<HiddenItem> hidden_items;
     std::vector<Text> visibility_warnings;
     std::map<Text, ProgramScanSummary> measured;
@@ -150,7 +150,7 @@ constexpr const wchar_t* columns[] = {L"이름", L"출처", L"시작 조건", L"
                                      L"명령 / 백업 ID", L"작업 날짜"};
 constexpr const wchar_t* program_columns[] = {L"이름", L"게시자", L"버전", L"설치 날짜", L"범위",
                                              L"등록 용량", L"설치 위치", L"스캔 용량"};
-constexpr const wchar_t* network_columns[] = {L"IP", L"장비", L"이름", L"열린 TCP 포트"};
+constexpr const wchar_t* network_columns[] = {L"IP", L"장비 종류", L"제조사", L"MAC 주소", L"연결 방식", L"이름", L"열린 포트"};
 
 bool in_history(const App& app) { return (app.page >= stopped_view && app.page <= backup_view) || app.page == hidden_view; }
 bool startup_page(int page) { return page >= run_view && page <= task_view; }
@@ -320,14 +320,24 @@ Text displayed_pids(const Entry& entry) {
 
 Text cell(const App& app, int row, int column) {
     if (app.page == network_view) {
-        const auto& device = app.network_devices[app.visible[row]];
+        const auto& device = app.network_results.devices[app.visible[row]];
         switch (column) {
         case 0: return network::address_text(device.address);
-        case 1: return device.local ? (device.mac.empty() ? L"이 PC" : L"이 PC · " + device.mac) :
-            device.mac.empty() ? L"확인 안 됨" : device.mac;
-        case 2: return app.network_profile.name(device);
-        case 3: return !device.ports ? L"미스캔" :
-            device.ports->empty() ? L"지정한 포트 중 없음" : network::port_text(*device.ports);
+        case 1: return Text(network::kind_label(network::device_kind(device), true));
+        case 2: return device.vendor.empty() ? L"미확인" : device.vendor;
+        case 3: return device.mac;
+        case 4: return Text(network::link_label(device.link, true));
+        case 5: return app.network_profile.name(device);
+        case 6: {
+            if (!device.ports && !device.udp_ports) return L"미스캔";
+            Text value;
+            if (device.ports) value = L"TCP " + (device.ports->empty() ? L"없음" : network::port_text(*device.ports));
+            if (device.udp_ports) {
+                if (!value.empty()) value += L" · ";
+                value += L"UDP " + (device.udp_ports->empty() ? L"응답 없음" : network::port_text(*device.udp_ports));
+            }
+            return value;
+        }
         default: return {};
         }
     }
@@ -408,7 +418,7 @@ void enable_commands(App& app) {
         (network_page && !app.worker.get_stop_token().stop_requested()));
     ui::set_tool_button_enabled(app.network_range, available && network_page);
     ui::set_tool_button_enabled(app.network_name, available && network_page && single);
-    ui::set_tool_button_enabled(app.network_detail, available && network_page && single);
+    ui::set_tool_button_enabled(app.network_detail, available && network_page && row >= 0);
     ui::set_tool_button_enabled(app.history_menu, available);
     ui::set_tool_button_enabled(app.all_services, available && app.page == service_view);
     ui::set_tool_button_enabled(app.service_source, available && entry && entry->service_details &&
@@ -456,8 +466,14 @@ void show_details(App& app) {
     const int row = selected(app);
     if (app.page == network_view) {
         if (row >= 0) {
-            const auto& device = app.network_devices[app.visible[row]];
+            const auto& device = app.network_results.devices[app.visible[row]];
             if (!device.hostname.empty()) text = L"호스트 이름   " + device.hostname;
+            if (device.tcp_checked_at || device.udp_checked_at) {
+                if (!text.empty()) text += L"\r\n";
+                text += L"포트 확인 시각";
+                if (device.tcp_checked_at) text += L"   TCP " + format_timestamp(device.tcp_checked_at, true);
+                if (device.udp_checked_at) text += L"   UDP " + format_timestamp(device.udp_checked_at, true);
+            }
         }
     } else if (const auto* program = program_at(app,row)) {
         const auto id = program_id(*program);
@@ -714,7 +730,7 @@ void fill_list(App& app) {
     app.row_ids.clear();
     if (changing_page) show_columns(app);
     const auto& startup = startup_inventory(app).entries;
-    const size_t count = network_page ? app.network_devices.size() : installed ? app.programs.entries.size() : hidden ? app.hidden_items.size() :
+    const size_t count = network_page ? app.network_results.devices.size() : installed ? app.programs.entries.size() : hidden ? app.hidden_items.size() :
         saved ? app.backups.size() : startup.size();
     for (size_t i = 0; i < count; ++i) {
         if (startup_page(app.page) && app.target_health_filter && startup[i].target.health != *app.target_health_filter)
@@ -736,7 +752,7 @@ void fill_list(App& app) {
         std::optional<ULONGLONG> numeric;
         const bool by_date = saved && column == date_column;
         if (network_page && column == 0) {
-            numeric = app.network_devices[app.visible[row]].address;
+            numeric = app.network_results.devices[app.visible[row]].address;
         } else if (by_date) {
             const auto index = app.visible[row];
             numeric = hidden ? app.hidden_items[index].timestamp : app.backups[index].timestamp;
@@ -1011,12 +1027,18 @@ void status_text(App& app, View message = {}) {
     Text text(message);
     if (app.page == network_view) {
         if (!text.empty()) text += L"   ·   ";
-        if (app.network_profile.range.empty()) text += L"스캔 범위를 지정하세요.";
-        else {
-            text += app.network_profile.range + L"   ·   ";
-            text += app.network_scanned ? number(static_cast<DWORD>(app.network_devices.size())) + L"개 장비" :
-                L"새로 고침을 눌러 스캔하세요.";
+        if (app.network_results.discovered_at) {
+            text += L"저장된 목록 " + app.network_results.range + L"   ·   " +
+                format_timestamp(app.network_results.discovered_at, true);
+        } else if (app.network_results.devices.empty()) {
+            text += L"저장된 스캔 없음";
+        } else {
+            text += L"저장된 상세 스캔";
         }
+        if (app.network_results.discovered_at || !app.network_results.devices.empty())
+            text += L"   ·   " + number(static_cast<DWORD>(app.network_results.devices.size())) + L"개 장비";
+        if (!app.network_profile.range.empty() && app.network_profile.range != app.network_results.range)
+            text += L"   ·   다음 스캔 " + app.network_profile.range;
         SetWindowTextW(app.status, text.c_str());
         return;
     }
@@ -1221,27 +1243,12 @@ bool ask_network(App& app, Input& input) {
         app.window, edit_dialog, reinterpret_cast<LPARAM>(&input)) == IDOK;
 }
 
-void load_network_profile(App& app) {
-    auto profile = network::load_profile();
-    if (profile.range != app.network_profile.range) {
-        app.network_devices.clear();
-        app.network_scanned = false;
-    }
-    app.network_profile = std::move(profile);
-}
-
 bool configure_network_range(App& app) {
     Input input{ui::DialogAppearance(app.theme), L"IPv4 한 개, CIDR 또는 시작 IP - 끝 IP",
                 app.network_profile.range, false, 63, L"스캔 범위"};
     while (ask_network(app, input)) {
         try {
-            auto profile = network::save_range(network::parse_range(input.value));
-            if (profile.range != app.network_profile.range) {
-                app.network_devices.clear();
-                app.network_scanned = false;
-            }
-            app.network_profile = std::move(profile);
-            fill_list(app);
+            app.network_profile = network::save_range(network::parse_range(input.value));
             status_text(app);
             return true;
         } catch (const Failure& error) {
@@ -1251,13 +1258,38 @@ bool configure_network_range(App& app) {
     return false;
 }
 
-void network_scan(App& app, std::optional<DWORD> target = {}, std::vector<unsigned short> ports = {}) {
-    const auto range = network::parse_range(app.network_profile.range);
-    app.worker = std::jthread([&app, window = app.window, range, target, ports = std::move(ports)](std::stop_token stop) {
+void network_scan(App& app, std::vector<DWORD> targets = {}, network::PortPlan ports = {}) {
+    const auto range = targets.empty() ? network::parse_range(app.network_profile.range) : network::Range{};
+    const auto count = targets.size();
+    app.worker = std::jthread([&app, window = app.window, range, discovery = app.network_results.discovered_at,
+        targets = std::move(targets),
+        ports = std::move(ports)](std::stop_token stop) {
         auto result = std::make_unique<Response>();
         try {
-            if (target) result->network_ports.emplace(*target, network::scan_ports(*target, ports, stop));
-            else result->network_devices = network::discover(range, stop);
+            if (targets.empty()) {
+                auto devices = network::discover(range, stop);
+                if (!stop.stop_requested()) result->network_results = network::save_discovery(range, std::move(devices));
+            } else {
+                size_t failures = 0;
+                Text first_error;
+                std::vector<network::PortResult> scanned_devices;
+                scanned_devices.reserve(targets.size());
+                for (size_t i = 0; i < targets.size() && !stop.stop_requested(); ++i) {
+                    PostMessageW(window, network_progress_message, i + 1, targets.size());
+                    try {
+                        auto scanned = network::scan_detail(targets[i], ports, stop);
+                        if (!stop.stop_requested()) scanned_devices.push_back(std::move(scanned));
+                    } catch (const Failure& error) {
+                        if (++failures == 1)
+                            first_error = network::address_text(targets[i]) + L" · " + error.message;
+                    }
+                }
+                if (!scanned_devices.empty()) {
+                    result->network_results = network::save_details(discovery, scanned_devices);
+                    result->network_ports_saved = scanned_devices.size();
+                }
+                if (failures) result->error = std::to_wstring(failures) + L"개 장비 스캔 실패\r\n" + first_error;
+            }
         } catch (const Failure& error) {
             result->error = error.message;
         } catch (const std::exception&) {
@@ -1267,10 +1299,30 @@ void network_scan(App& app, std::optional<DWORD> target = {}, std::vector<unsign
     });
     SetWindowTextW(app.refresh, L"스캔 취소");
     (void)ui::style_tool_button(app.refresh, app.ui, ui::ToolIcon::stop, ui::ToolLabel::iconOnly);
-    const auto status = target ? network::address_text(*target) + L" TCP 포트 확인 중…" :
-        app.network_profile.range + L" 장비 확인 중…";
+    const auto status = count ? std::to_wstring(count) + L"개 장비 포트 확인 중…" : app.network_profile.range + L" 장비 확인 중…";
     SetWindowTextW(app.status, status.c_str());
     enable_commands(app);
+}
+
+void network_scan_selected(App& app) {
+    std::vector<DWORD> targets;
+    for (int row = -1; (row = ListView_GetNextItem(app.list, row, LVNI_SELECTED)) >= 0;)
+        targets.push_back(app.network_results.devices[app.visible[row]].address);
+    if (targets.empty()) return;
+    const auto target = targets.size() == 1 ? network::address_text(targets.front()) :
+        std::to_wstring(targets.size()) + L"개 장비";
+    const Text title = L"상세 스캔 · " + target;
+    Input input{ui::DialogAppearance(app.theme), L"포트 지정 (common 또는 tcp:80,443;udp:53)",
+                L"common", false, 1024, title.c_str()};
+    while (ask_network(app, input)) {
+        try {
+            auto plan = network::detail_ports(input.value);
+            network_scan(app, std::move(targets), std::move(plan));
+            return;
+        } catch (const Failure& error) {
+            MessageBoxW(app.window, error.message.c_str(), network_title, MB_OK | MB_ICONERROR);
+        }
+    }
 }
 
 void network_command(App& app, int command) {
@@ -1287,32 +1339,19 @@ void network_command(App& app, int command) {
         if (command == network_range_button) {
             (void)configure_network_range(app);
         } else if (command == refresh_button) {
-            load_network_profile(app);
-            fill_list(app);
+            app.network_profile = network::load_profile();
             if (!app.network_profile.range.empty() || configure_network_range(app)) network_scan(app);
-        } else if (const int row = single_selection(app); row >= 0) {
-            const auto& device = app.network_devices[app.visible[row]];
+        } else if (command == network_detail_button) {
+            network_scan_selected(app);
+        } else if (const int row = single_selection(app); command == network_name_button && row >= 0) {
+            const auto& device = app.network_results.devices[app.visible[row]];
             const auto ip = network::address_text(device.address);
-            if (command == network_name_button) {
-                Input input{ui::DialogAppearance(app.theme), L"표시 이름 (비워 두면 초기화)",
-                    app.network_profile.name(device), true, 128, L"장비 이름 수정"};
-                if (ask_network(app, input)) {
-                    app.network_profile = network::save_name(device.mac.empty() ? ip : device.mac, input.value, device.address);
-                    fill_list(app);
-                    status_text(app, L"이름 저장됨");
-                }
-            } else if (command == network_detail_button) {
-                const Text title = L"상세 스캔 · " + ip;
-                Input input{ui::DialogAppearance(app.theme), L"TCP 포트 (common, 80,443 또는 1-1024)",
-                    L"common", false, 1024, title.c_str()};
-                while (ask_network(app, input)) {
-                    try {
-                        network_scan(app, device.address, network::parse_ports(input.value));
-                        break;
-                    } catch (const Failure& error) {
-                        MessageBoxW(app.window, error.message.c_str(), network_title, MB_OK | MB_ICONERROR);
-                    }
-                }
+            Input input{ui::DialogAppearance(app.theme), L"표시 이름 (비워 두면 초기화)",
+                app.network_profile.name(device), true, 128, L"장비 이름 수정"};
+            if (ask_network(app, input)) {
+                app.network_profile = network::save_name(device.mac.empty() ? ip : device.mac, input.value, device.address);
+                fill_list(app);
+                status_text(app, L"이름 저장됨");
             }
         }
     } catch (const Failure& error) {
@@ -1459,7 +1498,10 @@ void select_view(App& app, int page) {
         layout(app);
         SetFocus(app.cleanup);
     } else if (page == network_view) {
-        try { load_network_profile(app); }
+        try {
+            app.network_profile = network::load_profile();
+            app.network_results = network::load_results();
+        }
         catch (const Failure& error) { MessageBoxW(app.window, error.message.c_str(), network_title, MB_OK | MB_ICONERROR); }
         fill_list(app);
         layout(app);
@@ -1781,9 +1823,14 @@ bool create_children(App& app) {
     if (ui::read_setting_data(settings_key, L"ProgramColumnWidths", saved, sizeof(saved)))
         for (size_t i = 0; i < std::size(saved); ++i)
             if (saved[i] >= 24 && saved[i] <= 10000) app.program_widths[i] = saved[i];
-    if (ui::read_setting_data(settings_key, L"NetworkColumnWidths", saved, sizeof(saved)))
+    if (ui::read_setting_data(settings_key, L"NetworkColumnWidthsV2", saved, sizeof(saved))) {
         for (size_t i = 0; i < std::size(network_columns); ++i)
             if (saved[i] >= 24 && saved[i] <= 10000) app.network_widths[i] = saved[i];
+    } else if (ui::read_setting_data(settings_key, L"NetworkColumnWidths", saved, sizeof(saved))) {
+        constexpr int remapped[]{0, 3, 5, 6};
+        for (size_t i = 0; i < std::size(remapped); ++i)
+            if (saved[i] >= 24 && saved[i] <= 10000) app.network_widths[remapped[i]] = saved[i];
+    }
     const DWORD impact_width = ui::read_setting(settings_key, L"ServiceImpactWidth", 100);
     if (impact_width >= 24 && impact_width <= 10000) app.service_impact_width = static_cast<int>(impact_width);
     for (int i = 0; i < static_cast<int>(std::size(columns)); ++i) {
@@ -1820,7 +1867,7 @@ bool create_children(App& app) {
     ui::add_tooltip(app.startup_search, L"이름, 실행 명령 또는 경로 검색 (Ctrl+F)");
     ui::add_tooltip(app.network_range, L"장비를 찾을 내부망 IPv4 범위 지정");
     ui::add_tooltip(app.network_name, L"선택한 장비의 SystemInfo 표시 이름 저장");
-    ui::add_tooltip(app.network_detail, L"선택한 IP에서 지정한 TCP 포트 확인");
+    ui::add_tooltip(app.network_detail, L"선택한 장비에서 지정한 TCP 및 UDP 포트 확인");
     enable_commands(app);
     return true;
 }
@@ -1997,7 +2044,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         auto& widths = network_page ? app->network_widths : programs ? app->program_widths : app->column_widths;
         if (ui::report_column_resize(app->ui, app->list, *hdr, widths,
                 network_page ? std::size(network_columns) : std::size(widths))) {
-            ui::write_setting_data(settings_key, network_page ? L"NetworkColumnWidths" :
+            ui::write_setting_data(settings_key, network_page ? L"NetworkColumnWidthsV2" :
                 programs ? L"ProgramColumnWidths" : L"ColumnWidths", widths, sizeof(widths));
             return 0;
         }
@@ -2089,6 +2136,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     case uninstall_wait_message:
         SetWindowTextW(app->status, L"일반 제거 도구 종료 대기 중…");
         return 0;
+    case network_progress_message:
+        if (app->page == network_view && busy(*app) && !app->worker.get_stop_token().stop_requested()) {
+            const auto progress = L"포트 확인 중 · " + std::to_wstring(wp) + L" / " + std::to_wstring(lp);
+            SetWindowTextW(app->status, progress.c_str());
+        }
+        return 0;
     case install_wait_message:
         if (app->trace_running && !app->worker.get_stop_token().stop_requested()) {
             const auto status = L"실시간 설치 추적 중 · 파일 이벤트 " + std::to_wstring(wp) +
@@ -2107,19 +2160,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (app->page == network_view) {
-            if (!cancelled && result->network_devices) {
-                app->network_devices = std::move(*result->network_devices);
-                app->network_scanned = true;
-            } else if (!cancelled && result->network_ports) {
-                auto& [ip, ports] = *result->network_ports;
-                const auto device = std::ranges::find(app->network_devices, ip, &network::Device::address);
-                if (device != app->network_devices.end()) device->ports = std::move(ports);
-            }
+            if (result->network_results) app->network_results = std::move(*result->network_results);
             SetWindowTextW(app->refresh, L"새로 고침");
             (void)ui::style_tool_button(app->refresh, app->ui, ui::ToolIcon::refresh, ui::ToolLabel::iconOnly);
             fill_list(*app);
-            status_text(*app, cancelled ? L"스캔 취소됨" : result->error.empty() ? L"스캔 완료" : L"스캔 실패");
-            if (!cancelled && !result->error.empty())
+            Text status = cancelled ? L"스캔 취소됨" : result->error.empty() ? L"스캔 완료" : L"스캔 실패";
+            if (result->network_ports_saved)
+                status += L" · " + std::to_wstring(result->network_ports_saved) + L"개 장비 저장";
+            status_text(*app, status);
+            if (!result->error.empty())
                 MessageBoxW(window, result->error.c_str(), network_title, MB_OK | MB_ICONERROR);
             return 0;
         }
