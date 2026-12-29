@@ -14,11 +14,13 @@ static uint64_t buffered_bytes(size_t bytes) {
 }
 
 static void read_at(HANDLE file,uint64_t offset,void* data,DWORD size) {
-    LARGE_INTEGER pos;pos.QuadPart=offset;
     DWORD got=0;
     if(cancelled())fail("Cancelled");
-    if(!SetFilePointerEx(file,pos,nullptr,FILE_BEGIN) || !ReadFile(file,data,size,&got,nullptr) || got!=size)
-        fail("Input read failed");
+    // Synchronous handle with explicit per-request offsets, including history.
+    OVERLAPPED position{};
+    position.Offset=static_cast<DWORD>(offset);
+    position.OffsetHigh=static_cast<DWORD>(offset>>32);
+    if(!ReadFile(file,data,size,&got,&position) || got!=size)fail("Input read failed");
 }
 static void open_input(const Input& input,Handle& f) {
     f.h=CreateFileW(input.path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
@@ -88,43 +90,72 @@ static Payload add(mz_zip_archive& zip,const Input& input,bool deflate,Emit emit
     context.payload.deflated=deflate;
     return context.payload;
 }
-struct Chunk {
-    vector<unsigned char> input,packed;
-    size_t prefix=0;
-    bool store=false,last=false;
-    size_t length()const{return input.size()-prefix;}
-};
-static void emit_stored_blocks(Sink& sink,const Chunk& c) {
-    for(size_t pos=0;pos<c.length();) {
-        uint16_t n=static_cast<uint16_t>(min<size_t>(65535,c.length()-pos)),inv=static_cast<uint16_t>(~n);
-        unsigned char header[]={static_cast<unsigned char>(c.last && pos+n==c.length()),
-            static_cast<unsigned char>(n),static_cast<unsigned char>(n>>8),
-            static_cast<unsigned char>(inv),static_cast<unsigned char>(inv>>8)};
-        sink.append(header,sizeof(header));sink.append(c.input.data()+c.prefix+pos,n);pos+=n;
-    }
-}
 using Codec=unique_ptr<libdeflate_compressor,decltype(&libdeflate_free_compressor)>;
 static Codec codec(unsigned level) {
     Codec c(libdeflate_alloc_compressor(level),libdeflate_free_compressor);
     if(!c)fail("Cannot allocate compressor");
     return c;
 }
+struct Chunk {
+    unique_ptr<unsigned char[]> input,packed;
+    Codec encoder{nullptr,libdeflate_free_compressor},probe{nullptr,libdeflate_free_compressor};
+    size_t prefix=0,length=0,packedSize=0;
+    uint32_t crc=0;
+    bool store=false,last=false;
+    const unsigned char* data() const {return input.get()+prefix;}
+};
+static void emit_stored_blocks(Sink& sink,const Chunk& c) {
+    for(size_t pos=0;pos<c.length;) {
+        uint16_t n=static_cast<uint16_t>(min<size_t>(65535,c.length-pos)),inv=static_cast<uint16_t>(~n);
+        unsigned char header[]={static_cast<unsigned char>(c.last && pos+n==c.length),
+            static_cast<unsigned char>(n),static_cast<unsigned char>(n>>8),
+            static_cast<unsigned char>(inv),static_cast<unsigned char>(inv>>8)};
+        sink.append(header,sizeof(header));sink.append(c.data()+pos,n);pos+=n;
+    }
+}
+constexpr DWORD chunkProbeBytes=16*1024;
+template<class Sample>
+static bool store_chunk(size_t bytes,libdeflate_compressor* probe,Sample sample) {
+    if(bytes<chunkProbeBytes)return false;
+    unsigned char packed[chunkProbeBytes-chunkProbeBytes/100-1];
+    for(unsigned point=0;point<3;++point) {
+        if(cancelled())fail("Cancelled");
+        if(libdeflate_deflate_compress(probe,sample((bytes-chunkProbeBytes)*point/2),
+                                      chunkProbeBytes,packed,sizeof(packed)))return false;
+    }
+    return true;
+}
+
 static Payload encode(mz_zip_archive& zip,const Input& input,HANDLE file,unsigned threads,uint64_t budget) {
     const size_t count=static_cast<size_t>((input.size-1)/chunkBytes+1);
-    vector<unsigned char> stored(count,compressionLevel==0);
-    auto probe=codec(1);
-    bool allStored=true;
-    for(size_t i=0;compressionLevel && i<count;i++) {
-        uint64_t offset=i*uint64_t(chunkBytes),n=min<uint64_t>(chunkBytes,input.size-offset);
-        constexpr DWORD sampleBytes=16*1024;
-        unsigned char sample[sampleBytes],packed[sampleBytes-sampleBytes/100-1];
-        stored[i]=n>=sampleBytes;
-        for(unsigned k=0;stored[i] && k<3;k++) {
-            read_at(file,offset+(n-sampleBytes)*k/2,sample,sampleBytes);
-            if(libdeflate_deflate_compress(probe.get(),sample,sampleBytes,packed,sizeof(packed)))stored[i]=false;
+    // A ZIP member needs its method before the header is emitted. Once it is
+    // known to be DEFLATE, sample further chunks from the encoder's input buffers.
+    size_t firstDeflated=count;
+    if(compressionLevel) {
+        const auto probe=codec(1);
+        unsigned char sample[chunkProbeBytes];
+        unsigned char boundary[2*chunkProbeBytes];
+        uint64_t nextHead=UINT64_MAX;
+        for(size_t i=0;i<count;++i) {
+            const uint64_t offset=i*uint64_t(chunkBytes);
+            const auto size=static_cast<size_t>(min<uint64_t>(chunkBytes,input.size-offset));
+            if(!store_chunk(size,probe.get(),[&](size_t relative){
+                if(!relative && nextHead==offset)return boundary+chunkProbeBytes;
+                if(relative==size-chunkProbeBytes && input.size-offset-size>=chunkProbeBytes) {
+                    // The end sample and the next chunk's first sample are adjacent.
+                    read_at(file,offset+relative,boundary,sizeof(boundary));
+                    nextHead=offset+size;
+                    return boundary;
+                }
+                read_at(file,offset+relative,sample,chunkProbeBytes);
+                return sample;
+            })) {
+                firstDeflated=i;
+                break;
+            }
         }
-        if(!stored[i])allStored=false;
     }
+    const bool allStored=firstDeflated==count;
     const size_t groups=(count+3)/4;
     vector<uint32_t> index;
     if(!allStored && input.size>=(32ull<<20) && groups<=16000) {
@@ -134,42 +165,48 @@ static Payload encode(mz_zip_archive& zip,const Input& input,HANDLE file,unsigne
     }
     uint64_t groupStart=0;
     return add(zip,input,!allStored,[&](Sink& sink){
-        const size_t laneBytes=chunkBytes+historyBytes+libdeflate_deflate_compress_bound(nullptr,chunkBytes)+8;
-        const size_t lanes=allStored?1:min<size_t>({count,threads,8,static_cast<size_t>(budget/laneBytes)});
+        const auto inputCapacity=static_cast<size_t>(min<uint64_t>(input.size,chunkBytes));
+        const auto packedCapacity=libdeflate_deflate_compress_bound(nullptr,inputCapacity)+8;
+        const size_t laneBytes=inputCapacity+historyBytes+packedCapacity;
+        const auto storedLanes=input.size>=(32ull<<20)?2u:1u;
+        const size_t lanes=min<size_t>({count,threads,allStored?storedLanes:8u,
+            static_cast<size_t>(budget/(allStored?inputCapacity:laneBytes))});
         vector<Chunk> batch(lanes);
-        vector<Codec> codecs;
-        if(!allStored)for(size_t j=0;j<lanes;j++)codecs.push_back(codec(compressionLevel));
-        mutex inputPosition;
+
         ordered_blocks(count,lanes,[&](size_t i,size_t lane) {
             Chunk& c=batch[lane];
             uint64_t offset=i*uint64_t(chunkBytes);
-            c.store=stored[i]!=0;c.last=i+1==count;
+            c.store=i<firstDeflated;c.last=i+1==count;
             c.prefix=compressionLevel==1 && offset && !c.store && (index.empty() || i%4!=0)?historyBytes:0;
-            c.input.resize(c.prefix+static_cast<size_t>(min<uint64_t>(chunkBytes,input.size-offset)));
-            {
-                lock_guard<mutex> guard(inputPosition);
-                read_at(file,offset-c.prefix,c.input.data(),static_cast<DWORD>(c.input.size()));
+            c.length=static_cast<size_t>(min<uint64_t>(chunkBytes,input.size-offset));
+            if(!c.input)c.input=make_unique_for_overwrite<unsigned char[]>(inputCapacity+(allStored?0:historyBytes));
+            const auto bytes=static_cast<DWORD>(c.prefix+c.length);
+            read_at(file,offset-c.prefix,c.input.get(),bytes);
+            c.crc=libdeflate_crc32(0,c.data(),c.length);
+            if(!allStored && i>firstDeflated) {
+                auto& samplingCodec=compressionLevel==1?c.encoder:c.probe;
+                if(!samplingCodec)samplingCodec=codec(1);
+                c.store=store_chunk(c.length,samplingCodec.get(),[&](size_t relative){return c.data()+relative;});
             }
-            if(compressionLevel>1 && c.length()<=55)c.store=true;
+            if(compressionLevel>1 && c.length<=55)c.store=true;
             if(c.store)return;
-            auto* encoder=codecs[lane].get();
-            c.packed.resize(libdeflate_deflate_compress_bound(encoder,c.length())+8);
-            auto bytes=fw3_deflate_chunk(encoder,c.input.data()+c.prefix,c.length(),c.prefix,c.last,
-                c.packed.data(),c.packed.size());
-            if(!bytes)fail("Chunk compression failed");
-            if(bytes>=c.length())c.store=true;
-            else c.packed.resize(bytes);
+            if(!c.encoder)c.encoder=codec(compressionLevel);
+            if(!c.packed)c.packed=make_unique_for_overwrite<unsigned char[]>(packedCapacity);
+            c.packedSize=fw3_deflate_chunk(c.encoder.get(),c.data(),c.length,c.prefix,c.last,
+                                         c.packed.get(),packedCapacity);
+            if(!c.packedSize)fail("Chunk compression failed");
+            if(c.packedSize>=c.length)c.store=true;
         },[&](size_t i,size_t lane) {
             const Chunk& c=batch[lane];
-            sink.payload.crc=libdeflate_crc32(sink.payload.crc,c.input.data()+c.prefix,c.length());
-            if(allStored)sink.append(c.input.data(),c.length());
+            sink.payload.crc=join_zip_crc(sink.payload.crc,c.crc,c.length);
+            if(allStored)sink.append(c.data(),c.length);
             else if(c.store)emit_stored_blocks(sink,c);
-            else sink.append(c.packed.data(),c.packed.size());
+            else sink.append(c.packed.get(),c.packedSize);
             if(!index.empty() && (i%4==3 || c.last)) {
                 index[2+i/4]=static_cast<uint32_t>(sink.payload.size-groupStart);
                 groupStart=sink.payload.size;
             }
-            advance(c.length());
+            advance(c.length);
         });
     },index.empty()?nullptr:&index);
 }

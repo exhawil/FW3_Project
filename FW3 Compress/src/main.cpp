@@ -1,4 +1,7 @@
 #define NOMINMAX
+#include "ast-scheduling/scheduler.hpp"
+using fw3::ast::scheduling::ordered_blocks;
+using fw3::ast::scheduling::run_file_workers;
 #include <windows.h>
 #include <miniz.h>
 #include <libdeflate.h>
@@ -29,6 +32,11 @@ static bool autoTune=true, stagedSelection=false;
 static SharedProgress* progress=nullptr;
 static bool cancelled(){return progress && InterlockedCompareExchange(&progress->cancelled,0,0)!=0;}
 static void advance(uint64_t n){if(progress) InterlockedAdd64(&progress->done,(LONG64)n);}
+static void advance_to(uint64_t count,uint64_t& reported) {
+    if(count<=reported)return;
+    advance(count-reported);
+    reported=count;
+}
 static void set_total(uint64_t n){if(progress) InterlockedExchange64(&progress->total,(LONG64)min<uint64_t>(n,LLONG_MAX));}
 static void set_phase(OperationPhase phase){if(progress)InterlockedExchange(&progress->phase,static_cast<LONG>(phase));}
 struct Handle { HANDLE h = INVALID_HANDLE_VALUE; ~Handle(){ if(h && h != INVALID_HANDLE_VALUE) CloseHandle(h); } };
@@ -50,6 +58,17 @@ struct PathError : runtime_error {
             detail+=wstring(L"\n\n")+description;
     }
 };
+static HANDLE reserve_zip_update(const fs::path& destination) {
+    auto lockPath=destination;
+    lockPath+=L".fw3update";
+    const auto file=CreateFileW(lockPath.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    if(file==INVALID_HANDLE_VALUE) {
+        const auto code=GetLastError();
+        throw PathError("Cannot reserve ZIP for update",L"ZIP 변경을 위해 작업 파일을 만들 수 없습니다.",destination,code);
+    }
+    return file;
+}
 #include "interrupted_work.h"
 enum class Conflict { Ask, Overwrite, Skip, Fail };
 static Conflict conflictPolicy=Conflict::Ask;
@@ -78,16 +97,18 @@ static atomic<unsigned long> tempCounter{0};
 struct TemporaryOutput {
     fs::path path;
     Handle* handle;
+    uint32_t slot=interruptedWork.reserve_slot();
     bool done=false;
     TemporaryOutput(const fs::path& dest,Handle* h):handle(h) {
         const auto parent=dest.parent_path();
-        const auto prefix=L".fw3tmp-"+to_wstring(GetCurrentProcessId())+L"-";
+        static const auto prefix=L".fw3tmp-"+to_wstring(GetCurrentProcessId())+L"-";
         const auto filename=dest.filename().wstring();
         for(int i=0;i<100;i++) {
             const auto candidate=prefix+to_wstring(++tempCounter);
             if(volumes::compare_paths(filename,candidate)==0)continue;
             path=parent/candidate;
-            h->h=interruptedWork.create_file(InterruptedWork::Kind::file,path,GENERIC_READ|GENERIC_WRITE,FILE_ATTRIBUTE_NORMAL);
+            h->h=interruptedWork.create_file(InterruptedWork::Kind::file,path,GENERIC_READ|GENERIC_WRITE,
+                FILE_ATTRIBUTE_NORMAL,&slot);
             if(h->h!=INVALID_HANDLE_VALUE)return;
             const DWORD code=GetLastError();
             if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS)
@@ -98,45 +119,55 @@ struct TemporaryOutput {
     void commit(const fs::path& dest,bool overwrite,bool keepInStaging=false) {
         if(cancelled())fail("Cancelled");
         if(keepInStaging)interruptedWork.track(InterruptedWork::Kind::stagedFile,dest,handle->h);
-        CloseHandle(handle->h);
-        handle->h=INVALID_HANDLE_VALUE;
-        if(!MoveFileExW(path.c_str(),dest.c_str(),overwrite?MOVEFILE_REPLACE_EXISTING:0))
-            throw PathError("Cannot finalize output file",L"결과 파일을 저장할 수 없습니다.",dest,GetLastError());
-        done=true;
+        if(const auto error=publish(dest,overwrite))
+            throw PathError("Cannot finalize output file",L"결과 파일을 저장할 수 없습니다.",dest,error);
     }
     fs::path commitNumbered(const fs::path& requested) {
-    CloseHandle(handle->h);
-    handle->h=INVALID_HANDLE_VALUE;
-    fs::path candidate=requested;
-    const auto base=requested.parent_path()/requested.stem();
-    const auto extension=requested.extension().wstring();
-    for(uint64_t suffix=1;;++suffix){
-        if(cancelled())fail("Cancelled");
-        if(MoveFileExW(path.c_str(),candidate.c_str(),0)){
-            done=true;
-            return candidate;
+        fs::path candidate=requested;
+        const auto base=requested.parent_path()/requested.stem();
+        const auto extension=requested.extension().wstring();
+        for(uint64_t suffix=1;;++suffix) {
+            if(cancelled())fail("Cancelled");
+            const auto code=publish(candidate,false);
+            if(!code)return candidate;
+            if(out_of_disk_space(code) || (code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS &&
+               GetFileAttributesW(candidate.c_str())==INVALID_FILE_ATTRIBUTES))
+                throw PathError("Cannot finalize ZIP",L"ZIP 파일을 저장할 수 없습니다.",candidate,code);
+            candidate=base;
+            candidate+=L"_"+to_wstring(suffix)+extension;
         }
-        DWORD code=GetLastError();
-        if(out_of_disk_space(code))
-            throw PathError("Cannot finalize ZIP",L"ZIP 파일을 저장할 수 없습니다.",candidate,code);
-        if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS &&
-           GetFileAttributesW(candidate.c_str())==INVALID_FILE_ATTRIBUTES)
-            throw PathError("Cannot finalize ZIP",L"ZIP 파일을 저장할 수 없습니다.",candidate,code);
-        candidate=base;
-        candidate+=L"_"+to_wstring(suffix)+extension;
     }
-}
     ~TemporaryOutput() {
-        if(done)return;
-        if(handle->h==INVALID_HANDLE_VALUE || !InterruptedWork::discard_open(handle->h))
+        if(done){interruptedWork.release_slot(slot);return;}
+        const bool removed=handle->h!=INVALID_HANDLE_VALUE && InterruptedWork::discard_open(handle->h);
+        if(!removed)
             interruptedWork.failed_removal();
         if(handle->h!=INVALID_HANDLE_VALUE) {
             CloseHandle(handle->h);
             handle->h=INVALID_HANDLE_VALUE;
         }
+        if(removed)interruptedWork.release_slot(slot);
+    }
+private:
+    DWORD publish(const fs::path& dest,bool overwrite) {
+        if(handle->h!=INVALID_HANDLE_VALUE) {
+            const auto error=rename_output(handle->h,dest,overwrite);
+            if(error!=ERROR_INVALID_FUNCTION && error!=ERROR_NOT_SUPPORTED && error!=ERROR_CALL_NOT_IMPLEMENTED) {
+                if(error)return error;
+                CloseHandle(handle->h);
+                handle->h=INVALID_HANDLE_VALUE;
+                done=true;
+                return ERROR_SUCCESS;
+            }
+            CloseHandle(handle->h);
+            handle->h=INVALID_HANDLE_VALUE;
+        }
+        if(!MoveFileExW(path.c_str(),dest.c_str(),overwrite?MOVEFILE_REPLACE_EXISTING:0))return GetLastError();
+        done=true;
+        return ERROR_SUCCESS;
     }
 };
-static wstring wide(const string& s, UINT cp=CP_UTF8) {
+static wstring wide(string_view s, UINT cp=CP_UTF8) {
  int n=MultiByteToWideChar(cp, cp==CP_UTF8?MB_ERR_INVALID_CHARS:0,s.data(),(int)s.size(),nullptr,0); if(!n && !s.empty()) fail("Invalid filename encoding");
  wstring r(n,L'\0'); if(n) MultiByteToWideChar(cp,cp==CP_UTF8?MB_ERR_INVALID_CHARS:0,s.data(),(int)s.size(),r.data(),n); return r;
 }
@@ -209,18 +240,21 @@ static void read_selection(HANDLE manifest,bool staged) {
     if(staged)stagedSelection=true;
 }
 class ExtractionDirectories {
-    set<fs::path> verified;
+    map<fs::path,bool> verified;
 public:
-    void ensure(const fs::path& path) {
-        if(!path.has_relative_path() || verified.contains(path))return;
+    bool ensure(const fs::path& path) {
+        if(!path.has_relative_path())return false;
+        if(const auto cached=verified.find(path);cached!=verified.end())return cached->second;
         vector<fs::path> missing;
         for(auto current=path;current.has_relative_path() && !verified.contains(current);current=current.parent_path())
             missing.push_back(current);
         for(auto it=missing.rbegin();it!=missing.rend();++it) {
             const auto& current=*it;
             DWORD attributes=GetFileAttributesW(current.c_str());
+            bool created=false;
             if(attributes==INVALID_FILE_ATTRIBUTES) {
-                if(!CreateDirectoryW(current.c_str(),nullptr)) {
+                created=CreateDirectoryW(current.c_str(),nullptr)!=FALSE;
+                if(!created) {
                     const auto code=GetLastError();
                     if(code!=ERROR_ALREADY_EXISTS)
                         throw PathError("Cannot create output directory",L"결과 폴더를 만들 수 없습니다.",current,code);
@@ -229,10 +263,19 @@ public:
             }
             if(attributes==INVALID_FILE_ATTRIBUTES || !(attributes&FILE_ATTRIBUTE_DIRECTORY) ||
                 (attributes&FILE_ATTRIBUTE_REPARSE_POINT))fail("Unsafe output directory or reparse point");
-            verified.insert(current);
+            verified.emplace(current,created);
         }
+        return verified.find(path)->second;
     }
 };
+
+static bool local_ntfs(const fs::path& path) {
+    wchar_t volume[MAX_PATH],filesystem[16];
+    return GetVolumePathNameW(path.c_str(),volume,static_cast<DWORD>(std::size(volume))) &&
+        GetDriveTypeW(volume)==DRIVE_FIXED &&
+        GetVolumeInformationW(volume,nullptr,0,nullptr,nullptr,nullptr,filesystem,static_cast<DWORD>(std::size(filesystem))) &&
+        wcscmp(filesystem,L"NTFS")==0;
+}
 
 class ExtractionSources {
     using Identity=tuple<DWORD,DWORD,DWORD>;
@@ -265,11 +308,36 @@ public:
 struct Mapping { Handle file, map; const unsigned char* data=nullptr; size_t size=0; ~Mapping(){if(data) UnmapViewOfFile(data);} explicit Mapping(const fs::path& p){
  file.h=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr); if(file.h==INVALID_HANDLE_VALUE) fail("Cannot open ZIP"); LARGE_INTEGER z{}; if(!GetFileSizeEx(file.h,&z)||z.QuadPart<=0 || (uint64_t)z.QuadPart>SIZE_MAX) fail("Invalid ZIP size"); size=(size_t)z.QuadPart; map.h=CreateFileMappingW(file.h,nullptr,PAGE_READONLY,0,0,nullptr); if(!map.h) fail("Cannot map ZIP"); data=(const unsigned char*)MapViewOfFile(map.h,FILE_MAP_READ,0,0,0); if(!data) fail("Cannot map ZIP"); }
 };
+static size_t mapping_granularity() noexcept {
+    static const auto granularity=[] {
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        return static_cast<size_t>(system.dwAllocationGranularity);
+    }();
+    return granularity;
+}
+struct ZipMappedView {
+    HANDLE mapping;
+    const unsigned char* base=nullptr;
+    bool failed=false;
+
+    ~ZipMappedView(){if(base)UnmapViewOfFile(base);}
+    static const void* map(void* context,mz_uint64 offset,size_t bytes) noexcept {
+        auto& view=*static_cast<ZipMappedView*>(context);
+        if(view.base)UnmapViewOfFile(view.base);
+        const auto delta=static_cast<size_t>(offset%mapping_granularity());
+        const uint64_t aligned=offset-delta;
+        view.base=static_cast<const unsigned char*>(MapViewOfFile(view.mapping,FILE_MAP_READ,
+            static_cast<DWORD>(aligned>>32),static_cast<DWORD>(aligned),delta+bytes));
+        view.failed=!view.base;
+        return view.base?view.base+delta:nullptr;
+    }
+};
 // miniz readers own central-directory allocations even when the ZIP is mapped.
 struct ZipReader : mz_zip_archive {
     explicit ZipReader(const Mapping& map,mz_uint flags=MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY)
         : mz_zip_archive{} {
-        if(!mz_zip_reader_init_mem(this,map.data,map.size,flags))fail("Invalid or unsupported ZIP");
+        if(!mz_zip_reader_init_mem(this,map.data,map.size,flags|FW3_ZIP_FLAG_READ_ONLY_MEMORY))fail("Invalid or unsupported ZIP");
     }
     ZipReader(const ZipReader&)=delete;
     ZipReader& operator=(const ZipReader&)=delete;
@@ -290,7 +358,7 @@ static uint16_t u16(const unsigned char* p){return uint16_t(p[0]|(p[1]<<8));}
 static uint32_t u32(const unsigned char* p){return uint32_t(u16(p))|(uint32_t(u16(p+2))<<16);}
 #include "zip_times.h"
 
-static wstring try_zip_encoding(const string& bytes,UINT codePage) {
+static wstring try_zip_encoding(string_view bytes,UINT codePage) {
     const int length=static_cast<int>(bytes.size());
     const int count=MultiByteToWideChar(codePage,MB_ERR_INVALID_CHARS,bytes.data(),length,nullptr,0);
     if(!count)return {};
@@ -300,9 +368,10 @@ static wstring try_zip_encoding(const string& bytes,UINT codePage) {
     return name;
 }
 
-static wstring decode_zip_filename(const Mapping& map,mz_zip_archive& zip,const mz_zip_archive_file_stat& entry) {
-    const auto raw=zip_filename(zip,entry.m_file_index);
-    if(entry.m_bit_flag&0x800)return wide(raw);
+static wstring decode_zip_filename(const Mapping& map,const mz_zip_archive& zip,const mz_zip_archive_file_stat& entry,
+                                   string_view raw) {
+    const auto ascii=all_of(raw.begin(),raw.end(),[](unsigned char ch){return ch<0x80;});
+    if(entry.m_bit_flag&0x800)return ascii?wstring(raw.begin(),raw.end()):wide(raw);
 
     // Info-ZIP Unicode Path stores UTF-8 with a CRC of the original name.
     const auto base=zip.m_central_directory_file_ofs;
@@ -319,7 +388,7 @@ static wstring decode_zip_filename(const Mapping& map,mz_zip_archive& zip,const 
                     if(size>length-4)break;
                     if(u16(field)==0x7075 && size>5 && field[4]==1 &&
                        u32(field+5)==libdeflate_crc32(0,raw.data(),raw.size())) {
-                        auto name=try_zip_encoding(string(reinterpret_cast<const char*>(field+9),size-5),CP_UTF8);
+                        auto name=try_zip_encoding(string_view(reinterpret_cast<const char*>(field+9),size-5),CP_UTF8);
                         if(!name.empty())return name;
                     }
                     field+=size+4;
@@ -328,6 +397,7 @@ static wstring decode_zip_filename(const Mapping& map,mz_zip_archive& zip,const 
             }
         }
     }
+    if(ascii)return wstring(raw.begin(),raw.end());
     if(auto name=try_zip_encoding(raw,CP_UTF8);!name.empty())return name;
 
     // Prefer legacy Korean or Japanese only when the decoded name has
@@ -348,19 +418,9 @@ static wstring decode_zip_filename(const Mapping& map,mz_zip_archive& zip,const 
     }
     return best.empty()?wide(raw,437):best;
 }
-template<class Worker>
-static void run_file_workers(unsigned requested, size_t jobs, Worker& worker) {
-    if (!jobs) return;
-    const size_t count=min<size_t>(jobs,clamp(requested,1u,64u));
-    vector<thread> pool;
-    pool.reserve(count-1);
-    try {
-        for(size_t i=1;i<count;++i) pool.emplace_back(worker);
-    } catch(const system_error&) {
-        // The current thread and any started workers can drain the same queue.
-    }
-    worker();
-    for(auto& thread:pool) thread.join();
+
+static wstring decode_zip_filename(const Mapping& map,mz_zip_archive& zip,const mz_zip_archive_file_stat& entry) {
+    return decode_zip_filename(map,zip,entry,zip_filename(zip,entry.m_file_index));
 }
 static wstring change_summary(size_t added,size_t different,size_t same) {
     if(!changedOnly)return {};
@@ -370,17 +430,21 @@ static wstring change_summary(size_t added,size_t different,size_t same) {
 }
 struct ZipNeedsAdvancedReader {};
 struct Entry {
-    mz_zip_archive_file_stat st{};
     fs::path path;
     unique_ptr<unsigned char[]> compared;
+    uint64_t packedSize=0, size=0;
+    uint64_t centralOffset=0;
     uint64_t modified=0;
+    uint64_t indexedReported=0;
     size_t offset=0;
-    bool overwrite=false,completed=false,identical=false;
+    uint32_t index=0, crc=0;
+    uint16_t method=0;
+    bool directory=false,overwrite=false,completed=false,identical=false,freshOutput=false;
 };
 struct StreamOutput {
     HANDLE file;
     const fs::path& destination;
-    uint64_t expected,written=0;
+    uint64_t expected,reported,written=0;
 
     static size_t append(void* context,mz_uint64 offset,const void* data,size_t size) {
         auto& out=*static_cast<StreamOutput*>(context);
@@ -392,11 +456,18 @@ struct StreamOutput {
             source+=chunk;
             left-=chunk;
             out.written+=chunk;
-            advance(chunk);
+            advance_to(out.written,out.reported);
         }
         return size;
     }
 };
+static constexpr size_t zipPackedWindow=8u<<20;
+static size_t stream_output_window(const Entry& entry) noexcept {
+    return entry.size>=(512ull<<20)?1u<<20:256u<<10;
+}
+static bool windowed_stream_input(const Entry& entry) noexcept {
+    return entry.packedSize>=(32u<<20);
+}
 static uint64_t zip_buffer_budget(uint64_t ceiling) {
     constexpr uint64_t MiB=1024*1024;
     MEMORYSTATUSEX memory{sizeof(memory)};
@@ -410,107 +481,104 @@ static void commit_zip_file(TemporaryOutput& tmp,const fs::path& dest,const Entr
     restore_modified(tmp.handle->h,entry.modified);
     tmp.commit(dest,entry.overwrite);
 }
-// Each lane owns one reusable buffer. The writer consumes lanes in archive order.
-template<class Prepare, class Consume>
-static void ordered_blocks(size_t count, size_t lanes, Prepare prepare, Consume consume) {
-    if(lanes==1) {
-        for(size_t i=0;i<count;++i){prepare(i,0);consume(i,0);}
-        return;
-    }
-    mutex lock;
-    condition_variable changed;
-    vector<unsigned char> ready(lanes);
-    vector<thread> workers;
-    workers.reserve(lanes);
-    exception_ptr failure;
-    bool stopping=false;
-    auto produce=[&](size_t lane) {
-        try {
-            for(size_t i=lane;i<count;i+=lanes) {
-                unique_lock<mutex> guard(lock);
-                changed.wait(guard,[&]{return stopping || !ready[lane];});
-                if(stopping)return;
-                guard.unlock();
-                prepare(i,lane);
-                guard.lock();
-                ready[lane]=1;
-                changed.notify_all();
-            }
-        } catch(...) {
-            lock_guard<mutex> guard(lock);
-            if(!failure)failure=current_exception();
-            stopping=true;
-            changed.notify_all();
-        }
-    };
-    try {
-        for(size_t j=0;j<lanes;++j)workers.emplace_back(produce,j);
-        for(size_t i=0;i<count;++i) {
-            size_t j=i%lanes;
-            unique_lock<mutex> guard(lock);
-            changed.wait(guard,[&]{return stopping || ready[j];});
-            if(stopping)break;
-            guard.unlock();
-            consume(i,j);
-            guard.lock();
-            ready[j]=0;
-            changed.notify_all();
-        }
-    } catch(...) {
-        lock_guard<mutex> guard(lock);
-        if(!failure)failure=current_exception();
-        stopping=true;
-        changed.notify_all();
-    }
-    for(auto& worker:workers)worker.join();
-    if(failure)rethrow_exception(failure);
-}
-
-static void extract_streamed(ZipReader& reader,const Entry& entry,const fs::path& dest) {
+static void extract_streamed(mz_zip_archive& reader,const Mapping& m,const Entry& entry,const fs::path& dest) {
     Handle file;
     TemporaryOutput tmp(dest,&file);
-    StreamOutput stream{file.h,dest,entry.st.m_uncomp_size};
-    if(!mz_zip_reader_extract_to_callback(&reader,entry.st.m_file_index,StreamOutput::append,&stream,0) ||
-       stream.written!=entry.st.m_uncomp_size)
-        fail(cancelled()?"Cancelled":"Streaming extraction failed or CRC mismatch");
+    StreamOutput stream{file.h,dest,entry.size,entry.indexedReported};
+    ZipMappedView view{m.map.h};
+    const fw3_zip_input_window window{ZipMappedView::map,&view,zipPackedWindow};
+    const auto* input=windowed_stream_input(entry)?&window:nullptr;
+    if(!fw3_zip_reader_extract_to_callback(&reader,entry.index,StreamOutput::append,&stream,0,stream_output_window(entry),input) ||
+       stream.written!=entry.size)
+        fail(cancelled()?"Cancelled":view.failed?"Cannot map compressed ZIP data":"Streaming extraction failed or CRC mismatch");
     commit_zip_file(tmp,dest,entry);
 }
 
-static unique_ptr<unsigned char[]> decode_buffered(const Entry& entry,const unsigned char* input,libdeflate_decompressor* decoder) {
-    const auto size=static_cast<size_t>(entry.st.m_uncomp_size);
-    unique_ptr<unsigned char[]> output(new unsigned char[max<size_t>(1,size)]);
+static bool decode_into(const Entry& entry,const unsigned char* input,libdeflate_decompressor* decoder,
+                        span<unsigned char> output) {
     size_t actual=0;
-    if(libdeflate_deflate_decompress(decoder,input,static_cast<size_t>(entry.st.m_comp_size),
-        output.get(),size,&actual)!=LIBDEFLATE_SUCCESS || actual!=size)return nullptr;
+    return libdeflate_deflate_decompress(decoder,input,static_cast<size_t>(entry.packedSize),
+        output.data(),output.size(),&actual)==LIBDEFLATE_SUCCESS && actual==output.size();
+}
+
+static unique_ptr<unsigned char[]> decode_buffered(const Entry& entry,const unsigned char* input,libdeflate_decompressor* decoder) {
+    const auto size=static_cast<size_t>(entry.size);
+    unique_ptr<unsigned char[]> output(new unsigned char[max<size_t>(1,size)]);
+    if(!decode_into(entry,input,decoder,{output.get(),size}))return nullptr;
     return output;
 }
 
+static void write_zip_bytes(HANDLE file,const fs::path& dest,span<const unsigned char> data,
+                            uint64_t start,uint64_t& reported,uint32_t* crc,size_t blockSize=1u<<20) {
+    for(size_t pos=0;pos<data.size();) {
+        const auto amount=static_cast<DWORD>(min(data.size()-pos,blockSize));
+        if(cancelled())fail("Cancelled");
+        if(crc)*crc=libdeflate_crc32(*crc,data.data()+pos,amount);
+        if(!write_output(file,data.data()+pos,amount,&dest))fail("Cannot write output file");
+        pos+=amount;
+        advance_to(start+pos,reported);
+    }
+}
+
+static constexpr size_t storeWindow=8u<<20;
+static constexpr size_t smallZipEntry=64u<<10;
+static bool windowed_store(const Entry& entry) noexcept {
+    return entry.method==0 && entry.size>=(32u<<20);
+}
+
+static bool publish_new_small_file(const Entry& entry,const fs::path& dest,span<const unsigned char> bytes,
+                                   atomic<bool>& supported) {
+    if(!supported.load(memory_order_relaxed))return false;
+    Handle file;
+    // The data has already passed CRC verification. An unfinished file is
+    // unreadable to other handles and is deleted when this handle closes.
+    file.h=CreateFileW(dest.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    if(file.h==INVALID_HANDLE_VALUE)return false;
+    if(!bytes.empty() && !write_output(file.h,bytes.data(),static_cast<DWORD>(bytes.size()),&dest))
+        fail("Cannot write output file");
+    restore_modified(file.h,entry.modified);
+    if(cancelled())fail("Cancelled");
+    FILE_DISPOSITION_INFO_EX keep{FILE_DISPOSITION_FLAG_ON_CLOSE};
+    if(!SetFileInformationByHandle(file.h,FileDispositionInfoEx,&keep,sizeof(keep))) {
+        const auto error=GetLastError();
+        if(out_of_disk_space(error))
+            throw PathError("Cannot finalize output file",L"결과 파일을 저장할 수 없습니다.",dest,error);
+        supported.store(false,memory_order_relaxed);
+        return false;
+    }
+    advance(bytes.size());
+    return true;
+}
+
 static void extract_buffered(const Entry& entry,const unsigned char* input,const fs::path& dest,
-                             libdeflate_decompressor* decoder) {
-    size_t size=static_cast<size_t>(entry.st.m_uncomp_size);
+                             libdeflate_decompressor* decoder,span<unsigned char> scratch={},
+                             atomic<bool>* directOutput=nullptr) {
+    size_t size=static_cast<size_t>(entry.size);
     unique_ptr<unsigned char[]> decoded;
     const unsigned char* data=input;
-    if(entry.st.m_method==0) {
-        if(entry.st.m_comp_size!=size) fail("Invalid stored entry");
+    if(entry.method==0) {
+        if(entry.packedSize!=size) fail("Invalid stored entry");
     } else if(entry.compared) {
         data=entry.compared.get();
+    } else if(!scratch.empty()) {
+        if(!decode_into(entry,input,decoder,scratch.first(size)))fail("Deflate data is corrupt");
+        data=scratch.data();
     } else {
         decoded=decode_buffered(entry,input,decoder);
         if(!decoded)fail("Deflate data is corrupt");
         data=decoded.get();
     }
+    if(cancelled())fail("Cancelled");
+    const bool checked=size<=smallZipEntry;
+    if(checked && libdeflate_crc32(0,data,size)!=entry.crc)fail("ZIP CRC mismatch");
+    if(checked && entry.freshOutput && directOutput && publish_new_small_file(entry,dest,{data,size},*directOutput))return;
     Handle f;
     TemporaryOutput tmp(dest,&f);
     uint32_t crc=0;
-    for(size_t pos=0;pos<size;) {
-        const auto amount=static_cast<DWORD>(min<size_t>(size-pos,1u<<20));
-        if(cancelled()) fail("Cancelled");
-        crc=libdeflate_crc32(crc,data+pos,amount);
-        if(!write_output(f.h,data+pos,amount,&dest))fail("Cannot write output file");
-        pos+=amount;
-        advance(amount);
-    }
-    if(crc!=entry.st.m_crc32) fail("ZIP CRC mismatch");
+    uint64_t reported=entry.indexedReported;
+    write_zip_bytes(f.h,dest,{data,size},0,reported,checked?nullptr:&crc);
+    if(!checked && crc!=entry.crc)fail("ZIP CRC mismatch");
     commit_zip_file(tmp,dest,entry);
 }
 #include "zip_read_workers.h"
@@ -539,15 +607,15 @@ static void compare_zip_files(const Mapping& m,const ZipReader& zip,const fs::pa
     constexpr uint64_t MiB=1024*1024;
     const auto cacheBudget=budget/4;
     const auto entryLimit=min<uint64_t>(16*MiB,cacheBudget/2);
-    const auto directoryBytes=max<uint64_t>(1,m.size-zip.m_central_directory_file_ofs);
-    const auto workers=static_cast<unsigned>(max<uint64_t>(1,min<uint64_t>({threads,8,(budget-cacheBudget)/entryLimit,64*MiB/directoryBytes})));
+    const auto workers=static_cast<unsigned>(max<uint64_t>(1,min<uint64_t>({threads,4,(budget-cacheBudget)/entryLimit})));
     atomic<size_t> next{0};
     uint64_t cached=0;
     mutex lock;
     exception_ptr error;
     auto worker=[&] {
         try {
-            unique_ptr<ZipReader> streamed;
+            // The memory reader's index is immutable. Each worker keeps its own miniz error state.
+            mz_zip_archive reader=zip;
             unique_ptr<libdeflate_decompressor,decltype(&libdeflate_free_decompressor)> decoder(nullptr,libdeflate_free_decompressor);
             for(size_t i;(i=next.fetch_add(1))<jobs.size() && !cancelled();) {
                 auto& entry=*jobs[i];
@@ -555,30 +623,29 @@ static void compare_zip_files(const Mapping& m,const ZipReader& zip,const fs::pa
                 Handle file;
                 file.h=CreateFileW(dest.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
                 BY_HANDLE_FILE_INFORMATION info{};
-                const auto size=static_cast<size_t>(entry.st.m_uncomp_size);
+                const auto size=static_cast<size_t>(entry.size);
                 if(file.h==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.h,&info) ||
                     (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
                     ((uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow)!=size)continue;
                 FileComparison compare{file.h};
-                if(entry.st.m_method==8 && size>entryLimit) {
-                    if(!streamed)streamed=make_unique<ZipReader>(m);
-                    entry.identical=mz_zip_reader_extract_to_callback(streamed.get(),entry.st.m_file_index,
+                if(entry.method==8 && size>entryLimit) {
+                    entry.identical=mz_zip_reader_extract_to_callback(&reader,entry.index,
                         FileComparison::compare,&compare,0) && compare.pos==size;
                     continue;
                 }
                 const auto* bytes=m.data+entry.offset;
                 unique_ptr<unsigned char[]> decoded;
-                if(entry.st.m_method==8) {
+                if(entry.method==8) {
                     if(!decoder)decoder.reset(libdeflate_alloc_decompressor());
                     if(!decoder)fail("Cannot allocate comparison decoder");
                     decoded=decode_buffered(entry,bytes,decoder.get());
                     if(!decoded)continue;
                     bytes=decoded.get();
-                }else if(entry.st.m_comp_size!=size) {
+                }else if(entry.packedSize!=size) {
                     continue;
                 }
                 entry.identical=FileComparison::compare(&compare,0,bytes,size)==size &&
-                    libdeflate_crc32(0,bytes,size)==entry.st.m_crc32;
+                    libdeflate_crc32(0,bytes,size)==entry.crc;
                 if(!entry.identical && decoded) {
                     lock_guard guard(lock);
                     const auto bytesUsed=max<size_t>(1,size);
@@ -603,17 +670,36 @@ static size_t zip_data_offset(const Mapping& mapping, const mz_zip_archive_file_
 }
 static void extract(const fs::path& zip, fs::path output, unsigned threads,const ExtractionSources& sources,bool aggregate=false){
  Mapping m(zip); ZipReader z(m);
- vector<Entry> entries; PathNames names, roots; bool root_file=false;
+ vector<Entry> entries; PathNames roots; bool root_file=false;
  auto count=mz_zip_reader_get_num_files(&z); if(count>1000000) fail("Too many ZIP entries");entries.reserve(count);
- for(unsigned i=0;i<count;i++) { Entry e; if(!mz_zip_reader_file_stat(&z,i,&e.st)) fail("Cannot read ZIP entry");
-  e.path=checked_archive_path(decode_zip_filename(m,z,e.st));
-  if(!names.insert(e.path.generic_wstring()).second)fail("Duplicate ZIP path");
-  auto it=e.path.begin(); auto root=it->wstring(); ++it; roots.insert(move(root)); if(it==e.path.end() && !e.st.m_is_directory) root_file=true;
-  if(!e.st.m_is_supported)throw ZipNeedsAdvancedReader{};
-  if((e.st.m_version_made_by >> 8)==3 && ((e.st.m_external_attr >> 16)&0170000)==0120000) fail("ZIP symlinks are not supported");
-  e.offset=zip_data_offset(m,e.st);
-  e.modified=zip_modified(m,z,e.st);
-  entries.push_back(move(e));
+ {
+    // The reserved entries keep the path strings stable throughout duplicate checking.
+    set<wstring_view,volumes::PathLess> names;
+    for(unsigned i=0;i<count;i++) {
+        if(cancelled())fail("Cancelled");
+        mz_zip_archive_file_stat stat;
+        if(!mz_zip_reader_file_stat(&z,i,&stat))fail("Cannot read ZIP entry");
+        Entry entry;
+        entry.path=checked_archive_path(decode_zip_filename(m,z,stat));
+        auto component=entry.path.begin();
+        // The output directory only depends on whether there is a single root.
+        if(roots.size()<2)roots.insert(component->wstring());
+        if(++component==entry.path.end() && !stat.m_is_directory)root_file=true;
+        if(!stat.m_is_supported)throw ZipNeedsAdvancedReader{};
+        if((stat.m_version_made_by >> 8)==3 && ((stat.m_external_attr >> 16)&0170000)==0120000)
+            fail("ZIP symlinks are not supported");
+        entry.offset=zip_data_offset(m,stat);
+        entry.modified=zip_modified(m,z,stat);
+        entry.centralOffset=stat.m_central_dir_ofs;
+        entry.packedSize=stat.m_comp_size;
+        entry.size=stat.m_uncomp_size;
+        entry.index=stat.m_file_index;
+        entry.crc=stat.m_crc32;
+        entry.method=stat.m_method;
+        entry.directory=stat.m_is_directory!=0;
+        entries.push_back(move(entry));
+        if(!names.insert(entries.back().path.native()).second)fail("Duplicate ZIP path");
+    }
  }
  if(output.empty()) output=fs::absolute(zip).parent_path(); else output=fs::absolute(output);
  output=extraction_root(output,zip,root_file,roots);
@@ -625,11 +711,11 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
      vector<Entry*> compare;
      for(auto& entry:entries) {
          if(cancelled())fail("Cancelled");
-         if(entry.st.m_is_directory || !included(entry.path))continue;
+         if(entry.directory || !included(entry.path))continue;
          const auto dest=output/entry.path;
          auto [state,stamp]=destinations.destination(dest);
          if(state==PreviewState::replaced && sources.contains(stamp))state=PreviewState::blocked;
-         if(state==PreviewState::replaced && stamp.size==entry.st.m_uncomp_size) {
+         if(state==PreviewState::replaced && stamp.size==entry.size) {
              existing.emplace_back(planned.size(),&entry);
              compare.push_back(&entry);
          }
@@ -644,28 +730,43 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
  }
  ExtractionDirectories directories;
  directories.ensure(output);
+ const bool allowNewOutputs=entries.size()>=512 && !previewChanges && !changedOnly && !stagedSelection &&
+    all_of(entries.begin(),entries.end(),[](const Entry& entry){return entry.directory || entry.size<=smallZipEntry;}) &&
+    local_ntfs(output);
+ atomic<bool> directOutput{allowNewOutputs};
+ set<fs::path> freshParents;
+ size_t freshFiles=0;
  map<fs::path,uint64_t> directoryTimes;
  vector<Entry*> pending,comparisons;
  for(auto& e:entries) {
     if(cancelled()) fail("Cancelled");
     if(!included(e.path)) {
-        if(aggregate && !e.st.m_is_directory) advance(e.st.m_uncomp_size);
+        if(aggregate && !e.directory) advance(e.size);
         continue;
     }
     auto dest=output/e.path;
-    if(e.st.m_is_directory) {
+    if(e.directory) {
          directories.ensure(dest);
          if(e.modified && !changedOnly)directoryTimes.emplace(dest,e.modified);
         continue;
     }
-     directories.ensure(dest.parent_path());
+    const auto parent=dest.parent_path();
+    if(directories.ensure(parent) && allowNewOutputs && e.size<=smallZipEntry) {
+        // The directory was created by this job. CREATE_NEW still rejects
+        // a destination another process creates after our directory check.
+        e.freshOutput=true;
+        ++freshFiles;
+        if(freshParents.size()<8)freshParents.insert(parent);
+        pending.push_back(&e);
+        continue;
+    }
     DWORD attr=GetFileAttributesW(dest.c_str());
     if(attr!=INVALID_FILE_ATTRIBUTES) {
         if(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) fail("Unsafe output conflict");
         if(sources.contains(dest))fail("Cannot overwrite a source archive");
         e.overwrite=changedOnly || choose_overwrite(dest.wstring(),true);
         if(!e.overwrite) {
-            if(aggregate) advance(e.st.m_uncomp_size);
+            if(aggregate) advance(e.size);
             continue;
         }
     }
@@ -679,32 +780,34 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
      pending.erase(remove_if(pending.begin(),pending.end(),[&](Entry* e){
          if(!e->identical && (!e->overwrite || choose_overwrite(summary+(output/e->path).wstring(),true)))return false;
          e->compared.reset();
-         if(aggregate)advance(e->st.m_uncomp_size);
+         if(aggregate)advance(e->size);
          return true;
     }),pending.end());
  }
  uint64_t total=0,cached=0;
  for(auto* e:pending) {
-     if(UINT64_MAX-total<e->st.m_uncomp_size)fail("ZIP size overflow");
-     total+=e->st.m_uncomp_size;
-     if(e->compared)cached+=max<uint64_t>(1,e->st.m_uncomp_size);
+     if(UINT64_MAX-total<e->size)fail("ZIP size overflow");
+     total+=e->size;
+     if(e->compared)cached+=max<uint64_t>(1,e->size);
  }
  const auto budget=memoryBudget-cached;
  if(!aggregate) set_total(total);
  set_phase(OperationPhase::processing);
- sort(pending.begin(),pending.end(),[](const Entry* a,const Entry* b){return a->st.m_uncomp_size>b->st.m_uncomp_size;});
+ sort(pending.begin(),pending.end(),[](const Entry* a,const Entry* b){return a->size>b->size;});
  if(threads>1) {
     atomic<bool> stopCopy{false};
     future<void> copy;
     auto startCopy=[&] {
         if(threads<3 || copy.valid() || none_of(pending.begin(),pending.end(),
-            [](const Entry* e){return e->st.m_method==0;}))return;
+            [](const Entry* e){return e->method==0;}))return;
         try {
             copy=async(launch::async,[&] {
                 for(auto* e:pending) {
                     if(stopCopy || cancelled())break;
-                    if(e->st.m_method!=0)continue;
-                    extract_buffered(*e,m.data+e->offset,output/e->path,nullptr);
+                    if(e->method!=0)continue;
+                    const auto dest=output/e->path;
+                    if(windowed_store(*e))extract_windowed_store(m,*e,dest);
+                    else extract_buffered(*e,m.data+e->offset,dest,nullptr);
                     e->completed=true;
                 }
             });
@@ -712,7 +815,7 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
     };
     try {
         for(auto* e:pending) {
-             if(!e->compared && e->st.m_method==8 && e->st.m_uncomp_size>8u*1024*1024 &&
+             if(!e->compared && e->method==8 && e->size>8u*1024*1024 &&
                  extract_indexed(m,z,*e,output/e->path,min<unsigned>(threads,static_cast<unsigned>(budget/(8u*1024*1024))),startCopy))
                 e->completed=true;
         }
@@ -724,11 +827,16 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
     if(copy.valid())copy.get();
     pending.erase(remove_if(pending.begin(),pending.end(),[](const Entry* e){return e->completed;}),pending.end());
  }
- atomic<size_t> next{0}; size_t stop=pending.size(); atomic<bool> bad{false}; mutex em; string error;
+ const bool pipelineStore=threads>1 && pending.size()==1 && windowed_store(*pending.front()) &&
+     budget>=2*max(storeWindow,mapping_granularity());
+ atomic<size_t> next{0}; size_t stop=pending.size(); atomic<bool> bad{false}; mutex em; exception_ptr failure;
+ const bool smallEntries=all_of(pending.begin(),pending.end(),
+    [](const Entry* entry){return entry->size<=smallZipEntry;});
  // Bound the peak output buffer footprint independently of CPU count.
  mutex budgetMutex; condition_variable budgetCv; uint64_t used=0;
  auto worker=[&] {
-    unique_ptr<ZipReader> streamReader;
+    mz_zip_archive streamReader=z;
+    unique_ptr<unsigned char[]> scratch;
     unique_ptr<libdeflate_decompressor,decltype(&libdeflate_free_decompressor)> decoder(
         libdeflate_alloc_decompressor(),libdeflate_free_decompressor);
     if(!decoder){bad=true;budgetCv.notify_all();return;}
@@ -736,9 +844,14 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
         const size_t i=next.fetch_add(1);
         if(i>=stop)break;
         auto& entry=*pending[i];
-        const bool compressed=entry.st.m_method!=0 && !entry.compared;
-        const bool stream=compressed && entry.st.m_uncomp_size>budget;
-        const uint64_t need=compressed && !stream?max<uint64_t>(1,entry.st.m_uncomp_size):0;
+        const bool compressed=entry.method!=0 && !entry.compared;
+        const bool stream=compressed && entry.size>budget;
+        const bool windowed=windowed_store(entry);
+        // At most 64 workers can each hold one 64 KiB scratch buffer.
+        uint64_t need=0;
+        if(windowed)need=max(storeWindow,mapping_granularity())*(pipelineStore?2:1);
+        else if(stream)need=stream_output_window(entry)+(windowed_stream_input(entry)?zipPackedWindow+mapping_granularity()-1:0);
+        else if(compressed && !smallEntries)need=max<uint64_t>(1,entry.size);
         if(need) {
             unique_lock<mutex> lock(budgetMutex);
             while(!bad && !cancelled() && used+need>budget)budgetCv.wait_for(lock,chrono::milliseconds(100));
@@ -747,40 +860,47 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
         }
         try {
             const auto dest=output/entry.path;
-            if(stream) {
-                if(!streamReader)streamReader=make_unique<ZipReader>(m);
-                extract_streamed(*streamReader,entry,dest);
+            if(windowed)extract_windowed_store(m,entry,dest,pipelineStore);
+            else if(stream) {
+                extract_streamed(streamReader,m,entry,dest);
             }
-            else extract_buffered(entry,m.data+entry.offset,dest,decoder.get());
+            else {
+                if(smallEntries && compressed && !scratch)scratch=make_unique_for_overwrite<unsigned char[]>(smallZipEntry);
+                extract_buffered(entry,m.data+entry.offset,dest,decoder.get(),
+                    scratch?span<unsigned char>(scratch.get(),smallZipEntry):span<unsigned char>(),&directOutput);
+            }
             entry.compared.reset();
             entry.completed=true;
-        } catch(const exception& ex) {
+        } catch(...) {
             lock_guard<mutex> lock(em);
-            if(!bad.exchange(true))error=ex.what();
+            if(!bad.exchange(true))failure=current_exception();
         }
         if(need){lock_guard<mutex> lock(budgetMutex);used-=need;}
         if(need || bad)budgetCv.notify_all();
     }
  };
- unsigned workers=threads;
- if(autoTune && pending.size()>=512 && all_of(pending.begin(),pending.end(),[](const Entry* e){return e->st.m_uncomp_size<=65536;})) {
-    sort(pending.begin(),pending.end(),[](const Entry* a,const Entry* b){return a->offset<b->offset;});
-    double fastest=0;
-    for(unsigned n:{1u,2u,4u,8u}) {
-        if(n>threads || bad || cancelled())break;
-        size_t first=next.load();stop=first+64;
-        auto begin=chrono::steady_clock::now();
-        run_file_workers(n,64,worker);
-        double elapsed=chrono::duration<double>(chrono::steady_clock::now()-begin).count();
-        next.store(stop);
-        if(!fastest || elapsed<fastest){fastest=elapsed;workers=n;}
-    }
-    stop=pending.size();
- }
- run_file_workers(workers,pending.size()-min(next.load(),pending.size()),worker); if(cancelled())fail("Cancelled");if(bad) fail(error.empty()?"Extraction failed":error.c_str());
+ fw3::ast::scheduling::extract_files(threads,autoTune,pending.size(),smallEntries,
+     freshFiles,freshParents.size(),next,stop,worker,[&]{return bad || cancelled();});
+ if(cancelled())fail("Cancelled");
+ if(failure)rethrow_exception(failure);
+ if(bad)fail("Extraction failed");
  if(!aggregate)set_phase(OperationPhase::finalizing);
  restore_directory_times(directoryTimes);
- size_t completed=0;fs::path one;for(auto& e:entries)if(e.completed){completed++;one=output/e.path;}if(includePaths.size()==1&&fs::is_directory(output/fs::path(*includePaths.begin()))){results.emplace_back(output/fs::path(*includePaths.begin()),true);}else if(completed||entries.empty()){if(roots.size()==1&&!root_file)results.emplace_back(output/(*roots.begin()),true);else if(completed==1)results.emplace_back(one,false);else results.emplace_back(output,true);}else if(!entries.empty()&&all_of(entries.begin(),entries.end(),[](const Entry& e){return e.st.m_is_directory;})){if(roots.size()==1)results.emplace_back(output/(*roots.begin()),true);else results.emplace_back(output,true);}
+ const Entry* firstCompleted=nullptr;
+ bool multiple=false;
+ for(const auto& entry:entries) {
+     if(!entry.completed)continue;
+     if(firstCompleted){multiple=true;break;}
+     firstCompleted=&entry;
+ }
+ if(includePaths.size()==1 && fs::is_directory(output/fs::path(*includePaths.begin())))
+     results.emplace_back(output/fs::path(*includePaths.begin()),true);
+ else if(firstCompleted || entries.empty() ||
+         all_of(entries.begin(),entries.end(),[](const Entry& entry){return entry.directory;})) {
+     if(roots.size()==1 && !root_file)results.emplace_back(output/(*roots.begin()),true);
+     else if(firstCompleted && !multiple)results.emplace_back(output/firstCompleted->path,false);
+     else results.emplace_back(output,true);
+ }
  wcout<<L"Extracted to: "<<output.wstring()<<L"\n";
 }
 struct ZipOutput {
@@ -793,10 +913,10 @@ struct ZipOutput {
     bool writeAt(uint64_t offset,const void* source,size_t length) {
         LARGE_INTEGER position;
         position.QuadPart=offset;
-        if(!SetFilePointerEx(file,position,nullptr,FILE_BEGIN)) return false;
+        if(!seek_output(file,position,&destination))return false;
         auto bytes=static_cast<const unsigned char*>(source);
         while(length) {
-            const auto chunk=static_cast<DWORD>(min<size_t>(length,1u<<20));
+            const auto chunk=static_cast<DWORD>(min<size_t>(length,2u<<20));
             if(cancelled() || !write_output(file,bytes,chunk,&destination))return false;
             length-=chunk;
             bytes+=chunk;
@@ -867,37 +987,67 @@ static void write_zip_files(vector<parallel_zip::Input>& files,mz_zip_archive& z
  const auto budget=zip_buffer_budget(448ull*1024*1024);
  parallel_zip::process(files,z,writer,threads,budget);
  atomic<size_t> next{0}; atomic<bool> bad{false}; mutex lock, budgetLock; condition_variable cv; uint64_t used=0; string error;fs::path failedInput;
- auto worker=[&](){auto* compressor=libdeflate_alloc_compressor(compressionLevel); if(!compressor){bad=true;cv.notify_all();return;} while(!bad&&!cancelled()){size_t i=next.fetch_add(1);if(i>=files.size())break;uint64_t need=0;bool reserved=false;try{const auto& input=files[i];
-    const auto size=input.size;
-    Handle f;
-    parallel_zip::open_input(input,f);
-    need=parallel_zip::buffered_bytes(static_cast<size_t>(size));{unique_lock<mutex> l(budgetLock);while(!bad&&!cancelled()&&used+need>budget)cv.wait_for(l,chrono::milliseconds(100));if(bad||cancelled())break;used+=need;reserved=true;}
-    const auto length=static_cast<size_t>(size);
-    unique_ptr<unsigned char[]> data(new unsigned char[max<size_t>(length,1)]);
-    DWORD bytes=0;
-    if(size && (!ReadFile(f.h,data.get(),static_cast<DWORD>(size),&bytes,nullptr) || bytes!=size))fail("Cannot read input");
-    bool store=compressionLevel==0 || length==0 || prefer_store(size,compressor,[&](uint64_t offset){return data.get()+offset;});
-    unique_ptr<unsigned char[]> packed;
-    size_t n=0;
-    if(!store) {
-        const size_t capacity=libdeflate_deflate_compress_bound(compressor,length);
-        packed.reset(new unsigned char[capacity]);
-        n=libdeflate_deflate_compress(compressor,data.get(),length,packed.get(),capacity);
-        if(!n)fail("Compression failed");
-        store=n>=length;
+ const bool reuse=!files.empty() && budget/64>=parallel_zip::buffered_bytes(smallZipEntry) &&
+     all_of(files.begin(),files.end(),[](const auto& file){return file.size<=smallZipEntry;});
+ auto worker=[&](){
+    unique_ptr<unsigned char[]> data,packed;
+    unique_ptr<libdeflate_compressor,decltype(&libdeflate_free_compressor)> codec(
+        libdeflate_alloc_compressor(compressionLevel),libdeflate_free_compressor);
+    auto* compressor=codec.get();
+    if(!compressor){bad=true;cv.notify_all();return;}
+    while(!bad && !cancelled()) {
+        const size_t i=next.fetch_add(1,memory_order_relaxed);
+        if(i>=files.size())break;
+        uint64_t reserved=0;
+        try {
+            const auto& input=files[i];
+            const auto size=input.size;
+            Handle f;
+            parallel_zip::open_input(input,f);
+            if(!reuse) {
+                const auto need=parallel_zip::buffered_bytes(static_cast<size_t>(size));
+                unique_lock<mutex> guard(budgetLock);
+                while(!bad && !cancelled() && used+need>budget)cv.wait_for(guard,chrono::milliseconds(100));
+                if(bad || cancelled())break;
+                used+=need;
+                reserved=need;
+            }
+            const auto length=static_cast<size_t>(size);
+            if(!data)data.reset(new unsigned char[reuse?smallZipEntry:max<size_t>(length,1)]);
+            DWORD bytes=0;
+            if(size && (!ReadFile(f.h,data.get(),static_cast<DWORD>(size),&bytes,nullptr) || bytes!=size))fail("Cannot read input");
+            bool store=compressionLevel==0 || length==0 || prefer_store(size,compressor,[&](uint64_t offset){return data.get()+offset;});
+            size_t n=0;
+            if(!store) {
+                const size_t capacity=libdeflate_deflate_compress_bound(compressor,length);
+                if(!packed)packed.reset(new unsigned char[reuse?libdeflate_deflate_compress_bound(compressor,smallZipEntry):capacity]);
+                n=libdeflate_deflate_compress(compressor,data.get(),length,packed.get(),capacity);
+                if(!n)fail("Compression failed");
+                store=n>=length;
+            }
+            const auto crc=libdeflate_crc32(0,data.get(),length);
+            {
+                lock_guard<mutex> l(lock);
+                 ZipTimestamp date(input.modified);
+                 bool ok=mz_zip_writer_add_mem_ex_v2(&z,input.name.c_str(),store?data.get():packed.get(),store?length:n,
+                     nullptr,0,store?MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC:1|MZ_ZIP_FLAG_COMPRESSED_DATA,store?0:length,crc,&date.dos,
+                     date.bytes(),date.size,date.bytes(),date.size);
+                if(!ok)fail(cancelled()?"Cancelled":"ZIP write failed");
+            }
+            advance(size);
+        } catch(const exception& ex) {
+            lock_guard<mutex> guard(lock);
+            if(!bad.exchange(true)){error=ex.what();failedInput=files[i].path;}
+        }
+        if(reserved) {
+            data.reset();
+            packed.reset();
+            lock_guard<mutex> guard(budgetLock);
+            used-=reserved;
+        }
+        if(!reuse)cv.notify_all();
     }
-    const auto crc=libdeflate_crc32(0,data.get(),length);
-    {
-        lock_guard<mutex> l(lock);
-         ZipTimestamp date(input.modified);
-         bool ok=mz_zip_writer_add_mem_ex_v2(&z,input.name.c_str(),store?data.get():packed.get(),store?length:n,
-             nullptr,0,store?MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC:1|MZ_ZIP_FLAG_COMPRESSED_DATA,store?0:length,crc,&date.dos,
-             date.bytes(),date.size,date.bytes(),date.size);
-        if(!ok)fail(cancelled()?"Cancelled":"ZIP write failed");
-    }
-    advance(size);
- }
- catch(const exception& ex){lock_guard<mutex> l(lock);if(!bad.exchange(true)){error=ex.what();failedInput=files[i].path;}} if(reserved){lock_guard<mutex> l(budgetLock);used-=need;}cv.notify_all();}libdeflate_free_compressor(compressor);};
+ };
  run_file_workers(threads,files.size(),worker);if(cancelled())fail("Cancelled");if(bad){if(!failedInput.empty())throw PathError(error.c_str(),(L"압축 중 오류: "+wide(error,CP_ACP)).c_str(),failedInput);fail("Compression failed");}
 }
 
@@ -948,12 +1098,7 @@ static void compress(const vector<fs::path>& original,fs::path dest,unsigned thr
  collected.clear();
  set_total(total);
  Handle updateLock;
- if(incremental) {
-    fs::path lockPath=dest;lockPath+=L".fw3update";
-    updateLock.h=CreateFileW(lockPath.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
-        FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
-    if(updateLock.h==INVALID_HANDLE_VALUE)fail("Cannot reserve ZIP for incremental update");
- }
+ if(incremental)updateLock.h=reserve_zip_update(dest);
  const bool updating=incremental && fs::exists(dest);
  unique_ptr<Mapping> previous;
  unique_ptr<ZipReader> previousZip;
@@ -1012,21 +1157,31 @@ struct ListingRow{wstring name;uint64_t size;bool directory;uint64_t packed;int6
 #include "zip_update.h"
 #include "zip_protect.h"
 #include "image_stream.h"
-static vector<ListingRow> list_archive(const fs::path& path,bool interactive,bool passwordFromStdin) {
-    if(advanced::needed(path))return advanced::Reader(path,interactive,passwordFromStdin).rows;
+#include "listing_protocol.h"
+template<class Begin,class Receive>
+static void read_zip_listing(const fs::path& path,Begin begin,Receive receive) {
     Mapping map(path);
     ZipReader reader(map);
     const auto count=mz_zip_reader_get_num_files(&reader);
-    if(count>1000000)fail("Too many archive entries");
-    vector<ListingRow> rows;
-    rows.reserve(count);
+    if(count>listing_protocol::maxEntries)fail("Too many archive entries");
+    begin(count);
+    ListingDosTime dosTime;
     for(unsigned i=0;i<count;++i) {
-        mz_zip_archive_file_stat entry{};
-        if(!mz_zip_reader_file_stat(&reader,i,&entry))fail("Cannot read ZIP entry");
-        const auto modified=zip_modified(map,reader,entry);
-        rows.push_back({decode_zip_filename(map,reader,entry),
+        mz_zip_archive_file_stat entry;
+        const char* filename;
+        mz_uint length;
+        if(!fw3_zip_reader_listing_stat(&reader,i,&entry,&filename,&length))fail("Cannot read ZIP entry");
+        const string_view name(filename,length);
+        if(length>32767 || name.find('\0')!=name.npos)fail("Invalid ZIP filename");
+        const auto modified=zip_modified(map,reader,entry,&dosTime);
+        receive(ListingRow{decode_zip_filename(map,reader,entry,name),
             entry.m_uncomp_size,entry.m_is_directory!=0,entry.m_comp_size,modified?unix_seconds(modified):0,modified});
     }
+}
+static vector<ListingRow> list_archive(const fs::path& path,bool interactive,bool passwordFromStdin) {
+    if(advanced::needed(path))return advanced::Reader(path,interactive,passwordFromStdin).rows;
+    vector<ListingRow> rows;
+    read_zip_listing(path,[&](DWORD count){rows.reserve(count);},[&](ListingRow row){rows.push_back(move(row));});
     return rows;
 }
 static void write_json_string(string_view value) {
@@ -1066,31 +1221,44 @@ static void write_json_listing(const vector<ListingRow>& rows) {
     cout<<"]\n";
     if(!cout)fail("Cannot write JSON listing");
 }
-static void write_listing(HANDLE h,const vector<ListingRow>& rows,bool details) {
-    array<unsigned char,65536> buffer;
+struct ListingWriter {
+    HANDLE file;
+    array<unsigned char,listing_protocol::bufferSize> buffer;
     DWORD used=0;
-    auto flush=[&] {
+    bool flush() noexcept {
+        if(!used)return true;
         DWORD written=0;
-        if(!WriteFile(h,buffer.data(),used,&written,nullptr) || written!=used)fail("Cannot write archive listing");
+        if(!WriteFile(file,buffer.data(),used,&written,nullptr) || written!=used)return false;
         used=0;
-    };
-    auto put=[&](const void* data,DWORD bytes) {
-        if(bytes>buffer.size()-used)flush();
+        return true;
+    }
+    void put(const void* data,DWORD bytes) {
+        if(bytes>buffer.size()-used && !flush())fail("Cannot write archive listing");
         memcpy(buffer.data()+used,data,bytes);
         used+=bytes;
-    };
-    uint32_t count=static_cast<uint32_t>(rows.size());
-    put(&count,4);
-    for(const auto& row:rows) {
-        if(row.name.size()>32767)fail("Filename too long");
-        uint32_t length=static_cast<uint32_t>(row.name.size()),directory=row.directory?1:0;
-        put(&length,4);
-        put(row.name.data(),length*2);
-        put(&row.size,8);
-        put(&directory,4);
-        if(details){put(&row.packed,8);put(&row.modified,8);}
     }
-    if(used)flush();
+    void count(DWORD count) {put(&count,sizeof(count));}
+    void row(const ListingRow& row,bool details) {
+        if(row.name.size()>listing_protocol::maxPath)fail("Filename too long");
+        count(static_cast<DWORD>(row.name.size()));
+        put(row.name.data(),static_cast<DWORD>(row.name.size()*sizeof(wchar_t)));
+        put(&row.size,sizeof(row.size));
+        count(row.directory?1:0);
+        if(details){put(&row.packed,sizeof(row.packed));put(&row.modified,sizeof(row.modified));}
+    }
+    void write_error(const wstring& detail) noexcept {
+        if(!flush())return;
+        const DWORD header[]{listing_protocol::error,static_cast<DWORD>(min<size_t>(detail.size(),listing_protocol::maxError))};
+        DWORD written=0;
+        if(WriteFile(file,header,sizeof(header),&written,nullptr) && written==sizeof(header))
+            WriteFile(file,detail.data(),header[1]*sizeof(wchar_t),&written,nullptr);
+    }
+};
+static void write_listing(HANDLE h,const vector<ListingRow>& rows,bool details) {
+    ListingWriter writer{h};
+    writer.count(static_cast<DWORD>(rows.size()));
+    for(const auto& row:rows)writer.row(row,details);
+    if(!writer.flush())fail("Cannot write archive listing");
     CloseHandle(h);
 }
 static void write_results(HANDLE h){DWORD w=0;uint32_t count=(uint32_t)results.size();if(!WriteFile(h,&count,sizeof(count),&w,nullptr)||w!=sizeof(count))fail("Cannot write result metadata");for(auto& item:results){auto path=fs::absolute(item.first).wstring();if(path.size()>32767)fail("Result path too long");uint32_t len=(uint32_t)path.size(),kind=item.second?1:0;if(!WriteFile(h,&kind,4,&w,nullptr)||w!=4||!WriteFile(h,&len,4,&w,nullptr)||w!=4||!WriteFile(h,path.data(),len*2,&w,nullptr)||w!=len*2)fail("Cannot write result metadata");}CloseHandle(h);}
@@ -1107,12 +1275,13 @@ static uint64_t archive_size(const fs::path& path) {
     return total;
 }
 
-static size_t verify_zip(const fs::path& path) {
+static size_t verify_zip(const fs::path& path,unsigned threads) {
     Mapping mapping(path);
-    ZipReader zip(mapping,0);
+    ZipReader zip(mapping);
     const auto count=mz_zip_reader_get_num_files(&zip);
     if(count>1000000)fail("Too many ZIP entries");
     uint64_t total=0;
+    unsigned nonempty=0;
     for(unsigned i=0;i<count;++i) {
         if(cancelled())fail("Cancelled");
         mz_zip_archive_file_stat item{};
@@ -1120,38 +1289,108 @@ static size_t verify_zip(const fs::path& path) {
         if(!item.m_is_supported)throw ZipNeedsAdvancedReader{};
         if(UINT64_MAX-total<item.m_uncomp_size)fail("ZIP size overflow");
         total+=item.m_uncomp_size;
+        if(!item.m_is_directory && item.m_uncomp_size)++nonempty;
     }
     set_total(total);
     set_phase(OperationPhase::processing);
-    for(unsigned i=0;i<count;++i) {
-        if(cancelled())fail("Cancelled");
-        mz_zip_archive_file_stat item{};
-        if(!mz_zip_reader_file_stat(&zip,i,&item))fail("Invalid ZIP entry");
-        zip_data_offset(mapping,item);
-        const auto* local=mapping.data+item.m_local_header_ofs;
-        uint64_t done=0;
-        auto consume=[](void* context,mz_uint64 offset,const void*,size_t bytes)->size_t {
-            auto& done=*static_cast<uint64_t*>(context);
-            if(cancelled() || offset!=done)return 0;
-            done+=bytes;
-            advance(bytes);
-            return bytes;
-        };
-        if(u16(local+8)!=item.m_method || (!(u16(local+6)&8) && u32(local+14)!=item.m_crc32) ||
-            !mz_zip_reader_extract_to_callback(&zip,i,consume,&done,0) || done!=item.m_uncomp_size ||
-            (!done && item.m_crc32)) {
-            if(cancelled())fail("Cancelled");
-            throw PathError("Archive integrity check failed",L"압축 파일의 데이터가 손상되었습니다.",
-                decode_zip_filename(mapping,zip,item));
+    constexpr size_t bufferedLimit=4u<<20;
+    const unsigned restartWorkers=nonempty && nonempty<=2?
+        max(1u,min(threads,static_cast<unsigned>(zip_buffer_budget(64ull<<20)/zipRestartSpan))/nonempty):0;
+    // Each worker owns decoder state. The central directory is immutable,
+    // while miniz keeps its last error on the individual archive object.
+    atomic<unsigned> next{0};
+    atomic<bool> stopped{false};
+    exception_ptr failure;
+    mutex failureLock;
+    auto worker=[&] {
+        try {
+            mz_zip_archive metadata=zip;
+            unique_ptr<libdeflate_decompressor,decltype(&libdeflate_free_decompressor)> decoder(nullptr,libdeflate_free_decompressor);
+            unique_ptr<unsigned char[]> buffer;
+            size_t capacity=0;
+            for(unsigned i;!stopped && !cancelled() && (i=next.fetch_add(1,memory_order_relaxed))<count;) {
+                mz_zip_archive_file_stat item{};
+                if(!mz_zip_reader_file_stat(&metadata,i,&item))fail("Invalid ZIP entry");
+                const auto data=zip_data_offset(mapping,item);
+                const auto* local=mapping.data+item.m_local_header_ofs;
+                auto damaged=[&] {
+                    if(cancelled())fail("Cancelled");
+                    throw PathError("Archive integrity check failed",L"압축 파일의 데이터가 손상되었습니다.",
+                        decode_zip_filename(mapping,metadata,item));
+                };
+                if(u16(local+8)!=item.m_method || (!(u16(local+6)&8) && u32(local+14)!=item.m_crc32))
+                    damaged();
+                if(item.m_is_directory || !item.m_comp_size) {
+                    if(item.m_uncomp_size || item.m_crc32)damaged();
+                    continue;
+                }
+                if(item.m_method==0) {
+                    if(item.m_comp_size!=item.m_uncomp_size)damaged();
+                    uint32_t crc=0;
+                    for(uint64_t pos=0;pos<item.m_comp_size;) {
+                        if(cancelled() || stopped)return;
+                        const auto bytes=static_cast<size_t>(min<uint64_t>(1u<<20,item.m_comp_size-pos));
+                        crc=libdeflate_crc32(crc,mapping.data+data+pos,bytes);
+                        pos+=bytes;
+                        advance(bytes);
+                    }
+                    if(crc!=item.m_crc32)damaged();
+                    continue;
+                }
+                if(item.m_uncomp_size && item.m_uncomp_size<=bufferedLimit && item.m_comp_size<=bufferedLimit) {
+                    if(!decoder)decoder.reset(libdeflate_alloc_decompressor());
+                    if(!decoder)fail("Cannot allocate ZIP decoder");
+                    const auto size=static_cast<size_t>(item.m_uncomp_size);
+                    if(size>capacity) {
+                        capacity=min(bufferedLimit,max(size,capacity*2));
+                        buffer.reset(new unsigned char[capacity]);
+                    }
+                    size_t done=0;
+                    if(libdeflate_deflate_decompress(decoder.get(),mapping.data+data,static_cast<size_t>(item.m_comp_size),
+                        buffer.get(),size,&done)==LIBDEFLATE_SUCCESS && done==size) {
+                        if(libdeflate_crc32(0,buffer.get(),done)!=item.m_crc32)damaged();
+                        advance(done);
+                        continue;
+                    }
+                }
+                uint64_t indexedDone=0;
+                if(restartWorkers) {
+                    const auto offsets=zip_restart_offsets(mapping,metadata,item.m_central_dir_ofs,item.m_uncomp_size,item.m_comp_size);
+                    if(!offsets.empty() && verify_indexed_zip(mapping.data+data,item,offsets,restartWorkers,stopped,indexedDone))
+                        continue;
+                    if(stopped)return;
+                }
+                struct Consumption {uint64_t done,limit,reported;const atomic<bool>& stop;};
+                Consumption state{0,item.m_uncomp_size,indexedDone,stopped};
+                auto consume=[](void* context,mz_uint64 offset,const void*,size_t bytes)->size_t {
+                    auto& state=*static_cast<Consumption*>(context);
+                    if(cancelled() || state.stop || offset!=state.done || bytes>state.limit-state.done)return 0;
+                    state.done+=bytes;
+                    advance_to(state.done,state.reported);
+                    return bytes;
+                };
+                if(!mz_zip_reader_extract_to_callback(&metadata,i,consume,&state,0) || state.done!=item.m_uncomp_size ||
+                    (!state.done && item.m_crc32)) {
+                    if(stopped)return;
+                    damaged();
+                }
+            }
+        }catch(...) {
+            lock_guard guard(failureLock);
+            if(!failure)failure=current_exception();
+            stopped=true;
         }
-    }
+    };
+    run_file_workers(total>=8u<<20?min(threads,8u):1,count,worker);
+    if(cancelled())fail("Cancelled");
+    if(failure)rethrow_exception(failure);
     return count;
 }
 
-static void verify_archive(const fs::path& path,bool passwordFromStdin) {
+static void verify_archive(const fs::path& path,bool passwordFromStdin,unsigned threads) {
     size_t count=0;
     if(advanced::needed(path))count=advanced::verify(path,passwordFromStdin);
-    else try{count=verify_zip(path);}catch(const ZipNeedsAdvancedReader&){count=advanced::verify(path,passwordFromStdin);}
+    else try{count=verify_zip(path,threads);}catch(const ZipNeedsAdvancedReader&){count=advanced::verify(path,passwordFromStdin);}
     cout<<"Test passed: "<<utf8(path.wstring())<<" ("<<count<<" entries)\n";
 }
 static int show_help(ostream& out,int result) {
@@ -1161,7 +1400,7 @@ static int show_help(ostream& out,int result) {
         "       fw3 extract <archive>... [--output <dir>] [--threads <n|auto>] [--include <path>] [--include-file <UTF-8 file>]\n"
         "                   [--changed-only | --preview-changes] [--password-stdin] [--on-conflict <ask|overwrite|skip|fail>]\n"
         "       fw3 list <archive> [--json] [--password-stdin]\n"
-        "       fw3 test <archive> [--password-stdin]\n"
+        "       fw3 test <archive> [--threads <n|auto>] [--password-stdin]\n"
         "       fw3 update <zip> [--within <member-folder>] [--add <file-or-folder>]... [--remove <member>]...\n"
         "       fw3 protect <zip> --password-stdin\n"
         "       fw3 repair <recovery-file>\n"
@@ -1172,6 +1411,7 @@ static int show_help(ostream& out,int result) {
 
 int wmain(int argc,wchar_t** argv) {
     HANDLE listingError=nullptr;
+    unique_ptr<ListingWriter> listingPipe;
     try {
         if(argc==3 && wstring_view(argv[1])==L"image-stream")return image_stream::run(argv[2]);
         if(argc==2 && wstring_view(argv[1])==L"--help")return show_help(cout,0);
@@ -1268,18 +1508,33 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(cmd==L"list" || cmd==L"list-details") {
             if(inputs.size()!=1)fail("List requires exactly one archive");
-            const auto rows=list_archive(inputs[0],cmd==L"list-details" && resultHandle,passwordFromStdin);
-            if(resultHandle) {
-                write_listing(resultHandle,rows,cmd==L"list-details");
+            if(cmd==L"list-details" && resultHandle && GetFileType(resultHandle)==FILE_TYPE_PIPE) {
+                listingPipe.reset(new ListingWriter{resultHandle});
+                if(advanced::needed(inputs[0])) {
+                    const advanced::Reader reader(inputs[0],true,passwordFromStdin);
+                    listingPipe->count(static_cast<DWORD>(reader.rows.size()));
+                    for(const auto& row:reader.rows)listingPipe->row(row,true);
+                }else read_zip_listing(inputs[0],
+                    [&](DWORD count){listingPipe->count(count);},[&](const ListingRow& row){listingPipe->row(row,true);});
+                if(!listingPipe->flush())fail("Cannot write archive listing");
+                CloseHandle(resultHandle);
                 resultHandle=nullptr;
-            }else if(json)write_json_listing(rows);
-            else for(const auto& row:rows)cout<<utf8(row.name)<<"\t"<<row.size<<"\n";
+                listingError=nullptr;
+                listingPipe.reset();
+            }else {
+                const auto rows=list_archive(inputs[0],cmd==L"list-details" && resultHandle,passwordFromStdin);
+                if(resultHandle) {
+                    write_listing(resultHandle,rows,cmd==L"list-details");
+                    resultHandle=nullptr;
+                }else if(json)write_json_listing(rows);
+                else for(const auto& row:rows)cout<<utf8(row.name)<<"\t"<<row.size<<"\n";
+            }
         }else if(cmd==L"repair") {
             if(inputs.size()!=1)fail("Select one recovery file");
             rescue::repair(inputs.front());
         }else if(cmd==L"test") {
             if(inputs.size()!=1)fail("Test requires exactly one archive");
-            verify_archive(inputs.front(),passwordFromStdin);
+            verify_archive(inputs.front(),passwordFromStdin,threads);
         }else if(cmd==L"update") {
             if(inputs.size()!=1)fail("Update requires exactly one ZIP");
             for(auto& input:addInputs)additions.push_back({move(input),within});
@@ -1368,7 +1623,8 @@ int wmain(int argc,wchar_t** argv) {
             detail=wide(fsError->code().message(),CP_ACP);
             if(!fsError->path1().empty())detail+=L"\n"+fsError->path1().wstring();
         }else detail=wide(e.what(),CP_ACP);
-        if(listingError) {
+        if(listingPipe)listingPipe->write_error(detail);
+        else if(listingError) {
             LARGE_INTEGER zero{};
             DWORD bytes=0,length=static_cast<DWORD>(min<size_t>(detail.size(),4096));
             if(SetFilePointerEx(listingError,zero,nullptr,FILE_BEGIN)) {

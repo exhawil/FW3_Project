@@ -21,10 +21,18 @@
 #include <wrl/implements.h>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <atomic>
 #include <thread>
 #include <cstring>
+#include <array>
+#include <bit>
+#include <functional>
+#include <span>
+#include <type_traits>
+#include <utility>
 #include "archive_paths.h"
+#include "listing_protocol.h"
 #include "selection_manifest.h"
 #include "zip_revision.h"
 #pragma comment(lib,"shlwapi.lib")
@@ -39,28 +47,60 @@ static std::wstring archiveName;
 #pragma comment(lib,"msimg32.lib")
 
 struct Row {
-    std::wstring path, name;
+    std::wstring_view path;
+    int parent = 0;
+    uint16_t nameOffset = 0;
     bool directory = false;
+    bool childrenSorted = true;
     uint64_t size = 0, packed = UINT64_MAX;
     int64_t modified = 0;
-    int parent = 0;
-    std::vector<int> children;
+    std::unique_ptr<std::vector<int>> childIndices;
     HTREEITEM node = nullptr;
+    std::wstring_view basename() const noexcept {return path.substr(nameOffset);}
+    const std::vector<int>& children() const noexcept {
+        static const std::vector<int> empty;
+        return childIndices?*childIndices:empty;
+    }
 };
-static auto rowStorage=std::make_shared<std::vector<Row>>(1);
-static auto& rows=*rowStorage;
+struct RowStorage {
+    std::vector<std::unique_ptr<wchar_t[]>> pathBlocks;
+    std::vector<Row> rows{1};
+    wchar_t* nextPath=nullptr;
+    size_t remaining=0;
+
+    std::wstring_view storePath(std::wstring_view path) {
+        const size_t needed=path.size()+1;
+        if(needed>remaining) {
+            remaining=std::max<size_t>(needed,pathBlocks.empty()?4096:32768);
+            pathBlocks.push_back(std::make_unique_for_overwrite<wchar_t[]>(remaining));
+            nextPath=pathBlocks.back().get();
+        }
+        auto* start=nextPath;
+        std::copy(path.begin(),path.end(),start);
+        start[path.size()]=L'\0';
+        nextPath+=needed;
+        remaining-=needed;
+        return {start,path.size()};
+    }
+};
+static auto rowStorage=std::make_shared<RowStorage>();
+static auto& rows=rowStorage->rows;
 static std::wstring archivePath, guiExe;
 static std::wstring archiveRevision;
 struct ListingJob {
     HANDLE file=INVALID_HANDLE_VALUE, process=nullptr;
     HANDLE source=INVALID_HANDLE_VALUE;
+    HANDLE childJob=nullptr;
+    const HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     std::atomic<bool> cancelled=false, finished=false;
     DWORD result=1;
     size_t folders=0;
-    std::vector<Row> rows{1};
+    RowStorage storage;
     std::wstring error;
     ~ListingJob() {
         if(process)CloseHandle(process);
+        if(childJob)CloseHandle(childJob);
+        if(ready)CloseHandle(ready);
         if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
         if(source!=INVALID_HANDLE_VALUE)CloseHandle(source);
     }
@@ -81,6 +121,7 @@ static int splitterStart=0;
 static int current = 0;
 static HANDLE extraction = nullptr;
 static bool loaded = false;
+static bool closingViewer=false;
 static bool folderSelected = false;
 static std::vector<std::wstring> zipChanges;
 static bool refreshAfterMutation=false;
@@ -88,24 +129,108 @@ static constexpr int searchId=9;
 static constexpr int previewChangesId=10;
 static constexpr int editZipId=11,saveZipId=12;
 static constexpr UINT_PTR viewTimer=4;
+static constexpr UINT_PTR selectionTimer=5;
+static constexpr UINT viewDebounce=56;
 static std::wstring listingSummary,searchText;
+static const wchar_t* columns[]={L"이름",L"압축 크기",L"원본 크기",L"파일 종류",L"수정한 날짜"};
+static bool visible[]={true,true,true,true,true};
 static int sortColumn=0;
-static bool sortAscending=true,customRows=false,viewPending=false;
-static std::vector<int> displayed;
+static bool sortAscending=true,customRows=false,viewPending=false,announceSort=false;
+static ULONGLONG viewReadyAt=0;
+struct SortSelection {
+    static constexpr int missing=-2;
+    std::vector<uint64_t> selectedRows;
+    size_t selectedCount=0;
+    int focus=missing, anchor=missing;
+    int capturedThrough=-1;
+    bool selectedParent=false, allRows=false;
+    bool verifyingRuns=false;
+    size_t verifiedCount=0;
+    bool contains(int id) const {
+        return (selectedRows[static_cast<size_t>(id)/64]>>(id%64))&1;
+    }
+};
+static std::optional<SortSelection> selectionBeforeSort;
+static bool capturingSelection=false,captureDirty=false;
+struct SelectionRestore {
+    size_t next=0;
+    size_t first=0,end=0,remaining=0;
+    int parentOffset=0,focus=-1,anchor=-1;
+};
+static std::optional<SelectionRestore> selectionRestore;
+static bool restoringSelection=false;
+class ListSelectionHints {
+    std::vector<uint64_t> selected;
+    int count=0;
+public:
+    void reset(int itemCount) {
+        // Selection is still available from the control if the hint cannot be stored.
+        try {
+            selected.assign((static_cast<size_t>(itemCount)+63)/64,0);
+            count=itemCount;
+        }catch(const std::bad_alloc&) {
+            selected.clear();
+            count=0;
+        }
+    }
+    void set(int first,int last,bool select) {
+        first=std::max(0,first);
+        last=std::min(count-1,last);
+        if(first>last)return;
+        const size_t low=static_cast<size_t>(first)/64,high=static_cast<size_t>(last)/64;
+        const auto left=UINT64_MAX<<(first%64);
+        const auto right=UINT64_MAX>>(63-last%64);
+        const auto apply=[&](size_t word,uint64_t mask){
+            if(select)selected[word]|=mask;
+            else selected[word]&=~mask;
+        };
+        if(low==high)apply(low,left&right);
+        else {
+            apply(low,left);
+            std::fill(selected.begin()+low+1,selected.begin()+high,select?UINT64_MAX:0);
+            apply(high,right);
+        }
+    }
+    void setAll(bool select){set(0,count-1,select);}
+    int find(int first,bool select) const {
+        if(first>=count)return count;
+        auto word=static_cast<size_t>(first)/64;
+        auto bits=(select?selected[word]:~selected[word])&(UINT64_MAX<<(first%64));
+        while(!bits) {
+            if(++word==selected.size())return count;
+            bits=select?selected[word]:~selected[word];
+        }
+        return static_cast<int>(std::min(static_cast<size_t>(count),word*64+std::countr_zero(bits)));
+    }
+    int size() const{return count;}
+};
+static ListSelectionHints selectionHints;
 struct ViewJob {
+    const HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     std::atomic<bool> cancelled=false,finished=false;
+    std::wstring query;
+    int column{};
+    int folder{};
+    bool ascending{};
     bool failed=false;
     std::vector<int> matches;
+
+    ~ViewJob(){if(ready)CloseHandle(ready);}
+    void complete() noexcept {
+        finished.store(true,std::memory_order_release);
+        SetEvent(ready);
+    }
 };
-static std::shared_ptr<ViewJob> viewJob;
+struct ViewCancelled {};
+static std::shared_ptr<ViewJob> viewJob,displayedView,searchBase;
 static std::map<std::wstring,int> iconCache;
 #include "command_line.h"
 static std::wstring fold(std::wstring s){for(auto& c:s)c=(wchar_t)towlower(c);return s;}
 static std::wstring_view extensionView(const Row& row) {
-    auto dot=row.path.find_last_of(L'.');
-    auto slash=row.path.find_last_of(L'/');
-    if(row.directory || dot==std::wstring::npos || (slash!=std::wstring::npos && dot<slash)) return {};
-    return std::wstring_view(row.path).substr(dot+1);
+    if(row.directory)return {};
+    const auto name=row.basename();
+    const auto dot=name.find_last_of(L'.');
+    return dot==std::wstring_view::npos?std::wstring_view{}:name.substr(dot+1);
 }
 static std::wstring extension(const Row& row) {return std::wstring(extensionView(row));}
 static int shellIcon(bool directory,const std::wstring& ext) {
@@ -146,61 +271,158 @@ static void updateDetailIcons() {
 }
 
 struct ListingBytes {
-    const unsigned char* next;
-    size_t remaining;
+    HANDLE file;
+    std::array<unsigned char,listing_protocol::bufferSize> buffer;
+    size_t next=0, end=0;
+
+    ~ListingBytes() {CloseHandle(file);}
+
     bool read(void* out,size_t size) {
-        if(size>remaining)return false;
-        std::memcpy(out,next,size);
-        next+=size;
-        remaining-=size;
+        auto* destination=static_cast<unsigned char*>(out);
+        while(size) {
+            if(next==end) {
+                DWORD bytes=0;
+                if(!ReadFile(file,buffer.data(),static_cast<DWORD>(buffer.size()),&bytes,nullptr) || !bytes)return false;
+                next=0;
+                end=bytes;
+            }
+            const auto count=std::min(size,end-next);
+            std::memcpy(destination,buffer.data()+next,count);
+            destination+=count;
+            next+=count;
+            size-=count;
+        }
         return true;
+    }
+
+    bool finished() const {
+        if(next!=end)return false;
+        unsigned char extra;
+        DWORD bytes=0;
+        return !ReadFile(file,&extra,1,&bytes,nullptr) && GetLastError()==ERROR_BROKEN_PIPE;
+    }
+
+    bool read_length(DWORD& length,std::wstring& error) {
+        if(!read(&length,sizeof(length)))return false;
+        if(length!=listing_protocol::error)return true;
+        if(read(&length,sizeof(length)) && length && length<=listing_protocol::maxError) {
+            std::wstring message(length,L'\0');
+            if(read(message.data(),length*sizeof(wchar_t)))error=std::move(message);
+        }
+        return false;
     }
 };
 
-static bool loadRows(ListingJob& job,ListingBytes data) {
-    DWORD count;
-    if(!data.read(&count,4) || count>1000000 || count>data.remaining/32)return false;
-    auto& rows=job.rows;
-    rows.reserve(static_cast<size_t>(count)+1);
-    using FolderKey=std::pair<int,std::wstring>;
-    const auto byFolder=[](const FolderKey& a,const FolderKey& b) {
+using FolderKey=std::pair<int,std::wstring_view>;
+struct FolderOrder {
+    using is_transparent=void;
+    const std::vector<Row>& rows;
+
+    FolderKey key(int index) const noexcept {
+        const auto& row=rows[index];
+        return {row.parent,row.basename()};
+    }
+    bool operator()(FolderKey a,FolderKey b) const noexcept {
         return a.first!=b.first?a.first<b.first:volumes::compare_paths(a.second,b.second)<0;
-    };
-    std::map<FolderKey,int,decltype(byFolder)> folders(byFolder);
+    }
+    bool operator()(int a,int b) const noexcept {return (*this)(key(a),key(b));}
+    bool operator()(int a,FolderKey b) const noexcept {return (*this)(key(a),b);}
+    bool operator()(FolderKey a,int b) const noexcept {return (*this)(a,key(b));}
+};
+
+static bool childBefore(const std::vector<Row>& rows,int left,int right) noexcept {
+    const auto& a=rows[left];
+    const auto& b=rows[right];
+    if(a.directory!=b.directory)return a.directory;
+    return volumes::compare_paths(a.basename(),b.basename())<0;
+}
+
+static bool loadRows(ListingJob& job,ListingBytes& data) {
+    DWORD count;
+    if(!data.read_length(count,job.error) || count>listing_protocol::maxEntries)return false;
+    auto& rows=job.storage.rows;
+    // Implicit directories are missing from the record count. Leave room for common ZIP layouts.
+    rows.reserve(static_cast<size_t>(count)+count/64+16);
+    const FolderOrder byFolder{rows};
+    // Folder names live in the rows. Indices stay valid if the row vector grows.
+    std::set<int,FolderOrder> folders(byFolder);
+    std::vector<int> recentParents;
+    int lastFolder=0;
+    std::wstring path;
     for (DWORD i=0;i<count;++i) {
         DWORD length, directory;
         uint64_t size, packed;
         int64_t modified;
-        if(job.cancelled || !data.read(&length,4) || !length || length>32767)return false;
-        std::wstring path(length,L'\0');
+        if(job.cancelled || !data.read_length(length,job.error) || !length || length>listing_protocol::maxPath)return false;
+        path.resize(length);
         if(!data.read(path.data(),length*2) || !data.read(&size,8) || !data.read(&directory,4)
             || !data.read(&packed,8) || !data.read(&modified,8))return false;
         std::replace(path.begin(),path.end(),L'\\',L'/');
         while (!path.empty() && path.back()==L'/') path.pop_back();
         int parent=0;
-        for (size_t pos=0;pos<path.size();) {
+        size_t pos=0;
+        std::wstring_view parentPath;
+        int* cacheSlot=nullptr;
+        if(lastFolder) {
+            const auto& prefix=rows[lastFolder].path;
+            if(path.size()>prefix.size() && path[prefix.size()]==L'/' && path.starts_with(prefix)) {
+                parent=lastFolder;
+                pos=prefix.size()+1;
+            }else {
+                const auto slash=path.rfind(L'/');
+                if(slash!=std::wstring::npos) {
+                    parentPath=std::wstring_view(path).substr(0,slash);
+                    if(recentParents.empty())recentParents.resize(std::bit_ceil(std::min<DWORD>(count,32768)));
+                    auto& cached=recentParents[std::hash<std::wstring_view>{}(parentPath)&(recentParents.size()-1)];
+                    cacheSlot=&cached;
+                    if(cached && rows[cached].path==parentPath) {
+                        parent=cached;
+                        pos=slash+1;
+                    }
+                }
+                if(!parent && slash!=std::wstring::npos) {
+                    const auto shared=static_cast<size_t>(std::mismatch(prefix.begin(),prefix.end(),path.begin(),path.end()).first-prefix.begin());
+                    for(int ancestor=rows[lastFolder].parent;ancestor;ancestor=rows[ancestor].parent) {
+                        const auto& candidate=rows[ancestor].path;
+                        if(candidate.size()<=shared && candidate.size()<path.size() &&
+                           path[candidate.size()]==L'/' && path.starts_with(candidate)) {
+                            parent=ancestor;
+                            pos=candidate.size()+1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        while(pos<path.size()) {
+            if(rows.size()>=INT_MAX)return false;
             size_t end=path.find(L'/',pos);
             bool last=end==std::wstring::npos;
-            auto name=path.substr(pos,end-pos);
             bool folder=!last || directory;
-            int index=static_cast<int>(rows.size());
-            bool insert=true;
+            if(last && cacheSlot && parent && rows[parent].path==parentPath)*cacheSlot=parent;
+            const int next=static_cast<int>(rows.size());
+            int index=next;
+            auto hint=folders.end();
             if (folder) {
-                auto result=folders.emplace(std::make_pair(parent,name),index);
-                index=result.first->second;
-                insert=result.second;
+                const FolderKey key{parent,std::wstring_view(path).substr(pos,end-pos)};
+                hint=folders.lower_bound(key);
+                if(hint!=folders.end() && !byFolder(key,*hint))index=*hint;
             }
-            if (insert) {
+            if (index==next) {
                 if(folder)++job.folders;
-                rows[parent].children.push_back(index);
+                auto& children=rows[parent].childIndices;
+                if(!children)children=std::make_unique<std::vector<int>>();
+                children->push_back(index);
                 Row row;
-                row.path=path.substr(0,end);
-                row.name=name;
+                row.path=job.storage.storePath(std::wstring_view(path).substr(0,end));
+                row.nameOffset=static_cast<uint16_t>(pos);
                 row.directory=folder;
                 row.parent=parent;
                 rows.push_back(std::move(row));
+                if(folder)folders.emplace_hint(hint,index);
             }
             if (last) {
+                lastFolder=folder?index:parent;
                 rows[index].size=size;
                 rows[index].packed=packed;
                 rows[index].modified=modified;
@@ -210,44 +432,52 @@ static bool loadRows(ListingJob& job,ListingBytes data) {
             pos=end+1;
         }
     }
-    for(auto& row:rows) {
+    unsigned comparisons=0;
+    const auto before=[&](int a,int b) {
+        if((++comparisons&255)==0 && job.cancelled.load(std::memory_order_relaxed))throw ViewCancelled{};
+        return childBefore(rows,a,b);
+    };
+    const auto& top=rows[0].children();
+    const int firstFolder=top.size()==1 && rows[top.front()].directory?top.front():0;
+    constexpr size_t deferSortAt=4096;
+    for(size_t index=0;index<rows.size();++index) {
         if(job.cancelled)return false;
-        if(row.children.size()<2)continue;
-        std::stable_sort(row.children.begin(),row.children.end(),[&rows](int a,int b){
-            if(rows[a].directory!=rows[b].directory)return rows[a].directory;
-            return CompareStringOrdinal(rows[a].name.c_str(),-1,rows[b].name.c_str(),-1,TRUE)==CSTR_LESS_THAN;
-        });
+        auto& row=rows[index];
+        if(!row.childIndices)continue;
+        auto& children=*row.childIndices;
+        auto end=children.end();
+        if(index && index!=static_cast<size_t>(firstFolder) && children.size()>=deferSortAt) {
+            // The tree needs its directory prefix now. Sort the remaining files when opened.
+            end=std::stable_partition(children.begin(),end,[&rows](int child){return rows[child].directory;});
+            row.childrenSorted=std::is_sorted(end,children.end(),before);
+        }
+        if(!std::is_sorted(children.begin(),end,before))
+            std::stable_sort(children.begin(),end,before);
     }
     return true;
 }
 
 static void readListing(ListingJob& job) {
+    bool loadedRows=false;
+    {
+        ListingBytes data{std::exchange(job.file,INVALID_HANDLE_VALUE)};
+        try{loadedRows=loadRows(job,data) && data.finished();}
+        catch(const ViewCancelled&){}
+    } // Close the pipe before joining even if the child sent incomplete or invalid data.
     DWORD code=1;
     if(WaitForSingleObject(job.process,INFINITE)!=WAIT_OBJECT_0 ||
        !GetExitCodeProcess(job.process,&code) || job.cancelled)return;
-    if(code==2){job.result=2;return;}
-    LARGE_INTEGER size{};
-    if(!GetFileSizeEx(job.file,&size) || size.QuadPart<4 || uint64_t(size.QuadPart)>SIZE_MAX)return;
-    HANDLE mapping=CreateFileMappingW(job.file,nullptr,PAGE_READONLY,0,0,nullptr);
-    if(!mapping)return;
-    const auto* bytes=static_cast<const unsigned char*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,0));
-    CloseHandle(mapping);
-    if(!bytes)return;
-    struct Unmap {const void* bytes;~Unmap(){UnmapViewOfFile(bytes);}} unmap{bytes};
-    ListingBytes data{bytes,static_cast<size_t>(size.QuadPart)};
-    if(code==0) {
-        if(loadRows(job,data))job.result=0;
-    }else {
-        DWORD length=0;
-        if(data.read(&length,4) && length && length<=4096) {
-            std::wstring message(length,L'\0');
-            if(data.read(message.data(),length*2))job.error=std::move(message);
-        }
-    }
+    if(code==2 || (code==0 && loadedRows))job.result=code;
+}
+
+static const std::vector<int>& visibleRows() noexcept {
+    static const std::vector<int> empty;
+    if(!customRows)return rows[current].children();
+    return displayedView?displayedView->matches:empty;
 }
 
 static int rowAt(int item) {
-    const auto& visible=customRows?displayed:rows[current].children;
+    const auto& visible=visibleRows();
     int offset=item-(current!=0 && searchText.empty());
     if(offset<0 || static_cast<size_t>(offset)>=visible.size())return -1;
     return visible[offset];
@@ -256,89 +486,576 @@ static int rowAt(int item) {
 static void updateActions() {
     int first=ListView_GetNextItem(list,-1,LVNI_SELECTED);
     bool selected=first>=0 && (rowAt(first)>=0 || ListView_GetNextItem(list,first,LVNI_SELECTED)>=0);
-    EnableWindow(buttons[1],loaded && !extraction && (selected || first<0));
-    EnableWindow(buttons[3],loaded && !extraction && (selected || folderSelected));
+    const bool selectionReady=loaded && !extraction && !selectionBeforeSort;
+    EnableWindow(buttons[1],selectionReady && (selected || first<0));
+    EnableWindow(buttons[3],selectionReady && (selected || folderSelected));
     EnableWindow(buttons[4],current!=0);
     EnableWindow(buttons[7],loaded && !extraction);
     EnableWindow(buttons[8],loaded && !extraction);
     const bool zip=loaded && !extraction && !archiveRevision.empty();
-    EnableWindow(buttons[9],zip);
+    EnableWindow(buttons[9],zip && !selectionBeforeSort);
     EnableWindow(buttons[10],zip && !zipChanges.empty());
     EnableWindow(searchBox,loaded);
 }
 
-static void showDisplayedRows() {
+static void copySelectionRun(SortSelection& saved,const std::vector<int>& order,size_t first,size_t end) {
+    for(size_t i=first;i<end;++i) {
+        const int id=order[i];
+        saved.selectedRows[static_cast<size_t>(id)/64]|=uint64_t{1}<<(id%64);
+    }
+}
+
+static SortSelection captureSortSelection() {
+    SortSelection saved;
+    const int parentOffset=current!=0 && searchText.empty();
+    const auto identity=[&](int item){
+        return item<0 || item>=ListView_GetItemCount(list)?SortSelection::missing:rowAt(item);
+    };
+    saved.focus=identity(ListView_GetNextItem(list,-1,LVNI_FOCUSED));
+    saved.anchor=identity(ListView_GetSelectionMark(list));
+    saved.selectedParent=parentOffset && ListView_GetItemCount(list)>0 &&
+        (ListView_GetItemState(list,0,LVIS_SELECTED)&LVIS_SELECTED);
+    saved.selectedCount=ListView_GetSelectedCount(list)-saved.selectedParent;
+    saved.allRows=saved.selectedCount && saved.selectedCount==visibleRows().size();
+    if(saved.selectedCount && !saved.allRows) {
+        saved.selectedRows.resize((rows.size()+63)/64);
+        const int first=ListView_GetNextItem(list,parentOffset-1,LVNI_SELECTED);
+        const auto end=static_cast<size_t>(first)+saved.selectedCount;
+        const auto& order=visibleRows();
+        // The count and the absence of a later selection prove that this range has no holes.
+        if(first>=parentOffset && end<=order.size()+parentOffset &&
+           ListView_GetNextItem(list,static_cast<int>(end-1),LVNI_SELECTED)<0) {
+            copySelectionRun(saved,order,first-parentOffset,end-parentOffset);
+            saved.capturedThrough=static_cast<int>(end-1);
+        }else if(saved.selectedCount>2048 && selectionHints.size()==static_cast<int>(order.size())+parentOffset) {
+            saved.verifyingRuns=true;
+            saved.capturedThrough=parentOffset-1;
+        }
+    }
+    return saved;
+}
+
+class SelectionSlice {
+    LARGE_INTEGER start{},frequency{};
+    unsigned operations=0;
+public:
+    explicit SelectionSlice(bool timed) {
+        if(!timed)return;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+    }
+    bool expired() {
+        if(!frequency.QuadPart || (++operations&31))return false;
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        return now.QuadPart-start.QuadPart>=frequency.QuadPart/125;
+    }
+};
+
+static bool readSortSelection(SortSelection& saved,bool timed) {
+    if(saved.selectedRows.empty())return true;
+    SelectionSlice slice(timed);
+    if(saved.verifyingRuns) {
+        const auto& order=visibleRows();
+        const int parentOffset=current!=0 && searchText.empty();
+        const int count=selectionHints.size();
+        for(;;) {
+            // An exact total and an empty gap after each run prove that the
+            // control's selection occupies every row in the proposed runs.
+            const int first=selectionHints.find(saved.capturedThrough+1,true);
+            const int native=ListView_GetNextItem(list,saved.capturedThrough,LVNI_SELECTED);
+            if(first==count) {
+                if(native<0 && saved.verifiedCount==saved.selectedCount)return true;
+                break;
+            }
+            if(first!=native)break;
+            const int end=selectionHints.find(first,false);
+            const auto length=static_cast<size_t>(end-first);
+            if(length>saved.selectedCount-saved.verifiedCount)break;
+            copySelectionRun(saved,order,first-parentOffset,end-parentOffset);
+            saved.capturedThrough=end-1;
+            saved.verifiedCount+=length;
+            if(slice.expired())return false;
+        }
+        // A missed notification can only cost another read from the control.
+        std::fill(saved.selectedRows.begin(),saved.selectedRows.end(),0);
+        saved.verifyingRuns=false;
+        saved.capturedThrough=parentOffset-1;
+    }
+    while((saved.capturedThrough=ListView_GetNextItem(list,saved.capturedThrough,LVNI_SELECTED))>=0) {
+        const auto id=rowAt(saved.capturedThrough);
+        if(id>=0)saved.selectedRows[static_cast<size_t>(id)/64]|=uint64_t{1}<<(id%64);
+        if(slice.expired())return false;
+    }
+    return true;
+}
+
+static void announceViewStatus();
+
+static bool selectNativeRange(int first,int last) {
+    BYTE original[256]{},shifted[256]{};
+    if(!GetKeyboardState(original))return false;
+    std::copy_n(original,std::size(original),shifted);
+    // The owner-data list handles Shift+Down as a single range change. Change only
+    // this UI thread's input state while calling the control, without moving HWND focus.
+    shifted[VK_SHIFT]=shifted[VK_LSHIFT]=0x80;
+    for(auto key:{VK_RSHIFT,VK_CONTROL,VK_LCONTROL,VK_RCONTROL,VK_MENU,VK_LMENU,VK_RMENU})
+        shifted[key]=0;
+    if(!SetKeyboardState(shifted))return false;
+    ListView_SetItemState(list,last-1,LVIS_FOCUSED,LVIS_FOCUSED);
+    ListView_SetSelectionMark(list,first);
+    SendMessageW(list,WM_KEYDOWN,VK_DOWN,1);
+    SetKeyboardState(original);
+    const bool applied=ListView_GetSelectedCount(list)==static_cast<UINT>(last-first+1) &&
+        ListView_GetNextItem(list,-1,LVNI_SELECTED)==first &&
+        ListView_GetNextItem(list,last,LVNI_SELECTED)<0;
+    const auto focused=ListView_GetNextItem(list,-1,LVNI_FOCUSED);
+    if(focused>=0)ListView_SetItemState(list,focused,0,LVIS_FOCUSED);
+    if(!applied)ListView_SetItemState(list,-1,0,LVIS_SELECTED);
+    return applied;
+}
+
+static SelectionRestore beginSortSelection(const SortSelection& saved) {
+    const auto& visible=visibleRows();
+    const int parentOffset=current!=0 && searchText.empty();
+    const bool selectAll=saved.allRows || saved.selectedCount>visible.size()/2;
+    SelectionRestore restore;
+    restore.parentOffset=parentOffset;
+    if(parentOffset && saved.focus==-1)restore.focus=0;
+    if(parentOffset && saved.anchor==-1)restore.anchor=0;
+    if(selectAll)restore.end=visible.size();
+    restore.remaining=selectAll?visible.size()-saved.selectedCount:saved.selectedCount;
+    // For a large selection, find the span that saves the most individual updates.
+    // Each selected row saves one update and each hole adds one update.
+    if(saved.selectedCount>2048 && !saved.selectedRows.empty()) {
+        size_t start=0,first=0,end=0;
+        int score=0,best=0;
+        for(size_t i=0;i<visible.size();++i) {
+            score+=saved.contains(visible[i])?1:-1;
+            if(score>best) {
+                best=score;
+                first=start;
+                end=i+1;
+            }else if(score<0) {
+                score=0;
+                start=i+1;
+            }
+        }
+        if(saved.selectedCount-static_cast<size_t>(best)+2048<restore.remaining &&
+           selectNativeRange(static_cast<int>(first)+parentOffset,static_cast<int>(end)+parentOffset-1)) {
+            restore.first=first;
+            restore.end=end;
+            restore.remaining=saved.selectedCount-best;
+            if(saved.selectedParent)ListView_SetItemState(list,0,LVIS_SELECTED,LVIS_SELECTED);
+            return restore;
+        }
+    }
+    if(selectAll)ListView_SetItemState(list,-1,LVIS_SELECTED,LVIS_SELECTED);
+    if(parentOffset && saved.selectedParent!=selectAll)
+        ListView_SetItemState(list,0,saved.selectedParent?LVIS_SELECTED:0,LVIS_SELECTED);
+    return restore;
+}
+
+static bool restoreSortSelection(const SortSelection& saved,SelectionRestore& restore,bool timed) {
+    SelectionSlice slice(timed);
+    const auto& visible=visibleRows();
+    while(restore.next<visible.size()) {
+        if(!restore.remaining && (saved.focus<0 || restore.focus>=0) &&
+           (saved.anchor<0 || restore.anchor>=0))break;
+        const auto i=restore.next++;
+        const int id=visible[i],item=static_cast<int>(i)+restore.parentOffset;
+        if(restore.remaining) {
+            const bool selected=saved.contains(id);
+            if(selected!=(i>=restore.first && i<restore.end)) {
+                ListView_SetItemState(list,item,selected?LVIS_SELECTED:0,LVIS_SELECTED);
+                --restore.remaining;
+            }
+        }
+        if(id==saved.focus)restore.focus=item;
+        if(id==saved.anchor)restore.anchor=item;
+        if(slice.expired())return false;
+    }
+    if(restore.focus>=0)ListView_SetItemState(list,restore.focus,LVIS_FOCUSED,LVIS_FOCUSED);
+    ListView_SetSelectionMark(list,restore.anchor);
+    return true;
+}
+
+static void stopSelectionRestore(HWND w) {
+    if(!selectionRestore && !capturingSelection)return;
+    KillTimer(w,selectionTimer);
+    selectionRestore.reset();
+    capturingSelection=false;
+    captureDirty=false;
+}
+
+static void continueSelectionRestore(HWND w) {
+    if(!selectionRestore || !selectionBeforeSort)return;
+    restoringSelection=true;
+    const bool done=restoreSortSelection(*selectionBeforeSort,*selectionRestore,true);
+    restoringSelection=false;
+    if(!done)return;
+    const int focus=selectionRestore->focus;
+    stopSelectionRestore(w);
+    selectionBeforeSort.reset();
+    if(ListView_GetSelectedCount(list)>0)folderSelected=false;
+    if(ListView_GetItemCount(list))ListView_EnsureVisible(list,std::max(0,focus),FALSE);
+    updateActions();
+    announceViewStatus();
+}
+
+static void discardSelectionRestore(HWND w) {
+    if(!selectionRestore)return;
+    stopSelectionRestore(w);
+    selectionBeforeSort.reset();
+    restoringSelection=true;
     ListView_SetItemState(list,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
-    const auto count=static_cast<int>(customRows?displayed.size():rows[current].children.size())+(current!=0 && searchText.empty());
+    ListView_SetSelectionMark(list,-1);
+    restoringSelection=false;
+    updateActions();
+    announceViewStatus();
+}
+
+static void showDisplayedRows(bool sortFinished=false) {
+    restoringSelection=true;
+    ListView_SetItemState(list,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
+    ListView_SetSelectionMark(list,-1);
+    const auto count=static_cast<int>(visibleRows().size())+(current!=0 && searchText.empty());
     ListView_SetItemCountEx(list,count,0);
-    if(count)ListView_EnsureVisible(list,0,FALSE);
+    selectionHints.reset(count);
+    int focus=-1;
+    if(sortFinished && selectionBeforeSort) {
+        auto restore=beginSortSelection(*selectionBeforeSort);
+        if(restore.remaining>2048 && SetTimer(GetParent(list),selectionTimer,USER_TIMER_MINIMUM,nullptr)) {
+            selectionRestore=restore;
+            SetWindowTextW(status,L"선택 항목을 복원하는 중…");
+        }else {
+            restoreSortSelection(*selectionBeforeSort,restore,false);
+            focus=restore.focus;
+            selectionBeforeSort.reset();
+        }
+    }
+    restoringSelection=false;
+    if(!selectionRestore) {
+        if(ListView_GetSelectedCount(list)>0)folderSelected=false;
+        if(count)ListView_EnsureVisible(list,std::max(0,focus),FALSE);
+    }
     InvalidateRect(list,nullptr,TRUE);
     updateActions();
 }
 
+static void reportViewFailure() {
+    SetWindowTextW(status,L"목록을 갱신할 수 없습니다.");
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,status,OBJID_CLIENT,CHILDID_SELF);
+}
+
+static bool canNarrow(const ViewJob& base) {
+    // Filtering the previous result preserves its order for the same sort settings.
+    return !base.query.empty() && searchText.starts_with(base.query) &&
+        base.column==sortColumn && base.ascending==sortAscending &&
+        std::all_of(searchText.begin(),searchText.end(),[](wchar_t c){return c<128;});
+}
+
+static bool sameSearch(const ViewJob& base) {
+    return !searchText.empty() && searchText==base.query;
+}
+
+class PathSearch {
+    std::wstring_view query;
+    std::wstring ascii;
+    std::array<size_t,128> skip;
+
+    static wchar_t lowerAscii(wchar_t ch) noexcept {
+        return ch>=L'A' && ch<=L'Z'?ch+(L'a'-L'A'):ch;
+    }
+
+    static bool isAscii(std::wstring_view path) noexcept {
+        static_assert(sizeof(wchar_t)==2);
+        constexpr size_t unitsPerWord=sizeof(uint64_t)/sizeof(wchar_t);
+        uint64_t bits=0;
+        while(path.size()>=unitsPerWord) {
+            uint64_t word;
+            std::memcpy(&word,path.data(),sizeof(word));
+            bits|=word;
+            path.remove_prefix(unitsPerWord);
+        }
+        if(bits&0xff80ff80ff80ff80ull)return false;
+        return std::all_of(path.begin(),path.end(),[](wchar_t ch){return ch<128;});
+    }
+
+public:
+    explicit PathSearch(std::wstring_view text):query(text) {
+        if(text.empty() || !std::all_of(text.begin(),text.end(),[](wchar_t ch){return ch<128;}))return;
+        ascii.resize(text.size());
+        std::transform(text.begin(),text.end(),ascii.begin(),lowerAscii);
+        skip.fill(ascii.size());
+        const auto last=ascii.size()-1;
+        for(size_t i=0;i<last;++i)skip[ascii[i]]=last-i;
+    }
+
+    bool matches(const Row& row) const noexcept {
+        const auto path=row.path;
+        // Windows ordinal casing can match a non-ASCII code unit to an ASCII letter.
+        if(ascii.empty() || !isAscii(path))
+            return FindStringOrdinal(FIND_FROMSTART,path.data(),static_cast<int>(path.size()),
+                query.data(),static_cast<int>(query.size()),TRUE)>=0;
+        if(path.size()<ascii.size())return false;
+        const auto last=ascii.size()-1;
+        const auto limit=path.size()-ascii.size();
+        for(size_t start=0;start<=limit;) {
+            const auto tail=lowerAscii(path[start+last]);
+            if(tail==ascii[last]) {
+                size_t i=last;
+                while(i && lowerAscii(path[start+i-1])==ascii[i-1])--i;
+                if(!i)return true;
+            }
+            start+=skip[tail];
+        }
+        return false;
+    }
+};
+
+static void restoreArchiveOrder(ViewJob& job,size_t rowCount) {
+    auto& selection=job.matches;
+    if(std::is_sorted(selection.begin(),selection.end()))return;
+    if(selection.size()<rowCount/64) {
+        std::sort(selection.begin(),selection.end());
+        return;
+    }
+    // Row numbers are unique and dense enough to recover archive order
+    // without comparison-sorting a large result set.
+    std::vector<uint64_t> membership((rowCount+63)/64);
+    size_t checked=0;
+    for(const auto i:selection) {
+        if((++checked&4095)==0 && job.cancelled.load(std::memory_order_relaxed))throw ViewCancelled{};
+        membership[static_cast<size_t>(i)/64]|=uint64_t{1}<<(i%64);
+    }
+    auto result=selection.begin();
+    for(size_t block=0;block<membership.size();++block) {
+        if((block&255)==0 && job.cancelled.load(std::memory_order_relaxed))throw ViewCancelled{};
+        for(auto bits=membership[block];bits;bits&=bits-1)
+            *result++=static_cast<int>(block*64+std::countr_zero(bits));
+    }
+}
+
+static void reverseFolderNames(const std::vector<Row>& rows,ViewJob& job) {
+    auto& selection=job.matches;
+    const auto files=std::partition_point(selection.begin(),selection.end(),
+        [&rows](int i){return rows[i].directory;});
+    unsigned checked=0;
+    const auto reverseNames=[&](auto first,auto last) {
+        // Reverse the order of names while keeping case-equivalent entries stable.
+        for(auto group=first;group!=last;) {
+            const auto name=rows[*group].basename();
+            auto next=group+1;
+            for(;next!=last;++next) {
+                if((++checked&255)==0 && job.cancelled.load(std::memory_order_relaxed))throw ViewCancelled{};
+                if(volumes::compare_paths(name,rows[*next].basename())!=0)break;
+            }
+            std::reverse(group,next);
+            group=next;
+        }
+        std::reverse(first,last);
+    };
+    reverseNames(selection.begin(),files);
+    reverseNames(files,selection.end());
+}
+
+template<class Number>
+static void sortViewNumbers(const std::vector<Row>& rows,ViewJob& job,Number Row::* field) {
+    const auto key=[&](int index) {
+        auto value=static_cast<uint64_t>(rows[index].*field);
+        if constexpr(std::is_signed_v<Number>)value^=uint64_t{1}<<63;
+        return job.ascending?value:~value;
+    };
+    const auto check=[&](size_t i) {
+        if((i&1023)==0 && job.cancelled.load(std::memory_order_relaxed))throw ViewCancelled{};
+    };
+    std::unique_ptr<int[]> buffer;
+    const auto order=[&](std::span<int> entries) {
+        if(entries.size()<2)return;
+        const auto first=key(entries.front());
+        uint64_t differences=0;
+        for(size_t i=1;i<entries.size();++i) {
+            check(i);
+            differences|=key(entries[i])^first;
+        }
+        if(!differences)return;
+        if(!buffer)buffer=std::make_unique_for_overwrite<int[]>(job.matches.size());
+        auto source=entries;
+        std::span<int> target(buffer.get(),entries.size());
+        // The input already has the required name order for equal values.
+        for(unsigned shift=0;differences;shift+=8,differences>>=8) {
+            if(!(differences&255))continue;
+            const auto digit=[&](int index){return static_cast<unsigned>((key(index)>>shift)&255);};
+            std::array<size_t,256> positions{};
+            for(size_t i=0;i<source.size();++i) {
+                check(i);
+                ++positions[digit(source[i])];
+            }
+            size_t offset=0;
+            for(auto& position:positions) {
+                const auto count=position;
+                position=offset;
+                offset+=count;
+            }
+            for(size_t i=0;i<source.size();++i) {
+                check(i);
+                target[positions[digit(source[i])]++]=source[i];
+            }
+            std::swap(source,target);
+        }
+        if(source.data()!=entries.data())std::copy(source.begin(),source.end(),entries.begin());
+    };
+    const auto folders=std::partition_point(job.matches.begin(),job.matches.end(),
+        [&rows](int index){return rows[index].directory;});
+    const auto count=static_cast<size_t>(folders-job.matches.begin());
+    const std::span<int> all(job.matches);
+    order(all.first(count));
+    order(all.subspan(count));
+}
+
 static void startViewJob() {
     viewPending=false;
-    auto job=std::make_shared<ViewJob>();
-    const auto query=searchText;
-    const auto folder=current;
-    const auto column=sortColumn;
-    const auto ascending=sortAscending;
-    viewJob=job;
     try {
-        std::thread([job,source=rowStorage,query,folder,column,ascending] {
+        auto job=std::make_shared<ViewJob>();
+        if(!job->ready){reportViewFailure();return;}
+        job->query=searchText;
+        job->column=sortColumn;
+        job->ascending=sortAscending;
+        job->folder=current;
+        const auto base=searchBase && (sameSearch(*searchBase) || canNarrow(*searchBase))?searchBase:nullptr;
+        viewJob=job;
+        std::thread([job,source=rowStorage,base] {
             try {
-                const auto& rows=*source;
+                const auto& rows=source->rows;
+                const auto& query=job->query;
                 auto& selection=job->matches;
-                if(query.empty())selection=rows[folder].children;
-                else for(size_t i=1;i<rows.size() && !job->cancelled;++i) {
-                    const auto& path=rows[i].path;
-                    if(FindStringOrdinal(FIND_FROMSTART,path.data(),static_cast<int>(path.size()),
-                        query.data(),static_cast<int>(query.size()),TRUE)>=0)selection.push_back(static_cast<int>(i));
-                }
-                if(!job->cancelled && selection.size()>1) {
-                    auto textOrder=[](std::wstring_view a,std::wstring_view b) {
-                        if(a.empty() || b.empty())return int(!a.empty())-int(!b.empty());
-                        return CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)-CSTR_EQUAL;
+                const bool reuseMatches=base && query==base->query;
+                const bool orderedSearch=base && base->column==job->column && base->ascending==job->ascending;
+                const auto& folder=rows[job->folder];
+                const bool orderedNames=query.empty() && folder.childrenSorted;
+                const bool namesBreakTies=orderedNames ||
+                    (reuseMatches && base->column==0 && base->ascending==job->ascending);
+                if(query.empty())selection=folder.children();
+                else if(reuseMatches)selection=base->matches;
+                else {
+                    const PathSearch matcher(query);
+                    const auto match=[&](int i) {
+                        if(matcher.matches(rows[i]))selection.push_back(i);
                     };
+                    if(base) {
+                        for(const auto i:base->matches) {
+                            if(job->cancelled.load(std::memory_order_relaxed))break;
+                            match(i);
+                        }
+                    }else {
+                        for(size_t i=1;i<rows.size() && !job->cancelled.load(std::memory_order_relaxed);++i)
+                            match(static_cast<int>(i));
+                    }
+                }
+                if(orderedNames && !job->ascending && !job->cancelled)
+                    reverseFolderNames(rows,*job);
+                if(!orderedSearch && (!orderedNames || job->column!=0) && !job->cancelled && selection.size()>1) {
+                    if(reuseMatches && !namesBreakTies)restoreArchiveOrder(*job,rows.size());
+                    const auto textOrder=volumes::compare_paths;
                     auto numberOrder=[](auto a,auto b){return int(a>b)-int(a<b);};
-                    std::stable_sort(selection.begin(),selection.end(),[&](int left,int right) {
+                    unsigned comparisons=0;
+                    const auto before=[&](int left,int right) {
+                        if((++comparisons&255)==0 && job->cancelled.load(std::memory_order_relaxed))throw ViewCancelled{};
                         const auto& a=rows[left];
                         const auto& b=rows[right];
                         if(a.directory!=b.directory)return a.directory;
                         int order=0;
-                        switch(column) {
+                        switch(job->column) {
                         case 1:order=numberOrder(a.packed,b.packed);break;
                         case 2:order=numberOrder(a.size,b.size);break;
                         case 3:order=textOrder(extensionView(a),extensionView(b));break;
                         case 4:order=numberOrder(a.modified,b.modified);break;
                         }
-                        if(!order)order=query.empty()?textOrder(a.name,b.name):textOrder(a.path,b.path);
-                        return ascending?order<0:order>0;
-                    });
+                        if(!order && !namesBreakTies)
+                            order=query.empty()?textOrder(a.basename(),b.basename()):textOrder(a.path,b.path);
+                        return job->ascending?order<0:order>0;
+                    };
+                    if(!std::is_sorted(selection.begin(),selection.end(),before)) {
+                        const bool useNumericSort=namesBreakTies && selection.size()>=16384;
+                        switch(useNumericSort?job->column:0) {
+                        case 1: sortViewNumbers(rows,*job,&Row::packed); break;
+                        case 2: sortViewNumbers(rows,*job,&Row::size); break;
+                        case 4: sortViewNumbers(rows,*job,&Row::modified); break;
+                        default: std::stable_sort(selection.begin(),selection.end(),before); break;
+                        }
+                    }
                 }
+            }catch(const ViewCancelled&) {
             }catch(const std::exception&){job->failed=true;}
-            job->finished.store(true,std::memory_order_release);
+            job->complete();
         }).detach();
-    }catch(const std::system_error&) {
-        job->failed=true;
-        job->finished=true;
+    }catch(const std::exception&) {
+        viewJob.reset();
+        reportViewFailure();
     }
 }
 
-static void refreshView(HWND w,bool debounce=false) {
+static void scheduleView(HWND w) {
     KillTimer(w,viewTimer);
+    if(viewJob || !viewPending)return;
+    const auto now=GetTickCount64();
+    if(now>=viewReadyAt || !SetTimer(w,viewTimer,static_cast<UINT>(viewReadyAt-now),nullptr))startViewJob();
+}
+
+static void announceViewStatus() {
+    std::wstring text=searchText.empty()?listingSummary:
+        L"검색 결과: "+std::to_wstring(displayedView->matches.size())+L"개";
+    if(std::exchange(announceSort,false))
+        text+=std::wstring(L" · ")+columns[sortColumn]+(sortAscending?L" 오름차순":L" 내림차순");
+    SetWindowTextW(status,text.c_str());
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,status,OBJID_CLIENT,CHILDID_SELF);
+}
+
+static void finishViewJob(HWND w) {
+    if(!viewJob || !viewJob->finished.load(std::memory_order_acquire))return;
+    auto job=std::move(viewJob);
+    if(!closingViewer && !job->cancelled) {
+        if(job->failed)reportViewFailure();
+        else {
+            if(searchBase && searchBase->matches.size()>rows.size()/4)searchBase.reset();
+            if(job->query.empty() && job->column==0 && job->ascending && job->folder==current &&
+               !rows[current].childrenSorted) {
+                // The completed job owns the sorted order. Reuse it on subsequent visits.
+                rows[current].childIndices->swap(job->matches);
+                rows[current].childrenSorted=true;
+                customRows=false;
+            }else displayedView=std::move(job);
+            showDisplayedRows(true);
+            if(!selectionRestore)announceViewStatus();
+        }
+    }
+    if(!closingViewer)scheduleView(w);
+}
+
+static void refreshView(HWND w,bool debounce=false,bool sorting=false) {
     if(viewJob)viewJob->cancelled=true;
-    viewJob.reset();
+    stopSelectionRestore(w);
+    announceSort=sorting;
+    if(!sorting)selectionBeforeSort.reset();
     viewPending=false;
-    displayed.clear();
-    customRows=!searchText.empty() || sortColumn!=0 || !sortAscending;
-    showDisplayedRows();
+    if(searchBase && !sameSearch(*searchBase) && !canNarrow(*searchBase))searchBase.reset();
+    if(displayedView && (sameSearch(*displayedView) ||
+       (displayedView->matches.size()<=rows.size()/4 && canNarrow(*displayedView))))
+        searchBase=displayedView;
+    displayedView.reset();
+    customRows=!searchText.empty() || sortColumn!=0 || !sortAscending || !rows[current].childrenSorted;
+    if(customRows && !searchText.empty() && ListView_GetItemCount(list)==0)updateActions();
+    else showDisplayedRows(sorting && !customRows);
     if(customRows) {
         SetWindowTextW(status,searchText.empty()?L"목록 정렬 중…":L"검색 중…");
-        if(debounce)viewPending=true;
-        else startViewJob();
-        SetTimer(w,viewTimer,debounce?120:20,nullptr);
-    }else if(!listingSummary.empty())SetWindowTextW(status,listingSummary.c_str());
+        viewPending=true;
+        viewReadyAt=GetTickCount64()+(debounce?viewDebounce:0);
+    }else if(sorting) {
+        if(!selectionRestore)announceViewStatus();
+    }
+    else if(!listingSummary.empty())SetWindowTextW(status,listingSummary.c_str());
+    scheduleView(w);
 }
 
 static void showFolder(int index) {
@@ -348,24 +1065,64 @@ static void showFolder(int index) {
     else refreshView(GetParent(list));
 }
 
+static void sortView(HWND w,int column) {
+    if(!loaded || column<0 || column>=5 || !visible[column])return;
+    const bool capture=!selectionBeforeSort;
+    if(capture)selectionBeforeSort=captureSortSelection();
+    const auto header=ListView_GetHeader(list);
+    HDITEMW item{};
+    item.mask=HDI_FORMAT;
+    if(Header_GetItem(header,sortColumn,&item)) {
+        item.fmt&=~(HDF_SORTUP|HDF_SORTDOWN);
+        Header_SetItem(header,sortColumn,&item);
+    }
+    sortAscending=column==sortColumn?!sortAscending:true;
+    sortColumn=column;
+    if(Header_GetItem(header,sortColumn,&item)) {
+        item.fmt|=sortAscending?HDF_SORTUP:HDF_SORTDOWN;
+        Header_SetItem(header,sortColumn,&item);
+    }
+    if(capturingSelection)return;
+    if(capture && !readSortSelection(*selectionBeforeSort,true)) {
+        if(SetTimer(w,selectionTimer,USER_TIMER_MINIMUM,nullptr)) {
+            capturingSelection=true;
+            SetWindowTextW(status,L"선택 항목을 확인하는 중…");
+            updateActions();
+            return;
+        }
+        readSortSelection(*selectionBeforeSort,false);
+    }
+    refreshView(w,false,true);
+}
+
+static void focusNextPane(bool reverse) {
+    if(!loaded){SetFocus(buttons[0]);return;}
+    const auto focus=GetFocus();
+    if(focus==tree)SetFocus(reverse?searchBox:list);
+    else if(focus==list)SetFocus(reverse?tree:searchBox);
+    else SetFocus(reverse?list:tree);
+}
+
 static void insertNode(int index,HTREEITEM parent) {
     auto& row=rows[index];
     TVINSERTSTRUCTW insert{};
     insert.hParent=parent;
     insert.hInsertAfter=TVI_FIRST;
     insert.item.mask=TVIF_TEXT|TVIF_PARAM|TVIF_IMAGE|TVIF_SELECTEDIMAGE|TVIF_CHILDREN;
-    insert.item.pszText=index?row.name.data():archiveName.data();
+    insert.item.pszText=index?const_cast<wchar_t*>(row.basename().data()):archiveName.data();
     insert.item.lParam=index;
     insert.item.iImage=insert.item.iSelectedImage=index?shellIcon(true,L""):shellIcon(false,extension({archiveName}));
-    insert.item.cChildren=!row.children.empty() && rows[row.children.front()].directory;
+    const auto& children=row.children();
+    insert.item.cChildren=!children.empty() && rows[children.front()].directory;
     row.node=TreeView_InsertItem(tree,&insert);
 }
 
 static void populateTree(int index) {
     const auto& row=rows[index];
     if(TreeView_GetChild(tree,row.node)) return;
-    auto end=std::find_if(row.children.begin(),row.children.end(),[](int i){return !rows[i].directory;});
-    while(end!=row.children.begin()) insertNode(*--end,row.node);
+    const auto& children=row.children();
+    auto end=std::find_if(children.begin(),children.end(),[](int i){return !rows[i].directory;});
+    while(end!=children.begin()) insertNode(*--end,row.node);
 }
 
 static void navigate(int index) {
@@ -396,7 +1153,7 @@ static void fillList(size_t folders) {
     shellIcon(true,L"");
     insertNode(0,TVI_ROOT);
     TreeView_Expand(tree,rows[0].node,TVE_EXPAND);
-    const auto& top=rows[0].children;
+    const auto& top=rows[0].children();
     int initial=top.size()==1 && rows[top.front()].directory?top.front():0;
     navigate(initial);
     folderSelected=false;
@@ -408,6 +1165,7 @@ static void fillList(size_t folders) {
     summary+=L"  ";
     listingSummary=std::move(summary);
     SetWindowTextW(status,listingSummary.c_str());
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,status,OBJID_CLIENT,CHILDID_SELF);
     updateActions();
 }
 
@@ -449,6 +1207,11 @@ static bool launchSelected(HWND w,const std::wstring& args,const std::vector<std
 
 static bool startListing(const std::wstring& path) {
     auto job=std::make_shared<ListingJob>();
+    job->childJob=CreateJobObjectW(nullptr,nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if(!job->ready || !job->childJob ||
+       !SetInformationJobObject(job->childJob,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))return false;
     std::wstring revision;
     if(volumes::lower(std::filesystem::path(path).extension().wstring())==L".zip") {
         job->source=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
@@ -457,21 +1220,22 @@ static bool startListing(const std::wstring& path) {
     }
     auto cli=guiExe.substr(0,guiExe.find_last_of(L"\\/")+1)+L"fw3.exe";
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
-    wchar_t tmpDir[MAX_PATH],tmpName[MAX_PATH];
-    if(!GetTempPathW(MAX_PATH,tmpDir) || !GetTempFileNameW(tmpDir,L"fw3",0,tmpName))return false;
-    job->file=CreateFileW(tmpName,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-        &sa,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
-    if(job->file==INVALID_HANDLE_VALUE){DeleteFileW(tmpName);return false;}
+    HANDLE pipeWrite{};
+    if(!CreatePipe(&job->file,&pipeWrite,&sa,listing_protocol::bufferSize))return false;
+    struct WriterHandle { HANDLE value; ~WriterHandle(){if(value)CloseHandle(value);} } writer{pipeWrite};
+    if(!SetHandleInformation(job->file,HANDLE_FLAG_INHERIT,0))return false;
     const std::wstring args[]{L"list-details",path,L"--result-handle",
-        std::to_wstring(reinterpret_cast<uintptr_t>(job->file))};
-    if(!fw3::app::launch(cli,args,job->file,&job->process,CREATE_NO_WINDOW)) {
+        std::to_wstring(reinterpret_cast<uintptr_t>(writer.value))};
+    if(!fw3::app::launch(cli,args,writer.value,&job->process,CREATE_NO_WINDOW,job->childJob)) {
         MessageBoxW(nullptr,L"fw3.exe를 실행할 수 없습니다.",L"FW3 Compress",MB_OK|MB_ICONERROR);
         return false;
     }
+    CloseHandle(std::exchange(writer.value,nullptr));
     try {
         std::thread([job] {
             try {readListing(*job);}catch(const std::exception&){}
             job->finished.store(true,std::memory_order_release);
+            SetEvent(job->ready);
         }).detach();
     }catch(const std::system_error&) {
         TerminateProcess(job->process,2);
@@ -483,9 +1247,17 @@ static bool startListing(const std::wstring& path) {
     archiveName=std::filesystem::path(path).filename().wstring();
     return true;
 }
-static void watchListing(HWND w){
-    if(listing->finished.load(std::memory_order_acquire))PostMessageW(w,WM_TIMER,1,0);
-    else SetTimer(w,1,20,nullptr);
+static void finishListing(HWND w) {
+    if(!listing || !listing->finished.load(std::memory_order_acquire))return;
+    auto job=std::move(listing);
+    if(job->result==2){DestroyWindow(w);return;}
+    if(job->result==0) {
+        *rowStorage=std::move(job->storage);
+        fillList(job->folders);
+        return;
+    }
+    SetWindowTextW(status,L"목록을 읽지 못했습니다.");
+    MessageBoxW(w,job->error.empty()?L"압축 파일을 읽을 수 없습니다.":job->error.c_str(),L"FW3 Compress",MB_ICONERROR);
 }
 
 static void cancelListing() {
@@ -510,16 +1282,13 @@ static void chooseFile(HWND w,bool compress,bool split=false) {
         if(startListing(path)){
             SetWindowTextW(w,(archiveName+L"  ·  FW3 Compress").c_str());
             SetWindowTextW(status,L"목록 읽는 중...");
-            watchListing(w);
         }
         return;
     }
     launch(w,(split?L"split ":compress?L"choose-format ":L"view ")+quote_argument(path));
 }
 
-static const wchar_t* columns[]={L"이름",L"압축 크기",L"원본 크기",L"파일 종류",L"수정한 날짜"};
 static int widths[]={0,92,92,106,169};
-static bool visible[]={true,true,true,true,true};
 static const wchar_t* labels[]={L"열기",L"풀기",L"새로 압축",L"선택 항목 풀기",L"상위 폴더",L"칼럼 설정",L"옵션",L"무결성 검사"};
 static constexpr ui::ToolIcon toolIcons[]{ui::ToolIcon::folder,ui::ToolIcon::extract,ui::ToolIcon::archive,
     ui::ToolIcon::extractSelection,ui::ToolIcon::up,ui::ToolIcon::columns,ui::ToolIcon::settings,ui::ToolIcon::apply};
@@ -631,7 +1400,7 @@ static void showCell(NMLVDISPINFOW& info) {
         const auto& row=rows[index];
         if(cell.mask&LVIF_IMAGE) cell.iImage=shellIcon(row.directory,extension(row));
         if(cell.mask&LVIF_TEXT) switch(cell.iSubItem) {
-        case 0: value=searchText.empty()?row.name:row.path;break;
+        case 0: value=searchText.empty()?row.basename():std::wstring_view(row.path);break;
         case 1: if(!row.directory && row.packed!=UINT64_MAX) value=sizeText(row.packed);break;
         case 2: if(!row.directory) value=sizeText(row.size);break;
         case 3: if(!row.directory) {
@@ -656,14 +1425,27 @@ struct Preview {
     archive_drag::Staging stage;
     std::filesystem::path member;
     HANDLE worker=nullptr, application=nullptr;
+    PTP_WAIT wait=nullptr;
+    void stopWatching() {
+        SetThreadpoolWait(wait,nullptr,nullptr);
+        WaitForThreadpoolWaitCallbacks(wait,TRUE);
+    }
     ~Preview(){
+        if(wait) {
+            stopWatching();
+            CloseThreadpoolWait(wait);
+        }
         if(worker)CloseHandle(worker);
         if(application)CloseHandle(application);
     }
 };
 static std::vector<std::unique_ptr<Preview>> previews;
-static bool closingViewer=false,pollingPreviews=false;
-static constexpr UINT_PTR previewTimer=3;
+static bool pollingPreviews=false,previewPollPending=false;
+static constexpr UINT previewReadyMessage=WM_APP+1;
+
+static void CALLBACK previewReady(PTP_CALLBACK_INSTANCE,void* window,PTP_WAIT,TP_WAIT_RESULT) {
+    PostMessageW(static_cast<HWND>(window),previewReadyMessage,0,0);
+}
 
 static bool startPreview(HWND w,const Row& row) {
     const auto count=previews.size();
@@ -680,20 +1462,23 @@ static bool startPreview(HWND w,const Row& row) {
                     archive_drag::Staging::clean_preview(it->path());
         }
         auto job=std::make_unique<Preview>();
-        job->member=checked_archive_path(row.path);
-        if(!SetTimer(w,previewTimer,100,nullptr))return false;
+        job->member=checked_archive_path(std::wstring(row.path));
+        job->wait=CreateThreadpoolWait(previewReady,w,nullptr);
+        if(!job->wait)return false;
         previews.push_back(std::move(job));
         auto& preview=*previews.back();
-        if(SUCCEEDED(preview.stage.start(archivePath,{preview.member.generic_wstring()},preview.worker,&folder)))return true;
+        if(SUCCEEDED(preview.stage.start(archivePath,{preview.member.generic_wstring()},preview.worker,&folder))) {
+            SetThreadpoolWait(preview.wait,preview.worker,nullptr);
+            return true;
+        }
     }catch(const std::exception&){}
     if(previews.size()>count)previews.pop_back();
     return false;
 }
 
 static void pollPreviews(HWND w) {
-    if(pollingPreviews)return;
+    if(pollingPreviews){previewPollPending=true;return;}
     pollingPreviews=true;
-    KillTimer(w,previewTimer);
     for(auto it=previews.begin();it!=previews.end();) {
         auto& preview=**it;
         bool discard=closingViewer;
@@ -701,6 +1486,7 @@ static void pollPreviews(HWND w) {
             if(WaitForSingleObject(preview.worker,0)==WAIT_TIMEOUT){++it;continue;}
             DWORD code=1;
             GetExitCodeProcess(preview.worker,&code);
+            preview.stopWatching();
             CloseHandle(preview.worker);
             preview.worker=nullptr;
             discard=discard || code!=0;
@@ -719,7 +1505,9 @@ static void pollPreviews(HWND w) {
                    !ShellExecuteExW(&open)) {
                     MessageBoxW(w,L"압축 파일에서 꺼낸 항목을 열 수 없습니다.",L"FW3 Compress",MB_ICONERROR);
                     discard=true;
-                }else preview.application=open.hProcess;
+                }else if((preview.application=open.hProcess)) {
+                    SetThreadpoolWait(preview.wait,preview.application,nullptr);
+                }
             }
         }else if(preview.application && WaitForSingleObject(preview.application,0)==WAIT_OBJECT_0)
             discard=true;
@@ -728,9 +1516,7 @@ static void pollPreviews(HWND w) {
     }
     pollingPreviews=false;
     if(closingViewer && previews.empty())DestroyWindow(w);
-    else if(closingViewer || std::any_of(previews.begin(),previews.end(),[](const auto& preview){
-        return preview->worker || preview->application;
-    }))SetTimer(w,previewTimer,100,nullptr);
+    else if(std::exchange(previewPollPending,false))PostMessageW(w,previewReadyMessage,0,0);
 }
 
 static void activate(HWND w,int item) {
@@ -756,7 +1542,9 @@ static void stage_zip_inputs(HWND owner,bool folders) {
     if(FAILED(picker->GetResults(items.GetAddressOf())))return;
     DWORD count=0;
     if(FAILED(items->GetCount(&count)))return;
-    const auto prefix=L"A\t"+(current?rows[current].path:std::wstring{})+L"\t";
+    std::wstring prefix=L"A\t";
+    if(current)prefix.append(rows[current].path);
+    prefix.push_back(L'\t');
     for(DWORD i=0;i<count;++i) {
         Microsoft::WRL::ComPtr<IShellItem> item;
         PWSTR path=nullptr;
@@ -787,7 +1575,8 @@ static void edit_zip_menu(HWND w) {
     else if(choice==remove) {
         auto stage=[](int index) {
             if(index<=0)return;
-            auto change=L"D\t"+rows[index].path;
+            auto change=std::wstring(L"D\t");
+            change.append(rows[index].path);
             if(std::find(zipChanges.begin(),zipChanges.end(),change)==zipChanges.end())zipChanges.push_back(std::move(change));
         };
         if(folderSelected && current && !ListView_GetSelectedCount(list))stage(current);
@@ -814,14 +1603,14 @@ static void command(HWND w,int id) {
     }
     case 2:
     case 4: {
-        if(!loaded || extraction) break;
+        if(!loaded || extraction || selectionBeforeSort) break;
         const auto args=L"extract "+quote_argument(archivePath);
         std::vector<std::wstring> selected;
         for(int item=-1;(item=ListView_GetNextItem(list,item,LVNI_SELECTED))>=0;) {
             int index=rowAt(item);
-            if(index>=0)selected.push_back(rows[index].path);
+            if(index>=0)selected.emplace_back(rows[index].path);
         }
-        if(selected.empty() && folderSelected)selected.push_back(rows[current].path);
+        if(selected.empty() && folderSelected)selected.emplace_back(rows[current].path);
         if(!selected.empty()) {
             if(!launchSelected(w,args,selected))MessageBoxW(w,L"선택 항목 목록을 준비할 수 없습니다.",L"FW3 Compress",MB_ICONERROR);
         }else if(id==2 && ListView_GetSelectedCount(list)==0) {
@@ -864,6 +1653,13 @@ static void command(HWND w,int id) {
     }
 }
 
+static LRESULT CALLBACK selectionListProc(HWND control,UINT message,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR) {
+    // Fresh input in the list supersedes the selection from before the sort.
+    if(selectionRestore && (message==WM_LBUTTONDOWN || message==WM_RBUTTONDOWN || message==WM_KEYDOWN))
+        discardSelectionRestore(GetParent(control));
+    return DefSubclassProc(control,message,a,b);
+}
+
 static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
     switch(m) {
     case WM_CREATE: {
@@ -882,6 +1678,10 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         list=CreateWindowW(WC_LISTVIEWW,L"",base|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SHAREIMAGELISTS|LVS_SHOWSELALWAYS,
             0,0,0,0,w,nullptr,nullptr,nullptr);
         if(!tree || !list) return -1;
+        if(!SetWindowSubclass(list,selectionListProc,1,0))return -1;
+        (void)ui::set_accessible_name(tree,L"압축 파일 폴더");
+        (void)ui::set_accessible_name(list,L"압축 파일 목록");
+        ui::add_tooltip(ListView_GetHeader(list),L"열 정렬 (Ctrl+1~5)");
         ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
         for(int i=0;i<5;i++) {
             LVCOLUMNW col{};
@@ -905,13 +1705,13 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
             reinterpret_cast<HMENU>(INT_PTR(saveZipId)),nullptr,nullptr);
         if(!status || !searchBox)return -1;
         SendMessageW(searchBox,EM_SETLIMITTEXT,256,0);
-        ui::add_tooltip(searchBox,L"압축 파일 전체 검색 (Ctrl+F)");
+        ui::add_tooltip(searchBox,L"압축 파일 전체 검색 (Ctrl+F) · 영역 이동 (F6 / Shift+F6)");
         for(int i=0;i<8;i++) {
             const auto layout=i==5 ? ui::ToolLabel::iconMenu : i==0 || i==4 || i==6 || i==7 ? ui::ToolLabel::iconOnly :
                 i==2 ? ui::ToolLabel::menu : ui::ToolLabel::besideIcon;
             if(!buttons[i] || !ui::style_tool_button(buttons[i],viewUi,toolIcons[i],layout)) return -1;
         }
-        ui::add_tooltip(buttons[0],L"압축 파일 열기");
+        ui::add_tooltip(buttons[0],L"압축 파일 열기 (Ctrl+O)");
         ui::add_tooltip(buttons[4],labels[4]);
         ui::add_tooltip(buttons[5],labels[5]);
         ui::add_tooltip(buttons[6],labels[6]);
@@ -925,7 +1725,6 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         if(!styleViewer(w,GetDpiForWindow(w))) return -1;
         toolbarLayout.attach(w,viewUi,compress_ui::settingsKey);
         updateActions();
-        if(listing)watchListing(w);
         return 0;
     }
     case WM_NOTIFY: {
@@ -953,7 +1752,10 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
                     selectCurrent=TreeView_HitTest(tree,&hit)==TreeView_GetSelection(tree) && (hit.flags&TVHT_ONITEM);
                 }
                 if(selectCurrent && current) {
+                    discardSelectionRestore(w);
+                    if(selectionBeforeSort)selectionBeforeSort.emplace();
                     ListView_SetItemState(list,-1,0,LVIS_SELECTED);
+                    if(capturingSelection)captureDirty=true;
                     folderSelected=true;
                     updateActions();
                 }
@@ -964,26 +1766,11 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         }
         if(hdr->hwndFrom==list) switch(hdr->code) {
         case LVN_COLUMNCLICK: {
-            if(!loaded)return 0;
-            const int column=reinterpret_cast<NMLISTVIEW*>(b)->iSubItem;
-            if(column<0 || column>=5)return 0;
-            const auto header=ListView_GetHeader(list);
-            HDITEMW item{};
-            item.mask=HDI_FORMAT;
-            if(Header_GetItem(header,sortColumn,&item)) {
-                item.fmt&=~(HDF_SORTUP|HDF_SORTDOWN);
-                Header_SetItem(header,sortColumn,&item);
-            }
-            sortAscending=column==sortColumn?!sortAscending:true;
-            sortColumn=column;
-            if(Header_GetItem(header,sortColumn,&item)) {
-                item.fmt|=sortAscending?HDF_SORTUP:HDF_SORTDOWN;
-                Header_SetItem(header,sortColumn,&item);
-            }
-            refreshView(w);
+            sortView(w,reinterpret_cast<NMLISTVIEW*>(b)->iSubItem);
             return 0;
         }
         case LVN_BEGINDRAG: {
+            if(selectionBeforeSort)return 0;
             int hit=reinterpret_cast<NMLISTVIEW*>(b)->iItem;
             if(hit<0 || rowAt(hit)<0)return 0;
             std::vector<int> selected;
@@ -993,7 +1780,9 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
             beginArchiveDrag(w,selected);return 0;
         }
         case LVN_GETDISPINFOW: showCell(*reinterpret_cast<NMLVDISPINFOW*>(b));return 0;
-        case LVN_ITEMACTIVATE: activate(w,reinterpret_cast<NMITEMACTIVATE*>(b)->iItem);return 0;
+        case LVN_ITEMACTIVATE:
+            if(!selectionBeforeSort)activate(w,reinterpret_cast<NMITEMACTIVATE*>(b)->iItem);
+            return 0;
         case LVN_KEYDOWN:
             if(reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey==VK_BACK && current) navigate(rows[current].parent);
             if(reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey=='A' && GetKeyState(VK_CONTROL)<0) {
@@ -1001,10 +1790,25 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
                 if(current && searchText.empty())ListView_SetItemState(list,0,0,LVIS_SELECTED);
             }
             break;
-        case LVN_ODSTATECHANGED: case LVN_ITEMCHANGED:
+        case LVN_ODSTATECHANGED: case LVN_ITEMCHANGED: {
+            if(hdr->code==LVN_ODSTATECHANGED) {
+                const auto& change=*reinterpret_cast<NMLVODSTATECHANGE*>(b);
+                if((change.uOldState^change.uNewState)&LVIS_SELECTED)
+                    selectionHints.set(change.iFrom,change.iTo,(change.uNewState&LVIS_SELECTED)!=0);
+            }else {
+                const auto& change=*reinterpret_cast<NMLISTVIEW*>(b);
+                if((change.uChanged&LVIF_STATE) && ((change.uOldState^change.uNewState)&LVIS_SELECTED)) {
+                    const bool selected=(change.uNewState&LVIS_SELECTED)!=0;
+                    if(change.iItem==-1)selectionHints.setAll(selected);
+                    else selectionHints.set(change.iItem,change.iItem,selected);
+                }
+            }
+            if(restoringSelection)return 0;
+            if(capturingSelection)captureDirty=true;
             if(ListView_GetSelectedCount(list)>0) folderSelected=false;
             updateActions();
             break;
+        }
         }
         break;
     }
@@ -1058,23 +1862,17 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         reinterpret_cast<MINMAXINFO*>(b)->ptMinTrackSize={ui::scale(350,dpi?dpi:ui::baseDpi),ui::scale(300,dpi?dpi:ui::baseDpi)};
         return 0;
     }
+    case previewReadyMessage:pollPreviews(w);return 0;
     case WM_TIMER: {
-        if(a==previewTimer){pollPreviews(w);return 0;}
+        if(a==selectionTimer) {
+            if(capturingSelection) {
+                if(std::exchange(captureDirty,false))selectionBeforeSort=captureSortSelection();
+                if(readSortSelection(*selectionBeforeSort,true))refreshView(w,false,true);
+            }else continueSelectionRestore(w);
+            return 0;
+        }
         if(a==viewTimer) {
-            if(viewPending) {
-                startViewJob();
-                SetTimer(w,viewTimer,20,nullptr);
-            }else if(viewJob && viewJob->finished.load(std::memory_order_acquire)) {
-                KillTimer(w,viewTimer);
-                auto job=std::move(viewJob);
-                if(job->failed)SetWindowTextW(status,L"목록을 갱신할 수 없습니다.");
-                else {
-                    displayed=std::move(job->matches);
-                    showDisplayedRows();
-                    SetWindowTextW(status,searchText.empty()?listingSummary.c_str():
-                        (L"검색 결과: "+std::to_wstring(displayed.size())+L"개").c_str());
-                }
-            }
+            scheduleView(w);
             return 0;
         }
         if(a==2) {
@@ -1097,19 +1895,6 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
             }
             return 0;
         }
-        if(a==1 && listing && listing->finished.load(std::memory_order_acquire)) {
-            KillTimer(w,1);
-            auto job=std::move(listing);
-            if(job->result==2){DestroyWindow(w);return 0;}
-            if(job->result==0) {
-                rows=std::move(job->rows);
-                fillList(job->folders);
-            }
-            else {
-                SetWindowTextW(status,L"목록을 읽지 못했습니다.");
-                MessageBoxW(w,job->error.empty()?L"압축 파일을 읽을 수 없습니다.":job->error.c_str(),L"FW3 Compress",MB_ICONERROR);
-            }
-        }
         return 0;
     }
     case WM_CLOSE:
@@ -1118,14 +1903,20 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
             MessageBoxW(w,L"저장하지 않은 ZIP 변경을 취소하고 닫을까요?",L"FW3 Compress",MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDOK)
             return 0;
         closingViewer=true;
+        stopSelectionRestore(w);
         SendMessageW(divider,WM_CANCELMODE,0,0);
         cancelListing();
         KillTimer(w,viewTimer);
+        viewPending=false;
         if(viewJob)viewJob->cancelled=true;
+        for(const auto& preview:previews)
+            if(preview->worker)TerminateJobObject(preview->stage.previewJob,2);
         pollPreviews(w);
         return 0;
     case WM_DESTROY:
         if(extraction) CloseHandle(extraction);
+        (void)ui::set_accessible_name(tree,nullptr);
+        (void)ui::set_accessible_name(list,nullptr);
 
         cancelListing();
         PostQuitMessage(0);
@@ -1158,9 +1949,43 @@ int run_viewer(HINSTANCE instance,int show,const std::wstring& path) {
     if(!w){cancelListing();return 1;}
     ui::show_window(w, compress_ui::settingsKey, show);
     MSG msg{};
-    while(GetMessageW(&msg,nullptr,0,0)>0) {
+    for(;;) {
+        HANDLE completions[2];
+        DWORD count=0;
+        const bool waitingForListing=bool(listing);
+        if(waitingForListing)completions[count++]=listing->ready;
+        if(viewJob)completions[count++]=viewJob->ready;
+        const auto wake=MsgWaitForMultipleObjectsEx(count,completions,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(wake==WAIT_FAILED)return 1;
+        if(wake<WAIT_OBJECT_0+count) {
+            if(waitingForListing && wake==WAIT_OBJECT_0) {
+                // Honor a queued close before populating the native tree.
+                if(PeekMessageW(&msg,w,WM_CLOSE,WM_CLOSE,PM_REMOVE)) {
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+                finishListing(w);
+            }else finishViewJob(w);
+        }
+        // PeekMessage also dispatches sent messages, which can start a view job.
+        if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))continue;
+        if(msg.message==WM_QUIT)break;
         if(GetCapture()==divider && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE) {
             SendMessageW(divider,WM_CANCELMODE,0,0);
+            continue;
+        }
+        if(msg.message==WM_KEYDOWN && msg.wParam==VK_F6) {
+            focusNextPane(GetKeyState(VK_SHIFT)<0);
+            continue;
+        }
+        const bool controlShortcut=msg.message==WM_KEYDOWN && GetKeyState(VK_CONTROL)<0 &&
+            GetKeyState(VK_MENU)>=0 && GetKeyState(VK_SHIFT)>=0;
+        if(controlShortcut && msg.wParam=='O') {
+            command(w,1);
+            continue;
+        }
+        if(loaded && controlShortcut && msg.wParam>='1' && msg.wParam<='5') {
+            sortView(w,static_cast<int>(msg.wParam-'1'));
             continue;
         }
         if(loaded && msg.message==WM_KEYDOWN && msg.wParam=='F' && GetKeyState(VK_CONTROL)<0) {

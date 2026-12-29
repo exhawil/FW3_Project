@@ -127,11 +127,14 @@ static void backup_previous_zip(const fs::path& dest) {
         if(cancelled())fail("Cancelled");
         auto backup=dest.parent_path()/(dest.stem().wstring()+L"_"+to_wstring(suffix)+dest.extension().wstring());
         if(CreateHardLinkW(backup.c_str(),dest.c_str(),nullptr))return;
-        if(GetLastError()==ERROR_ALREADY_EXISTS || GetLastError()==ERROR_FILE_EXISTS)continue;
+        const auto linkError=GetLastError();
+        if(linkError==ERROR_ALREADY_EXISTS || linkError==ERROR_FILE_EXISTS)continue;
+        if(out_of_disk_space(linkError))
+            throw PathError("Cannot preserve previous ZIP",L"기존 ZIP을 보관할 수 없습니다.",backup,linkError);
         if(CopyFileExW(dest.c_str(),backup.c_str(),progress?backup_progress:nullptr,nullptr,nullptr,COPY_FILE_FAIL_IF_EXISTS))return;
+        const auto code=GetLastError();
         if(cancelled())fail("Cancelled");
-        DWORD code=GetLastError();
         if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS)
-            throw PathError("Cannot preserve previous ZIP",L"기존 ZIP을 보관할 수 없습니다.",dest,code);
+            throw PathError("Cannot preserve previous ZIP",L"기존 ZIP을 보관할 수 없습니다.",backup,code);
     }
 }

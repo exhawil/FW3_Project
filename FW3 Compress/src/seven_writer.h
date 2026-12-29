@@ -112,7 +112,7 @@ class VolumeOutput final:public IOutStream {
             active=part;
         }
         LARGE_INTEGER seek;seek.QuadPart=limit?offset%limit:offset;
-        return SetFilePointerEx(handle.h,seek,nullptr,FILE_BEGIN)!=0;
+        return seek_output(handle.h,seek,&destination);
     }
 public:
     VolumeOutput(const fs::path& staged,const fs::path& dest,uint64_t limit):base{staged,true,false,3},destination(dest),limit(limit){}
@@ -144,7 +144,7 @@ public:
                 uint64_t n=limit?min(size-length,limit-length%limit):size-length;
                 if(!position(length))return E_FAIL;
                 LARGE_INTEGER end;end.QuadPart=(limit?length%limit:length)+n;
-                if(!SetFilePointerEx(handle.h,end,nullptr,FILE_BEGIN) || !resize_output(handle.h,destination))return E_FAIL;
+                if(!seek_output(handle.h,end,&destination) || !resize_output(handle.h,destination))return E_FAIL;
                 length+=n;
             }
             return S_OK;

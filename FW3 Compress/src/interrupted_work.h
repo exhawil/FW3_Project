@@ -1,11 +1,14 @@
 #pragma once
+#include <array>
+#include <bit>
 #include "Fw3Data.hpp"
 
 // An open, unshared journal is the live job's lease. Records identify files by
 // the filesystem identity captured while we own them, never by the name alone.
 class InterruptedWork {
 public:
-    enum class Kind : uint32_t { file=1,stagedFile,directory,firstVolume,published };
+    enum class Kind : uint32_t { file=1,stagedFile,directory,firstVolume,published,rollingFile };
+    static constexpr uint32_t noSlot=64;
 
 private:
     struct Identity {
@@ -30,6 +33,7 @@ private:
     mutex lock;
     vector<unsigned char> buffer;
     map<fs::path,Identity> staged;
+    atomic<uint64_t> activeSlots{0};
     atomic<bool> provisionalSupported{true};
     bool replay=false,unwritable=false;
 
@@ -87,7 +91,8 @@ private:
         if(!path.is_absolute() || path!=path.lexically_normal() || path.native().find(L'\0')!=wstring::npos ||
             path.relative_path().native().find(L':')!=wstring::npos)return false;
         switch(record.header.kind) {
-            case Kind::file:return path.filename().native().starts_with(L".fw3tmp-");
+            case Kind::file:
+            case Kind::rollingFile:return path.filename().native().starts_with(L".fw3tmp-");
             case Kind::stagedFile:return stage_path(path);
             case Kind::directory:return path.extension()==L".fw3parts" || stage_path(path);
             case Kind::firstVolume:return path.parent_path().extension()==L".fw3parts" && path.extension()==L".001";
@@ -111,24 +116,42 @@ private:
         struct Unmap {const void* view;~Unmap(){UnmapViewOfFile(view);}} unmap{raw};
         if(memcmp(raw,&magic,sizeof(magic)))return false;
 
-        auto records=[&](auto receive) {
+        // A slot is reused only after its previous file has been published or
+        // deleted. Its last complete record is the only cleanup candidate.
+        array<size_t,noSlot> latest{};
+        const auto read_record=[&](const Header& header,size_t pathOffset) {
+            wstring path(header.length,L'\0');
+            memcpy(path.data(),raw+pathOffset,path.size()*sizeof(wchar_t));
+            return Record{header,move(path)};
+        };
+        auto records=[&](bool collectSlots,auto receive) {
             for(size_t offset=sizeof(magic);length-offset>=sizeof(Header);) {
                 Header header{};
                 memcpy(&header,raw+offset,sizeof(header));
                 offset+=sizeof(header);
                 if(!header.length || header.length>32767)return false;
+                uint32_t slot=noSlot;
+                if(header.kind==Kind::rollingFile) {
+                    if(length-offset<sizeof(slot))break;
+                    memcpy(&slot,raw+offset,sizeof(slot));
+                    offset+=sizeof(slot);
+                    if(slot>=noSlot)return false;
+                }
                 const size_t count=header.length*sizeof(wchar_t);
                 if(length-offset<count)break;
-                wstring path(header.length,L'\0');
-                memcpy(path.data(),raw+offset,count);
+                if(slot!=noSlot) {
+                    if(collectSlots)latest[slot]=offset;
+                    offset+=count;
+                    continue;
+                }
+                const auto record=read_record(header,offset);
                 offset+=count;
-                Record record{header,move(path)};
                 if(!valid(record) || !receive(record))return false;
             }
             return true;
         };
         bool rollBack=false,checkedFirst=false,retryVolume=false;
-        if(!records([&](const Record& record) {
+        if(!records(true,[&](const Record& record) {
             if(record.header.kind==Kind::firstVolume) {
                 if(checkedFirst)return false;
                 checkedFirst=true;
@@ -143,7 +166,16 @@ private:
             }
             return record.header.kind!=Kind::published || checkedFirst;
         }))return false;
-        if(rollBack && !records([&](const Record& record) {
+        vector<Record> active;
+        for(const auto pathOffset:latest) {
+            if(!pathOffset)continue;
+            Header header{};
+            memcpy(&header,raw+pathOffset-sizeof(uint32_t)-sizeof(header),sizeof(header));
+            auto record=read_record(header,pathOffset);
+            if(!valid(record))return false;
+            active.push_back(move(record));
+        }
+        if(rollBack && !records(false,[&](const Record& record) {
             if(record.header.kind==Kind::published) {
                 const auto final=record.path.parent_path().parent_path()/record.path.filename();
                 if(!discard(final,record.header))retryVolume=true;
@@ -154,12 +186,14 @@ private:
         if(retryVolume)return false;
         vector<Record> directories;
         bool complete=true;
-        if(!records([&](const Record& record) {
+        if(!records(false,[&](const Record& record) {
             if(record.header.kind==Kind::directory)directories.push_back(record);
             else if((record.header.kind==Kind::file || record.header.kind==Kind::stagedFile) &&
                     !discard(record.path,record.header))complete=false;
             return true;
         }))return false;
+        for(const auto& record:active)
+            if(!discard(record.path,record.header))complete=false;
         for(auto it=directories.rbegin();it!=directories.rend();++it)
             if(!discard(it->path,it->header))complete=false;
         return complete;
@@ -182,6 +216,21 @@ private:
     }
 
 public:
+    uint32_t reserve_slot() noexcept {
+        auto used=activeSlots.load(memory_order_relaxed);
+        while(used!=UINT64_MAX) {
+            const auto slot=std::countr_zero(~used);
+            if(activeSlots.compare_exchange_weak(used,used|(uint64_t{1}<<slot),
+                memory_order_acquire,memory_order_relaxed))
+                return static_cast<uint32_t>(slot);
+        }
+        return noSlot;
+    }
+
+    void release_slot(uint32_t slot) noexcept {
+        if(slot!=noSlot)activeSlots.fetch_and(~(uint64_t{1}<<slot),memory_order_release);
+    }
+
     ~InterruptedWork() {
         if(journal.h!=INVALID_HANDLE_VALUE)try {
             if(!replay || clean(journal.h))dispose(journal.h);
@@ -203,14 +252,14 @@ public:
         }catch(...){}
     }
 
-    void track(Kind kind,const fs::path& path,HANDLE file=INVALID_HANDLE_VALUE) {
+    void track(Kind kind,const fs::path& path,HANDLE file=INVALID_HANDLE_VALUE,uint32_t slot=noSlot) {
         const auto absolute=fs::absolute(path).lexically_normal();
         Handle opened;
         if(file==INVALID_HANDLE_VALUE) {
             opened.h=CreateFileW(absolute.c_str(),FILE_READ_ATTRIBUTES,shareAll,nullptr,OPEN_EXISTING,inspectFlags,nullptr);
             file=opened.h;
         }
-        Header header{kind,static_cast<uint32_t>(absolute.native().size()),{}};
+        Header header{slot==noSlot?kind:Kind::rollingFile,static_cast<uint32_t>(absolute.native().size()),{}};
         if(file==INVALID_HANDLE_VALUE || !identify(file,header.id,kind==Kind::directory))
             throw PathError("Cannot identify output for interrupted-work recovery",L"중단 복구를 위해 작업 파일을 확인할 수 없습니다.",absolute);
         if(!header.length || header.length>32767)fail("Interrupted-work path is too long");
@@ -218,9 +267,11 @@ public:
         if(unwritable)fail("Cannot write interrupted-work journal");
         if(journal.h==INVALID_HANDLE_VALUE)begin();
         const size_t count=header.length*sizeof(wchar_t);
-        buffer.resize(sizeof(header)+count);
+        const size_t pathOffset=sizeof(header)+(slot==noSlot?0:sizeof(slot));
+        buffer.resize(pathOffset+count);
         memcpy(buffer.data(),&header,sizeof(header));
-        memcpy(buffer.data()+sizeof(header),absolute.c_str(),count);
+        if(slot!=noSlot)memcpy(buffer.data()+sizeof(header),&slot,sizeof(slot));
+        memcpy(buffer.data()+pathOffset,absolute.c_str(),count);
         if(!write_output(journal.h,buffer.data(),static_cast<DWORD>(buffer.size()),&journalPath)) {
             unwritable=true;
             fail("Cannot write interrupted-work journal");
@@ -229,7 +280,7 @@ public:
         if(kind==Kind::stagedFile)staged.insert_or_assign(absolute,header.id);
     }
 
-    HANDLE create_file(Kind kind,const fs::path& path,DWORD access,DWORD flags) {
+    HANDLE create_file(Kind kind,const fs::path& path,DWORD access,DWORD flags,uint32_t* slot=nullptr) {
         // On filesystems that support clearing delete-on-close, even a crash
         // between creation and the ownership record cannot leak a file.
         bool provisional=provisionalSupported.load(memory_order_relaxed);
@@ -238,11 +289,16 @@ public:
             file.h=CreateFileW(path.c_str(),access|FILE_READ_ATTRIBUTES|DELETE,0,nullptr,CREATE_NEW,
                 flags|(provisional?FILE_FLAG_DELETE_ON_CLOSE:0),nullptr);
             if(file.h==INVALID_HANDLE_VALUE)return INVALID_HANDLE_VALUE;
-            try{track(kind,path,file.h);}
+            try{track(kind,path,file.h,slot?*slot:noSlot);}
             catch(...){dispose(file.h);throw;}
             if(provisional) {
                 FILE_DISPOSITION_INFO_EX keep{FILE_DISPOSITION_FLAG_ON_CLOSE};
                 if(!SetFileInformationByHandle(file.h,FileDispositionInfoEx,&keep,sizeof(keep))) {
+                    // Retain the provisional record if this filesystem cannot disarm deletion.
+                    if(slot && *slot!=noSlot) {
+                        *slot=noSlot;
+                        failed_removal();
+                    }
                     provisionalSupported.store(false,memory_order_relaxed);
                     provisional=false;
                     continue;
@@ -283,14 +339,8 @@ public:
         if(file.h==INVALID_HANDLE_VALUE || !owns_staged(source,file.h))
             throw PathError("Cannot identify staged archive volume",L"저장할 분할 파일을 확인할 수 없습니다.",source);
         if(recordKind==Kind::published)track(recordKind,source,file.h);
-        const auto& name=destination.native();
-        const auto length=name.size()*sizeof(wchar_t);
-        vector<unsigned char> bytes(max(sizeof(FILE_RENAME_INFO),offsetof(FILE_RENAME_INFO,FileName)+length+sizeof(wchar_t)));
-        auto& rename=*reinterpret_cast<FILE_RENAME_INFO*>(bytes.data());
-        rename.FileNameLength=static_cast<DWORD>(length);
-        memcpy(rename.FileName,name.c_str(),length+sizeof(wchar_t));
-        if(!SetFileInformationByHandle(file.h,FileRenameInfo,&rename,static_cast<DWORD>(bytes.size())))
-            throw PathError("Cannot publish archive",L"압축 파일을 저장할 수 없습니다.",destination,GetLastError());
+        if(const auto error=rename_output(file.h,destination,false))
+            throw PathError("Cannot publish archive",L"압축 파일을 저장할 수 없습니다.",destination,error);
     }
 
     void record_first(const fs::path& path) {

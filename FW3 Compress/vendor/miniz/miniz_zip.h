@@ -106,7 +106,9 @@ extern "C"
         to local file header and set the correct sizes*/
         MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE = 0x20000,
         MZ_ZIP_FLAG_READ_ALLOW_WRITING = 0x40000,
-        MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC = 0x80000
+        MZ_ZIP_FLAG_PRECOMPUTED_STORE_CRC = 0x80000,
+        /* For init_mem only: the caller keeps the entire input immutable and alive until reader_end. */
+        FW3_ZIP_FLAG_READ_ONLY_MEMORY = 0x100000
     } mz_zip_flags;
 
     typedef enum
@@ -217,6 +219,13 @@ extern "C"
 
     MINIZ_EXPORT mz_bool mz_zip_reader_init_mem(mz_zip_archive *pZip, const void *pMem, size_t size, mz_uint flags);
 
+    /* A listing needs sizes, flags and the raw name, without copying text or converting DOS time. */
+    MINIZ_EXPORT mz_bool fw3_zip_reader_listing_stat(mz_zip_archive *pZip, mz_uint file_index,
+        mz_zip_archive_file_stat *pStat, const char **pName, mz_uint *pName_size);
+#ifndef MINIZ_NO_TIME
+    MINIZ_EXPORT MZ_TIME_T fw3_zip_dos_to_time(int dos_time, int dos_date);
+#endif
+
 #ifndef MINIZ_NO_STDIO
     /* Read a archive from a disk file. */
     /* file_start_ofs is the file offset where the archive actually begins, or 0. */
@@ -307,6 +316,16 @@ extern "C"
 
     /* Extracts a archive file using a callback function to output the file's data. */
     MINIZ_EXPORT mz_bool mz_zip_reader_extract_to_callback(mz_zip_archive *pZip, mz_uint file_index, mz_file_write_func pCallback, void *pOpaque, mz_uint flags);
+    typedef struct fw3_zip_input_window
+    {
+        /* The view remains readable until the next call to map. */
+        const void *(*map)(void *opaque, mz_uint64 offset, size_t size);
+        void *opaque;
+        size_t size;
+    } fw3_zip_input_window;
+    MINIZ_EXPORT mz_bool fw3_zip_reader_extract_to_callback(mz_zip_archive *pZip, mz_uint file_index,
+        mz_file_write_func pCallback, void *pOpaque, mz_uint flags, size_t output_buf_size,
+        const fw3_zip_input_window *pWindow);
     MINIZ_EXPORT mz_bool mz_zip_reader_extract_file_to_callback(mz_zip_archive *pZip, const char *pFilename, mz_file_write_func pCallback, void *pOpaque, mz_uint flags);
 
     /* Extract a file iteratively */

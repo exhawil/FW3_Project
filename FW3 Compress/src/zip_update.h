@@ -15,10 +15,7 @@ static void replace_zip(const fs::path& requested,WriteMembers write,wstring_vie
     if(lower(path.extension().wstring())!=L".zip" || advanced::needed(path))
         fail("This command requires an ordinary ZIP");
     Handle lock;
-    auto lockName=path;lockName+=L".fw3update";
-    lock.h=CreateFileW(lockName.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
-        FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
-    if(lock.h==INVALID_HANDLE_VALUE)fail("Cannot reserve ZIP for update");
+    lock.h=reserve_zip_update(path);
     const auto [state,stamp]=preview_destination(path);
     if(state!=PreviewState::replaced)fail("Cannot update the source ZIP");
     Handle output;

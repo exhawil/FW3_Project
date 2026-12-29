@@ -50,14 +50,32 @@ struct ZipTimestamp {
     static constexpr unsigned size=36;
 };
 
-static uint64_t zip_modified(const Mapping& map,const mz_zip_archive& zip,const mz_zip_archive_file_stat& entry) {
+struct ListingDosTime {
+    uint32_t previous=0;
+    uint64_t ticks=0;
+
+    uint64_t read(uint16_t time,uint16_t date) {
+        const auto key=(uint32_t(date)<<16)|time;
+        if(key!=previous) {
+            const auto seconds=fw3_zip_dos_to_time(time,date);
+            ticks=seconds>0?unix_file_ticks(seconds):0;
+            previous=key;
+        }
+        return ticks;
+    }
+};
+
+static uint64_t zip_modified(const Mapping& map,const mz_zip_archive& zip,const mz_zip_archive_file_stat& entry,
+                             ListingDosTime* dosTime=nullptr) {
     uint64_t modified=entry.m_time>0?unix_file_ticks(entry.m_time):0;
     const auto base=zip.m_central_directory_file_ofs;
     if(base>map.size || entry.m_central_dir_ofs>map.size-base)return modified;
     const auto pos=static_cast<size_t>(base+entry.m_central_dir_ofs);
     if(map.size-pos<46)return modified;
     const auto* header=map.data+pos;
-    if(!u16(header+14))modified=0;
+    const auto date=u16(header+14);
+    if(!date)modified=0;
+    bool hasUnixTime=false;
     const size_t offset=46u+u16(header+28);
     size_t remaining=u16(header+30);
     if(offset>map.size-pos || remaining>map.size-pos-offset)return modified;
@@ -78,9 +96,10 @@ static uint64_t zip_modified(const Mapping& map,const mz_zip_archive& zip,const 
             }
         }else if(u16(field)==0x5455 && length>=5 && (field[4]&1)) {
             modified=unix_file_ticks(static_cast<int32_t>(u32(field+5)));
+            hasUnixTime=true;
         }
         field+=4+length;
         remaining-=4+length;
     }
-    return modified;
+    return dosTime && date && !hasUnixTime?dosTime->read(u16(header+12),date):modified;
 }

@@ -6,17 +6,41 @@
 #include <string>
 #include <string_view>
 #include <algorithm>
+#include <cwchar>
+#include <memory>
+#include <vector>
 #include "progress.h"
 #include "ui.h"
+#include "Fw3AppLaunch.hpp"
 #include "Fw3Data.hpp"
 static std::wstring operation;
 static bool marquee=true;
+static constexpr UINT_PTR progressTimer=1;
 static DWORD workerExitCode=1;
+static std::wstring progressText=L"준비 중…";
 int run_viewer(HINSTANCE,int,const std::wstring&);
 static HANDLE child=nullptr, mapping=nullptr,resultFile=INVALID_HANDLE_VALUE;static SharedProgress* state=nullptr;static HWND label=nullptr,bar=nullptr,button=nullptr;
 static bool dragExtraction=false,verifying=false;
 static void revealResults(){if(dragExtraction)return;if(resultFile==INVALID_HANDLE_VALUE)return;LARGE_INTEGER zero{};if(!SetFilePointerEx(resultFile,zero,nullptr,FILE_BEGIN))return;DWORD n=0,count=0;if(!ReadFile(resultFile,&count,4,&n,nullptr)||n!=4||count>10000)return;const HRESULT apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);for(DWORD i=0;i<count;i++){DWORD kind=0,len=0;if(!ReadFile(resultFile,&kind,4,&n,nullptr)||n!=4||!ReadFile(resultFile,&len,4,&n,nullptr)||n!=4||len>32767)break;std::wstring path(len,L'\0');if(!ReadFile(resultFile,path.data(),len*2,&n,nullptr)||n!=len*2)break;if(kind==1)ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);else{PIDLIST_ABSOLUTE id=nullptr;if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&id,0,nullptr))){SHOpenFolderAndSelectItems(id,0,nullptr,0);CoTaskMemFree(id);}}}if(SUCCEEDED(apartment))CoUninitialize();}
 #include "command_line.h"
+
+static void addManifestHandles(std::vector<HANDLE>& inherited,int argc,wchar_t* const* argv) {
+    const std::wstring_view verb=argv[1];
+    if(verb!=L"extract" && verb!=L"update")return;
+    const auto option=verb==L"extract"?L"--include-handle":L"--update-handle";
+    for(int i=2;i+1<argc;++i) {
+        if(std::wstring_view(argv[i])!=option)continue;
+        const auto* text=argv[++i];
+        if(*text<L'0' || *text>L'9')continue;
+        wchar_t* end=nullptr;
+        const auto number=std::wcstoull(text,&end,10);
+        if(*end || !number || number>=UINTPTR_MAX)continue;
+        const auto handle=reinterpret_cast<HANDLE>(static_cast<uintptr_t>(number));
+        DWORD flags=0;
+        if(GetHandleInformation(handle,&flags) && (flags&HANDLE_FLAG_INHERIT) &&
+           std::find(inherited.begin(),inherited.end(),handle)==inherited.end())inherited.push_back(handle);
+    }
+}
 
 static DWORD WINAPI recover_viewer_work(void*) {
     try {
@@ -40,11 +64,27 @@ static DWORD WINAPI recover_viewer_work(void*) {
     }catch(...){}
     return 0;
 }
-static void cancel(){if(state){InterlockedExchange(&state->cancelled,1);SetWindowTextW(label,L"취소하는 중입니다...");EnableWindow(button,FALSE);}}
+static void update_progress_text(std::wstring text,bool announce) {
+    progressText=std::move(text);
+    if(announce)SetWindowTextW(label,progressText.c_str());
+    InvalidateRect(label,nullptr,FALSE);
+}
+
+static void cancel(HWND window) {
+    if(!child || InterlockedExchange(&state->cancelled,1))return;
+    KillTimer(window,progressTimer);
+    if(marquee)SendMessageW(bar,PBM_SETMARQUEE,FALSE,0);
+    update_progress_text(L"취소하는 중입니다…",true);
+    EnableWindow(button,FALSE);
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,label,OBJID_CLIENT,CHILDID_SELF);
+}
 static ui::Context progressUi;
 static ui::Theme progressTheme;
 
 static void show_progress(OperationPhase phase,LONG64 done,LONG64 total) {
+    static int displayedPosition=-1,displayedPercent=-1;
+    static int announcedQuarter=0;
+    static OperationPhase displayedPhase=OperationPhase::preparing;
     const bool finished=phase==OperationPhase::complete;
     const bool determinate=finished || (phase!=OperationPhase::preparing && total>0);
     if(marquee==determinate) {
@@ -58,17 +98,51 @@ static void show_progress(OperationPhase phase,LONG64 done,LONG64 total) {
     }
     const int position=finished?1000:determinate?
         static_cast<int>(std::clamp(1000.0*static_cast<double>(done)/static_cast<double>(total),0.0,999.0)):0;
-    if(determinate)SendMessageW(bar,PBM_SETPOS,position,0);
+    if(determinate && position!=displayedPosition)SendMessageW(bar,PBM_SETPOS,position,0);
+    displayedPosition=determinate?position:-1;
+    const int percent=phase==OperationPhase::processing && determinate?position/10:-1;
+    const bool phaseChanged=phase!=displayedPhase;
+    if(!phaseChanged && percent==displayedPercent)return;
+    if(phaseChanged)announcedQuarter=0;
+    displayedPhase=phase;
+    displayedPercent=percent;
     std::wstring text;
     switch(phase) {
     case OperationPhase::preparing:text=L"준비 중…";break;
     case OperationPhase::processing:
-        text=determinate?L"처리 중 · "+std::to_wstring(position/10)+L"%":L"처리 중…";
+        text=determinate?L"처리 중 · "+std::to_wstring(percent)+L"%":L"처리 중…";
         break;
     case OperationPhase::finalizing:text=L"마무리 중…";break;
     case OperationPhase::complete:text=L"완료 · 100%";break;
     }
-    SetWindowTextW(label,text.c_str());
+    // The native progress bar exposes the current value. Announce phase
+    // transitions and quarter marks through the native static control's name.
+    const int quarter=percent<0?0:percent/25;
+    update_progress_text(std::move(text),phaseChanged || quarter>announcedQuarter);
+    announcedQuarter=std::max(announcedQuarter,quarter);
+}
+static void finish_progress(HWND window) {
+    DWORD code=1;
+    if(!GetExitCodeProcess(child,&code))code=1;
+    workerExitCode=code;
+    KillTimer(window,progressTimer);
+    CloseHandle(child);
+    child=nullptr;
+    if(code==0) {
+        show_progress(OperationPhase::complete,0,0);
+        UpdateWindow(label);
+        UpdateWindow(bar);
+        if(verifying)MessageBoxW(window,L"압축 파일의 무결성 검사를 통과했습니다.",L"FW3 Compress",MB_OK|MB_ICONINFORMATION);
+        else revealResults();
+    }
+    CloseHandle(resultFile);
+    resultFile=INVALID_HANDLE_VALUE;
+    if(code!=0 && code!=2) {
+        ShowWindow(window,SW_HIDE);
+        const std::wstring message=state->error[0]?state->error:L"압축 엔진이 예기치 않게 종료되었습니다. 종료 코드 "+std::to_wstring(code);
+        MessageBoxW(window,message.c_str(),L"FW3 Compress · 작업 실패",MB_OK|MB_ICONERROR);
+    }
+    DestroyWindow(window);
 }
 static void layoutProgress() {
     ui::place(label, progressUi.rect(24, 72, 392, 95));
@@ -80,7 +154,7 @@ static bool styleProgress(HWND window, UINT dpi) {
     progressUi.apply_window_theme(window);
     progressUi.set_font(label);
     progressUi.set_font(button, ui::Type::strong);
-    ui::style_progress(progressUi, bar);
+    ui::style_progress(progressUi, bar, L"작업 진행률");
     progressUi.release_previous_fonts();
     layoutProgress();
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -89,15 +163,18 @@ static bool styleProgress(HWND window, UINT dpi) {
 static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b) {
     switch(m) {
     case WM_CREATE:
-        label=CreateWindowW(WC_STATICW,L"준비 중…",WS_CHILD|WS_VISIBLE|SS_CENTERIMAGE,0,0,0,0,w,nullptr,nullptr,nullptr);
+        label=CreateWindowW(WC_STATICW,progressText.c_str(),WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,0,0,w,nullptr,nullptr,nullptr);
         bar=CreateWindowW(PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_SMOOTH|PBS_MARQUEE,0,0,0,0,w,nullptr,nullptr,nullptr);
         button=CreateWindowW(WC_BUTTONW,L"취소",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,w,
-                             reinterpret_cast<HMENU>(1),nullptr,nullptr);
+                             reinterpret_cast<HMENU>(IDCANCEL),nullptr,nullptr);
         if (!label || !bar || !button || !ui::style_button(button,ui::Button::secondary) ||
             !styleProgress(w,GetDpiForWindow(w))) return -1;
         SendMessageW(bar,PBM_SETRANGE32,0,1000);
         SendMessageW(bar,PBM_SETMARQUEE,TRUE,40);
-        SetTimer(w,1,100,nullptr);
+        SetTimer(w,progressTimer,100,nullptr);
+        return 0;
+    case WM_SETFOCUS:
+        if(button && IsWindowEnabled(button))SetFocus(button);
         return 0;
     case WM_ERASEBKGND: return 1;
     case WM_CTLCOLORSTATIC: {
@@ -108,9 +185,18 @@ static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b) {
         SetDCBrushColor(dc,c.canvas);
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
-    case WM_DRAWITEM:
-        if (ui::draw_button(progressUi,*reinterpret_cast<DRAWITEMSTRUCT*>(b))) return TRUE;
+    case WM_DRAWITEM: {
+        const auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(b);
+        if(item.hwndItem==label) {
+            const auto& colors=progressUi.colors();
+            ui::fill(item.hDC,item.rcItem,colors.canvas);
+            progressUi.text(item.hDC,item.rcItem,progressText.c_str(),ui::Type::body,colors.muted,
+                DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            return TRUE;
+        }
+        if(ui::draw_button(progressUi,item))return TRUE;
         break;
+    }
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         const auto dc=BeginPaint(w,&paint);
@@ -134,40 +220,16 @@ static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b) {
     case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE:
         if (button) styleProgress(w,GetDpiForWindow(w));
         break;
-    case WM_COMMAND: if(LOWORD(a)==1) cancel(); return 0;
+    case WM_COMMAND: if(LOWORD(a)==IDCANCEL)cancel(w);return 0;
     case WM_TIMER: {
-        if(!child) return 0;
-        DWORD code=STILL_ACTIVE;
-        if(!GetExitCodeProcess(child,&code))code=1;
-        if(code==STILL_ACTIVE) {
-            if(!InterlockedCompareExchange(&state->cancelled,0,0)) {
-                const auto phase=static_cast<OperationPhase>(InterlockedCompareExchange(&state->phase,0,0));
-                const auto total=InterlockedCompareExchange64(&state->total,0,0);
-                const auto done=InterlockedCompareExchange64(&state->done,0,0);
-                show_progress(phase==OperationPhase::complete?OperationPhase::finalizing:phase,done,total);
-            }
-        }else {
-            workerExitCode=code;
-            KillTimer(w,1);
-            CloseHandle(child);
-            child=nullptr;
-            if(code==0){show_progress(OperationPhase::complete,0,0);UpdateWindow(label);UpdateWindow(bar);}
-            if(code==0 && verifying)MessageBoxW(w,L"압축 파일의 무결성 검사를 통과했습니다.",L"FW3 Compress",MB_OK|MB_ICONINFORMATION);
-            else if(code==0)revealResults();
-            if(resultFile!=INVALID_HANDLE_VALUE) {
-                CloseHandle(resultFile);
-                resultFile=INVALID_HANDLE_VALUE;
-            }
-            if(code!=0 && code!=2) {
-                ShowWindow(w,SW_HIDE);
-                std::wstring message=state->error[0]?state->error:L"압축 엔진이 예기치 않게 종료되었습니다. 종료 코드 "+std::to_wstring(code);
-                MessageBoxW(w,message.c_str(),L"FW3 Compress · 작업 실패",MB_OK|MB_ICONERROR);
-            }
-            DestroyWindow(w);
-        }
+        if(a!=progressTimer || !child || InterlockedCompareExchange(&state->cancelled,0,0))return 0;
+        const auto phase=static_cast<OperationPhase>(InterlockedCompareExchange(&state->phase,0,0));
+        const auto total=InterlockedCompareExchange64(&state->total,0,0);
+        const auto done=InterlockedCompareExchange64(&state->done,0,0);
+        show_progress(phase==OperationPhase::complete?OperationPhase::finalizing:phase,done,total);
         return 0;
     }
-    case WM_CLOSE: cancel(); return 0;
+    case WM_CLOSE: cancel(w);return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(w,m,a,b);
@@ -337,11 +399,15 @@ if(split && options.repair)command+=L" --recovery";
 if(!split && options.changed && std::wstring(argv[1])==L"extract")command+=L" --changed-only";
 if(compressing && !options.seven && options.incremental)command+=L" --incremental";
 command+=L" --ipc-handle "+std::to_wstring((uintptr_t)mapping)+L" --result-handle "+std::to_wstring((uintptr_t)resultFile);
+std::vector<HANDLE> inherited{mapping,resultFile};
+addManifestHandles(inherited,argc,argv);
 LocalFree(argv);
-STARTUPINFOW si{};
-si.cb=sizeof(si);
+const std::unique_ptr<void,decltype(&CloseHandle)> childJob(CreateJobObjectW(nullptr,nullptr),CloseHandle);
+JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 PROCESS_INFORMATION pi{};
-if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)) {
+if(!childJob || !SetInformationJobObject(childJob.get(),JobObjectExtendedLimitInformation,&limits,sizeof(limits)) ||
+   !fw3::app::launch_process_command(exe,std::move(command),pi,CREATE_NO_WINDOW,inherited,childJob.get())) {
     MessageBoxW(nullptr,L"fw3.exe를 실행할 수 없습니다.",L"FW3 Compress",MB_OK|MB_ICONERROR);
     return 1;
 }
@@ -355,7 +421,8 @@ wc.lpszClassName=L"FW3CompressWindow";
 wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
 wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
 RegisterClassW(&wc);
-const auto window=CreateWindowW(wc.lpszClassName,L"FW3 Compress",WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,
+const auto caption=L"FW3 Compress · "+operation;
+const auto window=CreateWindowW(wc.lpszClassName,caption.c_str(),WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,
                                 CW_USEDEFAULT,CW_USEDEFAULT,0,0,nullptr,nullptr,instance,nullptr);
 if(!window) {
     InterlockedExchange(&state->cancelled,1);
@@ -368,12 +435,22 @@ if(!window) {
 const auto size=ui::window_size(window,GetDpiForWindow(window),416,184);
 SetWindowPos(window,nullptr,0,0,size.cx,size.cy,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
 ui::show_window(window,nullptr,show);
+if(GetActiveWindow()==window)SetFocus(button);
 MSG msg{};
-while(GetMessageW(&msg,nullptr,0,0)>0) {
+for(;;) {
+    if(child) {
+        const auto wake=MsgWaitForMultipleObjectsEx(1,&child,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(wake==WAIT_OBJECT_0){finish_progress(window);continue;}
+        if(wake==WAIT_FAILED){cancel(window);DestroyWindow(window);break;}
+        if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))continue;
+        if(msg.message==WM_QUIT)break;
+    }else if(GetMessageW(&msg,nullptr,0,0)<=0)break;
     if(IsDialogMessageW(window,&msg)) continue;
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
 }
+if(child)CloseHandle(child);
+if(resultFile!=INVALID_HANDLE_VALUE)CloseHandle(resultFile);
 UnmapViewOfFile(state);
 CloseHandle(mapping);
 return static_cast<int>(workerExitCode);

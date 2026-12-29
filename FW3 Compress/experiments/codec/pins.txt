@@ -1,0 +1,14 @@
+7-Zip-zstd f18acd2211968ce625766348f300e5a6d85b834d https://github.com/mcmilk/7-Zip-zstd.git
+brotli 028fb5a23661f123017c060daa546b55cf4bde29 https://github.com/google/brotli.git
+cuda-samples 433c90f83607d435f6e103d5117c961314a5418d https://github.com/NVIDIA/CUDALibrarySamples.git
+highway ac0d5d297b13ab1b89f48484fc7911082d76a93f https://github.com/google/highway.git
+libdeflate 96836d7d9d10e3e0d53e6edb54eb908514e336c4 https://github.com/ebiggers/libdeflate.git
+lizard 46c50f0b4bc15c53c6dbed87756bce2ca5556ccd https://github.com/inikep/lizard.git
+lz4 ebb370ca83af193212df4dcbadcc5d87bc0de2f0 https://github.com/lz4/lz4.git
+nvcomp f0f982e1965da56f12b4253ed57549ec98cdab87 https://github.com/NVIDIA/nvcomp.git
+openzl 32246b48faee46807f84183dac4db479089f5445 https://github.com/meta/openzl.git
+snappy 6af9287fbdb913f0794d0148c6aa43b58e63c8e3 https://github.com/google/snappy.git
+TurboPFor-Integer-Compression e6ac09384b3fb513d73f47c9572f6bb3bb4b74b0 https://github.com/powturbo/TurboPFor-Integer-Compression.git
+xz a522a226545730551f7e7c2685fab27cf567746c https://github.com/tukaani-project/xz.git
+zlib-ng 425439062b114a0f6cf625022c41d929c7e879f9 https://github.com/zlib-ng/zlib-ng.git
+zstd f8745da6ff1ad1e7bab384bd1f9d742439278e99 https://github.com/facebook/zstd.git

@@ -20,6 +20,52 @@ if([IO.File]::GetLastWriteTimeUtc("$test\roundtrip\source\한글\hello.txt") -ne
    [IO.Directory]::GetLastWriteTimeUtc("$test\roundtrip\source\한글\empty") -ne $originalTime){throw 'ZIP modification time lost'}
 & $fw3 test "$test\roundtrip.zip"
 if($LASTEXITCODE){throw 'Valid ZIP failed integrity check'}
+$exactListing=& $fw3 list "$test/roundtrip.zip" --json | ConvertFrom-Json
+$exactEntry=$exactListing | Where-Object path -EQ 'source/한글/hello.txt'
+if($LASTEXITCODE -or !$exactEntry -or ([datetimeoffset]$exactEntry.modifiedUtc).UtcDateTime -ne $originalTime){
+    throw 'ZIP listing lost the Unicode path or precise timestamp'
+}
+
+$dosDates="$test/dos-times.zip"
+$dosEntries=[ordered]@{
+    'a.txt'=[datetimeoffset]::new([datetime]::new(2020,1,25,12,1,6,[DateTimeKind]::Local))
+    '한글.txt'=[datetimeoffset]::new([datetime]::new(2020,7,25,12,1,6,[DateTimeKind]::Local))
+    'b.txt'=[datetimeoffset]::new([datetime]::new(2020,7,25,12,1,6,[DateTimeKind]::Local))
+}
+$zipWithDosDates=[IO.Compression.ZipFile]::Open($dosDates,'Create')
+try{
+    foreach($item in $dosEntries.GetEnumerator()){
+        $member=$zipWithDosDates.CreateEntry($item.Key)
+        $member.LastWriteTime=$item.Value
+        $member.Open().Dispose()
+    }
+}finally{$zipWithDosDates.Dispose()}
+$dosListing=& $fw3 list $dosDates --json | ConvertFrom-Json
+if($LASTEXITCODE -or $dosListing.Count -ne $dosEntries.Count){throw 'DOS timestamp listing failed'}
+foreach($member in $dosListing){
+    if(!$dosEntries.Contains($member.path) -or ([datetimeoffset]$member.modifiedUtc).UtcDateTime -ne $dosEntries[$member.path].UtcDateTime){
+        throw "ZIP listing lost a DOS timestamp: $($member.path)"
+    }
+}
+
+$outsideDirectory="$test/outside-central-directory.zip"
+$bytes=[IO.File]::ReadAllBytes("$test/roundtrip.zip")
+$end=$bytes.Length-22
+if([BitConverter]::ToUInt32($bytes,$end) -ne 0x06054b50){throw 'Missing ZIP end record in round-trip fixture'}
+$locator=$end-20
+if([BitConverter]::ToUInt32($bytes,$locator) -eq 0x07064b50){
+    $zip64=[int][BitConverter]::ToUInt64($bytes,$locator+8)
+    if([BitConverter]::ToUInt32($bytes,$zip64) -ne 0x06064b50){throw 'Missing ZIP64 end record in round-trip fixture'}
+    [BitConverter]::GetBytes([uint64]$bytes.Length).CopyTo($bytes,$zip64+48)
+}else{
+    [BitConverter]::GetBytes([uint32]$bytes.Length).CopyTo($bytes,$end+16)
+}
+[IO.File]::WriteAllBytes($outsideDirectory,$bytes)
+$failure=& $fw3 test $outsideDirectory 2>&1
+if(!$LASTEXITCODE -or ($failure -join ' ') -notmatch 'Invalid or unsupported ZIP'){
+    throw 'Reader accepted a central directory outside the input'
+}
+
 $scenarios=@(
  @{Name='one';Entries=@('dir/a.txt');Expected='dir/a.txt'},
  @{Name='files';Entries=@('a.txt','b.txt');Expected='files/a.txt'},
@@ -121,8 +167,104 @@ try {$stream.SetLength(33MB+17);$stream.Position=8MB;$stream.WriteByte(73)}final
 if($LASTEXITCODE){throw 'Indexed compression failed'}
 & $fw3 test "$test/indexed.zip"
 if($LASTEXITCODE){throw 'Valid indexed ZIP failed integrity check'}
+# Index hints must not decide validity when the ordinary stream is readable.
+$zipBytes=[IO.File]::ReadAllBytes("$test/indexed.zip")
+$eocd=$zipBytes.Length-22
+if([BitConverter]::ToUInt32($zipBytes,$eocd) -ne 0x06054b50){throw 'Missing fixture end record'}
+$central=[BitConverter]::ToUInt32($zipBytes,$eocd+16)
+if($central -eq [uint32]::MaxValue){
+    $zip64=[int][BitConverter]::ToUInt64($zipBytes,$eocd-12)
+    $central=[int][BitConverter]::ToUInt64($zipBytes,$zip64+48)
+}
+if([BitConverter]::ToUInt32($zipBytes,$central) -ne 0x02014b50){throw 'Missing fixture central directory'}
+$field=$central+46+[BitConverter]::ToUInt16($zipBytes,$central+28)
+$end=$field+[BitConverter]::ToUInt16($zipBytes,$central+30)
+while($field+4 -le $end -and [BitConverter]::ToUInt16($zipBytes,$field) -ne 0xf3c1){
+    $field+=4+[BitConverter]::ToUInt16($zipBytes,$field+2)
+}
+if($field+16 -gt $end -or [BitConverter]::ToUInt32($zipBytes,$field+4) -ne 0x31495746){
+    throw 'Missing fixture restart index'
+}
+$first=[BitConverter]::ToUInt32($zipBytes,$field+8)
+$second=[BitConverter]::ToUInt32($zipBytes,$field+12)
+[BitConverter]::GetBytes([uint32]($first+1)).CopyTo($zipBytes,$field+8)
+[BitConverter]::GetBytes([uint32]($second-1)).CopyTo($zipBytes,$field+12)
+$staleIndex="$test/indexed-stale-hint.zip"
+[IO.File]::WriteAllBytes($staleIndex,$zipBytes)
+& $fw3 test $staleIndex --threads 4
+if($LASTEXITCODE){throw 'An invalid optional restart index hid a valid stream'}
+& $fw3 extract $staleIndex --threads 4 --output "$test/stale-index-extract"
+if($LASTEXITCODE -or (Get-FileHash -LiteralPath "$test/stale-index-extract/indexed-stale-hint/indexed.bin").Hash -ne
+   (Get-FileHash -LiteralPath $large).Hash){throw 'Extraction did not fall back to the standard ZIP stream'}
+$localData=30+[BitConverter]::ToUInt16($zipBytes,26)+[BitConverter]::ToUInt16($zipBytes,28)
+$zipBytes[$localData]=0x07 # Reserved DEFLATE block type.
+[IO.File]::WriteAllBytes($staleIndex,$zipBytes)
+& $fw3 test $staleIndex --threads 4 2>$null
+if(!$LASTEXITCODE){throw 'Corrupt DEFLATE stream passed indexed verification'}
 & $fw3 extract "$test/indexed.zip" --threads 4 --output "$test/groups"
 if($LASTEXITCODE -or (Get-FileHash $large).Hash -ne (Get-FileHash "$test/groups/indexed/indexed.bin").Hash){throw 'Restart group mismatch'}
+
+$late="$test/late-compressible.bin"
+$lateSource=[IO.File]::Open($late,'CreateNew')
+$random=[Random]::new(73811)
+$sample=[byte[]]::new(2MB)
+try {
+    foreach($i in 1..17){
+        $random.NextBytes($sample)
+        $lateSource.Write($sample)
+    }
+    $lateSource.SetLength($lateSource.Length+4MB+17)
+}finally{$lateSource.Dispose()}
+$lateHash=(Get-FileHash -LiteralPath $late).Hash
+foreach($level in 1,6){
+    $lateZip="$test/late-level-$level.zip"
+    & $fw3 compress $late --output $lateZip --threads 4 --level "$level"
+    if($LASTEXITCODE){throw 'Late compressible fixture failed'}
+    $member=(& $fw3 list $lateZip --json | ConvertFrom-Json)[0]
+    if($LASTEXITCODE -or $member.size-$member.packedSize -lt 3MB){throw 'The compressible tail was stored without compression'}
+    & $fw3 extract $lateZip --output "$test/late-out-$level" --threads 4
+    $extracted="$test/late-out-$level/late-level-$level/late-compressible.bin"
+    if($LASTEXITCODE -or (Get-FileHash -LiteralPath $extracted).Hash -ne $lateHash){throw 'Late compressible fixture did not round trip'}
+}
+
+$badIndexedCrc="$test/indexed-bad-crc.zip"
+$zipBytes=[IO.File]::ReadAllBytes("$test/indexed.zip")
+$zipBytes[$central+16]=$zipBytes[$central+16] -bxor 1
+[IO.File]::WriteAllBytes($badIndexedCrc,$zipBytes)
+$crcOutput="$test/bad-indexed-output"
+$crcFolder=New-Item -ItemType Directory "$crcOutput/indexed-bad-crc"
+$crcDestination=Join-Path $crcFolder.FullName 'indexed.bin'
+[IO.File]::WriteAllText($crcDestination,'previous indexed output')
+& $fw3 extract $badIndexedCrc --output $crcOutput --threads 4 --on-conflict overwrite 2>$null
+if(!$LASTEXITCODE -or [IO.File]::ReadAllText($crcDestination) -ne 'previous indexed output' -or
+   (Get-ChildItem -LiteralPath $crcFolder.FullName -Filter '.fw3tmp-*' -Force)){
+    throw 'An indexed ZIP with the wrong CRC replaced the existing file or left temporary output'
+}
+
+$storedArchive="$test/windowed-store.zip"
+& $fw3 compress $large --level 0 --output $storedArchive
+if($LASTEXITCODE){throw 'Large stored fixture failed'}
+$storedOutput="$test/windowed-output"
+& $fw3 extract $storedArchive --output $storedOutput --threads 4
+$storedDestination="$storedOutput/windowed-store/indexed.bin"
+if($LASTEXITCODE -or (Get-FileHash -LiteralPath $storedDestination).Hash -ne (Get-FileHash -LiteralPath $large).Hash){
+    throw 'Windowed extraction did not preserve the stored payload'
+}
+$writtenHash=(Get-FileHash -LiteralPath $storedDestination).Hash
+$storedZip=[IO.File]::Open($storedArchive,'Open','ReadWrite')
+try {
+    $localHeader=[byte[]]::new(30)
+    $storedZip.ReadExactly($localHeader)
+    if([BitConverter]::ToUInt16($localHeader,8) -ne 0){throw 'Expected a stored fixture member'}
+    $storedZip.Position=30+[BitConverter]::ToUInt16($localHeader,26)+[BitConverter]::ToUInt16($localHeader,28)+(Get-Item -LiteralPath $large).Length-1
+    $storedZip.WriteByte(1)
+}finally{$storedZip.Dispose()}
+& $fw3 extract $storedArchive --output $storedOutput --threads 4 --on-conflict overwrite 2>$null
+if(!$LASTEXITCODE -or (Get-FileHash -LiteralPath $storedDestination).Hash -ne $writtenHash -or
+   (Get-ChildItem -LiteralPath "$storedOutput/windowed-store" -Filter '.fw3tmp-*' -Force)){
+    throw 'A corrupt final stored window replaced the existing file or left temporary output'
+}
+
 $indexed="$test/indexed.zip"
 $indexedHash=(Get-FileHash -LiteralPath $indexed).Hash
 $indexedTime=[IO.File]::GetLastWriteTimeUtc($indexed)
@@ -270,6 +412,37 @@ $bytes[$payload]=$bytes[$payload] -bxor 1
 & $fw3 test $badArchive 2>$null
 if(!$LASTEXITCODE -or (Test-Path "$test/corrupt-test")){throw 'Corrupt ZIP passed integrity check'}
 
+# Cover concurrent streaming verification with Store and DEFLATE in one ZIP.
+$parallelVerify="$test/parallel-verify.zip"
+$file=[IO.File]::Open($parallelVerify,'CreateNew')
+$archive=[IO.Compression.ZipArchive]::new($file,'Create')
+$block=[byte[]]::new(5MB)
+[Random]::new(568).NextBytes($block)
+$archiveEntry=0
+try{
+    foreach($level in 'NoCompression','Fastest','Fastest'){
+        $entry=$archive.CreateEntry(("member-{0}.bin" -f $archiveEntry),$level)
+        $archiveEntry++
+        $stream=$entry.Open()
+        try{$stream.Write($block)}finally{$stream.Dispose()}
+    }
+}finally{$archive.Dispose();$file.Dispose()}
+& $fw3 test $parallelVerify --threads 4
+if($LASTEXITCODE){throw 'Parallel verification rejected a valid mixed ZIP'}
+$file=[IO.File]::Open($parallelVerify,'Open','ReadWrite')
+try{
+    $header=[byte[]]::new(30)
+    $file.ReadExactly($header)
+    if([BitConverter]::ToUInt16($header,8) -ne 0){throw 'Expected a stored verification fixture member'}
+    $payload=30+[BitConverter]::ToUInt16($header,26)+[BitConverter]::ToUInt16($header,28)
+    $file.Position=$payload
+    $original=$file.ReadByte()
+    $file.Position=$payload
+    $file.WriteByte($original -bxor 1)
+}finally{$file.Dispose()}
+& $fw3 test $parallelVerify --threads 4 2>$null
+if(!$LASTEXITCODE){throw 'Parallel verification accepted a corrupted stored member'}
+
 $member=(& $fw3 list $badArchive --json | ConvertFrom-Json).path
 $existing=New-Item -ItemType Directory "$test/preserve-existing/corrupt-test"
 $destination=Join-Path $existing.FullName $member
@@ -279,6 +452,25 @@ $previousHash=(Get-FileHash -LiteralPath $destination).Hash
 if(!$LASTEXITCODE -or (Get-FileHash -LiteralPath $destination).Hash -ne $previousHash -or
    (Get-ChildItem -LiteralPath $existing.FullName -Filter '.fw3tmp-*' -Force)){
     throw 'Failed extraction replaced an existing file or left a temporary file'
+}
+
+$smallBad="$test/small-bad-crc.zip"
+$stored=Join-Path $test 'small-stored.bin'
+[IO.File]::WriteAllBytes($stored,[byte[]]::new(64KB))
+& $fw3 compress $stored --output $smallBad --level 0
+if($LASTEXITCODE){throw 'Could not create the small Store fixture'}
+$bytes=[IO.File]::ReadAllBytes($smallBad)
+$payload=30+[BitConverter]::ToUInt16($bytes,26)+[BitConverter]::ToUInt16($bytes,28)
+$bytes[$payload]=1
+[IO.File]::WriteAllBytes($smallBad,$bytes)
+$smallOutput=New-Item -ItemType Directory "$test/preserve-existing/small-bad-crc"
+$smallDestination=Join-Path $smallOutput.FullName 'small-stored.bin'
+[IO.File]::WriteAllText($smallDestination,'previous contents')
+$failure=& $fw3 extract $smallBad --output "$test/preserve-existing" --on-conflict overwrite 2>&1
+if(!$LASTEXITCODE -or ($failure -join ' ') -notmatch 'ZIP CRC mismatch' -or
+    [IO.File]::ReadAllText($smallDestination) -cne 'previous contents' -or
+    (Get-ChildItem -LiteralPath $smallOutput.FullName -Filter '.fw3tmp-*' -Force)){
+    throw 'Small Store CRC failure did not preserve the previous output'
 }
 
 # Temporary output must fit beside a Windows filename near the component limit.
@@ -294,6 +486,25 @@ try {
 if($LASTEXITCODE -or [IO.File]::ReadAllText("$test/long-out/files/$longName") -ne 'long filename'){
     throw 'Valid long ZIP filename could not be extracted'
 }
+
+$lockedFolder="$test/long-out/files"
+$lockedDestination=Join-Path $lockedFolder $longName
+[IO.File]::WriteAllText($lockedDestination,'existing locked contents')
+$lockedFile=[IO.File]::Open($lockedDestination,'Open','Read','Read')
+try {
+    & $fw3 extract $longZip --output "$test/long-out" --on-conflict overwrite 2>$null
+    if(!$LASTEXITCODE -or [IO.File]::ReadAllText($lockedDestination) -ne 'existing locked contents' -or
+       (Get-ChildItem -LiteralPath $lockedFolder -Filter '.fw3tmp-*' -Force)){
+        throw 'A locked destination was replaced or left temporary output'
+    }
+}finally{$lockedFile.Dispose()}
+Push-Location -LiteralPath $test
+try {
+    & $fw3 extract $longZip --output 'long-out' --on-conflict overwrite
+    if($LASTEXITCODE -or [IO.File]::ReadAllText($lockedDestination) -ne 'long filename'){
+        throw 'Retry with a relative output path did not replace the unlocked destination'
+    }
+}finally{Pop-Location}
 
 # Every archive in an extraction batch must survive collisions with earlier members.
 $batchZip="$test/first-in-batch.zip"
@@ -407,16 +618,45 @@ if($LASTEXITCODE -or [IO.File]::ReadAllText("$test/bzip2-out/bzip2/text.txt") -n
 $aliases="$test/case-alias.zip"
 $handle=[IO.File]::Open($aliases,[IO.FileMode]::CreateNew)
 $writer=[IO.Compression.ZipArchive]::new($handle,[IO.Compression.ZipArchiveMode]::Create)
-try {foreach($name in 'dir/É.txt','dir/é.txt'){$writer.CreateEntry($name).Open().Dispose()}}
+try {foreach($name in 'dir/É.txt','dir\é.txt'){$writer.CreateEntry($name).Open().Dispose()}}
 finally{$writer.Dispose();$handle.Dispose()}
 & $fw3 extract $aliases --output "$test/duplicate-rejected" --on-conflict fail 2>$null
-if(!$LASTEXITCODE -or (Test-Path "$test/duplicate-rejected")){throw 'Unicode case aliases allowed partial extraction'}
+if(!$LASTEXITCODE -or (Test-Path "$test/duplicate-rejected")){throw 'Unicode case and separator aliases allowed partial extraction'}
+
+$mixedSeparators="$test/mixed-separators.zip"
+$handle=[IO.File]::Open($mixedSeparators,[IO.FileMode]::CreateNew)
+$writer=[IO.Compression.ZipArchive]::new($handle,[IO.Compression.ZipArchiveMode]::Create)
+try {foreach($name in 'dir/empty/','dir\nested/한글.txt'){$writer.CreateEntry($name).Open().Dispose()}}
+finally{$writer.Dispose();$handle.Dispose()}
+& $fw3 extract $mixedSeparators --output "$test/mixed-separators-out"
+if($LASTEXITCODE -or !(Test-Path "$test/mixed-separators-out/dir/empty" -PathType Container) -or
+    !(Test-Path "$test/mixed-separators-out/dir/nested/한글.txt" -PathType Leaf)){throw 'Mixed separators changed ZIP output paths'}
 
 $trailing=(New-Item -ItemType Directory "$test/trailing-folder").FullName
 [IO.File]::WriteAllText("$trailing/hello.txt",'folder')
 & $fw3 compress "$trailing/"
 if($LASTEXITCODE -or !(Test-Path "$trailing.zip")){throw 'Directory with trailing separator failed default compression'}
 if($InterruptedWork){
+    function Stop-OnPartialOutput([Diagnostics.ProcessStartInfo]$start,[string]$directory){
+        $process=[Diagnostics.Process]::Start($start)
+        $filter='.fw3tmp-{0}-*' -f $process.Id
+        try{
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            do{
+                $partial=[IO.Directory]::GetFiles($directory,$filter) | Select-Object -First 1
+                if($partial){break}
+                Start-Sleep -Milliseconds 2
+            }until($process.HasExited -or $clock.Elapsed.TotalSeconds -ge 10)
+            Start-Sleep -Milliseconds 15
+            if($process.HasExited -or !$partial){throw 'Could not observe partial output before ending the worker'}
+            $process.Kill()
+            $process.WaitForExit()
+            return $partial
+        }finally{
+            if(!$process.HasExited){$process.Kill();$process.WaitForExit()}
+            $process.Dispose()
+        }
+    }
     $crash=(New-Item -ItemType Directory "$test/interrupted").FullName
     $source=Join-Path $crash 'source.bin'
     $file=[IO.File]::Open($source,'CreateNew')
@@ -430,28 +670,82 @@ if($InterruptedWork){
     foreach($arg in @('compress',$source,'--output',$target,'--level','0','--threads','1')){
         $start.ArgumentList.Add($arg)
     }
-    $process=[Diagnostics.Process]::Start($start)
-    $filter='.fw3tmp-{0}-*' -f $process.Id
-    try{
-        $clock=[Diagnostics.Stopwatch]::StartNew()
-        do{
-            $partial=[IO.Directory]::GetFiles($crash,$filter) | Select-Object -First 1
-            if($partial){break}
-            Start-Sleep -Milliseconds 2
-        }until($process.HasExited -or $clock.Elapsed.TotalSeconds -ge 10)
-        Start-Sleep -Milliseconds 15
-        if($process.HasExited -or !$partial){throw 'Could not observe a partial ZIP before ending the worker'}
-        $process.Kill()
-        $process.WaitForExit()
-    }finally{
-        if(!$process.HasExited){$process.Kill();$process.WaitForExit()}
-        $process.Dispose()
-    }
+    $partial=Stop-OnPartialOutput $start $crash
     if((Test-Path -LiteralPath $target) -or !(Test-Path -LiteralPath $partial)){throw 'Unexpected files after interrupting compression'}
     & $fw3 compress $source --output $target --level 0 --threads 1
     if($LASTEXITCODE -or (Test-Path -LiteralPath $partial) -or
        [IO.File]::ReadAllText($foreign) -ne 'independent file'){throw 'Restart failed to remove only the interrupted output'}
     & $fw3 test $target
     if($LASTEXITCODE){throw 'ZIP created on restart failed integrity verification'}
+
+    $extractRoot=Join-Path $crash 'extract'
+    $extractFolder=(New-Item -ItemType Directory "$extractRoot/archive").FullName
+    $existingOutput=Join-Path $extractFolder 'source.bin'
+    [IO.File]::WriteAllText($existingOutput,'existing output')
+    $archiveHash=(Get-FileHash -LiteralPath $target).Hash
+    $start.ArgumentList.Clear()
+    foreach($arg in @('extract',$target,'--output',$extractRoot,'--on-conflict','overwrite','--threads','4')){
+        $start.ArgumentList.Add($arg)
+    }
+    $partial=Stop-OnPartialOutput $start $extractFolder
+    if(!(Test-Path -LiteralPath $partial) -or [IO.File]::ReadAllText($existingOutput) -ne 'existing output'){
+        throw 'Interrupted stored extraction replaced the existing output'
+    }
+    & $fw3 cleanup-interrupted
+    if($LASTEXITCODE -or (Test-Path -LiteralPath $partial) -or
+       [IO.File]::ReadAllText($existingOutput) -ne 'existing output' -or
+       [IO.File]::ReadAllText($foreign) -ne 'independent file' -or
+       (Get-FileHash -LiteralPath $target).Hash -ne $archiveHash){
+        throw 'Restart did not clean only the interrupted stored extraction'
+    }
+
+    # An external DEFLATE stream that wraps the large output ring and several input views.
+    $ordinary="$test/ordinary-stream.zip"
+    $file=[IO.File]::Open($ordinary,'CreateNew')
+    $zip=[IO.Compression.ZipArchive]::new($file,'Create')
+    $sha=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        $entry=$zip.CreateEntry('payload.bin','Fastest').Open()
+        $block=[byte[]]::new(4MB)
+        $noise=[byte[]]::new(1MB)
+        $random=[Random]::new(64913)
+        try {
+            foreach($chunk in 1..128){
+                $random.NextBytes($noise)
+                [Array]::Copy($noise,$block,$noise.Length)
+                $entry.Write($block)
+                $sha.AppendData($block)
+            }
+            $tail=[byte[]](1,7,2,9,3,5)
+            $entry.Write($tail)
+            $sha.AppendData($tail)
+        }finally{$entry.Dispose()}
+        $expected=[Convert]::ToHexString($sha.GetHashAndReset())
+    }finally{$sha.Dispose();$zip.Dispose();$file.Dispose()}
+    & $fw3 extract $ordinary --output "$test/ordinary-output" --threads 4
+    $result="$test/ordinary-output/ordinary-stream/payload.bin"
+    if($LASTEXITCODE -or (Get-FileHash -LiteralPath $result).Hash -ne $expected){
+        throw 'Windowed ordinary DEFLATE extraction did not preserve the payload'
+    }
+
+    # Reject a stream whose CRC is wrong after the final block was written.
+    $stream=[IO.File]::Open($ordinary,'Open','ReadWrite')
+    try {
+        $end=[byte[]]::new(22)
+        $stream.Position=$stream.Length-$end.Length
+        $stream.ReadExactly($end)
+        if([BitConverter]::ToUInt32($end,0) -ne 0x06054b50){throw 'Missing ordinary ZIP end record'}
+        $stream.Position=[BitConverter]::ToUInt32($end,16)
+        $header=[byte[]]::new(20)
+        $stream.ReadExactly($header)
+        if([BitConverter]::ToUInt32($header,0) -ne 0x02014b50){throw 'Missing ordinary ZIP central directory'}
+        $stream.Position-=4
+        $stream.WriteByte($header[16] -bxor 1)
+    }finally{$stream.Dispose()}
+    & $fw3 extract $ordinary --output "$test/ordinary-output" --threads 4 --on-conflict overwrite 2>$null
+    if(!$LASTEXITCODE -or (Get-FileHash -LiteralPath $result).Hash -ne $expected -or
+        (Get-ChildItem -LiteralPath (Split-Path $result) -Filter '.fw3tmp-*' -Force)){
+        throw 'Ordinary DEFLATE CRC rejection replaced the existing output or left a temporary file'
+    }
 }
 Write-Host 'All tests passed.'

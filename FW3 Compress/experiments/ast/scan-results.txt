@@ -1,0 +1,5 @@
+files=12000 transformed=0 median_ms=1.2543 ns_per_file=104.5 max_ms=1.9721
+files=12000 transformed=0 median_ms=2.5482 ns_per_file=212.3 max_ms=2.9188
+files=12000 transformed=0 median_ms=2.2184 ns_per_file=184.9 max_ms=2.7850
+files=12000 transformed=0 median_ms=1.8088 ns_per_file=150.7 max_ms=2.0969
+files=12000 transformed=0 median_ms=1.3024 ns_per_file=108.5 max_ms=2.2210

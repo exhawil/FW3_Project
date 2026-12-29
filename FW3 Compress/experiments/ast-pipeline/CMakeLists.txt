@@ -1,0 +1,5 @@
+add_subdirectory(../ast-scheduling scheduling)
+add_executable(engine_bench bench.cpp)
+target_link_libraries(engine_bench PRIVATE fw3_ast ast_engine)
+add_executable(ast_trial trial.cpp)
+target_link_libraries(ast_trial PRIVATE fw3_ast ast_engine ast_io)

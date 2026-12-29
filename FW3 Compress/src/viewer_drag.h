@@ -10,7 +10,9 @@ using ComObject=Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<M
 struct Staging {
     fs::path root;
     HANDLE lease=INVALID_HANDLE_VALUE;
+    HANDLE previewJob=nullptr;
     ~Staging(){
+        if(previewJob)CloseHandle(previewJob);
         if(lease!=INVALID_HANDLE_VALUE)CloseHandle(lease);
         if(!root.empty()){
             std::error_code ec;
@@ -41,6 +43,11 @@ struct Staging {
         if(!CreateDirectoryW(unique.c_str(),nullptr))return HRESULT_FROM_WIN32(GetLastError());
         root=unique;
         if(preview) {
+            previewJob=CreateJobObjectW(nullptr,nullptr);
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if(!previewJob || !SetInformationJobObject(previewJob,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))
+                return HRESULT_FROM_WIN32(GetLastError());
             lease=CreateFileW((root/L".active").c_str(),GENERIC_WRITE,0,nullptr,
                 CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
             if(lease==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
@@ -55,8 +62,8 @@ struct Staging {
         close.file=INVALID_HANDLE_VALUE;
         auto command=quote_argument(guiExe)+L" extract "+quote_argument(archive)+L" --output "+
             quote_argument(data.wstring())+L" --drag-selection "+quote_argument(manifest.wstring());
-        STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
-        if(!CreateProcessW(guiExe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi))
+        PROCESS_INFORMATION pi{};
+        if(!fw3::app::launch_process_command(guiExe,std::move(command),pi,0,{},previewJob))
             return HRESULT_FROM_WIN32(GetLastError());
         CloseHandle(pi.hThread);
         worker=pi.hProcess;
@@ -111,13 +118,13 @@ public:
     void select(const std::vector<int>& indices) {
         archive=archivePath;
         for(auto top:indices) {
-            const auto root=checked_archive_path(rows.at(top).path);
+            const auto root=checked_archive_path(std::wstring(rows.at(top).path));
             selected.push_back(root.generic_wstring());
             const auto parent=root.parent_path();
             std::vector<int> pending{top};
             while(!pending.empty()) {
                 const auto& row=rows.at(pending.back());pending.pop_back();
-                Item item;item.path=checked_archive_path(row.path);
+                Item item;item.path=checked_archive_path(std::wstring(row.path));
                 auto relative=item.path.lexically_relative(parent).wstring();
                 if(relative.empty() || relative.size()>=MAX_PATH)throw std::length_error("Shell relative path too long");
                 auto& fd=item.descriptor;
@@ -126,7 +133,12 @@ public:
                 fd.dwFileAttributes=row.directory?FILE_ATTRIBUTE_DIRECTORY:FILE_ATTRIBUTE_NORMAL;
                 if(!row.directory){fd.dwFlags|=FD_FILESIZE;fd.nFileSizeLow=DWORD(row.size);fd.nFileSizeHigh=DWORD(row.size>>32);}
                 items.push_back(std::move(item));
-                pending.insert(pending.end(),row.children.rbegin(),row.children.rend());
+                const auto& children=row.children();
+                const auto firstChild=pending.size();
+                pending.insert(pending.end(),children.rbegin(),children.rend());
+                if(!row.childrenSorted)
+                    std::stable_sort(pending.rbegin(),pending.rend()-firstChild,
+                        [](int a,int b){return childBefore(rows,a,b);});
             }
         }
     }

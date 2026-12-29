@@ -6,7 +6,7 @@ static constexpr char magic[]="FW3XOR1";
 static constexpr size_t block=1u<<20;
 static void write_at(HANDLE file,uint64_t offset,const void* src,DWORD length) {
     LARGE_INTEGER seek;seek.QuadPart=offset;
-    if(cancelled() || !SetFilePointerEx(file,seek,nullptr,FILE_BEGIN) || !write_output(file,src,length))fail("Recovery write failed");
+    if(cancelled() || !seek_output(file,seek) || !write_output(file,src,length))fail("Recovery write failed");
 }
 static void mix(HANDLE dst,uint64_t base,const unsigned char* data,uint64_t length,bool first) {
     vector<unsigned char> buf(block);
