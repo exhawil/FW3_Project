@@ -625,6 +625,10 @@ private:
 class Pop3 : private MailStream {
 public:
     Pop3(const ServerAccount& account, std::stop_token stop) : MailStream(incoming_url(account),stop,&account) {}
+    void check_inbox() {
+        send_bytes("STAT\r\n");
+        if (!line().starts_with("+OK ")) throw std::runtime_error("POP3 STAT failed");
+    }
     std::string command(std::string_view request) {
         set_deadline(90s);
         send_bytes(std::string(request) + "\r\n");
@@ -1134,7 +1138,7 @@ void gmail_save_login_client(const fs::path& credentials) {
 }
 
 std::string gmail_login(const fs::path& credentials,std::stop_token stop,
-                        const std::function<void(GmailLoginStage)>& progress) {
+                        const std::function<void(GmailLoginStage)>& progress,std::string_view expectedAccount) {
     const auto [id, secret] = credentials.empty() ? configured_client().client
         : parse_client(read_file(credentials, credentialLimit), true);
     const auto verifier = random_hex(32);
@@ -1148,6 +1152,8 @@ std::string gmail_login(const fs::path& credentials,std::stop_token stop,
     const auto profile = request("https://openidconnect.googleapis.com/v1/userinfo", stop, {}, token);
     if (!profile.value("email_verified", false)) throw std::runtime_error("Google email address is unverified");
     const auto address = lower(profile.at("email").get<std::string>());
+    if (!expectedAccount.empty() && address != lower(expectedAccount))
+        throw std::runtime_error("선택한 Google 계정이 다릅니다. 연결 상태 창에서 확인한 계정으로 다시 로그인하세요.");
     if (has_server(address)) throw std::runtime_error("이 주소는 서버 계정으로 이미 연결되어 있습니다.");
     const auto refresh = tokens.at("refresh_token").get<std::string>();
     Imap test(address, token, stop);
@@ -1692,6 +1698,8 @@ void watch_gmail_inbox(const fs::path& database,std::string_view requested,std::
         } catch (const std::exception& error) {
             if (stop.stop_requested()) return;
             if (notice) notice(received,received>0,error.what());
+            const auto issue = connection_issue(error.what());
+            if (issue == ConnectionIssue::auth || issue == ConnectionIssue::credentials) retry = retryLimit;
             if (dynamic_cast<const GmailThrottled*>(&error)) retry = std::max(retry,throttlePause);
             const auto stagger = std::uniform_int_distribution<int>(0,static_cast<int>(retry.count()/5))(jitter);
             wait(std::min(retry+std::chrono::seconds(stagger),retryLimit));
@@ -2028,6 +2036,42 @@ SendVerification verify_send(Store& store,Id draft,std::stop_token stop) {
         }
     }
     return checked ? SendVerification::notFound : SendVerification::unavailable;
+}
+
+ConnectionCheck check_mail_connection(std::string_view requested,std::stop_token stop) {
+    const auto started = Clock::now();
+    const auto account = lower(requested);
+    ConnectionCheck check;
+    check.google = fs::is_regular_file(account_path(account));
+    check.naver = !check.google && account.ends_with("@naver.com");
+    try {
+        if (check.google) {
+            (void)gmail_check_connection(account,stop);
+        } else {
+            const auto server = read_server(account);
+            const auto host = lower(server.incomingHost);
+            check.naver = host == "imap.naver.com" || host == "pop.naver.com";
+            if (server.protocol == ReceiveProtocol::imap) {
+                Imap imap(server,stop);
+                (void)imap.command("EXAMINE INBOX");
+            } else {
+                Pop3 pop(server,stop);
+                pop.check_inbox();
+            }
+        }
+        check.incoming = ConnectionIssue::none;
+        cancelled(stop);
+        smtp_check(account,stop);
+        check.outgoing = ConnectionIssue::none;
+    } catch (const std::exception& error) {
+        cancelled(stop);
+        // Do not repeat a rejected login against SMTP or expose raw server replies.
+        auto& failed = check.incoming == ConnectionIssue::none ? check.outgoing : check.incoming;
+        failed = connection_issue(error.what());
+        if (failed == ConnectionIssue::none) failed = ConnectionIssue::server;
+    }
+    check.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started).count();
+    return check;
 }
 
 void smtp_check(std::string_view requested,std::stop_token stop) {

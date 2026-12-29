@@ -1,5 +1,6 @@
 #pragma once
 #include "Fw3Preview.hpp"
+#include "Fw3PreviewProcess.hpp"
 #include <condition_variable>
 #include <filesystem>
 #include <mutex>
@@ -30,6 +31,7 @@ private:
     std::filesystem::path root_;
     std::mutex lock_;
     std::condition_variable changed_;
+    fw3::preview::SelectionTiming timing_;
     std::optional<Request> pending_;
     std::optional<Result> result_;
     uint64_t revision_ = 0;

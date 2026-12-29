@@ -328,23 +328,34 @@ class Worker {
                         baseRecursive = job.recursive;
                     }
                     const SortOrder order{job.column, job.descending};
+                    const auto applyOrder = [&](ntfs::Listing& listing, std::optional<SortOrder> current) {
+                        if (current == order) return;
+                        if (current && current->column == order.column)
+                            ntfs::reverseSort(listing, order.column, stop);
+                        else ntfs::sort(listing, order.column, order.descending, stop);
+                    };
                     if (!output.filtered) {
                         if (baseOrder != order) {
                             auto listing = *baseListing;
-                            ntfs::sort(listing, order.column, order.descending, stop);
+                            applyOrder(listing, baseOrder);
                             baseListing = std::make_shared<ntfs::Listing>(std::move(listing));
                             baseOrder = order;
                         }
                         output.listing = baseListing;
                     } else {
-                        const bool sameFilter = previousJob && previousJob->path == job.path &&
-                            previousJob->recursive == job.recursive && previousJob->filter == job.filter;
-                        if (sameFilter && SortOrder{previousJob->column, previousJob->descending} == order) {
+                        const bool sameScope = previousJob && previousJob->path == job.path &&
+                            previousJob->recursive == job.recursive;
+                        const bool sameFilter = sameScope && previousJob->filter == job.filter;
+                        const auto previousOrder = sameScope ?
+                            std::optional<SortOrder>{{previousJob->column, previousJob->descending}} : std::nullopt;
+                        if (sameFilter && previousOrder == order) {
                             output.listing = previousListing;
                         } else {
-                            auto listing = sameFilter && baseOrder != order ? *previousListing :
-                                ntfs::filterListing(*baseListing, job.filter, stop);
-                            if (baseOrder != order) ntfs::sort(listing, order.column, order.descending, stop);
+                            const bool narrows = sameScope && job.filter.narrows(previousJob->filter) &&
+                                previousListing->rows.size() < baseListing->rows.size();
+                            auto listing = sameFilter ? *previousListing :
+                                ntfs::filterListing(narrows ? *previousListing : *baseListing, job.filter, stop);
+                            applyOrder(listing, sameFilter || narrows ? previousOrder : baseOrder);
                             output.listing = std::make_shared<ntfs::Listing>(std::move(listing));
                         }
                         previousListing = output.listing;
@@ -723,7 +734,7 @@ class App {
     void scheduleSearch() {
         if (suppressSearch || path.empty()) return;
         ++version;
-        if (SetTimer(window, searchTimer, 150, nullptr))
+        if (SetTimer(window, searchTimer, 75, nullptr))
             SetWindowTextW(status, L"검색 중…");
         else load(false, false, true);
     }

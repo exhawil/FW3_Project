@@ -985,7 +985,7 @@ void Editor::RememberCurrentSelectionForRedoOntoStack() {
 	}
 }
 
-void Editor::ScrollTo(Sci::Line line, bool moveThumb) {
+void Editor::ScrollTo(Sci::Line line, bool moveThumb, int pixelAdjustment) {
 	const Sci::Line topLineNew = std::clamp<Sci::Line>(line, 0, MaxScrollPos());
 	if (topLineNew != topLine) {
 		// Try to optimise small scrolls
@@ -1001,7 +1001,7 @@ void Editor::ScrollTo(Sci::Line line, bool moveThumb) {
 #ifndef UNDER_CE
 		// Perform redraw rather than scroll if many lines would be redrawn anyway.
 		if (performBlit) {
-			ScrollText(linesToMove);
+			ScrollText(static_cast<int>(linesToMove) * vs.lineHeight + pixelAdjustment);
 		} else {
 			Redraw();
 		}
@@ -1015,7 +1015,7 @@ void Editor::ScrollTo(Sci::Line line, bool moveThumb) {
 	}
 }
 
-void Editor::ScrollText(Sci::Line /* linesToMove */) {
+void Editor::ScrollText(int /* pixels */) {
 	//Platform::DebugPrintf("Editor::ScrollText %d\n", linesToMove);
 	Redraw();
 }
@@ -1730,8 +1730,12 @@ bool Editor::WrapLines(WrapScope ws) {
 				return false;
 			}
 		} else if (ws == WrapScope::wsIdle) {
-			// Try to keep time taken by wrapping reasonable so interaction remains smooth.
+			// Only budget background work. Visible lines are laid out immediately.
+#ifdef FW3_LIGHTWEIGHT_DC
+			const double secondsAllowed = technology == Technology::DirectWriteDC ? 0.002 : 0.01;
+#else
 			constexpr double secondsAllowed = 0.01;
+#endif
 			const size_t actionsInAllowedTime = std::clamp<Sci::Line>(
 				durationWrapOneByte.ActionsInAllowedTime(secondsAllowed),
 				0x200, 0x20000);
@@ -1871,8 +1875,29 @@ void Editor::PaintSelMargin(Surface *surfaceWindow, const PRectangle &rc) {
 }
 
 void Editor::RefreshPixMaps(Surface *surfaceWindow) {
-	view.RefreshPixMaps(surfaceWindow, vs);
-	marginView.RefreshPixMaps(surfaceWindow, vs);
+	// Zoom invalidates all pixmaps. A plain DirectWrite view needs neither
+	// the two indent stripes nor the two alternating fold backgrounds.
+	bool guides = true, folds = true;
+#ifdef FW3_LIGHTWEIGHT_DC
+	if (technology == Technology::DirectWriteDC) {
+		guides = vs.viewIndentationGuides != IndentView::None;
+		// Compatible surfaces can fail individually on a device reset.
+		// Retry incomplete pairs on the next refresh.
+		if (guides && view.pixmapIndentGuide && view.pixmapIndentGuideHighlight &&
+			(!view.pixmapIndentGuide->Initialised() || !view.pixmapIndentGuideHighlight->Initialised()))
+			view.DropGraphics();
+		if (marginView.pixmapSelPattern && marginView.pixmapSelPatternOffset1 &&
+			(!marginView.pixmapSelPattern->Initialised() || !marginView.pixmapSelPatternOffset1->Initialised()))
+			marginView.DropGraphics();
+		folds = std::any_of(vs.ms.begin(), vs.ms.end(), [](const MarginStyle &margin) {
+			return margin.width > 0 && margin.style != MarginType::Number && margin.ShowsFolding();
+		});
+	}
+#endif
+	if (guides)
+		view.RefreshPixMaps(surfaceWindow, vs);
+	if (folds)
+		marginView.RefreshPixMaps(surfaceWindow, vs);
 	if (view.bufferedDraw && !(view.pixmapLine && marginView.pixmapSelMargin)) {
 		const PRectangle rcClient = GetClientRectangle();
 		view.pixmapLine = surfaceWindow->AllocatePixMap(static_cast<int>(rcClient.Width()), vs.lineHeight);
@@ -1915,7 +1940,7 @@ void Editor::Paint(Surface *surfaceWindow, PRectangle rcArea) {
 
 	RefreshPixMaps(surfaceWindow);
 
-	if (!marginView.pixmapSelPattern->Initialised()) {
+	if (marginView.pixmapSelPattern && !marginView.pixmapSelPattern->Initialised()) {
 		// When Direct2D is used, pixmap creation may fail with D2DERR_RECREATE_TARGET so
 		// abandon this paint to avoid further failures.
 		// Main drawing surface and pixmaps should be recreated by next paint.
@@ -5401,8 +5426,11 @@ void Editor::ChangeMouseCapture(bool on) {
 void Editor::SetFocusState(bool focusState) {
 	const bool changing = hasFocus != focusState;
 	hasFocus = focusState;
-	if (changing) {
-		Redraw();
+	// ShowCaretAtCurrentPosition already invalidates the caret rows.
+	// Only selected text also changes colour on a focus transition.
+	if (changing && !sel.Empty()) {
+		const auto range = sel.Limits();
+		InvalidateRange(range.start.Position(), range.end.Position() + 1);
 	}
 	NotifyFocus(hasFocus);
 	if (!hasFocus) {
@@ -5609,14 +5637,14 @@ void Editor::SetAnnotationHeights(Sci::Line start, Sci::Line end) {
 
 void Editor::SetDocPointer(Document *document) {
 	//Platform::DebugPrintf("** %x setdoc to %x\n", pdoc, document);
+	// Own the replacement before releasing the old document, including when
+	// detaching a shared view under memory pressure or reattaching the same one.
+	if (!document)
+		document = new Document(DocumentOption::Default);
+	document->AddRef();
 	pdoc->RemoveWatcher(this, nullptr);
 	pdoc->Release();
-	if (!document) {
-		pdoc = new Document(DocumentOption::Default);
-	} else {
-		pdoc = document;
-	}
-	pdoc->AddRef();
+	pdoc = document;
 	modelState.reset();
 	pcs = ContractionStateCreate(pdoc->IsLarge());
 
@@ -7424,7 +7452,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		break;
 
 	case Message::GetColumn:
-		return pdoc->GetColumn(PositionFromUPtr(wParam));
+		return pdoc->GetColumnForView(PositionFromUPtr(wParam));
 
 	case Message::FindColumn:
 		return pdoc->FindColumn(LineFromUPtr(wParam), lParam);
@@ -7683,7 +7711,19 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			if (vs.ms[wParam].width != lParam) {
 				lastXChosen += static_cast<int>(lParam) - vs.ms[wParam].width;
 				vs.ms[wParam].width = static_cast<int>(lParam);
-				InvalidateStyleRedraw();
+				if (stylesValid && vs.marginInside && technology == Technology::DirectWriteDC) {
+					// Changing the gutter after measuring line numbers affects geometry only.
+					// Preserve the fonts and glyph measurements realised for the new zoom.
+					vs.CalculateMarginWidthAndMask();
+					vs.textStart = vs.fixedColumnWidth;
+					DropGraphics();
+					NeedWrapping();
+					SetScrollBars();
+					SetRectangularRange();
+					Redraw();
+				} else {
+					InvalidateStyleRedraw();
+				}
 			}
 		}
 		break;
@@ -8526,7 +8566,8 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			doc->AddRef();
 			doc->Allocate(PositionFromUPtr(wParam));
 			doc->SetUndoCollection(false);
-			pcs = ContractionStateCreate(pdoc->IsLarge());
+			// A detached loader must not reset folding or wrapping of the visible document.
+			// SetDocPointer creates the contraction state when the new document is attached.
 			ILoader *loader = doc;
 			return SPtrFromPtr(loader);
 		}
@@ -8975,10 +9016,11 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		const int fraction = wParam ? (pixels % height + height) % height : 0;
 		const auto line = topLine + (pixels - fraction) / height;
 		const int offset = line >= 0 && line < MaxScrollPos() ? fraction : 0;
-		const bool changed = offset != scrollPixels;
+		const int adjustment = scrollPixels - offset;
 		scrollPixels = offset;
-		if (line != topLine) ScrollTo(line);
-		if (changed) Redraw();
+		const auto target = std::clamp<Sci::Line>(line, 0, MaxScrollPos());
+		if (target != topLine) ScrollTo(target, true, adjustment);
+		else if (adjustment) ScrollText(adjustment);
 		return scrollPixels;
 	}
 

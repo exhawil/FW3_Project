@@ -112,7 +112,17 @@ enum StyleIndices {
 class ViewStyle {
 	UniqueStringSet fontNames;
 	FontMap fonts;
+	struct ZoomFonts {
+		int zoom = 0;
+		FontMap fonts;
+	};
+	std::unique_ptr<ZoomFonts> previousZoom;
+	int fontZoom = 0;
+	int fontDpi = 0;
 public:
+	void BeginZoom();
+	void EndZoom() noexcept { previousZoom.reset(); }
+	void InvalidateZoomFonts() noexcept { EndZoom(); fontDpi = 0; }
 	std::vector<Style> styles;
 	int nextExtendedStyle;
 	std::vector<LineMarker> markers;

@@ -21,6 +21,7 @@ inline constexpr unsigned maxImageSide = preview_wire::maxSide;
 struct Bitmap {
     std::string dib;
     unsigned width{}, height{};
+    unsigned sourceWidth{}, sourceHeight{};
 };
 
 class DibData final : public Microsoft::WRL::RuntimeClass<
@@ -119,6 +120,7 @@ inline Bitmap decode_file(const wchar_t* path,unsigned bounds) {
         FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&width,&height)) || !width || !height) return {};
     ComPtr<IWICBitmapScaler> scaler;
     IWICBitmapSource* source = frame.Get();
+    const auto frameWidth = width, frameHeight = height;
     const auto longest = std::max(width,height);
     if (longest > bounds) {
         width = static_cast<UINT>(std::max<std::uint64_t>(1,std::uint64_t(width) * bounds / longest));
@@ -134,12 +136,15 @@ inline Bitmap decode_file(const wchar_t* path,unsigned bounds) {
     const UINT stride = width * 4;
     const ImageHeader header{preview_wire::imageMagic,width,height,1};
     WICRect rows{0,0,static_cast<INT>(width),0};
-    return decode_rows(header,[&](BYTE* buffer,size_t count) {
+    auto result = decode_rows(header,[&](BYTE* buffer,size_t count) {
         rows.Height = static_cast<INT>(count / stride);
         if (FAILED(converter->CopyPixels(&rows,stride,static_cast<UINT>(count),buffer))) return false;
         rows.Y += rows.Height;
         return true;
     });
+    result.sourceWidth = frameWidth;
+    result.sourceHeight = frameHeight;
+    return result;
 }
 
 inline std::string resize_dib(std::string_view dibBytes,unsigned inputWidth,unsigned inputHeight,unsigned width,unsigned height) {
@@ -174,7 +179,8 @@ inline bool insert(HWND body,std::string_view dib,unsigned inputWidth,unsigned i
     ComPtr<IStorage> storage;
     ComPtr<IOleObject> object;
     const int limit = static_cast<int>(maxImageSide);
-    const int longestSide = std::max({limit,width,height});
+    // An explicitly sized compose object can exceed the preview raster budget.
+    const int longestSide = keepSourceRaster ? limit : std::max({limit,width,height});
     const int fittedWidth = height ? std::max(1,MulDiv(width,limit,longestSide)) :
         std::clamp(std::min(width,MulDiv(inputWidth,dpi,96)),1,limit);
     const int fittedHeight = height ? std::max(1,MulDiv(height,limit,longestSide)) :

@@ -11,7 +11,8 @@ namespace fw3::ui {
 namespace {
 constexpr wchar_t playLabel[] = L"재생 (Space)";
 constexpr wchar_t pauseLabel[] = L"일시 정지 (Space)";
-constexpr UINT finishTimelineDrag = WM_APP + 1;
+constexpr UINT_PTR timelineTrack = 1;
+constexpr UINT_PTR volumeTrack = 2;
 
 LRESULT CALLBACK button_mouse(HWND window, UINT message, WPARAM wp, LPARAM lp,
                              UINT_PTR id, DWORD_PTR hot) {
@@ -31,8 +32,25 @@ LRESULT CALLBACK button_mouse(HWND window, UINT message, WPARAM wp, LPARAM lp,
 }
 
 LRESULT CALLBACK track_mouse(HWND window, UINT message, WPARAM wp, LPARAM lp,
-                            UINT_PTR id, DWORD_PTR timeline) {
-    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+                            UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_PAINT) {
+        const auto& ui = *reinterpret_cast<const Context*>(data);
+        // The native trackbar dirties the two thumbs separately. Include the played
+        // segment between them and the full height of the custom circular thumb.
+        RECT dirty{}, client{};
+        if (GetUpdateRect(window, &dirty, FALSE) && GetClientRect(window, &client) &&
+            !EqualRect(&dirty, &client)) {
+            RECT thumb{};
+            SendMessageW(window, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+            if (dirty.top == 0 && dirty.bottom == client.bottom &&
+                (dirty.right <= thumb.left || dirty.left >= thumb.right))
+                return DefSubclassProc(window, message, wp, lp);
+            const LONG radius = ui.px(6);
+            client.left = dirty.left - radius;
+            client.right = dirty.right + radius;
+            InvalidateRect(window, &client, FALSE);
+        }
+    } else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
         RECT thumb{}, channel{};
         SendMessageW(window, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
         SendMessageW(window, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
@@ -41,20 +59,22 @@ LRESULT CALLBACK track_mouse(HWND window, UINT message, WPARAM wp, LPARAM lp,
             const int range = static_cast<int>(SendMessageW(window, TBM_GETRANGEMAX, 0, 0));
             const int offset = std::clamp(x, channel.left, channel.right) - channel.left;
             SendMessageW(window, TBM_SETPOS, TRUE, MulDiv(offset, range, channel.right - channel.left));
-            SendMessageW(GetParent(window), WM_HSCROLL, timeline ? TB_THUMBTRACK : TB_THUMBPOSITION,
+            SendMessageW(GetParent(window), WM_HSCROLL, id == timelineTrack ? TB_THUMBTRACK : TB_THUMBPOSITION,
                          reinterpret_cast<LPARAM>(window));
             // Feed the native drag handler the center of the thumb after jumping to the click.
             SendMessageW(window, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
             x = (thumb.left + thumb.right) / 2;
         }
         lp = MAKELPARAM(x, (thumb.top + thumb.bottom) / 2);
-        message = WM_LBUTTONDOWN;
+        const auto result = DefSubclassProc(window, WM_LBUTTONDOWN, wp, lp);
+        if (GetCapture() == window) InvalidateRect(window, nullptr, FALSE);
+        return result;
+    } else if (message == WM_CAPTURECHANGED) {
+        InvalidateRect(window, nullptr, FALSE);
     } else if (message == WM_NCDESTROY) {
         RemoveWindowSubclass(window, track_mouse, id);
     }
-    const LRESULT result = DefSubclassProc(window, message, wp, lp);
-    if (message == TBM_SETPOS && wp) InvalidateRect(window, nullptr, FALSE);
-    return result;
+    return DefSubclassProc(window, message, wp, lp);
 }
 
 void pill(HDC dc, RECT area, COLORREF color) noexcept {
@@ -237,10 +257,20 @@ void format_media_time(wchar_t (&buffer)[24], double seconds) noexcept {
 LRESULT CALLBACK MediaToolbar::timeline_mouse(HWND window, UINT message, WPARAM wp, LPARAM lp,
                                               UINT_PTR id, DWORD_PTR data) noexcept {
     auto& bar = *reinterpret_cast<MediaToolbar*>(data);
-    if (message == finishTimelineDrag) {
-        if (GetCapture() != window)
-            SendMessageW(GetParent(window), WM_HSCROLL, TB_ENDTRACK, reinterpret_cast<LPARAM>(window));
-        return 0;
+    if (message == WM_NOTIFY && lp && bar.timelineTooltip_) {
+        auto& header = *reinterpret_cast<NMHDR*>(lp);
+        if (header.hwndFrom == bar.timelineTooltip_ && header.code == TTN_GETDISPINFOW) {
+            auto& tip = *reinterpret_cast<NMTTDISPINFOW*>(lp);
+            if (bar.chapterTipMark_) {
+                // Chapter labels can exceed the inline notification buffer.
+                tip.lpszText = const_cast<wchar_t*>(bar.chapterTipMark_->label.c_str());
+            } else {
+                wchar_t time[24]{};
+                format_media_time(time, bar.tooltipSecond_);
+                wcscpy_s(tip.szText, time);
+            }
+            return 0;
+        }
     }
     if (bar.pressedChapter_) {
         if (message == WM_LBUTTONUP) {
@@ -269,10 +299,22 @@ LRESULT CALLBACK MediaToolbar::timeline_mouse(HWND window, UINT message, WPARAM 
                 bar.trackingTimeline_ = TrackMouseEvent(&tracking) != FALSE;
             }
             const LONG x = std::clamp<LONG>(GET_X_LPARAM(lp), rail.left, rail.right);
-            const double seconds = std::floor(bar.duration_ * (x - rail.left) / (rail.right - rail.left));
             if (bar.hoverX_ != x) {
+                const double seconds = std::floor(bar.duration_ * (x - rail.left) / (rail.right - rail.left));
+                if (bar.hoverX_ < 0) {
+                    // Entering also enlarges the playback thumb.
+                    InvalidateRect(window, nullptr, FALSE);
+                } else {
+                    RECT dirty{};
+                    GetClientRect(window, &dirty);
+                    const auto width = bar.ui_->px(1);
+                    for (LONG mark : {bar.hoverX_, x}) {
+                        dirty.left = mark;
+                        dirty.right = mark + width;
+                        InvalidateRect(window, &dirty, FALSE);
+                    }
+                }
                 bar.hoverX_ = x;
-                InvalidateRect(window, nullptr, FALSE);
                 const auto* mark = GetCapture() == window ? nullptr : bar.chapter_mark_at(rail, x);
                 bar.show_timeline_tip(x, seconds, mark);
             }
@@ -298,10 +340,11 @@ LRESULT CALLBACK MediaToolbar::timeline_mouse(HWND window, UINT message, WPARAM 
         if (message != WM_MOUSELEAVE) bar.cancel_chapter_press();
         if (message != WM_CAPTURECHANGED) bar.trackingTimeline_ = false;
         bar.clear_hover();
-        if (message == WM_CAPTURECHANGED) PostMessageW(window, finishTimelineDrag, 0, 0);
+    } else if (message == WM_SIZE || message == WM_MOVE) {
+        bar.clear_hover();
     } else if (message == WM_CANCELMODE) {
+        bar.clear_hover();
         bar.cancel_chapter_press();
-        PostMessageW(window, finishTimelineDrag, 0, 0);
     } else if (message == WM_NCDESTROY) {
         if (bar.timelineTooltip_) DestroyWindow(std::exchange(bar.timelineTooltip_, nullptr));
         RemoveWindowSubclass(window, timeline_mouse, id);
@@ -375,9 +418,9 @@ const MediaToolbar::ChapterMark* MediaToolbar::chapter_mark_at(RECT rail, LONG x
 void MediaToolbar::show_timeline_tip(LONG x, double seconds, const ChapterMark* mark) noexcept {
     if (seconds < 0 && tooltipSecond_ < 0) return;
     TTTOOLINFOW info{sizeof(info)};
-    info.hwnd = GetParent(controls_.timeline);
-    info.uId = reinterpret_cast<UINT_PTR>(controls_.timeline);
-    info.uFlags = TTF_IDISHWND | TTF_TRACK;
+    info.hwnd = controls_.timeline;
+    info.uId = 1;
+    info.uFlags = TTF_TRACK;
     const auto tool = reinterpret_cast<LPARAM>(&info);
     if (seconds < 0) {
         SendMessageW(timelineTooltip_, TTM_TRACKACTIVATE, FALSE, tool);
@@ -385,32 +428,27 @@ void MediaToolbar::show_timeline_tip(LONG x, double seconds, const ChapterMark* 
         chapterTipMark_ = nullptr;
         return;
     }
-    const bool textChanged = chapterTipMark_ != mark || (!mark && tooltipSecond_ != seconds);
-    wchar_t time[24]{};
-    if (textChanged) {
-        if (!mark) format_media_time(time, seconds);
-        info.lpszText = mark ? const_cast<wchar_t*>(mark->label.c_str()) : time;
-    }
+    const bool activate = tooltipSecond_ < 0;
+    info.lpszText = LPSTR_TEXTCALLBACKW;
     if (!timelineTooltip_) {
         timelineTooltip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE,
             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-            info.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            GetParent(controls_.timeline), nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!timelineTooltip_) return;
         if (!SendMessageW(timelineTooltip_, TTM_ADDTOOLW, 0, tool)) {
             DestroyWindow(std::exchange(timelineTooltip_, nullptr));
             return;
         }
         SendMessageW(timelineTooltip_, TTM_SETMAXTIPWIDTH, 0, ui_->px(320));
-    } else if (textChanged) {
-        SendMessageW(timelineTooltip_, TTM_UPDATETIPTEXTW, 0, tool);
     }
+    // TRACKPOSITION asks the timeline for the current text during the same update.
+    tooltipSecond_ = seconds;
+    chapterTipMark_ = mark;
     POINT anchor{x, -ui_->px(32)};
     ClientToScreen(controls_.timeline, &anchor);
     SendMessageW(timelineTooltip_, TTM_TRACKPOSITION, 0, MAKELPARAM(anchor.x, anchor.y));
-    if (tooltipSecond_ < 0) SendMessageW(timelineTooltip_, TTM_TRACKACTIVATE, TRUE, tool);
-    tooltipSecond_ = seconds;
-    chapterTipMark_ = mark;
+    if (activate) SendMessageW(timelineTooltip_, TTM_TRACKACTIVATE, TRUE, tool);
 }
 
 bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
@@ -433,7 +471,7 @@ bool MediaToolbar::create(HWND owner, HINSTANCE instance, const Context& ui,
         if (!window) return nullptr;
         SendMessageW(window, TBM_SETRANGEMAX, FALSE, range);
         SendMessageW(window, TBM_SETLINESIZE, 0, std::max(1, range / 100));
-        SetWindowSubclass(window, track_mouse, 1, id == commands.timeline);
+        SetWindowSubclass(window, track_mouse, id == commands.timeline ? timelineTrack : volumeTrack, reinterpret_cast<DWORD_PTR>(&ui));
         return window;
     };
     controls_.speed=button(L"1×",commands.speed,L"재생 속도");

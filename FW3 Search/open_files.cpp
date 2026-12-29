@@ -1,6 +1,5 @@
 #include "open_files.hpp"
 #include "resource.h"
-#include "toolbar.hpp"
 #include <commctrl.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -190,9 +189,6 @@ class Dialog {
             ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
             (void)ui::style_list(appearance.core, list);
             (void)detail.reset(list, appearance.core.dpi());
-            toolbar::attach(control(ID_OPEN_FILE_SCOPE), toolbar::Glyph::Switch, appearance.core);
-            toolbar::attach(control(ID_OPEN_FILE_REFRESH), toolbar::Glyph::Plain, appearance.core);
-            toolbar::attach(control(IDCANCEL), toolbar::Glyph::Plain, appearance.core);
             int saved[ARRAYSIZE(headers)]{};
             if (ui::read_setting_data(settingsKey, L"OpenFilesColumnWidths", saved, sizeof(saved)))
                 for (size_t i = 0; i < std::size(saved); ++i)

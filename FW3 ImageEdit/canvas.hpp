@@ -10,6 +10,12 @@
 #include <wrl/client.h>
 
 namespace edit {
+struct UploadRegion {
+    const Pixel* src;
+    int width,height;
+    size_t offset;
+};
+void reduce_upload_tiles(std::span<const UploadRegion> regions,int stride,Pixel* dst,int reduction);
 struct Ink;
 struct Document;
 struct LiveTransform {
@@ -35,17 +41,21 @@ struct SelectionHint {
     Combine combine;
 };
 TransformBox transform_box(const std::array<D2D1_POINT_2F,4>& corners,float rotateOffset);
+D2D1_POINT_2F source_marker_center(POINT p,const Image& image,RECT area);
+RECT marker_damage(D2D1_POINT_2F before,D2D1_POINT_2F after);
 struct Overlay {
     RECT bounds{};
     std::span<const Edge> edges;
     std::span<const POINT> polygon;
     const POINT* polygonEnd{};
-    const POINT* cloneSource{};
+    const POINT* sourceMarker{};
     std::optional<std::array<D2D1_POINT_2F,2>> line;
     std::optional<D2D1_POINT_2F> snapPoint;
     std::optional<SelectionHint> selectionHint;
     bool ellipse{};
     bool rawMask{};
+    const Image* adjustment{};
+    RECT adjustmentArea{};
     const Ink* preview{};
     int grid{};
     bool pixelGrid{};
@@ -60,25 +70,36 @@ struct Overlay {
 };
 class Canvas {
 public:
+#ifdef FW3_CANVAS_TEST
+    void use_test_dc() { dcOnly_=true; }
+    size_t previous_bytes() const { return previousBytes_; }
+#endif
     void reset();
     void clear_transform();
     void refresh_vector_preview(bool textChanged);
     void patch(RECT area);
     bool paint(HWND window,HDC dc,const fw3::ui::Context& ui,const Image& image,
-               RECT imageRect, const Overlay& overlay);
+               RECT imageRect, const Overlay& overlay,RECT damage={});
     bool hardware() const { return hardware_; }
     bool animated_outline() const { return animatedOutline_; }
 private:
-    struct Tile {
+    struct Level {
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         RECT dirty{};
         bool transparent{};
-        int reduction{1};
+        int reduction{};
+        size_t bytes() const {
+            if(!bitmap) return 0;
+            const auto size=bitmap->GetPixelSize();
+            return size_t(size.width)*size.height*sizeof(Pixel);
+        }
     };
+    struct Tile {Level current,previous;};
+    size_t previousBytes_{};
     Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
     Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;
     Microsoft::WRL::ComPtr<ID2D1BitmapBrush> checker_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gridBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gridBrush_,markerBrush_;
     std::array<Microsoft::WRL::ComPtr<ID2D1StrokeStyle>,8> dashed_;
     std::vector<Tile> tiles_;
     std::vector<Pixel> upload_;
@@ -101,14 +122,14 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> shapeSampleBrush_;
     std::vector<Pixel> shapePixels_;
     RECT sampleView_{},sampleImage_{};
-    RECT imageBounds_{};
+    RECT imageBounds_{},lastPlacement_{};
     Affine sampleMatrix_{};
     std::optional<std::array<int64_t,10>> sampleFill_;
     std::vector<GradientStop> sampleGradientStops_;
     int columns_{}, rows_{};
     bool hardware_{},softwareOnly_{},dcOnly_{},animatedOutline_{};
     HRESULT prepare(HWND window,HDC dc,RECT area,const fw3::ui::Context& ui);
-    HRESULT draw(const Image& image, RECT imageRect, const Overlay& overlay, const fw3::ui::Context& ui);
+    HRESULT draw(const Image& image, RECT imageRect, const Overlay& overlay, const fw3::ui::Context& ui,RECT damage);
     HRESULT draw_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U viewport);
     bool draw_pan_text(const Ink& ink,RECT bounds);
     HRESULT draw_sampled_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U viewport);

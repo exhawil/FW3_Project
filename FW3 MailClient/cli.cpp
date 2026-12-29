@@ -110,6 +110,7 @@ Usage: fw3mail [--store <database.fw3mail>] <command>
                                                        Reads the password from stdin unless retained
   mail-sync [account|-] [folder|-] [limit|--all]
   mail-receive <account>         Check for new Inbox mail using the saved receive cursor
+  account-check <account>        Check inbox and SMTP without downloading or sending mail (JSON)
   mail-smtp-check [account]      Authenticate to the outgoing server without sending a message (JSON)
   send <draft-id> [account] [--revision <sha256>]
   send-recover <draft-id>        Finish a server-acknowledged send locally, without SMTP
@@ -140,12 +141,14 @@ void output(std::string_view text, FILE* stream = stdout, bool binary = false) {
 std::string json_string(std::string_view text) {
     std::string out = "\"";
     constexpr char digits[] = "0123456789abcdef";
+    out.reserve(text.size() + 2);
     for (const unsigned char c : text) {
         if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
         else if (c < 32) { out += "\\u00"; out += digits[c >> 4]; out += digits[c & 15]; }
         else out += static_cast<char>(c);
     }
-    return out + '"';
+    out += '"';
+    return out;
 }
 struct Arguments {
     std::span<wchar_t*> args;
@@ -385,14 +388,15 @@ fs::path receive_store(fs::path explicitStore,std::string_view account,bool goog
     return google_store_path(account);
 }
 
-void write_history_file(const HistoryFile& file,const fs::path* mailbox = nullptr) {
+void write_history_file(const HistoryFile& file,std::string_view suffix = {}) {
     auto row = "{\"id\":" + std::to_string(file.id) + ",\"part\":" + std::to_string(file.part) +
         ",\"name\":" + json_string(file.name) + ",\"bytes\":" + std::to_string(file.bytes) +
         ",\"subject\":" + json_string(file.subject) + ",\"date\":" + json_string(file.date) +
         ",\"direction\":\"" + (file.outgoing ? "sent" : "received") + "\",\"embedded\":" +
         (file.embedded ? "true" : "false") + ",\"image\":" + (file.image ? "true" : "false");
-    if (mailbox) row += ",\"mailbox\":" + json_string(utf8(mailbox->native()));
-    output(row + "}\n");
+    row += suffix;
+    row += "}\n";
+    output(row);
 }
 
 int run(Arguments a) {
@@ -445,7 +449,8 @@ int run(Arguments a) {
                 Store store(mailbox.path,true,5000,Store::CacheUse::normal,
                     cached ? Store::OpenMode::readOnly : Store::OpenMode::durable);
                 if (!cached) store.scan_file_history();
-                store.search_file_history(matches,[&](const HistoryFile& row) { write_history_file(row,&mailbox.path); },
+                const auto suffix = ",\"mailbox\":" + json_string(utf8(mailbox.path.native()));
+                store.search_file_history(matches,[&](const HistoryFile& row) { write_history_file(row,suffix); },
                                           mailbox.excludedAccounts);
             } catch (const std::exception& error) { report(error.what()); }
         }
@@ -683,6 +688,20 @@ int run(Arguments a) {
         output("{\"used_bytes\":" + std::to_string(store.cache_bytes()) +
                ",\"limit_bytes\":" + std::to_string(store.cache_limit_bytes()) + "}\n");
         return 0;
+    }
+    if (command == "account-check") {
+        a.count(1,1);
+        const auto accounts = mail_accounts();
+        const auto account = a[0];
+        if (std::ranges::find(accounts,account) == accounts.end()) throw std::invalid_argument("Unknown mail account");
+        const ConsoleCancellation cancellation;
+        const auto result = check_mail_connection(account,cancellation.token);
+        const auto failed = result.issue() != ConnectionIssue::none;
+        const auto advice = connection_advice(result.issue(),result.google,result.naver);
+        output("{\"incoming\":" + json_string(issue_code(result.incoming)) + ",\"smtp\":" +
+            json_string(issue_code(result.outgoing)) + ",\"elapsed_ms\":" + std::to_string(result.elapsedMs) +
+            ",\"advice\":" + json_string(utf8(advice)) + "}\n",failed ? stderr : stdout);
+        return failed ? 1 : 0;
     }
     if (command == "mail-smtp-check") {
         a.count(0,1);

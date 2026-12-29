@@ -95,6 +95,7 @@ struct FillPattern {
     friend bool operator==(FillPattern, FillPattern) = default;
 };
 
+struct Features;
 struct Shape {
     Kind kind{};
     std::array<Point, 4> points{};
@@ -124,6 +125,8 @@ struct Shape {
     int transparency{};
     // Images and theme-derived colors have no editable ARGB channel.
     int fillTransparency{}, strokeTransparency{};
+    std::shared_ptr<const Features> features;
+    friend bool operator==(const Shape&, const Shape&) = default;
 
     // One stroke unit is 0.25 pt, or 1/3 DIP at 96 DIP per inch.
     double stroke_dip(double fallback = 2) const { return strokeWidth.value_or(fallback) / 3.; }
@@ -194,6 +197,9 @@ const ComponentInfo& component_info(Component component);
 std::optional<Component> parse_component(std::wstring_view key);
 std::vector<Shape> make_component(Component component, Point origin);
 std::optional<Shape> make_compound(Contours outline);
+std::optional<Shape> vector_text(std::wstring_view text, Bounds area, bool bold = false,
+                                 std::uint32_t color = 0xff000000u);
+std::optional<Shape> clip_lettering(const Shape& lettering, const Shape& surface);
 Point contour_point(const Shape& shape, Point point);
 bool is_polygon(Kind kind);
 constexpr bool has_fill(Kind kind) { return kind != Kind::line && kind != Kind::icon && kind != Kind::connector; }
@@ -222,8 +228,22 @@ struct TreadPath {
 std::optional<TreadPath> tread_path(const Shape& shape, double thickness, double gapFraction);
 std::optional<Shape> make_tread(const TreadPath& path, int count);
 MergeResult merge_shapes(Document& doc, std::span<const int> indices);
+class SpatialIndex {
+    struct Item {Bounds box; int layer;};
+    struct Node {Bounds box; int first,last,right;};
+    std::vector<Item> items;
+    std::vector<Node> tree;
+    std::vector<int> connectors, matches;
+    size_t count{};
+    int build(int first,int last);
+public:
+    void clear() noexcept {count=0;}
+    // Result is ascending in z order and expires at the next query.
+    std::span<const int> near_layers(std::span<const Shape> shapes,Point p,double margin);
+};
 std::optional<Point> snap_to_anchor(std::span<const Shape> shapes, int ignored, Point point, DragAxis axis,
-                                    double tolerance, std::optional<Point> direction = {}, const Component* ignoredGroup = nullptr);
+                                    double tolerance, std::optional<Point> direction = {}, const Component* ignoredGroup = nullptr,
+                                    SpatialIndex* index=nullptr);
 bool valid(const Shape& shape);
 bool set_guides(Document& doc, const Shape& shape, int horizontalGap, int verticalGap);
 bool set_artboard(Document& doc, Point origin, Point size);
@@ -270,8 +290,8 @@ struct MoveSnap { Point offset, marker; };
 
 // Fixed geometry for one drag. Excluded shape indices must be sorted.
 class EdgeTargets {
-    struct Segment { bool horizontal; double level, low, high; };
-    std::vector<Segment> segments;
+    struct Segment { bool horizontal; unsigned order{}; double level, low, high; };
+    std::array<std::vector<Segment>,2> segments;
     static std::optional<Segment> segment(const Shape& shape, int side);
 public:
     EdgeTargets(std::span<const Shape> shapes, std::span<const int> excluded);

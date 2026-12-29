@@ -31,17 +31,21 @@ struct GpuView::State {
     FsrView fsr;
     SIZE size{};
 
-    bool initialize(HWND window, SIZE dimensions) {
+    bool create_device() {
         const auto createDevice = d3d.proc<decltype(&D3D11CreateDevice)>("D3D11CreateDevice");
-        const auto createFactory = d2d.proc<CreateFactory>("D2D1CreateFactory");
-        if (!createDevice || !createFactory) return false;
-        constexpr auto flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
+        if (!createDevice) return false;
+        constexpr auto flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         auto result = createDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
             nullptr, 0, D3D11_SDK_VERSION, &d3dDevice, nullptr, nullptr);
         if (FAILED(result))
             result = createDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
                 nullptr, 0, D3D11_SDK_VERSION, &d3dDevice, nullptr, nullptr);
-        if (FAILED(result)) return false;
+        return SUCCEEDED(result);
+    }
+
+    bool initialize(HWND window, SIZE dimensions) {
+        const auto createFactory = d2d.proc<CreateFactory>("D2D1CreateFactory");
+        if (!createFactory) return false;
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> dxgiFactory;
@@ -132,13 +136,37 @@ struct GpuView::State {
 GpuView::GpuView() = default;
 GpuView::~GpuView() = default;
 
+// Only the free-threaded D3D device is created off the UI thread. The
+// immediate context, D2D factory and HWND swap chain stay on the UI thread.
+bool GpuView::prepare(HWND owner, UINT notification) {
+    if (state || collect()) return true;
+    if (worker.joinable() || GetTickCount64() < retryAt) return false;
+    try {
+        worker = std::jthread([this, owner, notification] {
+            auto next = std::unique_ptr<State>(new (std::nothrow) State);
+            if (next && next->create_device()) staging = std::move(next);
+            completed.store(true, std::memory_order_release);
+            PostMessageW(owner, notification, 0, 0);
+        });
+    } catch (const std::system_error&) {
+        retryAt = GetTickCount64() + 1000;
+    }
+    return false;
+}
+
+bool GpuView::collect() {
+    if (!completed.exchange(false, std::memory_order_acquire)) return false;
+    worker.join();
+    state = std::move(staging);
+    if (!state) retryAt = GetTickCount64() + 1000;
+    return state != nullptr;
+}
+
 bool GpuView::paint(HWND output, SIZE size, const std::shared_ptr<Image>& image,
                     DrawRegion region, ViewTransform transform, Filter filter, COLORREF background) {
     if (size.cx <= 0 || size.cy <= 0 || GetTickCount64() < retryAt) return false;
-    if (!state) {
-        state = std::make_unique<State>();
-        if (!state->initialize(output, size)) state.reset();
-    }
+    if (!state) return false;
+    if (!state->swap && !state->initialize(output, size)) state.reset();
     if (state && state->resize(size) && state->draw(image, region, transform, filter, background)) return true;
     state.reset();
     retryAt = GetTickCount64() + 1000;

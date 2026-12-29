@@ -4,7 +4,7 @@
 
 #include <objidl.h>
 #include <algorithm>
-#include <charconv>
+#include "document.hpp"
 
 namespace docedit {
 namespace {
@@ -30,45 +30,15 @@ std::string_view signature(UINT page) {
     }
 }
 
-// TextView info emits fixed JSON keys and unescaped format and encoding names.
-std::string_view field(std::string_view json, std::string_view name) {
-    const std::string key = "\"" + std::string(name) + "\":\"";
-    const auto start = json.find(key);
-    if (start == json.npos) throw Error(L"TextView에서 파일 형식 정보를 받지 못했습니다.");
-    const auto content = json.substr(start + key.size());
-    const auto end = content.find('"');
-    if (end == content.npos) throw Error(L"TextView에서 받은 파일 형식 정보가 올바르지 않습니다.");
-    return content.substr(0, end);
-}
-
-UINT code_page(std::string_view name) {
-    if (name == "UTF-8") return CP_UTF8;
-    if (name == "UTF-16 LE") return 1200;
-    if (name == "UTF-16 BE") return 1201;
-    if (name == "UTF-32 LE") return 12000;
-    if (name == "UTF-32 BE") return 12001;
-    UINT page{};
-    if (name.starts_with("CP")) {
-        name.remove_prefix(2);
-        const auto result = std::from_chars(name.data(), name.data() + name.size(), page);
-        if (result.ec == std::errc{} && result.ptr == name.data() + name.size() && IsValidCodePage(page))
-            return page;
-    }
-    throw Error(L"TextView에서 받은 인코딩을 저장할 수 없습니다.");
-}
-
-std::string encode(std::string_view text, Encoding encoding) {
+void validate_text(std::string_view text) {
     if (text.size() > maxTextBytes) throw Error(L"파일이 편집 가능한 크기를 초과합니다.");
     if (text.find('\0') != text.npos) throw Error(L"널 문자가 들어 있는 텍스트는 저장할 수 없습니다.");
+}
+
+std::string encode_non_utf8(std::string_view text, Encoding encoding) {
+    validate_text(text);
     std::string out;
     if (encoding.bom) out = signature(encoding.codePage);
-    if (encoding.codePage == CP_UTF8) {
-        if (!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-                                                  static_cast<int>(text.size()), nullptr, 0))
-            throw Error(L"올바른 UTF-8 텍스트가 아닙니다.");
-        out += text;
-        return out;
-    }
     const auto wide = from_utf8(text);
     if (encoding.codePage == 1200 || encoding.codePage == 1201 ||
         encoding.codePage == 12000 || encoding.codePage == 12001) {
@@ -136,7 +106,7 @@ private:
 };
 
 struct SaveRequest {
-    std::string_view bytes;
+    std::string_view bom, bytes;
     const fs::path& path;
     const FileStamp* expected;
     bool changed = false;
@@ -144,6 +114,12 @@ struct SaveRequest {
 
 HRESULT write(IStream* stream, void* context) {
     auto& request = *static_cast<SaveRequest*>(context);
+    if (!request.bom.empty()) {
+        ULONG written{};
+        const auto status = stream->Write(request.bom.data(), static_cast<ULONG>(request.bom.size()), &written);
+        if (FAILED(status)) return status;
+        if (written != request.bom.size()) return STG_E_WRITEFAULT;
+    }
     auto bytes = request.bytes;
     while (!bytes.empty()) {
         ULONG written{};
@@ -183,7 +159,7 @@ void require_text_path(const fs::path& path) {
         throw Error(L"파일 이름이 올바르지 않습니다.");
 }
 
-Document load(const fs::path& cli, const fs::path& path, unsigned requestedEncoding) {
+Document load(const fs::path& path, unsigned requestedEncoding) {
     require_text_path(path);
     std::error_code error;
     auto source = fs::canonical(path, error);
@@ -196,36 +172,59 @@ Document load(const fs::path& cli, const fs::path& path, unsigned requestedEncod
     if (original.sizeHigh || original.sizeLow > maxTextBytes)
         throw Error(L"파일이 편집 가능한 크기를 초과합니다.");
 
-    const auto encodingArg = requestedEncoding == 1 ? L"ansi" : requestedEncoding ? std::to_wstring(requestedEncoding) : L"auto";
-    const std::wstring infoArgs[]{L"info", L"--encoding", encodingArg, L"--", source.native()};
-    const auto info = textview_output(cli, infoArgs, 4096);
-    const auto encodingName = field(info, "encoding");
-    const auto page = code_page(encodingName);
+    if (requestedEncoding > 1 && requestedEncoding != 1200 && requestedEncoding != 1201 &&
+        requestedEncoding != 12000 && requestedEncoding != 12001 &&
+        (requestedEncoding > 65535 || !IsValidCodePage(requestedEncoding)))
+        throw Error(L"지원하지 않는 인코딩입니다.");
+    namespace tv = fw3::text;
+    std::string text;
+    unsigned page{};
+    try {
+        page = tv::stream_source(source, requestedEncoding,
+            [&](std::wstring_view wide) { text += to_utf8(wide); },
+            [&](std::string_view utf8) { text.assign(utf8); });
+    } catch (const std::runtime_error& error) {
+        throw Error(from_utf8(error.what()));
+    }
+    if (text.size() > maxTextBytes) throw Error(L"파일이 편집 가능한 크기를 초과합니다.");
+    const auto details = std::wstring(tv::name(tv::source_format(source, text))) + L"  ·  " + tv::encoding_name(page);
     char header[4]{};
     DWORD read{};
     if (!ReadFile(file.get(), header, sizeof(header), &read, nullptr)) throw Error(L"파일을 읽을 수 없습니다.");
     const auto bom = signature(page);
     const Encoding encoding{page, !bom.empty() && std::string_view(header, read).starts_with(bom)};
-    const std::wstring catArgs[]{L"cat", L"--encoding", encodingArg, L"--", source.native()};
-    auto text = textview_output(cli, catArgs, maxTextBytes);
     bool exact = true;
     if (page != CP_UTF8) {
         try {
-            exact = matches(file.get(), encode(text, encoding), original);
+            exact = matches(file.get(), encode_non_utf8(text, encoding), original);
         } catch (const Error&) {
             exact = false;
         }
     }
-    return {std::move(source), std::move(text), from_utf8(field(info, "format")) + L"  ·  " +
-            from_utf8(encodingName), encoding, original, exact};
+    return {std::move(source), std::move(text), details, encoding, original, exact};
+}
+
+void validate_utf8_text(std::string_view text) {
+    validate_text(text);
+    if (!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                              static_cast<int>(text.size()), nullptr, 0))
+        throw Error(L"올바른 UTF-8 텍스트가 아닙니다.");
 }
 
 FileStamp save(const fs::path& path, std::string_view text, Encoding encoding, bool replace,
                const FileStamp* expected) {
     require_text_path(path);
-    const auto bytes = encode(text, encoding);
+    std::string converted;
+    std::string_view bom;
+    if (encoding.codePage == CP_UTF8) {
+        validate_utf8_text(text);
+        if (encoding.bom) bom = signature(CP_UTF8);
+    } else {
+        converted = encode_non_utf8(text, encoding);
+        text = converted;
+    }
     const SaveLock lock(expected);
-    SaveRequest request{bytes, path, expected};
+    SaveRequest request{bom, text, path, expected};
     fw3::ui::SaveSelection selection;
     selection.path = path;
     selection.replace = replace;

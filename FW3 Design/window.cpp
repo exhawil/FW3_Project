@@ -6,6 +6,7 @@
 #include "icon_picker.hpp"
 #include "icons.hpp"
 #include "history.hpp"
+#include "tools.hpp"
 #include "layer_picker.hpp"
 #include "library.hpp"
 #include <atomic>
@@ -34,6 +35,9 @@
 #include <uxtheme.h>
 #include <windowsx.h>
 #include <winrt/base.h>
+#include <oleacc.h>
+
+namespace fw3::design { bool edit_nodes(HWND hwnd,ui::Theme theme,Shape& shape); }
 
 namespace {
 namespace design = fw3::design;
@@ -92,7 +96,7 @@ enum Command : WORD { open = 200, save, insertLine, insertTriangle, insertSquare
                clearShapeImage, neonEffect, fullscreenView, toggleObjectLock, toggleLockIndicators, shortcutSettings,
                toggleConsole, editArtboardColor, showHelp, closeTab, nextTab, previousTab,
                printObjects, printBoard, savePdf, arrangeBearing, patternFill, arrangeTread, arrangeNotches,
-               designLibrary, insertVectorText, insertComponent = 400 };
+               designLibrary, insertVectorText, designTools, toggleInspector, findCommand, insertComponent = 400 };
 
 constexpr ACCEL defaultShortcuts[]{{FVIRTKEY | FCONTROL, 'N', newDoc}, {FVIRTKEY | FCONTROL, 'O', open},
     {FVIRTKEY | FCONTROL, 'W', closeTab}, {FVIRTKEY | FCONTROL, VK_TAB, nextTab},
@@ -117,7 +121,7 @@ constexpr ACCEL defaultShortcuts[]{{FVIRTKEY | FCONTROL, 'N', newDoc}, {FVIRTKEY
     {FVIRTKEY | FCONTROL, VK_UP, nudgeUpFast}, {FVIRTKEY | FCONTROL, VK_DOWN, nudgeDownFast},
     {FVIRTKEY | FSHIFT, VK_LEFT, narrower}, {FVIRTKEY | FSHIFT, VK_RIGHT, wider},
     {FVIRTKEY | FSHIFT, VK_UP, taller}, {FVIRTKEY | FSHIFT, VK_DOWN, shorter},
-    {FVIRTKEY | FSHIFT, VK_OEM_3, toggleConsole}};
+    {FVIRTKEY|FCONTROL,'K',findCommand}, {FVIRTKEY,VK_F8,toggleInspector}, {FVIRTKEY,VK_F7,designTools}, {FVIRTKEY | FSHIFT, VK_OEM_3, toggleConsole}};
 
 constexpr const wchar_t* objectNames[]{L"기본 버튼", L"입력란", L"카드", L"상태 배지", L"제목", L"구분선"};
 
@@ -140,7 +144,9 @@ constexpr Tool tools[] = {
     {insertLine, L"직선", Icon::shapeLine}, {insertTriangle, L"삼각형", Icon::shapeTriangle},
     {insertSquare, L"정사각형", Icon::shapeSquare}, {insertCircle, L"원", Icon::shapeCircle},
     {insertConnector, L"직각 화살표", Icon::elbowArrow},
-    {insertVectorText, L"벡터 문자 삽입 (영문·숫자)", Icon::textTool},
+    {insertVectorText, L"벡터 문자 삽입 및 선택 문구 변환", Icon::textTool},
+    {findCommand,L"명령 검색",Icon::search},
+    {designTools,L"설계 도구",Icon::dockPanel},
     {objects, L"UI 객체", Icon::tiles, true},
     {insertIcon, L"공용 아이콘", Icon::star},
     {editObject, L"객체 편집", Icon::edit},
@@ -172,6 +178,8 @@ constexpr Tool tools[] = {
     {zoomOutButton, L"화면 축소", Icon::zoomOut},
     {zoomResetButton, L"100%", Icon::none},
     {zoomInButton, L"화면 확대", Icon::zoomIn},
+    {toggleConsole,L"콘솔 명령",Icon::terminal},
+    {toggleInspector, L"속성 패널", Icon::dockPanel},
     {fitView, L"전체 보기", Icon::fitPage}
 };
 
@@ -390,10 +398,238 @@ void set_control_number(HWND dialog, int id, double value) {
     SendMessageW(field, EM_SETLIMITTEXT, numberBufferSize - 1, 0);
 }
 
+struct ToolsDialog {
+    ui::DialogAppearance appearance;
+    Document& doc;
+    std::vector<int> ids;
+    BatchUndo before;
+    std::array<std::wstring,7> initial;
+    winrt::com_ptr<IAccPropServices> labels;
+    void name(HWND dialog,int first,std::initializer_list<const wchar_t*> names) {
+        if (!labels) return;
+        for (auto text:names) {
+            const HWND field=GetDlgItem(dialog,first++);
+            for (auto object:{OBJID_CLIENT,OBJID_WINDOW})
+                labels->SetHwndPropStr(field,static_cast<DWORD>(object),CHILDID_SELF,PROPID_ACC_NAME,text);
+        }
+    }
+};
+
+INT_PTR CALLBACK tools_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    auto state=reinterpret_cast<ToolsDialog*>(GetWindowLongPtrW(hwnd,DWLP_USER));
+    if (msg==WM_INITDIALOG) {
+        state=reinterpret_cast<ToolsDialog*>(lp);
+        SetWindowLongPtrW(hwnd,DWLP_USER,lp);
+        state->appearance.apply(hwnd,GetDpiForWindow(hwnd));
+        CoCreateInstance(CLSID_AccPropServices,nullptr,CLSCTX_INPROC_SERVER,__uuidof(IAccPropServices),state->labels.put_void());
+        state->name(hwnd,610,{L"가로 위치 X",L"세로 위치 Y",L"너비",L"높이",L"회전 각도",L"선 굵기",L"투명도 퍼센트"});
+        state->name(hwnd,IDC_PIN_FIELDS,{L"가로 이동량",L"세로 이동량",L"상대 너비 퍼센트",L"상대 높이 퍼센트"});
+        state->name(hwnd,IDC_ANCHOR_PIN_ANCHOR,{L"위치 고정 기준점"});
+        state->name(hwnd,IDC_ARRAY_KIND,{L"반복 배치 방식"});
+        state->name(hwnd,IDC_ARRAY_ARGS,{L"열 수",L"행 수",L"가로 간격",L"세로 간격"});
+        state->name(hwnd,IDC_META_ID,{L"객체 ID",L"역할",L"부모 ID",L"동작"});
+        const auto& shape=state->doc.shapes[state->ids.front()];
+        const auto& f=shape.features;
+        auto summary=std::to_wstring(state->ids.size())+L"개 선택   ·   첫 객체 #"+std::to_wstring(state->ids.front()+1);
+        if (f && f->master) summary+=L"   ·   마스터";
+        if (f && f->pin.parent) {
+            summary+=L"   ·   위치 고정";
+            SendDlgItemMessageW(hwnd,IDC_ANCHOR_PIN,WM_SETTEXT,0,reinterpret_cast<LPARAM>(L"다시 고정"));
+        }
+        if (f && state->ids.size()==1) {
+            SetDlgItemTextW(hwnd,IDC_META_ID,f->name.c_str());
+            SetDlgItemTextW(hwnd,IDC_META_ROLE,f->role.c_str());
+            SetDlgItemTextW(hwnd,IDC_META_ACTION,f->action.c_str());
+            if (f->parent) for (size_t i=0;i<state->doc.shapes.size();++i)
+                if (const auto& parent=state->doc.shapes[i].features;parent && parent->id==f->parent)
+                    SetDlgItemInt(hwnd,IDC_META_PARENT,static_cast<UINT>(i+1),FALSE);
+        }
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_META_PARENT),L"부모 객체의 ID 또는 레이어 번호");
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_META_ID),L"문서에서 고유한 이름 · 예: login-button");
+        if (f && f->source) summary+=L"   ·   인스턴스";
+        SetDlgItemTextW(hwnd,IDC_TOOL_SUMMARY,summary.c_str());
+        EnableWindow(GetDlgItem(hwnd,IDC_NODES),state->ids.size()==1 && design::has_fill(shape.kind) && !shape.locked);
+        EnableWindow(GetDlgItem(hwnd,IDC_RESET_LINK),f && f->source);
+        EnableWindow(GetDlgItem(hwnd,IDC_DETACH),f && (f->source || f->master));
+        EnableWindow(GetDlgItem(hwnd,IDC_ANCHOR_PIN),state->ids.size()>1 || (f && f->pin.parent));
+        EnableWindow(GetDlgItem(hwnd,IDC_UNPIN),std::ranges::any_of(state->ids,[&](int i){
+            const auto& feature=state->doc.shapes[i].features;
+            return feature && feature->pin.parent;
+        }));
+        for (int i=IDC_BOOL_UNION;i<=IDC_BOOL_XOR;++i) EnableWindow(GetDlgItem(hwnd,i),state->ids.size()>1);
+        for (int i=IDC_META_ID;i<=IDC_META_SAVE;++i) EnableWindow(GetDlgItem(hwnd,i),state->ids.size()==1);
+        auto members=state->ids;
+        std::ranges::sort(members);
+        members=design::expand_groups(state->doc,members);
+        const auto box=design::selection_bounds(state->doc,members);
+        const double values[]{box.left,box.top,box.right-box.left,box.bottom-box.top,
+            members.size()==1?double(shape.rotationDegrees):0.,shape.strokeWidth.value_or(2),double(shape.transparency)};
+        for (int i=0;i<7;++i) {
+            state->initial[i]=dip_text(values[i],true).c_str();
+            if (i>=5 && std::ranges::any_of(members,[&](int j) {
+                auto& other=state->doc.shapes[j];
+                return i==5?other.strokeWidth!=shape.strokeWidth:other.transparency!=shape.transparency;
+            })) state->initial[i]=L"-";
+            SetDlgItemTextW(hwnd,IDC_PROP_FIRST+i,state->initial[i].c_str());
+        }
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_PROP_FIRST+4),L"단일 객체는 절대 각도, 여러 객체는 현재 상태에서 회전합니다.");
+        for (auto name:{L"중심",L"왼쪽",L"오른쪽",L"위",L"아래",L"왼쪽 바깥",L"오른쪽 바깥",L"위 바깥",L"아래 바깥"})
+            SendDlgItemMessageW(hwnd,IDC_ANCHOR_PIN_ANCHOR,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+        const auto pin=f?f->pin:design::Pin{};
+        SendDlgItemMessageW(hwnd,IDC_ANCHOR_PIN_ANCHOR,CB_SETCURSEL,pin.anchor,0);
+        const double pinValues[]{pin.dx,pin.dy,pin.width*100,pin.height*100};
+        for (int i=0;i<4;++i) {
+            auto field=GetDlgItem(hwnd,IDC_PIN_FIELDS+i);
+            if (i<2 || pinValues[i]) SetWindowTextW(field,dip_text(pinValues[i],true).c_str());
+            else SendMessageW(field,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"유지"));
+            ui::add_tooltip(field,i<2?L"첫 객체 기준 간격 (DIP)":L"기준 객체 대비 비율 (%) · 비워 두면 크기 유지");
+        }
+        for (auto name:{L"격자",L"원형",L"경로 따라"})
+            SendDlgItemMessageW(hwnd,IDC_ARRAY_KIND,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+        SendDlgItemMessageW(hwnd,IDC_ARRAY_KIND,CB_SETCURSEL,0,0);
+        const int defaults[]{3,2,10,10};
+        for (int i=0;i<4;++i) SetDlgItemInt(hwnd,IDC_ARRAY_ARGS+i,defaults[i],FALSE);
+        auto turn=GetDlgItem(hwnd,IDC_ARRAY_TURN);
+        (void)ui::style_tool_button(turn,state->appearance.core,Icon::none,ui::ToolLabel::toggle,true);
+        CheckDlgButton(hwnd,IDC_ARRAY_TURN,BST_CHECKED);
+        ShowWindow(turn,SW_HIDE);
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_BOOL_SUB),L"처음 선택한 도형에서 나머지를 뺍니다.");
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_ARRAY_KIND),L"경로를 따라 배치할 때는 경로를 마지막으로 선택하세요.");
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_INSTANCE),L"원본을 자동 지정하고 오른쪽에 연결된 사본을 만듭니다.");
+        state->appearance.core.set_font(GetDlgItem(hwnd,IDC_TOOL_SUMMARY),ui::Type::strong);
+        const auto first=GetDlgItem(hwnd,IDC_PROP_FIRST);
+        SetFocus(first);
+        SendMessageW(first,EM_SETSEL,0,-1);
+        return FALSE;
+    }
+    if (state && msg==WM_DESTROY && state->labels) {
+        const MSAAPROPID props[]={PROPID_ACC_NAME};
+        for (int id:{610,611,612,613,614,615,616,650,651,652,653,665,666,667,668,
+                    IDC_META_ID,IDC_META_ROLE,IDC_META_PARENT,IDC_META_ACTION,IDC_ARRAY_KIND,IDC_ANCHOR_PIN_ANCHOR})
+            for (auto object:{OBJID_CLIENT,OBJID_WINDOW})
+                state->labels->ClearHwndProps(GetDlgItem(hwnd,id),static_cast<DWORD>(object),CHILDID_SELF,props,1);
+    }
+    if (!state || msg!=WM_COMMAND) return FALSE;
+    std::wstring line;
+    if (HIWORD(wp)==EN_SETFOCUS) {
+        const int field=LOWORD(wp);
+        const int action=field>=IDC_META_ID && field<=IDC_META_ACTION ? IDC_META_SAVE :
+            field>=IDC_PIN_FIELDS && field<IDC_PIN_FIELDS+4 ? IDC_ANCHOR_PIN :
+            field>=IDC_ARRAY_ARGS && field<IDC_ARRAY_ARGS+4 ? IDC_ARRAY_APPLY : IDC_PROP_APPLY;
+        SendMessageW(hwnd,DM_SETDEFID,action,0);
+        return TRUE;
+    }
+    switch (LOWORD(wp)) {
+    case IDCANCEL: EndDialog(hwnd,IDCANCEL); return TRUE;
+    case IDC_MASTER: line=L"master"; break;
+    case IDC_META_SAVE:
+        line=L"meta";
+        for (int field:{IDC_META_ID,IDC_META_ROLE,IDC_META_PARENT,IDC_META_ACTION}) {
+            auto value=control_text(hwnd,field);
+            if (field!=IDC_META_ACTION && value.find_first_of(L" \t,")!=value.npos) {
+                SetDlgItemTextW(hwnd,IDC_ERROR,L"ID, 역할, 부모는 공백이나 쉼표 없이 입력하세요."); return TRUE;
+            }
+            line+=L" "+(value.empty()?std::wstring(L"-"):value);
+        }
+        break;
+    case IDC_BOOL_UNION: line=L"bool union";break;
+    case IDC_BOOL_SUB: line=L"bool sub";break;
+    case IDC_BOOL_INTERSECT: line=L"bool intersect";break;
+    case IDC_BOOL_XOR: line=L"bool xor";break;
+    case IDC_NODES: {
+        const int i=state->ids.front();
+        auto& shape=state->doc.shapes[i];
+        if (state->ids.size()!=1 || shape.locked || design::nodes(shape).empty()) {
+            SetDlgItemTextW(hwnd,IDC_ERROR,L"잠기지 않은 닫힌 도형 하나를 선택하세요."); return TRUE;
+        }
+        auto copy=shape;
+        if (edit_nodes(hwnd,state->appearance.theme,copy)) {
+            state->before.insert.emplace_back(i,std::exchange(shape,std::move(copy)));
+            state->before.erase.push_back(i);
+            EndDialog(hwnd,IDOK);
+        }
+        return TRUE;
+    }
+    case IDC_ARRAY_KIND:
+    case IDC_ARRAY_APPLY: {
+        const auto n=SendDlgItemMessageW(hwnd,IDC_ARRAY_KIND,CB_GETCURSEL,0,0);
+        if (n<0 || n>2) return TRUE;
+        if (LOWORD(wp)==IDC_ARRAY_KIND) {
+            if (HIWORD(wp)==CBN_SELCHANGE) {
+                state->name(hwnd,IDC_ARRAY_ARGS,{n?L"개수":L"열 수",n?L"반경":L"행 수"});
+                SetDlgItemTextW(hwnd,IDC_ARRAY_HINT,n==0?L"열":L"개수");
+                SetDlgItemTextW(hwnd,IDC_ARRAY_HINT+1,n==0?L"행":L"반경");
+                SetDlgItemInt(hwnd,IDC_ARRAY_ARGS,n==0?3:n==1?12:8,FALSE);
+                SetDlgItemInt(hwnd,IDC_ARRAY_ARGS+1,n==0?2:100,FALSE);
+                for (int i=1;i<4;++i) {
+                    const int show=(!n || (n==1 && i==1))?SW_SHOW:SW_HIDE;
+                    ShowWindow(GetDlgItem(hwnd,IDC_ARRAY_HINT+i),show);
+                    ShowWindow(GetDlgItem(hwnd,IDC_ARRAY_ARGS+i),show);
+                }
+                ShowWindow(GetDlgItem(hwnd,IDC_ARRAY_TURN),n?SW_SHOW:SW_HIDE);
+            }
+            return TRUE;
+        }
+        line=n==0?L"array":n==1?L"ring":L"path";
+        for (int i=0;i<(n==0?4:n==1?2:1);++i) line+=L" "+control_text(hwnd,IDC_ARRAY_ARGS+i);
+        if (n && IsDlgButtonChecked(hwnd,IDC_ARRAY_TURN)==BST_CHECKED) line+=L" turn";
+        break;
+    }
+    case IDC_PROP_APPLY:
+        line=L"prop";
+        for (int i=0;i<7;++i) {
+            const auto value=control_text(hwnd,IDC_PROP_FIRST+i);
+            if (value.find_first_of(L" ,\t")!=value.npos) {
+                SetDlgItemTextW(hwnd,IDC_ERROR,L"각 칸에 숫자 하나만 입력하세요."); return TRUE;
+            }
+            line+=L" "+(value.empty() || value==state->initial[i]?std::wstring(L"-"):value);
+        }
+        break;
+    case IDC_ANCHOR_PIN: {
+        const auto n=SendDlgItemMessageW(hwnd,IDC_ANCHOR_PIN_ANCHOR,CB_GETCURSEL,0,0);
+        if (n<0 || n>=std::ssize(design::anchors)) return TRUE;
+        line=L"pin "+std::wstring(design::anchors[n]);
+        for (int i=0;i<4;++i) {
+            auto value=control_text(hwnd,IDC_PIN_FIELDS+i);
+            if (value.empty()) value=i<2?L"0":L"-";
+            if (i>=2 && value!=L"-" && !value.ends_with(L"%")) value+=L"%";
+            line+=L" "+value;
+        }
+        break;
+    }
+    case IDC_UNPIN: line=L"unpin"; break;
+    case IDC_INSTANCE: line=L"instance"; break;
+    case IDC_RESET_LINK: line=L"reset"; break;
+    case IDC_DETACH: line=L"detach"; break;
+    default:return FALSE;
+    }
+    auto error=design::run_tool(state->doc,state->ids,line,state->before);
+    if (!error.empty()) SetDlgItemTextW(hwnd,IDC_ERROR,error.c_str());
+    else EndDialog(hwnd,IDOK);
+    return TRUE;
+}
+
 struct VectorTextDialog {
     ui::DialogAppearance appearance;
     design::Bounds area;
-    std::optional<Shape> result;
+    bool canConvert;
+    Document preview;
+    design::CanvasResources resources;
+
+    void refresh(HWND hwnd) {
+        KillTimer(hwnd,1);
+        const auto text = control_text(hwnd, IDC_ANNOTATION);
+        const auto lines = 1 + std::ranges::count(text,L'\n');
+        auto frame = area;
+        frame.top -= 15 * (lines-1);
+        frame.bottom += 15 * (lines-1);
+        auto shape = design::vector_text(text, frame, IsDlgButtonChecked(hwnd,IDC_VECTOR_BOLD)==BST_CHECKED);
+        preview.shapes.clear();
+        if (shape) preview.shapes.push_back(std::move(*shape));
+        SetDlgItemTextW(hwnd,IDC_ERROR,shape ? L"" : text.find_first_not_of(L" \t\r\n")==text.npos ?
+            L"벡터로 만들 문구를 입력하세요." : L"문자 윤곽이 너무 복잡하거나 지원되지 않습니다. 문구를 나눠 주세요.");
+        InvalidateRect(GetDlgItem(hwnd,IDC_VECTOR_PREVIEW),nullptr,FALSE);
+    }
 };
 
 INT_PTR CALLBACK vector_text_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -402,21 +638,52 @@ INT_PTR CALLBACK vector_text_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         state = reinterpret_cast<VectorTextDialog*>(lp);
         SetWindowLongPtrW(hwnd, DWLP_USER, lp);
         state->appearance.apply(hwnd, GetDpiForWindow(hwnd));
-        SendDlgItemMessageW(hwnd, IDC_ANNOTATION, EM_SETLIMITTEXT, 80, 0);
+        const auto field = GetDlgItem(hwnd,IDC_ANNOTATION);
+        SendMessageW(field, EM_SETLIMITTEXT, design::maxTextLength, 0);
+        ui::add_tooltip(field,L"Enter로 삽입 · Ctrl+Enter로 줄바꿈");
+        (void)ui::style_tool_button(GetDlgItem(hwnd,IDC_VECTOR_BOLD),state->appearance.core,Icon::none,ui::ToolLabel::toggle,true);
+        EnableWindow(GetDlgItem(hwnd,IDC_VECTOR_CONVERT),state->canConvert);
+        ui::add_tooltip(GetDlgItem(hwnd,IDC_VECTOR_CONVERT),L"선택한 도형의 표시 문구를 윤곽선으로 바꾸고 도형과 묶습니다.");
+        SetFocus(field);
+        return FALSE;
+    }
+    if (state && msg==WM_TIMER && wp==1) { state->refresh(hwnd); return TRUE; }
+    if (state && msg==WM_DRAWITEM && wp==IDC_VECTOR_PREVIEW) {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        const auto& context = state->appearance.core;
+        const auto r = item.rcItem;
+        ui::fill(item.hDC,r,context.colors().surface);
+        if (state->preview.shapes.empty())
+            context.text(item.hDC,r,L"벡터 미리보기",ui::Type::body,context.colors().muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        else {
+            const auto b=design::bounds(state->preview.shapes.front());
+            const double pad=context.px(10);
+            const double scale=std::min((r.right-2*pad)/(b.right-b.left),(r.bottom-2*pad)/(b.bottom-b.top));
+            const Point offset{r.right/(2*scale)-(b.left+b.right)/2,r.bottom/(2*scale)-(b.top+b.bottom)/2};
+            // The inserted object is black. Use theme ink only for the dialog preview.
+            auto& fill=state->preview.shapes.front().fillColor;
+            fill=opaque_argb(context.colors().text);
+            design::paint_canvas(item.hDC,r,r,context,state->preview,state->resources,-1,-1,offset,
+                scale*ui::baseDpi/context.dpi(),{},{},{},design::defaultMultiSelectionArgb,false,false);
+            fill=0xff000000u;
+        }
+        ui::frame(item.hDC,r,context.colors().border,1);
         return TRUE;
     }
     if (!state || msg != WM_COMMAND) return FALSE;
+    if (LOWORD(wp)==IDC_VECTOR_CONVERT && state->canConvert) { EndDialog(hwnd,IDC_VECTOR_CONVERT); return TRUE; }
+    if ((LOWORD(wp)==IDC_ANNOTATION && HIWORD(wp)==EN_CHANGE) || LOWORD(wp)==IDC_VECTOR_BOLD) {
+        if (!SetTimer(hwnd,1,100,nullptr)) state->refresh(hwnd);
+        return TRUE;
+    }
     if (LOWORD(wp) == IDCANCEL) {
         EndDialog(hwnd, IDCANCEL);
         return TRUE;
     }
     if (LOWORD(wp) != IDOK) return FALSE;
-    state->result = design::vector_text(control_text(hwnd, IDC_ANNOTATION), state->area);
-    if (state->result) EndDialog(hwnd, IDOK);
-    else {
-        SetDlgItemTextW(hwnd, IDC_ERROR, L"영문이나 숫자를 한 글자 이상 입력하세요.");
-        SetFocus(GetDlgItem(hwnd, IDC_ANNOTATION));
-    }
+    state->refresh(hwnd);
+    if (!state->preview.shapes.empty()) EndDialog(hwnd, IDOK);
+    else SetFocus(GetDlgItem(hwnd, IDC_ANNOTATION));
     return TRUE;
 }
 
@@ -1278,6 +1545,7 @@ struct DocumentTab {
     int horizontalGap = 24, verticalGap = 32;
     Point offset{};
     double zoom = 1.0;
+    bool boardFitted{};
     bool floatingDismissed{};
 
     std::wstring title() const { return docPath.empty() ? untitled : docPath.filename().wstring(); }
@@ -1305,6 +1573,7 @@ public:
     bool floating_key(const MSG& msg);
     bool fullscreen_key(const MSG& msg);
     bool geometry_key(const MSG& msg);
+    bool inspector_key(MSG& msg);
     void shift_hover(bool down);
     bool console_key(MSG& msg);
     bool translate_shortcut(MSG& msg) const { return shortcuts.translate(hwnd, msg); }
@@ -1321,6 +1590,22 @@ private:
 
     HINSTANCE instance;
     HWND canvas{}, status{};
+    HWND inspector{};
+    bool inspectorWanted=true, inspectorVisible{}, refreshingPanel{};
+    winrt::com_ptr<IAccPropServices> panelLabels;
+    std::array<std::wstring,7> panelValues;
+    std::wstring panelTitle,panelDetail;
+    static LRESULT CALLBACK inspector_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
+    void setup_inspector();
+    void sync_inspector();
+    void apply_inspector(int index);
+    void paint_inspector(HDC dc);
+    std::wstring lastStatus;
+    void set_status(const wchar_t* text) {
+        if (lastStatus==text) return;
+        lastStatus=text;
+        SetWindowTextW(status,text);
+    }
     ui::Context appearance;
     ui::ToolbarLayout toolbar;
     ui::Tabs tabs;
@@ -1337,6 +1622,9 @@ private:
     HWND floatingBody{};
     HWND consoleEdit{};
     bool consoleOpen{};
+    std::vector<std::wstring> consoleHistory;
+    std::wstring consoleDraft;
+    size_t consolePosition{};
     std::array<HWND, std::size(floatingTools)> floatingButtons{};
     std::unique_ptr<ui::ColorPicker> floatingPicker;
     std::optional<Command> floatingOption;
@@ -1389,6 +1677,11 @@ private:
     Shape original;
     MoveUndo groupOrigin;
     std::optional<design::EdgeTargets> edgeTargets;
+    design::SpatialIndex spatial;
+    design::SpatialIndex* drag_index() {
+        return doc.shapes.size()>=128 && drag!=Drag::rotate && drag!=Drag::group &&
+            drag!=Drag::marquee && drag!=Drag::connector && drag!=Drag::pan ? &spatial : nullptr;
+    }
     std::optional<Point> squareCorner;
     design::Bounds groupBounds{};
     Point marqueeEnd{};
@@ -1444,7 +1737,7 @@ private:
     void choose_handoff();
     void choose_artboard();
     void choose_artboard_color();
-    void choose_arrangement();
+    void choose_arrangement(HWND trigger);
     void choose_layer();
     void arrange_selection(Command action);
     void stack_selection(Command action);
@@ -1467,7 +1760,9 @@ private:
     void choose_rotation(HWND source);
     void choose_stroke_width();
     void choose_settings();
+    std::vector<design::ShortcutCommand> commands_catalog();
     void choose_shortcuts();
+    void choose_command();
     void toggle_console();
     void close_console();
     bool focus_console();
@@ -1504,6 +1799,7 @@ private:
     void wheel(WPARAM wp, LPARAM lp);
     void zoom_to(double factor, POINT pivot);
     void fit_view(bool sceneChanged = false);
+    bool fit_geometry();
     void toggle_fullscreen();
     void size_fullscreen();
     void invalidate_canvas(const RECT* rect = nullptr);
@@ -1547,6 +1843,7 @@ bool Window::create(int show, std::span<const fs::path> initial) {
             theme = ui::Theme::dark;
         guideVisibility.horizontal = GetPrivateProfileIntW(L"View", L"HorizontalGuides", 1, settingsPath.c_str()) != 0;
         guideVisibility.vertical = GetPrivateProfileIntW(L"View", L"VerticalGuides", 1, settingsPath.c_str()) != 0;
+        inspectorWanted = GetPrivateProfileIntW(L"View",L"Inspector",1,settingsPath.c_str())!=0;
         showLockIndicators = GetPrivateProfileIntW(L"View", L"LockIndicators", 1, settingsPath.c_str()) != 0;
         guideVisibility.transparency = std::min(100u, GetPrivateProfileIntW(L"View", L"GuideTransparency", 50,
                                                                             settingsPath.c_str()));
@@ -1631,19 +1928,18 @@ int Window::width(Command action) const {
     return ui::metrics::toolbarButton + (tool.menu ? ui::space::sm : 0);
 }
 
+#include "inspector.inl"
+
 void Window::controls() {
     for (std::size_t i = 0; i < std::size(tools); ++i) {
         const auto& tool = tools[i];
         const DWORD style = WS_VISIBLE | WS_CHILD | WS_TABSTOP |
-            (tool.command == toggleLockIndicators ? BS_CHECKBOX : BS_PUSHBUTTON);
+            ((tool.command == toggleLockIndicators || tool.command == toggleInspector || tool.command==toggleConsole) ? BS_CHECKBOX : BS_PUSHBUTTON);
         buttons[i] = CreateWindowExW(0, L"BUTTON", tool.label, style,
                                      0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(tool.command)),
                                      instance, nullptr);
-        const auto tooltip = tool.command == zoomResetButton ? L"배율을 100%로 재설정" :
-                             tool.command == newDoc ? L"새 문서 (Ctrl+N)" :
-                             tool.command == saveAs ? L"다른 이름으로 저장 (Ctrl+Shift+S)" :
-                             tool.command == save ? L"저장 (Ctrl+S)" : tool.label;
-        ui::add_tooltip(buttons[i], tooltip);
+        const auto hint=shortcut_label(tool.label,tool.command);
+        ui::add_tooltip(buttons[i],tool.command==zoomResetButton?L"배율을 100%로 재설정":hint.c_str());
     }
     canvas = CreateWindowExW(WS_EX_CONTROLPARENT, canvasClass, L"도형 캔버스",
                              WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_CLIPCHILDREN,
@@ -1673,6 +1969,7 @@ void Window::apply_theme(UINT dpi) {
     (void)appearance.update_resources(dpi, theme);
     appearance.apply_window_theme(hwnd);
     tabs.appearance();
+    if (status) setup_inspector();
     for (std::size_t i = 0; i < std::size(tools); ++i) {
         const auto& tool = tools[i];
         const auto form = tool.command == editArtboardColor ? ui::ToolLabel::colorIcon :
@@ -1736,7 +2033,7 @@ void Window::layout() {
     const auto item = [this](Command id) { return ui::ToolbarLayout::Button{button(id), width(id)}; };
     toolbar.place({margin + 4 * side + top, top, r.right - margin - 3 * side - top, top + side},
                   {{item(insertLine), item(insertTriangle), item(insertSquare), item(insertCircle), item(insertConnector), item(insertVectorText)},
-                   {item(transform), item(rotateMenu), item(roundCorners), item(mergeSelection)},
+                   {item(findCommand),item(designTools),item(transform), item(rotateMenu), item(roundCorners), item(mergeSelection)},
                    {item(selectFill), item(selectStroke), item(strokeWidth), item(imageFillMenu), item(neonEffect)},
                    {item(editArtboard), item(editArtboardColor), item(setGuides), item(toggleLockIndicators)},
                    {item(fullscreenView), item(handoffMenu), item(copyJson), item(editIntent)},
@@ -1749,13 +2046,28 @@ void Window::layout() {
     const LONG statusBottom = consoleOpen ? std::max<LONG>(canvasTop, r.bottom - row) : r.bottom;
     const LONG statusTop = std::max<LONG>(canvasTop, statusBottom - row);
     const LONG statusRight = r.right - margin - 3 * side - px(width(zoomResetButton));
-    ui::place(canvas, {0, canvasTop, r.right, statusTop});
+    const bool room=r.right>=px(980) && statusTop-canvasTop>=px(476);
+    inspectorVisible=room && inspectorWanted && inspector;
+    const LONG right=r.right-(inspectorVisible?px(288):0);
+    if (inspector) {
+        if (inspectorVisible) ui::place(inspector,{right,canvasTop,r.right,statusTop});
+        else if (IsChild(inspector,GetFocus())) SetFocus(canvas);
+        ShowWindow(inspector,inspectorVisible?SW_SHOWNA:SW_HIDE);
+    }
+    ui::set_tool_button_active(button(toggleInspector),inspectorVisible);
+    ui::set_tool_button_enabled(button(toggleInspector),room);
+    ui::set_tool_button_active(button(toggleConsole),consoleOpen);
+    ui::place(button(toggleConsole),{statusRight-2*side,statusTop+(row-side)/2,statusRight-side,statusTop+(row-side)/2+side});
+    ui::place(button(toggleInspector),{statusRight-side,statusTop+(row-side)/2,statusRight,statusTop+(row-side)/2+side});
+    ui::place(canvas, {0, canvasTop, right, statusTop});
+    if (boardFitted && drag==Drag::none && fit_geometry()) update_zoom_controls();
+    sync_inspector();
     if (consoleEdit) {
         const LONG fieldTop = statusBottom + std::max<LONG>(0, (r.bottom - statusBottom - side) / 2);
         ui::place(consoleEdit, {margin, fieldTop, r.right - margin, std::min<LONG>(r.bottom, fieldTop + side)});
         ShowWindow(consoleEdit, consoleOpen && r.bottom > statusBottom ? SW_SHOWNA : SW_HIDE);
     }
-    ui::place(status, {margin, statusTop + 1, statusRight - margin, statusBottom - 1});
+    ui::place(status, {margin, statusTop + 1, statusRight - margin - 2*side, statusBottom - 1});
     const LONG controlsTop = statusTop + (row - side) / 2;
     const auto zoomRect = [&](LONG left, int width) { return RECT{left, controlsTop, left + width, controlsTop + side}; };
     ui::place(button(fitView), zoomRect(statusRight, side));
@@ -1770,7 +2082,7 @@ void Window::layout() {
 void Window::layout_floating() {
     if (!floatingPane) return;
     RECT placement{};
-    if (selected >= 0 && drag == Drag::none && !floatingDismissed) {
+    if (selected >= 0 && drag == Drag::none && !floatingDismissed && (!inspectorVisible || floatingOption)) {
         RECT viewport{};
         GetClientRect(canvas, &viewport);
         const auto b = design::selection_bounds(doc, selection_indices());
@@ -2221,12 +2533,13 @@ bool Window::floating_key(const MSG& msg) {
     const bool onHeader = onFloating && !floating_focus();
     const bool plain = GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0;
     if (msg.wParam == VK_F6 && plain) {
-        const HWND regions[]{canvas, floatingPane && IsWindowVisible(floatingPane)
+        const HWND regions[]{canvas, inspectorVisible ? GetNextDlgTabItem(inspector,nullptr,FALSE) : nullptr,
+            floatingPane && IsWindowVisible(floatingPane)
             ? GetNextDlgTabItem(floatingPane, nullptr, FALSE) : nullptr, button(open)};
-        const int current = onFloating ? 1 : focus == canvas ? 0 : 2;
+        const int current = onFloating ? 2 : focus == canvas ? 0 : inspector && IsChild(inspector,focus) ? 1 : 3;
         const int direction = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
-        for (int step = 1; step <= 3; ++step) {
-            const auto target = regions[(current + direction * step + 3) % 3];
+        for (int step = 1; step <= 4; ++step) {
+            const auto target = regions[(current + direction * step + 4) % 4];
             if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) continue;
             SetFocus(target);
             break;
@@ -2530,6 +2843,8 @@ design::Bounds Window::status_bounds() const {
 }
 
 void Window::update(const wchar_t* notice, bool sceneChanged) {
+    const auto failure=history.finish(doc,selected,additional);
+    if (!failure.empty()) notice=failure.c_str();
     if (selectedBend && (selected != selectedBend->index || !additional.empty() ||
         doc.shapes[selected].connector != selectedBend->connector || doc.shapes[selected].locked))
         selectedBend.reset();
@@ -2610,9 +2925,10 @@ void Window::update(const wchar_t* notice, bool sceneChanged) {
         }
         layout_floating();
     }
+    sync_inspector();
     update_zoom_controls();
     if (notice && !consoleOpen) {
-        SetWindowTextW(status, notice);
+        set_status(notice);
     } else {
         std::wstring line;
         if (notice) line = std::wstring(notice) + L"   ·   ";
@@ -2635,7 +2951,7 @@ void Window::update(const wchar_t* notice, bool sceneChanged) {
             line += design::layer_title(doc.shapes[selected]);
             line += locked ? L"   ·   잠김" : L"   ·   F2 편집";
         }
-        SetWindowTextW(status, line.c_str());
+        set_status(line.c_str());
     }
     if (sceneChanged) invalidate_canvas();
     else InvalidateRect(canvas, nullptr, FALSE);
@@ -2692,6 +3008,7 @@ void Window::add_tab(DocumentTab tab) {
 
 void Window::activate_tab(int index) {
     if (index < 0 || index >= static_cast<int>(documents.size()) || index == activeTab) return;
+    if (inspector && IsChild(inspector,GetFocus())) SetFocus(canvas);
     end_drag(false);
     close_floating_option();
     if (consoleOpen) close_console();
@@ -2700,6 +3017,7 @@ void Window::activate_tab(int index) {
     if (activeTab >= 0) documents[activeTab] = std::move(current);
     current = std::move(documents[index]);
     activeTab = index;
+    if (boardFitted) fit_geometry();
     tabs.select(index);
     heldGeometryEdit.reset();
     suspendedFloatingOption.reset();
@@ -2788,6 +3106,7 @@ void Window::append_shape(Shape shape) {
 
 void Window::append_shapes(std::vector<Shape> shapes) {
     if (shapes.empty()) return;
+    design::unique_names(doc,shapes);
     if (shapes.size() > design::maxShapes - doc.shapes.size()) {
         update(L"추가할 도형이 문서의 도형 수 제한을 넘습니다.");
         return;
@@ -2941,7 +3260,8 @@ void Window::choose_artboard_color() {
     if (GetFocus() == canvas || GetFocus() == button(editArtboardColor)) focus_console();
 }
 
-void Window::choose_arrangement() {
+void Window::choose_arrangement(HWND trigger) {
+    if (!trigger) trigger=button(arrangeMenu);
     if (selected < 0) return;
     const auto menu = CreatePopupMenu();
     if (!menu) return;
@@ -2977,11 +3297,11 @@ void Window::choose_arrangement() {
     AppendMenuW(menu, stackingFlags, stackBackward, L"한 단계 뒤로");
     AppendMenuW(menu, stackingFlags, stackBack, L"맨 뒤로");
     RECT anchor{};
-    GetWindowRect(button(arrangeMenu), &anchor);
+    GetWindowRect(trigger, &anchor);
     const auto action = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD | TPM_LEFTALIGN,
         anchor.left, anchor.bottom, hwnd, {{distributeX, Icon::dimensionWidth}, {distributeY, Icon::dimensionHeight},
         {stackFront, Icon::up}, {stackForward, Icon::up}, {stackBackward, Icon::down}, {stackBack, Icon::down}},
-        button(arrangeMenu));
+        trigger);
     DestroyMenu(menu);
     if (action) command(static_cast<Command>(action));
 }
@@ -3022,6 +3342,7 @@ void Window::choose_layer() {
     GetClientRect(canvas, &area);
     if ((center.x + offset.x) * scale < 0 || (center.x + offset.x) * scale >= area.right ||
         (center.y + offset.y) * scale < 0 || (center.y + offset.y) * scale >= area.bottom)
+        boardFitted=false;
         offset = {area.right / (2 * scale) - center.x, area.bottom / (2 * scale) - center.y};
     SetFocus(canvas);
     update();
@@ -3343,7 +3664,7 @@ std::wstring Window::shortcut_label(const wchar_t* label, Command action) const 
     return key.empty() ? std::wstring(label) : std::wstring(label) + L'\t' + key;
 }
 
-void Window::choose_shortcuts() {
+std::vector<design::ShortcutCommand> Window::commands_catalog() {
     std::vector<design::ShortcutCommand> commands;
     const auto add = [&](WORD id, std::wstring label) {
         if (std::ranges::find(commands, id, &design::ShortcutCommand::id) == commands.end())
@@ -3398,7 +3719,16 @@ void Window::choose_shortcuts() {
         return CompareStringEx(LOCALE_NAME_USER_DEFAULT, SORT_DIGITSASNUMBERS, a.label.c_str(), -1,
                                b.label.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
     });
+    return commands;
+}
+
+#include "command_search.inl"
+
+void Window::choose_shortcuts() {
+    const auto commands=commands_catalog();
     shortcuts.edit(hwnd, instance, theme, commands);
+    for (const auto& tool:tools) if (tool.command!=zoomResetButton)
+        ui::update_tooltip(button(tool.command),shortcut_label(tool.label,tool.command).c_str());
 }
 
 void Window::toggle_console() {
@@ -3414,11 +3744,12 @@ void Window::toggle_console() {
         if (!consoleEdit) return;
         SendMessageW(consoleEdit, EM_SETLIMITTEXT, 4096, 0);
         SendMessageW(consoleEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(
-            L"a du 화살표 · aa 정렬 · br 베어링 · bt 트레드 · f 채우기 · fg 그라데이션 채우기 · i 외곽선 · ig 그라데이션 외곽선 · n 네온 · p 패턴 · r 둥글기 · rr 회전·반전 · s 크기 · t 글자 크기·정렬 · tr [f/i/n] 투명도"));
+            L"크기  s 100 100     ·     채우기  f rg     ·     회전  rr 90"));
         appearance.set_font(consoleEdit);
         ui::style_toolbar_edit(consoleEdit, appearance, L"콘솔 명령");
-        ui::add_tooltip(consoleEdit, L"Enter로 실행 후 닫기 · Esc로 실행 없이 닫기");
+        ui::add_tooltip(consoleEdit, L"↑↓ 이전 명령 탐색 · Enter 실행 · Esc 닫기");
     }
+    consolePosition=consoleHistory.size();
     consoleOpen = true;
     layout();
     SetFocus(consoleEdit);
@@ -3441,6 +3772,41 @@ void Window::run_console(const wchar_t* menuCommand) {
     const auto line = menuCommand ? std::wstring(menuCommand) : control_text(hwnd, IDC_CONSOLE);
     const auto first = line.find_first_not_of(L" \t,");
     if (first == line.npos) return;
+    if (design::tool_command(line)) {
+        close_floating_option();
+        suspendedFloatingOption.reset();
+        auto indices=selection_order();
+        BatchUndo before;
+        auto error=design::run_tool(doc,indices,line,before);
+        if (!error.empty()) { update(error.c_str(),false); focus_console(); return; }
+        remember(std::move(before),selected,additional);
+        selected=indices.back();
+        indices.pop_back();
+        additional=std::move(indices);
+        hovered=-1;
+        selectedBend.reset();
+        if (!menuCommand) { SetWindowTextW(consoleEdit,L""); close_console(); }
+        update(L"선택한 객체에 적용했습니다.");
+        return;
+    }
+    if (std::wstring_view(line).substr(first,line.find_last_not_of(L" \t,")-first+1)==L"tv") {
+        close_floating_option();
+        suspendedFloatingOption.reset();
+        auto indices=selection_indices();
+        BatchUndo before;
+        const auto error=design::outline_selection(doc,indices,appearance,canvasResources,before);
+        if (!error.empty()) { update(error.c_str(),false); focus_console(); return; }
+        const auto count=before.insert.size();
+        remember(std::move(before),selected,additional);
+        selected=indices.back();
+        indices.pop_back();
+        additional=std::move(indices);
+        hovered=-1;
+        selectedBend.reset();
+        if (!menuCommand) { SetWindowTextW(consoleEdit,L""); close_console(); }
+        update((std::to_wstring(count)+L"개 문구를 벡터로 변환했습니다.").c_str());
+        return;
+    }
     if (line.find_last_not_of(L" \t,") == first && std::wstring_view(L"finp").find(line[first]) != line.npos) {
         const auto key = line[first];
         if (key == L'p' ? choose_pattern() :
@@ -3521,21 +3887,37 @@ bool Window::console_key(MSG& msg) {
         msg.hwnd = consoleEdit;
     }
     if (msg.message == WM_KEYDOWN) {
-        if (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE) {
+        const bool browse=(msg.wParam==VK_UP || msg.wParam==VK_DOWN) &&
+            GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_SHIFT)>=0;
+        if (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE || browse) {
             const HIMC ime = ImmGetContext(consoleEdit);
             const bool composing = ime && ImmGetCompositionStringW(ime, GCS_COMPSTR, nullptr, 0) > 0;
             if (ime) ImmReleaseContext(consoleEdit, ime);
             if (!composing) {
                 if ((msg.lParam & (1L << 30)) == 0) {
-                    if (msg.wParam == VK_RETURN) run_console();
-                    else toggle_console();
+                    if (browse) {
+                        if (consolePosition==consoleHistory.size()) consoleDraft=control_text(hwnd,IDC_CONSOLE);
+                        if (msg.wParam==VK_UP && consolePosition>0) --consolePosition;
+                        if (msg.wParam==VK_DOWN && consolePosition<consoleHistory.size()) ++consolePosition;
+                        const auto& text=consolePosition==consoleHistory.size()?consoleDraft:consoleHistory[consolePosition];
+                        SetWindowTextW(consoleEdit,text.c_str());
+                        SendMessageW(consoleEdit,EM_SETSEL,text.size(),text.size());
+                    } else if (msg.wParam == VK_RETURN) {
+                        auto text=control_text(hwnd,IDC_CONSOLE);
+                        run_console();
+                        if (!consoleOpen && !text.empty()) {
+                            std::erase(consoleHistory,text);
+                            if (consoleHistory.size()>=40) consoleHistory.erase(consoleHistory.begin());
+                            consoleHistory.push_back(std::move(text));
+                        }
+                    } else toggle_console();
                 }
                 return true;
             }
         }
         if (msg.wParam == VK_TAB && GetKeyState(VK_CONTROL) >= 0 && IsDialogMessageW(hwnd, &msg)) return true;
         if (GetKeyState(VK_CONTROL) < 0) {
-            const bool documentKey = msg.wParam == 'N' || msg.wParam == 'O' || msg.wParam == 'S' ||
+            const bool documentKey = msg.wParam == 'K' || msg.wParam == 'N' || msg.wParam == 'O' || msg.wParam == 'S' ||
                                      msg.wParam == 'P' || msg.wParam == 'W' || msg.wParam == VK_TAB;
             const bool empty = GetWindowTextLengthW(consoleEdit) == 0;
             const bool objectKey = empty && (msg.wParam == 'Z' || msg.wParam == 'Y' || msg.wParam == 'C' ||
@@ -4143,6 +4525,14 @@ void Window::command(Command action, HWND source, KeyPress key) {
         return;
     }
     switch (action) {
+    case findCommand: choose_command(); break;
+    case toggleInspector:
+        inspectorWanted=!inspectorWanted;
+        if (!settingsFolder.empty()) WritePrivateProfileStringW(L"View",L"Inspector",inspectorWanted?L"1":L"0",
+            (settingsFolder/L"settings.ini").c_str());
+        layout();
+        update(inspectorWanted && !inspectorVisible?L"창을 넓히면 속성 패널이 표시됩니다.":nullptr,false);
+        break;
     case toggleLockIndicators:
         showLockIndicators = !showLockIndicators;
         if (!settingsFolder.empty())
@@ -4156,18 +4546,36 @@ void Window::command(Command action, HWND source, KeyPress key) {
         connectorTool = false;
         magnetPreview = -1;
         insert(static_cast<Kind>(action - insertLine)); break;
+    case designTools: {
+        if (selected<0) { update(L"도형을 먼저 선택하세요.",false); break; }
+        close_floating_option();
+        ToolsDialog panel{ui::DialogAppearance(theme,IDC_ERROR),doc,selection_order()};
+        if (DialogBoxParamW(instance,MAKEINTRESOURCEW(IDD_TOOLS),hwnd,tools_proc,reinterpret_cast<LPARAM>(&panel))==IDOK) {
+            remember(std::move(panel.before),selected,additional);
+            selected=panel.ids.back(); panel.ids.pop_back();
+            additional=std::move(panel.ids);
+            hovered=-1;
+            selectedBend.reset();
+            update();
+        }
+        break;
+    }
     case insertVectorText: {
         RECT area{};
         GetClientRect(canvas, &area);
         const double cx = area.right / (2 * view_scale()) - offset.x;
         const double cy = area.bottom / (2 * view_scale()) - offset.y;
         const double halfWidth = area.right * .4 / view_scale();
-        VectorTextDialog dialog{ui::DialogAppearance(theme), {cx-halfWidth, cy-15, cx+halfWidth, cy+15}, {}};
-        if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_VECTOR_TEXT), hwnd, vector_text_proc,
-                            reinterpret_cast<LPARAM>(&dialog)) == IDOK && dialog.result) {
+        const auto members = design::expand_groups(doc, selection_indices());
+        const bool convert = !selected_locked() && std::ranges::any_of(members,[&](int i){return !doc.shapes[i].text.empty();});
+        VectorTextDialog dialog{ui::DialogAppearance(theme,IDC_ERROR), {cx-halfWidth, cy-15, cx+halfWidth, cy+15}, convert};
+        const auto result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_VECTOR_TEXT), hwnd, vector_text_proc,
+                                            reinterpret_cast<LPARAM>(&dialog));
+        if (result == IDC_VECTOR_CONVERT) run_console(L"tv");
+        else if (result == IDOK && !dialog.preview.shapes.empty()) {
             connectorTool = false;
             magnetPreview = -1;
-            append_shape(std::move(*dialog.result));
+            append_shape(std::move(dialog.preview.shapes.front()));
         }
         break;
     }
@@ -4200,7 +4608,7 @@ void Window::command(Command action, HWND source, KeyPress key) {
     case handoffMenu: choose_handoff(); break;
     case editArtboard: choose_artboard(); break;
     case editArtboardColor: choose_artboard_color(); break;
-    case arrangeMenu: choose_arrangement(); break;
+    case arrangeMenu: choose_arrangement(source); break;
     case arrangeBearing: run_console(L"br"); break;
     case arrangeTread: run_console(L"bt"); break;
     case arrangeNotches: run_console(L"bt n"); break;
@@ -4359,6 +4767,7 @@ void Window::toggle_fullscreen() {
         toolbar.place({}, {});
         ShowWindow(floatingPane, SW_HIDE);
         for (const auto control : buttons) ShowWindow(control, SW_HIDE);
+        if (inspector) ShowWindow(inspector,SW_HIDE);
         ShowWindow(status, SW_HIDE);
         ShowWindow(tabs.window(), SW_HIDE);
         SetWindowLongPtrW(hwnd, GWL_STYLE, windowedStyle & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE));
@@ -4415,6 +4824,7 @@ void Window::wheel(WPARAM wp, LPARAM lp) {
 void Window::zoom_to(double factor, POINT pivot) {
     const double next = std::clamp(factor, std::min(minZoom, zoom), maxZoom);
     if (next == zoom) return;
+    boardFitted=false;
     const double before = view_scale();
     zoom = next;
     const double after = view_scale();
@@ -4427,11 +4837,17 @@ void Window::zoom_to(double factor, POINT pivot) {
 }
 
 void Window::fit_view(bool sceneChanged) {
+    if (!fit_geometry()) return;
+    if (!sceneChanged) viewChange = design::CanvasNavigation::ViewChange::zoom;
+    update(nullptr, sceneChanged);
+}
+bool Window::fit_geometry() {
     const auto b = doc.artboard ? doc.artboard : design::content_bounds(doc);
-    if (!b) return;
+    boardFitted=doc.artboard.has_value();
+    if (!b) return false;
     RECT area{};
     GetClientRect(canvas, &area);
-    if (area.right <= 0 || area.bottom <= 0) return;
+    if (area.right <= 0 || area.bottom <= 0) return false;
     const auto dpiScale = appearance.dpi() / static_cast<double>(ui::baseDpi);
     const double padding = appearance.px(24);
     const double width = std::max(1.0, area.right - 2 * padding) / dpiScale;
@@ -4440,11 +4856,11 @@ void Window::fit_view(bool sceneChanged) {
     offset = {area.right / (2 * view_scale()) - (b->left + b->right) / 2,
               area.bottom / (2 * view_scale()) - (b->top + b->bottom) / 2};
     hovered = -1;
-    if (!sceneChanged) viewChange = design::CanvasNavigation::ViewChange::zoom;
-    update(nullptr, sceneChanged);
+    return true;
 }
 
 void Window::invalidate_canvas(const RECT* rect) {
+    if (drag==Drag::none) spatial.clear();
     navigation.invalidate();
     viewChange = design::CanvasNavigation::ViewChange::immediate;
     InvalidateRect(canvas, rect, FALSE);
@@ -4476,7 +4892,10 @@ void Window::invalidate_bounds(design::Bounds b, double margin, bool sceneChange
 int Window::hit_at(Point point, int ignored, bool insideOnly, bool includeLocked) {
     std::shared_ptr<const std::vector<design::ConnectorDrawing>> drawings;
     int nearbyConnector = -1;
-    for (int i = static_cast<int>(doc.shapes.size()) - 1; i >= 0; --i) {
+    auto index=(ignored>=0 || drag==Drag::none)?drag_index():nullptr;
+    const auto candidates=index?index->near_layers(doc.shapes,point,insideOnly?0:5/zoom+design::maxStrokeWidth/6.):std::span<const int>{};
+    for (size_t n=index?candidates.size():doc.shapes.size();n>0;--n) {
+        const int i=index?candidates[n-1]:static_cast<int>(n-1);
         if (i == ignored) continue;
         const auto& shape = doc.shapes[i];
         if (drag == Drag::groupScale && shape.component == doc.shapes[selected].component) continue;
@@ -4647,6 +5066,7 @@ void Window::paint_rotation_handle(HDC dc, Point viewOffset) const {
 }
 
 void Window::begin_drag(LPARAM lp, bool pan, WPARAM keys) {
+    spatial.clear();
     heldGeometryEdit.reset();
     if (drag != Drag::none) return;
     edgeTargets.reset();
@@ -4857,7 +5277,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
             snapped = design::move_connector_bend(next, connectorDragRoute, vertex, guide.value_or(target)) ? guide : std::nullopt;
             arrow = std::move(next);
         }
-        SetWindowTextW(status, geometry_status(status_bounds()).c_str());
+        set_status(geometry_status(status_bounds()).c_str());
         invalidate_canvas();
         return;
     }
@@ -4891,7 +5311,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
             const auto internal = hovered >= 0 ? std::optional{design::bounds(doc.shapes[hovered])} : std::nullopt;
             const double tolerance = 10 / zoom;
             const auto anchor = design::snap_to_anchor(doc.shapes, selected, moved, design::DragAxis::free,
-                tolerance, unit, doc.shapes[selected].component.get());
+                tolerance, unit, doc.shapes[selected].component.get(),drag_index());
             const double raw = factor;
             double nearest = tolerance;
             const auto consider = [&](double candidate) {
@@ -4928,7 +5348,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
             doc.shapes[transformStart[i].first] = std::move(shapes[i]);
         groupFactor = factor;
         snapped = marker;
-        SetWindowTextW(status, geometry_status(status_bounds()).c_str());
+        set_status(geometry_status(status_bounds()).c_str());
         invalidate_canvas();
         return;
     }
@@ -4945,7 +5365,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
             doc.shapes[transformStart[i].first] = std::move(shapes[i]);
         rotationDelta = angle;
         const auto line = geometry_status(status_bounds()) + L"   ·   회전 " + std::to_wstring(angle) + L"°";
-        SetWindowTextW(status, line.c_str());
+        set_status(line.c_str());
         invalidate_canvas();
         return;
     }
@@ -4963,7 +5383,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
         copyMoved = true;
         const bool copySelection = !preCopyAdditional.empty() &&
             (copySource == preCopySelection || std::ranges::find(preCopyAdditional, copySource) != preCopyAdditional.end());
-        if (copySelection || doc.shapes[copySource].component ||
+        if (copySelection || doc.shapes[copySource].features || doc.shapes[copySource].component ||
             doc.shapes[copySource].connector || doc.shapes[copySource].connectionTarget) {
             const auto indices = copySelection ? design::expand_groups(doc, selection_indices())
                 : design::expand_groups(doc, std::span{&copySource, 1});
@@ -5033,7 +5453,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
         for (const auto& [index, points] : groupOrigin.points) doc.shapes[index].points = moved(index, points).points;
         snapped = nextSnap;
         const auto bounds = status_bounds();
-        SetWindowTextW(status, geometry_status(bounds).c_str());
+        set_status(geometry_status(bounds).c_str());
         if (routed) InvalidateRect(canvas, nullptr, FALSE);
         else invalidate_bounds(bounds, margin, false);
         return;
@@ -5043,6 +5463,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
         const Point next{std::clamp(GET_X_LPARAM(lp) / scale - start.x, -1000000.0, 1000000.0),
                          std::clamp(GET_Y_LPARAM(lp) / scale - start.y, -1000000.0, 1000000.0)};
         if (next != offset) {
+            boardFitted=false;
             offset = next;
             InvalidateRect(canvas, nullptr, FALSE);
         }
@@ -5119,7 +5540,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
                     }
                 }
                 const auto targetPoint = design::snap_to_anchor(doc.shapes, selected, moved,
-                    design::DragAxis::free, 10 / zoom, n);
+                    design::DragAxis::free, 10 / zoom, n,nullptr,drag_index());
                 if (targetPoint) {
                     auto adjusted = base;
                     const double travel = (targetPoint->x - a.x) * n.x + (targetPoint->y - a.y) * n.y;
@@ -5142,7 +5563,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
             if (canSnap && !integerResize)
                 nextSnap = design::snap_handle(next, handle, doc.guides, dragAxis, 10 / zoom, internal, doc.artboard);
             if (moving && !integerResize) {
-                const auto vertex = design::snap_to_anchor(doc.shapes, selected, p, dragAxis, 10 / zoom);
+                const auto vertex = design::snap_to_anchor(doc.shapes, selected, p, dragAxis, 10 / zoom,{},nullptr,drag_index());
                 if (vertex) {
                     auto adjusted = free;
                     design::move_handle(adjusted, handle, *vertex);
@@ -5168,7 +5589,7 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
                 }
                 const auto test_vertex = [&](Point anchor) {
                     const Point movedAnchor{anchor.x + delta.x, anchor.y + delta.y};
-                    const auto vertex = design::snap_to_anchor(doc.shapes, selected, movedAnchor, dragAxis, 10 / zoom);
+                    const auto vertex = design::snap_to_anchor(doc.shapes, selected, movedAnchor, dragAxis, 10 / zoom,{},nullptr,drag_index());
                     if (vertex) {
                         displacement = {vertex->x - anchor.x, vertex->y - anchor.y};
                         nextSnap = vertex;
@@ -5208,18 +5629,19 @@ void Window::move_drag(LPARAM lp, WPARAM keys) {
             selected = static_cast<int>(doc.shapes.size()) - 1;
             snapped = nextSnap;
             invalidate_shape(next);
-            SetWindowTextW(status, geometry_status(design::bounds(next)).c_str());
+            set_status(geometry_status(design::bounds(next)).c_str());
         } else if (next.points != current.points || snapped != nextSnap) {
             invalidate_shape(current, drag != Drag::shape);
             current = next;
             snapped = nextSnap;
             invalidate_shape(current, drag != Drag::shape);
-            SetWindowTextW(status, geometry_status(status_bounds()).c_str());
+            set_status(geometry_status(status_bounds()).c_str());
         }
     }
 }
 
 void Window::end_drag(bool cancel) {
+    spatial.clear();
     if (drag == Drag::none) return;
     const bool wasPanning = drag == Drag::pan;
     if (drag == Drag::connector) {
@@ -5403,6 +5825,7 @@ LRESULT Window::window_message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
+        if (inspector && IsChild(inspector,GetFocus())) SetFocus(canvas);
         end_drag(false);
         close_floating_option();
         update();
@@ -5660,6 +6083,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                     window.shift_hover(GetKeyState(VK_SHIFT) < 0);
                 if (window.fullscreen_key(msg)) continue;
                 if (window.console_key(msg)) continue;
+                if (window.inspector_key(msg)) continue;
                 if (window.geometry_key(msg)) continue;
                 if (window.floating_key(msg)) continue;
                 const bool floatingFocus = window.floating_focus();

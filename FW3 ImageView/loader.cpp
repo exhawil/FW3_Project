@@ -39,10 +39,17 @@ std::vector<Result> Loader::take() {
 void Loader::cancel() {
     const std::lock_guard guard(lock);
     latestSerial = latestDocument = 0;
+    ready.notify_all();
     pending.reset();
     results.clear();
     localCatalog.reset();
     cache = {};
+}
+
+void Loader::trim() {
+    decltype(cache) retired{};
+    const std::lock_guard guard(lock);
+    if (!pending) retired.swap(cache);
 }
 
 void Loader::post(Result result) {
@@ -85,17 +92,23 @@ bool Loader::is_local_preview() const {
 
 std::shared_ptr<Image> Loader::load(Decoder& decoder, Archive* archive, const fs::path& folder,
                                     const Item& item, const Request& request) {
-    const auto same_page = [&](const CacheEntry& slot) {
+    // Refresh file identity outside the queue lock. Archive pages share the open archive job.
+    const auto path = archive ? fs::path{} : folder / item.name;
+    WIN32_FILE_ATTRIBUTE_DATA attrs{};
+    const bool cacheable = archive || GetFileAttributesExW(long_path(path).c_str(), GetFileExInfoStandard, &attrs);
+    const uint64_t length = (uint64_t(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+    const auto matches = [&](const CacheEntry& slot) {
         return slot.image && slot.document == request.document && slot.page == request.page &&
-               same_size(slot.bounds, request.bounds);
+               same_size(slot.bounds, request.bounds) && slot.length == length &&
+               CompareFileTime(&slot.written, &attrs.ftLastWriteTime) == 0;
     };
-    {
+    if (cacheable) {
         const std::lock_guard guard(lock);
-        const auto matches = [&](const CacheEntry& slot) {
-            return same_page(slot) && (request.preview || !slot.image->preview);
-        };
-        if (matches(cache[1])) std::swap(cache[0], cache[1]);
-        if (matches(cache[0])) return cache[0].image;
+        auto hit = std::find_if(cache.begin(), cache.end(), matches);
+        if (hit != cache.end() && (request.preview || !hit->image->preview)) {
+            std::rotate(cache.begin(), hit, hit + 1);
+            return cache.front().image;
+        }
     }
 
     // Use one decode for archive entries so settling doesn't extract the same entry again.
@@ -105,26 +118,21 @@ std::shared_ptr<Image> Loader::load(Decoder& decoder, Archive* archive, const fs
     if (archive) {
         auto content = archive->read(item.index);
         image = decoder.read({}, &content, request.bounds, options);
-    } else image = decoder.read(folder / item.name, nullptr, request.bounds, options);
-    if (!image) return {};
+    } else image = decoder.read(path, nullptr, request.bounds, options);
+    if (!image || !cacheable || image->bytes() > cacheLimit || options.superseded()) return image;
 
+    // Most recently used first. Release displaced bitmaps after unlocking.
+    decltype(cache) retired{};
     const std::lock_guard guard(lock);
-    if (stopping || latestDocument != request.document) return image;
-    if (same_page(cache[1])) std::swap(cache[0], cache[1]);
-    if (same_page(cache[0])) {
-        if (image->preview && !cache[0].image->preview) return cache[0].image;
-        cache[0].image = image;
-        if (cache[1].image && cache[1].image->bytes() + image->bytes() > cacheLimit) cache[1] = {};
-        return image;
-    }
-    // Keep the last completed current page when an older decode finishes behind it.
-    if (options.superseded() && cache[0].image) {
-        if (cache[0].image->bytes() + image->bytes() <= cacheLimit)
-            cache[1] = {request.document, request.page, request.bounds, image};
-    } else {
-        cache[1] = cache[0].image && cache[0].image->bytes() + image->bytes() <= cacheLimit ?
-            std::move(cache[0]) : CacheEntry{};
-        cache[0] = {request.document, request.page, request.bounds, image};
+    if (stopping || latestDocument != request.document || options.superseded()) return image;
+    retired.swap(cache);
+    cache.front() = {request.document, request.page, request.bounds, image, attrs.ftLastWriteTime, length};
+    size_t used = image->bytes(), next = 1;
+    for (auto& entry : retired) {
+        if (!entry.image || next == cache.size()) break;
+        if (entry.page == request.page || used + entry.image->bytes() > cacheLimit) continue;
+        used += entry.image->bytes();
+        cache[next++] = std::move(entry);
     }
     return image;
 }
@@ -194,11 +202,10 @@ void Loader::run() {
                     connected = request.remote;
                 }
                 if (request.preview) {
-                    auto content = remote->preview(request.asset.id, false, canceled);
-                    result.image = decoder.read({}, &content, request.bounds, options);
+                    result.image = remote->preview(decoder, request.asset.id, request.bounds, options, canceled);
                 } else {
-                    auto original = std::make_shared<immich::Original>(*remote, request.asset, canceled);
-                    result.image = decoder.read(original->path(), nullptr, request.bounds, options);
+                    auto original = std::make_shared<immich::Original>();
+                    result.image = original->load(*remote, request.asset, decoder, request.bounds, options, canceled);
                     result.originalFile = std::move(original);
                 }
             } catch (const Error& error) { result.error = error.message; }
@@ -302,7 +309,8 @@ void Loader::run() {
             if (ready.wait_for(guard, std::chrono::milliseconds(60),
                                [&] { return latestSerial != request.serial || stopping; }))
                 continue;
-            if (!cache[0].image || cache[0].image->bytes() > 12 * 1024 * 1024) continue;
+            if (!cache[0].image || cache[0].page != request.page ||
+                cache[0].image->bytes() > cacheLimit / 2) continue;
         }
         const bool forward = request.direction >= 0;
         request.page = forward && request.page + 1 < activeItems.size() ? request.page + 1 :

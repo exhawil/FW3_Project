@@ -1,5 +1,6 @@
 #pragma once
 #include "mail.hpp"
+#include "connection_health.hpp"
 #include <stop_token>
 
 namespace mail {
@@ -35,7 +36,7 @@ void gmail_restore_login_client();
 void gmail_save_login_client(const fs::path& credentials);
 enum class GmailLoginStage { awaitingConsent, checkingAccount, syncingMail };
 std::string gmail_login(const fs::path& credentials,std::stop_token stop = {},
-                        const std::function<void(GmailLoginStage)>& progress = {});
+                        const std::function<void(GmailLoginStage)>& progress = {},std::string_view expectedAccount = {});
 // Before the server supplies a message count, an empty folder denotes folder discovery.
 using MailSyncProgress = std::function<void(std::string_view folder,size_t done,std::optional<size_t> total)>;
 struct GmailCheck {
@@ -85,6 +86,7 @@ MailBatchResult move_to_mailbox(Store& source,Store& target,std::span<const Id> 
                                std::string_view destination,bool wholeMailbox,std::optional<Id> revision,
                                std::stop_token stop,const std::function<void(size_t,size_t)>& progress = {});
 Id mark_mail_folder_read(Store& store, std::string_view path, std::stop_token stop = {});
+ConnectionCheck check_mail_connection(std::string_view account,std::stop_token stop = {});
 void smtp_check(std::string_view account,std::stop_token stop = {});
 void send_mail(Store& store, std::string_view account, Id draft, std::stop_token stop = {},
                std::string_view expectedRevision = {});

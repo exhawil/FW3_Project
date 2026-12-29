@@ -12,8 +12,8 @@
 114 RCDATA "network_vendors.tsv"
 
 1 VERSIONINFO
-FILEVERSION 0,5,36,0
-PRODUCTVERSION 0,5,36,0
+FILEVERSION 0,5,40,0
+PRODUCTVERSION 0,5,40,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -23,7 +23,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FW3"
             VALUE "FileDescription", "FW3 SystemInfo"
-            VALUE "FileVersion", "0.5.36"
+            VALUE "FileVersion", "0.5.40"
             VALUE "ProductName", "FW3 SystemInfo"
         END
     END
@@ -138,3 +138,19 @@ BEGIN
     PUSHBUTTON "닫기", IDCANCEL, 320, 131, 62, 16
 END
 
+116 DIALOGEX 0, 0, 578, 300
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
+CAPTION "프로그램 잔여물 정리"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "프로그램 이름", 1160, 6, 10, 65, 12
+    EDITTEXT 1161, 76, 6, 310, 16, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "검색", IDOK, 392, 6, 72, 16
+    PUSHBUTTON "격리 기록", 1162, 470, 6, 102, 16
+    CONTROL "", 1163, "SysListView32", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS, 6, 28, 566, 214
+    LTEXT "", 1164, 6, 247, 566, 16
+    PUSHBUTTON "상세 정보", 1165, 6, 274, 76, 18
+    PUSHBUTTON "영구 삭제…", 1167, 88, 274, 78, 18
+    PUSHBUTTON "선택 격리…", 1166, 410, 274, 82, 18
+    PUSHBUTTON "닫기", IDCANCEL, 498, 274, 74, 18
+END

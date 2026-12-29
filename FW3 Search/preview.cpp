@@ -1,6 +1,5 @@
 #include "preview.hpp"
 #include "Fw3PreviewWire.hpp"
-#include "Fw3PreviewProcess.hpp"
 #include "../FW3 ImageView/extensions.hpp"
 #include "Fw3Cli.hpp"
 #include "../FW3 Compress/src/image_protocol.h"
@@ -131,6 +130,7 @@ void Loader::select(fs::path path, SIZE size) {
     if (path.empty()) return;
     size.cx = std::clamp(size.cx, 1L, static_cast<LONG>(wire::maxSide));
     size.cy = std::clamp(size.cy, 1L, static_cast<LONG>(wire::maxSide));
+    timing_.select();
     pending_ = Request{std::move(path), size, revision_};
     if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
     changed_.notify_one();
@@ -151,8 +151,9 @@ void Loader::run() {
             changed_.wait(guard, [&] { return pending_ || stopping_; });
             if (stopping_) return;
             const uint64_t revision = revision_;
-            if (changed_.wait_for(guard, std::chrono::milliseconds(65),
-                                 [&] { return stopping_ || revision_ != revision; })) continue;
+            const auto due = timing_.due();
+            if (due > std::chrono::steady_clock::now() &&
+                changed_.wait_until(guard, due, [&] { return stopping_ || revision_ != revision; })) continue;
             request = std::move(*pending_);
             pending_.reset();
         }
@@ -189,6 +190,10 @@ Result Loader::read(const Request& request) {
         !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0)) return error(L"미리 보기 연결을 만들 수 없습니다.");
     PROCESS_INFORMATION child{};
     const auto directory = exe.parent_path();
+    {
+        const std::lock_guard guard(lock_);
+        if (stopping_ || revision_ != request.revision) return {};
+    }
     if (!fw3::app::launch_cli(exe,args,null.value,writer.value,null.value,child,
                               CREATE_NO_WINDOW | CREATE_SUSPENDED,directory.c_str()))
         return error(L"미리 보기 앱을 시작할 수 없습니다.");
@@ -206,8 +211,14 @@ Result Loader::read(const Request& request) {
     }
     auto result = error(L"미리 보기를 불러올 수 없습니다.");
     try { result = provider->decode(reader.value, request.size); } catch (...) {}
+    if (!result.error && !result.archive) {
+        DWORD code{};
+        if (!fw3::preview::image_eof(reader.value) || !deadline.exit_code(code) || code)
+            result = error(L"이미지 미리 보기가 정상적으로 완료되지 않았습니다.");
+    }
     reader.close();
-    if (WaitForSingleObject(process.value, 50) != WAIT_OBJECT_0) TerminateProcess(process.value, 1);
+    if (result.archive && WaitForSingleObject(process.value, 50) != WAIT_OBJECT_0)
+        TerminateProcess(process.value, 1);
     const std::lock_guard guard(lock_);
     running_ = nullptr;
     return result;

@@ -6,6 +6,7 @@
 #include <objbase.h>
 #include "Fw3WebView.hpp"
 #include <wrl.h>
+#include <wincodec.h>
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -133,26 +134,32 @@ void open_link(HWND owner,PCWSTR uri) {
 }
 }
 
-HtmlMail prepare_html_mail(const Message& message,std::string_view html,
+HtmlMail prepare_html_mail(Message& message,std::string_view html,
                            std::vector<HtmlImageReference> references) {
     HtmlMail result;
     constexpr size_t maxImages = 20 * 1024 * 1024;
     if (html.empty()) return result;
     std::map<size_t,size_t> images;
     size_t remaining = maxImages;
+    static std::atomic_uint64_t nextImageRoot{};
     const auto replace_image = [&](size_t partIndex,size_t begin,size_t end,size_t& copied,
                                    std::string_view source,std::string& target) {
         if (partIndex == message.attachments.size()) return false;
-        const auto& part = message.attachments[partIndex];
+        auto& part = message.attachments[partIndex];
         auto entry = images.find(partIndex);
         if (entry == images.end() && raster_image(part.type) && !part.data.empty() && part.data.size() <= remaining) {
             entry = images.emplace(partIndex,result.images.size()).first;
             remaining -= part.data.size();
-            result.images.push_back({part.type,part.data});
+            result.images.push_back({part.type,std::move(part.data)});
         }
         if (entry == images.end()) return false;
         target.append(source.substr(copied,begin-copied));
-        target += "image/" + std::to_string(entry->second);
+        if (result.imageRoot.empty()) {
+            do {
+                result.imageRoot = "/inline/" + std::to_string(++nextImageRoot) + "/";
+            } while (html.find(result.imageRoot) != html.npos);
+        }
+        target += result.imageRoot + std::to_string(entry->second);
         copied = end;
         return true;
     };
@@ -180,16 +187,92 @@ HtmlMail prepare_html_mail(const Message& message,std::string_view html,
         pos = end;
     }
     result.body.append(std::string_view(rewritten).substr(copied));
+
+    // Word combines xmlns="http://..." with url(#default#VML). Inspect
+    // the resource value itself instead of combining unrelated substrings.
+    const auto has_remote = [&](std::string_view token, bool attribute) {
+        constexpr std::string_view space = " \t\r\n\f";
+        for (size_t i = 0; (i = folded.find(token,i)) != folded.npos;) {
+            i += token.size();
+            auto value = folded.find_first_not_of(space,i);
+            if (value == folded.npos) break;
+            if (attribute) {
+                if (folded[value] != '=') continue;
+                value = folded.find_first_not_of(space,value+1);
+                if (value == folded.npos) break;
+            }
+            if (folded[value] == '\'' || folded[value] == '"') ++value;
+            if (external_image_reference(std::string_view(folded).substr(value))) return true;
+        }
+        return false;
+    };
+    result.externalImages = result.externalImages || has_remote("url(",false) ||
+        has_remote("background",true) || (folded.find("<base") != folded.npos && folded.find("//") != folded.npos);
+    // Send small CID images with the selected document, avoiding a WebView
+    // round trip per image. Bound aggregate expansion even for repeated CIDs.
+    // The policy key must be independent of the view's unique resource
+    // paths and of whether Chromium receives each image inline or as a stream.
+    if (result.externalImages) {
+        if (result.imageRoot.empty()) result.permissionDigest = sha256(result.body);
+        else {
+            const std::string_view body = result.body;
+            std::string canonical;
+            canonical.reserve(body.size());
+            size_t from = 0;
+            for (auto at = body.find(result.imageRoot); at != body.npos; at = body.find(result.imageRoot,from)) {
+                canonical.append(body.substr(from,at-from)).append("image/");
+                from = at + result.imageRoot.size();
+            }
+            canonical.append(body.substr(from));
+            result.permissionDigest = sha256(canonical);
+        }
+    }
+    if (!result.imageRoot.empty()) {
+        const std::string_view body = result.body;
+        std::string output;
+        size_t budget = 96 * 1024, from = 0;
+        bool streamed = false;
+        for (size_t at = 0; (at = body.find(result.imageRoot,at)) != body.npos;) {
+            const auto begin = at;
+            at += result.imageRoot.size();
+            size_t index{};
+            const auto parsed = std::from_chars(body.data()+at,body.data()+body.size(),index);
+            if (parsed.ec != std::errc{} || index >= result.images.size() ||
+                result.images[index].bytes.size() > budget) {
+                streamed = true;
+                continue;
+            }
+            const auto& image = result.images[index];
+            budget -= image.bytes.size();
+            output.append(body.substr(from,begin-from)).append("data:").append(image.type)
+                .append(";base64,").append(base64(image.bytes));
+            from = at = parsed.ptr - body.data();
+        }
+        if (from) {
+            output.append(body.substr(from));
+            result.body = std::move(output);
+        }
+        if (!streamed) {
+            result.images.clear();
+            result.imageRoot.clear();
+        }
+    }
+    // Remote references alone do not grant permission. The renderer checks
+    // authorization separately and only reuses a frame with a local-only CSP.
+    result.isolatedNavigation = folded.find("<base") != folded.npos;
+    // A charset declaration is local metadata. Isolate refresh, CSP and unknown directives.
+    for (size_t at = 0; !result.isolatedNavigation && (at = folded.find("http-equiv",at)) != folded.npos;) {
+        const auto directive = std::string_view(folded).substr(at);
+        result.isolatedNavigation = !directive.starts_with("http-equiv=\"content-type\"") &&
+            !directive.starts_with("http-equiv='content-type'");
+        at += 10;
+    }
     result.organizedBody = organized_html_mail(result.body);
-    if (!result.externalImages &&
-        (folded.find("url(") != folded.npos || folded.find("background") != folded.npos ||
-         folded.find("<base") != folded.npos))
-        result.externalImages = folded.find("//") != folded.npos;
     return result;
 }
 
 struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
-    HWND parent{};
+    HWND parent{}, cover{};
     UINT shortcutMessage{};
     ComPtr<ICoreWebView2Environment> environment;
     ComPtr<ICoreWebView2Controller> controller;
@@ -203,12 +286,15 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
     std::function<void(bool)> ready;
     RECT bounds{};
     std::wstring document;
+    std::string localFrame;
     std::wstring assets;
     UINT64 navigationId{};
     unsigned generation{};
+    bool initializing{}, blankFrame{}, inPlace{};
     bool external{}, visible{}, loaded{}, serving{}, failed{}, controllerVisible{};
     double fitWidth{}, fitZoom{1};
-    bool fitting{}, fitAgain{}, firstFit{};
+    bool fitting{}, fitAgain{}, navigating{}, switchingMessage{}, capturing{};
+    fw3::ui::PaneFrameRequest revealFrame;
     std::string messageKey;
     struct CopyMenu {
         ComPtr<ICoreWebView2ContextMenuRequestedEventArgs> args;
@@ -444,22 +530,22 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
         if (finder) finder->Stop();
     }
 
+    bool interactive() const noexcept { return visible && loaded && !navigating && controllerVisible; }
     void visibility() {
-        const bool show = visible && loaded && !firstFit;
+        // Keep Chromium active during navigation, behind the native loading pane.
+        // Never expose the previous message if the pane is hidden or unavailable.
+        const bool covered = controller && (navigating || initializing) && IsWindowVisible(cover) &&
+            (GetTopWindow(parent) == cover ||
+             SetWindowPos(cover,HWND_TOP,0,0,0,0,SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE));
+        const bool show = (visible && loaded) || covered || (inPlace && navigating);
         if (controller && controllerVisible != show && SUCCEEDED(controller->put_IsVisible(show)))
             controllerVisible = show;
-    }
-    void finish_initial_fit() {
-        if (!firstFit) return;
-        firstFit = false;
-        visibility();
-        if (ready) ready(loaded);
     }
     void fit_document() {
         if (!loaded || !view || !controller) return;
         if (fitting) { fitAgain = true; return; }
         const auto width = bounds.right - bounds.left;
-        if (width <= 0) { finish_initial_fit(); return; }
+        if (width <= 0) return;
         fitting = true;
         const auto weak = weak_from_this();
         const auto callback = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
@@ -483,20 +569,48 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                     } catch (const nlohmann::json::exception&) {}
                 }
                 if (std::exchange(state->fitAgain,false)) state->fit_document();
-                else state->finish_initial_fit();
                 return S_OK;
             });
         if (FAILED(view->CallDevToolsProtocolMethod(L"Page.getLayoutMetrics",L"{}",callback.Get()))) {
             fitting = fitAgain = false;
-            finish_initial_fit();
         }
+    }
+    void reveal() {
+        inPlace = false;
+        navigating = false;
+        switchingMessage = false;
+        if (ready) ready(loaded);
+        visibility();
+    }
+    // Only reuse a committed local frame with the strict, non-network CSP.
+    // Never let an authorized remote request outlive its document.
+    void remember_frame() {
+        if (!mail || !serving || external || mail->isolatedNavigation || !localFrame.empty()) return;
+        const auto callback = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [weak=weak_from_this(),sequence=generation](HRESULT hr,PCWSTR json) -> HRESULT {
+                const auto state = weak.lock();
+                if (state && state->mail && state->generation == sequence && SUCCEEDED(hr) && json) {
+                    try {
+                        const auto tree = nlohmann::json::parse(utf8(json));
+                        const auto& frame = tree.at("frameTree").at("frame");
+                        if (frame.at("url") == utf8(state->document))
+                            state->localFrame = frame.at("id").get<std::string>();
+                    } catch (const nlohmann::json::exception&) {}
+                }
+                return S_OK;
+            });
+        view->CallDevToolsProtocolMethod(L"Page.getFrameTree",L"{}",callback.Get());
     }
     void complete(bool success) {
         loaded = success && mail;
-        if (loaded && firstFit) { fit_document(); return; }
-        firstFit = false;
-        visibility();
-        if (ready) ready(loaded);
+        // Fit independently. A reused surface can still show the previous frame
+        // at DOMContentLoaded. Only synchronize when switching messages.
+        if (loaded) {
+            remember_frame();
+            fit_document();
+            if (switchingMessage && revealFrame.request(parent,htmlFrameReady,0)) return;
+        }
+        reveal();
     }
     void fail() {
         failed = true;
@@ -505,22 +619,66 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
         view.Reset();
         complete(false);
     }
+    void load_document() {
+        if (std::exchange(inPlace,false)) {
+            SetWindowPos(cover,HWND_TOP,0,0,0,0,SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        localFrame.clear();
+        document = std::wstring(previewOrigin) + L"message/" + std::to_wstring(generation) + L"/";
+        if (FAILED(view->Navigate(document.c_str()))) complete(false);
+    }
+    bool replace_document() {
+        if (localFrame.empty() || external || mail->isolatedNavigation) return false;
+        const auto callback = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [weak=weak_from_this(),sequence=generation](HRESULT hr,PCWSTR) -> HRESULT {
+                const auto state = weak.lock();
+                if (!state || !state->mail || state->generation != sequence) return S_OK;
+                if (FAILED(hr)) state->load_document();
+                else {
+                    state->loaded = true;
+                    state->fit_document();
+                    // The initial sandbox is empty. Only an existing message
+                    // needs a frame handoff, including a cached first viewport.
+                    if (!state->switchingMessage ||
+                        !state->revealFrame.request(state->parent,htmlFrameReady,state->mail->surface ? 1 : 0))
+                        state->reveal();
+                }
+                return S_OK;
+            });
+        const auto& html = organized ? mail->organizedBody : mail->body;
+        const auto payload = nlohmann::json{{"frameId",localFrame},{"html",fit_media(html)}};
+        const auto json = wide(payload.dump(-1,' ',false,nlohmann::json::error_handler_t::replace));
+        return SUCCEEDED(view->CallDevToolsProtocolMethod(L"Page.setDocumentContent",json.c_str(),callback.Get()));
+    }
     void navigate() {
+        revealFrame.cancel();
         stop_find();
         cancel_image_requests();
         loaded = false;
         serving = false;
         fitting = fitAgain = false;
-        firstFit = true;
+        navigating = mail != nullptr;
+        inPlace = inPlace && mail && !external && !mail->isolatedNavigation &&
+            !mail->surface && !IsWindowVisible(cover);
         fitWidth = 0;
         visibility();
         if (!mail || !view) return;
-        view->Stop();
+        if (localFrame.empty()) view->Stop();
         if (fitZoom != 1 && SUCCEEDED(controller->put_ZoomFactor(1))) fitZoom = 1;
-        document = std::wstring(previewOrigin) + L"message/" + std::to_wstring(++generation) + L"/";
-        assets = document + L"image/";
+        ++generation;
         navigationId = 0;
-        if (FAILED(view->Navigate(document.c_str()))) complete(false);
+        assets.clear();
+        if (!mail->imageRoot.empty())
+            assets = std::wstring(previewOrigin) + wide(std::string_view(mail->imageRoot).substr(1));
+        const bool first = std::exchange(blankFrame,false);
+        if (!replace_document()) load_document();
+        else if (first && controllerVisible && !mail->surface) {
+            // The renderer still contains only our empty sandbox. Let it
+            // present directly while the header controls are being laid out.
+            inPlace = true;
+            SetWindowPos(cover,nullptr,0,0,0,0,SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
     }
     HRESULT respond(ICoreWebView2WebResourceRequestedEventArgs* args,std::string_view bytes,
                     PCWSTR headers,int status = 200) {
@@ -553,7 +711,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
             serving = true;
             return respond(args,fit_media(organized ? mail->organizedBody : mail->body),headers.c_str());
         }
-        if (mail && url.starts_with(assets) && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) {
+        if (mail && !assets.empty() && url.starts_with(assets) && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) {
             size_t index{};
             const auto number = utf8(url.substr(assets.size()));
             const auto parsed = std::from_chars(number.data(),number.data()+number.size(),index);
@@ -609,7 +767,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
         if (SUCCEEDED(view.As(&contextMenus)) && SUCCEEDED(contextMenus->add_ContextMenuRequested(
             Callback<ICoreWebView2ContextMenuRequestedEventHandler>([weak](auto*,auto* args) noexcept {
                 args->put_Handled(TRUE);
-                if (const auto state = weak.lock(); state && state->controllerVisible) {
+                if (const auto state = weak.lock(); state && state->interactive()) {
                     try { state->queue_copy_menu(args); } catch (...) {}
                 }
                 return S_OK;
@@ -627,7 +785,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                 const auto state = weak.lock();
                 COREWEBVIEW2_KEY_EVENT_KIND kind{};
                 UINT key{};
-                if (!state || !state->shortcutMessage || !state->controllerVisible ||
+                if (!state || !state->shortcutMessage || !state->interactive() ||
                     FAILED(args->get_KeyEventKind(&kind)) || kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
                     FAILED(args->get_VirtualKey(&key)) || GetKeyState(VK_MENU) < 0) return S_OK;
                 const bool control = GetKeyState(VK_CONTROL) < 0;
@@ -685,7 +843,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                     }
                     BOOL clicked{};
                     args->get_IsUserInitiated(&clicked);
-                    if (state->loaded && clicked) open_link(state->parent,raw);
+                    if (state->interactive() && clicked) open_link(state->parent,raw);
                 }
                 return args->put_Cancel(TRUE);
             }).Get(),&token))) return E_FAIL;
@@ -697,7 +855,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                 BOOL clicked{};
                 const auto state = weak.lock();
                 LPWSTR raw{};
-                if (!state || !state->loaded || FAILED(args->get_IsUserInitiated(&clicked)) || !clicked ||
+                if (!state || !state->interactive() || FAILED(args->get_IsUserInitiated(&clicked)) || !clicked ||
                     FAILED(args->get_Uri(&raw))) return S_OK;
                 const std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> uri(raw,CoTaskMemFree);
                 open_link(state->parent,raw);
@@ -775,12 +933,28 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
 
 HtmlPreview::~HtmlPreview() { close(); }
 
-void HtmlPreview::show(HWND parent,const HtmlMail& mail,bool organized,bool externalImages,std::string_view messageKey,
+void HtmlPreview::initialize_viewer(HWND parent,HWND cover) {
+    if (state_) return;
+    // Establish only the empty, network-disabled rendering context. No store access.
+    static const HtmlMail blank{"<!doctype html><html><body></body></html>"};
+    show(parent,cover,blank,false,false,{}, {},0,0);
+    if (state_->failed) return;
+    // Use the empty pane's actual bounds, behind the native cover.
+    state_->initializing = true;
+    RECT rect{};
+    GetWindowRect(cover,&rect);
+    MapWindowPoints(nullptr,parent,reinterpret_cast<POINT*>(&rect),2);
+    state_->bounds = rect;
+}
+
+void HtmlPreview::show(HWND parent,HWND cover,const HtmlMail& mail,bool organized,bool externalImages,std::string_view messageKey,
                        std::function<void(bool)> ready,UINT shortcutMessage,UINT imageReadyMessage) {
     const bool start = !state_;
     if (start) state_ = std::make_shared<State>();
     const auto state = state_;
+    state->initializing = false;
     state->parent = parent;
+    state->cover = cover;
     state->shortcutMessage = shortcutMessage;
     state->mail = &mail;
     state->organized = organized;
@@ -797,6 +971,118 @@ void HtmlPreview::show(HWND parent,const HtmlMail& mail,bool organized,bool exte
     else state->navigate();
 }
 
+void HtmlPreview::present(WPARAM token) {
+    const auto state = state_;
+    if (!state || !state->loaded || !state->mail) return;
+    const auto follow = state->revealFrame.take(token);
+    if (!follow || (*follow && state->revealFrame.request(state->parent,htmlFrameReady,0))) return;
+    state->reveal();
+}
+
+bool HtmlSurface::paint(HWND target) const {
+    RECT area{};
+    if (!decoded.load(std::memory_order_acquire) || dpi != GetDpiForWindow(target) || !GetWindowRect(target,&area) ||
+        width != area.right-area.left || height != area.bottom-area.top) return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    PAINTSTRUCT ps{};
+    const auto dc = BeginPaint(target,&ps);
+    SetDIBitsToDevice(dc,0,0,width,height,0,0,0,height,pixels.data(),&info,DIB_RGB_COLORS);
+    EndPaint(target,&ps);
+    return true;
+}
+
+namespace {
+// SHCreateMemStream is thread-safe. The worker owns the stream after capture
+// and publishes pixels once, without retaining the preview or its window.
+struct SurfaceDecode {
+    ComPtr<IStream> stream;
+    std::shared_ptr<HtmlSurface> result;
+    void decode() {
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICFormatConverter> converter;
+        UINT w{},h{};
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder)) ||
+            FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) ||
+            w != static_cast<UINT>(result->width) || h != static_cast<UINT>(result->height) ||
+            FAILED(factory->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppBGRA,WICBitmapDitherTypeNone,
+                nullptr,0,WICBitmapPaletteTypeCustom))) return;
+        result->pixels.resize(w*h*4);
+        if (SUCCEEDED(converter->CopyPixels(nullptr,w*4,w*h*4,result->pixels.data())))
+            result->decoded.store(true,std::memory_order_release);
+    }
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE,void* context) {
+        std::unique_ptr<SurfaceDecode> job(static_cast<SurfaceDecode*>(context));
+        const auto hr = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        if (FAILED(hr)) return;
+        try { job->decode(); } catch (const std::bad_alloc&) {}
+        CoUninitialize();
+    }
+};
+}
+
+void HtmlPreview::capture(HtmlMail& message) {
+    const auto state = state_;
+    if (!state || !state->interactive() || state->capturing || state->mail != &message ||
+        state->external || state->fitting || !state->findText.empty() ||
+        message.surface || !state->view || IsIconic(state->parent) || !IsWindowVisible(state->parent)) return;
+    const int width = state->bounds.right-state->bounds.left, height = state->bounds.bottom-state->bounds.top;
+    if (width <= 0 || height <= 0 || int64_t(width)*height > 3000000) return;
+    const auto dpi = GetDpiForWindow(state->parent);
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(nullptr,0));
+    if (!stream) return;
+    LASTINPUTINFO input{sizeof(LASTINPUTINFO)};
+    if (!GetLastInputInfo(&input)) return;
+    const auto cb = Callback<ICoreWebView2CapturePreviewCompletedHandler>(
+        [weak=state->weak_from_this(),id=state->generation,stream,width,height,dpi,target=&message,input](HRESULT hr) -> HRESULT {
+            const auto current = weak.lock();
+            if (!current) return S_OK;
+            current->capturing = false;
+            LASTINPUTINFO latest{sizeof(LASTINPUTINFO)};
+            if (FAILED(hr) || !current->interactive() || current->mail != target || id != current->generation ||
+                !GetLastInputInfo(&latest) || latest.dwTime != input.dwTime ||
+                FAILED(stream->Seek({},STREAM_SEEK_SET,nullptr))) return S_OK;
+            try {
+                auto job = std::make_unique<SurfaceDecode>();
+                job->stream = stream;
+                auto result = std::make_shared<HtmlSurface>();
+                result->width = width; result->height = height; result->dpi = dpi;
+                job->result = result;
+                auto raw = job.release();
+                if (TrySubmitThreadpoolCallback(SurfaceDecode::run,raw,nullptr))
+                    target->surface = std::move(result);
+                else delete raw;
+            } catch (const std::bad_alloc&) {}
+            return S_OK;
+        });
+    const auto check = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [weak=state->weak_from_this(),id=state->generation,stream,cb](HRESULT hr,PCWSTR json) -> HRESULT {
+            const auto current = weak.lock();
+            if (!current) return S_OK;
+            current->capturing = false;
+            if (FAILED(hr) || !json || id != current->generation || !current->interactive() ||
+                current->fitting || !current->findText.empty()) return S_OK;
+            try {
+                const auto metrics = nlohmann::json::parse(utf8(json));
+                const auto& viewport = metrics.at("cssLayoutViewport");
+                if (viewport.at("pageX") != 0 || viewport.at("pageY") != 0) return S_OK;
+            } catch (const nlohmann::json::exception&) { return S_OK; }
+            current->capturing = SUCCEEDED(current->view->CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,stream.Get(),cb.Get()));
+            return S_OK;
+        });
+    state->capturing = SUCCEEDED(state->view->CallDevToolsProtocolMethod(L"Page.getLayoutMetrics",L"{}",check.Get()));
+}
+
 void HtmlPreview::finish_image_requests() {
     if (state_) state_->finish_image_requests();
 }
@@ -805,7 +1091,7 @@ void HtmlPreview::show_copy_menu(const fw3::ui::Context& core) {
     const auto state = state_;
     if (!state) return;
     const auto request = std::move(state->copyMenu);
-    if (!request || !state->controllerVisible || request->generation != state->generation) return;
+    if (!request || !state->interactive() || request->generation != state->generation) return;
     auto point = request->location;
     point.x += state->bounds.left;
     point.y += state->bounds.top;
@@ -817,7 +1103,7 @@ void HtmlPreview::show_copy_menu(const fw3::ui::Context& core) {
     const auto selected = fw3::ui::track_popup_menu(core,menu,TPM_RIGHTBUTTON,point.x,point.y,state->parent,
         {{copy,fw3::ui::ToolIcon::clipboard}});
     DestroyMenu(menu);
-    if (selected == copy && state->controllerVisible && request->generation == state->generation)
+    if (selected == copy && state->interactive() && request->generation == state->generation)
         request->args->put_SelectedCommandId(request->command);
 }
 
@@ -835,7 +1121,7 @@ void HtmlPreview::layout(RECT bounds,bool visible) {
 }
 
 bool HtmlPreview::focus() {
-    return state_ && state_->controller && state_->controllerVisible &&
+    return state_ && state_->controller && state_->interactive() &&
         SUCCEEDED(state_->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC));
 }
 
@@ -881,18 +1167,37 @@ void HtmlPreview::stop_find() {
     if (state_) state_->stop_find();
 }
 
-void HtmlPreview::clear() {
+bool HtmlPreview::replacing_in_place() const {
+    return state_ && state_->inPlace && !IsWindowVisible(state_->cover);
+}
+
+bool HtmlPreview::awaiting_presentation() const {
+    return replacing_in_place() && state_->loaded && state_->navigating;
+}
+
+void HtmlPreview::clear(bool switching) {
     if (!state_) return;
+    // A committed, offline frame can replace its document in one compositor
+    // update. Never carry this across a network-enabled view or a cancellation.
+    state_->inPlace = switching && state_->interactive() && !state_->external &&
+        !state_->localFrame.empty() && !IsWindowVisible(state_->cover);
+    state_->blankFrame = switching && state_->initializing && state_->loaded;
+    state_->switchingMessage |= state_->loaded && !state_->initializing;
+    state_->initializing = false;
+    state_->revealFrame.cancel();
     state_->copyMenu.reset();
     state_->cancel_image_requests();
     state_->stop_find();
     state_->mail = nullptr;
     state_->ready = {};
+    state_->navigating = switching && !state_->localFrame.empty();
     state_->loaded = false;
     state_->serving = false;
     state_->external = false;
-    state_->visibility();
-    if (state_->view) state_->view->Stop();
+    if (!state_->navigating) {
+        state_->visibility();
+        if (state_->view) state_->view->Stop();
+    }
 }
 
 void HtmlPreview::close() {

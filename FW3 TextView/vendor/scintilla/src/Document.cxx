@@ -1444,6 +1444,9 @@ EncodingFamily Document::CodePageFamily() const noexcept {
 }
 
 void Document::ModifiedAt(Sci::Position pos) noexcept {
+	// Inserting a continuation byte can also change the preceding UTF-8 character.
+	if (pos < 3 || pos - 3 < columnAnchor.position)
+		columnAnchor.lineStart = -1;
 	if (endStyled > pos)
 		endStyled = pos;
 }
@@ -1829,11 +1832,38 @@ Sci::Position Document::GetLineIndentPosition(Sci::Line line) const noexcept {
 }
 
 Sci::Position Document::GetColumn(Sci::Position pos) const noexcept {
-	Sci::Position column = 0;
 	const Sci::Line line = SciLineFromPosition(pos);
-	const Sci::Position length = LengthNoExcept();
-	pos = std::min(pos, length);
-	for (Sci::Position i = cb.LineStart(line); i < pos;) {
+	return ColumnFrom(cb.LineStart(line), std::min(pos, LengthNoExcept()), 0);
+}
+
+Sci::Position Document::GetColumnForView(Sci::Position pos) noexcept {
+	// Save-point notifications can run between a mutation and ModifiedAt.
+	// Only the UI query uses this anchor, never the parallel layout readers.
+	if (pos <= 0)
+		return 0;
+	if (enteredModification || dbcsCodePage != CpUtf8)
+		return GetColumn(pos);
+	pos = std::min(pos, LengthNoExcept());
+	const Sci::Position start = cb.LineStart(SciLineFromPosition(pos));
+	constexpr Sci::Position lookBehind = 256;
+	if (pos - start <= 2 * lookBehind)
+		return ColumnFrom(start, pos, 0);
+
+	// Keep the anchor behind the caret so backspace and short backward moves
+	// can reuse it too. A tab must advance from the absolute column.
+	auto &anchor = columnAnchor;
+	if (anchor.lineStart != start || anchor.tabWidth != tabInChars || anchor.position > pos)
+		anchor = {start, start, 0, tabInChars};
+	if (pos - anchor.position > 2 * lookBehind) {
+		const Sci::Position checkpoint = MovePositionOutsideChar(pos - lookBehind, -1, false);
+		anchor.column = ColumnFrom(anchor.position, checkpoint, anchor.column);
+		anchor.position = checkpoint;
+	}
+	return ColumnFrom(anchor.position, pos, anchor.column);
+}
+
+Sci::Position Document::ColumnFrom(Sci::Position start, Sci::Position pos, Sci::Position column) const noexcept {
+	for (Sci::Position i = start; i < pos;) {
 		const char ch = cb.CharAt(i);
 		if (ch == '\t') {
 			column = NextTab(column, tabInChars);

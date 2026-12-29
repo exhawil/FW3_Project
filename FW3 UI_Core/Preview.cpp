@@ -1,7 +1,13 @@
 #include "Fw3Ui.hpp"
 #include "Fw3Tabs.hpp"
+#include "Fw3Dock.hpp"
 #include "Fw3Data.hpp"
 #include <shellapi.h>
+#include <oleacc.h>
+#pragma comment(lib,"oleacc.lib")
+#pragma comment(lib,"oleaut32.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"uuid.lib")
 #include <windowsx.h>
 
 #include <algorithm>
@@ -167,7 +173,7 @@ void Preview::update_style() noexcept {
     SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     (void)ui::style_list(core, list);
     update_icons();
-    ui::style_compact_progress(core,progress);
+    ui::style_progress(core,progress,L"작업 진행률");
     core.release_previous_fonts();
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -568,6 +574,23 @@ bool verify_document_tabs(HWND parent, const ui::Context& core) noexcept {
     const bool ok = old && old != HGDI_ERROR && [&] {
         if (!tabs.insert(0,L"Document") || !tabs.insert(1,L"Second")) return false;
         tabs.select(0);
+        // Identical updates must stay idle. A long title with the same prefix
+        // must not be mistaken for a short title truncated by the lookup.
+        ValidateRect(hwnd,nullptr);
+        tabs.update(0,L"Document");
+        if (GetUpdateRect(hwnd,nullptr,FALSE)) return false;
+        const std::wstring prefix(259,L'x');
+        tabs.update(0,(prefix+L"tail").c_str());
+        tabs.update(0,prefix.c_str());
+        wchar_t caption[280]{};
+        TCITEMW check{};
+        check.mask=TCIF_TEXT | TCIF_PARAM;
+        check.pszText=caption;
+        check.cchTextMax=static_cast<int>(std::size(caption));
+        if (!TabCtrl_GetItem(hwnd,0,&check) || caption!=prefix) return false;
+        tabs.update(0,L"Document",ui::TabStatus::saved);
+        if (!TabCtrl_GetItem(hwnd,0,&check) || check.lParam!=static_cast<LPARAM>(ui::TabStatus::saved)) return false;
+        tabs.update(0,L"Document");
         RECT tab{};
         if (!TabCtrl_GetItemRect(hwnd,0,&tab)) return false;
         const auto paint = [&] { SendMessageW(hwnd,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT); };
@@ -958,6 +981,19 @@ int verify_tool_paint() {
     return result+(drewEarly?100:0);
 }
 
+// Only alter the test thread's input state. Repeat before each injected
+// sequence because dispatching messages can refresh it from physical keys.
+struct TestModifiers {
+    BYTE saved[256]{};
+    bool valid=GetKeyboardState(saved)!=FALSE;
+    bool apply(bool shift=false) const {
+        BYTE keys[256]{};
+        if (shift) keys[VK_SHIFT]=0x80;
+        return valid && SetKeyboardState(keys);
+    }
+    ~TestModifiers() { if (valid) SetKeyboardState(saved); }
+};
+
 struct DividerProbe {
     bool horizontal{};
     int starts{}, moves{}, commits{}, cancels{}, delta{};
@@ -979,6 +1015,554 @@ struct DividerProbe {
         return DefSubclassProc(owner,msg,wp,lp);
     }
 };
+
+int verify_toolbar_field_names() {
+    ui::Context core;
+    if (!core.update_resources(96,ui::Theme::light)) return 1;
+    const auto module=GetModuleHandleW(nullptr);
+    const auto host=CreateWindowExW(WS_EX_TOOLWINDOW,WC_STATICW,L"",WS_POPUP,
+        40,40,320,140,nullptr,nullptr,module,nullptr);
+    struct Cleanup { HWND window; ~Cleanup() { if(window)DestroyWindow(window); } } close{host};
+    if (!host) return 2;
+    const auto label=CreateWindowW(WC_STATICW,L"상태",WS_CHILD|WS_VISIBLE,
+        8,8,80,24,host,nullptr,module,nullptr);
+    const auto edit=CreateWindowW(WC_EDITW,L"archive",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
+        8,32,180,28,host,nullptr,module,nullptr);
+    if (!label || !edit) return 3;
+    ShowWindow(host,SW_SHOWNOACTIVATE);
+    const auto verify=[&](std::wstring_view expectedName,std::wstring_view expectedValue) {
+        IAccessible* accessible{};
+        if (FAILED(AccessibleObjectFromWindow(edit,static_cast<DWORD>(OBJID_CLIENT),IID_IAccessible,
+                                             reinterpret_cast<void**>(&accessible)))) return false;
+        VARIANT self{};
+        self.vt=VT_I4;
+        self.lVal=CHILDID_SELF;
+        BSTR name{},value{};
+        VARIANT role{};
+        const bool matches=SUCCEEDED(accessible->get_accName(self,&name)) && name && name==expectedName &&
+            SUCCEEDED(accessible->get_accValue(self,&value)) && value && value==expectedValue &&
+            SUCCEEDED(accessible->get_accRole(self,&role)) && role.vt==VT_I4 && role.lVal==ROLE_SYSTEM_TEXT;
+        VariantClear(&role);
+        SysFreeString(value);
+        SysFreeString(name);
+        accessible->Release();
+        return matches;
+    };
+    ui::style_toolbar_edit(edit,core,L"찾기");
+    if (!verify(L"찾기",L"archive")) return 4;
+    SetWindowTextW(edit,L"25");
+    ui::style_toolbar_number(edit,core,L"크기",L"MiB",1,100);
+    if (!verify(L"크기",L"25")) return 5;
+    ui::style_dialog_field(edit,core);
+    if (!verify(L"상태",L"25")) return 6;
+    return 0;
+}
+
+int verify_resources() {
+    ui::Context owner;
+    if (owner.font() || !owner.update_resources(0,ui::Theme::light)) return 170;
+    unsigned layouts{};
+    const auto child=CreateWindowExW(WS_EX_TOOLWINDOW,WC_STATICW,L"시험",WS_POPUP,
+        0,0,128,24,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if (!child) return 171;
+    struct Cleanup { HWND w; ~Cleanup() { DestroyWindow(w); } } close{child};
+    for (const UINT dpi : {96u,120u,144u,168u,192u,240u,288u}) {
+        for (int size : {ui::metrics::bodyText,13,16}) {
+            if (!owner.update_resources(dpi,ui::Theme::light,size)) return 172;
+            owner.set_font(child);
+            owner.release_previous_fonts();
+            const auto attached=reinterpret_cast<HFONT>(SendMessageW(child,WM_GETFONT,0,0));
+            if (attached!=owner.font() || !attached) return 173;
+            {
+                ui::Context peer;
+                if (!peer.update_resources(dpi,ui::Theme::dark,size)) return 174;
+                constexpr int caption=ui::metrics::captionText;
+                const int sizes[]{caption,size,size,ui::metrics::titleText,caption-1,caption-2};
+                for (unsigned i=0;i<std::size(sizes);++i) {
+                    const auto type=static_cast<ui::Type>(i);
+                    LOGFONTW f{};
+                    if (peer.font(type)!=owner.font(type) ||
+                        !GetObjectW(owner.font(type),sizeof(f),&f) ||
+                        f.lfHeight!=-ui::scale(sizes[i],dpi) ||
+                        f.lfWeight!=((type==ui::Type::title || type==ui::Type::strong)?FW_SEMIBOLD:FW_NORMAL) ||
+                        f.lfQuality!=CLEARTYPE_QUALITY || wcscmp(f.lfFaceName,L"Segoe UI")) return 175;
+                }
+                if ((peer.font()==peer.font(ui::Type::caption))!=(size==caption)) return 176;
+            }
+            if (!owner.update_resources(dpi+24,ui::Theme::dark,size) ||
+                GetObjectType(attached)!=OBJ_FONT || owner.font()==attached) return 177;
+            owner.set_font(child);
+            owner.release_previous_fonts();
+            if (reinterpret_cast<HFONT>(SendMessageW(child,WM_GETFONT,0,0))!=owner.font()) return 178;
+        }
+    }
+    ui::Context media;
+    for (auto theme : {ui::Theme::dark,ui::Theme::light,ui::Theme::dark}) {
+        if (!media.update_media_resources(144,theme)) return 179;
+        const auto brush=media.surface_brush();
+        LOGBRUSH desc{};
+        if (!GetObjectW(brush,sizeof(desc),&desc) || desc.lbColor!=media.colors().surface ||
+            !media.update_media_resources(144,theme) || brush!=media.surface_brush()) return 180;
+        if (media.high_contrast()) {
+            if (desc.lbColor!=GetSysColor(COLOR_WINDOW)) return 181;
+        } else if (theme==ui::Theme::dark && desc.lbColor!=RGB(11,21,28)) return 182;
+    }
+    if (!SetWindowSubclass(child,[](HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR ref)->LRESULT {
+        if (msg==ui::dock_pane_layout) ++*reinterpret_cast<unsigned*>(ref);
+        return DefSubclassProc(w,msg,a,b);
+    },8,reinterpret_cast<DWORD_PTR>(&layouts))) return 183;
+    ui::DockPane dock;
+    if (!dock.create(child,42,L"도구",{100,100},{260,220})) return 184;
+    dock.style(ui::Theme::light);
+    if (layouts) return 185;
+    dock.restore({});
+    dock.place({0,0,260,220});
+    if (layouts!=1) return 186;
+    const auto tips=reinterpret_cast<HWND>(GetPropW(child,L"FW3.Core.Tooltips"));
+    if (!tips || SendMessageW(tips,TTM_GETTOOLCOUNT,0,0)!=3) return 187;
+    for (int id=1;id<=3;++id) {
+        const auto button=GetDlgItem(dock.window(),id);
+        wchar_t label[80]{},tooltip[128]{};
+        if (!button || !GetWindowTextW(button,label,80)) return 188;
+        TTTOOLINFOW tool{sizeof(tool)};
+        tool.hwnd=child;
+        tool.uId=reinterpret_cast<UINT_PTR>(button);
+        tool.uFlags=TTF_IDISHWND;
+        tool.lpszText=tooltip;
+        SendMessageW(tips,TTM_GETTEXTW,std::size(tooltip),reinterpret_cast<LPARAM>(&tool));
+        if (wcscmp(tooltip,label)) return 189;
+    }
+    const auto count=[&] { return SendMessageW(tips,TTM_GETTOOLCOUNT,0,0); };
+    const auto matches=[&](HWND button,const wchar_t* expected) {
+        wchar_t text[128]{};
+        TTTOOLINFOW tool{sizeof(tool)};
+        tool.hwnd=child;
+        tool.uId=reinterpret_cast<UINT_PTR>(button);
+        tool.uFlags=TTF_IDISHWND;
+        tool.lpszText=text;
+        SendMessageW(tips,TTM_GETTEXTW,std::size(text),reinterpret_cast<LPARAM>(&tool));
+        return wcscmp(text,expected)==0;
+    };
+    for (int i=0;i<8;++i) {
+        ui::DockPane other;
+        if (!other.create(child,43,L"속성",{100,100},{260,220}) || count()!=6) return 190;
+        const auto closeButton=GetDlgItem(other.window(),2);
+        ui::update_tooltip(closeButton,L"속성 숨기기");
+        if (!matches(closeButton,L"속성 숨기기") || !matches(GetDlgItem(dock.window(),2),L"패널 숨기기")) return 191;
+        if (!i) {
+            other.set_visible(false);
+            other.set_side(ui::DockSide::floating);
+            if (GetParent(other.window())!=other.floating_window()) return 192;
+            ui::update_tooltip(closeButton,L"속성 닫기");
+            if (!matches(closeButton,L"속성 닫기") || count()!=6) return 193;
+            other.set_side(ui::DockSide::right);
+            if (!matches(closeButton,L"속성 닫기") || count()!=6) return 194;
+        }
+    }
+    if (count()!=3 || !matches(GetDlgItem(dock.window(),2),L"패널 숨기기")) return 195;
+    return 0;
+}
+
+int verify_pane_keys() {
+    ui::Context core;
+    if (!core.update_resources(96,ui::Theme::light)) return 140;
+    const auto frame = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
+    DividerProbe probe;
+    struct PaintCheck {
+        HWND fixed{}, moving{};
+        POINT exposed{};
+        int fixedUpdates{}, paints{}, repairs{};
+        static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR data) {
+            auto& check=*reinterpret_cast<PaintCheck*>(data);
+            if (w==check.fixed) {
+                if (m==WM_PAINT || m==WM_ERASEBKGND) ++check.fixedUpdates;
+            } else if (m==WM_PAINT) {
+                if (w==check.moving) ++check.paints;
+                else if (const auto region=CreateRectRgn(0,0,0,0)) {
+                    if (GetUpdateRgn(w,region,FALSE)!=ERROR &&
+                        PtInRegion(region,check.exposed.x,check.exposed.y)) ++check.repairs;
+                    DeleteObject(region);
+                }
+            }
+            return DefSubclassProc(w,m,a,b);
+        }
+    } check;
+    UINT flags{};
+    const auto host = CreateWindowExW(WS_EX_TOOLWINDOW,WC_STATICW,L"",WS_POPUP|WS_CLIPCHILDREN,
+        40,40,400,240,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    struct Cleanup { HWND w; ~Cleanup() { if (w) DestroyWindow(w); } } close{host};
+    if (!host || !SetWindowSubclass(host,DividerProbe::proc,1,reinterpret_cast<DWORD_PTR>(&probe))) return 141;
+    ShowWindow(host,SW_SHOWNOACTIVATE);
+    for (const auto direction : {ui::DividerDirection::vertical,ui::DividerDirection::horizontal}) {
+        const bool horizontal = direction == ui::DividerDirection::horizontal;
+        probe = DividerProbe{horizontal};
+        const auto bar = ui::create_pane_divider(host,core,direction);
+        if (!bar || !ui::is_pane_divider(bar) || ui::is_pane_divider(host)) return 142;
+        const auto bounds = horizontal ? RECT{180,42,216,48} : RECT{180,42,186,78};
+        ui::place(bar,bounds);
+        if (GetNextDlgTabItem(host,nullptr,FALSE)!=bar) return 143;
+        SetFocus(bar);
+        if (GetFocus()!=bar || !(SendMessageW(bar,WM_GETDLGCODE,0,0)&DLGC_WANTARROWS)) return 144;
+        IAccessible* acc{};
+        if (FAILED(AccessibleObjectFromWindow(bar,static_cast<DWORD>(OBJID_CLIENT),IID_IAccessible,
+                                              reinterpret_cast<void**>(&acc)))) return 145;
+        VARIANT self{};
+        self.vt = VT_I4;
+        self.lVal = CHILDID_SELF;
+        BSTR name{};
+        const auto named = SUCCEEDED(acc->get_accName(self,&name)) && name &&
+            std::wstring_view(name)==(horizontal ? L"패널 높이 조절" : L"패널 너비 조절");
+        SysFreeString(name);
+        VARIANT role{};
+        const bool separator = SUCCEEDED(acc->get_accRole(self,&role)) && role.vt==VT_I4 &&
+            role.lVal==ROLE_SYSTEM_SEPARATOR;
+        VariantClear(&role);
+        acc->Release();
+        if (!named) return 146;
+        if (!separator) return 158;
+        TestModifiers modifiers;
+        if (!modifiers.apply()) return 226;
+        const UINT positive = horizontal ? VK_DOWN : VK_RIGHT;
+        const UINT negative = horizontal ? VK_UP : VK_LEFT;
+        SendMessageW(bar,WM_KEYDOWN,horizontal ? VK_LEFT : VK_UP,1);
+        if (probe.starts) return 147;
+        SendMessageW(bar,WM_KEYDOWN,positive,1);
+        for (int i=0;i<11;++i) SendMessageW(bar,WM_KEYDOWN,positive,0x40000001);
+        if (probe.starts!=1 || probe.moves || probe.commits) return 148;
+        const auto start=GetTickCount64();
+        MSG msg{};
+        while (!probe.moves && GetTickCount64()-start<1000) {
+            if (PeekMessageW(&msg,bar,frame,frame,PM_REMOVE)) DispatchMessageW(&msg);
+            else Sleep(1);
+        }
+        if (probe.moves!=1) return probe.cancels ? 246 : 149;
+        if (probe.delta!=96) return 223;
+        SendMessageW(bar,WM_KEYUP,positive,1);
+        if (probe.commits!=1 || probe.delta!=96 || GetCapture()==bar) return 150;
+        if (!modifiers.apply(true)) return 227;
+        SendMessageW(bar,WM_KEYDOWN,negative,1);
+        SendMessageW(bar,WM_KEYUP,negative,1);
+        if (!modifiers.apply()) return 228;
+        if (probe.commits!=2 || probe.delta!=-1) return 152;
+        SendMessageW(bar,WM_KEYDOWN,positive,1);
+        SendMessageW(bar,WM_KEYDOWN,VK_ESCAPE,1);
+        SendMessageW(bar,WM_KEYDOWN,positive,0x40000001);
+        SendMessageW(bar,WM_KEYUP,positive,1);
+        if (probe.cancels!=1 || probe.delta || probe.commits!=2) return 153;
+        SendMessageW(bar,WM_KEYDOWN,negative,1);
+        SetFocus(host);
+        SendMessageW(bar,WM_KEYUP,negative,1);
+        if (probe.cancels!=2 || probe.commits!=2) return 154;
+        SetFocus(bar);
+        SendMessageW(bar,WM_KEYDOWN,negative,1);
+        EnableWindow(bar,FALSE);
+        if (probe.cancels!=3 || probe.commits!=2) return 155;
+        EnableWindow(bar,TRUE);
+        ui::place(bar,{});
+        if (GetWindowLongPtrW(bar,GWL_STYLE)&WS_TABSTOP) return 156;
+        ui::place(bar,bounds);
+        SetFocus(bar);
+        SendMessageW(bar,WM_KEYDOWN,positive,1);
+        DestroyWindow(bar);
+        if (probe.commits!=2 || probe.cancels!=4) return 157;
+    }
+    const auto child = [](HWND parent, const wchar_t* cls) {
+        return CreateWindowExW(0,cls,L"",WS_CHILD|WS_VISIBLE,0,0,96,48,parent,nullptr,GetModuleHandleW(nullptr),nullptr);
+    };
+    const auto panel = child(host,WC_STATICW);
+    const auto tree = child(panel,WC_TREEVIEWW);
+    if (!panel || !tree) return 158;
+    ui::style_tree(core,tree);
+    if (!(TreeView_GetExtendedStyle(tree)&TVS_EX_DOUBLEBUFFER)) return 159;
+    if (!SetWindowSubclass(tree,[](HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR data)->LRESULT {
+        if (m==WM_WINDOWPOSCHANGING) *reinterpret_cast<UINT*>(data)=reinterpret_cast<WINDOWPOS*>(b)->flags;
+        return DefSubclassProc(w,m,a,b);
+    },42,reinterpret_cast<DWORD_PTR>(&flags))) return 160;
+    {
+        const ui::PaneLayoutPaint batch(panel);
+        ui::place(tree,{0,0,90,44});
+        if (!(flags&SWP_NOREDRAW)) return 161;
+        flags=0;
+        const ui::WindowPlacement items[]{{tree,{0,0,91,45}}};
+        ui::place_windows(items);
+        if (!(flags&SWP_NOREDRAW)) return 162;
+        batch.repaint({0,0,96,48});
+    }
+    ui::place(tree,{0,0,92,46});
+    if (flags&SWP_NOREDRAW) return 163;
+    check.fixed=child(host,WC_STATICW);
+    check.moving=panel;
+    // This control lies in the gap between the old and new pane rectangles.
+    ui::place(check.fixed,{108,8,128,40});
+    for (const auto w : {host,check.fixed,panel})
+        if (!w || !SetWindowSubclass(w,PaintCheck::proc,3,reinterpret_cast<DWORD_PTR>(&check))) return 164;
+    const RECT workspace{0,0,400,240};
+    RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+    DWORD beforeRegions{};
+    RECT old{0,0,96,48};
+    // On a fresh desktop the first circuit does not populate all GDI caches.
+    // Warm 25 circuits, then measure 100 more without allowing any growth.
+    constexpr int warmup=100, perGap=200;
+    for (int i=0;i<warmup+2*perGap;++i) {
+        if (i==warmup) {
+            // Rapid synchronous repositioning can finish before initial posted
+            // theme/accessibility work runs on a newly created desktop.
+            const auto until=GetTickCount64()+250;
+            for (;;) {
+                MSG msg{};
+                while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                    if (msg.message==WM_QUIT) return 254;
+                    DispatchMessageW(&msg);
+                }
+                const auto now=GetTickCount64();
+                if (now>=until) break;
+                MsgWaitForMultipleObjectsEx(0,nullptr,DWORD(until-now),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            }
+            GdiFlush();
+            beforeRegions=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
+            if (!beforeRegions) return 169;
+        }
+        if (i==warmup+perGap) {
+            ui::place(check.fixed,{156,56,208,76});
+            RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        }
+        const LONG x=(i%4==0 || i%4==1) ? 140 : 0;
+        const LONG y=(i%4==1 || i%4==2) ? 86 : 0;
+        const RECT next{x,y,x+96,y+48};
+        check.exposed={old.left+8,old.top+8};
+        check.fixedUpdates=check.paints=check.repairs=0;
+        const ui::PaneLayoutPaint outer(panel);
+        {
+            const ui::PaneLayoutPaint inner(check.fixed);
+            if (i%2) ui::place(panel,next);
+            else {
+                const ui::WindowPlacement items[]{{panel,next}};
+                ui::place_windows(items);
+            }
+            if (check.paints || check.repairs || check.fixedUpdates) return 165;
+            // A clip strictly inside the gap must not invalidate even the host.
+            if (i%4==0) outer.repaint({108,8,128,40});
+            if (i%4==1) inner.repaint({156,56,208,76});
+            if (check.paints || check.repairs || check.fixedUpdates) return 168;
+            if (i%2) outer.repaint(workspace);
+        }
+        if (!(i%2)) outer.repaint(workspace);
+        if (!check.repairs || !check.paints) return 166;
+        if (check.fixedUpdates) return 167;
+        old=next;
+    }
+    GdiFlush();
+    if (GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS)>beforeRegions) return 169;
+    // A scrolled child can extend beyond a pane. Only the part inside its
+    // ancestors can change pixels, even when the child moves entirely outside.
+    ui::place(check.fixed,{108,8,128,40});
+    RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+    check.moving=tree;
+    if (!SetWindowSubclass(tree,PaintCheck::proc,3,reinterpret_cast<DWORD_PTR>(&check))) return 205;
+    int spill=0;
+    for (int i=0;i<100;++i) {
+        check.fixedUpdates=check.paints=0;
+        const LONG left=i%4==0 ? -8 : i%4==1 ? 100 : i%4==2 ? 106 : 0;
+        const ui::PaneLayoutPaint clipped(panel);
+        ui::place(tree,{left,0,left+150,44});
+        clipped.repaint(workspace);
+        if (left<96 && !check.paints) return 206;
+        if (check.fixedUpdates) ++spill;
+    }
+    if (spill) return 207;
+    // A wide intermediate parent must not bypass clipping by its own parent.
+    const auto middle=child(panel,WC_STATICW);
+    if (!middle || !SetParent(tree,middle)) return 210;
+    ui::place(middle,{0,0,200,48});
+    RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+    check.fixedUpdates=check.paints=0;
+    {
+        const ui::PaneLayoutPaint nested(panel);
+        ui::place(tree,{12,0,180,44});
+        nested.repaint(workspace);
+    }
+    if (!check.paints || check.fixedUpdates) return 211;
+    {
+        const ui::PaneLayoutPaint explicitPaint(panel);
+        explicitPaint.repaint(workspace);
+    }
+    if (!check.fixedUpdates) return 212;
+    // A hidden page can be laid out over a visible sibling. Only the visible
+    // end of a hide/show move should repaint, even for grandchildren.
+    check.moving=panel;
+    check.exposed={4,4};
+    int hiddenSpill=0;
+    for (int i=0;i<50;++i) {
+        for (int phase=0;phase<4;++phase) {
+            check.fixedUpdates=check.paints=check.repairs=0;
+            const ui::PaneLayoutPaint hiddenPage(panel);
+            if (phase==0 || phase==3) {
+                const ui::WindowPlacement moves[]{{panel,phase==0 ? RECT{100,0,196,48} : RECT{0,0,96,48},
+                                                  phase==0 ? -1 : 1}};
+                ui::place_windows(moves);
+            } else if (phase==1) {
+                ui::place(panel,{104,0,200,48});
+            } else {
+                ui::place(tree,{i%2,0,90,44});
+            }
+            hiddenPage.repaint(workspace);
+            if (phase==0 && !check.repairs) return 301;
+            if (phase==3 && !check.paints) return 302;
+            if (check.fixedUpdates) ++hiddenSpill;
+        }
+    }
+    if (hiddenSpill) return 400+hiddenSpill;
+    // Repeated requests at a layout limit must not invalidate the workspace.
+    // A pending update to a stationary panel still has to reach the screen.
+    int stationarySpill=0;
+    for (int i=0;i<200;++i) {
+        check.fixedUpdates=check.paints=0;
+        if (i%5==0) InvalidateRect(panel,nullptr,FALSE);
+        const ui::PaneLayoutPaint atLimit(panel);
+        if (i%2) ui::place(panel,{0,0,96,48});
+        else {
+            const ui::PaneLayoutPaint inner(check.fixed);
+            const ui::WindowPlacement moves[]{{tree,{1,0,90,44},1}};
+            ui::place_windows(moves);
+        }
+        atLimit.repaint(workspace);
+        if (i%5==0 && !check.paints) return 303;
+        if (check.fixedUpdates || (i%5 && check.paints)) ++stationarySpill;
+    }
+    if (stationarySpill) return 600+stationarySpill;
+    DestroyWindow(panel);
+    // Synchronous placement callbacks can transfer the child to another
+    // layout owner, or destroy it outright. Only repair its former footprint.
+    const auto source=child(host,WC_STATICW);
+    if (!source || !SetWindowSubclass(source,PaintCheck::proc,3,reinterpret_cast<DWORD_PTR>(&check)) ||
+        !SetParent(check.fixed,source)) return 304;
+    ui::place(source,workspace);
+    ui::place(check.fixed,{108,8,128,40});
+    const auto destination=child(source,WC_STATICW);
+    if (!destination) return 308;
+    ui::place(destination,{0,60,180,108});
+    unsigned detachedSpill=0;
+    for (int i=0;i<60;++i) {
+        const HWND targetWindow=i%3==0 ? nullptr : i%3==1 ? host : destination;
+        const auto moving=child(source,WC_STATICW);
+        struct Detach {
+            static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR target) {
+                if (msg==WM_WINDOWPOSCHANGED) {
+                    RemoveWindowSubclass(w,proc,id);
+                    if (!target) {
+                        DestroyWindow(w);
+                        return 0;
+                    }
+                    SetParent(w,reinterpret_cast<HWND>(target));
+                    SetWindowPos(w,nullptr,108,8,20,32,SWP_NOZORDER|SWP_NOACTIVATE);
+                }
+                return DefSubclassProc(w,msg,a,b);
+            }
+        };
+        check.moving=moving;
+        if (!moving || !SetWindowSubclass(moving,PaintCheck::proc,3,reinterpret_cast<DWORD_PTR>(&check)) ||
+            !SetWindowSubclass(moving,Detach::proc,1,reinterpret_cast<DWORD_PTR>(targetWindow)))
+            return 305;
+        RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        {
+            const ui::PaneLayoutPaint transfer(moving);
+            ui::place(moving,{0,0,48,24});
+            if (targetWindow ? GetParent(moving)!=targetWindow : IsWindow(moving)) return 306;
+            RedrawWindow(source,nullptr,nullptr,RDW_ALLCHILDREN|RDW_UPDATENOW);
+            check.fixedUpdates=check.repairs=check.paints=0;
+            transfer.repaint(workspace);
+            if (!check.repairs) return 307;
+            if (targetWindow==destination && !check.paints) return 309;
+            if (check.fixedUpdates) ++detachedSpill;
+        }
+        if (targetWindow) DestroyWindow(moving);
+    }
+    if (detachedSpill) return 800+detachedSpill;
+    DestroyWindow(source);
+    RemoveWindowSubclass(host,DividerProbe::proc,1);
+    // The new divider must never be painted on top of a stale copy of itself.
+    // Six panes exercise both the small snapshot and additional siblings.
+    struct Order {
+        HWND bar{}, panes[6]{}, overflow{}, neighbor{};
+        unsigned neighborUpdates{};
+        bool horizontal{}, checking{}, early{};
+        unsigned paints{}, covered{};
+        void layout(int step) {
+            const LONG edge=80+step;
+            const auto oriented=[&](RECT r) {
+                return horizontal ? RECT{r.top,r.left,r.bottom,r.right} : r;
+            };
+            ui::place(bar,oriented({edge,0,edge+6,180}));
+            if (overflow) ui::place(overflow,oriented({-step,0,220-step,30}));
+            for (int i=0;i<6;++i) ui::place(panes[i],oriented({0,30*i,edge,30*i+30}));
+        }
+        static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR data) {
+            auto& o=*reinterpret_cast<Order*>(data);
+            if (m==WM_NOTIFY && b && reinterpret_cast<NMHDR*>(b)->code==ui::pane_resize) {
+                const auto& event=*reinterpret_cast<const ui::PaneResize*>(b);
+                if (event.phase==ui::PaneDrag::commit) {
+                    const ui::PaneLayoutPaint paint(o.panes[0]);
+                    o.layout(event.delta);
+                    o.checking=true;
+                    paint.repaint({0,0,200,200});
+                    o.checking=false;
+                }
+                return 0;
+            }
+            if (o.checking && w==o.neighbor && (m==WM_PAINT || m==WM_ERASEBKGND)) ++o.neighborUpdates;
+            if (o.checking && m==WM_PAINT) {
+                if (w==o.bar) {
+                    ++o.paints;
+                    if (o.covered!=63) o.early=true;
+                }
+                for (unsigned i=0;i<6;++i) if (w==o.panes[i]) o.covered|=1u<<i;
+            }
+            return DefSubclassProc(w,m,a,b);
+        }
+    } order;
+    const auto watch=[&](HWND w) {
+        return w && SetWindowSubclass(w,Order::proc,4,reinterpret_cast<DWORD_PTR>(&order));
+    };
+    if (!watch(host)) return 201;
+    for (const bool horizontal : {false,true}) {
+        order={};
+        order.horizontal=horizontal;
+        order.bar=ui::create_pane_divider(host,core,horizontal ? ui::DividerDirection::horizontal :
+                                                               ui::DividerDirection::vertical);
+        if (!watch(order.bar)) return 202;
+        for (auto& w:order.panes) {
+            w=child(host,WC_STATICW);
+            if (!watch(w)) return 203;
+        }
+        order.layout(0);
+        SetWindowPos(order.bar,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        SetFocus(order.bar);
+        RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        const auto key=horizontal ? VK_DOWN : VK_RIGHT;
+        SendMessageW(order.bar,WM_KEYDOWN,key,12);
+        SendMessageW(order.bar,WM_KEYUP,key,1);
+        if (order.early || !order.paints || order.covered!=63) return 204;
+        // Commit an actual pointer gesture with a child wider/taller than
+        // the first pane. Its off-pane tail must not dirty a fixed sibling.
+        order.overflow=child(order.panes[0],WC_STATICW);
+        order.neighbor=child(host,WC_STATICW);
+        if (!order.overflow || !watch(order.neighbor)) return 208;
+        ui::place(order.neighbor,horizontal ? RECT{0,150,30,178} : RECT{150,0,178,30});
+        order.layout(0);
+        RedrawWindow(host,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        order.paints=order.covered=0;
+        const auto end=horizontal ? MAKELPARAM(2,26) : MAKELPARAM(26,2);
+        SendMessageW(order.bar,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(2,2));
+        SendMessageW(order.bar,WM_MOUSEMOVE,MK_LBUTTON,end);
+        SendMessageW(order.bar,WM_LBUTTONUP,0,end);
+        if (order.early || !order.paints || order.covered!=63 || order.neighborUpdates) return 209;
+        DestroyWindow(order.neighbor);
+        for (auto w:order.panes) DestroyWindow(w);
+        DestroyWindow(order.bar);
+    }
+    RemoveWindowSubclass(host,Order::proc,4);
+    return 0;
+}
 
 int verify_controls(HWND host,const ui::Context& core) {
     const auto frame = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
@@ -1011,12 +1595,63 @@ int verify_controls(HWND host,const ui::Context& core) {
         SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(28));
         SendMessageW(bar,WM_LBUTTONUP,0,point(-40));
         const bool committed = probe.delta == -16 && probe.commits == 1 && GetCapture() != bar;
+        if (!dispatch(bar) || probe.moves!=1 || probe.delta!=-16) return 245;
         SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
         SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(32));
         SendMessageW(bar,WM_CANCELMODE,0,0);
-        RemoveWindowSubclass(host,DividerProbe::proc,1);
-        DestroyWindow(bar);
+        if (!dispatch(bar) || probe.moves!=1 || GetCapture()==bar) return 233;
         if (!grip || !coalesced || !committed || probe.starts!=2 || probe.cancels!=1 || probe.delta) return 121;
+
+        // SetCapture synchronously calls the previous owner. It can invalidate
+        // this gesture before the new divider has even sent its first notify.
+        enum class Handoff { disable, cancel, destroy };
+        const SUBCLASSPROC interrupt=[](HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR data)->LRESULT {
+            if (m==WM_CAPTURECHANGED && b) {
+                const auto target=reinterpret_cast<HWND>(b);
+                if (GetParent(target)==w && ui::is_pane_divider(target)) {
+                    switch (static_cast<Handoff>(data)) {
+                    case Handoff::disable: EnableWindow(target,FALSE); break;
+                    case Handoff::cancel: SendMessageW(target,WM_CANCELMODE,0,0); break;
+                    case Handoff::destroy: DestroyWindow(target); break;
+                    }
+                }
+            }
+            return DefSubclassProc(w,m,a,b);
+        };
+        const auto handoff=[&](Handoff action) {
+            SetCapture(host);
+            if (GetCapture()!=host || !SetWindowSubclass(host,interrupt,7,static_cast<DWORD_PTR>(action))) return false;
+            SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
+            return RemoveWindowSubclass(host,interrupt,7)!=FALSE;
+        };
+        if (!handoff(Handoff::disable)) return 234;
+        if (IsWindowEnabled(bar) || GetCapture()==bar || probe.starts!=2) return 235;
+        EnableWindow(bar,TRUE);
+        if (!handoff(Handoff::cancel) || GetCapture()==bar || probe.starts!=2) return 244;
+        const RECT bounds=probe.horizontal ? RECT{180,42,216,48} : RECT{180,42,186,78};
+        for (const auto empty : {false,true}) {
+            const ui::WindowPlacement item{bar,empty ? RECT{} : bounds,empty ? 1 : -1};
+            ui::place_windows({&item,1});
+            SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
+            if (GetCapture()==bar || probe.starts!=2) return 236;
+        }
+        ui::place(bar,bounds);
+        SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
+        SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(8));
+        const ui::WindowPlacement hide{bar,bounds,-1};
+        ui::place_windows({&hide,1});
+        if (GetCapture()==bar) return 237;
+        if (!dispatch(bar) || probe.moves!=1) return 238;
+        if (probe.cancels!=2 || probe.commits!=1 || probe.starts!=3) return 239;
+        ShowWindow(bar,SW_SHOWNA);
+        SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,point(0));
+        SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,point(9));
+        SetCapture(host);
+        if (GetCapture()!=host || probe.cancels!=3 || !dispatch(bar) || probe.moves!=1) return 240;
+
+        if (!handoff(Handoff::destroy)) return 241;
+        if (IsWindow(bar) || GetCapture()==bar || probe.starts!=4 || probe.commits!=1) return 242;
+        RemoveWindowSubclass(host,DividerProbe::proc,1);
     }
 
     for (const auto kind : {ui::TabKind::documents,ui::TabKind::sections}) {
@@ -1050,13 +1685,17 @@ int verify_controls(HWND host,const ui::Context& core) {
             if (!dispatch(hwnd)) return 126;
             const int mid = left();
             if (mid<=first.left || mid>=last.left) return 127;
-            tabs.select(0);
-            UpdateWindow(hwnd);
-            if (left()!=mid) return 128;
+            for (int i=0;i<12;++i) {
+                const auto next=i%2 ? 0 : 1;
+                tabs.select(next);
+                if (tabs.selected()!=next || !GetUpdateRect(hwnd,nullptr,FALSE)) return 128;
+                UpdateWindow(hwnd);
+                if (left()!=mid) return 128;
+            }
             Sleep(170);
-            // A frame for the previous target may already have been posted.
-            for (int i=0; i<2 && left()!=first.left; ++i) if (!dispatch(hwnd)) return 129;
-            if (left()!=first.left) return 129;
+            if (!dispatch(hwnd) || left()!=first.left) return 129;
+            MSG stale{};
+            if (PeekMessageW(&stale,hwnd,frame,frame,PM_REMOVE)) return 131;
         } else if (left()!=last.left) return 130;
     }
     return 0;
@@ -1091,6 +1730,7 @@ int verify_frames() {
         };
         select(1);
         Sleep(50); // Stall only this test thread. Retarget before dispatching its queued frame.
+        for (int i=0;i<30;++i) select((i+2)%3);
         select(2);
         const auto frame = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
         const auto start = GetTickCount64();
@@ -1123,7 +1763,69 @@ int verify_frames() {
             ReleaseDC(buttons[i],dc);
             if (color != (i == 2 ? core.colors().accent : core.colors().subtle)) return 98;
         }
-        return verify_controls(host,core);
+        if (const int rc=verify_controls(host,core)) return rc;
+
+        // A full posted-message queue must not strand a live divider or
+        // the shared indicator. Leave the fillers queued until both advance.
+        DividerProbe probe{};
+        const auto bar=ui::create_pane_divider(host,core,ui::DividerDirection::vertical);
+        if (!bar || !SetWindowSubclass(host,DividerProbe::proc,1,reinterpret_cast<DWORD_PTR>(&probe))) return 210;
+        const auto pressure=[&]() -> int {
+            ui::place(bar,{180,42,186,78});
+            SetFocus(bar);
+            if (GetFocus()!=bar) return 211;
+            constexpr UINT filler=WM_APP+1200;
+            unsigned queued=0;
+            while (queued<100000 && PostMessageW(host,filler,0,0)) ++queued;
+            if (queued==100000 || GetLastError()!=ERROR_NOT_ENOUGH_QUOTA) return 212;
+            select(1);
+            TestModifiers modifiers;
+            if (!modifiers.apply()) return 229;
+            SendMessageW(bar,WM_KEYDOWN,VK_RIGHT,3);
+            const auto waitMove=[&](int n) {
+                const auto until=GetTickCount64()+1000;
+                MSG msg{};
+                while (probe.moves<n && GetTickCount64()<until) {
+                    if (PeekMessageW(&msg,nullptr,frame,frame,PM_REMOVE)) DispatchMessageW(&msg);
+                    else Sleep(1);
+                }
+                return probe.moves==n;
+            };
+            if (!probe.starts) return 247;
+            if (!waitMove(1) || probe.delta<=0) return probe.cancels ? 248 : 213;
+            const int delta=probe.delta;
+            if (!modifiers.apply()) return 230;
+            SendMessageW(bar,WM_KEYDOWN,VK_RIGHT,3);
+            if (!waitMove(2)) return probe.cancels ? 249 : 214;
+            if (probe.delta!=2*delta) return 250;
+            SendMessageW(bar,WM_KEYUP,VK_RIGHT,1);
+            if (probe.commits!=1 || probe.delta!=2*delta) return 215;
+            Sleep(200);
+            MSG msg{};
+            while (PeekMessageW(&msg,nullptr,frame,frame,PM_REMOVE)) DispatchMessageW(&msg);
+            RedrawWindow(host,nullptr,nullptr,RDW_ALLCHILDREN|RDW_UPDATENOW);
+            const auto dc=GetDC(buttons[1]);
+            const auto color=GetPixel(dc,50,33);
+            ReleaseDC(buttons[1],dc);
+            unsigned removed=0;
+            while (PeekMessageW(&msg,host,filler,filler,PM_REMOVE)) ++removed;
+            if (queued!=removed || color!=core.colors().accent) return 216;
+            // This is a new gesture after draining thousands of messages.
+            // Establish its own focus, just as for the initial gesture.
+            SetFocus(bar);
+            if (GetFocus()!=bar) return 253;
+            if (!modifiers.apply()) return 231;
+            SendMessageW(bar,WM_KEYDOWN,VK_RIGHT,3);
+            if (probe.starts!=2) return 251;
+            if (!waitMove(3)) return probe.cancels ? 252 : 217;
+            if (probe.delta!=delta) return 232;
+            SendMessageW(bar,WM_CANCELMODE,0,0);
+            return probe.cancels==1 ? 0 : 218;
+        };
+        const int status=pressure();
+        RemoveWindowSubclass(host,DividerProbe::proc,1);
+        DestroyWindow(bar);
+        return status;
     };
     const int result = run();
     DestroyWindow(host);
@@ -1169,6 +1871,28 @@ int verify_scrollbars() {
             }
             DestroyWindow(list);
         }
+    }
+    // Virtual reports can subtract a vertical gutter from both HDM_LAYOUT
+    // and the horizontal scroll page despite a full-width client.
+    if (!core.update_resources(GetDpiForWindow(host),ui::Theme::dark)) return 108;
+    if (!core.high_contrast()) {
+        const auto report=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|WS_VISIBLE|LVS_REPORT|LVS_OWNERDATA,
+            0,0,500,240,host,nullptr,instance,nullptr);
+        if (!report || !ui::style_list(core,report)) return 109;
+        LVCOLUMNW column{LVCF_WIDTH};
+        column.cx=500;
+        if (ListView_InsertColumn(report,0,&column)!=0) return 310;
+        const auto header=ListView_GetHeader(report);
+        for (int count:{100,0,100}) {
+            ListView_SetItemCountEx(report,count,0);
+            RECT client{},bounds{};
+            if (!GetClientRect(report,&client) || !GetWindowRect(header,&bounds)) return 311;
+            MapWindowPoints(nullptr,report,reinterpret_cast<POINT*>(&bounds),2);
+            const auto style=GetWindowLongPtrW(report,GWL_STYLE);
+            if (bounds.right<client.right || (style&WS_HSCROLL) ||
+                bool(style&WS_VSCROLL)!=(count!=0)) return 312;
+        }
+        DestroyWindow(report);
     }
     return 0;
 }
@@ -1237,7 +1961,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int show) {
     if (!ui::enable_per_monitor_dpi()) return 1;
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_TAB_CLASSES};
     if (!InitCommonControlsEx(&controls)) return 2;
+    if(std::wstring_view(command)==L"--verify-pane-keys") {
+        if (FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED))) return 139;
+        const int result=verify_pane_keys();
+        CoUninitialize();
+        return result;
+    }
+    if(std::wstring_view(command)==L"--verify-resources") return verify_resources();
     if(std::wstring_view(command)==L"--verify-tool-paint") return verify_tool_paint();
+    if(std::wstring_view(command)==L"--verify-toolbar-field-names") return verify_toolbar_field_names();
     if(std::wstring_view(command)==L"--verify-menu") return verify_menu();
     if(std::wstring_view(command)==L"--verify-frames") return verify_frames();
     if(std::wstring_view(command)==L"--verify-scrollbars") return verify_scrollbars();

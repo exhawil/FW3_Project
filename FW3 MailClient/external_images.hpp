@@ -8,7 +8,7 @@ struct IStream;
 namespace mail::external_images {
 inline constexpr size_t maxImageBytes = 16 * 1024 * 1024;
 std::string message_key(const std::wstring& path,long long id,std::string_view account,std::string_view source,
-                        std::string_view html);
+                        const std::string& htmlDigest);
 enum class Permission { inherit, allow, block };
 Permission permission(std::string_view message) noexcept;
 bool set_permission(std::string_view message,Permission value) noexcept;

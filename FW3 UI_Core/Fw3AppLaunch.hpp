@@ -81,18 +81,20 @@ inline std::wstring command_line(const std::filesystem::path& application, std::
 
 inline bool start(const std::filesystem::path& application, std::wstring command,
                   std::span<HANDLE> inherited, STARTUPINFOEXW& startup, DWORD flags,
-                  PROCESS_INFORMATION& process, const wchar_t* directory = nullptr, LPWCH environment = nullptr) {
+                  PROCESS_INFORMATION& process, const wchar_t* directory = nullptr, LPWCH environment = nullptr,
+                  HANDLE job = nullptr) {
     if (!application.is_absolute()) { SetLastError(ERROR_BAD_PATHNAME); return false; }
     LastError error;
     startup.StartupInfo.cb = sizeof(STARTUPINFOW);
     std::unique_ptr<std::byte[]> attributes;
-    if (!inherited.empty()) {
+    const DWORD attributeCount = static_cast<DWORD>(!inherited.empty()) + static_cast<DWORD>(job != nullptr);
+    if (attributeCount) {
         SIZE_T bytes{};
-        InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
+        InitializeProcThreadAttributeList(nullptr,attributeCount,0,&bytes);
         if (!bytes) return false;
         attributes = std::make_unique<std::byte[]>(bytes);
         startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.get());
-        if (!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&bytes)) return false;
+        if (!InitializeProcThreadAttributeList(startup.lpAttributeList,attributeCount,0,&bytes)) return false;
         startup.StartupInfo.cb = sizeof(startup);
     }
     struct AttributeList {
@@ -102,24 +104,35 @@ inline bool start(const std::filesystem::path& application, std::wstring command
     if (!inherited.empty()) {
         if (!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             inherited.data(),inherited.size_bytes(),nullptr,nullptr)) return error.failed();
-        flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
+    if (job && !UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        &job,sizeof(job),nullptr,nullptr)) return error.failed();
+    if (attributeCount) flags |= EXTENDED_STARTUPINFO_PRESENT;
     if (!CreateProcessW(application.c_str(),command.data(),nullptr,nullptr,!inherited.empty(),
                           flags,environment,directory,&startup.StartupInfo,&process)) return error.failed();
     return true;
 }
 } // namespace detail
 
-inline bool launch_process(const std::filesystem::path& application, std::span<const std::wstring> args,
-                           PROCESS_INFORMATION& process, DWORD flags = 0, HANDLE inherited = nullptr) {
+inline bool launch_process_command(const std::filesystem::path& application, std::wstring command,
+                                   PROCESS_INFORMATION& process, DWORD flags, std::span<HANDLE> inherited,
+                                   HANDLE job = nullptr) {
     STARTUPINFOEXW startup{};
-    return detail::start(application,detail::command_line(application,args),{&inherited,inherited ? 1u : 0u},startup,flags,process);
+    return detail::start(application,std::move(command),inherited,startup,flags,process,nullptr,nullptr,job);
+}
+
+inline bool launch_process(const std::filesystem::path& application, std::span<const std::wstring> args,
+                           PROCESS_INFORMATION& process, DWORD flags = 0, HANDLE inherited = nullptr,
+                           HANDLE job = nullptr) {
+    return launch_process_command(application,detail::command_line(application,args),process,flags,
+                                  {&inherited,inherited ? 1u : 0u},job);
 }
 
 inline bool launch(const std::filesystem::path& application, std::span<const std::wstring> args,
-                   HANDLE inherited = nullptr, HANDLE* startedProcess = nullptr, DWORD flags = 0) {
+                   HANDLE inherited = nullptr, HANDLE* startedProcess = nullptr, DWORD flags = 0,
+                   HANDLE job = nullptr) {
     PROCESS_INFORMATION process{};
-    if (!launch_process(application,args,process,flags,inherited)) return false;
+    if (!launch_process(application,args,process,flags,inherited,job)) return false;
     CloseHandle(process.hThread);
     if (startedProcess) *startedProcess = process.hProcess;
     else CloseHandle(process.hProcess);

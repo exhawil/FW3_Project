@@ -32,11 +32,11 @@ public:
     };
     SourceSelection markdown_selection(bool paste) const;
     std::function<void()> pasteMarkdown;
-    std::wstring selected_content() const;
+    std::wstring selected_content(size_t maxUnits) const;
     void set_spacing(unsigned percent, unsigned tab, bool separators);
     void set_colors(COLORREF foreground, COLORREF background, COLORREF highlight);
     void set_marks(std::span<const Mark> marks);
-    void set_find(const FindIndex* index, std::optional<FindMatch> active = {});
+    void set_find(const FindIndex* index, std::optional<FindMatch> active = {}, uint32_t pendingLength = 0);
     size_t first_row() const noexcept;
     void reveal_match(FindMatch hit);
     void go_to_preview_row(size_t row);
@@ -78,7 +78,7 @@ private:
     void annotate_fragment(HDC dc, const Fragment& part, const wchar_t* glyphs, int baseline,
                            int height, int right, COLORREF foreground);
     std::optional<TextPoint> text_hit(LPARAM point) const;
-    std::wstring selected_text(const TextRange& range) const;
+    std::wstring selected_text(const TextRange& range, size_t maxUnits = SIZE_MAX) const;
     size_t preview_index(size_t row) const noexcept;
     void rebuild_visible_rows();
     HFONT font(unsigned ink, unsigned heading);
@@ -123,6 +123,7 @@ private:
     std::span<const Mark> marks_;
     const FindIndex* find_{};
     std::optional<FindMatch> activeMatch_;
+    uint32_t pendingLength_{};
     std::set<size_t> folded_;
     std::vector<size_t> visibleRows_;
 };

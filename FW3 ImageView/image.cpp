@@ -103,6 +103,8 @@ Dimensions Decoder::info(const fs::path& path, Content* content) {
 }
 
 std::shared_ptr<Image> make_image_bitmap(SIZE size, bool alpha, BYTE*& pixels, bool shareWithEncoder) {
+    if (size.cx <= 0 || size.cy <= 0 || uint64_t(size.cx) * size.cy > MAXDWORD / 4)
+        throw Error{L"이미지 크기가 Windows 비트맵 처리 범위를 벗어났습니다."};
     auto image = std::make_shared<Image>();
     image->width = size.cx;
     image->height = size.cy;
@@ -158,7 +160,7 @@ std::shared_ptr<Image> Decoder::read(const fs::path& path, Content* content, SIZ
     ComPtr<IWICBitmap> native;
     UINT inputWidth = 0, inputHeight = 0;
     require(source->GetSize(&inputWidth, &inputHeight));
-    if ((options.thumbnail || uint64_t(width) * height > 12000000) && frame.format == GUID_ContainerFormatJpeg) {
+    if ((options.thumbnail || preview || uint64_t(width) * height > 12000000) && frame.format == GUID_ContainerFormatJpeg) {
         native = native_thumbnail(factory.Get(), source, width, height, scaledWidth, scaledHeight);
         if (native) {
             source = native.Get();

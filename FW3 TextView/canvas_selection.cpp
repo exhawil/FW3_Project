@@ -24,11 +24,16 @@ void Canvas::set_marks(std::span<const Mark> marks) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void Canvas::set_find(const FindIndex* index, std::optional<FindMatch> active) {
-    if (find_ == index && activeMatch_ == active) return;
+void Canvas::set_find(const FindIndex* index, std::optional<FindMatch> active, uint32_t pendingLength) {
+    if (find_ == index && activeMatch_ == active && pendingLength_ == pendingLength) return;
+    // Promoting the only hit to a complete index changes the status, but
+    // leaves exactly the same highlight on the canvas.
+    const bool sameHighlight = pendingLength_ && index && index->count() == 1 &&
+                               activeMatch_ == active && pendingLength_ == index->term_size();
+    pendingLength_ = pendingLength;
     find_ = index;
     activeMatch_ = active;
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (!sameHighlight) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void Canvas::annotate_fragment(HDC dc, const Fragment& part, const wchar_t* glyphs, int baseline,
@@ -64,7 +69,10 @@ void Canvas::annotate_fragment(HDC dc, const Fragment& part, const wchar_t* glyp
         ui::fill(dc, box, ui_.high_contrast() ? c.accent : bg);
     }
     RECT current{};
-    if (find_ && find_->preview() == preview_) {
+    if (pendingLength_ && activeMatch_) {
+        const auto [row, cell, offset] = *activeMatch_;
+        current = intersect({{row, cell, offset}, {row, cell, offset + pendingLength_}});
+    } else if (find_ && find_->preview() == preview_) {
         const auto mix = [](int a, int b) { return (a * 72 + b * 28) / 100; };
         const auto faint = RGB(mix(GetRValue(c.surface), GetRValue(c.accent)),
                                mix(GetGValue(c.surface), GetGValue(c.accent)),
@@ -213,22 +221,29 @@ std::optional<TextPoint> Canvas::text_hit(LPARAM where) const {
     return point;
 }
 
-std::wstring Canvas::selected_text(const TextRange& range) const {
+std::wstring Canvas::selected_text(const TextRange& range, size_t maxUnits) const {
     std::wstring value;
     bool hasRow = false;
     for (size_t row = range.first.row; row <= range.last.row; ++row) {
         if (preview_ && !visibleRows_.empty() && !std::binary_search(visibleRows_.begin(), visibleRows_.end(), row)) continue;
-        if (hasRow) value += L"\r\n";
+        if (hasRow) {
+            if (maxUnits - value.size() < 2) return {};
+            value += L"\r\n";
+        }
         hasRow = true;
         const auto slice = [&](std::wstring_view text, size_t cell, size_t offset) {
             const auto from = row == range.first.row && cell == range.first.cell ?
                 std::clamp<size_t>(range.first.offset, offset, offset + text.size()) - offset : 0;
             const auto to = row == range.last.row && cell == range.last.cell ?
                 std::clamp<size_t>(range.last.offset, offset, offset + text.size()) - offset : text.size();
-            if (to > from) value.append(text.substr(from, to - from));
+            if (to > from) {
+                if (to - from > maxUnits - value.size()) return false;
+                value.append(text.substr(from, to - from));
+            }
+            return true;
         };
         if (!preview_) {
-            if (row < doc_->starts.size()) slice(doc_->line(row), 0, 0);
+            if (row < doc_->starts.size() && !slice(doc_->line(row), 0, 0)) return {};
             continue;
         }
         if (row >= doc_->preview.rows.size()) break;
@@ -236,10 +251,13 @@ std::wstring Canvas::selected_text(const TextRange& range) const {
         const size_t first = row == range.first.row ? range.first.cell : 0;
         const size_t end = row == range.last.row ? std::min<size_t>(cells.size(), range.last.cell + 1ull) : cells.size();
         for (auto cell = first; cell < end; ++cell) {
-            if (cell != first) value += L'\t';
+            if (cell != first) {
+                if (value.size() == maxUnits) return {};
+                value += L'\t';
+            }
             size_t offset = 0;
             for (const auto& run : cells[cell]) {
-                slice(run.text, cell, offset);
+                if (!slice(run.text, cell, offset)) return {};
                 offset += run.text.size();
             }
         }

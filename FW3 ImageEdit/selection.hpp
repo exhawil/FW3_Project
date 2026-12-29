@@ -56,7 +56,7 @@ struct SelectionMapping {
 private:
     std::array<double,6> inverse_{};
 };
-SelectionPtr map_selection(const Selection& previous,const SelectionMapping& mapping);
+SelectionPtr map_selection(const Selection& previous,const SelectionMapping& mapping,std::stop_token stop={});
 SelectionOp parse_selection(std::wstring_view text);
 std::wstring describe_selection(const SelectionOp& operation);
 // Area is clipped to both the image and the selection bounds.

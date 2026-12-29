@@ -1,4 +1,5 @@
 #include "design.hpp"
+#include "tools.hpp"
 #include "connectors.hpp"
 
 #include <algorithm>
@@ -261,6 +262,64 @@ MergeResult merge_geometry(const Document& doc, std::span<const int> indices, Sh
 
 bool can_merge(const Shape& shape) { return !shape.locked && has_fill(shape.kind); }
 
+std::optional<Shape> boolean_outline(const Document& doc,std::span<const int> ids,std::wstring_view op) {
+    if (ids.size()<2 || (op!=L"union" && op!=L"sub" && op!=L"intersect" && op!=L"xor")) return {};
+    const auto mode=op==L"intersect"?D2D1_COMBINE_MODE_INTERSECT:
+                    op==L"xor"?D2D1_COMBINE_MODE_XOR:D2D1_COMBINE_MODE_UNION;
+    winrt::com_ptr<ID2D1Factory> factory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.put()))) return {};
+    const Point origin=doc.shapes[ids.front()].points[0];
+    // Combine balanced subtrees so large arrays do not rebuild the growing
+    // left-hand path on every iteration.
+    auto build=[&](auto&& self,std::span<const int> items)->Geometry {
+        if (items.size()==1) {
+            const auto& s=doc.shapes[items.front()];
+            if (!can_merge(s)) return {};
+            return path_for(*factory,s,origin);
+        }
+        auto a=self(self,items.first(items.size()/2));
+        auto b=self(self,items.subspan(items.size()/2));
+        if (!a || !b) return {};
+        return combine(*factory,a,b,mode);
+    };
+    auto path=build(build,ids.subspan(op==L"sub"?1:0));
+    if (op==L"sub") {
+        auto a=build(build,ids.first(1));
+        if (!a || !path) return {};
+        path=combine(*factory,a,path,D2D1_COMBINE_MODE_EXCLUDE);
+    }
+    ContourSink sink(origin);
+    if (!path || FAILED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,outlineTolerance,&sink)) ||
+        FAILED(sink.Close())) return {};
+    return make_compound(std::move(sink.contours));
+}
+Contours outlines(const Shape& shape) {
+    if (shape.kind==Kind::line) return {{shape.points[0],shape.points[1]}};
+    if (!has_fill(shape.kind)) return {};
+    winrt::com_ptr<ID2D1Factory> factory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.put()))) return {};
+    const auto origin=shape.points[0];
+    auto path=path_for(*factory,shape,origin);
+    ContourSink sink(origin);
+    if (!path || FAILED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,
+        nullptr,outlineTolerance,&sink)) || FAILED(sink.Close())) return {};
+    return std::move(sink.contours);
+}
+
+std::optional<Shape> clip_lettering(const Shape& lettering, const Shape& surface) {
+    winrt::com_ptr<ID2D1Factory> factory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.put()))) return {};
+    const auto origin = lettering.points[0];
+    auto glyphs = path_for(*factory, lettering, origin);
+    auto mask = path_for(*factory, surface, origin);
+    if (!glyphs || !mask) return {};
+    auto clipped = combine(*factory, glyphs, mask, D2D1_COMBINE_MODE_INTERSECT);
+    ContourSink sink(origin);
+    if (!clipped || FAILED(clipped->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,
+                                            nullptr, outlineTolerance, &sink)) || FAILED(sink.Close())) return {};
+    return make_compound(std::move(sink.contours));
+}
+
 // Widen emits overlapping pieces with winding fill. Resolve them before
 // flattening to the editor's even-odd contours, including curved joins.
 static bool flatten_band(ID2D1Factory& factory, const Geometry& band, ContourSink& output) {
@@ -420,6 +479,11 @@ MergeResult merge_shapes(Document& doc, std::span<const int> indices) {
     const auto status = merge_geometry(doc, indices, outline, styleIndex);
     if (status != MergeResult::success) return status;
     auto shape = doc.shapes[styleIndex];
+    if (shape.features) {
+        auto f=std::make_shared<Features>(*shape.features);
+        f->curves.reset(); f->source.reset(); f->overrides=0;
+        shape.features=f;
+    }
     shape.kind = Kind::compound;
     shape.points = outline.points;
     shape.contours = std::move(outline.contours);
@@ -437,12 +501,15 @@ MergeResult merge_shapes(Document& doc, std::span<const int> indices) {
 }
 
 std::optional<Point> snap_to_anchor(std::span<const Shape> shapes, int ignored, Point point, DragAxis axis,
-                                    double tolerance, std::optional<Point> direction, const Component* ignoredGroup) {
+                                    double tolerance, std::optional<Point> direction, const Component* ignoredGroup,
+                                    SpatialIndex* index) {
     std::optional<Point> nearest;
     double best = tolerance * tolerance;
-    for (std::size_t i = shapes.size(); i > 0; --i) {
-        if (static_cast<int>(i - 1) == ignored) continue;
-        const auto& shape = shapes[i - 1];
+    const auto candidates=index?index->near_layers(shapes,point,tolerance):std::span<const int>{};
+    for (size_t i=index?candidates.size():shapes.size();i>0;--i) {
+        const int layer=index?candidates[i-1]:static_cast<int>(i-1);
+        if (layer==ignored) continue;
+        const auto& shape=shapes[layer];
         if (ignoredGroup && shape.component.get() == ignoredGroup) continue;
         const auto b = bounds(shape);
         if (point.x < b.left - tolerance || point.x > b.right + tolerance ||

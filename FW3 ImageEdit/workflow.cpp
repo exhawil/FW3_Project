@@ -29,12 +29,12 @@ ShowCamera camera_target(std::wstring_view op,const DrawingShow& show) {
     if(!input||c.ms<0||c.ms>5000||(input>>extra)) throw std::invalid_argument("Invalid camera duration");
     return c;
 }
-void validate_show(DrawingShow& show) {
+void validate_show(DrawingShow& show,std::stop_token stop={}) {
     if(!size_valid(show.width,show.height)||show.interval<0||show.interval>5000||
        show.commands.size()>100000) throw std::invalid_argument("Invalid drawing show dimensions, interval or length");
     // Only self-contained painting commands. Never resolve paths from a downloaded show.
     constexpr std::wstring_view allowed[]{
-        L"stroke",L"taper",L"stabilize",L"erase",L"pencil",L"clone",L"clone-merged",L"shape",
+        L"stroke",L"taper",L"stabilize",L"keep-alpha",L"erase",L"pencil",L"clone",L"clone-merged",L"heal",L"heal-merged",L"shape",
         L"text",L"styled-text",L"font",L"paragraph",L"ink-style",L"fill",L"gradient",L"pattern",
         L"bucket",L"clear-pixels",L"select-rect",L"select-ellipse",L"select-lasso",L"select-wand",
         L"select-clear",L"select-all",L"select-invert",L"select-reselect",L"select-grow",
@@ -43,6 +43,7 @@ void validate_show(DrawingShow& show) {
     };
     show.frames=0;
     for(const auto& op:show.commands) {
+        if(stop.stop_requested()) throw HResultError(E_ABORT,"Validate drawing show");
         if(op.starts_with(L"camera:")) {
             if(op.find_first_of(L"\r\n\0",0,3)!=op.npos) throw std::invalid_argument("Invalid camera");
             (void)camera_target(op,show);
@@ -100,12 +101,13 @@ Document render_show(const DrawingShow& show,const ShowFrame& present,std::stop_
     return doc;
 }
 
-void save_show(const std::filesystem::path& path,DrawingShow& show,bool replace) {
+void save_show(const std::filesystem::path& path,DrawingShow& show,bool replace,std::stop_token stop) {
     if(!is_show(path)) throw std::invalid_argument("Expected .fw3show output");
-    validate_show(show);
+    validate_show(show,stop);
     std::wstring text=L"FW3SHOW 1 "+std::to_wstring(show.width)+L" "+std::to_wstring(show.height)+L" "+
         color_text(show.background)+L" "+std::to_wstring(show.interval)+L"\n";
     for(const auto& op:show.commands) {
+        if(stop.stop_requested()) throw HResultError(E_ABORT,"Encode drawing show");
         if(text.size()+op.size()+1>showLimit) throw std::invalid_argument("Drawing show exceeds 16 MiB");
         text+=op;
         text+=L'\n';
@@ -115,14 +117,24 @@ void save_show(const std::filesystem::path& path,DrawingShow& show,bool replace)
     std::string bytes(count,'\0');
     if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),int(text.size()),bytes.data(),count,nullptr,nullptr))
         throw std::runtime_error("Encode drawing show");
-    (void)render_show(show); // Validate operation arguments and selection semantics before publishing.
+    if(stop.stop_requested()) throw HResultError(E_ABORT,"Encode drawing show");
+    (void)render_show(show,{},stop); // Validate operation arguments and selection semantics before publishing.
+    if(stop.stop_requested()) throw HResultError(E_ABORT,"Render drawing show");
+    struct ShowOutput {const std::string& bytes;std::stop_token stop;} output{bytes,stop};
     fw3::ui::SaveSelection selection{std::filesystem::absolute(path),0,replace,{}};
     auto hr=fw3::ui::write_save_file(selection,[](IStream* stream,void* data)->HRESULT {
-        const auto& value=*static_cast<std::string*>(data);
-        ULONG written{};
-        const auto result=stream->Write(value.data(),ULONG(value.size()),&written);
-        return FAILED(result)?result:written==value.size()?S_OK:STG_E_WRITEFAULT;
-    },&bytes);
+        const auto& [value,cancel]=*static_cast<ShowOutput*>(data);
+        for(size_t at=0;at<value.size();) {
+            if(cancel.stop_requested()) return E_ABORT;
+            const ULONG count=ULONG(std::min<size_t>(value.size()-at,256*1024));
+            ULONG written{};
+            const auto result=stream->Write(value.data()+at,count,&written);
+            if(FAILED(result)) return result;
+            if(written!=count) return STG_E_WRITEFAULT;
+            at+=written;
+        }
+        return cancel.stop_requested()?E_ABORT:S_OK;
+    },&output);
     if(FAILED(hr)) throw HResultError(hr,"Save drawing show");
 }
 std::wstring from_utf8(const std::string& src) {
@@ -190,7 +202,7 @@ void apply_operation(Document& doc,WorkflowState& state,std::wstring_view comman
         if(position==args.npos||(destination!=L"new"&&destination!=L"active"&&destination!=L"object"))
             throw std::invalid_argument("Use paste-file:new|active|object:X,Y:PATH or paste-file:object:center:PATH");
         const std::filesystem::path path(args.substr(position+1));
-        auto pixels=is_project(path)?composite(open_document(path)):load(path);
+        auto pixels=is_project(path)?project_composite(path,stop):load(path,nullptr,stop);
         const auto coordinates=args.substr(mode+1,position-mode-1);
         if(destination==L"object"&&coordinates==L"center") {
             place_object(doc,std::move(pixels));
@@ -263,7 +275,7 @@ void apply_operation(Document& doc,WorkflowState& state,std::wstring_view comman
         state.dirty={};
         size_t sampleIndex=0;
         auto previous=op.points.front();
-        Patch original;
+        Patch original(op.brush);
         StrokeCoverage coverage;
         const auto reference=op.cloneMerged&&op.strength?composite(doc):nullptr;
         const bool soft=feathered_brush(op);
@@ -283,6 +295,23 @@ void apply_operation(Document& doc,WorkflowState& state,std::wstring_view comman
             state.deselected.reset();
         }
     }
+}
+
+Document begin_workflow(const std::filesystem::path& path,WorkflowState& state,std::wstring_view first,
+                        std::stop_token stop) {
+    // Only a raster's first resize can run before there are layers or selection state.
+    if(first.starts_with(L"resize:")&&!is_project(path)&&!is_show(path)) {
+        const auto op=parse_operation(first);
+        if(!size_valid(op.width,op.height)) throw std::invalid_argument("Image exceeds the size or layer pixel limit");
+        const auto mode=op.quality?ScaleMode::exact:ScaleMode::nearest;
+        auto image=load_scaled(path,{op.width,op.height},mode,stop);
+        if(!image) throw HResultError(E_ABORT,"Resize cancelled");
+        return make_document(std::move(image));
+    }
+    auto doc=open_document(path,nullptr,stop);
+    if(stop.stop_requested()) throw HResultError(E_ABORT,"Workflow cancelled");
+    apply_operation(doc,state,first,stop);
+    return doc;
 }
 
 template<class Consume>
@@ -307,49 +336,71 @@ std::vector<std::wstring> read_recipe(std::istream& stream) {
 }
 
 BatchResult batch_recipe(const std::filesystem::path& input,const BatchOutput& output,
-    const std::vector<std::wstring>& commands,bool preview,std::stop_token stop) {
+    const std::vector<std::wstring>& commands,bool preview,std::stop_token stop,BatchFailure report) {
     if(!preview && std::filesystem::equivalent(input,output.folder))
         throw std::invalid_argument("Choose a different output folder");
     const auto extension=format_extension(output.format);
     std::vector<std::filesystem::path> files;
     for(const auto& item:std::filesystem::directory_iterator(input)) {
         if(stop.stop_requested()) return {};
-        if(!item.is_regular_file()) continue;
-        if(!is_project(item.path())&&PathMatchSpecExW(item.path().filename().c_str(),rasterPattern,PMSF_MULTIPLE)!=S_OK)
+        auto name=item.path().filename();
+        if(!is_project(name)&&PathMatchSpecExW(name.c_str(),rasterPattern,PMSF_MULTIPLE)!=S_OK)
             continue;
-        files.push_back(item.path());
+        std::error_code ec;
+        if(!item.is_regular_file(ec)&&!ec) continue;
+        // A metadata failure belongs to this file, not to the whole folder.
+        files.push_back(std::move(name));
     }
-    std::sort(files.begin(),files.end());
+    // Preview consumes only the first three readable files, in the same order as export.
+    if(preview) std::make_heap(files.begin(),files.end(),std::greater<>{});
+    else std::sort(files.begin(),files.end(),std::greater<>{});
     BatchResult result;
-    for(const auto& source:files) {
+    while(!files.empty()) {
         if(stop.stop_requested()) break;
+        if(preview) std::pop_heap(files.begin(),files.end(),std::greater<>{});
+        const auto name=std::move(files.back());
+        files.pop_back();
+        constexpr SIZE bounds{240,180};
         try {
-            const auto destination=preview?std::filesystem::path{}:output.folder/(source.filename().wstring()+extension);
+            const auto source=input/name;
+            const auto destination=preview?std::filesystem::path{}:output.folder/(name.wstring()+extension);
             if(!preview&&std::filesystem::exists(destination))
                 throw std::runtime_error("Output already exists");
-            auto doc=open_document(source);
-            WorkflowState state;
-            for(const auto& command:commands) {
-                if(stop.stop_requested()) return result;
-                apply_operation(doc,state,command,stop);
-            }
-            if(stop.stop_requested()) break;
-            if(preview) {
-                auto image=composite(doc);
-                Operation resize;resize.kind=Kind::resize;resize.quality=true;
-                const auto scale=std::min({1.,240./image->width,180./image->height});
-                resize.width=std::max(1,int(image->width*scale));resize.height=std::max(1,int(image->height*scale));
-                auto sample=scale<1?transform(image,resize,nullptr,stop):std::move(image);
+            std::shared_ptr<Image> sample;
+            if(preview&&commands.empty()) {
+                sample=is_project(source)?fit_preview(project_composite(source,stop),bounds,stop,ScaleMode::batch):
+                                          load_scaled(source,bounds,ScaleMode::batch,stop);
+            } else {
+                WorkflowState state;
+                Document doc;
+                if(!commands.empty()) doc=begin_workflow(source,state,commands.front(),stop);
+                else if(output.format!=Format::project&&is_project(source))
+                    doc=make_document(project_composite(source,stop));
+                else doc=open_document(source,nullptr,stop);
+                for(size_t i=1;i<commands.size();++i) {
+                    if(stop.stop_requested()) return result;
+                    apply_operation(doc,state,commands[i],stop);
+                }
                 if(stop.stop_requested()) break;
+                if(preview) sample=fit_preview(composite(doc,stop),bounds,stop,ScaleMode::batch);
+                else if(output.format==Format::project) save_document(doc,destination,false,nullptr,stop);
+                else save_composite(doc,destination,output.format,false,output.jpeg,stop);
+            }
+            if(preview) {
+                if(!sample||stop.stop_requested()) break;
                 result.previews.push_back(std::move(sample));
-            } else if(output.format==Format::project) save_document(doc,destination,false);
-            else save(*composite(doc),destination,output.format,false,output.jpeg);
+            }
             ++result.completed;
         } catch(const std::exception& e) {
             if(stop.stop_requested()) break;
+            const auto* failure=dynamic_cast<const HResultError*>(&e);
+            const bool collision=failure&&(failure->result==HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)||
+                                           failure->result==HRESULT_FROM_WIN32(ERROR_FILE_EXISTS));
+            const char* message=collision?"Output already exists":e.what();
+            if(report) report(name,message);
             if(!result.failed) {
-                result.firstFailed=source.filename();
-                result.error=e.what();
+                result.firstFailed=name;
+                result.error=message;
             }
             ++result.failed;
         }

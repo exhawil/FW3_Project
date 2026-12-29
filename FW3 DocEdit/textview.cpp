@@ -1,6 +1,6 @@
 #include "docedit.hpp"
 #include "handle.hpp"
-#include "Fw3Cli.hpp"
+#include "Fw3AppLaunch.hpp"
 
 #include <shellapi.h>
 #include <algorithm>
@@ -69,10 +69,6 @@ void write_output(DWORD stream, std::string_view utf8) {
             throw Error(L"출력 스트림에 쓸 수 없습니다.");
         utf8.remove_prefix(written);
     }
-}
-
-fs::path find_textview() {
-    return fw3::cli::companion(fw3::cli::textView);
 }
 
 void launch_editor(const fs::path& executable, const fs::path& file) {
@@ -152,16 +148,6 @@ int run_command(const fs::path& cli, std::span<const std::wstring> args, const S
         !GetExitCodeProcess(process.get(), &exitCode)) throw Error(L"연동 앱이 응답하지 않습니다.");
     if (!exitCode && !sent) throw Error(L"연동 앱에 문서 전체를 전달하지 못했습니다.");
     return static_cast<int>(exitCode);
-}
-
-std::string textview_output(const fs::path& cli, std::span<const std::wstring> args, size_t limit) {
-    std::string out, diagnostics;
-    const int result = run_command(cli, args, [&](std::string_view chunk) {
-        if (chunk.size() > limit - out.size()) throw Error(L"파일이 편집 가능한 크기를 초과합니다.");
-        out.append(chunk);
-    }, diagnostics);
-    if (result) throw Error(diagnostics.empty() ? L"TextView에서 파일을 읽을 수 없습니다." : from_utf8(diagnostics));
-    return out;
 }
 
 } // namespace docedit

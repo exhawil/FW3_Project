@@ -200,10 +200,86 @@ public:
     }
 };
 
+// Compare the directory entry that MoveFileEx will replace, including a link
+// itself. Never open the target for writing or hold it locked during encoding.
+struct Revision {
+    BY_HANDLE_FILE_INFORMATION file{};
+    LONGLONG changeTime{};
+};
+
+HRESULT revision(const fs::path& path, Revision& info) noexcept {
+    const HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND ? S_FALSE : HRESULT_FROM_WIN32(error);
+    }
+    const auto hr = GetFileInformationByHandle(file, &info.file) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    FILE_BASIC_INFO basic{};
+    if (SUCCEEDED(hr) && GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)))
+        info.changeTime = basic.ChangeTime.QuadPart;
+    CloseHandle(file);
+    return hr;
+}
+
+bool same_revision(const Revision& first, const Revision& last) noexcept {
+    const auto& a = first.file;
+    const auto& b = last.file;
+    return first.changeTime == last.changeTime && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+           a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow &&
+           a.nFileSizeHigh == b.nFileSizeHigh && a.nFileSizeLow == b.nFileSizeLow &&
+           CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
+}
+
+// Hold the per-file claim only across the final revision check and rename.
+// A competing FW3 save in this session must not publish the same revision twice.
+struct PublishClaim {
+    HANDLE handle{};
+    HRESULT acquire(const Revision& revision) noexcept {
+        const auto& file = revision.file;
+        wchar_t name[80]{};
+        swprintf_s(name, L"Local\\FW3.Save.Publish.%08lX.%08lX%08lX",
+                   file.dwVolumeSerialNumber, file.nFileIndexHigh, file.nFileIndexLow);
+        handle = CreateEventW(nullptr, TRUE, FALSE, name);
+        if (!handle) return HRESULT_FROM_WIN32(GetLastError());
+        return GetLastError() == ERROR_ALREADY_EXISTS ? HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) : S_OK;
+    }
+    ~PublishClaim() { if (handle) CloseHandle(handle); }
+};
+
 struct TemporaryFile {
     fs::path path;
     bool owned = false;
-    ~TemporaryFile() { if (owned) DeleteFileW(path.c_str()); }
+    HANDLE cleanup = INVALID_HANDLE_VALUE;
+
+    // Tie the incomplete file to this process. Some file systems only support
+    // ordinary deletion after closing the stream.
+    void guard() noexcept {
+        cleanup = CreateFileW(path.c_str(), DELETE, FILE_SHARE_WRITE | FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (cleanup == INVALID_HANDLE_VALUE) return;
+        FILE_DISPOSITION_INFO remove{TRUE};
+        if (!SetFileInformationByHandle(cleanup, FileDispositionInfo, &remove, sizeof(remove))) {
+            CloseHandle(cleanup);
+            cleanup = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    HRESULT keep() noexcept {
+        if (cleanup == INVALID_HANDLE_VALUE) return S_OK;
+        FILE_DISPOSITION_INFO remove{FALSE};
+        if (!SetFileInformationByHandle(cleanup, FileDispositionInfo, &remove, sizeof(remove)))
+            return HRESULT_FROM_WIN32(GetLastError());
+        CloseHandle(cleanup);
+        cleanup = INVALID_HANDLE_VALUE;
+        return S_OK;
+    }
+
+    ~TemporaryFile() {
+        if (cleanup != INVALID_HANDLE_VALUE) CloseHandle(cleanup);
+        else if (owned) DeleteFileW(path.c_str());
+    }
 };
 
 fs::path native_path(const fs::path& path) {
@@ -383,23 +459,47 @@ bool remember_save_file(const SaveDialogConfig& config, const SaveSelection& sel
 
 HRESULT write_save_file(const SaveSelection& selection, SaveWriter writer, void* context) {
     if (!selection.path.is_absolute() || !writer) return E_INVALIDARG;
+    const auto path = native_path(selection.path);
+    Revision original{};
+    bool replace = false;
+    if (selection.replace) {
+        const auto status = revision(path, original);
+        if (FAILED(status)) return status;
+        replace = status == S_OK;
+    } else if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+    }
     GUID guid{};
     auto hr = CoCreateGuid(&guid);
     if (FAILED(hr)) return hr;
     wchar_t name[39];
     if (!StringFromGUID2(guid, name, static_cast<int>(std::size(name)))) return E_FAIL;
-    const auto path = native_path(selection.path);
     TemporaryFile temp{native_path(selection.path.parent_path() / (std::wstring(L".fw3-save-") + name + L".tmp"))};
     ComPtr<IStream> stream;
-    hr = SHCreateStreamOnFileEx(temp.path.c_str(), STGM_WRITE | STGM_SHARE_EXCLUSIVE | STGM_FAILIFTHERE,
+    hr = SHCreateStreamOnFileEx(temp.path.c_str(), STGM_WRITE | STGM_SHARE_DENY_WRITE | STGM_FAILIFTHERE,
                                FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &stream);
     if (FAILED(hr)) return hr;
     temp.owned = true;
+    temp.guard();
     hr = writer(stream.Get(), context);
-    if (SUCCEEDED(hr)) hr = stream->Commit(STGC_DEFAULT);
+    if (hr == S_FALSE) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (hr != S_OK) return FAILED(hr) ? hr : STG_E_WRITEFAULT;
+    hr = stream->Commit(STGC_DEFAULT);
+    if (hr != S_OK) return FAILED(hr) ? hr : STG_E_WRITEFAULT;
+    hr = temp.keep();
     stream.Reset();
     if (FAILED(hr)) return hr;
-    if (!MoveFileExW(temp.path.c_str(), path.c_str(), selection.replace ? MOVEFILE_REPLACE_EXISTING : 0))
+    PublishClaim claim;
+    if (replace) {
+        hr = claim.acquire(original);
+        if (FAILED(hr)) return hr;
+        Revision current{};
+        hr = revision(path, current);
+        if (FAILED(hr)) return hr;
+        if (hr != S_OK || !same_revision(original, current)) return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+    }
+    // An initially missing target stays create-only even when replacement was allowed.
+    if (!MoveFileExW(temp.path.c_str(), path.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0))
         return HRESULT_FROM_WIN32(GetLastError());
     temp.owned = false;
     return S_OK;

@@ -42,7 +42,8 @@ private:
     };
 
     static constexpr int sizes[]{88, 120, 160, 208, 256};
-    HWND owner, scrollbar = nullptr;
+    HWND owner;
+    fw3::ui::VerticalScrollbar scrollbar;
     const fw3::ui::Context& ui;
     HDC bitmapDc = nullptr;
     fs::path directory;
@@ -87,7 +88,6 @@ private:
     void ensure_workers();
     void reset_items();
     void align_selection();
-    void update_scrollbar();
     void scroll_to(int position);
     void select(size_t index, bool reveal);
     void remember(Result result, size_t first, size_t last);
@@ -95,7 +95,7 @@ private:
     [[nodiscard]] RECT tile(size_t index) const;
     [[nodiscard]] std::pair<size_t, size_t> visible() const;
 public:
-    FolderView(HWND window, const fw3::ui::Context& context) : owner(window), ui(context) {}
+    FolderView(HWND window, const fw3::ui::Context& context) : owner(window), scrollbar(window,context,L"썸네일 스크롤"), ui(context) {}
     ~FolderView();
     void open(fs::path path, std::wstring initialName);
     void open_remote(std::shared_ptr<const immich::Profile> profile);

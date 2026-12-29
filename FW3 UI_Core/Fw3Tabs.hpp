@@ -41,12 +41,19 @@ private:
     int barIndex_ = -1;
     void sync_bar() noexcept;
     int hoverTab_ = -1, hoverClose_ = -1, pressedClose_ = -1;
+    bool releasingClose_{};
+    bool descriptions_{};
+    HWND tooltip_{};
+    std::wstring tipText_;
+    void clear_tip() noexcept;
+    void start_tip(POINT point) noexcept;
+    void describe_tip(NMTTDISPINFOW& tip) noexcept;
 
     bool tab_rect(int index, RECT& bounds) const noexcept;
     RECT close_rect(RECT tab) const noexcept;
     void reset_pointer() noexcept;
-    void paint(HDC dc, const RECT& dirty) const noexcept;
-    void paint_tab(HDC dc, int index, RECT bounds, bool active, bool focused, bool enabled) const noexcept;
+    void paint(HDC dc, const RECT& dirty, HDC output) const noexcept;
+    void paint_tab(HDC dc, int index, RECT bounds, RECT visible, bool active, bool focused, bool enabled) const noexcept;
     int hit_close(POINT point) const noexcept;
     void set_tab_hover(int index) noexcept;
     void invalidate_close(int index) const noexcept;

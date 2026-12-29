@@ -40,9 +40,32 @@ bool same_login(HANDLE pipe) {
     return true;
 }
 struct Request {
+    Handle peer{CreateEventW(nullptr,TRUE,FALSE,nullptr),CloseHandle};
     Handle ready{CreateEventW(nullptr,TRUE,FALSE,nullptr),CloseHandle};
-    std::string command;
+    std::array<char,limit> input;
+    std::string_view command;
     Reply reply;
+};
+// The client sends one acknowledgement after reading the response. Start
+// that read before UI dispatch so a disconnect wakes the worker immediately.
+struct Acknowledgement {
+    HANDLE pipe;
+    OVERLAPPED io{};
+    char value{};
+    bool pending{};
+
+    bool begin(HANDLE event) noexcept {
+        io.hEvent=event;
+        ResetEvent(event);
+        pending=!ReadFile(pipe,&value,1,nullptr,&io) && GetLastError()==ERROR_IO_PENDING;
+        return pending;
+    }
+    ~Acknowledgement() {
+        if(!pending) return;
+        if(!HasOverlappedIoCompleted(&io)) CancelIoEx(pipe,&io);
+        DWORD ignored{};
+        GetOverlappedResult(pipe,&io,&ignored,TRUE);
+    }
 };
 struct Server {
     HWND window{};
@@ -91,46 +114,51 @@ struct Server {
         if(WaitForSingleObject(s.stop.get(),0)==WAIT_TIMEOUT) s.listen();
     }
     void exchange() {
-        Handle done(CreateEventW(nullptr,TRUE,FALSE,nullptr),CloseHandle);
-        if(!done) return;
+        // Read directly into the request. Only expose bytes actually received.
+        auto request=std::make_shared_for_overwrite<Request>();
+        if(!request->peer||!request->ready) return;
         OVERLAPPED io{};
-        io.hEvent=done.get();
-        auto request=std::make_shared<Request>();
-        request->command.resize(limit);
+        io.hEvent=request->peer.get();
         HANDLE p=pipe.get();
-        const auto n=complete(p,io,ReadFile(p,request->command.data(),limit,nullptr,&io),2000,stop.get());
-        if(!n||!same_login(p)||!request->ready) return;
-        request->command.resize(n);
+        const auto n=complete(p,io,ReadFile(p,request->input.data(),limit,nullptr,&io),2000,stop.get());
+        if(!n||!same_login(p)) return;
+        request->command={request->input.data(),n};
         if(request->command.find('\0')!=std::string::npos||
            !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,request->command.data(),int(n),nullptr,0)) return;
+        Acknowledgement ack{p};
+        if(!ack.begin(request->peer.get())) return;
         {
             std::lock_guard guard(lock);
             pending=request;
         }
         // No client pointer, HWND message argument or command ID is ever dereferenced.
         if(!PostMessageW(window,dispatch_message(),0,0)) return;
-        HANDLE signals[]{request->ready.get(),stop.get()};
-        if(WaitForMultipleObjects(2,signals,FALSE,8000)!=WAIT_OBJECT_0) return;
+        HANDLE signals[]{stop.get(),request->peer.get(),request->ready.get()};
+        if(WaitForMultipleObjects(3,signals,FALSE,8000)!=WAIT_OBJECT_0+2) return;
         const auto& result=request->reply.json;
         if(result.empty()||result.size()>limit) return;
-        io={}; io.hEvent=done.get();
+        // UI dispatch has finished. Its event is free for the outbound write.
+        io={}; io.hEvent=request->ready.get();
+        ResetEvent(io.hEvent);
         complete(p,io,WriteFile(p,result.data(),DWORD(result.size()),nullptr,&io),2000,stop.get());
-        char ack{};
-        io={}; io.hEvent=done.get();
-        complete(p,io,ReadFile(p,&ack,1,nullptr,&io),2000,stop.get());
+        WaitForMultipleObjects(2,signals,FALSE,2000);
     }
     void dispatch() {
         std::shared_ptr<Request> request;
         {
             std::lock_guard guard(lock);
-            if(dispatching||!pending) return;
+            if(!pending) return;
             request.swap(pending);
         }
+        if(WaitForSingleObject(request->peer.get(),0)!=WAIT_TIMEOUT) return;
+        const bool nested=dispatching;
         dispatching=true;
         auto& out=request->reply;
         const auto& cmd=request->command;
         try {
-            if(cmd=="capabilities") {
+            // A nested message loop must not re-enter an outstanding handler.
+            if(nested) out.json=R"({"error":"session busy"})";
+            else if(cmd=="capabilities") {
                 out.json=std::string("{\"protocol\":1,\"commands\":[\"info\",\"windows\",\"status\",\"activate\",\"subscribe\"")
                     +commands+"]}";
             } else if(cmd=="info"||cmd=="status"||cmd=="windows") {
@@ -150,7 +178,7 @@ struct Server {
             } else if(handler&&IsWindowEnabled(window)) handler(context,cmd,out);
             if(out.json.empty()) out.json="{\"error\":\"unsupported or unavailable command\"}";
         } catch(...) { out.json="{\"error\":\"invalid request or application error\"}"; }
-        dispatching=false;
+        dispatching=nested;
         SetEvent(request->ready.get());
     }
 };

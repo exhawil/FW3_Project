@@ -7,7 +7,7 @@ namespace fw3::ui {
 bool AudioPane::create(HWND owner, const Context& ui, Commands ids) {
     ui_ = &ui;
     ids_ = ids;
-    window = CreateWindowExW(0, WC_STATICW, L"오디오 분석 및 편집",
+    window = CreateWindowExW(WS_EX_CONTROLPARENT, WC_STATICW, L"오디오 분석 및 편집",
         WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_NOTIFY, 0,0,0,0,owner,nullptr,nullptr,nullptr);
     if (!window || !SetWindowSubclass(window, procedure, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
     panelDivider_=create_pane_divider(window,ui,DividerDirection::horizontal);

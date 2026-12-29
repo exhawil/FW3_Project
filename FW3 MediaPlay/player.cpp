@@ -2950,11 +2950,9 @@ INT_PTR CALLBACK chapter_dialog(HWND window, UINT message, WPARAM wp, LPARAM lp)
         const HWND list = GetDlgItem(window, chapterList);
         (void)ui::style_list(dialog.appearance.core, list);
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        RECT bounds{};
-        GetClientRect(list, &bounds);
         LVCOLUMNW column{};
         column.mask = LVCF_WIDTH;
-        column.cx = std::max(1L, bounds.right - (dialog.appearance.core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window)) : 0));
+        column.cx = std::max(1, ui::report_width(dialog.appearance.core, list));
         if (ListView_InsertColumn(list, 0, &column) < 0) {
             EndDialog(window, 0);
             return TRUE;
@@ -3749,6 +3747,9 @@ bool Player::handle_input(const MSG& message) {
         return handle_volume_wheel(message);
     }
     if (message.message == WM_KEYUP) return false;
+    if ((message.wParam == VK_ESCAPE || message.wParam == VK_TAB ||
+         (message.wParam >= VK_LEFT && message.wParam <= VK_DOWN)) &&
+        ui::is_pane_divider(message.hwnd)) return false;
     UINT audioId=0;
     const bool ctrl=GetKeyState(VK_CONTROL)<0;
     if(message.wParam==VK_ESCAPE&&encoding_){encoding_->cancel=true;pane_.status(L"인코딩 취소 중…");return true;}
@@ -3779,7 +3780,8 @@ bool Player::handle_input(const MSG& message) {
         if (!(message.lParam & (1L<<30))) audio_command_menu(audioId);
         return true;
     }
-    if (message.wParam==VK_TAB && ready_ && !ctrl && GetKeyState(VK_SHIFT)>=0) {
+    if (message.wParam==VK_TAB && ready_ && !ctrl && GetKeyState(VK_SHIFT)>=0 &&
+        !(mixing_ && audioVisible_ && !fullScreen_)) {
         if (!(message.lParam & (1L<<30))) toggle_info();
         return true;
     }
@@ -4103,11 +4105,9 @@ LRESULT Player::dispatch(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_HSCROLL:
         if (reinterpret_cast<HWND>(lp) == bar_.controls().timeline) {
-            InvalidateRect(bar_.controls().timeline, nullptr, FALSE);
             scrub(LOWORD(wp));
         }
         if (reinterpret_cast<HWND>(lp) == bar_.controls().volume) {
-            InvalidateRect(bar_.controls().volume, nullptr, FALSE);
             change_volume(static_cast<int>(SendMessageW(bar_.controls().volume, TBM_GETPOS, 0, 0)));
         }
         return 0;

@@ -62,6 +62,7 @@ constexpr CleanupTool cleanup_tools[]{
     {L"탐색기 셸 확장 진단", shell_icon, show_shell_extension_diagnostics},
     {L"끊어진 예약 작업 진단", task_cleanup_icon, show_task_cleanup},
     {L"시작 메뉴 바로가기 정리", start_menu_icon, show_start_menu_cleanup},
+    {L"프로그램 잔여물 정리", icon_resource, show_residue_cleanup},
     {L"저장 공간 정리", storage_icon, show_storage_cleanup},
 };
 

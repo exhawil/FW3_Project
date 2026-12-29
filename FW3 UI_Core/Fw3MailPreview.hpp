@@ -33,9 +33,7 @@ inline Bitmap receive_bitmap(HANDLE pipe,unsigned bounds) {
     auto result = decode_rows(header,[&](BYTE* buffer,size_t count) {
         return receive(pipe,buffer,count);
     });
-    DWORD n{};
-    BYTE trailing{};
-    if (!result.width || ReadFile(pipe,&trailing,1,&n,nullptr) || GetLastError()!=ERROR_BROKEN_PIPE) return {};
+    if (!result.width || !fw3::preview::image_eof(pipe)) return {};
     return result;
 }
 } // namespace detail
@@ -80,7 +78,7 @@ inline PreviewResult preview(const std::filesystem::path& cli,const std::filesys
     auto bitmap = detail::receive_bitmap(reader.get(),bounds);
     reader.reset();
     DWORD code{};
-    if (WaitForSingleObject(child,timeout) != WAIT_OBJECT_0 || !GetExitCodeProcess(child,&code) || stop.stop_requested())
+    if (!deadline.exit_code(code) || stop.stop_requested())
         return {};
     if (code || !bytes.empty()) return {{},fromInput && code == 2};
     return {std::move(bitmap),false};

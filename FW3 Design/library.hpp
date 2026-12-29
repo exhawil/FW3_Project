@@ -10,7 +10,6 @@ std::wstring library_add(std::wstring_view name, const Document& item);
 bool library_read(std::wstring_view name, Document& item);
 bool library_remove(std::wstring_view name);
 bool position_item(Document& item, Point center);
-std::optional<Shape> vector_text(std::wstring_view text, Bounds area);
 struct VectorOptions {
     bool outline{}, monochrome{};
     std::shared_ptr<const ShapeImage> reference;

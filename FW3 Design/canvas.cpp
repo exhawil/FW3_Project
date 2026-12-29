@@ -1,4 +1,6 @@
 #include "canvas.hpp"
+#include "history.hpp"
+#include "vector_text.hpp"
 #include "connectors.hpp"
 #include "shape_image.hpp"
 #include "neon.hpp"
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <list>
+#include <unordered_map>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -801,6 +804,97 @@ void paint_layer(Graphics& scene, Bounds b, double margin, REAL scale, int trans
     scene.Restore(state);
 }
 
+RectF object_frame(const Shape& shape, const Bounds& b, GraphicsPath& path, Matrix& orientation) {
+    const REAL cx = static_cast<REAL>((b.left + b.right) / 2);
+    const REAL cy = static_cast<REAL>((b.top + b.bottom) / 2);
+    orientation.Translate(cx, cy);
+    if (shape.rotationDegrees) orientation.Rotate(static_cast<REAL>(shape.rotationDegrees));
+    if (shape.flipX || shape.flipY) orientation.Scale(shape.flipX ? -1.f : 1.f, shape.flipY ? -1.f : 1.f);
+    const auto width = static_cast<REAL>(b.right - b.left), height = static_cast<REAL>(b.bottom - b.top);
+    RectF local(-width / 2, -height / 2, width, height);
+    if (shape.rotationDegrees || shape.flipX || shape.flipY) {
+        std::unique_ptr<Matrix> inverse(orientation.Clone());
+        // GetBounds(matrix) can transform the axis-aligned bounding box,
+        // pushing corner-aligned text outside a rotated rectangle.
+        std::unique_ptr<GraphicsPath> localPath(path.Clone());
+        if (!inverse || inverse->Invert() != Ok || !localPath ||
+            localPath->Transform(inverse.get()) != Ok || localPath->GetBounds(&local) != Ok) return RectF{};
+    }
+    return local;
+}
+RectF image_crop(const Shape& shape, const RectF& box, Bitmap& bitmap) {
+    const auto width = static_cast<double>(bitmap.GetWidth()), height = static_cast<double>(bitmap.GetHeight());
+    if (shape.stretchImage) return RectF(0, 0, static_cast<REAL>(width), static_cast<REAL>(height));
+    const double reference = image_reference_length(shape, {box.X, box.Y, box.GetRight(), box.GetBottom()});
+    const double ratio = std::max({box.Width / width, box.Height / height, reference / std::max(width, height)});
+    const auto cropWidth = static_cast<REAL>(box.Width / ratio), cropHeight = static_cast<REAL>(box.Height / ratio);
+    return RectF(static_cast<REAL>((width - cropWidth) / 2), static_cast<REAL>((height - cropHeight) / 2),
+                 cropWidth, cropHeight);
+}
+struct TextLayout {
+    Matrix orientation;
+    RectF box;
+    StringFormat format;
+    std::wstring normalized;
+    std::wstring_view text;
+    Color ink;
+
+    bool prepare(Graphics& g, const Shape& shape, const Bounds& b, GraphicsPath& path,
+                 const Document& doc, const ui::Context& ui, CanvasResources& resources,
+                 std::span<const Shape* const> layers, std::optional<Font>& textFont) {
+        const auto defaultInk = color(ui.colors().text);
+        const auto local = object_frame(shape, b, path, orientation);
+        if (local.Width <= 0 || local.Height <= 0) return false;
+        const auto size = static_cast<REAL>(shape.textSize);
+        if (!textFont || textFont->GetSize() != size)
+            textFont.emplace(L"Segoe UI", size, FontStyleRegular, UnitPixel);
+        Color fill = shape.fillColor ? Color(*shape.fillColor) : defaultInk;
+
+        format.SetFormatFlags(shape.wrapText ? StringFormatFlagsLineLimit : StringFormatFlagsNoWrap);
+        format.SetTrimming(StringTrimmingEllipsisCharacter);
+        constexpr StringAlignment align[]{StringAlignmentNear, StringAlignmentCenter, StringAlignmentFar};
+        const int column = textColumn(shape.textPlacement), row = textRow(shape.textPlacement);
+        format.SetAlignment(align[column]);
+        format.SetLineAlignment(align[row]);
+        const REAL padding = std::min(12.f, local.Width / 8);
+        const REAL yPad = row == 1 ? 0.f : std::clamp(local.Height - textFont->GetHeight(&g), 0.f, 12.f);
+        box = RectF(local.X + padding, local.Y + (row == 0 ? yPad : 0),
+                        local.Width - 2 * padding, local.Height - yPad);
+        const auto sampleAt = [size](REAL span, int index) {
+            return span / 2 + (index - 1) * std::max(0.f, (span - size) / 2);
+        };
+        PointF inkSample{box.X + sampleAt(box.Width, column), box.Y + sampleAt(box.Height, row)};
+        if (shape.image) {
+            if (auto* bitmap = resources.image(shape.image)) {
+                const auto crop = image_crop(shape, local, *bitmap);
+                Color sample;
+                const auto x = static_cast<UINT>(crop.X + crop.Width * (inkSample.X - local.X) / local.Width);
+                const auto y = static_cast<UINT>(crop.Y + crop.Height * (inkSample.Y - local.Y) / local.Height);
+                if (bitmap->GetPixel(x, y, &sample) == Ok && sample.GetA() >= 128) fill = sample;
+            }
+        }
+        orientation.TransformPoints(&inkSample, 1);
+        const Point sample{inkSample.X, inkSample.Y};
+        ink = ink_over(layers, sample, fill, defaultInk, background_at(doc, sample, ui), defaultInk);
+        if (shape.wrapText && box.Height < textFont->GetHeight(&g))
+            format.SetFormatFlags(StringFormatFlagsNoWrap);
+
+        text = shape.text;
+        if (text.find(L'\r') != std::wstring_view::npos) {
+            normalized = with_line_breaks(text, L"\n");
+            text = normalized;
+        }
+        return true;
+    }
+
+    bool outline(Font& font, GraphicsPath& glyphs) {
+        FontFamily family;
+        return font.GetFamily(&family) == Ok &&
+            glyphs.AddString(text.data(), static_cast<INT>(text.size()), &family, FontStyleRegular,
+                             font.GetSize(), box, &format) == Ok && glyphs.Transform(&orientation) == Ok;
+    }
+};
+
 void paint_scene(Graphics& scene, RECT area, RECT clip, const ui::Context& ui, const Document& doc,
                   CanvasResources& resources, int selected, int hovered, Point offset, double zoom, std::optional<Point> snapped,
                   std::span<const int> additional, GuideVisibility visibility,
@@ -826,31 +920,33 @@ void paint_scene(Graphics& scene, RECT area, RECT clip, const ui::Context& ui, c
     SolidBrush ink(defaultInk);
     Pen stroke(defaultInk, 2.f);
     const auto defaultJoin = stroke.GetLineJoin();
+    // Only retain geometry within this paint. Normalized paths can be reused
+    // at different positions and sizes without retaining stale document data.
+    std::unordered_map<const Contours*,std::unique_ptr<GraphicsPath>> shared;
+    auto scene_path=[&](GraphicsPath& path,const Shape& s) {
+        if (!s.contours || s.contours.use_count()==1 || !editing || pdf || printing) {
+            shape_path(path,s);
+            return;
+        }
+        auto& model=shared[s.contours.get()];
+        if (!model) {
+            model=std::make_unique<GraphicsPath>();
+            std::vector<PointF> points;
+            for (const auto& contour:*s.contours) {
+                points.clear();
+                points.reserve(contour.size());
+                for (auto p:contour) points.push_back(native(p));
+                model->AddPolygon(points.data(),static_cast<INT>(points.size()));
+            }
+        }
+        const auto a=s.points[0], b=s.points[1];
+        Matrix mat(static_cast<REAL>(b.x-a.x),0,0,static_cast<REAL>(b.y-a.y),
+                   static_cast<REAL>(a.x),static_cast<REAL>(a.y));
+        path.AddPath(model.get(),FALSE);
+        path.Transform(&mat);
+    };
     std::optional<Font> textFont;
     std::vector<const Shape*> layers;
-    const auto object_frame = [](const Shape& shape, const Bounds& b, GraphicsPath& path, Matrix& orientation) {
-        const REAL cx = static_cast<REAL>((b.left + b.right) / 2);
-        const REAL cy = static_cast<REAL>((b.top + b.bottom) / 2);
-        orientation.Translate(cx, cy);
-        if (shape.rotationDegrees) orientation.Rotate(static_cast<REAL>(shape.rotationDegrees));
-        if (shape.flipX || shape.flipY) orientation.Scale(shape.flipX ? -1.f : 1.f, shape.flipY ? -1.f : 1.f);
-        const auto width = static_cast<REAL>(b.right - b.left), height = static_cast<REAL>(b.bottom - b.top);
-        RectF local(-width / 2, -height / 2, width, height);
-        if (shape.rotationDegrees || shape.flipX || shape.flipY) {
-            std::unique_ptr<Matrix> inverse(orientation.Clone());
-            if (!inverse || inverse->Invert() != Ok || path.GetBounds(&local, inverse.get()) != Ok) return RectF{};
-        }
-        return local;
-    };
-    const auto image_crop = [](const Shape& shape, const RectF& box, Bitmap& bitmap) {
-        const auto width = static_cast<double>(bitmap.GetWidth()), height = static_cast<double>(bitmap.GetHeight());
-        if (shape.stretchImage) return RectF(0, 0, static_cast<REAL>(width), static_cast<REAL>(height));
-        const double reference = image_reference_length(shape, {box.X, box.Y, box.GetRight(), box.GetBottom()});
-        const double ratio = std::max({box.Width / width, box.Height / height, reference / std::max(width, height)});
-        const auto cropWidth = static_cast<REAL>(box.Width / ratio), cropHeight = static_cast<REAL>(box.Height / ratio);
-        return RectF(static_cast<REAL>((width - cropWidth) / 2), static_cast<REAL>((height - cropHeight) / 2),
-                     cropWidth, cropHeight);
-    };
     const auto paint_image = [&](Graphics& g, const Shape& shape, const Bounds& b, GraphicsPath& path) {
         Matrix orientation;
         const auto box = object_frame(shape, b, path, orientation);
@@ -869,69 +965,23 @@ void paint_scene(Graphics& scene, RECT area, RECT clip, const ui::Context& ui, c
     };
     const auto paint_text = [&](Graphics& g, const Shape& shape, const Bounds& b, GraphicsPath& path) {
         if (shape.text.empty() || (editing && zoom * shape.textSize < 1)) return;
-        Matrix orientation;
-        const auto local = object_frame(shape, b, path, orientation);
-        if (local.Width <= 0 || local.Height <= 0) return;
-        const auto size = static_cast<REAL>(shape.textSize);
-        if (!textFont || textFont->GetSize() != size)
-            textFont.emplace(L"Segoe UI", size, FontStyleRegular, UnitPixel);
-        Color fill = shape.fillColor ? Color(*shape.fillColor) : defaultInk;
-        StringFormat format;
-        format.SetFormatFlags(shape.wrapText ? StringFormatFlagsLineLimit : StringFormatFlagsNoWrap);
-        format.SetTrimming(StringTrimmingEllipsisCharacter);
-        constexpr StringAlignment align[]{StringAlignmentNear, StringAlignmentCenter, StringAlignmentFar};
-        const int column = textColumn(shape.textPlacement), row = textRow(shape.textPlacement);
-        format.SetAlignment(align[column]);
-        format.SetLineAlignment(align[row]);
-        const REAL padding = std::min(12.f, local.Width / 8);
-        const REAL yPad = row == 1 ? 0.f : std::clamp(local.Height - textFont->GetHeight(&g), 0.f, 12.f);
-        const RectF box(local.X + padding, local.Y + (row == 0 ? yPad : 0),
-                        local.Width - 2 * padding, local.Height - yPad);
-        const auto sampleAt = [size](REAL span, int index) {
-            return span / 2 + (index - 1) * std::max(0.f, (span - size) / 2);
-        };
-        PointF inkSample{box.X + sampleAt(box.Width, column), box.Y + sampleAt(box.Height, row)};
-        if (shape.image) {
-            if (auto* bitmap = resources.image(shape.image)) {
-                const auto crop = image_crop(shape, local, *bitmap);
-                Color sample;
-                const auto x = static_cast<UINT>(crop.X + crop.Width * (inkSample.X - local.X) / local.Width);
-                const auto y = static_cast<UINT>(crop.Y + crop.Height * (inkSample.Y - local.Y) / local.Height);
-                if (bitmap->GetPixel(x, y, &sample) == Ok && sample.GetA() >= 128) fill = sample;
-            }
-        }
-        orientation.TransformPoints(&inkSample, 1);
-        const Point sample{inkSample.X, inkSample.Y};
-        ink.SetColor(ink_over(layers, sample, fill, defaultInk, background_at(doc, sample, ui), defaultInk));
-        if (shape.wrapText && box.Height < textFont->GetHeight(&g))
-            format.SetFormatFlags(StringFormatFlagsNoWrap);
-        std::wstring normalized;
-        std::wstring_view text = shape.text;
-        if (text.find(L'\r') != std::wstring_view::npos) {
-            normalized = with_line_breaks(text, L"\n");
-            text = normalized;
-        }
-        const auto state = g.Save();
-        g.SetClip(&path, CombineModeIntersect);
-        g.MultiplyTransform(&orientation);
+        TextLayout layout;
+        if (!layout.prepare(g, shape, b, path, doc, ui, resources, layers, textFont)) return;
         if (pdf) {
             GraphicsPath glyphs(FillModeWinding);
-            FontFamily family;
-            if (textFont->GetFamily(&family) != Ok ||
-                glyphs.AddString(text.data(), static_cast<INT>(text.size()), &family, FontStyleRegular,
-                                 textFont->GetSize(), box, &format) != Ok || glyphs.Transform(&orientation) != Ok) {
-                pdf->invalidate();
-                g.Restore(state);
-                return;
-            }
-            Color textColor;
-            ink.GetColor(&textColor);
+            if (!layout.outline(*textFont, glyphs)) { pdf->invalidate(); return; }
             pdf->push();
             pdf->clip(path);
-            pdf->paint(glyphs, textColor);
+            pdf->paint(glyphs, layout.ink);
             pdf->pop();
-        } else g.DrawString(text.data(), static_cast<INT>(text.size()), &*textFont, box, &format, &ink);
-        g.Restore(state);
+        } else {
+            const auto state = g.Save();
+            g.SetClip(&path, CombineModeIntersect);
+            g.MultiplyTransform(&layout.orientation);
+            ink.SetColor(layout.ink);
+            g.DrawString(layout.text.data(), static_cast<INT>(layout.text.size()), &*textFont, layout.box, &layout.format, &ink);
+            g.Restore(state);
+        }
     };
 
     std::optional<Pen> iconStroke;
@@ -1038,7 +1088,7 @@ void paint_scene(Graphics& scene, RECT area, RECT clip, const ui::Context& ui, c
             return;
         }
         GraphicsPath path;
-        shape_path(path, shape);
+        scene_path(path, shape);
         if (const auto& effect = shape.neon) {
             const Color hue = neon_ink(shape);
             const auto glow = [&](Graphics& target, double sampling) {
@@ -1182,6 +1232,81 @@ void paint_scene(Graphics& scene, RECT area, RECT clip, const ui::Context& ui, c
 
 } // namespace
 
+std::wstring outline_selection(Document& doc, std::vector<int>& indices, const ui::Context& ui,
+                               CanvasResources& resources, BatchUndo& before) {
+    using namespace Gdiplus;
+    std::ranges::sort(indices);
+    if (indices.empty() || indices.front() < 0 || static_cast<size_t>(indices.back()) >= doc.shapes.size() ||
+        std::adjacent_find(indices.begin(), indices.end()) != indices.end()) return L"문구가 있는 도형을 선택하세요.";
+    auto members = expand_groups(doc, indices);
+    std::vector<int> targets;
+    for (int i : members) {
+        const auto& s = doc.shapes[i];
+        if (s.locked) return L"잠금을 해제한 뒤 문구를 변환하세요.";
+        if (has_fill(s.kind) && s.text.find_first_not_of(L" \t\r\n") != std::wstring::npos) targets.push_back(i);
+    }
+    if (targets.empty()) return L"표시 문구가 있는 도형을 선택하세요.";
+    if (doc.shapes.size()+targets.size()>maxShapes) return L"변환 후 도형 수가 한도를 초과합니다.";
+
+    // Prepare all outlines before touching the source or its selection.
+    Bitmap sample(1,1);
+    Graphics graphics(&sample);
+    graphics.SetPageUnit(UnitPixel);
+    std::optional<Font> font;
+    std::vector<const Shape*> layers;
+    std::vector<Shape> lettering;
+    int scan = 0;
+    for (int i : targets) {
+        for (;scan<i;++scan) if (covers_background(doc.shapes[scan])) layers.push_back(&doc.shapes[scan]);
+        const auto& s = doc.shapes[i];
+        GraphicsPath path, glyphs(FillModeWinding);
+        shape_path(path, s);
+        TextLayout layout;
+        std::optional<Shape> outline;
+        if (layout.prepare(graphics,s,bounds(s),path,doc,ui,resources,layers,font) &&
+            layout.outline(*font,glyphs)) outline = glyph_shape(glyphs);
+        if (outline) outline = clip_lettering(*outline,s);
+        if (!outline) return std::to_wstring(i+1) + L"번 도형의 문구가 보이지 않거나 너무 복잡합니다. 도형을 키우거나 문구를 나눠 주세요.";
+        outline->fillColor = layout.ink.GetValue();
+        outline->strokeWidth = 0;
+        outline->transparency = s.transparency;
+        outline->component = s.component ? s.component : std::make_shared<const Component>(Component::custom);
+        if (s.text.size()<=maxLabelLength) outline->label = s.text;
+        lettering.push_back(std::move(*outline));
+    }
+    // Insert directly above each original so foreground objects still occlude it.
+    std::vector<Shape> stack;
+    stack.reserve(doc.shapes.size()+targets.size());
+    std::vector<int> selection;
+    selection.reserve(members.size()+targets.size());
+    before.insert.reserve(targets.size());
+    before.erase.reserve(2*targets.size());
+    size_t next = 0, selected = 0;
+    for (int i=0; i<static_cast<int>(doc.shapes.size()); ++i) {
+        const auto index = static_cast<int>(stack.size());
+        if (selected<members.size() && members[selected]==i) {
+            selection.push_back(index);
+            ++selected;
+        }
+        if (next==targets.size() || targets[next]!=i) {
+            stack.push_back(std::move(doc.shapes[i]));
+            continue;
+        }
+        before.insert.emplace_back(i,std::move(doc.shapes[i]));
+        before.erase.push_back(index);
+        before.erase.push_back(index+1);
+        auto& base = stack.emplace_back(before.insert.back().second);
+        base.text.clear();
+        base.wrapText = false;
+        base.component = lettering[next].component;
+        stack.push_back(std::move(lettering[next++]));
+        selection.push_back(index+1);
+    }
+    doc.shapes.swap(stack);
+    indices.swap(selection);
+    return {};
+}
+
 void paint_pdf_page(PdfPage& pdf, const ui::Context& ui, const Document& doc, CanvasResources& resources, Bounds frame) {
     Bitmap metrics(1, 1, PixelFormat32bppPARGB);
     Graphics scene(&metrics);
@@ -1221,7 +1346,10 @@ bool paint_print_page(HDC dc, const ui::Context& ui, const Document& doc, Canvas
 
 void paint_canvas_background(HDC dc, RECT clip, const ui::Context& ui, const Document& doc,
                              Point offset, double zoom, bool editing) {
-    ui::fill(dc, clip, editing && doc.artboard ? ui.colors().surface : ui.colors().canvas);
+    const auto& palette=ui.colors();
+    // Keep the pasteboard distinct without tinting the artboard or exported pixels.
+    const auto surround=ui.high_contrast()?palette.surface:palette.subtle;
+    ui::fill(dc,clip,editing && doc.artboard?surround:palette.canvas);
     if (doc.artboard && (editing || doc.artboardColor)) {
         const auto scale = static_cast<REAL>(ui.dpi() * zoom / ui::baseDpi);
         const auto& b = *doc.artboard;

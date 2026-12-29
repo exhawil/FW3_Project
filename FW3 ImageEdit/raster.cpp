@@ -1,12 +1,16 @@
 #include "raster.hpp"
+#include "raster_simd.hpp"
+#include "raster_rows.hpp"
 #include "selection.hpp"
 #include "Fw3Ui.hpp"
 #include <emmintrin.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 
 namespace edit {
@@ -67,12 +71,13 @@ std::vector<std::wstring_view> split(std::wstring_view text, wchar_t separator) 
 
 }
 
-std::shared_ptr<Image> transpose_pixels(const Image& image,bool flipX,bool flipY) {
+std::shared_ptr<Image> transpose_pixels(const Image& image,bool flipX,bool flipY,std::stop_token stop) {
     auto result=allocate(image.height,image.width);
     const int stride=flipY?-image.height:image.height;
     for(int top=0;top<image.height;top+=tileSide) {
         const int bottom=std::min(top+tileSide,image.height);
         for(int left=0;left<image.width;left+=tileSide) {
+            if(stop.stop_requested()) return {};
             const int right=std::min(left+tileSide,image.width);
             const int blockRight=right-(right-left)%4;
             int y=top;
@@ -131,13 +136,14 @@ std::shared_ptr<Image> create(int width, int height, Pixel color) {
     return image;
 }
 
-static RECT copy_translated_pixels(const Image& image,Image& output,RECT region,POINT delta) {
+static RECT copy_translated_pixels(const Image& image,Image& output,RECT region,POINT delta,std::stop_token stop={}) {
     const auto bounds=output.bounds();
     OffsetRect(&region,delta.x,delta.y);
     if(!IntersectRect(&region,&region,&bounds)) return {};
     static constexpr std::array<Pixel,1024> zero{};
     const int width=region.right-region.left;
     for(int y=region.top;y<region.bottom;++y) {
+        if(stop.stop_requested()) return {};
         const auto src=image.row(y-delta.y)+(region.left-delta.x);
         const auto dst=output.row(y)+region.left;
         if(src[0]&&src[width/2]&&src[width-1]) {
@@ -233,6 +239,15 @@ bool taper_end(Operation& op,int percent) {
 }
 
 Operation parse_operation(std::wstring_view text) {
+    if(text.starts_with(L"keep-alpha:")) {
+        text.remove_prefix(11);
+        if(!text.starts_with(L"stroke:")&&!text.starts_with(L"pencil:")&&
+           !text.starts_with(L"taper:")&&!text.starts_with(L"stabilize:"))
+            throw std::invalid_argument("Expected a brush or pencil after keep-alpha");
+        auto op=parse_operation(text);
+        op.keepAlpha=true;
+        return op;
+    }
     if(text.starts_with(L"taper:")) {
         text.remove_prefix(6);
         const auto end=text.find(L':');
@@ -425,8 +440,8 @@ Operation parse_operation(std::wstring_view text) {
     }
     const bool erase = parts[0] == L"erase";
     const bool pencil = parts[0] == L"pencil";
-    const bool cloneMerged=parts[0]==L"clone-merged";
-    const bool clone=cloneMerged||parts[0]==L"clone";
+    const bool cloneMerged=parts[0]==L"clone-merged"||parts[0]==L"heal-merged";
+    const bool clone=cloneMerged||parts[0]==L"clone"||parts[0]==L"heal";
     if (((erase||pencil) && parts.size() == 3) || ((clone||parts[0] == L"stroke") && parts.size() == 4)) {
         op.kind = erase?Kind::erase:pencil?Kind::pencil:clone?Kind::clone:Kind::stroke;
         auto width=parts[1];
@@ -449,6 +464,7 @@ Operation parse_operation(std::wstring_view text) {
         op.brush = pencil ? 1 : number(width, 1, maxBrushSize);
         if(clone) {
             op.cloneMerged=cloneMerged;
+            op.heal=parts[0].starts_with(L"heal");
             const auto source=split(parts[2],L',');
             if(source.size()!=2) throw std::invalid_argument("Expected clone source X,Y");
             op.cloneSource={number(source[0],0,maxSide-1),number(source[1],0,maxSide-1)};
@@ -513,7 +529,8 @@ std::wstring describe(const Operation& op) {
     case Kind::clone:
     case Kind::erase: {
         std::wstring result=op.kind==Kind::pencil?L"pencil:":
-            (op.kind==Kind::erase?L"erase:":op.kind==Kind::clone?(op.cloneMerged?L"clone-merged:":L"clone:"):L"stroke:")+
+            (op.kind==Kind::erase?L"erase:":op.heal?(op.cloneMerged?L"heal-merged:":L"heal:"):
+             op.kind==Kind::clone?(op.cloneMerged?L"clone-merged:":L"clone:"):L"stroke:")+
                 n(op.brush);
         if(op.kind!=Kind::pencil&&(op.strength!=100||op.hardness!=100||op.smoothStroke)) result+=L","+n(op.strength);
         if(op.kind!=Kind::pencil&&(op.hardness!=100||op.smoothStroke)) result+=L","+n(op.hardness);
@@ -528,6 +545,7 @@ std::wstring describe(const Operation& op) {
             result+=L";";
         }
         if (!op.points.empty()) result.pop_back();
+        if(op.keepAlpha) result.insert(0,L"keep-alpha:");
         return result;
     }
     }
@@ -542,14 +560,75 @@ struct WeightedPixel {
         alpha+=a;weight+=amount;
         for(unsigned i=0;i<3;++i) channels[i]+=((pixel>>(i*8))&255)*a;
     }
+    // All weights are non-negative. Split off the integer part before
+    // rounding so a value just below 0.5 cannot round up on addition.
+    static Pixel rounded(double value) {
+        const auto whole=int(value);
+        return Pixel(whole+(value-whole>=.5));
+    }
     Pixel value() const {
         if(alpha<=0 || weight<=0) return 0;
-        Pixel result=Pixel(std::clamp(std::lround(alpha/weight),0L,255L))<<24;
+        Pixel result=rounded(alpha/weight)<<24;
         if(!result) return 0;
-        for(unsigned i=0;i<3;++i) result|=Pixel(std::clamp(std::lround(channels[i]/alpha),0L,255L))<<(i*8);
+        for(unsigned i=0;i<3;++i) result|=rounded(channels[i]/alpha)<<(i*8);
         return result;
     }
 };
+
+// A partial sum covers at most 65536 pixels, so even 255 * 255 fits per sample.
+struct BoxSum { unsigned a,r,g,b; };
+static BoxSum box_sum(const Image& image,int x,int y,int w,int h,const std::stop_token& stop) {
+    const int pairs=w&~1;
+    const auto zero=_mm_setzero_si128();
+    const auto alphaBits=_mm_set_epi16(-1,0,0,0,-1,0,0,0);
+    auto lanes=zero;
+    unsigned a=0,r=0,g=0,b=0;
+    for(int j=0;j<h;++j) {
+        if(h>=128&&stop.stop_requested()) return {};
+        const auto* row=image.row(y+j)+x;
+        for(int i=0;i<pairs;i+=2) {
+            const auto p=_mm_loadl_epi64(reinterpret_cast<const __m128i*>(row+i));
+            const auto bgra=_mm_unpacklo_epi8(p,zero);
+            const auto coverage=_mm_shufflehi_epi16(_mm_shufflelo_epi16(bgra,255),255);
+            const auto products=_mm_mullo_epi16(bgra,coverage);
+            const auto weighted=_mm_or_si128(_mm_andnot_si128(alphaBits,products),_mm_and_si128(alphaBits,bgra));
+            lanes=_mm_add_epi32(lanes,_mm_add_epi32(_mm_unpacklo_epi16(weighted,zero),
+                                                   _mm_unpackhi_epi16(weighted,zero)));
+        }
+        if(w!=pairs) {
+            const auto pixel=row[pairs],alpha=pixel>>24;
+            a+=alpha;
+            r+=((pixel>>16)&255)*alpha;
+            g+=((pixel>>8)&255)*alpha;
+            b+=(pixel&255)*alpha;
+        }
+    }
+    a+=unsigned(_mm_cvtsi128_si32(_mm_srli_si128(lanes,12)));
+    r+=unsigned(_mm_cvtsi128_si32(_mm_srli_si128(lanes,8)));
+    g+=unsigned(_mm_cvtsi128_si32(_mm_srli_si128(lanes,4)));
+    b+=unsigned(_mm_cvtsi128_si32(lanes));
+    return {a,r,g,b};
+}
+
+// Integral footprints have identical weights. Keep alpha and channel
+// products exact until the final division (at most 65536 * 255 * 255).
+Pixel box_average(const Image& image,int x,int y,int w,int h,const std::stop_token& stop) {
+    const unsigned count=w*h;
+    if(w%4==0&&count<=256&&image.row(y)[x]>>24==255) {
+        const auto sums=sum_bgra_block(image.row(y)+x,image.width,w,h);
+        // Only a fully opaque block can attain the maximum alpha sum.
+        if(unsigned(_mm_extract_epi16(sums,3))==255*count) {
+            const auto avg=[&](unsigned sum){return (sum+count/2)/count;};
+            return 0xff000000u|(avg(_mm_extract_epi16(sums,2))<<16)|
+                (avg(_mm_extract_epi16(sums,1))<<8)|avg(_mm_extract_epi16(sums,0));
+        }
+    }
+    const auto [a,r,g,b]=box_sum(image,x,y,w,h,stop);
+    const auto alpha=(a+count/2)/count;
+    if(!alpha) return 0;
+    const auto channel=[&](unsigned sum){return (sum+a/2)/a;};
+    return (alpha<<24)|(channel(r)<<16)|(channel(g)<<8)|channel(b);
+}
 
 struct SampleSpan {
     double begin,end;
@@ -571,7 +650,7 @@ struct SampleSpan {
 
 namespace {
 Pixel bilinear(const Image& image,double x,double y,const Selection* selection,const RECT* limits) {
-    const int left=int(std::floor(x)),top=int(std::floor(y));
+    const int left=int(x)-(x<int(x)),top=int(y)-(y<int(y));
     const double dx=x-left,dy=y-top;
     if(limits&&left>=limits->left&&left+1<limits->right&&top>=limits->top&&top+1<limits->bottom) {
         const auto upper=image.row(top)+left,lower=image.row(top+1)+left;
@@ -618,19 +697,322 @@ std::shared_ptr<Image> rotate_pixels(const Image& source,RECT& content,RECT canv
     mapping.source_position(1,0,stepX,stepY);
     stepX-=firstX;
     stepY-=firstY;
-    for(int y=area.top;y<area.bottom;++y) {
-        if(stop.stop_requested()) return {};
+    const auto pixels=size_t(area.right-area.left)*(area.bottom-area.top);
+    // A transparent colored pixel is never a bilinear result, so it can
+    // represent a mixed block without an additional validity bitmap.
+    constexpr Pixel mixed=1;
+    constexpr int side=128;
+    const int columns=source.width/side;
+    std::vector<Pixel> flat;
+    if(quality&&pixels>=512*1024&&columns) {
+        flat.assign(columns*(source.height/side),mixed);
+        size_t solid=0;
+        for(int y=0;y+side<=source.height;y+=side) {
+            if(stop.stop_requested()) return {};
+            for(int x=0;x+side<=source.width;x+=side) {
+                const auto color=source.row(y)[x];
+                int i=0;
+                while(i<side&&uniform_pixels(source.row(y+i)+x,side,color)) ++i;
+                if(i==side) {
+                    flat[(y/side)*columns+x/side]=color>>24?color:0;
+                    ++solid;
+                }
+            }
+        }
+        if(solid*4<flat.size()) flat.clear();
+    }
+    if(!parallel_rows(area.top,area.bottom,pixels,stop,[&](int y) {
         double baseX{},baseY{};
         mapping.source_position(area.left,y,baseX,baseY);
         auto row=out->row(y)+area.left;
-        for(int x=0;x<area.right-area.left;++x) {
-            const double sx=baseX+x*stepX,sy=baseY+x*stepY;
-            if(quality) row[x]=bilinear(source,sx-.5,sy-.5,nullptr,&content);
-            else if(sx>=content.left&&sx<content.right&&sy>=content.top&&sy<content.bottom)
-                row[x]=source.row(int(sy))[int(sx)];
+        const int width=area.right-area.left;
+        int x=0;
+        while(x<width) {
+            int end=width;
+            if(!flat.empty()&&x+16<=width) {
+                end=x+16;
+                // Affine coordinates are monotone along a row. Check both
+                // ends including the full two-by-two sampling footprint.
+                const double ax=baseX+x*stepX,bx=baseX+(end-1)*stepX;
+                const double ay=baseY+x*stepY,by=baseY+(end-1)*stepY;
+                const auto left=std::min(ax,bx),top=std::min(ay,by);
+                const int col=int(left-.5)/side,r=int(top-.5)/side;
+                if(left>=content.left+.5&&top>=content.top+.5&&col<columns&&r<source.height/side&&
+                   std::max(ax,bx)<std::min<int>(content.right,(col+1)*side)-.5&&
+                   std::max(ay,by)<std::min<int>(content.bottom,(r+1)*side)-.5) {
+                    const auto color=flat[r*columns+col];
+                    if(color!=mixed) {
+                        if(color) std::fill_n(row+x,16,color);
+                        x=end;
+                        continue;
+                    }
+                }
+            }
+            for(;x<end;++x) {
+                const double sx=baseX+x*stepX,sy=baseY+x*stepY;
+                if(quality) {
+                    // Outside the bilinear footprint the fresh VirtualAlloc pages are already clear.
+                    if(sx>content.left-.5&&sx<content.right+.5&&sy>content.top-.5&&sy<content.bottom+.5)
+                        row[x]=bilinear(source,sx-.5,sy-.5,nullptr,&content);
+                }
+                else if(sx>=content.left&&sx<content.right&&sy>=content.top&&sy<content.bottom)
+                    row[x]=source.row(int(sy))[int(sx)];
+            }
+        }
+    })) return {};
+    content=area;
+    return out;
+}
+
+// Preserve fractional sample order across decoder chunks. Integral weights allow
+// exact SIMD partial sums. Round only after the entire footprint has arrived.
+static WeightedPixel accumulate_area(WeightedPixel pixel,const Image& input,int origin,int first,int last,
+                            const SampleSpan& rows,const SampleSpan& cols,bool integral,
+                            const std::stop_token& stop) {
+    if(integral) {
+        const int w=cols.last-cols.first;
+        while(first<last&&!stop.stop_requested()) {
+            const int h=std::min(last-first,65536/w);
+            const auto sums=box_sum(input,cols.first,first-origin,w,h,stop);
+            pixel.weight+=w*h;
+            pixel.alpha+=sums.a;
+            pixel.channels[0]+=sums.b;
+            pixel.channels[1]+=sums.g;
+            pixel.channels[2]+=sums.r;
+            first+=h;
+        }
+        return pixel;
+    }
+    // Vectorize channels, never successive samples. Keep the original order of
+    // additions for fractional coverage, including across stripe boundaries.
+    auto bg=_mm_loadu_pd(pixel.channels);
+    auto ra=_mm_set_pd(pixel.alpha,pixel.channels[2]);
+    double weight=pixel.weight;
+    const auto add=[&](Pixel p,double amount) {
+        const auto a=_mm_set1_pd((p>>24)*amount);
+        const auto bytes=_mm_cvtsi32_si128(int((p&0xffffffu)|0x01000000u));
+        const auto words=_mm_unpacklo_epi8(bytes,_mm_setzero_si128());
+        const auto channels=_mm_unpacklo_epi16(words,_mm_setzero_si128());
+        bg=_mm_add_pd(bg,_mm_mul_pd(_mm_cvtepi32_pd(channels),a));
+        ra=_mm_add_pd(ra,_mm_mul_pd(_mm_cvtepi32_pd(_mm_srli_si128(channels,8)),a));
+        weight+=amount;
+    };
+    const auto left=cols.weight(cols.first),right=cols.weight(cols.last-1);
+    for(int iy=first;iy<last;++iy) {
+        if((iy&63)==0&&stop.stop_requested()) return pixel;
+        const auto wy=rows.weight(iy);
+        const auto src=input.row(iy-origin);
+        add(src[cols.first],left*wy);
+        for(int ix=cols.first+1;ix<cols.last-1;++ix) add(src[ix],wy);
+        if(cols.last>cols.first+1) add(src[cols.last-1],right*wy);
+    }
+    _mm_storeu_pd(pixel.channels,bg);
+    pixel.channels[2]=_mm_cvtsd_f64(ra);
+    pixel.alpha=_mm_cvtsd_f64(_mm_unpackhi_pd(ra,ra));
+    pixel.weight=weight;
+    return pixel;
+}
+
+static bool resize_rows(const Image& input,int height,int origin,Image& out,int begin,int end,
+                        const std::stop_token& stop) {
+    const int width=input.width;
+    const auto pixels=std::max(input.count(),size_t(out.width)*(end-begin));
+    // A scanline stripe can contain millions of source pixels but very few output rows.
+    const auto run=[&](const auto& row) {
+        if(end-begin<64) return parallel_rows<1>(begin,end,pixels,stop,row);
+        return parallel_rows(begin,end,pixels,stop,row);
+    };
+    if(width==2*out.width&&height==2*out.height) {
+        // Four equal weights. Preserve straight alpha by weighting
+        // each channel before dividing by the total coverage.
+        if(!run([&](int y) {
+            const auto upper=input.row(2*y-origin),lower=input.row(2*y-origin+1);
+            auto dest=out.row(y);
+            for(int x=0;x<out.width;++x) {
+                const auto a=upper[2*x],b=upper[2*x+1],c=lower[2*x],d=lower[2*x+1];
+                if(a==b&&a==c&&a==d) {dest[x]=a>>24?a:0;continue;}
+                const auto aa=a>>24,ab=b>>24,ac=c>>24,ad=d>>24;
+                const auto total=aa+ab+ac+ad;
+                Pixel result=((total+2)/4)<<24;
+                if(result) for(unsigned shift=0;shift<24;shift+=8) {
+                    const auto channel=[&](Pixel p){return (p>>shift)&255;};
+                    const auto sum=channel(a)*aa+channel(b)*ab+channel(c)*ac+channel(d)*ad;
+                    result|=((sum+total/2)/total)<<shift;
+                }
+                dest[x]=result;
+            }
+        })) return false;
+        return true;
+    }
+    const bool integral=width%out.width==0&&height%out.height==0;
+    if(integral) {
+        const int w=width/out.width,h=height/out.height;
+        if(w*h<=65536) {
+            if(!run([&](int y) {
+                auto dest=out.row(y);
+                for(int x=0;x<out.width;++x) {
+                    if((x&63)==0&&stop.stop_requested()) return;
+                    dest[x]=box_average(input,x*w,y*h-origin,w,h,stop);
+                }
+            })) return false;
+            return true;
         }
     }
-    content=area;
+    const double sx=double(width)/out.width,sy=double(height)/out.height;
+    std::vector<SampleSpan> columns;
+    columns.reserve(out.width);
+    for(int x=0;x<out.width;++x) columns.emplace_back(x,sx,width);
+    if(!run([&](int y) {
+        const SampleSpan rows(y,sy,height);
+        auto dest=out.row(y);
+        for(int x=0;x<out.width;++x) {
+            const auto& cols=columns[x];
+            const auto pixel=accumulate_area({},input,origin,rows.first,rows.last,rows,cols,integral,stop);
+            dest[x]=pixel.value();
+        }
+    })) return false;
+    return true;
+}
+
+static int nearest_index(int index,int source,int target) {
+    return int((2LL*index+1)*source/(2LL*target));
+}
+
+static std::vector<int> nearest_columns(int width,int target) {
+    std::vector<int> columns(target);
+    for(int x=0;x<target;++x) columns[x]=nearest_index(x,width,target);
+    return columns;
+}
+
+static void nearest_row(const Pixel* source,Pixel* dest,const std::vector<int>& columns) {
+    for(size_t x=0;x<columns.size();++x) dest[x]=source[columns[x]];
+}
+
+// One outstanding resize per decoder. The caller owns both buffers and must
+// finish the previous job before reusing its source or changing job fields.
+class StripeResize {
+    const int height;
+    Image& output;
+    const std::stop_token& stop;
+    const Image* source{};
+    int origin{},begin{},end{};
+    std::exception_ptr error;
+    PTP_WORK work{};
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE,void* data,PTP_WORK) noexcept {
+        auto& job=*static_cast<StripeResize*>(data);
+        try {
+            resize_rows(*job.source,job.height,job.origin,job.output,job.begin,job.end,job.stop);
+        } catch(...) { job.error=std::current_exception(); }
+        job.source=nullptr;
+    }
+public:
+    StripeResize(bool overlap,int h,Image& out,const std::stop_token& token)
+        :height(h),output(out),stop(token),work(overlap?CreateThreadpoolWork(run,this,nullptr):nullptr) {}
+    StripeResize(const StripeResize&)=delete;
+    StripeResize& operator=(const StripeResize&)=delete;
+    ~StripeResize() {
+        if(work) {
+            WaitForThreadpoolWorkCallbacks(work,TRUE);
+            CloseThreadpoolWork(work);
+        }
+    }
+    bool submit(const Image& input,int first,int y,int last) {
+        if(work&&y) {
+            // If the pool was busy, do the unstarted job here instead of waiting.
+            WaitForThreadpoolWorkCallbacks(work,TRUE);
+            if(source) run(nullptr,this,nullptr);
+            if(error) std::rethrow_exception(error);
+        }
+        if(stop.stop_requested()) return false;
+        if(!work||last==output.height)
+            return resize_rows(input,height,first,output,y,last,stop);
+        source=&input;
+        origin=first;
+        begin=y;
+        end=last;
+        SubmitThreadpoolWork(work);
+        return true;
+    }
+};
+
+std::shared_ptr<Image> reduce_scanlines(int width,int height,SIZE target,const ScanlineReader& read,
+                                        std::stop_token stop,bool quality) {
+    if(stop.stop_requested()) return {};
+    if(!size_valid(width,height)||!size_valid(target.cx,target.cy)||target.cx>width||target.cy>height)
+        throw std::invalid_argument("Invalid scanline reduction");
+    auto out=allocate(target.cx,target.cy);
+    if(!quality) {
+        const auto columns=nearest_columns(width,target.cx);
+        auto stripe=allocate(width,std::min(height,2*1024*1024/width));
+        int y=0;
+        // Decode every row, including the tail after the last sampled pixel.
+        for(int top=0;top<height;top+=stripe->height) {
+            if(stop.stop_requested()) return {};
+            const int count=std::min(stripe->height,height-top);
+            read(top,count,stripe->row(0));
+            while(y<target.cy) {
+                if(stop.stop_requested()) return {};
+                const int row=nearest_index(y,height,target.cy)-top;
+                if(row>=count) break;
+                nearest_row(stripe->row(row),out->row(y++),columns);
+            }
+        }
+        return stop.stop_requested()?nullptr:out;
+    }
+    const double scale=double(height)/target.cy;
+    // One output row can cover the whole image. Keep only its unrounded sums.
+    const int capacity=2*1024*1024/width;
+    if(scale>capacity) {
+        auto stripe=allocate(width,capacity);
+        const bool integral=width%target.cx==0&&height%target.cy==0;
+        std::vector<WeightedPixel> sums(target.cx);
+        int y=0;
+        for(int top=0;top<height;top+=capacity) {
+            if(stop.stop_requested()) return {};
+            const int count=std::min(capacity,height-top);
+            read(top,count,stripe->row(0));
+            while(y<target.cy) {
+                const SampleSpan span(y,scale,height);
+                const int first=std::max(top,span.first),last=std::min(top+count,span.last);
+                if(first>=last) break;
+                const bool complete=last==span.last;
+                if(!parallel_rows<1>(0,target.cx,size_t(last-first)*width,stop,[&](int x) {
+                    const SampleSpan col(x,double(width)/target.cx,width);
+                    const auto sum=accumulate_area(sums[x],*stripe,top,first,last,span,col,integral,stop);
+                    if(complete) {
+                        out->row(y)[x]=sum.value();
+                        sums[x]={};
+                    } else sums[x]=sum;
+                })) return {};
+                if(!complete) break;
+                ++y;
+            }
+        }
+        return out;
+    }
+    // Divide the same ~8 MiB budget between decoder and resampler. WIC stays
+    // on the caller thread. Small stripes need enough rows to amortize dispatch.
+    const bool overlap=height>capacity&&capacity/scale>=16&&GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>=4;
+    const int rows=int(capacity/scale)/(overlap?2:1);
+    const int stripeHeight=std::min(height,int(std::ceil(rows*scale))+2);
+    auto stripe=allocate(width,stripeHeight);
+    auto prior=overlap?allocate(width,stripeHeight):stripe;
+    StripeResize job(overlap,height,*out,stop);
+    int previous=0,origin=0;
+    for(int y=0;y<target.cy;y+=rows) {
+        if(stop.stop_requested()) return {};
+        const int end=std::min<int>(y+rows,target.cy);
+        const int first=SampleSpan(y,scale,height).first;
+        const int last=SampleSpan(end-1,scale,height).last;
+        if(first>previous||first<previous-1||last-first>stripe->height)
+            throw std::runtime_error("Invalid scanline bounds");
+        if(first<previous) std::copy_n(prior->row(first-origin),width,stripe->row(0));
+        if(last>previous) read(previous,last-previous,stripe->row(previous-first));
+        if(!job.submit(*stripe,first,y,end)) return {};
+        stripe.swap(prior);
+        origin=first;
+        previous=last;
+    }
     return out;
 }
 
@@ -650,53 +1032,34 @@ std::shared_ptr<Image> transform(const std::shared_ptr<Image>& source,const Oper
             region.bottom > height || IsRectEmpty(&region))
             throw std::invalid_argument("Crop rectangle is outside the image");
         auto out = allocate(region.right - region.left, region.bottom - region.top);
-        for (int y = 0; y < out->height; ++y)
+        for (int y = 0; y < out->height; ++y) {
+            if(stop.stop_requested()) return {};
             std::memcpy(out->row(y), input.row(y + region.top) + region.left, out->stride());
+        }
         return out;
     }
     if(op.kind==Kind::canvasSize) {
         auto out=allocate(op.width,op.height);
-        copy_translated_pixels(input,*out,input.bounds(),canvas_offset(op,width,height));
-        return out;
+        copy_translated_pixels(input,*out,input.bounds(),canvas_offset(op,width,height),stop);
+        return stop.stop_requested()?nullptr:out;
     }
     if (op.kind == Kind::resize) {
+        if(stop.stop_requested()) return {};
         auto out = allocate(op.width, op.height);
-        if(op.quality) {
-            const double sx=double(width)/op.width,sy=double(height)/op.height;
-            std::vector<SampleSpan> columns;
-            columns.reserve(op.width);
-            for(int x=0;x<op.width;++x) columns.emplace_back(x,sx,width);
-            for(int y=0;y<op.height;++y) {
-                const SampleSpan rows(y,sy,height);
-                auto dest=out->row(y);
-                for(int x=0;x<op.width;++x) {
-                    const auto& cols=columns[x];
-                    WeightedPixel pixel;
-                    for(int iy=rows.first;iy<rows.last;++iy) {
-                        const auto wy=rows.weight(iy);
-                        const auto src=input.row(iy);
-                        for(int ix=cols.first;ix<cols.last;++ix) pixel.add(src[ix],cols.weight(ix)*wy);
-                    }
-                    dest[x]=pixel.value();
-                }
-            }
-            return out;
-        }
+        if(op.quality) return resize_rows(input,height,0,*out,0,op.height,stop)?out:nullptr;
         // Nearest neighbor: precompute the horizontal sampling map once.
-        std::vector<int> columns(op.width);
-        for (int x = 0; x < op.width; ++x) columns[x] = int((2LL*x + 1) * width / (2LL*op.width));
+        const auto columns=nearest_columns(width,op.width);
         for (int y = 0; y < op.height; ++y) {
-            const auto row = input.row(int((2LL*y + 1) * height / (2LL*op.height)));
-            auto dst = out->row(y);
-            for (int x = 0; x < op.width; ++x) dst[x] = row[columns[x]];
+            if(stop.stop_requested()) return {};
+            nearest_row(input.row(nearest_index(y,height,op.height)),out->row(y),columns);
         }
         return out;
     }
     if(op.kind==Kind::rotate||op.kind==Kind::rotateCounterclockwise)
-        return transpose_pixels(input,op.kind==Kind::rotate,op.kind==Kind::rotateCounterclockwise);
+        return transpose_pixels(input,op.kind==Kind::rotate,op.kind==Kind::rotateCounterclockwise,stop);
     if(op.kind==Kind::flipX||op.kind==Kind::flipY||op.kind==Kind::rotate180)
         return mirror_pixels(input,input.bounds(),
-            op.kind==Kind::rotate180?Mirror::both:op.kind==Kind::flipX?Mirror::horizontal:Mirror::vertical);
+            op.kind==Kind::rotate180?Mirror::both:op.kind==Kind::flipX?Mirror::horizontal:Mirror::vertical,stop);
     const bool reuse=!stop.stop_possible()&&source.use_count()==1;
     auto out=reuse?source:allocate(width,height);
     const auto color_rows=[&](auto row_effect) {
@@ -978,11 +1341,12 @@ RECT mirror_bounds(RECT region,int width,int height,Mirror mirror) {
     return region;
 }
 
-std::shared_ptr<Image> mirror_pixels(const Image& source,RECT region,Mirror mirror) {
+std::shared_ptr<Image> mirror_pixels(const Image& source,RECT region,Mirror mirror,std::stop_token stop) {
     const auto shifted=mirror_bounds(region,source.width,source.height,mirror);
     auto result=allocate(source.width,source.height);
     const int length=region.right-region.left;
     for(int y=shifted.top;y<shifted.bottom;++y) {
+        if(stop.stop_requested()) return {};
         const auto row=source.row(mirror==Mirror::horizontal?y:source.height-1-y)+region.left;
         const auto output=result->row(y)+shifted.left;
         if(mirror==Mirror::vertical) std::copy_n(row,length,output);
@@ -1038,25 +1402,56 @@ void feather_line(int count,int radius,Read read,Write write) {
 }
 }
 
-std::shared_ptr<Image> feather_mask(const Image& source,RECT content,int radius,std::stop_token stop) {
+std::shared_ptr<Image> feather_mask(RECT bounds,RECT content,int radius,std::stop_token stop,
+                                    const Image* source,const Selection* selection) {
     RECT region=content;
     InflateRect(&region,radius,radius);
-    const auto bounds=source.bounds();
     IntersectRect(&region,&region,&bounds);
-    auto result=allocate(source.width,source.height);
+    auto result=allocate(bounds.right,bounds.bottom);
     constexpr int block=128;
     const auto normalization=int64_t(radius+1)*(radius+1)*(radius+1)*(radius+1);
-    std::vector<int> horizontal(size_t(std::min(block,source.width))*(std::min(block,source.height)+2*radius));
+    // A rectangle is the outer product of two binary intervals. Round only after both passes.
+    if(selection&&selection->mask.empty()) {
+        const auto weights=[&](int size,int first,int last) {
+            std::vector<int> values(size,0);
+            feather_line(size,radius,[&](int i) {
+                const auto p=std::clamp(i,0,size-1);
+                return int(p>=first&&p<last);
+            },[&](int i,int64_t value){values[i]=int(value);});
+            return values;
+        };
+        const auto xs=weights(result->width,content.left,content.right);
+        const auto ys=weights(result->height,content.top,content.bottom);
+        for(int y=region.top;y<region.bottom;++y) {
+            if(stop.stop_requested()) return {};
+            auto row=result->row(y);
+            const auto scale=int64_t(255)*ys[y];
+            for(int x=region.left;x<region.right;++x) {
+                const Pixel alpha=Pixel((scale*xs[x]+normalization/2)/normalization);
+                row[x]=alpha?(alpha<<24)|0x00ffffffu:0;
+            }
+        }
+        return result;
+    }
+    std::vector<int> horizontal(size_t(std::min(block,result->width))*(std::min(block,result->height)+2*radius));
     for(int top=region.top;top<region.bottom;top+=block) {
         const int height=std::min(block,int(region.bottom)-top);
-        const int start=std::max(0,top-radius),end=std::min(source.height,top+height+radius);
+        const int start=std::max(0,top-radius),end=std::min(result->height,top+height+radius);
         for(int left=region.left;left<region.right;left+=block) {
             if(stop.stop_requested()) return {};
             const int width=std::min(block,int(region.right)-left);
             for(int y=start;y<end;++y) {
-                const auto input=source.row(y);
+                const auto input=source?source->row(y):nullptr;
                 const auto sums=horizontal.data()+size_t(y-start)*width;
-                feather_line(width,radius,[&](int i) {return int(input[std::clamp(left+i,0,source.width-1)]>>24);},
+                if(selection&&(y<content.top||y>=content.bottom)) {
+                    std::fill_n(sums,width,0);
+                    continue;
+                }
+                const auto binary=selection?selection->mask_row(content.left,y):nullptr;
+                feather_line(width,radius,[&](int i) {
+                    const int x=std::clamp(left+i,0,result->width-1);
+                    return input?int(input[x]>>24):x>=content.left&&x<content.right&&binary[x-content.left]?255:0;
+                },
                     [&](int i,int64_t weighted) {sums[i]=int(weighted);});
             }
             for(int x=0;x<width;++x) {
@@ -1167,19 +1562,32 @@ std::shared_ptr<Image> filter_pixels(const Image& source,RECT content,RECT regio
     return result;
 }
 
+void RecoveryRead::preserve(const Image& image,RECT area) {
+    if(cancelled) return;
+    std::lock_guard lock(mutex);
+    try {
+        // Limit temporary pixel storage even for an unusually slow disk.
+        if(protectedLayer!=&image||original.bytes()>=16u*1024*1024) cancelled=true;
+        else original.remember(image,area);
+    } catch(const std::bad_alloc&) {
+        cancelled=true;
+    }
+}
+
 void Patch::remember(const Image& image, RECT region) {
     if(region.left>=lastCaptured_.left&&region.top>=lastCaptured_.top&&
        region.right<=lastCaptured_.right&&region.bottom<=lastCaptured_.bottom) return;
-    const RECT covered{(region.left/tileSide)*tileSide,(region.top/tileSide)*tileSide,
-        ((region.right+tileSide-1)/tileSide)*tileSide,((region.bottom+tileSide-1)/tileSide)*tileSide};
-    for(int y=covered.top;y<covered.bottom;y+=tileSide) {
-        for(int x=covered.left;x<covered.right;x+=tileSide) {
-            const int index = (y / tileSide) * (maxSide / tileSide) + x / tileSide;
+    const int side=1<<shift_,mask=side-1;
+    const RECT covered{region.left&~mask,region.top&~mask,(region.right+mask)&~mask,(region.bottom+mask)&~mask};
+    for(int y=covered.top;y<covered.bottom;y+=side) {
+        for(int x=covered.left;x<covered.right;x+=side) {
+            const int index=tile_index(x,y);
             if (tiles_.contains(index)) continue;
-            const int width = std::min(tileSide, image.width - x);
-            const int height = std::min(tileSide, image.height - y);
+            const int width = std::min(side, image.width - x);
+            const int height = std::min(side, image.height - y);
             const auto count=size_t(width)*height;
             Tile tile{{x,y,x+width,y+height},std::make_unique_for_overwrite<Pixel[]>(count)};
+            if(auto writer=writer_.lock()) writer->preserve(image,tile.area);
             for (int i = 0; i < height; ++i)
                 std::memcpy(tile.data.get()+size_t(i)*width,image.row(y+i)+x,size_t(width)*sizeof(Pixel));
             tiles_.emplace(index, std::move(tile));
@@ -1190,26 +1598,15 @@ void Patch::remember(const Image& image, RECT region) {
 }
 
 const Pixel* Patch::original_row(const Image& image,int x,int y) const {
-    const int index=(y/tileSide)*(maxSide/tileSide)+x/tileSide;
+    const int index=tile_index(x,y);
     const auto found=tiles_.find(index);
     if(found==tiles_.end()) return image.row(y)+x;
     const auto& tile=found->second;
     return tile.data.get()+size_t(y-tile.area.top)*(tile.area.right-tile.area.left)+x-tile.area.left;
 }
 
-uint8_t* StrokeCoverage::row(int x,int y) {
-    const int index=(y/tileSide)*(maxSide/tileSide)+x/tileSide;
-    auto found=tiles_.find(index);
-    if(found==tiles_.end())
-        found=tiles_.emplace(index,std::make_unique<uint8_t[]>(tileSide*tileSide)).first;
-    return found->second.get()+(y%tileSide)*tileSide+x%tileSide;
-}
-
-uint16_t* StrokeCoverage::edge_row(int x,int y) {
-    const int index=(y/tileSide)*(maxSide/tileSide)+x/tileSide;
-    auto& tile=edges_[index];
-    if(!tile) tile=std::make_unique<uint16_t[]>(tileSide*tileSide);
-    return tile.get()+(y%tileSide)*tileSide+x%tileSide;
+StrokeCoverage::Tile& StrokeCoverage::tile(int x,int y) {
+    return tiles_[(y/side)*(maxSide/side)+x/side];
 }
 
 RECT Patch::swap(Image& image,bool restoreOnly) {
@@ -1227,16 +1624,72 @@ RECT Patch::swap(Image& image,bool restoreOnly) {
     return changed;
 }
 
-static Pixel stroke_pixel(Pixel original,Pixel color,unsigned weight,bool paintOver) {
+static Pixel stroke_pixel(Pixel original,Pixel color,unsigned weight,bool paintOver,bool keepAlpha) {
+    if(keepAlpha) {
+        if(!(original>>24)) return original;
+        // Source-atop in straight alpha. Paint opacity changes RGB only.
+        const unsigned t=((color>>24)*weight+127)/255;
+        const Pixel rgb=mix_pixels(original|0xff000000u,color|0xff000000u,t);
+        return (original&0xff000000u)|(rgb&0xffffffu);
+    }
     if(!paintOver) return mix_pixels(original,color,weight);
     const unsigned alpha=((color>>24)*weight+128)/256;
     if(!alpha) return original;
     if(alpha==255||!(original>>24)) return (alpha<<24)|(color&0xffffffu);
     const unsigned back=(original>>24)*(255-alpha),front=alpha*255,total=front+back;
     Pixel result=((total+127)/255)<<24;
+    if(!((color^original)&0xffffffu)) return result|(color&0xffffffu);
+    if((original>>24)==255) {
+        // The common factor 255 cancels. Round two channels independently
+        // in 16-bit lanes, using the exact division by 255 for sums <= 65025.
+        constexpr unsigned lanes=0x00ff00ffu;
+        const auto rb=(original&lanes)*(255-alpha)+(color&lanes)*alpha+0x00800080u;
+        const auto g=(((original>>8)&255)*(255-alpha)+((color>>8)&255)*alpha+127)/255;
+        return result|((rb+((rb>>8)&lanes))>>8&lanes)|(g<<8);
+    }
     for(unsigned shift=0;shift<24;shift+=8)
         result|=((((color>>shift)&255)*front+((original>>shift)&255)*back+total/2)/total)<<shift;
     return result;
+}
+
+// Compare matching points just outside the dab. Keep the correction fixed for the
+// entire stroke so overlapping segments cannot feed the repair back into itself.
+static std::array<int,3> heal_offset(const Image& reference,const Operation& op) {
+    const int r=(op.brush+1)/2+1;
+    std::array<int,3> delta{};
+    int total=0;
+    const auto bounds=reference.bounds();
+    for(int i=0;i<24;++i) {
+        const double angle=i*(6.283185307179586/24);
+        const LONG x=std::lround(r*std::cos(angle)),y=std::lround(r*std::sin(angle));
+        POINT a{op.cloneSource.x+x,op.cloneSource.y+y},b{op.points.front().x+x,op.points.front().y+y};
+        if(!PtInRect(&bounds,a)||!PtInRect(&bounds,b)) continue;
+        const Pixel from=reference.row(a.y)[a.x],to=reference.row(b.y)[b.x];
+        const int weight=std::min(from,to)>>24;
+        for(int k=0;k<3;++k)
+            delta[k]+=weight*(int((to>>(8*k))&255)-int((from>>(8*k))&255));
+        total+=weight;
+    }
+    if(total) for(auto& d:delta) d=(d+(d<0?-total:total)/2)/total;
+    return delta;
+}
+
+// Four constant-radius round samples, in the same arithmetic order as the
+// scalar coverage calculation. Only the valid lanes are consumed at row ends.
+static unsigned soft_samples(float column,float row,float dx,float dy,float inverseLength,
+                             float outerSquared,float inverseFade) {
+    const auto x=_mm_add_ps(_mm_set1_ps(column),_mm_setr_ps(0,1,2,3));
+    const auto dot=_mm_add_ps(_mm_mul_ps(x,_mm_set1_ps(dx)),_mm_set1_ps(row*dy));
+    const auto unit=[](__m128 v){return _mm_min_ps(_mm_set1_ps(1),_mm_max_ps(_mm_setzero_ps(),v));};
+    const auto t=unit(_mm_mul_ps(dot,_mm_set1_ps(inverseLength)));
+    const auto u=_mm_sub_ps(x,_mm_mul_ps(t,_mm_set1_ps(dx)));
+    const auto v=_mm_sub_ps(_mm_set1_ps(row),_mm_mul_ps(t,_mm_set1_ps(dy)));
+    const auto d=_mm_sub_ps(_mm_sub_ps(_mm_set1_ps(outerSquared),_mm_mul_ps(u,u)),_mm_mul_ps(v,v));
+    const auto f=unit(_mm_mul_ps(d,_mm_set1_ps(inverseFade)));
+    const auto a=_mm_mul_ps(_mm_mul_ps(f,f),_mm_sub_ps(_mm_set1_ps(3),_mm_add_ps(f,f)));
+    const auto values=_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(a,_mm_set1_ps(255)),_mm_set1_ps(.5f)));
+    const auto words=_mm_packs_epi32(values,values);
+    return unsigned(_mm_cvtsi128_si32(_mm_packus_epi16(words,words)));
 }
 
 static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RECT clip,Patch* undo,
@@ -1289,7 +1742,23 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
     }
     const float inner=std::min(radius*op.hardness/100.f,op.smoothStroke?radius-.5f:radius);
     const float outerSquared=extent*extent;
-    const float inverseFade=1.f/(outerSquared-inner*inner);
+    const bool hard=outerSquared==inner*inner;
+    const float inverseFade=hard?0.f:1.f/(outerSquared-inner*inner);
+    const bool softRound=paintOver&&!aa&&!hard&&!angled&&delta==0&&!op.keepAlpha&&!op.grain&&
+        !op.pickup&&!source.image&&(!selection||selection->mask.empty())&&diameter>=16;
+    // The subpixel grid rotates with the tip, not with each sampled pixel.
+    __m128 gridX[4],gridY[4];
+    if(aa) {
+        const auto ox=_mm_setr_ps(-.375f,-.125f,.125f,.375f);
+        for(int j=0;j<4;++j) {
+            const float oy=(j-1.5f)*.25f;
+            gridX[j]=angled?_mm_sub_ps(_mm_mul_ps(ox,_mm_set1_ps(.8f)),_mm_set1_ps(.6f*oy)):ox;
+            gridY[j]=angled?_mm_mul_ps(_mm_add_ps(_mm_mul_ps(ox,_mm_set1_ps(.6f)),
+                _mm_set1_ps(.8f*oy)),_mm_set1_ps(aspect)):_mm_set1_ps(oy);
+        }
+    }
+    if(op.heal&&!source.coverage->healOffset)
+        source.coverage->healOffset=heal_offset(*source.image,op);
     const int top=std::max(int(clip.top),int(std::ceil(std::min(startY,startY+dy)-extent)));
     const int bottom=std::min(int(clip.bottom),int(std::floor(std::max(startY,startY+dy)+extent))+1);
     const bool masked=selection&&!selection->mask.empty();
@@ -1311,10 +1780,13 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
         const float rowY=y-startY;
         for(int x=left;x<right;) {
             const int sourceX=x+source.offset.x;
-            int length=std::min(right-x,tileSide-x%tileSide);
-            if(source.snapshot) length=std::min(length,tileSide-sourceX%tileSide);
+            constexpr int side=StrokeCoverage::side;
+            int length=std::min(right-x,undo?undo->row_remaining(x):side-x%side);
+            if(source.snapshot) length=std::min(length,source.snapshot->row_remaining(sourceX));
             const int end=x+length;
-            const auto previous=source.coverage->row(x,y);
+            auto& tile=source.coverage->tile(x,y);
+            const int offset=(y%side)*side+x%side;
+            const auto previous=tile.amount+offset;
             // A fully covered part of this stroke cannot gain any more paint.
             if(length>=16&&previous[0]==255&&previous[length-1]==255&&
                std::all_of(previous,previous+length,[](uint8_t v){return v==255;})) {
@@ -1324,8 +1796,37 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
             const Pixel* sampled=nullptr;
             const Pixel* original=nullptr;
             bool changed=false;
+            const auto begin_span=[&] {
+                if(undo) {
+                    undo->remember(image,{x,y,end,y+1});
+                    original=undo->original_row(image,x,y);
+                } else if(source.originalDestination) original=source.originalDestination->row(y)+x;
+                if(source.image)
+                    sampled=source.snapshot?source.snapshot->original_row(*source.image,sourceX,sourceY):
+                        source.image->row(sourceY)+sourceX;
+                const RECT change{x,y,end,y+1};
+                UnionRect(&dirty,&dirty,&change);
+                changed=true;
+            };
+            if(softRound) {
+                for(int i=0;i<length;i+=4) {
+                    auto samples=soft_samples(x+i-startX,rowY,tx,ty,inverseLength,outerSquared,inverseFade);
+                    for(int k=i;samples&&k<length;++k,samples>>=8) {
+                        const auto amount=uint8_t(samples);
+                        if(amount<=previous[k]) continue;
+                        const unsigned weight=(strength*amount+127)/255;
+                        if(!weight) continue;
+                        if(!changed) begin_span();
+                        previous[k]=amount;
+                        dest[x+k]=stroke_pixel(original?original[k]:source.initialDestination,first,weight,true,false);
+                    }
+                }
+                x=end;
+                continue;
+            }
             for(int px=x;px<end;++px) {
                 if(previous[px-x]==255||(selected&&!selected[px-left])) continue;
+                if(op.keepAlpha&&!(dest[px]>>24)) continue;
                 const float column=nibX(px-startX,rowY),tipY=nibY(px-startX,rowY);
                 const float along=column*tx+tipY*ty;
                 const float t=delta==0?std::clamp(along*inverseLength,0.f,1.f):
@@ -1338,22 +1839,32 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
                     if(rad<margin||dist>(rad-margin)*(rad-margin)) {
                         // Union subsamples across segments before compositing the stroke.
                         unsigned bits=0;
-                        for(int j=0;j<4;++j) for(int i=0;i<4;++i) {
-                            const float ox=(i-1.5f)*.25f,oy=(j-1.5f)*.25f;
-                            const float sx=column+nibX(ox,oy),sy=tipY+nibY(ox,oy);
-                            const float q=nested?(delta>0?1.f:0.f):
-                                std::clamp((sx*tx+sy*ty+startRadius*delta)/(lengthSquared-delta*delta),0.f,1.f);
-                            const float w=startRadius+q*delta,xx=sx-q*tx,yy=sy-q*ty;
-                            if(xx*xx+yy*yy<=w*w) bits|=1u<<(j*4+i);
+                        // Four horizontal samples per SSE2 vector. Preserve the scalar
+                        // evaluation order so a sample exactly on the edge stays inside.
+                        const auto vx=_mm_set1_ps(tx),vy=_mm_set1_ps(ty);
+                        for(int j=0;j<4;++j) {
+                            const auto sx=_mm_add_ps(_mm_set1_ps(column),gridX[j]),sy=_mm_add_ps(_mm_set1_ps(tipY),gridY[j]);
+                            auto q=_mm_set1_ps(delta>0?1.f:0.f);
+                            if(!nested) {
+                                const auto dot=_mm_add_ps(_mm_mul_ps(sx,vx),_mm_mul_ps(sy,vy));
+                                q=_mm_div_ps(_mm_add_ps(dot,_mm_set1_ps(startRadius*delta)),_mm_set1_ps(lengthSquared-delta*delta));
+                                q=_mm_min_ps(_mm_set1_ps(1.f),_mm_max_ps(_mm_setzero_ps(),q));
+                            }
+                            const auto w=_mm_add_ps(_mm_set1_ps(startRadius),_mm_mul_ps(q,_mm_set1_ps(delta)));
+                            const auto xx=_mm_sub_ps(sx,_mm_mul_ps(q,vx)),yy=_mm_sub_ps(sy,_mm_mul_ps(q,vy));
+                            const auto d2=_mm_add_ps(_mm_mul_ps(xx,xx),_mm_mul_ps(yy,yy));
+                            bits|=unsigned(_mm_movemask_ps(_mm_cmple_ps(d2,_mm_mul_ps(w,w))))<<(j*4);
                         }
                         if(!bits) continue;
-                        auto edge=source.coverage->edge_row(px,y);
-                        *edge|=uint16_t(bits);
-                        amount=uint8_t((std::popcount(unsigned(*edge))*255+8)/16);
+                        if(!tile.edges) tile.edges=std::make_unique<uint16_t[]>(side*side);
+                        auto& edge=tile.edges[offset+(px-x)];
+                        edge|=uint16_t(bits);
+                        amount=uint8_t((std::popcount(unsigned(edge))*255+8)/16);
                     }
                 } else {
                 float fade;
-                if(delta==0) fade=std::clamp((outerSquared-u*u-v*v)*inverseFade,0.f,1.f);
+                if(hard&&delta==0) fade=u*u+v*v<=outerSquared?1.f:0.f;
+                else if(delta==0) fade=std::clamp((outerSquared-u*u-v*v)*inverseFade,0.f,1.f);
                 else if(op.hardness<100) {
                     // Soft dabs peak at the smallest distance relative to the local
                     // radius. The outline tangent alone cuts notches into a taper.
@@ -1389,21 +1900,30 @@ static RECT feathered_stroke(Image& image,POINT a,POINT b,const Operation& op,RE
                 if(amount<=previous[px-x]) continue;
                 const unsigned weight=(strength*amount+127)/255;
                 if(!weight) continue;
-                if(!changed) {
-                    if(undo) {
-                        undo->remember(image,{x,y,end,y+1});
-                        original=undo->original_row(image,x,y);
-                    } else if(source.originalDestination) original=source.originalDestination->row(y)+x;
-                    if(source.image)
-                        sampled=source.snapshot?source.snapshot->original_row(*source.image,sourceX,sourceY):
-                            source.image->row(sourceY)+sourceX;
-                    const RECT change{x,y,end,y+1};
-                    UnionRect(&dirty,&dirty,&change);
-                    changed=true;
-                }
+                if(!changed) begin_span();
                 previous[px-x]=amount;
-                dest[px]=stroke_pixel(original?original[px-x]:source.initialDestination,
-                    sampled?sampled[px-x]:first==last?first:mix_pixels(first,last,unsigned(t*256)),weight,paintOver);
+                const Pixel prior=original?original[px-x]:source.initialDestination;
+                if(op.heal) {
+                    const Pixel sample=sampled[px-x];
+                    if(!(sample>>24)) continue;
+                    const bool empty=!(prior>>24);
+                    if(empty) {
+                        if(!op.cloneMerged) continue;
+                        // A new retouch layer must not increase the composite alpha at soft edges.
+                        const Pixel under=source.snapshot?*source.snapshot->original_row(*source.image,px,y):
+                            source.image->row(y)[px];
+                        if((under>>24)!=255) continue;
+                    }
+                    Pixel corrected=sample&0xff000000u;
+                    for(int k=0;k<3;++k) {
+                        const int c=int((sample>>(8*k))&255)+(*source.coverage->healOffset)[k];
+                        corrected|=Pixel(std::clamp(c,0,255))<<(8*k);
+                    }
+                    dest[px]=stroke_pixel(prior,corrected,weight,empty,!empty);
+                    continue;
+                }
+                dest[px]=stroke_pixel(prior,
+                    sampled?sampled[px-x]:first==last?first:mix_pixels(first,last,unsigned(t*256)),weight,paintOver,op.keepAlpha);
             }
             x=end;
         }
@@ -1435,7 +1955,7 @@ RECT stroke(Image& image, POINT a, POINT b, const Operation& op, RECT clip, Patc
             const auto selected=masked?selection->mask_row(left,y):nullptr;
             for(int x=left;x<right;) {
                 const int sourceX=x+source.offset.x;
-                int length=source.snapshot?std::min(right-x,tileSide-sourceX%tileSide):right-x;
+                int length=source.snapshot?std::min(right-x,source.snapshot->row_remaining(sourceX)):right-x;
                 const auto original=source.snapshot?source.snapshot->original_row(*source.image,sourceX,sourceY):
                     source.image->row(sourceY)+sourceX;
                 if(blend==256) {
@@ -1445,7 +1965,7 @@ RECT stroke(Image& image, POINT a, POINT b, const Operation& op, RECT clip, Patc
                     // When the active layer starts empty, the window can undo
                     // by removing the new raster and doesn't need pixel tiles.
                     const auto destination=undo?undo->original_row(image,x,y):nullptr;
-                    if(destination) length=std::min(length,tileSide-x%tileSide);
+                    if(destination) length=std::min(length,undo->row_remaining(x));
                     for(int i=0;i<length;++i) if(!selected||selected[x-left+i])
                         row[x+i]=mix_pixels(destination?destination[i]:0u,original[i],blend);
                 }
@@ -1455,11 +1975,11 @@ RECT stroke(Image& image, POINT a, POINT b, const Operation& op, RECT clip, Patc
             const auto selected=masked?selection->mask_row(left,y):nullptr;
             const bool paintOver=!source.mask&&op.kind==Kind::stroke;
             for(int x=left;x<right;) {
-                const int length=std::min(right-x,tileSide-x%tileSide);
+                const int length=undo?std::min(right-x,undo->row_remaining(x)):right-x;
                 const auto original=undo?undo->original_row(image,x,y):
                     source.originalDestination?source.originalDestination->row(y)+x:nullptr;
                 for(int i=0;i<length;++i) if(!selected||selected[x-left+i])
-                    row[x+i]=stroke_pixel(original?original[i]:source.initialDestination,color,blend,paintOver);
+                    row[x+i]=stroke_pixel(original?original[i]:source.initialDestination,color,blend,paintOver,op.keepAlpha);
                 x+=length;
             }
         } else if(!masked) std::fill(row+left,row+right,color);

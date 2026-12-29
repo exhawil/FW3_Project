@@ -114,9 +114,10 @@ class MailSearchCache {
         bool unread, ascending, wholeMailbox;
         SummaryOrder order;
         SearchField field;
-        std::vector<Id> ids;
+        bool scanned;
+        SummarySearch result;
     };
-    std::optional<Entry> previous;
+    std::vector<Entry> recent;
 };
 struct SummaryCursor {
     std::string_view date;

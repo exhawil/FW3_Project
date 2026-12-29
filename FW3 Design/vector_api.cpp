@@ -91,38 +91,7 @@ void add_lettering_schema(JsonObject& request) {
     })"));
 }
 
-// Store the whole run as a single compound, including the holes in letters and digits.
-std::optional<Shape> outline_text(std::wstring_view text, Bounds area, bool bold, std::uint32_t ink) {
-    const auto [l,t,r,b] = area;
-    Gdiplus::FontFamily family(std::ranges::any_of(text,[](wchar_t c){return c>=0x3000;})
-                                ? L"Malgun Gothic" : L"Segoe UI");
-    Gdiplus::GraphicsPath path;
-    const auto style = bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular;
-    if (path.AddString(text.data(),static_cast<INT>(text.size()),&family,style,128.f,
-                       Gdiplus::PointF(0,0),Gdiplus::StringFormat::GenericTypographic()) != Gdiplus::Ok ||
-        path.Flatten(nullptr,.35f) != Gdiplus::Ok) return {};
-    const int n = path.GetPointCount();
-    Gdiplus::RectF bounds;
-    if (n<3 || n>static_cast<int>(maxContourPoints) || path.GetBounds(&bounds)!=Gdiplus::Ok ||
-        bounds.Width<=0 || bounds.Height<=0) return {};
-    std::vector<Gdiplus::PointF> vertices(n);
-    std::vector<BYTE> types(n);
-    if (path.GetPathPoints(vertices.data(),n)!=Gdiplus::Ok || path.GetPathTypes(types.data(),n)!=Gdiplus::Ok) return {};
-    const double factor=std::min((r-l)/bounds.Width,(b-t)/bounds.Height);
-    const double x=(l+r)/2-(bounds.X+bounds.Width/2)*factor;
-    const double y=(t+b)/2-(bounds.Y+bounds.Height/2)*factor;
-    Contours contours;
-    for (int i=0;i<n;++i) {
-        if ((types[i]&Gdiplus::PathPointTypePathTypeMask)==Gdiplus::PathPointTypeStart) contours.emplace_back();
-        if (contours.empty()) return {};
-        contours.back().push_back({x+factor*vertices[i].X,y+factor*vertices[i].Y});
-    }
-    auto shape=make_compound(std::move(contours));
-    if (!shape) return {};
-    shape->fillColor=ink;
-    shape->strokeWidth=0;
-    return shape;
-}
+
 
 // Convert once at generation time. The saved compound has no font dependency.
 std::optional<Shape> outline_label(const JsonObject& label, double scale, bool mono) {
@@ -132,7 +101,7 @@ std::optional<Shape> outline_label(const JsonObject& label, double scale, bool m
     if (!valid_annotation(text,80) || text.empty() || box.Size()!=4 || !ink || !(*ink>>24)) return {};
     const double l=box.GetNumberAt(0), t=box.GetNumberAt(1), r=box.GetNumberAt(2), b=box.GetNumberAt(3);
     if (!(0<=l && l<r && r<=256 && 0<=t && t<b && b<=256)) return {};
-    return outline_text(text, {l*scale,t*scale,r*scale,b*scale}, label.GetNamedBoolean(L"bold"),
+    return vector_text(text, {l*scale,t*scale,r*scale,b*scale}, label.GetNamedBoolean(L"bold"),
                         mono ? gray(*ink) : *ink);
 }
 
@@ -323,17 +292,7 @@ std::wstring send_request(std::wstring& key, std::string& body, std::string& res
 }
 }
 
-std::optional<Shape> vector_text(std::wstring_view text, Bounds area) {
-    if (text.size() > 80 || text.find_first_not_of(L' ') == text.npos ||
-        !(area.left < area.right && area.top < area.bottom)) return {};
-    for (wchar_t c : text)
-        if (c != L' ' && !(c >= L'0' && c <= L'9') && !(c >= L'A' && c <= L'Z') && !(c >= L'a' && c <= L'z'))
-            return {};
-    auto shape = outline_text(text, area, false, 0xff000000);
-    if (!shape || !valid(*shape)) return {};
-    shape->label = text;
-    return shape;
-}
+
 
 std::wstring vector_from_json(std::string_view input, Document& item, const VectorOptions& options) {
     if (input.size()>1024*1024) return badVector;

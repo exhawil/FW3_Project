@@ -1,6 +1,5 @@
 #include "panels.hpp"
 #include "resource.h"
-#include "toolbar.hpp"
 #include <commctrl.h>
 #include <shobjidl.h>
 #include <windowsx.h>
@@ -142,11 +141,6 @@ INT_PTR CALLBACK filterProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         auto& context = *reinterpret_cast<FilterDialog*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         context.appearance.apply(dialog, GetDpiForWindow(dialog));
-        toolbar::attach(GetDlgItem(dialog, IDOK), toolbar::Glyph::Apply, context.appearance.core);
-        for (const int id : {IDCANCEL, ID_FILTER_RESET})
-            toolbar::attach(GetDlgItem(dialog, id), toolbar::Glyph::Plain, context.appearance.core);
-        for (const int id : {ID_FILTER_USE_FROM, ID_FILTER_USE_TO})
-            toolbar::attach(GetDlgItem(dialog, id), toolbar::Glyph::Switch, context.appearance.core);
         addChoices(dialog, ID_FILTER_KIND, {L"전체 항목", L"파일만", L"폴더만"});
         addChoices(dialog, ID_FILTER_DATE_FIELD, {L"수정 날짜", L"생성 날짜"});
         addChoices(dialog, ID_FILTER_PERIOD, {L"전체 기간", L"오늘", L"최근 7일", L"최근 30일", L"직접 지정"});
@@ -216,10 +210,8 @@ INT_PTR CALLBACK filterProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         }
         }
     }
-    if (context) {
-        if (message == WM_DPICHANGED || message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE)
-            context->appearance.apply(dialog, message == WM_DPICHANGED ? HIWORD(wParam) : GetDpiForWindow(dialog));
-    }
+    if (context && message == WM_SETTINGCHANGE && wParam != SPI_SETHIGHCONTRAST)
+        context->appearance.apply(dialog, GetDpiForWindow(dialog));
     return FALSE;
 }
 
@@ -290,14 +282,9 @@ INT_PTR CALLBACK displayProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
         for (size_t i = 0; i < ARRAYSIZE(appearanceIds); ++i) {
             const auto button = GetDlgItem(dialog, appearanceIds[i]);
             Button_SetCheck(button, settings.*appearanceMembers[i] ? BST_CHECKED : BST_UNCHECKED);
-            toolbar::attach(button, toolbar::Glyph::Switch, context.appearance.core);
         }
         addChoices(dialog, ID_VIEW_THEME, {L"밝은 테마", L"어두운 테마"});
         ComboBox_SetCurSel(GetDlgItem(dialog, ID_VIEW_THEME), settings.theme == ui::Theme::dark ? 1 : 0);
-        toolbar::attach(GetDlgItem(dialog, IDOK), toolbar::Glyph::Apply, context.appearance.core);
-        toolbar::attach(GetDlgItem(dialog, IDCANCEL), toolbar::Glyph::Plain, context.appearance.core);
-        toolbar::attach(GetDlgItem(dialog, ID_EXCLUDED_ADD), toolbar::Glyph::Plain, context.appearance.core);
-        toolbar::attach(GetDlgItem(dialog, ID_EXCLUDED_REMOVE), toolbar::Glyph::Plain, context.appearance.core);
         showExclusions(dialog, context, -1);
         return TRUE;
     }
@@ -335,8 +322,8 @@ INT_PTR CALLBACK displayProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lP
             return TRUE;
         }
     }
-    if (message == WM_DPICHANGED || message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE)
-        context->appearance.apply(dialog, message == WM_DPICHANGED ? HIWORD(wParam) : GetDpiForWindow(dialog));
+    if (message == WM_SETTINGCHANGE && wParam != SPI_SETHIGHCONTRAST)
+        context->appearance.apply(dialog, GetDpiForWindow(dialog));
     return FALSE;
 }
 }

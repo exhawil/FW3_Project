@@ -73,11 +73,11 @@ private:
 }
 
 std::string message_key(const std::wstring& path,long long id,std::string_view account,std::string_view source,
-                        std::string_view html) {
-    if (!source.empty()) return sha256("source\n"+std::string(account)+'\n'+std::string(source)+'\n'+sha256(html));
+                        const std::string& htmlDigest) {
+    if (!source.empty()) return sha256("source\n"+std::string(account)+'\n'+std::string(source)+'\n'+htmlDigest);
     auto normalized = path;
     if (!normalized.empty()) CharLowerBuffW(normalized.data(),static_cast<DWORD>(normalized.size()));
-    return sha256("archive\n"+utf8(normalized)+'\n'+std::to_string(id)+'\n'+sha256(html));
+    return sha256("archive\n"+utf8(normalized)+'\n'+std::to_string(id)+'\n'+htmlDigest);
 }
 
 Permission permission(std::string_view message) noexcept {

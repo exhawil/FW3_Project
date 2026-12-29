@@ -51,6 +51,8 @@ class Loader {
         size_t page = 0;
         SIZE bounds{};
         std::shared_ptr<Image> image;
+        FILETIME written{};
+        uint64_t length = 0;
     };
 
     HWND window;
@@ -59,7 +61,7 @@ class Loader {
     std::optional<Request> pending;
     std::vector<Result> results;
     std::shared_ptr<const LocalCatalog> localCatalog;
-    std::array<CacheEntry, 2> cache;
+    std::array<CacheEntry, 8> cache;
     std::atomic<uint64_t> latestDocument{0};
     std::atomic<uint64_t> latestSerial{0};
     std::atomic<bool> stopping{false};
@@ -78,6 +80,7 @@ public:
     ~Loader();
     void submit(Request request);
     void cancel();
+    void trim();
     std::vector<Result> take();
 };
 }

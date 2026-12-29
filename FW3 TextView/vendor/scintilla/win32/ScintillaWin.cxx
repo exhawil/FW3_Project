@@ -56,6 +56,9 @@ using Microsoft::WRL::ComPtr;
 #include <d2d1_1.h>
 #include <d3d11_1.h>
 #include <dwrite_1.h>
+#ifdef FW3_LIGHTWEIGHT_DC
+#include <wincodec.h>
+#endif
 #endif
 
 #include "ScintillaTypes.h"
@@ -437,13 +440,81 @@ namespace Scintilla::Internal {
 
 using HwndRenderTarget = ComPtr<ID2D1HwndRenderTarget>;
 
+#ifdef FW3_LIGHTWEIGHT_DC
+// Avoid costly full-window DC preparation at BeginDraw. Render opaque
+// text directly into a top-down bitmap and transfer only the damaged rows.
+struct TextBuffer {
+	ComPtr<IWICBitmap> bitmap;
+	ComPtr<ID2D1RenderTarget> target;
+	BITMAPINFO info{};
+	bool strip = false;
+	LONG top = 0;
+
+	bool Create(const RECT &client) noexcept {
+		const LONG w = client.right;
+		const LONG h = client.bottom;
+		if (!pD2DFactory || w <= 0 || h <= 0 || static_cast<int64_t>(w) * h > 8 * 1024 * 1024)
+			return false;
+		ComPtr<IWICImagingFactory> factory;
+		ComPtr<IWICBitmap> pixels;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+			FAILED(factory->CreateBitmap(w, h, GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, &pixels)))
+			return false;
+		const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+			{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE}, dpiDefault, dpiDefault);
+		if (FAILED(pD2DFactory->CreateWicBitmapRenderTarget(pixels.Get(), props, &target)))
+			return false;
+		bitmap = std::move(pixels);
+		auto &header = info.bmiHeader;
+		header.biSize = sizeof(header);
+		header.biWidth = w;
+		header.biHeight = -h;
+		header.biPlanes = 1;
+		header.biBitCount = 32;
+		return true;
+	}
+
+	bool Present(HDC hdc, PRectangle damage) const noexcept {
+		const LONG w = info.bmiHeader.biWidth;
+		const LONG h = -info.bmiHeader.biHeight;
+		const LONG y = std::max<LONG>(0, static_cast<LONG>(damage.top));
+		const LONG bottom = static_cast<LONG>(damage.bottom);
+		if (y < top || bottom > top + h || damage.right > w)
+			return false;
+		const LONG rows = bottom - y;
+		if (rows <= 0) return true;
+		const WICRect area{0, y - top, w, rows};
+		ComPtr<IWICBitmapLock> lock;
+		UINT count{}, stride{};
+		BYTE *pixels{};
+		if (FAILED(bitmap->Lock(&area, WICBitmapLockRead, &lock)) ||
+			FAILED(lock->GetDataPointer(&count, &pixels)) || FAILED(lock->GetStride(&stride)) ||
+			stride != 4u * w || count < stride * rows)
+			return false;
+		BITMAPINFO strip = info;
+		strip.bmiHeader.biHeight = -rows;
+		return ::SetDIBitsToDevice(hdc, 0, y, w, rows, 0, 0, 0, rows, pixels, &strip, DIB_RGB_COLORS) != 0;
+	}
+};
+#endif
+
 // There may be either a Hwnd or DC render target
 struct RenderTargets {
+#ifdef FW3_LIGHTWEIGHT_DC
+	TextBuffer buffer;
+	ColourTiles glyphs;
+	bool bufferFailed = false;
+	std::optional<int> lastZoom;
+#endif
 	HwndRenderTarget pHwndRT;
 	DCRenderTarget pDCRT;
 	ComPtr<ID2D1DeviceContext> pDeviceContext;
 	bool valid = true;
 	[[nodiscard]] ID2D1RenderTarget *RenderTarget() const noexcept {
+#ifdef FW3_LIGHTWEIGHT_DC
+		if (buffer.target)
+			return buffer.target.Get();
+#endif
 		if (pHwndRT)
 			return pHwndRT.Get();
 		if (pDCRT)
@@ -453,6 +524,10 @@ struct RenderTargets {
 		return nullptr;
 	}
 	void Release() noexcept {
+#ifdef FW3_LIGHTWEIGHT_DC
+		glyphs = {};
+		buffer = {};
+#endif
 		pHwndRT = nullptr;
 		pDCRT = nullptr;
 		pDeviceContext = nullptr;
@@ -584,6 +659,10 @@ class ScintillaWin :
 		    HWND hWnd, UINT iMessage, WPARAM wParam, LPARAM lParam);
 
 	enum : UINT_PTR { invalidTimerID, standardTimerID, idleTimerID, fineTimerStart };
+#ifdef FW3_LIGHTWEIGHT_DC
+	static constexpr UINT_PTR releaseTimer = 0x5E10;
+	bool idleDeferred = false;
+#endif
 
 	void DisplayCursor(Window::Cursor c) override;
 	bool DragThreshold(Point ptStart, Point ptNow) override;
@@ -632,7 +711,7 @@ class ScintillaWin :
 	void HideCursorIfPreferred() noexcept;
 	void UpdateBaseElements() override;
 	bool PaintContains(PRectangle rc) override;
-	void ScrollText(Sci::Line linesToMove) override;
+	void ScrollText(int pixels) override;
 	void NotifyCaretMove() override;
 	void UpdateSystemCaret() override;
 	void SetVerticalScrollPos() override;
@@ -879,6 +958,10 @@ bool ScintillaWin::UpdateRenderingParams(bool force) noexcept {
 		deviceScaleFactor = newDeviceScaleFactor;
 		targets.valid = false;
 	}
+#ifdef FW3_LIGHTWEIGHT_DC
+	vs.InvalidateZoomFonts();
+	targets.glyphs = {};
+#endif
 	renderingParams->defaultRenderingParams = std::move(monitorRenderingParams);
 	renderingParams->customRenderingParams = std::move(customClearTypeRenderingParams);
 	return true;
@@ -902,6 +985,12 @@ void ScintillaWin::CreateRenderTarget() {
 	HWND hw = MainHWND();
 
 	// Create a Direct2D render target.
+#ifdef FW3_LIGHTWEIGHT_DC
+	if (technology == Technology::DirectWriteDC && targets.lastZoom && *targets.lastZoom != vs.zoomLevel &&
+		!targets.bufferFailed && IsVisible() &&
+		targets.buffer.Create(GetClientRect(MainHWND())))
+		return;
+#endif
 
 	if (technology == Technology::DirectWriteDC) {
 		const D2D1_RENDER_TARGET_PROPERTIES drtp = D2D1::RenderTargetProperties(
@@ -1046,9 +1135,21 @@ void ScintillaWin::EnsureRenderTarget(HDC hdc) {
 	}
 
 	if ((technology == Technology::DirectWriteDC) && targets.pDCRT) {	// DC RenderTarget needs binding
-		const RECT rcWindow = GetClientRect(MainHWND());
-		const HRESULT hr = targets.pDCRT->BindDC(hdc, &rcWindow);
-		if (FAILED(hr)) {
+		RECT bounds = GetClientRect(MainHWND());
+		// Bind only the exposed strip on small scrolls. Keep a stable strip height
+		// for fractional wheel frames so that the DC bitmap can be reused.
+		RECT clip{};
+		if (::GetClipBox(hdc, &clip) != ERROR && clip.top < clip.bottom) {
+			const LONG strip = std::max<LONG>(96, vs.lineHeight * 4);
+			if (bounds.bottom > strip * 2 && clip.bottom - clip.top <= strip) {
+				bounds.top = std::clamp<LONG>(clip.top, 0, bounds.bottom - strip);
+				bounds.bottom = bounds.top + strip;
+			}
+		}
+		const HRESULT hr = targets.pDCRT->BindDC(hdc, &bounds);
+		if (SUCCEEDED(hr)) {
+			targets.pDCRT->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -static_cast<float>(bounds.top)));
+		} else {
 			Platform::DebugPrintf("BindDC failed 0x%lx\n", hr);
 			DropRenderTarget();
 		}
@@ -1307,15 +1408,69 @@ bool ScintillaWin::PaintDC(HDC hdc) {
 		// with committed resources by refreshing the style data first.
 		RefreshStyleData();
 
+#ifdef FW3_LIGHTWEIGHT_DC
+		// Bind a small WIC bitmap for line edits and partial scrolls. Its
+		// origin follows the dirty rectangle, even after a rapid tab switch.
+		if (technology == Technology::DirectWriteDC && !targets.bufferFailed &&
+			(targets.lastZoom || targets.buffer.target)) {
+			RECT bounds = GetClientRect(MainHWND());
+			const LONG stripHeight = std::clamp<LONG>(vs.lineHeight * 4, 96, 256);
+			const bool zooming = targets.lastZoom && *targets.lastZoom != vs.zoomLevel;
+			const bool partial = !zooming && bounds.bottom > stripHeight * 2 &&
+				rcPaint.top >= 0 && rcPaint.bottom <= bounds.bottom &&
+				rcPaint.Height() > 0 && rcPaint.Height() <= stripHeight &&
+				static_cast<int64_t>(bounds.right) * stripHeight <= 512 * 1024;
+			auto &buffer = targets.buffer;
+			const LONG expectedHeight = buffer.strip ? stripHeight : bounds.bottom;
+			if (buffer.target && ((buffer.strip && !partial) ||
+				buffer.info.bmiHeader.biWidth != bounds.right || -buffer.info.bmiHeader.biHeight != expectedHeight))
+				DropRenderTarget();
+			if (targets.pDCRT && (zooming || partial))
+				DropRenderTarget();
+			if (partial && !targets.RenderTarget() && targets.valid && IsVisible()) {
+				bounds.bottom = stripHeight;
+				if (buffer.Create(bounds)) {
+					buffer.strip = true;
+					DropGraphics();
+				} else {
+					targets.bufferFailed = true;
+				}
+			}
+			if (buffer.strip) {
+				buffer.top = static_cast<LONG>(rcPaint.top);
+				buffer.target->SetTransform(D2D1::Matrix3x2F::Translation(0, -static_cast<float>(buffer.top)));
+			}
+		}
+#endif
 		EnsureRenderTarget(hdc);
+#ifdef FW3_LIGHTWEIGHT_DC
+		if (targets.buffer.target && targets.lastZoom != vs.zoomLevel) {
+			// Keep the surface during a zoom gesture, not while reading at rest.
+			::SetTimer(MainHWND(), releaseTimer, 600, nullptr);
+		}
+		targets.lastZoom = vs.zoomLevel;
+#endif
 		if (ID2D1RenderTarget *pRenderTarget = targets.RenderTarget()) {
 			AutoSurface surfaceWindow(pRenderTarget, this);
 			if (surfaceWindow) {
 				SetRenderingParams(surfaceWindow);
+#ifdef FW3_LIGHTWEIGHT_DC
+				if (technology == Technology::DirectWriteDC)
+					BindColourTiles(surfaceWindow, targets.glyphs);
+#endif
 				pRenderTarget->BeginDraw();
 				Paint(surfaceWindow, rcPaint);
 				surfaceWindow->Release();
 				const HRESULT hr = pRenderTarget->EndDraw();
+#ifdef FW3_LIGHTWEIGHT_DC
+				if (targets.buffer.target && (FAILED(hr) ||
+					(paintState != PaintState::abandoned && !targets.buffer.Present(hdc, rcPaint)))) {
+					targets.bufferFailed = true;
+					DropGraphics();
+					DropRenderTarget();
+					return false;
+				}
+#endif
 				if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
 					DropRenderTarget();
 					return false;
@@ -1337,6 +1492,10 @@ bool ScintillaWin::PaintDC(HDC hdc) {
 }
 
 sptr_t ScintillaWin::WndPaint() {
+#if defined(FW3_LIGHTWEIGHT_DC) && defined(USE_D2D)
+	// WM_SETREDRAW may restore visibility without SWP_SHOWWINDOW.
+	if (idleDeferred && IsVisible()) SetIdle(true);
+#endif
 	//ElapsedPeriod ep;
 
 	// Redirect assertions to debug output and save current state
@@ -1799,6 +1958,9 @@ PRectangle ScintillaWin::GetClientRectangle() const {
 }
 
 void ScintillaWin::SizeWindow() {
+#ifdef FW3_LIGHTWEIGHT_DC
+	if (technology != Technology::DirectWriteDC) Redraw();
+#endif
 	rectangleClient = wMain.GetClientPosition();
 #if defined(USE_D2D)
 	HRESULT hrResize = E_FAIL;
@@ -2174,6 +2336,22 @@ sptr_t ScintillaWin::IdleMessage(unsigned int iMessage, uptr_t wParam, sptr_t lP
 		// wParam=dwTickCountInitial, or 0 to initialize.  lParam=bSkipUserInputTest
 		if (idler.state) {
 			if (lParam || (WAIT_TIMEOUT == MsgWaitForMultipleObjects(0, nullptr, 0, 0, QS_INPUT | QS_HOTKEY))) {
+#ifdef FW3_LIGHTWEIGHT_DC
+				if (technology == Technology::DirectWriteDC) {
+					// Cheap batches need not wait a full timer interval. Leave the
+					// message loop after a short burst or as soon as input or paint
+					// is pending. Never repost idle work ahead of WM_PAINT.
+					ElapsedPeriod elapsed;
+					bool more = Idle();
+					while (more && idler.state && wrapPending.NeedsWrap() &&
+						elapsed.Duration() < 0.001 && !::GetInputState() &&
+						!::GetUpdateRect(MainHWND(), nullptr, FALSE)) {
+						more = Idle();
+					}
+					if (!more) SetIdle(false);
+					return 0;
+				}
+#endif
 				if (Idle()) {
 					// User input was given priority above, but all events do get a turn.  Other
 					// messages, notifications, etc. will get interleaved with the idle messages.
@@ -2326,9 +2504,28 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			break;
 
 		case WM_TIMER:
-			if (wParam == idleTimerID && idler.state) {
-				SendMessage(MainHWND(), SC_WIN_IDLE, 0, 1);
-			} else {
+#if defined(FW3_LIGHTWEIGHT_DC) && defined(USE_D2D)
+			if (wParam == releaseTimer) {
+				if (paintState == PaintState::notPainting) {
+					::KillTimer(MainHWND(), releaseTimer);
+					vs.EndZoom();
+					if (!IsVisible() && technology == Technology::DirectWriteDC) {
+						for (const auto &style : vs.styles)
+							ReleaseFontLayouts(style.font.get());
+						view.llc.Deallocate();
+						view.posCache->Clear();
+					}
+					if (targets.buffer.target || (!IsVisible() && targets.pDCRT)) {
+						DropGraphics();
+						DropRenderTarget();
+					}
+				}
+				return 0;
+			}
+#endif
+			if (wParam == idleTimerID) {
+				if (idler.state) SendMessage(MainHWND(), SC_WIN_IDLE, 0, 1);
+			} else if (wParam >= fineTimerStart && wParam < fineTimerStart + std::size(timers)) {
 				TickFor(static_cast<TickReason>(wParam - fineTimerStart));
 			}
 			break;
@@ -2370,6 +2567,13 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		case WM_UNICHAR:
 			return KeyMessage(msg, wParam, lParam);
 
+#if defined(FW3_LIGHTWEIGHT_DC) && defined(USE_D2D)
+		case WM_FONTCHANGE:
+			vs.InvalidateZoomFonts();
+			targets.glyphs = {};
+			InvalidateStyleRedraw();
+			break;
+#endif
 		case WM_SETTINGCHANGE:
 			//Platform::DebugPrintf("Setting Changed\n");
 #if defined(USE_D2D)
@@ -2446,6 +2650,29 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 
 		case WM_NCPAINT:
 		case WM_WINDOWPOSCHANGED:
+#if defined(FW3_LIGHTWEIGHT_DC) && defined(USE_D2D)
+			// SetWindowPos(SWP_SHOWWINDOW) does not always send WM_SHOWWINDOW.
+			if (msg == WM_WINDOWPOSCHANGED) {
+				const UINT flags = reinterpret_cast<const WINDOWPOS *>(lParam)->flags;
+				if (flags & SWP_HIDEWINDOW) {
+					if (idler.state) {
+						SetIdle(false);
+						idleDeferred = true;
+					}
+					::KillTimer(MainHWND(), releaseTimer);
+					vs.EndZoom();
+					// The zoom timer may have already released the surface.
+					// A painted view still owns its text and line layouts.
+					const bool painted = targets.lastZoom.has_value();
+					targets.lastZoom.reset();
+					if (painted || targets.buffer.target || targets.pDCRT)
+						::SetTimer(MainHWND(), releaseTimer, 1200, nullptr);
+				} else if (flags & SWP_SHOWWINDOW) {
+					if (!targets.buffer.target) ::KillTimer(MainHWND(), releaseTimer);
+					if (idleDeferred) SetIdle(true);
+				}
+			}
+#endif
 #if defined(USE_D2D)
 			if (technology != Technology::Default) {
 				if (UpdateRenderingParams(false)) {
@@ -2558,6 +2785,12 @@ void ScintillaWin::FineTickerCancel(TickReason reason) {
 }
 
 bool ScintillaWin::SetIdle(bool on) {
+#if defined(FW3_LIGHTWEIGHT_DC) && defined(USE_D2D)
+	// Returning false requests synchronous wrapping of the entire document.
+	// A hidden pane can instead defer the work until it is shown.
+	idleDeferred = on && !IsVisible();
+	if (idleDeferred) return true;
+#endif
 	// On Win32 the Idler is implemented as a Timer on the Scintilla window.  This
 	// takes advantage of the fact that WM_TIMER messages are very low priority,
 	// and are only posted when the message queue is empty, i.e. during idle time.
@@ -2650,12 +2883,17 @@ bool ScintillaWin::PaintContains(PRectangle rc) {
 	return true;
 }
 
-void ScintillaWin::ScrollText(Sci::Line /* linesToMove */) {
-	//Platform::DebugPrintf("ScintillaWin::ScrollText %d\n", linesToMove);
-	//::ScrollWindow(MainHWND(), 0,
-	//	vs.lineHeight * linesToMove, 0, 0);
-	//::UpdateWindow(MainHWND());
-	Redraw();
+void ScintillaWin::ScrollText(int pixels) {
+	// Only reuse complete, current DC pixels. Changes to layout, selection, or
+	// styling can invalidate the retained area before the next paint.
+	const HWND window = MainHWND();
+	RECT client{};
+	const bool reusable = technology == Technology::DirectWriteDC &&
+		paintState == PaintState::notPainting && ::IsWindowVisible(window) &&
+		::GetClientRect(window, &client) && std::abs(pixels) < client.bottom &&
+		!::GetUpdateRect(window, nullptr, FALSE);
+	if (!reusable || ::ScrollWindowEx(window, 0, pixels, nullptr, nullptr, nullptr, nullptr, SW_INVALIDATE) == ERROR)
+		Redraw();
 	UpdateSystemCaret();
 }
 
@@ -2793,6 +3031,12 @@ int ScintillaWin::GetCtrlID() {
 }
 
 void ScintillaWin::NotifyParent(NotificationData scn) {
+#if defined(FW3_LIGHTWEIGHT_DC) && defined(USE_D2D)
+	// Notify before the parent measures its gutter and realises the new fonts.
+	if (scn.nmhdr.code == Notification::Zoom && technology == Technology::DirectWriteDC &&
+		IsVisible() && ::SetTimer(MainHWND(), releaseTimer, 600, nullptr))
+		vs.BeginZoom();
+#endif
 	scn.nmhdr.hwndFrom = MainHWND();
 	scn.nmhdr.idFrom = GetCtrlID();
 	::SendMessage(::GetParent(MainHWND()), WM_NOTIFY,
@@ -3682,7 +3926,12 @@ void ScintillaWin::FullPaintDC(HDC hdc) {
 	paintState = PaintState::painting;
 	rcPaint = GetClientRectangle();
 	paintingAllText = true;
+#ifdef FW3_LIGHTWEIGHT_DC
+	if (!PaintDC(hdc) && technology == Technology::DirectWriteDC)
+		PaintDC(hdc); // Present failed, retry with the bound DC.
+#else
 	PaintDC(hdc);
+#endif
 	paintState = PaintState::notPainting;
 }
 
@@ -3891,7 +4140,13 @@ bool ScintillaWin::Register(HINSTANCE hInstance_) noexcept {
 	// Register Scintilla as a wide character window
 	WNDCLASSEXW wndclass {};
 	wndclass.cbSize = sizeof(wndclass);
+	// A height-only change retains the old rows and exposes a strip at the bottom.
+	// Non-DC backends still require full invalidation in SizeWindow.
+#ifdef FW3_LIGHTWEIGHT_DC
+	wndclass.style = CS_GLOBALCLASS | CS_HREDRAW;
+#else
 	wndclass.style = CS_GLOBALCLASS | CS_HREDRAW | CS_VREDRAW;
+#endif
 	wndclass.lpfnWndProc = ScintillaWin::SWndProc;
 	wndclass.cbWndExtra = sizeof(ScintillaWin *);
 	wndclass.hInstance = hInstance;
@@ -3970,7 +4225,6 @@ void ScintillaWin::CTPaint(HWND hWnd) {
 		const int scaleFactor = GetFirstIntegralMultipleDeviceScaleFactor();
 
 		// Create a Direct2D render target.
-
 		const FLOAT dpiTarget = dpiDefault * static_cast<float>(scaleFactor);
 
 		const D2D1_RENDER_TARGET_PROPERTIES drtp = D2D1::RenderTargetProperties(

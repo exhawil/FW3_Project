@@ -1,6 +1,7 @@
 #include "canvas.hpp"
 #include "draw.hpp"
 #include "raster_simd.hpp"
+#include "raster_rows.hpp"
 #include <algorithm>
 #include <cmath>
 #include <smmintrin.h>
@@ -8,6 +9,7 @@
 namespace edit {
 namespace {
 constexpr int tileSide = 1024;
+constexpr size_t previousBudget=16u*1024*1024;
 D2D1_COLOR_F color(COLORREF c) {
     return D2D1::ColorF(float(GetRValue(c)) / 255, float(GetGValue(c)) / 255, float(GetBValue(c)) / 255);
 }
@@ -49,7 +51,40 @@ TransformBox transform_box(const std::array<D2D1_POINT_2F,4>& corners,float rota
     return result;
 }
 
+D2D1_POINT_2F source_marker_center(POINT p,const Image& image,RECT area) {
+    // At reduced zoom several source samples share a single display pixel.
+    const auto center=[](LONG origin,LONG span,int size,LONG index) {
+        const double offset=(index+.5)*span/size;
+        return float(origin+(span<size?std::floor(offset)+.5:offset));
+    };
+    return D2D1::Point2F(center(area.left,area.right-area.left,image.width,p.x),
+                         center(area.top,area.bottom-area.top,image.height,p.y));
+}
+
+RECT marker_damage(D2D1_POINT_2F before,D2D1_POINT_2F after) {
+    // Radius 6 + half of the outer 3px stroke, rounded outwards.
+    return {LONG(std::floor(std::min(before.x,after.x)))-8,LONG(std::floor(std::min(before.y,after.y)))-8,
+            LONG(std::ceil(std::max(before.x,after.x)))+8,LONG(std::ceil(std::max(before.y,after.y)))+8};
+}
+
+void reduce_upload_tiles(std::span<const UploadRegion> regions,int stride,Pixel* dst,int reduction) {
+    // Every reduction divides 64. Assign complete averaging blocks to one writer.
+    constexpr int band=64,bandsPerTile=tileSide/band;
+    size_t pixels=0;
+    for(const auto& r:regions) pixels+=size_t(r.width)*r.height;
+    parallel_rows<1,4>(0,int(regions.size())*bandsPerTile,pixels,{},[&](int index) {
+        const auto& r=regions[index/bandsPerTile];
+        const int y=(index%bandsPerTile)*band;
+        if(y>=r.height) return;
+        const int pitch=(r.width+reduction-1)/reduction;
+        reduce_canvas<true>(r.src+y*stride,stride,dst+r.offset+(y/reduction)*pitch,
+                            r.width,std::min(r.height-y,band),reduction);
+    });
+}
+
 void Canvas::reset() {
+    lastPlacement_={};
+    previousBytes_=0;
     columns_ = rows_ = 0;
     imageBounds_={};
     tiles_.clear();
@@ -91,6 +126,7 @@ void Canvas::discard() {
     reset();
     checker_.Reset();
     gridBrush_.Reset();
+    markerBrush_.Reset();
     target_.Reset();
 }
 
@@ -99,10 +135,11 @@ void Canvas::patch(RECT area) {
     for (int y = area.top / tileSide; y <= (area.bottom - 1) / tileSide; ++y) {
         for (int x = area.left / tileSide; x <= (area.right - 1) / tileSide; ++x) {
             auto& tile = tiles_[size_t(y) * columns_ + x];
-            if(!tile.bitmap&&!tile.transparent) continue;
             const RECT limits{x * tileSide, y * tileSide, (x + 1) * tileSide, (y + 1) * tileSide};
             RECT part{};
-            if (IntersectRect(&part, &limits, &area)) UnionRect(&tile.dirty, &tile.dirty, &part);
+            if(!IntersectRect(&part,&limits,&area)) continue;
+            for(auto* level:{&tile.current,&tile.previous})
+                if(level->bitmap||level->transparent) UnionRect(&level->dirty,&level->dirty,&part);
         }
     }
 }
@@ -131,7 +168,8 @@ HRESULT Canvas::prepare(HWND window,HDC dc,RECT area,const fw3::ui::Context& ui)
     } else {
         Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target;
         // Waiting for vblank in EndDraw can block pointer input.
-        const auto properties=D2D1::HwndRenderTargetProperties(window,size,D2D1_PRESENT_OPTIONS_IMMEDIATELY);
+        const auto properties=D2D1::HwndRenderTargetProperties(window,size,
+            D2D1_PRESENT_OPTIONS_IMMEDIATELY|D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS);
         auto render=D2D1::RenderTargetProperties(softwareOnly_?D2D1_RENDER_TARGET_TYPE_SOFTWARE:
             D2D1_RENDER_TARGET_TYPE_HARDWARE,D2D1::PixelFormat(),96,96);
         hr=factory_->CreateHwndRenderTarget(render,properties,&target);
@@ -425,13 +463,14 @@ HRESULT Canvas::draw_transform(const LiveTransform& live,RECT screen,D2D1_SIZE_U
     return hr;
 }
 
-HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const fw3::ui::Context& ui) {
+HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const fw3::ui::Context& ui,RECT damage) {
     animatedOutline_=false;
     const auto bounds=image.bounds();
     if(!EqualRect(&bounds,&imageBounds_)) {
         const int columns = (image.width + tileSide - 1) / tileSide;
         const int rows = (image.height + tileSide - 1) / tileSide;
         tiles_.clear();
+        previousBytes_=0;
         tiles_.resize(size_t(columns) * rows);
         imageBounds_=bounds;
         columns_ = columns;
@@ -448,28 +487,67 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
         float(r.top) + float(a.bottom)*scaleY); };
     target_->BeginDraw();
     target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    const RECT full{0,0,LONG(viewport.width),LONG(viewport.height)};
+    // Clipping a linearly interpolated bitmap can change its sampling phase.
+    const bool partial=scaleX>=1.f&&scaleY>=1.f&&!IsRectEmpty(&damage)&&!EqualRect(&damage,&full);
+    const RECT viewBounds=partial?damage:full;
+    if(partial) target_->PushAxisAlignedClip(rect(damage),D2D1_ANTIALIAS_MODE_ALIASED);
     target_->Clear(color(ui.colors().canvas));
     if(!overlay.rawMask) {
         checker_->SetTransform(D2D1::Matrix3x2F::Translation(float(r.left),float(r.top)));
         target_->FillRectangle(rect(r),checker_.Get());
     }
     HRESULT hr=overlay.live?draw_transform(*overlay.live,r,viewport):S_OK;
+    // Reuse one upload buffer and join workers once per batch. Direct2D calls
+    // remain on the drawing thread in the original tile order.
+    constexpr size_t maxTiles=16,batchPixels=tileSide*tileSide/4;
+    struct Pending { Level* tile; D2D1_RECT_U dest; D2D1_RECT_F screen; };
+    std::array<Pending,maxTiles> pending;
+    std::array<UploadRegion,maxTiles> regions;
+    size_t pendingCount=0,used=0;
+    const auto interpolation=scaleX>=1.f?D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR:
+                                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+    const auto flush=[&]() {
+        if(!pendingCount||FAILED(hr)) return;
+        if(upload_.size()<used) upload_.resize(used);
+        reduce_upload_tiles({regions.data(),pendingCount},image.width,upload_.data(),reduction);
+        for(size_t i=0;i<pendingCount;++i) {
+            const auto& [level,dest,screen]=pending[i];
+            hr=level->bitmap->CopyFromMemory(&dest,upload_.data()+regions[i].offset,
+                                              (dest.right-dest.left)*sizeof(Pixel));
+            if(FAILED(hr)) break;
+            level->dirty={};
+            target_->DrawBitmap(level->bitmap.Get(),screen,1,interpolation);
+        }
+        pendingCount=used=0;
+    };
     for (int y = 0; !overlay.live && y < rows_ && SUCCEEDED(hr); ++y) {
         for (int x = 0; x < columns_ && SUCCEEDED(hr); ++x) {
             const RECT a{x * tileSide, y * tileSide, std::min(image.width, (x + 1) * tileSide),
                                                        std::min(image.height, (y + 1) * tileSide)};
             const auto screen = mapped(a);
-            if (screen.right <= 0 || screen.bottom <= 0 || screen.left >= float(viewport.width) ||
-                screen.top >= float(viewport.height)) continue;
-            auto& tile = tiles_[size_t(y) * columns_ + x];
+            if(screen.right<=viewBounds.left||screen.bottom<=viewBounds.top||
+               screen.left>=viewBounds.right||screen.top>=viewBounds.bottom) continue;
+            auto& [tile,previous] = tiles_[size_t(y) * columns_ + x];
             if(tile.reduction!=reduction) {
-                tile.bitmap.Reset();
-                tile.reduction=reduction;
-                tile.dirty=a;
+                // Zooming across a reduction threshold often reverses on the
+                // next wheel tick. Keep one prior level within a canvas-wide cap.
+                previousBytes_-=previous.bytes();
+                std::swap(tile,previous);
+                if(tile.reduction!=reduction) {
+                    tile={};
+                    tile.reduction=reduction;
+                    tile.dirty=a;
+                }
+                const auto bytes=previous.bytes();
+                if(bytes>previousBudget-previousBytes_) previous={};
+                else previousBytes_+=bytes;
             }
             if (!tile.bitmap) {
                 // Untouched transparent tiles already look correct over the checkerboard.
-                if(!overlay.rawMask&&!has_alpha(image,tile.transparent?tile.dirty:a)) {
+                RECT affected{};
+                if(!overlay.rawMask&&!(overlay.adjustment&&IntersectRect(&affected,&a,&overlay.adjustmentArea))&&
+                   !has_alpha(image,tile.transparent?tile.dirty:a)) {
                     tile.transparent=true;
                     tile.dirty={};
                     continue;
@@ -488,39 +566,47 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
                 d.right=std::min(a.right,LONG(reduced(d.right)*reduction));
                 d.bottom=std::min(a.bottom,LONG(reduced(d.bottom)*reduction));
                 const int width = d.right - d.left;
-                upload_.resize(size_t(width) * (d.bottom-d.top));
+                const int height=d.bottom-d.top;
+                RECT part{};
+                const bool adjusted=overlay.adjustment&&IntersectRect(&part,&d,&overlay.adjustmentArea);
+                const auto dest = D2D1::RectU(reduced(d.left-a.left), reduced(d.top-a.top),
+                                              reduced(d.right-a.left), reduced(d.bottom-a.top));
+                if(reduction>1&&!overlay.rawMask&&!adjusted) {
+                    const size_t pixels=size_t(reduced(width))*reduced(height);
+                    if(pendingCount==maxTiles||used+pixels>batchPixels) flush();
+                    if(FAILED(hr)) break;
+                    pending[pendingCount]={&tile,dest,screen};
+                    regions[pendingCount++]={image.row(d.top)+d.left,width,height,used};
+                    used+=pixels;
+                    continue;
+                }
+                flush();
+                if(FAILED(hr)) break;
+                upload_.resize(size_t(width)*height);
                 for(int row=d.top;row<d.bottom;++row) {
                     const auto source=image.row(row)+d.left;
                     const auto output=upload_.data()+size_t(row-d.top)*width;
                     if(overlay.rawMask) mask_gray_row(source,output,width);
                     else premultiply(source,output,width);
                 }
-                // Average premultiplied samples before minification so hairlines survive fit view.
-                if(reduction>1) {
-                    auto output=upload_.data();
-                    const int height=d.bottom-d.top;
-                    for(int j=0;j<height;j+=reduction) for(int i=0;i<width;i+=reduction) {
-                        unsigned alpha=0,red=0,green=0,blue=0;
-                        const int h=std::min(height-j,reduction),w=std::min(width-i,reduction);
-                        for(int v=0;v<h;++v) for(int u=0;u<w;++u) {
-                            const auto p=upload_[(j+v)*width+i+u];
-                            alpha+=p>>24;red+=(p>>16)&255;green+=(p>>8)&255;blue+=p&255;
-                        }
-                        const unsigned n=w*h;
-                        const auto avg=[&](unsigned c){return (c+n/2)/n;};
-                        *output++=(avg(alpha)<<24)|(avg(red)<<16)|(avg(green)<<8)|avg(blue);
-                    }
+                if(adjusted) {
+                    const auto& area=overlay.adjustmentArea;
+                    for(int row=part.top;row<part.bottom;++row)
+                        premultiply(overlay.adjustment->row(row-area.top)+(part.left-area.left),
+                            upload_.data()+size_t(row-d.top)*width+(part.left-d.left),part.right-part.left);
                 }
-                const auto dest = D2D1::RectU(reduced(d.left-a.left), reduced(d.top-a.top),
-                                              reduced(d.right-a.left), reduced(d.bottom-a.top));
+                if(reduction>1) reduce_canvas<false>(upload_.data(),width,upload_.data(),width,height,reduction);
                 hr = tile.bitmap->CopyFromMemory(&dest, upload_.data(), reduced(width) * sizeof(Pixel));
                 if (FAILED(hr)) break;
                 tile.dirty = {};
+            } else if(pendingCount) {
+                flush();
+                if(FAILED(hr)) break;
             }
-            target_->DrawBitmap(tile.bitmap.Get(), screen, 1, scaleX >= 1.0f ?
-                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            target_->DrawBitmap(tile.bitmap.Get(),screen,1,interpolation);
         }
     }
+    flush();
     if(SUCCEEDED(hr) && overlay.preview) {
         const auto& ink=*overlay.preview;
         const auto color=D2D1::ColorF(ink.color&0xffffffu,float(ink.color>>24)/255.0f);
@@ -545,7 +631,6 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
         }
     }
     const bool pixelGrid=overlay.pixelGrid&&std::min(scaleX,scaleY)>=4.f;
-    const RECT viewBounds{0,0,LONG(viewport.width),LONG(viewport.height)};
     RECT gridArea{};
     if(SUCCEEDED(hr)&&(pixelGrid||overlay.grid>0)&&IntersectRect(&gridArea,&viewBounds,&r)) {
         if(!gridBrush_)
@@ -694,13 +779,14 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
             target_->PopAxisAlignedClip();
         }
     }
-    if(SUCCEEDED(hr)&&overlay.cloneSource) {
-        const auto p=*overlay.cloneSource;
+    if(SUCCEEDED(hr)&&overlay.sourceMarker) {
+        const auto p=*overlay.sourceMarker;
         const RECT imageBounds=image.bounds();
         if(PtInRect(&imageBounds,p)) {
-            const auto center=D2D1::Point2F(r.left+(p.x+.5f)*scaleX,r.top+(p.y+.5f)*scaleY);
-            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> marker;
-            if(SUCCEEDED(target_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black),&marker))) {
+            const auto center=source_marker_center(p,image,r);
+            auto& marker=markerBrush_;
+            if(marker||SUCCEEDED(target_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black),&marker))) {
+                marker->SetColor(D2D1::ColorF(D2D1::ColorF::Black));
                 const auto ring=D2D1::Ellipse(center,6,6);
                 target_->DrawEllipse(ring,marker.Get(),3);
                 marker->SetColor(D2D1::ColorF(D2D1::ColorF::White));
@@ -772,22 +858,27 @@ HRESULT Canvas::draw(const Image& image, RECT r, const Overlay& overlay, const f
             }
         }
     }
+    if(partial) target_->PopAxisAlignedClip();
     const HRESULT end = target_->EndDraw();
     return FAILED(hr) ? hr : end;
 }
 
 bool Canvas::paint(HWND window,HDC dc,const fw3::ui::Context& ui,const Image& image,RECT imageRect,
-                   const Overlay& overlay) {
+                   const Overlay& overlay,RECT damage) {
     if(!overlay.live && (!layers_.empty() || liveSample_)) clear_transform();
     RECT area{};
     GetClientRect(window, &area);
     for(int attempt=0;attempt<3;++attempt) {
+        if(!target_||!EqualRect(&lastPlacement_,&imageRect)||
+           target_->GetPixelSize().width!=UINT(area.right)||target_->GetPixelSize().height!=UINT(area.bottom))
+            damage={};
         auto hr=prepare(window,dc,area,ui);
         if (SUCCEEDED(hr)) {
-            try { hr = draw(image, imageRect, overlay, ui); }
+            try { hr = draw(image, imageRect, overlay, ui,damage); }
             catch (...) { discard(); throw; }
         }
         if(SUCCEEDED(hr)) {
+            lastPlacement_=imageRect;
             if(dcOnly_) return true;
             auto* target=static_cast<ID2D1HwndRenderTarget*>(target_.Get());
             // A presentation that Direct2D treated as occluded may still have an

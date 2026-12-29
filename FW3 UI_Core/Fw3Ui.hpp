@@ -12,8 +12,10 @@
 #include <commctrl.h>
 #include <array>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace fw3::ui {
@@ -111,8 +113,9 @@ private:
     Theme theme_ = Theme::light;
     bool highContrast_ = false;
     Palette colors_{};
-    HFONT fonts_[6]{};
-    HFONT previousFonts_[6]{};
+    struct Fonts;
+    std::shared_ptr<const Fonts> fonts_, previousFonts_;
+    bool update_palette(UINT dpi, Theme theme, int bodyTextSize, Palette palette) noexcept;
     HBRUSH surface_ = nullptr;
 };
 
@@ -154,6 +157,8 @@ struct DeviceTileRows { RECT name, version, wireless, approval; };
 [[nodiscard]] DeviceTileRows device_tile_rows(RECT icon, const Context& ui) noexcept;
 void paint_device_tile_row(HDC dc, RECT area, const Context& ui, const wchar_t* label,
                            const wchar_t* value, bool enabled) noexcept;
+// A separate MSAA name leaves the visual caption and native keyboard behavior intact.
+[[nodiscard]] bool set_accessible_name(HWND control, const wchar_t* name) noexcept;
 [[nodiscard]] bool style_device_tile_toggle(HWND control, const Context& ui) noexcept;
 void paint_color_swatch(HDC dc,RECT area,const Context& ui,DWORD argb) noexcept;
 void place(HWND control, RECT area) noexcept;
@@ -205,11 +210,13 @@ enum class PaneDrag { begin, move, commit, cancel };
 struct PaneResize {
     NMHDR header;
     PaneDrag phase;
-    int delta; // Movement perpendicular to the divider in DIP, relative to capture.
+    int delta; // Movement in DIP since begin, perpendicular to the divider.
 };
+[[nodiscard]] bool is_pane_divider(HWND control) noexcept;
 [[nodiscard]] HWND create_pane_divider(HWND parent, const Context& ui, DividerDirection direction) noexcept;
 
 namespace detail {
+HWND shared_tooltip(HWND owner) noexcept;
 struct BarSlide {
     RECT from{}, to{}, current{};
     ULONGLONG started{};
@@ -226,6 +233,7 @@ public:
     // While a frame is pending, keep the most recent pointer position.
     [[nodiscard]] bool request(HWND owner, UINT message, int x) noexcept;
     [[nodiscard]] std::optional<int> take(WPARAM token) noexcept;
+    [[nodiscard]] bool pending() const noexcept { return token_ != 0; }
     void cancel() noexcept { token_ = 0; }
 
 private:
@@ -235,9 +243,6 @@ private:
 
 class PaneLayoutPaint final {
 public:
-    // Pass this to CreateWindowEx for the window that owns the live pane layout.
-    static constexpr DWORD windowExStyle = WS_EX_COMPOSITED;
-
     explicit PaneLayoutPaint(HWND pane) noexcept;
     ~PaneLayoutPaint();
     PaneLayoutPaint(const PaneLayoutPaint&) = delete;
@@ -246,8 +251,18 @@ public:
     void repaint(const RECT& bounds) const noexcept;
 
 private:
+    friend void place(HWND, RECT) noexcept;
+    friend void place_windows(std::span<const WindowPlacement>) noexcept;
+    static bool unchanged(HWND control, HWND parent, const RECT& area) noexcept;
+    static void position(HWND control, const RECT& area, UINT flags) noexcept;
+    void include(HWND control) noexcept;
+    RECT damage_{};
+    bool clipped_{};
+    bool stationary_{};
+    HRGN pieces_{};
+    PaneLayoutPaint* root_;
     HWND owner_;
-    HWND previous_;
+    PaneLayoutPaint* previous_;
     HWND pane_;
     HDC dc_;
 };
@@ -293,7 +308,7 @@ public:
     using Group = std::initializer_list<Button>;
 
     void attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept;
-    // The file path and its parent directory are owned by the app.
+    // Both attach methods copy the name. The app creates the parent directory.
     void attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile, DWORD defaultPosition = 1000) noexcept;
     // Width in pixels used by the handle, padding and gaps of a group with visible items.
     [[nodiscard]] static int group_overhead(const Context& ui, int visibleItems) noexcept;
@@ -318,8 +333,8 @@ private:
     Controls controls_[capacity]{};
     HWND owner_{};
     const Context* ui_{};
-    const wchar_t* key_{};
-    const wchar_t* file_{};
+    std::wstring settings_;
+    bool settingsFile_{};
     RECT area_{}, positions_[capacity]{}, origin_[capacity]{}, targets_[capacity]{};
     RECT departure_[capacity]{}, arrival_[capacity]{};
     UINT_PTR frameToken_{};
@@ -335,10 +350,11 @@ private:
     [[nodiscard]] std::array<DWORD,capacity> active_order() const noexcept;
     [[nodiscard]] LONG group_x(unsigned index,int offset) const noexcept;
     [[nodiscard]] int hit(POINT point) const noexcept;
+    [[nodiscard]] HWND row_target(HWND source,bool up,bool query) const noexcept;
     [[nodiscard]] unsigned flow_groups(RECT area,LONG rowLeft,LONG rowRight,RECT* targets) const noexcept;
     void calculate_targets() noexcept;
-    void place_buttons(bool immediate, RECT previousArea = {}) const noexcept;
-    void redraw(bool immediate, RECT previousArea = {}) const noexcept;
+    void place_buttons(bool immediate, RECT previousArea, const RECT* previous = nullptr) const noexcept;
+    void redraw(bool immediate, const RECT& dirty) const noexcept;
     void stop_animation() noexcept;
     void start_animation(unsigned movingGroup) noexcept;
     void plan_animation(unsigned movingGroup) noexcept;
@@ -346,15 +362,35 @@ private:
     void set_hot(int group) noexcept;
     void move(POINT point) noexcept;
     void finish(bool save) noexcept;
-    void attach_impl(HWND owner, const Context& ui) noexcept;
+    static bool attached(HWND host, const ToolbarLayout* layout) noexcept;
+    void attach_impl(HWND owner, const Context& ui, const wchar_t* settings, bool file) noexcept;
     static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR) noexcept;
 };
 [[nodiscard]] HBRUSH edit_colors(const Context& ui, HDC dc) noexcept;
 // Read full precision thumb positions for both overlay and system scroll events.
 [[nodiscard]] int scroll_track_position(HWND target, int bar, const SCROLLINFO& info) noexcept;
 [[nodiscard]] bool style_scrollbars(const Context& ui, HWND control) noexcept;
-[[nodiscard]] bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept;
+// Standalone scroll surface for custom, owner-drawn content. The parent owns
+// the child window. Keep the context and accessible name alive with it.
+class VerticalScrollbar final {
+public:
+    VerticalScrollbar(HWND parent,const Context& ui,const wchar_t* name) noexcept
+        : parent_(parent),ui_(ui),name_(name) {}
+    VerticalScrollbar(const VerticalScrollbar&)=delete;
+    VerticalScrollbar& operator=(const VerticalScrollbar&)=delete;
+    [[nodiscard]] RECT content(RECT viewport) const noexcept;
+    void layout(RECT viewport,int maximum,int position) noexcept;
+    void hide() noexcept;
+    void set_position(int position) noexcept;
+    [[nodiscard]] std::optional<int> destination(HWND source,UINT command,int line) const noexcept;
+private:
+    HWND parent_,window_{};
+    const Context& ui_;
+    const wchar_t* name_;
+};
 [[nodiscard]] bool style_list(const Context& ui, HWND control) noexcept;
+// Usable column width, reserving a native high-contrast gutter only once.
+[[nodiscard]] int report_width(const Context& ui,HWND list) noexcept;
 void set_report_alert_column(HWND control, int column) noexcept;
 // Records a user-resized report column in DIPs.
 bool report_column_resize(const Context& ui, HWND list, const NMHDR& notice,
@@ -376,13 +412,14 @@ public:
 void style_tree(const Context& ui, HWND control, int rowHeightPercent = 100, int indentPercent = 100) noexcept;
 HTREEITEM hit_test_tree(HWND control, TVHITTESTINFO& hit) noexcept;
 [[nodiscard]] bool tree_label_rect(HWND control, HTREEITEM item, RECT& bounds) noexcept;
-void style_progress(const Context& ui, HWND control) noexcept;
-void style_compact_progress(const Context& ui, HWND control) noexcept;
+// name is the accessible label and must outlive the progress control.
+void style_progress(const Context& ui, HWND control, const wchar_t* name) noexcept;
 
-// The edit remains a single-line Windows control. The optional unit must outlive it.
-void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit = nullptr) noexcept;
+// Single-line edits retain a copy of the label, unit and accessible name.
+// For externally drawn labels pass name to identify the edit to assistive technology.
+void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit = nullptr,const wchar_t* name = nullptr) noexcept;
 void style_dialog_combo(HWND combo,const Context& ui) noexcept;
-void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum) noexcept;
+void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum,const wchar_t* name = nullptr) noexcept;
 void style_toolbar_number(HWND edit,const Context& ui,const wchar_t* label,const wchar_t* unit,
                           int minimum,int maximum,bool tenths=false) noexcept;
 bool parse_decimal_tenths(std::wstring_view text,int& result) noexcept;
@@ -423,6 +460,7 @@ public:
     Theme theme;
 private:
     int errorControl_;
+    unsigned applied_{};
     static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref) noexcept;
 };

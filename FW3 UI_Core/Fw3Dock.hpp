@@ -40,7 +40,7 @@ private:
     DockPlacement placement_{};
     SIZE minimum_{}, preferred_{};
     const wchar_t* title_{};
-    int id_{}, count_{};
+    int id_{}, count_{}, headerWidth_{};
     POINT drag_{};
     bool dragging_{}, moving_{}, switching_{}, canHide_{true}, collapsed_{};
 

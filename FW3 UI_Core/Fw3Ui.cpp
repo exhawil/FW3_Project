@@ -9,6 +9,11 @@
 #include "Fw3Ipc.inl"
 
 #include <dwmapi.h>
+#include <initguid.h>
+#include <oleacc.h>
+#undef INITGUID
+#include <guiddef.h>
+#pragma comment(lib, "ole32.lib")
 #include <richedit.h>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -18,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -25,6 +31,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #pragma comment(lib, "user32.lib")
@@ -35,6 +42,8 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace fw3::ui {
 bool copy_text(HWND owner, std::wstring_view text) noexcept {
@@ -102,7 +111,12 @@ void clear_native_control_edge(HWND control) noexcept {
     if (style & WS_BORDER) SetWindowLongPtrW(control,GWL_STYLE,style & ~static_cast<LONG_PTR>(WS_BORDER));
     if (extended & nativeClientEdges) SetWindowLongPtrW(control,GWL_EXSTYLE,extended & ~nativeClientEdges);
 }
-thread_local HWND paneLayoutOwner{};
+thread_local PaneLayoutPaint* paneLayout{};
+struct DividerMove {
+    HWND bar;
+    RECT from;
+};
+thread_local const DividerMove* dividerMove{};
 constexpr DWORD_PTR primaryFlag = 1;
 constexpr DWORD_PTR hoverFlag = 2;
 constexpr unsigned buttonIconShift = 2;
@@ -293,6 +307,34 @@ LRESULT apply_control_state(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) noexc
     return result;
 }
 
+bool unchanged_caption(HWND hwnd,LPARAM text) noexcept {
+    wchar_t caption[256]{};
+    const auto length=GetWindowTextW(hwnd,caption,static_cast<int>(std::size(caption)));
+    const auto next=text ? reinterpret_cast<const wchar_t*>(text) : L"";
+    // Never equate a truncated caption with its prefix.
+    return length<static_cast<int>(std::size(caption))-1 && std::wcscmp(caption,next)==0;
+}
+
+bool unchanged_button_state(HWND hwnd,UINT message,WPARAM value) noexcept {
+    if (message==BM_SETCHECK) return SendMessageW(hwnd,BM_GETCHECK,0,0)==LRESULT(value);
+    return message==BM_SETSTATE && bool(SendMessageW(hwnd,BM_GETSTATE,0,0)&BST_PUSHED)==bool(value);
+}
+
+LRESULT apply_button_input(HWND hwnd,UINT message,WPARAM wp,LPARAM lp) noexcept {
+    const auto result=DefSubclassProc(hwnd,message,wp,lp);
+    if (IsWindow(hwnd)) InvalidateRect(hwnd,nullptr,FALSE);
+    return result;
+}
+
+// Windows broadcasts keyboard-cue changes to every child. Let each HWND
+// update its native state without toggling WS_VISIBLE or losing pending paint.
+LRESULT update_keyboard_cues(HWND hwnd,WPARAM wp,LPARAM lp,bool caption) noexcept {
+    const auto result=DefSubclassProc(hwnd,WM_UPDATEUISTATE,wp,lp);
+    if ((GetFocus()==hwnd || (caption && (HIWORD(wp)&UISF_HIDEACCEL)) || LOWORD(wp)==UIS_INITIALIZE) &&
+        IsWindow(hwnd)) InvalidateRect(hwnd,nullptr,FALSE);
+    return result;
+}
+
 LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref) noexcept {
     const auto& ui = *reinterpret_cast<const Context*>(ref);
@@ -326,13 +368,34 @@ LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM 
     }
     case WM_PRINTCLIENT: paint(hwnd, reinterpret_cast<HDC>(wp), ui); return 0;
     case WM_ERASEBKGND: return 1;
-    case WM_ENABLE: case WM_SETTEXT: case CB_SETCURSEL: case CB_RESETCONTENT:
-    case BM_SETSTYLE: case BM_SETCHECK: case BM_SETSTATE:
+    case WM_UPDATEUISTATE:
+        return update_keyboard_cues(hwnd,wp,lp,id!=2);
+    case BM_SETCHECK: case BM_SETSTATE:
+        if (id==3) {
+            if (unchanged_button_state(hwnd,message,wp)) return 0;
+            return apply_button_input(hwnd,message,wp,lp);
+        }
+        return apply_control_state(hwnd,message,wp,lp);
+    case CB_SETCURSEL:
+        // Reselecting the same entry still scrolls the native drop list.
+        // Preserve that operation without repainting the closed selection field.
+        if (id==2 && wp<=INT_MAX && SendMessageW(hwnd,CB_GETCURSEL,0,0)==LRESULT(wp) &&
+            !SendMessageW(hwnd,CB_GETDROPPEDSTATE,0,0)) {
+            if (SendMessageW(hwnd,CB_GETTOPINDEX,0,0)==LRESULT(wp) ||
+                SendMessageW(hwnd,CB_SETTOPINDEX,wp,0)!=CB_ERR)
+                return LRESULT(wp);
+        }
+        return apply_control_state(hwnd,message,wp,lp);
+    case WM_SETTEXT:
+        if (id!=2 && unchanged_caption(hwnd,lp)) return TRUE;
+        [[fallthrough]];
+    case WM_ENABLE: case CB_RESETCONTENT:
+    case BM_SETSTYLE:
         return apply_control_state(hwnd,message,wp,lp);
     }
     const auto result = DefSubclassProc(hwnd, message, wp, lp);
     switch (message) {
-    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_UPDATEUISTATE:
+    case WM_SETFOCUS: case WM_KILLFOCUS:
     case CB_SHOWDROPDOWN: case WM_KEYUP:
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_CAPTURECHANGED:
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -344,8 +407,16 @@ LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM 
 void theme_combo_popup(HWND combo, const Context& ui) noexcept {
     COMBOBOXINFO info{};
     info.cbSize = sizeof(info);
-    if (GetComboBoxInfo(combo, &info) && info.hwndList)
-        SetWindowTheme(info.hwndList, ui.high_contrast() ? nullptr : L"", ui.high_contrast() ? nullptr : L"");
+    if (!GetComboBoxInfo(combo,&info) || !info.hwndList) return;
+    // SetWindowTheme sends WM_THEMECHANGED even if its strings haven't changed.
+    // The override belongs to this popup HWND and survives a font or DPI change.
+    constexpr wchar_t property[]=L"FW3.UI.ComboPopupTheme";
+    const bool contrast=ui.high_contrast();
+    const auto mode=reinterpret_cast<HANDLE>(UINT_PTR(contrast ? 2 : 1));
+    if (GetPropW(info.hwndList,property)==mode) return;
+    const auto name=contrast ? nullptr : L"";
+    if (SUCCEEDED(SetWindowTheme(info.hwndList,name,name)))
+        SetPropW(info.hwndList,property,mode);
 }
 
 BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
@@ -392,6 +463,7 @@ struct FrameBatch {
 };
 SRWLOCK frameLock = SRWLOCK_INIT;
 FrameBatch pendingFrames{};
+FrameBatch* pendingTail=&pendingFrames;
 
 UINT frame_message() noexcept {
     static const UINT message = RegisterWindowMessageW(L"FW3.UI.Core.AnimationFrame");
@@ -426,11 +498,18 @@ void CALLBACK deliver_frame(PTP_CALLBACK_INSTANCE, void*) noexcept {
     FrameBatch batch = pendingFrames;
     pendingFrames.count = 0;
     pendingFrames.next = nullptr;
+    pendingTail=&pendingFrames;
     ReleaseSRWLockExclusive(&frameLock);
     for (auto* block = &batch; block;) {
         for (unsigned i = 0; i < block->count; ++i) {
             const auto& target = block->targets[i];
-            PostMessageW(target.window,target.message,target.token,ready);
+            if (!PostMessageW(target.window,target.message,target.token,ready) &&
+                GetLastError()==ERROR_NOT_ENOUGH_QUOTA) {
+                // A missing wakeup strands every subsequent coalesced input.
+                // The worker can notify the UI thread asynchronously without
+                // another posted slot, sleeping, or holding the batch lock.
+                SendNotifyMessageW(target.window,target.message,target.token,ready);
+            }
         }
         auto* next = block->next;
         if (block != &batch) delete block;
@@ -441,19 +520,22 @@ void CALLBACK deliver_frame(PTP_CALLBACK_INSTANCE, void*) noexcept {
 bool request_frame(HWND hwnd, UINT message, UINT_PTR token) noexcept {
     if (!message || !hwnd) return false;
     AcquireSRWLockExclusive(&frameLock);
-    auto* block = &pendingFrames;
-    if (!block->count && !TrySubmitThreadpoolCallback(deliver_frame,nullptr,nullptr)) {
+    if (!pendingFrames.count && !TrySubmitThreadpoolCallback(deliver_frame,nullptr,nullptr)) {
         ReleaseSRWLockExclusive(&frameLock);
         return false;
     }
-    while (block->count == std::size(block->targets)) {
-        if (!block->next) block->next = new(std::nothrow) FrameBatch{};
-        block = block->next;
-        if (!block) break;
+    if (pendingTail->count==std::size(pendingTail->targets)) {
+        auto* block=new(std::nothrow) FrameBatch{};
+        if (!block) {
+            ReleaseSRWLockExclusive(&frameLock);
+            return false;
+        }
+        pendingTail->next=block;
+        pendingTail=block;
     }
-    if (block) block->targets[block->count++] = {hwnd,message,token};
+    pendingTail->targets[pendingTail->count++]={hwnd,message,token};
     ReleaseSRWLockExclusive(&frameLock);
-    return block != nullptr;
+    return true;
 }
 
 constexpr wchar_t revealProperty[] = L"FW3.Core.ButtonReveal";
@@ -1357,6 +1439,8 @@ void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COL
 constexpr unsigned toolLabelBits = 4;
 constexpr wchar_t toolHotProperty[] = L"FW3.Core.ToolHot";
 constexpr wchar_t deviceTileToggleProperty[] = L"FW3.Core.DeviceTileToggle";
+constexpr wchar_t checkPendingProperty[] = L"FW3.Core.CheckPending";
+constexpr wchar_t managedCheckProperty[] = L"FW3.Core.ManagedCheck";
 constexpr wchar_t toolActiveProperty[] = L"FW3.Core.ToolActive";
 constexpr wchar_t toolSwatchProperty[] = L"FW3.Core.ToolSwatch";
 constexpr wchar_t toolFieldProperty[] = L"FW3.Core.ToolField";
@@ -1577,6 +1661,23 @@ constexpr wchar_t barMotionProperty[] = L"FW3.Core.BarMotion";
 constexpr wchar_t barVisibleProperty[] = L"FW3.Core.BarVisible";
 constexpr DWORD barDuration = 150;
 
+UINT check_changed_message() noexcept {
+    static const UINT message=RegisterWindowMessageW(L"FW3.UI.Core.CheckChanged");
+    return message;
+}
+
+// Queries always see the current value. Consolidate a burst of programmatic
+// changes into one event only when the final state differs from the initial one.
+void queue_check_event(HWND control,bool active) noexcept {
+    if (GetPropW(control,checkPendingProperty)) return;
+    const auto message=check_changed_message();
+    if (message && SetPropW(control,checkPendingProperty,reinterpret_cast<HANDLE>(UINT_PTR(active ? 1 : 2)))) {
+        if (PostMessageW(control,message,0,0)) return;
+        RemovePropW(control,checkPendingProperty);
+    }
+    NotifyWinEvent(EVENT_OBJECT_STATECHANGE,control,OBJID_CLIENT,CHILDID_SELF);
+}
+
 bool has_bar(ToolLabel label) noexcept {
     return label == ToolLabel::segment || label == ToolLabel::navigation;
 }
@@ -1622,7 +1723,7 @@ void stop_bar(HWND hwnd) noexcept {
 // coordinates so a change in window position cannot displace the indicator.
 void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
     if (!has_bar(label) || !IsWindowVisible(target)) return;
-    const auto* running = bar_motion(target);
+    auto* running = bar_motion(target);
     if (running && running->target == target) return;
     if (ui.high_contrast() || !client_motion_enabled()) {
         stop_bar(target);
@@ -1638,6 +1739,18 @@ void slide_bar(HWND target, ToolLabel label, const Context& ui) noexcept try {
     };
     const auto to = bounds(target);
     if (IsRectEmpty(&to)) return;
+    // The pending message belongs to the whole group. Its recipient is
+    // still a member even when a different button becomes the destination.
+    // Moving, hiding, restyling or destroying a member detaches the group.
+    if (running && running->vertical==vertical) {
+        const auto part=std::find_if(running->parts.begin(),running->parts.end(),
+            [target](const auto& p) { return p.button==target; });
+        if (part!=running->parts.end() && EqualRect(&part->bounds,&to)) {
+            running->target=target;
+            running->start(target,running->current,to);
+            return;
+        }
+    }
     auto motion = std::make_unique<BarMotion>();
     auto& parts = motion->parts;
     for (HWND h = GetWindow(parent,GW_CHILD); h; h = GetWindow(h,GW_HWNDNEXT)) {
@@ -1806,7 +1919,8 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         if (enabled) paint_color_swatch(dc,{x,y+size,x+size,y+size+ui.px(4)},ui,
             DWORD(reinterpret_cast<UINT_PTR>(GetPropW(control,toolSwatchProperty))));
     } else if (!segment) paint_tool_icon(dc, ui, icon, {x, (area.bottom - size) / 2}, foreground);
-    const auto uiState = SendMessageW(control, WM_QUERYUISTATE, 0, 0);
+    const auto uiState = (!iconOnly || (state & BST_FOCUS))
+        ? SendMessageW(control,WM_QUERYUISTATE,0,0) : 0;
     if (!iconOnly) {
         wchar_t caption[256]{};
         GetWindowTextW(control, caption, static_cast<int>(std::size(caption)));
@@ -1827,11 +1941,125 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
             area.right-ui.px(8);
         paint_chevron(dc,ui,{center,area.bottom/2},foreground);
     }
-    if (!field && !tileToggle && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
+    if (!tileToggle && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
         area.left += navigationInset;
         InflateRect(&area, -ui.px(2), -ui.px(2));
-        frame(dc, area, checked && ui.high_contrast() ? c.onAccent : c.focus, ui.px(1));
+        frame(dc, area, (field || checked) && ui.high_contrast() ? c.onAccent : c.focus, ui.px(1));
     }
+}
+
+UINT toolbar_row_message() noexcept {
+    static const UINT message=RegisterWindowMessageW(L"FW3.UI.Core.ToolbarRow");
+    return message;
+}
+
+bool focusable_tool(HWND button) noexcept {
+    const auto style=GetWindowLongPtrW(button,GWL_STYLE);
+    const auto kind=style & BS_TYPEMASK;
+    return (style & WS_TABSTOP) && !(style & WS_DISABLED) && (style & WS_VISIBLE) &&
+           kind!=BS_RADIOBUTTON && kind!=BS_AUTORADIOBUTTON;
+}
+
+// All sibling candidates share the same clipping chain. Stop at a popup:
+// its owner does not clip the floating toolbar.
+bool tool_viewport(HWND panel,RECT& viewport) noexcept {
+    WINDOWINFO info{sizeof(WINDOWINFO)};
+    if (!GetWindowInfo(panel,&info)) return false;
+    viewport=info.rcClient;
+    while (info.dwStyle&WS_CHILD) {
+        panel=GetAncestor(panel,GA_PARENT);
+        if (!panel || !GetWindowInfo(panel,&info) ||
+            !IntersectRect(&viewport,&viewport,&info.rcClient)) return false;
+    }
+    return !IsRectEmpty(&viewport);
+}
+
+bool tool_in_view(const RECT& bounds,const RECT& viewport) noexcept {
+    return bounds.left<viewport.right && bounds.right>viewport.left &&
+           bounds.top<viewport.bottom && bounds.bottom>viewport.top &&
+           bounds.left<bounds.right && bounds.top<bounds.bottom;
+}
+
+bool tool_can_activate(HWND button) noexcept {
+    if (GetFocus()!=button || !IsWindowEnabled(button) || !IsWindowVisible(button)) return false;
+    RECT viewport{},bounds{};
+    return tool_viewport(GetParent(button),viewport) && GetWindowRect(button,&bounds) &&
+           tool_in_view(bounds,viewport);
+}
+
+enum class ToolFocus { move, query, replace };
+
+// Toolbars can wrap and reorder independently of the dialog's creation order.
+// Keep focus movement separate from activation and native radio selection.
+HWND tool_focus_target(HWND source, ToolLabel label, WPARAM key, ToolFocus mode=ToolFocus::move) noexcept {
+    const bool query=mode==ToolFocus::query;
+    const bool vertical = label == ToolLabel::navigation;
+    const bool first = key == VK_HOME, last = key == VK_END;
+    const bool back = key == (vertical ? VK_UP : VK_LEFT);
+    const bool row=!vertical && (key==VK_UP || key==VK_DOWN);
+    if (!row && !first && !last && !back && key != (vertical ? VK_DOWN : VK_RIGHT)) return nullptr;
+    if (mode!=ToolFocus::replace && (GetFocus()!=source || GetCapture() || GetKeyState(VK_CONTROL)<0 ||
+        GetKeyState(VK_SHIFT)<0 || GetKeyState(VK_MENU)<0 || !focusable_tool(source))) return nullptr;
+    if (row) {
+        // Only the layout knows which rows belong to this toolbar. Other
+        // buttons in a settings page or a second toolbar are not candidates.
+        const auto parent=GetParent(source);
+        const auto message=toolbar_row_message();
+        if (!parent || !message) return nullptr;
+        const auto target=reinterpret_cast<HWND>(SendMessageW(parent,message,
+            MAKEWPARAM(key,query),reinterpret_cast<LPARAM>(source)));
+        return target && GetParent(target)==parent ? target : nullptr;
+    }
+    RECT origin{},viewport{};
+    if (!tool_viewport(GetParent(source),viewport) || !GetWindowRect(source,&origin) || IsRectEmpty(&origin)) return nullptr;
+    const LONG center = vertical ? origin.left + (origin.right-origin.left)/2 :
+                                   origin.top + (origin.bottom-origin.top)/2;
+    const LONG start = vertical ? origin.top : origin.left;
+    HWND nearest{}, edge{};
+    LONG nextPos{}, edgePos{};
+    // Adjacent siblings commonly share a row. Probe them first, then walk
+    // the other side if necessary. The actual move still ranks by geometry.
+    const auto nextPeer=[&](HWND current) {
+        const auto next=GetWindow(current,GW_HWNDNEXT);
+        return next || !query ? next : GetWindow(source,GW_HWNDFIRST);
+    };
+    for (auto peer=query ? nextPeer(source) : GetWindow(source,GW_HWNDFIRST);
+         peer; peer=nextPeer(peer)) {
+        if (peer==source) {
+            if (query) break;
+            continue;
+        }
+        RECT r{};
+        if (!GetWindowRect(peer,&r)) continue;
+        if (vertical ? (center<r.left || center>=r.right) : (center<r.top || center>=r.bottom)) continue;
+        const LONG pos = vertical ? r.top : r.left;
+        if (pos==start) continue;
+        // Reject off-row and non-improving candidates before looking up HWND properties.
+        const bool atEdge=!edge || ((back || last) ? pos>edgePos : pos<edgePos);
+        const bool closer=!first && !last && (back ? pos<start : pos>start) &&
+                          (!nearest || (back ? pos>nextPos : pos<nextPos));
+        if ((!atEdge && !closer) || !tool_in_view(r,viewport)) continue;
+        const auto tag = reinterpret_cast<UINT_PTR>(GetPropW(peer,toolButtonProperty));
+        if (!tag || !focusable_tool(peer)) continue;
+        const auto peerLabel = static_cast<ToolLabel>((tag-1) & ((1u << toolLabelBits)-1));
+        if ((peerLabel==ToolLabel::navigation) != vertical) continue;
+        // WM_GETDLGCODE only asks whether a destination exists. Resolve
+        // the actual nearest button once, when WM_KEYDOWN is dispatched.
+        if (query) return peer;
+        if (atEdge) {
+            edge = peer;
+            edgePos = pos;
+        }
+        if (closer) {
+            nearest = peer;
+            nextPos = pos;
+        }
+    }
+    if (!edge) return nullptr;
+    if ((first || last) && !tool_in_view(origin,viewport)) return edge;
+    if (first) return edgePos<start ? edge : source;
+    if (last) return edgePos>start ? edge : source;
+    return nearest ? nearest : edge;
 }
 
 LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
@@ -1839,12 +2067,62 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     const auto& ui = *reinterpret_cast<const Context*>(ref);
     const auto icon = static_cast<ToolIcon>(id >> toolLabelBits);
     const auto label = static_cast<ToolLabel>(id & ((1 << toolLabelBits) - 1));
+    // EnableWindow(FALSE) sends CANCELMODE and drops focus before WM_ENABLE.
+    // Do not move focus for an ordinary cancellation or when another control took it.
+    static thread_local HWND cancelling{};
+    static thread_local HWND lost{};
+    static thread_local HWND spacePress{};
+    if ((message==WM_LBUTTONDOWN || message==WM_NCDESTROY || message==WM_KILLFOCUS) &&
+        spacePress==hwnd) spacePress=nullptr;
+    if (message==WM_CANCELMODE && GetFocus()==hwnd) cancelling=hwnd;
+    if (message==WM_KILLFOCUS) {
+        lost=(!wp && cancelling==hwnd) ? hwnd : nullptr;
+        cancelling=nullptr;
+    }
+    if (message==WM_SETFOCUS || message==WM_NCDESTROY) {
+        if (cancelling==hwnd) cancelling=nullptr;
+        if (lost==hwnd) lost=nullptr;
+    }
+    const bool disabling=message==WM_ENABLE && !wp;
+    const bool hiding=message==WM_WINDOWPOSCHANGED &&
+        (reinterpret_cast<const WINDOWPOS*>(lp)->flags&SWP_HIDEWINDOW);
+    if (disabling || hiding) {
+        const bool replace=GetFocus()==hwnd || (disabling && lost==hwnd && !GetFocus());
+        if (cancelling==hwnd) cancelling=nullptr;
+        if (lost==hwnd) lost=nullptr;
+        if (replace && IsWindowVisible(GetParent(hwnd)) && GetActiveWindow()==GetAncestor(hwnd,GA_ROOT)) {
+            const auto key=label==ToolLabel::navigation ? VK_DOWN : VK_RIGHT;
+            const auto next=tool_focus_target(hwnd,label,key,ToolFocus::replace);
+            if (next) {
+                SetFocus(next);
+                if (!IsWindow(hwnd)) return 0;
+            }
+        }
+    }
+    if (message>=0xc000 && message==check_changed_message()) {
+        const auto pending=reinterpret_cast<UINT_PTR>(RemovePropW(hwnd,checkPendingProperty));
+        if (pending && (pending==1)==(GetPropW(hwnd,toolActiveProperty)!=nullptr))
+            NotifyWinEvent(EVENT_OBJECT_STATECHANGE,hwnd,OBJID_CLIENT,CHILDID_SELF);
+        return 0;
+    }
+    // Only a push button converted by Core uses the application-owned
+    // value. Native checkboxes retain their own check and auto-click logic.
+    if ((message==BM_GETCHECK || message==BM_GETSTATE || message==BM_SETCHECK) &&
+        (has_bar(label) || label==ToolLabel::toggle) && GetPropW(hwnd,managedCheckProperty)) {
+        if (message==BM_SETCHECK) {
+            set_tool_button_active(hwnd,wp==BST_CHECKED);
+            return 0;
+        }
+        const auto state=GetPropW(hwnd,toolActiveProperty) ? BST_CHECKED : BST_UNCHECKED;
+        if (message==BM_GETCHECK) return state;
+        return (DefSubclassProc(hwnd,message,wp,lp)&~LRESULT(BST_CHECKED|BST_INDETERMINATE))|state;
+    }
     if (has_bar(label)) {
         if (message >= 0xc000 && message == frame_message()) {
             auto* motion = bar_motion(hwnd);
-            if (!motion || motion->target != hwnd || motion->frameToken != wp) return 0;
+            if (!motion || !wp || motion->frameToken != wp) return 0;
             const auto previous = motion->current;
-            if (!motion->advance(hwnd,lp)) stop_bar(hwnd);
+            if (!motion->advance(motion->target,lp)) stop_bar(hwnd);
             else if (!EqualRect(&previous,&motion->current)) motion->repaint(&previous);
             return 0;
         }
@@ -1892,18 +2170,24 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS:
     case BM_SETSTATE: case BM_SETCHECK: case BM_SETSTYLE:
     case WM_UPDATEUISTATE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: {
+        if (message==WM_UPDATEUISTATE && !ui.high_contrast() &&
+            (GetWindowLongPtrW(hwnd,GWL_STYLE)&BS_TYPEMASK)!=BS_OWNERDRAW)
+            return update_keyboard_cues(hwnd,wp,lp,!hides_caption(label));
         if (message == WM_ENABLE && !wp) RemovePropW(hwnd,toolHotProperty);
-        if (message == BM_SETCHECK && SendMessageW(hwnd, BM_GETCHECK, 0, 0) == LRESULT(wp)) return 0;
-        if (message == BM_SETSTATE && bool(SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED) == bool(wp))
-            return 0;
-        if (message == WM_SETTEXT) {
-            wchar_t caption[256]{};
-            const auto length = GetWindowTextW(hwnd, caption, static_cast<int>(std::size(caption)));
-            const auto* next = lp ? reinterpret_cast<const wchar_t*>(lp) : L"";
-            if (length < static_cast<int>(std::size(caption)) - 1 && std::wcscmp(caption, next) == 0)
-                return TRUE;
+        if (unchanged_button_state(hwnd,message,wp)) return 0;
+        if (message==WM_SETTEXT && unchanged_caption(hwnd,lp)) return TRUE;
+        // The toolbar parent handles native custom draw for input changes.
+        // WM_SETREDRAW would hide the button during focus notifications.
+        const bool input = message == WM_SETFOCUS || message == WM_KILLFOCUS ||
+                           message == BM_SETSTATE || message == BM_SETCHECK;
+        LRESULT result;
+        DWORD_PTR parentRef{};
+        if (input && !ui.high_contrast() && GetWindowSubclass(GetParent(hwnd),tool_button_parent_proc,0,&parentRef) &&
+            (GetWindowLongPtrW(hwnd,GWL_STYLE)&BS_TYPEMASK) != BS_OWNERDRAW) {
+            result = apply_button_input(hwnd,message,wp,lp);
+        } else {
+            result = apply_control_state(hwnd,message,wp,lp);
         }
-        const auto result = apply_control_state(hwnd,message,wp,lp);
         if (message == BM_SETCHECK && wp == BST_CHECKED && has_bar(label) && IsWindow(hwnd) &&
             SendMessageW(hwnd,BM_GETCHECK,0,0) == BST_CHECKED) slide_bar(hwnd,label,ui);
         return result;
@@ -1911,13 +2195,35 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     case WM_GETDLGCODE:
         if (lp) {
             const auto& key = *reinterpret_cast<const MSG*>(lp);
-            if (key.message == WM_KEYDOWN && key.wParam == VK_RETURN)
+            if (key.message == WM_KEYDOWN &&
+                (key.wParam == VK_RETURN ? tool_can_activate(hwnd) : tool_focus_target(hwnd,label,key.wParam,ToolFocus::query)!=nullptr))
                 return DefSubclassProc(hwnd, message, wp, lp) | DLGC_WANTMESSAGE;
         }
         break;
+    case WM_KEYUP:
+        // Layout or focus can change between native press and release.
+        if (wp==VK_SPACE) {
+            if (spacePress!=hwnd) return 0;
+            spacePress=nullptr;
+            if (!tool_can_activate(hwnd)) {
+                if (GetCapture()==hwnd) ReleaseCapture();
+                if (IsWindow(hwnd)) SendMessageW(hwnd,BM_SETSTATE,FALSE,0);
+                return 0;
+            }
+        }
+        break;
     case WM_KEYDOWN:
+        if (wp==VK_SPACE) {
+            if (!tool_can_activate(hwnd) || ((lp & (1L<<30)) && spacePress!=hwnd)) return 0;
+            spacePress=hwnd;
+        }
         if (wp == VK_RETURN) {
-            if (!(lp & (1L << 30))) SendMessageW(hwnd, BM_CLICK, 0, 0);
+            if (!(lp & (1L << 30)) && tool_can_activate(hwnd)) SendMessageW(hwnd, BM_CLICK, 0, 0);
+            return 0;
+        }
+        if (const auto target = tool_focus_target(hwnd,label,wp)) {
+            SendMessageW(hwnd,WM_CHANGEUISTATE,MAKEWPARAM(UIS_CLEAR,UISF_HIDEFOCUS),0);
+            if (IsWindowVisible(target) && IsWindowEnabled(target)) SetFocus(target);
             return 0;
         }
         break;
@@ -1944,9 +2250,11 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
     case WM_NCDESTROY:
         RemovePropW(hwnd, toolHotProperty);
         RemovePropW(hwnd, toolActiveProperty);
+        RemovePropW(hwnd, managedCheckProperty);
+        RemovePropW(hwnd, checkPendingProperty);
         RemovePropW(hwnd, toolSwatchProperty);
         RemovePropW(hwnd, toolFieldProperty);
-        RemovePropW(hwnd, deviceTileToggleProperty);
+        if (RemovePropW(hwnd, deviceTileToggleProperty)) (void)set_accessible_name(hwnd, nullptr);
         RemovePropW(hwnd, toolButtonProperty);
         RemoveWindowSubclass(hwnd, tool_button_proc, id);
         break;
@@ -2023,12 +2331,14 @@ LRESULT draw_header(const Context& ui, NMCUSTOMDRAW& view) noexcept {
 
 // The native control owns the range, page, keyboard and wheel behavior. The
 // layered child owns only the thumb and its wider pointer target.
+constexpr int scrollbarHitWidth=16;
 struct ScrollbarView {
     bool vertical;
     HWND window{}, target{};
     const Context* ui{};
     RECT bounds{};
     int start{}, length{}, travel{}, grab = -1;
+    int grabPoint{}, grabPosition{}, lastPoint{};
     bool hot{}, standalone{};
     COLORREF color{};
     BYTE opacity{};
@@ -2122,19 +2432,27 @@ HWND create_scrollbar_view(HWND parent, ScrollbarView& view) noexcept {
         WS_CHILD|WS_CLIPSIBLINGS,0,0,0,0,parent,nullptr,module,&view) : nullptr;
 }
 
-void refresh_scrollbar(ScrollbarView& view, RECT bounds, bool repaint = false) noexcept {
-    SCROLLINFO range{sizeof(range),SIF_RANGE|SIF_PAGE|SIF_POS};
+bool read_scroll_range(HWND window,int axis,SCROLLINFO& range) noexcept {
+    range={sizeof(range),SIF_RANGE|SIF_PAGE|SIF_POS};
+    if (GetScrollInfo(window,axis,&range)) return true;
+    range.cbSize=0;
+    return false;
+}
+
+void refresh_scrollbar(ScrollbarView& view, RECT bounds, bool repaint = false, SCROLLINFO range = {}) noexcept {
     const int extent = view.vertical ? bounds.bottom-bounds.top : bounds.right-bounds.left;
     const int pad = view.ui->px(4);
     const int track = extent-2*pad;
-    if (IsRectEmpty(&bounds) || track<2 || !GetScrollInfo(view.target,scroll_axis(view),&range) ||
-        scroll_span(range)<=0) {
-        if (!view.standalone && view.window && !IsRectEmpty(&view.bounds)) {
+    if (IsRectEmpty(&bounds) || track<2 ||
+        (!range.cbSize && !read_scroll_range(view.target,scroll_axis(view),range)) || scroll_span(range)<=0) {
+        if (view.window && !IsRectEmpty(&view.bounds)) {
+            const auto bar=view.window;
+            const bool standalone=view.standalone;
             view.bounds = {};
             view.hot = false;
             view.grab = -1;
-            if (GetCapture()==view.window) ReleaseCapture();
-            ShowWindow(view.window,SW_HIDE);
+            if (GetCapture()==bar) ReleaseCapture();
+            if (!standalone) ShowWindow(bar,SW_HIDE);
         }
         return;
     }
@@ -2170,14 +2488,48 @@ void refresh_scrollbar(ScrollbarView& view, RECT bounds, bool repaint = false) n
         ShowWindow(view.window,SW_SHOWNA);
 }
 
+LRESULT CALLBACK list_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR) noexcept;
+
 void update_scrollbars(HWND list,ListStyle& state,bool repaint=false) noexcept {
     if (state.updating) return;
     state.updating=true;
     RECT client{};
-    const auto style = GetWindowLongPtrW(list,GWL_STYLE);
+    auto style = GetWindowLongPtrW(list,GWL_STYLE);
     if (!state.ui->high_contrast() && (style&WS_VISIBLE)) GetClientRect(list,&client);
+    SCROLLINFO horizontal{},vertical{};
+    if (state.report && (style&LVS_TYPEMASK)==LVS_REPORT && !IsRectEmpty(&client) && (style&WS_VSCROLL)) {
+        // The native report can subtract the gutters even after WM_NCCALCSIZE
+        // restored them. Scroll the actual items before clamping the thumb.
+        const auto attached=[&] {
+            DWORD_PTR current{};
+            return GetWindowSubclass(list,list_proc,subclassId,&current) &&
+                current==reinterpret_cast<DWORD_PTR>(&state);
+        };
+        const auto fit=[&](int axis,int page) {
+            auto& info=axis==SB_HORZ ? horizontal : vertical;
+            if (page<=0 || !read_scroll_range(list,axis,info) || info.nPage>=static_cast<UINT>(page)) return true;
+            // Grouped reports scroll in pixels, not rows.
+            if (axis==SB_VERT && ListView_IsGroupViewEnabled(list)) return true;
+            const int last=std::max(info.nMin,info.nMax-page+1);
+            if (info.nPos>last) {
+                if (axis==SB_HORZ) ListView_Scroll(list,last-info.nPos,0);
+                else ListView_EnsureVisible(list,last,FALSE);
+                if (!attached()) return false;
+            }
+            info.fMask=SIF_PAGE;
+            info.nPage=static_cast<UINT>(page);
+            SetScrollInfo(list,axis,&info,FALSE);
+            // Changing either scrollbar can synchronously relayout both axes.
+            horizontal.cbSize=vertical.cbSize=0;
+            if (!attached()) return false;
+            style=GetWindowLongPtrW(list,GWL_STYLE);
+            return true;
+        };
+        if ((style&WS_HSCROLL) && !fit(SB_HORZ,client.right)) return;
+        if ((style&WS_VSCROLL) && !fit(SB_VERT,ListView_GetCountPerPage(list))) return;
+    }
     auto v=client, h=client;
-    const int width=state.ui->px(16);
+    const int width=state.ui->px(scrollbarHitWidth);
     v.left=std::max(v.left,v.right-width);
     h.top=std::max(h.top,h.bottom-width);
     if ((style&WS_HSCROLL) && h.top>0) v.bottom=h.top;
@@ -2194,18 +2546,26 @@ void update_scrollbars(HWND list,ListStyle& state,bool repaint=false) noexcept {
         view->ui=state.ui;
         view->target=list;
         const auto flag=view->vertical ? WS_VSCROLL : WS_HSCROLL;
-        refresh_scrollbar(*view,style&flag ? (view->vertical?v:h) : RECT{},repaint);
+        refresh_scrollbar(*view,style&flag ? (view->vertical?v:h) : RECT{},repaint,
+                          view->vertical ? vertical : horizontal);
     }
     state.updating=false;
 }
 
 void scroll_to_thumb(ScrollbarView& view,int coordinate) noexcept {
+    // A pixel can represent hundreds of rows. Repeated input must not round
+    // the current row to the nearest thumb pixel, even on button release.
+    if (coordinate==view.lastPoint || GetCapture()!=view.window) return;
+    view.lastPoint=coordinate;
     SCROLLINFO range{sizeof(range),SIF_RANGE|SIF_PAGE|SIF_POS};
     const int axis=scroll_axis(view);
     const auto target=view.target;
     if (view.travel<=0 || !GetScrollInfo(target,axis,&range) || scroll_span(range)<=0) return;
     const auto delta=std::clamp(coordinate-view.grab-view.ui->px(4),0,view.travel);
-    const int next=static_cast<int>(range.nMin+(delta*scroll_span(range)+view.travel/2)/view.travel);
+    const auto span=scroll_span(range);
+    const int next=coordinate==view.grabPoint
+        ? static_cast<int>(std::clamp<long long>(view.grabPosition,range.nMin,range.nMin+span))
+        : static_cast<int>(range.nMin+(delta*span+view.travel/2)/view.travel);
     if (next==range.nPos) return;
     wchar_t name[32]{};
     GetClassNameW(target,name,32);
@@ -2263,13 +2623,18 @@ bool scrollbar_input(HWND hwnd, ScrollbarView& view, UINT msg, WPARAM wp, LPARAM
         SendMessageW(view.standalone?GetParent(hwnd):view.target,msg,wp,lp);
         return true;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        if (!IsWindowEnabled(hwnd) || !IsWindowEnabled(view.target) || IsRectEmpty(&view.bounds)) return true;
         if (point<view.start || point>=view.start+view.length) {
             SendMessageW(view.standalone?GetParent(hwnd):view.target,view.vertical?WM_VSCROLL:WM_HSCROLL,
                 point<view.start?SB_PAGEUP:SB_PAGEDOWN,view.standalone?reinterpret_cast<LPARAM>(hwnd):0);
             return true;
         }
         SetCapture(hwnd);
+        // The old capture owner can synchronously cancel or destroy this bar.
+        if (GetCapture()!=hwnd) return true;
         view.grab=point-view.start;
+        view.grabPoint=view.lastPoint=point;
+        view.grabPosition=GetScrollPos(view.target,scroll_axis(view));
         break;
     case WM_MOUSEMOVE:
         if (view.grab>=0) { scroll_to_thumb(view,point); return true; }
@@ -2280,7 +2645,11 @@ bool scrollbar_input(HWND hwnd, ScrollbarView& view, UINT msg, WPARAM wp, LPARAM
     case WM_MOUSELEAVE:
         view.hot=false;
         break;
-    case WM_LBUTTONUP: case WM_CANCELMODE:
+    case WM_LBUTTONUP:
+        if (view.grab>=0) scroll_to_thumb(view,point);
+        // The final scroll notification can transfer capture to another window.
+        [[fallthrough]];
+    case WM_CANCELMODE:
         if (GetCapture()==hwnd) ReleaseCapture();
         return true;
     case WM_CAPTURECHANGED:
@@ -2303,7 +2672,6 @@ LRESULT CALLBACK scrollbar_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
-LRESULT CALLBACK list_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR) noexcept;
 thread_local HWINEVENTHOOK scrollbarEvents{};
 thread_local unsigned styledScrollbarCount{};
 
@@ -2464,6 +2832,11 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             state.pressedGroup = -1;
         }
     }
+    if ((message==WM_ENABLE && !wParam) || message==WM_CANCELMODE) {
+        const auto capture=GetCapture();
+        if (capture && (capture==state.vertical.window || capture==state.horizontal.window)) ReleaseCapture();
+        return DefSubclassProc(hwnd,message,wParam,lParam);
+    }
     if (message == WM_DESTROY && state.groupHeaderImages) {
         ListView_SetGroupHeaderImageList(hwnd, nullptr);
         ImageList_Destroy(state.groupHeaderImages);
@@ -2591,10 +2964,15 @@ LRESULT CALLBACK report_selection_proc(HWND parent, UINT message, WPARAM wp, LPA
 LRESULT CALLBACK header_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                               UINT_PTR id, DWORD_PTR ref) noexcept {
     if (message == HDM_LAYOUT) {
+        const auto& ui = *reinterpret_cast<const Context*>(ref);
+        auto& layout = *reinterpret_cast<HDLAYOUT*>(lParam);
+        // A report can pass the native scrollbar gutter to HDM_LAYOUT even
+        // though our overlay has already restored the full list client.
+        RECT client{};
+        if (!ui.high_contrast() && GetClientRect(GetParent(hwnd),&client))
+            layout.prc->right=std::max(layout.prc->right,client.right);
         const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
         if (result && (GetWindowLongPtrW(hwnd, GWL_STYLE) & HDS_HIDDEN) == 0) {
-            const auto& ui = *reinterpret_cast<const Context*>(ref);
-            const auto& layout = *reinterpret_cast<const HDLAYOUT*>(lParam);
             const int height = ui.px(details_header_height(ui));
             layout.prc->top += height - layout.pwpos->cy;
             layout.pwpos->cy = height;
@@ -2612,62 +2990,135 @@ bool enable_per_monitor_dpi() noexcept {
            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 }
 
+namespace {
+
+LOGFONTW ui_font_description() noexcept {
+    LOGFONTW description{};
+    description.lfCharSet = DEFAULT_CHARSET;
+    description.lfQuality = CLEARTYPE_QUALITY;
+    lstrcpyW(description.lfFaceName,L"Segoe UI");
+    return description;
+}
+
+// Overlap Windows' first Hangul font linking with control creation. The worker
+// owns its DC and font and never references a window or the calling Context.
+void CALLBACK measure_first_glyph(PTP_CALLBACK_INSTANCE,void* height) noexcept {
+    auto description=ui_font_description();
+    description.lfHeight=PtrToLong(height);
+    description.lfWeight=FW_SEMIBOLD;
+    const auto dc=CreateCompatibleDC(nullptr);
+    if (!dc) return;
+    const auto font=CreateFontIndirectW(&description);
+    if (font) {
+        if (const auto old=SelectObject(dc,font)) {
+            RECT bounds{};
+            DrawTextW(dc,L"가",1,&bounds,DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+            SelectObject(dc,old);
+        }
+    }
+    DeleteDC(dc);
+    if (font) DeleteObject(font);
+}
+
+void prepare_window_text(const Context& ui) noexcept {
+    // Only actual windows trigger this. Normal drawing never waits for the job.
+    // Do not leave a pending callback in a dynamically unloadable module.
+    static const bool submitted=GetModuleHandleW(nullptr)==reinterpret_cast<HMODULE>(&__ImageBase) &&
+        TrySubmitThreadpoolCallback(measure_first_glyph,
+            LongToPtr(-scale(ui.body_text_size(),ui.dpi())),nullptr);
+    (void)submitted;
+}
+
+} // namespace
+
+struct Context::Fonts {
+    UINT dpi;
+    int bodyTextSize;
+    HFONT handles[6]{};
+
+    ~Fonts() {
+        for (const auto font : handles) if (font) DeleteObject(font);
+    }
+
+    static std::shared_ptr<const Fonts> acquire(UINT dpi,int bodyTextSize) noexcept {
+        // A weak reference cannot keep a GDI handle alive after the last window closes.
+        static thread_local std::weak_ptr<const Fonts> recent;
+        if (auto live=recent.lock(); live && live->dpi==dpi && live->bodyTextSize==bodyTextSize)
+            return live;
+        std::shared_ptr<Fonts> next;
+        try { next=std::make_shared<Fonts>(); } catch (...) { return {}; }
+        next->dpi=dpi;
+        next->bodyTextSize=bodyTextSize;
+        struct Spec { int size, weight; };
+        const Spec specs[]{{metrics::captionText, FW_NORMAL}, {bodyTextSize, FW_NORMAL},
+                           {bodyTextSize, FW_SEMIBOLD}, {metrics::titleText, FW_SEMIBOLD},
+                           {metrics::captionText - 1, FW_NORMAL}, {metrics::captionText - 2, FW_NORMAL}};
+        static_assert(std::size(specs)==std::extent_v<decltype(handles)>);
+        auto description=ui_font_description();
+        for (size_t i=0;i<std::size(specs);++i) {
+            if (i==static_cast<unsigned>(Type::body) && bodyTextSize==metrics::captionText) continue;
+            description.lfHeight=-scale(specs[i].size,dpi);
+            description.lfWeight=specs[i].weight;
+            next->handles[i]=CreateFontIndirectW(&description);
+            if (!next->handles[i]) return {};
+        }
+        recent=next;
+        return next;
+    }
+};
+
 Context::~Context() {
-    release_previous_fonts();
-    for (const auto font : fonts_) if (font) DeleteObject(font);
     if (surface_) DeleteObject(surface_);
 }
 
 void Context::release_previous_fonts() noexcept {
-    for (auto& font : previousFonts_) {
-        if (font) DeleteObject(font);
-        font = nullptr;
-    }
+    previousFonts_.reset();
 }
 
 bool Context::update_resources(UINT dpi, Theme theme, int bodyTextSize) noexcept {
+    return update_palette(dpi,theme,bodyTextSize,theme==Theme::dark ? dark : light);
+}
+
+bool Context::update_media_resources(UINT dpi, Theme theme) noexcept {
+    auto palette=theme==Theme::dark ? dark : light;
+    if (theme == Theme::dark) {
+        palette.subtle = hex(0x101A20);
+        palette.surface = hex(0x0B151C);
+        palette.line = hex(0x30414A);
+        palette.muted = hex(0x9EB1BA);
+        palette.accent = hex(0x70E1C4);
+        palette.hover = hex(0x22343B);
+        palette.pressed = hex(0x27484B);
+        palette.focus = hex(0x92EDD5);
+    } else {
+        palette.accent = hex(0x007867);
+        palette.focus = hex(0x007867);
+    }
+    return update_palette(dpi,theme,13,palette);
+}
+
+bool Context::update_palette(UINT dpi, Theme theme, int bodyTextSize, Palette palette) noexcept {
     if (!dpi) dpi = baseDpi;
     HIGHCONTRASTW contrast{};
     contrast.cbSize = sizeof(contrast);
     const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
                               (contrast.dwFlags & HCF_HIGHCONTRASTON);
-    const auto palette = highContrast ? contrast_palette() : theme == Theme::dark ? dark : light;
-    HBRUSH surface = surface_;
-    if (!surface || palette.surface != colors_.surface) {
-        surface = CreateSolidBrush(palette.surface);
+    if (highContrast) palette=contrast_palette();
+
+    const bool replaceFonts=!fonts_ || dpi!=dpi_ || bodyTextSize!=bodyTextSize_;
+    auto next=replaceFonts ? Fonts::acquire(dpi,bodyTextSize) : nullptr;
+    if (replaceFonts && !next) return false;
+    if (!surface_ || palette.surface!=colors_.surface) {
+        const auto surface=CreateSolidBrush(palette.surface);
         if (!surface) return false;
+        if (surface_) DeleteObject(surface_);
+        surface_=surface;
     }
-
-    if (!fonts_[0] || dpi != dpi_ || bodyTextSize != bodyTextSize_) {
-        struct Spec { int size, weight; };
-        const Spec specs[]{{metrics::captionText, FW_NORMAL}, {bodyTextSize, FW_NORMAL},
-                           {bodyTextSize, FW_SEMIBOLD}, {metrics::titleText, FW_SEMIBOLD},
-                           {metrics::captionText - 1, FW_NORMAL}, {metrics::captionText - 2, FW_NORMAL}};
-        HFONT next[std::size(specs)]{};
-        for (size_t i = 0; i < std::size(next); ++i) {
-            LOGFONTW description{};
-            description.lfHeight = -scale(specs[i].size, dpi);
-            description.lfWeight = specs[i].weight;
-            description.lfCharSet = DEFAULT_CHARSET;
-            description.lfQuality = CLEARTYPE_QUALITY;
-            lstrcpyW(description.lfFaceName, L"Segoe UI");
-            next[i] = CreateFontIndirectW(&description);
-            if (!next[i]) {
-                for (const auto font : next) if (font) DeleteObject(font);
-                if (surface != surface_) DeleteObject(surface);
-                return false;
-            }
-        }
+    if (replaceFonts) {
         // Existing HWNDs still reference these fonts until the host reapplies them.
-        release_previous_fonts();
-        for (size_t i = 0; i < std::size(next); ++i) {
-            previousFonts_[i] = fonts_[i];
-            fonts_[i] = next[i];
-        }
+        previousFonts_=std::move(fonts_);
+        fonts_=std::move(next);
     }
-
-    if (surface_ && surface_ != surface) DeleteObject(surface_);
-    surface_ = surface;
     dpi_ = dpi;
     bodyTextSize_ = bodyTextSize;
     theme_ = theme;
@@ -2676,30 +3127,8 @@ bool Context::update_resources(UINT dpi, Theme theme, int bodyTextSize) noexcept
     return true;
 }
 
-bool Context::update_media_resources(UINT dpi, Theme theme) noexcept {
-    if (!update_resources(dpi, theme, 13)) return false;
-    if (highContrast_) return true;
-    if (theme == Theme::dark) {
-        colors_.subtle = hex(0x101A20);
-        colors_.surface = hex(0x0B151C);
-        colors_.line = hex(0x30414A);
-        colors_.muted = hex(0x9EB1BA);
-        colors_.accent = hex(0x70E1C4);
-        colors_.hover = hex(0x22343B);
-        colors_.pressed = hex(0x27484B);
-        colors_.focus = hex(0x92EDD5);
-        const auto brush = CreateSolidBrush(colors_.surface);
-        if (!brush) return false;
-        DeleteObject(surface_);
-        surface_ = brush;
-    } else {
-        colors_.accent = hex(0x007867);
-        colors_.focus = hex(0x007867);
-    }
-    return true;
-}
-
 void Context::apply_window_theme(HWND window) const noexcept {
+    if (window) prepare_window_text(*this);
     const BOOL darkTitle = !highContrast_ && theme_ == Theme::dark;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitle, sizeof(darkTitle));
     const COLORREF caption = darkTitle ? colors_.surface : DWMWA_COLOR_DEFAULT;
@@ -2716,7 +3145,9 @@ RECT Context::rect(int left, int top, int right, int bottom) const noexcept {
 }
 
 HFONT Context::font(Type type) const noexcept {
-    return fonts_[static_cast<unsigned>(type)];
+    if (!fonts_) return nullptr;
+    if (type==Type::body && bodyTextSize_==metrics::captionText) type=Type::caption;
+    return fonts_->handles[static_cast<unsigned>(type)];
 }
 
 void Context::set_font(HWND control, Type type) const noexcept {
@@ -2808,13 +3239,88 @@ static bool at_bounds(HWND control, HWND parent, const RECT& area) noexcept {
     return EqualRect(&current, &area) != FALSE;
 }
 
+bool PaneLayoutPaint::unchanged(HWND control, HWND parent, const RECT& area) noexcept {
+    if (!at_bounds(control,parent,area)) return false;
+    if (paneLayout) {
+        auto* root=paneLayout->root_;
+        if (!root->stationary_ && (parent==root->owner_ || IsChild(root->owner_,control)))
+            root->stationary_=true;
+    }
+    return true;
+}
+
+void PaneLayoutPaint::include(HWND control) noexcept {
+    // Snapshot visibility on each side of SetWindowPos. A hidden page and
+    // its descendants cannot damage visible siblings at the same coordinates.
+    if (!IsWindowVisible(control)) {
+        clipped_=true;
+        return;
+    }
+    RECT r{};
+    bool mapped=GetWindowRect(control,&r)!=FALSE;
+    if (mapped) {
+        SetLastError(ERROR_SUCCESS);
+        mapped=MapWindowPoints(HWND_DESKTOP,owner_,reinterpret_cast<POINT*>(&r),2) || !GetLastError();
+    }
+    if (!mapped && !GetClientRect(owner_,&r)) return;
+    if (IsRectEmpty(&r)) return;
+    const auto old=damage_;
+    if (!pieces_ && r.left>=old.left && r.right<=old.right &&
+        r.top>=old.top && r.bottom<=old.bottom) return;
+    // A scrolled or oversized child cannot draw outside its ancestors' clients.
+    // Clip each snapshot separately: WM_SIZE can move the parent and its children.
+    if (mapped) {
+        for (auto parent=GetAncestor(control,GA_PARENT); parent && parent!=owner_;
+             parent=GetAncestor(parent,GA_PARENT)) {
+            RECT client{};
+            if (!GetClientRect(parent,&client)) break;
+            SetLastError(ERROR_SUCCESS);
+            if (!MapWindowPoints(parent,owner_,reinterpret_cast<POINT*>(&client),2) && GetLastError()) break;
+            if (!IntersectRect(&r,&r,&client)) {
+                clipped_=true;
+                return;
+            }
+        }
+    }
+    UnionRect(&damage_,&old,&r);
+    // A single growing/shrinking rectangle needs no GDI region. Keep gaps
+    // intact when separate panes move on opposite sides of a stationary child.
+    if (!pieces_) {
+        if (IsRectEmpty(&old) || EqualRect(&old,&damage_) || EqualRect(&r,&damage_)) return;
+        if ((old.top==r.top && old.bottom==r.bottom && old.left<=r.right && r.left<=old.right) ||
+            (old.left==r.left && old.right==r.right && old.top<=r.bottom && r.top<=old.bottom)) return;
+        pieces_=CreateRectRgnIndirect(&old);
+        if (!pieces_) return;
+    }
+    const auto added=CreateRectRgnIndirect(&r);
+    const int result=added ? CombineRgn(pieces_,pieces_,added,RGN_OR) : ERROR;
+    if (added) DeleteObject(added);
+    // On allocation failure retain conservative bounds so no pixels are lost.
+    if (result!=COMPLEXREGION) {
+        DeleteObject(pieces_);
+        pieces_=nullptr;
+    }
+}
+
+void PaneLayoutPaint::position(HWND control, const RECT& area, UINT flags) noexcept {
+    // A synchronous WM_SIZE can position grandchildren. Include both actual
+    // rectangles, even when WM_WINDOWPOSCHANGING constrains the request.
+    auto* frame = paneLayout && IsChild(paneLayout->owner_,control) ? paneLayout->root_ : nullptr;
+    if (frame) {
+        frame->include(control);
+        flags |= SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_DEFERERASE;
+    }
+    SetWindowPos(control,nullptr,area.left,area.top,std::max(0L,area.right-area.left),
+                 std::max(0L,area.bottom-area.top),flags);
+    // The synchronous callbacks may destroy the child or dock it elsewhere.
+    // Keep the old footprint, but never project another owner's new bounds here.
+    if (frame && IsChild(frame->owner_,control)) frame->include(control);
+}
+
 void place(HWND control, RECT area) noexcept {
     if (!control || ((GetWindowLongPtrW(control, GWL_STYLE) & WS_CHILD) &&
-                     at_bounds(control, GetParent(control), area))) return;
-    const UINT batch = paneLayoutOwner && GetParent(control) == paneLayoutOwner
-        ? SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_DEFERERASE : 0;
-    SetWindowPos(control, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
-                 std::max(0L, area.bottom - area.top), SWP_NOZORDER | SWP_NOACTIVATE | batch);
+                     PaneLayoutPaint::unchanged(control, GetParent(control), area))) return;
+    PaneLayoutPaint::position(control,area,SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void place_windows(std::span<const WindowPlacement> items) noexcept {
@@ -2828,11 +3334,8 @@ void place_windows(std::span<const WindowPlacement> items) noexcept {
         if (item.visibility > 0 && !(style & WS_VISIBLE)) visibility = SWP_SHOWWINDOW;
         if (item.visibility < 0 && (style & WS_VISIBLE)) visibility = SWP_HIDEWINDOW;
         const auto parent = GetParent(item.window);
-        if (!visibility && at_bounds(item.window, parent, area)) continue;
-        const bool resizingPane = parent && parent == paneLayoutOwner;
-        const auto flags = placementFlags | (resizingPane ? SWP_NOREDRAW : 0);
-        SetWindowPos(item.window, nullptr, area.left, area.top, std::max(0L, area.right - area.left),
-                     std::max(0L, area.bottom - area.top), flags | visibility);
+        if (!visibility && PaneLayoutPaint::unchanged(item.window, parent, area)) continue;
+        PaneLayoutPaint::position(item.window,area,placementFlags | visibility);
     }
 }
 
@@ -2951,6 +3454,7 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
     const auto previous = reinterpret_cast<UINT_PTR>(GetPropW(control, toolButtonProperty));
     if (!parent || !SetWindowSubclass(parent, tool_button_parent_proc, 0, 0) ||
         !SetWindowSubclass(control, tool_button_proc, id, reinterpret_cast<DWORD_PTR>(&ui))) return false;
+    prepare_window_text(ui);
     if (!SetPropW(control, toolButtonProperty, reinterpret_cast<HANDLE>(id + 1))) {
         if (previous != id + 1) RemoveWindowSubclass(control, tool_button_proc, id);
         return false;
@@ -2960,6 +3464,17 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
         RemovePropW(control,barVisibleProperty);
         RemoveWindowSubclass(control, tool_button_proc, previous - 1);
     }
+    // Expose checked state through the native button provider. A manual
+    // checkbox keeps the application's existing BN_CLICKED handling.
+    const bool checkable=has_bar(label) || label==ToolLabel::toggle;
+    const auto kind=GetWindowLongPtrW(control,GWL_STYLE)&BS_TYPEMASK;
+    if (checkable && kind==BS_PUSHBUTTON) {
+        if (!SetPropW(control,managedCheckProperty,reinterpret_cast<HANDLE>(1))) return false;
+        SendMessageW(control,BM_SETSTYLE,BS_CHECKBOX,FALSE);
+    } else if (!checkable && RemovePropW(control,managedCheckProperty)) {
+        RemovePropW(control,checkPendingProperty);
+        if (kind==BS_CHECKBOX) SendMessageW(control,BM_SETSTYLE,BS_PUSHBUTTON,FALSE);
+    }
     if(field) SetPropW(control,toolFieldProperty,reinterpret_cast<HANDLE>(1));
     else RemovePropW(control,toolFieldProperty);
     if (hides_caption(label) && previous != id + 1)
@@ -2968,33 +3483,126 @@ bool style_tool_button(HWND control,const Context& ui,ToolIcon icon,ToolLabel la
     return true;
 }
 
+bool set_accessible_name(HWND control,const wchar_t* name) noexcept {
+    const auto apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    IAccPropServices* service{};
+    auto result=CoCreateInstance(CLSID_AccPropServices,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&service));
+    if(SUCCEEDED(result)) {
+        result=name && *name
+            ?service->SetHwndPropStr(control,static_cast<DWORD>(OBJID_CLIENT),CHILDID_SELF,PROPID_ACC_NAME,name)
+            :service->ClearHwndProps(control,static_cast<DWORD>(OBJID_CLIENT),CHILDID_SELF,&PROPID_ACC_NAME,1);
+        service->Release();
+    }
+    if(SUCCEEDED(apartment))CoUninitialize();
+    return SUCCEEDED(result);
+}
+
 bool style_device_tile_toggle(HWND control, const Context& ui) noexcept {
     if (!style_tool_button(control, ui, ToolIcon::none, ToolLabel::toggle)) return false;
     return SetPropW(control, deviceTileToggleProperty, reinterpret_cast<HANDLE>(1)) != FALSE;
 }
 
 namespace {
+HWND tooltip_root(HWND parent) noexcept {
+    // Several panels can share a native tooltip, but subclassing across threads is invalid.
+    if (!parent) return nullptr;
+    const auto root=GetAncestor(parent,GA_ROOT);
+    return GetWindowThreadProcessId(root,nullptr)==GetCurrentThreadId() ? root : parent;
+}
+
+void size_tooltip(HWND tooltip,UINT dpi) noexcept {
+    SendMessageW(tooltip,TTM_SETMAXTIPWIDTH,0,scale(520,dpi));
+}
+
+struct ControlTip {
+    HWND owner{},tooltip{};
+    bool automatic=true;
+    std::wstring text;
+};
+
+void refresh_visible_tip(HWND control,HWND tooltip) noexcept {
+    if (!IsWindowVisible(tooltip)) return;
+    TTTOOLINFOW current{sizeof(current)};
+    if (SendMessageW(tooltip,TTM_GETCURRENTTOOLW,0,reinterpret_cast<LPARAM>(&current)) &&
+        (current.uFlags&TTF_IDISHWND) && current.uId==reinterpret_cast<UINT_PTR>(control))
+        SendMessageW(tooltip,TTM_UPDATE,0,0);
+}
+
+LRESULT CALLBACK tooltip_control_proc(HWND control, UINT message, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref) noexcept {
+    if (message==WM_SETTEXT && reinterpret_cast<ControlTip*>(ref)->automatic) {
+        const auto tooltip=reinterpret_cast<ControlTip*>(ref)->tooltip;
+        const auto result=DefSubclassProc(control,message,wp,lp);
+        if (result) refresh_visible_tip(control,tooltip);
+        return result;
+    }
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(control,tooltip_control_proc,id);
+        std::unique_ptr<ControlTip> tip(reinterpret_cast<ControlTip*>(ref));
+        if (GetPropW(tip->owner,tooltipsProperty)==tip->tooltip) {
+            TTTOOLINFOW info{sizeof(info)};
+            info.hwnd=tip->owner;
+            info.uId=reinterpret_cast<UINT_PTR>(control);
+            SendMessageW(tip->tooltip,TTM_DELTOOLW,0,reinterpret_cast<LPARAM>(&info));
+        }
+    }
+    return DefSubclassProc(control,message,wp,lp);
+}
+
+ControlTip* control_tip(HWND control) noexcept {
+    DWORD_PTR data{};
+    if (!GetWindowSubclass(control,tooltip_control_proc,0,&data)) return nullptr;
+    return reinterpret_cast<ControlTip*>(data);
+}
+
+void describe_control_tip(HWND control,NMTTDISPINFOW& tip) noexcept {
+    tip.szText[0]=0;
+    tip.lpszText=tip.szText;
+    auto* value=control_tip(control);
+    if (!value || value->tooltip!=tip.hdr.hwndFrom) return;
+    if (!value->automatic) {
+        tip.lpszText=value->text.data();
+        return;
+    }
+    if (!hides_caption(button_label(control))) return;
+    // Use the notification buffer for short captions. Long text must remain
+    // alive after the callback, and WM_GETTEXT can re-enter application code.
+    const int capacity=static_cast<int>(std::size(tip.szText));
+    auto* caption=tip.szText;
+    if (GetWindowTextW(control,caption,capacity)==capacity-1) {
+        const int length=GetWindowTextLengthW(control);
+        if (length>=capacity && length<INT_MAX) {
+            std::wstring full;
+            try { full.resize(length); } catch (...) { tip.szText[0]=0; return; }
+            const int copied=GetWindowTextW(control,full.data(),length+1);
+            if (control_tip(control)!=value || !value->automatic) { tip.szText[0]=0; return; }
+            full.resize(copied);
+            value->text=std::move(full);
+            caption=value->text.data();
+        }
+    }
+    // TTS_NOPREFIX displays literal ampersands. Strip mnemonic prefixes.
+    auto* out=caption;
+    for (auto* p=caption;*p;++p) {
+        if (*p==L'&' && p[1]) {
+            if (p[1]!=L'&') continue;
+            ++p;
+        }
+        *out++=*p;
+    }
+    *out=0;
+    tip.lpszText=caption;
+}
+
 LRESULT CALLBACK tooltip_owner_proc(HWND owner, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) noexcept {
-    if (message == WM_NOTIFY && lp) {
-        const auto* header = reinterpret_cast<const NMHDR*>(lp);
-        if (header->code == TTN_GETDISPINFOW && header->hwndFrom == GetPropW(owner,tooltipsProperty)) {
-            auto& tip = *reinterpret_cast<NMTTDISPINFOW*>(lp);
-            const auto control = reinterpret_cast<HWND>(header->idFrom);
-            tip.szText[0] = 0;
-            if (hides_caption(button_label(control))) {
-                GetWindowTextW(control,tip.szText,static_cast<int>(std::size(tip.szText)));
-                // TTS_NOPREFIX displays literal ampersands. Strip mnemonic prefixes.
-                auto* out = tip.szText;
-                for (auto* p = tip.szText; *p; ++p) {
-                    if (*p == L'&' && p[1]) {
-                        if (p[1] != L'&') continue;
-                        ++p;
-                    }
-                    *out++ = *p;
-                }
-                *out = 0;
-            }
-            tip.lpszText = tip.szText;
+    if (message==WM_DPICHANGED) {
+        if (const auto tip=reinterpret_cast<HWND>(GetPropW(owner,tooltipsProperty)))
+            size_tooltip(tip,LOWORD(wp));
+    }
+    if (message==WM_NOTIFY && lp) {
+        const auto* header=reinterpret_cast<const NMHDR*>(lp);
+        if (header->code==TTN_GETDISPINFOW && header->hwndFrom==GetPropW(owner,tooltipsProperty)) {
+            describe_control_tip(reinterpret_cast<HWND>(header->idFrom),*reinterpret_cast<NMTTDISPINFOW*>(lp));
             return 0;
         }
     }
@@ -3006,50 +3614,63 @@ LRESULT CALLBACK tooltip_owner_proc(HWND owner, UINT message, WPARAM wp, LPARAM 
     return DefSubclassProc(owner, message, wp, lp);
 }
 
-LRESULT CALLBACK tooltip_control_proc(HWND control, UINT message, WPARAM wp, LPARAM lp,
-                                      UINT_PTR id, DWORD_PTR ref) noexcept {
-    if (message == WM_NCDESTROY) {
-        RemoveWindowSubclass(control, tooltip_control_proc, id);
-        const auto owner = reinterpret_cast<HWND>(ref);
-        if (const auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty))) {
-            TTTOOLINFOW info{sizeof(info)};
-            info.hwnd = owner;
-            info.uId = reinterpret_cast<UINT_PTR>(control);
-            SendMessageW(tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&info));
-        }
-    }
-    return DefSubclassProc(control, message, wp, lp);
-}
 }
 
-void add_tooltip(HWND control, const wchar_t* text) noexcept {
-    const auto owner = GetParent(control);
-    if (!owner) return;
-    auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty));
+HWND detail::shared_tooltip(HWND owner) noexcept {
+    if (!owner) return nullptr;
+    auto tooltip=reinterpret_cast<HWND>(GetPropW(owner,tooltipsProperty));
     if (!tooltip) {
         tooltip = CreateWindowExW(0, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                                   owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (!tooltip) return;
+        if (!tooltip) return nullptr;
+        size_tooltip(tooltip,GetDpiForWindow(owner));
         if (!SetWindowSubclass(owner, tooltip_owner_proc, 0, 0) || !SetPropW(owner, tooltipsProperty, tooltip)) {
             RemoveWindowSubclass(owner, tooltip_owner_proc, 0);
             DestroyWindow(tooltip);
-            return;
+            return nullptr;
         }
     }
-    TTTOOLINFOW info{sizeof(info)};
-    info.hwnd = owner;
-    info.uId = reinterpret_cast<UINT_PTR>(control);
-    info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-    info.lpszText = const_cast<wchar_t*>(text);
-    DWORD_PTR ref{};
-    if (GetWindowSubclass(control, tooltip_control_proc, 0, &ref)) {
-        if (text == LPSTR_TEXTCALLBACKW) return; // Preserve an explicit description across restyles.
-        SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&info));
-    } else if (SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info)) &&
-               !SetWindowSubclass(control, tooltip_control_proc, 0, reinterpret_cast<DWORD_PTR>(owner))) {
-        SendMessageW(tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+    return tooltip;
+}
+
+void add_tooltip(HWND control,const wchar_t* text) noexcept {
+    if (!control || GetWindowThreadProcessId(control,nullptr)!=GetCurrentThreadId()) return;
+    auto* binding=control_tip(control);
+    const bool automatic=text==LPSTR_TEXTCALLBACKW;
+    if (!text) text=L"";
+    // A floating dock pane keeps its original callback owner until it closes.
+    if (binding && GetPropW(binding->owner,tooltipsProperty)==binding->tooltip) {
+        if (automatic || (!binding->automatic && binding->text==text)) return;
+        try { binding->text=text; } catch (...) { return; }
+        binding->automatic=false;
+        refresh_visible_tip(control,binding->tooltip);
+        return;
     }
+    const auto owner=tooltip_root(GetParent(control));
+    const auto tooltip=detail::shared_tooltip(owner);
+    if (!tooltip) return;
+    auto next=std::unique_ptr<ControlTip>(new(std::nothrow) ControlTip);
+    if (!next) return;
+    next->owner=owner;
+    next->tooltip=tooltip;
+    next->automatic=automatic;
+    if (!automatic) {
+        try { next->text=text; } catch (...) { return; }
+    }
+    TTTOOLINFOW info{sizeof(info)};
+    info.hwnd=owner;
+    info.uId=reinterpret_cast<UINT_PTR>(control);
+    info.uFlags=TTF_IDISHWND|TTF_SUBCLASS;
+    info.lpszText=LPSTR_TEXTCALLBACKW;
+    if (!SendMessageW(tooltip,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&info))) return;
+    if (control_tip(control)!=binding ||
+        !SetWindowSubclass(control,tooltip_control_proc,0,reinterpret_cast<DWORD_PTR>(next.get()))) {
+        SendMessageW(tooltip,TTM_DELTOOLW,0,reinterpret_cast<LPARAM>(&info));
+        return;
+    }
+    next.release();
+    delete binding;
 }
 
 void update_tooltip(HWND control, const wchar_t* text) noexcept {
@@ -3101,34 +3722,90 @@ struct DialogField {
     int minimum{}, maximum{}, wheelDelta{};
     const wchar_t* label{};
     bool tenths{};
+    const wchar_t* name{};
+    bool accessibleName{};
+    bool composing{};
+    COLORREF surface{};
+    std::unique_ptr<wchar_t[]> storage{};
 
-    int label_width(HWND edit) const noexcept {
-        if(!label) return 0;
-        const auto dc=GetDC(edit);
-        if(!dc) return 0;
-        const auto& ui=*context;
-        const auto old=SelectObject(dc,ui.font());
-        SIZE size{};
-        GetTextExtentPoint32W(dc,label,lstrlenW(label),&size);
-        SelectObject(dc,old);
-        ReleaseDC(edit,dc);
-        return size.cx+ui.px(space::xs);
+    // Snapshot borrowed strings together so painting and lazy MSAA queries
+    // see the same label even if the caller reuses its buffer.
+    bool own_text() noexcept {
+        const auto length=[](const wchar_t* s) -> size_t { return s ? std::wcslen(s)+1 : 0; };
+        const auto prefix=length(label),suffix=length(unit),extra=name==label ? 0 : length(name);
+        const auto count=prefix+suffix+extra;
+        if (!count) return true;
+        storage.reset(new(std::nothrow) wchar_t[count]);
+        if (!storage) return false;
+        const auto copy=[&](const wchar_t*& value,size_t offset,size_t n) {
+            if (!n) return;
+            std::copy_n(value,n,storage.get()+offset);
+            value=storage.get()+offset;
+        };
+        copy(label,0,prefix);
+        copy(unit,prefix,suffix);
+        if (extra) copy(name,prefix+suffix,extra);
+        else if (name) name=label;
+        return true;
     }
 
-    SIZE measure(HWND edit) const noexcept {
+    struct Metrics {
+        LONG label{},unit{},height{};
+        HFONT font{};
+        UINT dpi{};
+    } measured{};
+
+    Metrics measure(HWND edit) noexcept {
         const auto& ui=*context;
-        SIZE result{0,ui.px(metrics::bodyText+4)};
+        const auto font=ui.font();
+        if(measured.font==font && measured.dpi==ui.dpi() && measured.height) return measured;
+        Metrics result{0,0,ui.px(metrics::bodyText+4)};
         if(const auto dc=GetDC(edit)) {
-            const auto font=SelectObject(dc,ui.font());
+            const auto previous=SelectObject(dc,font);
             TEXTMETRICW text{};
-            if(GetTextMetricsW(dc,&text)) result.cy=text.tmHeight;
-            SIZE suffix{};
-            if(unit && GetTextExtentPoint32W(dc,unit,lstrlenW(unit),&suffix))
-                result.cx=suffix.cx+ui.px(label?space::xs:8);
-            SelectObject(dc,font);
+            SIZE prefix{},suffix{};
+            if(GetTextMetricsW(dc,&text) &&
+               (!label || GetTextExtentPoint32W(dc,label,lstrlenW(label),&prefix)) &&
+               (!unit || GetTextExtentPoint32W(dc,unit,lstrlenW(unit),&suffix))) {
+                result.height=text.tmHeight;
+                if(label) result.label=prefix.cx+ui.px(space::xs);
+                if(unit) result.unit=suffix.cx+ui.px(label?space::xs:8);
+                result.font=font;
+                result.dpi=ui.dpi();
+                measured=result;
+            }
+            SelectObject(dc,previous);
             ReleaseDC(edit,dc);
         }
         return result;
+    }
+
+    bool adjustable(HWND edit) const noexcept {
+        return !composing && minimum<maximum && IsWindowEnabled(edit) && !(GetWindowLongPtrW(edit,GWL_STYLE)&ES_READONLY);
+    }
+
+    void adjust(HWND edit,int steps,bool shift) const noexcept {
+        wchar_t text[32]{};
+        if(GetWindowTextW(edit,text,int(std::size(text)))==int(std::size(text))-1) return;
+        long long value=minimum;
+        if(*text && tenths) {
+            int scaled{};
+            if(!parse_decimal_tenths(text,scaled)) return;
+            value=scaled;
+        } else if(*text) {
+            wchar_t* end{};
+            value=std::wcstoll(text,&end,10);
+            if(end==text || *end || value<INT_MIN || value>INT_MAX) return;
+        }
+        const auto next=std::clamp<long long>(value+steps*(tenths && shift?10:1),minimum,maximum);
+        if(*text && next==value) return;
+        const int count=tenths
+            ? swprintf_s(text,L"%ls%d.%d",next<0?L"-":L"",std::abs(int(next/10)),std::abs(int(next%10)))
+            : swprintf_s(text,L"%d",int(next));
+        if(count<=0 || count>SendMessageW(edit,EM_GETLIMITTEXT,0,0)) return;
+        // Target the actual HWND even when siblings share an ID. Keep native edit undo.
+        SendMessageW(edit,EM_SETSEL,0,-1);
+        SendMessageW(edit,EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(text));
     }
 };
 
@@ -3174,31 +3851,44 @@ LRESULT CALLBACK dialog_field_proc(HWND edit,UINT message,WPARAM wp,LPARAM lp,
     auto* field=reinterpret_cast<DialogField*>(data);
     const auto& ui=*field->context;
     switch(message) {
+    case WM_GETOBJECT:
+        if(field->name && *field->name && !field->accessibleName) {
+            field->accessibleName=true;
+            if(!set_accessible_name(edit,field->name)) {
+                DWORD_PTR current{};
+                if(GetWindowSubclass(edit,dialog_field_proc,id,&current) && current==data)
+                    field->accessibleName=false;
+            }
+        }
+        return DefSubclassProc(edit,message,wp,lp);
+    case WM_CANCELMODE:case WM_ENABLE:case EM_SETREADONLY:
+        field->wheelDelta=0;
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        field->wheelDelta=0;
+        field->composing=true;
+        break;
+    case WM_IME_ENDCOMPOSITION:case WM_KILLFOCUS:
+        field->composing=false;
+        field->wheelDelta=0;
+        break;
+    case WM_SETFONT:case WM_DPICHANGED_AFTERPARENT:
+        field->measured={};
+        break;
+    case WM_KEYDOWN:
+        if((wp==VK_UP || wp==VK_DOWN) && GetFocus()==edit && field->adjustable(edit) &&
+           GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_MENU)>=0) {
+            const int count=std::max<int>(1,LOWORD(lp));
+            field->adjust(edit,wp==VK_UP?count:-count,GetKeyState(VK_SHIFT)<0);
+            return 0;
+        }
+        break;
     case WM_MOUSEWHEEL:
-        if(field->minimum<field->maximum && IsWindowEnabled(edit) &&
-           !(GetWindowLongPtrW(edit,GWL_STYLE)&ES_READONLY)) {
+        if(field->adjustable(edit)) {
             field->wheelDelta+=GET_WHEEL_DELTA_WPARAM(wp);
             const int steps=field->wheelDelta/WHEEL_DELTA;
             field->wheelDelta%=WHEEL_DELTA;
-            if(steps) {
-                BOOL valid{};
-                int value{};
-                if(field->tenths) {
-                    wchar_t text[32]{};
-                    GetWindowTextW(edit,text,int(std::size(text)));
-                    valid=parse_decimal_tenths(text,value);
-                } else value=int(GetDlgItemInt(GetParent(edit),GetDlgCtrlID(edit),&valid,TRUE));
-                const int step=field->tenths&&(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)?10:1;
-                const auto next=std::clamp(static_cast<long long>(valid?value:field->minimum)+steps*step,
-                    static_cast<long long>(field->minimum),static_cast<long long>(field->maximum));
-                if(!valid||next!=value) {
-                    if(field->tenths) {
-                        wchar_t text[32]{};
-                        swprintf_s(text,L"%ls%d.%d",next<0?L"-":L"",std::abs(int(next/10)),std::abs(int(next%10)));
-                        SetWindowTextW(edit,text);
-                    } else SetDlgItemInt(GetParent(edit),GetDlgCtrlID(edit),UINT(next),TRUE);
-                }
-            }
+            if(steps) field->adjust(edit,steps,(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)!=0);
             return 0;
         }
         break;
@@ -3208,11 +3898,11 @@ LRESULT CALLBACK dialog_field_proc(HWND edit,UINT message,WPARAM wp,LPARAM lp,
         const auto pad=ui.px(field->label?6:9);
         const LONG width=std::max(0L,area.right-area.left);
         const LONG height=std::max(0L,area.bottom-area.top);
-        const LONG line=std::min(height,size.cy+(field->label?0:ui.px(2)));
+        const LONG line=std::min(height,size.height+(field->label?0:ui.px(2)));
         area.top+=(height-line)/2;
         area.bottom=area.top+line;
-        area.left+=field->label?std::min<LONG>(pad+field->label_width(edit),width):std::min<LONG>(pad,width/2);
-        area.right=std::max(area.left,area.right-pad-size.cx);
+        area.left+=field->label?std::min<LONG>(pad+size.label,width):std::min<LONG>(pad,width/2);
+        area.right=std::max(area.left,area.right-pad-size.unit);
         return 0;
     }
     case WM_NCHITTEST:
@@ -3247,6 +3937,7 @@ LRESULT CALLBACK dialog_field_proc(HWND edit,UINT message,WPARAM wp,LPARAM lp,
         break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(edit,dialog_field_proc,id);
+        if (field->accessibleName) (void)set_accessible_name(edit,nullptr);
         delete field;
         return DefSubclassProc(edit,message,wp,lp);
     }
@@ -3339,14 +4030,49 @@ LRESULT paint_dialog_slider(const Context& ui,const NMCUSTOMDRAW& draw) noexcept
 }
 
 static void attach_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum,
-                                const wchar_t* label=nullptr,bool tenths=false) noexcept {
+                                const wchar_t* label=nullptr,bool tenths=false,const wchar_t* name=nullptr) noexcept {
     if(!edit) return;
-    const DialogField next{&ui,unit,minimum,maximum,0,label,tenths};
+    DialogField next{&ui,unit,minimum,maximum,0,label,tenths,name?name:label};
+    next.surface=ui.colors().surface;
     DWORD_PTR existing{};
     if(GetWindowSubclass(edit,dialog_field_proc,subclassId,&existing)) {
-        *reinterpret_cast<DialogField*>(existing)=next;
+        auto* field=reinterpret_cast<DialogField*>(existing);
+        const auto same=[](const wchar_t* a,const wchar_t* b) {
+            return a==b || (a && b && !std::wcscmp(a,b));
+        };
+        const bool nameChanged=!same(field->name,next.name);
+        const bool sameFormat=field->tenths==tenths && field->minimum==minimum &&
+            field->maximum==maximum && same(field->unit,unit) && same(field->label,label) && !nameChanged;
+        if (sameFormat) {
+            // Preserve the in-progress edit and partial wheel movement across
+            // theme and DPI changes. Only geometry changes need a new frame.
+            const bool measured=field->context==&ui && field->measured.dpi==ui.dpi() &&
+                                field->measured.font==ui.font();
+            const bool repaint=field->surface!=next.surface;
+            field->context=&ui;
+            field->surface=next.surface;
+            if (measured && !has_native_control_edge(edit) && GetWindowFont(edit)==ui.font()) {
+                if (SendMessageW(edit,EM_GETMARGINS,0,0))
+                    SendMessageW(edit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
+                if (repaint) RedrawWindow(edit,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME);
+                return;
+            }
+        } else {
+            if (!next.own_text()) return;
+            next.accessibleName=field->accessibleName;
+            next.composing=field->composing;
+            *field=std::move(next);
+            if(field->accessibleName && nameChanged) {
+                const bool named=field->name && *field->name;
+                const bool applied=set_accessible_name(edit,field->name);
+                DWORD_PTR current{};
+                if(!GetWindowSubclass(edit,dialog_field_proc,subclassId,&current) || current!=existing)return;
+                field->accessibleName=named || !applied;
+            }
+        }
     } else {
-        const auto field=new(std::nothrow) DialogField(next);
+        if (!next.own_text()) return;
+        const auto field=new(std::nothrow) DialogField(std::move(next));
         if(!field) return;
         if(!SetWindowSubclass(edit,dialog_field_proc,subclassId,reinterpret_cast<DWORD_PTR>(field))) {
             delete field;
@@ -3359,12 +4085,12 @@ static void attach_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,
     SendMessageW(edit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
 }
 
-void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit) noexcept {
+void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,const wchar_t* name) noexcept {
     if (GetWindowLongPtrW(edit,GWL_STYLE)&ES_MULTILINE) {
         (void)style_content_frame(edit,ui);
         (void)style_scrollbars(ui,edit);
         ui.set_font(edit);
-    } else attach_dialog_field(edit,ui,unit,0,0);
+    } else attach_dialog_field(edit,ui,unit,0,0,nullptr,false,name);
 }
 
 void style_dialog_combo(HWND combo,const Context& ui) noexcept {
@@ -3375,8 +4101,8 @@ void style_dialog_combo(HWND combo,const Context& ui) noexcept {
     theme_combo_popup(combo, ui);
 }
 
-void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum) noexcept {
-    attach_dialog_field(edit,ui,unit,minimum,maximum);
+void style_dialog_number(HWND edit,const Context& ui,const wchar_t* unit,int minimum,int maximum,const wchar_t* name) noexcept {
+    attach_dialog_field(edit,ui,unit,minimum,maximum,nullptr,false,name);
 }
 
 void style_toolbar_number(HWND edit,const Context& ui,const wchar_t* label,const wchar_t* unit,
@@ -3676,16 +4402,28 @@ void align_dialog_slider(HWND slider,HWND field) noexcept {
 
 
 void set_tool_button_active(HWND control, bool active) noexcept {
-    if ((GetPropW(control, toolActiveProperty) != nullptr) == active) return;
-    if (active) SetPropW(control, toolActiveProperty, reinterpret_cast<HANDLE>(1));
-    else RemovePropW(control, toolActiveProperty);
-    if (active && has_bar(button_label(control))) {
-        const auto tag = reinterpret_cast<UINT_PTR>(GetPropW(control,toolButtonProperty));
-        DWORD_PTR ref{};
-        if (GetWindowSubclass(control,tool_button_proc,tag-1,&ref))
-            slide_bar(control,button_label(control),*reinterpret_cast<const Context*>(ref));
+    if (!control) return;
+    const bool managed=GetPropW(control,managedCheckProperty)!=nullptr;
+    if (!managed) {
+        const auto kind=GetWindowLongPtrW(control,GWL_STYLE)&BS_TYPEMASK;
+        if (is_checkbox(kind) || kind==BS_RADIOBUTTON || kind==BS_AUTORADIOBUTTON) {
+            SendMessageW(control,BM_SETCHECK,active ? BST_CHECKED : BST_UNCHECKED,0);
+            return;
+        }
     }
+    if (active) {
+        if (GetPropW(control,toolActiveProperty) ||
+            !SetPropW(control,toolActiveProperty,reinterpret_cast<HANDLE>(1))) return;
+        const auto label=button_label(control);
+        if (has_bar(label)) {
+            const auto tag=reinterpret_cast<UINT_PTR>(GetPropW(control,toolButtonProperty));
+            DWORD_PTR ref{};
+            if (GetWindowSubclass(control,tool_button_proc,tag-1,&ref))
+                slide_bar(control,label,*reinterpret_cast<const Context*>(ref));
+        }
+    } else if (!RemovePropW(control,toolActiveProperty)) return;
     InvalidateRect(control, nullptr, FALSE);
+    if (managed) queue_check_event(control,active);
 }
 
 void set_tool_button_swatch(HWND control,DWORD argb) noexcept {
@@ -4030,7 +4768,7 @@ DWORD read_setting(const wchar_t* key, const wchar_t* name, DWORD fallback) noex
 }
 
 bool write_setting(const wchar_t* key, const wchar_t* name, DWORD value) noexcept {
-    return data::write(key, name, &value, sizeof(value));
+    return write_setting_data(key, name, &value, sizeof(value));
 }
 
 bool read_setting_data(const wchar_t* key, const wchar_t* name, void* data, DWORD size) noexcept {
@@ -4050,7 +4788,7 @@ bool read_setting_text(const wchar_t* key, const wchar_t* name, wchar_t* value, 
 bool write_setting_text(const wchar_t* key, const wchar_t* name, const wchar_t* value) noexcept {
     const auto length = wcslen(value);
     return length < MAXDWORD / sizeof(wchar_t) &&
-           data::write(key, name, value, static_cast<DWORD>((length + 1) * sizeof(wchar_t)));
+           write_setting_data(key, name, value, static_cast<DWORD>((length + 1) * sizeof(wchar_t)));
 }
 
 namespace {
@@ -4153,33 +4891,35 @@ void show_window(HWND window, const wchar_t* profile, int show) noexcept {
 }
 
 void ToolbarLayout::attach(HWND owner, const Context& ui, const wchar_t* settingsKey) noexcept {
-    key_ = settingsKey;
-    file_ = nullptr;
-    attach_impl(owner, ui);
+    attach_impl(owner, ui, settingsKey, false);
 }
 
 void ToolbarLayout::attach_file(HWND owner, const Context& ui, const wchar_t* settingsFile, DWORD defaultPosition) noexcept {
-    file_ = settingsFile;
-    key_ = nullptr;
     layout_.position = std::min(defaultPosition, 1000UL);
-    attach_impl(owner, ui);
+    attach_impl(owner, ui, settingsFile, true);
 }
 
-void ToolbarLayout::attach_impl(HWND owner, const Context& ui) noexcept {
+void ToolbarLayout::attach_impl(HWND owner, const Context& ui, const wchar_t* settings, bool file) noexcept {
     owner_ = owner;
     ui_ = &ui;
+    settingsFile_ = file;
+    try { settings_ = settings ? settings : L""; }
+    catch (...) { settings_.clear(); }
     Preference value;
     bool loaded = false;
-    if (file_) {
-        const auto file = CreateFileW(file_, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (file != INVALID_HANDLE_VALUE) {
+    if (settingsFile_ && !settings_.empty()) {
+        const auto input = CreateFileW(settings_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, 0, nullptr);
+        if (input != INVALID_HANDLE_VALUE) {
             DWORD bytes = 0;
-            loaded = ReadFile(file, &value, sizeof(value), &bytes, nullptr) && bytes == sizeof(value);
-            CloseHandle(file);
+            LARGE_INTEGER size{};
+            loaded = GetFileSizeEx(input, &size) && size.QuadPart == sizeof(value) &&
+                     ReadFile(input, &value, sizeof(value), &bytes, nullptr) && bytes == sizeof(value);
+            CloseHandle(input);
         }
-    } else {
+    } else if (!settings_.empty()) {
         DWORD bytes = sizeof(value);
-        if (data::read(key_, L"ToolbarLayout", &value, bytes)) {
+        if (data::read(settings_.c_str(), L"ToolbarLayout", &value, bytes)) {
             // Both layouts store the position immediately after the saved order.
             constexpr unsigned shortCount = 4;
             if (bytes == (shortCount + 1) * sizeof(DWORD)) {
@@ -4215,7 +4955,7 @@ double smooth_step(double progress) noexcept {
 }
 
 void enable_toolbar_tooltips(HWND owner, bool enabled) noexcept {
-    if (const auto tooltip = reinterpret_cast<HWND>(GetPropW(owner, tooltipsProperty))) {
+    if (const auto tooltip = reinterpret_cast<HWND>(GetPropW(tooltip_root(owner), tooltipsProperty))) {
         if (!enabled) SendMessageW(tooltip, TTM_POP, 0, 0);
         SendMessageW(tooltip, TTM_ACTIVATE, enabled, 0);
     }
@@ -4379,12 +5119,12 @@ unsigned ToolbarLayout::flow_groups(RECT area,LONG rowLeft,LONG rowRight,RECT* t
     return rows;
 }
 
-void ToolbarLayout::place_buttons(bool immediate, RECT previousArea) const noexcept {
+void ToolbarLayout::place_buttons(bool immediate, RECT previousArea, const RECT* previous) const noexcept {
     constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
     const int grip = ui_->px(groupGrip), padding = ui_->px(groupPadding), gap = ui_->px(buttonGap);
     for (unsigned i = 0; i < count_; ++i) {
         const auto& area = positions_[i];
-        if (area.top >= area.bottom) continue;
+        if (area.top >= area.bottom || (previous && EqualRect(&area,&previous[i]))) continue;
         const auto& controls = controls_[i];
         const int naturalWidth = groupsPerRow_ || frameToken_ ? group_width(i) : 0;
         const auto position = [&](int offset) {
@@ -4408,7 +5148,29 @@ void ToolbarLayout::place_buttons(bool immediate, RECT previousArea) const noexc
             x += width + gap;
         }
     }
-    redraw(immediate, previousArea);
+    if (!previous) {
+        // An explicit layout can change controls even at identical bounds.
+        auto dirty=occupied_area();
+        UnionRect(&dirty,&dirty,&previousArea);
+        redraw(immediate,dirty);
+        return;
+    }
+    // Invalidate after all HWNDs have moved. Keep gaps between rows and
+    // stationary groups intact, including the zero-width exchange frame.
+    for (unsigned i=0;i<count_;++i) {
+        const auto& from=previous[i];
+        const auto& to=positions_[i];
+        if (EqualRect(&from,&to)) continue;
+        if (from.top==to.top && from.bottom==to.bottom && from.left<=to.right && to.left<=from.right) {
+            RECT both{};
+            UnionRect(&both,&from,&to);
+            redraw(false,both);
+        } else {
+            redraw(false,from);
+            redraw(false,to);
+        }
+    }
+    if (immediate) RedrawWindow(owner_,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
 }
 
 RECT ToolbarLayout::occupied_area() const noexcept {
@@ -4420,9 +5182,7 @@ RECT ToolbarLayout::occupied_area() const noexcept {
     return dirty;
 }
 
-void ToolbarLayout::redraw(bool immediate, RECT previousArea) const noexcept {
-    auto dirty = occupied_area();
-    UnionRect(&dirty, &dirty, &previousArea);
+void ToolbarLayout::redraw(bool immediate, const RECT& dirty) const noexcept {
     if (IsRectEmpty(&dirty)) return;
     RedrawWindow(owner_, &dirty, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN |
                                           (immediate ? RDW_UPDATENOW : 0));
@@ -4439,8 +5199,9 @@ void ToolbarLayout::start_animation(unsigned movingGroup) noexcept {
     if (rows_ != previousRows) {
         stop_animation();
         std::copy_n(targets_, count_, positions_);
-        SendMessageW(owner_, toolbar_rows_changed, 0, 0);
-        place_buttons(true, oldArea);
+        const auto host=owner_;
+        SendMessageW(host, toolbar_rows_changed, 0, 0);
+        if (attached(host,this)) place_buttons(true, oldArea);
         return;
     }
     if (std::equal(positions_, positions_ + count_, targets_,
@@ -4454,8 +5215,9 @@ void ToolbarLayout::start_animation(unsigned movingGroup) noexcept {
     }
     if (!animate_ || !frameToken_) {
         stop_animation();
+        std::copy_n(positions_,count_,origin_);
         std::copy_n(targets_, count_, positions_);
-        place_buttons(true, oldArea);
+        place_buttons(true, {}, origin_);
         return;
     }
     std::copy_n(positions_, count_, origin_);
@@ -4507,7 +5269,6 @@ void ToolbarLayout::plan_animation(unsigned movingGroup) noexcept {
 }
 
 void ToolbarLayout::animate_frame(bool ready) noexcept {
-    const auto oldArea = occupied_area();
     RECT previous[capacity]{};
     std::copy_n(positions_, count_, previous);
     const auto elapsed = elapsed_ms(started_);
@@ -4530,9 +5291,7 @@ void ToolbarLayout::animate_frame(bool ready) noexcept {
                                       : interpolate_rect(arrival_[i], targets_[i], phase);
         }
     }
-    if (!std::equal(previous, previous + count_, positions_, [](const RECT& a, const RECT& b) {
-            return EqualRect(&a, &b) != FALSE;
-        })) place_buttons(false, oldArea);
+    place_buttons(false, {}, previous);
     if (!frameToken_ && dragging_ < 0) enable_toolbar_tooltips(owner_, true);
 }
 
@@ -4652,38 +5411,90 @@ void ToolbarLayout::move(POINT point) noexcept {
     start_animation(static_cast<unsigned>(dragging_));
 }
 
+HWND ToolbarLayout::row_target(HWND source,bool up,bool query) const noexcept {
+    if (rows_<2 || frameToken_ || dragging_>=0) return nullptr;
+    unsigned group=count_;
+    for (unsigned i=0;i<count_ && group==count_;++i) {
+        const auto& items=controls_[i];
+        for (unsigned j=0;j<items.count;++j)
+            if (items.buttons[j].window==source && items.buttons[j].width>0) { group=i; break; }
+    }
+    RECT origin{},viewport{};
+    if (group==count_ || !tool_viewport(owner_,viewport) || !GetWindowRect(source,&origin) || IsRectEmpty(&origin)) return nullptr;
+    const auto x=std::midpoint(origin.left,origin.right);
+    LONG bestRow{},bestGap{};
+    HWND best{};
+    for (unsigned i=0;i<count_;++i) {
+        const auto dy=positions_[i].top-positions_[group].top;
+        if ((up ? dy>=0 : dy<=0) || (best && std::abs(dy)>bestRow)) continue;
+        const auto& items=controls_[i];
+        for (unsigned j=0;j<items.count;++j) {
+            const auto peer=items.buttons[j].window;
+            if (!peer || items.buttons[j].width<=0 || GetParent(peer)!=owner_) continue;
+            const auto tag=reinterpret_cast<UINT_PTR>(GetPropW(peer,toolButtonProperty));
+            if (!tag || static_cast<ToolLabel>((tag-1)&((1u<<toolLabelBits)-1))==ToolLabel::navigation ||
+                !focusable_tool(peer)) continue;
+            RECT bounds{};
+            if (!GetWindowRect(peer,&bounds) || !tool_in_view(bounds,viewport)) continue;
+            if (query) return peer;
+            const auto gap=std::abs(std::midpoint(bounds.left,bounds.right)-x);
+            if (!best || std::abs(dy)<bestRow || gap<bestGap) {
+                best=peer;
+                bestRow=std::abs(dy);
+                bestGap=gap;
+            }
+        }
+    }
+    return best;
+}
+
+bool ToolbarLayout::attached(HWND host,const ToolbarLayout* layout) noexcept {
+    DWORD_PTR current{};
+    return GetWindowSubclass(host,procedure,reinterpret_cast<UINT_PTR>(layout),&current) &&
+           current==reinterpret_cast<DWORD_PTR>(layout);
+}
+
 void ToolbarLayout::finish(bool save) noexcept {
     if (dragging_ < 0) return;
     const auto movingGroup = static_cast<unsigned>(dragging_);
     dragging_ = -1;
-    if (GetCapture() == owner_) ReleaseCapture();
+    const auto host=owner_;
+    if (GetCapture()==host) {
+        ReleaseCapture();
+        if (!attached(host,this) || dragging_>=0) return;
+    }
     if (save) {
         if (layout_.position != previous_.position || !std::equal(std::begin(layout_.order),
                 std::end(layout_.order), std::begin(previous_.order))) {
-            if (file_) {
-                const auto file = CreateFileW(file_, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-                if (file != INVALID_HANDLE_VALUE) {
-                    DWORD bytes = 0;
-                    WriteFile(file, &layout_, sizeof(layout_), &bytes, nullptr);
-                    CloseHandle(file);
+            if (!settings_.empty()) {
+                if (settingsFile_) {
+                    // Keep the last complete layout if path construction or publication fails.
+                    try { data::write_file_atomic(settings_, &layout_, sizeof(layout_)); }
+                    catch (...) {}
+                } else {
+                    write_setting_data(settings_.c_str(), L"ToolbarLayout", &layout_, sizeof(layout_));
                 }
-            } else {
-                write_setting_data(key_, L"ToolbarLayout", &layout_, sizeof(layout_));
             }
         }
     } else {
         layout_ = previous_;
         start_animation(movingGroup);
+        if (!attached(host,this)) return;
     }
-    redraw(true);
-    if (!frameToken_) enable_toolbar_tooltips(owner_, true);
+    redraw(true,group(movingGroup));
+    if (attached(host,this) && !frameToken_ && dragging_<0) enable_toolbar_tooltips(host, true);
 }
 
 LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) noexcept {
     auto& bar = *reinterpret_cast<ToolbarLayout*>(ref);
+    const auto alive=[&] { return attached(hwnd,reinterpret_cast<ToolbarLayout*>(ref)); };
     if (msg >= 0xc000 && msg == frame_message() && wp && wp == bar.frameToken_) {
         bar.animate_frame(lp != 0);
         return 0;
+    }
+    if (msg>=0xc000 && msg==toolbar_row_message() && lp) {
+        if (const auto target=bar.row_target(reinterpret_cast<HWND>(lp),LOWORD(wp)==VK_UP,HIWORD(wp)!=0))
+            return reinterpret_cast<LRESULT>(target);
     }
     switch (msg) {
     case WM_SETCURSOR: {
@@ -4698,19 +5509,27 @@ LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_LBUTTONDOWN: {
         const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (const int index = bar.hit(point); index >= 0) {
+            if (bar.dragging_>=0 || !IsWindowEnabled(hwnd)) return 0;
             bar.previous_ = bar.layout_;
             bar.dragging_ = index;
             bar.grabOffset_ = point.x - bar.positions_[index].left;
             bar.lastPointer_ = point;
             enable_toolbar_tooltips(hwnd, false);
+            if (!alive() || bar.dragging_!=index) return 0;
             for (unsigned i = 0; i < bar.count_; ++i)
-                for (unsigned j = 0; j < bar.controls_[i].count; ++j)
-                    RemovePropW(bar.controls_[i].buttons[j].window, toolHotProperty);
+                for (unsigned j = 0; j < bar.controls_[i].count; ++j) {
+                    const auto button=bar.controls_[i].buttons[j].window;
+                    if (button && RemovePropW(button,toolHotProperty)) InvalidateRect(button,nullptr,FALSE);
+                }
             bar.animate_ = !bar.ui_->high_contrast() && client_motion_enabled();
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             SetFocus(hwnd);
+            // Focus and capture can run application handlers synchronously.
+            if (!alive() || bar.dragging_!=index) return 0;
             SetCapture(hwnd);
-            bar.redraw(true);
+            if (!alive() || bar.dragging_!=index) return 0;
+            if (GetCapture()!=hwnd || !IsWindowEnabled(hwnd)) bar.finish(false);
+            else bar.redraw(true,bar.group(index));
             return 0;
         }
         break;
@@ -4726,19 +5545,28 @@ LRESULT CALLBACK ToolbarLayout::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (bar.dragging_ >= 0) {
             const POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
             bar.move(point);
+            if (!alive()) return 0;
             bar.finish(true);
-            bar.set_hot(bar.hit(point));
+            if (alive()) bar.set_hot(bar.hit(point));
             return 0;
         }
         break;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE && bar.dragging_ >= 0) { bar.finish(false); return 0; }
         break;
+    case WM_WINDOWPOSCHANGED:
+        if (!(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_HIDEWINDOW)) break;
+        [[fallthrough]];
+    case WM_SHOWWINDOW: case WM_ENABLE:
+        if (msg!=WM_WINDOWPOSCHANGED && wp) break;
+        [[fallthrough]];
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
-        bar.finish(false);
         bar.set_hot(-1);
+        bar.finish(false);
+        if (!alive()) return 0;
         break;
     case WM_NCDESTROY:
+        if (bar.dragging_>=0 || bar.frameToken_) enable_toolbar_tooltips(hwnd,true);
         bar.stop_animation();
         RemoveWindowSubclass(hwnd, procedure, id);
         break;
@@ -4792,6 +5620,9 @@ bool detail::BarSlide::start(HWND target, RECT origin, RECT destination) noexcep
     current = from = origin;
     to = destination;
     started = motion_clock();
+    // Reuse the one outstanding wakeup, even if it is already in the UI
+    // queue. It will interpolate from the latest position and start time.
+    if (frameToken) return true;
     frameToken = frame_token();
     if (request_frame(target,message(),frameToken)) return true;
     frameToken = 0;
@@ -4826,14 +5657,18 @@ std::optional<int> PaneFrameRequest::take(WPARAM token) noexcept {
     return x_;
 }
 PaneLayoutPaint::PaneLayoutPaint(HWND pane) noexcept
-    : owner_(pane ? GetParent(pane) : nullptr), previous_(paneLayoutOwner), pane_(pane), dc_(nullptr) {
+    : root_(this), owner_(pane ? GetParent(pane) : nullptr), previous_(paneLayout), pane_(pane), dc_(nullptr) {
     if (!owner_) return;
+    for (auto* frame=previous_; frame; frame=frame->previous_) {
+        if (frame->owner_==owner_) { root_=frame->root_; break; }
+    }
     dc_ = GetDC(pane_);
-    paneLayoutOwner = owner_;
+    paneLayout = this;
 }
 
 PaneLayoutPaint::~PaneLayoutPaint() {
-    if (owner_) paneLayoutOwner = previous_;
+    if (owner_) paneLayout = previous_;
+    if (pieces_) DeleteObject(pieces_);
     // Submit the draw commands before releasing the composited frame.
     if (dc_) {
         GdiFlush();
@@ -4843,9 +5678,71 @@ PaneLayoutPaint::~PaneLayoutPaint() {
 
 void PaneLayoutPaint::repaint(const RECT& bounds) const noexcept {
     if (!owner_ || IsRectEmpty(&bounds)) return;
-    // Position changes skipped repainting while controls were being moved. Repaint
-    // the workspace, including the old pane boundaries.
-    RedrawWindow(owner_, &bounds, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    const auto& changed=root_->damage_;
+    if (IsRectEmpty(&changed)) {
+        // At a resize limit there is no new damage. Flush existing requests
+        // without invalidating every child. A standalone repaint stays explicit.
+        if (root_->stationary_) {
+            RedrawWindow(owner_,nullptr,nullptr,RDW_UPDATENOW | RDW_ALLCHILDREN);
+            return;
+        }
+        if (root_->clipped_) return;
+    }
+    RECT dirty=bounds;
+    if (!IsRectEmpty(&changed) && !IntersectRect(&dirty,&bounds,&changed)) return;
+    const auto draw=[&](const RECT* rect,HRGN region) {
+        constexpr UINT flags=RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN;
+        const auto bar=dividerMove ? dividerMove->bar : nullptr;
+        RECT old{},now{};
+        if (!bar || GetParent(bar)!=owner_ || !IntersectRect(&old,&dirty,&dividerMove->from) ||
+            !GetWindowRect(bar,&now)) {
+            RedrawWindow(owner_,rect,region,flags | RDW_UPDATENOW);
+            return;
+        }
+        MapWindowPoints(nullptr,owner_,reinterpret_cast<POINT*>(&now),2);
+        // A normal synchronous tree paint visits the new divider before the
+        // panes covering its old position. Schedule damage once, then repair
+        // those panes back to front immediately before painting the divider.
+        HWND first[4]{};
+        size_t count=0;
+        std::vector<HWND> extra;
+        try {
+            for (auto w=GetTopWindow(owner_); w; w=GetWindow(w,GW_HWNDNEXT)) {
+                RECT bounds{},overlap{};
+                if (w==bar || !(GetWindowLongPtrW(w,GWL_STYLE)&WS_VISIBLE) || !GetWindowRect(w,&bounds)) continue;
+                MapWindowPoints(nullptr,owner_,reinterpret_cast<POINT*>(&bounds),2);
+                if (!IntersectRect(&overlap,&bounds,&old) || (region && !RectInRegion(region,&overlap))) continue;
+                if (count<std::size(first)) first[count++]=w;
+                else extra.push_back(w);
+            }
+        } catch (...) {
+            RedrawWindow(owner_,rect,region,flags | RDW_UPDATENOW);
+            return;
+        }
+        if (!count || EqualRect(&now,&dividerMove->from)) {
+            RedrawWindow(owner_,rect,region,flags | RDW_UPDATENOW);
+            return;
+        }
+        RedrawWindow(owner_,rect,region,flags);
+        // WM_PAINT can destroy or reparent siblings. Only use the snapshot.
+        const auto repair=[&](HWND w) {
+            if (GetParent(w)==owner_) RedrawWindow(w,nullptr,nullptr,RDW_UPDATENOW | RDW_ALLCHILDREN);
+        };
+        for (auto it=extra.rbegin(); it!=extra.rend(); ++it) repair(*it);
+        while (count) repair(first[--count]);
+        if (GetParent(bar)==owner_) UpdateWindow(bar);
+        if (IsWindow(owner_)) RedrawWindow(owner_,nullptr,nullptr,RDW_UPDATENOW | RDW_ALLCHILDREN);
+    };
+    if (root_->pieces_) {
+        // Snapshot the region before synchronous WM_PAINT can re-enter layout.
+        if (const auto clip=CreateRectRgnIndirect(&dirty)) {
+            const int result=CombineRgn(clip,clip,root_->pieces_,RGN_AND);
+            if (result!=ERROR && result!=NULLREGION) draw(nullptr,clip);
+            DeleteObject(clip);
+            if (result!=ERROR) return;
+        }
+    }
+    draw(&dirty,nullptr);
 }
 
 void HorizontalDrag::end() noexcept {
@@ -4877,9 +5774,20 @@ struct DividerConfig {
 
 struct DividerState : DividerConfig {
     PaneFrameRequest frame{};
-    int origin{}, last{};
-    bool dragging{}, hot{};
+    int origin{}, last{}, keyboardDelta{};
+    UINT key{};
+    bool acquiring{}, dragging{}, hot{};
+    IAccPropServices* accessibility{};
 };
+
+constexpr DWORD dividerClient = static_cast<DWORD>(OBJID_CLIENT);
+const wchar_t* divider_label(bool horizontal) noexcept {
+    return horizontal ? L"패널 높이 조절" : L"패널 너비 조절";
+}
+const wchar_t* divider_hint(bool horizontal) noexcept {
+    return horizontal ? L"높이 조절 (↑ ↓, Shift로 미세 조절, Esc로 취소)" :
+                        L"너비 조절 (← →, Shift로 미세 조절, Esc로 취소)";
+}
 
 LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) noexcept {
     if (message == WM_NCCREATE) {
@@ -4894,7 +5802,16 @@ LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM 
     auto& s = *state;
     const auto notify = [&](PaneDrag phase,int delta) {
         PaneResize event{{window,0,pane_resize},phase,delta};
-        SendMessageW(GetParent(window),WM_NOTIFY,0,reinterpret_cast<LPARAM>(&event));
+        const auto parent=GetParent(window);
+        DividerMove move{window,{}};
+        const auto previous=dividerMove;
+        dividerMove=nullptr;
+        if (phase!=PaneDrag::begin && GetWindowRect(window,&move.from)) {
+            MapWindowPoints(nullptr,parent,reinterpret_cast<POINT*>(&move.from),2);
+            dividerMove=&move;
+        }
+        SendMessageW(parent,WM_NOTIFY,0,reinterpret_cast<LPARAM>(&event));
+        dividerMove=previous;
     };
     const auto offset = [&] {
         POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
@@ -4902,24 +5819,125 @@ LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM 
         ClientToScreen(window,&point);
         return int(s.horizontal ? point.y : point.x);
     };
-    const auto move = [&](int position) {
-        const int delta = s.ui.dip(position-s.origin);
+    const auto move = [&](int delta) {
         if (s.last == delta) return;
         s.last = delta;
         notify(PaneDrag::move,delta);
     };
+    const auto schedule = [&](int delta) {
+        // A pending frame must still receive a return to the last painted position.
+        if (delta == s.last && !s.frame.pending()) return;
+        if (!s.frame.request(window,frame_message(),delta)) move(delta);
+    };
+    const auto alive = [&] {
+        return reinterpret_cast<DividerState*>(GetWindowLongPtrW(window,GWLP_USERDATA)) == state;
+    };
+    const auto available = [&] {
+        return IsWindowEnabled(window) && IsWindowVisible(window) &&
+               (GetWindowLongPtrW(window,GWL_STYLE)&WS_TABSTOP);
+    };
+    const auto finish = [&](bool commit,int delta) {
+        s.acquiring=false;
+        if (!s.dragging && !s.key) return;
+        s.frame.cancel();
+        const bool release = s.dragging && GetCapture() == window;
+        s.dragging = false;
+        s.key = 0;
+        if (release) ReleaseCapture();
+        if (!alive()) return;
+        InvalidateRect(window,nullptr,FALSE);
+        notify(commit ? PaneDrag::commit : PaneDrag::cancel,commit ? delta : 0);
+    };
     if (message >= 0xc000 && message == frame_message()) {
-        if (const auto x = s.frame.take(wp)) move(*x);
+        if (const auto delta = s.frame.take(wp)) move(*delta);
         return 0;
     }
     switch (message) {
+    case WM_GETOBJECT:
+        if (!s.accessibility) {
+            IAccPropServices* service{};
+            if (SUCCEEDED(CoCreateInstance(CLSID_AccPropServices,nullptr,CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&service)))) {
+                if (!alive() || s.accessibility) { service->Release(); break; }
+                s.accessibility = service;
+                VARIANT role{};
+                role.vt = VT_I4;
+                role.lVal = ROLE_SYSTEM_SEPARATOR;
+                service->SetHwndProp(window,dividerClient,CHILDID_SELF,PROPID_ACC_ROLE,role);
+                service->SetHwndPropStr(window,dividerClient,CHILDID_SELF,PROPID_ACC_NAME,divider_label(s.horizontal));
+                service->SetHwndPropStr(window,dividerClient,CHILDID_SELF,PROPID_ACC_DESCRIPTION,divider_hint(s.horizontal));
+            }
+        }
+        break;
+    case WM_SIZE: {
+        // A collapsed pane may retain a visible zero-sized divider.
+        const bool hasArea = LOWORD(lp) && HIWORD(lp);
+        const auto style = GetWindowLongPtrW(window,GWL_STYLE);
+        if (hasArea != ((style & WS_TABSTOP) != 0))
+            SetWindowLongPtrW(window,GWL_STYLE,hasArea ? style | WS_TABSTOP : style & ~LONG_PTR(WS_TABSTOP));
+        if (!hasArea && alive()) finish(false,0);
+        return 0;
+    }
+    case WM_WINDOWPOSCHANGED:
+        // SetWindowPos(SWP_HIDEWINDOW) may omit WM_SHOWWINDOW. Cancel only
+        // after visibility changes, and still let DefWindowProc send WM_SIZE.
+        if ((reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_HIDEWINDOW) &&
+            !IsWindowVisible(window)) {
+            finish(false,0);
+            if (!alive()) return 0;
+        }
+        break;
+    case WM_SHOWWINDOW: case WM_ENABLE:
+        if (!wp) finish(false,0);
+        return 0;
+    case WM_SETFOCUS: case WM_KILLFOCUS:
+        InvalidateRect(window,nullptr,FALSE);
+        if (message == WM_KILLFOCUS && s.key) finish(false,0);
+        break;
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS | (s.key && wp == VK_ESCAPE ? DLGC_WANTMESSAGE : 0);
+    case WM_KEYDOWN: {
+        if (wp == VK_ESCAPE) { finish(false,0); return 0; }
+        const int sign = wp == (s.horizontal ? VK_DOWN : VK_RIGHT) ? 1 :
+                         wp == (s.horizontal ? VK_UP : VK_LEFT) ? -1 : 0;
+        if (!sign || s.acquiring || s.dragging || GetKeyState(VK_CONTROL)<0 || GetKeyState(VK_MENU)<0 ||
+            GetFocus()!=window || !available()) break;
+        // The begin notification may dispatch other input synchronously.
+        const int step = GetKeyState(VK_SHIFT)<0 ? 1 : 8;
+        if (s.key && s.key != wp) return 0;
+        const bool begin = !s.key;
+        if (begin) {
+            if (lp & (1L<<30)) return 0; // Ignore held repeats after cancellation.
+            s.key = static_cast<UINT>(wp);
+            s.keyboardDelta = s.last = 0;
+        }
+        s.keyboardDelta = std::clamp(s.keyboardDelta+sign*step*std::max<int>(1,LOWORD(lp)),-65535,65535);
+        if (begin) {
+            notify(PaneDrag::begin,0);
+            if (!alive() || s.key != wp) return 0;
+        }
+        schedule(s.keyboardDelta);
+        return 0;
+    }
+    case WM_KEYUP:
+        if (s.key && s.key == wp) finish(true,s.keyboardDelta);
+        return 0;
     case WM_SETCURSOR:
         SetCursor(LoadCursorW(nullptr,s.horizontal ? IDC_SIZENS : IDC_SIZEWE));
         return TRUE;
     case WM_LBUTTONDOWN:
-        if (!s.dragging) {
+        if (!s.acquiring && !s.dragging && !s.key && available()) {
+            // The previous capture owner runs synchronously and can cancel,
+            // disable or destroy us before we notify the parent of a drag.
+            s.acquiring=true;
             SetCapture(window);
-            if (GetCapture() != window) return 0;
+            if (!alive()) return 0;
+            const bool pending=std::exchange(s.acquiring,false);
+            if (GetCapture()!=window || s.dragging) return 0;
+            if (!pending || s.key || !available()) {
+                ReleaseCapture();
+                return 0;
+            }
             s.dragging = true;
             s.origin = offset();
             s.last = 0;
@@ -4929,8 +5947,7 @@ LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM 
         return 0;
     case WM_MOUSEMOVE:
         if (s.dragging) {
-            const int x = offset();
-            if (!s.frame.request(window,frame_message(),x)) move(x);
+            schedule(s.ui.dip(offset()-s.origin));
         } else if (!s.hot) {
             TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,window,0};
             s.hot = TrackMouseEvent(&leave) != FALSE;
@@ -4941,17 +5958,14 @@ LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM 
         s.hot = false;
         InvalidateRect(window,nullptr,FALSE);
         return 0;
-    case WM_DPICHANGED_BEFOREPARENT:
-    case WM_LBUTTONUP: case WM_CAPTURECHANGED: case WM_CANCELMODE:
-        if (s.dragging) {
-            s.frame.cancel();
-            const bool commit = message == WM_LBUTTONUP;
-            const int delta = commit ? s.ui.dip(offset()-s.origin) : 0;
-            s.dragging = false;
-            if (GetCapture() == window) ReleaseCapture();
-            InvalidateRect(window,nullptr,FALSE);
-            notify(commit ? PaneDrag::commit : PaneDrag::cancel,delta);
-        }
+    case WM_LBUTTONUP:
+        if (s.dragging) finish(true,s.ui.dip(offset()-s.origin));
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (s.dragging) finish(false,0);
+        return 0;
+    case WM_DPICHANGED_BEFOREPARENT: case WM_CANCELMODE:
+        finish(false,0);
         return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: case WM_PRINTCLIENT: {
@@ -4959,17 +5973,30 @@ LRESULT CALLBACK pane_divider_proc(HWND window, UINT message, WPARAM wp, LPARAM 
         const auto dc = message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wp);
         RECT area{};
         GetClientRect(window, &area);
-        if (dc) paint_pane_divider(dc,area,s.ui,s.dragging || s.hot,s.horizontal);
+        if (dc) {
+            const bool focus = GetFocus()==window;
+            paint_pane_divider(dc,area,s.ui,s.dragging || s.hot || focus,s.horizontal);
+            if (focus && !IsRectEmpty(&area)) DrawFocusRect(dc,&area);
+        }
         if (message == WM_PAINT) EndPaint(window, &paint);
         return 0;
     }
     case WM_NCDESTROY:
         SetWindowLongPtrW(window,GWLP_USERDATA,0);
+        if (s.accessibility) {
+            const MSAAPROPID props[]{PROPID_ACC_ROLE,PROPID_ACC_NAME,PROPID_ACC_DESCRIPTION};
+            s.accessibility->ClearHwndProps(window,dividerClient,CHILDID_SELF,props,static_cast<int>(std::size(props)));
+            s.accessibility->Release();
+        }
         delete state;
         break;
     }
     return DefWindowProcW(window,message,wp,lp);
 }
+}
+
+bool is_pane_divider(HWND control) noexcept {
+    return control && GetClassLongPtrW(control,GCLP_WNDPROC)==reinterpret_cast<ULONG_PTR>(pane_divider_proc);
 }
 
 HWND create_pane_divider(HWND parent, const Context& ui, DividerDirection direction) noexcept {
@@ -4983,8 +6010,11 @@ HWND create_pane_divider(HWND parent, const Context& ui, DividerDirection direct
         cls.lpszClassName = name;
         return RegisterClassW(&cls) != 0;
     }();
-    return registered ? CreateWindowExW(0,name,L"",WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                                       0,0,0,0,parent,nullptr,instance,&config) : nullptr;
+    const auto label = divider_label(config.horizontal);
+    const auto bar = registered ? CreateWindowExW(0,name,label,WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                                                  0,0,0,0,parent,nullptr,instance,&config) : nullptr;
+    if (bar) add_tooltip(bar,divider_hint(config.horizontal));
+    return bar;
 }
 
 HIMAGELIST make_tool_images(HWND owner, const Context& ui, std::span<const ToolIcon> icons, int height,
@@ -5062,6 +6092,10 @@ LRESULT CALLBACK vertical_scrollbar_proc(HWND window,UINT msg,WPARAM wp,LPARAM l
         delete &view;
         return DefSubclassProc(window,msg,wp,lp);
     }
+    if ((msg==WM_ENABLE || msg==WM_SHOWWINDOW) && !wp && GetCapture()==window) {
+        ReleaseCapture();
+        return DefSubclassProc(window,msg,wp,lp);
+    }
     if (view.ui->high_contrast()) return DefSubclassProc(window,msg,wp,lp);
     if (msg==WM_ERASEBKGND) return 1;
     if (msg==WM_PRINTCLIENT) { render_scrollbar(view,reinterpret_cast<HDC>(wp)); return 0; }
@@ -5083,23 +6117,69 @@ LRESULT CALLBACK vertical_scrollbar_proc(HWND window,UINT msg,WPARAM wp,LPARAM l
 }
 }
 
-bool style_vertical_scrollbar(const Context& ui, HWND control) noexcept {
-    if (!control) return false;
-    DWORD_PTR ref{};
-    if (!GetWindowSubclass(control,vertical_scrollbar_proc,subclassId,&ref)) {
-        auto* view=new(std::nothrow) ScrollbarView{true,control,control,&ui};
-        if (!view) return false;
+RECT VerticalScrollbar::content(RECT viewport) const noexcept {
+    if (ui_.high_contrast())
+        viewport.right=std::max(viewport.left,viewport.right-GetSystemMetricsForDpi(SM_CXVSCROLL,ui_.dpi()));
+    return viewport;
+}
+
+void VerticalScrollbar::hide() noexcept {
+    if (window_ && (GetWindowLongPtrW(window_,GWL_STYLE)&WS_VISIBLE)) ShowWindow(window_,SW_HIDE);
+}
+
+void VerticalScrollbar::layout(RECT viewport,int maximum,int position) noexcept {
+    if (maximum<=0 || IsRectEmpty(&viewport)) { hide(); return; }
+    const bool native=ui_.high_contrast();
+    if (!window_) {
+        const auto child=CreateWindowExW(native?0:WS_EX_LAYERED,WC_SCROLLBARW,name_,WS_CHILD|SBS_VERT,
+            0,0,0,0,parent_,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if (!child) return;
+        auto* view=new(std::nothrow) ScrollbarView{true,child,child,&ui_};
+        if (!view || !SetWindowSubclass(child,vertical_scrollbar_proc,subclassId,reinterpret_cast<DWORD_PTR>(view))) {
+            delete view;
+            DestroyWindow(child);
+            return;
+        }
         view->standalone=true;
-        ref=reinterpret_cast<DWORD_PTR>(view);
-        if (!SetWindowSubclass(control,vertical_scrollbar_proc,subclassId,ref)) { delete view; return false; }
+        window_=child;
     }
-    auto& view=*reinterpret_cast<ScrollbarView*>(ref);
-    view.ui=&ui;
-    view.bounds={};
-    const auto style=GetWindowLongPtrW(control,GWL_EXSTYLE);
-    SetWindowLongPtrW(control,GWL_EXSTYLE,ui.high_contrast()?style&~LONG_PTR(WS_EX_LAYERED):style|WS_EX_LAYERED);
-    InvalidateRect(control,nullptr,FALSE);
-    return true;
+    const auto style=GetWindowLongPtrW(window_,GWL_EXSTYLE);
+    const auto desired=native ? style&~LONG_PTR(WS_EX_LAYERED) : style|WS_EX_LAYERED;
+    if (style!=desired) SetWindowLongPtrW(window_,GWL_EXSTYLE,desired);
+    const int width=native ? GetSystemMetricsForDpi(SM_CXVSCROLL,ui_.dpi()) : ui_.px(scrollbarHitWidth);
+    viewport.left=std::max(viewport.left,viewport.right-width);
+    place(window_,viewport);
+    const int height=viewport.bottom-viewport.top;
+    const int limit=std::min(maximum,INT_MAX-(height-1));
+    const SCROLLINFO range{sizeof(range),SIF_PAGE|SIF_POS|SIF_RANGE,0,limit+(height-1),
+                           static_cast<UINT>(height),std::clamp(position,0,limit)};
+    SetScrollInfo(window_,SB_CTL,&range,native);
+    if (!(GetWindowLongPtrW(window_,GWL_STYLE)&WS_VISIBLE)) ShowWindow(window_,SW_SHOWNA);
+}
+
+void VerticalScrollbar::set_position(int position) noexcept {
+    if (window_) SetScrollPos(window_,SB_CTL,position,ui_.high_contrast());
+}
+
+std::optional<int> VerticalScrollbar::destination(HWND source,UINT command,int line) const noexcept {
+    if (!window_ || source!=window_ || !(GetWindowLongPtrW(source,GWL_STYLE)&WS_VISIBLE)) return {};
+    SCROLLINFO info{sizeof(info),SIF_ALL};
+    if (!GetScrollInfo(source,SB_CTL,&info)) return {};
+    const auto end=info.nMin+scroll_span(info);
+    const auto step=std::clamp<long long>(line,0,info.nPage);
+    long long next=info.nPos;
+    switch (command) {
+    case SB_TOP: next=info.nMin; break;
+    case SB_BOTTOM: next=end; break;
+    case SB_LINEUP: next-=step; break;
+    case SB_LINEDOWN: next+=step; break;
+    case SB_PAGEUP: next-=info.nPage; break;
+    case SB_PAGEDOWN: next+=info.nPage; break;
+    case SB_THUMBTRACK: case SB_THUMBPOSITION: next=scroll_track_position(source,SB_CTL,info); break;
+    case SB_ENDSCROLL: break;
+    default: return {};
+    }
+    return static_cast<int>(std::clamp<long long>(next,info.nMin,end));
 }
 
 
@@ -5110,9 +6190,18 @@ LRESULT CALLBACK DialogAppearance::procedure(HWND hwnd, UINT message, WPARAM wp,
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, procedure, id);
         break;
+    case WM_SETTINGCHANGE:
+        if (wp!=SPI_SETHIGHCONTRAST) break;
+        [[fallthrough]];
+    case WM_SYSCOLORCHANGE:
     case WM_DPICHANGED: {
+        const auto before=dialog.applied_;
         const auto result=DefSubclassProc(hwnd,message,wp,lp);
-        dialog.apply(hwnd,LOWORD(wp));
+        // The app may have refreshed the dialog for its own layout or destroyed it.
+        DWORD_PTR current{};
+        if (GetWindowSubclass(hwnd,procedure,id,&current) && current==ref &&
+            (dialog.applied_==before || dialog.core.theme()!=dialog.theme))
+            dialog.apply(hwnd,message==WM_DPICHANGED ? LOWORD(wp) : GetDpiForWindow(hwnd));
         return result;
     }
     case WM_NOTIFY: {
@@ -5154,12 +6243,16 @@ LRESULT CALLBACK DialogAppearance::procedure(HWND hwnd, UINT message, WPARAM wp,
 }
 
 void DialogAppearance::apply(HWND hwnd, UINT dpi) noexcept {
-    if (!core.update_resources(dpi, theme)) return;
-    SetWindowSubclass(hwnd, procedure, subclassId, reinterpret_cast<DWORD_PTR>(this));
-    core.apply_window_theme(hwnd);
-    EnumChildWindows(hwnd, theme_dialog_child, reinterpret_cast<LPARAM>(&core));
+    if (!IsWindow(hwnd) || !core.update_resources(dpi,theme)) return;
+    const auto ref=reinterpret_cast<DWORD_PTR>(this);
+    if (!SetWindowSubclass(hwnd,procedure,subclassId,ref)) return;
+    const auto pass=++applied_;
+    EnumChildWindows(hwnd,theme_dialog_child,reinterpret_cast<LPARAM>(&core));
+    DWORD_PTR current{};
+    if (!GetWindowSubclass(hwnd,procedure,subclassId,&current) || current!=ref || applied_!=pass) return;
     core.release_previous_fonts();
-    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    // Queue one frame for the whole dialog after its controls have their fonts.
+    core.apply_window_theme(hwnd);
 }
 
 namespace {
@@ -5200,6 +6293,14 @@ bool style_content_frame(HWND control, const Context& ui) noexcept {
     clear_native_control_edge(control);
     return SetWindowPos(control, nullptr, 0, 0, 0, 0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+}
+
+int report_width(const Context& ui,HWND list) noexcept {
+    RECT area{};
+    if (!GetClientRect(list,&area)) return 0;
+    if (ui.high_contrast() && !(GetWindowLongPtrW(list,GWL_STYLE)&WS_VSCROLL))
+        area.right-=GetSystemMetricsForDpi(SM_CXVSCROLL,ui.dpi());
+    return std::max(0L,area.right);
 }
 
 bool style_list(const Context& ui, HWND control) noexcept {
@@ -5599,8 +6700,7 @@ void style_tree(const Context& ui, HWND control, int rowHeightPercent, int inden
     auto rowHeight = ui.px(metrics::treeRow);
     if (rowHeightPercent != 100) rowHeight = 2 * MulDiv(rowHeight / 2,rowHeightPercent,100);
     TreeView_SetItemHeight(control,rowHeight);
-    if (GetWindowLongPtrW(GetParent(control), GWL_EXSTYLE) & WS_EX_COMPOSITED)
-        TreeView_SetExtendedStyle(control, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+    TreeView_SetExtendedStyle(control, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     if (indentPercent != 100)
         SetWindowSubclass(control,compact_tree_proc,compactTreeId,static_cast<DWORD_PTR>(indentPercent));
     else RemoveWindowSubclass(control,compact_tree_proc,compactTreeId);
@@ -5651,73 +6751,142 @@ LRESULT draw_report_summary(const Context& ui, const NMLVCUSTOMDRAW& draw,
     return CDRF_SKIPDEFAULT;
 }
 
-void style_progress(const Context& ui, HWND control) noexcept {
-    SetWindowTheme(control, L"", L"");
-    SendMessageW(control, PBM_SETBKCOLOR, 0, ui.colors().line);
-    SendMessageW(control, PBM_SETBARCOLOR, 0, ui.colors().accent);
-    InvalidateRect(control, nullptr, TRUE);
-}
-
 namespace {
-constexpr UINT_PTR compactProgressId = 84;
+constexpr UINT_PTR progressId = 84;
+struct Progress {
+    const Context* ui;
+    const wchar_t* name;
+    LONG painted = -1;
+    bool named{};
+    bool positionOnly{};
+};
 
-void paint_compact_progress(HWND control, HDC dc, const Context& ui) noexcept {
-    RECT area{};
-    GetClientRect(control, &area);
-    const auto& colors = ui.colors();
-    const int radius = ui.high_contrast() ? 0 : ui.px(metrics::controlCorner);
-    fill(dc,area,colors.surface);
-    fill_rounded(dc,area,ui.high_contrast() ? colors.disabledText : colors.line,radius);
-
+LONG progress_width(HWND control, LONG width) noexcept {
     PBRANGE range{};
     SendMessageW(control, PBM_GETRANGE, 0, reinterpret_cast<LPARAM>(&range));
-    if (range.iHigh <= range.iLow) return;
-    const auto position = SendMessageW(control, PBM_GETPOS, 0, 0);
-    const double fraction = static_cast<double>(position - range.iLow) /
-                            (static_cast<double>(range.iHigh) - range.iLow);
-    area.right = area.left + static_cast<LONG>((area.right - area.left) * std::clamp(fraction,0.0,1.0));
+    if (range.iHigh <= range.iLow) return 0;
+    const auto position = std::clamp(static_cast<int>(SendMessageW(control, PBM_GETPOS, 0, 0)),
+                                     range.iLow, range.iHigh);
+    const auto span = static_cast<long long>(range.iHigh) - range.iLow;
+    return static_cast<LONG>((static_cast<long long>(position) - range.iLow) * width / span);
+}
+
+void paint_progress(HWND control, HDC dc, const Context& ui, RECT area, LONG width, RECT dirty) noexcept {
+    const auto& colors = ui.colors();
+    const int radius = ui.high_contrast() ? 0 : ui.px(metrics::controlCorner);
+    const auto track = ui.high_contrast() ? colors.disabledText : colors.line;
+    fill(dc,dirty,colors.surface);
+    if (dirty.left > radius && dirty.right < area.right-radius) {
+        // GDI RoundRect with NULL_PEN leaves the bottom scanline untouched.
+        if (radius && area.bottom >= 2) dirty.bottom = std::min(dirty.bottom,area.bottom-1);
+        fill(dc,dirty,track);
+    } else {
+        fill_rounded(dc,area,track,radius);
+    }
+    if (!width) return;
+    area.right = width;
     const auto state = SendMessageW(control,PBM_GETSTATE,0,0);
     const auto color = ui.high_contrast() ? colors.accent
         : state == PBST_ERROR ? colors.error : state == PBST_PAUSED ? colors.muted : colors.accent;
     fill_rounded(dc,area,color,radius);
 }
 
-LRESULT CALLBACK compact_progress_proc(HWND control, UINT message, WPARAM wp, LPARAM lp,
-                                        UINT_PTR id, DWORD_PTR reference) {
-    const auto& ui = *reinterpret_cast<const Context*>(reference);
+LRESULT CALLBACK progress_proc(HWND control, UINT message, WPARAM wp, LPARAM lp,
+                               UINT_PTR id, DWORD_PTR reference) {
+    auto& progress = *reinterpret_cast<Progress*>(reference);
+    const auto attached = [&] {
+        DWORD_PTR current{};
+        return GetWindowSubclass(control,progress_proc,id,&current) && current == reference;
+    };
     switch (message) {
-    case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        const HDC dc = BeginPaint(control, &paint);
-        paint_compact_progress(control, dc, ui);
-        EndPaint(control, &paint);
-        return 0;
-    }
-    case WM_PRINT:
-        if (!(lp & PRF_CLIENT)) return 0;
-        [[fallthrough]];
-    case WM_PRINTCLIENT:
-        paint_compact_progress(control, reinterpret_cast<HDC>(wp), ui);
-        return 0;
-    case WM_ERASEBKGND: return 1;
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(control, compact_progress_proc, id);
+    case WM_GETOBJECT:
+        if (!progress.named) {
+            progress.named = true;
+            if (!set_accessible_name(control,progress.name) && attached()) progress.named = false;
+        }
         break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(control,progress_proc,id);
+        if (progress.named) (void)set_accessible_name(control,nullptr);
+        delete &progress;
+        break;
+    case WM_STYLECHANGED:
+    case WM_SIZE:
+        progress.painted = -1;
+        InvalidateRect(control,nullptr,FALSE);
+        break;
+    case PBM_SETPOS: case PBM_DELTAPOS: case PBM_STEPIT: {
+        // Keep native state, notifications and return values. Only its synchronous
+        // paint can be narrowed, and never at the expense of pending damage.
+        progress.positionOnly = progress.painted >= 0 && !GetUpdateRect(control,nullptr,FALSE);
+        const auto result = DefSubclassProc(control,message,wp,lp);
+        if (attached()) progress.positionOnly = false;
+        return result;
     }
-    return DefSubclassProc(control, message, wp, lp);
+    case WM_PAINT: case WM_PRINT: case WM_PRINTCLIENT: case WM_ERASEBKGND: {
+        if (GetWindowLongPtrW(control,GWL_STYLE) & (PBS_MARQUEE | PBS_VERTICAL)) break;
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_PRINT && !(lp & PRF_CLIENT)) return 0;
+        const auto& ui = *progress.ui;
+        RECT area{};
+        GetClientRect(control,&area);
+        const LONG width = progress_width(control,area.right);
+        if (message != WM_PAINT) {
+            paint_progress(control,reinterpret_cast<HDC>(wp),ui,area,width,area);
+            return 0;
+        }
+        if (progress.positionOnly && width == progress.painted && ValidateRect(control,nullptr)) return 0;
+        PAINTSTRUCT paint{};
+        const HDC dc = BeginPaint(control,&paint);
+        RECT dirty = paint.rcPaint;
+        if (progress.positionOnly && progress.painted >= 0) {
+            const LONG margin = ui.px(metrics::controlCorner)*2;
+            const LONG start = std::min(width,progress.painted);
+            // While the two rounded ends overlap, the left cap can change too.
+            if (start > 2*margin) dirty.left = std::max(dirty.left,start-margin);
+            dirty.right = std::min(dirty.right,std::max(width,progress.painted));
+        }
+        if (!IsRectEmpty(&dirty)) {
+            thread_local detail::PaintBuffer buffer;
+            buffer.draw(dc,dirty,[&](HDC target){ paint_progress(control,target,ui,area,width,dirty); });
+        }
+        if (EqualRect(&paint.rcPaint,&area)) progress.painted = width;
+        EndPaint(control,&paint);
+        return 0;
+    }
+    }
+    return DefSubclassProc(control,message,wp,lp);
 }
 }
 
-void style_compact_progress(const Context& ui, HWND control) noexcept {
-    style_progress(ui, control);
-    if (!SetWindowSubclass(control, compact_progress_proc, compactProgressId, reinterpret_cast<DWORD_PTR>(&ui)))
-        return;
-    // The progress HWND keeps its native range and accessibility provider.
+void style_progress(const Context& ui, HWND control, const wchar_t* name) noexcept {
+    if (!control) return;
+    SetWindowTheme(control,L"",L"");
+    SendMessageW(control,PBM_SETBKCOLOR,0,ui.colors().line);
+    SendMessageW(control,PBM_SETBARCOLOR,0,ui.colors().accent);
+    DWORD_PTR ref{};
+    if (GetWindowSubclass(control,progress_proc,progressId,&ref)) {
+        auto& progress = *reinterpret_cast<Progress*>(ref);
+        progress.ui = &ui;
+        progress.painted = -1;
+        if (progress.name != name) {
+            progress.name = name;
+            if (progress.named) (void)set_accessible_name(control,name);
+        }
+    } else {
+        auto* state = new(std::nothrow) Progress{&ui,name};
+        if (!state) return;
+        if (!SetWindowSubclass(control,progress_proc,progressId,reinterpret_cast<DWORD_PTR>(state))) {
+            delete state;
+            return;
+        }
+    }
     if (has_native_control_edge(control)) {
         clear_native_control_edge(control);
-        SetWindowPos(control, nullptr, 0, 0, 0, 0,
+        SetWindowPos(control,nullptr,0,0,0,0,
                      SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
+    InvalidateRect(control,nullptr,FALSE);
 }
 
 DetailImages::~DetailImages() {

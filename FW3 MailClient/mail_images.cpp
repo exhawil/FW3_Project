@@ -99,12 +99,16 @@ bool insert_body_image(HWND body,const PreviewImage& image,int width,UINT dpi,un
     return fw3::mailimage::insert(body,image.dib,image.width,image.height,width,dpi,0,height);
 }
 
-PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token stop,
+PreviewImages read_preview_images(Store& store,Id id,std::stop_token stop,bool textView,
                                   std::string& previewSource,Id& revision,const PreviewAttachmentsReady& attachmentsReady) {
     PreviewImages result;
-    Store store(database,true,500,Store::CacheUse::metadata,Store::OpenMode::readOnly);
     if (stop.stop_requested()) return result;
     store.begin_read();
+    struct ReadScope {
+        Store& store;
+        bool open{true};
+        ~ReadScope() { if (open) store.rollback(); }
+    } transaction{store};
     revision = store.content_revision(id);
     previewSource = store.preview(id);
     if (stop.stop_requested()) return result;
@@ -145,9 +149,10 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
         if (textOnly && !store.may_have_mime_parts(id,true)) return result;
     }
     if (stop.stop_requested()) return {};
-    const auto message = [&] {
+    auto message = [&] {
         const auto raw = store.raw(id);
         store.commit();
+        transaction.open = false;
         return textOnly ? parse(raw,false) : parse_preview_assets(raw);
     }();
     if (stop.stop_requested()) return {};
@@ -187,7 +192,17 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
         htmlImages.push_back({static_cast<size_t>(src.data()-source_body.data()),src.size(),image_part_index(message,src)});
     });
     if (stop.stop_requested()) return {};
-    result.html = prepare_html_mail(message,source_body,std::move(htmlImages));
+    if (!textView) {
+        result.html = prepare_html_mail(message,source_body,std::move(htmlImages));
+        // HTML already renders these MIME parts. Decode RichEdit bitmaps only
+        // when the user opens the text view or HTML rendering fails.
+        if (composed && !parts.empty() && !result.html.body.empty()) {
+            result.deferredTextImages = true;
+            result.locations.clear();
+            result.colors.clear();
+            return result;
+        }
+    }
     const auto preserve_body = [&] {
         if (!composed) {
             // A supplied text part is already in the stored preview. Only improve generated text.
@@ -232,7 +247,6 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
         return result;
     }
     std::vector<PreviewImage> decoded(parts.size());
-    std::atomic<bool> legacy{false};
     const auto decodePart = [&](size_t job) {
         const auto index = parts[job];
         const auto* part = &message.attachments[index];
@@ -241,28 +255,7 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
             decoded[job] = {wide(part->name),std::move(image.dib),image.width,image.height};
             decoded[job].partIndex = index;
         };
-        if (!legacy.load(std::memory_order_relaxed)) {
-            auto result = fw3::mailimage::preview(cli,{},part->data,maxImageSide,stop);
-            if (!result.unsupported) {
-                accept(std::move(result.bitmap));
-                return;
-            }
-            legacy.store(true,std::memory_order_relaxed);
-        }
-        // Older ImageView builds reject --bytes with usage code 2.
-        if (stop.stop_requested()) return;
-        const auto folder = data_directory();
-        fs::create_directories(folder);
-        // Old ImageView dispatches WebP by extension. Other formats use WIC detection.
-        const bool webp = part->data.size() >= 12 && part->data.compare(0,4,"RIFF") == 0 &&
-                          part->data.compare(8,4,"WEBP") == 0;
-        const auto input = folder / (L"fw3-mail-image-" + wide(random_hex(12)) + (webp ? L".webp" : L".img"));
-        write_file(input,part->data,false,stop);
-        struct RemoveInput {
-            const fs::path& path;
-            ~RemoveInput() { std::error_code ec; fs::remove(path,ec); }
-        } cleanup{input};
-        accept(fw3::mailimage::preview(cli,input,{},maxImageSide,stop).bitmap);
+        accept(fw3::mailimage::preview(cli,{},part->data,maxImageSide,stop).bitmap);
     };
     std::atomic<size_t> next{};
     const auto decode = [&] {

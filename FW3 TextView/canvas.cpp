@@ -642,9 +642,9 @@ void Canvas::key(WPARAM key) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-std::wstring Canvas::selected_content() const {
+std::wstring Canvas::selected_content(size_t maxUnits) const {
     const auto range = selection();
-    return range && range->first.row == range->last.row ? selected_text(*range) : std::wstring{};
+    return range && range->first.row == range->last.row ? selected_text(*range, maxUnits) : std::wstring{};
 }
 
 Canvas::SourceSelection Canvas::markdown_selection(bool paste) const {
@@ -724,6 +724,12 @@ LRESULT Canvas::message(UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_VSCROLL || message == WM_KEYDOWN || message == WM_LBUTTONDOWN ||
         message == WM_SHOWWINDOW || message == WM_NCDESTROY || message == WM_SIZE) cancel_scroll();
     switch (message) {
+    case WM_NCDESTROY: {
+        const HWND window = hwnd_;
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        hwnd_ = nullptr;
+        return DefWindowProcW(window, message, wp, lp);
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         const auto dc = BeginPaint(hwnd_, &ps);

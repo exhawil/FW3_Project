@@ -36,7 +36,7 @@ INT_PTR CALLBACK benchmark_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         dialog = reinterpret_cast<Dialog*>(lp);
         SetWindowLongPtrW(hwnd, DWLP_USER, lp);
         dialog->appearance.apply(hwnd, GetDpiForWindow(hwnd));
-        ui::style_progress(dialog->appearance.core, GetDlgItem(hwnd, progress_id));
+        ui::style_progress(dialog->appearance.core, GetDlgItem(hwnd, progress_id), L"디스크 측정 진행률");
         (void)ui::style_button(GetDlgItem(hwnd, IDOK), ui::Button::primary);
         (void)ui::style_button(GetDlgItem(hwnd, choose_id), ui::Button::secondary);
         (void)ui::style_button(GetDlgItem(hwnd, IDCANCEL), ui::Button::secondary);
@@ -53,7 +53,7 @@ INT_PTR CALLBACK benchmark_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_DPICHANGED:
         dialog->appearance.apply(hwnd, HIWORD(wp));
-        ui::style_progress(dialog->appearance.core, GetDlgItem(hwnd, progress_id));
+        ui::style_progress(dialog->appearance.core, GetDlgItem(hwnd, progress_id), L"디스크 측정 진행률");
         ui::apply_dpi_rect(hwnd, *reinterpret_cast<const RECT*>(lp));
         return TRUE;
     case WM_TIMER:

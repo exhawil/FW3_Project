@@ -21,6 +21,7 @@
 #include <optional>
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -673,8 +674,19 @@ std::shared_ptr<LineLayout> LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci:
 	}
 
 	if (pos < cache.size()) {
-		if (!cache[pos] || !cache[pos]->CanHold(lineNumber, maxChars)) {
-			cache[pos] = std::make_shared<LineLayout>(lineNumber, maxChars);
+		const auto &entry = cache[pos];
+		const bool oversized = entry && entry->maxLineLength > 65536 && maxChars < entry->maxLineLength / 4;
+		if (!entry || !entry->CanHold(lineNumber, maxChars) || oversized) {
+			// A growing caret line otherwise reallocates all three layout arrays
+			// for every character. Do not reserve space on untouched lines.
+			int capacity = maxChars;
+			if (entry && lineNumber == lineCaret && entry->LineNumber() == lineNumber &&
+				maxChars > entry->maxLineLength) {
+				const int spare = std::clamp(maxChars / 8, 32, 4096);
+				if (maxChars <= std::numeric_limits<int>::max() - spare - 2)
+					capacity += spare;
+			}
+			cache[pos] = std::make_shared<LineLayout>(lineNumber, capacity);
 		}
 #ifdef CHECK_LLC
 		// Expensive check that there is only one entry for any line number
@@ -901,6 +913,12 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 	// Now back to a style break
 	while ((nextBreak > lineRange.First()) && (ll->styles[nextBreak] == ll->styles[nextBreak - 1])) {
 		nextBreak--;
+		// A represented UTF-8 tab is an independent segment in Next().
+		// Keep it for painting, without walking all preceding off-screen fields.
+		if (ll->chars[nextBreak] == '\t' && encodingFamily == EncodingFamily::unicode &&
+			preprs->GetRepresentation("\t")) {
+			break;
+		}
 	}
 
 	if (FlagSet(breakFor, BreakFor::Selection)) {
@@ -1073,6 +1091,8 @@ class PositionCache : public IPositionCache {
 	std::mutex mutex;
 	uint16_t clock = 1;
 	bool allClear = true;
+	void MeasureRun(Surface *surface, const ViewStyle &vstyle, unsigned int styleNumber,
+		bool unicode, std::string_view sv, XYPOSITION *positions, bool needsLocking);
 public:
 	PositionCache();
 	// Deleted so PositionCache objects can not be copied.
@@ -1176,7 +1196,63 @@ size_t PositionCache::GetSize() const noexcept {
 	return pces.size();
 }
 
+#ifdef FW3_LIGHTWEIGHT_DC
+// Mixed log lines often differ only in IDs and timestamps. Reuse measurements
+// only across ordinary spaces in LTR text. Keep whole emoji sequences in
+// the same word and leave complex scripts and malformed text untouched.
+static bool IndependentWords(std::string_view text) noexcept {
+	if (text.size() < 12 || text.find(' ') >= text.size() - 1)
+		return false;
+	bool mixed = false;
+	bool emoji = false;
+	bool needsEmoji = false;
+	while (!text.empty()) {
+		const auto c = static_cast<unsigned char>(text.front());
+		if (c >= 32 && c < 127) {
+			if (needsEmoji) return false;
+			emoji = false;
+			text.remove_prefix(1);
+			continue;
+		}
+		const int length = UTF8Classify(text);
+		if ((length & UTF8MaskInvalid) || length < 2)
+			return false;
+		const int ch = UnicodeFromUTF8(text);
+		const bool pictograph = ch >= 0x1F300 && ch <= 0x1FAFF && (ch < 0x1F3FB || ch > 0x1F3FF);
+		if (needsEmoji && !pictograph) return false;
+		needsEmoji = emoji && ch == 0x200D;
+		emoji = pictograph;
+		if (!pictograph && !needsEmoji && !(ch >= 0x1F1E6 && ch <= 0x1F1FF) &&
+			!(ch >= 0xAC00 && ch <= 0xD7A3) && !(ch >= 0x4E00 && ch <= 0x9FFF))
+			return false;
+		mixed = true;
+		text.remove_prefix(length);
+	}
+	return mixed && !needsEmoji;
+}
+#endif
+
 void PositionCache::MeasureWidths(Surface *surface, const ViewStyle &vstyle, unsigned int styleNumber,
+	bool unicode, std::string_view sv, XYPOSITION *positions, bool needsLocking) {
+#ifdef FW3_LIGHTWEIGHT_DC
+	if (unicode && IndependentWords(sv)) {
+		XYPOSITION x = 0;
+		for (size_t start = 0; start < sv.size();) {
+			const size_t space = sv.find(' ', start);
+			const size_t end = space == sv.npos ? sv.size() : space + 1;
+			MeasureRun(surface, vstyle, styleNumber, true, sv.substr(start, end - start), positions + start, needsLocking);
+			for (size_t i = start; i < end; ++i)
+				positions[i] += x;
+			x = positions[end - 1];
+			start = end;
+		}
+		return;
+	}
+#endif
+	MeasureRun(surface, vstyle, styleNumber, unicode, sv, positions, needsLocking);
+}
+
+void PositionCache::MeasureRun(Surface *surface, const ViewStyle &vstyle, unsigned int styleNumber,
 	bool unicode, std::string_view sv, XYPOSITION *positions, bool needsLocking) {
 	const Style &style = vstyle.styles[styleNumber];
 	if (style.monospaceASCII) {

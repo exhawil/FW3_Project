@@ -26,6 +26,7 @@ class History {
 public:
     void remember(Edit before, int selection, std::span<const int> additional = {});
     bool extend_last() noexcept;
+    std::wstring finish(Document& doc, int& selection, std::vector<int>& additional);
     bool step(Document& doc, bool redo, int& selection, std::vector<int>& additional);
     void clear();
     void mark_saved() noexcept { savedRevision_ = revision_; }
@@ -39,9 +40,11 @@ private:
         int selection;
         std::vector<int> additional;
         std::uint64_t revision;
+        std::vector<std::pair<int,Shape>> effects;
     };
     std::deque<Entry> entries_;
     std::size_t cursor_{};
+    bool pending_{};
     std::uint64_t revision_{}, savedRevision_{}, nextRevision_{};
 };
 

@@ -47,6 +47,8 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <functional>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -69,13 +71,13 @@ constexpr wchar_t newMailSoundSetting[] = L"NewMailSound";
 constexpr wchar_t readerName[] = L"FW3 MailClient — 메일 읽기";
 constexpr wchar_t mainClass[] = L"FW3MailClientWindow";
 constexpr wchar_t readerClass[] = L"FW3MailClientReader";
+constexpr UINT selectionCommands = WM_APP + 187;
 constexpr UINT jobDone = WM_APP + 153;
 constexpr UINT quoteToggle = WM_APP + 155;
 constexpr UINT imagesDone = WM_APP + 156;
 constexpr UINT contactsDone = WM_APP + 157;
 constexpr UINT contactsStarted = WM_APP + 158;
 constexpr UINT attachmentsReady = WM_APP + 159;
-constexpr UINT startPreviewAssets = WM_APP + 160;
 constexpr UINT googleLoginProgress = WM_APP + 162;
 constexpr UINT folderDragPress = WM_APP + 163;
 constexpr UINT separateGoogleMailboxes = WM_APP + 164;
@@ -95,7 +97,7 @@ constexpr UINT folderExpansionChanged = WM_APP + 180;
 constexpr UINT mailboxOpenDone = WM_APP + 181;
 constexpr UINT localMessageStateDone = WM_APP + 182;
 constexpr UINT trayEvent = WM_APP + 183;
-constexpr UINT gmailConnectionDone = WM_APP + 185;
+constexpr UINT accountCheckDone = WM_APP + 185;
 constexpr ULONG_PTR draftHandoff = 0x46573344;
 constexpr ULONG_PTR trayHandoff = 0x46573354;
 constexpr UINT trayIconId = 1;
@@ -113,6 +115,7 @@ constexpr UINT_PTR previewLoadTimer = 34;
 constexpr UINT_PTR backgroundRowsTimer = 35;
 constexpr UINT_PTR conversionReadCloseTimer = 36;
 constexpr UINT_PTR mailDragTimer = 37;
+constexpr UINT_PTR capturePreviewTimer = 38;
 constexpr UINT backgroundRowsDelay = 150;
 constexpr UINT receiveInterval = 5 * 60 * 1000, receiveRetry = 15 * 60 * 1000;
 constexpr int pageSize = 128;
@@ -134,7 +137,7 @@ enum Command : int {
     emptyTrashFolder, editServerAccount, restoreGoogleClient, undoTrash, saveAllAttachments, focusSearch, nextPane, previousPane,
     copyMailboxMail, readerFindEdit, readerFindNext, readerFindPrevious, readerFindClose,
     folderOrderUp, folderOrderDown, toggleNewMailSound, hideWebFolder, restoreWebFolders,
-    trayOpen, exitApplication, toggleAdditional, moveMailboxMail, checkGmailConnection,
+    trayOpen, exitApplication, toggleAdditional, moveMailboxMail, checkAccountConnection,
     accountChoice = 4000
 };
 struct Tool {
@@ -301,7 +304,8 @@ struct JobResult {
     std::optional<bool> readerUnread;
     std::optional<DraftSendReview> draftReview;
     std::string previousFolder;
-    std::vector<std::pair<std::string,bool>> accountReceiveFailures;
+    std::vector<std::pair<std::string,ConnectionIssue>> syncResults;
+    std::string reconnectedAccount;
 };
 struct ViewRow {
     Row row;
@@ -404,7 +408,7 @@ struct ViewPage {
 struct App {
     HWND window{}, folders{}, additionalFolders{}, list{}, subject{}, metadata{}, previewDate{}, expandMetadata{}, openSelected{}, readingReply{},
         readingReplyAll{}, readingForward{}, attachmentFiles{}, saveSelectedAttachment{}, readingFormat{}, externalImages{},
-        body{}, status{}, search{};
+        body{}, previewCover{}, status{}, search{};
     HWND allFilter{}, unreadFilter{}, dateOrder{}, direction{}, cacheStatus{}, clockStatus{}, searchScope{}, undoButton{};
     ui::Context core, paper;
     ui::CompletionToasts receiveToasts;
@@ -423,37 +427,81 @@ struct App {
     };
     std::shared_ptr<InboxUpdates> inboxUpdates;
     std::map<std::string,std::jthread> gmailReceivers;
-    std::map<std::string,std::string> gmailReceiveErrors;
-    std::set<std::string,std::less<>> accountReceiveFailures;
-    std::map<std::string,std::string> gmailLastInboxSync;
+    std::map<std::string,ConnectionIssue> inboxErrors;
+    std::map<std::string,ConnectionIssue,std::less<>> latestSync;
+    std::map<std::string,AccountReport,std::less<>> lastChecks;
+    std::vector<std::string> healthAccounts;
+    std::deque<std::string> pendingChecks;
+    std::string activeCheck;
+    std::set<std::string> notifiedAccounts;
+    ConnectionIssue issue_for(std::string_view account) const {
+        if (const auto it = lastChecks.find(account); it != lastChecks.end() &&
+            it->second.issue() != ConnectionIssue::none) return it->second.issue();
+        if (const auto it = latestSync.find(account); it != latestSync.end()) return it->second;
+        return ConnectionIssue::none;
+    }
+    std::map<std::string,std::string> lastInboxSync;
     std::map<std::string,InboxProgress,std::less<>> gmailReceiveProgress;
     MessageList messageList;
-    PreviewDocument preview, receivedPreview;
-    std::string previewSource, receivedPreviewSource;
-    Id previewContentRevision{}, receivedPreviewContentRevision{};
+    PreviewDocument preview;
+    std::string previewSource;
+    Id previewContentRevision{};
     bool previewRevisionPending{};
-    std::string previewImageKey, receivedPreviewImageKey;
-    external_images::Permission previewImagePermission{}, receivedPreviewImagePermission{};
+    std::string previewImageKey;
+    external_images::Permission previewImagePermission{};
     Id previewDocumentId{};
     std::string previewParty, previewDateValue;
+    bool previewPartyPending{}, previewDatePending{};
+    std::optional<std::wstring> pendingSubject;
+    ui::PaneFrameRequest headerFrame;
     bool previewOutgoing{};
-    PreviewImages previewImages, receivedImages;
+    PreviewImages previewImages;
     HtmlPreview htmlPreview;
+    struct RecentPreview {
+        Id id, revision;
+        size_t cost;
+        std::string source;
+        PreviewDocument text;
+        PreviewImages assets;
+    };
+    std::deque<RecentPreview> recentPreviews;
     ReaderFind readerFind;
     bool htmlVisible{}, htmlRequested{}, htmlFailed{}, organizedHtml{}, imageOptionsVisible{}, externalImagesAllowed{};
-    bool previewPreparing{}, receivedPreviewFailed{};
+    bool previewPreparing{};
     struct AttachmentBatch { size_t sequence; Id contentRevision; std::vector<MailAttachment> files; };
     std::optional<Id> previewAttachmentRevision;
     std::mutex previewAttachmentsMutex;
     std::optional<AttachmentBatch> receivedAttachments;
     std::vector<size_t> renderedImages;
+    // Only one image worker runs at a time. The handle never crosses mailbox changes.
+    struct PreviewReader { fs::path file; std::unique_ptr<Store> store; };
+    std::shared_ptr<PreviewReader> previewReader;
+    // Single slot, filled exclusively for the current selection. No queue
+    // of rows or polling while idle. Completion hands the result back to UI.
+    std::mutex imageMutex;
+    std::condition_variable_any imageReady;
+    // Transfer the entire result at once. A failed viewer can synchronously
+    // request text assets while the UI is still applying the previous result.
+    struct PreviewResult {
+        size_t sequence{};
+        Id revision{};
+        std::string source, imageKey;
+        external_images::Permission permission{external_images::Permission::inherit};
+        PreviewDocument text;
+        PreviewImages assets;
+        bool failed{};
+    };
+    std::function<void(PreviewResult&)> imageJob;
+    std::optional<PreviewResult> imageResult;
+    std::optional<std::stop_source> imageCancel;
     std::jthread imageWorker;
-    size_t previewSequence{}, receivedSequence{};
+    size_t previewSequence{};
     std::jthread addressesWorker;
     std::optional<MailAddresses> mailAddresses, receivedAddresses;
     size_t addressesSequence{};
     bool addressesFailed{};
-    bool imagePending{}, imageStartQueued{};
+    bool imagePending{}, loadingTextImages{};
+    ULONGLONG lastPreviewRequest{};
     int selectedImage{-1};
     int previewWidth{};
     int previewFontDpi{};
@@ -468,6 +516,8 @@ struct App {
     std::unique_ptr<Store> store;
     std::optional<Row> reader;
     std::vector<MailboxFolders> mailboxFolders;
+    std::map<fs::path,std::wstring> mailboxLabels;
+    int searchInputLength{};
     std::shared_ptr<StartupFolders> startupFolders;
     std::optional<FolderKey> startupSelection;
     struct MailboxOpenResult {
@@ -509,9 +559,9 @@ struct App {
     ULONGLONG folderHoverStarted{};
     HWND mailboxDialog{}, googleDialog{}, addressBookDialog{};
     std::optional<ui::DialogAppearance> googleAppearance;
-    std::string gmailConnectionAccount;
-    std::wstring gmailConnectionError;
-    std::jthread gmailConnectionWorker;
+    std::string checkedAccount;
+    ConnectionCheck accountCheckResult;
+    std::jthread accountCheckWorker;
     HANDLE historyProcess{};
     std::map<int,ViewPage> pages;
     struct SearchRequest {
@@ -642,6 +692,7 @@ struct App {
         if (searchWorker.joinable()) { searchWorker.request_stop(); searchWorker.join(); }
         if (contactsWorker.joinable()) { contactsWorker.request_stop(); contactsWorker.join(); }
         if (worker.joinable()) { worker.request_stop(); worker.join(); }
+        if (imageCancel) imageCancel->request_stop();
         if (imageWorker.joinable()) { imageWorker.request_stop(); imageWorker.join(); }
         if (addressesWorker.joinable()) { addressesWorker.request_stop(); addressesWorker.join(); }
         if (historyProcess) {
@@ -914,6 +965,7 @@ void expand_recipients(App& a, bool expanded) {
 }
 
 void render_mail_addresses(App& a) {
+    a.previewPartyPending = false;
     a.metadataMeasureWidth = -1;
     const auto party = wide(a.previewParty);
     const auto primary = a.previewOutgoing ? L"받는 사람  " : L"보낸 사람  ";
@@ -991,6 +1043,15 @@ void style_reading_actions(App& a) {
 }
 
 void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
+    if (a.pendingSubject) {
+        if (window_text(a.subject) != *a.pendingSubject) SetWindowTextW(a.subject,a.pendingSubject->c_str());
+        a.pendingSubject.reset();
+    }
+    if (a.previewPartyPending) render_mail_addresses(a);
+    if (std::exchange(a.previewDatePending,false)) {
+        SetWindowTextW(a.previewDate,display_date(a.previewDateValue).c_str());
+        measure_preview_date(a);
+    }
     const auto& c = a.core;
     const int gap = c.px(ui::space::xs);
     const int margin = c.px(ui::space::sm);
@@ -1027,7 +1088,9 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     const int dateTop = a.subjectRule.bottom + margin;
     const RECT date{fieldLeft,dateTop + gap,fieldRight,dateTop + gap + dateHeight};
     a.dateBand = showDate ? RECT{left,dateTop,right,date.bottom + gap} : RECT{};
-    const int partyTop = showDate ? a.dateBand.bottom + gap : dateTop;
+    // Lay out the blank pane at the ordinary HTML viewport size so that
+    // first selection does not have to reallocate the compositor surface.
+    const int partyTop = showDate || !hasMessage ? date.bottom + 2*gap : dateTop;
     const int top = partyTop + gap;
     const int buttonSize = c.px(ui::metrics::compactToolbarControl);
     const bool attachments = hasMessage && !a.previewImages.attachments.empty();
@@ -1044,7 +1107,11 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     const bool readingFormat = hasMessage && !a.previewImages.html.body.empty();
     const int formatHeight = c.px(ui::metrics::toolbarButton);
     const int formatWidth = c.px(150);
-    const int bodyOptionsHeight = readingFormat || imageOptions ? formatHeight + gap : 0;
+    // Keep the renderer at its final size while the selected row is read.
+    // Hiding and restoring the format bar otherwise resizes the Chromium
+    // surface twice and forces it to reflow the outgoing document.
+    const int bodyOptionsHeight = readingFormat || imageOptions || !hasMessage || a.previewPreparing
+        ? formatHeight + gap : 0;
     const int belowMetadata = c.px(2) + gap + margin
         + (attachments ? attachmentHeight + 3*gap + margin + c.px(1) : 0)
         + bodyOptionsHeight
@@ -1116,7 +1183,7 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     if (imageOptions) {
         imageOptionsArea = {optionLeft,y,std::min<int>(right,optionLeft+formatWidth),y+formatHeight};
     }
-    if (readingFormat || imageOptions) y += formatHeight + gap;
+    y += bodyOptionsHeight;
     auto& find = a.readerFind;
     RECT previousMatch{}, nextMatch{}, closeFind{}, findStatus{}, findField{};
     find.bar = find.input = {};
@@ -1163,12 +1230,19 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
         {find.previous,previousMatch,find.open ? 1 : -1},
         {find.next,nextMatch,find.open ? 1 : -1},
         {find.close,closeFind,find.open ? 1 : -1},
-        {a.body,a.readingBody,hasMessage && !a.htmlVisible ? 1 : -1}
+        {a.previewCover,a.readingBody,!hasMessage || a.previewPreparing ? 1 : -1},
+        {a.body,a.readingBody,hasMessage && !a.htmlVisible && !a.previewPreparing ? 1 : -1}
     };
     std::array<ui::WindowPlacement,std::size(controls) + 11> batch{};
     auto tail = std::ranges::copy(panes,batch.begin()).out;
     tail = std::ranges::copy(controls,tail).out;
-    ui::place_windows(std::span(batch.begin(),tail));
+    // First selection reveals several header controls. Invalidate their
+    // combined area once instead of repainting the pane after each move.
+    if (panes.empty() && hasMessage && !(GetWindowLongPtrW(a.subject,GWL_STYLE) & WS_VISIBLE)) {
+        const ui::PaneLayoutPaint paint(a.subject);
+        ui::place_windows(std::span(batch.begin(),tail));
+        paint.repaint(a.readingArea);
+    } else ui::place_windows(std::span(batch.begin(),tail));
     a.htmlPreview.layout(a.readingBody,hasMessage && a.htmlVisible);
     if (hasMessage) {
         RECT format{};
@@ -1408,7 +1482,7 @@ void appearance(App& a, UINT dpi) {
                               a.dateOrder,a.direction,a.openSelected,a.readingReply,a.readingReplyAll,a.readingForward,a.undoButton})
         a.core.set_font(control);
     for (const auto control : {a.metadata,a.previewDate,a.expandMetadata,a.attachmentFiles,a.saveSelectedAttachment,a.readingFormat,
-                              a.externalImages,a.body})
+                              a.externalImages,a.body,a.previewCover})
         a.paper.set_font(control);
     a.paper.set_font(a.subject, ui::Type::title);
     if (a.reader) {
@@ -1623,7 +1697,35 @@ void show_reader_find(App& a,bool show) {
     } else if (!a.htmlVisible || !a.htmlPreview.focus()) SetFocus(a.body);
 }
 
+bool restore_recent_preview(App& a);
+void start_preview_images(App& a,std::shared_ptr<App::RecentPreview> recent = {});
+
+void retain_current_preview(App& a) {
+    const auto& assets = a.previewImages;
+    if (a.reader || a.viewRevisionSetupPending || !a.previewDocumentId || !a.htmlVisible ||
+        a.previewPreparing || assets.html.body.empty() ||
+        assets.attachments.size() > 64) return;
+    constexpr size_t budget = 24 * 1024 * 1024;
+    size_t cost = assets.html.body.capacity() + assets.html.organizedBody.capacity() +
+        4 * (a.previewSource.capacity() + assets.body.capacity()) + assets.attachments.size() * 8192;
+    if (assets.html.surface) cost += size_t(assets.html.surface->width) * assets.html.surface->height * 4;
+    for (const auto& image : assets.html.images) cost += image.bytes.capacity();
+    for (const auto& item : assets.items) cost += item.dib.capacity();
+    if (cost > budget) return;
+    auto& cache = a.recentPreviews;
+    size_t total = cost;
+    for (const auto& entry : cache) total += entry.cost;
+    while (!cache.empty() && (total > budget || cache.size() >= 8)) {
+        total -= cache.back().cost;
+        cache.pop_back();
+    }
+    cache.push_front({a.previewDocumentId,a.previewContentRevision,cost,
+        std::move(a.previewSource),std::move(a.preview),std::move(a.previewImages)});
+}
+
 void request_preview_images(App& a) {
+    const bool interrupted = a.previewPreparing;
+    KillTimer(a.window,capturePreviewTimer);
     ++a.previewSequence;
     a.previewRevisionPending = false;
     a.mailAddresses.reset();
@@ -1634,23 +1736,28 @@ void request_preview_images(App& a) {
         render_mail_addresses(a);
     }
     a.bodyWheelRemainder = 0;
-    a.htmlPreview.clear();
+    a.htmlPreview.clear(a.previewId != 0);
     a.htmlVisible = a.htmlRequested = a.htmlFailed = a.organizedHtml = a.imageOptionsVisible = a.externalImagesAllowed = false;
     a.previewImageKey.clear();
     a.previewImagePermission = external_images::Permission::inherit;
-    SetWindowTextW(a.readingFormat,L"원본 HTML 보기");
+    const bool hadAttachments = !a.previewImages.attachments.empty() || a.previewAttachmentRevision.has_value();
     a.previewImages = {};
     a.previewAttachmentRevision.reset();
-    SendMessageW(a.attachmentFiles,LB_RESETCONTENT,0,0);
+    if (hadAttachments) SendMessageW(a.attachmentFiles,LB_RESETCONTENT,0,0);
     a.selectedImage = -1;
-    a.imagePending = false;
-    if (a.imageWorker.joinable()) a.imageWorker.request_stop();
+    a.imagePending = a.loadingTextImages = false;
+    if (a.imageCancel) a.imageCancel->request_stop();
     KillTimer(a.window,previewLoadTimer);
-    const bool wasPreparing = std::exchange(a.previewPreparing,a.previewId != 0);
+    a.previewPreparing = a.previewId != 0;
+    InvalidateRect(a.previewCover,nullptr,FALSE);
     if (a.previewId) {
-        if (!wasPreparing) SetWindowTextW(a.body,L"본문을 불러오는 중…");
-        if ((a.reader || !SetTimer(a.window,previewLoadTimer,42,nullptr)) && !a.imageStartQueued)
-            a.imageStartQueued = PostMessageW(a.window,startPreviewAssets,0,0) != FALSE;
+        if (restore_recent_preview(a)) return;
+        // Coalesce only selections that interrupt work. A completed preview
+        // must never put the next selection behind the keyboard repeat timer.
+        const auto now = GetTickCount64();
+        const auto previous = std::exchange(a.lastPreviewRequest,now);
+        const bool burst = interrupted && !a.reader && previous && now - previous < 120;
+        if (!burst || !SetTimer(a.window,previewLoadTimer,16,nullptr)) start_preview_images(a);
     }
 }
 
@@ -1667,18 +1774,44 @@ std::wstring external_image_setting(std::wstring_view sender) {
     return L"ExternalImages-" + wide(sha256(utf8(sender)));
 }
 
+void present_recent_surface(App& a) {
+    if (!a.previewImages.html.surface || IsWindowVisible(a.previewCover)) return;
+    SetWindowPos(a.previewCover,HWND_TOP,0,0,0,0,SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RedrawWindow(a.previewCover,nullptr,nullptr,RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+}
+
+void prepare_text_preview(App& a) {
+    if (!a.previewImages.deferredTextImages) {
+        render_preview(a,false);
+        return;
+    }
+    a.previewPreparing = a.loadingTextImages = true;
+    a.previewImages.html.surface.reset();
+    start_preview_images(a);
+}
+
 void show_html_preview(App& a,bool allowImages) {
+    if (a.loadingTextImages) {
+        // A quick return to HTML supersedes the outstanding text conversion.
+        ++a.previewSequence;
+        a.loadingTextImages = a.imagePending = false;
+        if (a.imageCancel) a.imageCancel->request_stop();
+    }
     if (a.htmlFailed) a.htmlPreview.close();
+    KillTimer(a.window,capturePreviewTimer);
+    if (allowImages || a.organizedHtml != !a.previewImages.html.organizedBody.empty())
+        a.previewImages.html.surface.reset();
     a.htmlRequested = true;
     a.previewPreparing = true;
     a.htmlVisible = false;
-    SetWindowTextW(a.body,L"HTML 본문을 불러오는 중…");
-    layout_reading(a);
+    present_recent_surface(a);
+    const bool needsCover = !IsWindowVisible(a.previewCover);
+
     SetWindowTextW(a.readingFormat,a.organizedHtml ? L"원본 HTML 보기" :
         a.previewImages.html.organizedBody.empty() ? L"텍스트 본문 보기" : L"정리된 본문 보기");
     a.externalImagesAllowed = allowImages;
     SetWindowTextW(a.externalImages,allowImages ? L"외부 이미지 설정" : L"외부 이미지 표시");
-    a.htmlPreview.show(a.window,a.previewImages.html,a.organizedHtml,allowImages,a.previewImageKey,[&a](bool ready) {
+    a.htmlPreview.show(a.window,a.previewCover,a.previewImages.html,a.organizedHtml,allowImages,a.previewImageKey,[&a](bool ready) {
         constexpr wchar_t loadFailure[] = L"원본 HTML을 열지 못해 텍스트 본문을 표시했습니다.";
         const bool failed = !ready;
         a.previewPreparing = false;
@@ -1692,11 +1825,19 @@ void show_html_preview(App& a,bool allowImages) {
         }
         a.htmlVisible = ready;
         a.imageOptionsVisible = ready;
-        if (!ready) render_preview(a,false);
+        if (ready && !a.reader && !a.previewImages.html.surface && !a.externalImagesAllowed &&
+            a.organizedHtml == !a.previewImages.html.organizedBody.empty())
+            SetTimer(a.window,capturePreviewTimer,300,nullptr);
+        if (!ready) prepare_text_preview(a);
         layout_reading(a);
         if (a.readerFind.open) SetTimer(a.window,readerFindTimer,1,nullptr);
     },htmlShortcut,htmlImageReady);
-    a.htmlPreview.layout(a.readingBody,a.htmlVisible);
+    // Use Chromium's parsing time to finish the header, rather than doing
+    // RichEdit layout in front of the compositor's presentation callback.
+    if (!a.htmlVisible && !a.htmlPreview.replacing_in_place() &&
+        (needsCover || a.previewPartyPending || a.previewDatePending)) layout_reading(a);
+    if (needsCover && !a.htmlVisible && a.previewImages.html.surface)
+        RedrawWindow(a.previewCover,nullptr,nullptr,RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
 }
 
 void toggle_reading_format(App& a) {
@@ -1714,8 +1855,8 @@ void toggle_reading_format(App& a) {
     a.htmlVisible = a.htmlRequested = a.imageOptionsVisible = false;
     a.previewPreparing = false;
     SetWindowTextW(a.readingFormat,a.htmlFailed ? L"원본 HTML 다시 열기" : L"원본 HTML 보기");
+    prepare_text_preview(a);
     layout_reading(a);
-    render_preview(a,false);
     if (a.readerFind.open) {
         a.readerFind.textMatch.clear();
         SetTimer(a.window,readerFindTimer,1,nullptr);
@@ -1780,60 +1921,118 @@ void show_preview_attachments(App& a,std::vector<MailAttachment> files,Id conten
     layout_reading(a);
 }
 
-void start_preview_images(App& a) {
+bool restore_recent_preview(App& a) {
+    auto& cache = a.recentPreviews;
+    const auto found = std::ranges::find(cache,a.previewId,&App::RecentPreview::id);
+    if (found == cache.end()) return false;
+    auto entry = std::move(*found);
+    cache.erase(found);
+    if (a.viewRevisionSetupPending || a.store->try_content_revision(entry.id) != entry.revision) return false;
+    if (entry.assets.html.externalImages) {
+        // Reuse only parsed mail and a strictly offline viewport. Recheck both
+        // message and sender policy before the live viewer can request an image.
+        if (a.imageCancel) return false;
+        a.previewImages.html.surface = entry.assets.html.surface;
+        present_recent_surface(a);
+        start_preview_images(a,std::make_shared<App::RecentPreview>(std::move(entry)));
+        return true;
+    }
+    a.previewContentRevision = entry.revision;
+    a.previewSource = std::move(entry.source);
+    a.preview = std::move(entry.text);
+    a.previewImages = std::move(entry.assets);
+    auto files = std::exchange(a.previewImages.attachments,{});
+    show_preview_attachments(a,std::move(files),entry.revision);
+    a.organizedHtml = !a.previewImages.html.organizedBody.empty();
+    show_html_preview(a,false);
+    return true;
+}
+
+void start_preview_images(App& a,std::shared_ptr<App::RecentPreview> recent) {
     if (!a.previewId) return;
-    if (a.imageWorker.joinable()) {
+    if (a.imageCancel) {
         a.imagePending = true;
-        a.imageWorker.request_stop();
+        a.imageCancel->request_stop();
         return;
     }
     a.imagePending = false;
     const auto* row = a.selected();
     const auto account = row ? row->account : std::string{};
     const auto source = row ? row->remoteId : std::string{};
-    a.imageWorker = std::jthread([&a, database = a.database, id = a.previewId, generation = a.previewSequence,account,source]
-                               (std::stop_token stop) {
-        const auto co = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-        a.receivedPreviewSource.clear();
-        a.receivedPreviewContentRevision = 0;
-        a.receivedPreviewImageKey.clear();
-        a.receivedPreviewFailed = false;
-        a.receivedPreviewImagePermission = external_images::Permission::inherit;
+    if (!a.previewReader || a.previewReader->file != a.database)
+        a.previewReader = std::make_shared<App::PreviewReader>(a.database);
+    if (!a.imageWorker.joinable()) {
+        a.imageWorker = std::jthread([&a](std::stop_token shutdown) {
+            const auto co = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            std::unique_lock lock(a.imageMutex);
+            while (a.imageReady.wait(lock,shutdown,[&] { return bool(a.imageJob); })) {
+                if (shutdown.stop_requested()) break;
+                auto run = std::exchange(a.imageJob,{});
+                lock.unlock();
+                App::PreviewResult result;
+                run(result);
+                run = {};
+                lock.lock();
+                a.imageResult.emplace(std::move(result));
+                PostMessageW(a.window,imagesDone,0,0);
+            }
+            lock.unlock();
+            if (SUCCEEDED(co)) CoUninitialize();
+        });
+    }
+    std::stop_source cancel;
+    std::function<void(App::PreviewResult&)> job = [&a, reader = a.previewReader, id = a.previewId,
+            generation = a.previewSequence,account,source,stop = cancel.get_token(),
+            textView = a.loadingTextImages,recent = std::move(recent)](App::PreviewResult& result) {
         try {
-            a.receivedImages = read_preview_images(database,id,stop,a.receivedPreviewSource,a.receivedPreviewContentRevision,[&](const auto& files) {
-                {
-                    std::lock_guard lock(a.previewAttachmentsMutex);
-                    a.receivedAttachments = App::AttachmentBatch{generation,a.receivedPreviewContentRevision,files};
-                }
-                PostMessageW(a.window,attachmentsReady,0,0);
-            });
-            if (a.receivedImages.html.externalImages && !a.receivedImages.html.body.empty() && !stop.stop_requested()) {
-                a.receivedPreviewImageKey = external_images::message_key(database.native(),id,account,source,
-                    a.receivedImages.html.body);
-                a.receivedPreviewImagePermission = external_images::permission(a.receivedPreviewImageKey);
+            const auto& database = reader->file;
+            if (recent) {
+                result.revision = recent->revision;
+                result.source = std::move(recent->source);
+                result.text = std::move(recent->text);
+                result.assets = std::move(recent->assets);
+            } else {
+                if (!reader->store)
+                    reader->store = std::make_unique<Store>(database,true,500,Store::CacheUse::metadata,Store::OpenMode::readOnly);
+                result.assets = read_preview_images(*reader->store,id,stop,textView,result.source,result.revision,[&](const auto& files) {
+                    {
+                        std::lock_guard lock(a.previewAttachmentsMutex);
+                        a.receivedAttachments = App::AttachmentBatch{generation,result.revision,files};
+                    }
+                    PostMessageW(a.window,attachmentsReady,0,0);
+                });
+            }
+            if (result.assets.html.externalImages && !result.assets.html.body.empty() && !stop.stop_requested()) {
+                result.imageKey = external_images::message_key(database.native(),id,account,source,
+                    result.assets.html.permissionDigest);
+                result.permission = external_images::permission(result.imageKey);
             }
         }
         catch (const std::exception&) {
-            a.receivedImages = {};
-            a.receivedPreviewFailed = true;
+            result.assets = {};
+            result.failed = true;
         }
-        if (!stop.stop_requested()) {
+        if (!recent && !stop.stop_requested()) {
             try {
-                const auto plain = plain_preview_source(a.receivedPreviewSource);
-                a.receivedPreview.load(plain);
-                if (!a.receivedImages.body.empty()) {
-                    a.receivedImages.body = plain_preview_source(a.receivedImages.body);
-                    a.receivedPreview.apply_assets(plain,a.receivedImages);
+                const auto plain = plain_preview_source(result.source);
+                result.text.load(plain);
+                if (!result.assets.body.empty()) {
+                    result.assets.body = plain_preview_source(result.assets.body);
+                    result.text.apply_assets(plain,result.assets);
                 }
             } catch (const std::exception&) {
-                a.receivedPreview = {};
-                a.receivedPreviewFailed = true;
+                result.text = {};
+                result.failed = true;
             }
         }
-        a.receivedSequence = generation;
-        if (SUCCEEDED(co)) CoUninitialize();
-        PostMessageW(a.window,imagesDone,0,0);
-    });
+        result.sequence = generation;
+    };
+    a.imageCancel.emplace(std::move(cancel));
+    {
+        const std::lock_guard lock(a.imageMutex);
+        a.imageJob = std::move(job);
+    }
+    a.imageReady.notify_one();
 }
 
 void update_folder_status(App& a);
@@ -1848,31 +2047,51 @@ bool preview_content_changed(App& a) {
 void selection(App& a, bool refreshed = false) {
     const auto* row = a.messageList.selection_count() > 1 ? nullptr : a.selected();
     bool relayout = false;
+    bool scheduleHeader = false;
     if (row) {
         const bool changed = a.previewDocumentId != row->id;
+        const bool resetAddresses = !a.previewDocumentId || (changed && a.recipientsExpanded);
+        const bool wasHtml = a.htmlVisible;
+        const bool first = !a.previewDocumentId;
         if (changed) expand_recipients(a,false);
-        const auto subject = row->subject.empty() ? L"(제목 없음)" : wide(row->subject);
-        if (window_text(a.subject) != subject) SetWindowTextW(a.subject,subject.c_str());
-        const bool outgoing = recipient_column(row->folder);
-        const auto& party = outgoing ? row->recipients : row->sender;
-        if (changed || outgoing != a.previewOutgoing || party != a.previewParty) {
-            a.previewOutgoing = outgoing;
-            a.previewParty = party;
-            render_mail_addresses(a);
-            relayout = true;
-        }
-        if (changed || a.previewDateValue != row->date) {
-            a.previewDateValue = row->date;
-            SetWindowTextW(a.previewDate,display_date(row->date).c_str());
-            measure_preview_date(a);
-            relayout = true;
-        }
+        // Read the selected record while the UI formats its header.
         if (changed || (refreshed && !a.previewPreparing && preview_content_changed(a))) {
+            if (changed) retain_current_preview(a);
             a.previewId = row->id;
             a.preview = {};
             a.previewSource.clear();
             a.previewDocumentId = row->id;
             request_preview_images(a);
+            relayout = true;
+        }
+        // Start rendering the selected document while RichEdit formats its
+        // header. A slow read still updates the header on the next frame.
+        scheduleHeader = changed && !a.reader && a.previewPreparing && !a.htmlRequested &&
+            (first || wasHtml || IsWindowVisible(a.previewCover));
+        // A fast local replacement commits the header with the WebView.
+        // If the read is still pending at the next frame, layout_reading
+        // covers the outgoing document as usual.
+        const bool inPlace = scheduleHeader && a.htmlPreview.replacing_in_place();
+        if (scheduleHeader && !inPlace && !IsWindowVisible(a.previewCover))
+            scheduleHeader = SetWindowPos(a.previewCover,HWND_TOP,0,0,0,0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE;
+        auto subject = row->subject.empty() ? L"(제목 없음)" : wide(row->subject);
+        if (inPlace) a.pendingSubject = std::move(subject);
+        else {
+            a.pendingSubject.reset();
+            if (window_text(a.subject) != subject) SetWindowTextW(a.subject,subject.c_str());
+        }
+        const bool outgoing = recipient_column(row->folder);
+        const auto& party = outgoing ? row->recipients : row->sender;
+        if (resetAddresses || outgoing != a.previewOutgoing || party != a.previewParty) {
+            a.previewOutgoing = outgoing;
+            a.previewParty = party;
+            a.previewPartyPending = true;
+            relayout = true;
+        }
+        if (first || a.previewDateValue != row->date) {
+            a.previewDateValue = row->date;
+            a.previewDatePending = true;
             relayout = true;
         }
         const bool draft = row->folder == drafts && row->account.empty() && !a.store->is_read_only();
@@ -1883,12 +2102,15 @@ void selection(App& a, bool refreshed = false) {
                 a.reader ? L"메일 작성 창에서 편집용 초안 열기" : L"별도 창에서 메일 읽기");
         }
     } else if (a.previewId) {
+        a.pendingSubject.reset();
+        a.previewPartyPending = a.previewDatePending = false;
         SetWindowTextW(a.subject, L"");
         SetWindowTextW(a.metadata, L"");
         SetWindowTextW(a.previewDate,L"");
         a.dateTextWidth = 0;
         SetWindowTextW(a.body,L"");
         a.renderedImages.clear();
+        retain_current_preview(a);
         a.previewId = 0;
         a.previewDocumentId = 0;
         a.previewSource.clear();
@@ -1899,8 +2121,10 @@ void selection(App& a, bool refreshed = false) {
         request_preview_images(a);
         relayout = true;
     }
-    if (relayout) layout_reading(a);
-    enable_commands(a);
+    if (!scheduleHeader || !a.headerFrame.request(a.window,selectionCommands,0)) {
+        if (relayout) layout_reading(a);
+        enable_commands(a);
+    }
     if (!refreshed && !a.reader) update_folder_status(a);
 }
 
@@ -1950,13 +2174,16 @@ void update_folder_status(App& a) {
     std::wstring prefix;
     if (!same_store_path(a.primaryDatabase,a.database) && account_folder_root(a.folder).empty() &&
         (current == a.mailboxFolders.end() || current->googleAccount.empty())) {
-        prefix = read_mailbox_label(a.database);
+        const auto label = a.mailboxLabels.find(a.database);
+        if (label != a.mailboxLabels.end()) prefix = label->second;
         if (prefix.empty()) prefix = a.database.stem().native();
         prefix += L" / ";
     }
     auto caption = prefix + (a.listWholeMailbox ? L"사서함 전체 검색" : display_folder(a,a.folder)) +
         (a.listQuery.empty() ? L"  ·  " : L"  ·  검색 결과 ") + std::to_wstring(a.messageCount) + L"개";
     if (a.store->is_read_only()) caption += L"  ·  읽기 전용";
+    if (const auto issue = a.issue_for(account_folder_root(a.folder)); issue != ConnectionIssue::none)
+        caption += std::wstring(L"  ·  ") + issue_label(issue) + L"  ·  설정에서 계정 연결 상태 확인";
     if (a.messageList.selection_count() > 1)
         caption += L"  ·  " + std::to_wstring(a.messageList.selection_count()) + L"통 선택";
     if (!a.listQuery.empty() && a.searchIndexMissing)
@@ -2764,6 +2991,7 @@ void refresh_folders(App& a,bool reloadConnected = false,bool rebuildTree = fals
         a.primaryHeading = nullptr;
         const auto previousMailboxes = std::move(a.mailboxFolders);
         a.mailboxFolders = std::move(snapshots);
+        a.mailboxLabels.clear();
         const auto detached = [&](const auto& path) {
             return std::ranges::find(a.mailboxFolders,path,&MailboxFolders::path) == a.mailboxFolders.end();
         };
@@ -2799,6 +3027,7 @@ void refresh_folders(App& a,bool reloadConnected = false,bool rebuildTree = fals
             const bool primaryIsHeading = primary && !mailbox.normalizedPst;
             const auto mailboxTree = primary || google ? a.folders : a.additionalFolders;
             auto localLabel = primaryIsHeading ? folder_label(localRoot) : read_mailbox_label(path);
+            if (!primary && !google && !localLabel.empty()) a.mailboxLabels.emplace(path,localLabel);
             if (localLabel.empty()) {
                 localLabel = path.stem().native();
                 if (!primary && std::ranges::count_if(a.mailboxFolders,[&](const auto& entry) {
@@ -3416,6 +3645,8 @@ void restore_hidden_web_folders(App& a,std::string_view account) {
     set_hidden_web_folders(a,std::move(next));
 }
 
+void open_account_status(App& a,const std::vector<std::string>& accounts);
+
 bool folder_context(App& a,HWND tree,POINT where,bool keyboard = false) {
     if (a.closeAfterPreviewReads) return false;
     HTREEITEM node{};
@@ -3473,6 +3704,7 @@ bool folder_context(App& a,HWND tree,POINT where,bool keyboard = false) {
     if (webAccount) {
         if (accountFolder) menu.add(hideWebFolder,L"폴더 숨김");
         else {
+            menu.add(checkAccountConnection,L"연결 상태 및 문제 해결…");
             const auto prefix = std::string(account) + '/';
             const auto item = a.hiddenWebFolders.lower_bound(prefix);
             menu.add(restoreWebFolders,L"폴더 숨김 해제…",
@@ -3487,12 +3719,13 @@ bool folder_context(App& a,HWND tree,POINT where,bool keyboard = false) {
     const auto action = ui::track_popup_menu(a.core,menu.handle,TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
         where.x,where.y,a.window,{{addLocalFolder,ToolIcon::add},{renameLocalFolder,ToolIcon::edit},
             {renameMailbox,ToolIcon::edit},{deleteLocalFolder,ToolIcon::remove},{markFolderRead,ToolIcon::mailRead},
-            {emptyTrashFolder,ToolIcon::remove},{hideWebFolder,ToolIcon::hide},{restoreWebFolders,ToolIcon::visible}},tree);
+            {checkAccountConnection,ToolIcon::mailAccount},{emptyTrashFolder,ToolIcon::remove},{hideWebFolder,ToolIcon::hide},{restoreWebFolders,ToolIcon::visible}},tree);
     if (action == addLocalFolder || action == renameLocalFolder) manage_local_folder(a,target,action == renameLocalFolder);
     if (action == deleteLocalFolder) delete_local_folder(a,target);
     if (action == renameMailbox) rename_mailbox_label(a,target.first);
     if (action == markFolderRead) mark_folder_read(a,target);
     if (action == emptyTrashFolder) empty_trash_folder(a,target.first);
+    if (action == checkAccountConnection) open_account_status(a,{std::string(account)});
     if (action == hideWebFolder) {
         auto next = a.hiddenWebFolders;
         next.insert(folder);
@@ -3620,8 +3853,12 @@ std::string choose_account(App& a, HWND trigger,const std::vector<std::string>& 
     if (accounts.empty()) return {};
     if (accounts.size() == 1) return accounts[0];
     Menu menu;
-    for (size_t i = 0; i < accounts.size() && i < 1000; ++i)
-        menu.add(accountChoice + static_cast<UINT>(i), wide(accounts[i]));
+    for (size_t i = 0; i < accounts.size() && i < 1000; ++i) {
+        auto label = wide(accounts[i]);
+        if (const auto issue = a.issue_for(accounts[i]); issue != ConnectionIssue::none)
+            label += std::wstring(L"  ·  ") + issue_label(issue);
+        menu.add(accountChoice + static_cast<UINT>(i),label);
+    }
     const auto command = menu.show(a.window, trigger, a.core);
     if (command < accountChoice || command - accountChoice >= accounts.size()) return {};
     return accounts[command - accountChoice];
@@ -3634,8 +3871,13 @@ std::wstring gmail_sync_status(const GmailSyncResult& result) {
     return status;
 }
 
-bool update_account_receive_failure(App& a,const std::string& account,bool failed) {
-    return failed ? a.accountReceiveFailures.insert(account).second : a.accountReceiveFailures.erase(account) != 0;
+bool record_sync(App& a,const std::string& account,ConnectionIssue issue) {
+    const auto before = a.issue_for(account);
+    a.latestSync[account] = issue;
+    if (issue == ConnectionIssue::none) a.notifiedAccounts.erase(account);
+    if (const auto last = a.lastChecks.find(account); last != a.lastChecks.end())
+        last->second.synced(issue);
+    return before != a.issue_for(account);
 }
 
 void post_job_progress(App& a,std::wstring status) {
@@ -3689,10 +3931,11 @@ void sync_all_google(App& a) {
         JobResult result{{},{},0,{},path,true};
         int fresh{};
         try {
-            result.status = gmail_sync_status(sync_google_with_progress(a,target,account,stop,&fresh));
-            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,false);
+            const auto synced = sync_google_with_progress(a,target,account,stop,&fresh);
+            result.status = gmail_sync_status(synced);
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,connection_issue(synced.firstError));
         } catch (const std::exception& error) {
-            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,true);
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,connection_issue(error.what()));
             result.status = stop.stop_requested() ? L"Gmail 동기화를 취소했습니다." :
                 wide(account) + L" · 동기화 실패 · " + wide(error.what());
         }
@@ -3781,6 +4024,36 @@ void set_google_connection(App& a,const wchar_t* heading,const wchar_t* details,
     ui::set_tool_button_enabled(close,true);
 }
 
+void sign_in(App&,Id,std::string);
+void setup_server(App&,bool,Id,std::string);
+void edit_server_account(App&,const std::vector<std::string>&);
+void show_account_status(App&);
+void run_account_check(App&,bool all = false);
+
+void setup_health_list(App& a,HWND list) {
+    const auto& core = a.googleAppearance->core;
+    (void)ui::style_list(core,list);
+    ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    constexpr const wchar_t* labels[]{L"메일 계정",L"수신",L"발신",L"최근 동기화"};
+    RECT bounds{};
+    GetClientRect(list,&bounds);
+    const int available = bounds.right - GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi());
+    const int status = available * 21 / 100;
+    for (int i = 0; i < 4; ++i) {
+        LVCOLUMNW column{LVCF_WIDTH | LVCF_TEXT};
+        column.cx = i == 0 ? available - status * 3 : status;
+        column.pszText = const_cast<wchar_t*>(labels[i]);
+        ListView_InsertColumn(list,i,&column);
+    }
+    for (int i = 0; i < static_cast<int>(a.healthAccounts.size()); ++i) {
+        auto name = wide(a.healthAccounts[i]);
+        LVITEMW row{LVIF_TEXT};
+        row.iItem = i;
+        row.pszText = name.data();
+        ListView_InsertItem(list,&row);
+    }
+}
+
 INT_PTR CALLBACK google_connection_proc(HWND dialog,UINT message,WPARAM wp,LPARAM lp) {
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(dialog,DWLP_USER));
     if (message == WM_INITDIALOG) {
@@ -3791,17 +4064,66 @@ INT_PTR CALLBACK google_connection_proc(HWND dialog,UINT message,WPARAM wp,LPARA
         appearance.apply(dialog,GetDpiForWindow(dialog));
         ui::style_dialog_label(GetDlgItem(dialog,IDC_GOOGLE_HEADING),appearance.core,ToolIcon::mailAccount);
         (void)ui::style_tool_button(GetDlgItem(dialog,IDCANCEL),appearance.core,ToolIcon::close,ToolLabel::outlined);
-        set_google_connection(*app,L"Google 로그인 준비 중",L"기본 브라우저를 여는 중입니다.",true);
+        if (GetDlgItem(dialog,IDC_HEALTH_RETRY)) {
+            setup_health_list(*app,GetDlgItem(dialog,IDC_HEALTH_LIST));
+            (void)ui::style_tool_button(GetDlgItem(dialog,IDC_HEALTH_ALL),appearance.core,ToolIcon::mailAccount,ToolLabel::outlined);
+            (void)ui::style_tool_button(GetDlgItem(dialog,IDC_HEALTH_RETRY),appearance.core,ToolIcon::refresh,ToolLabel::outlined);
+            (void)ui::style_tool_button(GetDlgItem(dialog,IDC_HEALTH_FIX),appearance.core,ToolIcon::settings,ToolLabel::outlined);
+        } else set_google_connection(*app,L"Google 로그인 준비 중",L"기본 브라우저를 여는 중입니다.",true);
         return TRUE;
     }
     if (!app) return FALSE;
     if (message == WM_NCDESTROY) {
         app->googleDialog = nullptr;
-        if (!app->gmailConnectionAccount.empty()) {
-            app->gmailConnectionAccount.clear();
-            app->gmailConnectionWorker.request_stop();
+        if (!app->checkedAccount.empty()) {
+            app->checkedAccount.clear();
+            app->activeCheck.clear();
+            app->healthAccounts.clear();
+            app->pendingChecks.clear();
+            app->accountCheckWorker.request_stop();
         }
         return FALSE;
+    }
+    if (!app->checkedAccount.empty()) {
+        if (message == WM_TIMER && wp == IDC_HEALTH_RETRY) {
+            KillTimer(dialog,wp);
+            show_account_status(*app);
+            return TRUE;
+        }
+        if (message == WM_NOTIFY) {
+            const auto& event = *reinterpret_cast<const NMHDR*>(lp);
+            if (event.idFrom == IDC_HEALTH_LIST && event.code == LVN_ITEMCHANGED) {
+                const auto& change = *reinterpret_cast<const NMLISTVIEW*>(lp);
+                if ((change.uNewState & LVIS_SELECTED) && !(change.uOldState & LVIS_SELECTED) &&
+                    static_cast<size_t>(change.iItem) < app->healthAccounts.size()) {
+                    app->checkedAccount = app->healthAccounts[change.iItem];
+                    show_account_status(*app);
+                }
+            } else if (event.idFrom == IDC_HEALTH_LIST && event.code == NM_DBLCLK &&
+                       reinterpret_cast<const NMITEMACTIVATE*>(lp)->iItem >= 0)
+                PostMessageW(dialog,WM_COMMAND,IDC_HEALTH_RETRY,0);
+        }
+        const auto id = LOWORD(wp);
+        if (message == WM_COMMAND && (id == IDC_HEALTH_RETRY || id == IDC_HEALTH_ALL || id == IDC_HEALTH_FIX ||
+            (id == IDOK && GetFocus() == GetDlgItem(dialog,IDC_HEALTH_LIST)))) {
+            if (app->accountCheckWorker.joinable()) return TRUE;
+            try {
+                if (id != IDC_HEALTH_FIX) run_account_check(*app,id == IDC_HEALTH_ALL);
+                else if (app->worker.joinable())
+                    SetDlgItemTextW(dialog,IDC_HEALTH_GUIDE,L"진행 중인 작업이 끝나면 다시 선택하세요.");
+                else {
+                    const auto account = app->checkedAccount;
+                    const auto& report = app->lastChecks.at(account);
+                    const auto check = report.result;
+                    const auto issue = report.issue();
+                    DestroyWindow(dialog);
+                    if (check.google) sign_in(*app,0,account);
+                    else if (issue == ConnectionIssue::credentials) setup_server(*app,check.naver,0,account);
+                    else edit_server_account(*app,{account});
+                }
+            } catch (const std::exception& e) { error_box(app->window,e); }
+            return TRUE;
+        }
     }
     if (message == WM_CLOSE || (message == WM_COMMAND && (LOWORD(wp) == IDCANCEL || LOWORD(wp) == IDOK))) {
         if (app->signingIn) {
@@ -3815,62 +4137,180 @@ INT_PTR CALLBACK google_connection_proc(HWND dialog,UINT message,WPARAM wp,LPARA
     return FALSE;
 }
 
-void show_gmail_connection_status(App& a,bool checking) {
-    const auto& account = a.gmailConnectionAccount;
-    auto details = wide(account);
-    details += L"\n자동 수신  ";
+void show_account_status(App& a) {
+    const auto& account = a.checkedAccount;
+    const auto dialog = a.googleDialog;
+    if (account.empty() || !dialog) return;
+    const auto retry = GetDlgItem(dialog,IDC_HEALTH_RETRY);
+    const auto all = GetDlgItem(dialog,IDC_HEALTH_ALL);
+    const auto fix = GetDlgItem(dialog,IDC_HEALTH_FIX);
+    const auto list = GetDlgItem(dialog,IDC_HEALTH_LIST);
+    const auto now = GetTickCount64();
+    const bool running = !a.activeCheck.empty();
+    const bool checking = a.activeCheck == account;
+    ULONGLONG next = 0;
+    bool anyReady = false;
+    for (int i = 0; i < static_cast<int>(a.healthAccounts.size()); ++i) {
+        const auto& key = a.healthAccounts[i];
+        const auto found = a.lastChecks.find(key);
+        const auto* report = found == a.lastChecks.end() ? nullptr : &found->second;
+        const auto sync = a.latestSync.find(key);
+        if (!report || report->retryAt <= now) anyReady = true;
+        else if (!next || next > report->retryAt) next = report->retryAt;
+        const auto cell = [&](int column,const wchar_t* value) {
+            wchar_t old[64]{};
+            ListView_GetItemText(list,i,column,old,static_cast<int>(std::size(old)));
+            if (wcscmp(old,value)) ListView_SetItemText(list,i,column,const_cast<wchar_t*>(value));
+        };
+        const auto pending = key == a.activeCheck ? L"검사 중" : L"미검사";
+        cell(1,key == a.activeCheck || !report ? pending :
+            report->newerFailure != ConnectionIssue::none ? issue_label(report->newerFailure) :
+            report->recovered ? L"수신 복구" : issue_label(report->result.incoming));
+        cell(2,key == a.activeCheck || !report ? pending : issue_label(report->result.outgoing));
+        cell(3,sync == a.latestSync.end() ? L"기록 없음" :
+            sync->second == ConnectionIssue::none ? L"성공" : issue_label(sync->second));
+    }
+    KillTimer(dialog,IDC_HEALTH_RETRY);
+    if (!running && next) SetTimer(dialog,IDC_HEALTH_RETRY,static_cast<UINT>(next-now),nullptr);
+    const auto found = a.lastChecks.find(account);
+    const auto* last = found == a.lastChecks.end() ? nullptr : &found->second;
+    const bool waiting = last && last->retryAt > now;
+    ui::set_tool_button_enabled(retry,!running && !waiting);
+    SetWindowTextW(retry,waiting ? L"재검사 대기" : last ? L"다시 검사" : L"선택 검사");
+    ShowWindow(all,a.healthAccounts.size() > 1 ? SW_SHOWNA : SW_HIDE);
+    ui::set_tool_button_enabled(all,!running && anyReady);
+    SetDlgItemTextW(dialog,IDC_HEALTH_ACCOUNT,wide(account).c_str());
+    const auto endpoint = [&](int id,const wchar_t* name,const wchar_t* value,ToolIcon icon) {
+        const auto label = GetDlgItem(dialog,id);
+        SetWindowTextW(label,(std::wstring(name) + L"   " + value).c_str());
+        ui::style_dialog_label(label,a.googleAppearance->core,icon,ui::Type::strong);
+    };
+    const auto issue = last ? last->issue() : ConnectionIssue::none;
+    const auto sync = a.latestSync.find(account);
+    const bool syncFailed = sync != a.latestSync.end() && sync->second != ConnectionIssue::none;
+    const bool failed = issue != ConnectionIssue::none;
+    const bool google = last && last->result.google;
+    const bool naver = last && last->result.naver;
+    const bool recovered = last && last->recovered;
+    const auto provider = google ? L"Gmail" : naver ? L"네이버 메일" : L"메일";
+    const auto heading = std::wstring(provider) + (checking ? L" 서버 검사 중…" :
+        failed ? L" 연결 확인 필요" : syncFailed ? L" 동기화 확인 필요" :
+        recovered ? L" 수신 복구" : last ? L" 서버 연결 정상" : L" 연결 미검사");
+    const auto incoming = !last ? ConnectionIssue::skipped :
+        last->newerFailure != ConnectionIssue::none ? last->newerFailure : last->result.incoming;
+    const auto outgoing = last ? last->result.outgoing : ConnectionIssue::skipped;
+    endpoint(IDC_HEALTH_INCOMING,L"수신",checking ? L"검사 중" : recovered ? L"정상" : issue_label(incoming),
+        !checking && !recovered && incoming != ConnectionIssue::skipped && incoming != ConnectionIssue::none ?
+        ToolIcon::warning : ToolIcon::mailInbox);
+    endpoint(IDC_HEALTH_OUTGOING,L"발신",checking ? L"검사 대기" : issue_label(outgoing),
+        !checking && outgoing != ConnectionIssue::skipped && outgoing != ConnectionIssue::none ?
+        ToolIcon::warning : ToolIcon::mailSend);
+    std::wstring details;
+    if (checking) details = L"수신 확인 후 발신 서버 인증을 검사합니다. 메일을 내려받거나 발송하지 않습니다.";
+    else if (recovered) details = L"동기화가 다시 성공했습니다. 발신 인증은 다시 검사할 수 있습니다.";
+    else if (last) details = L"검사 시각   " + display_date(last->date) + L"   ·   " +
+        std::to_wstring(last->result.elapsedMs) + L" ms";
+    else details = L"선택 검사로 수신 서버와 발신 서버 인증을 확인하세요.";
+    details += L"\n자동 수신   ";
     if (a.namedMailbox) details += L"기본 창에서 관리";
     else if (!a.autoReceiveEnabled) details += L"꺼짐";
-    else if (a.gmailReceiveProgress.contains(account)) details += L"받은 편지함 동기화 중";
-    else if (a.gmailReceiveErrors.contains(account)) details += L"실패 · 재시도 대기";
-    else details += a.gmailReceivers.contains(account) ? L"켜짐" : L"시작 대기";
+    else if (a.gmailReceiveProgress.contains(account) || (a.autoReceiveRunning && a.worker.joinable() &&
+             !a.gmailReceivers.contains(account))) details += L"확인 중";
+    else if (a.inboxErrors.contains(account)) details += L"재시도 대기";
+    else details += L"켜짐";
+    if (syncFailed) details += std::wstring(L"    ·    최근 동기화   ") + issue_label(sync->second);
     if (!a.namedMailbox) {
-        details += L"\n이번 실행 중 마지막 받은 편지함 자동 동기화  ";
-        if (const auto last = a.gmailLastInboxSync.find(account); last != a.gmailLastInboxSync.end())
-            details += display_date(last->second);
-        else details += L"성공 기록 없음";
+        const auto success = a.lastInboxSync.find(account);
+        details += L"\n이번 실행 중 마지막 자동 수신   ";
+        details += success == a.lastInboxSync.end() ? L"기록 없음" : display_date(success->second);
     }
-    if (!checking) {
-        if (!a.gmailConnectionError.empty()) details += L"\n\n" + a.gmailConnectionError;
-        else if (const auto error = a.gmailReceiveErrors.find(account); error != a.gmailReceiveErrors.end())
-            details += L"\n\n자동 수신 오류  " + wide(error->second);
+    set_google_connection(a,heading.c_str(),details.c_str(),running);
+    ui::style_dialog_label(GetDlgItem(dialog,IDC_GOOGLE_HEADING),a.googleAppearance->core,
+        checking ? ToolIcon::refresh : failed || syncFailed ? ToolIcon::warning : ToolIcon::mailAccount,ui::Type::strong);
+    const auto advice = checking ? L"검사 중에도 목록에서 다른 계정의 결과를 볼 수 있습니다." :
+        failed ? connection_advice(issue,google,naver) :
+        syncFailed && !last ? L"선택 검사로 현재 연결 상태와 필요한 조치를 확인하세요." :
+        syncFailed ? L"새로 고침 메뉴에서 실패한 폴더를 다시 동기화하세요." :
+        !last ? L"전체 검사는 재검사 대기 중인 계정을 제외하고 한 계정씩 진행합니다." :
+        !a.autoReceiveEnabled && !a.namedMailbox ? L"새 메일을 자동으로 받으려면 새로 고침 메뉴에서 ‘받은 편지함 자동 확인’을 켜세요." :
+        recovered ? L"수신 문제에 대한 이전 경고를 해제했습니다." :
+        L"수신과 발신 인증을 확인했습니다. 메일이 보이지 않으면 해당 폴더를 새로 고침하세요.";
+    SetDlgItemTextW(dialog,IDC_HEALTH_GUIDE,advice);
+    const bool repair = !checking && (google ? issue == ConnectionIssue::auth || issue == ConnectionIssue::credentials : failed);
+    ShowWindow(fix,repair ? SW_SHOWNA : SW_HIDE);
+    if (repair) {
+        SetWindowTextW(fix,google ? L"Google로 다시 로그인" :
+            issue == ConnectionIssue::credentials ? L"계정 다시 연결" : L"계정 설정 수정");
+        ui::set_tool_button_enabled(fix,!running);
     }
-    set_google_connection(a,checking ? L"Gmail 서버 연결 확인 중…" :
-        (a.gmailConnectionError.empty() ? L"Gmail 서버 연결 정상" : L"Gmail 서버 연결 실패"),details.c_str(),checking);
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,GetDlgItem(dialog,IDC_GOOGLE_HEADING),OBJID_CLIENT,CHILDID_SELF);
 }
 
-void check_gmail_connection(App& a,const std::vector<std::string>& accounts) {
-    if (a.signingIn || a.gmailConnectionWorker.joinable()) {
+void next_account_check(App& a) {
+    while (!a.pendingChecks.empty()) {
+        const auto account = std::move(a.pendingChecks.front());
+        a.pendingChecks.pop_front();
+        if (const auto last = a.lastChecks.find(account); last != a.lastChecks.end() &&
+            last->second.retryAt > GetTickCount64()) continue;
+        a.activeCheck = account;
+        try {
+            a.accountCheckWorker = std::jthread([&a,account,window=a.window](std::stop_token stop) {
+                ConnectionCheck result;
+                try { result = check_mail_connection(account,stop); }
+                catch (const std::exception& e) { result.incoming = connection_issue(e.what()); }
+                a.accountCheckResult = result;
+                PostMessageW(window,accountCheckDone,0,0);
+            });
+        } catch (...) {
+            DestroyWindow(a.googleDialog);
+            throw;
+        }
+        break;
+    }
+    show_account_status(a);
+}
+
+void run_account_check(App& a,bool all) {
+    if (a.checkedAccount.empty() || a.accountCheckWorker.joinable()) return;
+    if (all) a.pendingChecks.assign(a.healthAccounts.begin(),a.healthAccounts.end());
+    else a.pendingChecks.push_back(a.checkedAccount);
+    next_account_check(a);
+}
+
+void open_account_status(App& a,const std::vector<std::string>& accounts) {
+    if (a.signingIn || a.accountCheckWorker.joinable()) {
         if (a.googleDialog) SetForegroundWindow(a.googleDialog);
+        else SetWindowTextW(a.status,L"이전 연결 검사를 취소하는 중입니다. 잠시 후 다시 시도하세요.");
         return;
     }
-    const auto selected = account_folder_root(a.folder);
-    const auto account = std::ranges::find(accounts,selected) == accounts.end()
-        ? choose_account(a,a.button(refresh),accounts) : std::string(selected);
-    if (account.empty()) return;
+    if (accounts.empty()) return;
     if (a.googleDialog) DestroyWindow(a.googleDialog);
-    const auto dialog = CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_GOOGLE_CONNECTION),
-        a.window,google_connection_proc,reinterpret_cast<LPARAM>(&a));
-    if (!dialog) throw std::runtime_error("Gmail 연결 상태 창을 열 수 없습니다.");
-    a.gmailConnectionAccount = account;
-    SetWindowTextW(dialog,L"Gmail 연결 상태");
-    show_gmail_connection_status(a,true);
-    ShowWindow(dialog,SW_SHOW);
-    try {
-        a.gmailConnectionWorker = std::jthread([&a,account,window = a.window](std::stop_token stop) {
-            std::wstring error;
-            try { (void)gmail_check_connection(account,stop); }
-            catch (const std::exception& exception) { error = wide(exception.what()); }
-            a.gmailConnectionError = std::move(error);
-            PostMessageW(window,gmailConnectionDone,0,0);
-        });
-    } catch (...) {
-        DestroyWindow(dialog);
-        throw;
+    a.healthAccounts = accounts.size() == 1 ? mail_accounts() : accounts;
+    if (a.healthAccounts.empty()) return;
+    const auto problem = std::ranges::find_if(a.healthAccounts,[&](const auto& id) {
+        return a.issue_for(id) != ConnectionIssue::none;
+    });
+    const auto preferred = accounts.size() == 1 ? std::string_view(accounts.front()) : account_folder_root(a.folder);
+    auto selected = std::ranges::find(a.healthAccounts,preferred);
+    if (accounts.size() > 1 && problem != a.healthAccounts.end()) selected = problem;
+    if (selected == a.healthAccounts.end()) {
+        if (accounts.size() == 1) return;
+        selected = a.healthAccounts.begin();
     }
+    const auto dialog = CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_ACCOUNT_HEALTH),
+        a.window,google_connection_proc,reinterpret_cast<LPARAM>(&a));
+    if (!dialog) throw std::runtime_error("계정 연결 상태 창을 열 수 없습니다.");
+    const auto list = GetDlgItem(dialog,IDC_HEALTH_LIST);
+    const auto index = static_cast<int>(selected-a.healthAccounts.begin());
+    ListView_SetItemState(list,index,LVIS_SELECTED | LVIS_FOCUSED,LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(list,index,FALSE);
+    a.checkedAccount = *selected;
+    run_account_check(a);
+    ShowWindow(dialog,SW_SHOW);
+    SetFocus(list);
 }
 
-void sign_in(App& a, Id draftToKeep = 0) {
+void sign_in(App& a, Id draftToKeep = 0,std::string expectedAccount = {}) {
     if (a.signingIn) {
         if (a.googleDialog) SetForegroundWindow(a.googleDialog);
         return;
@@ -3886,12 +4326,12 @@ void sign_in(App& a, Id draftToKeep = 0) {
             L"Google 로그인 설정이 포함된 설치본을 사용하세요.",false);
         return;
     }
-    launch(a,L"Google 계정을 연결하는 중…",[&a,draftToKeep,window = a.window](std::stop_token stop) {
+    launch(a,L"Google 계정을 연결하는 중…",[&a,draftToKeep,window = a.window,expectedAccount](std::stop_token stop) {
         const auto progress = [window](GmailLoginStage stage) {
             PostMessageW(window,googleLoginProgress,static_cast<WPARAM>(stage),0);
         };
         std::string account;
-        try { account = gmail_login({},stop,progress); }
+        try { account = gmail_login({},stop,progress,expectedAccount); }
         catch (...) {
             if (stop.stop_requested()) return JobResult{L"Google 로그인을 취소했습니다."};
             throw;
@@ -3902,45 +4342,55 @@ void sign_in(App& a, Id draftToKeep = 0) {
         store.create_folder(account);
         if (draftToKeep) {
             JobResult result{connected + L" · 초안을 보낼 수 있습니다.",std::string(drafts),draftToKeep};
-            result.accountReceiveFailures.emplace_back(account,false);
+            result.syncResults.emplace_back(account,ConnectionIssue::none);
+            result.reconnectedAccount = account;
             return result;
         }
         try {
             progress(GmailLoginStage::syncingMail);
             const auto synced = sync_google_with_progress(a,store,account,stop);
             JobResult result{gmail_sync_status(synced),synced.folders ? account + "/INBOX" : std::string{},0,{},database};
-            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,false);
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,connection_issue(synced.firstError));
+            result.reconnectedAccount = account;
             return result;
         } catch (const std::exception& error) {
             JobResult result{connected + (stop.stop_requested() ? L" · 동기화를 취소했습니다."
                 : L" · 동기화 실패\n" + wide(error.what()))};
-            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,true);
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,connection_issue(error.what()));
+            result.reconnectedAccount = account;
             return result;
         }
     });
     a.signingIn = true;
     enable_commands(a);
 }
-void setup_server(App& a, bool naver, Id draftToKeep = 0) {
+void setup_server(App& a, bool naver, Id draftToKeep = 0,std::string expectedAccount = {}) {
     if (a.worker.joinable()) return;
     auto server = choose_server_account(a.window,a.theme,naver);
     if (!server) return;
+    if (!expectedAccount.empty() && _stricmp(server->address.c_str(),expectedAccount.c_str()) != 0)
+        throw std::runtime_error("연결 상태 창에서 선택한 메일 주소와 일치하지 않습니다.");
     launch(a,L"수신·발신 서버에 연결하는 중…", [&a,server=std::move(*server),draftToKeep,
         database=a.primaryDatabase](std::stop_token stop) {
         save_server_account(server,stop);
+        auto address = wide(server.address);
+        CharLowerBuffW(address.data(),static_cast<DWORD>(address.size()));
+        const auto account = utf8(address);
         try {
             Store store(database);
-            auto address = wide(server.address);
-            CharLowerBuffW(address.data(),static_cast<DWORD>(address.size()));
-            const auto account = utf8(address);
             store.create_folder(account);
             if (draftToKeep)
                 return JobResult{L"계정 연결 완료 · 초안을 보낼 수 있습니다.",std::string(drafts),draftToKeep,{},{},true};
             const auto count = mail_sync(store,account,{},100,stop,report_mail_sync(a,account));
-            return JobResult{L"계정 연결 완료 · " + std::to_wstring(count) + L"개 메일 동기화",account+"/INBOX",0,{},database};
+            JobResult result{L"계정 연결 완료 · " + std::to_wstring(count) + L"개 메일 동기화",account+"/INBOX",0,{},database};
+            result.reconnectedAccount = account;
+            result.syncResults.emplace_back(account,ConnectionIssue::none);
+            return result;
         } catch (const std::exception& error) {
-            return JobResult{stop.stop_requested() ? L"계정 연결 완료 · 동기화 취소"
+            JobResult result{stop.stop_requested() ? L"계정 연결 완료 · 동기화 취소"
                 : L"계정 연결 완료 · 동기화 실패: " + wide(error.what()),{},0,{},database};
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,connection_issue(error.what()));
+            return result;
         }
     });
 }
@@ -3953,8 +4403,11 @@ void edit_server_account(App& a,const std::vector<std::string>& accounts) {
     auto edited = choose_server_account(a.window,a.theme,false,&saved);
     if (!edited) return;
     launch(a,L"변경한 수신·발신 서버를 확인하는 중…",[edited = std::move(*edited)](std::stop_token stop) mutable {
+        const auto address = edited.address;
         update_server_account(std::move(edited),stop);
-        return JobResult{L"서버 계정 설정을 저장했습니다."};
+        JobResult result{L"서버 계정 설정을 저장했습니다."};
+        result.reconnectedAccount = address;
+        return result;
     });
 }
 
@@ -4005,7 +4458,7 @@ void stop_gmail_receivers(App& a) {
     }
     for (auto& entry : a.gmailReceivers) retire_gmail_receiver(entry.second);
     a.gmailReceivers.clear();
-    a.gmailReceiveErrors.clear();
+    a.inboxErrors.clear();
     a.gmailReceiveProgress.clear();
 }
 
@@ -4101,6 +4554,27 @@ void notify_new_mail(App& a,const fs::path& database,const std::string& account,
         PlaySoundW(L"MailBeep",nullptr,SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP | SND_SYSTEM);
 }
 
+// Notify once per outage. Temporary network errors use the inline status only.
+void notify_sign_in_required(App& a,const std::string& account,ConnectionIssue issue,bool google) {
+    if (!a.autoReceiveEnabled || a.namedMailbox || a.reader || a.exitRequested ||
+        (issue != ConnectionIssue::auth && issue != ConnectionIssue::credentials) ||
+        a.checkedAccount == account || !a.notifiedAccounts.insert(account).second) return;
+    ui::CompletionNotice notice;
+    notice.title = L"메일 자동 수신 중단";
+    notice.detail = wide(account);
+    notice.group = L"auth/" + notice.detail;
+    notice.message = connection_advice(issue,google,!google && account.ends_with("@naver.com"));
+    notice.actionLabel = L"연결 상태 확인";
+    notice.action = [&a,account] {
+        restore_mail_window(a.window);
+        try {
+            if (a.issue_for(account) != ConnectionIssue::none) open_account_status(a,{account});
+            else update_folder_status(a);
+        } catch (const std::exception& error) { error_box(a.window,error); }
+    };
+    a.receiveToasts.push(a.window,a.theme,std::move(notice));
+}
+
 void finish_gmail_receive(App& a) {
     if (!a.inboxUpdates) return;
     std::map<std::string,App::InboxUpdate> pending;
@@ -4111,22 +4585,25 @@ void finish_gmail_receive(App& a) {
     bool refreshTree = false, refreshList = false, progressChanged = false, connectionChanged = false;
     for (const auto& [account,result] : pending) {
         if (!a.gmailReceivers.contains(account)) continue;
-        if (!result.lastSuccess.empty()) a.gmailLastInboxSync[account] = result.lastSuccess;
+        if (!result.lastSuccess.empty()) a.lastInboxSync[account] = result.lastSuccess;
         if (result.progressChanged) {
             progressChanged = true;
             if (result.progress) a.gmailReceiveProgress[account] = *result.progress;
             else a.gmailReceiveProgress.erase(account);
         }
         if (!result.error.empty()) {
-            connectionChanged |= update_account_receive_failure(a,account,true);
-            auto& previous = a.gmailReceiveErrors[account];
-            if (previous != result.error) {
-                previous = result.error;
-                if (!a.worker.joinable()) show_job_status(a,L"Gmail 자동 수신을 다시 시도합니다. · " + wide(result.error));
+            const auto issue = connection_issue(result.error);
+            connectionChanged |= record_sync(a,account,issue);
+            notify_sign_in_required(a,account,issue,true);
+            auto& previous = a.inboxErrors[account];
+            if (previous != issue) {
+                previous = issue;
+                if (!a.worker.joinable()) show_job_status(a,wide(account) + L" · " +
+                    issue_label(issue) + L" · 설정 > 계정 연결 상태에서 확인하세요.");
             }
         } else if (!result.lastSuccess.empty()) {
-            a.gmailReceiveErrors.erase(account);
-            connectionChanged |= update_account_receive_failure(a,account,false);
+            a.inboxErrors.erase(account);
+            connectionChanged |= record_sync(a,account,ConnectionIssue::none);
         }
         if (!result.changed && result.count <= 0) continue;
         const auto database = google_store_path(account);
@@ -4137,10 +4614,11 @@ void finish_gmail_receive(App& a) {
         }
         notify_new_mail(a,database,account,result.count);
     }
-    if (progressChanged) update_folder_status(a);
+    if (progressChanged || connectionChanged) update_folder_status(a);
     if (connectionChanged) InvalidateRect(a.folders,nullptr,FALSE);
-    if (!a.gmailConnectionWorker.joinable() && pending.contains(a.gmailConnectionAccount))
-        show_gmail_connection_status(a,false);
+    if (!a.checkedAccount.empty() && (connectionChanged || progressChanged ||
+        std::ranges::any_of(pending,[](const auto& entry) { return !entry.second.lastSuccess.empty(); })))
+        show_account_status(a);
     if (refreshTree) refresh_folders(a,true);
     if (refreshList) {
         const auto version = a.store->try_view_revision();
@@ -4166,7 +4644,7 @@ void receive_automatically(App& a) {
     const auto accounts = server_accounts();
     if (accounts.empty()) { schedule_receive(a,30000); return; }
     if (a.worker.joinable() || a.activePreviewRead || !a.previewReads.empty() || a.pendingMailboxOpen || a.mailboxDialog ||
-        (a.googleDialog && a.gmailConnectionAccount.empty()) ||
+        (a.googleDialog && a.checkedAccount.empty()) ||
         !IsWindowEnabled(a.window) || a.resizing != ResizeTarget::none) {
         schedule_receive(a,30000);
         return;
@@ -4191,7 +4669,7 @@ void receive_automatically(App& a) {
         Id received = 0;
         std::wstring failure;
         bool refreshed = false;
-        std::vector<std::pair<std::string,bool>> failures;
+        std::vector<std::pair<std::string,ConnectionIssue>> failures;
         std::vector<fs::path> receivedMailboxes;
         std::vector<std::tuple<fs::path,std::string,int>> newMail;
         for (const auto& [database,account] : targets) {
@@ -4205,11 +4683,12 @@ void receive_automatically(App& a) {
                 if (fresh) newMail.emplace_back(database,account,fresh);
                 if (count) receivedMailboxes.push_back(database);
                 refreshed = true;
-                if (!stop.stop_requested()) failures.emplace_back(account,false);
+                if (!stop.stop_requested()) failures.emplace_back(account,ConnectionIssue::none);
             } catch (const std::exception& error) {
-                if (!stop.stop_requested()) failures.emplace_back(account,true);
+                if (!stop.stop_requested()) failures.emplace_back(account,connection_issue(error.what()));
                 receivedMailboxes.push_back(database);
-                if (failure.empty()) failure = wide(account) + L" · " + wide(error.what());
+                if (failure.empty()) failure = wide(account) + L" · " + issue_label(connection_issue(error.what())) +
+                    L" · 설정 > 계정 연결 상태에서 확인하세요.";
             }
         }
         JobResult result{stop.stop_requested() ? L"자동 새 메일 확인을 취소했습니다." :
@@ -4219,7 +4698,7 @@ void receive_automatically(App& a) {
         result.reloadConnected = missingFolders && refreshed;
         result.receivedMailboxes = std::move(receivedMailboxes);
         result.newMail = std::move(newMail);
-        result.accountReceiveFailures = std::move(failures);
+        result.syncResults = std::move(failures);
         return result;
     });
     a.autoReceiveRunning = true;
@@ -4262,9 +4741,9 @@ void sync(App& a, bool remote, int limit = 100) {
             result.status = std::to_wstring(count) + L"개 메일 동기화";
             result.folder = account + '/' + (folder.empty() ? "INBOX" : folder);
             result.syncOriginFolder = origin;
-            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,false);
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,ConnectionIssue::none);
         } catch (const std::exception& error) {
-            if (!stop.stop_requested()) result.accountReceiveFailures.emplace_back(account,true);
+            if (!stop.stop_requested()) result.syncResults.emplace_back(account,connection_issue(error.what()));
             result.status = stop.stop_requested() ? L"메일 동기화를 취소했습니다." :
                 wide(account) + L" · 동기화 실패 · " + wide(error.what());
         }
@@ -4401,6 +4880,24 @@ void reading_copy_menu(App& a,HWND body,LPARAM coordinates) {
 }
 
 void open_document(App& a,int action);
+
+// Keep RichEdit out of HTML navigation. Its first text layout and scrollbar
+// initialization are only needed for an actual plain-text document.
+LRESULT CALLBACK preview_cover_proc(HWND cover,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(cover,preview_cover_proc,id);
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        const auto& a = *reinterpret_cast<App*>(data);
+        const auto& surface = a.previewImages.html.surface;
+        if (a.previewPreparing && surface && surface->paint(cover)) return 0;
+        PAINTSTRUCT ps{};
+        const auto dc = BeginPaint(cover,&ps);
+        ui::fill(dc,ps.rcPaint,a.previewId ? ui::documentPaper : a.core.colors().canvas);
+        EndPaint(cover,&ps);
+        return 0;
+    }
+    return DefSubclassProc(cover,message,wp,lp);
+}
 
 LRESULT CALLBACK reading_text_proc(HWND body,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
     auto& a = *reinterpret_cast<App*>(data);
@@ -5795,6 +6292,8 @@ void reset_mailbox_view(App& a) {
     a.version = unavailableMailboxRevision;
     a.listFolder.clear();
     a.previewDocumentId = 0;
+    a.previewReader.reset();
+    a.recentPreviews.clear();
     if (a.unreadOnly) {
         a.unreadOnly = false;
         style_list_controls(a);
@@ -6062,7 +6561,7 @@ bool remove_mailbox(App& a, HWND owner, const fs::path& removed,bool eraseFile) 
     try {
         save_connected_store_paths(paths);
         saved = true;
-        if (active) a.store.reset();
+        if (active) { a.previewReader.reset(); a.store.reset(); }
         if (eraseFile && !missing) delete_store_file(removed);
     } catch (...) {
         try {
@@ -6661,6 +7160,8 @@ void settings_menu(App& a) {
     menu.add(importMail,L"메일 가져오기…",a.worker.joinable() || !writable ? MF_GRAYED : 0);
     menu.add(scanData,L"메일 검색 인덱스 구축…",a.worker.joinable() || !writable ? MF_GRAYED : 0);
     menu.separator();
+    if (!servers.empty() || !gmail_accounts().empty())
+        menu.add(checkAccountConnection,L"계정 연결 상태…");
     menu.add(signIn, a.signingIn ? L"Google 연결 상태…" : L"Google로 로그인…",
         a.worker.joinable() && !a.signingIn ? MF_GRAYED : 0);
     menu.add(configureGoogle, L"Google OAuth 인증 정보 가져오기…", a.worker.joinable() ? MF_GRAYED : 0);
@@ -6682,7 +7183,7 @@ void settings_menu(App& a) {
     const auto selected = menu.show(a.window, a.button(settings), a.core,{
         {manageStore,ToolIcon::database},{importMail,ToolIcon::folder},
         {scanData,ToolIcon::search},
-        {signIn,ToolIcon::mailAccount},{configureGoogle,ToolIcon::files},
+        {checkAccountConnection,ToolIcon::mailAccount},{signIn,ToolIcon::mailAccount},{configureGoogle,ToolIcon::files},
         {restoreGoogleClient,ToolIcon::refresh},
         {naverAccount,ToolIcon::mailInbox},{serverAccount,ToolIcon::hierarchy},{defaultSender,ToolIcon::mailSend},
         {editServerAccount,ToolIcon::edit},
@@ -6724,6 +7225,7 @@ void settings_menu(App& a) {
         break;
     case naverAccount: setup_server(a,true); break;
     case serverAccount: setup_server(a,false); break;
+    case checkAccountConnection: open_account_status(a,mail_accounts()); break;
     case editServerAccount: edit_server_account(a,servers); break;
     case defaultSender: choose_default_sender(a, a.button(settings)); break;
     case toggleNewMailSound:
@@ -6751,18 +7253,19 @@ void sync_menu(App& a) {
         menu.add(syncAll,L"폴더의 모든 메일 동기화");
         if (!google.empty()) menu.add(syncGmailAll,L"Gmail 전체 폴더 동기화");
     }
-    if (!google.empty()) menu.add(checkGmailConnection,L"Gmail 연결 상태…");
+    const auto accounts = mail_accounts();
+    if (!accounts.empty()) menu.add(checkAccountConnection,L"계정 연결 상태…");
     if (!a.namedMailbox) {
         menu.separator();
         menu.add(toggleAutoReceive,L"받은 편지함 자동 확인",a.autoReceiveEnabled ? MF_CHECKED : 0);
     }
     switch (menu.show(a.window,a.button(refresh),a.core,{{syncAccount,ToolIcon::refresh},
                          {syncAll,ToolIcon::archive},{syncGmailAll,ToolIcon::mailAccount},
-                         {checkGmailConnection,ToolIcon::mailAccount},{cancelJob,ToolIcon::stop}})) {
+                         {checkAccountConnection,ToolIcon::mailAccount},{cancelJob,ToolIcon::stop}})) {
     case syncAccount: sync(a,true); break;
     case syncAll: sync(a,true,0); break;
     case syncGmailAll: sync_all_google(a); break;
-    case checkGmailConnection: check_gmail_connection(a,google); break;
+    case checkAccountConnection: open_account_status(a,accounts); break;
     case cancelJob:
         a.worker.request_stop();
         SetWindowTextW(a.status,L"작업을 취소하는 중…");
@@ -6865,6 +7368,8 @@ void create(App& a) {
     ui::add_tooltip(a.readingReply,L"회신 작성");
     ui::add_tooltip(a.readingReplyAll,L"전체 회신 (Ctrl+Shift+R)");
     ui::add_tooltip(a.readingForward,L"전달 작성");
+    a.previewCover = child(a.window,WC_STATICW,L"",SS_NOPREFIX);
+    SetWindowSubclass(a.previewCover,preview_cover_proc,1,reinterpret_cast<DWORD_PTR>(&a));
     a.body = child(a.window,MSFTEDIT_CLASS,L"",WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL |
                    ES_READONLY | ES_DISABLENOSCROLL,previewBody);
     SendMessageW(a.body,EM_SETEVENTMASK,0,ENM_LINK);
@@ -7092,7 +7597,11 @@ LRESULT command(App& a, int id, int notification) {
             a.enterSearchResults = false;
             a.startupSelection.reset();
             cancel_search(a);
-            SetTimer(a.window, searchTimer, 160, nullptr);
+            const auto length = GetWindowTextLengthW(a.search);
+            const auto previous = std::exchange(a.searchInputLength,length);
+            // Clearing restores the browse view. Backspace often revisits a cached query.
+            const UINT delay = !length ? 10 : length < previous ? 45 : 160;
+            if (!SetTimer(a.window,searchTimer,delay,nullptr)) refresh_rows(a);
         }
         if (notification == EN_SETFOCUS || notification == EN_KILLFOCUS) InvalidateRect(a.window, nullptr, FALSE);
         break;
@@ -7133,7 +7642,7 @@ LRESULT notify(App& a, LPARAM lp) {
             const auto index = draw.nmcd.lItemlParam;
             if (index > 0 && static_cast<size_t>(index) <= a.treeFolders.size()) {
                 const auto& key = a.treeFolders[index - 1];
-                if (tree == a.folders && a.accountReceiveFailures.contains(key.second)) warning = ToolIcon::warning;
+                if (tree == a.folders && a.issue_for(key.second) != ConnectionIssue::none) warning = ToolIcon::warning;
                 const auto found = a.folderItems.find(key);
                 if (found != a.folderItems.end() && found->second.item == node && found->second.unread)
                     caption = &found->second;
@@ -7637,6 +8146,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                     focus_mail_pane(*a,shortcut == PreviewShortcut::previousPane,true);
             }
             return 0;
+        case htmlFrameReady: a->htmlPreview.present(wp); return 0;
         case htmlCopyMenuRequested: a->htmlPreview.show_copy_menu(a->paper); return 0;
         case WM_CONTEXTMENU:
             if (reinterpret_cast<HWND>(wp) == a->attachmentFiles) {
@@ -7726,12 +8236,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case previewReadQueued: start_preview_read(*a); return 0;
         case localMessageStateDone: finish_local_message_state(*a); return 0;
         case gmailInboxChanged: finish_gmail_receive(*a); return 0;
-        case gmailConnectionDone:
-            if (a->gmailConnectionWorker.joinable()) a->gmailConnectionWorker.join();
-            if (!a->gmailConnectionAccount.empty()) {
-                if (update_account_receive_failure(*a,a->gmailConnectionAccount,!a->gmailConnectionError.empty()))
-                    InvalidateRect(a->folders,nullptr,FALSE);
-                show_gmail_connection_status(*a,false);
+        case accountCheckDone:
+            if (a->accountCheckWorker.joinable()) a->accountCheckWorker.join();
+            if (!a->activeCheck.empty()) {
+                const auto account = std::exchange(a->activeCheck,{});
+                const auto issue = a->accountCheckResult.issue();
+                const auto cooldown = issue == ConnectionIssue::limited ? 300000ULL : 5000ULL;
+                a->lastChecks[account] = {a->accountCheckResult,now_date(),GetTickCount64()+cooldown};
+                InvalidateRect(a->folders,nullptr,FALSE);
+                update_folder_status(*a);
+                next_account_check(*a);
             }
             return 0;
         case htmlImageReady: a->htmlPreview.finish_image_requests(); return 0;
@@ -7832,9 +8346,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 if (a->previewId) render_preview(*a,true);
                 return 0;
             }
+            if (wp == capturePreviewTimer) {
+                KillTimer(window,capturePreviewTimer);
+                if (a->htmlVisible) a->htmlPreview.capture(a->previewImages.html);
+                return 0;
+            }
             if (wp == previewLoadTimer) {
-                KillTimer(window,previewLoadTimer);
-                start_preview_images(*a);
+                if (KillTimer(window,previewLoadTimer) && a->previewPreparing && !a->htmlRequested)
+                    start_preview_images(*a);
                 return 0;
             }
             if (wp == searchTimer) {
@@ -7860,10 +8379,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             break;
-        case startPreviewAssets:
-            a->imageStartQueued = false;
-            start_preview_images(*a);
-            return 0;
         case attachmentsReady: {
             std::optional<App::AttachmentBatch> batch;
             {
@@ -7886,50 +8401,76 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 }
             } else request_mail_addresses(*a);
             return 0;
-        case imagesDone:
-            if (a->imageWorker.joinable()) a->imageWorker.join();
-            if (a->previewId && a->receivedSequence == a->previewSequence) {
-                a->previewPreparing = false;
-                a->previewContentRevision = a->receivedPreviewContentRevision;
-                if (!a->receivedPreviewFailed && preview_content_changed(*a)) {
+        case selectionCommands:
+            if (wp) {
+                if (!a->headerFrame.take(wp)) return 0;
+                // Never leave the previous message on screen for a slow
+                // renderer. Only a parsed replacement may finish the handoff.
+                if (!a->htmlPreview.awaiting_presentation() &&
+                    (a->pendingSubject || a->previewPartyPending || a->previewDatePending ||
+                     (a->previewPreparing && !a->htmlRequested)))
+                    layout_reading(*a);
+                // Allow another ready frame in the same batch to reveal the
+                // document before EnableWindow repaints the reply controls.
+                if (a->htmlRequested && !IsWindowEnabled(a->openSelected) &&
+                    PostMessageW(window,selectionCommands,0,0)) return 0;
+            }
+            enable_commands(*a);
+            return 0;
+        case imagesDone: {
+            App::PreviewResult result;
+            {
+                const std::lock_guard lock(a->imageMutex);
+                if (!a->imageResult) return 0;
+                result = std::move(*a->imageResult);
+                a->imageResult.reset();
+                a->imageCancel.reset();
+            }
+            if (a->previewId && result.sequence == a->previewSequence) {
+                a->previewContentRevision = result.revision;
+                if (!result.failed && preview_content_changed(*a)) {
                     request_preview_images(*a);
                     layout_reading(*a);
                     return 0;
                 }
-                a->previewSource = std::move(a->receivedPreviewSource);
-                a->previewImageKey = std::move(a->receivedPreviewImageKey);
-                a->previewImagePermission = a->receivedPreviewImagePermission;
-                a->preview = std::move(a->receivedPreview);
-                show_preview_attachments(*a,std::move(a->receivedImages.attachments),a->previewContentRevision);
-                a->previewImages.items = std::move(a->receivedImages.items);
-                a->previewImages.locations = std::move(a->receivedImages.locations);
-                a->previewImages.colors = std::move(a->receivedImages.colors);
-                a->previewImages.body = std::move(a->receivedImages.body);
-                a->previewImages.notice = std::move(a->receivedImages.notice);
-                a->previewImages.html = std::move(a->receivedImages.html);
-                bool automaticHtml = false;
-                if (!a->previewImages.html.body.empty()) {
-                    const auto sender = external_image_sender(a->selected());
+                a->previewSource = std::move(result.source);
+                const bool textView = std::exchange(a->loadingTextImages,false);
+                if (!textView) {
+                    a->previewImageKey = std::move(result.imageKey);
+                    a->previewImagePermission = result.permission;
+                    a->previewImages.html = std::move(result.assets.html);
+                }
+                a->previewImages.deferredTextImages = result.assets.deferredTextImages;
+                a->preview = std::move(result.text);
+                show_preview_attachments(*a,std::move(result.assets.attachments),a->previewContentRevision);
+                a->previewImages.items = std::move(result.assets.items);
+                a->previewImages.locations = std::move(result.assets.locations);
+                a->previewImages.colors = std::move(result.assets.colors);
+                a->previewImages.body = std::move(result.assets.body);
+                a->previewImages.notice = std::move(result.assets.notice);
+                if (!textView && !a->previewImages.html.body.empty()) {
+                    const auto sender = a->previewImages.html.externalImages ?
+                        external_image_sender(a->selected()) : std::wstring{};
                     const bool allowed = a->previewImages.html.externalImages &&
                         a->previewImagePermission != external_images::Permission::block &&
                         (a->previewImagePermission == external_images::Permission::allow || (!sender.empty() &&
                             ui::read_setting(appName,external_image_setting(sender).c_str(),0) != 0));
                     a->externalImagesAllowed = allowed;
                     a->organizedHtml = !a->previewImages.html.organizedBody.empty();
-                    automaticHtml = true;
                     show_html_preview(*a,allowed);
-                }
-                if (!automaticHtml) {
-                    if (a->receivedPreviewFailed && a->previewSource.empty())
+                } else {
+                    a->previewPreparing = false;
+                    a->htmlPreview.clear();
+                    layout_reading(*a);
+                    if (result.failed && a->previewSource.empty())
                         SetWindowTextW(a->body,L"본문을 불러오지 못했습니다.");
                     else render_preview(*a,false);
+                    if (a->readerFind.open) SetTimer(a->window,readerFindTimer,1,nullptr);
                 }
             }
-            a->receivedImages = {};
-            a->receivedPreview = {};
-            a->receivedPreviewSource.clear();
-            if (a->imagePending && !a->imageStartQueued) start_preview_images(*a);
+            if (a->imagePending) start_preview_images(*a);
             return 0;
+        }
         case contactsStarted:
             a->contactsCaching = true;
             ui::update_address_book(a->addressBookDialog,true);
@@ -7986,9 +8527,35 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case jobDone: {
             if (a->worker.joinable()) a->worker.join();
             bool connectionChanged = false;
-            for (const auto& [account,failed] : a->result.accountReceiveFailures)
-                connectionChanged |= update_account_receive_failure(*a,account,failed);
-            a->result.accountReceiveFailures.clear();
+            if (const auto& account = a->result.reconnectedAccount; !account.empty()) {
+                connectionChanged |= a->issue_for(account) != ConnectionIssue::none;
+                if (a->checkedAccount == account || a->activeCheck == account) DestroyWindow(a->googleDialog);
+                a->lastChecks.erase(account);
+                a->notifiedAccounts.erase(account);
+                a->inboxErrors.erase(account);
+                if (const auto receiver = a->gmailReceivers.find(account); receiver != a->gmailReceivers.end()) {
+                    retire_gmail_receiver(receiver->second);
+                    a->gmailReceivers.erase(receiver);
+                    a->gmailReceiveProgress.erase(account);
+                    if (a->inboxUpdates) {
+                        const std::lock_guard guard(a->inboxUpdates->mutex);
+                        a->inboxUpdates->pending.erase(account);
+                    }
+                }
+                if (!a->signingIn) schedule_receive(*a,1000);
+            }
+            for (const auto& [account,issue] : a->result.syncResults) {
+                if (a->autoReceiveRunning) {
+                    if (issue == ConnectionIssue::none) {
+                        a->lastInboxSync[account] = now_date();
+                        a->inboxErrors.erase(account);
+                    } else a->inboxErrors[account] = issue;
+                }
+                connectionChanged |= record_sync(*a,account,issue);
+                if (a->autoReceiveRunning) notify_sign_in_required(*a,account,issue,false);
+            }
+            a->result.syncResults.clear();
+            if (!a->autoReceiveRunning && !a->accountCheckWorker.joinable() && !a->checkedAccount.empty()) show_account_status(*a);
             if (connectionChanged) InvalidateRect(a->folders,nullptr,FALSE);
             if (std::exchange(a->folderRelocationRunning,false)) {
                 if (std::exchange(a->closeAfterFolderRelocation,false)) PostMessageW(window,WM_CLOSE,0,0);
@@ -8036,6 +8603,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (std::exchange(a->autoReceiveRunning,false)) {
+                if (!a->accountCheckWorker.joinable() && !a->checkedAccount.empty()) show_account_status(*a);
                 auto result = std::move(a->result);
                 schedule_receive(*a,result.receiveFailed ? receiveRetry : receiveInterval);
                 enable_commands(*a);
@@ -8167,7 +8735,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             remove_tray_icon(*a);
             stop_gmail_receivers(*a);
-            a->gmailConnectionWorker.request_stop();
+            a->accountCheckWorker.request_stop();
             a->receiveToasts.clear();
             if (a->addressBookDialog) DestroyWindow(a->addressBookDialog);
             cancel_startup_folders(*a);
@@ -8283,6 +8851,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                             readId ? ui::scale(650,dpi) : 760, nullptr, nullptr, instance, &app);
         if (!window) throw std::runtime_error("Could not open FW3 MailClient");
         ui::show_window(window, placement, show);
+        if (!readId && !draftId && argc == operand && IsWindowVisible(window) && !IsIconic(window))
+            app.htmlPreview.initialize_viewer(window,app.previewCover);
         if (markRead) mark_opened_message(app);
         if (readerOption == L"--address-book" && argc == operand+1) SendMessageW(window,WM_COMMAND,addressBook,0);
         else if (draftId) show_draft(app,draftId);
@@ -8317,6 +8887,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             if (app.googleDialog && (message.hwnd == app.googleDialog || IsChild(app.googleDialog,message.hwnd)) &&
                     IsDialogMessageW(app.googleDialog,&message))
                 continue;
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
+                ui::is_pane_divider(message.hwnd) && app.resizing != ResizeTarget::none) {
+                DispatchMessageW(&message);
+                continue;
+            }
             if (app.readerFind.open && message.message == WM_KEYDOWN &&
                 (message.wParam == VK_ESCAPE || (message.wParam == VK_RETURN && message.hwnd == app.readerFind.field))) {
                 const auto ime = ImmGetContext(message.hwnd);

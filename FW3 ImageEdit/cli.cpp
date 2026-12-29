@@ -17,7 +17,7 @@ namespace {
 using namespace edit;
 void help() {
     std::cout <<
-        "FW3 ImageEdit 1.0.26\n"
+        "FW3 ImageEdit 1.0.74\n"
         "  Drawing show camera: camera:X,Y,HEIGHT,MS or camera:fit,MS (0..5000 ms)\n"
         "  Brush diameter 1..1024 px. For variable widths use stroke:MAX,100,100,smooth:ARGB:X,Y,D;X,Y,D;...\n"
         "  fw3imgedit show-create WIDTH HEIGHT AARRGGBB OUTPUT.fw3show RECIPE|- [MS] (default 180)\n"
@@ -32,6 +32,7 @@ void help() {
         "  fw3imgedit new WIDTH HEIGHT RRGGBB OUTPUT [OP ...] [--recipe FILE|-]\n"
         "    Insert --live MS immediately after OUTPUT in new or edit to show operations in ImageEdit (0..5000 ms).\n"
         "  fw3imgedit batch INPUT_FOLDER OUTPUT_FOLDER RECIPE|- [--format png|jpeg|bmp|tiff|fw3edit]\n"
+        "    Ctrl+C stops the batch after the current write. Each failed file is reported to stderr.\n"
         "  fw3imgedit recover-list RECOVERY_FOLDER\n"
         "  fw3imgedit recover RECOVERY_FOLDER NEW_OUTPUT.fw3edit [INDEX]\n"
         "  fw3imgedit export INPUT OUTPUT [WIDTHxHEIGHT|preset:N] [--jpeg-quality N]\n"
@@ -61,7 +62,7 @@ void help() {
         "  layer-align:left|horizontal-center|right|top|vertical-center|bottom|center\n"
         "    Align the active layer to the selection bounds or canvas; its mask moves with it.\n"
         "  layer-mode:normal|multiply|screen|overlay|darken|lighten|difference|exclusion|hard-light\n"
-        "             |additive|color-dodge|color-burn\n"
+        "             |additive|color-dodge|color-burn|soft-light|subtract|divide\n"
         "  layer-properties:OPACITY,VISIBLE,MODE:NAME\n"
         "  select-rect:MODE:X,Y,WIDTH,HEIGHT | select-ellipse:MODE:X,Y,WIDTH,HEIGHT\n"
         "  select-lasso:MODE:X,Y;X,Y;... | select-wand:MODE:X,Y,TOLERANCE,GLOBAL,MERGED\n"
@@ -92,6 +93,7 @@ void help() {
         "  vignette:X,Y,RADIUS,STRENGTH (percent; inner radius 0..99, others 0..100)\n"
         "  repeat-effect (repeat the last applied effect in this edit or recipe)\n"
         "  mask-set | mask-remove | mask-invert | mask-apply | mask-stroke:... | mask-erase:...\n"
+        "  mask-from-selection:RADIUS[,invert] (0..64 px, replace mask, keep selection)\n"
         "  mask-feather:RADIUS (0..64 px, soften the active layer mask)\n"
         "  mask-properties:DENSITY,ENABLED (0..100 percent, enabled 0 or 1)\n"
         "  mask-import:luma:FILE | mask-import:alpha:FILE (fit to document dimensions)\n"
@@ -105,7 +107,9 @@ void help() {
         "  erase:DIAMETER[,OPACITY[,HARDNESS[,smooth|pixel]]]:X,Y;X,Y;...\n"
         "    Opacity and hardness range from 0 to 100. Mask strokes and erasers use the same settings.\n"
         "  pencil:AARRGGBB:X,Y;X,Y;... (1 px; replaces pixels, including alpha)\n"
+        "  keep-alpha:stroke:... | keep-alpha:pencil:... (preserve layer alpha, skip transparent pixels)\n"
         "  clone:DIAMETER[,STRENGTH[,HARDNESS[,smooth|pixel]]]:SOURCE_X,SOURCE_Y:X,Y;X,Y;... (active raster layer)\n"
+        "  heal | heal-merged (same arguments as clone, match surrounding color while copying texture)\n"
         "  clone-merged:DIAMETER[,STRENGTH[,HARDNESS[,smooth|pixel]]]:SOURCE_X,SOURCE_Y:X,Y;X,Y;... (visible composite)\n"
         "    Strength and hardness range from 0 to 100 (both default to 100).\n"
         "  shape:KIND:aa|pixel:WIDTH:AARRGGBB:X1,Y1,X2,Y2[:OUT_AARRGGBB[,0|1]]\n"
@@ -280,7 +284,7 @@ int wmain(int argc,wchar_t** argv) {
             namespace wire=fw3::preview_wire;
             if(argc!=5) throw std::invalid_argument("Expected preview INPUT WIDTH HEIGHT");
             const SIZE bounds{number(argv[3],1,wire::maxSide),number(argv[4],1,wire::maxSide)};
-            auto image=fit_preview(composite(open_document(argv[2])),bounds);
+            auto image=open_preview(argv[2],bounds);
             // The temporary document has been released. Convert its final raster in place.
             premultiply(image->pixels.get(),image->pixels.get(),static_cast<int>(image->count()));
             const wire::ImageHeader header{wire::imageMagic,static_cast<UINT>(image->width),
@@ -367,9 +371,19 @@ int wmain(int argc,wchar_t** argv) {
             JpegOptions jpeg{preset.quality};
             for(int i=first;i<argc;++i)
                 if(!read_jpeg_option(jpeg,format,i,argc,argv)) throw std::invalid_argument("Unknown export option");
-            const auto image=resize_export(composite(open_document(argv[2])),{preset.width,preset.height});
-            save(*image,argv[3],format,true,jpeg);
-            std::cout<<"{\"width\":"<<image->width<<",\"height\":"<<image->height<<"}\n";
+            if(!is_show(argv[2])) {
+                const SIZE target{preset.width,preset.height};
+                auto image=is_project(argv[2])?resize_export(project_composite(argv[2]),target)
+                    :preset.width?load_scaled(argv[2],target,ScaleMode::exact):load(argv[2]);
+                preset.width=image->width;preset.height=image->height;
+                save(*image,argv[3],format,true,jpeg);
+            } else {
+                const auto doc=open_document(argv[2]);
+                if(!preset.width) {preset.width=doc.width;preset.height=doc.height;}
+                if(preset.width==doc.width&&preset.height==doc.height) save_composite(doc,argv[3],format,true,jpeg);
+                else save(*resize_export(composite(doc),{preset.width,preset.height}),argv[3],format,true,jpeg);
+            }
+            std::cout<<"{\"width\":"<<preset.width<<",\"height\":"<<preset.height<<"}\n";
             return 0;
         }
         if(command==L"batch" && argc>=5) {
@@ -392,9 +406,22 @@ int wmain(int argc,wchar_t** argv) {
             const auto commands=read_recipe(file.is_open()?static_cast<std::istream&>(file):std::cin);
             if(!std::filesystem::is_directory(input)) throw std::invalid_argument("Input folder does not exist");
             std::filesystem::create_directories(output);
-            const auto result=batch_recipe(input,target,commands,false);
-            std::cout<<"{\"completed\":"<<result.completed<<",\"failed\":"<<result.failed<<"}\n";
-            if(result.failed) std::cerr<<"fw3imgedit: "<<json(result.firstFailed.wstring())<<": "<<result.error<<'\n';
+            static std::stop_source cancel;
+            const auto interrupt=+[](DWORD event)->BOOL {
+                if(event!=CTRL_C_EVENT&&event!=CTRL_BREAK_EVENT) return FALSE;
+                cancel.request_stop();
+                return TRUE;
+            };
+            SetConsoleCtrlHandler(interrupt,TRUE);
+            const auto result=batch_recipe(input,target,commands,false,cancel.get_token(),
+                [](const std::filesystem::path& file,const char* error){
+                    std::cerr<<"fw3imgedit: "<<json(file.wstring())<<": "<<error<<'\n';
+                });
+            SetConsoleCtrlHandler(interrupt,FALSE);
+            const bool stopped=cancel.stop_requested();
+            std::cout<<"{\"completed\":"<<result.completed<<",\"failed\":"<<result.failed<<
+                (stopped?",\"cancelled\":true}\n":"}\n");
+            if(stopped) return 130;
             return result.failed?1:0;
         }
         if(command==L"frame"&&argc>=5) {
@@ -486,21 +513,19 @@ int wmain(int argc,wchar_t** argv) {
             return 0;
         }
         if(command==L"pick-object"&&argc>=5&&argc<=6) {
-            const auto doc=open_document(argv[2]);
-            const POINT point{number(argv[3],0,doc.width-1),number(argv[4],0,doc.height-1)};
-            const auto picked=pick_vector_layer(doc,point,argc==6?number(argv[5],0,25):0);
+            const POINT point{number(argv[3],0,maxSide-1),number(argv[4],0,maxSide-1)};
+            const auto picked=pick_object_file(argv[2],point,argc==6?number(argv[5],0,25):0);
             std::cout<<"{\"layer\":";
-            if(picked==doc.layers.size()) std::cout<<"null";
-            else std::cout<<picked+1;
+            if(!picked) std::cout<<"null";
+            else std::cout<<picked;
             std::cout<<"}\n";
             return 0;
         }
         if(command==L"sample" && argc>=5 && argc<=7) {
-            const auto doc=open_document(argv[2]);
-            const POINT point{number(argv[3],0,doc.width-1),number(argv[4],0,doc.height-1)};
+            const POINT point{number(argv[3],0,maxSide-1),number(argv[4],0,maxSide-1)};
             const int radius=argc>=6?number(argv[5],0,25):0;
-            const auto image=argc==7?doc.layers[number(argv[6],1,int(doc.layers.size()))-1].image:composite(doc);
-            std::cout<<"{\"argb\":"<<json(color_text(sample(image.get(),point,radius)))<<"}\n";
+            const auto color=sample_file(argv[2],point,radius,argc==7?number(argv[6],1,int(layerLimit)):0);
+            std::cout<<"{\"argb\":"<<json(color_text(color))<<"}\n";
             return 0;
         }
         Document doc;
@@ -510,7 +535,6 @@ int wmain(int argc,wchar_t** argv) {
             doc=make_document(number(argv[2],1,maxSide),number(argv[3],1,maxSide),parse_color(argv[4]));
             out=5;
         } else if(command==L"edit" && argc>=4) {
-            doc=open_document(argv[2]);
             out=3;
         } else throw std::invalid_argument("Invalid arguments. See --help");
         const bool project=is_project(argv[out]);
@@ -520,12 +544,14 @@ int wmain(int argc,wchar_t** argv) {
         const int output=out;
         if(out+1<argc&&std::wstring_view(argv[out+1])==L"--live") {
             if(out+2>=argc) throw std::invalid_argument("--live needs milliseconds");
+            if(doc.layers.empty()) doc=open_document(argv[2]);
             preview.start(argv[out],number(argv[out+2],0,5000));
             preview.show(doc);
             out+=2;
         }
         auto perform=[&](const std::wstring& op) {
-            apply_operation(doc,state,op);
+            if(doc.layers.empty()) doc=begin_workflow(argv[2],state,op);
+            else apply_operation(doc,state,op);
             if(!op.starts_with(L"select-")) preview.show(doc);
         };
         for(int i=out+1;i<argc;++i) {
@@ -540,8 +566,9 @@ int wmain(int argc,wchar_t** argv) {
                 recipe_lines(file,perform);
             }
         }
+        if(doc.layers.empty()) doc=open_document(argv[2]);
         if(project) save_document(doc,argv[output],true);
-        else save(*composite(doc),argv[output],format,true,jpeg);
+        else save_composite(doc,argv[output],format,true,jpeg);
         std::cout<<"{\"width\":"<<doc.width<<",\"height\":"<<doc.height;
         if(project) std::cout<<",\"layers\":"<<doc.layers.size();
         std::cout<<"}\n";

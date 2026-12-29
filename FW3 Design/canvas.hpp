@@ -65,6 +65,9 @@ bool paint_transparent_preview(Gdiplus::Bitmap& bitmap, RECT area, const ui::Con
                                CanvasResources& resources, Point offset, double zoom,
                                std::span<const int> only = {}, bool editing = false);
 bool hit_shape(const Shape& shape, Point point, double zoom, bool insideOnly = false);
+struct BatchUndo;
+std::wstring outline_selection(Document& doc, std::vector<int>& indices, const ui::Context& ui,
+                               CanvasResources& resources, BatchUndo& before);
 COLORREF default_icon_color(const Document& doc, std::size_t index, const ui::Context& ui);
 
 } // namespace fw3::design

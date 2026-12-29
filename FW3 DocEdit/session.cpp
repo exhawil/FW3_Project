@@ -6,7 +6,11 @@
 namespace docedit {
 namespace {
 
+#ifdef FW3_INTERACTION_TEST
+const auto sessionFile = test_session_name().c_str();
+#else
 constexpr auto sessionFile = L"OpenTabs";
+#endif
 constexpr uint32_t signature = 0x31535746; // FWS1
 constexpr DWORD maxSessionBytes = 64 * 1024 * 1024;
 

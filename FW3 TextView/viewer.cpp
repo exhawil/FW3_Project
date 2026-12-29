@@ -33,7 +33,6 @@ constexpr wchar_t windowClass[] = L"FW3DocumentReaderPane";
 constexpr wchar_t appName[] = L"FW3 Document Edit · 보기";
 constexpr wchar_t settings[] = L"FW3 TextView\\View";
 constexpr wchar_t pdfSettings[] = L"FW3 TextView\\PDF";
-constexpr GUID dialogState{0x24d53fbf, 0x1c32, 0x4cff, {0xa8, 0x45, 0x24, 0x43, 0x7d, 0x52, 0x25, 0x62}};
 constexpr UINT_PTR loadTimer = 1;
 constexpr UINT_PTR watchTimer = 2;
 constexpr UINT_PTR findDebounceTimer = 3;
@@ -41,16 +40,16 @@ constexpr UINT_PTR findResultsTimer = 4;
 constexpr UINT_PTR archiveTimer = 5;
 constexpr UINT_PTR historyTimer = 6;
 constexpr UINT_PTR pdfOutlineTimer = 7;
-constexpr UINT repaintFind = WM_APP + 1;
+constexpr UINT repaintFind = WM_APP + 1, textFindReady = WM_APP + 6;
 
 enum Command {
-    openFile = 101, switchView, settingsMenu, zoomIn, zoomOut, zoomReset, sourceView, previewView, toggleWrap,
+    switchView = 102, zoomIn, zoomOut, zoomReset, sourceView, previewView, toggleWrap,
     jumpLine, toggleOutline, reloadFile, highlightMenu, applyHighlight, eraseHighlight, firstHighlight = 140,
-    showFind = 150, findPrevious, findNext, matchCase = 154, findEdit, toggleFind,
+    showFind = 150, findPrevious, findNext, closeFind, matchCase = 154, findEdit, toggleFind,
     toggleHistory, archiveHistory, showArchived,
     pdfPrevious = 170, pdfNext, pdfJump, pdfFitPage, pdfFitWidth, pdfFitHeight, pdfActual,
-    pdfSingle, pdfFacing, toggleFullscreen, pdfContinuous, pdfBack, pdfForward,
-    useLight = 201, useDark, automaticSyntax, plainSyntax, normalScroll, smoothScroll, encodingStart = 300, lexerStart = 1000
+    pdfSingle, pdfFacing, toggleFullscreen, pdfContinuous, pdfBack, pdfForward, pdfFitMenu, pdfLayoutMenu,
+    automaticSyntax = 203, plainSyntax, encodingStart = 300, lexerStart = 1000
 };
 constexpr int defaultTextPoints = ui::metrics::bodyText * 3 / 4;
 constexpr int minimumZoom = 6 - defaultTextPoints, maximumZoom = 24 - defaultTextPoints;
@@ -96,10 +95,7 @@ struct PdfPassword {
     ~PdfPassword() { SecureZeroMemory(utf8, sizeof(utf8)); }
 };
 
-struct FindJob {
-    std::stop_source cancellation;
-    std::atomic_bool ready = false;
-    std::optional<tv::FindIndex> index;
+struct FindJob : tv::FindTask {
     std::mutex pdfMutex;
     std::vector<tv::PdfMatch> pdfMatches;
     bool pdfSuccess{};
@@ -153,11 +149,25 @@ public:
     }
     int toolbar_height() const noexcept override { return toolbarHeight_; }
     bool translate(MSG& message) override {
+        if (message.message == WM_KEYDOWN && (message.hwnd == hwnd_ || IsChild(hwnd_,message.hwnd))) {
+            if (message.wParam == VK_TAB && GetKeyState(VK_CONTROL)>=0 && IsDialogMessageW(hwnd_,&message))
+                return true;
+            if (message.wParam == VK_ESCAPE && ui::is_pane_divider(message.hwnd)) {
+                DispatchMessageW(&message);
+                return true;
+            }
+        }
         return route_document_key(message) || TranslateAcceleratorW(hwnd_, shortcuts_, &message);
     }
     void leave_fullscreen() override { if (fullscreen_) toggle_fullscreen(); }
-    explicit Viewer(HINSTANCE instance)
-        : instance_(instance), canvas_(ui_), source_(ui_), pdfView_(ui_), theme_(ui::read_theme(settings)) {}
+    Viewer(HINSTANCE instance, tv::ReaderPreferences prefs)
+        : instance_(instance), canvas_(ui_), source_(ui_), pdfView_(ui_), theme_(prefs.theme) {
+        smoothScroll_ = prefs.smooth;
+        wrap_ = prefs.wrap;
+    }
+    void apply_preferences(tv::ReaderPreferences prefs) override;
+    void append_options(HMENU parent) override;
+    void option(int id) override { command(id); }
     bool create(HWND parent);
     void open(fs::path path, std::optional<unsigned> encoding = {}, size_t line = 0, bool reload = false);
     HWND hwnd() const noexcept override { return hwnd_; }
@@ -171,7 +181,6 @@ private:
     void appearance(UINT dpi);
     void layout(bool placeToolbar = true);
     void command(int id);
-    void menu();
     void finish_loading();
     void display(size_t sourceLine = 0);
     size_t visible_line() const;
@@ -223,9 +232,9 @@ private:
     std::wstring pdf_page_label() const;
 
     HINSTANCE instance_;
-    HWND hwnd_{}, open_{}, sourceButton_{}, previewButton_{}, options_{}, bigger_{}, smaller_{}, wrapButton_{};
+    HWND hwnd_{}, sourceButton_{}, previewButton_{}, bigger_{}, smaller_{}, wrapButton_{};
     HWND outlineButton_{}, highlightButton_{}, outline_{}, fullscreenButton_{};
-    HWND findButton_{}, findEdit_{}, findPrev_{}, findNext_{}, findCase_{}, reloadButton_{};
+    HWND findButton_{}, findEdit_{}, findPrev_{}, findNext_{}, findClose_{}, findCase_{}, reloadButton_{};
     HWND historyButton_{}, historyList_{}, archiveButton_{}, archivedButton_{};
     RECT historyArea_{}, historyGrip_{}, outlineGrip_{};
     ui::DetailImages historyRowSize_;
@@ -243,7 +252,7 @@ private:
     tv::SourceView source_;
     tv::PdfView pdfView_;
     std::shared_ptr<const tv::PdfDocument> pdf_;
-    HWND pdfPrev_{}, pdfNext_{}, pdfNumber_{}, fitPage_{}, fitWidth_{}, fitHeight_{}, actual_{}, single_{}, facing_{},
+    HWND pdfPrev_{}, pdfNext_{}, pdfNumber_{}, fitMenu_{}, layoutMenu_{},
          continuousButton_{};
     std::shared_ptr<PdfOutlineJob> pdfOutlineJob_;
     std::optional<std::vector<tv::PdfBookmark>> pdfOutline_;
@@ -262,6 +271,7 @@ private:
     std::shared_ptr<Job> job_;
     std::shared_ptr<const tv::Document> document_;
     std::shared_ptr<FindJob> findJob_;
+    std::unique_ptr<tv::FindWorker> findWorker_;
     std::optional<tv::FindIndex> findIndex_;
     std::optional<tv::FindMatch> activeMatch_;
     std::wstring findStatus_;
@@ -282,7 +292,7 @@ private:
     bool sourceLoaded_{};
     bool showingSource_{};
     bool wrap_{};
-    bool smoothScroll_ = tv::smooth_scroll();
+    bool smoothScroll_{};
     bool outlineOpen_{};
     bool hasOutline_{};
     bool reloading_{};
@@ -296,7 +306,6 @@ bool Viewer::create(HWND parent) {
     if (std::none_of(std::begin(encodings), std::end(encodings),
                      [&](const auto& item) { return item.page == defaultEncoding_; })) defaultEncoding_ = 0;
     preferSource_ = ui::read_setting(settings, L"PreferSource", 0) != 0;
-    wrap_ = tv::word_wrap();
     canvas_.set_smooth_scroll(smoothScroll_);
     pdfView_.set_smooth_scroll(smoothScroll_);
     outlineWidth_ = static_cast<int>(std::clamp<DWORD>(ui::read_setting(settings, L"OutlineWidth", defaultOutlineWidth),
@@ -319,7 +328,7 @@ bool Viewer::create(HWND parent) {
                             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                             0, 0, 0, 0, parent, nullptr, instance_, this);
     if (!hwnd_) return false;
-    ACCEL shortcuts[]{{FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'M', switchView},
+    ACCEL shortcuts[]{{FVIRTKEY | FCONTROL, 'M', switchView},
                       {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', toggleHistory},
                       {FVIRTKEY, VK_F3, findNext},
                       {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
@@ -349,11 +358,10 @@ HWND Viewer::button(int id, const wchar_t* label, ui::ToolIcon icon, ui::ToolLab
 void Viewer::appearance(UINT dpi) {
     if (!ui_.update_resources(dpi, theme_)) return;
     ui_.apply_window_theme(hwnd_);
-    for (const auto control : {open_, sourceButton_, previewButton_, options_, bigger_, smaller_, wrapButton_,
-                               outlineButton_, highlightButton_, findButton_, findEdit_, findPrev_, findNext_,
+    for (const auto control : {sourceButton_, previewButton_, bigger_, smaller_, wrapButton_,
+                               outlineButton_, highlightButton_, findButton_, findEdit_, findPrev_, findNext_, findClose_,
                                findCase_, reloadButton_, historyButton_, historyList_, archiveButton_, archivedButton_,
-                               pdfPrev_, pdfNext_, pdfNumber_, fitPage_, fitWidth_, fitHeight_, actual_,
-                               single_, facing_, continuousButton_, fullscreenButton_}) {
+                               pdfPrev_, pdfNext_, pdfNumber_, fitMenu_, layoutMenu_, continuousButton_, fullscreenButton_}) {
         if (!control) continue;
         ui_.set_font(control);
         InvalidateRect(control, nullptr, FALSE);
@@ -382,29 +390,34 @@ void Viewer::layout(bool placeToolbar) {
     constexpr int top = (toolbar - ui::metrics::toolbarButton) / 2;
     constexpr int bottom = top + ui::metrics::toolbarButton;
     const int status = fullscreen_ ? 0 : ui::metrics::detailsHeader;
-    const int fieldWidth = std::clamp(width - 204, 76, 178);
+    constexpr int b = ui::metrics::toolbarButton, edge = ui::space::sm;
+    constexpr int left = 2 * (edge + b);
+    const int history = width - edge - b * 2 - ui::space::xs;
+    const int reload = history - ui::space::xs - b;
+    const int resultWidth = pdf_ ? 88 : 58;
+    const int fixedWidth = 2 * edge + 4 * b + resultWidth +
+                           ui_.dip(ui::ToolbarLayout::group_overhead(ui_, 6));
+    const int fieldWidth = std::clamp(width - fixedWidth - 2, 64, 178);
     const auto find = findOpen_ ? ui::ToolbarLayout::Group{{findCase_, 28}, {findEdit_, fieldWidth, {28, 5, 6, 5}},
-             {findPrev_, 28}, {findNext_, 28}, {nullptr, pdf_ ? 88 : 58}} : ui::ToolbarLayout::Group{};
-    if (!fullscreen_) ui::place(open_, ui_.rect(8, top, 36, bottom));
+             {findPrev_, 28}, {findNext_, 28}, {nullptr, resultWidth}, {findClose_, 28}} : ui::ToolbarLayout::Group{};
     if (placeToolbar && !fullscreen_ && pdf_) {
-        pdfToolbar_.place(ui_.rect(40, top, width - 110, bottom),
+        pdfToolbar_.place(ui_.rect(left, top, reload - edge, bottom),
                           {{{pdfPrev_, 28}, {pdfNumber_, defaultPdfFacing_ ? 124 : 94}, {pdfNext_, 28}},
-                           {{fitPage_, 28}, {fitWidth_, 28}, {fitHeight_, 28}, {actual_, 28}},
+                           {{fitMenu_, 86}},
                            {{smaller_, 28}, {bigger_, 28}},
-                           {{single_, 28}, {facing_, 28}, {continuousButton_, 28}},
+                           {{layoutMenu_, 66}, {continuousButton_, 28}},
                            {{outlineButton_, 28}, {findButton_, 28}, {highlightButton_, 34}, {fullscreenButton_, 28}}, find},
                           ui_.px(8), ui_.px(width - 8));
     } else if (placeToolbar && !fullscreen_) {
-        toolbar_.place(ui_.rect(40, top, width - 110, bottom),
-                       {{{sourceButton_, 57}, {previewButton_, 57}}, {{smaller_, 28}, {bigger_, 28}},
+        toolbar_.place(ui_.rect(left, top, reload - edge, bottom),
+                       {{{sourceButton_, 68}, {previewButton_, 68}}, {{smaller_, 28}, {bigger_, 28}},
                         {{wrapButton_, 119}}, {{outlineButton_, 28}, {highlightButton_, 34}, {findButton_, 28}},
                         find, {{fullscreenButton_, 28}}},
                        ui_.px(8), ui_.px(width - 8));
     }
     if (!fullscreen_) {
-        ui::place(reloadButton_, ui_.rect(width - 106, top, width - 78, bottom));
-        ui::place(historyButton_, ui_.rect(width - 74, top, width - 46, bottom));
-        ui::place(options_, ui_.rect(width - 42, top, width - 8, bottom));
+        ui::place(reloadButton_, ui_.rect(reload, top, reload + b, bottom));
+        ui::place(historyButton_, ui_.rect(history, top, history + b, bottom));
     }
     const int bar = fullscreen_ ? 0 : toolbar * static_cast<int>((pdf_ ? pdfToolbar_ : toolbar_).rows());
     const int contentTop = fullscreen_ ? 0 : bar + ui::tab_strip_height;
@@ -743,8 +756,8 @@ void Viewer::set_zoom(int points) {
 void Viewer::sync_view_buttons(bool canPreview) {
     EnableWindow(sourceButton_, document_ != nullptr);
     EnableWindow(previewButton_, canPreview);
-    Button_SetCheck(sourceButton_, document_ && !preview_ ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(previewButton_, document_ && preview_ ? BST_CHECKED : BST_UNCHECKED);
+    ui::set_tool_button_active(sourceButton_, document_ && !preview_);
+    ui::set_tool_button_active(previewButton_, document_ && preview_);
     EnableWindow(outlineButton_, hasOutline_);
     Button_SetCheck(outlineButton_, hasOutline_ && outlineOpen_ ? BST_CHECKED : BST_UNCHECKED);
     EnableWindow(highlightButton_, document_ != nullptr);
@@ -940,10 +953,12 @@ void Viewer::show_find() {
         if (!findEdit_) return;
         findPrev_ = button(findPrevious, L"이전 일치 항목", ui::ToolIcon::previous, ui::ToolLabel::iconOnly);
         findNext_ = button(findNext, L"다음 일치 항목", ui::ToolIcon::next, ui::ToolLabel::iconOnly);
+        findClose_ = button(closeFind, L"찾기 닫기", ui::ToolIcon::close, ui::ToolLabel::iconOnly);
+        ui::add_tooltip(findClose_, L"찾기 닫기 (Esc)");
         findCase_ = button(matchCase, L"대소문자 구분", ui::ToolIcon::matchCase, ui::ToolLabel::iconOnly, BS_CHECKBOX);
         Edit_LimitText(findEdit_, 32767);
-        Edit_SetCueBannerTextFocused(findEdit_, L"문서에서 찾기", TRUE);
-        for (const auto control : {findEdit_, findPrev_, findNext_, findCase_})
+        Edit_SetCueBannerTextFocused(findEdit_, L"찾기", TRUE);
+        for (const auto control : {findEdit_, findPrev_, findNext_, findClose_, findCase_})
             if (control) ui_.set_font(control);
         ui::add_tooltip(findPrev_, L"이전 일치 항목 (Shift+F3)");
         ui::add_tooltip(findNext_, L"다음 일치 항목 (F3)");
@@ -952,7 +967,7 @@ void Viewer::show_find() {
     if (!findOpen_) {
         findOpen_ = true;
         layout();
-        for (const auto control : {findEdit_, findPrev_, findNext_, findCase_})
+        for (const auto control : {findEdit_, findPrev_, findNext_, findClose_, findCase_})
             if (control) ShowWindow(control, SW_SHOWNA);
         Button_SetCheck(findButton_, BST_CHECKED);
         queue_find();
@@ -966,7 +981,7 @@ void Viewer::close_find() {
     findOpen_ = false;
     clear_find();
     SetFocus(pdf_ ? pdfView_.hwnd() : showingSource_ ? source_.hwnd() : canvas_.hwnd());
-    for (const auto control : {findEdit_, findPrev_, findNext_, findCase_})
+    for (const auto control : {findEdit_, findPrev_, findNext_, findClose_, findCase_})
         if (control) ShowWindow(control, SW_HIDE);
     Button_SetCheck(findButton_, BST_UNCHECKED);
     layout();
@@ -1025,7 +1040,7 @@ void Viewer::start_find() {
         text.resize(GetWindowTextW(findEdit_, text.data(), length + 1));
         auto query = tv::TextQuery(std::move(text), findMatchCase_);
         auto job = std::make_shared<FindJob>();
-        if (!SetTimer(hwnd_, findResultsTimer, 16, nullptr)) {
+        if (!SetTimer(hwnd_, findResultsTimer, pdf_ ? 16 : 250, nullptr)) {
             find_status(L"검색을 시작할 수 없습니다");
             return;
         }
@@ -1045,12 +1060,11 @@ void Viewer::start_find() {
                 } catch (...) {}
                 job->ready.store(true, std::memory_order_release);
             }).detach();
-        } else std::thread([job, doc = document_, query = std::move(query), preview = findPreview_]() mutable {
-            try {
-                job->index.emplace(*doc, std::move(query), preview, job->cancellation.get_token());
-            } catch (...) {}
-            job->ready.store(true, std::memory_order_release);
-        }).detach();
+        } else {
+            if (!findWorker_) findWorker_ = std::make_unique<tv::FindWorker>();
+            job->notify = [window = hwnd_] { PostMessageW(window, textFindReady, 0, 0); };
+            findWorker_->submit(job, document_, std::move(query), findPreview_);
+        }
         findJob_ = std::move(job);
     } catch (...) {
         KillTimer(hwnd_, findResultsTimer);
@@ -1411,18 +1425,13 @@ bool Viewer::create_pdf_view() {
     pdfPrev_ = button(pdfPrevious, L"이전 페이지", ToolIcon::previous, ToolLabel::iconOnly);
     pdfNext_ = button(pdfNext, L"다음 페이지", ToolIcon::next, ToolLabel::iconOnly);
     pdfNumber_ = button(pdfJump, L"페이지 이동", ToolIcon::files);
-    fitPage_ = button(pdfFitPage, L"전체 맞춤", ToolIcon::fitPage, ToolLabel::iconOnly, BS_CHECKBOX);
-    fitWidth_ = button(pdfFitWidth, L"너비 맞춤", ToolIcon::dimensionWidth, ToolLabel::iconOnly, BS_CHECKBOX);
-    fitHeight_ = button(pdfFitHeight, L"높이 맞춤", ToolIcon::dimensionHeight, ToolLabel::iconOnly, BS_CHECKBOX);
-    actual_ = button(pdfActual, L"실제 크기 100%", ToolIcon::actualSize, ToolLabel::iconOnly, BS_CHECKBOX);
-    single_ = button(pdfSingle, L"한 페이지 보기", ToolIcon::pageSingle, ToolLabel::iconOnly, BS_CHECKBOX);
-    facing_ = button(pdfFacing, L"두 페이지 보기", ToolIcon::pageFacing, ToolLabel::iconOnly, BS_CHECKBOX);
+    fitMenu_ = button(pdfFitMenu, L"전체 맞춤", ToolIcon::none, ToolLabel::menu);
+    layoutMenu_ = button(pdfLayoutMenu, L"한 쪽", ToolIcon::none, ToolLabel::menu);
     continuousButton_ = button(pdfContinuous, L"연속 스크롤 보기", ToolIcon::continuousPages, ToolLabel::iconOnly, BS_CHECKBOX);
-    for (const auto control : {pdfPrev_, pdfNext_, pdfNumber_, fitPage_, fitWidth_, fitHeight_, actual_, single_, facing_,
+    for (const auto control : {pdfPrev_, pdfNext_, pdfNumber_, fitMenu_, layoutMenu_,
                                continuousButton_}) {
         if (!control) {
-            for (auto* field : {&pdfPrev_, &pdfNext_, &pdfNumber_, &fitPage_, &fitWidth_, &fitHeight_, &actual_,
-                                &single_, &facing_, &continuousButton_}) {
+            for (auto* field : {&pdfPrev_, &pdfNext_, &pdfNumber_, &fitMenu_, &layoutMenu_, &continuousButton_}) {
                 if (*field) DestroyWindow(*field);
                 *field = nullptr;
             }
@@ -1433,12 +1442,8 @@ bool Viewer::create_pdf_view() {
     ui::add_tooltip(pdfPrev_, L"이전 페이지 (Page Up)");
     ui::add_tooltip(pdfNext_, L"다음 페이지 (Page Down)");
     ui::add_tooltip(pdfNumber_, L"페이지 번호로 이동 (Ctrl+G)");
-    ui::add_tooltip(fitPage_, L"전체 맞춤");
-    ui::add_tooltip(fitWidth_, L"페이지 너비를 화면에 맞춤");
-    ui::add_tooltip(fitHeight_, L"페이지 높이를 화면에 맞춤");
-    ui::add_tooltip(actual_, L"실제 크기 100% (Ctrl+0)");
-    ui::add_tooltip(single_, L"한 페이지 보기");
-    ui::add_tooltip(facing_, L"두 페이지 보기");
+    ui::add_tooltip(fitMenu_, L"페이지 맞춤과 실제 크기 (Ctrl+0)");
+    ui::add_tooltip(layoutMenu_, L"한 페이지 또는 두 페이지 보기");
     ui::add_tooltip(continuousButton_, L"연속 스크롤 보기");
     pdfToolbar_.attach(hwnd_, ui_, pdfSettings);
     const auto preferred = ui::read_setting(pdfSettings, L"Fit", 0);
@@ -1454,7 +1459,7 @@ void Viewer::switch_pdf_toolbar(bool pdf) {
         ShowWindow(control, !pdf && !fullscreen_ ? SW_SHOWNA : SW_HIDE);
     for (const auto control : {highlightButton_, findButton_})
         ShowWindow(control, !fullscreen_ ? SW_SHOWNA : SW_HIDE);
-    for (const auto control : {pdfPrev_, pdfNext_, pdfNumber_, fitPage_, fitWidth_, fitHeight_, actual_, single_, facing_,
+    for (const auto control : {pdfPrev_, pdfNext_, pdfNumber_, fitMenu_, layoutMenu_,
                                continuousButton_})
         if (control) ShowWindow(control, pdf && !fullscreen_ ? SW_SHOWNA : SW_HIDE);
     if (!pdf) {
@@ -1487,12 +1492,14 @@ void Viewer::update_pdf_buttons() {
         const auto state = selected ? BST_CHECKED : BST_UNCHECKED;
         if (Button_GetCheck(button) != state) Button_SetCheck(button, state);
     };
-    check(fitPage_, fit == tv::PdfFit::page);
-    check(fitWidth_, fit == tv::PdfFit::width);
-    check(fitHeight_, fit == tv::PdfFit::height);
-    check(actual_, fit == tv::PdfFit::manual && percent == 100);
-    check(single_, !pdfView_.facing());
-    check(facing_, pdfView_.facing());
+    const auto fitLabel = fit == tv::PdfFit::page ? std::wstring(L"전체 맞춤") :
+        fit == tv::PdfFit::width ? L"너비 맞춤" : fit == tv::PdfFit::height ? L"높이 맞춤" :
+        std::to_wstring(percent) + L"%";
+    GetWindowTextW(fitMenu_, currentLabel, static_cast<int>(std::size(currentLabel)));
+    if (fitLabel != currentLabel) SetWindowTextW(fitMenu_, fitLabel.c_str());
+    const std::wstring_view layout = pdfView_.facing() ? L"두 쪽" : L"한 쪽";
+    GetWindowTextW(layoutMenu_, currentLabel, static_cast<int>(std::size(currentLabel)));
+    if (layout != currentLabel) SetWindowTextW(layoutMenu_, layout.data());
     check(continuousButton_, pdfView_.continuous());
     EnableWindow(highlightButton_, TRUE);
     update_status();
@@ -1501,6 +1508,31 @@ void Viewer::update_pdf_buttons() {
 bool Viewer::pdf_command(int id) {
     if (!pdf_) return false;
     switch (id) {
+    case pdfFitMenu: case pdfLayoutMenu: {
+        const auto menu = CreatePopupMenu();
+        if (!menu) return true;
+        const auto add = [&](int command, const wchar_t* name, bool checked) {
+            AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : 0), command, name);
+        };
+        const auto anchor = id == pdfFitMenu ? fitMenu_ : layoutMenu_;
+        if (id == pdfFitMenu) {
+            const auto fit = pdfView_.fit();
+            add(pdfFitPage, L"전체 맞춤", fit == tv::PdfFit::page);
+            add(pdfFitWidth, L"너비 맞춤", fit == tv::PdfFit::width);
+            add(pdfFitHeight, L"높이 맞춤", fit == tv::PdfFit::height);
+            add(pdfActual, L"실제 크기 100%\tCtrl+0", fit == tv::PdfFit::manual && pdfView_.percent() == 100);
+        } else {
+            add(pdfSingle, L"한 페이지 보기", !pdfView_.facing());
+            add(pdfFacing, L"두 페이지 보기", pdfView_.facing());
+        }
+        RECT rect{};
+        GetWindowRect(anchor, &rect);
+        const auto selected = ui::track_popup_menu(ui_, menu, TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                                                    rect.left, rect.bottom, hwnd_, {}, anchor);
+        DestroyMenu(menu);
+        if (selected) pdf_command(selected);
+        return true;
+    }
     case pdfPrevious: pdfView_.step(-1); return true;
     case pdfNext: pdfView_.step(1); return true;
     case pdfBack: pdfView_.navigate_history(false); return true;
@@ -1553,10 +1585,10 @@ void Viewer::toggle_fullscreen() {
     fullscreen_ = !fullscreen_;
     switch_pdf_toolbar(pdf_ != nullptr);
     if (fullscreen_) (pdf_ ? pdfToolbar_ : toolbar_).place({}, {});
-    for (const auto control : {open_, outlineButton_, fullscreenButton_, reloadButton_, historyButton_, options_,
+    for (const auto control : {outlineButton_, fullscreenButton_, reloadButton_, historyButton_,
                                smaller_, bigger_})
         ShowWindow(control, fullscreen_ ? SW_HIDE : SW_SHOWNA);
-    for (const auto control : {findEdit_, findPrev_, findNext_, findCase_})
+    for (const auto control : {findEdit_, findPrev_, findNext_, findClose_, findCase_})
         if (control) ShowWindow(control, !fullscreen_ && findOpen_ ? SW_SHOWNA : SW_HIDE);
     for (const auto control : {historyList_, archiveButton_, archivedButton_})
         if (control) ShowWindow(control, !fullscreen_ && historyOpen_ ? SW_SHOWNA : SW_HIDE);
@@ -1575,25 +1607,49 @@ void Viewer::toggle_fullscreen() {
     SetFocus(pdf_ ? pdfView_.hwnd() : showingSource_ ? source_.hwnd() : canvas_.hwnd());
 }
 
-void Viewer::menu() {
-    const auto parent = CreatePopupMenu();
-    const auto encoding = CreatePopupMenu();
-    if (!parent || !encoding) {
-        if (parent) DestroyMenu(parent);
-        if (encoding) DestroyMenu(encoding);
-        return;
+void Viewer::apply_preferences(tv::ReaderPreferences prefs) {
+    if (prefs.smooth != smoothScroll_) {
+        smoothScroll_ = prefs.smooth;
+        if (source_.hwnd()) tv::set_source_smooth_scroll(source_.hwnd(), smoothScroll_);
+        canvas_.set_smooth_scroll(smoothScroll_);
+        pdfView_.set_smooth_scroll(smoothScroll_);
     }
+    if (prefs.wrap != wrap_) {
+        wrap_ = prefs.wrap;
+        Button_SetCheck(wrapButton_, wrap_ ? BST_CHECKED : BST_UNCHECKED);
+        canvas_.set_wrap(wrap_);
+        if (source_.hwnd()) source_.set_wrap(wrap_);
+        schedule_find_paint();
+    }
+    if (prefs.theme != theme_) {
+        theme_ = prefs.theme;
+        appearance(GetDpiForWindow(hwnd_));
+    }
+}
+
+void Viewer::append_options(HMENU parent) {
+    constexpr int base = tv::readerOptionBase;
+    if (!document_ && !pdf_) return;
+    AppendMenuW(parent, MF_STRING, base + jumpLine, pdf_ ? L"페이지로 이동\tCtrl+G" : L"줄로 이동\tCtrl+G");
+    AppendMenuW(parent, MF_STRING, base + toggleFullscreen, L"전체 화면\tF11");
+    if (pdf_) {
+        AppendMenuW(parent, MF_STRING, base + pdfBack, L"이전 읽기 위치\tAlt+←");
+        AppendMenuW(parent, MF_STRING, base + pdfForward, L"다음 읽기 위치\tAlt+→");
+    }
+    if (!document_ || !showingSource_) return;
+    const auto encoding = CreatePopupMenu();
+    if (!encoding) return;
     for (size_t i = 0; i < std::size(encodings); ++i) {
         const auto& item = encodings[i];
         AppendMenuW(encoding, MF_STRING | (encoding_ == item.page ? MF_CHECKED : 0),
-                    encodingStart + i, item.label);
+                    base + encodingStart + i, item.label);
     }
-    AppendMenuW(parent, MF_POPUP | (path_.empty() || pdf_ ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(encoding), L"인코딩");
+    AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(encoding), L"인코딩");
     if (const auto syntaxMenu = CreatePopupMenu()) {
         AppendMenuW(syntaxMenu, MF_STRING | (selectedLexer_.empty() ? MF_CHECKED : 0),
-                    automaticSyntax, L"자동 감지");
+                    base + automaticSyntax, L"자동 감지");
         AppendMenuW(syntaxMenu, MF_STRING | (selectedLexer_ == "null" ? MF_CHECKED : 0),
-                    plainSyntax, L"일반 텍스트");
+                    base + plainSyntax, L"일반 텍스트");
         if (document_) {
             if (lexers_.empty()) lexers_ = tv::available_lexers();
             AppendMenuW(syntaxMenu, MF_SEPARATOR, 0, nullptr);
@@ -1605,7 +1661,7 @@ void Viewer::menu() {
                         const auto& lexer = lexers_[i];
                         const std::wstring name(lexer.begin(), lexer.end());
                         AppendMenuW(group, MF_STRING | (selectedLexer_ == lexer ? MF_CHECKED : 0),
-                                    lexerStart + i, name.c_str());
+                                    base + lexerStart + i, name.c_str());
                     }
                     std::wstring range(1, static_cast<wchar_t>(std::towupper(lexers_[start].front())));
                     range += L"–";
@@ -1614,29 +1670,12 @@ void Viewer::menu() {
                 }
             }
         }
-        AppendMenuW(parent, MF_POPUP | (document_ ? 0 : MF_GRAYED), reinterpret_cast<UINT_PTR>(syntaxMenu), L"원본 문법");
+        AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(syntaxMenu), L"원본 문법");
     }
-    AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(parent, MF_STRING, showFind, L"문서에서 찾기 (Ctrl+F)");
-    AppendMenuW(parent, MF_STRING | (document_ || pdf_ ? 0 : MF_GRAYED), jumpLine,
-                pdf_ ? L"페이지로 이동 (Ctrl+G)" : L"줄 번호로 이동 (Ctrl+G)");
-    AppendMenuW(parent, MF_STRING, toggleFullscreen, L"전체 화면 (F11)");
-    if (pdf_) {
-        AppendMenuW(parent, MF_STRING, pdfBack, L"이전 읽기 위치 (Alt+←)");
-        AppendMenuW(parent, MF_STRING, pdfForward, L"다음 읽기 위치 (Alt+→)");
-    }
-    AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
-    tv::append_scroll_choices(parent, normalScroll, smoothScroll, smoothScroll_);
-    AppendMenuW(parent, MF_STRING | (theme_ == ui::Theme::light ? MF_CHECKED : 0), useLight, L"밝은 테마");
-    AppendMenuW(parent, MF_STRING | (theme_ == ui::Theme::dark ? MF_CHECKED : 0), useDark, L"어두운 테마");
-    RECT rect{};
-    GetWindowRect(options_, &rect);
-    const auto selected = ui::track_popup_menu(ui_, parent, TPM_RIGHTALIGN, rect.right, rect.bottom, hwnd_);
-    DestroyMenu(parent);
-    if (selected) command(selected);
 }
 
 void Viewer::command(int id) {
+    if (id == closeFind) { close_find(); return; }
     if (id == toggleFullscreen) { toggle_fullscreen(); return; }
     if (fullscreen_ && (id == toggleHistory || (id == toggleOutline && has_outline()) || id == showFind ||
                         id == toggleFind || id == findPrevious || id == findNext))
@@ -1660,12 +1699,7 @@ void Viewer::command(int id) {
         SetFocus(findEdit_);
         return;
     }
-    if (id == openFile) {
-        fs::path path;
-        const auto status = ui::choose_open_file(hwnd_, dialogState, path);
-        if (status == S_OK) open(std::move(path));
-        else if (FAILED(status)) show_status(L"파일 선택 창을 열 수 없습니다.");
-    } else if (id == switchView || id == sourceView || id == previewView) {
+    if (id == switchView || id == sourceView || id == previewView) {
         if (!document_ || (id != sourceView && !IsWindowEnabled(previewButton_))) return;
         const bool showPreview = id == switchView ? !preview_ : id == previewView;
         if (showPreview == preview_) return;
@@ -1680,12 +1714,7 @@ void Viewer::command(int id) {
     } else if (id == zoomIn || id == zoomOut || id == zoomReset) {
         set_zoom(id == zoomReset ? 0 : zoom_ + (id == zoomIn ? 1 : -1));
     } else if (id == toggleWrap) {
-        wrap_ = !wrap_;
-        SendMessageW(wrapButton_, BM_SETCHECK, wrap_ ? BST_CHECKED : BST_UNCHECKED, 0);
-        canvas_.set_wrap(wrap_);
-        if (showingSource_) source_.set_wrap(wrap_);
-        schedule_find_paint();
-        ui::write_setting(tv::wrapSettings, L"WordWrap", wrap_);
+        SendMessageW(GetParent(hwnd_), tv::readerToggleWrap, reinterpret_cast<WPARAM>(hwnd_), 0);
     } else if (id == jumpLine) {
         if (document_) {
             const auto last = document_->starts.size();
@@ -1719,18 +1748,6 @@ void Viewer::command(int id) {
         sync_view_buttons(IsWindowEnabled(previewButton_) != FALSE);
         display(line);
         update_status();
-    } else if (id == settingsMenu) {
-        menu();
-    } else if (id == normalScroll || id == smoothScroll) {
-        smoothScroll_ = id == smoothScroll;
-        tv::set_source_smooth_scroll(source_.hwnd(), smoothScroll_);
-        canvas_.set_smooth_scroll(smoothScroll_);
-        pdfView_.set_smooth_scroll(smoothScroll_);
-        if (!tv::save_smooth_scroll(smoothScroll_)) show_status(L"스크롤 설정을 저장할 수 없습니다.");
-    } else if (id == useLight || id == useDark) {
-        theme_ = id == useDark ? ui::Theme::dark : ui::Theme::light;
-        appearance(GetDpiForWindow(hwnd_));
-        if (!ui::write_theme(settings, theme_)) show_status(L"테마 설정을 저장할 수 없습니다.");
     } else if (id >= encodingStart && id < encodingStart + static_cast<int>(std::size(encodings)) && !path_.empty()) {
         defaultEncoding_ = encodings[id - encodingStart].page;
         ui::write_setting(settings, L"Encoding", defaultEncoding_);
@@ -1744,13 +1761,10 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         outlineBar_ = ui::create_pane_divider(hwnd_,ui_,ui::DividerDirection::vertical);
         historyBar_ = ui::create_pane_divider(hwnd_,ui_,ui::DividerDirection::vertical);
         if (!outlineBar_ || !historyBar_) return -1;
-        open_ = button(openFile, L"파일 열기", ui::ToolIcon::folder, ui::ToolLabel::iconOnly);
-        sourceButton_ = button(sourceView, L"원본", ui::ToolIcon::files, ui::ToolLabel::segment,
-                               WS_GROUP | BS_AUTORADIOBUTTON);
-        previewButton_ = button(previewView, L"보기", ui::ToolIcon::preview, ui::ToolLabel::segment,
-                                BS_AUTORADIOBUTTON);
-        smaller_ = button(zoomOut, L"텍스트 크기 줄이기", ui::ToolIcon::zoomOut, ui::ToolLabel::iconOnly, WS_GROUP);
-        bigger_ = button(zoomIn, L"텍스트 크기 키우기", ui::ToolIcon::zoomIn, ui::ToolLabel::iconOnly);
+        sourceButton_ = button(sourceView, L"원본", ui::ToolIcon::files, ui::ToolLabel::outlined, WS_GROUP);
+        previewButton_ = button(previewView, L"보기", ui::ToolIcon::preview, ui::ToolLabel::outlined);
+        smaller_ = button(zoomOut, L"축소", ui::ToolIcon::zoomOut, ui::ToolLabel::iconOnly, WS_GROUP);
+        bigger_ = button(zoomIn, L"확대", ui::ToolIcon::zoomIn, ui::ToolLabel::iconOnly);
         wrapButton_ = button(toggleWrap, L"자동 줄바꿈", ui::ToolIcon::wrap, ui::ToolLabel::toggle,
                              WS_GROUP | BS_CHECKBOX);
         outlineButton_ = button(toggleOutline, L"문서 목차", ui::ToolIcon::hierarchy, ui::ToolLabel::iconOnly,
@@ -1759,21 +1773,18 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
         findButton_ = button(toggleFind, L"문서에서 찾기", ui::ToolIcon::search, ui::ToolLabel::iconOnly, BS_CHECKBOX);
         reloadButton_ = button(reloadFile, L"새로 고침", ui::ToolIcon::refresh, ui::ToolLabel::iconOnly);
         historyButton_ = button(toggleHistory, L"히스토리", ui::ToolIcon::history, ui::ToolLabel::iconOnly, BS_CHECKBOX);
-        options_ = button(settingsMenu, L"설정", ui::ToolIcon::settings, ui::ToolLabel::iconMenu);
         fullscreenButton_ = button(toggleFullscreen, L"전체 화면", ui::ToolIcon::fullscreen, ui::ToolLabel::iconOnly);
-        if (!open_ || !sourceButton_ || !previewButton_ || !options_ || !bigger_ || !smaller_ || !wrapButton_ ||
+        if (!sourceButton_ || !previewButton_ || !bigger_ || !smaller_ || !wrapButton_ ||
             !outlineButton_ || !highlightButton_ || !findButton_ || !reloadButton_ || !historyButton_ ||
             !fullscreenButton_ || !canvas_.create(hwnd_, instance_)) return -1;
-        ui::add_tooltip(open_, L"파일 열기 (Ctrl+O)");
-        ui::add_tooltip(smaller_, L"텍스트 크기 줄이기");
-        ui::add_tooltip(bigger_, L"텍스트 크기 키우기");
+        ui::add_tooltip(smaller_, L"축소");
+        ui::add_tooltip(bigger_, L"확대");
         ui::add_tooltip(wrapButton_, L"자동 줄바꿈 (Alt+Z)");
         ui::add_tooltip(outlineButton_, L"문서 목차 (Ctrl+Shift+O)");
         ui::add_tooltip(highlightButton_, L"형광 강조 (Ctrl+Shift+H)");
         ui::add_tooltip(findButton_, L"문서 찾기 열기/닫기");
         ui::add_tooltip(reloadButton_, L"새로 고침 (F5)");
         ui::add_tooltip(historyButton_, L"파일 히스토리 (Ctrl+H)");
-        ui::add_tooltip(options_, L"설정");
         ui::add_tooltip(fullscreenButton_, L"전체 화면 (F11, Esc로 종료)");
         toolbar_.attach(hwnd_, ui_, settings);
         sync_view_buttons(false);
@@ -1863,6 +1874,11 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (header.hwndFrom == source_.hwnd() && header.code == SCN_STYLENEEDED) {
+            const auto end = reinterpret_cast<const SCNotification*>(lp)->position;
+            SendMessageW(header.hwndFrom, SCI_STARTSTYLING, end, 0);
+            return 0;
+        }
         if (header.hwndFrom == source_.hwnd() && header.code == SCN_UPDATEUI) {
             const auto changes = reinterpret_cast<const SCNotification*>(lp)->updated;
             if (changes & SC_UPDATE_SELECTION) source_.update_braces();
@@ -1899,6 +1915,9 @@ LRESULT Viewer::message(UINT message, WPARAM wp, LPARAM lp) {
             externallyChanged_ = true;
             if (!job_) update_status();
         }
+        return 0;
+    case textFindReady:
+        if (!pdf_) finish_find();
         return 0;
     case repaintFind:
         findPaintPending_ = false;
@@ -2002,8 +2021,8 @@ LRESULT CALLBACK Viewer::procedure(HWND window, UINT message, WPARAM wp, LPARAM 
 } // namespace
 
 std::unique_ptr<fw3::text::ReaderPane> fw3::text::create_reader(HWND parent, HINSTANCE instance,
-    const std::filesystem::path& path, size_t page, std::function<void(std::filesystem::path)> openFile) {
-    auto pane = std::make_unique<Viewer>(instance);
+    const std::filesystem::path& path, size_t page, ReaderPreferences prefs, std::function<void(std::filesystem::path)> openFile) {
+    auto pane = std::make_unique<Viewer>(instance, prefs);
     pane->requestOpen = std::move(openFile);
     if (!pane->create(parent)) return {};
     pane->open(path, {}, page);

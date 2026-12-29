@@ -10,50 +10,67 @@ namespace edit {
 namespace {
 namespace ui=fw3::ui;
 constexpr UINT_PTR previewTimer=1;
+constexpr UINT previewDone=WM_APP+17;
 constexpr SIZE previewSize{416,180};
 
-struct PreviewResult {
-    unsigned generation{};
-    ExportPreview preview;
-};
 struct PreviewState {
-    std::atomic<unsigned> generation{};
-    std::atomic<std::shared_ptr<PreviewResult>> result;
+    std::stop_source cancel;
+    ExportPreview preview;
+    std::atomic<bool> ready{};
 };
 struct PreviewRequest {
-    std::shared_ptr<PreviewState> state;
-    unsigned generation{};
+    HWND window{};
+    std::shared_ptr<PreviewState> state=std::make_shared<PreviewState>();
     std::filesystem::path path;
     std::shared_ptr<Image> source;
     ExportPreset preset;
 };
+// Composite once on the worker. A small preview may share the document's
+// pixels, so never paint a checkerboard directly into the source.
+void prepare_checker(std::shared_ptr<Image>& image) {
+    const auto pixels=image->row(0);
+    if(std::all_of(pixels,pixels+image->count(),[](Pixel p){return (p>>24)==255;})) return;
+    auto opaque=allocate(image->width,image->height);
+    for(int y=0;y<image->height;++y) for(int x=0;x<image->width;++x) {
+        const auto color=image->row(y)[x],alpha=color>>24;
+        const unsigned checker=(x/8+y/8)%2?199:233;
+        Pixel result=0xff000000u;
+        for(unsigned shift=0;shift<24;shift+=8)
+            result|=(((color>>shift&255)*alpha+checker*(255-alpha)+127)/255)<<shift;
+        opaque->row(y)[x]=result;
+    }
+    image=std::move(opaque);
+}
+
 void CALLBACK preview_worker(PTP_CALLBACK_INSTANCE,void* raw) {
     std::unique_ptr<PreviewRequest> job(static_cast<PreviewRequest*>(raw));
     auto& state=*job->state;
-    if(state.generation!=job->generation) return;
-    auto result=std::make_shared<PreviewResult>();
-    result->generation=job->generation;
-    try {
+    const auto stop=state.cancel.get_token();
+    if(!stop.stop_requested()) try {
         Apartment com(COINIT_MULTITHREADED);
-        if(!job->source) result->preview.image=fit_preview(composite(open_document(job->path)),previewSize);
-        else if(job->preset.format==Format::jpeg) result->preview=jpeg_preview(job->source,job->preset,previewSize);
+        if(!job->source) state.preview.image=open_preview(job->path,previewSize,stop);
+        else if(job->preset.format==Format::jpeg) state.preview=jpeg_preview(job->source,job->preset,previewSize,stop);
         else {
             const auto scale=std::min({1.,double(previewSize.cx)/job->preset.width,double(previewSize.cy)/job->preset.height});
-            result->preview.image=resize_export(job->source,{std::max(1L,LONG(std::lround(job->preset.width*scale))),
-                std::max(1L,LONG(std::lround(job->preset.height*scale)))});
+            state.preview.image=resize_export(job->source,{std::max(1L,LONG(std::lround(job->preset.width*scale))),
+                std::max(1L,LONG(std::lround(job->preset.height*scale)))},stop);
         }
-    } catch(...) {}
-    if(state.generation==job->generation) state.result.store(std::move(result));
+        if(state.preview.image&&!stop.stop_requested()) prepare_checker(state.preview.image);
+    } catch(...) {state.preview={};}
+    state.ready.store(true);
+    // A stale job must also wake the dialog to pick up newer input. The
+    // message owns no pointers, including when the dialog has closed.
+    PostMessageW(job->window,previewDone,0,0);
 }
 
 struct OutputDialog {
     ui::DialogAppearance appearance;
-    std::shared_ptr<PreviewState> state=std::make_shared<PreviewState>();
+    std::shared_ptr<PreviewState> state;
     std::shared_ptr<Image> displayed,source;
     std::vector<std::filesystem::path> candidates;
     std::optional<ExportPreset> exportChoice;
     size_t recoveryChoice{};
-    bool queued{},setting{};
+    bool setting{};
     explicit OutputDialog(ui::Theme theme):appearance(theme) {}
 };
 std::wstring recovery_name(const std::filesystem::path& path) {
@@ -66,12 +83,12 @@ std::wstring recovery_name(const std::filesystem::path& path) {
 }
 
 void queue_preview(HWND window,OutputDialog& dialog) {
-    ++dialog.state->generation;
+    if(dialog.state) dialog.state->cancel.request_stop();
     dialog.displayed.reset();
-    dialog.queued=true;
+    SetDlgItemTextW(window,ID_OUTPUT_PREVIEW,L"미리보기 준비 중");
     InvalidateRect(GetDlgItem(window,ID_OUTPUT_PREVIEW),nullptr,FALSE);
     SetDlgItemTextW(window,ID_OUTPUT_STATUS,L"미리보기 준비 중…");
-    SetTimer(window,previewTimer,140,nullptr);
+    if(!dialog.state) SetTimer(window,previewTimer,24,nullptr);
 }
 
 std::optional<ExportPreset> export_fields(HWND window) {
@@ -111,21 +128,6 @@ void paint_preview(const DRAWITEMSTRUCT& item,const OutputDialog& dialog) {
     BITMAPINFO info{};
     info.bmiHeader={sizeof(BITMAPINFOHEADER),preview->width,-preview->height,1,32,BI_RGB};
     const auto* pixels=preview->pixels.get();
-    std::vector<Pixel> opaque;
-    if(std::any_of(pixels,pixels+preview->count(),[](Pixel value){return (value>>24)!=255;})) {
-        opaque.resize(preview->count());
-        for(int y=0;y<preview->height;++y) for(int x=0;x<preview->width;++x) {
-            const auto index=size_t(y)*preview->width+x;
-            const auto color=pixels[index];
-            const auto alpha=color>>24;
-            const unsigned checker=(x/8+y/8)%2?199:233;
-            Pixel result=0xff000000u;
-            for(unsigned shift=0;shift<24;shift+=8)
-                result|=(((color>>shift&255)*alpha+checker*(255-alpha)+127)/255)<<shift;
-            opaque[index]=result;
-        }
-        pixels=opaque.data();
-    }
     SetStretchBltMode(item.hDC,HALFTONE);
     StretchDIBits(item.hDC,(frame.left+frame.right-w)/2,(frame.top+frame.bottom-h)/2,w,h,
         0,0,preview->width,preview->height,pixels,&info,DIB_RGB_COLORS,SRCCOPY);
@@ -163,50 +165,68 @@ INT_PTR CALLBACK output_dialog(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
         return TRUE;
     }
     if(!dialog) return FALSE;
+    if(msg==WM_DESTROY&&dialog->state) dialog->state->cancel.request_stop();
     if(msg==WM_DRAWITEM&&wp==ID_OUTPUT_PREVIEW) {
         paint_preview(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp),*dialog);
         return TRUE;
     }
-    if(msg==WM_TIMER&&wp==previewTimer) {
-        if(std::exchange(dialog->queued,false)) {
+    if(msg==previewDone||(msg==WM_TIMER&&wp==previewTimer)) {
+        if(msg==previewDone) {
+            if(!dialog->state||!dialog->state->ready.load()) return TRUE;
+            auto done=std::move(dialog->state);
+            if(!done->cancel.stop_requested()) {
+                dialog->displayed=std::move(done->preview.image);
+                const auto text=done->preview.bytes?std::to_wstring(done->preview.bytes)+L" 바이트":
+                    dialog->displayed?L"":L"미리보기를 열 수 없습니다.";
+                SetDlgItemTextW(window,ID_OUTPUT_STATUS,text.c_str());
+                std::wstring name=L"미리보기를 열 수 없습니다.";
+                if(dialog->displayed) {
+                    name=L"미리보기 "+std::to_wstring(dialog->displayed->width)+L" × "+
+                        std::to_wstring(dialog->displayed->height)+L" 픽셀";
+                    if(done->preview.bytes) name+=L", "+text;
+                }
+                SetDlgItemTextW(window,ID_OUTPUT_PREVIEW,name.c_str());
+                InvalidateRect(GetDlgItem(window,ID_OUTPUT_PREVIEW),nullptr,FALSE);
+                return TRUE;
+            }
+        }
+        KillTimer(window,previewTimer);
+        if(!dialog->state) {
             auto job=std::make_unique<PreviewRequest>();
-            job->state=dialog->state;
-            job->generation=dialog->state->generation;
+            job->window=window;
             if(dialog->source) {
                 const auto preset=export_fields(window);
                 if(!preset) {
                     SetDlgItemTextW(window,ID_OUTPUT_STATUS,L"크기와 화질을 확인하세요.");
-                    KillTimer(window,previewTimer);
+                    SetDlgItemTextW(window,ID_OUTPUT_PREVIEW,L"크기와 화질을 확인하세요.");
                     return TRUE;
                 }
                 job->source=dialog->source;job->preset=*preset;
             } else {
                 const auto index=SendDlgItemMessageW(window,ID_RECOVERY_LIST,LB_GETCURSEL,0,0);
-                if(index<0||size_t(index)>=dialog->candidates.size()) {KillTimer(window,previewTimer);return TRUE;}
+                if(index<0||size_t(index)>=dialog->candidates.size()) return TRUE;
                 job->path=dialog->candidates[index];
             }
-            if(TrySubmitThreadpoolCallback(preview_worker,job.get(),nullptr)) job.release();
-            else {SetDlgItemTextW(window,ID_OUTPUT_STATUS,L"미리보기를 시작하지 못했습니다.");KillTimer(window,previewTimer);}
-        } else if(const auto done=dialog->state->result.exchange(nullptr);done&&done->generation==dialog->state->generation) {
-            dialog->displayed=done->preview.image;
-            const auto text=done->preview.bytes?std::to_wstring(done->preview.bytes)+L" 바이트":
-                dialog->displayed?L"":L"미리보기를 열 수 없습니다.";
-            SetDlgItemTextW(window,ID_OUTPUT_STATUS,text.c_str());
-            InvalidateRect(GetDlgItem(window,ID_OUTPUT_PREVIEW),nullptr,FALSE);
-            KillTimer(window,previewTimer);
+            dialog->state=job->state;
+            if(TrySubmitThreadpoolCallback(preview_worker,job.get(),nullptr)) {
+                job.release();
+            } else {
+                dialog->state.reset();
+                SetDlgItemTextW(window,ID_OUTPUT_STATUS,L"미리보기를 시작하지 못했습니다.");
+                SetDlgItemTextW(window,ID_OUTPUT_PREVIEW,L"미리보기를 시작하지 못했습니다.");
+            }
         }
         return TRUE;
     }
     if(msg!=WM_COMMAND||dialog->setting) return FALSE;
     const auto id=LOWORD(wp),notice=HIWORD(wp);
-    if(id==IDCANCEL) {++dialog->state->generation;EndDialog(window,IDCANCEL);return TRUE;}
+    if(id==IDCANCEL) {EndDialog(window,IDCANCEL);return TRUE;}
     if(!dialog->source) {
         if(id==ID_RECOVERY_LIST&&notice==LBN_SELCHANGE) queue_preview(window,*dialog);
         else if(id==IDOK||(id==ID_RECOVERY_LIST&&notice==LBN_DBLCLK)) {
             const auto index=SendDlgItemMessageW(window,ID_RECOVERY_LIST,LB_GETCURSEL,0,0);
             if(index>=0&&size_t(index)<dialog->candidates.size()) {
                 dialog->recoveryChoice=size_t(index);
-                ++dialog->state->generation;
                 EndDialog(window,IDOK);
             }
         } else return FALSE;
@@ -227,7 +247,6 @@ INT_PTR CALLBACK output_dialog(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
                 L"프리셋을 저장했습니다.":L"프리셋을 저장하지 못했습니다.");
         } else {
             dialog->exportChoice=*preset;
-            ++dialog->state->generation;
             EndDialog(window,IDOK);
         }
         return TRUE;

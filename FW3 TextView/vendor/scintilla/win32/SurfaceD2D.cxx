@@ -165,6 +165,57 @@ constexpr D2D1_TEXT_ANTIALIAS_MODE DWriteMapFontQuality(FontQuality extraFontFla
 }
 
 struct FontDirectWrite : public FontWin {
+	// Keep shaping results for short runs between measurement and drawing.
+	// A font is specific to a DPI, size, face and style. Layout workers never
+	// mutate or consult the owning UI thread's cache.
+	struct Run {
+		TextLayout layout;
+#ifdef FW3_LIGHTWEIGHT_DC
+		// The split point is deterministic for an isolated colour glyph.
+		TextLayout prefix;
+#endif
+		std::wstring text;
+	};
+	const DWORD ownerThread = ::GetCurrentThreadId();
+	static constexpr size_t count = 64;
+	mutable std::unique_ptr<Run[]> runs;
+	// Nearby free slots absorb collisions between visible rows. Keep the
+	// probe bounded and evict the home slot only when all eight are busy.
+	Run &Lookup(std::wstring_view text) const noexcept {
+		const size_t start = std::hash<std::wstring_view>{}(text) % count;
+		for (size_t i = 0; i < 8; ++i) {
+			Run &candidate = runs[(start + i) % count];
+			if (!candidate.layout || candidate.text == text)
+				return candidate;
+		}
+		return runs[start];
+	}
+	TextLayout Layout(std::wstring_view text, FLOAT width=10000.0f, FLOAT height=1000.0f) const {
+		if (text.empty() || text.size() > 128 || ::GetCurrentThreadId() != ownerThread)
+			return LayoutCreate(text, pTextFormat.Get(), width, height);
+		// Reserve one shared slot for repeated text after a colour glyph.
+		if (!runs) runs = std::make_unique<Run[]>(count + 1);
+		Run &run = Lookup(text);
+		if (run.layout && run.text == text &&
+			(run.layout->GetMaxWidth() == width || SUCCEEDED(run.layout->SetMaxWidth(width))) &&
+			(run.layout->GetMaxHeight() == height || SUCCEEDED(run.layout->SetMaxHeight(height))))
+			return run.layout;
+		TextLayout layout = LayoutCreate(text, pTextFormat.Get(), width, height);
+		// A short line number is cheap to shape. On a hash collision keep
+		// the longer multilingual run for the next repaint or zoom cycle.
+		if (run.layout && text.size() <= 10 && run.text.size() > 10 &&
+			text.find_first_not_of(L"0123456789 ") == text.npos &&
+			std::any_of(run.text.begin(), run.text.end(), [](wchar_t ch) { return ch > 127; }))
+			return layout;
+		if (layout) {
+#ifdef FW3_LIGHTWEIGHT_DC
+			run.prefix.Reset();
+#endif
+			run.text.assign(text);
+			run.layout = layout;
+		}
+		return layout;
+	}
 	ComPtr<IDWriteTextFormat> pTextFormat;
 	FontQuality extraFontFlag = FontQuality::QualityDefault;
 	CharacterSet characterSet = CharacterSet::Ansi;
@@ -333,12 +384,112 @@ class SurfaceD2D : public Surface, public ISetRenderingParams {
 	int deviceScaleFactor = 1;
 	std::shared_ptr<RenderingParams> renderingParams;
 
+#ifdef FW3_LIGHTWEIGHT_DC
+	ColourTiles *colourTiles = nullptr; // Borrowed only for this paint.
+	// Keep complex scripts, joiners and variation sequences on DirectWrite.
+	bool DrawColourToken(D2D1_POINT_2F origin, IDWriteTextLayout *layout,
+		const FontDirectWrite *font, std::wstring_view text) {
+		if (!colourTiles || text.size() < 2 || text.size() > 256 || deviceScaleFactor != 1 ||
+			d2dDrawTextOptions == D2D1_DRAW_TEXT_OPTIONS_NONE) return false;
+		const auto pos = text.find_first_of(L"\xD83C\xD83D\xD83E");
+		if (pos == text.npos || pos + 2 > text.size() || !IS_LOW_SURROGATE(text[pos + 1]) ||
+			(pos && text[pos-1] != L' ') || (pos + 2 < text.size() && text[pos + 2] != L' ')) return false;
+		const unsigned scalar = 0x10000u + ((text[pos] - 0xD800u) << 10) + (text[pos + 1] - 0xDC00u);
+		if (scalar < 0x1F300 || scalar > 0x1FAFF || (scalar >= 0x1F3FB && scalar <= 0x1F3FF)) return false;
+		for (size_t i = 0; i < text.size(); ++i) {
+			if (i == pos) { ++i; continue; }
+			const auto ch = text[i];
+			if (!((ch >= 32 && ch < 127) || (ch >= 0xAC00 && ch <= 0xD7A3) ||
+				(ch >= 0x4E00 && ch <= 0x9FFF))) return false;
+		}
+		float x{}, y{};
+		DWRITE_HIT_TEST_METRICS hit{};
+		if (FAILED(layout->HitTestTextPosition(static_cast<UINT32>(pos), FALSE, &x, &y, &hit)) ||
+			hit.length != 2 || hit.bidiLevel || hit.width <= 0 || hit.width > 96 || hit.height > 96) return false;
+		const auto colour = pBrush->GetColor();
+		const auto left = std::floor(origin.x + x);
+		const auto top = std::floor(origin.y);
+		const float dx = origin.x + x-left, dy = origin.y-top;
+		auto &[tiles, nextTile, seen] = *colourTiles;
+		ColourTiles::ColourTile *tile = nullptr;
+		for (auto &entry : tiles) {
+			if (entry.image && entry.format.Get() == font->pTextFormat.Get() &&
+				entry.pair[0] == text[pos] && entry.pair[1] == text[pos + 1] &&
+				entry.phaseX == dx && entry.phaseY == dy && entry.quality == fontQuality &&
+				!std::memcmp(&colour, &entry.ink, sizeof(colour))) {
+				tile = &entry;
+				break;
+			}
+		}
+		constexpr float pad = 8;
+		if (!tile) {
+			// Skip allocating a bitmap for a one-off symbol.
+			auto &last = seen[scalar % std::size(seen)];
+			if (std::exchange(last, scalar) != scalar) return false;
+			const auto glyph = LayoutCreate(text.substr(pos, 2), font->pTextFormat.Get(), hit.width, hit.height);
+			DWRITE_TEXT_METRICS metrics{};
+			if (!glyph || FAILED(glyph->GetMetrics(&metrics)) || metrics.width != hit.width ||
+				metrics.height > 96) return false;
+			DWRITE_OVERHANG_METRICS overhang{};
+			if (FAILED(glyph->GetOverhangMetrics(&overhang)) || overhang.left > pad-1 || overhang.top > pad-1 ||
+				overhang.right > pad-1 || overhang.bottom > pad-1) return false;
+			const auto size = D2D1::SizeF(std::ceil(hit.width)+2*pad, std::ceil(std::max(hit.height, metrics.height))+2*pad);
+			ComPtr<ID2D1BitmapRenderTarget> buffer;
+			if (FAILED(pRenderTarget->CreateCompatibleRenderTarget(size, &buffer))) return false;
+			BrushSolid brush;
+			if (FAILED(buffer->CreateSolidColorBrush(colour, &brush))) return false;
+			buffer->BeginDraw();
+			buffer->Clear(D2D1::ColorF(0u, 0.0f));
+			buffer->DrawTextLayout({pad+dx, pad+dy}, glyph.Get(), brush.Get(), d2dDrawTextOptions);
+			ComPtr<ID2D1Bitmap> image;
+			if (FAILED(buffer->EndDraw()) || FAILED(buffer->GetBitmap(&image))) return false;
+			tile = &tiles[nextTile++ % std::size(tiles)];
+			*tile = {std::move(image), font->pTextFormat, colour, {text[pos], text[pos + 1]}, dx, dy, fontQuality};
+		}
+		FontDirectWrite::Run *cached = nullptr;
+		if (::GetCurrentThreadId() == font->ownerThread && font->runs && text.size() <= 128) {
+			auto &entry = font->Lookup(text);
+			if (entry.layout.Get() == layout) cached = &entry;
+		}
+		TextLayout prefix, suffix;
+		if (pos) {
+			if (cached) prefix = cached->prefix;
+			if (!prefix) {
+				prefix = LayoutCreate(text.substr(0, pos), font->pTextFormat.Get());
+				if (cached) cached->prefix = prefix;
+			}
+		}
+		if (pos + 2 < text.size()) {
+			const auto tail = text.substr(pos + 2);
+			auto *shared = cached ? &font->runs[FontDirectWrite::count] : nullptr;
+			if (shared && shared->text == tail) suffix = shared->layout;
+			if (!suffix) {
+				suffix = LayoutCreate(tail, font->pTextFormat.Get());
+				if (shared && suffix) {
+					shared->text.assign(tail);
+					shared->layout = suffix;
+				}
+			}
+		}
+		if ((pos && !prefix) || (pos + 2 < text.size() && !suffix)) return false;
+		if (prefix) pRenderTarget->DrawTextLayout(origin, prefix.Get(), pBrush.Get(), d2dDrawTextOptions);
+		const auto size = tile->image->GetSize();
+		pRenderTarget->DrawBitmap(tile->image.Get(), D2D1::RectF(left-pad, top-pad, left-pad+size.width, top-pad+size.height),
+			1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+		if (suffix) pRenderTarget->DrawTextLayout({origin.x + x+hit.width, origin.y}, suffix.Get(), pBrush.Get(), d2dDrawTextOptions);
+		return true;
+	}
+#endif
+
 	void Clear() noexcept;
 	void SetFontQuality(FontQuality extraFontFlag);
 	HRESULT GetBitmap(ID2D1Bitmap **ppBitmap);
 	void SetDeviceScaleFactor(const ID2D1RenderTarget *const pD2D1RenderTarget) noexcept;
 
 public:
+#ifdef FW3_LIGHTWEIGHT_DC
+	void UseColourTiles(ColourTiles &cache) noexcept { colourTiles = &cache; }
+#endif
 	SurfaceD2D() noexcept = default;
 	SurfaceD2D(ID2D1RenderTarget *pRenderTargetCompatible, int width, int height, SurfaceMode mode_, int logPixelsY_) noexcept;
 	// Deleted so SurfaceD2D objects can not be copied.
@@ -435,6 +586,9 @@ SurfaceD2D::~SurfaceD2D() noexcept {
 }
 
 void SurfaceD2D::Clear() noexcept {
+#ifdef FW3_LIGHTWEIGHT_DC
+	colourTiles = nullptr;
+#endif
 	pBrush = nullptr;
 	if (pRenderTarget) {
 		while (clipsActive) {
@@ -493,7 +647,10 @@ void SurfaceD2D::SetMode(SurfaceMode mode_) {
 }
 
 HRESULT SurfaceD2D::GetBitmap(ID2D1Bitmap **ppBitmap) {
-	PLATFORM_ASSERT(pBitmapRenderTarget);
+	if (!pBitmapRenderTarget) {
+		*ppBitmap = nullptr;
+		return E_FAIL;
+	}
 	return pBitmapRenderTarget->GetBitmap(ppBitmap);
 }
 
@@ -659,6 +816,7 @@ void SurfaceD2D::FillRectangleAligned(PRectangle rc, Fill fill) {
 }
 
 void SurfaceD2D::FillRectangle(PRectangle rc, Surface &surfacePattern) {
+	if (!pRenderTarget) return;
 	SurfaceD2D *psurfOther = dynamic_cast<SurfaceD2D *>(&surfacePattern);
 	PLATFORM_ASSERT(psurfOther);
 	if (!psurfOther) {
@@ -906,6 +1064,7 @@ void SurfaceD2D::Stadium(PRectangle rc, FillStroke fillStroke, Ends ends) {
 }
 
 void SurfaceD2D::Copy(PRectangle rc, Point from, Surface &surfaceSource) {
+	if (!pRenderTarget) return;
 	SurfaceD2D &surfOther = dynamic_cast<SurfaceD2D &>(surfaceSource);
 	ComPtr<ID2D1Bitmap> pBitmap;
 	const HRESULT hr = surfOther.GetBitmap(pBitmap.GetAddressOf());
@@ -1321,14 +1480,17 @@ void SurfaceD2D::DrawTextCommon(PRectangle rc, const Font *font_, XYPOSITION yba
 		}
 
 		// Explicitly creating a text layout appears a little faster
-		TextLayout pTextLayout = LayoutCreate(
+		TextLayout pTextLayout = pfm->Layout(
 				tbuf.AsView(),
-				pfm->pTextFormat.Get(),
 				static_cast<FLOAT>(rc.Width()),
 				static_cast<FLOAT>(rc.Height()));
 		if (pTextLayout) {
 			const D2D1_POINT_2F origin = DPointFromPoint(Point(rc.left, ybase - pfm->yAscent));
-			pRenderTarget->DrawTextLayout(origin, pTextLayout.Get(), pBrush.Get(), d2dDrawTextOptions);
+
+#ifdef FW3_LIGHTWEIGHT_DC
+			if (!DrawColourToken(origin, pTextLayout.Get(), pfm, tbuf.AsView()))
+#endif
+				pRenderTarget->DrawTextLayout(origin, pTextLayout.Get(), pBrush.Get(), d2dDrawTextOptions);
 		}
 
 		if (fuOptions & ETO_CLIPPED) {
@@ -1369,8 +1531,8 @@ void SurfaceD2D::DrawTextTransparent(PRectangle rc, const Font *font_, XYPOSITIO
 	}
 }
 
-HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteTextFormat *pTextFormat) {
-	if (!pTextFormat) {
+HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, const FontDirectWrite *font) {
+	if (!font->pTextFormat) {
 		// Unexpected failure like no access to DirectWrite so give up.
 		return E_FAIL;
 	}
@@ -1378,7 +1540,7 @@ HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteText
 	// Initialize poses for safety.
 	std::fill(poses.buffer, poses.buffer + tbuf.tlen, 0.0f);
 	// Create a layout
-	TextLayout pTextLayout = LayoutCreate(tbuf.AsView(), pTextFormat);
+	TextLayout pTextLayout = font->Layout(tbuf.AsView());
 	if (!pTextLayout) {
 		return E_FAIL;
 	}
@@ -1408,7 +1570,7 @@ void SurfaceD2D::MeasureWidths(const Font *font_, std::string_view text, XYPOSIT
 	const int codePageText = pfm->CodePageText(mode.codePage);
 	const TextWide tbuf(text, codePageText);
 	TextPositions poses(tbuf.tlen);
-	if (FAILED(MeasurePositions(poses, tbuf, pfm->pTextFormat.Get()))) {
+	if (FAILED(MeasurePositions(poses, tbuf, pfm))) {
 		return;
 	}
 	if (codePageText == CpUtf8) {
@@ -1505,7 +1667,7 @@ void SurfaceD2D::MeasureWidthsUTF8(const Font *font_, std::string_view text, XYP
 	const FontDirectWrite *pfm = FontDirectWrite::Cast(font_);
 	const TextWide tbuf(text, CpUtf8);
 	TextPositions poses(tbuf.tlen);
-	if (FAILED(MeasurePositions(poses, tbuf, pfm->pTextFormat.Get()))) {
+	if (FAILED(MeasurePositions(poses, tbuf, pfm))) {
 		return;
 	}
 	// Map the widths given for UTF-16 characters back onto the UTF-8 input string
@@ -1683,7 +1845,26 @@ void ReleaseD2D() noexcept {
 	ReleaseLibrary(hDLLD2D);
 }
 
+#ifdef FW3_LIGHTWEIGHT_DC
+void BindColourTiles(Surface *surface, ColourTiles &cache) noexcept {
+	if (auto *direct = dynamic_cast<SurfaceD2D *>(surface))
+		direct->UseColourTiles(cache);
+}
+
+void ReleaseFontLayouts(const Font *font) noexcept {
+	if (const auto *direct = dynamic_cast<const FontDirectWrite *>(font);
+		direct && direct->ownerThread == ::GetCurrentThreadId())
+		direct->runs.reset();
+}
+#endif
+
 HRESULT CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *renderTargetProperties, DCRenderTarget &dcRT) noexcept {
+#ifdef FW3_LIGHTWEIGHT_DC
+	// Avoid initializing a GPU device for Scintilla's GDI-interoperable DC.
+	auto props = *renderTargetProperties;
+	props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+	if (SUCCEEDED(pD2DFactory->CreateDCRenderTarget(&props, dcRT.ReleaseAndGetAddressOf()))) return S_OK;
+#endif
 	return pD2DFactory->CreateDCRenderTarget(renderTargetProperties, dcRT.ReleaseAndGetAddressOf());
 }
 

@@ -45,11 +45,15 @@ class BackupWriter {
 public:
     void submit(HWND window, UINT message, BackupJob job);
     std::vector<BackupResult> take_results();
+    // For recovery workers only. The UI must remain responsive while writing.
+    void wait_for_copy(const fs::path& copy);
     void finish();
 
 private:
     std::mutex mutex_;
     std::condition_variable_any changed_;
+    std::condition_variable settled_;
+    const fs::path* writing_{}; // Active job's path, accessed only under mutex_.
     std::deque<BackupJob> pending_;
     std::vector<BackupResult> results_;
     std::jthread worker_;

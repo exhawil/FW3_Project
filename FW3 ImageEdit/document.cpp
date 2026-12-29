@@ -1,6 +1,7 @@
 #include "document.hpp"
 #include "draw.hpp"
 #include "raster_simd.hpp"
+#include "raster_rows.hpp"
 #include "selection.hpp"
 #include <algorithm>
 #include <bit>
@@ -15,7 +16,8 @@ namespace edit {
 namespace {
 constexpr std::wstring_view baseName = L"배경";
 constexpr std::wstring_view modes[] = {L"normal",L"multiply",L"screen",L"overlay",
-    L"darken",L"lighten",L"difference",L"exclusion",L"hard-light",L"additive",L"color-dodge",L"color-burn"};
+    L"darken",L"lighten",L"difference",L"exclusion",L"hard-light",L"additive",L"color-dodge",L"color-burn",
+    L"soft-light",L"subtract",L"divide"};
 static_assert(std::size(modes)==unsigned(Blend::count));
 constexpr std::wstring_view alignments[]{L"left",L"horizontal-center",L"right",L"top",L"vertical-center",L"bottom",L"center"};
 static_assert(std::size(alignments)==unsigned(LayerAlign::count));
@@ -48,6 +50,26 @@ unsigned color_dodge(unsigned s,unsigned d) {
     return std::min(255u,(d*255+denominator/2)/denominator);
 }
 
+// Compute only on the first use of soft light. Both compositors use exactly
+// the same rounded values, without a square root per pixel or an embedded LUT.
+struct SoftLight {
+    uint8_t channel[256][256];
+    SoftLight() {
+        for(unsigned d=0;d<256;++d) {
+            const double b=d/255.;
+            const double curve=b<=.25?((16*b-12)*b+4)*b:std::sqrt(b);
+            for(unsigned s=0;s<256;++s) {
+                const double delta=s<128?b*(1-b):curve-b;
+                channel[s][d]=uint8_t(d+(2.*s-255)*delta+.5);
+            }
+        }
+    }
+};
+const SoftLight& soft_light() {
+    static const SoftLight table;
+    return table;
+}
+
 unsigned channel_blend(unsigned s,unsigned d,Blend mode) {
     switch (mode) {
     case Blend::normal: return s;
@@ -62,6 +84,9 @@ unsigned channel_blend(unsigned s,unsigned d,Blend mode) {
     case Blend::additive: return std::min(255u,s+d);
     case Blend::colorDodge: return color_dodge(s,d);
     case Blend::colorBurn: return 255-color_dodge(255-s,255-d);
+    case Blend::softLight: return soft_light().channel[s][d];
+    case Blend::subtract: return d>s?d-s:0;
+    case Blend::divide: return color_dodge(255-s,d);
     case Blend::count: break;
     }
     return s;
@@ -156,6 +181,15 @@ __m128i blend_channels16(__m128i source,__m128i backdrop,Blend mode) {
     case Blend::additive: return _mm_min_epi16(max,_mm_add_epi16(source,backdrop));
     case Blend::colorDodge: return color_dodge16(source,backdrop);
     case Blend::colorBurn: return inverse(color_dodge16(inverse(source),inverse(backdrop)));
+    case Blend::subtract: return _mm_subs_epu16(backdrop,source);
+    case Blend::divide: return color_dodge16(inverse(source),backdrop);
+    case Blend::softLight: {
+        alignas(16) uint16_t index[8];
+        _mm_store_si128(reinterpret_cast<__m128i*>(index),_mm_or_si128(_mm_slli_epi16(source,8),backdrop));
+        const auto& table=soft_light();
+        for(auto& i:index) i=table.channel[i>>8][i&255];
+        return _mm_load_si128(reinterpret_cast<const __m128i*>(index));
+    }
     case Blend::hardLight:
         std::swap(source,backdrop);
         [[fallthrough]];
@@ -214,8 +248,89 @@ __m128i composite_partial16(__m128i source,__m128i backdrop,Blend mode) {
     return _mm_or_si128(_mm_andnot_si128(skipped,result),_mm_and_si128(skipped,backdrop));
 }
 
+using RowKind=LayerPreviewRows::Kind;
+
+RowKind classify_row(const Pixel* src,const Pixel* under,int width,unsigned alpha) {
+    if((src[width-1]>>24)!=alpha||(under[width-1]>>24)!=255) return RowKind::variable;
+    const auto s=_mm_set1_epi32(static_cast<int>(src[0])),d=_mm_set1_epi32(static_cast<int>(under[0]));
+    const auto zero=_mm_setzero_si128();
+    auto front=zero,back=zero;
+    int x=0;
+    for(;x+4<=width;x+=4) {
+        const auto a=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+x));
+        const auto b=_mm_loadu_si128(reinterpret_cast<const __m128i*>(under+x));
+        front=_mm_or_si128(front,_mm_xor_si128(a,s));
+        back=_mm_or_si128(back,_mm_xor_si128(b,d));
+    }
+    const auto changed=_mm_or_si128(front,back);
+    if(_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_srli_epi32(changed,24),zero))!=0xffff) return RowKind::variable;
+    bool flatSrc=_mm_movemask_epi8(_mm_cmpeq_epi32(front,zero))==0xffff;
+    bool flatBase=_mm_movemask_epi8(_mm_cmpeq_epi32(back,zero))==0xffff;
+    for(;x<width;++x) {
+        if((src[x]>>24)!=alpha||(under[x]>>24)!=255) return RowKind::variable;
+        flatSrc=flatSrc&&src[x]==src[0];
+        flatBase=flatBase&&under[x]==under[0];
+    }
+    if(flatSrc) return flatBase?RowKind::flat:RowKind::flatSource;
+    return flatBase?RowKind::flatBackdrop:RowKind::constantAlpha;
+}
+
+bool blend_constant_alpha(const Pixel* src,const Pixel* under,Pixel* dst,int width,unsigned opacity,
+                          RowKind* cached) {
+    if(width<64||(under[0]>>24)!=255) return false;
+    const unsigned alpha=src[0]>>24;
+    if(!alpha||(alpha==255&&opacity==100)) return false;
+    auto kind=cached?*cached:RowKind::unknown;
+    if(kind==RowKind::unknown) {
+        kind=classify_row(src,under,width,alpha);
+        if(cached) *cached=kind;
+    }
+    if(kind==RowKind::variable) return false;
+    if(kind==RowKind::flat) {
+        std::fill_n(dst,width,over(under[0],src[0],opacity,Blend::normal));
+        return true;
+    }
+    const auto zero=_mm_setzero_si128();
+    int x;
+    const auto weight=_mm_set1_epi16(short((alpha*opacity+50)/100));
+    const auto remaining=_mm_sub_epi16(_mm_set1_epi16(255),weight);
+    // A uniform foreground or backdrop contributes the same weighted channels
+    // to every pixel. Read the other row once, even when it aliases dst.
+    if(kind==RowKind::flatSource||kind==RowKind::flatBackdrop) {
+        const bool fixedSource=kind==RowKind::flatSource;
+        const auto* variable=fixedSource?under:src;
+        const auto factor=fixedSource?remaining:weight;
+        const auto solid=_mm_set1_epi32(static_cast<int>(fixedSource?src[0]:under[0]));
+        const auto term=_mm_mullo_epi16(_mm_unpacklo_epi8(solid,zero),fixedSource?weight:remaining);
+        const auto mixSolid=[&](__m128i pixels) {
+            return round_bgra16_div255(_mm_add_epi16(_mm_mullo_epi16(pixels,factor),term));
+        };
+        for(x=0;x+4<=width;x+=4) {
+            const auto v=_mm_loadu_si128(reinterpret_cast<const __m128i*>(variable+x));
+            const auto low=mixSolid(_mm_unpacklo_epi8(v,zero));
+            const auto high=mixSolid(_mm_unpackhi_epi8(v,zero));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+x),
+                _mm_or_si128(_mm_packus_epi16(low,high),_mm_set1_epi32(-16777216)));
+        }
+    } else {
+        const auto mix=[&](__m128i a,__m128i b){
+            return round_bgra16_div255(_mm_add_epi16(_mm_mullo_epi16(a,weight),_mm_mullo_epi16(b,remaining)));
+        };
+        for(x=0;x+4<=width;x+=4) {
+            const auto a=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+x));
+            const auto b=_mm_loadu_si128(reinterpret_cast<const __m128i*>(under+x));
+            const auto low=mix(_mm_unpacklo_epi8(a,zero),_mm_unpacklo_epi8(b,zero));
+            const auto high=mix(_mm_unpackhi_epi8(a,zero),_mm_unpackhi_epi8(b,zero));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+x),
+                _mm_or_si128(_mm_packus_epi16(low,high),_mm_set1_epi32(-16777216)));
+        }
+    }
+    for(;x<width;++x) dst[x]=over(under[x],src[x],opacity,Blend::normal);
+    return true;
+}
+
 template<bool Masked,bool DefaultAlpha,bool Normal=true>
-void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const Image* mask) {
+void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const Image* mask,const Image* base,RowKind* rows=nullptr) {
     const int width=region.right-region.left;
     const auto mode=Normal?Blend::normal:layer.blend;
     const auto zero=_mm_setzero_si128(),opaque=_mm_set1_epi32(255);
@@ -224,6 +339,9 @@ void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const
     for(int y=region.top;y<region.bottom;++y) {
         auto dst=output.row(y-origin.y)+(region.left-origin.x);
         const auto src=layer.image->row(y)+region.left;
+        const auto under=base?base->row(y)+region.left:dst;
+        if constexpr(Normal&&!Masked)
+            if(blend_constant_alpha(src,under,dst,width,layer.opacity,rows?rows+(y-origin.y):nullptr)) continue;
         const Pixel* coverage=nullptr;
         if constexpr(Masked) coverage=mask->row(y)+region.left;
         int x=0;
@@ -236,7 +354,7 @@ void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const
                 if constexpr(!DefaultAlpha)
                     if(layer.maskDensity!=100)
                         maskAlpha=_mm_sub_epi32(opaque,scale_alpha_percent32(_mm_sub_epi32(opaque,maskAlpha),density));
-                if(_mm_movemask_epi8(_mm_cmpeq_epi32(maskAlpha,zero))==0xffff) continue;
+                if(!base&&_mm_movemask_epi8(_mm_cmpeq_epi32(maskAlpha,zero))==0xffff) continue;
                 if(_mm_movemask_epi8(_mm_cmpeq_epi32(maskAlpha,opaque))!=0xffff) {
                     alpha=multiply_alpha32(alpha,maskAlpha);
                     pixels=_mm_or_si128(_mm_andnot_si128(fullAlpha,pixels),_mm_slli_epi32(alpha,24));
@@ -250,7 +368,11 @@ void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const
             }
             const auto noCoverage=_mm_cmpeq_epi32(alpha,zero);
             const int empty=_mm_movemask_epi8(noCoverage);
-            if(empty==0xffff) continue;
+            if(empty==0xffff) {
+                if(base) _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+x),
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(under+x)));
+                continue;
+            }
             if constexpr(Normal) {
                 const auto full=_mm_cmpeq_epi32(alpha,opaque);
                 const int covered=_mm_movemask_epi8(full);
@@ -259,13 +381,13 @@ void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const
                     continue;
                 }
                 if((covered|empty)==0xffff) {
-                    const auto backdrop=_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst+x));
+                    const auto backdrop=_mm_loadu_si128(reinterpret_cast<const __m128i*>(under+x));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+x),
                         _mm_or_si128(_mm_and_si128(full,pixels),_mm_andnot_si128(full,backdrop)));
                     continue;
                 }
             }
-            const auto backdrop=_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst+x));
+            const auto backdrop=_mm_loadu_si128(reinterpret_cast<const __m128i*>(under+x));
             const auto backdropAlpha=_mm_srli_epi32(backdrop,24);
             if(_mm_movemask_epi8(_mm_cmpeq_epi32(backdropAlpha,zero))==0xffff) {
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+x),
@@ -288,22 +410,22 @@ void paint_blend(const Layer& layer,Image& output,RECT region,POINT origin,const
         for(;x<width;++x) {
             auto pixel=src[x];
             if constexpr(Masked) pixel=apply_alpha(pixel,DefaultAlpha?coverage[x]>>24:layer.mask_alpha(coverage[x]));
-            dst[x]=over(dst[x],pixel,DefaultAlpha?100u:unsigned(layer.opacity),mode);
+            dst[x]=over(under[x],pixel,DefaultAlpha?100u:unsigned(layer.opacity),mode);
         }
     }
 }
 
-void paint_layer(const Layer& layer,Image& output,RECT region,POINT origin={}) {
+void paint_layer(const Layer& layer,Image& output,RECT region,POINT origin={},const Image* base=nullptr,RowKind* rows=nullptr) {
     if (!contributes(layer) || !IntersectRect(&region,&region,&layer.content)) return;
     const auto mask=layer.effective_mask();
     if(layer.blend==Blend::normal) {
         if(mask) {
-            if(layer.opacity==100&&layer.maskDensity==100) paint_blend<true,true>(layer,output,region,origin,mask);
-            else paint_blend<true,false>(layer,output,region,origin,mask);
-        } else if(layer.opacity==100) paint_blend<false,true>(layer,output,region,origin,nullptr);
-        else paint_blend<false,false>(layer,output,region,origin,nullptr);
-    } else if(mask) paint_blend<true,false,false>(layer,output,region,origin,mask);
-    else paint_blend<false,false,false>(layer,output,region,origin,nullptr);
+            if(layer.opacity==100&&layer.maskDensity==100) paint_blend<true,true>(layer,output,region,origin,mask,base);
+            else paint_blend<true,false>(layer,output,region,origin,mask,base);
+        } else if(layer.opacity==100) paint_blend<false,true>(layer,output,region,origin,nullptr,base,rows);
+        else paint_blend<false,false>(layer,output,region,origin,nullptr,base,rows);
+    } else if(mask) paint_blend<true,false,false>(layer,output,region,origin,mask,base);
+    else paint_blend<false,false,false>(layer,output,region,origin,nullptr,base);
 }
 
 template<class VisibleRow>
@@ -328,6 +450,31 @@ RECT alpha_bounds(RECT area,VisibleRow visible_row,std::stop_token stop={}) {
 }
 
 RECT alpha_bounds(const Image& image,RECT area,std::stop_token stop={}) {
+    // Trim empty scanlines before searching for exact horizontal extents.
+    // Mask RGB may be white even when coverage is zero.
+    const auto empty=[&](int y) {
+        const auto row=image.row(y);
+        int x=area.left;
+        const auto zero=_mm_setzero_si128();
+        for(;x+16<=area.right;x+=16) {
+            const auto p=reinterpret_cast<const __m128i*>(row+x);
+            const auto a=_mm_or_si128(_mm_loadu_si128(p),_mm_loadu_si128(p+1));
+            const auto b=_mm_or_si128(_mm_loadu_si128(p+2),_mm_loadu_si128(p+3));
+            const auto alpha=_mm_srli_epi32(_mm_or_si128(a,b),24);
+            if(_mm_movemask_epi8(_mm_cmpeq_epi32(alpha,zero))!=0xffff) return false;
+        }
+        for(;x<area.right;++x) if(row[x]>>24) return false;
+        return true;
+    };
+    if(IsRectEmpty(&area)) return {};
+    while(area.top<area.bottom&&empty(area.top)) {
+        if(stop.stop_requested()) return {};
+        ++area.top;
+    }
+    while(area.top<area.bottom&&empty(area.bottom-1)) {
+        if(stop.stop_requested()) return {};
+        --area.bottom;
+    }
     return alpha_bounds(area,[&](int y) {
         const auto row=image.row(y);
         return [row](int x){return row[x]>>24;};
@@ -437,6 +584,18 @@ RECT trim_bounds(const Document& doc,const Image* merged) {
     }
     return result;
 }
+}
+
+RECT visibility_bounds(const Document& doc) {
+    const auto& layer=doc.current();
+    const auto active=doc.layers.begin()+doc.active;
+    // Switching the first contributor can switch a later layer from blending
+    // to copying, including its RGB values under zero alpha.
+    if(std::none_of(doc.layers.begin(),active,contributes)&&
+       std::any_of(active+1,doc.layers.end(),contributes)) return doc.bounds();
+    const auto mask=layer.effective_mask();
+    if(!mask||layer.maskDensity!=100) return layer.content;
+    return alpha_bounds(*mask,layer.content);
 }
 
 void Document::require_capacity(size_t extra) const {
@@ -693,7 +852,7 @@ std::shared_ptr<Image> direct_composite(const Document& doc) {
     return contributes(layer)&&layer.opacity==100&&!layer.effective_mask()?layer.image:nullptr;
 }
 
-static void compose_layers(const Document& doc,Image& output,RECT region,bool existing,POINT origin={}) {
+static void compose_layers(const Document& doc,Image& output,RECT region,bool existing,POINT origin={},RowKind* rows=nullptr) {
     const auto bounds = doc.bounds();
     if (!IntersectRect(&region,&region,&bounds)) return;
     const auto first = std::find_if(doc.layers.begin(),doc.layers.end(),contributes);
@@ -702,24 +861,75 @@ static void compose_layers(const Document& doc,Image& output,RECT region,bool ex
     if(copy) IntersectRect(&copied,&region,&first->content);
     if(existing&&!EqualRect(&region,&copied)) {
         for(int y=region.top;y<region.bottom;++y)
-            std::fill(output.row(y)+region.left,output.row(y)+region.right,0);
+            std::fill_n(output.row(y-origin.y)+(region.left-origin.x),region.right-region.left,0);
     }
-    if(!IsRectEmpty(&copied))
+    auto next=copy?std::find_if(first+1,doc.layers.end(),contributes):first;
+    RECT overlap{};
+    // Both layers span this band. Read the backdrop once instead of staging a full copy.
+    if(copy&&EqualRect(&region,&copied)&&next!=doc.layers.end()&&
+       IntersectRect(&overlap,&region,&next->content)&&EqualRect(&region,&overlap)) {
+        paint_layer(*next,output,region,origin,first->image.get(),rows);
+        ++next;
+    } else if(!IsRectEmpty(&copied))
         for(int y=copied.top;y<copied.bottom;++y)
             std::copy_n(first->image->row(y)+copied.left,copied.right-copied.left,
                 output.row(y-origin.y)+(copied.left-origin.x));
-    for (auto layer = copy ? first+1 : first; layer != doc.layers.end(); ++layer)
+    for (auto layer = next; layer != doc.layers.end(); ++layer)
         paint_layer(*layer,output,region,origin);
 }
 
-void compose_region(const Document& doc,Image& output,RECT region) {
-    compose_layers(doc,output,region,true);
+void composite_layer_at(const Layer& layer,Image& output,POINT offset) {
+    if(offset.x<0||offset.y<0||offset.x>=output.width||offset.y>=output.height) return;
+    paint_layer(layer,output,{0,0,output.width-offset.x,output.height-offset.y},{-offset.x,-offset.y});
 }
 
-std::shared_ptr<Image> composite(const Document& doc) {
+void compose_region(const Document& doc,Image& output,RECT region,POINT origin) {
+    compose_layers(doc,output,region,true,origin);
+}
+
+std::shared_ptr<Image> composite(const Document& doc,std::stop_token stop) {
+    if(stop.stop_requested()) return {};
     if (auto direct = direct_composite(doc)) return direct;
-    auto output = create(doc.width,doc.height);
-    compose_layers(doc,*output,doc.bounds(),false);
+    return composite_area(doc,doc.bounds(),stop);
+}
+
+std::shared_ptr<Image> composite_area(const Document& doc,RECT area,std::stop_token stop,
+                                      std::shared_ptr<Image>* spare,LayerPreviewRows* preview) {
+    if(stop.stop_requested()) return {};
+    const auto bounds=doc.bounds();
+    if(!IntersectRect(&area,&area,&bounds)) throw std::invalid_argument("Composite area is empty");
+    const int width=area.right-area.left,height=area.bottom-area.top;
+    const bool reused=spare&&spare->use_count()==1&&(*spare)->width==width&&(*spare)->height==height;
+    auto output=reused?std::move(*spare):allocate(width,height);
+    RowKind* rowKinds=nullptr;
+    if(preview&&width>=64) {
+        const auto end=doc.layers.end();
+        const auto base=std::find_if(doc.layers.begin(),end,contributes);
+        if(base!=end&&base->opacity==100&&!base->effective_mask()) {
+            const auto top=std::find_if(base+1,end,contributes);
+            if(top!=end&&top->blend==Blend::normal&&!top->effective_mask()) {
+                if(!EqualRect(&preview->area,&area)||preview->source.lock()!=top->image||
+                   preview->backdrop.lock()!=base->image) {
+                    preview->rows.assign(height,RowKind::unknown);
+                    preview->source=top->image;
+                    preview->backdrop=base->image;
+                    preview->area=area;
+                }
+                rowKinds=preview->rows.data();
+            }
+        }
+    }
+    // Each band owns all its output rows and composites layers in document order.
+    const int rows=std::max(1,65536/output->width);
+    const int bands=(output->height+rows-1)/rows;
+    if(!parallel_rows<1>(0,bands,output->count()/4,stop,[&](int band) {
+        const LONG top=area.top+band*rows;
+        compose_layers(doc,*output,{area.left,top,area.right,std::min(area.bottom,top+rows)},
+                       reused,{area.left,area.top},rowKinds);
+    })) {
+        if(spare&&!*spare) *spare=std::move(output);
+        return {};
+    }
     return output;
 }
 
@@ -1213,6 +1423,19 @@ bool transform_document(Document& doc,Operation op,const Image* merged,const Sel
     auto next=doc;
     const RECT canvas{0,0,width,height};
     const bool arbitrary=op.kind==Kind::rotateAngle;
+    if(!doc.savedSelections.empty()) {
+        next.savedSelections.clear();
+        for(const auto& item:doc.savedSelections) {
+            if(stop.stop_requested()) return false;
+            const auto& saved=*item.selection;
+            const SelectionMapping mapping(canvas,saved.bounds,matrix);
+            if(IsRectEmpty(&mapping.bounds)) continue;
+            // Integer orthogonal transforms preserve solid rectangles without allocating a mask.
+            auto mapped=saved.mask.empty()&&!arbitrary&&op.kind!=Kind::resize?
+                restore_selection(mapping.bounds,{}):map_selection(saved,mapping,stop);
+            if(mapped) save_selection(next,item.name,std::move(mapped));
+        }
+    }
     for (auto& layer : next.layers) {
         if(stop.stop_requested()) return false;
         if(layer.mask) {
@@ -1220,7 +1443,10 @@ bool transform_document(Document& doc,Operation op,const Image* merged,const Sel
                 auto bounds=layer.mask->bounds();
                 layer.mask=rotate_pixels(*layer.mask,bounds,canvas,matrix,op.quality,stop);
                 if(!layer.mask) return false;
-            } else layer.mask=transform(layer.mask,op);
+            } else {
+                layer.mask=transform(layer.mask,op,nullptr,stop);
+                if(!layer.mask) return false;
+            }
         }
         if(layer.vector) {layer.image.reset();layer.content={};continue;}
         if (!layer.image) continue;
@@ -1229,10 +1455,14 @@ bool transform_document(Document& doc,Operation op,const Image* merged,const Sel
             if(!layer.image) return false;
             continue;
         }
-        layer.image=transform(layer.image,op);
+        layer.image=transform(layer.image,op,nullptr,stop);
+        if(!layer.image) return false;
         if(clipCrop) {
-            for (int y=0;y<height;++y) for(int x=0;x<width;++x)
-                if(!selection->contains(x+op.area.left,y+op.area.top)) layer.image->row(y)[x]=0;
+            for(int y=0;y<height;++y) {
+                if(stop.stop_requested()) return false;
+                for(int x=0;x<width;++x)
+                    if(!selection->contains(x+op.area.left,y+op.area.top)) layer.image->row(y)[x]=0;
+            }
         }
         if(op.kind==Kind::crop) {
             if(IntersectRect(&layer.content,&layer.content,&op.area))
@@ -1268,7 +1498,8 @@ Image& materialize(Document& doc) {
 RECT draw_segment(Document& doc,const Operation& op,POINT a,POINT b,const Selection* selection,Patch* patch,
                   StrokeSource source) {
     if(!op.strength) return {};
-    if (op.kind==Kind::erase && !doc.current().image) return {};
+    if ((op.kind==Kind::erase||op.keepAlpha) && !doc.current().image) return {};
+    if(op.keepAlpha&&!(op.color>>24)) return {};
     if(op.kind==Kind::clone) {
         const auto bounds=doc.bounds();
         if(!PtInRect(&bounds,op.cloneSource)) throw std::invalid_argument("Clone source is outside the canvas");
@@ -1283,7 +1514,9 @@ RECT draw_segment(Document& doc,const Operation& op,POINT a,POINT b,const Select
         source.offset={op.cloneSource.x-op.points.front().x,op.cloneSource.y-op.points.front().y};
     }
     auto& target=materialize(doc);
-    const auto region=stroke(target,a,b,op,selection?selection->bounds:doc.bounds(),patch,selection,source);
+    auto clip=selection?selection->bounds:doc.bounds();
+    if(op.keepAlpha&&!IntersectRect(&clip,&clip,&doc.current().content)) return {};
+    const auto region=stroke(target,a,b,op,clip,patch,selection,source);
     UnionRect(&doc.current().content,&doc.current().content,&region);
     return region;
 }
@@ -1550,7 +1783,7 @@ void edit_mask(Document& doc,std::wstring_view action,const Selection* selection
         if(radius&&!stop.stop_requested()) {
             const auto content=alpha_bounds(*layer.mask,doc.bounds(),stop);
             if(!IsRectEmpty(&content))
-                if(auto mask=feather_mask(*layer.mask,content,radius,stop)) layer.mask=std::move(mask);
+                if(auto mask=feather_mask(doc.bounds(),content,radius,stop,layer.mask.get(),nullptr)) layer.mask=std::move(mask);
         }
         return;
     }
@@ -1563,11 +1796,23 @@ void edit_mask(Document& doc,std::wstring_view action,const Selection* selection
         return;
     }
     if(!layer.mask) doc.require_capacity(size_t(doc.width)*doc.height);
-    if(action==L"mask-set") {
-        auto mask=create(doc.width,doc.height,selection?0:0xffffffffu);
-        if(selection) {
+    constexpr std::wstring_view fromSelection=L"mask-from-selection:",inverse=L",invert";
+    if(action==L"mask-set"||action.starts_with(fromSelection)) {
+        int radius=0;
+        const bool invert=action.ends_with(inverse);
+        if(action!=L"mask-set") {
+            if(!selection) throw std::invalid_argument("Select an area first");
+            auto args=action.substr(fromSelection.size());
+            if(invert) args.remove_suffix(inverse.size());
+            radius=number(args,filterRadiusLimit);
+        }
+        auto mask=radius?feather_mask(doc.bounds(),selection->bounds,radius,stop,nullptr,selection):
+                         create(doc.width,doc.height,selection?0:0xffffffffu);
+        if(!mask||stop.stop_requested()) return;
+        if(selection&&!radius) {
             const auto& r=selection->bounds;
             for(int y=r.top;y<r.bottom;++y) {
+                if(stop.stop_requested()) return;
                 const auto output=mask->row(y)+r.left;
                 if(selection->mask.empty()) std::fill_n(output,r.right-r.left,0xffffffffu);
                 else {
@@ -1576,6 +1821,11 @@ void edit_mask(Document& doc,std::wstring_view action,const Selection* selection
                         [](uint8_t value)->Pixel {return value?0xffffffffu:0;});
                 }
             }
+        }
+        if(invert) for(int y=0;y<doc.height;++y) {
+            if(stop.stop_requested()) return;
+            auto row=mask->row(y);
+            std::transform(row,row+doc.width,row,[](Pixel p){return (~p)|0x00ffffffu;});
         }
         layer.mask=std::move(mask);
         layer.reset_mask_properties();
@@ -1589,7 +1839,7 @@ void edit_mask(Document& doc,std::wstring_view action,const Selection* selection
         return;
     }
     const auto op=parse_operation(action.substr(5));
-    if(!is_stroke(op.kind)||op.kind==Kind::clone) throw std::invalid_argument("Expected mask brush, pencil or erase");
+    if(!is_stroke(op.kind)||op.kind==Kind::clone||op.keepAlpha) throw std::invalid_argument("Expected mask brush, pencil or erase");
     if(!op.strength) return;
     auto mask=create(doc.width,doc.height,layer.mask?0:0xffffffffu);
     if(layer.mask) std::copy_n(layer.mask->row(0),mask->count(),mask->row(0));
@@ -1707,14 +1957,6 @@ std::shared_ptr<Image> extract_composite_pixels(const Document& doc,const Select
     const auto area=selection->bounds;
     auto output=composite_area(doc,area);
     clip_extracted_pixels(*output,selection);
-    return output;
-}
-
-std::shared_ptr<Image> composite_area(const Document& doc,RECT area) {
-    const auto bounds=doc.bounds();
-    if(!IntersectRect(&area,&area,&bounds)) throw std::invalid_argument("Composite area is empty");
-    auto output=allocate(area.right-area.left,area.bottom-area.top);
-    compose_layers(doc,*output,area,false,{area.left,area.top});
     return output;
 }
 

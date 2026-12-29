@@ -36,14 +36,14 @@ DockPane::~DockPane() {
 bool DockPane::create(HWND owner,int id,const wchar_t* title,SIZE minimum,SIZE preferred,bool canHide) {
     owner_=owner;id_=id;title_=title;minimum_=minimum;preferred_=preferred;canHide_=canHide;
     if(!register_window(paneClass,pane_proc)) return false;
-    window_=CreateWindowExW(WS_EX_CONTROLPARENT,paneClass,title,WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,
+    window_=CreateWindowExW(WS_EX_CONTROLPARENT|WS_EX_COMPOSITED,paneClass,title,WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,
         0,0,0,0,owner,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),this);
     if(!window_) return false;
     const auto button=[&](int id,const wchar_t* label,ToolIcon icon,ToolLabel look) {
         const auto result=CreateWindowExW(0,L"BUTTON",label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_CLIPSIBLINGS,
             0,0,0,0,window_,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
+        // Icon buttons already expose their window text through the shared tooltip.
         (void)style_tool_button(result,ui_,icon,look);
-        add_tooltip(result,label);
         return result;
     };
     (void)ui_.update_resources(GetDpiForWindow(owner_),theme_);
@@ -65,6 +65,7 @@ void DockPane::style(Theme theme) {
     ui_.set_font(menu_);
     if(close_) ui_.set_font(close_);
     ui_.set_font(collapse_);
+    headerWidth_=0; // DPI or dock side can change without a width change.
     size();
     ui_.release_previous_fonts();
     RedrawWindow(window_,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
@@ -197,21 +198,29 @@ RECT DockPane::body() const {
 void DockPane::size() {
     if(switching_ || !menu_) return;
     RECT area{};
-    GetClientRect(window_,&area);
-    const int button=ui_.px(metrics::toolbarButton), pad=ui_.px(space::xs);
-    const int y=(ui_.px(header)-button)/2;
-    const bool floating=placement_.side==DockSide::floating;
-    const int left=area.right-pad-button;
-    if(close_) {
-        ui::place(close_,{left,y,left+button,y+button});
-        ShowWindow(close_,floating?SW_HIDE:SW_SHOWNA);
+    // Initial styling precedes the first placement. WM_SIZE will lay out the
+    // controls once the pane has a body instead of notifying with negative bounds.
+    if (!GetClientRect(window_,&area) || IsRectEmpty(&area)) return;
+    // Height-only changes still resize the body. Windows already invalidates
+    // exposed pixels, and a composited divider frame owns its complete damage.
+    if(headerWidth_!=area.right) {
+        headerWidth_=area.right;
+        const int button=ui_.px(metrics::toolbarButton), pad=ui_.px(space::xs);
+        const int y=(ui_.px(header)-button)/2;
+        const bool floating=placement_.side==DockSide::floating;
+        const int left=area.right-pad-button;
+        const int menuLeft=floating || !close_?left:left-button-pad;
+        const int foldLeft=menuLeft-button-pad;
+        const WindowPlacement buttons[]{
+            {close_,{left,y,left+button,y+button},floating?-1:1},
+            {menu_,{menuLeft,y,menuLeft+button,y+button}},
+            {collapse_,{foldLeft,y,foldLeft+button,y+button}}
+        };
+        place_windows(buttons);
+        area.bottom=ui_.px(header);
+        InvalidateRect(window_,&area,FALSE);
     }
-    const int menuLeft=floating || !close_?left:left-button-pad;
-    ui::place(menu_,{menuLeft,y,menuLeft+button,y+button});
-    const int foldLeft=menuLeft-button-pad;
-    ui::place(collapse_,{foldLeft,y,foldLeft+button,y+button});
     notify(dock_pane_layout);
-    InvalidateRect(window_,nullptr,FALSE);
 }
 
 void DockPane::set_detail(int count) {
@@ -229,7 +238,9 @@ void DockPane::paint(HDC dc) {
     const auto& c=ui_.colors();
     fill(dc,a,c.surface);
     const auto top=ui_.px(header);
-    paint_toolbar(dc,{0,0,a.right,top},ui_,{});
+    const RECT titleArea{0,0,a.right,top};
+    if(!RectVisible(dc,&titleArea)) return;
+    paint_toolbar(dc,titleArea,ui_,{});
     const bool floating=placement_.side==DockSide::floating;
     const int controls=floating || !close_?2:3;
     const int gap=ui_.px(space::sm);

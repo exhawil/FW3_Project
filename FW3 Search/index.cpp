@@ -898,24 +898,32 @@ Listing filterListing(const Listing& base, const Filter& filter, std::stop_token
     const auto tail = hasPathSeparator ? std::wstring_view(query).substr(slash + 1) : std::wstring_view{};
     enum class PathMatch : uint8_t { Unchecked, None, Full, Prefix };
     std::vector<PathMatch> locationMatches(query.empty() ? 0 : base.locations->size());
+    std::wstring parentWithSeparator;
     const bool sizeFilter = filter.minSize || filter.maxSize;
+    const bool metadataFilter = sizeFilter || filter.dateFrom || filter.dateUntil;
     for (size_t i = 0; i < base.rows.size(); ++i) {
         if ((i & 4095) == 0) check(stop);
         const auto row = base.rows[i];
         const auto& entry = base.index->entries[row.entry];
         if ((entry.directory && (filter.kind == ItemKind::Files || !filter.extensions.empty() || sizeFilter)) ||
             (!entry.directory && filter.kind == ItemKind::Folders)) continue;
-        const auto& meta = base.index->metadata[entry.record & recordMask];
-        if (sizeFilter && (meta.size == UINT64_MAX || !sizeMatches(meta.size, filter))) continue;
-        if (!dateMatches(meta, filter)) continue;
+        if (metadataFilter) {
+            const auto& meta = base.index->metadata[entry.record & recordMask];
+            if (sizeFilter && (meta.size == UINT64_MAX || !sizeMatches(meta.size, filter))) continue;
+            if (!dateMatches(meta, filter)) continue;
+        }
         if (!matchesExtension(entry.name,filter)) continue;
         if (!query.empty() && (hasPathSeparator || !matches(entry.name, query))) {
             auto& pathMatch = locationMatches[row.location];
             if (pathMatch == PathMatch::Unchecked) {
                 const auto& location = (*base.locations)[row.location];
                 if (hasPathSeparator) {
-                    auto parent = location;
-                    if (!parent.ends_with(L'\\')) parent += L'\\';
+                    std::wstring_view parent = location;
+                    if (!parent.ends_with(L'\\')) {
+                        parentWithSeparator.assign(location);
+                        parentWithSeparator += L'\\';
+                        parent = parentWithSeparator;
+                    }
                     if (matches(parent, query)) pathMatch = PathMatch::Full;
                     else if (matches(parent, prefix, FIND_ENDSWITH)) pathMatch = PathMatch::Prefix;
                     else pathMatch = PathMatch::None;
@@ -925,7 +933,7 @@ Listing filterListing(const Listing& base, const Filter& filter, std::stop_token
                 !(pathMatch == PathMatch::Prefix && matches(entry.name, tail, FIND_STARTSWITH))) continue;
         }
         result.rows.push_back(row);
-        if (!entry.directory) result.total.add(meta.size);
+        if (!entry.directory) result.total.add(base.index->metadata[entry.record & recordMask].size);
     }
     return result;
 }
@@ -1052,6 +1060,16 @@ TreeOrder orderTree(std::shared_ptr<const FolderTree> tree, int column, bool des
     return order;
 }
 
+static std::wstring_view rowExtension(const Entry& entry) {
+    return entry.directory ? std::wstring_view{} : extensionOf(entry.name);
+}
+
+static uint64_t numericSortKey(const Listing& listing, const Entry& entry, int column) {
+    const auto& meta = listing.index->metadata[entry.record & recordMask];
+    if (column == sizeColumn) return entry.directory ? UINT64_MAX : meta.size;
+    return column == createdColumn ? meta.created : meta.modified;
+}
+
 static void sortExtensions(Listing& listing, bool descending, std::stop_token stop) {
     const auto less = [](std::wstring_view a, std::wstring_view b) {
         return a != b && compareName(a, b) < 0;
@@ -1064,7 +1082,7 @@ static void sortExtensions(Listing& listing, bool descending, std::stop_token st
     for (const auto& row : listing.rows) {
         if ((++operations & 4095) == 0) check(stop);
         const auto& entry = listing.index->entries[row.entry];
-        const auto ext = entry.directory ? std::wstring_view{} : extensionOf(entry.name);
+        const auto ext = rowExtension(entry);
         const auto group = groups.try_emplace(ext, static_cast<uint32_t>(groups.size())).first;
         ranked.push_back({row, group->second});
     }
@@ -1085,6 +1103,27 @@ void sort(Listing& listing, int column, bool descending, std::stop_token stop) {
     if (listing.rows.size() < 2) return;
     if (column == extensionColumn) { sortExtensions(listing, descending, stop); return; }
     size_t comparisons = 0;
+    if (column != nameColumn && column != locationColumn && listing.rows.size() >= 4096) {
+        struct KeyedRow { Row row; uint64_t key; };
+        std::vector<KeyedRow> keyed;
+        keyed.reserve(listing.rows.size());
+        for (const auto row : listing.rows) {
+            if ((keyed.size() & 4095) == 0) check(stop);
+            keyed.push_back({row, numericSortKey(listing, listing.index->entries[row.entry], column)});
+        }
+        const bool unknownLast = column == sizeColumn;
+        std::sort(keyed.begin(), keyed.end(), [&](const KeyedRow& a, const KeyedRow& b) {
+            if ((++comparisons & 8191) == 0) check(stop);
+            if (a.key == b.key) return a.row.entry < b.row.entry;
+            if (unknownLast && (a.key == UINT64_MAX || b.key == UINT64_MAX)) return b.key == UINT64_MAX;
+            return descending ? a.key > b.key : a.key < b.key;
+        });
+        for (size_t i = 0; i < keyed.size(); ++i) {
+            if ((i & 4095) == 0) check(stop);
+            listing.rows[i] = keyed[i].row;
+        }
+        return;
+    }
     std::vector<uint32_t> ranks;
     const auto& locations = *listing.locations;
     if (column == locationColumn) {
@@ -1111,12 +1150,8 @@ void sort(Listing& listing, int column, bool descending, std::stop_token stop) {
         else if (column == locationColumn)
             order = (ranks[a.location] > ranks[b.location]) - (ranks[a.location] < ranks[b.location]);
         else {
-            const auto key = [column](const Entry& entry, const Metadata& meta) {
-                if (column == sizeColumn) return entry.directory ? UINT64_MAX : meta.size;
-                return column == createdColumn ? meta.created : meta.modified;
-            };
-            const auto x = key(left, listing.index->metadata[left.record & recordMask]);
-            const auto y = key(right, listing.index->metadata[right.record & recordMask]);
+            const auto x = numericSortKey(listing, left, column);
+            const auto y = numericSortKey(listing, right, column);
             if (column == sizeColumn && (x == UINT64_MAX || y == UINT64_MAX) && x != y) return y == UINT64_MAX;
             order = (x > y) - (x < y);
         }
@@ -1143,23 +1178,53 @@ static std::optional<std::wstring> parentPath(const Index& index, uint64_t direc
     return path;
 }
 
-static bool rowBefore(const Listing& listing, Row a, Row b, int column, bool descending) {
+static int compareRowKeys(const Listing& listing, Row a, Row b, int column) {
+    if (column == locationColumn) return compareName((*listing.locations)[a.location], (*listing.locations)[b.location]);
     const auto& left = listing.index->entries[a.entry];
     const auto& right = listing.index->entries[b.entry];
-    int order;
-    if (column == nameColumn) order = compareName(left.name, right.name);
-    else if (column == extensionColumn) order = compareName(left.directory ? std::wstring_view{} : extensionOf(left.name),
-                                                            right.directory ? std::wstring_view{} : extensionOf(right.name));
-    else if (column == locationColumn) order = compareName((*listing.locations)[a.location], (*listing.locations)[b.location]);
-    else {
-        const auto key = [&](const Entry& entry) {
-            const auto& meta = listing.index->metadata[entry.record & recordMask];
-            if (column == sizeColumn) return entry.directory ? UINT64_MAX : meta.size;
-            return column == createdColumn ? meta.created : meta.modified;
-        };
-        const auto x = key(left), y = key(right);
-        if (column == sizeColumn && (x == UINT64_MAX || y == UINT64_MAX) && x != y) return y == UINT64_MAX;
-        order = (x > y) - (x < y);
+    if (column == nameColumn) return compareName(left.name, right.name);
+    if (column == extensionColumn) return compareName(rowExtension(left), rowExtension(right));
+    const auto x = numericSortKey(listing, left, column), y = numericSortKey(listing, right, column);
+    return (x > y) - (x < y);
+}
+
+static bool unknownSize(const Listing& listing, Row row) {
+    return numericSortKey(listing, listing.index->entries[row.entry], sizeColumn) == UINT64_MAX;
+}
+
+void reverseSort(Listing& listing, int column, std::stop_token stop) {
+    check(stop);
+    auto& rows = listing.rows;
+    // The unknown-size group stays at the end in both directions.
+    const auto end = column == sizeColumn ? std::partition_point(rows.begin(), rows.end(),
+        [&](Row row) { return !unknownSize(listing, row); }) : rows.end();
+    // Reverse within each tie group first so its entry-ID order survives the full reversal.
+    size_t operations = 0;
+    const auto reverse = [&](auto first, auto last) {
+        while (first != last && first != --last) {
+            if ((++operations & 4095) == 0) check(stop);
+            std::iter_swap(first++, last);
+        }
+    };
+    for (auto first = rows.begin(); first != end;) {
+        auto last = first + 1;
+        while (last != end) {
+            if ((++operations & 4095) == 0) check(stop);
+            if (compareRowKeys(listing, *(last - 1), *last, column)) break;
+            ++last;
+        }
+        if (first == rows.begin() && last == end) return;
+        reverse(first, last);
+        first = last;
+    }
+    reverse(rows.begin(), end);
+}
+
+static bool rowBefore(const Listing& listing, Row a, Row b, int column, bool descending) {
+    const auto order = compareRowKeys(listing, a, b, column);
+    if (column == sizeColumn && order) {
+        const bool leftUnknown = unknownSize(listing, a), rightUnknown = unknownSize(listing, b);
+        if (leftUnknown != rightUnknown) return rightUnknown;
     }
     if (order) return descending ? order > 0 : order < 0;
     return a.entry < b.entry;

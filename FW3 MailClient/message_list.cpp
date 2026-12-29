@@ -164,6 +164,9 @@ void MessageList::sync_scrollbar() {
 void MessageList::scroll_to(std::int64_t top) {
     top = std::clamp<std::int64_t>(top,0,std::max<std::int64_t>(0,contentHeight_ - pageHeight_));
     if (top == scrollTop_) return;
+    const auto delta = scrollTop_ - top;
+    const bool reuse = delta > -pageHeight_ && delta < pageHeight_ && hover_.section < 0 &&
+        IsWindowVisible(window_) && !GetUpdateRect(window_,nullptr,FALSE);
     scrollTop_ = top;
     if (hover_.section >= 0) {
         hover_ = {};
@@ -173,6 +176,10 @@ void MessageList::scroll_to(std::int64_t top) {
     SCROLLINFO info{sizeof(info),SIF_POS};
     info.nPos = static_cast<int>(top / scrollScale_);
     SetScrollInfo(window_,SB_VERT,&info,TRUE);
+    // Only reuse a fully painted viewport. Selection and focus changes
+    // invalidate their old/new rows separately after the scroll.
+    if (reuse && ScrollWindowEx(window_,0,static_cast<int>(delta),nullptr,nullptr,
+                                nullptr,nullptr,SW_INVALIDATE) != ERROR) return;
     InvalidateRect(window_,nullptr,FALSE);
 }
 
@@ -222,6 +229,7 @@ void MessageList::ensure_visible(Hit item) {
 }
 
 void MessageList::toggle(int section) {
+    if (section < 0 || static_cast<size_t>(section) >= sections_.size()) return;
     const auto& group = sections_[section];
     const auto& key = group.day.key;
     if (!collapsed_.erase(key)) {
@@ -229,8 +237,10 @@ void MessageList::toggle(int section) {
         remove_range(group.first,group.first + group.day.count);
         if (!is_selected(selectionAnchor_)) selectionAnchor_ = -1;
         update_selection({section,-1},false);
+    } else {
+        focus_ = {section,-1};
+        announce_selection();
     }
-    focus_ = {section,-1};
     recalculate();
     ensure_visible(focus_);
     InvalidateRect(window_,nullptr,FALSE);
@@ -289,7 +299,7 @@ void MessageList::update_selection(Hit item,bool reveal) {
     if (oldRow != selected_ || oldCount != selectionCount_) {
         announce_selection();
         action(MessageListAction::selection);
-    }
+    } else if (previous != focus_ || item.row < 0) announce_selection();
 }
 
 void MessageList::choose(Hit item,bool reveal,bool extend,bool flip) {
@@ -313,17 +323,23 @@ void MessageList::choose(Hit item,bool reveal,bool extend,bool flip) {
 }
 
 void MessageList::announce_selection(bool selectionChanged) {
-    if (selectionCount_ > 1) {
-        const auto label = L"메일 목록 · " + std::to_wstring(selectionCount_) + L"통 선택";
-        SetWindowTextW(window_,label.c_str());
-        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE,window_,OBJID_CLIENT,CHILDID_SELF);
-        return;
+    std::wstring label = L"메일 목록";
+    if (sections_.empty()) {
+        label += waiting_ ? L" · 불러오는 중" : L" · 표시할 메일이 없습니다";
+    } else if (focus_.section >= 0 && focus_.row < 0) {
+        const auto& section = sections_[focus_.section];
+        label += L" · " + section.day.label + L" · " + std::to_wstring(section.day.count) + L"통";
+        label += collapsed(section) ? L" · 접힘" : L" · 펼침";
+    } else if (focus_.row >= 0) {
+        if (const auto* row = read_(focus_.row)) {
+            label += L" · " + row->party + L" · " + row->subject;
+            if (!row->folder.empty()) label += L" · " + row->folder;
+            if (row->unread) label += L" · 읽지 않음";
+            if (row->flagged) label += L" · 중요 표시";
+            if (!is_selected(focus_.row)) label += L" · 선택 안 됨";
+        }
     }
-    const auto* row = selected_ < 0 ? nullptr : read_(selected_);
-    auto label = row ? L"메일 목록 · " + row->party + L" · " + row->subject : std::wstring(L"메일 목록");
-    if (row && !row->folder.empty()) label += L" · " + row->folder;
-    if (row && row->unread) label += L" · 읽지 않음";
-    if (row && row->flagged) label += L" · 중요 표시";
+    if (selectionCount_ > 1) label += L" · " + std::to_wstring(selectionCount_) + L"통 선택";
     SetWindowTextW(window_,label.c_str());
     if (GetFocus() == window_)
         NotifyWinEvent(selectionChanged ? EVENT_OBJECT_FOCUS : EVENT_OBJECT_NAMECHANGE,window_,OBJID_CLIENT,CHILDID_SELF);
@@ -342,7 +358,10 @@ void MessageList::select_first_visible() {
 void MessageList::set_waiting(bool waiting) {
     if (waiting_ == waiting) return;
     waiting_ = waiting;
-    if (sections_.empty()) InvalidateRect(window_,nullptr,FALSE);
+    if (sections_.empty()) {
+        announce_selection(false);
+        InvalidateRect(window_,nullptr,FALSE);
+    }
 }
 
 void MessageList::invalidate_row(Hit item) const {
@@ -484,6 +503,8 @@ void MessageList::keyboard(WPARAM key) {
     }
     if (key == VK_SPACE && control && focus_.row >= 0) { choose(focus_,true,false,true); return; }
     if (key == VK_ESCAPE && selectionCount_ > 1) { choose(locate(selected_),true); return; }
+    if ((key == VK_DELETE || key == 'Q' || key == 'U') &&
+        (waiting_ || focus_.row < 0 || !is_selected(focus_.row))) return;
     if (selected_ >= 0 && (key == 'Q' || key == 'U') && control && !shift && GetKeyState(VK_MENU) >= 0) {
         action(key == 'Q' ? MessageListAction::markRead : MessageListAction::markUnread);
         return;
@@ -525,6 +546,7 @@ void MessageList::keyboard(WPARAM key) {
             ensure_visible(focus_);
             invalidate_row(previous);
             invalidate_row(focus_);
+            announce_selection();
             return;
         }
         choose(target,true,shift);
@@ -621,6 +643,7 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
             if (x < group_title_left(*core_)) toggle(item.section);
             else {
                 const auto previous = std::exchange(focus_,item);
+                if (previous != item) announce_selection();
                 invalidate_row(previous);
                 invalidate_row(focus_);
             }
@@ -672,6 +695,7 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
             pressedAction_ : ui::ToolIcon::none;
         pressedAction_ = ui::ToolIcon::none;
         if (GetCapture() == window_) ReleaseCapture();
+        if (waiting_) return 0;
         if (command == ui::ToolIcon::remove) action(MessageListAction::trash);
         else if (command == ui::ToolIcon::mailFlag) action(MessageListAction::flag);
         return 0;
@@ -697,10 +721,11 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         return 0;
     }
     case WM_CONTEXTMENU: {
+        if (waiting_) return 0;
         POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         if (lp == -1) {
-            if (selected_ < 0) return 0;
-            const auto selected = locate(selected_);
+            if (focus_.row < 0 || !is_selected(focus_.row)) return 0;
+            const auto selected = focus_;
             point = {core_->px(ui::space::sm),static_cast<LONG>(row_top(selected) - scrollTop_ + groupHeight_)};
             ClientToScreen(window_,&point);
         } else {

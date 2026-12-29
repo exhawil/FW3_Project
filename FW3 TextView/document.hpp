@@ -70,7 +70,9 @@ struct Document {
 // 0 = automatic, 1 = Windows ANSI. Other values are Windows code page IDs.
 Document load(const std::filesystem::path& path, unsigned codePage, bool preview,
               std::stop_token stop = {});
-void stream_source(const std::filesystem::path& path, unsigned codePage,
+Format source_format(const std::filesystem::path& path, std::string_view utf8);
+// Return the detected code page, or zero for a structured EPUB document.
+unsigned stream_source(const std::filesystem::path& path, unsigned codePage,
                    const std::function<void(std::wstring_view)>& write,
                    const std::function<void(std::string_view)>& writeUtf8 = {});
 std::wstring_view name(Format format) noexcept;

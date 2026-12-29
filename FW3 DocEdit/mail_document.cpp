@@ -84,6 +84,7 @@ constexpr LONG listStartIndent = 455, listHangingIndent = 280;
 constexpr float listLeftIndent = (listStartIndent-listHangingIndent)/20.0f;
 constexpr DWORD ruleTag = MAXDWORD;
 // Keep display width on each OLE occurrence so copies of the same CID can have different widths.
+constexpr unsigned maxLayoutSide = 16384;
 constexpr unsigned imageWidthShift = 20;
 constexpr DWORD sizedImageFlag = 1u << (imageWidthShift-1);
 constexpr DWORD imageIndexMask = sizedImageFlag-1;
@@ -98,13 +99,13 @@ SizedImage image_size(DWORD tag,std::span<const SizedImage> sizes) {
     return {index,image_width(tag),0};
 }
 unsigned parse_image_width(std::wstring_view digits) {
-    if (digits.empty() || digits.size() > 4) return 0;
+    if (digits.empty() || digits.size() > 5) return 0;
     unsigned width{};
     for (auto digit : digits) {
         if (digit < L'0' || digit > L'9') return 0;
         width = width*10+digit-L'0';
     }
-    return width <= fw3::mailimage::maxImageSide ? width : 0;
+    return width <= maxLayoutSide ? width : 0;
 }
 constexpr int minimumFontSize = 8, maximumFontSize = 72;
 constexpr wchar_t richMarker = 0xe123;
@@ -1777,20 +1778,25 @@ void keep_reply_excerpt(wire::Document& document,std::wstring_view selected) {
 fw3::mailimage::Bitmap decode_image(const fs::path& cli,const fs::path& path,int bounds) {
     if (bounds <= 0) throw Error(L"그림 미리 보기를 만들 수 없습니다.");
     fw3::mailimage::Bitmap bitmap;
-    if (cli.empty()) {
+    {
         const auto initialized = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
             throw Error(L"Windows 그림 디코더를 초기화할 수 없습니다.");
         struct Com { HRESULT status; ~Com() { if (SUCCEEDED(status)) CoUninitialize(); } } com{initialized};
         bitmap = fw3::mailimage::decode_file(path.c_str(),static_cast<unsigned>(bounds));
-    } else {
+    }
+    if (!bitmap.width && !cli.empty()) {
         bitmap = fw3::mailimage::preview(cli,path,{},static_cast<unsigned>(bounds)).bitmap;
     }
     if (!bitmap.width) throw Error(L"그림 미리 보기를 만들 수 없습니다.");
+    if (!bitmap.sourceWidth || !bitmap.sourceHeight) {
+        bitmap.sourceWidth = bitmap.width;
+        bitmap.sourceHeight = bitmap.height;
+    }
     return bitmap;
 }
 fw3::mailimage::Bitmap decode_image(const fs::path& path) {
-    return decode_image(fw3::cli::companion(fw3::cli::imageView),path,1152);
+    return decode_image(fw3::cli::companion(fw3::cli::imageView),path,fw3::mailimage::maxImageSide);
 }
 
 std::vector<BodyImage> load_body_images(const fs::path& cli,const fs::path& store,const std::wstring& id,
@@ -1846,7 +1852,7 @@ std::vector<BodyImage> load_body_images(const fs::path& cli,const fs::path& stor
         }
     }
     constexpr size_t rasterBudget = 64*1024*1024;
-    const auto bounds = std::min(1152,static_cast<int>(std::sqrt(rasterBudget/(4*referenced.size()))));
+    const auto bounds = std::min(static_cast<int>(fw3::mailimage::maxImageSide),static_cast<int>(std::sqrt(rasterBudget/(4*referenced.size()))));
     std::vector<BodyImage> images;
     images.reserve(referenced.size());
     for (const auto& [cid,attachment] : referenced) {
@@ -3437,33 +3443,39 @@ struct Editor {
             activeCell.crBackPat <= 0xffffff ? activeCell.crBackPat : ui::documentPaper};
     }
     DWORD image_object_tag(size_t index,unsigned width,unsigned height,const ImageDescription& description = {}) {
-        if (!height && !description) return image_tag(index,width);
+        if (!height && !description && width <= image_width(UINT_MAX)) return image_tag(index,width);
         if (sizedImages.size() == imageIndexMask) return 0;
         sizedImages.push_back({index+1,width,height,description});
         return sizedImageFlag | static_cast<DWORD>(sizedImages.size());
     }
+    static SIZE natural_size(const fw3::mailimage::Bitmap& bitmap) {
+        const auto longest = std::max(bitmap.sourceWidth,bitmap.sourceHeight);
+        const auto fit = [longest](unsigned side) {
+            return static_cast<LONG>(std::max<std::uint64_t>(1,
+                std::uint64_t(side)*maxLayoutSide/std::max(longest,maxLayoutSide)));
+        };
+        return {fit(bitmap.sourceWidth),fit(bitmap.sourceHeight)};
+    }
     bool put_image(size_t index,unsigned displayWidth = 0,unsigned displayHeight = 0,bool fitHeight = true,
                    bool preserveDimensions = false,const ImageDescription& description = {}) {
-        if (index >= bodyImages.size() || index >= imageIndexMask || displayWidth > fw3::mailimage::maxImageSide ||
-            displayHeight > fw3::mailimage::maxImageSide || (displayHeight && !displayWidth)) return false;
+        if (index >= bodyImages.size() || index >= imageIndexMask || displayWidth > maxLayoutSide ||
+            displayHeight > maxLayoutSide || (displayHeight && !displayWidth)) return false;
         const auto& bitmap = bodyImages[index].bitmap;
         const unsigned originalWidth = displayWidth, originalHeight = displayHeight;
-        RECT client{};
-        SendMessageW(bodyEdit,EM_GETRECT,0,reinterpret_cast<LPARAM>(&client));
-        if (client.right <= client.left) GetClientRect(bodyEdit,&client);
         if (!bitmap.width || !bitmap.height) return false;
-        const int maximum = displayWidth ? paper.px(displayWidth) : paper.px(560);
-        const int available = client.right-client.left;
-        int width = available > 0 ? std::clamp(available-paper.px(ui::space::sm),1,maximum) : maximum;
-        int height = displayHeight ? std::max(1,MulDiv(paper.px(displayHeight),width,maximum)) : 0;
+        // Layout uses source pixels, independently of viewport and preview raster size.
+        const auto natural = natural_size(bitmap);
+        int width = paper.px(displayWidth ? displayWidth : natural.cx);
+        int height = paper.px(displayHeight ? displayHeight : natural.cy);
+        if (displayWidth && !displayHeight)
+            height = std::clamp(MulDiv(width,natural.cy,natural.cx),1,paper.px(maxLayoutSide));
         CHARRANGE selection{};
         SendMessageW(bodyEdit,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));
         const auto doc = rich_document(bodyEdit);
         ComPtr<ITextRange> range;
         if (doc && SUCCEEDED(doc->Range(0,0,&range))) {
             if (const auto cell = image_cell(*range.Get(),selection.cpMin)) {
-                const int previous = height ? width : std::min(width,paper.px(bitmap.width));
-                if (!height) height = std::max(1,MulDiv(previous,bitmap.height,bitmap.width));
+                const int previous = width;
                 const auto innerWidth = static_cast<int>(
                     static_cast<long long>(cell->width-2*cell->padding)*cell->dpi/1440);
                 width = std::clamp(innerWidth,1,std::max(1,previous));
@@ -3477,18 +3489,14 @@ struct Editor {
                 }
             }
         }
-        if (height && !preserveDimensions) {
-            const auto maximumSide = static_cast<int>(fw3::mailimage::maxImageSide);
-            const auto longestSide = std::max({maximumSide,width,height});
-            width = std::max(1,MulDiv(width,maximumSide,longestSide));
-            height = std::max(1,MulDiv(height,maximumSide,longestSide));
+        if (!preserveDimensions) {
             displayWidth = std::max(1,paper.dip(width));
             displayHeight = std::max(1,paper.dip(height));
         }
         const auto tag = image_object_tag(index,preserveDimensions ? originalWidth : displayWidth,
             preserveDimensions ? originalHeight : displayHeight,description);
         return tag && fw3::mailimage::insert(bodyEdit,bitmap.dib,bitmap.width,bitmap.height,width,paper.dpi(),
-            tag,height,preserveDimensions);
+            tag,height,true);
     }
     bool put_unavailable_image(size_t index,unsigned displayWidth,unsigned displayHeight,const ImageDescription& description = {}) {
         if (index >= imageIndexMask) return false;
@@ -3571,13 +3579,13 @@ struct Editor {
         const auto image = selected_image();
         if (!image) return;
         const auto size = image_size(image->dwUser,sizedImages);
-        const auto maximum = size.height ? fw3::mailimage::maxImageSide : bodyImages[size.index-1].bitmap.width;
+        const auto maximum = maxLayoutSide;
         const unsigned shown = size.width ? size.width :
             static_cast<unsigned>(std::max(1,MulDiv(image->sizel.cx,96,2540)));
         const auto width = ui::choose_number(window,core.theme(),std::clamp(shown,1u,maximum),maximum,
             L"본문 이미지 크기",L"너비 (px)",L"적용");
         const auto height = width && size.height ? std::clamp(MulDiv(static_cast<int>(*width),size.height,size.width),1,
-            static_cast<int>(fw3::mailimage::maxImageSide)) : 0;
+            static_cast<int>(maxLayoutSide)) : 0;
         if (width && *width != size.width && !resize_body_image(*image,static_cast<unsigned>(*width),height))
             throw Error(L"본문 이미지 크기를 조정하지 못했습니다.");
     }
@@ -3621,8 +3629,8 @@ struct Editor {
     void restore_selected_image() {
         const auto image = selected_image();
         if (!image) return;
-        const auto& original = bodyImages[image_size(image->dwUser,sizedImages).index-1].bitmap;
-        if (!resize_body_image(*image,original.width,original.height))
+        const auto original = natural_size(bodyImages[image_size(image->dwUser,sizedImages).index-1].bitmap);
+        if (!resize_body_image(*image,original.cx,original.cy))
             throw Error(L"본문 이미지 크기를 복원하지 못했습니다.");
     }
     RECT image_bounds(const REOBJECT& image) const {
@@ -3765,21 +3773,17 @@ struct Editor {
         drag.pointer = point;
         const auto width = drag.bounds.right-drag.bounds.left;
         const auto height = drag.bounds.bottom-drag.bounds.top;
-        const long limit = std::min(paper.px(fw3::mailimage::maxImageSide),static_cast<int>(fw3::mailimage::maxImageSide));
+        const long limit = paper.px(maxLayoutSide);
         const int x = drag.corner & 1 ? 1 : -1;
         const int y = drag.corner & 2 ? 1 : -1;
         auto newWidth = std::clamp(width+x*(point.x-drag.start.x),1L,limit);
         auto newHeight = std::clamp(height+y*(point.y-drag.start.y),1L,limit);
-        RECT area{};
-        SendMessageW(bodyEdit,EM_GETRECT,0,reinterpret_cast<LPARAM>(&area));
-        const auto available = std::max(width,area.right-area.left-paper.px(ui::space::sm));
-        newWidth = std::min(newWidth,available);
         if (proportional) {
             const auto hScale = static_cast<double>(newWidth)/width;
             const auto vScale = static_cast<double>(newHeight)/height;
             const auto scale = std::min({
                 std::abs(hScale-1) >= std::abs(vScale-1) ? hScale : vScale,
-                static_cast<double>(std::min(limit,available))/width,static_cast<double>(limit)/height});
+                static_cast<double>(limit)/width,static_cast<double>(limit)/height});
             newWidth = std::max(1L,std::lround(width*scale));
             newHeight = std::max(1L,std::lround(height*scale));
         }
@@ -5810,10 +5814,11 @@ struct Editor {
             if (i < 3) SetWindowSubclass(fields[i],recipients_proc,1,reinterpret_cast<DWORD_PTR>(this));
         }
         bodyEdit = control(window,MSFTEDIT_CLASS,L"",
-            WS_BORDER | WS_TABSTOP | WS_VSCROLL | ES_DISABLENOSCROLL | ES_MULTILINE |
+            WS_BORDER | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
                 ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,body);
         SetWindowSubclass(bodyEdit,body_proc,1,reinterpret_cast<DWORD_PTR>(this));
         SendMessageW(bodyEdit,EM_SETTEXTMODE,TM_RICHTEXT | TM_MULTILEVELUNDO,0);
+        SendMessageW(bodyEdit,EM_SETTARGETDEVICE,0,0);
         SendMessageW(bodyEdit,EM_EXLIMITTEXT,0,wire::limit);
         SendMessageW(bodyEdit,EM_SETEVENTMASK,0,ENM_CHANGE | ENM_SELCHANGE);
         SendMessageW(bodyEdit,EM_SETBKGNDCOLOR,0,ui::documentPaper);

@@ -390,7 +390,14 @@ void MarginView::PaintOneMargin(Surface *surface, PRectangle rc, PRectangle rcOn
 				}
 				PRectangle rcNumber = rcMarker;
 				// Right justify
-				const XYPOSITION width = surface->WidthText(vs.styles[StyleLineNumber].font.get(), sNumber);
+				// Use the advance verified for this face and zoom. Keep fold
+				// diagnostics and proportional line numbers on the shaping path.
+				const auto &digits = vs.styles[StyleLineNumber];
+				const bool fixed = digits.monospaceASCII && vs.technology == Technology::DirectWriteDC &&
+					!FlagSet(model.foldFlags, (FoldFlag::LevelNumbers | FoldFlag::LineState));
+				const XYPOSITION width = fixed ?
+					digits.monospaceCharacterWidth * static_cast<XYPOSITION>(sNumber.size()) :
+					surface->WidthText(digits.font.get(), sNumber);
 				const XYPOSITION xpos = rcNumber.right - width - vs.marginNumberPadding;
 				rcNumber.left = xpos;
 				DrawTextNoClipPhase(surface, rcNumber, vs.styles[StyleLineNumber],

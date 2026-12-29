@@ -31,6 +31,9 @@ inline std::vector<Target> targets(DWORD pid=0,HWND window=nullptr) {
 
 inline std::string call(Target t,const std::string& command,Handle* snapshot=nullptr) {
     if(command.empty()||command.size()>limit) throw std::invalid_argument("Invalid command length");
+    // The owner must pump its own dispatch message to answer this call.
+    if(t.pid==GetCurrentProcessId() && GetWindowThreadProcessId(t.window,nullptr)==GetCurrentThreadId())
+        throw std::logic_error("Cannot call an IPC window on its owning thread");
     auto name=endpoint(t.pid,t.window);
     Handle pipe(nullptr,CloseHandle);
     const auto deadline=GetTickCount64()+2500;

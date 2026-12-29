@@ -101,6 +101,27 @@ try {
     if((Run @('sample',$clone,'12','1','0','2')).argb -ne '800000FF'){throw 'Merged clone did not apply strength to a new raster layer'}
     $null=Run @('new','12','6','FF19AF00',$clone,'pencil:FFF240FF:2,1','clone:1,25:2,1:7,5')
     if((Run @('sample',$clone,'7','5')).argb -ne 'FF4F9340'){throw 'Opaque clone blend rounded a color channel incorrectly'}
+    $heal=Join-Path $root 'heal.fw3edit'
+    $null=Run @('new','128','40','FF604030',$heal,'select-rect:replace:0,0,40,40','fill:FF203040',
+        'select-clear','pencil:FF303844:20,20','pencil:FF000000:70,20;74,20','pencil:FF000000:70,21')
+    $null=Run @('edit',$heal,$clone,'layer-add:Retouch','select-rect:replace:70,20,5,1','mask-set',
+        'heal-merged:9:20,20:70,20;74,20;70,20')
+    if((Run @('sample',$clone,70,20)).argb -ne 'FF704834' -or
+       (Run @('sample',$clone,74,20)).argb -ne 'FF604030' -or
+       (Run @('sample',$clone,70,20,0,1)).argb -ne 'FF000000' -or
+       (Run @('sample',$clone,70,21,0,2)).argb -ne '00000000'){throw 'Healing changed source, texture or selection'}
+    $null=Run @('edit',$heal,$clone,'heal:9,50,70,smooth:20,20:70,20;75,20;70,20')
+    if((Run @('sample',$clone,70,20)).argb -ne 'FF38241A'){throw 'Healing strength accumulated'}
+    $null=Run @('edit',$heal,$clone,'select-rect:replace:70,20,1,1','clear-pixels','fill:80000000','select-clear',
+        'heal:9:20,20:70,20','layer-add:Retouch','heal-merged:9:20,20:70,20')
+    if((Run @('sample',$clone,70,20)).argb -ne '80704834' -or
+       (Run @('sample',$clone,70,20,0,2)).argb -ne '00000000'){throw 'Healing changed edge alpha'}
+    foreach($invalid in 'heal:1:128,0:0,0','heal-merged:3,101:1,1:20,20','mask-heal:9:20,20:70,20') {
+        & $Executable edit $heal $clone $invalid 2>$null | Out-Null
+        if(!$LASTEXITCODE){throw "Invalid healing command accepted $invalid"}
+    }
+    & $Executable edit $heal $clone layer-lock:1 heal:9:20,20:70,20 2>$null | Out-Null
+    if(!$LASTEXITCODE){throw 'Healed a locked layer'}
     $softSource=Join-Path $root 'soft-clone-source.fw3edit'
     $softOnce=Join-Path $root 'soft-clone-once.fw3edit'
     $null=Run @('new','44','24','FFFF0000',$softSource,'select-rect:replace:0,0,18,24','fill:FF0000FF')
@@ -183,6 +204,8 @@ try {
     Remove-Item -LiteralPath $asset
     $layers=(Run @('layers',$placed)).layers
     if($layers[1].object -notmatch ':bitmap:120x80' -or
+       (Run @('pick-object',$placed,'31','30')).layer -ne 2 -or
+       $null -ne (Run @('pick-object',$placed,'31','3')).layer -or
        (Run @('sample',$placed,'31','30')).argb -ne 'FF008877' -or
        (Run @('sample',$placed,'31','3')).argb -ne '00000000'){throw 'Centered placement did not fit or did not embed the full image'}
 
@@ -192,12 +215,23 @@ try {
         'vector-add:shape:rect:pixel:4:FFFF0000:16,16,48,48',
         'select-rect:replace:20,0,44,64','mask-set')
     if((Run @('pick-object',$pick,'30','30')).layer -ne 2 -or
+       (Run @('pick-object',$pick,'30','30','25')).layer -ne 2 -or
+       (Run @('pick-object',$pick,'63','63','12')).layer -ne 2 -or
+       (Run @('pick-object',$pick,'0','0','25')).layer -ne 3 -or
        (Run @('pick-object',$pick,'30','16')).layer -ne 3 -or
        (Run @('pick-object',$pick,'17','16')).layer -ne 2 -or
        $null -ne (Run @('pick-object',$pick,'6','20')).layer -or
        (Run @('pick-object',$pick,'6','20','2')).layer -ne 2) {
         throw 'Object picking ignored a hollow shape, a mask, or nearby-only fallback.'
     }
+    foreach($invalid in @(@('64','0'),@('0','64'),@('0','0','26'))){
+        & $Executable pick-object $pick @invalid 2>$null | Out-Null
+        if(!$LASTEXITCODE){throw "Invalid pick accepted $invalid"}
+    }
+    $badPick=Join-Path $root 'bad-pick.fw3edit'
+    [IO.File]::WriteAllBytes($badPick,[byte[]]([IO.File]::ReadAllBytes($pick)+0))
+    & $Executable pick-object $badPick 30 30 2>$null | Out-Null
+    if(!$LASTEXITCODE){throw 'Picking accepted unexpected trailing project data'}
     $null=Run @('edit',$pick,$pick,'vector-add:shape:rect-fill:pixel:1:10FF0000:20,20,40,40','layer-opacity:1')
     if((Run @('pick-object',$pick,'30','30')).layer -ne 2){throw 'Visually transparent object intercepted a hit.'}
     $stroke=Join-Path $root 'brush.png'

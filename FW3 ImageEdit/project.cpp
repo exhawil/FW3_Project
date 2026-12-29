@@ -11,6 +11,7 @@
 #include <optional>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <emmintrin.h>
 
 namespace edit {
@@ -70,6 +71,10 @@ template<class T> T read(std::istream& file) {
 }
 
 struct PayloadReader {
+    std::stop_token stop;
+    void check_cancel() const {
+        if(stop.stop_requested()) throw std::runtime_error("Project read cancelled");
+    }
     std::optional<Decompressor> decoder;
     std::vector<BYTE> compressed;
     std::vector<BYTE> scratch;
@@ -95,36 +100,42 @@ struct PayloadReader {
     }
 };
 
-bool uniform_pixels(const Pixel* pixels,size_t count) {
-    const auto first=pixels[0];
-    const auto color=_mm_set1_epi32(static_cast<int>(first));
-    size_t i=0;
-    for(;i+4<=count;i+=4) {
-        const auto batch=_mm_loadu_si128(reinterpret_cast<const __m128i*>(pixels+i));
-        if(_mm_movemask_epi8(_mm_cmpeq_epi32(batch,color))!=0xffff) return false;
-    }
-    for(;i<count;++i) if(pixels[i]!=first) return false;
-    return true;
-}
-
-void write_pixels(IStream* stream,const Image& image,RECT region,Compressor& compressor,
-                  std::vector<Pixel>& input,std::vector<BYTE>& packed) {
-    if(IsRectEmpty(&region)) return;
+bool write_pixels(IStream* stream,const Image& image,RECT region,Compressor& compressor,
+                  std::vector<Pixel>& input,std::vector<BYTE>& packed,RecoveryRead* recovery,std::stop_token stop) {
+    if(IsRectEmpty(&region)) return true;
     const int width=region.right-region.left;
     const int rowsPerBlock=int(blockTarget/(width*sizeof(Pixel)));
     const bool fullRows=width==image.width;
     for(int top=region.top;top<region.bottom;top+=rowsPerBlock) {
+        if(stop.stop_requested()) return false;
         const int rows=std::min(rowsPerBlock,int(region.bottom)-top);
-        const Pixel* source=image.row(top)+region.left;
-        if(!fullRows&&rows>1) {
+        const Pixel* source;
+        if(recovery||(!fullRows&&rows>1)) {
             const auto count=size_t(width)*rows;
             if(input.size()<count) input.resize(count);
-            for(int y=0;y<rows;++y)
+            std::unique_lock<std::mutex> lock;
+            if(recovery) {
+                lock=std::unique_lock(recovery->mutex);
+                if(recovery->cancelled) return false;
+            }
+            if(recovery&&recovery->protectedLayer==&image&&recovery->original.bytes()) {
+                const auto& original=recovery->original;
+                for(int y=0;y<rows;++y) {
+                    auto* dest=input.data()+size_t(y)*width;
+                    for(int x=region.left;x<region.right;) {
+                        const int n=std::min(original.row_remaining(x),int(region.right)-x);
+                        std::copy_n(original.original_row(image,x,top+y),n,dest);
+                        x+=n;
+                        dest+=n;
+                    }
+                }
+            } else if(fullRows) std::copy_n(image.row(top),count,input.data());
+            else for(int y=0;y<rows;++y)
                 std::copy_n(image.row(top+y)+region.left,width,input.data()+size_t(y)*width);
             source=input.data();
-        }
+        } else source=image.row(top)+region.left;
         const uint32_t count=width*uint32_t(rows),bytes=count*sizeof(Pixel);
-        if(uniform_pixels(source,count)) {
+        if(uniform_pixels(source,count,source[0])) {
             write(stream,constantFlag);
             write(stream,source[0]);
             continue;
@@ -138,33 +149,48 @@ void write_pixels(IStream* stream,const Image& image,RECT region,Compressor& com
             write(stream,source,bytes);
         }
     }
+    return true;
 }
 
 void read_pixels(std::istream& file,Image* image,RECT region,PayloadReader& reader,
-                 std::vector<Pixel>& decoded,bool allowConstant) {
+                 std::vector<Pixel>& decoded,bool allowConstant,int originY=0,
+                 const std::function<void(int,int)>& consume={}) {
     if(IsRectEmpty(&region)) return;
     const int width=region.right-region.left;
     const int rowsPerBlock=int(blockTarget/(width*sizeof(Pixel)));
     const bool fullRows=image&&width==image->width;
     for(int top=region.top;top<region.bottom;top+=rowsPerBlock) {
+        reader.check_cancel();
         const int rows=std::min(rowsPerBlock,int(region.bottom)-top);
         const uint32_t bytes=width*uint32_t(rows)*sizeof(Pixel);
         const auto entry=read<uint32_t>(file);
-        if(allowConstant&&entry==constantFlag) {
-            const auto color=read<Pixel>(file);
-            if(image&&color&&fullRows) std::fill_n(image->row(top),size_t(width)*rows,color);
-            else if(image&&color) for(int y=0;y<rows;++y)
-                std::fill_n(image->row(top+y)+region.left,width,color);
+        if(consume) {
+            if(allowConstant&&entry==constantFlag) {
+                const auto color=read<Pixel>(file);
+                if(!color) continue;
+                std::fill_n(image->row(0),size_t(width)*rows,color);
+            } else reader.read_block(file,entry,bytes,image->row(0));
+            consume(top,rows);
             continue;
         }
-        if(!image) {
+        const int first=std::max(top,originY);
+        const int end=image?std::min(top+rows,originY+image->height):first;
+        if(allowConstant&&entry==constantFlag) {
+            const auto color=read<Pixel>(file);
+            if(first>=end||!color) continue;
+            if(fullRows) std::fill_n(image->row(first-originY),size_t(width)*(end-first),color);
+            else for(int y=first;y<end;++y)
+                std::fill_n(image->row(y-originY)+region.left,width,color);
+            continue;
+        }
+        if(first>=end) {
             reader.read_block(file,entry,bytes,nullptr);
             continue;
         }
         // Read raw blocks through the reused buffer. Large file reads into fresh
         // pages are slower than reading into a resident buffer and copying.
-        const bool needsScatter=(entry&rawFlag)||(!fullRows&&rows>1);
-        auto target=image->row(top)+region.left;
+        const bool needsScatter=(entry&rawFlag)||(!fullRows&&rows>1)||end-first!=rows;
+        auto target=image->row(first-originY)+region.left;
         if(needsScatter) {
             const auto count=size_t(width)*rows;
             if(decoded.size()<count) decoded.resize(count);
@@ -172,9 +198,9 @@ void read_pixels(std::istream& file,Image* image,RECT region,PayloadReader& read
         }
         reader.read_block(file,entry,bytes,target);
         if(needsScatter) {
-            if(fullRows) std::copy_n(target,size_t(width)*rows,image->row(top));
-            else for(int y=0;y<rows;++y)
-                std::copy_n(target+size_t(y)*width,width,image->row(top+y)+region.left);
+            if(fullRows) std::copy_n(target+size_t(first-top)*width,size_t(width)*(end-first),image->row(first-originY));
+            else for(int y=first;y<end;++y)
+                std::copy_n(target+size_t(y-top)*width,width,image->row(y-originY)+region.left);
         }
     }
 }
@@ -213,8 +239,10 @@ void decode_alpha(const BYTE* alpha,Pixel* pixels,uint32_t count) {
     for(;i<count;++i) pixels[i]=(Pixel(alpha[i])<<24)|0xffffffu;
 }
 
+struct ProjectWrite {const Document& doc;RecoveryRead* recovery;std::stop_token stop;};
 HRESULT write_project(IStream* stream,void* state) {
-    const auto& doc=*static_cast<const Document*>(state);
+    const auto& [doc,recovery,stop]=*static_cast<ProjectWrite*>(state);
+    const auto cancelled=[&]{return stop.stop_requested()||(recovery&&recovery->cancelled);};
     auto version=signature;
     for(const auto& layer:doc.layers) {
         if((layer.image&&!IsRectEmpty(&layer.content))||(layer.vector&&layer.vector->bitmap)) {
@@ -236,6 +264,7 @@ HRESULT write_project(IStream* stream,void* state) {
     std::vector<BYTE> packed(blockTarget+maxSide*sizeof(Pixel));
     std::vector<BYTE> alpha;
     for(const auto& layer : doc.layers) {
+        if(cancelled()) return E_ABORT;
         write(stream,uint32_t(layer.name.size()));
         write(stream,layer.name.data(),uint32_t(layer.name.size()*sizeof(wchar_t)));
         const auto bitmap=layer.vector?layer.vector->bitmap.get():nullptr;
@@ -247,8 +276,18 @@ HRESULT write_project(IStream* stream,void* state) {
         if(layer.mask) {
             alpha.resize(blockTarget);
             for(size_t at=0;at<layer.mask->count();at+=blockTarget) {
+                if(cancelled()) return E_ABORT;
                 const auto bytes=uint32_t(std::min<size_t>(blockTarget,layer.mask->count()-at));
-                if(encode_alpha(layer.mask->row(0)+at,alpha.data(),bytes)) {
+                bool constant;
+                {
+                    std::unique_lock<std::mutex> lock;
+                    if(recovery) {
+                        lock=std::unique_lock(recovery->mutex);
+                        if(recovery->cancelled) return E_ABORT;
+                    }
+                    constant=encode_alpha(layer.mask->row(0)+at,alpha.data(),bytes);
+                }
+                if(constant) {
                     write(stream,constantFlag|uint32_t(alpha.front()));
                     continue;
                 }
@@ -262,7 +301,7 @@ HRESULT write_project(IStream* stream,void* state) {
             write(stream,layer.vector->matrix);
             write(stream,uint32_t(bitmap->width));
             write(stream,uint32_t(bitmap->height));
-            write_pixels(stream,*bitmap,bitmap->bounds(),compressor,input,packed);
+            if(!write_pixels(stream,*bitmap,bitmap->bounds(),compressor,input,packed,recovery,stop)) return E_ABORT;
             continue;
         }
         if(layer.vector) {
@@ -273,11 +312,10 @@ HRESULT write_project(IStream* stream,void* state) {
         }
         const RECT region=layer.image?layer.content:RECT{};
         write(stream,region);
-        if(layer.image) write_pixels(stream,*layer.image,region,compressor,input,packed);
+        if(layer.image&&!write_pixels(stream,*layer.image,region,compressor,input,packed,recovery,stop)) return E_ABORT;
     }
     if(version==savedSelectionSignature) {
         write(stream,uint32_t(doc.savedSelections.size()));
-        std::vector<BYTE> mask;
         for(const auto& item:doc.savedSelections) {
             const auto& selection=*item.selection;
             write(stream,uint32_t(item.name.size()));
@@ -287,22 +325,72 @@ HRESULT write_project(IStream* stream,void* state) {
             if(selection.mask.empty()) continue;
             const auto& area=selection.bounds;
             const auto width=area.right-area.left;
-            mask.resize(size_t(width)*(area.bottom-area.top));
-            for(int y=area.top;y<area.bottom;++y)
-                std::memcpy(mask.data()+size_t(y-area.top)*width,selection.mask_row(area.left,y),width);
-            for(size_t at=0;at<mask.size();at+=blockTarget) {
-                const auto bytes=uint32_t(std::min<size_t>(blockTarget,mask.size()-at));
+            const size_t total=size_t(width)*(area.bottom-area.top);
+            const bool contiguous=width==selection.storage.right-selection.storage.left;
+            if(!contiguous) alpha.resize(blockTarget);
+            for(size_t at=0;at<total;at+=blockTarget) {
+                if(cancelled()) return E_ABORT;
+                const auto bytes=uint32_t(std::min<size_t>(blockTarget,total-at));
+                const BYTE* source=selection.mask_row(area.left,area.top)+at;
+                if(!contiguous) {
+                    for(size_t n=0;n<bytes;) {
+                        const auto x=(at+n)%width,y=(at+n)/width;
+                        const auto length=std::min(bytes-n,width-x);
+                        std::memcpy(alpha.data()+n,selection.mask_row(area.left+int(x),area.top+int(y)),length);
+                        n+=length;
+                    }
+                    source=alpha.data();
+                }
                 SIZE_T length{};
-                if(Compress(compressor.handle,mask.data()+at,bytes,packed.data(),packed.size(),&length)&&length<bytes) {
+                if(Compress(compressor.handle,source,bytes,packed.data(),packed.size(),&length)&&length<bytes) {
                     write(stream,uint32_t(length));write(stream,packed.data(),uint32_t(length));
-                } else {write(stream,rawFlag|bytes);write(stream,mask.data()+at,bytes);}
+                } else {write(stream,rawFlag|bytes);write(stream,source,bytes);}
             }
         }
     }
-    return S_OK;
+    return cancelled()?E_ABORT:S_OK;
 }
 
-Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullptr) {
+// Project rasters are stored bottom to top. Keep only the accumulated image
+// and the current block. A mask precedes its pixels and needs one byte per
+// canvas pixel until the corresponding layer has been composited.
+struct ProjectComposite {
+    std::shared_ptr<Image> image;
+
+    void raster(std::istream& file,Layer& layer,const Document& doc,PayloadReader& reader,
+                std::vector<Pixel>& decoded,bool constant,const std::vector<BYTE>& mask) {
+        const auto area=layer.content;
+        if(!layer.visible||!layer.opacity) {
+            read_pixels(file,nullptr,area,reader,decoded,constant);
+            return;
+        }
+        if(!image&&layer.opacity==100&&mask.empty()) {
+            image=allocate(doc.width,doc.height);
+            read_pixels(file,image.get(),area,reader,decoded,constant);
+            return;
+        }
+        if(!image) image=allocate(doc.width,doc.height);
+        const int width=area.right-area.left;
+        const int height=std::min<int>(area.bottom-area.top,blockTarget/(width*sizeof(Pixel)));
+        layer.image=allocate(width,height);
+        if(!mask.empty()) layer.mask=allocate(width,height);
+        read_pixels(file,layer.image.get(),area,reader,decoded,constant,0,[&](int top,int rows) {
+            layer.content={0,0,width,rows};
+            if(layer.mask) {
+                const auto* src=mask.data()+size_t(top)*doc.width+area.left;
+                if(width==doc.width) decode_alpha(src,layer.mask->row(0),width*rows);
+                else for(int y=0;y<rows;++y) decode_alpha(src+size_t(y)*doc.width,layer.mask->row(y),width);
+            }
+            composite_layer_at(layer,*image,{area.left,top});
+        });
+    }
+};
+
+// A point query retains only the requested scanlines. All compressed blocks still
+// pass through the normal decoder and size checks, including off-screen blocks.
+struct SampleRows {POINT point;int radius;bool vectorsOnly=false;};
+Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullptr,SampleRows* query=nullptr,
+                      ProjectComposite* preview=nullptr,std::stop_token stop={}) {
     std::ifstream file(path,std::ios::binary);
     if(!file) throw std::runtime_error("Open project");
     const auto version=read<uint64_t>(file);
@@ -316,6 +404,12 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
     if(width>maxSide || height>maxSide || !size_valid(int(width),int(height)) ||
         count<1 || count>layerLimit || active>=count) throw std::runtime_error("Invalid project dimensions or layers");
     Document doc{int(width),int(height),{},active};
+    const bool vectorsOnly=query&&query->vectorsOnly;
+    if(query&&(unsigned(query->point.x)>=width||unsigned(query->point.y)>=height))
+        throw std::invalid_argument("Number out of range");
+    const int top=query?std::max(0,int(query->point.y)-query->radius):0;
+    const int bottom=query?std::min(doc.height,int(query->point.y)+query->radius+1):doc.height;
+    const size_t startPixel=size_t(top)*width,endPixel=size_t(bottom)*width;
     if(index) {
         *index={int(width),int(height),active,{}};
         index->layers.reserve(count);
@@ -329,7 +423,9 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
     std::vector<Pixel> decoded;
     std::vector<BYTE> alpha;
     PayloadReader payload;
+    payload.stop=stop;
     for(uint32_t i=0;i<count;++i) {
+        payload.check_cancel();
         const auto nameLength=read<uint32_t>(file);
         if(!nameLength || nameLength>layerNameLimit) throw std::runtime_error("Invalid project layer name");
         Layer layer;
@@ -348,25 +444,33 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
         layer.locked=(flags&lockedFlag)!=0;
         layer.maskDensity=100-int(densityLoss);
         layer.maskEnabled=(flags&maskDisabledFlag)==0;
+        const bool useMask=layer.visible&&layer.opacity&&layer.maskEnabled&&layer.maskDensity;
+        std::vector<BYTE> maskBytes;
         if(flags&maskFlag) {
             reservePixels(canvasPixels);
-            if(!index) {
-                layer.mask=allocate(doc.width,doc.height);
+            if(preview&&(!(flags&vectorFlag)||!useMask)) {
+                if(useMask) maskBytes.resize(canvasPixels);
+            } else if(!index&&(!vectorsOnly||(flags&vectorFlag))) {
+                layer.mask=allocate(doc.width,bottom-top);
                 alpha.resize(blockTarget);
             }
             for(size_t at=0;at<canvasPixels;at+=blockTarget) {
+                payload.check_cancel();
                 const auto bytes=uint32_t(std::min<size_t>(blockTarget,canvasPixels-at));
                 const auto entry=read<uint32_t>(file);
+                const auto first=std::max(at,startPixel),end=std::min(at+bytes,endPixel);
+                auto dest=layer.mask&&first<end?layer.mask->row(0)+(first-startPixel):nullptr;
                 if(version>=maskBlockSignature&&(entry&constantFlag)) {
                     if(entry&~(constantFlag|255u)) throw std::runtime_error("Invalid constant mask block");
                     // The mask stores coverage only; leave zero blocks on the zero-filled pages.
                     const auto coverage=entry&255u;
-                    if(layer.mask&&coverage)
-                        std::fill_n(layer.mask->row(0)+at,bytes,(coverage<<24)|0xffffffu);
+                    if(!maskBytes.empty()&&coverage) std::fill_n(maskBytes.data()+at,bytes,BYTE(coverage));
+                    if(dest&&coverage) std::fill_n(dest,end-first,(coverage<<24)|0xffffffu);
                     continue;
                 }
-                payload.read_block(file,entry,bytes,layer.mask?alpha.data():nullptr);
-                if(layer.mask) decode_alpha(alpha.data(),layer.mask->row(0)+at,bytes);
+                auto* target=maskBytes.empty()?(dest?alpha.data():nullptr):maskBytes.data()+at;
+                payload.read_block(file,entry,bytes,target);
+                if(dest) decode_alpha(alpha.data()+(first-at),dest,uint32_t(end-first));
             }
         }
         std::wstring description;
@@ -400,11 +504,32 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
                r.right>doc.width || r.bottom>doc.height) throw std::runtime_error("Invalid project layer bounds");
             if(!IsRectEmpty(&r)) {
                 reservePixels(canvasPixels);
-                if(!index) layer.image=create(doc.width,doc.height);
-                read_pixels(file,layer.image.get(),r,payload,decoded,version>=constantRasterSignature);
+                if(preview) {
+                    preview->raster(file,layer,doc,payload,decoded,version>=constantRasterSignature,maskBytes);
+                    continue;
+                }
+                if(!index&&!vectorsOnly) layer.image=allocate(doc.width,bottom-top);
+                read_pixels(file,layer.image.get(),r,payload,decoded,version>=constantRasterSignature,top);
             }
         }
-        if(index) index->layers.push_back({std::move(layer.name),std::move(description),layer.opacity,
+        if(preview) {
+            if(!layer.vector) continue;
+            doc.active=0;
+            doc.layers.push_back(std::move(layer));
+            refresh_vector(doc);
+            auto& rendered=doc.current();
+            if(rendered.image) {
+                reservePixels(canvasPixels);
+                if(rendered.visible&&rendered.opacity&&!IsRectEmpty(&rendered.content)) {
+                    if(!preview->image) preview->image=direct_composite(doc);
+                    if(preview->image!=rendered.image) {
+                        if(!preview->image) preview->image=allocate(doc.width,doc.height);
+                        composite_layer_at(rendered,*preview->image,{});
+                    }
+                }
+            }
+            doc.layers.clear();
+        } else if(index) index->layers.push_back({std::move(layer.name),std::move(description),layer.opacity,
             layer.visible,layer.locked,(flags&maskFlag)!=0,layer.maskEnabled,layer.blend,layer.maskDensity});
         else doc.layers.push_back(std::move(layer));
     }
@@ -429,24 +554,51 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
             const size_t size=hasMask?size_t(area.right-area.left)*(area.bottom-area.top):0;
             if(size>namedSelectionBudget-total) throw std::runtime_error("Saved selections exceed project limits");
             total+=size;
-            std::vector<uint8_t> mask(index?0:size);
+            const bool retain=!index&&!query&&!preview;
+            std::vector<uint8_t> mask(retain?size:std::min<size_t>(size,blockTarget));
+            bool covered=!size;
             for(size_t at=0;at<size;at+=blockTarget) {
+                payload.check_cancel();
                 const auto bytes=uint32_t(std::min<size_t>(blockTarget,size-at));
                 const auto entry=read<uint32_t>(file);
-                payload.read_block(file,entry,bytes,index?nullptr:mask.data()+at);
-            }
-            if(!index) {
-                if(std::any_of(mask.begin(),mask.end(),[](uint8_t pixel){return pixel>1;}))
+                auto data=mask.data()+(retain?at:0);
+                payload.read_block(file,entry,bytes,data);
+                if(std::any_of(data,data+bytes,[](uint8_t pixel){return pixel>1;}))
                     throw std::runtime_error("Invalid saved selection coverage");
+                covered=covered||retain||std::memchr(data,1,bytes);
+            }
+            if(!covered) throw std::runtime_error("Empty saved selection");
+            if(retain) {
                 doc.savedSelections.push_back({std::move(name),restore_selection(area,std::move(mask))});
             }
         }
         if(index) index->savedSelections=std::move(names);
     }
     if(file.peek()!=std::char_traits<char>::eof()) throw std::runtime_error("Unexpected project data");
+    if(preview) {
+        if(!preview->image) preview->image=allocate(doc.width,doc.height);
+        return {};
+    }
     if(index) return {};
-    for(doc.active=0;doc.active<doc.layers.size();++doc.active)
-        if(doc.current().vector) refresh_vector(doc);
+    for(doc.active=0;doc.active<doc.layers.size();++doc.active) {
+        payload.check_cancel();
+        auto& layer=doc.current();
+        if(layer.vector) {
+            refresh_vector(doc);
+            if(query&&layer.image) {
+                reservePixels(canvasPixels);
+                auto rows=allocate(doc.width,bottom-top);
+                std::copy_n(layer.image->row(top),rows->count(),rows->row(0));
+                layer.image=std::move(rows);
+                if(!vectorsOnly) layer.vector.reset();
+            }
+        }
+        if(query) {
+            RECT clip{0,top,doc.width,bottom};
+            if(IntersectRect(&layer.content,&layer.content,&clip)) OffsetRect(&layer.content,0,-top);
+        }
+    }
+    if(query) {doc.height=bottom-top;query->point.y-=top;}
     doc.active=active;
     return doc;
 }
@@ -499,38 +651,85 @@ std::vector<std::filesystem::path> recovery_candidates(const std::filesystem::pa
     return paths;
 }
 
-Document open_recovery(const std::vector<std::filesystem::path>& candidates,std::filesystem::path& source) {
+Document open_recovery(const std::vector<std::filesystem::path>& candidates,std::filesystem::path& source,
+                       std::stop_token stop) {
     for(const auto& candidate:candidates) {
+        if(stop.stop_requested()) throw std::runtime_error("Recovery cancelled");
         if(has_live_recovery_owner(candidate)) continue;
         try {
-            auto doc=read_project(candidate);
+            auto doc=read_project(candidate,nullptr,nullptr,nullptr,stop);
             source=candidate;
             return doc;
         } catch(const std::bad_alloc&) {
             throw;
         } catch(const std::exception&) {
+            if(stop.stop_requested()) throw;
             // A missing, unreadable, or invalid candidate can be bypassed.
         }
     }
     throw std::runtime_error(candidates.empty()?"No recovery projects found":"No readable recovery projects");
 }
 
-Document open_document(const std::filesystem::path& path,UINT* frames) {
+std::shared_ptr<Image> project_composite(const std::filesystem::path& path,std::stop_token stop) {
+    ProjectComposite result;
+    read_project(path,nullptr,nullptr,&result,stop);
+    return std::move(result.image);
+}
+
+std::shared_ptr<Image> open_preview(const std::filesystem::path& path,SIZE bounds,std::stop_token stop) {
+    if(stop.stop_requested()) return {};
+    if(is_project(path)) return fit_preview(project_composite(path,stop),bounds,stop);
+    if(is_show(path)) return fit_preview(composite(open_document(path)),bounds,stop);
+    return load_scaled(path,bounds,ScaleMode::fit,stop);
+}
+
+Document open_document(const std::filesystem::path& path,UINT* frames,std::stop_token stop) {
     if(is_show(path)) {
         if(frames) *frames=1;
         return render_show(read_show(path));
     }
     if(is_project(path)) {
         if(frames) *frames=1;
-        return read_project(path);
+        return read_project(path,nullptr,nullptr,nullptr,stop);
     }
-    return make_document(load(path,frames));
+    return make_document(load(path,frames,stop));
 }
 
-void save_document(const Document& doc,const std::filesystem::path& path,bool replace) {
+size_t pick_object_file(const std::filesystem::path& path,POINT point,int radius) {
+    if(unsigned(radius)>25) throw std::invalid_argument("Number out of range");
+    SampleRows query{point,radius,true};
+    const auto doc=is_project(path)?read_project(path,nullptr,&query):open_document(path);
+    if(unsigned(query.point.x)>=unsigned(doc.width)||unsigned(query.point.y)>=unsigned(doc.height))
+        throw std::invalid_argument("Number out of range");
+    const auto picked=pick_vector_layer(doc,query.point,radius);
+    return picked==doc.layers.size()?0:picked+1;
+}
+
+Pixel sample_file(const std::filesystem::path& path,POINT point,int radius,int layer) {
+    if(radius<0||radius>25) throw std::invalid_argument("Number out of range");
+    if(!is_project(path)&&!is_show(path)) {
+        if(unsigned(layer)>1) throw std::invalid_argument("Number out of range");
+        return sample_raster(path,point,radius);
+    }
+    SampleRows query{point,radius};
+    const auto doc=is_project(path)?read_project(path,nullptr,&query):open_document(path);
+    point=query.point;
+    if(unsigned(point.x)>=unsigned(doc.width)||unsigned(point.y)>=unsigned(doc.height)||
+       unsigned(layer)>doc.layers.size()) throw std::invalid_argument("Number out of range");
+    if(layer) return sample(doc.layers[layer-1].image.get(),point,radius);
+    if(auto direct=direct_composite(doc)) return sample(direct.get(),point,radius);
+    RECT area{point.x-radius,point.y-radius,point.x+radius+1,point.y+radius+1};
+    const auto bounds=doc.bounds();
+    IntersectRect(&area,&area,&bounds);
+    return sample(composite_area(doc,area).get(),{point.x-area.left,point.y-area.top},radius);
+}
+
+void save_document(const Document& doc,const std::filesystem::path& path,bool replace,RecoveryRead* recovery,std::stop_token stop) {
     if(!is_project(path)) throw std::invalid_argument("Project output needs .fw3edit");
     fw3::ui::SaveSelection selection{std::filesystem::absolute(path),DWORD(Format::project),replace,{}};
-    const auto hr=fw3::ui::write_save_file(selection,write_project,const_cast<Document*>(&doc));
+    ProjectWrite args{doc,recovery,stop};
+    const auto hr=fw3::ui::write_save_file(selection,write_project,&args);
+    if(recovery&&recovery->cancelled) return;
     if(FAILED(hr)) throw HResultError(hr,"Save project");
 }
 }

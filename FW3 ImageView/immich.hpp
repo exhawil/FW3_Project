@@ -1,5 +1,5 @@
 #pragma once
-#include "archive.hpp"
+#include "image.hpp"
 #include <functional>
 #include <optional>
 #include <span>
@@ -58,7 +58,8 @@ public:
     Page photos(const Query& query, unsigned page = 1, const Cancel& canceled = {}, std::wstring_view cursor = {});
     std::optional<std::wstring> find_person(std::wstring_view name, const Cancel& canceled = {});
     Asset info(std::wstring_view id, const Cancel& canceled = {});
-    Content preview(std::wstring_view id, bool tile, const Cancel& canceled = {});
+    std::shared_ptr<Image> preview(Decoder& decoder, std::wstring_view id, SIZE bounds,
+                                   DecodeOptions options, const Cancel& canceled);
     void original(std::wstring_view id, const Write& write, const Cancel& canceled = {});
     void download(std::wstring_view id, const fs::path& file, bool replace, const Cancel& canceled = {});
     void favorite(std::wstring_view id, bool enabled, const Cancel& canceled = {});
@@ -71,7 +72,9 @@ class Original {
     fs::path path_;
     FileHandle cached_;
 public:
-    Original(Client& client, const Asset& asset, const Cancel& canceled = {});
+    Original() = default;
+    std::shared_ptr<Image> load(Client& client, const Asset& asset, Decoder& decoder, SIZE bounds,
+                                DecodeOptions options, const Cancel& canceled);
     ~Original();
     Original(const Original&) = delete;
     Original& operator=(const Original&) = delete;

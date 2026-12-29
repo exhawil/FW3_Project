@@ -860,11 +860,12 @@ void SelectionMapping::source_position(int x,int y,double& sx,double& sy) const 
     sy=(x+.5)*m[1]+(y+.5)*m[3]+m[5];
 }
 
-SelectionPtr map_selection(const Selection& previous,const SelectionMapping& mapping) {
+SelectionPtr map_selection(const Selection& previous,const SelectionMapping& mapping,std::stop_token stop) {
     const auto area=mapping.bounds;
     if(IsRectEmpty(&area)) return {};
     auto result=masked(area);
     for(int y=area.top;y<area.bottom;++y) {
+        if(stop.stop_requested()) return {};
         auto line=row(result,y);
         for(int x=area.left;x<area.right;++x) {
             const auto src=mapping.source_at(x,y);

@@ -1,7 +1,12 @@
 #pragma once
 
 #include "document.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 namespace fw3::text {
 
@@ -47,6 +52,44 @@ private:
     size_t count_{};
     std::vector<Group> groups_;
     std::vector<uint32_t> checkpoints_;
+};
+
+struct FindOrigin {
+    size_t row;
+    bool backwards;
+};
+
+struct FindTask {
+    // Only preview owners requesting an early match supply an origin.
+    std::optional<FindOrigin> origin;
+    FindMatch first{};
+    uint32_t firstLength{};
+    std::atomic_bool firstReady = false;
+    std::stop_source cancellation;
+    std::atomic_bool ready = false;
+    std::function<void()> notify;
+    std::optional<FindIndex> index;
+};
+
+// Created on demand. Each window keeps at most one running search and one
+// pending replacement. Only immutable document snapshots cross threads.
+class FindWorker {
+public:
+    FindWorker();
+    void submit(std::shared_ptr<FindTask> task, std::shared_ptr<const Document> document,
+                TextQuery query, bool preview);
+private:
+    struct Request {
+        std::shared_ptr<FindTask> task;
+        std::shared_ptr<const Document> document;
+        TextQuery query;
+        bool preview;
+    };
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    std::optional<Request> pending_;
+    std::jthread thread_;
+    void run(std::stop_token stop);
 };
 
 } // namespace fw3::text

@@ -159,13 +159,20 @@ bool contains(std::wstring_view list, std::wstring_view word) {
     return false;
 }
 
-Format file_format(std::wstring_view ext, std::wstring_view filename, std::wstring_view contents) {
+// Format signatures are ASCII in both the UTF-8 editor and UTF-16 reader.
+template<class Char>
+bool starts_ascii(std::basic_string_view<Char> contents, std::string_view prefix) {
+    return contents.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), contents.begin());
+}
+
+template<class Char>
+Format file_format(std::wstring_view ext, std::wstring_view filename, std::basic_string_view<Char> contents) {
     if (contains(L".fw3doc .md .markdown .mdown .mkd .mkdn .mkdown .mdwn .rmd .qmd", ext)) return Format::markdown;
     if (ext == L".csv") return Format::csv;
     if (ext == L".tsv" || ext == L".tab") return Format::tsv;
     if (ext == L".psv") return Format::psv;
-    if (ext == L".srt" || ext == L".vtt" || contents.starts_with(L"WEBVTT\n") ||
-        contents.starts_with(L"WEBVTT\r")) return Format::subtitle;
+    if (ext == L".srt" || ext == L".vtt" || starts_ascii(contents, "WEBVTT\n") ||
+        starts_ascii(contents, "WEBVTT\r")) return Format::subtitle;
     if (contains(L".json .jsonl .jsonc .ndjson .geojson .ipynb .webmanifest", ext)) return Format::json;
     if (contains(L".html .htm .xhtml .xml .svg .xsl .xslt .xsd .xaml .plist .rss .atom .wsdl .csproj .vcxproj .props .targets", ext))
         return Format::markup;
@@ -174,10 +181,11 @@ Format file_format(std::wstring_view ext, std::wstring_view filename, std::wstri
     if (contains(L".diff .patch", ext)) return Format::diff;
     if (ext == L".log" || filename.ends_with(L".log")) return Format::log;
     if (contains(L".c .cc .cpp .cxx .h .hh .hpp .hxx .cs .java .kt .kts .go .rs .swift .m .mm .js .jsx .mjs .cjs .ts .tsx .vue .svelte .css .scss .less .py .pyw .rb .php .pl .lua .sql .sh .bash .zsh .fish .ps1 .psm1 .psd1 .cmd .bat .vbs .r .jl .dart .zig .scala .groovy .cmake .ninja .asm .s .vb .fs .clj .ex .exs .adoc .tex", ext) ||
-        contains(L"makefile gnumakefile dockerfile cmakelists.txt rakefile gemfile", filename) || contents.starts_with(L"#!"))
+        contains(L"makefile gnumakefile dockerfile cmakelists.txt rakefile gemfile", filename) || starts_ascii(contents, "#!"))
         return Format::code;
-    const auto first = contents.find_first_not_of(L" \t\r\n");
-    if (first != contents.npos && contents.substr(first).starts_with(L"<?xml")) return Format::markup;
+    while (!contents.empty() && (contents.front() == ' ' || contents.front() == '\t' ||
+           contents.front() == '\r' || contents.front() == '\n')) contents.remove_prefix(1);
+    if (starts_ascii(contents, "<?xml")) return Format::markup;
     return Format::plain;
 }
 
@@ -313,15 +321,34 @@ size_t parse_line_number(std::wstring_view value) noexcept {
     return number;
 }
 
+template<class Char>
+static Format source_format(const std::filesystem::path& path, std::wstring& extension, std::basic_string_view<Char> text) {
+    extension = path.extension().wstring();
+    auto filename = path.filename().wstring();
+    const auto lower = [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); };
+    std::transform(extension.begin(), extension.end(), extension.begin(), lower);
+    std::transform(filename.begin(), filename.end(), filename.begin(), lower);
+    return extension == L".epub" ? Format::epub : file_format(extension, filename, text);
+}
+
+static void validate_text(std::wstring_view text) {
+    size_t controls = 0;
+    for (const auto ch : text) {
+        if (!ch) throw std::runtime_error("File appears to be binary (NUL character).");
+        if (binary_control(ch)) ++controls;
+    }
+    validate_controls(controls, text.size());
+}
+
+Format source_format(const std::filesystem::path& path, std::string_view utf8) {
+    std::wstring extension;
+    return source_format(path, extension, utf8);
+}
+
 static void prepare(Document& doc, const std::filesystem::path& path, bool preview, bool explicitEncoding,
                     std::stop_token stop) {
     index(doc, stop, explicitEncoding);
-    doc.extension = path.extension().wstring();
-    auto filename = path.filename().wstring();
-    const auto lower = [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); };
-    std::transform(doc.extension.begin(), doc.extension.end(), doc.extension.begin(), lower);
-    std::transform(filename.begin(), filename.end(), filename.begin(), lower);
-    doc.format = doc.extension == L".epub" ? Format::epub : file_format(doc.extension, filename, doc.text);
+    doc.format = source_format(path, doc.extension, std::wstring_view(doc.text));
     if (doc.format == Format::epub) return;
     if (preview && has_preview(doc.format)) {
         try {
@@ -360,23 +387,23 @@ Document preview_draft(const std::filesystem::path& name, std::wstring text) {
     return doc;
 }
 
-void stream_source(const std::filesystem::path& path, unsigned codePage,
+unsigned stream_source(const std::filesystem::path& path, unsigned codePage,
                    const std::function<void(std::wstring_view)>& write,
                    const std::function<void(std::string_view)>& writeUtf8) {
     if (!_wcsicmp(path.extension().c_str(), L".epub")) {
         write(load(path, 0, false).text);
-        return;
+        return 0;
     }
     File file;
     file.open(path);
-    if (!file.size) return;
+    if (!file.size) return codePage == 1 ? GetACP() : codePage ? codePage : CP_UTF8;
     const Bytes bytes{file.data, file.size};
     const auto signature = bom(bytes);
     unsigned page = codePage == 1 ? GetACP() : codePage;
     if (!page) page = signature.page ? signature.page : wide_guess(bytes);
     if (page == 0 || page == CP_UTF8) {
         const auto text = bytes.subspan(signature.page == CP_UTF8 ? signature.length : 0);
-        if (text.empty()) return;
+        if (text.empty()) return CP_UTF8;
         const auto* input = reinterpret_cast<const char*>(text.data());
         const auto length = static_cast<int>(text.size());
         const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input, length, nullptr, 0);
@@ -392,7 +419,7 @@ void stream_source(const std::filesystem::path& path, unsigned codePage,
             // Only forward the original bytes once the entire input passed validation.
             if (writeUtf8) {
                 writeUtf8({input, text.size()});
-                return;
+                return CP_UTF8;
             }
             std::array<wchar_t, 16384> buffer;
             for (size_t offset = 0; offset < text.size();) {
@@ -405,21 +432,15 @@ void stream_source(const std::filesystem::path& path, unsigned codePage,
                 write({buffer.data(), static_cast<size_t>(count)});
                 offset = end;
             }
-            return;
+            return CP_UTF8;
         }
         if (page == CP_UTF8) throw std::runtime_error("Cannot decode the selected encoding.");
     }
     std::wstring decoded;
-    decode(bytes, codePage, decoded, {});
-    if (!codePage) {
-        size_t controls = 0;
-        for (const auto ch : decoded) {
-            if (!ch) throw std::runtime_error("File appears to be binary (NUL character).");
-            if (binary_control(ch)) ++controls;
-        }
-        validate_controls(controls, decoded.size());
-    }
+    page = decode(bytes, codePage, decoded, {});
+    if (!codePage) validate_text(decoded);
     write(decoded);
+    return page;
 }
 
 void append(std::vector<Run>& runs, std::wstring_view text, unsigned ink) {

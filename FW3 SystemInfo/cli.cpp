@@ -1,5 +1,6 @@
 #include "inventory.hpp"
 #include "programs.hpp"
+#include "residues.hpp"
 #include "start_menu.hpp"
 #include "storage_cleanup.hpp"
 #include "shell_extensions.hpp"
@@ -717,6 +718,43 @@ int programs_command(int argc, wchar_t** argv) {
     usage();
 }
 
+int leftovers_command(int argc,wchar_t** argv) {
+    if (argc<3) usage();
+    const View op=argv[2];
+    if ((op==L"restore" || op==L"purge") && argc==5 && View(argv[4])==L"--yes") {
+        if (op==L"purge") { purge_residue(argv[3]); out(L"purged\n"); return 0; }
+        restore_residue(argv[3]);
+        out(L"restored\n");
+        return 0;
+    }
+    int i=3;
+    Text name;
+    if (op!=L"history" && i<argc && !View(argv[i]).starts_with(L"--")) name=argv[i++];
+    if (op==L"isolate") {
+        std::vector<Text> ids;
+        while (i+1<argc && View(argv[i])==L"--id") {ids.emplace_back(argv[i+1]);i+=2;}
+        if (ids.empty() || i!=argc-1 || View(argv[i])!=L"--yes") usage();
+        for (auto& id:isolate_residues(name,ids)) out(id+L"\n");
+        return 0;
+    }
+    const bool json=i==argc-1 && View(argv[i])==L"--json";
+    if ((!json && i!=argc) || (op!=L"scan" && op!=L"history")) usage();
+    const auto data=op==L"history"?residue_history():find_residues(name);
+    out(json?L"[\n":L"id\tkind\tpath\tstatus\tfiles\tbytes\tevidence\n");
+    bool first=true;
+    for (auto& r:data.items) {
+        if (json && !first) out(L",\n");
+        first=false;
+        out(row({{L"id",r.id},{L"kind",r.kind},{L"path",r.path},
+            {L"status",op==L"history"?L"isolated":r.eligible?L"eligible":L"review"},
+            {L"files",std::to_wstring(r.files)},{L"bytes",std::to_wstring(r.bytes)},{L"evidence",r.evidence}},json));
+        if (!json) out(L"\n");
+    }
+    if (json) out(L"\n]\n");
+    warnings(data.warnings);
+    return data.warnings.empty()?0:3;
+}
+
 void help() {
     out(L"FW3 SystemInfo " FW3_SYSTEMINFO_VERSION L"\n");
     out(LR"(
@@ -793,6 +831,11 @@ Start menu shortcut cleanup:
   fw3sysinfo start-menu clean --shortcut PATH [--shortcut PATH ...] --yes [--json]
 
 Storage cleanup:
+  fw3sysinfo leftovers scan [NAME] [--json]
+  fw3sysinfo leftovers isolate [NAME] --id ID [--id ID ...] --yes
+  fw3sysinfo leftovers history [--json]
+  fw3sysinfo leftovers restore BACKUP_ID --yes
+  fw3sysinfo leftovers purge BACKUP_ID --yes
   fw3sysinfo storage scan [--json]
   fw3sysinfo storage clean --item ID [--item ID ...] --yes [--json]
 
@@ -807,7 +850,7 @@ Use the ID from list, for example "run-user:My App" or "task:\My Task".
 --enabled toggles a boot/logon scheduled task.
 --start changes a Windows service's startup type without changing its running state.
 stop disables automatic startup and requests a stop for services and tasks.
-Run all commands from an administrator terminal. Delete requires a recoverable registration.
+Except for --help and leftovers scan, run commands from an administrator terminal. Delete requires a recoverable registration.
 --backup deletes an item from the stopped list.
 edit, stop and delete print the backup ID. restore prints it after restoration.
 history --details includes UTC timestamps and checks the latest applied settings.
@@ -1061,6 +1104,7 @@ int run(int argc, wchar_t** argv) {
     if (command == L"associations") return registry_cleanup_command(RegistryCleanupKind::file_association, argc, argv);
     if (command == L"app-paths") return registry_cleanup_command(RegistryCleanupKind::app_paths, argc, argv);
     if (command == L"shell-extensions") return shell_extensions_command(argc, argv);
+    if (command == L"leftovers") return leftovers_command(argc,argv);
     if (command == L"task-cleanup") return task_cleanup_command(argc, argv);
     if (command == L"file-audit") return file_audit_command(argc, argv);
     if (command == L"startup-audit") return startup_audit_command(argc, argv);
@@ -1215,7 +1259,9 @@ int run(int argc, wchar_t** argv) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (!elevated()) fail(L"Run fw3sysinfo from an administrator terminal.", ERROR_ELEVATION_REQUIRED);
+        const bool readOnly = argc==1 || (argc==2 && View(argv[1])==L"--help") ||
+            (argc>=3 && View(argv[1])==L"leftovers" && View(argv[2])==L"scan");
+        if (!readOnly && !elevated()) fail(L"Run fw3sysinfo from an administrator terminal.", ERROR_ELEVATION_REQUIRED);
         return run(argc, argv);
     } catch (const Failure& error) {
         try { err(L"error: " + error.message + L" (" + number(error.code) + L")\n"); } catch (...) {}

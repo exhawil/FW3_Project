@@ -34,12 +34,12 @@ public:
 private:
     HWND window_ = nullptr, list_ = nullptr;
     const Context* ui_ = nullptr;
-    const wchar_t* settingsKey_ = nullptr;
+    std::wstring settingsKey_;
     int columnWidths_[2]{};
     HBITMAP picture_ = nullptr;
     SIZE dimensions_{};
     bool alpha_ = false;
-    const wchar_t* text_ = L"";
+    std::wstring text_;
     std::vector<PreviewEntry> entries_;
     size_t total_ = 0;
 

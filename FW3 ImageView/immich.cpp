@@ -67,9 +67,9 @@ fs::path data_directory() {
 class ProfileLock {
     FileHandle mutex;
 public:
-    explicit ProfileLock(const wchar_t* name = L"Local\\FW3.ImageView.Immich.Profile")
+    explicit ProfileLock(const wchar_t* name = L"Local\\FW3.ImageView.Immich.Profile", DWORD timeout = 3000)
         : mutex(CreateMutexW(nullptr, FALSE, name)) {
-        const auto wait = mutex ? WaitForSingleObject(mutex.value, 3000) : WAIT_FAILED;
+        const auto wait = mutex ? WaitForSingleObject(mutex.value, timeout) : WAIT_FAILED;
         if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) throw Error{L"Immich 설정을 잠글 수 없습니다."};
     }
     ~ProfileLock() { ReleaseMutex(mutex.value); }
@@ -136,7 +136,13 @@ bool make_cache_room(const fs::path& path, uint64_t bytes) {
     uint64_t total = 0;
     do {
         const std::wstring_view name(row.cFileName);
-        if ((row.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || name.size() < 103 || name[64] != L'-') continue;
+        if ((row.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            name.size() < 103 || name[64] != L'-' ||
+            name.substr(0, 64).find_first_not_of(L"0123456789abcdef") != std::wstring_view::npos ||
+            !valid_id(name.substr(65, 36))) continue;
+        const auto suffix = name.substr(101);
+        if (suffix != L".tile" && suffix != L".preview" && suffix != L".original" &&
+            !suffix.starts_with(L".original.")) continue;
         const auto time = file_ticks(row.ftLastWriteTime);
         if (file_ticks(now) > time + cacheLifetime && DeleteFileW(long_path(directory / name).c_str())) continue;
         const uint64_t size = (uint64_t(row.nFileSizeHigh) << 32) | row.nFileSizeLow;
@@ -742,37 +748,54 @@ Asset Client::info(std::wstring_view id, const Cancel& canceled) {
     return asset(object(connection->json(L"GET", asset_route(id), {}, canceled)));
 }
 
-Content Client::preview(std::wstring_view id, bool tile, const Cancel& canceled) {
+std::shared_ptr<Image> Client::preview(Decoder& decoder, std::wstring_view id, SIZE bounds,
+                                       DecodeOptions options, const Cancel& canceled) {
+    const bool tile = options.thumbnail;
     ensure_running(canceled);
     const auto path = connection->cached(id, tile ? L".tile" : L".preview");
     DWORD length{};
     if (const FileHandle cached(open_cached(path, previewLimit, &length)); cached) {
         auto bytes = std::make_unique_for_overwrite<unsigned char[]>(length);
         DWORD received{};
-        if (ReadFile(cached.value, bytes.get(), length, &received, nullptr) && received == length)
-            return {std::move(bytes), length};
+        if (ReadFile(cached.value, bytes.get(), length, &received, nullptr) && received == length) {
+            Content content{std::move(bytes), length};
+            try { return decoder.read({}, &content, bounds, options); }
+            catch (const Error&) {} // Retry a damaged cache entry once, after releasing its handle.
+        }
     }
-    std::vector<unsigned char> buffer;
+    ensure_running(canceled);
+    Content content;
+    size_t capacity = 0;
     connection->request(L"GET", asset_route(id) + (tile ? L"/thumbnail?size=thumbnail" : L"/thumbnail?size=preview"),
         {}, 0, {}, [&](std::span<const unsigned char> bytes) {
-            if (bytes.size() > previewLimit - buffer.size()) throw Error{L"Immich 미리보기가 너무 큽니다."};
-            buffer.insert(buffer.end(), bytes.begin(), bytes.end());
+            if (bytes.size() > previewLimit - content.size) throw Error{L"Immich 미리보기가 너무 큽니다."};
+            const size_t needed = content.size + bytes.size();
+            if (needed > capacity) {
+                capacity = std::min<size_t>(previewLimit, std::max(needed, capacity * 2));
+                auto storage = std::make_unique_for_overwrite<unsigned char[]>(capacity);
+                if (content.size) std::memcpy(storage.get(), content.bytes.get(), content.size);
+                content.bytes = std::move(storage);
+            }
+            std::memcpy(content.bytes.get() + content.size, bytes.data(), bytes.size());
+            content.size = static_cast<DWORD>(needed);
         }, canceled);
-    if (buffer.empty()) throw Error{L"Immich 미리보기가 비어 있습니다."};
+    if (!content.size) throw Error{L"Immich 미리보기가 비어 있습니다."};
+    ensure_running(canceled);
+    auto decoded = decoder.read({}, &content, bounds, options);
+    if (!decoded) return {};
+    ensure_running(canceled);
     if (!path.empty()) {
         try {
-            const ProfileLock lock(L"Local\\FW3.ImageView.Immich.Cache");
+            const ProfileLock lock(L"Local\\FW3.ImageView.Immich.Cache", 15);
             fs::create_directories(path.parent_path());
-            if (make_cache_room(path, buffer.size())) {
+            if (make_cache_room(path, content.size)) {
                 StagingFile file(path.parent_path());
-                write_bytes(file.file.value, buffer);
+                write_bytes(file.file.value, {content.bytes.get(), content.size});
                 file.commit(path, true);
             }
         } catch (...) {} // The downloaded image is still usable if local caching fails.
     }
-    auto bytes = std::make_unique_for_overwrite<unsigned char[]>(buffer.size());
-    std::memcpy(bytes.get(), buffer.data(), buffer.size());
-    return {std::move(bytes), static_cast<DWORD>(buffer.size())};
+    return decoded;
 }
 
 void Client::original(std::wstring_view id, const Write& write, const Cancel& canceled) {
@@ -853,32 +876,42 @@ Asset Client::upload(const fs::path& file, const Cancel& canceled) {
     return uploaded;
 }
 
-Original::Original(Client& client, const Asset& asset, const Cancel& canceled) {
+std::shared_ptr<Image> Original::load(Client& client, const Asset& asset, Decoder& decoder, SIZE bounds,
+                                      DecodeOptions options, const Cancel& canceled) {
     ensure_running(canceled);
     const auto extension = suggested_name(asset.name).extension().native();
     const auto cached = client.connection->cached(asset.id, L".original" + extension);
     cached_.reset(open_cached(cached, originalCacheLimit));
     if (cached_) {
         path_ = cached;
-        return;
+        try { return decoder.read(path_, nullptr, bounds, options); }
+        catch (const Error&) {
+            path_.clear();
+            cached_.reset();
+        }
     }
+    ensure_running(canceled);
     const auto directory = data_directory() / L"Temporary";
     fs::create_directories(directory);
     path_ = directory / (unique_name() + extension);
     client.download(asset.id, path_, false, canceled);
+    auto decoded = decoder.read(path_, nullptr, bounds, options);
+    if (!decoded) return {};
+    ensure_running(canceled);
     try {
         std::error_code error;
         const auto bytes = fs::file_size(path_, error);
-        if (cached.empty() || error || bytes > originalCacheLimit) return;
+        if (cached.empty() || error || bytes > originalCacheLimit) return decoded;
         auto destination = cached;
-        const ProfileLock lock(L"Local\\FW3.ImageView.Immich.Cache");
+        const ProfileLock lock(L"Local\\FW3.ImageView.Immich.Cache", 15);
         fs::create_directories(cached.parent_path());
         if (make_cache_room(cached, bytes) && MoveFileExW(long_path(path_).c_str(), long_path(cached).c_str(), MOVEFILE_REPLACE_EXISTING)) {
             path_.swap(destination);
             cached_.reset(open_cached(path_, originalCacheLimit));
         }
     } catch (...) {} // Keep using the downloaded temporary file.
+    return decoded;
 }
 
-Original::~Original() { if (!cached_) DeleteFileW(long_path(path_).c_str()); }
+Original::~Original() { if (!cached_ && !path_.empty()) DeleteFileW(long_path(path_).c_str()); }
 }

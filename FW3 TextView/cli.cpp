@@ -1,4 +1,5 @@
 #include "document.hpp"
+#include "text_cli.hpp"
 #include "Fw3AppLaunch.hpp"
 #include "find.hpp"
 #include "pdf.hpp"
@@ -232,7 +233,7 @@ void render(const Output& out, const tv::Document& doc, bool numbered) {
 
 } // namespace
 
-int wmain(int argc, wchar_t** argv) {
+int fw3::text::run_cli(int argc, wchar_t** argv) {
     const Output out(STD_OUTPUT_HANDLE);
     const Output err(STD_ERROR_HANDLE);
     try {

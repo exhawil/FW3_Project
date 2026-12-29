@@ -181,11 +181,9 @@ INT_PTR CALLBACK playlist_dialog(HWND window, UINT message, WPARAM wp, LPARAM lp
         (void)ui::style_list(dialog.appearance.core, list);
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         SendMessageW(list, CCM_SETUNICODEFORMAT, TRUE, 0);
-        RECT area{};
-        GetClientRect(list, &area);
         LVCOLUMNW column{};
         column.mask = LVCF_WIDTH;
-        column.cx = std::max(1L, area.right - (dialog.appearance.core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0));
+        column.cx = std::max(1, ui::report_width(dialog.appearance.core, list));
         if (ListView_InsertColumn(list, 0, &column) < 0 || !apply_list(window, list, dialog)) {
             EndDialog(window, IDCANCEL);
             return TRUE;

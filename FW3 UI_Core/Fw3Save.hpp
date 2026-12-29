@@ -72,7 +72,8 @@ struct SaveSelection {
 
 using SaveWriter = HRESULT (*)(IStream*, void*);
 
-// Encode to a temporary sibling and publish only after the writer and stream commit succeed.
+// Only S_OK confirms complete output. S_FALSE cancels the save and returns a failure HRESULT.
+// Recheck existing destinations after encoding. A missing destination stays create-only.
 [[nodiscard]] HRESULT write_save_file(const SaveSelection& selection, SaveWriter writer, void* context);
 
 void show_save_error(HWND owner, const wchar_t* message) noexcept;

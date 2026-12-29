@@ -1,4 +1,5 @@
 #include "program_ui.hpp"
+#include "residues.hpp"
 #include "start_menu.hpp"
 #include "storage_cleanup.hpp"
 #include "shell_extensions.hpp"
@@ -1340,6 +1341,8 @@ void show_start_menu_cleanup(HWND owner, ui::Theme theme) {
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(cleanup_dialog), owner, cleanup_proc,
                     reinterpret_cast<LPARAM>(&context));
 }
+
+#include "residue_ui.inc"
 
 void show_storage_cleanup(HWND owner, ui::Theme theme) {
     CleanupDialog context(theme, CleanupPage::storage);

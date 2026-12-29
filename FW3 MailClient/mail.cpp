@@ -14,6 +14,10 @@
 #include <cwctype>
 #include <cstdio>
 #include <exception>
+#if defined(_M_X64)
+#include <emmintrin.h>
+#include <bit>
+#endif
 #include <fstream>
 #include <future>
 #include <limits>
@@ -193,6 +197,32 @@ public:
             return text.find(ch) != text.npos || text.find(static_cast<char>(ch - ('a' - 'A'))) != text.npos;
         }
         if (text.size() < length) return false;
+#if defined(_M_X64)
+        // Filter 16 possible starts at once. Masking bit 5 can only introduce
+        // false positives, so verify the complete candidate with the usual fold.
+        if (length <= 16 && text.size() >= 96) {
+            const auto mask = _mm_set1_epi8(0x20);
+            const auto first = _mm_set1_epi8(static_cast<char>(needle_.front() | 0x20));
+            const auto last = _mm_set1_epi8(static_cast<char>(needle_.back() | 0x20));
+            const auto equal = [&](const char* ptr,__m128i expected) {
+                const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+                return _mm_cmpeq_epi8(_mm_or_si128(bytes,mask),expected);
+            };
+            while (text.size() >= length + 15) {
+                const auto possible = _mm_and_si128(equal(text.data(),first),equal(text.data()+length-1,last));
+                auto bits = static_cast<unsigned>(_mm_movemask_epi8(possible));
+                while (bits) {
+                    const auto start = std::countr_zero(bits);
+                    size_t i = 0;
+                    while (i < length && fold_ascii(static_cast<unsigned char>(text[start+i])) ==
+                           static_cast<unsigned char>(needle_[i])) ++i;
+                    if (i == length) return true;
+                    bits &= bits - 1;
+                }
+                text.remove_prefix(16);
+            }
+        }
+#endif
         // Boyer–Moore–Horspool skips windows without building a lower-case copy of each message body.
         for (size_t end = length - 1; end < text.size();) {
             const auto last = fold_ascii(static_cast<unsigned char>(text[end]));
@@ -653,9 +683,10 @@ std::string base64(std::string_view bytes) {
 }
 std::string unbase64(std::string_view bytes) {
     if (bytes.empty()) return {};
-    DWORD length{};
-    if (!CryptStringToBinaryA(bytes.data(), static_cast<DWORD>(bytes.size()), CRYPT_STRING_BASE64, nullptr, &length, nullptr, nullptr))
-        throw std::runtime_error("Invalid base64");
+    // Four encoded characters produce at most three bytes. Allow the final
+    // incomplete group and let Crypt32 validate and report the exact length.
+    if (bytes.size() > MAXDWORD) throw std::runtime_error("Invalid base64");
+    DWORD length = static_cast<DWORD>(((bytes.size()+3)/4)*3);
     std::string out(length, '\0');
     if (!CryptStringToBinaryA(bytes.data(), static_cast<DWORD>(bytes.size()), CRYPT_STRING_BASE64,
                               reinterpret_cast<BYTE*>(out.data()), &length, nullptr, nullptr))
@@ -2363,12 +2394,29 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
     const auto predicate = summary_filter(db,filter,!filter.search.empty() && filter.order == SummaryOrder::date);
     result.searchIndexMissing = !filter.search.empty() && !predicate.hasIndex;
     const bool cacheable = identity && revision && archive_identity(file) == identity;
-    const auto* previous = cacheable && cache->previous ? &*cache->previous : nullptr;
-    const bool refine = predicate.match.empty() && previous && previous->file == *identity &&
-        previous->revision == *revision && previous->folder == filter.folder && previous->unread == filter.unreadOnly &&
-        previous->ascending == filter.ascending && previous->order == filter.order &&
-        previous->field == filter.field && previous->wholeMailbox == filter.wholeMailbox &&
-        refines_search(filter.search,previous->search);
+    // Keep only complete results from the current archive snapshot. A cancelled
+    // query must never replace a usable prefix or publish a partial result.
+    const MailSearchCache::Entry* previous = nullptr;
+    if (cacheable) {
+        auto& recent = cache->recent;
+        if (!recent.empty() && (recent.back().file != *identity || recent.back().revision != *revision))
+            recent.clear();
+        for (auto it = recent.begin(); it != recent.end(); ++it) {
+            if (it->folder != filter.folder || it->unread != filter.unreadOnly ||
+                it->ascending != filter.ascending || it->order != filter.order ||
+                it->field != filter.field || it->wholeMailbox != filter.wholeMailbox) continue;
+            if (it->search == filter.search) {
+                std::rotate(it,it + 1,recent.end());
+                auto hit = recent.back().result;
+                hit.searchIndexMissing = result.searchIndexMissing;
+                return hit;
+            }
+            if (it->scanned && predicate.match.empty() && it->result.ids.size() <= 4096 &&
+                (!previous || previous->result.ids.size() > it->result.ids.size()) &&
+                refines_search(filter.search,it->search)) previous = &*it;
+        }
+    }
+    const bool refine = previous != nullptr;
     const bool byDate = filter.order == SummaryOrder::date;
     const auto key = std::string(summary_key(filter.order));
     const auto direction = filter.ascending ? " ASC" : " DESC";
@@ -2410,7 +2458,7 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
     };
     if (refine) {
         // With the same revision and sort order, the previous IDs are already in result order.
-        for (const auto id : previous->ids) {
+        for (const auto id : previous->result.ids) {
             if (stop.stop_requested()) break;
             matches.number(3,id);
             if (matches.next()) add_match();
@@ -2420,12 +2468,20 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
         while (!stop.stop_requested() && result.ids.size() < static_cast<size_t>(INT_MAX) && matches.next())
             add_match();
     }
-    if (cache && !filter.search.empty() && !stop.stop_requested()) {
-        constexpr size_t maxRefinementIds = 4096;
-        if (cacheable && predicate.match.empty() && result.ids.size() <= maxRefinementIds) {
-            cache->previous = MailSearchCache::Entry{*identity,*revision,std::string(filter.folder),std::string(filter.search),
-                filter.unreadOnly,filter.ascending,filter.wholeMailbox,filter.order,filter.field,result.ids};
-        } else cache->previous.reset();
+    if (cacheable && !stop.stop_requested()) {
+        constexpr size_t maxEntries = 8, maxEntryBytes = 512 * 1024;
+        size_t bytes = filter.folder.size() + filter.search.size() + result.ids.size() * sizeof(Id)
+                     + result.groups.size() * sizeof(DayGroup);
+        for (const auto& bucket : result.groups) {
+            if (bytes > maxEntryBytes) break;
+            bytes += bucket.day.size();
+        }
+        if (bytes <= maxEntryBytes) {
+            auto& recent = cache->recent;
+            if (recent.size() == maxEntries) recent.erase(recent.begin());
+            recent.push_back({*identity,*revision,std::string(filter.folder),std::string(filter.search),
+                filter.unreadOnly,filter.ascending,filter.wholeMailbox,filter.order,filter.field,predicate.match.empty(),result});
+        }
     }
     return result;
 }

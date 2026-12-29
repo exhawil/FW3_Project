@@ -3,6 +3,8 @@
 #include <fstream>
 #include "connectors.hpp"
 #include "console_edit.hpp"
+#include "history.hpp"
+#include "tools.hpp"
 #include "shape_image.hpp"
 #include "icons.hpp"
 #include "preview.hpp"
@@ -37,8 +39,10 @@ constexpr auto help =
     "  fw3design-cli library-delete NAME\n"
     "  fw3design-cli read FILE\n"
     "  fw3design-cli layers FILE [QUERY]\n"
+    "  fw3design-cli nodes FILE SHAPE (absolute DIP, contours and nodes numbered from 1)\n"
     "  fw3design-cli add FILE line|triangle|quadrilateral|ellipse X Y SIZE\n"
-    "  fw3design-cli vector-text FILE TEXT CENTER_X CENTER_Y WIDTH HEIGHT (A-Z, a-z, 0-9, spaces, max 80)\n"
+    "  fw3design-cli vector-text FILE TEXT CENTER_X CENTER_Y WIDTH HEIGHT [--bold] (Unicode, max 240 UTF-16 units)\n"
+    "  fw3design-cli outline-text FILE SHAPE [SHAPE ...] (console tv)\n"
     "  fw3design-cli connector FILE X1 Y1 X2 Y2\n"
     "  fw3design-cli attach FILE CONNECTOR start|end SHAPE MAGNET\n"
     "  fw3design-cli detach FILE CONNECTOR start|end\n"
@@ -75,6 +79,13 @@ constexpr auto help =
     "  fw3design-cli flip FILE horizontal|vertical SHAPE [SHAPE ...]\n"
     "  fw3design-cli stroke-width FILE WIDTH|default SHAPE [SHAPE ...]\n"
     "  fw3design-cli console FILE \"COMMAND\" SHAPE [SHAPE ...]\n"
+    "    master | instance [DX DY [SCALE [DEGREES]]] | detach | reset (local colors)\n"
+    "    pin center|left|right|top|bottom|before|after|above|below [DX DY [W%|- [H%|-]]] | unpin\n"
+    "    prop X Y W H ANGLE STROKE TRANSPARENCY (use - to keep, group angle relative)\n"
+    "    array COLS ROWS XGAP YGAP | ring COUNT RADIUS [turn] | path COUNT [turn] (path last)\n"
+    "    node CONTOUR INDEX move X Y | add [T] | del | straight | curve X1 Y1 X2 Y2 (outgoing segment)\n"
+    "    bool union|sub|intersect|xor (first selected shape supplies style and minuend)\n"
+    "    meta ID ROLE PARENT_ID_OR_NUMBER ACTION... (use - to clear fields)\n"
     "    a [WIDTH]FROMTO (e.g. a du or a 2rl, u/d/l/r, first shape to all others, default 1 = 0.25pt)\n"
     "    aa h|w (equal vertical|horizontal gaps, 3+) or aa l|r|u|d (align left|right|top|bottom, 2+)\n"
     "    aa hc|wc (match center Y|X of the first selected object, which stays fixed, 2+)\n"
@@ -280,14 +291,15 @@ int print_file(const design::Document& doc, const wchar_t* printer, Args argumen
 }
 
 bool edit(std::wstring_view command, Args args, design::Document& doc) {
-    if (command == L"vector-text" && args.size() == 5 && doc.shapes.size() < design::maxShapes) {
+    if (command == L"vector-text" && (args.size() == 5 ||
+        (args.size() == 6 && std::wstring_view(args[5]) == L"--bold")) && doc.shapes.size() < design::maxShapes) {
         double x, y, w, h;
         if (!number(args[1], x) || !number(args[2], y) || !number(args[3], w) || !number(args[4], h) ||
             !(w > 0 && h > 0)) return false;
         Gdiplus::GdiplusStartupInput startup;
         ULONG_PTR token{};
         if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return false;
-        auto shape = design::vector_text(args[0], {x-w/2, y-h/2, x+w/2, y+h/2});
+        auto shape = design::vector_text(args[0], {x-w/2, y-h/2, x+w/2, y+h/2}, args.size()==6);
         Gdiplus::GdiplusShutdown(token);
         if (!shape) return false;
         doc.shapes.push_back(std::move(*shape));
@@ -786,6 +798,32 @@ int wmain(int argc, wchar_t** argv) {
             winrt::uninit_apartment();
             return status;
         }
+        if (loaded && ((command == L"outline-text" && argc>=4) ||
+                       (command == L"console" && argc>=4 && std::wstring_view(argv[3])==L"tv"))) {
+            std::vector<int> indices;
+            const int start = command == L"console" ? 4 : 3;
+            for (int i=start; i<argc; ++i) {
+                int value{};
+                if (!number(argv[i],value) || value < 1) return fail("invalid text target.");
+                indices.push_back(value-1);
+            }
+            Gdiplus::GdiplusStartupInput startup;
+            ULONG_PTR token{};
+            if (Gdiplus::GdiplusStartup(&token,&startup,nullptr)!=Gdiplus::Ok) return fail("graphics unavailable.");
+            std::wstring error;
+            {
+                fw3::ui::Context ui;
+                design::CanvasResources resources;
+                design::BatchUndo before;
+                if (!ui.update_resources(fw3::ui::baseDpi,fw3::ui::Theme::light)) error=L"graphics unavailable.";
+                else error=design::outline_selection(doc,indices,ui,resources,before);
+            }
+            Gdiplus::GdiplusShutdown(token);
+            winrt::uninit_apartment();
+            if (!error.empty()) return fail(winrt::to_string(error).c_str());
+            std::cout << design::json(doc);
+            return output_status("cannot write document.");
+        }
         if (loaded && command == L"library-insert") {
             design::Document item;
             design::Point center{};
@@ -794,12 +832,39 @@ int wmain(int argc, wchar_t** argv) {
                 design::image_fill_fits(doc, {}, {}, item.shapes) && design::position_item(item,center);
             winrt::uninit_apartment();
             if (!ok) return fail("cannot insert library item. Check the name, center and document limits.");
+            design::unique_names(doc,item.shapes);
             doc.shapes.insert(doc.shapes.end(), std::make_move_iterator(item.shapes.begin()), std::make_move_iterator(item.shapes.end()));
             std::cout << design::json(doc);
             return output_status("cannot write document.");
         }
         winrt::uninit_apartment();
         if (!loaded) return fail("cannot read a valid FW3 Design JSON document.");
+        if (command==L"nodes" && argc==4) {
+            int index{};
+            if (!number(argv[3],index) || index<1 || static_cast<size_t>(index)>doc.shapes.size())
+                return fail("invalid shape index.");
+            const auto paths=design::nodes(doc.shapes[index-1]);
+            if (paths.empty()) return fail("select a closed shape.");
+            std::cout<<std::setprecision(15)<<"{\"unit\":\"DIP\",\"contours\":[";
+            auto point=[](design::Point p){
+                auto dip=[](double n){return std::round(n*1e6)/1e6+0.;};
+                std::cout<<'['<<dip(p.x)<<','<<dip(p.y)<<']';
+            };
+            for (size_t i=0;i<paths.size();++i) {
+                std::cout<<(i?",[":"[");
+                for (size_t j=0;j<paths[i].size();++j) {
+                    const auto& k=paths[i][j];
+                    if (j) std::cout<<',';
+                    std::cout<<"{\"point\":";point(k.p);
+                    std::cout<<",\"in\":";point(k.in);
+                    std::cout<<",\"out\":";point(k.out);
+                    std::cout<<'}';
+                }
+                std::cout<<']';
+            }
+            std::cout<<"]}\n";
+            return output_status("cannot write nodes.");
+        }
         if (command == L"layers" && (argc == 3 || argc == 4)) {
             const std::wstring_view query = argc == 4 ? argv[3] : L"";
             if (!design::valid_annotation(query, design::maxLabelLength)) return fail("invalid layer query.");
@@ -834,6 +899,8 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << design::handoff_prompt(doc);
             return output_status("cannot write the prompt to stdout.");
         }
+        std::optional<design::Document> prior;
+        if (design::linked(doc) && command!=L"read" && command!=L"write") prior=doc;
         if (command == L"write" && argc == 4) {
             const auto contents = design::save_and_serialize(argv[3], doc);
             if (!contents) return fail("cannot save the destination.");
@@ -849,6 +916,11 @@ int wmain(int argc, wchar_t** argv) {
                     return fail("invalid console target shape.");
                 indices.push_back(index - 1);
             }
+            if (design::tool_command(argv[3])) {
+                design::BatchUndo before;
+                auto error=design::run_tool(doc,indices,argv[3],before);
+                if (!error.empty()) return fail(winrt::to_string(error).c_str());
+            } else {
             auto changes = design::prepare_console_edit(doc, indices, argv[3]);
             if (changes.status == design::ConsoleStatus::placementChoices) {
                 std::cout << std::setprecision(15) << "{\"recommended\":" << changes.choices[changes.recommended].count
@@ -873,10 +945,16 @@ int wmain(int argc, wchar_t** argv) {
             for (std::size_t i = 0; i < changes.indices.size(); ++i)
                 doc.shapes[changes.indices[i]] = std::move(changes.shapes[i]);
             for (auto& shape : changes.additions) doc.shapes.push_back(std::move(shape));
+            }
         } else if (command == L"align" || command == L"align-board" || command == L"distribute" || command == L"stack") {
             if (const int status = arrange(command, Args(argv + 3, argc - 3), doc)) return status;
         } else if (!(command == L"read" && argc == 3) && !edit(command, Args(argv + 3, argc - 3), doc)) {
             return fail("invalid command or arguments. See --help.");
+        }
+        if (prior) {
+            design::Changes effects;
+            auto error=design::propagate(doc,*prior,effects);
+            if (!error.empty()) return fail(winrt::to_string(error).c_str());
         }
     }
     std::cout << design::json(doc);

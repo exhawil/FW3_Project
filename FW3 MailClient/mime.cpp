@@ -654,7 +654,15 @@ std::vector<Part> multipart(std::string_view bytes, const std::string& boundary)
         parts.push_back({std::move(headers), content});
     };
     for (size_t pos = 0; pos < bytes.size();) {
-        const auto nl = bytes.find('\n', pos);
+        // Base64 never contains '-'. Skip entire encoded parts with memchr
+        // instead of trimming and comparing every 76-character line.
+        const auto dash = bytes.find('-',pos);
+        if (dash == bytes.npos) break;
+        if (dash != pos) {
+            const auto previous = bytes.substr(pos,dash-pos).rfind('\n');
+            if (previous != bytes.npos) pos += previous+1;
+        }
+        const auto nl = bytes.find('\n', dash);
         const auto end = nl == bytes.npos ? bytes.size() : nl + 1;
         const auto line = trim(bytes.substr(pos, end - pos));
         const bool closing = line.starts_with(marker) && line.substr(marker.size()) == "--";
@@ -690,9 +698,46 @@ struct ParsedParts : Message {
     std::vector<EncodedAttachment> encoded;
 };
 
+// Decode canonical MIME quartets in one pass. Leave nonstandard wrapping,
+// padding and invalid input to the same Crypt32 parser as small fields.
+std::optional<std::string> decode_mime_base64(std::string_view input) {
+    static constexpr auto values = [] {
+        std::array<unsigned char,256> table{};
+        table.fill(0xff);
+        constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (unsigned char i=0; i<64; ++i) table[alphabet[i]]=i;
+        return table;
+    }();
+    while (input.ends_with('\r') || input.ends_with('\n')) input.remove_suffix(1);
+    if (input.empty()) return std::string{};
+    std::string result(input.size()/4*3,'\0');
+    const auto* p = reinterpret_cast<const unsigned char*>(input.data());
+    const auto* end = p+input.size();
+    auto* out = reinterpret_cast<unsigned char*>(result.data());
+    while (p<end) {
+        if (*p=='\r' || *p=='\n') { ++p; continue; }
+        if (end-p<4) return {};
+        const unsigned a=values[p[0]], b=values[p[1]], c=values[p[2]], d=values[p[3]];
+        if ((a|b|c|d)>63) {
+            if (end-p!=4 || (a|b)>63 || p[3]!='=' || (c>63 && p[2]!='=')) return {};
+            *out++ = static_cast<unsigned char>((a<<2)|(b>>4));
+            if (c<=63) *out++ = static_cast<unsigned char>((b<<4)|(c>>2));
+            break;
+        }
+        *out++ = static_cast<unsigned char>((a<<2)|(b>>4));
+        *out++ = static_cast<unsigned char>((b<<4)|(c>>2));
+        *out++ = static_cast<unsigned char>((c<<6)|d);
+        p += 4;
+    }
+    result.resize(out-reinterpret_cast<unsigned char*>(result.data()));
+    return result;
+}
+
 std::string decode_transfer(std::string_view bytes,std::string_view transfer) {
     if (transfer == "quoted-printable") return dequote(bytes);
     if (transfer == "base64") {
+        if (bytes.size() >= 4096)
+            if (auto decoded = decode_mime_base64(bytes)) return std::move(*decoded);
         try { return unbase64(bytes); }
         catch (const std::runtime_error&) {}
     }

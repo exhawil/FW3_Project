@@ -129,7 +129,7 @@ void FolderView::folder_changed(const fs::path& path) {
 void FolderView::hide() {
     if (!shown) return;
     shown = false;
-    if (scrollbar) ShowWindow(scrollbar, SW_HIDE);
+    scrollbar.hide();
     const std::lock_guard guard(lock);
     wantedFirst = wantedLast = 0;
     ++visibleGeneration;
@@ -223,9 +223,8 @@ void FolderView::run(size_t worker) {
                         remote = std::make_unique<immich::Client>(*work.profile);
                         connected = work.profile;
                     }
-                    auto content = remote->preview(work.asset, true, canceled);
-                    image = decoder.read({}, &content, {work.edge, work.edge},
-                                         {.latestSerial = &generation, .serial = work.generation, .thumbnail = true});
+                    image = remote->preview(decoder, work.asset, {work.edge, work.edge},
+                        {.latestSerial = &generation, .serial = work.generation, .thumbnail = true}, canceled);
                 }
             } else if (SUCCEEDED(apartment.status))
                 image = decoder.read(input->path / input->items[work.index].name, nullptr, {work.edge, work.edge},
@@ -270,7 +269,7 @@ void FolderView::align_selection() {
 }
 
 void FolderView::theme_changed() {
-    if (scrollbar) (void)fw3::ui::style_vertical_scrollbar(ui, scrollbar);
+    if (shown && !IsRectEmpty(&area)) layout(area);
 }
 
 void FolderView::layout(RECT viewport) {
@@ -278,9 +277,7 @@ void FolderView::layout(RECT viewport) {
     const size_t anchor = visible().first;
     const int oldColumns = columns, oldPitch = pitch;
     area = viewport;
-    tiles = viewport;
-    const int barWidth = ui.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, ui.dpi()) : ui.px(16);
-    if (ui.high_contrast()) tiles.right = std::max(tiles.left, tiles.right - barWidth);
+    tiles = scrollbar.content(viewport);
     edge = ui.px(sizes[size]);
     margin = ui.px(fw3::ui::space::sm);
     gap = ui.px(fw3::ui::space::sm);
@@ -328,25 +325,9 @@ void FolderView::layout(RECT viewport) {
         revealSelection = false;
     }
     scroll = std::clamp(scroll, 0, maxScroll);
-    if (!scrollbar && maxScroll) {
-        scrollbar = CreateWindowW(L"SCROLLBAR", L"썸네일 스크롤", WS_CHILD | SBS_VERT, 0, 0, 0, 0,
-                                  owner, nullptr, nullptr, nullptr);
-        theme_changed();
-    }
-    if (scrollbar) fw3::ui::place(scrollbar, {std::max(area.left,area.right-barWidth), area.top, area.right, area.bottom});
-    update_scrollbar();
+    scrollbar.layout(area, maxScroll, scroll);
     queue_visible();
     InvalidateRect(owner, &area, FALSE);
-}
-
-void FolderView::update_scrollbar() {
-    if (!scrollbar) return;
-    const auto height = std::max(1L, tiles.bottom - tiles.top);
-    const SCROLLINFO info{sizeof(SCROLLINFO), SIF_PAGE | SIF_POS | SIF_RANGE, 0, maxScroll + height - 1,
-                          static_cast<UINT>(height), scroll};
-    SetScrollInfo(scrollbar, SB_CTL, &info, ui.high_contrast());
-    InvalidateRect(scrollbar, nullptr, FALSE);
-    ShowWindow(scrollbar, shown && maxScroll ? SW_SHOWNA : SW_HIDE);
 }
 
 RECT FolderView::tile(size_t index) const {
@@ -528,10 +509,7 @@ void FolderView::scroll_to(int position) {
     if (scroll == position) return;
     const int delta = scroll - position;
     scroll = position;
-    if (scrollbar) {
-        SetScrollPos(scrollbar, SB_CTL, scroll, ui.high_contrast());
-        if (!ui.high_contrast()) InvalidateRect(scrollbar, nullptr, FALSE);
-    }
+    scrollbar.set_position(scroll);
     if (std::abs(delta) < tiles.bottom - tiles.top)
         ScrollWindowEx(owner, 0, delta, &tiles, &tiles, nullptr, nullptr, SW_INVALIDATE);
     else InvalidateRect(owner, &tiles, FALSE);
@@ -546,22 +524,10 @@ void FolderView::wheel(int delta) {
 }
 
 bool FolderView::scroll_message(HWND control, UINT command) {
-    if (!shown || !scrollbar || control != scrollbar) return false;
-    const int height = tiles.bottom - tiles.top;
-    switch (command) {
-    case SB_TOP: scroll_to(0); break;
-    case SB_BOTTOM: scroll_to(maxScroll); break;
-    case SB_LINEUP: scroll_to(scroll - std::min(pitch, height)); break;
-    case SB_LINEDOWN: scroll_to(scroll + std::min(pitch, height)); break;
-    case SB_PAGEUP: scroll_to(scroll - height); break;
-    case SB_PAGEDOWN: scroll_to(scroll + height); break;
-    case SB_THUMBTRACK:
-    case SB_THUMBPOSITION: {
-        SCROLLINFO info{sizeof(info), SIF_TRACKPOS};
-        if (GetScrollInfo(scrollbar, SB_CTL, &info)) scroll_to(fw3::ui::scroll_track_position(scrollbar,SB_CTL,info));
-        break;
-    }
-    }
+    if (!shown) return false;
+    const auto next = scrollbar.destination(control, command, pitch);
+    if (!next) return false;
+    scroll_to(*next);
     return true;
 }
 

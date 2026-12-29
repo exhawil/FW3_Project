@@ -152,6 +152,9 @@ void style_source(HWND view, const ui::Context& ui, const SyntaxProfile* profile
     send(SCI_STYLESETBACK, STYLE_DEFAULT, paper);
     setFont(STYLE_DEFAULT, normalFace, normal.weight);
     send(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, ui::metrics::bodyText * 75);
+    // Verify the actual face at each size before using fixed advances for
+    // printable ASCII. Fallback fonts and non-ASCII text still use shaping.
+    send(SCI_STYLESETCHECKMONOSPACED, STYLE_DEFAULT, send(SCI_GETTECHNOLOGY) == SC_TECHNOLOGY_DIRECTWRITEDC);
     send(SCI_STYLECLEARALL);
     send(SCI_STYLESETFORE, STYLE_LINENUMBER, c.muted);
     send(SCI_STYLESETBACK, STYLE_LINENUMBER, c.subtle);

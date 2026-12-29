@@ -3,6 +3,9 @@
 #include <windows.h>
 #include <cstdint>
 #include <memory>
+#include <functional>
+#include <atomic>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -96,8 +99,10 @@ struct Operation {
     int centerX=50,centerY=50;
     POINT cloneSource{};
     bool cloneMerged{};
+    bool heal{};
     int hardness=100;
     bool smoothStroke{};
+    bool keepAlpha{};
     ToneChannel toneChannel{};
     int gamma=100;
     std::vector<POINT> curve;
@@ -110,10 +115,10 @@ struct StrokeStabilizer {
     double x,y;
 };
 constexpr bool feathered_brush(const Operation& op) {
-    return !op.diameters.empty()||op.smoothStroke||(op.brush>1&&op.hardness<100);
+    return !op.diameters.empty()||op.smoothStroke||op.heal||(op.brush>1&&op.hardness<100);
 }
 bool taper_end(Operation& op,int percent);
-constexpr bool blended_brush(const Operation& op) {return op.strength<100||feathered_brush(op);}
+constexpr bool blended_brush(const Operation& op) {return op.keepAlpha||op.strength<100||feathered_brush(op);}
 constexpr bool neutral_adjustment(const Operation& op) {
     return (op.kind==Kind::posterize&&op.levels==256)||
         ((op.kind==Kind::sepia||op.kind==Kind::colorToAlpha||op.kind==Kind::vignette)&&!op.strength)||
@@ -135,6 +140,9 @@ bool size_valid(int width, int height);
 // Virtual memory supplies zeroed pixels without touching unused rows.
 std::shared_ptr<Image> allocate(int width, int height);
 std::shared_ptr<Image> create(int width, int height, Pixel color = 0);
+using ScanlineReader=std::function<void(int first,int count,Pixel* destination)>;
+std::shared_ptr<Image> reduce_scanlines(int width,int height,SIZE target,const ScanlineReader& read,
+                                        std::stop_token stop={},bool quality=true);
 std::pair<std::shared_ptr<Image>,RECT> translate_pixels(const Image& image,RECT region,POINT delta);
 void mask_gray_row(const Pixel* source,Pixel* output,int count);
 Pixel parse_color(std::wstring_view text);
@@ -145,17 +153,26 @@ std::shared_ptr<Image> transform(const std::shared_ptr<Image>& source,const Oper
                                  const struct Selection* selection=nullptr,std::stop_token stop={});
 POINT canvas_offset(const Operation& operation,int width,int height);
 RECT mirror_bounds(RECT region,int width,int height,Mirror mirror);
-std::shared_ptr<Image> mirror_pixels(const Image& source,RECT region,Mirror mirror);
-std::shared_ptr<Image> transpose_pixels(const Image& image,bool flipX,bool flipY);
+std::shared_ptr<Image> mirror_pixels(const Image& source,RECT region,Mirror mirror,std::stop_token stop={});
+std::shared_ptr<Image> transpose_pixels(const Image& image,bool flipX,bool flipY,std::stop_token stop={});
 std::shared_ptr<Image> filter_pixels(const Image& source,RECT content,RECT region,const Operation& op,
                                     const struct Selection* selection,std::stop_token stop);
-std::shared_ptr<Image> feather_mask(const Image& source,RECT content,int radius,std::stop_token stop);
+std::shared_ptr<Image> feather_mask(RECT canvas,RECT content,int radius,std::stop_token stop,
+                                    const Image* source,const Selection* selection);
 std::shared_ptr<Image> rotate_pixels(const Image& source,RECT& content,RECT canvas,const Affine& matrix,
                                      bool quality,std::stop_token stop);
 Pixel interpolate(const Image& image,double x,double y,const struct Selection* selection=nullptr);
 
+struct RecoveryRead;
 class Patch {
 public:
+    Patch()=default;
+    explicit Patch(int diameter,const std::shared_ptr<RecoveryRead>& writer={}):
+        writer_(writer),shift_(diameter<=8?4:diameter<=24?5:6) {}
+    int row_remaining(int x) const {
+        const int side=1<<shift_;
+        return side-(x&(side-1));
+    }
     void remember(const Image& image, RECT region);
     const Pixel* original_row(const Image& image,int x,int y) const;
     RECT swap(Image& image,bool restoreOnly=false);
@@ -163,18 +180,40 @@ public:
 private:
     struct Tile { RECT area; std::unique_ptr<Pixel[]> data; };
     std::unordered_map<int, Tile> tiles_;
+    std::weak_ptr<RecoveryRead> writer_;
+    // Immutable for this stroke. The coverage grid has its own fixed size.
+    unsigned shift_=6;
+    int tile_index(int x,int y) const {return ((y>>shift_)*(maxSide/16))+(x>>shift_);}
     RECT lastCaptured_{};
     size_t bytes_{};
 };
 
+// Only the UI writes to the protected layer. Before changing a tile, it
+// preserves its first version for the reader, across any number of strokes.
+struct RecoveryRead {
+    std::mutex mutex;
+    std::atomic_bool cancelled{};
+    const Image* protectedLayer{};
+    Patch original;
+    void interrupt() {
+        cancelled=true;
+        std::lock_guard finishCurrentRead(mutex);
+    }
+    void preserve(const Image& image,RECT area);
+};
+
 class StrokeCoverage {
 public:
-    uint8_t* row(int x,int y);
-    uint16_t* edge_row(int x,int y);
+    static constexpr int side=64;
+    struct Tile {
+        uint8_t amount[side*side]{};
+        std::unique_ptr<uint16_t[]> edges;
+    };
+    Tile& tile(int x,int y);
     std::optional<Pixel> pigment;
+    std::optional<std::array<int,3>> healOffset;
 private:
-    std::unordered_map<int,std::unique_ptr<uint16_t[]>> edges_;
-    std::unordered_map<int,std::unique_ptr<uint8_t[]>> tiles_;
+    std::unordered_map<int,Tile> tiles_;
 };
 
 struct StrokeSource {

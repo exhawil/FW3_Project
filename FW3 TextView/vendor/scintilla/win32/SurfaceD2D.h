@@ -19,6 +19,29 @@ using DCRenderTarget = ComPtr<ID2D1DCRenderTarget>;
 
 using D3D11Device = ComPtr<ID3D11Device1>;
 
+#ifdef FW3_LIGHTWEIGHT_DC
+class Font;
+class Surface;
+// An ID2D1Bitmap belongs to one render target. Keep a bounded set of
+// isolated colour glyphs across paints until that target is released.
+struct ColourTiles {
+	struct ColourTile {
+		ComPtr<ID2D1Bitmap> image;
+		ComPtr<IDWriteTextFormat> format;
+		D2D1_COLOR_F ink{};
+		wchar_t pair[2]{};
+		float phaseX{}, phaseY{};
+		FontQuality quality{};
+	};
+	ColourTile tiles[8];
+	unsigned nextTile = 0;
+	unsigned seen[8]{};
+};
+void BindColourTiles(Surface *surface, ColourTiles &cache) noexcept;
+
+void ReleaseFontLayouts(const Font *font) noexcept;
+#endif
+
 HRESULT CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *renderTargetProperties, DCRenderTarget &dcRT) noexcept;
 extern HRESULT CreateD3D(D3D11Device &device) noexcept;
 

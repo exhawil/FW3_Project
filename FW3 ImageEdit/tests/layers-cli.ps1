@@ -186,7 +186,8 @@ try {
 
     $blendDoc = Join-Path $root 'blend.fw3edit'
     $expected=@{darken='FF404080';lighten='FFC080C0';difference='FF804040';exclusion='FFA0807F';'hard-light'='FFA140C0';
-        additive='FFFFC0FF';'color-dodge'='FFFFABFF';'color-burn'='FF010081'}
+        additive='FFFFC0FF';'color-dodge'='FFFFABFF';'color-burn'='FF010081';
+        'soft-light'='FF6060C0';subtract='FF004040';divide='FF55FFFF'}
     foreach($mode in $expected.Keys) {
         $null = Run @('new','9','4','FF4080C0',$blendDoc,'layer-add:Top','fill:FFC04080',"layer-mode:$mode")
         Assert ((Run @('layers',$blendDoc)).layers[1].blend -eq $mode) "Blend mode $mode did not round-trip"
@@ -197,6 +198,20 @@ try {
     ColorAt $blendDoc 1 0 'FF00FFFF'
     $null=Run @('edit',$blendDoc,$blendDoc,'fill:FF000000','layer-mode:color-burn')
     ColorAt $blendDoc 1 0 'FF0000FF'
+    $null=Run @('new','9','1','FF0040FF',$blendDoc,'layer-add:Top','fill:FF000000','layer-mode:divide')
+    foreach($col in 1,8){ColorAt $blendDoc $col 0 'FF00FFFF'}
+    $null=Run @('new','9','1','FF0010FF',$blendDoc,'layer-add:Top','fill:FFFFFFFF','layer-mode:soft-light')
+    foreach($col in 1,8){ColorAt $blendDoc $col 0 'FF0035FF'}
+    $maskedModes=@{'soft-light'='A0606DB3';subtract='A04D669A';divide='A05E8DC0'}
+    foreach($mode in $maskedModes.Keys) {
+        $null=Run @('new','11','4','804080C0',$blendDoc,'layer-add:Top','fill:80C04080',
+            'select-rect:replace:1,1,9,2','mask-set','select-clear',"layer-properties:50,1,$($mode):Top")
+        foreach($col in 2,9){ColorAt $blendDoc $col 1 $maskedModes[$mode]}
+        ColorAt $blendDoc 0 1 '804080C0'
+        $null=Run @('edit',$blendDoc,$blendDoc,'layer-merge-down')
+        ColorAt $blendDoc 9 1 $maskedModes[$mode]
+        ColorAt $blendDoc 10 1 '804080C0'
+    }
     $null = Run @('new','4','4','804080C0',$blendDoc,'layer-add:Top','fill:80C04080',
         'select-rect:replace:1,1,2,2','mask-set','layer-properties:50,1,hard-light:Top')
     ColorAt $blendDoc 1 1 'A06D66B3'
@@ -505,6 +520,26 @@ try {
     ColorAt $feather 2 4 'FF335577' 1
     $null=Run @('edit',$feather,$saved,'mask-feather:0')
     Assert ((Get-FileHash $feather).Hash -eq (Get-FileHash $saved).Hash) 'Zero feather changed the project'
+    foreach($radius in 0,1,64) {
+        $fixture=@('new','259','133','80335577',$feather,'select-ellipse:replace:0,0,222,131','select-rect:subtract:90,14,51,78')
+        $null=Run ($fixture+@('mask-set',"mask-feather:$radius",'mask-invert'))
+        $fixture[4]=$saved
+        $null=Run ($fixture+@("mask-from-selection:$radius,invert"))
+        Assert ((Get-FileHash $feather).Hash -eq (Get-FileHash $saved).Hash) "Selection mask differs at radius $radius"
+    }
+    $null=Run @('new','9','9','FF335577',$feather,'select-rect:replace:0,0,1,1','mask-from-selection:1')
+    ColorAt $feather 0 0 '8F335577'
+    ColorAt $feather 1 1 '10335577'
+    ColorAt $feather 3 3 'FF335577' 1
+    $original=(Get-FileHash $feather).Hash
+    foreach($invalid in 'mask-from-selection:65','mask-from-selection:1,wrong','mask-keep-alpha:pencil:FFFFFF:1,1') {
+        & $Executable edit $feather $feather select-rect:replace:1,1,2,2 $invalid 2>$null | Out-Null
+        Assert ($LASTEXITCODE -ne 0 -and (Get-FileHash $feather).Hash -eq $original) "Accepted $invalid"
+    }
+    & $Executable edit $feather $feather mask-from-selection:0 2>$null | Out-Null
+    Assert ($LASTEXITCODE -ne 0) 'Created a selection mask without a selection'
+    & $Executable edit $feather $feather select-rect:replace:1,1,2,2 layer-lock:1 mask-from-selection:1 2>$null | Out-Null
+    Assert ($LASTEXITCODE -ne 0) 'Replaced locked mask'
     $null=Run @('new','3','2','FFAABBCC',$feather,'mask-set','mask-feather:64')
     ColorAt $feather 0 0 'FFAABBCC'
     ColorAt $feather 2 1 'FFAABBCC'
@@ -625,6 +660,30 @@ try {
     Assert ($LASTEXITCODE -ne 0 -and (Get-FileHash $saved).Hash -eq $alphaHash) 'An empty alpha selection changed output'
 
     $corrupt = Join-Path $root 'truncated.fw3edit'
+    $rows=Join-Path $root 'sample-rows.fw3edit'
+    $merged=Join-Path $root 'sample-merged.png'
+    $null=Run @('new','513','1100','80204060',$rows,'layer-add:stripe',
+        'shape:rect-fill:pixel:1:FFAA7744:145,55,390,1060',
+        'select-ellipse:replace:155,7,255,1084','select-save:Saved','mask-from-selection:9','select-clear',
+        'layer-mode:soft-light','vector-add:shape:rect-fill:pixel:1:FF4488CC:40,496,265,514')
+    $null=Run @('export',$rows,$merged)
+    foreach($point in '0,0,25','512,1099,25','148,46,22','391,510,25','251,511,3','80,513,0','264,515,25','220,1022,17') {
+        $xy=$point.Split(',')
+        $fromFile=Run (@('sample',$rows)+$xy)
+        $fromImage=Run (@('sample',$merged)+$xy)
+        Assert ($fromFile.argb -eq $fromImage.argb) "Scanline mismatch at $point"
+    }
+    ColorAt $rows 250 512 'FF4488CC' 3
+    ColorAt $rows 250 1030 'FFAA7744' 2
+    foreach($bad in '513,0','0,1100','0,0,26','0,0,1,4'){
+        $argsList=$bad.Split(',')
+        & $Executable sample $rows @argsList 2>$null | Out-Null
+        Assert ($LASTEXITCODE -ne 0) "Accepted invalid sample $bad"
+    }
+    $bytes=[IO.File]::ReadAllBytes($rows)
+    [IO.File]::WriteAllBytes($corrupt,$bytes[0..($bytes.Length-2)])
+    & $Executable sample $corrupt 0 0 0 1 2>$null | Out-Null
+    Assert ($LASTEXITCODE -ne 0) 'Sample skipped truncated data outside its scanlines'
     $binary = [IO.File]::ReadAllBytes($doc)
     [IO.File]::WriteAllBytes($corrupt, $binary[0..($binary.Length - 4)])
     $hash = (Get-FileHash $flat).Hash

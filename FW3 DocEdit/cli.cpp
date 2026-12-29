@@ -1,8 +1,10 @@
 #include "docedit.hpp"
+#include "editing.hpp"
 #include "Fw3AppLaunch.hpp"
 
 #include <array>
-#include <vector>
+#include <algorithm>
+#include "text_cli.hpp"
 #include <windows.h>
 
 namespace {
@@ -13,11 +15,15 @@ constexpr std::string_view help =
     "FW3 Document Edit\n"
     "Usage: fw3docedit <command> [--] FILE\n"
     "  open [FILE]  Open the editor window. PDF and EPUB open read-only.\n"
-    "  cat FILE     Stream original text in UTF-8 via FW3 TextView.\n"
-    "  render FILE  Stream the formatted text preview via FW3 TextView.\n"
-    "  info FILE    Print format and encoding metadata via FW3 TextView.\n"
+    "  cat FILE     Stream original text in UTF-8.\n"
+    "  render FILE  Stream the formatted text preview.\n"
+    "  info FILE    Print format and encoding metadata.\n"
     "  find --query TEXT [--match-case] [--] FILE  Print line and UTF-16 column as TSV.\n"
-    "  formats      List FW3 TextView syntax patterns as TSV.\n"
+    "  formats      List syntax patterns as TSV.\n"
+    "  stats FILE   Print UTF-8 bytes, characters, words, lines and line endings as JSON.\n"
+    "  outline FILE Print Markdown ATX headings as line, level, text (TSV).\n"
+    "  transform MODE FILE  Output UTF-8 without changing FILE.\n"
+    "               MODE: trim | blanks | sort | descending | unique | lf | crlf\n"
     "  write FILE   Save replacement text from UTF-8 stdin and print the path.\n"
     "               Existing files keep their encoding. New files use UTF-8.\n";
 
@@ -44,29 +50,46 @@ std::string read_input() {
     return result;
 }
 
-int forward(const fs::path& cli, std::span<const std::wstring> args) {
-    DWORD status{};
-    if (!fw3::app::forward_cli(cli,args,status)) throw de::Error(L"TextView를 실행할 수 없습니다.");
-    return static_cast<int>(status);
-}
-
 } // namespace
 
-int wmain(int argc, wchar_t** argv) {
+extern "C" __declspec(dllexport) int run_document_command(bool reader, int argc, wchar_t** argv) {
+    if (reader) return fw3::text::run_cli(argc, argv);
     try {
         if (argc == 1 || std::wstring_view(argv[1]) == L"--help" || std::wstring_view(argv[1]) == L"-h") {
             de::write_output(STD_OUTPUT_HANDLE, help);
             return 0;
         }
         const std::wstring_view command(argv[1]);
-        if (command == L"find") {
-            const auto cli = de::find_textview();
-            if (cli.empty()) throw de::Error(de::installTextView);
-            return forward(cli, std::vector<std::wstring>(argv+1,argv+argc));
-        }
-        int index = 2;
+        if (command == L"find") return fw3::text::run_cli(argc, argv);
+        const bool transform = command == L"transform";
+        int index = transform ? 3 : 2;
         if (argc > index && std::wstring_view(argv[index]) == L"--") ++index;
         const bool hasFile = argc == index + 1 && *argv[index];
+        if (hasFile && (command == L"stats" || command == L"outline" || transform)) {
+            const auto doc = de::load(argv[index]);
+            if (command == L"stats") {
+                const auto c = de::counts(doc.text);
+                de::write_output(STD_OUTPUT_HANDLE,
+                    "{\"bytes\":" + std::to_string(c.bytes) + ",\"characters\":" + std::to_string(c.characters) +
+                    ",\"nonSpace\":" + std::to_string(c.nonSpace) + ",\"words\":" + std::to_string(c.words) +
+                    ",\"lines\":" + std::to_string(c.lines) + ",\"crlf\":" + std::to_string(c.crlf) +
+                    ",\"lf\":" + std::to_string(c.lf) + ",\"cr\":" + std::to_string(c.cr) + "}\n");
+            } else if (command == L"outline") {
+                for (const auto& item : de::headings(doc.text))
+                    de::write_output(STD_OUTPUT_HANDLE, std::to_string(item.line) + "\t" +
+                        std::to_string(item.level) + "\t" + std::string(item.text) + "\n");
+            } else {
+                constexpr std::wstring_view modes[]{L"trim", L"blanks", L"sort", L"descending", L"unique", L"lf", L"crlf"};
+                const auto mode = std::find(std::begin(modes), std::end(modes), std::wstring_view(argv[2]));
+                if (mode == std::end(modes)) {
+                    de::write_output(STD_ERROR_HANDLE, "fw3docedit: Unknown transform mode.\n");
+                    return 2;
+                }
+                de::write_output(STD_OUTPUT_HANDLE, de::transform_lines(doc.text,
+                    static_cast<de::Change>(mode - modes), "\n"));
+            }
+            return 0;
+        }
         if ((command == L"formats" && argc != 2) ||
             (command == L"open" && argc != 2 && !hasFile) ||
             ((command == L"cat" || command == L"render" || command == L"info" || command == L"write") && !hasFile) ||
@@ -76,12 +99,7 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
 
-        const auto cli = de::find_textview();
-        if (cli.empty()) throw de::Error(de::installTextView);
-        if (command == L"formats") {
-            const std::wstring args[]{L"formats"};
-            return forward(cli, args);
-        }
+        if (command == L"formats") return fw3::text::run_cli(argc, argv);
         auto file = hasFile ? fs::absolute(argv[index]) : fs::path{};
         if (command == L"open") {
             if (!file.empty() && !de::is_read_only_format(file)) de::require_text_path(file);
@@ -91,7 +109,7 @@ int wmain(int argc, wchar_t** argv) {
         } else if (command == L"write") {
             de::require_text_path(file);
             const bool exists = fs::exists(file);
-            auto original = exists ? de::load(cli, file) : de::Document{};
+            auto original = exists ? de::load(file) : de::Document{};
             if (!original.exact)
                 throw de::Error(L"원본 바이트를 그대로 저장할 수 없는 인코딩입니다. 새 파일 이름을 사용하세요.");
             if (exists) file = original.path;
@@ -100,8 +118,10 @@ int wmain(int argc, wchar_t** argv) {
                 (void)de::save(file, text, original.encoding, exists, exists ? &original.stamp : nullptr);
             de::write_output(STD_OUTPUT_HANDLE, de::to_utf8(file.native() + L"\n"));
         } else {
-            const std::wstring args[]{std::wstring(command), L"--", file.native()};
-            return forward(cli, args);
+            wchar_t separator[] = L"--";
+            auto path = file.native();
+            wchar_t* args[]{argv[0], argv[1], separator, path.data(), nullptr};
+            return fw3::text::run_cli(4, args);
         }
         return 0;
     } catch (const de::Error& error) {

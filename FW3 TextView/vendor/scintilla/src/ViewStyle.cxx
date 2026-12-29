@@ -380,8 +380,29 @@ void ViewStyle::CalculateMarginWidthAndMask() noexcept {
 	}
 }
 
+void ViewStyle::BeginZoom() {
+	if (!previousZoom)
+		previousZoom = std::make_unique<ZoomFonts>();
+}
+
 void ViewStyle::Refresh(Surface &surface, int tabInChars) {
-	fonts.clear();
+	// The host opens a short reuse window for interactive zoom only. Keep
+	// one prior level and look up each style by its full font specification.
+	const int dpi = technology == Technology::DirectWriteDC ? surface.LogPixelsY() : 0;
+	FontMap *reuse = nullptr;
+	if (previousZoom) {
+		if (dpi && dpi == fontDpi && fontZoom != zoomLevel && fonts.size() <= 8) {
+			if (previousZoom->zoom == zoomLevel)
+				reuse = &previousZoom->fonts;
+		} else {
+			EndZoom();
+		}
+	}
+	std::optional<FontMap> outgoing;
+	if (previousZoom)
+		outgoing.emplace().swap(fonts);
+	else
+		fonts.clear();
 
 	selbar = Platform::Chrome();
 	selbarlight = Platform::ChromeHighlight();
@@ -399,8 +420,21 @@ void ViewStyle::Refresh(Surface &surface, int tabInChars) {
 
 	// Ask platform to allocate each unique font.
 	for (const std::pair<const FontSpecification, std::unique_ptr<FontRealised>> &font : fonts) {
+		if (reuse) {
+			const auto found = reuse->find(font.first);
+			if (found != reuse->end()) {
+				*font.second = *found->second;
+				continue;
+			}
+		}
 		font.second->Realise(surface, zoomLevel, technology, font.first, localeName.c_str());
 	}
+	if (previousZoom) {
+		previousZoom->fonts.swap(*outgoing);
+		previousZoom->zoom = fontZoom;
+	}
+	fontZoom = zoomLevel;
+	fontDpi = dpi;
 
 	// Set the platform font handle and measurements for each style.
 	for (Style &style : styles) {
@@ -489,6 +523,7 @@ void ViewStyle::SetStyleFontName(int styleIndex, const char *name) {
 }
 
 void ViewStyle::SetFontLocaleName(const char *name) {
+	InvalidateZoomFonts();
 	localeName = name;
 }
 

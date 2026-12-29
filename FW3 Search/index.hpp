@@ -128,6 +128,16 @@ struct Filter {
             (minSize.has_value() || maxSize.has_value());
     }
     bool active() const { return !query.empty() || conditions() != 0; }
+    bool narrows(const Filter& previous) const noexcept {
+        if (previous.query.empty()) return false;
+        const auto last = previous.query.back();
+        // A high surrogate can acquire a different ordinal case mapping when its pair arrives.
+        return (last < 0xd800 || last > 0xdbff) && query.size() > previous.query.size() &&
+            query.starts_with(previous.query) && query.find(L'\\') == query.npos &&
+            kind == previous.kind && extensions == previous.extensions && dateField == previous.dateField &&
+            dateFrom == previous.dateFrom && dateUntil == previous.dateUntil &&
+            minSize == previous.minSize && maxSize == previous.maxSize;
+    }
     bool operator==(const Filter&) const = default;
 };
 Filter makeFilter(std::wstring query, ItemKind kind, std::wstring_view extensionText);
@@ -150,6 +160,8 @@ Listing collect(std::shared_ptr<const Index> index, const Folder& folder, bool r
                 std::stop_token stop, const std::vector<std::wstring>& excluded = {});
 Listing filterListing(const Listing& base, const Filter& filter, std::stop_token stop);
 void sort(Listing& listing, int column, bool descending, std::stop_token stop);
+// The listing must already be sorted on this column.
+void reverseSort(Listing& listing, int column, std::stop_token stop);
 std::wstring excludePath(std::wstring_view text);
 Listing updateListing(const Listing& previous, const LiveUpdate& update, const Folder& folder, bool recursive,
                       const Filter& filter, int column, bool descending,

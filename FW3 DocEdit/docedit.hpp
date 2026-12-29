@@ -14,8 +14,11 @@ namespace fs = std::filesystem;
 using Sink = std::function<void(std::string_view)>;
 
 inline constexpr auto appName = L"FW3 Document Edit";
-inline constexpr auto settings = L"FW3 Document Edit";
-inline constexpr auto installTextView = L"FW3 Document Edit 설치를 복구해 주세요.";
+#ifdef FW3_INTERACTION_TEST
+static constexpr auto settings = L"FW3 Document Edit Bench";
+#else
+static constexpr auto settings = L"FW3 Document Edit";
+#endif
 inline constexpr size_t maxTextBytes = 256 * 1024 * 1024;
 
 class Error : public std::runtime_error {
@@ -24,14 +27,13 @@ public:
     std::wstring message;
 };
 
+void validate_utf8_text(std::string_view text);
 std::wstring from_utf8(std::string_view text);
 std::string to_utf8(std::wstring_view text);
 void write_output(DWORD stream, std::string_view utf8);
 void launch_editor(const fs::path& executable, const fs::path& file);
 int run_command(const fs::path& cli, std::span<const std::wstring> args, const Sink& output,
                 std::string& diagnostics, std::string_view input = {});
-fs::path find_textview();
-std::string textview_output(const fs::path& cli, std::span<const std::wstring> args, size_t limit);
 
 struct Encoding {
     UINT codePage = CP_UTF8;
@@ -54,7 +56,7 @@ struct Document {
 
 bool is_read_only_format(const fs::path& path);
 void require_text_path(const fs::path& path);
-Document load(const fs::path& cli, const fs::path& path, unsigned requestedEncoding = 0);
+Document load(const fs::path& path, unsigned requestedEncoding = 0);
 FileStamp save(const fs::path& path, std::string_view text, Encoding encoding,
                bool replace, const FileStamp* expected = nullptr);
 

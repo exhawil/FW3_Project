@@ -30,7 +30,6 @@ struct Dialog {
             const auto second = GetDlgItem(window, IDC_IMMICH_SECOND);
             const auto third = GetDlgItem(window, IDC_IMMICH_THIRD);
             if (self.albums) {
-                fw3::ui::style_dialog_combo(first, self.appearance.core);
                 for (const auto& album : *self.albums) SendMessageW(first, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(album.name.c_str()));
                 SendMessageW(first, CB_SETCURSEL, 0, 0);
             } else {
@@ -76,7 +75,6 @@ struct Dialog {
         }
         auto* self = reinterpret_cast<Dialog*>(GetWindowLongPtrW(window, DWLP_USER));
         if (!self) return FALSE;
-        if (msg == WM_DPICHANGED) self->appearance.apply(window, HIWORD(wp));
         if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
             if (self->credentials) SetDlgItemTextW(window, IDC_IMMICH_THIRD, L"");
             EndDialog(window, IDCANCEL);

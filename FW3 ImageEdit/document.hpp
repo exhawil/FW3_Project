@@ -4,7 +4,7 @@
 
 namespace edit {
 enum class Blend : unsigned char { normal, multiply, screen, overlay, darken, lighten, difference, exclusion, hardLight,
-                                   additive, colorDodge, colorBurn, count };
+                                   additive, colorDodge, colorBurn, softLight, subtract, divide, count };
 inline constexpr size_t layerLimit = 64;
 inline constexpr size_t layerNameLimit = 64;
 inline constexpr size_t pixelBudget = 256u * 1024 * 1024;
@@ -90,15 +90,20 @@ void save_selection(Document& doc,std::wstring_view name,std::shared_ptr<const S
 std::shared_ptr<const Selection> load_selection(const Document& doc,std::wstring_view name);
 void remove_selection(Document& doc,std::wstring_view name);
 ProjectInfo inspect_project(const std::filesystem::path& path);
-Document open_document(const std::filesystem::path& path, UINT* frames = nullptr);
-void save_document(const Document& doc, const std::filesystem::path& path, bool replace);
+Document open_document(const std::filesystem::path& path, UINT* frames = nullptr,std::stop_token stop={});
+std::shared_ptr<Image> project_composite(const std::filesystem::path& path,std::stop_token stop={});
+std::shared_ptr<Image> open_preview(const std::filesystem::path& path,SIZE bounds,std::stop_token stop={});
+void save_document(const Document& doc, const std::filesystem::path& path, bool replace,
+                   RecoveryRead* recovery=nullptr,std::stop_token stop={});
 bool is_project(const std::filesystem::path& path);
 std::vector<std::filesystem::path> recovery_candidates(const std::filesystem::path& folder);
-Document open_recovery(const std::vector<std::filesystem::path>& candidates,std::filesystem::path& source);
+Document open_recovery(const std::vector<std::filesystem::path>& candidates,std::filesystem::path& source,
+                       std::stop_token stop={});
 bool needs_project(const Document& doc);
 std::wstring_view blend_name(Blend mode);
 // Returns whether the change may affect the composite.
 bool change_layer(Document& doc,const LayerChange& change,const Selection* selection=nullptr);
+RECT visibility_bounds(const Document& doc);
 LayerChange parse_layer(std::wstring_view text);
 std::wstring describe_layer(const LayerChange& change);
 bool can_attempt_merge(const Document& doc);
@@ -109,8 +114,9 @@ RECT vector_selection_bounds(const Document& doc,size_t index);
 std::vector<size_t> change_vector_group(Document& doc,std::wstring_view command);
 size_t pick_vector_layer(const Document& doc,POINT point,int radius);
 std::shared_ptr<Image> direct_composite(const Document& doc);
-std::shared_ptr<Image> composite(const Document& doc);
-void compose_region(const Document& doc, Image& output, RECT region);
+std::shared_ptr<Image> composite(const Document& doc,std::stop_token stop={});
+void compose_region(const Document& doc, Image& output, RECT region,POINT origin={});
+void composite_layer_at(const Layer& layer,Image& output,POINT offset);
 bool transform_document(Document& doc, Operation operation, const Image* compositeImage,
                         const struct Selection* selection,std::stop_token stop={});
 Image& materialize(Document& doc);
@@ -125,7 +131,17 @@ void edit_mask(Document& doc,std::wstring_view action,const struct Selection* se
 std::shared_ptr<Image> extract_pixels(const std::shared_ptr<Image>& source,const Selection* selection);
 std::shared_ptr<Image> extract_layer_pixels(const Layer& layer,RECT canvas,const Selection* selection);
 std::shared_ptr<Image> extract_composite_pixels(const Document& doc,const Selection* selection);
-std::shared_ptr<Image> composite_area(const Document& doc,RECT area);
+// Only for successive renders of immutable pixels in one layer properties session.
+// Each worker owns disjoint rows. Never share between concurrent renders.
+struct LayerPreviewRows {
+    enum class Kind : unsigned char { unknown, variable, constantAlpha, flatSource, flatBackdrop, flat };
+    std::weak_ptr<Image> source,backdrop;
+    RECT area{};
+    std::vector<Kind> rows;
+};
+// A cancelled render returns no image. The caller may keep its unpublished storage.
+std::shared_ptr<Image> composite_area(const Document& doc,RECT area,std::stop_token stop={},
+                                      std::shared_ptr<Image>* spare=nullptr,LayerPreviewRows* preview=nullptr);
 RECT paste_pixels(Document& doc,const std::shared_ptr<Image>& source,bool newLayer,POINT offset);
 void sample_transform(const Document& doc,const struct Selection* selection,const Affine& matrix,
                       float left,float top,float stepX,float stepY,int width,int height,Pixel* output,
@@ -133,5 +149,8 @@ void sample_transform(const Document& doc,const struct Selection* selection,cons
 void sample_fill(const Document& doc,const Selection* selection,const Ink& ink,
                      float left,float top,float stepX,float stepY,int width,int height,Pixel* output);
 POINT parse_offset(std::wstring_view text);
+Pixel sample_file(const std::filesystem::path& path,POINT point,int radius,int layer);
+// CLI layer number (one-based), or zero when no object was hit.
+size_t pick_object_file(const std::filesystem::path& path,POINT point,int radius);
 Pixel sample(const Image* image, POINT position, int radius);
 }

@@ -389,8 +389,8 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void RememberSelectionOntoStack(int index);
 	void RememberCurrentSelectionForRedoOntoStack();
 
-	void ScrollTo(Sci::Line line, bool moveThumb=true);
-	virtual void ScrollText(Sci::Line linesToMove);
+	void ScrollTo(Sci::Line line, bool moveThumb=true, int pixelAdjustment=0);
+	virtual void ScrollText(int pixels);
 	void HorizontalScrollTo(int xPos);
 	void VerticalCentreCaret();
 	void MoveSelectedLines(int lineDelta);

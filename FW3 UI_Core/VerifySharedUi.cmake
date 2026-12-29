@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 # Scan versioned source paths, including new application files but excluding build trees.
 find_package(Git REQUIRED)
 execute_process(COMMAND "${GIT_EXECUTABLE}" ls-files --cached --others --exclude-standard --
-    "*.cpp" "*.hpp" "*.html" "*.css"
+    "*.cpp" "*.hpp" "*.html" "*.css" "*.rc"
     WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/.."
     OUTPUT_VARIABLE sources OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 string(REPLACE "\n" ";" sources "${sources}")
@@ -23,8 +23,8 @@ foreach(source IN LISTS sources)
     if(code MATCHES "WC_TABCONTROL[AW]?[, \t]|SysTabControl32")
         message(SEND_ERROR "${source} - use fw3::ui::Tabs")
     endif()
-    if(code MATCHES "::-webkit-scrollbar|scrollbar-gutter:[ \t]*stable" OR
-       (code MATCHES "SBS_VERT" AND NOT code MATCHES "style_vertical_scrollbar"))
+    if(code MATCHES "(^|[\r\n])[ \t]*SCROLLBAR[ \t]+" OR code MATCHES "::-webkit-scrollbar|scrollbar-gutter:[ \t]*stable" OR
+       code MATCHES "SBS_(VERT|HORZ)|WC_SCROLLBAR[AW]?|[Ll]?\\\"[Ss][Cc][Rr][Oo][Ll][Ll][Bb][Aa][Rr]\\\"[ \t]*,")
         message(SEND_ERROR "${source} - use the shared overlay scrollbar")
     endif()
     if(code MATCHES "ui::(fill|stroke|outline)\\([^;\n]*(splitter|[pP]aneDivider|additionalGrip|outlineGrip|historyGrip)" OR

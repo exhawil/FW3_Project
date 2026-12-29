@@ -50,7 +50,9 @@ private:
     int openAlpha_=-1;
     UINT sliderRelease_{};
     HWND sliderTip_{};
+    bool tipAlpha_{};
     int tipValue_=-1;
+    POINT tipPosition_{};
     std::array<HWND,14> quickColors_{};
     std::array<std::uint32_t,14> quickValues_{};
     std::array<std::array<wchar_t,24>,7> recentLabels_{};
@@ -78,7 +80,7 @@ private:
     void invalidate_marker(POINT point);
     void changed();
     void publish();
-    void load_color(std::uint32_t argb);
+    void load_color(std::uint32_t argb,int slotHue=-1);
     void sync_swatches();
     void write_hex();
     void sync_channels(HWND skip=nullptr);

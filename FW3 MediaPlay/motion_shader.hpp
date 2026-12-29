@@ -177,6 +177,22 @@ float4 shade(float4 p:SV_Position):SV_Target {
     float2 uv=p.xy*inv;
     if(t<=0)return A.SampleLevel(lin,uv,0);
     if(t>=1)return B.SampleLevel(lin,uv,0);
+#ifdef REMOTE_DESKTOP
+    // Preserve stationary text and thin UI strokes even when the motion
+    // grid cannot resolve them. A flat background is not an anchored edge.
+    int3 at=int3(p.xy,0);
+    float3 center=A.Load(at).rgb;
+    [branch] if(all(center==B.Load(at).rgb)){
+        float3 right=A.Load(at,int2(1,0)).rgb;
+        float3 below=A.Load(at,int2(0,1)).rgb;
+        float3 left=A.Load(at,int2(-1,0)).rgb;
+        float3 above=A.Load(at,int2(0,-1)).rgb;
+        float3 edge=max(max(abs(center-right),abs(center-below)),max(abs(center-left),abs(center-above)));
+        [branch] if(any(edge>.04) && all(right==B.Load(at,int2(1,0)).rgb) &&
+            all(below==B.Load(at,int2(0,1)).rgb) && all(left==B.Load(at,int2(-1,0)).rgb) &&
+            all(above==B.Load(at,int2(0,-1)).rgb))return float4(center,1);
+    }
+#endif
     float protect=0;
     [branch] if(cut[0]<0)protect=guardWeight(uv);
     [branch] if(cut[0]>.19)return (t<.5)?A.Load(int3(p.xy,0)):B.Load(int3(p.xy,0));

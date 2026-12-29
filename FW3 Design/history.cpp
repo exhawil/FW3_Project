@@ -1,4 +1,5 @@
 #include "history.hpp"
+#include "tools.hpp"
 
 namespace fw3::design {
 namespace {
@@ -88,20 +89,44 @@ void History::remember(Edit before, int selection, std::span<const int> addition
     entries_.push_back({std::move(before), selection, {additional.begin(), additional.end()}, revision_});
     if (entries_.size() > historyLimit) entries_.pop_front();
     cursor_ = entries_.size();
+    pending_=true;
     revision_ = ++nextRevision_;
 }
 
 bool History::extend_last() noexcept {
-    if (!can_undo() || can_redo() || !dirty()) return false;
+    if (!can_undo() || can_redo() || !dirty() || !entries_.back().effects.empty()) return false;
+    pending_=true;
     // The existing entry still holds the state before the first change.
     revision_ = ++nextRevision_;
     return true;
 }
 
+std::wstring History::finish(Document& doc,int& selection,std::vector<int>& additional) {
+    if (!std::exchange(pending_,false) || !can_undo() || !linked(doc)) return {};
+    auto& entry=entries_[cursor_-1];
+    auto previous=doc;
+    auto inverse=entry.edit;
+    std::visit([&](auto& edit){reverse(previous,edit);},inverse);
+    auto error=propagate(doc,previous,entry.effects);
+    if (!error.empty()) {
+        doc=std::move(previous);
+        selection=entry.selection;
+        additional=entry.additional;
+        revision_=entry.revision;
+        --cursor_;
+        entries_.pop_back();
+    }
+    return error;
+}
+
 bool History::step(Document& doc, bool redo, int& selection, std::vector<int>& additional) {
+    pending_=false;
     if (redo ? !can_redo() : !can_undo()) return false;
     auto& entry = entries_[redo ? cursor_ : cursor_ - 1];
+    if (!redo) for (auto it=entry.effects.rbegin();it!=entry.effects.rend();++it)
+        std::swap(doc.shapes[it->first],it->second);
     std::visit([&](auto& edit) { reverse(doc, edit); }, entry.edit);
+    if (redo) for (auto& [i,s]:entry.effects) std::swap(doc.shapes[i],s);
     if (redo) ++cursor_;
     else --cursor_;
     std::swap(revision_, entry.revision);
@@ -111,6 +136,7 @@ bool History::step(Document& doc, bool redo, int& selection, std::vector<int>& a
 }
 
 void History::clear() {
+    pending_=false;
     entries_.clear();
     cursor_ = 0;
     revision_ = savedRevision_ = nextRevision_ = 0;

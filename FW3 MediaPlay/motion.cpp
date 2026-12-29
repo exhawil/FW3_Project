@@ -116,7 +116,6 @@ struct Motion::State {
                     shared[0]->GetDesc(&source);
                     if(source.Width<160||source.Height<96||source.Width>8192||source.Height>8192||
                        ((source.Width|source.Height)&1))return false;
-                    if(source.Width>4096||source.Height>4096)flowPercent=0;
                     extent=MAKELONG(source.Width,source.Height);
                     for(int k=0;k<3;++k){
                         if(k&&!SUCCEEDED(d->OpenSharedResource1((*ipc)[k],IID_PPV_ARGS(&shared[k]))))return false;
@@ -146,7 +145,8 @@ struct Motion::State {
         ComPtr<ID3DBlob> code;
         auto compile=[&](const char* entry,const char* profile){
             ComPtr<ID3DBlob> error;
-            const auto result=D3DCompile(motionShader,sizeof(motionShader)-1,nullptr,nullptr,nullptr,entry,profile,
+            constexpr D3D_SHADER_MACRO desktop[]={{"REMOTE_DESKTOP","1"},{nullptr,nullptr}};
+            const auto result=D3DCompile(motionShader,sizeof(motionShader)-1,nullptr,ipc?desktop:nullptr,nullptr,entry,profile,
                 D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.ReleaseAndGetAddressOf(),&error);
             if(error)OutputDebugStringA(static_cast<char*>(error->GetBufferPointer()));
             return SUCCEEDED(result);
@@ -203,13 +203,16 @@ struct Motion::State {
         NV_OF_INIT_PARAMS p{};
         // Keep full-resolution colour. Only motion estimation uses a smaller pair.
         // Auto keeps roughly a 1080p motion budget, even for ultrawide windows.
-        const double scale=flowPercent?flowPercent*.01:
+        // Remote pairs have one source interval to finish. Keep the endpoint
+        // and composition surfaces native and bound only the vector search.
+        const double scale=ipc?std::min({1.,std::sqrt(2560.*1440./w/h),4096./std::max(w,h)}):
+            flowPercent?flowPercent*.01:
             std::clamp(std::sqrt(1920.*1080./w/h),.5,1.);
         fw=std::max(160u,2u*UINT(w*scale*.5+.5));
         fh=std::max(96u,2u*UINT(h*scale*.5+.5));
         const bool reduced=fw!=w||fh!=h;
         p.width=fw;p.height=fh;p.mode=NV_OF_MODE_OPTICALFLOW;
-        p.outGridSize=NV_OF_OUTPUT_VECTOR_GRID_SIZE_2;p.perfLevel=reduced?NV_OF_PERF_LEVEL_MEDIUM:NV_OF_PERF_LEVEL_FAST;
+        p.outGridSize=NV_OF_OUTPUT_VECTOR_GRID_SIZE_2;p.perfLevel=reduced&&!ipc?NV_OF_PERF_LEVEL_MEDIUM:NV_OF_PERF_LEVEL_FAST;
         p.predDirection=NV_OF_PRED_DIRECTION_BOTH;p.inputBufferFormat=NV_OF_BUFFER_FORMAT_ABGR8;
         p.enableOutputCost=cost?NV_OF_TRUE:NV_OF_FALSE;
         if(api.nvOFInit(of,&p))return false;
@@ -410,8 +413,6 @@ Motion::~Motion()=default;
 bool Motion::serve(const gpu::Handles& h){
     State s(*this);
     s.ipc=&h;
-    // Small remote desktop glyphs and thin edges disappear in half-size flow.
-    s.flowPercent=100;
     if(!s.init(nullptr,nullptr,nullptr))return false;
     ComPtr<IDXGIKeyedMutex> locks[3];
     for(int i=0;i<3;i++)if(FAILED(s.shared[i].As(&locks[i])))return false;

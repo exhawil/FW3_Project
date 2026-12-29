@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3SystemInfo VERSION 0.5.36 LANGUAGES CXX RC)
+project(FW3SystemInfo VERSION 0.5.40 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,7 +11,7 @@ add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Document
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32)
 add_library(systeminfo_core STATIC inventory.cpp sources.cpp services.cpp service_advice.cpp tasks.cpp history.cpp programs.cpp visibility.cpp install_events.cpp storage_cleanup.cpp)
-target_sources(systeminfo_core PRIVATE file_audit.cpp startup_baseline.cpp disk_benchmark.cpp network_map.cpp wifi.cpp)
+target_sources(systeminfo_core PRIVATE residues.cpp file_audit.cpp startup_baseline.cpp disk_benchmark.cpp network_map.cpp wifi.cpp)
 target_include_directories(systeminfo_core PRIVATE "${FW3_UI_CORE}")
 target_link_libraries(systeminfo_core PUBLIC advapi32 ole32 oleaut32 shell32 shlwapi taskschd uuid sfc version msi tdh ktmw32)
 target_link_libraries(systeminfo_core PUBLIC wintrust crypt32 bcrypt iphlpapi ws2_32 dnsapi wlanapi)
@@ -29,7 +29,7 @@ foreach(target FW3SystemInfo fw3sysinfo)
     target_link_options(${target} PRIVATE /OPT:REF /OPT:ICF /MANIFEST:EMBED
         /DELAYLOAD:wintrust.dll /DELAYLOAD:crypt32.dll /DELAYLOAD:bcrypt.dll
         "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/compatibility.manifest"
-        "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+        "/MANIFESTUAC:level='$<IF:$<STREQUAL:${target},fw3sysinfo>,asInvoker,requireAdministrator>' uiAccess='false'")
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compatibility.manifest")
 endforeach()
 target_link_options(FW3SystemInfo PRIVATE
@@ -46,3 +46,10 @@ if(FW3_WIX)
         VERBATIM)
 endif()
 
+
+add_executable(residue_tests EXCLUDE_FROM_ALL residue_tests.cpp program_ui.cpp systeminfo.rc)
+target_link_libraries(residue_tests PRIVATE systeminfo_core fw3_ui)
+target_compile_definitions(residue_tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(residue_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy>)
+target_link_options(residue_tests PRIVATE /OPT:REF
+    "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")

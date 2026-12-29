@@ -26,9 +26,20 @@ struct Header {
 };
 
 fs::path history_folder() {
+#ifdef FW3_INTERACTION_TEST
+    static const auto isolated = [] {
+        GUID id{};
+        wchar_t name[39]{};
+        if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 39))
+            throw Error(L"테스트 폴더를 만들 수 없습니다.");
+        return fs::temp_directory_path() / (std::wstring(L"FW3DocEdit-") + name);
+    }();
+    return isolated;
+#else
     auto folder = fw3::data::directory(settings);
     if (folder.empty()) throw Error(L"자동 저장 폴더를 찾을 수 없습니다.");
     return folder / L"History";
+#endif
 }
 
 void require_backup_path(const fs::path& copy) {
@@ -74,10 +85,7 @@ BackupJob read_copy(const fs::path& copy, bool body) {
     if (body) {
         result.text.resize(header.textBytes);
         read_exact(file.get(), result.text.data(), header.textBytes);
-        if (result.text.find('\0') != result.text.npos ||
-            (!result.text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, result.text.data(),
-                                                        static_cast<int>(result.text.size()), nullptr, 0)))
-            throw Error(L"복구본의 텍스트를 읽을 수 없습니다.");
+        validate_utf8_text(result.text);
     }
     return result;
 }
@@ -114,6 +122,9 @@ HRESULT write_backup(IStream* stream, void* context) {
 }
 
 bool save_backup(BackupJob& job) {
+    // Never acknowledge a revision which the recovery reader would reject.
+    // Validate before creating a temporary file or replacing the last good copy.
+    validate_utf8_text(job.text);
     GetSystemTimeAsFileTime(&job.info.updated);
     fs::create_directories(job.info.copy.parent_path());
     fw3::ui::SaveSelection target;
@@ -188,15 +199,37 @@ fs::path named_backup_path(const fs::path& original) {
     auto target = history_folder() / (id + L".fwdraft");
     if (fs::exists(target)) return target;
 
-    // Continue an existing recovery file created by older versions.
-    const auto history = read_history();
-    const BackupInfo* best = nullptr;
-    for (const auto& info : history) {
-        if (!info.available || info.original.empty() ||
-            CompareStringOrdinal(info.original.c_str(), -1, path.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
-        if (!best || (info.edited != best->edited ? info.edited :
-                      CompareFileTime(&info.updated, &best->updated) > 0)) best = &info;
+    // A new untitled tab keeps its GUID draft when first saved. Only these
+    // files can match a named document whose path-derived copy is absent.
+    // Avoid opening every other named draft and recent-file record.
+    const auto folder = target.parent_path();
+    const auto pattern = folder / L"{????????-????-????-????-????????????}.fwdraft";
+    WIN32_FIND_DATAW data{};
+    const HANDLE search = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                           FindExSearchNameMatch, nullptr, 0);
+    if (search == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return target;
+        throw Error(L"복구본 목록을 읽을 수 없습니다.");
     }
+    struct SearchGuard {
+        HANDLE value;
+        ~SearchGuard() { FindClose(value); }
+    } guard{search};
+    std::optional<BackupInfo> best;
+    do {
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        try {
+            auto info = read_copy(folder / data.cFileName, false).info;
+            if (info.original.empty() ||
+                CompareStringOrdinal(info.original.c_str(), -1, path.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
+            if (!best || (info.edited != best->edited ? info.edited :
+                          CompareFileTime(&info.updated, &best->updated) > 0)) best = std::move(info);
+        } catch (const Error&) {
+            // One unreadable draft must not hide other candidates.
+        }
+    } while (FindNextFileW(search, &data));
+    if (GetLastError() != ERROR_NO_MORE_FILES) throw Error(L"복구본 목록을 읽을 수 없습니다.");
     return best ? best->copy : target;
 }
 
@@ -246,6 +279,15 @@ std::vector<BackupResult> BackupWriter::take_results() {
     return result;
 }
 
+void BackupWriter::wait_for_copy(const fs::path& copy) {
+    std::unique_lock lock(mutex_);
+    settled_.wait(lock, [&] {
+        return (!writing_ || *writing_ != copy) &&
+            std::none_of(pending_.begin(), pending_.end(),
+                         [&](const auto& job) { return job.info.copy == copy; });
+    });
+}
+
 void BackupWriter::finish() {
     if (!worker_.joinable()) return;
     worker_.request_stop();
@@ -261,19 +303,25 @@ void BackupWriter::run(std::stop_token stop, HWND window, UINT message) {
             if (pending_.empty()) return;
             job = std::move(pending_.front());
             pending_.pop_front();
+            writing_ = &job.info.copy;
         }
         bool saved = false;
+        bool skipped = false;
         try {
-            if (job.baseline && fs::exists(job.info.copy)) continue;
-            saved = save_backup(job);
-            if (job.baseline && !saved && fs::exists(job.info.copy)) continue;
+            skipped = job.baseline && fs::exists(job.info.copy);
+            if (!skipped) {
+                saved = save_backup(job);
+                skipped = job.baseline && !saved && fs::exists(job.info.copy);
+            }
         } catch (const std::exception&) {
         }
         {
             std::lock_guard lock(mutex_);
-            results_.push_back({std::move(job.info), saved, job.revision});
+            writing_ = nullptr;
+            if (!skipped) results_.push_back({std::move(job.info), saved, job.revision});
         }
-        if (!stop.stop_requested()) PostMessageW(window, message, 0, 0);
+        settled_.notify_all();
+        if (!skipped && !stop.stop_requested()) PostMessageW(window, message, 0, 0);
     }
 }
 

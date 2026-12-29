@@ -20,9 +20,18 @@ COLORREF rounded_face(HDC dc, RECT area, const Context& ui, COLORREF face, COLOR
                       int radius, int stroke) noexcept;
 
 class PaintBuffer {
+    static constexpr LONG budget = 256 * 1024; // pixels across both retained bitmaps
+    struct Surface {
+        HBITMAP bitmap{};
+        SIZE size{};
+        bool fits(SIZE area) const noexcept { return size.cx >= area.cx && size.cy >= area.cy; }
+        void clear() noexcept {
+            if (bitmap) DeleteObject(bitmap);
+            *this = {};
+        }
+    };
     HDC dc{};
-    HBITMAP bitmap{};
-    SIZE size{};
+    Surface current{}, spare{};
     bool painting = false;
 
 public:
@@ -32,47 +41,83 @@ public:
 
     ~PaintBuffer() {
         if (dc) DeleteDC(dc);
-        if (bitmap) DeleteObject(bitmap);
+        current.clear();
+        spare.clear();
     }
 
     // Only opaque painters may use this path. Keep all coordinates in client space.
     template<class Painter>
     void draw(HDC target, const RECT& dirty, Painter paint) noexcept {
         if (IsRectEmpty(&dirty)) return;
-        const LONG w = dirty.right - dirty.left, h = dirty.bottom - dirty.top;
-        POINT origin{};
-        if (prepare(target,{(w + 31) & ~31L,(h + 31) & ~31L}) &&
-            SetViewportOrgEx(dc,-dirty.left,-dirty.top,&origin)) {
+        const auto width = static_cast<LONGLONG>(dirty.right) - dirty.left;
+        const auto height = static_cast<LONGLONG>(dirty.bottom) - dirty.top;
+        if (painting || width > 32767 || height > 32767 || width * height > 4 * 1024 * 1024 ||
+            dirty.left == LONG_MIN || dirty.top == LONG_MIN) {
+            paint(target);
+            return;
+        }
+        const SIZE area{static_cast<LONG>(width),static_cast<LONG>(height)};
+        if (pixels(area) > budget) {
+            // Large panels need buffering too, but must not displace the hot control surfaces.
+            PaintBuffer temporary;
             painting = true;
-            paint(dc);
-            const bool copied = BitBlt(target,dirty.left,dirty.top,w,h,dc,dirty.left,dirty.top,SRCCOPY) != FALSE;
-            SetViewportOrgEx(dc,origin.x,origin.y,nullptr);
+            const bool copied = temporary.replace(target,area) && temporary.render(target,dirty,area,paint);
             painting = false;
             if (copied) return;
-        }
+        } else if (prepare(target,area) && render(target,dirty,area,paint)) return;
         paint(target);
     }
 
 private:
-    bool prepare(HDC target, SIZE requested) noexcept {
-        // Very large or nested paints use the window DC and leave this buffer intact.
-        if (painting || requested.cx > 4096 || requested.cy > 4096 ||
-            requested.cx * requested.cy > 1024 * 256) return false;
-        if (requested.cx <= size.cx && requested.cy <= size.cy) return true;
+    static LONG pixels(SIZE area) noexcept { return area.cx * area.cy; }
+
+    template<class Painter>
+    bool render(HDC target, const RECT& dirty, SIZE area, Painter& paint) noexcept {
+        POINT origin{};
+        if (!SetViewportOrgEx(dc,-dirty.left,-dirty.top,&origin)) return false;
+        painting = true;
+        paint(dc);
+        const bool copied = BitBlt(target,dirty.left,dirty.top,area.cx,area.cy,dc,
+                                   dirty.left,dirty.top,SRCCOPY) != FALSE;
+        SetViewportOrgEx(dc,origin.x,origin.y,nullptr);
+        painting = false;
+        return copied;
+    }
+
+    bool prepare(HDC target, SIZE area) noexcept {
+        if (current.fits(area)) return true;
+        if (spare.fits(area)) {
+            const auto old = SelectObject(dc,spare.bitmap);
+            if (!old || old == HGDI_ERROR) return false;
+            std::swap(current,spare);
+            return true;
+        }
+        SIZE rounded{(area.cx+31)&~31L,(area.cy+31)&~31L};
+        if (pixels(rounded) > budget) rounded = area;
+        const SIZE grown{std::max(current.size.cx,rounded.cx),std::max(current.size.cy,rounded.cy)};
+        if (pixels(grown) <= budget) return replace(target,grown);
+        // A wide strip and a tall pane may fit separately but not as one bounding box.
+        return replace(target,rounded,pixels(rounded) + pixels(current.size) <= budget);
+    }
+
+    bool replace(HDC target, SIZE next, bool retainCurrent = false) noexcept {
         if (!dc) dc = CreateCompatibleDC(target);
         if (!dc) return false;
-        const SIZE next{std::max(size.cx, requested.cx), std::max(size.cy, requested.cy)};
-        if (next.cx * next.cy > 1024 * 256) return false;
-        const auto replacement = CreateCompatibleBitmap(target, next.cx, next.cy);
+        const auto replacement = CreateCompatibleBitmap(target,next.cx,next.cy);
         if (!replacement) return false;
-        const auto previous = SelectObject(dc, replacement);
+        const auto previous = SelectObject(dc,replacement);
         if (!previous || previous == HGDI_ERROR) {
             DeleteObject(replacement);
             return false;
         }
-        if (bitmap) DeleteObject(bitmap);
-        bitmap = replacement;
-        size = next;
+        if (retainCurrent) {
+            spare.clear();
+            spare = current;
+        } else {
+            current.clear();
+            if (pixels(next) + pixels(spare.size) > budget) spare.clear();
+        }
+        current = {replacement,next};
         return true;
     }
 };

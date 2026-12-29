@@ -28,6 +28,26 @@ try {
     $showPath=Join-Path $root 'drawing test.fw3show'
     $showRecipe=Join-Path $root 'show.recipe'
     $showResult=Join-Path $root 'show.png'
+    $keep=Join-Path $root 'keep-alpha.fw3edit'
+    $null=Run @('new','128','50','00000000',$keep,'pencil:40FF0000:20,23;95,23',
+        'select-rect:replace:40,0,51,50','keep-alpha:stroke:9,50,100,smooth:FF0000FF:1,23;120,23;1,23')
+    Pixel $keep 38 23 '40FF0000'
+    Pixel $keep 64 23 '40800080'
+    Pixel $keep 64 22 '00000000'
+    $null=Run @('new','128','50','800000FF',$keep,'keep-alpha:pencil:FFFF0000:1,2;126,2',
+        'keep-alpha:stroke:13:FF77AAEE:5,30;124,30','keep-alpha:stroke:9:00112233:5,30;124,30')
+    Pixel $keep 64 2 '80FF0000'
+    Pixel $keep 64 30 '8077AAEE'
+    $null=Run @('new','128','50','007744AA',$keep,'layer-add:empty','keep-alpha:pencil:112233:7,7')
+    Pixel $keep 7 7 '00000000' 2
+    @('keep-alpha:taper:60:stroke:13,100,100,ink:FF112233:12,24;116,24')|Set-Content $showRecipe -Encoding ascii
+    $null=Run @('show-create','128','50','7F00FF00',$showPath,$showRecipe,'0')
+    $null=Run @('export',$showPath,$showResult)
+    Pixel $showResult 30 24 '7F112233'
+    foreach($invalid in 'keep-alpha:fill:112233','keep-alpha:erase:4:1,1','keep-alpha:keep-alpha:pencil:FFEEAA:5,5') {
+        & $Executable new 10 10 00000000 $keep $invalid 2>$null|Out-Null
+        if(!$LASTEXITCODE){throw "Accepted invalid command $invalid"}
+    }
     @('select-rect:replace:0,0,4,4','fill:FF00FF','select-clear','stroke:2,100,100,smooth:334455:6,1;6,6') | Set-Content $showRecipe -Encoding utf8
     $null=Run @('show-create','8','8','112233',$showPath,$showRecipe,'90')
     $meta=Run @('info',$showPath)
@@ -142,6 +162,11 @@ try {
         $null=Run (@('edit',$photo,$reference)+$ops)
         $null=Run @('edit',$oriented,$actual)
         Assert ((Get-FileHash $reference).Hash -eq (Get-FileHash $actual).Hash) "Incorrect JPEG orientation $orientation"
+        foreach($point in @(@(1,2,0),@(0,1,2),@(($width-1),($height-1),1))){
+            $expected=Run (@('sample',$reference)+$point)
+            $picked=Run (@('sample',$oriented)+$point)
+            Assert ($picked.argb -eq $expected.argb) "JPEG point or radius changed for orientation $orientation"
+        }
     }
     $tiff=Join-Path $root 'camera.tiff'
     $null=Run @('edit',$photo,$tiff)
@@ -172,6 +197,7 @@ try {
     $info=Run @('info',$taggedTiff)
     Assert ($info.width -eq 7 -and $info.height -eq 9 -and
             (Get-FileHash $reference).Hash -eq (Get-FileHash $actual).Hash) 'Incorrect TIFF orientation'
+    Assert ((Run @('sample',$taggedTiff,1,6,2)).argb -eq (Run @('sample',$reference,1,6,2)).argb) 'TIFF oriented sample changed'
 
     $scaled = Join-Path $root 'scaled.png'
     $null = Run @('new','2','1','000000FF',$scaled,'stroke:1:FFFF0000:0,0','resize:1x1:quality')
@@ -734,6 +760,7 @@ try {
     $batch=& $Executable batch $inputDir $outputDir $recipe 2>$diagnostics | ConvertFrom-Json
     Assert ($LASTEXITCODE -eq 1 -and $batch.completed -eq 1 -and $batch.failed -eq 2) 'Batch did not keep processing after failures.'
     Assert ((Get-Content -Raw $diagnostics) -match '"first\.png": Output already exists') 'Batch did not identify the first failed input and existing destination.'
+    Assert ((Get-Content -Raw $diagnostics) -match '"third\.png":') 'Batch did not report all failed files.'
     Assert ((Get-FileHash $existing).Hash -eq $hash) 'Batch replaced an existing output.'
 
     $null=New-Item -ItemType Directory $formatsInput
@@ -773,6 +800,8 @@ try {
     Pixel $offsetPng 3 1 'FFEE4411'
     Pixel $offsetPng 4 2 'FFEE4411'
     Pixel $offsetPng 5 2 '00000000'
+    Pixel $offsetGif 5 2 '00000000'
+    Assert ((Run @('sample',$offsetGif,3,1,2)).argb -eq (Run @('sample',$offsetPng,3,1,2)).argb) 'Transparent GIF sample mismatch'
     $gifBytes[22]=0 # Disable transparency so the logical screen uses the global background color.
     $gifBytes[30]=4 # Move the frame to the last two rows, with a nonzero horizontal offset.
     [IO.File]::WriteAllBytes($offsetGif,$gifBytes)
@@ -780,6 +809,8 @@ try {
     Pixel $offsetPng 0 0 'FF112233'
     Pixel $offsetPng 3 5 'FFEE4411'
     Pixel $offsetPng 5 5 'FF112233'
+    Pixel $offsetGif 5 5 'FF112233'
+    Assert ((Run @('sample',$offsetGif,3,5,1)).argb -eq (Run @('sample',$offsetPng,3,5,1)).argb) 'GIF sample at frame boundary changed'
 
     # Four transparent frames exercise retained pixels and both restore modes.
     $animated=Join-Path $root 'animation.gif'
@@ -817,6 +848,27 @@ try {
     Pixel $rerendered 20 25 'FFFF0000'
     Pixel $rerendered 30 30 'FF202020'
     Assert ((Run @('selections',$rerendered)).selections.Count -eq 0) 'Named selection was not removed'
+    $ref=Join-Path $root 'selection-reference.png'
+    $actual=Join-Path $root 'selection-result.png'
+    foreach($geometry in 'rotate90','rotate90-ccw','rotate180','flip-x','flip-y','rotate:35:expand:nearest',
+        'canvas:177x129:bottom-right','crop:21,14,85,55','resize:320x200:nearest') {
+        $null=Run @('edit',$saved,$ref,'select-load:Sight','fill:FFFF0000','select-clear',$geometry)
+        $null=Run @('edit',$saved,$rerendered,$geometry)
+        $null=Run @('edit',$rerendered,$actual,'select-load:Sight','fill:FFFF0000')
+        Assert ((Get-FileHash $ref).Hash -eq (Get-FileHash $actual).Hash) "Named selection drifted after $geometry"
+    }
+    $null=Run @('edit',$saved,$rerendered,'select-rect:replace:140,80,20,20','select-save:Corner','select-clear',
+        'crop:130,70,20,20','rotate90')
+    $names=(Run @('selections',$rerendered)).selections
+    Assert ($names.Count -eq 1 -and $names[0] -eq 'Corner') 'Clipped selections did not match canvas'
+    $null=Run @('edit',$rerendered,$actual,'select-load:Corner','fill:FF118833')
+    Pixel $actual 0 10 'FF118833'
+    Pixel $actual 10 10 'FF202020'
+    $null=Run @('new','32','32','FF112233',$rerendered,'select-ellipse:replace:0,0,32,32',
+        'select-save:A','select-save:B','select-save:C','select-save:D','select-save:E')
+    $before=(Get-FileHash $rerendered).Hash
+    & $Executable edit $rerendered $rerendered resize:4096x4096:nearest 2>$null | Out-Null
+    Assert ($LASTEXITCODE -ne 0 -and (Get-FileHash $rerendered).Hash -eq $before) 'Exceeded saved mask budget or changed original'
     $null=Run @('new','12','8','807F6271',$rerendered,'curves:red:0,0;127,220;255,255','levels:blue:0,100,200')
     Pixel $rerendered 5 5 '80DC6290'
     'Quality/alpha, levels, curves, saved selections, blur, sharpen, masks, paste/extract and batch passed.'

@@ -53,7 +53,7 @@ void progressStep(HWND w,WPARAM step){
 HICON bootIcon{};
 void updateBootStyle(){
     if(!bootBar)return;
-    ui::style_compact_progress(ctx,bootBar);
+    ui::style_progress(ctx,bootBar,L"FW3 Android 시작 진행률");
     const int size=ctx.px(72);
     bootIcon=static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101),
         IMAGE_ICON,size,size,LR_SHARED));
