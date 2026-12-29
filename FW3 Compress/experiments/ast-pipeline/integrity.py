@@ -12,10 +12,12 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
     rng = random.Random(791)
     sample = rng.randbytes(65536)
     block = rng.randbytes(1 << 20)
+    local = b"]" + rng.randbytes(32767)
+    examples = (sample, sample, block*2, local*2)
     for i in range(3112):
         path = root / "corpus" / str(i % 32) / str(i)
         path.parent.mkdir(exist_ok=True, parents=True)
-        path.write_bytes(sample if i < 2 else block*2 if i == 2 else bytes([i % 251])*256)
+        path.write_bytes(examples[i] if i < len(examples) else bytes([i % 251])*256)
 
     def run(op, success, threads="1"):
         result = subprocess.run([exe,op,threads,"ast"], cwd=root, timeout=60)
@@ -40,6 +42,11 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
     repeat = third + 5 + struct.unpack_from("<I", data, third+1)[0]
     if data[repeat] != 128 or int.from_bytes(data[repeat+10:repeat+13],"little") != 2*len(sample):
         raise ValueError("expected a reference to the first block of the same file")
+    fourth = struct.unpack_from("<Q", data, 72)[0]
+    local_start = sum(map(len, examples[:3]))
+    if (data[fourth] != 128 or int.from_bytes(data[fourth+7:fourth+10],"little") != len(local)
+            or int.from_bytes(data[fourth+10:fourth+13],"little") != local_start):
+        raise ValueError("expected a local prefix reference")
     run("verify",True)
     run("verify",True,"20")
     run("unpack",True)
@@ -47,15 +54,20 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
         raise ValueError("reference reconstruction")
     if (root/"out/corpus/2/2").read_bytes() != block*2:
         raise ValueError("intra-file reconstruction")
+    if (root/"out/corpus/3/3").read_bytes() != local*2:
+        raise ValueError("local reconstruction")
     (root/"out").rename(root/"valid")
 
     for name, offset in [("index",0),("filter",first),("payload",first+10),
                          ("count",second+6),("position",second+12),
                          ("length",second+15),("self",repeat+10),
-                         ("future",repeat+10),("overrun",repeat+10),("tail",None)]:
+                         ("future",repeat+10),("overrun",repeat+10),
+                         ("overlap",fourth+10),("tail",None)]:
         bad = bytearray(data)
         if offset is None:
             bad.pop()
+        elif name == "overlap":
+            bad[offset:offset+3] = (local_start+1).to_bytes(3,"little")
         elif name in ("self","future","overrun"):
             start = 2*len(sample)
             address = start + {"self":len(block),"future":len(block)+1,"overrun":1}[name]
@@ -65,7 +77,7 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
         archive.write_bytes(bad)
         run("verify",False,"20")
         run("unpack",False)
-        if any((root/f"out/corpus/{i}/{i}").exists() for i in range(3)):
+        if any((root/f"out/corpus/{i}/{i}").exists() for i in range(len(examples))):
             raise ValueError("invalid file published in "+name)
         if (root/"out").exists():
             (root/"out").rename(root/name)
