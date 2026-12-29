@@ -1,0 +1,29 @@
+--- a/apex/Android.bp
++++ b/apex/Android.bp
+@@ -22,17 +22,7 @@
+ apex_defaults {
+     name: "com.android.uwb-defaults",
+     bootclasspath_fragments: ["com.android.uwb-bootclasspath-fragment"],
+-    systemserverclasspath_fragments: ["com.android.uwb-systemserverclasspath-fragment"],
+-    multilib: {
+-        both: {
+-            jni_libs: [
+-                "libuwb_uci_jni_rust",
+-            ],
+-        },
+-    },
+-    apps: [
+-        "ServiceUwbResources",
+-    ],
++    // Keep the app-facing bootclasspath; this FW3 image has no UWB HAL.
+     key: "com.android.uwb.key",
+     certificate: ":com.android.uwb.certificate",
+     defaults: ["t-launched-apex-module"],
+@@ -43,6 +33,7 @@
+     name: "com.android.uwb",
+     defaults: ["com.android.uwb-defaults"],
+     manifest: "apex_manifest.json",
++    compressible: false,
+     visibility: ["//packages/modules/common/build"],
+ }
+ 

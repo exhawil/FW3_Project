@@ -1,0 +1,73 @@
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index c1b92ee..6cdbbcd 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -10550,5 +10550,7 @@ public final class ViewRootImpl implements ViewParent,
+         @Override
+         public void onBatchedInputEventPending(int source) {
++            // FW3: deliver mouse moves without waiting for the next vsync.
+             final boolean unbuffered = mUnbufferedInputDispatch
++                    || (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                     || (source & mUnbufferedInputSource) != SOURCE_CLASS_NONE;
+             if (unbuffered) {
+diff --git a/core/java/android/widget/AbsListView.java b/core/java/android/widget/AbsListView.java
+index fc3014a..c446868 100644
+--- a/core/java/android/widget/AbsListView.java
++++ b/core/java/android/widget/AbsListView.java
+@@ -4523,4 +4523,8 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+                 final int delta = Math.round(axisValue * mVerticalScrollFactor);
+                 if (delta != 0) {
++                    if (event.isFromSource(InputDevice.SOURCE_MOUSE)
++                            && mFlingRunnable != null && mTouchMode == TOUCH_MODE_FLING) {
++                        mFlingRunnable.endFling();
++                    }
+                     // If we're moving down, we want the top item. If we're moving up, bottom item.
+                     final int motionIndex = delta > 0 ? 0 : getChildCount() - 1;
+@@ -4540,6 +4544,8 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+                                     event.getDeviceId(), event.getSource(), axis, delta);
+                         }
+-                        initDifferentialFlingHelperIfNotExists();
+-                        mDifferentialMotionFlingHelper.onMotionEvent(event, axis);
++                        if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
++                            initDifferentialFlingHelperIfNotExists();
++                            mDifferentialMotionFlingHelper.onMotionEvent(event, axis);
++                        }
+                         return true;
+                     } else if (!event.isFromSource(InputDevice.SOURCE_MOUSE) && motionView != null
+diff --git a/core/java/android/widget/HorizontalScrollView.java b/core/java/android/widget/HorizontalScrollView.java
+index 0b99df3..30781ab 100644
+--- a/core/java/android/widget/HorizontalScrollView.java
++++ b/core/java/android/widget/HorizontalScrollView.java
+@@ -880,4 +880,8 @@ public class HorizontalScrollView extends FrameLayout {
+                     final int delta = Math.round(axisValue * mHorizontalScrollFactor);
+                     if (delta != 0) {
++                        if (event.isFromSource(InputDevice.SOURCE_MOUSE)
++                                && !mScroller.isFinished()) {
++                            mScroller.forceFinished(true);
++                        }
+                         final int range = getScrollRange();
+                         int oldScrollX = mScrollX;
+diff --git a/core/java/android/widget/ScrollView.java b/core/java/android/widget/ScrollView.java
+index 184933f..40cd2cc 100644
+--- a/core/java/android/widget/ScrollView.java
++++ b/core/java/android/widget/ScrollView.java
+@@ -1002,4 +1002,8 @@ public class ScrollView extends FrameLayout {
+                 final int delta = Math.round(axisValue * mVerticalScrollFactor);
+                 if (delta != 0) {
++                    if (event.isFromSource(InputDevice.SOURCE_MOUSE)
++                            && !mScroller.isFinished()) {
++                        mScroller.forceFinished(true);
++                    }
+                     // Tracks whether or not we should attempt fling for this event.
+                     // Fling should not be attempted if the view is already at the limit of scroll,
+@@ -1051,6 +1055,8 @@ public class ScrollView extends FrameLayout {
+                                         event.getDeviceId(), event.getSource(), axis, delta);
+                             }
+-                            initDifferentialFlingHelperIfNotExists();
+-                            mDifferentialMotionFlingHelper.onMotionEvent(event, axis);
++                            if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
++                                initDifferentialFlingHelperIfNotExists();
++                                mDifferentialMotionFlingHelper.onMotionEvent(event, axis);
++                            }
+                         }
+                         return true;

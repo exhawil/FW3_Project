@@ -1,0 +1,14 @@
+--- a/target/product/default_art_config.mk
++++ b/target/product/default_art_config.mk
+@@ -204,6 +204,11 @@
+         com.android.uwb:service-ranging
+ endif
+ 
++# FW3 keeps the framework UWB API without installing its system-server service.
++ifeq ($(TARGET_PRODUCT),sdk_phone64_x86_64_minigbm)
++PRODUCT_APEX_STANDALONE_SYSTEM_SERVER_JARS := $(filter-out com.android.uwb:%,$(PRODUCT_APEX_STANDALONE_SYSTEM_SERVER_JARS))
++endif
++
+ # Overrides the (apex, jar) pairs above when determining the on-device location. The format is:
+ # <old_apex>:<old_jar>:<new_apex>:<new_jar>
+ PRODUCT_CONFIGURED_JAR_LOCATION_OVERRIDES := \

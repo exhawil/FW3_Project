@@ -1,0 +1,28 @@
+diff --git a/core/main.mk b/core/main.mk
+index 7c07f9d..7746bab 100644
+--- a/core/main.mk
++++ b/core/main.mk
+@@ -1034,6 +1034,11 @@ define product-installed-modules
+   ) \
+   $(eval ### Filter out the overridden packages and executables before doing expansion) \
+   $(eval _pif_overrides := $(call module-overrides,$(_pif_modules))) \
++  $(if $(filter sdk_phone64_x86_64 sdk_phone64_x86_64_minigbm,$(TARGET_PRODUCT)), \
++    $(eval _pif_overrides += Launcher3QuickStep Launcher3 Launcher2 Home BasicDreams BuiltInPrintService Calendar Camera2 Contacts \
++      DeskClock DeviceDiagnostics Dialer DynamicSystemInstallationService EasterEgg \
++      EmergencyInfo Gallery2 LiveWallpapersPicker Music MusicFX PhotoTable \
++      PrintRecommendationService QuickSearchBox ThemePicker Traceur WallpaperBackup messaging)) \
+   $(eval _pif_modules := $(filter-out $(_pif_overrides), $(_pif_modules))) \
+   $(eval ### Resolve the :32 :64 module name) \
+   $(eval _pif_modules := $(sort $(call resolve-bitness-for-modules,TARGET,$(_pif_modules)))) \
+diff --git a/core/product_config.mk b/core/product_config.mk
+--- a/core/product_config.mk
++++ b/core/product_config.mk
+@@ -335,5 +335,8 @@
+   extra_locales :=
+ endif
+ 
++ifneq ($(filter sdk_phone64_x86_64 sdk_phone64_x86_64_minigbm,$(TARGET_PRODUCT)),)
++  PRODUCT_LOCALES := ko_KR
++endif
+ # Add PRODUCT_LOCALES to PRODUCT_AAPT_CONFIG
+ PRODUCT_AAPT_CONFIG := $(PRODUCT_LOCALES) $(PRODUCT_AAPT_CONFIG)

@@ -1,0 +1,82 @@
+diff --git a/64bitonly/product/sdk_phone64_x86_64.mk b/64bitonly/product/sdk_phone64_x86_64.mk
+index 6d831b1..c1d96a2 100644
+--- a/64bitonly/product/sdk_phone64_x86_64.mk
++++ b/64bitonly/product/sdk_phone64_x86_64.mk
+@@ -15,7 +15,7 @@
+ #
+ PRODUCT_USE_DYNAMIC_PARTITIONS := true
+ 
+-BOARD_EMULATOR_DYNAMIC_PARTITIONS_SIZE ?= $(shell expr 1800 \* 1048576 )
++BOARD_EMULATOR_DYNAMIC_PARTITIONS_SIZE ?= $(shell expr $(if $(filter %_minigbm,$(TARGET_PRODUCT)),1800,1440) \* 1048576 )
+ BOARD_SUPER_PARTITION_SIZE := $(shell expr $(BOARD_EMULATOR_DYNAMIC_PARTITIONS_SIZE) + 8388608 )  # +8M
+ 
+ $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
+@@ -33,4 +33,6 @@
+ PRODUCT_BRAND := Android
+ PRODUCT_NAME := sdk_phone64_x86_64
+ PRODUCT_DEVICE := emu64x
+ PRODUCT_MODEL := Android SDK built for x86_64
++PRODUCT_PACKAGES += FW3Home
++PRODUCT_SYSTEM_PROPERTIES += ro.localization.locale_filter=^ko[-_]KR
+diff --git a/Android.mk b/Android.mk
+--- a/Android.mk
++++ b/Android.mk
+@@ -16,4 +16,18 @@
+ 
+ 
+ include device/generic/goldfish/tasks/emu_img_zip.mk
++ifneq ($(filter sdk_phone64_x86_64 sdk_phone64_x86_64_minigbm,$(TARGET_PRODUCT)),)
++LOCAL_PATH := device/generic/goldfish/fw3-home
++include $(CLEAR_VARS)
++LOCAL_MODULE := FW3Home
++LOCAL_MODULE_CLASS := APPS
++LOCAL_MODULE_SUFFIX := $(COMMON_ANDROID_PACKAGE_SUFFIX)
++LOCAL_PRODUCT_MODULE := true
++LOCAL_SRC_FILES := FW3Home.apk
++LOCAL_CERTIFICATE := PRESIGNED
++LOCAL_REPLACE_PREBUILT_APK_INSTALLED := $(LOCAL_PATH)/FW3Home.apk
++LOCAL_PREBUILT_JNI_LIBS := libhome.so
++LOCAL_DEX_PREOPT := false
++include $(BUILD_PREBUILT)
++endif
+ 
+diff --git a/init.ranchu.rc b/init.ranchu.rc
+index 1df747f..e3502a0 100644
+--- a/init.ranchu.rc
++++ b/init.ranchu.rc
+@@ -190,15 +190,6 @@ service bt_vhci_forwarder /vendor/bin/bt_vhci_forwarder -virtio_console_dev=/dev
+     user bluetooth
+     group root bluetooth
+ 
+-on property:vendor.qemu.vport.uwb=*
+-    symlink ${vendor.qemu.vport.uwb} /dev/hvc2
+-    start vendor.uwb_hal
+-
+-service vendor.uwb_hal /vendor/bin/hw/android.hardware.uwb-service /dev/hvc2
+-    class hal
+-    user uwb
+-    disabled
+-
+ # Enable zram only once per boot. From:
+ 
+ # We want one opportunity per boot to enable zram, so we
+diff --git a/product/generic.mk b/product/generic.mk
+index dacce20..0c7d371 100644
+--- a/product/generic.mk
++++ b/product/generic.mk
+@@ -174,15 +174,6 @@ PRODUCT_PACKAGES += \
+ PRODUCT_COPY_FILES += \
+     frameworks/native/data/etc/android.hardware.keystore.app_attest_key.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.keystore.app_attest_key.xml
+ 
+-# Enable Uwb
+-PRODUCT_PACKAGES += \
+-    com.android.hardware.uwb \
+-    android.hardware.uwb-service \
+-    UwbOverlay
+-PRODUCT_VENDOR_PROPERTIES += ro.vendor.uwb.dev=/dev/hvc2
+-PRODUCT_COPY_FILES += \
+-    frameworks/native/data/etc/android.hardware.uwb.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.uwb.xml
+-
+ ifneq ($(EMULATOR_VENDOR_NO_GNSS),true)
+ PRODUCT_PACKAGES += android.hardware.gnss-service.ranchu
+ endif

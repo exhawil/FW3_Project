@@ -1,0 +1,58 @@
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -7473,7 +7473,7 @@
+     SFTRACE_CALL();
+ 
+     ScreenCaptureResults captureResults;
+-    std::unique_ptr<const RenderArea> renderArea =
++    std::shared_ptr<const RenderArea> renderArea =
+             std::visit([](auto&& arg) -> std::unique_ptr<RenderArea> { return arg.build(); },
+                        renderAreaBuilder);
+ 
+@@ -7488,7 +7488,7 @@
+     float sdrWhitePointNits = displayState.value().sdrWhitePointNits;
+ 
+     ftl::SharedFuture<FenceResult> renderFuture =
+-            renderScreenImpl(renderArea.get(), buffer, regionSampling, grayscale, isProtected,
++            renderScreenImpl(renderArea, buffer, regionSampling, grayscale, isProtected,
+                              captureResults, displayState, layers);
+ 
+     if (captureResults.capturedHdrLayers && attachGainmap &&
+@@ -7523,7 +7523,7 @@
+                                                                  Usage::WRITEABLE);
+             ScreenCaptureResults unusedResults;
+             ftl::SharedFuture<FenceResult> hdrRenderFuture =
+-                    renderScreenImpl(renderArea.get(), hdrTexture, regionSampling, grayscale,
++                    renderScreenImpl(renderArea, hdrTexture, regionSampling, grayscale,
+                                      isProtected, unusedResults, displayState, layers);
+ 
+             renderFuture =
+@@ -7571,7 +7571,8 @@
+ }
+ 
+ ftl::SharedFuture<FenceResult> SurfaceFlinger::renderScreenImpl(
+-        const RenderArea* renderArea, const std::shared_ptr<renderengine::ExternalTexture>& buffer,
++        std::shared_ptr<const RenderArea> renderArea,
++        const std::shared_ptr<renderengine::ExternalTexture>& buffer,
+         bool regionSampling, bool grayscale, bool isProtected, ScreenCaptureResults& captureResults,
+         std::optional<OutputCompositionState>& displayState,
+         std::vector<std::pair<Layer*, sp<LayerFE>>>& layers) {
+@@ -7640,6 +7641,7 @@
+         layerStack = layerFE->getCompositionState()->outputFilter.layerStack;
+     }
+ 
++    // Keep the capture area alive until the scheduled composition runs.
+     auto present = [this, buffer = capturedBuffer, dataspace = captureResults.capturedDataspace,
+                     sdrWhitePointNits, displayBrightnessNits, grayscale, isProtected,
+                     layers = std::move(layers), layerStack, regionSampling,
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -886,7 +886,7 @@
+             std::vector<std::pair<Layer*, sp<LayerFE>>>& layers);
+ 
+     ftl::SharedFuture<FenceResult> renderScreenImpl(
+-            const RenderArea*, const std::shared_ptr<renderengine::ExternalTexture>&,
++            std::shared_ptr<const RenderArea>, const std::shared_ptr<renderengine::ExternalTexture>&,
+             bool regionSampling, bool grayscale, bool isProtected, ScreenCaptureResults&,
+             std::optional<OutputCompositionState>& displayState,
+             std::vector<std::pair<Layer*, sp<LayerFE>>>& layers);

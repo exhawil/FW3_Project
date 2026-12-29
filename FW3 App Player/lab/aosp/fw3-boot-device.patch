@@ -1,0 +1,24 @@
+--- a/board/kernel/x86_64.mk
++++ b/board/kernel/x86_64.mk
+@@ -46,6 +46,12 @@
+     $(filter-out $(BOARD_VENDOR_RAMDISK_KERNEL_MODULES),\
+                  $(wildcard $(VIRTUAL_DEVICE_KERNEL_MODULES_PATH)/*.ko))
+ 
++ifeq ($(TARGET_PRODUCT),sdk_phone64_x86_64_minigbm)
++FW3_UNUSED_VENDOR_MODULES := rtc-test.ko test_meminit.ko mt76.ko mt76-usb.ko \
++    mt76x02-lib.ko mt76x0-common.ko mt76x02-usb.ko mt76x0u.ko mt76x2-common.ko mt76x2u.ko
++BOARD_VENDOR_KERNEL_MODULES := $(filter-out $(addprefix $(VIRTUAL_DEVICE_KERNEL_MODULES_PATH)/,$(FW3_UNUSED_VENDOR_MODULES)),$(BOARD_VENDOR_KERNEL_MODULES))
++endif
++
+ BOARD_VENDOR_KERNEL_MODULES_BLOCKLIST_FILE := \
+     device/generic/goldfish/board/kernel/kernel_modules.blocklist
+ 
+--- a/data/etc/advancedFeatures.ini.minigbm
++++ b/data/etc/advancedFeatures.ini.minigbm
+@@ -28,5 +28,5 @@
+ HWCMultiConfigs = on
+ VirtioSndCard = on
+ DeviceKeyboardHasAssistKey = on
+-Uwb = on
++Uwb = off
+ Minigbm = on

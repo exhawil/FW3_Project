@@ -1,0 +1,10 @@
+<resources>
+  <style name="Home" parent="android:style/Theme.Material.NoActionBar">
+    <item name="android:windowShowWallpaper">false</item>
+    <item name="android:windowBackground">@android:color/black</item>
+    <item name="android:windowDisablePreview">true</item>
+  </style>
+  <style name="Panel" parent="Home">
+    <item name="android:colorAccent">#6BD6C3</item>
+  </style>
+</resources>

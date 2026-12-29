@@ -10,6 +10,8 @@
           <Component Id="App" Guid="D07A1F0E-6F05-4C97-A647-1A605A85D2E3">
             <File Id="Gui" Source="$(var.Bin)\FW3AppPlayer.exe">
               <Shortcut Id="StartMenuApp" Name="FW3 App Player" Directory="ProgramMenuFolder" Advertise="no" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+              <Shortcut Id="StartMenuAosp" Name="FW3 App Player - AOSP" Arguments="--aosp-start" Directory="ProgramMenuFolder" Advertise="no" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+              <Shortcut Id="StartMenuPlay" Name="FW3 App Player - Google Play" Arguments="--play-start" Directory="ProgramMenuFolder" Advertise="no" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
             </File>
             <File Id="Cli" Source="$(var.Bin)\fw3player.exe" />
             <RegistryValue Root="HKCU" Key="Software\FW3\AppPlayer" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
@@ -19,6 +21,10 @@
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder"/>
+    <CustomAction Id="CleanAndroidLinks" FileRef="Cli" ExeCommand="--aosp shortcuts clean" Execute="deferred" Impersonate="yes" Return="ignore"/>
+    <InstallExecuteSequence>
+      <Custom Action="CleanAndroidLinks" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+    </InstallExecuteSequence>
     <Feature Id="Main"><ComponentRef Id="App"/></Feature>
   </Package>
 </Wix>
