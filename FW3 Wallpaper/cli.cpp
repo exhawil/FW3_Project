@@ -1,7 +1,7 @@
 #include "desktop.hpp"
 #include "../FW3 UI_Core/Fw3AppLaunch.hpp"
 #include "clock_options.hpp"
-#include "preferences_file.hpp"
+#include "profiles.hpp"
 
 #include <cstdio>
 #include <cwchar>
@@ -30,7 +30,7 @@ int status(HWND window) {
         return 0;
     }
     DWORD_PTR active{}, presents{}, submitted{}, animations{}, animating{}, surface{}, error{}, presentResult{}, minute{}, monitor{};
-    DWORD_PTR options{};
+    DWORD_PTR options{}, covered{};
     if (!query(window, Command::active, active) || !query(window, Command::presents, presents) ||
         !query(window, Command::displayed, submitted) || !query(window, Command::transitions, animations) ||
         !query(window, Command::animating, animating) || !query(window, Command::surface, surface) ||
@@ -40,11 +40,12 @@ int status(HWND window) {
         fputs("Wallpaper did not respond.\n", stderr);
         return 1;
     }
-    printf("{\"running\":true,\"active\":%s,\"presents\":%llu,\"accepted_presents\":%llu,"
+    query(window, Command::covered, covered);
+    printf("{\"running\":true,\"covered\":%s,\"active\":%s,\"presents\":%llu,\"accepted_presents\":%llu,"
            "\"minute_transitions\":%llu,\"animating\":%s,\"wallpaper_hwnd\":%llu,"
            "\"last_error\":%lu,\"last_present\":%lu,\"hour\":%llu,\"minute\":%llu,\"monitor\":%llu,"
            "\"clock\":{\"year\":%s,\"month_day\":%s,\"weekday\":%s,\"24_hour\":%s,\"flip_ms\":%u,\"fps\":%u}}\n",
-        active ? "true" : "false", static_cast<unsigned long long>(presents), static_cast<unsigned long long>(submitted),
+        covered == 1 ? "true" : "false", active ? "true" : "false", static_cast<unsigned long long>(presents), static_cast<unsigned long long>(submitted),
         static_cast<unsigned long long>(animations), animating ? "true" : "false",
         static_cast<unsigned long long>(surface), static_cast<unsigned long>(error), static_cast<unsigned long>(presentResult),
         static_cast<unsigned long long>(minute / 60), static_cast<unsigned long long>(minute % 60),
@@ -92,10 +93,13 @@ int wmain(int argc, wchar_t** argv) {
              "  start   Apply the saved layout to the saved monitor or the given monitor number.\n"
              "  fullscreen  Open the saved layout on the saved monitor or the given monitor number.\n"
              "  exit-fullscreen  Close fullscreen and restore the previous wallpaper state (also Esc).\n"
-             "  status  Print desktop state and DXGI Present counters as JSON.\n"
+             "  status  Print desktop state and frame counters as JSON.\n"
+             "  layout focus <widget>  Enlarge one widget and remember the four slots.\n"
              "  layout  Print the saved layout. Use layout single or layout grid [topLeft topRight bottomLeft bottomRight].\n"
-             "          Slots: empty, clock, calendar, weather, system.\n"
+             "          Slots: empty, clock, calendar, weather, system, world, day-progress, year-progress,\n"
+             "                 rain, sun, wind, uv, moon, meeting, week, storage, power, uptime.\n"
              "  weather-city [city]  Set the weather city. Omit city to clear it.\n"
+             "  profile list | save <name> | load <name> | rename <name> <new-name> | delete <name>\n"
              "  options --year on|off --month-day on|off --weekday on|off --24-hour on|off\n"
              "          --flip-ms 100..2000 --fps 15|24|30|60\n"
              "  show    Open the settings window.");
@@ -107,24 +111,56 @@ int wmain(int argc, wchar_t** argv) {
     WidgetLayout layout;
     bool getLayout = false, keepSlots = false;
     std::wstring weatherCity;
-    if (arg == L"options") {
+    profiles::Request profile{};
+    if (arg == L"profile") {
+        const std::wstring_view operation = argc > 2 ? argv[2] : L"";
+        if (operation == L"list" && argc == 3) {
+            std::error_code ec;
+            for (const auto& name : profiles::names(ec)) {
+                char utf8[200]{};
+                WideCharToMultiByte(CP_UTF8, 0, name.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
+                puts(utf8);
+            }
+            if (ec) fprintf(stderr, "Cannot list profiles (%d).\n", ec.value());
+            return ec || ferror(stdout) ? 1 : 0;
+        }
+        if (argc != (operation == L"rename" ? 5 : 4) || !profiles::valid(argv[3])) {
+            fputs("Use fw3wall --help for profile commands.\n", stderr); return 2;
+        }
+        if (operation == L"save") profile.action = profiles::Action::save;
+        else if (operation == L"load") profile.action = profiles::Action::load;
+        else if (operation == L"delete") profile.action = profiles::Action::erase;
+        else if (operation == L"rename" && profiles::valid(argv[4])) {
+            profile.action = profiles::Action::rename;
+            wcscpy_s(profile.replacement, argv[4]);
+        } else { fputs("Invalid profile command or name.\n", stderr); return 2; }
+        wcscpy_s(profile.name, argv[3]);
+    } else if (arg == L"options") {
         if (!parse_options(argc, argv, argument)) { fputs("Use fw3wall --help for clock options.\n", stderr); return 2; }
     } else if (arg == L"layout") {
         getLayout = argc == 2;
         if (!getLayout) {
             const std::wstring_view mode = argv[2];
-            if ((mode != L"single" && mode != L"grid") || (argc != 3 && (argc != 7 || mode != L"grid"))) {
-                fputs("Use fw3wall layout single or layout grid [topLeft topRight bottomLeft bottomRight].\n", stderr);
-                return 2;
-            }
-            layout.grid = mode == L"grid";
-            keepSlots = argc == 3;
-            if (!keepSlots) {
-                for (unsigned i = 0; i < layout.slots.size(); ++i) {
-                    unsigned widget = 0;
-                    while (widget < widgetNames.size() && std::wstring_view(argv[i + 3]) != widgetNames[widget]) ++widget;
-                    if (widget == widgetNames.size()) { fputs("Unknown widget. Use fw3wall --help.\n", stderr); return 2; }
-                    layout.slots[i] = static_cast<Widget>(widget);
+            if (mode == L"focus" && argc == 4) {
+                unsigned i = 1;
+                while (i < widgetNames.size() && std::wstring_view(argv[3]) != widgetNames[i]) ++i;
+                if (i == widgetNames.size()) { fputs("Unknown focus widget.\n", stderr); return 2; }
+                layout.focus = static_cast<Widget>(i);
+                keepSlots = true;
+            } else {
+                if ((mode != L"single" && mode != L"grid") || (argc != 3 && (argc != 7 || mode != L"grid"))) {
+                    fputs("Use fw3wall layout single or layout grid [topLeft topRight bottomLeft bottomRight].\n", stderr);
+                    return 2;
+                }
+                layout.grid = mode == L"grid";
+                keepSlots = argc == 3;
+                if (!keepSlots) {
+                    for (unsigned i = 0; i < layout.slots.size(); ++i) {
+                        unsigned widget = 0;
+                        while (widget < widgetNames.size() && std::wstring_view(argv[i + 3]) != widgetNames[widget]) ++widget;
+                        if (widget == widgetNames.size()) { fputs("Unknown widget. Use fw3wall --help.\n", stderr); return 2; }
+                        layout.slots[i] = static_cast<Widget>(widget);
+                    }
                 }
             }
         }
@@ -157,8 +193,11 @@ int wmain(int argc, wchar_t** argv) {
             fputs("Cannot read the widget layout from the running Wallpaper version.\n", stderr);
             return 1;
         }
-        printf("{\"mode\":\"%s\",\"slots\":[\"%ls\",\"%ls\",\"%ls\",\"%ls\"]}\n",
-            layout.grid ? "grid" : "single", widgetNames[static_cast<unsigned>(layout.slots[0])],
+        if (layout.focus != Widget::empty)
+            printf("{\"focus\":\"%ls\",", widgetNames[static_cast<unsigned>(layout.focus)]);
+        else putchar('{');
+        printf("\"mode\":\"%s\",\"slots\":[\"%ls\",\"%ls\",\"%ls\",\"%ls\"]}\n",
+            layout.focus != Widget::empty ? "focus" : layout.grid ? "grid" : "single", widgetNames[static_cast<unsigned>(layout.slots[0])],
             widgetNames[static_cast<unsigned>(layout.slots[1])], widgetNames[static_cast<unsigned>(layout.slots[2])],
             widgetNames[static_cast<unsigned>(layout.slots[3])]);
         return fflush(stdout) || ferror(stdout) ? 1 : 0;
@@ -172,6 +211,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (arg == L"quit") cmd = Command::quit;
     else if (arg == L"options") cmd = Command::setClockOptions;
     else if (arg == L"layout") cmd = Command::setWidgetLayout;
+    else if (arg == L"profile") cmd = Command::setWidgetLayout;
     else if (arg == L"weather-city") cmd = Command::exitIfIdle; // The city itself is sent with WM_COPYDATA.
     else { fputs("Unknown command. Use fw3wall --help.\n", stderr); return 2; }
 
@@ -197,7 +237,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     DWORD_PTR result{};
     bool responded{};
-    if (arg == L"layout") {
+    if (arg == L"profile") {
+        const auto error = profiles::send(window, profile);
+        responded = true;
+        result = HRESULT_FROM_WIN32(error);
+    } else if (arg == L"layout") {
         WidgetLayout current;
         if (!keepSlots || (query(window, Command::widgetLayout, result) &&
                            WidgetLayout::unpack(static_cast<unsigned>(result), current))) {
@@ -212,7 +256,7 @@ int wmain(int argc, wchar_t** argv) {
     } else {
         responded = query(window, cmd, result, argument);
     }
-    if (spawned && (arg == L"options" || arg == L"layout" || arg == L"weather-city")) {
+    if (spawned && (arg == L"profile" || arg == L"options" || arg == L"layout" || arg == L"weather-city")) {
         DWORD owner{};
         GetWindowThreadProcessId(window, &owner);
         DWORD_PTR ignored{};

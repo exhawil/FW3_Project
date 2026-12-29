@@ -11,7 +11,7 @@ inline constexpr UINT controlMessage = WM_APP + 70;
 enum class Command : WPARAM {
     start = 1, stop, show, quit, active, presents, displayed, transitions, animating, surface,
     lastError, lastPresent, minuteKey, monitor, clockOptions, setClockOptions, exitIfIdle,
-    fullscreen, exitFullscreen, fullscreenActive, widgetLayout, setWidgetLayout, upgradeState
+    fullscreen, exitFullscreen, fullscreenActive, widgetLayout, setWidgetLayout, upgradeState, covered
 };
 
 inline constexpr unsigned restoreWallpaper = 1, restoreSettings = 2;

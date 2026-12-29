@@ -6,6 +6,8 @@
 #include <array>
 #include <string>
 
+void manage_profiles(HWND owner, HWND controller, fw3::ui::Theme theme);
+
 struct Preferences {
     fw3::ui::Theme theme = fw3::ui::Theme::dark;
     ClockOptions clock;
@@ -23,7 +25,7 @@ public:
     void refresh_monitors();
     void refresh_clock_options();
     void refresh_widgets();
-    void refresh_widget_preview();
+    void refresh_widget_preview(unsigned changes = ~0u);
     void refresh_weather_city();
     ~SettingsWindow();
     bool visible() const { return IsWindowVisible(window_) != FALSE; }
@@ -42,7 +44,7 @@ private:
     HWND frameRateList_{}, frameRateLabel_{};
     std::array<HWND, 4> switches_{};
     HWND monitorList_{}, monitorLabel_{};
-    HWND layoutMode_{}, layoutLabel_{}, cityEdit_{}, cityLabel_{}, citySave_{}, weatherCredit_{}, weatherCreditLabel_{};
+    HWND profilesButton_{}, layoutMode_{}, layoutLabel_{}, cityEdit_{}, cityLabel_{}, citySave_{}, weatherCredit_{}, weatherCreditLabel_{};
     std::array<HWND, 4> slotLists_{}, slotLabels_{};
     RECT preview_{};
     std::vector<DisplayMonitor> monitors_;

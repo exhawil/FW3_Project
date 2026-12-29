@@ -2,7 +2,7 @@
   <Package Name="FW3 Wallpaper" Manufacturer="FW3" Version="$(var.Version)" Scope="perMachine"
            UpgradeCode="7D1D0894-F891-4E19-85C2-CF1DF7B45B5F">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Wallpaper is installed." />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="FW3WallpaperShortcutIcon.exe" SourceFile="$(var.ShortcutIcon)" />
     <Property Id="ARPPRODUCTICON" Value="FW3WallpaperShortcutIcon.exe" />
     <Property Id="FW3WALLPAPER_RESTART" Secure="yes" />
