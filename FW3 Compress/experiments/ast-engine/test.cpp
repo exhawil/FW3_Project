@@ -13,7 +13,7 @@ using Buffer=std::vector<Byte>;
 int main(int argc,char** argv) {
     Engine encoder,decoder;
     constexpr Recipe recipes[]{Recipe::store,Recipe::match,Recipe::fast_entropy,Recipe::entropy,Recipe::lz4,
-        Recipe::compact,Recipe::balanced,Recipe::fast_code};
+        Recipe::compact,Recipe::balanced,Recipe::fast_code,Recipe::sparse_search};
     std::mt19937 rng(1138);
     Buffer raw(limit+1),frame(limit+header+1),out(limit+1);
     // Optional cross-build fixtures, including long overlapping copies.
@@ -44,7 +44,7 @@ int main(int argc,char** argv) {
             }
         }
         if (!write) CHECK(stream.peek()==std::char_traits<char>::eof());
-        std::puts("eight cross-build frames OK");
+        std::printf("%zu cross-build frames OK\n",std::size(recipes));
         return 0;
     }
     CHECK(argc==1);

@@ -1152,6 +1152,7 @@ static void compress(const vector<fs::path>& original,fs::path dest,unsigned thr
  wcout<<L"Created: "<<dest.wstring()<<L"\n";
 }
 struct ListingRow{wstring name;uint64_t size;bool directory;uint64_t packed;int64_t modified;uint64_t modifiedTicks=0;};
+#include "ast_commands.h"
 #include "advanced_archive.h"
 #include "split_writer.h"
 #include "zip_update.h"
@@ -1179,6 +1180,7 @@ static void read_zip_listing(const fs::path& path,Begin begin,Receive receive) {
     }
 }
 static vector<ListingRow> list_archive(const fs::path& path,bool interactive,bool passwordFromStdin) {
+    if(ast_commands::is_ast(path))return ast_commands::list(path);
     if(advanced::needed(path))return advanced::Reader(path,interactive,passwordFromStdin).rows;
     vector<ListingRow> rows;
     read_zip_listing(path,[&](DWORD count){rows.reserve(count);},[&](ListingRow row){rows.push_back(move(row));});
@@ -1389,12 +1391,14 @@ static size_t verify_zip(const fs::path& path,unsigned threads) {
 
 static void verify_archive(const fs::path& path,bool passwordFromStdin,unsigned threads) {
     size_t count=0;
-    if(advanced::needed(path))count=advanced::verify(path,passwordFromStdin);
+    if(ast_commands::is_ast(path))count=ast_commands::test(path,threads);
+    else if(advanced::needed(path))count=advanced::verify(path,passwordFromStdin);
     else try{count=verify_zip(path,threads);}catch(const ZipNeedsAdvancedReader&){count=advanced::verify(path,passwordFromStdin);}
     cout<<"Test passed: "<<utf8(path.wstring())<<" ("<<count<<" entries)\n";
 }
 static int show_help(ostream& out,int result) {
-    out<<"FW3 Compress\n"
+    out<<"FW3 Compress 1.1.74\n"
+        "FW3 AST: fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
         "Usage: fw3 compress <file-or-folder>... [--output <archive>] [--threads <n|auto>] [--level <0-9>]\n"
         "                     [--incremental] [--exclude-common] [--volume-size <bytes> [--recovery]]\n"
         "       fw3 extract <archive>... [--output <dir>] [--threads <n|auto>] [--include <path>] [--include-file <UTF-8 file>]\n"
@@ -1426,7 +1430,7 @@ int wmain(int argc,wchar_t** argv) {
         HANDLE resultHandle=nullptr;
         unsigned threads=clamp(thread::hardware_concurrency(),1u,64u);
         uint64_t volumeSize=0;
-        bool incremental=false,pathsOnly=false,passwordFromStdin=false,excludeCommon=false,json=false;
+        bool levelRequested=false,incremental=false,pathsOnly=false,passwordFromStdin=false,excludeCommon=false,json=false;
         vector<fs::path> addInputs,removals;
         vector<ZipChange> additions;
         fs::path within;
@@ -1457,6 +1461,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--level" && cmd==L"compress" && i+1<argc) {
                 const wstring_view value=argv[++i];
                 if(value.size()!=1 || value[0]<L'0' || value[0]>L'9')fail("Compression level must be 0 through 9");
+                levelRequested=true;
                 compressionLevel=value[0]-L'0';
             }else if(a==L"--volume-size" && i+1<argc) {
                 const wstring size=argv[++i];
@@ -1510,7 +1515,11 @@ int wmain(int argc,wchar_t** argv) {
             if(inputs.size()!=1)fail("List requires exactly one archive");
             if(cmd==L"list-details" && resultHandle && GetFileType(resultHandle)==FILE_TYPE_PIPE) {
                 listingPipe.reset(new ListingWriter{resultHandle});
-                if(advanced::needed(inputs[0])) {
+                if(ast_commands::is_ast(inputs[0])) {
+                    auto rows=ast_commands::list(inputs[0]);
+                    listingPipe->count(static_cast<DWORD>(rows.size()));
+                    for(auto& row:rows)listingPipe->row(row,true);
+                }else if(advanced::needed(inputs[0])) {
                     const advanced::Reader reader(inputs[0],true,passwordFromStdin);
                     listingPipe->count(static_cast<DWORD>(reader.rows.size()));
                     for(const auto& row:reader.rows)listingPipe->row(row,true);
@@ -1558,7 +1567,7 @@ int wmain(int argc,wchar_t** argv) {
             for(const auto& path:inputs) {
                 if(cancelled())fail("Cancelled");
                 Job job{path};
-                if(advanced::needed(path)) {
+                if(!ast_commands::is_ast(path) && advanced::needed(path)) {
                     auto base=volumes::parse(fs::absolute(path)).base;
                     if(!seen.insert(base.wstring()).second)continue;
                     job.reader=make_unique<advanced::Reader>(path,progress!=nullptr,passwordFromStdin);
@@ -1572,13 +1581,15 @@ int wmain(int argc,wchar_t** argv) {
                 auto add=[&](uint64_t n){if(UINT64_MAX-total<n)fail("Archive size overflow");total+=n;};
                 for(const auto& job:jobs) {
                     if(job.reader){for(const auto& row:job.reader->rows)if(!row.directory)add(row.size);}
+                    else if(ast_commands::is_ast(job.path))fw3::archive::read(job.path,1,[&](auto& rows){add(ast_commands::total(rows));});
                     else add(archive_size(job.path));
                 }
                 set_total(total);
             }
             for(auto& job:jobs) {
                 if(cancelled())fail("Cancelled");
-                if(job.reader)advanced::unpack(*job.reader,output,sources,aggregate);
+                if(ast_commands::is_ast(job.path))ast_commands::extract(job.path,output,threads,sources,aggregate);
+                else if(job.reader)advanced::unpack(*job.reader,output,sources,aggregate);
                 else try{extract(job.path,output,threads,sources,aggregate);}
                 catch(const ZipNeedsAdvancedReader&){advanced::Reader reader(job.path,progress!=nullptr,passwordFromStdin);advanced::unpack(reader,output,sources,aggregate);}
             }
@@ -1590,11 +1601,14 @@ int wmain(int argc,wchar_t** argv) {
                 output+=L".zip";
             }
             const auto extension=lower(output.extension().wstring());
-            if(volumeSize || extension==L".7z") {
+            if(extension==L".ast") {
+                if(volumeSize || incremental || recovery || levelRequested)fail("AST automatically selects compression and requires a single archive");
+                ast_commands::create(inputs,output,threads,excludeCommon);
+            }else if(volumeSize || extension==L".7z") {
                 if(incremental)fail("Incremental compression requires a regular ZIP");
                 compress_with_seven(inputs,output,volumeSize,threads,excludeCommon);
             }else {
-                if(extension!=L".zip")fail("Choose a ZIP or 7z output");
+                if(extension!=L".zip")fail("Choose a ZIP, AST or 7z output");
                 compress(inputs,output,threads,incremental,excludeCommon);
             }
         }else fail("Unknown command");
@@ -1613,6 +1627,8 @@ int wmain(int argc,wchar_t** argv) {
         const auto* fsError=dynamic_cast<const fs::filesystem_error*>(&e);
         if(fsError && fsError->code().category()==std::system_category())
             outputStorageError.capture(static_cast<DWORD>(fsError->code().value()),&fsError->path1());
+        if(auto sys=dynamic_cast<const std::system_error*>(&e);sys && sys->code().category()==std::system_category())
+            outputStorageError.capture(static_cast<DWORD>(sys->code().value()),nullptr);
         if(outputStorageError.code) {
             detail=outputStorageError.code==ERROR_DISK_QUOTA_EXCEEDED?
                 L"디스크 저장 할당량을 초과했습니다. 여유 공간을 확보한 뒤 다시 시도해 주세요.":

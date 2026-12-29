@@ -1,0 +1,25 @@
+trial,mode,bytes,pack_ms,detail,unpack_ms
+0,direct,49788008,149.834,,
+0,stream,49788008,159.194,,
+0,ram,49788008,175.583,read_ms=140.378 compress_write_ms=18.3474,
+0,solid,49482508,165.338,read_ms=131.052 compress_write_ms=17.4217,
+0,sorted,49302460,173.068,read_ms=137.08 classify_sort_ms=2.0866 compress_write_ms=17.168,
+0,similar,10081593,165.117,read_ms=136.886 classify_sort_ms=2.7139 compress_write_ms=8.3534,
+1,stream,49788008,158.907,,
+1,ram,49788008,175.027,read_ms=138.992 compress_write_ms=19.0096,
+1,solid,49482508,173.826,read_ms=139.115 compress_write_ms=18.1089,
+1,sorted,49302460,210.151,read_ms=172.101 classify_sort_ms=2.2135 compress_write_ms=17.2051,
+1,similar,10081593,173.16,read_ms=144.026 classify_sort_ms=2.676 compress_write_ms=8.6406,
+1,direct,49788008,167.578,,
+2,ram,49788008,181.391,read_ms=145.626 compress_write_ms=18.9816,
+2,solid,49482508,166.489,read_ms=132.371 compress_write_ms=17.2624,
+2,sorted,49302460,172.664,read_ms=135.761 classify_sort_ms=1.9012 compress_write_ms=17.8821,
+2,similar,10081593,153.341,read_ms=124.547 classify_sort_ms=2.7822 compress_write_ms=8.1329,
+2,direct,49788008,161.279,,
+2,stream,49788008,159.176,,
+3,solid,49482508,171.605,read_ms=135.48 compress_write_ms=19.2713,1514.831
+3,sorted,49302460,182.945,read_ms=145.408 classify_sort_ms=1.7133 compress_write_ms=18.28,1335.332
+3,similar,10081593,170.894,read_ms=141.978 classify_sort_ms=2.8236 compress_write_ms=8.9286,1237.787
+3,direct,49788008,168.709,,1278.075
+3,stream,49788008,174.732,,1247.332
+3,ram,49788008,185.3,read_ms=148.218 compress_write_ms=19.3719,1292.246

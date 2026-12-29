@@ -56,13 +56,20 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
         raise ValueError("intra-file reconstruction")
     if (root/"out/corpus/3/3").read_bytes() != local*2:
         raise ValueError("local reconstruction")
+    if list(root.glob(".fw3-ast-*.part")):
+        raise ValueError("successful operation left staging files")
+    marker=root/"out/marker"
+    marker.write_bytes(sample)
+    run("unpack",False,"20")
+    if marker.read_bytes()!=sample:
+        raise ValueError("existing destination was overwritten")
     (root/"out").rename(root/"valid")
 
     for name, offset in [("index",0),("filter",first),("payload",first+10),
                          ("count",second+6),("position",second+12),
                          ("length",second+15),("self",repeat+10),
                          ("future",repeat+10),("overrun",repeat+10),
-                         ("overlap",fourth+10),("tail",None)]:
+                         ("overlap",fourth+10),("tail",None),("last",len(data)-1)]:
         bad = bytearray(data)
         if offset is None:
             bad.pop()
@@ -76,9 +83,19 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
             bad[offset] ^= 128
         archive.write_bytes(bad)
         run("verify",False,"20")
+        before=set(root.glob(".fw3-ast-*.part"))
         run("unpack",False)
-        if any((root/f"out/corpus/{i}/{i}").exists() for i in range(len(examples))):
-            raise ValueError("invalid file published in "+name)
         if (root/"out").exists():
-            (root/"out").rename(root/name)
-    print("Reference round trip, collision, metadata, payload and truncation checks passed.")
+            raise ValueError("incomplete directory published in "+name)
+        pending=set(root.glob(".fw3-ast-*.part"))-before
+        if name=="last":
+            if len(pending)!=1 or (next(iter(pending))/"corpus/0/0").read_bytes()!=sample:
+                raise ValueError("late failure did not exercise a completed group")
+        elif any((p/"corpus/0/0").exists() for p in pending):
+            raise ValueError("invalid group written in "+name)
+    archive.unlink()
+    (root/"corpus/7/3111").unlink()
+    run("pack",False)
+    if archive.exists():
+        raise ValueError("incomplete archive published")
+    print("Reference, collision, metadata, truncation and late failure checks passed.")

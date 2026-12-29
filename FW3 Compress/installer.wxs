@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.73" Scope="perMachine"
+  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.74" Scope="perMachine"
            UpgradeCode="BEE3D140-68CD-49F6-ABDE-BD9A0D564114">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="이미 더 최신 버전의 FW3 Compress가 설치되어 있습니다." />
     <MediaTemplate EmbedCab="yes" />
@@ -29,6 +29,7 @@
           <RemoveFile Id="RemoveOldShellDll" Name="FW3Shell.dll" On="both" />
         </Component>
         <Component Id="SevenZip" Guid="*"><File Source="$(var.Payload)\7z.dll" KeyPath="yes" /></Component>
+        <Component Id="AstLicense" Guid="*"><File Source="vendor\AST-LICENSE.txt" KeyPath="yes" /></Component>
         <Component Id="SevenZipLicense" Guid="*"><File Source="vendor\7zip\LICENSE.txt" Name="7-Zip-LICENSE.txt" KeyPath="yes" /></Component>
         <Component Id="MenuPackage" Guid="*"><File Source="FW3ContextMenu.msix" KeyPath="yes" /></Component>
         <Component Id="MenuCertificate" Guid="*"><File Source="FW3-local-dev.cer" KeyPath="yes" /></Component>
@@ -41,7 +42,7 @@
 
     <Feature Id="Main" Title="FW3 Compress">
       <ComponentRef Id="Viewer" /><ComponentRef Id="Engine" /><ComponentRef Id="ShellDll" />
-      <ComponentRef Id="SevenZip" /><ComponentRef Id="SevenZipLicense" /><ComponentRef Id="MenuPackage" />
+      <ComponentRef Id="SevenZip" /><ComponentRef Id="SevenZipLicense" /><ComponentRef Id="AstLicense" /><ComponentRef Id="MenuPackage" />
       <ComponentRef Id="MenuCertificate" />
       <ComponentRef Id="ZipIcon" /><ComponentRef Id="SevenZipIcon" /><ComponentRef Id="RarIcon" />
     </Feature>

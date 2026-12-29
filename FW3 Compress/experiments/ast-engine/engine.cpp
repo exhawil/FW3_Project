@@ -85,7 +85,7 @@ Result Engine::encode(Recipe recipe, Input src, Output dst) noexcept {
     if (src.size()>limit) return {Error::too_large};
     if (dst.size()<src.size()+header) return {Error::buffer};
     if (overlap(src,dst)) return {Error::overlap};
-    if (Byte(recipe)>Byte(Recipe::fast_code)) return {Error::invalid};
+    if (Byte(recipe)>Byte(Recipe::sparse_search)) return {Error::invalid};
 
     // Cap payload at the source size. An expansion is represented literally,
     // never by trying a second compressor or guessing a different recipe.
@@ -118,8 +118,16 @@ Result Engine::encode(Recipe recipe, Input src, Output dst) noexcept {
             };
             if (!set(ZSTD_c_compressionLevel,recipe==Recipe::entropy ? 3 : 1))
                 return {Error::codec};
-            if (recipe==Recipe::balanced || recipe==Recipe::compact || recipe==Recipe::fast_code) {
-                if (!set(ZSTD_c_strategy,recipe==Recipe::fast_code ? ZSTD_fast : ZSTD_dfast) ||
+            if (recipe==Recipe::fast_code || recipe==Recipe::sparse_search) {
+                // The sparse profile skips more candidates but keeps short
+                // matches in repeated headers. No format detection here.
+                const bool sparse=recipe==Recipe::sparse_search;
+                if (!set(ZSTD_c_strategy,ZSTD_fast) ||
+                    !set(ZSTD_c_minMatch,sparse ? 4 : 5) ||
+                    !set(ZSTD_c_hashLog,sparse ? 13 : 14) ||
+                    !set(ZSTD_c_targetLength,sparse ? 2 : 0))return {Error::codec};
+            } else if (recipe==Recipe::balanced || recipe==Recipe::compact) {
+                if (!set(ZSTD_c_strategy,ZSTD_dfast) ||
                     !set(ZSTD_c_minMatch,recipe==Recipe::compact ? 6 : 5) ||
                     !set(ZSTD_c_hashLog,recipe==Recipe::balanced ? 17 : 15) ||
                     !set(ZSTD_c_chainLog,13))return {Error::codec};

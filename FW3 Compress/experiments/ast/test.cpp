@@ -1,5 +1,7 @@
 #include "ast.hpp"
 #include "references.hpp"
+#include "record_plan.hpp"
+#include "similarity.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -8,7 +10,41 @@ using namespace fw3::ast;
 using Buffer = std::vector<Byte>;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"line %d: %s\n",__LINE__,#x); std::exit(1); } } while(false)
 
+static void paged_reference_tests() {
+    constexpr unsigned unit=4096;
+    std::mt19937 rng(19563);
+    References flat,paged;
+    Buffer history(2*unit),block(unit),a(unit),b(unit),ma(unit),mb(unit),restored(unit);
+    Buffer arena(5*unit,0);
+    std::array<Bytes,2> pages{Bytes(arena).subspan(3*unit,unit),Bytes(arena).first(unit)};
+    for(unsigned offset:{0u,1u,256u,2048u,3840u,4095u,4096u}) {
+        for(auto& x:history)x=Byte(rng());
+        // Force an anchor on either side of the logical page boundary.
+        history[256]=history[unit+256]=0x5d;
+        std::copy_n(history.begin(),unit,arena.begin()+3*unit);
+        std::copy_n(history.begin()+unit,unit,arena.begin());
+        std::copy_n(history.begin()+offset,unit,block.begin());
+        flat.reset();
+        paged.reset();
+        for(unsigned j=0;j<3;++j) {
+            Bytes input=j==2?Bytes(block):pages[j];
+            auto prior=Bytes(history).first(j*unit);
+            auto x=flat.split(prior,input,a,ma);
+            auto y=paged.splitPages<unit>(std::span<const Bytes>(pages).first(j),input,b,mb);
+            CHECK(x.literals==y.literals && x.metadata==y.metadata);
+            if(!y.metadata) {CHECK(j!=2);continue;}
+            CHECK(std::equal(ma.begin(),ma.begin()+x.metadata,mb.begin()));
+            CHECK(std::equal(a.begin(),a.begin()+x.literals,b.begin()));
+            CHECK(References::join(prior,Bytes(b).first(y.literals),Bytes(mb).first(y.metadata),restored));
+            CHECK(std::equal(input.begin(),input.end(),restored.begin()));
+        }
+    }
+    pages[0]=pages[0].first(unit-1);
+    CHECK(!paged.splitPages<unit>(pages,block,b,mb).metadata);
+}
+
 static void reference_tests() {
+    paged_reference_tests();
     // Last legal source byte is history.size()-1. Reject invalid
     // commands here, independently of any subsequent file digest.
     Buffer window(320,42),resultBytes(160,0);
@@ -24,6 +60,15 @@ static void reference_tests() {
     std::mt19937 rng(631);
     Buffer previous(16384),tmp(previous.size()),meta(previous.size());
     for(auto& x:previous)x=Byte(rng());
+    // An unindexed history must remain invisible even after the upper
+    // byte of the table rolls over. Check offset zero and repeated wraps.
+    previous[0]=0x5d;
+    for(unsigned wrap=0;wrap<3;++wrap) {
+        refs.reset();
+        CHECK(!refs.split({},previous,tmp,meta).metadata);
+        for(unsigned j=0;j<255;++j)refs.reset();
+        CHECK(!refs.split(previous,previous,tmp,meta).metadata);
+    }
     for(unsigned k=0;k<128;++k) {
         refs.reset();
         CHECK(!refs.split({},previous,tmp,meta).metadata);
@@ -45,8 +90,7 @@ static void reference_tests() {
         }
     }
     refs.reset();
-    Buffer unique(previous.size());
-    for(auto& x:unique)x=Byte(rng());
+    Buffer unique(previous.size(),0xff);
     CHECK(!refs.split({},previous,tmp,meta).metadata);
     CHECK(!refs.split(previous,unique,tmp,meta).metadata);
     CHECK(!refs.split(previous,previous,tmp,{}).metadata);
@@ -98,8 +142,57 @@ static void check_planes(Filter f,Bytes a,Bytes b) {
     for(auto i=stride*count;i<a.size();++i)CHECK(a[i]==b[i]);
 }
 
+static void edge_tests() {
+    const unsigned ids[]={0,1,2,3};
+    std::mt19937 rng(105);
+    for(unsigned unit:{1u,7u,8u,9u,67u,4096u,65535u}) {
+        Buffer data(4*unit);
+        for(unsigned k=0;k<32;++k) {
+            for(unsigned j=0;j<unit;++j)data[j]=Byte(rng());
+            for(unsigned j=1;j<4;++j)std::copy_n(data.begin(),unit,data.begin()+j*unit);
+            unsigned h=unit,t=0;
+            if(k) {
+                h=k==1?0:rng()%unit;
+                t=k==2?0:rng()%(unit-h);
+                data[2*unit+h]^=1;
+                data[4*unit-1-t]^=1;
+            }
+            auto e=commonEdges(std::span<const unsigned>(ids),[&](auto j){return Bytes(data).subspan(j*unit,unit);});
+            CHECK(e.head==h && e.tail==t);
+            auto original=data;
+            CHECK(e.transform(data,unit,false));
+            auto n=e.length(data.size(),unit);
+            CHECK(n==unit+3*(unit-h-t));
+            std::fill(data.begin()+n,data.end(),0);
+            CHECK(e.transform(data,unit,true)&&data==original);
+        }
+    }
+    Buffer b(64);
+    SharedEdges invalid{8,9};
+    CHECK(!invalid.transform(b,16,true));
+    CHECK(!invalid.length(64,0)&&!invalid.length(64,21));
+}
+
 int main() {
+    {
+        using Sizes=std::vector<std::uint64_t>;
+        using Ends=std::vector<std::size_t>;
+        CHECK(historyEnds({},8,3).empty());
+        CHECK(historyEnds(Sizes{4,3,3,2,1,1},8,3)==Ends({1,4,6}));
+        CHECK(historyEnds(Sizes{4,4,4,4,4},8,3)==Ends({2,4,5}));
+        CHECK(historyEnds(Sizes{0,0,0,0},8,3)==Ends({3,4}));
+        CHECK(historyEnds(Sizes{3,2,1,1},8,3)==Ends({2,4}));
+        try {historyEnds(Sizes{9},8,3);CHECK(false);}catch(const std::length_error&) {}
+        try {historyEnds(Sizes{0},8,0);CHECK(false);}catch(const std::invalid_argument&) {}
+    }
+    edge_tests();
     reference_tests();
+    Buffer archive(4096,0);
+    archive[0]='P';archive[1]='K';archive[2]=3;archive[3]=4;
+    CHECK(analyze(archive).recipe()==Recipe::sparse_search);
+    CHECK(analyze(Bytes(archive).first(32)).recipe()==Recipe::match);
+    archive[0]=0;
+    CHECK(analyze(archive).recipe()!=Recipe::sparse_search);
     std::mt19937 rng(734);
     unsigned count = 0;
     for (unsigned n = 0; n <= 4096; ++n) {
@@ -116,6 +209,10 @@ int main() {
             CHECK(inverse(Filter(id),b,c));
             if (a != c) std::fprintf(stderr,"n=%u id=%u\n",n,id);
             CHECK(a == c);
+            if(Filter(id)==Filter::branch) {
+                CHECK(forward(Filter::branch,c,c) && c==b);
+                CHECK(inverse(Filter::branch,c,c) && c==a);
+            }
             ++count;
         }
     }
@@ -181,6 +278,7 @@ int main() {
         for (unsigned i=1;i<=4;++i) expected[offset+i]=src[offset+i]=0;
         expected[offset+1]=Byte(offset+5);
         CHECK(forward(Filter::branch,src,out) && out==expected);
+        CHECK(inverse(Filter::branch,out,out) && out==src);
     }
     Buffer wav(1024);
     auto put = [&](unsigned i,const char* tag) {

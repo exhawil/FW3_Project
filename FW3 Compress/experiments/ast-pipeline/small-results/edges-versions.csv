@@ -1,0 +1,5 @@
+trial,mode,bytes,pack_ms,detail,unpack_ms
+0,adaptive,5324508,229.186,read_ms=185.218 joined=500 classify_sort_ms=8.8763 compress_write_ms=13.074,
+1,adaptive,5324508,164.968,read_ms=135.351 joined=500 classify_sort_ms=6.1724 compress_write_ms=5.9705,
+2,adaptive,5324508,164.73,read_ms=134.53 joined=500 classify_sort_ms=6.6485 compress_write_ms=6.0088,
+3,adaptive,5324508,187.313,read_ms=155.797 joined=500 classify_sort_ms=6.3085 compress_write_ms=5.9593,1217.603

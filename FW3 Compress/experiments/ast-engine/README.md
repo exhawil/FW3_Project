@@ -16,7 +16,7 @@ C++20 메모리 블록 엔진의 첫 연구 구현이다. 자체 LZ 코덱과 LZ
 
 - [engine.hpp](engine.hpp)의 Engine 인스턴스는 작업자마다 따로 둔다. 같은 인스턴스에 동시 호출하지 않는다. 필요한 압축기 상태는 첫 사용 때 만들고 다음 블록에서 재사용한다. 각 블록은 이전 사전이나 이전 블록의 복원 상태에 의존하지 않는다.
 - encode는 전처리가 선택한 Recipe와 이미 변환된 최대 1 MiB의 블록을 받는다. 입력과 출력은 겹치지 않아야 한다. 출력 버퍼 크기는 입력 길이 + 24바이트 이상이다. 반환값이 성공한 경우에만 Result::bytes와 해당 블록의 Result::digest를 사용한다. 파일 전체와 블록이 동일한 단일 무변환 경로에서는 이 값을 파일 검증에도 사용한다.
-- store는 원본 저장, match는 자체 LZ, fast_entropy와 entropy는 각각 Zstd 1과 3, lz4는 LZ4 블록이다. compact와 balanced는 Zstd의 두 해시 테이블을 쓰는 dfast 전략으로 각각 최소 일치 6바이트와 5바이트를 적용한다. fast_code는 fast 전략으로 5바이트부터 일치를 확인한다. 같은 코덱 설정을 연속으로 요청하면 컨텍스트의 설정을 재사용한다. 다른 설정으로 전환할 때는 초기화한다. 압축 페이로드가 이득을 내지 못하면 원본을 저장한다. 다른 압축기를 재시도하지 않는다. 사용자에게 노출하는 압축 수준은 없다.
+- store는 원본 저장, match는 자체 LZ, fast_entropy와 entropy는 각각 Zstd 1과 3, lz4는 LZ4 블록이다. compact와 balanced는 Zstd의 두 해시 테이블을 쓰는 dfast 전략으로 각각 최소 일치 6바이트와 5바이트를 적용한다. fast_code는 fast 전략으로 5바이트부터 일치를 확인하며 hashLog는 14다. sparse_search는 fast 전략에 minMatch 4, hashLog 13, targetLength 2를 사용한다. 탐색 간격과 테이블 크기는 전처리 지시에 따라 적용한다. 같은 코덱 설정을 연속으로 요청하면 컨텍스트의 설정을 재사용한다. 다른 설정으로 전환할 때는 초기화한다. 압축 페이로드가 이득을 내지 못하면 원본을 저장한다. 다른 압축기를 재시도하지 않는다. 사용자에게 노출하는 압축 수준은 없다.
 - decode는 정확히 한 프레임과 충분한 출력 버퍼를 받는다. 프레임 경계는 호출자가 제공한다. 오류가 나면 출력 버퍼를 폐기한다. 복원된 바이트는 전처리 변환 이후의 데이터다. 원본 복구에는 전처리 역변환과 원본 검증이 추가로 필요하다.
 - 내부 실험 프레임은 AST 및 버전 1의 4바이트 표식, 저장 방식 1바이트, 복원 길이 3바이트, 복원 데이터 XXH3 8바이트, 헤더와 페이로드 XXH3 8바이트, 페이로드 순이다. 정수는 리틀 엔디언이다. 체크섬은 우발적 손상 검출용이다. 인증 기능은 없다.
 
@@ -30,6 +30,8 @@ C++20 메모리 블록 엔진의 첫 연구 구현이다. 자체 LZ 코덱과 LZ
 
 CMake 3.22 이상과 C/C++ 컴파일러를 사용한다. 엔진 라이브러리에는 전처리 소스를 포함하지 않는다. 비교 도구를 빌드할 때만 옆의 ast 폴더가 필요하다.
 
+한국어 MSVC와 Ninja를 사용하는 이 PC에서는 전용 빌드 셸에서 구성과 빌드 전에 `chcp 949`를 실행한다. UTF-8 콘솔에서 CMake 3.31.6이 한국어 포함 파일 접두사를 잘못 감지해 Ninja가 헤더 의존성을 0개로 기록한 사례가 있다. 기존 설정이 잘못된 경우 새 빌드 디렉터리를 사용한다. `ninja -C build -t deps pipeline/CMakeFiles/ast_trial.dir/trial.cpp.obj` 출력에 references.hpp와 records.hpp가 있는지 확인한다.
+
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAST_ENGINE_BENCH=ON
 cmake --build build --config Release
@@ -38,8 +40,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 CMakeLists.txt에는 [Zstd 1.5.7](https://github.com/facebook/zstd/tree/f8745da6ff1ad1e7bab384bd1f9d742439278e99), [LZ4 1.10.0](https://github.com/lz4/lz4/tree/ebb370ca83af193212df4dcbadcc5d87bc0de2f0), [xxHash 0.8.3](https://github.com/Cyan4973/xxHash/tree/e626a72bc2321cd320e953a0ccf1584cad60f363)의 커밋을 지정했다. 오프라인에서는 FETCHCONTENT_SOURCE_DIR_ENGINE_ZSTD, FETCHCONTENT_SOURCE_DIR_ENGINE_LZ4, FETCHCONTENT_SOURCE_DIR_ENGINE_XXHASH에 각 소스 루트를 지정한다. 배포 단계에서 라이브러리별 고지와 제품 크기를 다시 확인해야 한다.
 
-- Windows MSVC Release 및 Linux x86-64 musl Clang에서 각각 왕복 12,019회, 추가 변조 및 절단 4,716회, 임의의 토큰 스트림 50,000개를 검사했다. Windows에서 엔진과 LZ4를 AddressSanitizer로 다시 빌드해 같은 검사를 통과했다. 이때 Zstd는 기존 Release 정적 라이브러리를 사용했다.
-- engine_test --write frames.bin 으로 생성한 여덟 경로의 시험 프레임을 다른 환경에서 engine_test --verify frames.bin 으로 검증했다. 두 방향 모두 통과했다. 장시간 퍼징과 실제 제품의 장애 복구 검증은 별도 과제다.
+- Windows MSVC Release 및 Linux x86-64 musl Clang에서 각각 왕복 13,520회, 추가 변조 및 절단 4,804회, 임의의 토큰 스트림 50,000개를 검사했다. Windows에서 엔진과 LZ4를 AddressSanitizer로 다시 빌드해 같은 검사를 통과했다. 이때 Zstd는 기존 Release 정적 라이브러리를 사용했다.
+- engine_test --write frames.bin 으로 생성한 아홉 경로의 시험 프레임을 다른 환경에서 engine_test --verify frames.bin 으로 검증했다. 두 방향 모두 통과했다. 장시간 퍼징과 실제 제품의 장애 복구 검증은 별도 과제다.
 - engine_bench는 [실파일 목록](../ast/real-files/manifest.csv)의 파일을 dev, eval, fresh, blind, audit 순으로 그룹화한 입력 파일을 받는다. 그룹 안에서는 목록 순서를 유지하고 각 원본 앞에 리틀 엔디언 4바이트 길이를 붙인다. 원본 3,112개의 SHA-256을 확인했다.
 
 ## 초기 단일 스레드 측정

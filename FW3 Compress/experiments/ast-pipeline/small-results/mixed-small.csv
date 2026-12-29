@@ -1,0 +1,7 @@
+trial,mode,bytes,pack_ms,detail,unpack_ms
+0,similar,16628705,188.001,read_ms=151.728 classify_sort_ms=2.5859 compress_write_ms=14.6607,
+1,similar,16628705,174.618,read_ms=139.873 classify_sort_ms=2.5735 compress_write_ms=13.7882,
+2,similar,16628705,180.816,read_ms=143.291 classify_sort_ms=2.5529 compress_write_ms=16.1913,
+3,similar,16628705,206.072,read_ms=171.851 classify_sort_ms=2.3994 compress_write_ms=13.2672,
+4,similar,16628705,179.113,read_ms=145.318 classify_sort_ms=2.6018 compress_write_ms=13.3621,
+5,similar,16628705,175.924,read_ms=142.013 classify_sort_ms=2.5699 compress_write_ms=12.9644,1197.529

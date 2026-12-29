@@ -15,7 +15,7 @@ inline constexpr wchar_t caps[]=L"Software\\FW3Compress\\Capabilities";
 inline constexpr wchar_t backups[]=L"Software\\FW3Compress\\IconBackup";
 inline constexpr wchar_t apps[]=L"Software\\RegisteredApplications";
 inline constexpr wchar_t choices[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts";
-inline constexpr const wchar_t* extensions[]{L".zip",L".7z",L".rar",L".001",L".z01",L".z001"};
+inline constexpr const wchar_t* extensions[]{L".zip",L".7z",L".rar",L".ast",L".001",L".z01",L".z001"};
 
 inline void check(LSTATUS result) {
     if(result!=ERROR_SUCCESS) throw winrt::hresult_error(HRESULT_FROM_WIN32(result));
@@ -120,7 +120,7 @@ inline bool equal(const std::wstring& a,const std::wstring& b) {
 
 inline std::wstring classes(const std::wstring& relative) { return L"Software\\Classes\\"+relative; }
 inline bool segment(const std::wstring& key) {return !key.empty() && key.find_first_of(L"\\/")==std::wstring::npos;}
-inline std::wstring iconPath(const std::wstring& dir,const std::wstring& extension) {return dir+L"\\"+extension.substr(1)+L".ico";}
+inline std::wstring iconPath(const std::wstring& dir,const std::wstring& extension) {return dir+L"\\"+(extension==L".ast"?L"zip":extension.substr(1))+L".ico";}
 inline std::wstring progId(const std::wstring& extension) {return L"FW3Compress"+extension;}
 inline std::wstring extensionBackup(const std::wstring& extension) {return std::wstring(backups)+L"\\"+extension.substr(1);}
 
@@ -176,8 +176,8 @@ inline void install(HKEY root,const std::wstring& dir) {
     const auto knownExtensions=subkeys(root,choices);
     for(size_t i=0;i<_countof(extensions);++i) {
         const std::wstring extension=extensions[i];
-        const auto id=progId(i<3?extension:L".zip");
-        if(i<3) {
+        const auto id=progId(i<4?extension:L".zip");
+        if(i<4) {
             const auto key=classes(id);
             const auto icon=iconPath(dir,extension);
             writeText(root,key,L"",L"FW3 Compress "+extension.substr(1)+L" archive");
@@ -210,8 +210,8 @@ inline void uninstall(HKEY root,const std::wstring& dir) {
     verifyDirectory(root,dir);
     for(size_t i=0;i<_countof(extensions);++i) {
         const std::wstring extension=extensions[i];
-        eraseValue(root,classes(extension+L"\\OpenWithProgids"),progId(i<3?extension:L".zip").c_str());
-        if(i>=3) continue;
+        eraseValue(root,classes(extension+L"\\OpenWithProgids"),progId(i<4?extension:L".zip").c_str());
+        if(i>=4) continue;
         eraseTree(root,classes(progId(extension)));
         const auto backup=extensionBackup(extension);
         restoreIcon(root,classes(extension+L"\\DefaultIcon"),backup,dir);

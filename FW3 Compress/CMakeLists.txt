@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(FW3Compress LANGUAGES C CXX)
+cmake_minimum_required(VERSION 3.22)
+project(FW3Compress VERSION 1.1.74 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -22,7 +22,12 @@ add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Save.cpp
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_compile_definitions(fw3_ui PRIVATE UNICODE _UNICODE)
 target_compile_options(fw3_ui PRIVATE /utf-8 /Gy /Gw)
-add_executable(fw3 src/main.cpp src/conflict.rc)
+option(BUILD_TESTING "Build component tests" OFF)
+add_subdirectory(experiments/ast-engine EXCLUDE_FROM_ALL)
+add_subdirectory(experiments/ast EXCLUDE_FROM_ALL)
+add_subdirectory(experiments/ast-scheduling EXCLUDE_FROM_ALL)
+add_executable(fw3 src/main.cpp src/ast/archive.cpp src/conflict.rc)
+target_link_libraries(fw3 PRIVATE fw3_ast ast_engine ast_io)
 target_link_libraries(fw3 PRIVATE miniz libdeflate_static fw3_ui advapi32)
 target_compile_options(fw3 PRIVATE /utf-8 /O2)
 add_custom_command(TARGET fw3 POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -55,7 +60,8 @@ set(setup_payload
     "$<TARGET_FILE:FW3Shell>"
     "${CMAKE_CURRENT_SOURCE_DIR}/7z.dll"
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/7zip/LICENSE.txt"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/rar.ico")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/rar.ico"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/AST-LICENSE.txt")
 set(resource_text "#pragma code_page(65001)\n#include <windows.h>\n")
 set(resource_id 0)
 foreach(payload_file IN LISTS setup_payload)
@@ -93,7 +99,7 @@ if(FW3_WIX_EXECUTABLE)
             -d "Payload=$<TARGET_FILE_DIR:FW3Compress>" installer.wxs -o "${msi_file}"
         DEPENDS installer.wxs fw3 FW3Compress FW3Shell FW3Maintenance
             7z.dll FW3ContextMenu.msix FW3-local-dev.cer
-            vendor/7zip/LICENSE.txt assets/zip.ico assets/7z.ico assets/rar.ico
+            vendor/AST-LICENSE.txt vendor/7zip/LICENSE.txt assets/zip.ico assets/7z.ico assets/rar.ico
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM)
     add_custom_target(FW3CompressMsi

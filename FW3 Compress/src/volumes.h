@@ -55,6 +55,6 @@ inline fs::path part(const Name& name,unsigned n) {
 inline bool supported(const fs::path& path) {
     auto n=parse(path);
     auto ext=lower(n.base.extension().wstring());
-    return ext==L".zip" || ext==L".7z" || ext==L".rar";
+    return ext==L".zip" || ext==L".7z" || ext==L".rar" || ext==L".ast";
 }
 }

@@ -1,0 +1,15 @@
+input 75333 11940 11735696691
+files 75333 directories 11940 large 2275 pieces 2782
+metadata 9689672 packed 935223
+scan_meta 0.961708
+repeat_input_bytes 297283905 shared_piece_bytes 1647817822
+pack 9.18762
+pack 9.210392 4842126227
+files 75333 directories 11940 large 2275 pieces 2782
+read_meta 0.14826
+directories 1.77329
+files 28.6523
+unpack 29.7537
+unpack 29.779134 4842126227
+record upper bound -> count, raw, stored {4096: [50353, 49586662, 11811900], 65536: [17277, 332610090, 57750576], 1048576: [5443, 1654609552, 445507672], 8388608: [2767, 9698890387, 4324300648]}
+verified paths, times, sizes and SHA256 75333 fdf52a5330fd720e7b70b11c3be0c8a0fc1d07bfb061dcdf3f38cbd975ecd6a4

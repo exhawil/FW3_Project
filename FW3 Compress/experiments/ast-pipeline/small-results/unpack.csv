@@ -1,0 +1,16 @@
+trial,mode,unpack_ms
+0,direct,1393.901
+0,stream,1231.892
+0,sorted,1218.856
+0,solid,1204.256
+0,ram,1216.625
+1,stream,1192.748
+1,sorted,1186.465
+1,solid,1226.33
+1,ram,1168.732
+1,direct,1198.893
+2,sorted,1382.727
+2,solid,1258.213
+2,ram,1211.309
+2,direct,1298.242
+2,stream,1185.514

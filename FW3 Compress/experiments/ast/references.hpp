@@ -12,6 +12,7 @@ class References {
     using Size=std::size_t;
     static constexpr Size minimum=160, localMinimum=1024, slots=1u<<15;
     std::array<std::uint32_t,slots> positions{};
+    std::uint32_t epoch=0x01000000u;
     static std::uint64_t word(const Byte* p) noexcept {
         std::uint64_t v;
         std::memcpy(&v,p,8);
@@ -26,11 +27,42 @@ class References {
 public:
     struct Match { Size literals,metadata; };
     static constexpr Size entry=9;
-    void reset() noexcept {positions.fill(0);}
+    // Offsets need only 24 bits. The upper byte invalidates the old window
+    // without writing 128 KiB on every group. Never reuse stale epochs.
+    void reset() noexcept {
+        epoch+=0x01000000u;
+        if(!epoch) {
+            positions.fill(0);
+            epoch=0x01000000u;
+        }
+    }
 
     // History ends immediately before the block and includes completed
     // blocks of this file. Only exact comparisons can introduce references.
     Match split(Bytes history,Bytes block,Output literals,Output refs) noexcept {
+        return find(history,block,literals,refs);
+    }
+
+    // Each preceding page was indexed separately. Positions are still
+    // logical byte offsets, so restoration uses the same contiguous history.
+    template<Size Unit>
+    Match splitPages(std::span<const Bytes> pages,Bytes block,Output literals,Output refs) noexcept {
+        static_assert(Unit>=16 && Unit<=0xffffff);
+        if(pages.size()>0xffffff/Unit || block.size()!=Unit)return {block.size(),0};
+        for(auto page:pages)if(page.size()!=Unit)return {block.size(),0};
+        struct Pages {
+            std::span<const Bytes> parts;
+            Size size() const noexcept {return parts.size()*Unit;}
+            Byte operator[](Size i) const noexcept {return parts[i/Unit][i%Unit];}
+            Bytes segment(Size i) const noexcept {return parts[i/Unit];}
+            Size within(Size i) const noexcept {return i%Unit;}
+        };
+        return find(Pages{pages},block,literals,refs);
+    }
+
+private:
+    template<class History>
+    Match find(History history,Bytes block,Output literals,Output refs) noexcept {
         const Size n=block.size();
         if(n<minimum || n>0xffffff || history.size()>0xffffff ||
            n>0xffffff-history.size() ||
@@ -44,27 +76,46 @@ public:
             if(k+16>n)break;
             pos=k+minimum;
             const auto x=word(p+k);
-            const auto h=((x^std::rotl(word(p+k+8),23))*0x9e3779b97f4a7c15ull)>>(64-15);
+            const auto y=word(p+k+8);
+            const auto h=((x^std::rotl(y,23))*0x9e3779b97f4a7c15ull)>>(64-15);
             auto& slot=positions[h];
-            const Size at=slot;
-            slot=std::uint32_t(history.size()+k+1);
-            if(!at)continue;
-            const auto from=at-1;
+            const auto at=slot;
+            slot=epoch|std::uint32_t(history.size()+k);
+            if((at&0xff000000u)!=epoch)continue;
+            const Size from=at&0xffffffu;
             const bool local=from>=history.size();
             const Size index=local?from-history.size():from;
             // Short local repetitions are cheaper in the downstream codec.
             // A local copy must fit entirely before its destination.
-            if(local ? index+localMinimum>k : index+16>history.size())continue;
-            auto q=(local?p:history.data())+index;
-            if(x!=word(q) || word(p+k+8)!=word(q+8))continue;
+            // Let the codec encode uniform runs without a reference per KiB.
+            if(local ? (index+localMinimum>k || x==y) : index+16>history.size())continue;
+            Bytes segment=block;
+            Size within=index;
+            if(!local) {
+                if constexpr(requires {history.segment(index);}) {
+                    segment=history.segment(index);
+                    within=history.within(index);
+                    if(within+16>segment.size())continue;
+                } else segment=history;
+            }
+            auto q=segment.data()+within;
+            if(x!=word(q) || y!=word(q+8))continue;
             Size right=16,left=0;
             const Size maxRight=std::min(n-k,local?k-index:history.size()-from);
-            while(right+8<=maxRight && word(p+k+right)==word(q+right))right+=8;
-            while(right<maxRight && p[k+right]==q[right])++right;
+            const auto contiguousRight=local?maxRight:std::min(maxRight,segment.size()-within);
+            while(right+8<=contiguousRight && word(p+k+right)==word(q+right))right+=8;
+            while(right<contiguousRight && p[k+right]==q[right])++right;
+            if constexpr(requires {history.segment(index);})
+                if(!local && right==contiguousRight)
+                    while(right<maxRight && p[k+right]==history[index+right])++right;
             Size maxLeft=std::min(k-base,index);
             if(local)maxLeft=std::min(maxLeft,k-index-right);
-            while(left+8<=maxLeft && word(p+k-left-8)==word(q-left-8))left+=8;
-            while(left<maxLeft && p[k-left-1]==*(q-left-1))++left;
+            const auto contiguousLeft=std::min(maxLeft,within);
+            while(left+8<=contiguousLeft && word(p+k-left-8)==word(q-left-8))left+=8;
+            while(left<contiguousLeft && p[k-left-1]==*(q-left-1))++left;
+            if constexpr(requires {history.segment(index);})
+                if(!local && left==contiguousLeft)
+                    while(left<maxLeft && p[k-left-1]==history[index-left-1])++left;
             if(left+right<(local?localMinimum:minimum))continue;
             if(refs.size()-meta<entry)return {n,0};
             const Size prefix=k-left-base;
@@ -81,6 +132,7 @@ public:
         return {used+n-base,meta};
     }
 
+public:
     static bool join(Bytes history,Bytes literals,Bytes refs,Output out) noexcept {
         if(refs.empty() || refs.size()%entry)return false;
         const Output block=out;

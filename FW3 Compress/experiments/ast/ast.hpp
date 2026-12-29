@@ -30,7 +30,7 @@ struct Plan {
         case Kind::mixed:
             switch (format) {
             case Format::unknown: return Recipe::balanced;
-            case Format::zip: return Recipe::fast_code;
+            case Format::zip: return Recipe::sparse_search;
             case Format::jpeg: case Format::png: return Recipe::lz4;
             case Format::webp: case Format::gzip:
             case Format::zstd: return Recipe::store;
@@ -45,7 +45,8 @@ struct Plan {
 Format identify(Bytes prefix) noexcept;
 Plan analyze(Bytes block, Format hint = Format::unknown) noexcept;
 
-// Input and output must be disjoint and equally sized. No allocation or OS calls.
+// Equal sizes, disjoint buffers. Only branch also accepts identical buffers.
+// No allocation or OS calls.
 // The inverse needs only the filter ID, never the classifier or file name.
 bool forward(Filter filter, Bytes input, Output output) noexcept;
 bool inverse(Filter filter, Bytes input, Output output) noexcept;

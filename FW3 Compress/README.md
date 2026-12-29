@@ -1,6 +1,19 @@
-# FW3 Compress — C++ prototype
+# FW3 Compress 1.1.74
 
-Windows x64 ZIP CLI and minimal Win32 GUI. Built with MSVC 2022, statically linked C/C++ runtime, miniz and libdeflate. Third-party source and licenses are in `vendor/`.
+Windows x64 CLI and Win32 archive viewer. ZIP remains the default for ordinary compression. Choose **FW3 AST로 압축하기** in the FW3 Compress Explorer menu or **FW3 AST** in the existing format dialog. The AST encoder automatically selects the handling of each block.
+
+## FW3 AST
+
+```powershell
+.\fw3.exe compress "C:\Data\photos" --output "C:\Data\photos.ast"
+.\fw3.exe list "C:\Data\photos.ast" --json
+.\fw3.exe test "C:\Data\photos.ast"
+.\fw3.exe extract "C:\Data\photos.ast" --output "D:\Restore" --on-conflict fail
+```
+
+Use FW3 Compress 1.1.74 to open .ast files. The first public format uses the FW3AST signature with version 1. It stores relative paths, ordinary file contents, empty directories and modification times. It rejects links and device inputs. Alternate streams and ACLs are outside this format. The reader checks metadata, record ranges and decoded contents. Checksums do not authenticate the creator. As with ZIP, a failed job may leave independent files that completed successfully.
+
+AST supports selection, common-input exclusions, conflict handling and integrity tests. Split volumes, password protection, in-place editing, change preview and incremental updates are unavailable for AST. Use ZIP when sharing with recipients who lack an AST reader. See [local measurements](experiments/ast-pipeline/README.md#fw3-compress-1174-정식-빌드).
 
 ## Usage
 
@@ -38,7 +51,7 @@ In the viewer, choose **옵션 → 테마**, select **밝은 테마** or **어�
 
 Drag the vertical divider between the folder tree and file list to change the folder pane width. Release to save that width for the next session. Press Esc during a drag to cancel it.
 
-Opening a ZIP, 7z or RAR with FW3 Compress shows the archive paths, file extensions and uncompressed sizes. Press **Ctrl+O** to open an archive, **Ctrl+F** to search paths across the archive, and **F6** or **Shift+F6** to move between search, folders and files. Click a column heading or press **Ctrl+1** through **Ctrl+5** to sort by name, compressed size, original size, file type or modification date. Press the same shortcut again to reverse the order. Only visible columns can be sorted with these shortcuts. Select one or more files or folders and choose **선택 항목 풀기**, or use **전체 풀기** without selecting anything. A selected folder includes its descendants. The archive's original root-folder rule still determines the output location. The installer registers FW3 Compress as an available Open With and Default Apps handler, but does not replace an existing Windows default. Choose FW3 Compress for `.zip`, `.7z` and `.rar` in Windows Default Apps to make double-click open this viewer.
+Opening a ZIP, AST, 7z or RAR with FW3 Compress shows the archive paths, file extensions and uncompressed sizes. Press **Ctrl+O** to open an archive, **Ctrl+F** to search paths across the archive, and **F6** or **Shift+F6** to move between search, folders and files. Click a column heading or press **Ctrl+1** through **Ctrl+5** to sort by name, compressed size, original size, file type or modification date. Press the same shortcut again to reverse the order. Only visible columns can be sorted with these shortcuts. Select one or more files or folders and choose **선택 항목 풀기**, or use **전체 풀기** without selecting anything. A selected folder includes its descendants. The archive's original root-folder rule still determines the output location. The installer registers FW3 Compress as an available Open With and Default Apps handler, but does not replace an existing Windows default. Choose FW3 Compress for `.zip`, `.ast`, `.7z` and `.rar` in Windows Default Apps to make double-click open this viewer.
 
 In the CLI, `--on-conflict ask` is the default and requires a console when a conflict occurs. For unattended use, choose `--on-conflict overwrite`, `--on-conflict skip`, or `--on-conflict fail`. `skip` on an existing output ZIP leaves it unchanged. Paths following `--` are always treated as input paths.
 
@@ -68,7 +81,7 @@ Opening the viewer or starting another archive-writing command checks for interr
 
 ## Build
 
-Keep `FW3 UI_Core` next to `FW3 Compress`. The build links UI Core into the viewer and the engine's own dialogs. Use an x64 Visual Studio developer command prompt with CMake:
+Use CMake 3.22 or newer. The AST engine fetches pinned Zstd, LZ4 and xxHash sources on first configure. Their redistribution notices are in `vendor/AST-LICENSE.txt`. Keep `FW3 UI_Core` next to `FW3 Compress`. The build links UI Core into the viewer and the engine's own dialogs. Use an x64 Visual Studio developer command prompt with CMake:
 
 ```cmd
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

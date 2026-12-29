@@ -458,7 +458,8 @@ bool transform(Filter f, Bytes src, Output dst) noexcept {
     case Filter::branch: {
         // E8/E9 with sign-extended 25-bit operands. Preserve the predicate
         // under modular addition so both directions skip exactly four bytes.
-        std::copy(src.begin(),src.end(),dst.begin());
+        // Each relocation only changes the four bytes skipped by the scan.
+        if(src.data()!=dst.data())std::copy(src.begin(),src.end(),dst.begin());
         Size i=0;
 #ifdef FW3_AST_SSE2
         const auto mask = _mm_set1_epi8(-2);

@@ -23,6 +23,27 @@ FetchContent_Declare(engine_lz4
     SOURCE_SUBDIR lib)
 FetchContent_MakeAvailable(engine_zstd engine_xxhash engine_lz4)
 
+# MSVC lacks the per-function BMI2 dispatch used by upstream on GCC/Clang.
+# Specialize only the two hot translation units from the pinned dependency.
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+    set(dec "${engine_zstd_SOURCE_DIR}/lib/decompress")
+    add_library(ast_avx_decode OBJECT "${dec}/zstd_decompress_block.c" "${dec}/huf_decompress.c")
+    target_compile_options(ast_avx_decode PRIVATE /arch:AVX2)
+    target_compile_definitions(ast_avx_decode PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0
+        ZSTD_HEAPMODE=0 XXH_NAMESPACE=ZSTD_ _CRT_SECURE_NO_WARNINGS)
+    foreach(sym ZSTD_decompressBlock ZSTD_getcBlockSize ZSTD_decodeSeqHeaders ZSTD_checkContinuity
+            ZSTD_decompressBlock_internal ZSTD_buildFSETable ZSTD_decompressBlock_deprecated
+            ZSTD_decodeLiteralsBlock_wrapper HUF_selectDecoder HUF_decompress1X_DCtx_wksp
+            HUF_decompress1X2_DCtx_wksp HUF_decompress1X_usingDTable HUF_decompress1X1_DCtx_wksp
+            HUF_decompress4X_usingDTable HUF_decompress4X_hufOnly_wksp HUF_readDTableX1_wksp HUF_readDTableX2_wksp)
+        target_compile_definitions(ast_avx_decode PRIVATE "${sym}=ast_avx_${sym}")
+    endforeach()
+    set_property(SOURCE "${dec}/zstd_decompress.c" TARGET_DIRECTORY libzstd_static APPEND PROPERTY
+        COMPILE_DEFINITIONS ZSTD_decompressBlock_internal=ast_dispatch_block)
+    target_sources(libzstd_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/decode_dispatch.cpp" $<TARGET_OBJECTS:ast_avx_decode>)
+    target_include_directories(libzstd_static PRIVATE "${dec}")
+endif()
+
 add_library(ast_engine STATIC engine.cpp match.cpp "${engine_lz4_SOURCE_DIR}/lib/lz4.c")
 target_compile_features(ast_engine PUBLIC cxx_std_20)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$" AND NOT CMAKE_OSX_ARCHITECTURES

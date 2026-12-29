@@ -235,7 +235,7 @@ static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b) {
     return DefWindowProcW(w,m,a,b);
 }
 struct SplitOptions {
-    bool seven=false,settings=false;
+    bool seven=false,ast=false,settings=false;
     DWORD incremental=0,changed=0,repair=0;
     UINT mib=4095;
     DWORD zipLevel=1,sevenLevel=1;
@@ -341,11 +341,13 @@ static INT_PTR CALLBACK formatDialog(HWND w,UINT msg,WPARAM a,LPARAM b) {
             auto label=std::wstring(seven?L"7z":L"ZIP")+L" · 레벨 "+std::to_wstring(seven?options->sevenLevel:options->zipLevel);
             SendDlgItemMessageW(w,511,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
         }
+        SendDlgItemMessageW(w,511,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"FW3 AST"));
         SendDlgItemMessageW(w,511,CB_SETCURSEL,0,0);
         return TRUE;
     }
     if(msg==WM_COMMAND && LOWORD(a)==IDOK) {
         auto* options=reinterpret_cast<SplitOptions*>(GetWindowLongPtrW(w,DWLP_USER));
+        options->ast=SendDlgItemMessageW(w,511,CB_GETCURSEL,0,0)==2;
         options->seven=SendDlgItemMessageW(w,511,CB_GETCURSEL,0,0)==1;
         EndDialog(w,IDOK);return TRUE;
     }
@@ -382,22 +384,25 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
 for(int i=2;i<argc;++i)if(std::wstring(argv[i])==L"--drag-selection")dragExtraction=true;
 if(argc==1){LocalFree(argv);QueueUserWorkItem(recover_viewer_work,nullptr,WT_EXECUTEDEFAULT);return run_viewer(instance,show,L"");}
 options.load();
+bool astCommand=argc>=3 && std::wstring_view(argv[1])==L"compress-ast";
 bool chooseFormat=argc>=3 && std::wstring(argv[1])==L"choose-format";
-bool compressing=argc>=3 && (chooseFormat || std::wstring(argv[1])==L"compress");
+bool compressing=argc>=3 && (astCommand || chooseFormat || std::wstring(argv[1])==L"compress");
 if(compressing)options.seven=false;
+options.ast=astCommand;
 if(chooseFormat && DialogBoxParamW(instance,MAKEINTRESOURCEW(518),nullptr,formatDialog,reinterpret_cast<LPARAM>(&options))!=IDOK){LocalFree(argv);return 2;}
 if(split && DialogBoxParamW(instance,MAKEINTRESOURCEW(510),nullptr,splitDialog,reinterpret_cast<LPARAM>(&options))!=IDOK){LocalFree(argv);return 2;}
  verifying=argc>=3 && std::wstring_view(argv[1])==L"test";
-if(argc>=3)operation=std::wstring_view(argv[1])==L"update"?L"ZIP 변경 저장 중":std::wstring_view(argv[1])==L"protect"?L"ZIP 비밀번호 추가 중":verifying?L"무결성 검사 중":std::wstring(argv[1])==L"repair"?L"분할 파일 복구 중":std::wstring(argv[1])==L"extract"?L"압축 푸는 중":(split?L"나눠 압축하는 중":options.seven?L"7z로 압축하는 중":L"ZIP으로 압축하는 중");if(argc<3){MessageBoxW(nullptr,L"사용법: FW3Compress.exe extract|compress 경로",L"FW3 Compress",MB_OK);return 1;}SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(SharedProgress),nullptr);if(!mapping)return 1;state=(SharedProgress*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedProgress));if(!state)return 1;ZeroMemory(state,sizeof(*state));wchar_t tempDir[MAX_PATH],tempName[MAX_PATH];if(!GetTempPathW(MAX_PATH,tempDir)||!GetTempFileNameW(tempDir,L"fw3",0,tempName))return 1;resultFile=CreateFileW(tempName,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);if(resultFile==INVALID_HANDLE_VALUE){DeleteFileW(tempName);return 1;}wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring exe(path);exe=exe.substr(0,exe.find_last_of(L"\\/")+1)+L"fw3.exe";std::wstring command=quote_argument(exe);if(split){command+=L" compress --volume-size "+std::to_wstring(uint64_t(options.mib)*1024*1024)+L" --output "+quote_argument(std::wstring(argv[2])+(options.seven?L".7z":L".zip"));}
+if(argc>=3)operation=std::wstring_view(argv[1])==L"update"?L"ZIP 변경 저장 중":std::wstring_view(argv[1])==L"protect"?L"ZIP 비밀번호 추가 중":verifying?L"무결성 검사 중":std::wstring(argv[1])==L"repair"?L"분할 파일 복구 중":std::wstring(argv[1])==L"extract"?L"압축 푸는 중":(split?L"나눠 압축하는 중":options.ast?L"FW3 AST로 압축하는 중":options.seven?L"7z로 압축하는 중":L"ZIP으로 압축하는 중");if(argc<3){MessageBoxW(nullptr,L"사용법: FW3Compress.exe extract|compress 경로",L"FW3 Compress",MB_OK);return 1;}SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sa,PAGE_READWRITE,0,sizeof(SharedProgress),nullptr);if(!mapping)return 1;state=(SharedProgress*)MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedProgress));if(!state)return 1;ZeroMemory(state,sizeof(*state));wchar_t tempDir[MAX_PATH],tempName[MAX_PATH];if(!GetTempPathW(MAX_PATH,tempDir)||!GetTempFileNameW(tempDir,L"fw3",0,tempName))return 1;resultFile=CreateFileW(tempName,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);if(resultFile==INVALID_HANDLE_VALUE){DeleteFileW(tempName);return 1;}wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring exe(path);exe=exe.substr(0,exe.find_last_of(L"\\/")+1)+L"fw3.exe";std::wstring command=quote_argument(exe);if(split){command+=L" compress --volume-size "+std::to_wstring(uint64_t(options.mib)*1024*1024)+L" --output "+quote_argument(std::wstring(argv[2])+(options.seven?L".7z":L".zip"));}
 if(compressing) {
     command+=L" compress";
-    if(options.seven)command+=L" --output "+quote_argument(std::wstring(argv[2])+L".7z");
+    if(options.ast)command+=L" --output "+quote_argument(std::wstring(argv[2])+L".ast");
+    else if(options.seven)command+=L" --output "+quote_argument(std::wstring(argv[2])+L".7z");
 }
-if(split || compressing)command+=L" --level "+std::to_wstring(options.seven?options.sevenLevel:options.zipLevel);
+if(split || (compressing && !options.ast))command+=L" --level "+std::to_wstring(options.seven?options.sevenLevel:options.zipLevel);
 for(int i=split || compressing?2:1;i<argc;i++)command+=L" "+quote_argument(argv[i]);
 if(split && options.repair)command+=L" --recovery";
 if(!split && options.changed && std::wstring(argv[1])==L"extract")command+=L" --changed-only";
-if(compressing && !options.seven && options.incremental)command+=L" --incremental";
+if(compressing && !options.seven && !options.ast && options.incremental)command+=L" --incremental";
 command+=L" --ipc-handle "+std::to_wstring((uintptr_t)mapping)+L" --result-handle "+std::to_wstring((uintptr_t)resultFile);
 std::vector<HANDLE> inherited{mapping,resultFile};
 addManifestHandles(inherited,argc,argv);

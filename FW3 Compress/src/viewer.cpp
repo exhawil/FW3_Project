@@ -491,7 +491,7 @@ static void updateActions() {
     EnableWindow(buttons[3],selectionReady && (selected || folderSelected));
     EnableWindow(buttons[4],current!=0);
     EnableWindow(buttons[7],loaded && !extraction);
-    EnableWindow(buttons[8],loaded && !extraction);
+    EnableWindow(buttons[8],loaded && !extraction && volumes::lower(std::filesystem::path(archivePath).extension().wstring())!=L".ast");
     const bool zip=loaded && !extraction && !archiveRevision.empty();
     EnableWindow(buttons[9],zip && !selectionBeforeSort);
     EnableWindow(buttons[10],zip && !zipChanges.empty());
@@ -1273,7 +1273,7 @@ static void chooseFile(HWND w,bool compress,bool split=false) {
     dialog.hwndOwner=w;
     dialog.lpstrFile=path;
     dialog.nMaxFile=32768;
-    dialog.lpstrFilter=compress?L"모든 파일\0*.*\0":L"압축 파일\0*.zip;*.7z;*.rar;*.zip.???;*.7z.???;*.z??;*.z???;*.fw3rec\0모든 파일\0*.*\0";
+    dialog.lpstrFilter=compress?L"모든 파일\0*.*\0":L"압축 파일\0*.zip;*.ast;*.7z;*.rar;*.zip.???;*.7z.???;*.z??;*.z???;*.fw3rec\0모든 파일\0*.*\0";
     dialog.lpstrTitle=compress?L"압축할 파일 선택":L"압축 파일 열기";
     dialog.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
     if(!GetOpenFileNameW(&dialog))return;
@@ -1622,7 +1622,7 @@ static void command(HWND w,int id) {
     case 7: if(showSplitSettings(w)) styleViewer(w,GetDpiForWindow(w));break;
     case 8: if(loaded && !extraction)launch(w,L"test "+quote_argument(archivePath));break;
     case previewChangesId:
-        if(loaded && !extraction)launch(w,L"extract "+quote_argument(archivePath)+L" --preview-changes",true);
+        if(IsWindowEnabled(buttons[8]))launch(w,L"extract "+quote_argument(archivePath)+L" --preview-changes",true);
         break;
     case editZipId:
         if(IsWindowEnabled(buttons[9]))edit_zip_menu(w);
