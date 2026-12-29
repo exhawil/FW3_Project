@@ -90,7 +90,7 @@ async function report(action="status") {
   online=!!result?.ok;
   updatePicker();
   if(!online) {
-    learn.textContent=result?.error==="inactive"?"Guard 보호와 Intel NPU 분석을 켜세요.":"Guard AI 모듈에 연결할 수 없습니다.";
+    learn.textContent=result?.error==="inactive"?"Guard 보호와 AI 분석을 켜세요.":"Guard AI 모듈에 연결할 수 없습니다.";
     return;
   }
   auto.disabled=false;
@@ -105,7 +105,7 @@ pick.onclick=async()=>{
   if(reply?.ok || reply===true) return window.close();
   if (reply==null) return disconnected();
   status.textContent=({
-    inactive:"Guard 보호와 Intel NPU 분석을 켜세요.",
+    inactive:"Guard 보호와 AI 분석을 켜세요.",
     disabled:"차단이 일시 중지되었거나 사이트 예외가 적용되어 있습니다.",
     incognito:"시크릿 탭에서는 AI 광고 표시를 사용하지 않습니다.",
     timeout:"Guard AI 응답이 지연되고 있습니다. 잠시 후 다시 시도하세요.",

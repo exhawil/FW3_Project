@@ -66,8 +66,15 @@ HandshakeResult SecureServerStream::handshake(PCCERT_CONTEXT certificate, std::s
     const auto acquired = AcquireCredentialsHandleW(nullptr, const_cast<wchar_t*>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
                                                     nullptr, &settings, nullptr, nullptr, &credentials_, nullptr);
     if (acquired != SEC_E_OK) return HandshakeResult::failed;
+    bool sentFlight = false;
     for (;;) {
         if (ciphertext_.empty() && !read_ciphertext()) return HandshakeResult::failed;
+        // Only explicit fatal certificate alerts after our server flight qualify.
+        // A disconnect, timeout or malformed ClientHello is not a trust signal.
+        if (sentFlight && ciphertext_.size() >= 7 && ciphertext_[0] == 21 && ciphertext_[1] == 3 &&
+            ciphertext_[3] == 0 && ciphertext_[4] == 2 && ciphertext_[5] == 2 &&
+            (ciphertext_[6] == 42 || ciphertext_[6] == 46 || ciphertext_[6] == 48))
+            return HandshakeResult::certificateRejected;
         SecBuffer input[]{{static_cast<ULONG>(ciphertext_.size()), SECBUFFER_TOKEN, ciphertext_.data()},
                           {0, SECBUFFER_EMPTY, nullptr}};
         auto inputMessage = describe(input, 2);
@@ -81,11 +88,14 @@ HandshakeResult SecureServerStream::handshake(PCCERT_CONTEXT certificate, std::s
             const bool sent = send_ciphertext({static_cast<const char*>(output.pvBuffer), output.cbBuffer});
             FreeContextBuffer(output.pvBuffer);
             if (!sent) return HandshakeResult::failed;
+            if (output.cbBuffer) sentFlight = true;
         }
         if (status == SEC_E_INCOMPLETE_MESSAGE) {
             if (!read_ciphertext()) return HandshakeResult::failed;
             continue;
         }
+        if (sentFlight && (status == SEC_E_UNTRUSTED_ROOT || status == SEC_E_CERT_UNKNOWN))
+            return HandshakeResult::certificateRejected;
         if (status != SEC_I_CONTINUE_NEEDED && status != SEC_E_OK) return HandshakeResult::failed;
         const auto extra = input[1].BufferType == SECBUFFER_EXTRA ? input[1].cbBuffer : 0;
         if (extra > ciphertext_.size()) return HandshakeResult::failed;

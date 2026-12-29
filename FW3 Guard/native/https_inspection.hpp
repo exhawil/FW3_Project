@@ -3,6 +3,7 @@
 #include "connect_request.hpp"
 #include "filter_policy.hpp"
 #include "schannel_stream.hpp"
+#include <functional>
 
 namespace fw3::guard {
 
@@ -27,9 +28,12 @@ private:
 struct NetworkSettings;
 bool configure_dpi_relay(std::uint16_t port);
 std::vector<std::string> inspection_addresses(std::string_view host);
-void configure_inspection_dns(const NetworkSettings& settings);
+bool configure_inspection_dns(const NetworkSettings& settings,bool startup=false);
+void network_changed() noexcept;
+void stop_preparation();
+
 [[nodiscard]] bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& policy);
 void inspect_https(SOCKET client, const ConnectRequest& connect, std::string_view initialBytes,
-                   const FilterPolicy& policy, PCCERT_CONTEXT certificate);
+                   const FilterPolicy& policy, PCCERT_CONTEXT certificate, const std::function<bool()>& current);
 
 } // namespace fw3::guard

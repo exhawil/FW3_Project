@@ -89,11 +89,23 @@ bool write_network_settings(const NetworkSettings& settings) {
     for (const auto& value : settings.resolvers) output << "dns=" << value << '\n';
     if (!settings.youtube.ads) output << "youtube-ads=0\n";
     if (settings.youtube.hideShorts) output << "youtube-hide-shorts=1\n";
+    if (!settings.tlsPreparation) output << "prepare-tls=0\n";
+    if (!settings.acceleration) output << "acceleration=0\n";
+    for (const auto& [key,score]:settings.votes) output<<"pair="<<key<<char('4'+score)<<'\n';
+    if (settings.activity) output<<"activity="<<settings.activity<<'\n';
+    if (settings.telemetry) output<<"telemetry=1\n";
+    if (!settings.backupResolver.empty()) output<<"backup-dns="<<settings.backupResolver<<'\n';
     if (!settings.autoCompatibility) output << "auto-compatibility=0\n";
     output << "dpi=" << (settings.dpiProtection ? '1' : '0') << '\n';
     output << "active=" << settings.activeResolver << "\ndefuse-detectors=" << (settings.defuseDetectors ? '1' : '0') << '\n';
     if (!settings.defaultAllowedSites) output << "default-allowed-sites=0\n";
     for (const auto& domain : settings.inspectedDomains) output << "inspect-domain=" << domain << '\n';
+    for (const auto& rule:settings.apps) {
+        const auto path=std::filesystem::path(rule.executable).u8string();
+        output<<"app-mode="<<app_mode_name(rule.mode)<<'\t';
+        output.write(reinterpret_cast<const char*>(path.data()),static_cast<std::streamsize>(path.size()));
+        output<<'\n';
+    }
     for (const auto& rule : settings.appInspectionExceptions) {
         const auto path = std::filesystem::path(rule.executable).u8string();
         output << "inspect-app-exception=" << rule.host << '\t';
@@ -164,8 +176,25 @@ NetworkSettings read_network_settings() {
         if (separator == line.npos) return default_network_settings();
         const auto key = std::string_view(line).substr(0, separator);
         auto url = line.substr(separator + 1);
+        if (key=="pair" && url.size()==65 && url.back()>='1' && url.back()<='7' && result.votes.size()<512) {
+            int score=url.back()-'4';
+            url.pop_back();
+            if (url.find_first_not_of("0123456789abcdef")==url.npos && score) result.votes[url]=score;
+            continue;
+        }
+        if (key=="activity" && (url=="1" || url=="2")) {result.activity=url[0]-'0';continue;}
+        if (key=="telemetry" && url=="1") {result.telemetry=true;continue;}
+        if (key=="backup-dns") { result.backupResolver=std::move(url); continue; }
         if (key == "active") { result.activeResolver = std::move(url); continue; }
         if (result.youtube.parse(key, url)) continue;
+        if (key=="prepare-tls" && (url=="0" || url=="1")) {
+            result.tlsPreparation=url=="1";
+            continue;
+        }
+        if (key == "acceleration" && (url == "0" || url == "1")) {
+            result.acceleration = url == "1";
+            continue;
+        }
         if (key == "auto-compatibility" && (url == "0" || url == "1")) {
             result.autoCompatibility = url == "1";
             continue;
@@ -187,6 +216,23 @@ NetworkSettings read_network_settings() {
                 result.inspectedDomains.size() < maxInspectedDomains &&
                 std::ranges::find(result.inspectedDomains, url) == result.inspectedDomains.end()) {
                 result.inspectedDomains.push_back(std::move(url));
+            }
+            continue;
+        }
+        if (key=="app-mode") {
+            const auto sep=url.find('\t');
+            if (sep!=url.npos && result.apps.size()<maxAppExceptions) {
+                const auto token=url.substr(0,sep);
+                const auto utf8=std::string_view(url).substr(sep+1);
+                try {
+                    const auto appFile=std::filesystem::path(std::u8string_view(
+                        reinterpret_cast<const char8_t*>(utf8.data()),utf8.size()));
+                    if (auto path=app_exception_path(appFile.native())) {
+                        for (auto mode:{AppMode::domains,AppMode::bypass,AppMode::blocked})
+                            if (app_mode_name(mode)==token && app_mode(result.apps,*path)==AppMode::standard)
+                                result.apps.push_back({*path,mode});
+                    }
+                } catch (const std::filesystem::filesystem_error&) {}
             }
             continue;
         }
@@ -261,6 +307,8 @@ NetworkResult change_network_settings(NetworkList list, NetworkChange change, st
             }
             break;
     }
+    if (list==NetworkList::dns && (settings.activeResolver==settings.backupResolver || change==NetworkChange::reset ||
+        std::ranges::find(settings.resolvers,settings.backupResolver)==settings.resolvers.end())) settings.backupResolver.clear();
     if (list == NetworkList::dns && settings.activeResolver != previousResolver &&
         CloudflareDns(settings.activeResolver).resolve("example.com", DnsRecordType::ipv4).status != DnsStatus::resolved) {
         return NetworkResult::unreachable;
@@ -293,6 +341,69 @@ bool set_youtube_option(YouTubeSetting option, bool enabled) {
     return update_network_options([=](auto& settings) {
         if (option == YouTubeSetting::ads) settings.youtube.ads = enabled;
         else settings.youtube.hideShorts = enabled;
+        return NetworkResult::ok;
+    }) == NetworkResult::ok;
+}
+
+AppMode app_mode(std::span<const AppPolicy> apps,std::wstring_view path) {
+    if (!path.empty()) for (const auto& rule:apps)
+        if (same_path(rule.executable,path)) return rule.mode;
+    return AppMode::standard;
+}
+NetworkResult save_app_mode(std::wstring_view path, AppMode mode) {
+    auto file=app_exception_path(path);
+    if (!file || file->find_first_of(L"*?%\"")!=file->npos) return NetworkResult::invalid;
+    return update_network_options([&](auto& settings){
+        auto& apps=settings.apps;
+        std::erase_if(apps,[&](const auto& item){return same_path(item.executable,*file);});
+        if (mode!=AppMode::standard) {
+            if (apps.size()>=maxAppExceptions) return NetworkResult::limit;
+            apps.push_back({*file,mode});
+        }
+        return NetworkResult::ok;
+    });
+}
+
+bool vote_on_pair(std::string key,int choice) {
+    return update_network_options([&](auto& s) {
+        if (key=="all" && !choice) {s.votes.clear();return NetworkResult::ok;}
+        if (key.size()!=64 || key.find_first_not_of("0123456789abcdef")!=key.npos) return NetworkResult::invalid;
+        if (!choice) s.votes.erase(key);
+        else {
+            if (!s.votes.contains(key) && s.votes.size()>=512) return NetworkResult::limit;
+            auto& score=s.votes[key];
+            score=std::clamp(score+choice,-3,3);
+            if (!score) s.votes.erase(key);
+        }
+        return NetworkResult::ok;
+    })==NetworkResult::ok;
+}
+bool set_activity(unsigned mode) {
+    return mode<=2 && update_network_options([mode](auto& s){s.activity=mode;return NetworkResult::ok;})==NetworkResult::ok;
+}
+bool set_telemetry(bool enabled) {
+    return update_network_options([enabled](auto& s){s.telemetry=enabled;return NetworkResult::ok;})==NetworkResult::ok;
+}
+bool set_backup_resolver(std::string_view url) {
+    return update_network_options([url](auto& settings) {
+        if (!url.empty() && (settings.activeResolver==url ||
+            std::ranges::find(settings.resolvers,url)==settings.resolvers.end())) return NetworkResult::missing;
+        settings.backupResolver=url;
+        return NetworkResult::ok;
+    })==NetworkResult::ok;
+}
+
+bool set_tls_preparation(bool enabled) {
+    return update_network_options([enabled](auto& settings) {
+        settings.acceleration=true;
+        settings.tlsPreparation=enabled;
+        return NetworkResult::ok;
+    })==NetworkResult::ok;
+}
+
+bool set_acceleration(bool enabled) {
+    return update_network_options([enabled](auto& settings) {
+        settings.acceleration = enabled;
         return NetworkResult::ok;
     }) == NetworkResult::ok;
 }

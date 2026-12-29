@@ -2,11 +2,13 @@
 
 `FW3Guard-Setup.msi` installs Guard, the browser extension and the local AI worker in one upgrade.
 The worker and extension stay under `%LOCALAPPDATA%\FW3 Guard\AI`.
-To enable analysis, turn on Guard and open **옵션 → AI 광고 탐지 → Intel NPU로 분석**.
-The option starts disabled. The Intel driver must supply the 64-bit Level Zero loader
-and VPU graph compiler. The worker verifies inference against 16 reference outputs
-before taking work. There is no CPU inference fallback. An unavailable worker leaves
-the ordinary filters running.
+To enable analysis, turn on Guard and open **옵션 → AI 광고 탐지 → AI로 광고 분석**.
+The option starts disabled. When enabled, the worker tries the Intel NPU via
+Level Zero and checks 16 reference outputs. If the loader, device or graph is
+unavailable or execution fails, the process uses the same weights on the CPU
+for the current and subsequent batches. It retries device selection on restart.
+The browser host uses the same logic. Check the proxy worker with
+`fw3guard ai status` (backend=cpu or backend=npu when ready).
 
 ## Chrome and Edge
 
@@ -61,7 +63,7 @@ for automatic training. Use **지금 학습** to request a manual check. Identic
 feature vectors are deduplicated and contradictory examples excluded. At least
 100 distinct vectors, 20 per class in training and 8 per class in validation
 are required. The deterministic split uses a hash of the vector. The CPU fits
-24 epochs and the Intel NPU evaluates the candidate and previous model. Adoption
+24 epochs and the selected processor evaluates the candidate and previous model. Adoption
 requires more true positives at 0.95, zero false positives on the holdout and
 lower squared error. This is a small personal holdout, not a site-independent
 accuracy guarantee. Corrections and deletions discard personalized weights
@@ -83,7 +85,7 @@ Open **AI 광고 탐지** to see the extension's ad and normal labels, pending
 labels and model status. Reopen the panel or select **새로 고침** after labeling.
 **지금 학습** becomes available at 100 labels. Validation also requires distinct
 examples of both classes. The dashboard uses the same local add-on as the
-extension. The NPU counters below the dashboard cover proxy traffic only.
+extension. The AI counters below the dashboard cover proxy traffic only.
 Use `fw3guard ai learning` to read the summary or `fw3guard ai train` to
 request training from the command line.
 
@@ -116,7 +118,7 @@ request training from the command line.
 ## Build and verification
 
 Build the Release target `FW3GuardMsi`. CMake fetches three pinned MIT-licensed
-ABI headers with SHA-256 verification. No separate AI installer is required. Run `FW3GuardAI.exe --self-test` on compatible Intel hardware.
+ABI headers with SHA-256 verification. No separate AI installer is required. Run `FW3GuardAI.exe --self-test` to report the selected processor.
 Build `FW3GuardAITests` and run CTest with the live AI service off.
 The integration test uses temporary files and locally generated HTML and GIF
 headers. No live website or production feedback is required.

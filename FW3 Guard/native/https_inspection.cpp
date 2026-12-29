@@ -1,4 +1,9 @@
 #include "https_inspection.hpp"
+#include "activity.hpp"
+#include "accelerator.hpp"
+#include "resource_schedule.hpp"
+#include "filtered_head.hpp"
+#include <unordered_map>
 #include "ai_detection.hpp"
 #include "browser_compatibility.hpp"
 #include "adblock_detection.hpp"
@@ -6,8 +11,10 @@
 #include "host_name.hpp"
 #include "youtube_player.hpp"
 
+#include <ws2tcpip.h>
 #include <winhttp.h>
 #include <bcrypt.h>
+#include "download_scan.hpp"
 
 #include <array>
 #include <atomic>
@@ -19,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <semaphore>
+#include <condition_variable>
 #include <utility>
 
 namespace fw3::guard {
@@ -146,7 +154,7 @@ struct RequestHeaders {
     DWORD bodyBytes = 0;
     bool expectContinue = false;
     bool acceptsDocument = false, browserNavigation = false, compatibilityGet = false;
-    bool classicScript = false;
+    bool classicScript = false, closeAfter = false;
     bool privateRequest = false;
     bool rangeRequest = false;
     bool jsonBody = false;
@@ -237,6 +245,7 @@ std::optional<RequestHeaders> make_upstream_headers(std::string_view input, cons
     result.compatibilityGet = get && !result.bodyBytes && !result.expectContinue && !result.rangeRequest && !authorization;
     result.browserNavigation = retryable_navigation(get ? "GET" : "", destination, fetchMode, activated,
         result.bodyBytes != 0 || result.expectContinue, result.rangeRequest, authorization);
+    result.closeAfter=std::ranges::find(connectionHeaders,"close")!=connectionHeaders.end();
     result.resource = filter_resource(destination, fetchMode);
     result.classicScript = get && destination == "script" && fetchMode == "no-cors";
     result.acceptsDocument = get && (destination == "document" || destination == "iframe" ||
@@ -292,7 +301,8 @@ bool can_clean_response(std::string_view headers, bool json) {
             expectedType = trim_header_value(value.substr(0, value.find(';'))) == media &&
                 (value.find("charset") == value.npos || value.find("charset=utf-8") != value.npos ||
                  value.find("charset=\"utf-8\"") != value.npos);
-        } else if ((name == "cf-mitigated" && value == "challenge") ||
+        } else if ((name=="cache-control" && value.find("no-transform")!=value.npos) ||
+                   (name == "cf-mitigated" && value == "challenge") ||
                    (name == "content-encoding" && value != "identity") ||
                    name == "content-disposition" || representation_bound_header(name)) {
             return false;
@@ -309,7 +319,7 @@ struct GeneratedStylesheet {
 };
 
 bool has_generated_stylesheet(std::string_view host) {
-    return host == "www.youtube.com" || host == "www.naver.com";
+    return webCache.active() || host == "www.youtube.com" || host == "www.naver.com";
 }
 
 std::shared_ptr<const GeneratedStylesheet> generated_stylesheet(const FilterPolicy& policy, std::string_view host,
@@ -322,10 +332,12 @@ std::shared_ptr<const GeneratedStylesheet> generated_stylesheet(const FilterPoli
         std::shared_ptr<const GeneratedStylesheet> previous;
     };
     static std::mutex mutex;
-    static std::array<CachedStylesheet, 2> cache;
+    static std::unordered_map<std::string,CachedStylesheet> cache;
     const std::lock_guard lock(mutex);
-    auto& entry = cache[host == "www.youtube.com" ? 0 : 1];
-    if (!requestedPath.empty()) {
+    const std::string name(host);
+    if (cache.size()>=64 && !cache.contains(name)) cache.erase(cache.begin());
+    auto& entry = cache[name];
+    if (entry.rules.lock()==policy.downloaded() && entry.youtube==policy.youtube() && !requestedPath.empty()) {
         for (const auto& sheet : {entry.sheet, entry.previous}) {
             if (sheet && sheet->path == requestedPath) return sheet;
         }
@@ -588,16 +600,22 @@ std::string downstream_headers(std::string_view headers, bool cleaned, std::stri
     return outgoing;
 }
 
+struct DocumentBudget { unsigned jobs{}, tls{}; };
+void prepare_resources(std::string_view site,head_filter::Hints hints,DocumentBudget& budget);
+
 bool relay_response(auto& stream, HINTERNET request, std::string_view headers, bool head, std::string_view pageStyle,
                     YouTubePayload videoPayload, bool decompressionEnabled, bool streamDocument,
                     std::string_view stylesheetUrl, bool requirePlayableWatch, WatchTiming* timing,
-                    detection::Observer& observer, const auto& responseStarted) {
-    std::array<char, 16384> body{};
+                    detection::Observer& observer, RequestMeter& meter, const CacheKey& cacheKey,
+                    const FilterPolicy& policy, std::string_view pruneHost, bool allowHints, const auto& responseStarted) {
+    // Leave room for chunk framing within one TLS record.
+    std::array<char, 16368> body{};
     std::string firstBytes;
     std::string hashes;
     bool cleaned = false;
     bool stylesheetLinked = false;
     bool headersSent = false;
+    std::string earlyHeaders;
     std::size_t forwardedBytes = 0;
     std::size_t insertedAt = 0, insertedLength = 0;
     if (youtube_document(videoPayload) && can_clean_response(headers, true)) {
@@ -607,9 +625,16 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
     }
     const bool playerJson = videoPayload == YouTubePayload::player;
     if (requirePlayableWatch && !can_clean_response(headers, true)) return false;
-    if ((!pageStyle.empty() || !stylesheetUrl.empty() || videoPayload != YouTubePayload::none) && can_clean_response(headers, playerJson)) {
+    if ((!pruneHost.empty() || !pageStyle.empty() || !stylesheetUrl.empty() || videoPayload != YouTubePayload::none) && can_clean_response(headers, playerJson)) {
         const auto lowerHeaders = ascii_lower(headers);
         const bool hasHeaderPolicy = lowerHeaders.find("\r\ncontent-security-policy:") != std::string::npos;
+        const bool warm=allowHints && !hasHeaderPolicy && lowerHeaders.find("private")==lowerHeaders.npos &&
+            lowerHeaders.find("no-store")==lowerHeaders.npos && lowerHeaders.find("set-cookie:")==lowerHeaders.npos;
+        const bool incremental=!pruneHost.empty() && !streamDocument && !hasHeaderPolicy &&
+            videoPayload==YouTubePayload::none && !head;
+        DocumentBudget budget;
+        unsigned passes=0;
+        std::size_t lastScan=0;
         const bool youtubeDocument = youtube_document(videoPayload);
         const bool shortsDocument = videoPayload == YouTubePayload::shortsDocument;
         const auto plannedHashes = streamDocument && hasHeaderPolicy && !pageStyle.empty() ? style_hashes(pageStyle) : std::string{};
@@ -619,7 +644,8 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
             if (outgoing.empty()) return false;
             responseStarted();
             headersSent = true;
-            return stream.write(outgoing);
+            if (incremental && cacheKey) earlyHeaders=outgoing;
+            return stream.begin(outgoing);
         };
         if (youtubeDocument && streamPrefix && !begin_stream()) return headersSent;
         const auto style_markup = [&](std::size_t headTag) {
@@ -651,7 +677,13 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         bool headProcessed = youtubeDocument && pageStyle.empty() && stylesheetUrl.empty();
         while (firstBytes.size() <= limit) {
             DWORD received = 0;
-            if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received)) return headersSent;
+            DWORD want=static_cast<DWORD>(body.size());
+            if (incremental && passes<12) {
+                DWORD available{};
+                if (!WinHttpQueryDataAvailable(request,&available)) return headersSent;
+                if (available) want=std::min(want,available);
+            }
+            if (!WinHttpReadData(request,body.data(),want,&received)) return headersSent;
             if (timing && firstBytes.empty() && received) timing->first = timing->elapsed();
             if (!received) { complete = true; break; }
             firstBytes.append(body.data(), received);
@@ -664,6 +696,23 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
             if (videoPayload == YouTubePayload::none) {
                 if (headEndCandidate != firstBytes.npos) headTag = head_end(ascii_lower(firstBytes));
                 if (headTag != firstBytes.npos) break;
+                if (incremental && headEndCandidate==firstBytes.npos && passes<12 &&
+                    (!passes || firstBytes.size()>=lastScan+1024) && firstBytes.find('>',forwardedBytes)!=firstBytes.npos) {
+                    ++passes;
+                    std::size_t safe=forwardedBytes;
+                    head_filter::Hints hints;
+                    meter.removed+=prune_head(firstBytes,firstBytes.size(),pruneHost,policy,
+                                               warm?&hints:nullptr,forwardedBytes,&safe);
+                    lastScan=firstBytes.size();
+                    if (!hints.empty()) prepare_resources(pruneHost,std::move(hints),budget);
+                    if (safe>forwardedBytes && (headersSent || meter.removed || !pageStyle.empty() ||
+                                              !stylesheetUrl.empty() || lowerHeaders.find("no-store")!=lowerHeaders.npos)) {
+                        if (!headersSent && !begin_stream()) return headersSent;
+                        if (!stream.write(std::string_view(firstBytes).substr(forwardedBytes,safe-forwardedBytes))) return true;
+                        if (!forwardedBytes) ++earlyBodies;
+                        forwardedBytes=safe;
+                    }
+                }
             } else if (youtubeDocument) {
                 if (playerStart == firstBytes.npos) playerStart = firstBytes.find(initialYouTubePlayer, markerSearch);
                 if (shortsDocument && reelsStart == firstBytes.npos) reelsStart = firstBytes.find(initialYouTubeReels, markerSearch);
@@ -697,6 +746,14 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
                 }
             }
         }
+        if (!pruneHost.empty() && (!forwardedBytes || incremental) && headTag!=firstBytes.npos && headTag>=forwardedBytes) {
+            head_filter::Hints hints;
+            const auto cut=prune_head(firstBytes,headTag,pruneHost,policy,warm ? &hints : nullptr,forwardedBytes);
+            meter.removed+=cut;
+            if (!hints.empty()) prepare_resources(pruneHost,std::move(hints),budget);
+            headTag-=cut;
+            cleaned=meter.removed!=0;
+        }
         if (!headProcessed && !playerJson && (!pageStyle.empty() || !stylesheetUrl.empty())) {
             if (headTag == firstBytes.npos && youtubeDocument) {
                 headTag = head_end(ascii_lower(firstBytes));
@@ -719,13 +776,20 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         }
         if (timing) timing->filtered = timing->elapsed();
     }
+    std::unique_ptr<CachedAsset> candidate;
     if (!headersSent) {
         const auto outgoing = downstream_headers(headers, cleaned, hashes, decompressionEnabled,
                                                  stylesheetLinked ? stylesheetUrl : std::string_view{});
         if (outgoing.empty()) return false;
         responseStarted();
-        if (!stream.write(outgoing) || head) return true;
+        if (!stream.begin(outgoing) || head) return true;
+        if (cacheKey && cleaned && meter.removed) earlyHeaders=outgoing;
         if (timing) timing->published = timing->elapsed();
+    }
+    if (cacheKey && cleaned && meter.removed && firstBytes.size()<=AssetCache::maxObject) {
+        candidate=AssetCache::prepare(headers,earlyHeaders,static_cast<std::size_t>(meter.removed),
+                                       meter.start,GetTickCount64());
+        if (candidate) candidate->body=firstBytes;
     }
     if (firstBytes.size() > forwardedBytes && !stream.write(std::string_view(firstBytes).substr(forwardedBytes))) return true;
     observer.feed_original(firstBytes, insertedAt, insertedLength);
@@ -733,7 +797,16 @@ bool relay_response(auto& stream, HINTERNET request, std::string_view headers, b
         DWORD received = 0;
         if (!WinHttpReadData(request, body.data(), static_cast<DWORD>(body.size()), &received) ||
             (received && !stream.write({body.data(), received}))) return true;
-        if (!received) { observer.finish(); return true; }
+        if (!received) {
+            observer.finish();
+            if (!stream.complete()) return true;
+            if (candidate) meter.stored=webCache.put(cacheKey,std::move(candidate),GetTickCount64());
+            return true;
+        }
+        if (candidate) {
+            if (candidate->body.size()+received > AssetCache::maxObject) candidate.reset();
+            else candidate->body.append(body.data(),received);
+        }
         observer.feed({body.data(), received});
     }
 }
@@ -757,7 +830,7 @@ bool send_body(HINTERNET upstream, auto& stream, const Request& incoming, const 
     return true;
 }
 
-std::atomic<std::shared_ptr<void>> dpiSession;
+std::atomic<std::shared_ptr<void>> dpiSession, directSession;
 
 HttpHandle make_upstream_session(const wchar_t* proxy = nullptr) {
     HttpHandle session(WinHttpOpen(nullptr, proxy ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY, proxy,
@@ -776,6 +849,186 @@ bool configure_upstream(HINTERNET request, std::wstring& resolutionName, bool se
         WinHttpSetOption(request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols));
     }
     return true;
+}
+
+std::atomic_bool networkReset{false};
+std::atomic_uint64_t prefetched{}, prepared{}, reused{};
+std::atomic_bool warming{false}, tlsEnabled{true};
+std::mutex warmMutex;
+std::condition_variable warmIdle;
+unsigned running{};
+struct WarmEntry {
+    ULONGLONG when{};
+    unsigned port{};
+    std::string pattern;
+    bool attempted{}, used{};
+};
+std::unordered_map<std::string,ResourceHistory> patterns;
+NetworkQuality quality;
+void observe_network(ULONGLONG start,bool success) {
+    if (!warming) return;
+    const std::lock_guard lock(warmMutex);
+    quality.observe(static_cast<unsigned>(GetTickCount64()-start),success);
+}
+std::unordered_map<std::string,WarmEntry> preparedHosts;
+static const bool tracePrep=GetEnvironmentVariableW(L"FW3_TEST_PREP",nullptr,0)!=0;
+static const bool dnsOnly=[] {
+    wchar_t value[12]{};
+    return GetEnvironmentVariableW(L"FW3_TEST_PREP",value,12)==3 && std::wstring_view(value)==L"dns";
+}();
+void publish_network() {
+    const auto dns=inspectionResolver.load();
+    if (!dns) return;
+    TrafficStats stats{};
+    stats.dnsSwitches=dns->switches;
+    stats.dnsBackup=dns->backupQueries;
+    stats.dnsQueries=dns->queries;
+    stats.dnsHits=dns->hits;
+    stats.joined=dns->joined;
+    stats.refreshed=dns->refreshed;
+    stats.prefetched=prefetched;
+    stats.tlsPrepared=prepared;
+    stats.tlsReused=reused;
+    update_network_stats(stats);
+}
+unsigned source_port(HINTERNET request) {
+    WINHTTP_CONNECTION_INFO info{};
+    info.cbSize=sizeof(info);
+    DWORD size=sizeof(info);
+    if (!WinHttpQueryOption(request,WINHTTP_OPTION_CONNECTION_INFO,&info,&size)) return 0;
+    auto& addr=info.LocalAddress;
+    if (addr.ss_family==AF_INET) return ntohs(reinterpret_cast<const sockaddr_in*>(&addr)->sin_port);
+    if (addr.ss_family==AF_INET6) return ntohs(reinterpret_cast<const sockaddr_in6*>(&addr)->sin6_port);
+    return 0;
+}
+struct ProtocolSample {
+    inline static std::mutex mutex;
+    inline static std::unordered_map<unsigned,unsigned> streams;
+    unsigned port{};
+    explicit ProtocolSample(HINTERNET request) {
+        DWORD protocol=0,size=sizeof(protocol);
+        if (!request || !WinHttpQueryOption(request,WINHTTP_OPTION_HTTP_PROTOCOL_USED,&protocol,&size) ||
+            !(protocol&WINHTTP_PROTOCOL_FLAG_HTTP2)) return;
+        ++h2Responses;
+        if ((port=source_port(request))) {
+            std::lock_guard lock(mutex);
+            if (streams[port]++) ++h2Multiplexed;
+        }
+    }
+    ~ProtocolSample() {
+        if (!port) return;
+        std::lock_guard lock(mutex);
+        if (!--streams[port]) streams.erase(port);
+    }
+};
+void check_reuse(std::string_view host,HINTERNET request) {
+    if (!warming || !head_filter::static_cdn(host)) return;
+    const auto port=source_port(request);
+    if (!port) return;
+    bool hit=false;
+    {
+        std::lock_guard lock(warmMutex);
+        auto it=preparedHosts.find(std::string(host));
+        if (it!=preparedHosts.end() && it->second.port==port && GetTickCount64()-it->second.when<30000) {
+            it->second.port=0;
+            it->second.used=true;
+            if (auto found=patterns.find(it->second.pattern);found!=patterns.end())
+                found->second.observe(true,GetTickCount64());
+            hit=true;
+            ++reused;
+        }
+    }
+    if (tracePrep) std::fprintf(stderr,"resource %.*s port=%u reused=%d\n",int(host.size()),host.data(),port,int(hit));
+    if (hit) publish_network();
+}
+struct Preparation {
+    head_filter::Hint hint;
+    std::shared_ptr<CloudflareDns> dns;
+    std::shared_ptr<void> session;
+    bool relay;
+};
+void prepare_one(const Preparation& job) {
+    if (!warming || job.dns!=inspectionResolver.load()) return;
+    const auto& host=job.hint.host;
+    const auto addresses=job.dns->resolve(host,DnsRecordType::ipv4);
+    if (addresses.addresses.empty()) return;
+    ++prefetched;
+    if (tracePrep) std::fprintf(stderr,"DNS %s\n",host.c_str());
+    if (dnsOnly || !tlsEnabled || !job.hint.tls || !job.session || !warming || job.dns!=inspectionResolver.load()) return;
+    const auto& ip=addresses.addresses.front();
+    std::wstring resolution;
+    if (!job.relay) resolution.assign(ip.begin(),ip.end());
+    const std::wstring name(host.begin(),host.end());
+    HttpHandle connection(WinHttpConnect(job.session.get(),name.c_str(),443,0),WinHttpCloseHandle);
+    if (!connection) return;
+    // WinHttpConnect alone is lazy. Never forward page headers, credentials or resource paths.
+    HttpHandle request(WinHttpOpenRequest(connection.get(),L"HEAD",L"/",nullptr,nullptr,nullptr,
+                       WINHTTP_FLAG_SECURE|WINHTTP_FLAG_ESCAPE_DISABLE),WinHttpCloseHandle);
+    if (!request || !configure_upstream(request.get(),resolution,true,true) ||
+        !WinHttpSetTimeouts(request.get(),1000,1500,1500,1500) ||
+        !WinHttpSendRequest(request.get(),nullptr,0,nullptr,0,0,0) ||
+        !WinHttpReceiveResponse(request.get(),nullptr)) return;
+    const auto port=source_port(request.get());
+    if (tracePrep) std::fprintf(stderr,"prepared %s port=%u\n",host.c_str(),port);
+    std::lock_guard lock(warmMutex);
+    if (auto it=preparedHosts.find(host); it!=preparedHosts.end() && job.dns==inspectionResolver.load()) {
+        it->second.port=port;
+        ++prepared;
+    }
+}
+void CALLBACK prepare_callback(PTP_CALLBACK_INSTANCE,void* data) {
+    std::unique_ptr<Preparation> job(static_cast<Preparation*>(data));
+    try { prepare_one(*job); publish_network(); } catch (...) {}
+    std::lock_guard lock(warmMutex);
+    if (!--running) warmIdle.notify_all();
+}
+void prepare_resources(std::string_view site,head_filter::Hints hints,DocumentBudget& budget) {
+    std::lock_guard lock(warmMutex);
+    if (!warming || !webCache.active()) return;
+    const auto now=GetTickCount64();
+    const auto dns=inspectionResolver.load();
+    if (!dns) return;
+    // Only rank current, policy-approved candidates. Never speculate from history alone.
+    struct Ranked { head_filter::Hint hint; std::string key; unsigned score; };
+    std::vector<Ranked> ranked;
+    for (auto& hint:hints) {
+        auto it=preparedHosts.find(hint.host);
+        if (it!=preparedHosts.end()) {
+            auto& previous=it->second;
+            if (now-previous.when<30000) continue;
+            if (previous.attempted && !previous.used) {
+                if (auto found=patterns.find(previous.pattern);found!=patterns.end())
+                    found->second.observe(false,now);
+                previous.attempted=false;
+            }
+        }
+        auto key=fingerprint(std::string(site)+"\n"+hint.host);
+        if (key.empty()) continue;
+        if (patterns.size()>=512 && !patterns.contains(key)) patterns.erase(patterns.begin());
+        const auto& history=patterns[key];
+        if (hint.tls && history.retryAt>now) { hint.tls=false; ++skippedWarmups; }
+        const auto score=history.score(hint.priority);
+        ranked.push_back({std::move(hint),std::move(key),score});
+    }
+    std::stable_sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.score>b.score;});
+    for (auto& candidate:ranked) {
+        if (running>=quality.slots() || budget.jobs>=quality.slots()) { ++skippedWarmups; continue; }
+        auto& hint=candidate.hint;
+        if (hint.tls && budget.tls>=quality.tls_slots()) { hint.tls=false; ++skippedWarmups; }
+        hint.tls=hint.tls && tlsEnabled && !dnsOnly;
+        if (preparedHosts.size()>=128 && !preparedHosts.contains(hint.host)) preparedHosts.erase(preparedHosts.begin());
+        preparedHosts[hint.host]={now,0,candidate.key,hint.tls,false};
+        ++budget.jobs;
+        if (hint.tls) ++budget.tls;
+        auto relay=dpiSession.load();
+        auto job=new Preparation{std::move(hint),dns,relay?relay:directSession.load(),bool(relay)};
+        TP_CALLBACK_ENVIRON env{};
+        InitializeThreadpoolEnvironment(&env);
+        SetThreadpoolCallbackPriority(&env,TP_CALLBACK_PRIORITY_LOW);
+        if (TrySubmitThreadpoolCallback(prepare_callback,job,&env)) ++running;
+        else delete job;
+        DestroyThreadpoolEnvironment(&env);
+    }
 }
 
 struct WatchReply {
@@ -859,9 +1112,59 @@ bool relay_split_watch(auto& stream, HINTERNET connection, const std::wstring& t
     return true;
 }
 
+std::string upstream_error(DWORD error, std::string_view phase) {
+    std::string stage(phase);
+    switch (error) {
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED: stage = "DNS"; break;
+    case ERROR_WINHTTP_CANNOT_CONNECT: stage = "TCP connect"; break;
+    case ERROR_WINHTTP_CONNECTION_ERROR: stage += " connection reset"; break;
+    case ERROR_WINHTTP_TIMEOUT: stage += " timeout"; break;
+    case ERROR_WINHTTP_SECURE_FAILURE:
+    case ERROR_WINHTTP_SECURE_CERT_DATE_INVALID:
+    case ERROR_WINHTTP_SECURE_CERT_CN_INVALID:
+    case ERROR_WINHTTP_SECURE_INVALID_CA:
+    case ERROR_WINHTTP_SECURE_CERT_REVOKED:
+        stage = "Upstream TLS/certificate"; break;
+    case ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED: stage = "Client certificate required"; break;
+    case ERROR_WINHTTP_SECURE_CHANNEL_ERROR: stage = "Upstream TLS"; break;
+    }
+    return stage + " (" + std::to_string(error) + ")";
+}
+
 bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& incoming,
                     const RequestHeaders& headers, const FilterPolicy& policy, YouTubePayload videoPayload, bool secure,
-                    const RequestDecision& decision, bool inspect) {
+                    const RequestDecision& decision, bool inspect, std::string& failureStage, RequestMeter& meter) {
+    AssetFlight flight;
+    CacheKey cacheKey;
+    std::shared_ptr<const CachedAsset> pending;
+    auto serveFiltered=[&](const CachedAsset& hit) {
+        meter.hit=true;
+        meter.saved=hit.body.size();
+        meter.removed=hit.removed;
+        record_request(connect.host,incoming.target,secure,{{},"FW3 Guard","Filtered HTML cache"});
+        if (stream.begin(hit.response_headers(GetTickCount64())) && stream.write(hit.body)) stream.complete();
+        return true;
+    };
+    if (secure && connect.port==443 && inspect && webCache.active() && videoPayload==YouTubePayload::none &&
+        incoming.method=="GET" && !headers.bodyBytes && headers.acceptsDocument && !headers.privateRequest &&
+        !headers.rangeRequest && incoming.target.find_first_of("?;")==incoming.target.npos) {
+        cacheKey=webCache.key(connect.host,incoming.target,incoming.headers,current_request_app());
+        // A request started under an older policy must not populate a new policy's cache.
+        if (cacheKey) cacheKey.variant+=std::to_string(reinterpret_cast<std::uintptr_t>(&policy));
+        if (cacheKey) {
+            const auto now=GetTickCount64();
+            if (auto hit=webCache.find(cacheKey,now)) {
+                if (hit->validator.empty()) return serveFiltered(*hit);
+                pending=std::move(hit);
+            } else if (flight.join(cacheKey)) {
+                if (auto shared=webCache.find(cacheKey,GetTickCount64()); shared && shared->validator.empty()) {
+                    ++assetJoined;
+                    return serveFiltered(*shared);
+                }
+            }
+        }
+    } else if (secure && incoming.method!="GET" && incoming.method!="HEAD" && incoming.method!="OPTIONS")
+        webCache.invalidate(connect.host,incoming.target);
     static const bool trace = GetEnvironmentVariableW(L"FW3_TEST_WATCH_TRACE", nullptr, 0) != 0;
     const bool watch = connect.host == "www.youtube.com" && incoming.method == "POST" &&
         incoming.target.substr(0, incoming.target.find('?')) == "/youtubei/v1/get_watch";
@@ -869,16 +1172,30 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     const std::wstring host(connect.host.begin(), connect.host.end());
     const std::wstring method(incoming.method.begin(), incoming.method.end());
     const std::wstring target(incoming.target.begin(), incoming.target.end());
-    static const auto session = make_upstream_session();
+    const auto session = directSession.load();
+    failureStage = "WinHTTP session";
     if (!session) return false;
     // Keep WinHTTP responsible for TLS, pooling, HTTP/2 and certificate validation.
     const auto relay = secure && connect.port == 443 ? dpiSession.load() : nullptr;
     auto addresses = relay ? std::vector<std::string>{""} : inspection_addresses(connect.host);
     if (time) time->dns = time->elapsed();
+    if (addresses.empty()) {
+        failureStage = "DNS no address";
+        return false;
+    }
+    const bool safe = retryable_read(incoming.method, incoming.target, headers.bodyBytes || headers.expectContinue,
+                                     headers.rangeRequest, headers.privateRequest || headers.signedBody);
+    // A single shared budget across address selection, send and receive.
+    const auto deadline = GetTickCount64() + 5500;
+    auto canRetry = [&](DWORD error) {
+        return safe && GetTickCount64() < deadline && (error == ERROR_WINHTTP_CANNOT_CONNECT ||
+            error == ERROR_WINHTTP_TIMEOUT || error == ERROR_WINHTTP_CONNECTION_ERROR);
+    };
+
     const auto plainHeaders = secure ? std::wstring{} : L"Host: " + host + L"\r\n" + headers.forwarded;
     const auto& forwarding = secure ? headers.forwarded : plainHeaders;
     const bool naverHome = inspect && clean_naver_home(connect, incoming);
-    const bool useHttp2 = secure && (headers.acceptsDocument || is_naver_resource_host(connect.host) ||
+    const bool useHttp2 = secure && (webCache.active() || headers.acceptsDocument || is_naver_resource_host(connect.host) ||
                                      is_youtube_resource_host(connect.host));
     const bool streamDocument = youtube_document(videoPayload) || naverHome;
     // YouTube's read-only player RPCs can be retried with identity encoding using the same small request body.
@@ -896,12 +1213,20 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     const auto split = tunedWatch.empty() ? YouTubeWatchRequests{} :
         split_youtube_watch_request(playerRequest, tunedWatch, headers.contentEncoding == "gzip");
     if (time) time->request = time->elapsed();
-    const bool compressResponse = bufferPlayerRequest || (streamDocument && !headers.rangeRequest && headers.bodyBytes == 0);
-    for (const auto& address : addresses) {
+    const bool compressResponse = bufferPlayerRequest || ((streamDocument || (webCache.active() && inspect &&
+        headers.acceptsDocument && incoming.method=="GET" && !headers.privateRequest)) &&
+        !headers.rangeRequest && headers.bodyBytes == 0);
+    for (unsigned attempt = 0; attempt < (safe ? 2u : 1u); ++attempt) {
+        const auto& address = addresses[attempt % addresses.size()];
         std::wstring resolutionName(address.begin(), address.end());
         const HttpHandle connection(WinHttpConnect(relay ? relay.get() : session.get(), secure ? host.c_str() : resolutionName.c_str(),
                                                    connect.port, 0), WinHttpCloseHandle);
-        if (!connection) continue;
+        if (!connection) {
+            const auto error = GetLastError();
+            failureStage = upstream_error(error, "Connect");
+            if (canRetry(error)) continue;
+            return false;
+        }
         if (!split.player.empty() && !split.next.empty() &&
             relay_split_watch(stream, connection.get(), target, resolutionName, forwarding, tunedWatch, split,
                               time ? &*time : nullptr, [&] {
@@ -913,6 +1238,7 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                        (secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE),
                                      WinHttpCloseHandle);
+            failureStage = "WinHTTP request setup";
             if (!request) return false;
             if (!configure_upstream(request.get(), resolutionName, secure, useHttp2)) return false;
             DWORD gzip = WINHTTP_DECOMPRESSION_FLAG_GZIP;
@@ -924,6 +1250,13 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                 time->tuned = !tunedWatch.empty();
                 time->sending = time->elapsed();
             }
+            if (pending) {
+                const auto& tag=pending->validator;
+                const auto condition=L"If-None-Match: "+std::wstring(tag.begin(),tag.end());
+                if (!WinHttpAddRequestHeaders(request.get(),condition.c_str(),DWORD(-1),WINHTTP_ADDREQ_FLAG_ADD))
+                    pending.reset();
+            }
+            const auto requestStart=GetTickCount64();
             if (!WinHttpSendRequest(request.get(), forwarding.c_str(), static_cast<DWORD>(forwarding.size()),
                                     requestBody.empty() ? nullptr : requestBody.data(),
                                     static_cast<DWORD>(requestBody.size()), bodyBytes, 0)) {
@@ -933,26 +1266,62 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                     offerCompression = compressResponse;
                     continue;
                 }
-                if (error == ERROR_WINHTTP_CANNOT_CONNECT || (error == ERROR_WINHTTP_TIMEOUT &&
-                    headers.bodyBytes == 0 && (incoming.method == "GET" || incoming.method == "HEAD"))) break;
+                meter.wait+=GetTickCount64()-requestStart;
+                if (incoming.method=="GET") observe_network(requestStart,false);
+                failureStage = upstream_error(error, "Request send");
+                if (canRetry(error)) break;
                 return false;
             }
+            failureStage = "Request body";
             if (headers.expectContinue && headers.bodyBytes &&
                 !stream.write("HTTP/1.1 100 Continue\r\n\r\n")) return false;
             if (!bufferPlayerRequest && !send_body(request.get(), stream, incoming, headers)) return false;
             if (time) time->sent = time->elapsed();
-            const auto responseHeaders = WinHttpReceiveResponse(request.get(), nullptr) ? read_upstream_headers(request.get()) : std::string{};
+            const bool received = WinHttpReceiveResponse(request.get(), nullptr) != FALSE;
+            const auto receiveError = received ? ERROR_SUCCESS : GetLastError();
+            meter.wait+=GetTickCount64()-requestStart;
+            if (incoming.method=="GET") observe_network(requestStart,received);
+            ProtocolSample sample(received && useHttp2 ? request.get() : nullptr);
+            const auto responseHeaders = received ? read_upstream_headers(request.get()) : std::string{};
             if (time) {
                 time->headers = time->elapsed();
                 DWORD size = sizeof(time->protocol);
                 WinHttpQueryOption(request.get(), WINHTTP_OPTION_HTTP_PROTOCOL_USED, &time->protocol, &size);
             }
             if (responseHeaders.empty()) {
+                failureStage = received ? "Response headers" : upstream_error(receiveError, "Response");
+                if (!received && canRetry(receiveError)) break;
                 if (tunedWatch.empty()) return false;
                 tunedWatch.clear();
                 offerCompression = compressResponse;
                 continue;
             }
+            // Waiting requests can only reuse explicitly public filtered documents.
+            if (cacheKey) {
+                auto fields=ascii_lower(responseHeaders);
+                if (fields.find("public")==fields.npos || fields.find("max-age=")==fields.npos ||
+                    fields.find("no-store")!=fields.npos || fields.find("private")!=fields.npos ||
+                    fields.find("\r\nset-cookie:")!=fields.npos) flight.release();
+            }
+            if (secure) check_reuse(connect.host,request.get());
+            if (pending) {
+                const bool unchanged=responseHeaders.starts_with("HTTP/1.1 304 ") || responseHeaders.starts_with("HTTP/2 304 ");
+                if (unchanged && pending->validated(responseHeaders) && webCache.find(cacheKey,GetTickCount64())==pending)
+                    return serveFiltered(*pending);
+                pending.reset();
+                webCache.invalidate(connect.host,incoming.target);
+                cacheKey=webCache.key(connect.host,incoming.target,incoming.headers,current_request_app());
+                if (cacheKey) cacheKey.variant+=std::to_string(reinterpret_cast<std::uintptr_t>(&policy));
+                if (unchanged) continue;
+            }
+            if (relay) {
+                const auto stage = relay_failure(responseHeaders);
+                if (!stage.empty()) {
+                    failureStage = stage;
+                    return false;
+                }
+            }
+            failureStage = "Response body";
             if (decoding && needs_identity_response(responseHeaders)) {
                 offerCompression = false;
                 continue;
@@ -986,8 +1355,8 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
             std::string style;
             std::string stylesheetUrl;
             if (inspect && headers.acceptsDocument && can_clean_response(responseHeaders, false)) {
-                const auto sheet = secure && streamDocument ? generated_stylesheet(policy, connect.host) : nullptr;
-                if (sheet && !sheet->path.empty() && may_link_stylesheet(responseHeaders) &&
+                const auto sheet = secure && (streamDocument || webCache.active()) ? generated_stylesheet(policy, connect.host) : nullptr;
+                if (sheet && (streamDocument || sheet->css.size()>=4096) && !sheet->path.empty() && may_link_stylesheet(responseHeaders) &&
                     !policy.path_block(connect.host, sheet->path)) {
                     stylesheetUrl = "https://" + connect.host + sheet->path;
                 } else {
@@ -995,6 +1364,34 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
                     if (!rules.empty()) style = "<style id=\"fw3-guard-elements\">\n" + rules + "</style>";
                 }
                 if (naverHome) style += naver_home_style(policy);
+            }
+            if (inspect && incoming.method=="GET" && !headers.rangeRequest && !headers.bodyBytes &&
+                videoPayload==YouTubePayload::none && !denial) {
+                const auto length=download::eligible_size(incoming.target,responseHeaders);
+                if (length && length<=download::limit && download::slots.try_acquire()) {
+                    struct Release { ~Release() {download::slots.release();} } release;
+                    auto outgoing=downstream_headers(responseHeaders,false,{},decoding);
+                    if (outgoing.empty()) return false;
+                    std::string content(length,0);
+                    DWORD receivedBytes=0;
+                    while (receivedBytes<length) {
+                        DWORD n{};
+                        if (!WinHttpReadData(request.get(),content.data()+receivedBytes,length-receivedBytes,&n) || !n)
+                            return false;
+                        receivedBytes+=n;
+                    }
+                    if (download::scan(content)) {
+                        BlockDecision malware{BlockReason::threatUrl,"Windows AMSI","Download"};
+                        record_block(connect.host,malware);
+                        record_request(connect.host,incoming.target,secure,{malware});
+                        reply(stream,"403 Forbidden",true);
+                    } else {
+                        record_request(connect.host,incoming.target,secure,decision);
+                        if (stream.begin(outgoing) && stream.write(content)) stream.complete();
+                    }
+                    return true;
+                }
+                if (length) ++download::skipped;
             }
             detection::Observer observer;
             if (detection::running() && secure && inspect && incoming.method=="GET" && !headers.privateRequest &&
@@ -1011,7 +1408,11 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
             }
             const bool relayed = relay_response(stream, request.get(), responseHeaders, incoming.method == "HEAD", style, videoPayload,
                                                 decoding, streamDocument, stylesheetUrl, !tunedWatch.empty(),
-                                                time ? &*time : nullptr, observer, [&] {
+                                                time ? &*time : nullptr, observer, meter, cacheKey, policy,
+                                                inspect && secure && webCache.active() && headers.acceptsDocument &&
+                                                videoPayload==YouTubePayload::none && incoming.method=="GET" &&
+                                                !headers.rangeRequest ? std::string_view(connect.host) : std::string_view{},
+                                                !headers.privateRequest && !headers.signedBody && policy.client_mode()==AppMode::standard, [&] {
                                                     if (denial) {
                                                         record_block(connect.host, denial);
                                                         record_request(connect.host, incoming.target, secure, {denial});
@@ -1031,8 +1432,86 @@ bool relay_upstream(auto& stream, const ConnectRequest& connect, const Request& 
     return false;
 }
 
-void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_view bytes,
-                       const FilterPolicy& policy, bool secure, bool inspect = true) {
+// Only complete responses can transition back to reading a request.
+std::counting_semaphore<12> idleSlots(12);
+struct Persistence {
+    bool reserved{}, ready{};
+    void reset() {
+        if (reserved) idleSlots.release();
+        reserved=ready=false;
+    }
+    ~Persistence() { reset(); }
+};
+
+template<typename Stream> struct MeasuredStream {
+    Stream& base;
+    RequestMeter& meter;
+    Persistence* persist{};
+    bool chunked=false;
+    std::uint64_t remaining{};
+    bool read(std::string& input) { return base.read(input); }
+    bool raw(std::string_view data) {
+        if (!base.write(data)) return false;
+        meter.bytes+=data.size();
+        return true;
+    }
+    bool begin(std::string_view headers) {
+        if (!persist || !headers.starts_with("HTTP/1.1 200 ") || !headers.ends_with("\r\n\r\n") ||
+            !idleSlots.try_acquire()) return raw(headers);
+        persist->reserved=true;
+        bool length=false;
+        std::string out;
+        auto rest=headers;
+        while (rest.size()>2) {
+            const auto end=rest.find("\r\n");
+            if (!end || end==rest.npos) return false;
+            const auto line=rest.substr(0,end);
+            rest.remove_prefix(end+2);
+            const auto colon=line.find(':');
+            const auto name=ascii_lower(line.substr(0,colon));
+            if (name=="connection") continue;
+            if (name=="transfer-encoding") return false;
+            if (name=="content-length") {
+                if (length || colon==line.npos) return false;
+                const auto field=trim_header_value(line.substr(colon+1));
+                const auto [last,error]=std::from_chars(field.data(),field.data()+field.size(),remaining);
+                if (error!=std::errc{} || last!=field.data()+field.size()) return false;
+                length=true;
+            }
+            out.append(line).append("\r\n");
+        }
+        chunked=!length;
+        if (chunked) out+="Transfer-Encoding: chunked\r\n";
+        out+="Connection: keep-alive\r\nKeep-Alive: timeout=2\r\n\r\n";
+        return raw(out);
+    }
+    bool write(std::string_view data) {
+        if (data.empty()) return true;
+        if (!persist || !persist->reserved) return raw(data);
+        if (!chunked) {
+            if (data.size()>remaining) return false;
+            remaining-=data.size();
+            return raw(data);
+        }
+        char hex[24];
+        const auto result=std::to_chars(hex,hex+sizeof(hex),data.size(),16);
+        std::string frame;
+        frame.reserve(data.size()+24);
+        frame.append(hex,result.ptr).append("\r\n").append(data).append("\r\n");
+        return raw(frame);
+    }
+    bool complete() {
+        if (!persist || !persist->reserved) return true;
+        if (remaining || (chunked && !raw("0\r\n\r\n"))) return false;
+        persist->ready=true;
+        return true;
+    }
+};
+
+void relay_web_request(auto& transport, const ConnectRequest& connect, std::string_view bytes,
+                       const FilterPolicy& policy, bool secure, bool inspect = true, Persistence* persistence=nullptr) {
+    RequestMeter measurement;
+    MeasuredStream stream{transport,measurement};
     const auto request = parse_request(bytes);
     const auto videoPayload = secure && policy.youtube().ads ? youtube_payload(connect.host, request.method, request.target) : YouTubePayload::none;
     const auto headers = request.method.empty() ? std::nullopt
@@ -1042,8 +1521,15 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
         reply(stream, "400 Bad Request");
         return;
     }
-    const auto decision = policy.request_decision(connect.host, request.target, secure,
-        {headers->initiator, headers->resource, headers->party});
+    if (persistence && request.method=="GET" && !headers->closeAfter && !headers->bodyBytes &&
+        !headers->expectContinue && !headers->rangeRequest && videoPayload==YouTubePayload::none)
+        stream.persist=persistence;
+    const auto policyReason=inspect && (telemetryEnabled || hasVotes) ?
+        activity_block(connect.host,current_request_app()):std::string_view{};
+    const auto decision = !policyReason.empty() ?
+        RequestDecision{{BlockReason::builtIn,policyReason,connect.host}} :
+        !inspect && policy.client_mode()==AppMode::bypass ? RequestDecision{{},"App policy","Bypass"} : policy.request_decision(connect.host, request.target, secure,
+        {headers->initiator, headers->resource, headers->party, request.method});
     if (decision.block) {
         record_block(connect.host, decision.block);
         record_request(connect.host, request.target, secure, decision);
@@ -1077,10 +1563,10 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
                 "X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n"
                 "Cache-Control: private, max-age=31536000, immutable\r\n"
                 "Connection: close\r\nContent-Length: " + std::to_string(sheet->css.size()) + "\r\n\r\n";
-            if (stream.write(response)) stream.write(sheet->css);
+            if (stream.begin(response) && stream.write(sheet->css)) stream.complete();
         } else reply(stream, "404 Not Found");
-    } else if (!relay_upstream(stream, connect, request, *headers, policy, videoPayload, secure, decision, inspect)) {
-        const BlockDecision failure{BlockReason::inspectionFailure, "FW3 Guard HTTP 502"};
+    } else if (std::string stage; !relay_upstream(stream, connect, request, *headers, policy, videoPayload, secure, decision, inspect, stage, measurement)) {
+        const BlockDecision failure{BlockReason::inspectionFailure, stage};
         record_block(connect.host, failure);
         record_request(connect.host, request.target, secure, {failure});
         reply(stream, "502 Bad Gateway");
@@ -1092,9 +1578,9 @@ void relay_web_request(auto& stream, const ConnectRequest& connect, std::string_
 std::vector<std::string> inspection_addresses(std::string_view host) {
     const auto resolver = inspectionResolver.load();
     if (!resolver) return {};
-    auto addresses = resolver->resolve(host, DnsRecordType::ipv4).addresses;
-    if (addresses.empty()) addresses = resolver->resolve(host, DnsRecordType::ipv6).addresses;
-    return addresses;
+    auto result=recover_lookup([&](DnsRecordType type) { return resolver->resolve(host, type); });
+    publish_network();
+    return std::move(result.addresses);
 }
 
 bool configure_dpi_relay(std::uint16_t port) {
@@ -1108,9 +1594,33 @@ bool configure_dpi_relay(std::uint16_t port) {
     return true;
 }
 
-void configure_inspection_dns(const NetworkSettings& settings) {
-    inspectionResolver.store(std::make_shared<CloudflareDns>(settings.activeResolver));
+void network_changed() noexcept { networkReset=true; }
+void stop_preparation() {
+    std::unique_lock lock(warmMutex);
+    warming=false;
+    warmIdle.wait(lock,[]{return !running;});
+}
+bool configure_inspection_dns(const NetworkSettings& settings,bool startup) {
+    static std::string endpoint,backup;
+    const auto alternate=std::ranges::find(settings.resolvers,settings.backupResolver)!=settings.resolvers.end()?
+        settings.backupResolver:std::string{};
+    const bool reset=networkReset.exchange(false) || startup || endpoint!=settings.activeResolver || backup!=alternate;
+    std::lock_guard lock(warmMutex);
+    if (reset) {
+        endpoint=settings.activeResolver;
+        backup=alternate;
+        if (auto session=make_upstream_session()) directSession.store(std::move(session));
+        inspectionResolver.store(std::make_shared<CloudflareDns>(endpoint,backup));
+        preparedHosts.clear();
+        patterns.clear();
+        quality={};
+    }
+    if (!startup && !reset) { preparedHosts.clear(); patterns.clear(); }
+    tlsEnabled=settings.tlsPreparation;
+    warming=settings.acceleration;
+    webCache.reset(settings.acceleration);
     inspectionDetectorGuard.store(settings.defuseDetectors);
+    return reset;
 }
 
 bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& policy) {
@@ -1132,9 +1642,10 @@ bool inspect_http(SOCKET socket, std::string_view received, const FilterPolicy& 
         reply(stream, "400 Bad Request");
         return true;
     }
-    const auto action = policy.connect_action(connection.host);
+    const auto mode=policy.client_mode();
+    const auto action = policy.app_action(connection.host,mode,false);
     if (action == ConnectAction::block) {
-        const auto decision = policy.host_block(connection.host);
+        const auto decision = mode==AppMode::blocked ? BlockDecision{BlockReason::userPath,"App policy","Network blocked"} : policy.host_block(connection.host);
         record_block(connection.host, decision);
         record_request(connection.host, separator == target.npos ? std::string_view("/") : target.substr(separator),
                        false, {decision});
@@ -1223,18 +1734,45 @@ bool inspection_certificate_is_trusted(std::string_view id, std::string_view hos
 }
 
 void inspect_https(SOCKET client, const ConnectRequest& connect, std::string_view initialBytes,
-                   const FilterPolicy& policy, PCCERT_CONTEXT certificate) {
+                   const FilterPolicy& policy, PCCERT_CONTEXT certificate, const std::function<bool()>& current) {
     SecureServerStream tls(client);
     const auto handshake = tls.handshake(certificate, initialBytes);
     if (handshake != HandshakeResult::established) {
-        if (handshake == HandshakeResult::failed) record_block(connect.host, {BlockReason::inspectionFailure, "FW3 Guard"});
+        if (handshake == HandshakeResult::noHandshake) return;
+        std::string_view source = "Client TLS handshake";
+        if (handshake == HandshakeResult::certificateRejected) {
+            source = "Client rejected Guard certificate";
+            if (connect.port == 443 && policy.permits_temporary_tunnel(connect.host)) {
+                const auto result = browserCompatibility.observe(connect.host, current_request_app(),
+                    GetTickCount64(), BrowserCompatibility::Trigger::certificate);
+                if (result == certificateTunnelSource) source = result;
+            }
+        }
+        const BlockDecision failure{BlockReason::inspectionFailure, source};
+        record_block(connect.host, failure);
+        record_request(connect.host, {}, true, {failure});
         return;
     }
-    std::string incoming;
-    do {
-        if (!tls.read(incoming)) return;
-    } while (incoming.size() < maxRequestHeader && incoming.find("\r\n\r\n") == incoming.npos);
-    relay_web_request(tls, connect, incoming, policy, true);
+    Persistence persist;
+    for (unsigned i=0;i<48;++i) {
+        std::string incoming;
+        const auto until=GetTickCount64()+(i?2000:3000);
+        do {
+            const auto now=GetTickCount64();
+            if (now>=until) return;
+            const DWORD timeout=static_cast<DWORD>(until-now);
+            if (setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout)) ||
+                !tls.read(incoming)) return;
+        } while (incoming.size()<maxRequestHeader && incoming.find("\r\n\r\n")==incoming.npos);
+        persist.reset();
+        if (i && !current()) break;
+        if (i) ++reusedClients;
+        const DWORD timeout=3000;
+        setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout));
+        relay_web_request(tls,connect,incoming,policy,true,true,
+                          i<47 && webCache.active() && current() ? &persist : nullptr);
+        if (!persist.ready || !current()) break;
+    }
     tls.finish();
 }
 

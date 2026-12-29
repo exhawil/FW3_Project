@@ -7,6 +7,10 @@
 
 #include <cstdint>
 #include <span>
+#include <mutex>
+#include <unordered_map>
+#include <memory>
+#include "accelerator.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +27,14 @@ struct DefaultAllowedSite {
 
 [[nodiscard]] std::span<const DefaultAllowedSite> default_allowed_sites();
 
+namespace head_filter {
+struct Hint { std::string host; bool tls; unsigned priority=1; };
+using Hints=std::vector<Hint>;
+struct Plan {
+    std::vector<std::pair<std::size_t,std::size_t>> cuts;
+    Hints hints;
+};
+}
 class FilterPolicy {
 public:
     FilterPolicy(std::vector<std::string> allowedHosts, std::vector<PathRule> pathRules,
@@ -34,6 +46,16 @@ public:
     [[nodiscard]] FilterPolicy with_inspected_domains(std::vector<std::string> domains) const;
     [[nodiscard]] FilterPolicy with_app_inspection_exceptions(std::vector<AppInspectionException> exceptions) const;
     [[nodiscard]] FilterPolicy with_request_inspection_exceptions(std::vector<RequestInspectionException> exceptions) const;
+    FilterPolicy with_apps(std::vector<AppPolicy> apps) const {
+        auto copy=*this;
+        copy.apps_=std::move(apps);
+        return copy;
+    }
+    const auto& apps() const { return apps_; }
+    AppMode client_mode() const {
+        return apps_.empty()?AppMode::standard:app_mode(apps_,current_request_app());
+    }
+    ConnectAction app_action(std::string_view host, AppMode mode, bool secure) const;
     [[nodiscard]] YouTubeOptions youtube() const { return youtube_; }
     [[nodiscard]] FilterPolicy with_youtube(YouTubeOptions options) const {
         auto copy = *this;
@@ -59,7 +81,25 @@ public:
     [[nodiscard]] bool inspects_all() const { return inspectAll_; }
     [[nodiscard]] std::string proxy_auto_config(std::uint16_t port, bool dpiProtection = false) const;
 
+    // Every policy copy has its own memo. Decision source views belong to its immutable rules.
+    struct Memo {
+        mutable std::mutex mutex;
+        mutable std::uint64_t epoch{};
+        mutable std::unordered_map<std::string,RequestDecision> decisions;
+        mutable std::unordered_map<std::string,head_filter::Plan> plans;
+        Memo()=default;
+        Memo(const Memo&) {}
+        Memo& operator=(const Memo&) { decisions.clear(); plans.clear(); return *this; }
+        void check_epoch() const {
+            const auto now=accelerationEpoch.load();
+            if (epoch!=now) { decisions.clear(); plans.clear(); epoch=now; }
+        }
+    };
+    const Memo& memo() const { return memo_; }
 private:
+    Memo memo_;
+    RequestDecision evaluate(std::string_view host,std::string_view target,bool secure,const RequestContext& context) const;
+    std::vector<AppPolicy> apps_;
     std::vector<std::string> allowedHosts_;
     std::vector<std::string> quickHosts_;
     std::vector<std::string> inspectedDomains_;

@@ -31,7 +31,8 @@ public:
     explicit InspectionAuthority(PCCERT_CONTEXT root);
     ~InspectionAuthority();
     [[nodiscard]] bool ready() const;
-    [[nodiscard]] std::shared_ptr<const CERT_CONTEXT> certificate_for(std::string_view hostname);
+    [[nodiscard]] std::shared_ptr<const CERT_CONTEXT> certificate_for(std::string_view hostname, unsigned short port);
+    [[nodiscard]] std::string signed_crl();
 private:
     struct State;
     std::unique_ptr<State> state_;

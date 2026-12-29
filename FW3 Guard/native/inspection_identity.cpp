@@ -86,6 +86,19 @@ bool encode(LPCSTR kind, const void* data, std::vector<BYTE>& bytes, CERT_EXTENS
     return true;
 }
 
+bool subject_key_identifier(NCRYPT_KEY_HANDLE key, std::vector<BYTE>& bytes, CERT_EXTENSION& extension) {
+    DWORD size = 0;
+    if (!CryptExportPublicKeyInfo(key, CERT_NCRYPT_KEY_SPEC, X509_ASN_ENCODING, nullptr, &size)) return false;
+    std::vector<BYTE> buffer(size);
+    const auto info = reinterpret_cast<CERT_PUBLIC_KEY_INFO*>(buffer.data());
+    if (!CryptExportPublicKeyInfo(key, CERT_NCRYPT_KEY_SPEC, X509_ASN_ENCODING, info, &size)) return false;
+    std::array<BYTE, 32> digest{};
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, info->PublicKey.pbData,
+                   info->PublicKey.cbData, digest.data(), static_cast<ULONG>(digest.size()))) return false;
+    CRYPT_DATA_BLOB id{20, digest.data()};
+    return encode(X509_OCTET_STRING, &id, bytes, extension);
+}
+
 Certificate make_certificate(KeyStorage& storage, std::wstring& keyName, std::wstring& host) {
     const bool authority = host == L"*";
     const auto label = authority ? std::wstring(L"CN=FW3 Guard HTTPS Root") : L"CN=FW3 Guard " + host;
@@ -109,13 +122,15 @@ Certificate make_certificate(KeyStorage& storage, std::wstring& keyName, std::ws
     BYTE keyUsageFlags = authority ? CERT_KEY_CERT_SIGN_KEY_USAGE | CERT_CRL_SIGN_KEY_USAGE
                                    : CERT_DIGITAL_SIGNATURE_KEY_USAGE | CERT_KEY_ENCIPHERMENT_KEY_USAGE;
     CRYPT_BIT_BLOB keyUsage{1, &keyUsageFlags, 0};
-    std::array<CERT_EXTENSION, 4> extensions{{
+    std::array<CERT_EXTENSION, 5> extensions{{
         {const_cast<LPSTR>(szOID_SUBJECT_ALT_NAME2), FALSE, {}},
         {const_cast<LPSTR>(szOID_BASIC_CONSTRAINTS2), TRUE, {}},
         {const_cast<LPSTR>(szOID_ENHANCED_KEY_USAGE), TRUE, {}},
-        {const_cast<LPSTR>(szOID_KEY_USAGE), TRUE, {}}
+        {const_cast<LPSTR>(szOID_KEY_USAGE), TRUE, {}},
+        {const_cast<LPSTR>(szOID_SUBJECT_KEY_IDENTIFIER), FALSE, {}}
     }};
-    std::array<std::vector<BYTE>, 4> encoded;
+    std::array<std::vector<BYTE>, 5> encoded;
+    if (!subject_key_identifier(storage.key, encoded[4], extensions[4])) return Certificate(nullptr, CertFreeCertificateContext);
     if ((!authority && !encode(X509_ALTERNATE_NAME, &altNames, encoded[0], extensions[0])) ||
         !encode(X509_BASIC_CONSTRAINTS2, &constraints, encoded[1], extensions[1]) ||
         !encode(X509_ENHANCED_KEY_USAGE, &usage, encoded[2], extensions[2]) ||
@@ -342,7 +357,14 @@ struct InspectionAuthority::State {
     KeyStorage server;
     std::wstring serverKeyName;
     std::vector<BYTE> publicKey;
+    std::array<BYTE, 20> issuerKeyId{};
+    CERT_EXTENSION issuerExtension{const_cast<LPSTR>(szOID_AUTHORITY_KEY_IDENTIFIER2), FALSE, {}};
+    std::vector<BYTE> issuerBytes;
+    CERT_EXTENSION subjectExtension{const_cast<LPSTR>(szOID_SUBJECT_KEY_IDENTIFIER), FALSE, {}};
+    std::vector<BYTE> subjectBytes;
     std::mutex access;
+    std::string crl;
+    ULONGLONG refreshCrl = 0;
     std::map<std::string, std::shared_ptr<const CERT_CONTEXT>, std::less<>> certificates;
 };
 
@@ -370,6 +392,18 @@ InspectionAuthority::InspectionAuthority(PCCERT_CONTEXT root) : state_(std::make
     state_->publicKey.resize(length);
     if (!CryptExportPublicKeyInfo(state_->server.key, CERT_NCRYPT_KEY_SPEC, X509_ASN_ENCODING,
                                  reinterpret_cast<CERT_PUBLIC_KEY_INFO*>(state_->publicKey.data()), &length)) return;
+    if (!subject_key_identifier(state_->server.key, state_->subjectBytes, state_->subjectExtension)) return;
+    DWORD idSize = static_cast<DWORD>(state_->issuerKeyId.size());
+    if (!CertGetCertificateContextProperty(root, CERT_KEY_IDENTIFIER_PROP_ID,
+                                           state_->issuerKeyId.data(), &idSize)) return;
+    CERT_AUTHORITY_KEY_ID2_INFO issuer{};
+    issuer.KeyId = {idSize, state_->issuerKeyId.data()};
+    CERT_ALT_NAME_ENTRY directory{};
+    directory.dwAltNameChoice = CERT_ALT_NAME_DIRECTORY_NAME;
+    directory.DirectoryName = root->pCertInfo->Issuer;
+    issuer.AuthorityCertIssuer = {1, &directory};
+    issuer.AuthorityCertSerialNumber = root->pCertInfo->SerialNumber;
+    if (!encode(X509_AUTHORITY_KEY_ID2, &issuer, state_->issuerBytes, state_->issuerExtension)) return;
     state_->root.reset(CertDuplicateCertificateContext(root));
 }
 
@@ -377,7 +411,41 @@ InspectionAuthority::~InspectionAuthority() = default;
 
 bool InspectionAuthority::ready() const { return state_->root != nullptr; }
 
-std::shared_ptr<const CERT_CONTEXT> InspectionAuthority::certificate_for(std::string_view hostname) {
+// The local CA issues short-lived leaves and retires the whole key pair
+// together. No individual serials are revoked during that lifetime.
+std::string InspectionAuthority::signed_crl() {
+    if (!ready()) return {};
+    std::scoped_lock lock(state_->access);
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const ULARGE_INTEGER t{.LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime};
+    if (t.QuadPart < state_->refreshCrl) return state_->crl;
+    constexpr ULONGLONG minute = 600000000;
+    const ULARGE_INTEGER start{.QuadPart = t.QuadPart - minute};
+    const ULARGE_INTEGER end{.QuadPart = t.QuadPart + 60 * minute};
+    CRL_INFO info{};
+    info.dwVersion = CRL_V2;
+    info.Issuer = state_->root->pCertInfo->Subject;
+    info.SignatureAlgorithm.pszObjId = const_cast<LPSTR>(szOID_RSA_SHA256RSA);
+    info.cExtension = 1;
+    info.rgExtension = &state_->issuerExtension;
+    info.ThisUpdate = {start.LowPart, start.HighPart};
+    info.NextUpdate = {end.LowPart, end.HighPart};
+    DWORD size = 0;
+    auto sign = [&](BYTE* output) {
+        return CryptSignAndEncodeCertificate(state_->signer.key, CERT_NCRYPT_KEY_SPEC, X509_ASN_ENCODING,
+            X509_CERT_CRL_TO_BE_SIGNED, &info, &info.SignatureAlgorithm, nullptr, output, &size);
+    };
+    if (!sign(nullptr)) return {};
+    std::string result(size, '\0');
+    if (!sign(reinterpret_cast<BYTE*>(result.data()))) return {};
+    result.resize(size);
+    state_->crl = result;
+    state_->refreshCrl = end.QuadPart - 5 * minute;
+    return result;
+}
+
+std::shared_ptr<const CERT_CONTEXT> InspectionAuthority::certificate_for(std::string_view hostname, unsigned short port) {
     if (!ready() || !valid_hostname(hostname)) return {};
     std::scoped_lock lock(state_->access);
     if (auto found = state_->certificates.find(hostname); found != state_->certificates.end()) {
@@ -391,13 +459,24 @@ std::shared_ptr<const CERT_CONTEXT> InspectionAuthority::certificate_for(std::st
     CERT_ALT_NAME_INFO san{1, &entry};
     LPSTR ekuOid = const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH);
     CERT_ENHKEY_USAGE usage{1, &ekuOid};
-    std::array<CERT_EXTENSION, 2> extensions{{
+    auto url = L"http://127.0.0.1:" + std::to_wstring(port) + L"/fw3guard.crl";
+    CERT_ALT_NAME_ENTRY location{};
+    location.dwAltNameChoice = CERT_ALT_NAME_URL;
+    location.pwszURL = url.data();
+    CRL_DIST_POINT point{};
+    point.DistPointName.dwDistPointNameChoice = CRL_DIST_POINT_FULL_NAME;
+    point.DistPointName.FullName = {1, &location};
+    CRL_DIST_POINTS_INFO distribution{1, &point};
+    std::array<CERT_EXTENSION, 5> extensions{{
+        {const_cast<LPSTR>(szOID_CRL_DIST_POINTS), FALSE, {}},
         {const_cast<LPSTR>(szOID_SUBJECT_ALT_NAME2), TRUE, {}},
-        {const_cast<LPSTR>(szOID_ENHANCED_KEY_USAGE), FALSE, {}}
+        {const_cast<LPSTR>(szOID_ENHANCED_KEY_USAGE), FALSE, {}},
+        state_->issuerExtension, state_->subjectExtension
     }};
-    std::array<std::vector<BYTE>, 2> extensionBytes;
-    if (!encode(X509_ALTERNATE_NAME, &san, extensionBytes[0], extensions[0]) ||
-        !encode(X509_ENHANCED_KEY_USAGE, &usage, extensionBytes[1], extensions[1])) return {};
+    std::array<std::vector<BYTE>, 3> extensionBytes;
+    if (!encode(X509_CRL_DIST_POINTS, &distribution, extensionBytes[0], extensions[0]) ||
+        !encode(X509_ALTERNATE_NAME, &san, extensionBytes[1], extensions[1]) ||
+        !encode(X509_ENHANCED_KEY_USAGE, &usage, extensionBytes[2], extensions[2])) return {};
     const auto subject = L"CN=" + dns;
     DWORD subjectLength = 0;
     if (!CertStrToNameW(X509_ASN_ENCODING, subject.c_str(), CERT_X500_NAME_STR, nullptr, nullptr, &subjectLength, nullptr)) return {};

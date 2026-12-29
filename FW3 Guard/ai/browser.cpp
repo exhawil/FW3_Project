@@ -185,13 +185,13 @@ void update(Db& db, std::string_view action, const Item& item) {
     else if (action!="reset") db.exec("UPDATE state SET pending=pending+1,last='changed' WHERE id=1");
     db.exec("COMMIT");
 }
-Scores run(const Model& m, const Batch& input) {
+Scores run(const Model& m, const Batch& input, unsigned count = 16) {
     static std::optional<Model> loaded;
     if (!loaded || memcmp(&*loaded,&m,sizeof(m))) {
         release_npu();
         loaded=m;
     }
-    const auto scores=infer(m,input);
+    const auto scores=infer(m,input,count);
     for (float p:scores) check(std::isfinite(p) && p>=0 && p<=1);
     return scores;
 }
@@ -218,7 +218,7 @@ std::string scan(Db& db, std::string_view raw) {
             if (query.next()) labels[count]=query.number(0);
             ++count;
         }
-        auto scores=run(m,batch);
+        auto scores=run(m,batch,count);
         for (int i=0;i<count;++i) {
             if (total++) out << ',';
             out << '[' << int(scores[i]*1000) << ',' << labels[i] << ']';
@@ -372,7 +372,7 @@ std::string dispatch(const fs::path& path, std::string_view cmd) {
     return status(db);
 }
 
-// Return only built-in selectors and switches, even when the NPU is off.
+// Return only built-in selectors and switches, even when AI analysis is off.
 std::string youtube_style() {
     fw3::guard::YouTubeOptions options;
     auto path=database().parent_path()/L"network.txt";

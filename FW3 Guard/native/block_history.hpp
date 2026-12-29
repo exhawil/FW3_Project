@@ -34,11 +34,28 @@ struct RequestDecision {
     std::string rule;
 };
 
+struct TrafficStats {
+    std::uint64_t requests{}, hits{}, saved{}, removed{}, bytes{}, blocked{}, failures{}, stored{};
+    std::uint64_t dnsQueries{}, dnsHits{}, joined{}, refreshed{}, prefetched{}, tlsPrepared{}, tlsReused{};
+    std::uint64_t scanned{},infected{},scanErrors{},scanSkipped{};
+    std::uint64_t dnsSwitches{},dnsBackup{},merged{},http2{},overlap{};
+    std::uint64_t clientReuse{}, early{}, plans{}, decisions{}, skipped{};
+};
+TrafficStats traffic_stats();
+void update_network_stats(const TrafficStats& stats);
+struct RequestMeter {
+    std::uint64_t start{}, wait{}, bytes{}, saved{}, removed{};
+    bool hit{}, stored{};
+    RequestMeter();
+    ~RequestMeter();
+};
 struct RequestLogEntry {
     std::uint64_t id = 0, time = 0;
     std::string host, target, source, rule;
     BlockReason reason = BlockReason::none;
     bool secure = true;
+    std::wstring app;
+    std::uint64_t elapsedMs{}, upstreamMs{}, bytes{};
 };
 
 struct RequestLogCursor {

@@ -27,6 +27,7 @@ struct Channel {
     uint64_t revision, scans, hits;
     Sample pending[64];
     Result results[128];
+    bool cpu;
 };
 struct Lock {
     HANDLE mutex;
@@ -48,7 +49,7 @@ struct Link {
         TOKEN_STATISTICS stats{};
         DWORD length{};
         if (!GetTokenInformation(GetCurrentProcessToken(), TokenStatistics, &stats, sizeof(stats), &length)) return {};
-        return L"Local\\FW3.Guard.NPU.1." + std::to_wstring(stats.AuthenticationId.HighPart) + L"." +
+        return L"Local\\FW3.Guard.AI.2." + std::to_wstring(stats.AuthenticationId.HighPart) + L"." +
                std::to_wstring(stats.AuthenticationId.LowPart);
     }
     explicit Link(bool create = false) {

@@ -6,6 +6,10 @@
 #include "proxy_journal.hpp"
 
 #include <sddl.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <powrprof.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +25,47 @@ namespace {
 
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 constexpr DWORD actionTimeout = 12000;
+
+// Network/power callbacks only signal an event. Rebuild pools on the proxy
+// thread, keeping existing sessions alive until their requests finish.
+class NetworkEvents {
+    HANDLE ip{};
+    HPOWERNOTIFY power{};
+    static void CALLBACK address_changed(void* context, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) {
+        network_changed();
+        SetEvent(context);
+    }
+    static ULONG CALLBACK resumed(void* context, ULONG event, void*) {
+        if (event==PBT_APMRESUMEAUTOMATIC || event==PBT_APMRESUMESUSPEND) { network_changed(); SetEvent(context); }
+        return ERROR_SUCCESS;
+    }
+public:
+    explicit NetworkEvents(HANDLE refresh) {
+        NotifyUnicastIpAddressChange(AF_UNSPEC,address_changed,refresh,FALSE,&ip);
+        DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS callback{resumed,refresh};
+        PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK,&callback,&power);
+    }
+    ~NetworkEvents() {
+        if (power) PowerUnregisterSuspendResumeNotification(power);
+        if (ip) CancelMibChangeNotify2(ip);
+    }
+};
+
+bool listener_alive(INTERNET_PORT port) {
+    using Http=std::unique_ptr<void,decltype(&WinHttpCloseHandle)>;
+    Http session(WinHttpOpen(nullptr,WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
+    if (!session || !WinHttpSetTimeouts(session.get(),1000,1500,1500,1500)) return false;
+    Http connection(WinHttpConnect(session.get(),L"127.0.0.1",port,0),WinHttpCloseHandle);
+    if (!connection) return false;
+    Http request(WinHttpOpenRequest(connection.get(),L"GET",L"/fw3guard.health",nullptr,nullptr,nullptr,
+                                    WINHTTP_FLAG_REFRESH),WinHttpCloseHandle);
+    DWORD disabled=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES|WINHTTP_DISABLE_AUTHENTICATION;
+    DWORD code{}, size=sizeof(code);
+    return request && WinHttpSetOption(request.get(),WINHTTP_OPTION_DISABLE_FEATURE,&disabled,sizeof(disabled)) &&
+        WinHttpSendRequest(request.get(),nullptr,0,nullptr,0,0,0) && WinHttpReceiveResponse(request.get(),nullptr) &&
+        WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&code,&size,nullptr) &&
+        code==204;
+}
 
 struct Objects {
     std::wstring prefix;
@@ -310,6 +355,7 @@ ProtectionResult run_protection_worker(const ProtectionSettings& settings) {
     }
     auto saved = read_filter_cache();
     const BlockHistorySession history;
+    NetworkEvents networkEvents(refresh.get());
     std::optional<WindowsProxy> base;
     std::jthread updater;
     const auto signalStop = [handle = stop.get()](void*) { SetEvent(handle); };
@@ -353,8 +399,36 @@ ProtectionResult watch_protection(unsigned long workerPid) {
     if (!objects) return ProtectionResult::startupFailed;
     const Handle worker(OpenProcess(SYNCHRONIZE, FALSE, workerPid), CloseHandle);
     const auto ready = objects->openEvent(L"watch-ready");
-    if (!worker || !ready || !SetEvent(ready.get()) || WaitForSingleObject(worker.get(), INFINITE) != WAIT_OBJECT_0) {
-        return ProtectionResult::startupFailed;
+    const auto stop=objects->openEvent(L"stop");
+    const auto started=objects->openEvent(L"ready");
+    if (!worker || !ready || !stop || !started || !SetEvent(ready.get())) return ProtectionResult::startupFailed;
+    unsigned failures=0;
+    INTERNET_PORT port{};
+    for (;;) {
+        const auto signal=WaitForSingleObject(worker.get(),failures?5000:30000);
+        if (signal==WAIT_OBJECT_0) break;
+        if (signal!=WAIT_TIMEOUT) return ProtectionResult::startupFailed;
+        if (WaitForSingleObject(stop.get(),0)!=WAIT_TIMEOUT || WaitForSingleObject(started.get(),0)!=WAIT_OBJECT_0)
+            continue;
+        if (!port) {
+            const auto journal=read_proxy_journal(journal_path());
+            if (!journal) continue;
+            URL_COMPONENTS url{sizeof(URL_COMPONENTS)};
+            url.dwHostNameLength=DWORD(-1);
+            if (!WinHttpCrackUrl(journal->installed.autoConfigUrl.c_str(),0,0,&url) || !url.nPort ||
+                !url.lpszHostName || std::wstring_view(url.lpszHostName,url.dwHostNameLength)!=L"127.0.0.1") continue;
+            port=url.nPort;
+        }
+        if (listener_alive(port)) { failures=0; continue; }
+        if (++failures<3) continue;
+        const auto proxy=objects->makeMutex(L"proxy");
+        const MutexLock settingsLock(proxy.get(),actionTimeout);
+        if (!settingsLock) continue;
+        if (WaitForSingleObject(worker.get(),0)==WAIT_OBJECT_0) break;
+        if (WaitForSingleObject(stop.get(),0)!=WAIT_TIMEOUT) continue;
+        SetEvent(stop.get());
+        if (!recover(journal_path())) return ProtectionResult::recoveryFailed;
+        return ProtectionResult::ok;
     }
     const auto owner = objects->makeMutex(L"worker");
     const MutexLock lock(owner.get(), 0);

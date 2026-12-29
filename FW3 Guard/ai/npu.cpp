@@ -66,9 +66,12 @@ void check(ze_result_t result, const char* api) {
 }
 #define CALL(fn, ...) check(fn(__VA_ARGS__), #fn)
 struct Engine {
-    HMODULE lib = LoadLibraryExW(L"ze_loader.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    struct Module {
+        HMODULE handle = LoadLibraryExW(L"ze_loader.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ~Module() { if (handle) FreeLibrary(handle); }
+    } lib;
     template <typename T> T load(const char* name) {
-        auto address = lib ? GetProcAddress(lib, name) : nullptr;
+        auto address = lib.handle ? GetProcAddress(lib.handle, name) : nullptr;
         if (!address) throw std::runtime_error(name);
         return reinterpret_cast<T>(address);
     }
@@ -104,7 +107,6 @@ struct Engine {
         if (input) zeMemFree(context, input);
         if (output) zeMemFree(context, output);
         if (context) zeContextDestroy(context);
-        if (lib) FreeLibrary(lib);
     }
     void run() {
         CALL(zeCommandQueueExecuteCommandLists, queue, 1, &list, nullptr);
@@ -186,11 +188,8 @@ struct Engine {
     }
 };
 std::unique_ptr<Engine> instance;
-} // namespace
-void release_npu() {
-    instance.reset();
-}
-Scores infer(const Model& model, const Batch& batch) {
+bool cpuOnly = false;
+Scores infer_npu(const Model& model, const Batch& batch) {
     if (!instance) {
         auto next = std::make_unique<Engine>();
         next->init(model);
@@ -201,6 +200,34 @@ Scores infer(const Model& model, const Batch& batch) {
     engine.run();
     Scores scores;
     std::memcpy(&scores, engine.output, sizeof(scores));
+    return scores;
+}
+} // namespace
+void release_npu() { instance.reset(); }
+bool using_cpu() { return cpuOnly; }
+
+Scores infer(const Model& model, const Batch& batch, unsigned count) {
+    if (count > batch.size()) throw std::invalid_argument("Invalid batch size");
+    if (!cpuOnly) {
+        try {
+            const bool first = !instance;
+            auto scores = infer_npu(model, batch);
+            for (unsigned i = 0; i < count; ++i) {
+                Scores hidden{};
+                if (!std::isfinite(scores[i]) || scores[i] < 0 || scores[i] > 1 ||
+                    (first && std::abs(scores[i] - predict(model, batch[i], hidden)) >= .015f))
+                    throw std::runtime_error("Invalid NPU output");
+            }
+            return scores;
+        } catch (const std::runtime_error&) {
+            // Do not retry discovery on every batch, model change or idle wake.
+            release_npu();
+            cpuOnly = true;
+        }
+    }
+    Scores scores{}, hidden{};
+    for (unsigned i = 0; i < count; ++i)
+        scores[i] = predict(model, batch[i], hidden);
     return scores;
 }
 } // namespace ai

@@ -1,4 +1,9 @@
 #include "block_history.hpp"
+#include "accelerator.hpp"
+#include "activity.hpp"
+#include "gui_messages.hpp"
+#include "protection.hpp"
+#include "download_scan.hpp"
 #include "host_name.hpp"
 #include "proxy_journal.hpp"
 
@@ -19,7 +24,7 @@ constexpr unsigned maxExceptions = 32;
 constexpr std::size_t maxExceptionBytes = 2048;
 constexpr std::uint32_t signature = 0x32484247;
 constexpr unsigned requestCapacity = 320;
-constexpr wchar_t requestMappingSuffix[] = L".requests.v2";
+constexpr wchar_t requestMappingSuffix[] = L".requests.v6";
 
 struct Record {
     std::uint64_t time;
@@ -42,9 +47,14 @@ struct RequestRecord {
     std::array<char, 1025> rule;
     BlockReason reason;
     bool secure;
+    std::array<wchar_t, 128> app;
+    std::uint64_t elapsedMs, upstreamMs, bytes;
 };
 struct SharedRequestLog {
     alignas(8) volatile LONG64 captureUntil;
+    TrafficStats stats;
+    unsigned mode;
+    ActivityTable activity;
     RequestLogCursor position;
     std::array<RequestRecord, requestCapacity> rows;
 };
@@ -55,6 +65,9 @@ struct Session {
     SharedRequestLog* requests = nullptr;
 } session;
 thread_local BlockHistoryClient* currentClient = nullptr;
+thread_local RequestMeter* meter = nullptr;
+thread_local RequestRecord pendingRow{};
+thread_local bool deferLog = false;
 
 std::wstring object_prefix() {
     HANDLE tokenHandle{};
@@ -128,6 +141,7 @@ BlockHistorySession::BlockHistorySession() noexcept {
         open_ = true;
         Handle requestMap(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedRequestLog),
                                             (prefix + requestMappingSuffix).c_str()), CloseHandle);
+        const bool existing=GetLastError()==ERROR_ALREADY_EXISTS;
         Handle requestMutex(CreateMutexW(nullptr, FALSE, (prefix + requestMappingSuffix + L".lock").c_str()), CloseHandle);
         if (!requestMap || !requestMutex) return;
         const Lock requestLock(requestMutex.get(), 200);
@@ -137,6 +151,9 @@ BlockHistorySession::BlockHistorySession() noexcept {
         if (!requests) return;
         FILETIME now{};
         GetSystemTimePreciseAsFileTime(&now);
+        requests->stats = {};
+        requests->mode=0;
+        if (existing) std::memset(&requests->activity,0,sizeof(requests->activity));
         requests->position = {(static_cast<std::uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime, 0};
         InterlockedExchange64(&requests->captureUntil, 0);
         session.requests = requests;
@@ -157,12 +174,162 @@ BlockHistorySession::~BlockHistorySession() {
     session.mutex.reset();
 }
 
+void update_network_stats(const TrafficStats& value) {
+    auto* data=session.requests;
+    if (!data) return;
+    const Lock lock(session.requestMutex.get(),1);
+    if (!lock) return;
+    auto& s=data->stats;
+    s.dnsSwitches=value.dnsSwitches;
+    s.dnsBackup=value.dnsBackup;
+    s.dnsQueries=value.dnsQueries;
+    s.dnsHits=value.dnsHits;
+    s.joined=value.joined;
+    s.refreshed=value.refreshed;
+    s.prefetched=value.prefetched;
+    s.tlsPrepared=value.tlsPrepared;
+    s.tlsReused=value.tlsReused;
+}
+TrafficStats traffic_stats() {
+    const auto prefix = object_prefix();
+    if (prefix.empty()) return {};
+    const Handle mapping(OpenFileMappingW(FILE_MAP_READ,FALSE,(prefix+requestMappingSuffix).c_str()),CloseHandle);
+    const Handle mutex(OpenMutexW(SYNCHRONIZE|MUTEX_MODIFY_STATE,FALSE,
+                       (prefix+requestMappingSuffix+L".lock").c_str()),CloseHandle);
+    if (!mapping || !mutex) return {};
+    auto* view = static_cast<SharedRequestLog*>(MapViewOfFile(mapping.get(),FILE_MAP_READ,0,0,sizeof(SharedRequestLog)));
+    if (!view) return {};
+    const Lock lock(mutex.get(),20);
+    auto result = lock ? view->stats : TrafficStats{};
+    UnmapViewOfFile(view);
+    return result;
+}
+
+RequestMeter::RequestMeter() : start(GetTickCount64()) {
+    meter = this;
+    deferLog = false;
+}
+RequestMeter::~RequestMeter() {
+    meter = nullptr;
+    auto* data = session.requests;
+    if (!data) return;
+    const Lock lock(session.requestMutex.get(),2);
+    if (!lock) return;
+    auto& stats = data->stats;
+    ++stats.requests;
+    stats.scanned=download::scanned;
+    stats.infected=download::detected;
+    stats.scanErrors=download::unavailable;
+    stats.scanSkipped=download::skipped;
+    stats.merged=assetJoined;
+    stats.http2=h2Responses;
+    stats.overlap=h2Multiplexed;
+    stats.clientReuse=reusedClients;
+    stats.early=earlyBodies;
+    stats.plans=planHits;
+    stats.decisions=decisionHits;
+    stats.skipped=skippedWarmups;
+    stats.hits += hit;
+    stats.stored += stored;
+    stats.saved += saved;
+    stats.removed += removed;
+    stats.bytes += bytes;
+    if (deferLog) {
+        pendingRow.elapsedMs = GetTickCount64()-start;
+        pendingRow.upstreamMs = wait;
+        pendingRow.bytes = bytes;
+        pendingRow.id = ++data->position.sequence;
+        data->rows[(pendingRow.id-1)%requestCapacity] = pendingRow;
+    }
+}
+
+namespace {
+std::atomic_uint activityMode{};
+bool background_app(std::wstring_view app) {
+    thread_local DWORD lastPid{};
+    thread_local wchar_t image[513]{};
+    DWORD pid{};
+    GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    if (!pid) return false;
+    if (pid!=lastPid) {
+        image[0]=0;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid),CloseHandle);
+        DWORD n=513;
+        if (!process || !QueryFullProcessImageNameW(process.get(),0,image,&n)) image[0]=0;
+        lastPid=pid;
+    }
+    return image[0] && CompareStringOrdinal(image,-1,app.data(),int(app.size()),TRUE)!=CSTR_EQUAL;
+}
+}
+void notify_activity() {
+    Handle event(OpenEventW(EVENT_MODIFY_STATE,FALSE,activityEvent),CloseHandle);
+    if (!event || !SetEvent(event.get())) notify_filter_cache();
+}
+void configure_activity(unsigned mode) {
+    if (!session.requests) return;
+    const Lock lock(session.requestMutex.get(),100);
+    if (!lock) return;
+    if (!mode && session.requests->mode) {
+        // Forget session data but never reassign an ID a CLI caller may still hold.
+        auto& entries=session.requests->activity.entries;
+        SecureZeroMemory(entries.data(),sizeof(entries));
+    }
+    session.requests->mode=mode;
+    activityMode=mode;
+}
+std::optional<ActivitySnapshot> read_activity(bool notices) {
+    const auto prefix=object_prefix();
+    if (prefix.empty()) return {};
+    const auto name=prefix+requestMappingSuffix;
+    Handle mapping(OpenFileMappingW(FILE_MAP_READ,FALSE,name.c_str()),CloseHandle);
+    Handle mutex(OpenMutexW(SYNCHRONIZE|MUTEX_MODIFY_STATE,FALSE,(name+L".lock").c_str()),CloseHandle);
+    if (!mapping || !mutex) return {};
+    std::unique_ptr<SharedRequestLog,decltype(&UnmapViewOfFile)> view(
+        static_cast<SharedRequestLog*>(MapViewOfFile(mapping.get(),FILE_MAP_READ,0,0,sizeof(SharedRequestLog))),UnmapViewOfFile);
+    if (!view) return {};
+    const Lock lock(mutex.get(),notices?0:80);
+    if (!lock) return {};
+    ActivitySnapshot snapshot{view->mode,view->position.generation,view->activity.sequence};
+    if (!notices || view->mode==2) for (auto& row:view->activity.entries) {
+        if (!row.requests || (notices && !row.newApp) || row.app.back() || row.host.back()) continue;
+        snapshot.rows.push_back(row);
+    }
+    return snapshot;
+}
+
 void record_request(std::string_view host, std::string_view target, bool secure, const RequestDecision& decision) noexcept {
     const auto data = session.requests;
-    if (!data || static_cast<LONG64>(GetTickCount64()) >= InterlockedCompareExchange64(&data->captureUntil, 0, 0)) return;
+    if (!data) return;
+    const bool capture = static_cast<LONG64>(GetTickCount64()) < InterlockedCompareExchange64(&data->captureUntil, 0, 0);
+    const bool analyze=activityMode.load(std::memory_order_relaxed) && host.size()<254 &&
+        host.find('.')!=host.npos && valid_hostname(host) && !host.ends_with(".local") &&
+        host.find_first_not_of("0123456789.")!=host.npos;
+    if (!capture && !decision.block && !analyze) return;
+    const auto app = capture || analyze ? current_request_app() : std::wstring_view{};
+    const bool observe=analyze && !app.empty() && app.size()<513;
+    const bool background=observe && background_app(app);
     const Lock lock(session.requestMutex.get(), 0);
     if (!lock) return;
-    auto& row = data->rows[data->position.sequence++ % requestCapacity];
+    if (decision.block.reason==BlockReason::inspectionFailure) ++data->stats.failures;
+    else if (decision.block && decision.block.reason!=BlockReason::siteDenied) ++data->stats.blocked;
+    if (observe && data->mode) {
+        const auto reason=decision.block.reason;
+        auto& pair=data->activity.lookup(app,host);
+        const bool announce=data->mode==2 && !pair.requests && pair.newApp;
+        pair.observe(GetTickCount64(),background,
+            reason==BlockReason::inspectionFailure || reason==BlockReason::siteDenied,
+            bool(decision.block) && reason!=BlockReason::inspectionFailure && reason!=BlockReason::siteDenied,
+            reason==BlockReason::threatHost || reason==BlockReason::threatUrl);
+        if (announce) if (auto window=FindWindowW(dashboardWindowClass,nullptr)) PostMessageW(window,newApplication,0,0);
+    }
+    if (!capture) return;
+    deferLog = meter != nullptr;
+    auto& row = deferLog ? pendingRow : data->rows[data->position.sequence++ % requestCapacity];
+    row.elapsedMs = row.upstreamMs = row.bytes = 0;
+    const auto file = app.substr(app.find_last_of(L"\\/")+1);
+    const auto length = std::min(file.size(),row.app.size()-1);
+    std::copy_n(file.begin(),length,row.app.begin());
+    row.app[length]=0;
     FILETIME now{};
     GetSystemTimeAsFileTime(&now);
     row.time = (static_cast<std::uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
@@ -214,7 +381,7 @@ std::optional<std::vector<RequestLogEntry>> read_request_log(bool capture, Reque
     for (std::size_t offset = 0; offset < count; ++offset) {
         const auto& row = copy[offset];
         out.push_back({row.id, row.time, std::string(stored(row.host)), std::string(stored(row.target)),
-                       std::string(stored(row.source)), std::string(stored(row.rule)), row.reason, row.secure});
+                       std::string(stored(row.source)), std::string(stored(row.rule)), row.reason, row.secure, std::wstring(stored(row.app)), row.elapsedMs, row.upstreamMs, row.bytes});
     }
     if (cursor) *cursor = position;
     return out;

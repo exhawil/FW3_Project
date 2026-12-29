@@ -7,7 +7,7 @@
 #include <chrono>
 
 namespace fw3::guard {
-// Exercise production observation, IPC, feedback and NPU paths without changing user settings.
+// Exercise production observation, IPC, feedback and inference paths without changing user settings.
 std::filesystem::path guard_data_path() {
     return std::filesystem::temp_directory_path() / ("FW3GuardTest-" + std::to_string(GetCurrentProcessId()));
 }
@@ -23,7 +23,7 @@ template <class F> Snapshot wait_for(F ready) {
     for (int i = 0; i < 300; ++i) {
         auto s = snapshot();
         if (ready(s)) return s;
-        if (s.status == Status::failed) throw std::runtime_error("NPU unavailable");
+        if (s.status == Status::failed) throw std::runtime_error("AI worker unavailable");
         Sleep(30);
     }
     throw std::runtime_error("Timed out");
@@ -48,7 +48,12 @@ int main() try {
     require(!eligible("news.example", "images.example", "/LOGIN"));
     require(!eligible("", "images.example", "/image.png"));
     refresh();
-    wait_for([](const auto& s) { return s.status == Status::ready; });
+    const auto ready = wait_for([](const auto& s) { return s.status == Status::ready; });
+    std::cout << "backend=" << (ready.cpu ? "cpu" : "npu") << "\n";
+    wchar_t system[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(system, MAX_PATH);
+    if (length && length < MAX_PATH && !std::filesystem::exists(std::filesystem::path(system) / "ze_loader.dll"))
+        require(ready.cpu);
     auto page = [] {
         Observer html;
         html.begin("news.example", "news.example", "/story", true);

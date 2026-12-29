@@ -409,12 +409,17 @@ PortResult set_app_port_block(std::wstring_view path, PortProtocol protocol, std
     return PortResult::ok;
 }
 
-PortResult clear_app_port_blocks() {
+PortResult clear_app_port_blocks(bool includeApps) {
     const Apartment com;
     ComPtr<INetFwPolicy2> policy;
     ComPtr<INetFwRules> rules;
     std::vector<Rule> managed;
     if (!com.ready() || !open_firewall(policy, rules) || !read_rules(*rules.Get(), managed)) return PortResult::unavailable;
+    if (includeApps) for (const auto& app:read_network_settings().apps) {
+        if (app.mode!=AppMode::blocked) continue;
+        const auto result=app_firewall(app.executable,false);
+        if (result!=PortResult::ok) return result;
+    }
     if (managed.empty()) return PortResult::ok;
     if (!elevated()) return PortResult::adminRequired;
     bool removed = true;
@@ -425,9 +430,7 @@ PortResult clear_app_port_blocks() {
     return removed ? PortResult::ok : PortResult::unavailable;
 }
 
-PortResult prompt_app_port_block(void* owner, const AppPort& port, bool block) {
-    if (!valid_path(port.path)) return PortResult::invalid;
-    if (elevated()) return set_app_port_block(port.path, port.protocol, port.port, block);
+static PortResult prompt_firewall(void* owner,const std::wstring& arguments) {
     const Apartment com;
     if (!com.ready()) return PortResult::unavailable;
     std::wstring module(maxPath, L'\0');
@@ -435,8 +438,6 @@ PortResult prompt_app_port_block(void* owner, const AppPort& port, bool block) {
     if (!characters || characters >= module.size()) return PortResult::unavailable;
     module.resize(characters);
     const auto cli = std::filesystem::path(module).parent_path() / L"fw3guard.exe";
-    const auto arguments = std::wstring(block ? L"ports block " : L"ports unblock ") + port_protocol_name(port.protocol) +
-        L" " + std::to_wstring(port.port) + L" \"" + port.path + L"\"";
     SHELLEXECUTEINFOW request{};
     request.cbSize = sizeof(request);
     request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -454,4 +455,88 @@ PortResult prompt_app_port_block(void* owner, const AppPort& port, bool block) {
     return static_cast<PortResult>(code);
 }
 
+PortResult prompt_app_port_block(void* owner, const AppPort& port, bool block) {
+    if (!valid_path(port.path)) return PortResult::invalid;
+    if (elevated()) return set_app_port_block(port.path, port.protocol, port.port, block);
+    return prompt_firewall(owner,std::wstring(block ? L"ports block " : L"ports unblock ") +
+        port_protocol_name(port.protocol)+L" "+std::to_wstring(port.port)+L" \""+port.path+L"\"");
+}
+
+PortResult app_firewall(std::wstring_view path,bool block) {
+    if (!valid_path(path) || path.size()>512) return PortResult::invalid;
+    if (!elevated()) return PortResult::adminRequired;
+    const Apartment com;
+    ComPtr<INetFwPolicy2> policy;
+    ComPtr<INetFwRules> rules;
+    if (!com.ready() || !open_firewall(policy,rules)) return PortResult::unavailable;
+    if (block && !firewall_applies(*policy.Get())) return PortResult::policyOverride;
+    const Text app(path), group(ruleGroup);
+    auto id=rule_name(path,PortProtocol::tcp,0);
+    if (id.empty() || !app.value || !group.value) return PortResult::unavailable;
+    const Text names[]{Text(id+L" In"),Text(id+L" Out")};
+    constexpr NET_FW_RULE_DIRECTION directions[]{NET_FW_RULE_DIR_IN,NET_FW_RULE_DIR_OUT};
+    ComPtr<INetFwRule> rule[2];
+    bool exists[2]{};
+    for (int i=0;i<2;++i) {
+        if (!names[i].value) return PortResult::unavailable;
+        auto status=rules->Item(names[i].value,&rule[i]);
+        if (FAILED(status)) {
+            if (status!=HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && status!=HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+                return PortResult::unavailable;
+            if (!block) continue;
+            if (FAILED(CoCreateInstance(__uuidof(NetFwRule),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&rule[i]))) ||
+                FAILED(rule[i]->put_Name(names[i].value)) || FAILED(rule[i]->put_Grouping(group.value)) ||
+                FAILED(rule[i]->put_ApplicationName(app.value)) || FAILED(rule[i]->put_Protocol(NET_FW_IP_PROTOCOL_ANY)) ||
+                FAILED(rule[i]->put_Profiles(NET_FW_PROFILE2_ALL)) || FAILED(rule[i]->put_Direction(directions[i])) ||
+                FAILED(rule[i]->put_Action(NET_FW_ACTION_BLOCK)) || FAILED(rule[i]->put_Enabled(VARIANT_TRUE)))
+                return PortResult::unavailable;
+        } else {
+            Text owner,file;
+            NET_FW_RULE_DIRECTION direction{};
+            NET_FW_ACTION action{};
+            VARIANT_BOOL enabled{};
+            long protocol{},profiles{};
+            if (FAILED(rule[i]->get_Grouping(&owner.value)) || owner.view()!=ruleGroup ||
+                FAILED(rule[i]->get_ApplicationName(&file.value)) || folded(file.view())!=folded(path) ||
+                FAILED(rule[i]->get_Direction(&direction)) || direction!=directions[i] ||
+                FAILED(rule[i]->get_Action(&action)) || action!=NET_FW_ACTION_BLOCK ||
+                FAILED(rule[i]->get_Protocol(&protocol)) || protocol!=NET_FW_IP_PROTOCOL_ANY ||
+                (block && (FAILED(rule[i]->get_Enabled(&enabled)) || enabled!=VARIANT_TRUE ||
+                 FAILED(rule[i]->get_Profiles(&profiles)) || profiles!=NET_FW_PROFILE2_ALL))) return PortResult::conflict;
+            exists[i]=true;
+        }
+    }
+    for (int i=0;i<2;++i) {
+        if (block==exists[i]) continue;
+        if (FAILED(block?rules->Add(rule[i].Get()):rules->Remove(names[i].value))) {
+            if (i && block!=exists[0]) {
+                if (block) rules->Remove(names[0].value);
+                else rules->Add(rule[0].Get());
+            }
+            return PortResult::unavailable;
+        }
+    }
+    return PortResult::ok;
+}
+
+PortResult apply_app_mode(void* owner,std::wstring_view path,AppMode mode) {
+    if (!valid_path(path) || path.size()>512) return PortResult::invalid;
+    const auto previous=app_mode(read_network_settings().apps,path);
+    const bool block=mode==AppMode::blocked;
+    const auto change=[&](bool on){
+        if (!owner || elevated()) return app_firewall(path,on);
+        return prompt_firewall(owner,std::wstring(on?L"apps firewall-on \"":L"apps firewall-off \"")+
+                               std::wstring(path)+L"\"");
+    };
+    const bool transition=(previous==AppMode::blocked)!=block;
+    if (transition || block) {
+        const auto status=change(block);
+        if (status!=PortResult::ok) return status;
+    }
+    if (save_app_mode(path,mode)!=NetworkResult::ok) {
+        if (transition) (void)change(!block);
+        return PortResult::unavailable;
+    }
+    return PortResult::ok;
+}
 } // namespace fw3::guard

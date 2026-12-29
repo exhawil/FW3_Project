@@ -53,7 +53,7 @@ export async function verifyReview({send,attach,until,id,page,changeSwitch}) {
       await delay(150);
       await until(async()=>{
         const doc=await request("DOM.getDocument",{pierce:true,depth:-1});
-        return /section · [^"]+NPU [0-9]+점/.test(JSON.stringify(doc));
+        return /section · [^"]+AI [0-9]+점/.test(JSON.stringify(doc));
       });
     } else if(parent) await button("id","parent");
     await button("data-label",action);

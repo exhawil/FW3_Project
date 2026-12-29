@@ -16,8 +16,8 @@ namespace fw3::guard {
 namespace {
 
 using HttpRequest = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
-constexpr std::size_t maxCachedAnswers = 128;
-constexpr DWORD maxCacheSeconds = 60;
+constexpr std::size_t maxCachedAnswers = 4096;
+constexpr DWORD maxCacheSeconds = 86400;
 
 void free_dns_records(DNS_RECORDW* records) {
     DnsRecordListFree(records, DnsFreeRecordList);
@@ -81,7 +81,8 @@ DnsResult decode_response(DNS_MESSAGE_BUFFER* response, WORD bytes, WORD type, s
 
 } // namespace
 
-CloudflareDns::CloudflareDns(std::string_view url) {
+CloudflareDns::CloudflareDns(std::string_view url,std::string_view backup) {
+    if (!backup.empty() && backup!=url) alternate_=std::make_unique<CloudflareDns>(backup);
     const auto endpoint = parse_https_endpoint(url);
     if (!endpoint) return;
     session_ = WinHttpOpen(L"FW3 Guard", WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -103,13 +104,94 @@ DnsResult CloudflareDns::resolve(std::string_view hostname, DnsRecordType type) 
     const auto key = std::pair{normalize_host(hostname), type};
     const auto& domain = key.first;
     if (!connection_ || !valid_hostname(domain) || domain.find('.') == domain.npos) return {};
-    const auto started = std::chrono::steady_clock::now();
+    const auto now=std::chrono::steady_clock::now();
+    std::shared_ptr<Promise> promise;
+    std::shared_future<DnsResult> waiting;
+    DnsResult fresh;
     {
-        const std::lock_guard lock(cacheMutex_);
-        if (const auto cached = cache_.find(key); cached != cache_.end() && cached->second.expires > started) {
-            return cached->second.result;
+        std::lock_guard lock(cacheMutex_);
+        if (auto it=cache_.find(key); it!=cache_.end() && it->second.expires>now) {
+            ++hits;
+            auto& item=it->second;
+            if (++item.uses<3 || now<item.refreshAfter || pending_.contains(key) ||
+                pending_.size()>=4 || weak_from_this().expired()) return item.result;
+            item.refreshAfter=item.expires;
+            fresh=item.result;
+        }
+        if (auto it=pending_.find(key);it!=pending_.end()) {
+            waiting=it->second;
+            ++joined;
+        } else {
+            promise=std::make_shared<Promise>();
+            pending_.emplace(key,promise->get_future().share());
         }
     }
+    if (waiting.valid()) return waiting.get();
+    if (fresh.status!=DnsStatus::resolved) return fill(key,promise);
+    // Refresh only on active reuse, never from a periodic timer.
+    struct Refresh {
+        std::shared_ptr<const CloudflareDns> dns;
+        Key key;
+        std::shared_ptr<Promise> promise;
+    };
+    auto job=new Refresh{shared_from_this(),key,promise};
+    if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE,void* data) {
+        std::unique_ptr<Refresh> work(static_cast<Refresh*>(data));
+        work->dns->fill(work->key,work->promise);
+    },job,nullptr)) {
+        delete job;
+        std::lock_guard lock(cacheMutex_);
+        pending_.erase(key);
+        promise->set_value({});
+    } else ++refreshed;
+    return fresh;
+}
+
+DnsResult CloudflareDns::fill(const Key& key,const std::shared_ptr<Promise>& promise) const {
+    const auto started=std::chrono::steady_clock::now();
+    DWORD ttl=maxCacheSeconds;
+    ++queries;
+    bool alternate=false;
+    if (alternate_) {std::lock_guard lock(cacheMutex_); alternate=health_.backup(GetTickCount64());}
+    auto secondary=[&] {
+        ++backupQueries;
+        ttl=maxCacheSeconds;
+        return alternate_->connection_ ? alternate_->query_server(key,ttl) : DnsResult{};
+    };
+    DnsResult result;
+    if (alternate) result=secondary();
+    if (!alternate || result.status==DnsStatus::failed) {
+        const auto begin=GetTickCount64();
+        ttl=maxCacheSeconds;
+        result=query_server(key,ttl);
+        if (alternate_) {
+            const auto now=GetTickCount64();
+            {
+                std::lock_guard lock(cacheMutex_);
+                if (alternate) health_={};
+                if (health_.observe(now,now-begin,result.status)) ++switches;
+            }
+            if (!alternate && result.status==DnsStatus::failed) result=secondary();
+        }
+    }
+    const auto life=std::chrono::seconds(ttl);
+    const auto expiry=started+life;
+    {
+        std::lock_guard lock(cacheMutex_);
+        if (result.status==DnsStatus::resolved && expiry>std::chrono::steady_clock::now()) {
+            if (cache_.size()>=maxCachedAnswers && !cache_.contains(key))
+                cache_.erase(std::ranges::min_element(cache_,{},[](const auto& item){return item.second.expires;}));
+            cache_.insert_or_assign(key,CachedAnswer{result,expiry,
+                expiry-std::min(life/5,std::chrono::seconds(15)),0});
+        } else if (result.status!=DnsStatus::failed) cache_.erase(key);
+        pending_.erase(key);
+        promise->set_value(result);
+    }
+    return result;
+}
+
+DnsResult CloudflareDns::query_server(const Key& key,DWORD& ttl) const {
+    const auto& [domain,type]=key;
     const std::wstring queryName(domain.begin(), domain.end());
     const WORD recordType = type == DnsRecordType::ipv4 ? DNS_TYPE_A : DNS_TYPE_AAAA;
     // RFC 8484 recommends transaction ID zero. Set RD and QDCOUNT to one.
@@ -158,21 +240,19 @@ DnsResult CloudflareDns::resolve(std::string_view hostname, DnsRecordType type) 
         if (!WinHttpReadData(request.get(), response.data() + size,
                              static_cast<DWORD>(response.size() - size), &read)) return {};
         if (read == 0) {
-            DWORD ttl = maxCacheSeconds;
-            auto result = decode_response(reinterpret_cast<DNS_MESSAGE_BUFFER*>(response.data()),
-                                          static_cast<WORD>(size), recordType, queryName, ttl);
-            const auto expiry = started + std::chrono::seconds(ttl);
-            if (result.status == DnsStatus::resolved && expiry > std::chrono::steady_clock::now()) {
-                const std::lock_guard lock(cacheMutex_);
-                const auto cached = cache_.find(key);
-                if (cached == cache_.end() && cache_.size() >= maxCachedAnswers) {
-                    cache_.erase(std::ranges::min_element(cache_, {}, [](const auto& entry) { return entry.second.expires; }));
-                }
-                if (cached == cache_.end() || cached->second.expires <= started) {
-                    cache_.insert_or_assign(key, CachedAnswer{result, expiry});
-                }
+            wchar_t ageText[32]{};
+            DWORD length=sizeof(ageText);
+            if (WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_CUSTOM,L"Age",ageText,&length,WINHTTP_NO_HEADER_INDEX)) {
+                wchar_t* last{};
+                const auto age=wcstoul(ageText,&last,10);
+                if (*last || ageText==last) ttl=0;
+                auto result=decode_response(reinterpret_cast<DNS_MESSAGE_BUFFER*>(response.data()),
+                                             static_cast<WORD>(size),recordType,queryName,ttl);
+                ttl=ttl>age ? ttl-age : 0;
+                return result;
             }
-            return result;
+            return decode_response(reinterpret_cast<DNS_MESSAGE_BUFFER*>(response.data()),
+                                          static_cast<WORD>(size), recordType, queryName, ttl);
         }
         size += read;
     }

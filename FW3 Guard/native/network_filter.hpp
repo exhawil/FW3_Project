@@ -18,6 +18,7 @@ struct RequestContext {
     std::string_view initiator;
     ResourceType resource = ResourceType::unknown;
     RequestParty party = RequestParty::unknown;
+    std::string_view method = "GET";
 };
 
 struct NetworkRule {
@@ -33,6 +34,8 @@ struct NetworkRule {
     RequestParty party = RequestParty::unknown;
     bool allow = false, important = false, matchCase = false, exactEnd = false;
     bool documentScope = false;
+    std::uint8_t methods{}, excludedMethods{};
+    RequestParty strictParty = RequestParty::unknown;
     auto operator<=>(const NetworkRule&) const = default;
 };
 

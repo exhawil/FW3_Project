@@ -4,6 +4,7 @@
 #include "inspection_exception.hpp"
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,6 +21,21 @@ struct HttpsEndpoint {
     std::uint16_t port;
 };
 
+enum class AppMode { standard, domains, bypass, blocked };
+struct AppPolicy {
+    std::wstring executable;
+    AppMode mode{};
+    bool operator==(const AppPolicy&) const = default;
+};
+inline std::string_view app_mode_name(AppMode m) {
+    switch (m) {
+        case AppMode::domains: return "domains";
+        case AppMode::bypass: return "bypass";
+        case AppMode::blocked: return "blocked";
+        default: return "standard";
+    }
+}
+AppMode app_mode(std::span<const AppPolicy> apps, std::wstring_view executable);
 struct NetworkSettings {
     std::vector<std::string> filters;
     std::vector<std::string> threats;
@@ -31,8 +47,15 @@ struct NetworkSettings {
     std::vector<AppInspectionException> appInspectionExceptions;
     std::vector<RequestInspectionException> requestInspectionExceptions;
     bool dpiProtection = false;
+    bool acceleration = true;
+    bool tlsPreparation = true;
     bool autoCompatibility = true;
     YouTubeOptions youtube;
+    std::vector<AppPolicy> apps;
+    std::string backupResolver;
+    unsigned activity{};
+    bool telemetry{};
+    std::map<std::string,int> votes;
 };
 
 struct FilterPreset {
@@ -55,6 +78,13 @@ enum class NetworkResult { ok, invalid, duplicate, missing, limit, saveFailed, u
 [[nodiscard]] std::span<const FilterPreset> threat_catalog();
 enum class YouTubeSetting { ads, hideShorts };
 [[nodiscard]] bool set_youtube_option(YouTubeSetting option, bool enabled);
+[[nodiscard]] NetworkResult save_app_mode(std::wstring_view path, AppMode mode);
+[[nodiscard]] bool set_acceleration(bool enabled);
+bool vote_on_pair(std::string key,int choice);
+bool set_activity(unsigned mode);
+bool set_telemetry(bool enabled);
+bool set_backup_resolver(std::string_view url);
+bool set_tls_preparation(bool enabled);
 [[nodiscard]] bool set_auto_compatibility(bool enabled);
 [[nodiscard]] bool set_dpi_protection(bool enabled);
 [[nodiscard]] bool set_adblock_detection_guard(bool enabled);

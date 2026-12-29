@@ -10,7 +10,7 @@
 
 namespace fw3::guard {
 
-enum class HandshakeResult { established, noHandshake, failed };
+enum class HandshakeResult { established, noHandshake, certificateRejected, failed };
 
 // The caller owns the connected socket and the server certificate.
 class SecureServerStream {

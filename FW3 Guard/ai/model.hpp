@@ -26,6 +26,7 @@ inline float predict(const Model& m, const Features& x, Scores& h) {
     }
     return 1.f / (1.f + std::exp(-logit));
 }
-Scores infer(const Model& model, const Batch& batch);
+Scores infer(const Model& model, const Batch& batch, unsigned count = 16);
+bool using_cpu();
 void release_npu();
 } // namespace ai

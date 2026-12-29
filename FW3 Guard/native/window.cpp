@@ -1,5 +1,6 @@
 #include "cloudflare_dns.hpp"
 #include "block_history.hpp"
+#include "activity.hpp"
 #include "ai_detection.hpp"
 #include "app_ports.hpp"
 #include "filter_feed.hpp"
@@ -53,10 +54,10 @@ enum Id {
     themeSystem = 260, themeLight, themeDark, inspectionMode = 299,
     trayOpen = 401, trayToggle, trayOptions, trayExit, trayHistory,
     addException = 430, removeException, showExceptions, refreshHistory, togglePort, refreshPorts,
-    addDomainException, domainExceptionInput, cancelExceptionEdit, appInspectionFromHistory, searchHistorySite, toggleCompatibility,
-    portList = 318, sectionBase = 500, tabBase = 510, exceptionMenu = 520, toggleYouTubeAds, toggleHideShorts
+    addDomainException, domainExceptionInput, cancelExceptionEdit, appInspectionFromHistory, searchHistorySite, toggleCompatibility, toggleAcceleration, clearFilteredCache, choosePolicy, savePolicy,
+    portList = 318, sectionBase = 500, tabBase = 510, exceptionMenu = 520, toggleYouTubeAds, toggleHideShorts, toggleActivity, toggleNotices, toggleTelemetry
 };
-enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist, startup, appInspection, requestExceptions, requestLog, ai, sites, youtube };
+enum class Page { protection, filters, threats, dns, appearance, history, ports, allowlist, startup, appInspection, requestExceptions, requestLog, ai, sites, youtube, apps };
 struct Section {
     const wchar_t* title;
     ui::ToolIcon icon;
@@ -67,13 +68,18 @@ constexpr std::array sections{
     Section{L"보호 설정", ui::ToolIcon::shield, 3, {Page::protection, Page::filters, Page::threats}},
     Section{L"예외 관리", ui::ToolIcon::files, 4, {Page::sites, Page::allowlist, Page::appInspection, Page::requestExceptions}},
     Section{L"활동 기록", ui::ToolIcon::history, 2, {Page::history, Page::requestLog}},
-    Section{L"네트워크", ui::ToolIcon::network, 2, {Page::dns, Page::ports}},
+    Section{L"네트워크", ui::ToolIcon::network, 3, {Page::dns, Page::ports, Page::apps}},
     Section{L"YouTube", ui::ToolIcon::play, 1, {Page::youtube}},
     Section{L"AI 광고 탐지", ui::ToolIcon::filter, 1, {Page::ai}},
     Section{L"일반", ui::ToolIcon::settings, 1, {Page::startup}}
 };
 constexpr std::array tabNames{L"HTTPS 검사", L"광고 필터", L"위험 사이트", L"DNS 서버", L"", L"차단 내역",
-    L"앱 포트", L"기본 허용", L"", L"앱별 HTTPS", L"URL", L"실시간 요청", L"학습 현황", L"사이트", L"YouTube"};
+    L"앱 포트", L"기본 허용", L"", L"앱별 HTTPS", L"URL", L"실시간 요청", L"학습 현황", L"사이트", L"YouTube",L"앱별 정책"};
+constexpr std::array policyNames{L"기본 보호",L"HTTPS 검사 제외",L"광고 필터 제외",L"네트워크 차단"};
+constexpr std::array policyInfo{L"기본 설정에 따라 광고를 차단하고 HTTPS를 검사합니다.",
+    L"도메인 차단은 유지합니다. 위험 주소와 검사 지정 규칙을 우선합니다.",
+    L"광고 차단을 건너뜁니다. 위험 사이트 차단은 유지합니다.",
+    L"Windows 방화벽에서 송수신을 차단합니다. Guard 종료 후에도 유지됩니다."};
 constexpr std::array modeNames{L"연결 차단만 사용", L"전체 사이트 검사", L"지정한 호스트 검사"};
 
 struct Snapshot {
@@ -113,7 +119,7 @@ struct Window {
     HWND listsShortcut = nullptr, dnsShortcut = nullptr;
     std::array<HWND, sections.size()> nav{};
     std::array<HWND, 4> tabs{};
-    HWND themeLabel = nullptr;
+    HWND themeLabel = nullptr, activity{}, notices{}, telemetry{};
     std::array<HWND, 3> formLabel{}, formEdit{};
     std::array<HWND, 3> themes{};
     HWND pageTitle = nullptr, pageHelp = nullptr, optionState = nullptr, modeLabel = nullptr, mode = nullptr;
@@ -126,7 +132,9 @@ struct Window {
     HWND defaultAllowlist = nullptr, inspectDomain = nullptr;
     HWND inspectionHost = nullptr, inspectionApp = nullptr, browseApp = nullptr, addAppException = nullptr, removeAppException = nullptr;
     HWND requestAddress = nullptr, addRequestRule = nullptr, removeRequestRule = nullptr;
-    HWND logDetails = nullptr, logAdd = nullptr;
+    HWND appMode{},applyMode{};
+    unsigned chosenMode{};
+    HWND logDetails = nullptr, logAdd = nullptr, acceleration{}, clearCache{};
     HWND extensionFolder{}, aiToggle{}, aiTrain{}, aiRefresh{};
     guard::detection::Learning learning;
     bool readingLearning{}, training{};
@@ -158,6 +166,7 @@ struct Window {
     bool portsReading = false;
     bool dnsTesting = false;
     bool pending = false, closing = false, loaded = false;
+    std::uint64_t noticeGeneration{},noticeSequence{};
     bool trayAdded = false, exitAfterStop = false, watching = false, viewingExceptions = false;
     UINT shellRestartMessage = 0;
     unsigned modeValue = 0;
@@ -283,6 +292,35 @@ NOTIFYICONDATAW tray_icon(const Window& w) {
     return icon;
 }
 
+void activity_notices(Window& w) {
+    if (!w.trayAdded) return;
+    const auto data=guard::read_activity(true);
+    if (!data) return;
+    if (data->generation!=w.noticeGeneration || data->sequence<w.noticeSequence) {
+        w.noticeGeneration=data->generation;
+        w.noticeSequence=0;
+    }
+    std::wstring summary;
+    unsigned count=0;
+    for (const auto& row:data->rows) {
+        if (row.serial<=w.noticeSequence) continue;
+        if (++count>3) continue;
+        std::wstring app=row.app.data();
+        if (!summary.empty()) summary+=L"\n";
+        summary+=app.substr(app.find_last_of(L"\\/")+1)+L" → ";
+        for (auto p=row.host.data();*p;++p) summary+=wchar_t(*p);
+    }
+    w.noticeSequence=data->sequence;
+    if (!count) return;
+    auto icon=tray_icon(w);
+    icon.uFlags=NIF_INFO;
+    icon.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
+    if (count>3) summary+=L"\n외 "+std::to_wstring(count-3)+L"개 앱";
+    wcscpy_s(icon.szInfoTitle,L"FW3 Guard · 처음 관찰한 앱의 외부 요청");
+    wcsncpy_s(icon.szInfo,summary.c_str(),_TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY,&icon);
+}
+
 void update_tray(Window& w) {
     auto icon = tray_icon(w);
     icon.uFlags = NIF_TIP | NIF_SHOWTIP;
@@ -323,13 +361,11 @@ Snapshot read_snapshot(std::wstring message, bool appLaunch) {
     result.network = guard::read_network_settings();
     result.recent = guard::recent_blocks();
     result.exceptions = guard::quick_exceptions();
-    const auto cache = guard::read_filter_cache();
-    if (cache.rules) {
-        result.hosts = cache.rules->blockedHosts.size();
-        result.elements = cache.rules->hiddenElements.size();
-        result.threats = cache.rules->dangerHosts.size() + cache.rules->dangerUrls.size();
-    }
-    result.filtersFresh = cache.freshFor.count() > 0;
+    const auto cache = guard::filter_summary();
+    result.hosts = cache.hosts;
+    result.elements = cache.elements;
+    result.threats = cache.threats;
+    result.filtersFresh = cache.fresh;
     const auto& p = result.preferences.protection;
     if (!p.certificate.empty()) result.certificateTrusted = guard::protection_certificate_is_trusted(p);
     result.message = std::move(message);
@@ -379,7 +415,7 @@ void layout_options(Window& w) {
     }
     const bool showCatalog = w.page == Page::filters || w.page == Page::threats;
     place(w.optionState, c.rect(left, bottom - 53, right, bottom - 12));
-    place(w.pageTitle, c.rect(left + 25, 12, right - (showCatalog || w.page == Page::ai || w.page == Page::history ? 140 : 0), 44));
+    place(w.pageTitle, c.rect(left + 25, 12, right - (showCatalog || w.page == Page::ai || w.page == Page::history || w.page == Page::requestLog ? 140 : 0), 44));
     const auto& section = active_section(w);
     if (section.count > 1) {
         const int span = right - left + 4;
@@ -417,6 +453,8 @@ void layout_options(Window& w) {
     place(w.entries, c.rect(left, 112, right, w.page == Page::allowlist ? allowlistBottom : listBottom));
     place(w.defaultAllowlist, c.rect(left, allowlistBottom + 13, left + 218, allowlistBottom + 45));
     place(w.inspectDomain, c.rect(right - 168, allowlistBottom + 13, right, allowlistBottom + 45));
+    place(w.appMode,c.rect(left,listBottom+83,right-128,listBottom+115));
+    place(w.applyMode,c.rect(right-120,listBottom+83,right,listBottom+115));
     place(w.inspectionHost, c.rect(left, listBottom + 9, right, listBottom + 37));
     place(w.inspectionApp, c.rect(left, listBottom + 45, right - 100, listBottom + 73));
     place(w.browseApp, c.rect(right - 92, listBottom + 45, right, listBottom + 73));
@@ -426,6 +464,8 @@ void layout_options(Window& w) {
     place(w.addRequestRule, c.rect(left, listBottom + 51, left + 114, listBottom + 82));
     place(w.removeRequestRule, c.rect(left + 124, listBottom + 51, left + 238, listBottom + 82));
     place(w.logDetails, c.rect(left, listBottom + 10, right, listBottom + 73));
+    place(w.acceleration,c.rect(right-120,12,right,44));
+    place(w.clearCache,c.rect(right-130,listBottom+82,right,listBottom+113));
     place(w.logAdd, c.rect(left, listBottom + 82, left + 182, listBottom + 113));
     place(w.aiToggle,c.rect(left,356,right-236,390));
     place(w.aiTrain,c.rect(right-228,356,right-116,390));
@@ -453,11 +493,14 @@ void layout_options(Window& w) {
     place(w.portSwitch, c.rect(left, portBottom + 12, left + 220, portBottom + 44));
     place(w.portRefresh, c.rect(right - 108, portBottom + 12, right, portBottom + 44));
     place(w.portPath, c.rect(left, portBottom + 53, right, portBottom + 80));
-    place(w.themeLabel, c.rect(left, 220, right, 244));
+    place(w.activity, c.rect(left,204,right,240));
+    place(w.notices, c.rect(left,248,right,284));
+    place(w.telemetry, c.rect(left,292,right,328));
+    place(w.themeLabel, c.rect(left,346,right,370));
     const int themeWidth = (right - left - 16) / 3;
     for (int i = 0; i < 3; ++i) {
         const int x = left + i * (themeWidth + 8);
-        place(w.themes[i], c.rect(x, 251, x + themeWidth, 285));
+        place(w.themes[i], c.rect(x, 375, x + themeWidth, 409));
     }
     ui::place_windows(placements);
     InvalidateRect(w.optionsWindow, nullptr, FALSE);
@@ -495,12 +538,18 @@ void tune_options(Window& w) {
     c.set_font(w.youtubeNote);
     for (auto item : {w.youtubeAds, w.hideShorts})
         (void)ui::style_tool_button(item, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
+    (void)ui::style_tool_button(w.acceleration,c,ui::ToolIcon::none,ui::ToolLabel::toggle,true);
+    c.set_font(w.clearCache);
+    c.set_font(w.appMode);
+    c.set_font(w.applyMode);
     (void)ui::style_tool_button(w.compatibility, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.detectors, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.kakaoBannerButton, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.defaultAllowlist, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.automaticProtection, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.aiToggle,c,ui::ToolIcon::none,ui::ToolLabel::toggle,true);
+    for (HWND button:{w.activity,w.notices,w.telemetry})
+        (void)ui::style_tool_button(button,c,ui::ToolIcon::none,ui::ToolLabel::toggle,true);
     (void)ui::style_tool_button(w.windowsStartup, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     (void)ui::style_tool_button(w.portSwitch, c, ui::ToolIcon::none, ui::ToolLabel::toggle, true);
     SendMessageW(w.entries, LB_SETITEMHEIGHT, 0, c.px(49));
@@ -616,11 +665,20 @@ const wchar_t* compatibility_note(std::string_view source) {
 std::wstring request_rule(const guard::RequestLogEntry& entry) {
     if (entry.reason == guard::BlockReason::siteDenied)
         if (const auto note = compatibility_note(entry.source)) return note;
-    if (entry.rule == "Temporary HTTPS compatibility") return L"자동 호환 · 브라우저 HTTPS 연결";
+    if (entry.rule == "Filtered HTML cache") return L"필터링한 페이지 재사용";
+    if (entry.rule == "Temporary HTTPS compatibility") return L"자동 호환 · 앱의 HTTPS 직접 협상";
     if (entry.reason == guard::BlockReason::siteDenied)
         return entry.rule == "Cloudflare challenge" ? L"추가 인증 요청" : L"서버 응답";
     if (guard::event_kind(entry.reason, entry.source) == guard::EventKind::aiBlock) return L"사용자가 광고로 지정한 이미지";
-    if (entry.reason == guard::BlockReason::inspectionFailure) return L"HTTPS 검사 또는 서버 연결 실패";
+    if (entry.reason == guard::BlockReason::inspectionFailure) {
+        if (entry.source.find("DNS") != std::string::npos) return L"주소 확인 실패";
+        if (entry.source.find("TCP") != std::string::npos) return L"서버 연결 실패";
+        if (entry.source.ends_with("temporary tunnel")) return L"검사 인증서 거부 · 2분간 자동 호환";
+        if (entry.source.find("certificate") != std::string::npos) return L"인증서 확인 실패";
+        if (entry.source.find("TLS") != std::string::npos) return L"TLS 협상 실패";
+        if (entry.source.starts_with("Response")) return L"서버 응답 실패";
+        return L"요청 전달 실패";
+    }
     return entry.rule.empty() ? L"적용된 규칙 없음" : wide(entry.rule);
 }
 
@@ -693,6 +751,17 @@ void populate_entries(Window& w, bool dns, bool history) {
         const auto sites = guard::default_allowed_sites();
         entries.reserve(sites.size());
         for (const auto& site : sites) entries.emplace_back(site.domain);
+    } else if (w.page==Page::apps) {
+        for (const auto& rule:w.data.network.apps) {
+            const auto path=std::filesystem::path(rule.executable);
+            const auto file=path.filename().u8string();
+            const auto full=path.u8string();
+            auto key=std::string(reinterpret_cast<const char*>(file.data()),file.size())+'\t';
+            key.append(reinterpret_cast<const char*>(full.data()),full.size());
+            key+='\t';
+            key+=guard::app_mode_name(rule.mode);
+            entries.push_back(std::move(key));
+        }
     } else if (w.page == Page::appInspection) {
         for (const auto& rule : w.data.network.appInspectionExceptions) {
             const auto path = std::filesystem::path(rule.executable).u8string();
@@ -748,9 +817,16 @@ void populate_entries(Window& w, bool dns, bool history) {
     RedrawWindow(w.entries, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
 }
 
+std::wstring traffic_summary() {
+    const auto s=guard::traffic_stats();
+    return L"필터 캐시  "+std::to_wstring(s.hits)+L"회  ·  재사용 "+std::to_wstring(s.saved/1024)+
+           L" KB  ·  제거 "+std::to_wstring(s.removed)+L" B  ·  차단 "+std::to_wstring(s.blocked)+L"건";
+}
+
 void poll_request_log(Window& w) {
     auto rows = guard::read_request_log(true, &w.requestLogCursor);
     if (!rows) return;
+    label(w.pageHelp,traffic_summary());
     w.requestLog = std::move(*rows);
     populate_entries(w, false, false);
     update_request_log_details(w);
@@ -904,6 +980,7 @@ void redraw_options(Window& w, bool populate) {
     const bool history = w.page == Page::history, ports = w.page == Page::ports;
     const bool allowlist = w.page == Page::allowlist;
     const bool startup = w.page == Page::startup;
+    const bool apps=w.page==Page::apps;
     const bool appInspection = w.page == Page::appInspection;
     const bool requestExceptions = w.page == Page::requestExceptions;
     const bool requestLog = w.page == Page::requestLog;
@@ -948,10 +1025,11 @@ void redraw_options(Window& w, bool populate) {
                    L"항목을 선택하면 차단이나 접속 실패 원인을 확인할 수 있습니다.") :
         ports ? L"앱별 수신 포트를 확인합니다. 차단 변경 시 관리자 승인이 필요합니다." :
         allowlist ? L"전체 사이트 검사 시 이 목록의 도메인은 HTTPS 검사를 건너뜁니다." :
+        apps ? L"실행 파일을 선택하세요. 기본 보호를 적용하면 앱별 정책이 해제됩니다." :
         appInspection ? L"지정한 앱과 주소만 HTTPS 검사에서 제외하며 도메인 차단은 유지합니다." :
         requestExceptions ? L"일치하는 주소를 구독 광고 필터에서만 제외합니다." :
-        requestLog ? L"Guard를 거친 요청의 통과 여부와 적용된 규칙을 표시합니다." :
-        L"Guard의 시작 동작과 화면 테마를 설정합니다.");
+        requestLog ? traffic_summary() :
+        L"통신 분석은 보호 중 앱과 도메인별 통계를 메모리에 보관합니다.");
     show_controls({w.modeLabel, w.mode}, protect);
     label(w.mode, modeNames[inspection]);
     enable_control(w.mode, !w.pending);
@@ -968,7 +1046,7 @@ void redraw_options(Window& w, bool populate) {
     show_controls({w.revoke}, manageCertificate && hasCertificate);
     show_controls({w.certTitle, w.certDetail}, protect && inspection > 0);
     show_controls({w.save}, protect);
-    show_controls({w.entries}, filters || threats || dns || history || allowlist || appInspection || requestExceptions || requestLog);
+    show_controls({w.entries}, filters || threats || dns || history || allowlist || apps || appInspection || requestExceptions || requestLog);
     show_controls({w.aiToggle,w.aiTrain,w.aiRefresh,w.extensionFolder},ai);
     if (ai) {
         check_control(w.aiToggle,w.analysis.enabled);
@@ -978,13 +1056,30 @@ void redraw_options(Window& w, bool populate) {
         enable_control(w.extensionFolder,w.analysis.installed);
         label(w.aiTrain,w.training ? L"학습 중…" : L"지금 학습");
     }
-    show_controls({w.logDetails, w.logAdd}, requestLog);
+    show_controls({w.logDetails,w.logAdd,w.acceleration,w.clearCache}, requestLog);
+    if (requestLog) {
+        ui::set_tool_button_enabled(w.acceleration,!w.pending);
+        enable_control(w.clearCache,!w.pending && w.data.network.acceleration);
+        check_control(w.acceleration,w.data.network.acceleration);
+    }
     show_controls({w.requestAddress, w.addRequestRule, w.removeRequestRule}, requestExceptions);
-    show_controls({w.inspectionHost, w.inspectionApp, w.browseApp, w.addAppException, w.removeAppException}, appInspection);
+    show_controls({w.inspectionHost,w.addAppException,w.removeAppException},appInspection);
+    show_controls({w.inspectionApp,w.browseApp},appInspection || apps);
+    show_controls({w.appMode,w.applyMode},apps);
+    if (apps) {
+        label(w.appMode,policyNames[w.chosenMode]);
+        for (auto h:{w.appMode,w.applyMode,w.inspectionApp,w.browseApp}) enable_control(h,!w.pending);
+    }
     show_controls({w.defaultAllowlist, w.inspectDomain}, allowlist);
     check_control(w.defaultAllowlist, w.data.network.defaultAllowedSites);
     ui::set_tool_button_enabled(w.defaultAllowlist, !w.pending);
-    show_controls({w.automaticProtection, w.windowsStartup, w.themeLabel}, startup);
+    show_controls({w.automaticProtection, w.windowsStartup, w.activity,w.notices,w.telemetry,w.themeLabel}, startup);
+    check_control(w.activity,w.data.network.activity!=0);
+    check_control(w.notices,w.data.network.activity==2);
+    check_control(w.telemetry,w.data.network.telemetry);
+    ui::set_tool_button_enabled(w.activity,!w.pending);
+    ui::set_tool_button_enabled(w.notices,!w.pending && w.data.network.activity!=0);
+    ui::set_tool_button_enabled(w.telemetry,!w.pending);
     check_control(w.automaticProtection, w.data.automaticProtection);
     check_control(w.windowsStartup, w.data.windowsStartup.value_or(false));
     ui::set_tool_button_enabled(w.automaticProtection, !w.pending);
@@ -1018,7 +1113,7 @@ void redraw_options(Window& w, bool populate) {
         check_control(item, i == static_cast<std::size_t>(w.data.preferences.theme));
         ui::set_tool_button_enabled(item, !w.pending);
     }
-    if (populate && (filters || threats || dns || history || allowlist || appInspection || requestExceptions || requestLog))
+    if (populate && (filters || threats || dns || history || allowlist || apps || appInspection || requestExceptions || requestLog))
         populate_entries(w, dns, history);
     watch_request_log(w, IsWindowVisible(w.optionsWindow) != FALSE);
     if (requestLog) update_request_log_details(w);
@@ -1087,12 +1182,13 @@ void redraw_options(Window& w, bool populate) {
         using guard::detection::Status;
         const auto& a=w.analysis;
         status=!a.installed ? L"AI 모듈이 없습니다. FW3 Guard 설치를 복구하세요." :
-            !a.enabled ? L"꺼짐 · Intel NPU가 필요합니다." :
-            a.status==Status::starting ? L"Intel NPU에서 모델을 확인하고 있습니다." :
-            a.status==Status::failed ? L"NPU를 사용할 수 없습니다. 기본 차단은 계속 작동합니다." :
+            !a.enabled ? L"AI 광고 탐지 꺼짐" :
+            a.status==Status::starting ? L"AI 모델을 확인하고 있습니다." :
+            a.status==Status::failed ? L"AI 모델을 사용할 수 없습니다. 기본 차단은 계속 작동합니다." :
             a.status==Status::stopped ? L"보호를 켠 뒤 새로 고침하세요." :
-            L"Intel NPU · 분석 "+std::to_wstring(a.scans)+L"건 · 중복 생략 "+std::to_wstring(a.hits)+L"건";
+            std::wstring(a.cpu ? L"CPU · 분석 " : L"Intel NPU · 분석 ")+std::to_wstring(a.scans)+L"건 · 중복 생략 "+std::to_wstring(a.hits)+L"건";
     }
+    if (apps && !w.pending && w.data.message.empty()) status=policyInfo[w.chosenMode];
     label(w.optionState, status);
     if (previousPage != w.page || (protect && (w.drawnMode != inspection ||
         w.drawnCertificateTrusted != w.data.certificateTrusted))) layout_options(w);
@@ -1415,6 +1511,15 @@ void option_command(Window& w, int id) {
         });
         return;
     }
+    if (w.page==Page::requestLog && (id==toggleAcceleration || id==clearFilteredCache)) {
+        work(w,[id,on=!w.data.network.acceleration] {
+            if (id==toggleAcceleration && !guard::set_acceleration(on)) return L"가속 설정 저장 실패";
+            guard::notify_filter_cache();
+            return id==clearFilteredCache ? L"필터 캐시 초기화를 요청했습니다." :
+                on ? L"웹 가속을 켰습니다." : L"웹 가속을 껐습니다.";
+        });
+        return;
+    }
     if (id == toggleCompatibility && w.page == Page::history) {
         work(w, [on = !w.data.network.autoCompatibility] {
             if (!guard::set_auto_compatibility(on)) return L"자동 호환 설정을 저장하지 못했습니다.";
@@ -1434,6 +1539,35 @@ void option_command(Window& w, int id) {
         SetFocus(w.addAppException);
         return;
     }
+    if (w.page==Page::apps && id==choosePolicy) {
+        const auto menu=CreatePopupMenu();
+        if (!menu) return;
+        for (unsigned i=0;i<policyNames.size();++i)
+            AppendMenuW(menu,MF_STRING|(i==w.chosenMode?MF_CHECKED:0),i+1,policyNames[i]);
+        RECT box{};
+        GetWindowRect(w.appMode,&box);
+        const auto selection=ui::track_popup_menu(w.optionsUi,menu,TPM_RETURNCMD|TPM_LEFTALIGN,
+            box.left,box.bottom,w.optionsWindow,{},w.appMode);
+        DestroyMenu(menu);
+        if (selection && selection<=policyNames.size()) {
+            w.chosenMode=selection-1;
+            label(w.appMode,policyNames[w.chosenMode]);
+            label(w.optionState,policyInfo[w.chosenMode]);
+        }
+        return;
+    }
+    if (w.page==Page::apps && id==savePolicy) {
+        std::array<wchar_t,513> file{};
+        GetWindowTextW(w.inspectionApp,file.data(),static_cast<int>(file.size()));
+        work(w,[file,owner=w.optionsWindow,mode=static_cast<guard::AppMode>(w.chosenMode)]()->std::wstring {
+            const auto result=guard::apply_app_mode(owner,file.data(),mode);
+            if (result==guard::PortResult::invalid) return L"실행 파일의 전체 경로를 입력하세요.";
+            if (result!=guard::PortResult::ok) return port_feedback(result,mode==guard::AppMode::blocked);
+            guard::notify_filter_cache();
+            return mode==guard::AppMode::blocked ? L"방화벽 송수신 차단을 적용했습니다." : L"새 연결부터 앱별 정책을 적용합니다.";
+        });
+        return;
+    }
     if (id == browseInspectionApp) {
         std::array<wchar_t, 513> path{};
         OPENFILENAMEW request{sizeof(OPENFILENAMEW)};
@@ -1442,7 +1576,14 @@ void option_command(Window& w, int id) {
         request.lpstrFile = path.data();
         request.nMaxFile = static_cast<DWORD>(path.size());
         request.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-        if (GetOpenFileNameW(&request)) label(w.inspectionApp, path.data());
+        if (GetOpenFileNameW(&request)) {
+            label(w.inspectionApp,path.data());
+            if (w.page==Page::apps) {
+                w.chosenMode=static_cast<unsigned>(guard::app_mode(w.data.network.apps,path.data()));
+                label(w.appMode,policyNames[w.chosenMode]);
+                label(w.optionState,policyInfo[w.chosenMode]);
+            }
+        }
         return;
     }
     if (id == addAppInspectionException || id == removeAppInspectionException) {
@@ -1477,6 +1618,18 @@ void option_command(Window& w, int id) {
             if (result == guard::NetworkResult::limit) return L"검사를 따로 설정할 수 있는 도메인 수가 한도에 도달했습니다.";
             if (result != guard::NetworkResult::ok) return L"도메인의 검사 설정을 저장하지 못했습니다.";
             guard::notify_filter_cache();
+            return L"";
+        });
+        return;
+    }
+    if (id==toggleActivity || id==toggleNotices || id==toggleTelemetry) {
+        auto mode=w.data.network.activity;
+        auto enabled=!w.data.network.telemetry;
+        work(w,[id,mode,enabled] {
+            const bool ok=id==toggleTelemetry ? guard::set_telemetry(enabled) :
+                guard::set_activity(id==toggleActivity ? (mode?0:1) : (mode==2?1:2));
+            if (!ok) return L"통신 분석 설정을 저장하지 못했습니다.";
+            guard::notify_activity();
             return L"";
         });
         return;
@@ -1591,6 +1744,10 @@ void option_command(Window& w, int id) {
         if (current_view(w) == *target) return;
         clear_exception_edit(w);
         w.viewingExceptions = *target == Page::sites;
+        if (w.page==Page::apps || *target==Page::apps) {
+            label(w.inspectionApp,L"");
+            w.chosenMode=0;
+        }
         w.page = w.viewingExceptions ? Page::history : *target;
         if (w.drawnPage == w.page) w.drawnPage.reset();
         w.data.message.clear();
@@ -1833,8 +1990,12 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
         c.text(item.hDC, {box.left + c.px(27), box.top + c.px(4), box.right - c.px(13), box.top + c.px(25)},
                (std::wstring(style.name) + L"  ·  " + wide(entry.host + entry.target)).c_str(), ui::Type::strong, primary);
         const auto rule = request_rule(entry);
+        const auto timing = entry.rule=="Filtered HTML cache" ? std::wstring(L"캐시") :
+            std::to_wstring(entry.elapsedMs)+L" ms · 상위 연결 "+std::to_wstring(entry.upstreamMs)+L" ms";
+        const auto summary = (entry.app.empty()?L"":entry.app+L" · ")+timing+L" · "+
+            std::to_wstring(entry.bytes)+L" B · "+(entry.source.empty()?rule:wide(entry.source));
         c.text(item.hDC, {box.left + c.px(13), box.top + c.px(25), box.right - c.px(13), box.bottom - c.px(5)},
-               (entry.source.empty() ? rule : wide(entry.source) + L" · " + rule).c_str(), ui::Type::caption, secondary);
+               summary.c_str(), ui::Type::caption, secondary);
         if ((flags & ODS_FOCUS) != 0) ui::frame(item.hDC, box, colors.focus, c.px(1));
         return;
     }
@@ -1849,6 +2010,10 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
     std::wstring detail = wide(url);
+    if (w.page==Page::apps && item.itemID<w.data.network.apps.size()) {
+        const auto& itemRule=w.data.network.apps[item.itemID];
+        detail=std::wstring(policyNames[static_cast<unsigned>(itemRule.mode)])+L" · "+itemRule.executable;
+    }
     if (w.page == Page::appInspection && item.itemID < w.data.network.appInspectionExceptions.size()) {
         detail = w.data.network.appInspectionExceptions[item.itemID].executable;
     }
@@ -1999,6 +2164,7 @@ LRESULT CALLBACK entries_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UIN
             const bool ports = GetDlgCtrlID(hwnd) == portList;
             const auto title = ports ? (w.pending || w.portsReading ? L"앱 포트를 조회하는 중" : L"표시할 앱 포트가 없습니다") :
                 w.page == Page::requestLog ? L"표시할 요청이 없습니다" :
+                w.page==Page::apps ? L"모든 앱이 기본 보호를 사용합니다" :
                 w.page == Page::appInspection ? L"등록된 앱별 HTTPS 예외가 없습니다" :
                 w.page == Page::requestExceptions ? L"등록된 URL 예외가 없습니다" :
                 w.page == Page::history ? (w.viewingExceptions ? L"추가한 예외가 없습니다" :
@@ -2006,6 +2172,7 @@ LRESULT CALLBACK entries_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UIN
             const auto hint =
                 w.page == Page::requestLog ? L"보호를 켠 상태에서 웹페이지를 열면 요청이 표시됩니다." :
                 w.page == Page::requestExceptions ? L"HTTP 또는 HTTPS 주소와 파일 경로를 입력하세요." :
+                w.page==Page::apps ? L"찾아보기에서 실행 파일을 선택하세요." :
                 w.page == Page::appInspection ? L"주소와 실행 파일을 입력해 추가하세요." :
                 ports ? (w.pending || w.portsReading ? L"" : L"앱이 포트를 연 뒤 새로 고침하세요.") : w.page == Page::history ? (w.viewingExceptions ?
                 L"차단 내역에서 호스트를 선택해 추가할 수 있습니다." :
@@ -2031,10 +2198,14 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (!w) return DefWindowProcW(hwnd, message, wp, lp);
     switch (message) {
         case WM_CREATE: {
-            for (int i = 0; i < static_cast<int>(sections.size()); ++i)
+            for (int i = 0; i < static_cast<int>(sections.size()); ++i) {
                 w->nav[i] = control(hwnd, L"BUTTON", sections[i].title, WS_TABSTOP | BS_CHECKBOX, sectionBase + i);
+                const auto tip=std::wstring(sections[i].title)+L"  (Ctrl+"+std::to_wstring(i+1)+L") · F6으로 설정과 메뉴 사이 이동";
+                ui::add_tooltip(w->nav[i],tip.c_str());
+            }
             for (int i = 0; i < static_cast<int>(w->tabs.size()); ++i)
                 w->tabs[i] = control(hwnd, L"BUTTON", L"", WS_TABSTOP | BS_CHECKBOX, tabBase + i);
+            for (auto tab:w->tabs) ui::add_tooltip(tab,L"이전 탭 Ctrl+Shift+Tab · 다음 탭 Ctrl+Tab");
             w->pageTitle = control(hwnd, L"STATIC", L"", SS_CENTERIMAGE);
             w->pageHelp = control(hwnd, L"STATIC", L"", SS_LEFT);
             w->optionState = control(hwnd, L"STATIC", L"", SS_LEFT);
@@ -2068,7 +2239,7 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->historyRefresh = button(hwnd, L"새로 고침", refreshHistory);
             w->cancelException = button(hwnd, L"편집 취소", cancelExceptionEdit);
             w->compatibility = control(hwnd, L"BUTTON", L"자동 호환", WS_TABSTOP | BS_CHECKBOX, toggleCompatibility);
-            ui::add_tooltip(w->compatibility, L"Cloudflare가 직접 연 페이지를 거부하거나 추가 인증을 요청하거나 5초 내 3회 거부하면 해당 앱과 호스트의 새 연결에서 10분간 HTTPS 검사와 경로별 차단을 건너뜁니다. 도메인 차단과 DPI는 유지합니다.");
+            ui::add_tooltip(w->compatibility, L"앱이 30초 안에 검사 인증서를 두 번 거부하면 2분간, Cloudflare 인증·반복 거부 시 10분간 해당 앱과 호스트의 새 연결에서 HTTPS 검사와 경로 차단을 쉽니다. 도메인 차단과 DPI는 유지합니다.");
             w->portEntries = control(hwnd, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED |
                 LBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL | WS_BORDER, portList);
             SetWindowSubclass(w->portEntries, entries_proc, 1, reinterpret_cast<DWORD_PTR>(w));
@@ -2092,6 +2263,9 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             SendMessageW(w->inspectionApp, EM_SETLIMITTEXT, 512, 0);
             SendMessageW(w->inspectionHost, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"호스트 또는 *.도메인"));
             SendMessageW(w->inspectionApp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"실행 파일(.exe) 전체 경로"));
+            w->appMode=button(hwnd,policyNames[0],choosePolicy);
+            w->applyMode=button(hwnd,L"정책 적용",savePolicy);
+            ui::add_tooltip(w->applyMode,L"방화벽 차단을 켜거나 끌 때 관리자 승인이 필요합니다.");
             w->browseApp = button(hwnd, L"찾아보기…", browseInspectionApp);
             w->addAppException = button(hwnd, L"예외 추가", addAppInspectionException);
             w->removeAppException = button(hwnd, L"예외 제거", removeAppInspectionException);
@@ -2101,10 +2275,14 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->addRequestRule = button(hwnd, L"예외 추가", addRequestException);
             w->removeRequestRule = button(hwnd, L"예외 제거", removeRequestException);
             w->logDetails = control(hwnd, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 325);
+            w->acceleration=control(hwnd,L"BUTTON",L"웹 가속",WS_TABSTOP|BS_CHECKBOX,toggleAcceleration);
+            w->clearCache=button(hwnd,L"캐시 비우기",clearFilteredCache);
+            ui::add_tooltip(w->acceleration,L"정제한 공개 HTML을 최대 2분간 재사용하고 DNS를 미리 조회합니다. TLS 사전 준비 시 일부 공개 CDN에 인증 정보 없이 HEAD 요청을 보냅니다.");
+            ui::add_tooltip(w->clearCache,L"Guard의 필터 캐시를 비웁니다. 누적 통계는 유지됩니다.");
             w->logAdd = button(hwnd, L"URL 예외 추가", addLogException);
             w->extensionFolder=button(hwnd,L"웹 확장 폴더",webExtension);
             ui::add_tooltip(w->extensionFolder,L"Chrome과 Edge에서 광고를 직접 표시하고 학습할 수 있는 확장 폴더를 엽니다.");
-            w->aiToggle=control(hwnd,L"BUTTON",L"Intel NPU로 분석",WS_TABSTOP|BS_CHECKBOX,toggleAI);
+            w->aiToggle=control(hwnd,L"BUTTON",L"AI로 광고 분석",WS_TABSTOP|BS_CHECKBOX,toggleAI);
             w->aiTrain=button(hwnd,L"지금 학습",trainAI);
             ui::add_tooltip(w->aiTrain,L"웹 확장의 판정으로 학습하고 검증을 통과한 모델만 적용합니다.");
             w->aiRefresh=button(hwnd,L"새로 고침",refreshAI);
@@ -2113,6 +2291,9 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->youtubeNote = control(hwnd, L"STATIC", L"홈, 검색 결과, 추천 영상과 메뉴에서 Shorts를 숨깁니다. 직접 연 Shorts 링크는 계속 재생할 수 있습니다.", SS_LEFT);
             w->automaticProtection = control(hwnd, L"BUTTON", L"앱을 시작할 때 광고 차단 켜기",
                                              WS_TABSTOP | BS_CHECKBOX, toggleAutomaticProtection);
+            w->activity=control(hwnd,L"BUTTON",L"앱별 통신 분석",WS_TABSTOP|BS_CHECKBOX,toggleActivity);
+            w->notices=control(hwnd,L"BUTTON",L"앱의 첫 외부 요청 알림",WS_TABSTOP|BS_CHECKBOX,toggleNotices);
+            w->telemetry=control(hwnd,L"BUTTON",L"알려진 사용 통계 수집 서버 차단",WS_TABSTOP|BS_CHECKBOX,toggleTelemetry);
             w->windowsStartup = control(hwnd, L"BUTTON", L"Windows 로그인 시 트레이에서 실행",
                                          WS_TABSTOP | BS_CHECKBOX, toggleWindowsStartup);
             ui::add_tooltip(w->detectors, L"검사 중인 사이트에서 알려진 감지 전용 스크립트에 대응합니다.");
@@ -2153,6 +2334,17 @@ LRESULT CALLBACK options_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 }
             }
             else if (HIWORD(wp) == LBN_SELCHANGE) {
+                if (w->page==Page::apps) {
+                    const auto i=static_cast<std::size_t>(SendMessageW(w->entries,LB_GETCURSEL,0,0));
+                    if (i<w->data.network.apps.size()) {
+                        const auto& rule=w->data.network.apps[i];
+                        w->chosenMode=static_cast<unsigned>(rule.mode);
+                        label(w->appMode,policyNames[w->chosenMode]);
+                        label(w->inspectionApp,rule.executable);
+                        label(w->optionState,policyInfo[w->chosenMode]);
+                    }
+                    return 0;
+                }
                 if (w->page == Page::requestLog) {
                     update_request_log_details(*w);
                     return 0;
@@ -2440,6 +2632,9 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             w->kakaoBannerFailed = !w->kakaoBanner.enable(hwnd, guard::kakao_banner_enabled());
             if (w->optionsWindow && w->page == Page::filters) redraw_options(*w, false);
             return 0;
+        case guard::newApplication:
+            if (!SetTimer(w->main,6250,250,nullptr)) activity_notices(*w);
+            return 0;
         case guard::closeDashboard:
             if (w->pending) w->closing = true;
             else DestroyWindow(w->main);
@@ -2458,6 +2653,11 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
+            if (wp==6250) {
+                KillTimer(w->main,6250);
+                activity_notices(*w);
+                return 0;
+            }
             if (w->kakaoBanner.handle_timer(wp)) return 0;
             if (wp == trayRetryTimer) {
                 update_tray(*w);
@@ -2535,6 +2735,45 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, message, wp, lp);
 }
+bool navigate_options(Window& w,const MSG& msg) {
+    if (msg.message!=WM_KEYDOWN || w.pending || !IsWindowEnabled(w.optionsWindow)) return false;
+    const auto key=msg.wParam;
+    const bool ctrl=GetKeyState(VK_CONTROL)<0;
+    const auto& group=active_section(w);
+    const int current=static_cast<int>(&group-sections.data());
+    const int count=static_cast<int>(sections.size());
+    auto focus=GetFocus();
+    const int id=GetDlgCtrlID(focus);
+    const bool nav=id>=sectionBase && id<sectionBase+count;
+    const bool tab=id>=tabBase && id<tabBase+group.count;
+    HWND target{};
+    if (key==VK_F6 && !ctrl) {
+        target=w.nav[current];
+        if (nav) {
+            auto next=GetNextDlgTabItem(w.optionsWindow,w.tabs.back(),FALSE);
+            if (next && IsWindowEnabled(next) && IsWindowVisible(next)) target=next;
+        }
+    } else if ((ctrl && key>='1' && key<'1'+sections.size()) ||
+               (nav && !ctrl && (key==VK_UP || key==VK_DOWN))) {
+        const int index=ctrl?int(key-'1'):(id-sectionBase+count+(key==VK_UP?-1:1))%count;
+        target=w.nav[index];
+        option_command(w,sectionBase+index);
+    } else if (group.count>1 && ((ctrl && key==VK_TAB) ||
+               (tab && !ctrl && (key==VK_LEFT || key==VK_RIGHT)))) {
+        int index=0;
+        while (index<group.count && group.pages[index]!=current_view(w)) ++index;
+        const bool back=ctrl?GetKeyState(VK_SHIFT)<0:key==VK_LEFT;
+        index=((ctrl?index:id-tabBase)+group.count+(back?-1:1))%group.count;
+        target=w.tabs[index];
+        option_command(w,tabBase+index);
+    } else return false;
+    if (IsWindowEnabled(target) && IsWindowVisible(target)) {
+        SendMessageW(w.optionsWindow,WM_CHANGEUISTATE,MAKEWPARAM(UIS_CLEAR,UISF_HIDEFOCUS),0);
+        SetFocus(target);
+    }
+    return true;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) {
@@ -2580,6 +2819,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         const auto dialog = w.optionsWindow && (message.hwnd == w.optionsWindow || IsChild(w.optionsWindow, message.hwnd))
             ? w.optionsWindow : hwnd;
+        if (dialog==w.optionsWindow && navigate_options(w,message)) continue;
         if (!IsDialogMessageW(dialog, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
     }
     return static_cast<int>(message.wParam);

@@ -1,4 +1,8 @@
+#define NOMINMAX
 #include "connect_request.hpp"
+#include "accelerator.hpp"
+#include "filtered_head.hpp"
+#include "resource_schedule.hpp"
 #include "filter_policy.hpp"
 #include "host_name.hpp"
 #include "proxy_journal.hpp"
@@ -7,15 +11,21 @@
 #include "adblock_detection.hpp"
 #include "dpi.hpp"
 #include "browser_compatibility.hpp"
+#include "cloudflare_dns.hpp"
+#include "activity.hpp"
 #include "ai_detection.hpp"
 
 #include <windows.h>
 #include <wininet.h>
 
 #include <source_location>
+#include <barrier>
+#include <thread>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 
+#include "../ai/features.hpp"
 using namespace fw3::guard;
 
 namespace {
@@ -30,6 +40,128 @@ bool has(std::string_view text, std::string_view item) { return text.find(item) 
 
 int main(int argc, char** argv) {
     using namespace std::literals;
+    {
+        AssetFlight leader,second;
+        const CacheKey key{"test",1};
+        require(!leader.join(key));
+        leader.release();
+        require(!second.join(key));
+        leader.release();
+        second.release();
+    }
+    {
+        namespace fs=std::filesystem;
+        const auto dir=fs::temp_directory_path()/("guard-cache-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+        require(fs::create_directory(dir));
+        const auto path=dir/L"test.rules";
+        auto replace=[&](const char* contents) {
+            auto tmp=dir/L"pending";
+            std::ofstream(tmp,std::ios::binary)<<"FW3 Guard subscriptions 5\n"<<contents;
+            if (!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING)) {
+                std::fprintf(stderr,"cache replacement error %lu\n",GetLastError());
+                require(false);
+            }
+        };
+        replace("B b.test\nB a.test\nB b.test\n");
+        auto first=read_filter_file(path).rules;
+        require(first && first->blockedHosts==std::vector<std::string>{"a.test","b.test"});
+        require(first==read_filter_file(path).rules);
+        replace("B x.test\nB a.test\nB x.test\n");
+        auto next=read_filter_file(path).rules;
+        require(next && first!=next && next->blockedHosts.back()=="x.test");
+        replace("B truncated.test");
+        require(!read_filter_file(path).rules);
+        replace("B INVALID.test\n");
+        require(!read_filter_file(path).rules);
+        require(fs::remove(path) && !read_filter_file(path).rules && fs::remove(dir));
+    }
+    if (argc==2 && std::string_view(argv[1])=="--filter-bench") {
+        using Clock=std::chrono::steady_clock;
+        auto start=Clock::now();
+        auto first=read_filter_cache();
+        require(first.rules!=nullptr);
+        std::printf("cold %.3f ms\n",std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+        for (int i=0;i<10;++i) {
+            start=Clock::now();
+            auto next=read_filter_cache();
+            require(next.rules && (first.rules==next.rules || *first.rules==*next.rules));
+            std::printf("reload %.3f ms shared=%d\n",std::chrono::duration<double,std::milli>(Clock::now()-start).count(),int(first.rules==next.rules));
+        }
+        const auto hosts=first.rules->blockedHosts.size();
+        std::weak_ptr<const DownloadedRules> weak=first.rules;
+        first.rules.reset();
+        require(weak.expired());
+        start=Clock::now();
+        for (int i=0;i<100;++i) require(filter_summary().hosts==hosts);
+        std::printf("summary mean %.3f ms\n",std::chrono::duration<double,std::milli>(Clock::now()-start).count()/100);
+        return 0;
+    }
+    {
+        OriginIndex origins={{'B',"a",2},{'B',"a",1},{'T',"test /x",0},{'B',"a",1}};
+        origins.finalize();
+        require(origins.find('B',"a")==1 && origins.find('T',"test /x")==0 && origins.find('D',"a")==unsigned(-1));
+        unsigned n=0;
+        origins.each([&](auto,auto,auto){++n;});
+        require(n==3);
+        ResolverHealth health;
+        require(!health.observe(1000,501,DnsStatus::resolved));
+        require(!health.observe(1600,520,DnsStatus::resolved));
+        require(health.observe(2200,520,DnsStatus::resolved) && health.backup(2500) && !health.backup(62200));
+        require(!health.observe(63000,30,DnsStatus::noAddress));
+        require(health.observe(64000,10,DnsStatus::failed));
+        auto table=std::make_unique<ActivityTable>();
+        for (unsigned tick:{100u,300u,300100u,600150u,900100u}) {
+            auto& row=table->lookup(L"browser.exe","local.adguard.org");
+            row.observe(tick,true,true,false,false);
+            require(row.newApp && row.newHost);
+        }
+        auto& sample=table->entries.front();
+        require(sample.requests==5 && sample.regular==3 && sample.background==5 && sample.failures==5 &&
+                sample.interval>299000 && sample.interval<301000);
+        auto& other=table->lookup(L"other.exe","local.adguard.org");
+        require(other.newApp && !other.newHost);
+        const auto pref=pair_key(L"test.exe","api.mixpanel.com");
+        require(pref.size()==64);
+        telemetryEnabled=true;
+        publish_votes({{pref,1}});
+        require(activity_block("api.mixpanel.com",L"test.exe")=="Telemetry");
+        publish_votes({{pref,2}});
+        require(activity_block("api.mixpanel.com",L"test.exe").empty());
+        require(!activity_block("api.mixpanel.com",L"another.exe").empty());
+        telemetryEnabled=false;
+        publish_votes({{pref,-2}});
+        require(activity_block("api.mixpanel.com",L"test.exe")=="Learned app policy");
+        publish_votes({});
+        require(tracker("region.google-analytics.com") && !tracker("notgoogle-analytics.com"));
+        require(suspicious_name("login.xn--example.org") && !suspicious_name("normal.example.org"));
+    }
+    if (argc==2 && std::string_view(argv[1])=="--dns-fallback") {
+        // Fail the primary locally. The only external queries go to the already selected provider.
+        auto dns=std::make_shared<CloudflareDns>("https://127.0.0.1:1/dns-query",read_network_settings().activeResolver);
+        require(dns->resolve("example.com",DnsRecordType::ipv4).status==DnsStatus::resolved);
+        require(dns->resolve("example.org",DnsRecordType::ipv4).status==DnsStatus::resolved);
+        require(dns->switches==1 && dns->backupQueries==2);
+        std::puts("primary failed, 1 switch, 2 successful fallback queries");
+        return 0;
+    }
+    if (argc==2 && std::string_view(argv[1])=="--dns-burst") {
+        auto dns=std::make_shared<CloudflareDns>(read_network_settings().activeResolver);
+        std::barrier sync(16);
+        std::vector<std::jthread> jobs;
+        for (int i=0;i<16;++i) jobs.emplace_back([&]{
+            sync.arrive_and_wait();
+            require(dns->resolve("cdnjs.cloudflare.com",DnsRecordType::ipv4).status==DnsStatus::resolved);
+        });
+        jobs.clear();
+        const auto before=std::chrono::steady_clock::now();
+        for (int i=0;i<1000;++i)
+            require(dns->resolve("cdnjs.cloudflare.com",DnsRecordType::ipv4).status==DnsStatus::resolved);
+        const auto us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-before).count();
+        std::printf("queries=%llu joined=%llu hits=%llu meanHitUs=%.3f\n",dns->queries.load(),
+            dns->joined.load(),dns->hits.load(),us/1000);
+        require(dns->queries==1 && dns->hits+dns->joined==1015);
+        return 0;
+    }
     if (argc==2 && std::string_view(argv[1])=="--download-pac") {
         auto rules=std::make_shared<DownloadedRules>();
         import_threat_feed("danger.steamcontent.com\nhttps://unsafe.steamcontent.com/bad\n",*rules);
@@ -67,6 +199,37 @@ int main(int argc, char** argv) {
         BlockHistoryClient other(0, [](std::uintptr_t) { return std::wstring(L"msedge.exe"); });
         require(cache.observe("test.example", app.executable(), 100, Trigger::navigation) == disabledSource);
         cache.configure(true);
+        require(relay_failure("HTTP/1.1 502 FW3-Relay-DNS\r\n\r\n") == "Relay DNS no address");
+        require(relay_failure("HTTP/1.1 502 FW3-Relay-TCP\r\n\r\n") == "Relay TCP connect");
+        require(relay_failure("HTTP/1.1 502 Bad Gateway\r\n\r\n").empty());
+        require(retryable_read("GET", "/index", false, false, false));
+        require(retryable_read("HEAD", "/", false, false, false));
+        require(!retryable_read("POST", "/", false, false, false));
+        require(!retryable_read("GET", "/?key=value", false, false, false));
+        require(!retryable_read("GET", "/", true, false, false));
+        require(!retryable_read("GET", "/", false, true, false));
+        require(!retryable_read("GET", "/", false, false, true));
+        int queries = 0;
+        auto recovered = recover_lookup([&](DnsRecordType type) {
+            require(type == DnsRecordType::ipv4);
+            return ++queries == 1 ? DnsResult{} : DnsResult{DnsStatus::resolved, {"192.0.2.1"}};
+        });
+        require(queries == 2 && recovered.addresses.size() == 1);
+        queries = 0;
+        recover_lookup([&](DnsRecordType type) {
+            require(type == (++queries == 1 ? DnsRecordType::ipv4 : DnsRecordType::ipv6));
+            return DnsResult{DnsStatus::noAddress, {}};
+        });
+        require(queries == 2);
+        require(cache.observe("cert.example", app.executable(), 10, Trigger::certificate) == waitingSource);
+        require(cache.observe("cert.example", app.executable(), 30010, Trigger::certificate) == waitingSource);
+        require(cache.observe("cert.example", app.executable(), 30011, Trigger::response) == waitingSource);
+        require(!cache.matches("cert.example", app, 30012));
+        cache.observe("cert.example", app.executable(), 30013, Trigger::certificate);
+        require(cache.matches("cert.example", app, 30014));
+        require(!cache.matches("cert.example", other, 30014));
+        require(!cache.matches("other.example", app, 30014));
+        require(!cache.matches("cert.example", app, 150013));
         require(cache.observe("test.example", {}, 100, Trigger::challenge) == unknownAppSource);
         require(site_response("HTTP/2 403\r\nCF-Ray: sample\r\n\r\n", false).source == cloudflare403);
         require(cache.observe("resource.example", app.executable(), 100, Trigger::challenge) == challengeSource);
@@ -115,8 +278,38 @@ int main(int argc, char** argv) {
     require(defaults.activeResolver == cloudflareEndpoint && defaults.filters.size() == 3);
     for (const auto& filter : filter_catalog()) require(parse_https_endpoint(filter.url).has_value());
     for (const auto& filter : threat_catalog()) require(parse_https_endpoint(filter.url).has_value());
+    {
+        auto methods=std::make_shared<DownloadedRules>();
+        import_filter_feed("||track.example^$method=post|put\n||cdn.example^$strict3p,image\n"
+            "||disabled.example^\n||disabled.example^$badfilter\n||off.example^$script\n"
+            "||off.example^$script,badfilter\n||docs.example^$document\n",*methods);
+        sort_filter_rules(*methods);
+        FilterPolicy policy({}, {}, true,methods,true);
+        require(policy.request_decision("track.example","/",true,{"",ResourceType::xhr,RequestParty::first,"POST"}).block.reason==BlockReason::path);
+        require(!policy.request_decision("track.example","/",true,{}).block);
+        require(policy.request_decision("cdn.example","/",true,{"news.example",ResourceType::image}).block.reason==BlockReason::path);
+        require(!policy.request_decision("cdn.example","/",true,{"cdn.example",ResourceType::image}).block);
+        require(policy.app_action("disabled.example",AppMode::domains,true)==ConnectAction::tunnel);
+        require(policy.app_action("disabled.example",AppMode::blocked,true)==ConnectAction::block);
+        require(policy.app_action("disabled.example",AppMode::bypass,true)==ConnectAction::tunnel);
+        require(policy.connect_action("disabled.example")==ConnectAction::inspect);
+        require(!policy.request_decision("off.example","/",true,{"",ResourceType::script}).block);
+        require(policy.request_decision("docs.example","/",true,{"",ResourceType::document}).block.reason==BlockReason::path);
+    }
     require(known_adblock_detector("/assets/blockadblock.min.js?rev=4"));
     require(known_adblock_detector("/cdn/FuckAdBlock.js"));
+    require(known_adblock_detector("/cdn/block-ad-block-v3.2.1.min.js"));
+    require(!known_adblock_detector("/cdn/blockadblock-news.js"));
+    for (auto label : {"광고 없는 뉴스","광고 설정","광고가 아닙니다","not sponsored","ad-free","skip ad"}) {
+        ai::Features x{};
+        ai::image_label(x,label);
+        require(!x[24]);
+    }
+    for (auto label : {"광고","[광고] 이벤트","유료 광고","paid partnership","sponsored","ads"}) {
+        ai::Features x{};
+        ai::image_label(x,label);
+        require(x[24]==1);
+    }
     require(!known_adblock_detector("/assets/site-blockadblock.min.js"));
     require(!known_adblock_detector("/news?asset=/blockadblock.js"));
     const FilterPolicy policy({"keep.doubleclick.net"}, {{"publisher.example", "/ads"}});
@@ -161,6 +354,97 @@ int main(int argc, char** argv) {
                        "images.example##.hero:has(> a[href^=\"https://ad.example/\"])", *subscribed);
     sort_filter_rules(*subscribed);
     const FilterPolicy global({"allowed.example"}, {}, true, subscribed, true);
+    {
+        const std::string script=R"(<script async src="https://googleads.g.doubleclick.net/ad.js"></script>)";
+        const std::string hint=R"(<link rel="preconnect" href="//googleads.g.doubleclick.net">)";
+        const std::string wanted=R"(<script src="/app.js"></script><title>Test</title>)";
+        std::string doc="<html><head>"+script+wanted+hint+"</head><body>Hello</body></html>";
+        const auto cut=prune_head(doc,doc.find("</head>"),"news.example",global);
+        require(cut==hint.size()+script.size());
+        require(doc=="<html><head>"+wanted+"</head><body>Hello</body></html>");
+        for (auto keep:{"<!--"+script+"-->","<template>"+hint+"</template>",
+            "<script>let example='"+hint+"';</script>","<base href='/'>"+script,
+            "<script src='https://googleads.g.doubleclick.net/a.js' onerror='x()'></script>"+wanted}) {
+            auto copy=keep;
+            require(!prune_head(copy,copy.size(),"news.example",global) && copy==keep);
+        }
+        head_filter::Hints resources;
+        auto page="<html><head>"+hint+script+
+            "<link rel='dns-prefetch' href='//cdn.jsdelivr.net'>"
+            "<link rel='stylesheet' href='https://cdn.jsdelivr.net/styles.css' integrity='abc'>"
+            "<script src='https://unsafe.example/a.js'></script>"
+            "<link rel='preconnect' href='https://cdn.news.example'>"
+            "<link rel='preconnect' href='https://127.0.0.1'>"
+            "<script src='https://cdn.jsdelivr.net.evil.example/x'></script></head>";
+        auto repeated=page;
+        require(prune_head(page,page.find("</head>"),"news.example",global,&resources)==hint.size()+script.size());
+        require(resources.size()==2 && resources[0].host=="cdn.jsdelivr.net" && resources[0].tls &&
+                resources[1].host=="cdn.news.example" && !resources[1].tls);
+        const auto plans=planHits.load();
+        require(prune_head(repeated,repeated.find("</head>"),"news.example",global,&resources)==hint.size()+script.size());
+        require(planHits==plans+1 && repeated==page);
+        const auto original="<head>"+script+"<script src='https://cdn.jsdelivr.net/a.js'></script></head>";
+        for (std::size_t split=1;split<original.find("</head>");++split) {
+            auto prefix=original.substr(0,split);
+            std::size_t boundary{};
+            prune_head(prefix,prefix.size(),"news.example",global,nullptr,0,&boundary);
+            auto sent=prefix.substr(0,boundary);
+            prefix+=original.substr(split);
+            prune_head(prefix,prefix.find("</head>"),"news.example",global,nullptr,boundary);
+            require(prefix.starts_with(sent) && prefix=="<head><script src='https://cdn.jsdelivr.net/a.js'></script></head>");
+        }
+        ResourceHistory profile;
+        profile.observe(false,100);
+        profile.observe(false,200);
+        require(profile.retryAt==300200);
+        profile.observe(true,300300);
+        require(profile.retryAt==0 && profile.score(3)>30 && profile.score(3)<40);
+        NetworkQuality network;
+        for (int i=0;i<4;++i) network.observe(600,true);
+        require(network.slots()==1 && network.tls_slots()==0);
+        for (int i=0;i<12;++i) network.observe(30,true);
+        require(network.slots()==4 && network.tls_slots()==2);
+        network.observe(0,false);
+        network.observe(0,false);
+        require(network.tls_slots()==0);
+        const auto hits=decisionHits.load();
+        require(!global.request_decision("cdn.example","/a.js",true,{}).block);
+        require(!global.request_decision("cdn.example","/a.js",true,{}).block && decisionHits==hits+1);
+        require(!global.request_decision("cdn.example","/a.js",false,{}).block && decisionHits==hits+1);
+        auto changed=std::make_shared<DownloadedRules>();
+        import_filter_feed("||cdn.example/a.js",*changed);
+        sort_filter_rules(*changed);
+        require(global.with_downloaded(changed).request_decision("cdn.example","/a.js",true,{}).block.reason==BlockReason::path);
+        AssetCache cache;
+        const auto key=cache.key("news.example","/","Accept: text/html\r\n",L"browser.exe");
+        require(bool(key));
+        const std::string reply="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=60\r\n";
+        const std::string filtered="HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n";
+        require(!cache.prepare(reply+"\r\n",filtered,0,1000,1100));
+        for (auto field:{"Set-Cookie: a=b","Cache-Control: private","Cache-Control: no-transform","Vary: *",
+            "Cache-Control: no-store","Cache-Control: no-cache","Age: 60","Content-Security-Policy: script-src 'nonce-x'"})
+            require(!cache.prepare(reply+field+"\r\n\r\n",filtered,cut,1000,1100));
+        for (auto field:{"Cookie: a=b","Authorization: Bearer test","If-None-Match: abc","Range: bytes=0-5",
+                        "Cache-Control: no-cache","X-Api-Key: abc"})
+            require(!cache.key("news.example","/",std::string(field)+"\r\n",L"browser.exe"));
+        require(!cache.key("news.example","/?secret=1","",L"browser.exe"));
+        auto stale=cache.prepare("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public,max-age=0,must-revalidate\r\nETag: W/\"abc\"\r\n\r\n",filtered,cut,1000,1100);
+        require(stale && stale->validated("HTTP/1.1 304 Not Modified\r\nETag: W/\"abc\"\r\n\r\n"));
+        require(!stale->validated("HTTP/1.1 304 Not Modified\r\nETag: W/\"new\"\r\n\r\n"));
+        require(!stale->validated("HTTP/1.1 304 Not Modified\r\nETag: W/\"abc\"\r\nSet-Cookie: a=1\r\n\r\n"));
+        require(!stale->validated("HTTP/1.1 304 Not Modified\r\nETag: W/\"abc\"\r\nCache-Control: no-store\r\n\r\n"));
+        auto item=cache.prepare(reply+"Age: 10\r\n\r\n",filtered,cut,1000,1100);
+        require(bool(item));
+        item->body=doc;
+        require(cache.put(key,std::move(item),1200));
+        const auto hit=cache.find(key,2100);
+        require(hit && hit->body==doc && has(hit->response_headers(2100),"Age: 12"));
+        require(!cache.find(cache.key("news.example","/","Accept: text/html\r\n",L"other.exe"),2100));
+        require(!cache.find(cache.key("news.example","/","Accept: text/html\r\nOrigin: https://a.example\r\n",L"browser.exe"),2100));
+        require(!cache.find(key,50100));
+        cache.reset(false);
+        require(!cache.key("news.example","/","",L"browser.exe"));
+    }
     require(default_network_settings().defaultAllowedSites);
     for (const auto& site : default_allowed_sites()) {
         require(valid_hostname(site.domain) && !site.service.empty());

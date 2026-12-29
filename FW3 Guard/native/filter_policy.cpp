@@ -121,10 +121,8 @@ std::string_view domain_rule(std::string_view name, const std::vector<std::strin
 }
 
 std::string_view source_for(const DownloadedRules& rules, char kind, std::string key, std::string_view fallback) {
-    const auto found = std::ranges::lower_bound(rules.origins, RuleOrigin{kind, key, 0});
-    if (found != rules.origins.end() && found->kind == kind && found->key == key && found->source < rules.sourceNames.size()) {
-        return rules.sourceNames[found->source];
-    }
+    const auto source=rules.origins.find(kind,key);
+    if (source<rules.sourceNames.size()) return rules.sourceNames[source];
     return fallback;
 }
 
@@ -373,6 +371,25 @@ bool FilterPolicy::skips_inspection_for_app(std::string_view host, std::wstring_
     });
 }
 
+ConnectAction FilterPolicy::app_action(std::string_view host,AppMode mode,bool secure) const {
+    const auto normal=connect_action(host);
+    if (mode==AppMode::standard) return normal;
+    if (mode==AppMode::blocked) return ConnectAction::block;
+    if (normal==ConnectAction::block) {
+        if (mode==AppMode::domains || host_block(host).reason==BlockReason::threatHost) return normal;
+        // Never discard a threat URL just because its host also advertises.
+        if (has_threat_url(host,downloaded_)) return normal;
+        return ConnectAction::tunnel;
+    }
+    if (normal!=ConnectAction::inspect || (!secure && mode==AppMode::domains)) return normal;
+    if (has_threat_url(host,downloaded_) ||
+        std::ranges::any_of(pathRules_,[&](const auto& r){return r.host==host && !r.pathPrefix.empty();}) ||
+        std::ranges::any_of(inspectedDomains_,[&](const auto& d){return domain_matches(host,d);})) return normal;
+    if (mode==AppMode::domains && downloaded_ && domain_list_matches(host,downloaded_->blockedHosts))
+        return normal;
+    return ConnectAction::tunnel;
+}
+
 ConnectAction FilterPolicy::connect_action(std::string_view host) const {
     if (!enabled_) return ConnectAction::tunnel;
     const auto name = normalize_host(host);
@@ -509,6 +526,39 @@ BlockDecision FilterPolicy::path_block(std::string_view host, std::string_view r
 
 RequestDecision FilterPolicy::request_decision(std::string_view host, std::string_view requestTarget, bool secure,
                                                const RequestContext& context) const {
+    if (!webCache.active() || !downloaded_ || context.method!="GET" || requestTarget.size()>2048 ||
+        host.size()>255 || context.initiator.size()>255 || requestTarget.find('?')!=requestTarget.npos)
+        return evaluate(host,requestTarget,secure,context);
+    std::string material;
+    material.reserve(8+host.size()+requestTarget.size()+context.initiator.size());
+    material.push_back(static_cast<char>(secure));
+    material.push_back(static_cast<char>(context.party));
+    const auto resource=static_cast<std::uint16_t>(context.resource);
+    material.append(reinterpret_cast<const char*>(&resource),sizeof(resource));
+    material.push_back(static_cast<char>(host.size()));
+    material.push_back(static_cast<char>(context.initiator.size()));
+    material.append(host).append(context.initiator).append(requestTarget);
+    const auto key=fingerprint(material);
+    if (key.empty()) return evaluate(host,requestTarget,secure,context);
+    {
+        std::lock_guard lock(memo_.mutex);
+        memo_.check_epoch();
+        if (auto it=memo_.decisions.find(key);it!=memo_.decisions.end()) {
+            ++decisionHits;
+            return it->second;
+        }
+    }
+    auto result=evaluate(host,requestTarget,secure,context);
+    if (result.rule.size()+result.block.rule.size()<=512) {
+        std::lock_guard lock(memo_.mutex);
+        if (memo_.decisions.size()>=2048) memo_.decisions.erase(memo_.decisions.begin());
+        memo_.decisions.emplace(key,result);
+    }
+    return result;
+}
+
+RequestDecision FilterPolicy::evaluate(std::string_view host,std::string_view requestTarget,bool secure,
+                                       const RequestContext& context) const {
     if (!requestTarget.starts_with('/') || connect_action(host) != ConnectAction::inspect) return {};
     const auto name = normalize_host(host);
     const auto path = requestTarget.substr(0, requestTarget.find('?'));

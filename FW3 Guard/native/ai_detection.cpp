@@ -78,7 +78,8 @@ template <size_t N> void copy_label(char (&out)[N], std::string_view value) {
         out[i] = value[i] >= 33 && value[i] <= 126 ? value[i] : '_';
 }
 void submit(std::string_view site, std::string_view host, std::string_view target, unsigned w, unsigned h, bool html,
-            std::string_view link = {}, std::string_view alt = {}, std::string_view classes = {}) {
+            std::string_view link = {}, std::string_view alt = {}, std::string_view classes = {},
+            std::string_view aria = {}, std::string_view title = {}, std::string_view id = {}) {
     const auto session = current.load();
     if (!session || !eligible(site, host, target) || (w && w < 8) || (h && h < 8)) return;
     Sample s{};
@@ -97,8 +98,8 @@ void submit(std::string_view site, std::string_view host, std::string_view targe
     ai::words(s.features, ascii_lower(path), 0, 12);
     ai::words(s.features, classes, 0, 12);
     ai::words(s.features, link.substr(0, link.find_first_of("?#")), 12, 16);
-    ai::words(s.features, alt, 16, 24);
-    if (alt.find("광고") != alt.npos || alt.find("스폰서") != alt.npos) s.features[24] = 1;
+    ai::words(s.features, id, 0, 12);
+    for (auto label : {alt,aria,title}) ai::image_label(s.features,label);
     auto& linkState = session->link;
     Lock lock(linkState.mutex);
     if (!lock) return;
@@ -298,7 +299,7 @@ bool changed(const Snapshot& prior) {
     if (!link.data) return prior.status != Status::stopped;
     Lock lock(link.mutex);
     return lock &&
-           (link.data->status != prior.status || link.data->scans != prior.scans || link.data->hits != prior.hits);
+           (link.data->cpu != prior.cpu || link.data->status != prior.status || link.data->scans != prior.scans || link.data->hits != prior.hits);
 }
 
 Snapshot snapshot(bool countersOnly) {
@@ -313,6 +314,7 @@ Snapshot snapshot(bool countersOnly) {
     if (!lock) return out;
     const auto& c = *link.data;
     out.status = alive(c.worker) ? c.status : Status::failed;
+    out.cpu = c.cpu;
     out.scans = c.scans;
     out.hits = c.hits;
     if (countersOnly) return out;
@@ -541,7 +543,8 @@ void Observer::consume(std::string_view bytes) {
         }
         path += src;
         submit(site_, host, path, dimension(attr(tag, tag, "width")), dimension(attr(tag, tag, "height")), true,
-               anchor_, attr(tag, tag, "alt"), attr(tag, tag, "class"));
+               anchor_, attr(tag, tag, "alt"), attr(tag, tag, "class"),
+               attr(tag,tag,"aria-label"), attr(tag,tag,"title"), attr(tag,tag,"id"));
     }
     if (!raw.empty())
         tail_.erase(0, tail_.size() - raw.size());

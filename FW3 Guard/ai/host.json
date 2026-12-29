@@ -1,6 +1,6 @@
 {
   "name": "com.fw3.guard",
-  "description": "FW3 Guard AI local feedback and Intel NPU",
+  "description": "FW3 Guard AI local feedback and inference",
   "type": "stdio",
   "path": "FW3GuardAI.exe",
   "allowed_origins": ["chrome-extension://lkoidmmmmdjpinbjckmfcfhcckjkigkh/"]

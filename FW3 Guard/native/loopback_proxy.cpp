@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "loopback_proxy.hpp"
+#include "activity.hpp"
 #include "ai_detection.hpp"
 #include "connect_request.hpp"
 #include "host_name.hpp"
@@ -59,6 +60,7 @@ struct LivePolicy {
 struct ProxyState {
     std::atomic<std::shared_ptr<const LivePolicy>> rules;
     std::string pacAuthority;
+    std::uint16_t port;
     PCCERT_CONTEXT certificate;
     InspectionAuthority* authority;
     HANDLE stop;
@@ -158,7 +160,8 @@ bool public_origin(const sockaddr* address) {
         !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) && !(a == 192 && b == 168);
 }
 
-SOCKET connect_to_origin(std::string_view host, std::uint16_t port, HANDLE stop, bool publicOnly) {
+SOCKET connect_to_origin(std::string_view host, std::uint16_t port, HANDLE stop, bool publicOnly, std::string_view* failureStage = nullptr) {
+    if (failureStage) *failureStage = "Tunnel DNS";
     const std::wstring name(host.begin(), host.end());
     const auto service = std::to_wstring(port);
     ADDRINFOEXW hints{};
@@ -184,6 +187,7 @@ SOCKET connect_to_origin(std::string_view host, std::uint16_t port, HANDLE stop,
     }
     const std::unique_ptr<ADDRINFOEXW, decltype(&FreeAddrInfoExW)> addresses(result, FreeAddrInfoExW);
     if (status != 0) return INVALID_SOCKET;
+    if (failureStage) *failureStage = "Tunnel TCP connect";
     const auto deadline = GetTickCount64() + 2200;
     for (auto entry = addresses.get(); entry && GetTickCount64() < deadline &&
          WaitForSingleObject(stop, 0) == WAIT_TIMEOUT; entry = entry->ai_next) {
@@ -288,9 +292,10 @@ void tunnel_https(Connection& connection, const ConnectRequest& request, std::st
     }
     connection.tunnel = true;
     --state.active;
-    const Socket origin(connect_to_origin(request.host, request.port, state.stop, !appException));
+    std::string_view stage;
+    const Socket origin(connect_to_origin(request.host, request.port, state.stop, !appException, &stage));
     if (origin.get() == INVALID_SOCKET) {
-        const BlockDecision failure{BlockReason::inspectionFailure, "FW3 Guard"};
+        const BlockDecision failure{BlockReason::inspectionFailure, stage};
         record_block(request.host, failure);
         record_request(request.host, {}, true, {failure});
         respond(client, "502 Bad Gateway");
@@ -302,13 +307,12 @@ void tunnel_https(Connection& connection, const ConnectRequest& request, std::st
               dpi ? std::string_view(request.host) : std::string_view{});
 }
 
-bool is_pac_request(std::string_view bytes, std::string_view authority) {
-    constexpr std::string_view prefix = "GET /fw3guard.pac";
+bool local_request(std::string_view bytes, std::string_view authority, std::string_view prefix) {
     if (!bytes.starts_with(prefix)) return false;
     const auto firstEnd = bytes.find("\r\n");
     if (firstEnd == bytes.npos) return false;
     auto requestSuffix = bytes.substr(prefix.size(), firstEnd - prefix.size());
-    if (requestSuffix.starts_with("?v=")) {
+    if (prefix == "GET /fw3guard.pac" && requestSuffix.starts_with("?v=")) {
         requestSuffix.remove_prefix(3);
         const auto space = requestSuffix.find(' ');
         if (space == 0 || space > 20 || !std::ranges::all_of(requestSuffix.substr(0, space), [](char c) {
@@ -364,28 +368,51 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE instance, void* context) {
             !valid_hostname(request.host) || client_pid(client) != GetCurrentProcessId()) return;
         CallbackMayRunLong(instance);
         auto stop = connection->state.stop;
-        for (const auto& address : inspection_addresses(request.host)) {
+        const auto addresses = inspection_addresses(request.host);
+        for (const auto& address : addresses) {
             Socket origin(connect_to_origin(address, request.port, stop, true));
             if (origin.get() == INVALID_SOCKET) continue;
             send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
             relay_tls(client, origin.get(), bytes.substr(request.headerBytes), stop, request.host);
             return;
         }
-        respond(client, "502 Bad Gateway");
+        // WinHTTP surfaces a failed proxy CONNECT as a response. Carry its
+        // cause back to the request thread, which knows the original app.
+        respond(client, addresses.empty() ? "502 FW3-Relay-DNS" : "502 FW3-Relay-TCP");
         return;
     }
     auto rules = connection->state.rules.load();
     if (request.status == ConnectParseStatus::otherMethod &&
-        is_pac_request(bytes, connection->state.pacAuthority)) {
+        local_request(bytes,connection->state.pacAuthority,"GET /fw3guard.health")) {
+        respond(client,"204 No Content");
+        return;
+    }
+    if (request.status == ConnectParseStatus::otherMethod &&
+        local_request(bytes, connection->state.pacAuthority, "GET /fw3guard.pac")) {
         respond(client, "200 OK", "application/x-ns-proxy-autoconfig", rules->pac);
+        return;
+    }
+    if (request.status == ConnectParseStatus::otherMethod && connection->state.authority &&
+        local_request(bytes, connection->state.pacAuthority, "GET /fw3guard.crl")) {
+        const auto crl = connection->state.authority->signed_crl();
+        if (crl.empty()) respond(client, "503 Service Unavailable");
+        else respond(client, "200 OK", "application/pkix-crl", crl);
         return;
     }
     BlockHistoryClient historyClient(client, client_image_path);
     if (request.status == ConnectParseStatus::otherMethod && inspect_http(client, bytes, rules->policy)) return;
     if (request.status == ConnectParseStatus::ready) {
-        const auto action = rules->policy.connect_action(request.host);
-        if (action == ConnectAction::block) {
-            const auto decision = rules->policy.host_block(request.host);
+        const auto mode=rules->policy.client_mode();
+        const auto action = rules->policy.app_action(request.host,mode,true);
+        const auto reason=action==ConnectAction::inspect && (telemetryEnabled || hasVotes) ?
+            activity_block(request.host,historyClient.executable()):std::string_view{};
+        if (!reason.empty()) {
+            BlockDecision blocked{BlockReason::builtIn,reason,request.host};
+            record_block(request.host,blocked);
+            record_request(request.host,{},true,{blocked});
+            respond(client,"403 Forbidden");
+        } else if (action == ConnectAction::block) {
+            const auto decision = mode==AppMode::blocked ? BlockDecision{BlockReason::userPath,"App policy","Network blocked"} : rules->policy.host_block(request.host);
             record_block(request.host, decision);
             record_request(request.host, {}, true, {decision});
             respond(client, "403 Forbidden");
@@ -409,18 +436,22 @@ void CALLBACK handle_connection(PTP_CALLBACK_INSTANCE instance, void* context) {
                 return;
             }
             const auto leaf = connection->state.authority
-                ? connection->state.authority->certificate_for(request.host) : nullptr;
+                ? connection->state.authority->certificate_for(request.host, connection->state.port) : nullptr;
             const auto certificate = leaf ? leaf.get() : connection->state.certificate;
             if (certificate_matches_host(certificate, request.host)) {
-                if (is_naver_resource_host(request.host) || is_youtube_resource_host(request.host)) {
-                    const BOOL noDelay = TRUE;
-                    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
-                }
+                // A persistent TLS reader can wait between requests. Let the pool
+                // dispatch new connections while this callback owns the socket.
+                CallbackMayRunLong(instance);
+                const BOOL noDelay=TRUE;
+                setsockopt(client,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay));
                 send_all(client, "HTTP/1.1 200 Connection Established\r\n\r\n");
                 inspect_https(client, request, std::string_view(bytes).substr(request.headerBytes),
-                              rules->policy, certificate);
+                              rules->policy, certificate, [&] {
+                                  return connection->state.rules.load()==rules &&
+                                      WaitForSingleObject(connection->state.stop,0)==WAIT_TIMEOUT;
+                              });
             } else {
-                record_block(request.host, {BlockReason::inspectionFailure, "FW3 Guard"});
+                record_block(request.host, {BlockReason::inspectionFailure, "Guard certificate issuance"});
                 respond(client, "502 Bad Gateway");
             }
         } else {
@@ -466,9 +497,12 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
     InitializeThreadpoolEnvironment(&environment);
     SetThreadpoolCallbackCleanupGroup(&environment, group, nullptr);
     const auto startupSettings = read_network_settings();
-    configure_inspection_dns(startupSettings);
+    configure_activity(startupSettings.activity);
+    telemetryEnabled=startupSettings.telemetry;
+    publish_votes(startupSettings.votes);
+    configure_inspection_dns(startupSettings,true);
     browserCompatibility.configure(startupSettings.autoCompatibility);
-    policy = policy.with_default_allowed_sites(startupSettings.defaultAllowedSites)
+    policy = policy.with_apps(startupSettings.apps).with_default_allowed_sites(startupSettings.defaultAllowedSites)
         .with_youtube(startupSettings.youtube)
         .with_inspected_domains(startupSettings.inspectedDomains)
         .with_app_inspection_exceptions(startupSettings.appInspectionExceptions)
@@ -481,7 +515,7 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
     }
     ProxyState state{std::atomic<std::shared_ptr<const LivePolicy>>{
                          std::make_shared<LivePolicy>(LivePolicy{std::move(policy), std::move(pac)})},
-                     "127.0.0.1:" + std::to_string(actualPort), certificate, authority, stop};
+                     "127.0.0.1:" + std::to_string(actualPort), actualPort, certificate, authority, stop};
     const std::unique_ptr<void,decltype(&CloseHandle)> aiChange(refresh?detection::change_event():nullptr,CloseHandle);
     std::unique_ptr<Socket> relay;
     const std::unique_ptr<void,decltype(&CloseHandle)> relayEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr),CloseHandle);
@@ -498,42 +532,60 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
         state.dpi = enabled;
         return true;
     };
-    std::array<HANDLE, 6> signals{stop, acceptSignal, relayEvent.get(), refresh, aiChange.get(), nullptr};
+    const std::unique_ptr<void,decltype(&CloseHandle)> activityChange(
+        refresh?CreateEventW(nullptr,FALSE,FALSE,activityEvent):nullptr,CloseHandle);
+    std::array<HANDLE, 7> signals{stop, acceptSignal, relayEvent.get(), refresh, aiChange.get(), nullptr,nullptr};
     bool success = WSAEventSelect(listener.get(), acceptSignal, FD_ACCEPT) == 0;
     if (success) success = relayEvent && setDpi(startupSettings.dpiProtection) && ready(actualPort);
     if (success && refresh) detection::refresh();
     while (success) {
         signals[5]=detection::worker_handle();
-        const DWORD count=aiChange ? (signals[5]?6:5) : (refresh?4:3);
+        DWORD count=aiChange ? (signals[5]?6:5) : (refresh?4:3);
+        const DWORD policyIndex=count;
+        if (activityChange) signals[count++]=activityChange.get();
         const auto signal = WaitForMultipleObjects(count, signals.data(), FALSE, INFINITE);
         if (signal == WAIT_OBJECT_0) break;
+        if (activityChange && signal==WAIT_OBJECT_0+policyIndex) {
+            auto settings=read_network_settings();
+            telemetryEnabled=settings.telemetry;
+            publish_votes(settings.votes);
+            configure_activity(settings.activity);
+            continue;
+        }
         if (signal == WAIT_OBJECT_0+5) {detection::worker_exited();continue;}
         if (signal == WAIT_OBJECT_0+4) {detection::refresh();continue;}
         if (signal == WAIT_OBJECT_0 + 3) {
             ResetEvent(refresh);
             if (!aiChange) detection::refresh();
             const auto settings = read_network_settings();
-            configure_inspection_dns(settings);
+            configure_activity(settings.activity);
+            telemetryEnabled=settings.telemetry;
+            publish_votes(settings.votes);
+            const bool resetPools=configure_inspection_dns(settings);
+            if (resetPools && state.dpi && settings.dpiProtection) (void)configure_dpi_relay(relayPort);
             browserCompatibility.configure(settings.autoCompatibility);
             const bool previousDpi = state.dpi.load();
             const auto previous = state.rules.load();
             const auto replacement = read_filter_cache().rules;
             const auto oldRules = previous->policy.downloaded();
             const auto exceptions = quick_exceptions();
-            const bool changed = replacement && (!oldRules || *replacement != *oldRules);
-            if (!changed && previousDpi == settings.dpiProtection && exceptions == previous->policy.quick_hosts() &&
-                settings.defaultAllowedSites == previous->policy.uses_default_allowed_sites() &&
-                settings.youtube == previous->policy.youtube() &&
-                settings.inspectedDomains == previous->policy.inspected_domains() &&
+            const bool changed = replacement && replacement != oldRules && (!oldRules || *replacement != *oldRules);
+            // Per-app inspection and player settings are evaluated after PAC routing.
+            const bool sameRoutes=!changed && previousDpi==settings.dpiProtection &&
+                exceptions==previous->policy.quick_hosts() &&
+                settings.defaultAllowedSites==previous->policy.uses_default_allowed_sites() &&
+                settings.inspectedDomains==previous->policy.inspected_domains();
+            if (sameRoutes && settings.apps==previous->policy.apps() &&
+                settings.youtube==previous->policy.youtube() &&
                 settings.appInspectionExceptions == previous->policy.app_inspection_exceptions() &&
                 settings.requestInspectionExceptions == previous->policy.request_inspection_exceptions()) continue;
-            auto updated = previous->policy.with_downloaded(changed ? replacement : oldRules)
+            auto updated = previous->policy.with_apps(settings.apps).with_downloaded(changed ? replacement : oldRules)
                 .with_quick_exceptions(exceptions).with_default_allowed_sites(settings.defaultAllowedSites)
                 .with_youtube(settings.youtube)
                 .with_inspected_domains(settings.inspectedDomains)
                 .with_app_inspection_exceptions(settings.appInspectionExceptions)
                 .with_request_inspection_exceptions(settings.requestInspectionExceptions);
-            auto newPac = updated.proxy_auto_config(actualPort, settings.dpiProtection);
+            auto newPac = sameRoutes ? previous->pac : updated.proxy_auto_config(actualPort, settings.dpiProtection);
             if (newPac.size() >= maxPacBytes) continue;
             if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) break;
             if (!setDpi(settings.dpiProtection)) continue;
@@ -568,6 +620,7 @@ bool listen_loopback(std::uint16_t port, FilterPolicy policy, PCCERT_CONTEXT cer
     }
     WSAEventSelect(listener.get(), nullptr, 0);
     listener.close();
+    stop_preparation();
     configure_dpi_relay(0);
     relay.reset();
     WSACloseEvent(acceptSignal);

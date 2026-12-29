@@ -25,7 +25,7 @@ bool verify(bool verbose) {
         error = std::max(error, std::abs(scores[i] - ai::predict(trained, examples[i], hidden)));
     }
     if (verbose)
-        std::cout << "Intel NPU (Level Zero), batch=16, max_error=" << error << ", logo=" << scores[0]
+        std::cout << (ai::using_cpu() ? "CPU" : "Intel NPU (Level Zero)") << ", batch=16, max_error=" << error << ", logo=" << scores[0]
                   << ", ad=" << scores[1] << ", cold_ms="
                   << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
                   << "\n";
@@ -41,14 +41,15 @@ int serve(DWORD pid) {
     const HANDLE handles[]{parent, link.wake};
     auto active = [&] { return c.parent == pid && c.worker == GetCurrentProcessId() && c.status != Status::stopped; };
     try {
-        if (!verify(false)) throw std::runtime_error("NPU verification failed");
+        if (!verify(false)) throw std::runtime_error("AI verification failed");
         {
             Lock lock(link.mutex, 1000);
             if (!lock || !active()) return 2;
+            c.cpu = ai::using_cpu();
             c.status = Status::ready;
             ++c.revision;
         }
-        DWORD timeout = 60000;
+        DWORD timeout = ai::using_cpu() ? INFINITE : 60000;
         for (;;) {
             const auto signal = WaitForMultipleObjects(2, handles, FALSE, timeout);
             if (signal == WAIT_TIMEOUT) {
@@ -74,10 +75,11 @@ int serve(DWORD pid) {
                 if (c.count) SetEvent(link.wake);
             }
             if (!count) continue;
-            const auto scores = ai::infer(trained, inputs);
-            timeout = 60000;
+            const auto scores = ai::infer(trained, inputs, count);
+            timeout = ai::using_cpu() ? INFINITE : 60000;
             Lock lock(link.mutex, 1000);
             if (!lock || !active()) break;
+            c.cpu = ai::using_cpu();
             for (unsigned i = 0; i < count; ++i) {
                 if (!std::isfinite(scores[i]) || scores[i] < 0 || scores[i] > 1)
                     throw std::runtime_error("Invalid score");

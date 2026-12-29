@@ -37,4 +37,16 @@ inline void words(Features& x, std::string_view text, unsigned first, unsigned l
         text.remove_prefix(end);
     }
 }
+// Use only local binary features. Never send page text to the model worker.
+inline void image_label(Features& x, std::string_view text) {
+    for (auto phrase : {"광고 없", "광고없", "광고 아", "광고가 아", "광고 차단", "광고차단", "광고 문의",
+                        "광고 설정", "광고 제거", "스폰서 없", "ad-free", "ad free", "not an ad", "not sponsored",
+                        "ad settings", "ad blocker", "skip ad", "close ad", "광고 닫기", "광고 건너뛰기"})
+        if (text.find(phrase)!=text.npos) return;
+    words(x,text,16,24);
+    if (text=="ads" || text=="promotion" || text=="paid partnership" ||
+        text=="광고" || text=="스폰서" || text=="스폰서 제공" || text=="유료광고" ||
+        text.starts_with("[광고]") || text.starts_with("광고 이미지") || text.starts_with("광고 배너") ||
+        text.starts_with("스폰서 콘텐츠") || text.starts_with("유료 광고")) x[24]=1;
+}
 } // namespace ai

@@ -42,6 +42,12 @@ ResourceType rule_type(std::string_view option) {
     return found == names.end() ? Type::unknown : found->second;
 }
 
+std::uint8_t method_flag(std::string_view method) {
+    constexpr std::array methods{"GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS","CONNECT"};
+    for (unsigned i=0;i<methods.size();++i)
+        if (method==methods[i]) return static_cast<std::uint8_t>(1u<<i);
+    return 0;
+}
 bool parse_options(std::string_view options, NetworkRule& rule) {
     while (!options.empty()) {
         auto option = next_field(options, ',');
@@ -50,6 +56,22 @@ bool parse_options(std::string_view options, NetworkRule& rule) {
         if (const auto type = rule_type(option); type != ResourceType::unknown) {
             (exclude ? rule.excludedTypes : rule.types) |= static_cast<std::uint16_t>(type);
             if (!exclude && type == ResourceType::document) rule.documentScope = true;
+        } else if (!exclude && option.starts_with("method=")) {
+            option.remove_prefix(7);
+            if (option.empty() || option.ends_with('|') || rule.methods || rule.excludedMethods) return false;
+            while (!option.empty()) {
+                auto part=next_field(option,'|');
+                const bool negative=part.starts_with('~');
+                if (negative) part.remove_prefix(1);
+                std::string method(part);
+                for (auto& c:method) if (c>='a' && c<='z') c-=32;
+                const auto flag=method_flag(method);
+                if (!flag) return false;
+                (negative?rule.excludedMethods:rule.methods)|=flag;
+            }
+            if (rule.methods && rule.excludedMethods) return false;
+        } else if (option=="strict1p" || option=="strict3p") {
+            rule.strictParty=((option=="strict1p")!=exclude)?RequestParty::first:RequestParty::third;
         } else if (option == "third-party" || option == "3p") {
             rule.party = exclude ? RequestParty::first : RequestParty::third;
         } else if (option == "first-party" || option == "1p") {
@@ -75,7 +97,8 @@ bool parse_options(std::string_view options, NetworkRule& rule) {
         else if (!exclude && option == "all") {}
         else return false;
     }
-    return rule.allow || !rule.documentScope;
+    rule.documentScope = rule.documentScope && rule.allow && !rule.methods && !rule.excludedMethods && rule.strictParty==RequestParty::unknown;
+    return true;
 }
 
 std::string_view index_token(std::string_view pattern) {
@@ -123,6 +146,10 @@ bool rule_matches(const NetworkRule& rule, std::string_view value) {
 }
 
 bool matches_context(const NetworkRule& rule, const RequestContext& request) {
+    if (rule.methods || rule.excludedMethods) {
+        const auto method=method_flag(request.method);
+        if (!method || (rule.methods && !(method&rule.methods)) || (method&rule.excludedMethods)) return false;
+    }
     if (rule.party != RequestParty::unknown && rule.party != request.party) return false;
     const auto type = static_cast<std::uint16_t>(request.resource);
     if ((!type && (rule.types || rule.excludedTypes)) || (rule.types && !(type & rule.types)) ||
@@ -135,7 +162,9 @@ bool matches_context(const NetworkRule& rule, const RequestContext& request) {
     });
 }
 
-bool matches_destination(const NetworkRule& rule, std::string_view host) {
+bool matches_destination(const NetworkRule& rule, std::string_view host, std::string_view source={}) {
+    if (rule.strictParty!=RequestParty::unknown &&
+        (source.empty() || (host==source)!=(rule.strictParty==RequestParty::first))) return false;
     const auto matches = [host](const auto& suffix) { return domain_matches(host, suffix); };
     return !std::ranges::any_of(rule.excludedDestinations, matches) &&
         (rule.destinations.empty() || std::ranges::any_of(rule.destinations, matches));
@@ -222,7 +251,7 @@ NetworkMatch match_network_rules(const std::vector<NetworkRule>& rules, std::str
     };
     for (auto suffix = host;;) {
         visit(suffix, [&](const auto& rule) {
-            if (matches_destination(rule, host) && matches_context(rule, context) &&
+            if (matches_destination(rule, host, context.initiator) && matches_context(rule, context) &&
                 rule_matches(rule, rule.matchCase ? target : lowerTarget))
                 select_match(result, rule);
         });
@@ -248,7 +277,7 @@ NetworkMatch match_network_rules(const std::vector<NetworkRule>& rules, std::str
             if (!index.may_contain(token) || !std::ranges::all_of(token, alnum)) continue;
             std::ranges::copy(token, key.begin() + 1);
             visit({key.data(), key.size()}, [&](const auto& rule) {
-                if (matches_destination(rule, host) && matches_context(rule, context) &&
+                if (matches_destination(rule, host, context.initiator) && matches_context(rule, context) &&
                     rule_matches(rule, rule.matchCase ? url : lower))
                     select_match(result, rule);
             });

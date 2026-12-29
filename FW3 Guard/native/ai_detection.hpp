@@ -11,7 +11,7 @@ struct Entry {
     Choice choice;
 };
 struct Snapshot {
-    bool installed{}, enabled{};
+    bool installed{}, enabled{}, cpu{};
     Status status = Status::stopped;
     uint64_t scans{}, hits{};
     std::vector<Entry> rows;

@@ -13,16 +13,13 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <mutex>
 
 namespace fw3::guard {
 namespace {
 
 constexpr std::size_t maxFeedBytes = 8 * 1024 * 1024;
 constexpr std::size_t maxCacheBytes = 24 * 1024 * 1024;
-constexpr std::string_view oldCacheHeader = "FW3 Guard subscriptions 1";
-constexpr std::string_view priorCacheHeader = "FW3 Guard subscriptions 2";
-constexpr std::string_view trackedCacheHeader = "FW3 Guard subscriptions 3";
-constexpr std::string_view originsCacheHeader = "FW3 Guard subscriptions 4";
 constexpr std::string_view cacheHeader = "FW3 Guard subscriptions 5";
 using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
@@ -106,12 +103,9 @@ bool usable_path(std::string_view path) {
     });
 }
 
-std::filesystem::path cache_path(unsigned generation = 5) {
+std::filesystem::path cache_path() {
     const auto folder = guard_data_path();
-    return folder.empty() ? std::filesystem::path{} :
-        folder / (generation == 5 ? L"subscriptions-v5.rules" : generation == 4 ? L"subscriptions-v4.rules" :
-                  generation == 3 ? L"subscriptions-v3.rules" :
-                  generation == 2 ? L"subscriptions-v2.rules" : L"subscriptions.rules");
+    return folder.empty() ? std::filesystem::path{} : folder / L"subscriptions-v5.rules";
 }
 
 std::optional<std::string> download(HINTERNET session, std::string_view url, HANDLE stop) {
@@ -170,7 +164,9 @@ bool publish_cache(const std::filesystem::path& path, const DownloadedRules& rul
     for (const auto& rule : rules.dangerUrls) output << "T " << rule.host << ' ' << rule.pathPrefix << '\n';
     for (const auto& rule : rules.networkRules) output << "N " << rule.source << ' ' << rule.text << '\n';
     for (const auto& rule : rules.scopedElements) output << "C " << rule.text << '\n';
-    for (const auto& origin : rules.origins) output << "Q " << origin.kind << ' ' << origin.source << ' ' << origin.key << '\n';
+    rules.origins.each([&](char kind,std::string_view key,unsigned source){
+        output << "Q " << kind << ' ' << source << ' ' << key << '\n';
+    });
     output.close();
     if (output && std::filesystem::file_size(pending, error) <= maxCacheBytes && !error && !stopped(stop) &&
         MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
@@ -226,6 +222,25 @@ void import_filter_feed(std::string_view feed, DownloadedRules& rules, unsigned 
         feed = separator == feed.npos ? std::string_view{} : feed.substr(separator + 1);
         if (line.ends_with('\r')) line.remove_suffix(1);
         const auto original = line;
+        if (line.size()<=1024 && line.find("badfilter")!=line.npos && !line.starts_with('!') &&
+            line.find('#')==line.npos && line.find('$')!=line.npos) {
+            const auto dollar=line.find('$');
+            auto rest=line.substr(dollar+1);
+            std::string target(line.substr(0,dollar));
+            bool disabled=false, first=true;
+            while (!rest.empty()) {
+                const auto comma=rest.find(',');
+                const auto item=rest.substr(0,comma);
+                if (item=="badfilter") disabled=true;
+                else { target+=first?'$':','; first=false; target+=item; }
+                if (comma==rest.npos) break;
+                rest.remove_prefix(comma+1);
+            }
+            if (disabled) {
+                if (rules.disabledFilters.size()<8192) rules.disabledFilters.push_back(std::move(target));
+                continue;
+            }
+        }
         const bool exception = line.starts_with("@@||");
         if (exception) line.remove_prefix(2);
         if (!line.starts_with("||")) {
@@ -237,7 +252,10 @@ void import_filter_feed(std::string_view feed, DownloadedRules& rules, unsigned 
         const auto options = line.find('$');
         if (options != line.npos) {
             const auto domainRule = line.substr(0, options);
-            const auto modifiers = line.substr(options + 1);
+            auto modifiers = line.substr(options + 1);
+            if (modifiers=="ehide") modifiers="elemhide";
+            if (modifiers=="ghide") modifiers="generichide";
+            if (modifiers=="shide") modifiers="specifichide";
             if (exception && domainRule.ends_with('^') &&
                 (modifiers == "elemhide" || modifiers == "generichide" || modifiers == "specifichide")) {
                 const auto name = normalize_host(domainRule.substr(0, domainRule.size() - 1));
@@ -272,10 +290,20 @@ void import_filter_feed(std::string_view feed, DownloadedRules& rules, unsigned 
 
 void sort_filter_rules(DownloadedRules& rules) {
     auto sort_unique = [](auto& values) {
-        std::ranges::sort(values);
+        if (!std::ranges::is_sorted(values)) std::ranges::sort(values);
         const auto duplicates = std::ranges::unique(values);
         values.erase(duplicates.begin(), duplicates.end());
     };
+    if (!rules.disabledFilters.empty()) {
+        sort_unique(rules.disabledFilters);
+        const auto disabled=[&](const std::string& text){return std::ranges::binary_search(rules.disabledFilters,text);};
+        std::erase_if(rules.networkRules,[&](const auto& r){return disabled(r.text);});
+        std::erase_if(rules.blockedHosts,[&](const auto& h){return disabled("||"+h+"^");});
+        std::erase_if(rules.allowedHosts,[&](const auto& h){return disabled("@@||"+h+"^");});
+        std::erase_if(rules.blockedPaths,[&](const auto& p){return disabled("||"+p.host+p.pathPrefix);});
+        std::erase_if(rules.allowedPaths,[&](const auto& p){return disabled("@@||"+p.host+p.pathPrefix);});
+        rules.disabledFilters.clear();
+    }
     sort_unique(rules.blockedHosts);
     sort_unique(rules.allowedHosts);
     sort_unique(rules.blockedPaths);
@@ -284,7 +312,7 @@ void sort_filter_rules(DownloadedRules& rules) {
     sort_unique(rules.shownElements);
     sort_unique(rules.dangerHosts);
     sort_unique(rules.dangerUrls);
-    sort_unique(rules.origins);
+    rules.origins.finalize();
     sort_unique(rules.networkRules);
     rules.networkTokens.rebuild(rules.networkRules);
     sort_unique(rules.scopedElements);
@@ -310,37 +338,107 @@ std::string source_name(std::string_view url) {
     return host;
 }
 
-RuleCache read_filter_cache() {
-    auto path = cache_path();
+RuleCache read_filter_cache() { return read_filter_file(cache_path()); }
+
+static RuleCache load_filter_file(const std::filesystem::path& path, FilterSummary* summary) {
     if (path.empty()) return {};
-    std::error_code error;
-    auto size = std::filesystem::file_size(path, error);
-    for (unsigned generation = 4; generation && error == std::errc::no_such_file_or_directory; --generation) {
-        path = cache_path(generation);
-        size = std::filesystem::file_size(path, error);
+    // Keep only metadata between reads so MoveFileEx can replace the cache.
+    using File = std::unique_ptr<void,decltype(&CloseHandle)>;
+    struct Snapshot {
+        LONGLONG changeTime{};
+        BY_HANDLE_FILE_INFORMATION info{};
+        std::weak_ptr<const DownloadedRules> rules;
+        std::vector<std::string> feeds, threats;
+        FilterSummary counts;
+    };
+    static Snapshot last;
+    static std::mutex gate;
+    std::lock_guard lock(gate);
+    HANDLE raw=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
+                           OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    if (raw==INVALID_HANDLE_VALUE) return {};
+    File file(raw,CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(raw,&info) || info.nFileSizeHigh || info.nFileSizeLow>maxCacheBytes) return {};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(raw,FileBasicInfo,&basic,sizeof(basic))) basic.ChangeTime.QuadPart=0;
+    auto result=[&](std::shared_ptr<const DownloadedRules> data) {
+        const auto desired=read_network_settings();
+        std::chrono::milliseconds ttl{};
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        auto ticks=[](FILETIME t){return (std::uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+        const auto age=ticks(now)-ticks(info.ftLastWriteTime);
+        constexpr auto day=86400ULL*10000000;
+        if (age<day && last.feeds==desired.filters && last.threats==desired.threats)
+            ttl=std::chrono::milliseconds((day-age)/10000);
+        if (summary) {
+            *summary=last.counts;
+            summary->fresh=ttl.count()>0;
+        }
+        return RuleCache{std::move(data),ttl};
+    };
+    if (last.changeTime && last.changeTime==basic.ChangeTime.QuadPart &&
+        !CompareFileTime(&info.ftCreationTime,&last.info.ftCreationTime) &&
+        (info.nFileIndexHigh || info.nFileIndexLow) &&
+        info.dwVolumeSerialNumber==last.info.dwVolumeSerialNumber &&
+        info.nFileIndexHigh==last.info.nFileIndexHigh && info.nFileIndexLow==last.info.nFileIndexLow &&
+        info.nFileSizeLow==last.info.nFileSizeLow && !CompareFileTime(&info.ftLastWriteTime,&last.info.ftLastWriteTime))
+    {
+        if (summary) return result({});
+        if (auto live=last.rules.lock()) return result(std::move(live));
     }
-    if (size > maxCacheBytes || error) return {};
-    const auto modified = std::filesystem::last_write_time(path, error);
-    std::ifstream input(path, std::ios::binary);
-    std::string line;
-    if (!std::getline(input, line) || (line != cacheHeader && line != originsCacheHeader && line != trackedCacheHeader &&
-                                      line != priorCacheHeader && line != oldCacheHeader)) return {};
-    const bool currentCache = line == cacheHeader;
-    const bool hasOrigins = currentCache || line == originsCacheHeader;
-    const bool tracked = hasOrigins || line == trackedCacheHeader;
-    const bool cosmeticCache = line != oldCacheHeader;
-    std::vector<std::string> sources;
-    std::vector<std::string> threatSources;
-    auto rules = std::make_shared<DownloadedRules>();
-    while (std::getline(input, line)) {
+
+    // Release consumed pages as strings move into the immutable rule index.
+    auto release=[](char* p){VirtualFree(p,0,MEM_RELEASE);};
+    std::unique_ptr<char,decltype(release)> bytes(static_cast<char*>(VirtualAlloc(nullptr,
+        info.nFileSizeLow,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)),release);
+    DWORD read{};
+    if (!bytes || !ReadFile(raw,bytes.get(),info.nFileSizeLow,&read,nullptr) ||
+        read!=info.nFileSizeLow || !read || bytes.get()[read-1]!='\n') return {};
+    file.reset(); // No file lock during validation, indexing or publication.
+    std::string_view rest(bytes.get(),read);
+    auto pop=[&] {
+        auto n=rest.find('\n');
+        auto row=rest.substr(0,n);
+        rest.remove_prefix(n+1);
+        return row;
+    };
+    if (pop()!=cacheHeader) return {};
+    std::array<unsigned,256> counts{};
+    std::size_t originBytes=0;
+    for (auto rows=rest; !rows.empty();) {
+        auto n=rows.find('\n');
+        if (++counts[static_cast<unsigned char>(rows.front())]>500000) return {};
+        if (rows.front()=='Q' && n>=6) {
+            const auto split=rows.substr(0,n).find(' ',4);
+            if (split<n) originBytes+=n-split-1;
+        }
+        rows.remove_prefix(n+1);
+    }
+    std::vector<std::string> sources, threatSources;
+    auto rules=std::make_shared<DownloadedRules>();
+    rules->blockedHosts.reserve(counts['B']);
+    rules->hiddenElements.reserve(counts['H']);
+    rules->blockedPaths.reserve(counts['P']);
+    rules->networkRules.reserve(counts['N']);
+    rules->origins.reserve(counts['Q'],originBytes);
+    auto base=bytes.get();
+    constexpr std::size_t chunk=256*1024;
+    while (!rest.empty()) {
+        while (rest.data()-base>=static_cast<std::ptrdiff_t>(chunk)) {
+            VirtualFree(base,chunk,MEM_DECOMMIT);
+            base+=chunk;
+        }
+        auto line=pop();
         if (line.size() < 4 || line[1] != ' ') return {};
         const std::string_view value = std::string_view(line).substr(2);
-        if (tracked && (line[0] == 'U' || line[0] == 'V')) {
+        if (line[0] == 'U' || line[0] == 'V') {
             auto& entries = line[0] == 'U' ? sources : threatSources;
             if (!parse_https_endpoint(value) || entries.size() >= 12) return {};
             entries.emplace_back(value);
             rules->sourceNames.push_back(source_name(value));
-        } else if (hasOrigins && line[0] == 'Q') {
+        } else if (line[0] == 'Q') {
             if (value.size() < 5 || std::string_view("ABDEPT").find(value[0]) == value.npos || value[1] != ' ') return {};
             const auto next = value.find(' ', 2);
             if (next == value.npos) return {};
@@ -348,22 +446,22 @@ RuleCache read_filter_cache() {
             const auto [end, err] = std::from_chars(value.data() + 2, value.data() + next, source);
             if (err != std::errc{} || end != value.data() + next || source >= rules->sourceNames.size() ||
                 next + 1 == value.size() || value.size() > 1300) return {};
-            rules->origins.push_back({value[0], std::string(value.substr(next + 1)), source});
-        } else if (currentCache && line[0] == 'N') {
+            rules->origins.add(value[0],value.substr(next+1),source);
+        } else if (line[0] == 'N') {
             const auto split = value.find(' ');
             if (split == value.npos) return {};
             unsigned source{};
             const auto [end, err] = std::from_chars(value.data(), value.data() + split, source);
             if (err != std::errc{} || end != value.data() + split || source >= rules->sourceNames.size() ||
                 !import_network_rule(value.substr(split + 1), source, rules->networkRules)) return {};
-        } else if (currentCache && line[0] == 'C') {
+        } else if (line[0] == 'C') {
             const auto count = rules->scopedElements.size();
             import_elements(value, *rules);
             if (rules->scopedElements.size() == count) return {};
-        } else if (line[0] == 'A' || line[0] == 'B' || (tracked && line[0] == 'D')) {
-            if (!usable_host(value) || value != normalize_host(value)) return {};
+        } else if (line[0] == 'A' || line[0] == 'B' || line[0] == 'D') {
+            if (!usable_host(value)) return {};
             (line[0] == 'A' ? rules->allowedHosts : line[0] == 'D' ? rules->dangerHosts : rules->blockedHosts).emplace_back(value);
-        } else if (tracked && line[0] == 'T') {
+        } else if (line[0] == 'T') {
             const auto space = value.find(' ');
             if (space == value.npos || !usable_host(value.substr(0, space))) return {};
             const auto target = value.substr(space + 1);
@@ -377,7 +475,7 @@ RuleCache read_filter_cache() {
             (line[0] == 'P' ? rules->blockedPaths : rules->allowedPaths).push_back({
                 std::string(value.substr(0, space)), std::string(value.substr(space + 1))
             });
-        } else if (cosmeticCache && (line[0] == 'H' || line[0] == 'S')) {
+        } else if (line[0] == 'H' || line[0] == 'S') {
             const auto space = value.find(' ');
             if (space == value.npos || (space && !usable_host(value.substr(0, space)))) return {};
             const auto selector = value.substr(space + 1);
@@ -391,26 +489,30 @@ RuleCache read_filter_cache() {
             return {};
         }
     }
-    if (!input.eof() || (!tracked && rules->blockedHosts.empty())) return {};
+    bytes.reset();
     sort_filter_rules(*rules);
-    const auto now = std::filesystem::file_time_type::clock::now();
-    std::chrono::milliseconds freshFor{0};
-    const auto desired = read_network_settings();
-    const bool matching = tracked ? sources == desired.filters && threatSources == desired.threats :
-        desired.threats.empty() && desired.filters == default_network_settings().filters;
-    if (currentCache && matching && !error && now >= modified && now - modified < std::chrono::hours(24)) {
-        freshFor = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours(24) - (now - modified));
-    }
-    return {std::move(rules), freshFor};
+    last=Snapshot{basic.ChangeTime.QuadPart,info,rules,std::move(sources),std::move(threatSources),
+        {rules->blockedHosts.size(),rules->hiddenElements.size(),rules->dangerHosts.size()+rules->dangerUrls.size()}};
+    return result(std::move(rules));
+}
+
+RuleCache read_filter_file(const std::filesystem::path& path) {
+    return load_filter_file(path,nullptr);
+}
+
+FilterSummary filter_summary() {
+    FilterSummary summary{};
+    load_filter_file(cache_path(),&summary);
+    return summary;
 }
 
 namespace {
 void attach_origins(DownloadedRules& rules, unsigned source, char kind, const auto& entries, std::size_t first) {
     for (auto i = first; i < entries.size(); ++i) {
         if constexpr (std::is_same_v<typename std::decay_t<decltype(entries)>::value_type, PathRule>) {
-            rules.origins.push_back({kind, entries[i].host + ' ' + entries[i].pathPrefix, source});
+            rules.origins.add(kind, entries[i].host + ' ' + entries[i].pathPrefix, source);
         } else {
-            rules.origins.push_back({kind, entries[i], source});
+            rules.origins.add(kind, entries[i], source);
         }
     }
 }

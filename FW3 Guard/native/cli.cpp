@@ -14,6 +14,10 @@
 #include "startup.hpp"
 #include "windows_proxy.hpp"
 #include <shellapi.h>
+#include <sstream>
+#include "proxy_journal.hpp"
+#include "activity.hpp"
+#include "../../FW3 UI_Core/Fw3Cli.hpp"
 
 #include <charconv>
 #include <iostream>
@@ -24,6 +28,14 @@ namespace {
 
 void help(std::ostream& output) {
     output << "FW3 Guard\n"
+              "  fw3guard activity status|on|alerts|off  (session-only metadata, alerts enable tray notices)\n"
+              "  fw3guard activity report [HOST]  (JSON, exact host)\n"
+              "  fw3guard activity leftovers PRODUCT  (SystemInfo scan)\n"
+              "  fw3guard activity vote ID allow|block|reset  (net two votes apply, reset all via vote all reset)\n"
+              "  fw3guard activity audit ID  (SystemInfo file signature and SHA256, admin)\n"
+              "  fw3guard activity preview HOST  (show fields that would be shared, no transfer)\n"
+              "  fw3guard activity share HOST DEVICE_KEY IPv4|relay --yes  (send limited JSON via Transfer)\n"
+              "  fw3guard telemetry status|on|off\n"
               "  fw3guard --help\n"
               "  fw3guard ai status|on|off|list|extension|learning|train\n"
               "  fw3guard ai ad|normal|reset ID  (reset all clears feedback)\n"
@@ -45,13 +57,17 @@ void help(std::ostream& output) {
               "  fw3guard history [--apps]\n"
               "  fw3guard youtube ads|hide-shorts status|on|off\n"
               "  fw3guard compatibility status|on|off\n"
+              "  fw3guard acceleration status|on|off|clear|dns|full\n"
+              "  fw3guard traffic [watch SECONDS]\n"
               "  fw3guard requests [watch SECONDS]\n"
               "  fw3guard exceptions list|add HOST|remove HOST\n"
               "  fw3guard exceptions add-domain DOMAIN|remove-domain DOMAIN\n"
               "    Domain exceptions cover the domain and all subdomains; list marks them with *.\n"
+              "  fw3guard apps list|standard|domains|bypass|blocked [EXE_PATH] (blocked changes require elevation)\n"
               "  fw3guard ports list [--all]\n"
               "  fw3guard ports block|unblock TCP|UDP PORT EXE_PATH (elevated)\n"
               "  fw3guard ports clear (elevated if any rules exist)\n"
+              "  fw3guard dns fallback [CONFIGURED_DOH_URL|off]\n"
               "  fw3guard dns list|add URL|remove URL|select URL|test [URL]|reset\n"
               "  fw3guard status --json\n"
               "  fw3guard settings --json  (read six network switches)\n"
@@ -158,10 +174,19 @@ const char* network_error(fw3::guard::NetworkResult result) {
     }
 }
 
+#include "activity_cli.inc"
 } // namespace
 
 int main(int argc, char* argv[]) {
     using namespace fw3::guard;
+    if (argc>=2 && std::string_view(argv[1])=="activity") return activity_command(argc,argv);
+    if (argc==3 && std::string_view(argv[1])=="telemetry") {
+        const std::string_view action=argv[2];
+        if (action=="status") {std::cout<<(read_network_settings().telemetry?"on":"off")<<'\n';return 0;}
+        if (action!="on" && action!="off") return 2;
+        if (!set_telemetry(action=="on")) return 1;
+        notify_activity();return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "settings" && std::string_view(argv[2]) == "--json") {
         const auto settings = read_network_settings();
         std::cout << std::boolalpha
@@ -199,8 +224,10 @@ int main(int argc, char* argv[]) {
             if (action=="status") {
                 const auto status=state.status==det::Status::ready?"ready":state.status==det::Status::starting?"starting":
                     state.status==det::Status::failed?"unavailable":"stopped";
-                std::cout<<"installed="<<state.installed<<" enabled="<<state.enabled<<" npu="<<status
-                         <<" scans="<<state.scans<<" cacheHits="<<state.hits<<"\n";
+                std::cout<<"installed="<<state.installed<<" enabled="<<state.enabled<<" npu="<<(state.cpu?"unavailable":status)
+                         <<" scans="<<state.scans<<" cacheHits="<<state.hits
+                         <<" backend="<<(state.status!=det::Status::ready?"none":state.cpu?"cpu":"npu")
+                         <<" status="<<status<<"\n";
             } else for(const auto& r:state.rows) {
                 std::cout<<r.id<<'\t'<<r.score/10.0<<"%\t"<<r.site<<'\t'<<r.host<<'/'<<r.file<<'\t'
                          <<r.width<<'x'<<r.height<<'\t'<<(r.html?"html":"image")<<'\t'
@@ -232,6 +259,28 @@ int main(int argc, char* argv[]) {
             std::cerr << "Could not save the KakaoTalk banner setting.\n";
             return 1;
         }
+    }
+    if (argc>=3 && std::string_view(argv[1])=="apps") {
+        const std::string_view action(argv[2]);
+        if (argc==3 && action=="list") {
+            const auto settings=read_network_settings();
+            for (const auto& app:settings.apps)
+                std::cout<<app_mode_name(app.mode)<<'\t'<<port_field(app.executable)<<'\n';
+            return 0;
+        }
+        int count{};
+        auto args=CommandLineToArgvW(GetCommandLineW(),&count);
+        const std::unique_ptr<void,decltype(&LocalFree)> storage(args,LocalFree);
+        if (!args || count!=4) return 2;
+        if (action=="firewall-on" || action=="firewall-off")
+            return port_result(app_firewall(args[3],action=="firewall-on"));
+        for (auto mode:{AppMode::standard,AppMode::domains,AppMode::bypass,AppMode::blocked}) {
+            if (action!=app_mode_name(mode)) continue;
+            const auto result=apply_app_mode(nullptr,args[3],mode);
+            if (result==PortResult::ok) notify_filter_cache();
+            return port_result(result);
+        }
+        return 2;
     }
     if (argc >= 2 && std::string_view(argv[1]) == "ports") return ports_command();
     if (argc == 2 && std::string_view(argv[1]) == "--close-ui") {
@@ -297,7 +346,35 @@ int main(int argc, char* argv[]) {
         }
         return 0;
     }
-    if ((argc == 2 || argc == 4) && std::string_view(argv[1]) == "requests") {
+    if (argc==3 && std::string_view(argv[1])=="acceleration") {
+        const std::string_view action(argv[2]);
+        if (action=="status") {
+            const auto s=traffic_stats();
+            const auto settings=read_network_settings();
+            std::cout<<"enabled="<<settings.acceleration<<" tls="<<(settings.acceleration && settings.tlsPreparation)<<" requests="<<s.requests
+                <<" hits="<<s.hits<<" stored="<<s.stored<<" reusedBodyBytes="<<s.saved
+                <<" removedBytes="<<s.removed<<" deliveredBytes="<<s.bytes<<" blocked="<<s.blocked<<" failures="<<s.failures
+                <<" scanned="<<s.scanned<<" infected="<<s.infected<<" scanErrors="<<s.scanErrors<<" scanSkipped="<<s.scanSkipped
+                <<" merged="<<s.merged<<" http2="<<s.http2<<" h2Overlap="<<s.overlap
+                <<" dnsSwitches="<<s.dnsSwitches<<" dnsBackup="<<s.dnsBackup
+                <<" dnsQueries="<<s.dnsQueries<<" dnsHits="<<s.dnsHits<<" dnsJoined="<<s.joined
+                <<" dnsRefreshed="<<s.refreshed<<" dnsPrefetched="<<s.prefetched
+                <<" tlsPrepared="<<s.tlsPrepared<<" tlsReused="<<s.tlsReused
+                <<" clientReused="<<s.clientReuse<<" earlyBodies="<<s.early<<" headPlanHits="<<s.plans
+                <<" decisionHits="<<s.decisions<<" skippedWarmups="<<s.skipped<<'\n';
+            return 0;
+        }
+        if (action=="dns" || action=="full") {
+            if (!set_tls_preparation(action=="full")) return 1;
+        } else if (action!="clear") {
+            if (action!="on" && action!="off") return 2;
+            if (!set_acceleration(action=="on")) return 1;
+        }
+        notify_filter_cache();
+        return 0;
+    }
+    const bool traffic=argc>=2 && std::string_view(argv[1])=="traffic";
+    if ((argc == 2 || argc == 4) && (traffic || std::string_view(argv[1]) == "requests")) {
         unsigned seconds = 0;
         if (argc == 4) {
             const std::string_view value(argv[3]);
@@ -316,7 +393,10 @@ int main(int argc, char* argv[]) {
                     if (row->id <= lastId) continue;
                     std::cout << row->time << '\t' << (row->reason == BlockReason::none || row->reason == BlockReason::siteDenied ? "pass" : "block") << '\t'
                               << (row->secure ? "https://" : "http://") << row->host << row->target << '\t'
-                              << row->source << '\t' << row->rule << '\n';
+                              << row->source << '\t' << row->rule;
+                    if (traffic) std::cout<<'\t'<<port_field(row->app)<<'\t'<<row->elapsedMs<<"ms\t"
+                        <<row->upstreamMs<<"ms\t"<<row->bytes<<"B";
+                    std::cout<<'\n';
                     lastId = row->id;
                 }
                 std::cout.flush();
@@ -453,6 +533,20 @@ int main(int argc, char* argv[]) {
             return 0;
         }
     }
+    if (argc>=3 && std::string_view(argv[1])=="dns" && std::string_view(argv[2])=="fallback") {
+        if (argc==3) {
+            const auto settings=read_network_settings();
+            std::cout<<(settings.backupResolver.empty()?"off":settings.backupResolver)<<'\n';
+            return 0;
+        }
+        if (argc!=4) return 2;
+        if (!set_backup_resolver(std::string_view(argv[3])=="off"?"":argv[3])) {
+            std::cerr<<"Select a configured secondary DoH endpoint distinct from the primary.\n";
+            return 1;
+        }
+        notify_filter_cache();
+        return 0;
+    }
     if (argc >= 3 && (std::string_view(argv[1]) == "dns" || std::string_view(argv[1]) == "filters" ||
                       std::string_view(argv[1]) == "threats")) {
         const auto group = std::string_view(argv[1]);
@@ -582,7 +676,7 @@ int main(int argc, char* argv[]) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "stop") return protection_result(stop_protection());
     if (argc == 2 && std::string_view(argv[1]) == "--uninstall") {
-        if (const auto cleared = clear_app_port_blocks(); cleared != PortResult::ok) return port_result(cleared);
+        if (const auto cleared = clear_app_port_blocks(true); cleared != PortResult::ok) return port_result(cleared);
         const auto stopped = stop_protection();
         if (stopped != ProtectionResult::ok) return protection_result(stopped);
         if (!remove_owned_inspection_identities()) return 1;

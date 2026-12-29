@@ -344,7 +344,7 @@
     const explain=s=>{
       if (s.label) return (s.label===1?"광고 지정":"정상 지정")+(s.code?" #"+s.code:"");
       const reason=decision(selected,s);
-      return "NPU "+Math.round(s.score/10)+"점 · "+
+      return "AI "+Math.round(s.score/10)+"점 · "+
         (reason==="banner"?"사이트 배너 숨김 대상":reason==="model"?"자동 숨김 대상":reason);
     };
     text(info+" · "+(score?explain(score):"분석 중…"));

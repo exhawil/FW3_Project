@@ -1,7 +1,6 @@
 #include "adblock_detection.hpp"
 #include "host_name.hpp"
 
-#include <array>
 
 namespace fw3::guard {
 
@@ -10,8 +9,21 @@ bool known_adblock_detector(std::string_view target) {
     const auto slash = path.rfind('/');
     if (slash == path.npos) return false;
     const auto name = ascii_lower(path.substr(slash + 1));
-    constexpr std::array detectors{"fuckadblock.js", "fuckadblock.min.js", "blockadblock.js", "blockadblock.min.js"};
-    return std::ranges::find(detectors, name) != detectors.end();
+    std::string_view stem(name);
+    if (!stem.ends_with(".js")) return false;
+    stem.remove_suffix(3);
+    if (stem.ends_with(".min")) stem.remove_suffix(4);
+    for (std::string_view base : {"fuckadblock","blockadblock","fuck-ad-block","block-ad-block","fuck-adblock","block-adblock"}) {
+        if (stem == base) return true;
+        if (!stem.starts_with(base)) continue;
+        auto version = stem.substr(base.size());
+        if (!version.starts_with('-') && !version.starts_with('.')) continue;
+        version.remove_prefix(1);
+        if (version.starts_with('v')) version.remove_prefix(1);
+        if (version.empty() || version.size()>12 || version.front()=='.' || version.back()=='.') continue;
+        if (version.find_first_not_of("0123456789.")==version.npos && version.find("..")==version.npos) return true;
+    }
+    return false;
 }
 
 std::string_view adblock_detector_response() {
@@ -38,6 +50,7 @@ std::string_view adblock_detector_response() {
       }
       return this;
     }
+    setOptions(options) { return this.setOption(options); }
     onDetected(callback) { return this.on(true, callback); }
     onNotDetected(callback) { return this.on(false, callback); }
     clearEvent() { this.callbacks.length = 0; return this; }

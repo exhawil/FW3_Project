@@ -1,4 +1,4 @@
-param([string]$Output = $env:TEMP, [switch]$TestSwitch, [switch]$TestLayout, [switch]$TestRecovery)
+param([string]$Output = $env:TEMP, [switch]$TestSwitch, [switch]$TestLayout, [switch]$TestRecovery, [switch]$TestKeyboard)
 $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName System.Drawing
@@ -6,6 +6,19 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class GuardUi {
+ [StructLayout(LayoutKind.Sequential)] public struct ThreadInfo {
+    public uint Size, Flags;
+    public IntPtr Active, Focus, Capture, Menu, Move, Caret;
+    public Rect Bounds;
+ }
+ [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref ThreadInfo info);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+ [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
+ public static int FocusId(IntPtr window) {return GetDlgCtrlID(Focused(window));}
+ public static IntPtr Focused(IntPtr window) {
+    var info = new ThreadInfo { Size=(uint)Marshal.SizeOf(typeof(ThreadInfo)) };
+    return GetGUIThreadInfo(GetWindowThreadProcessId(window,IntPtr.Zero),ref info) ? info.Focus : IntPtr.Zero;
+ }
  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out Rect bounds, int size);
@@ -45,6 +58,49 @@ function Save-Window([IntPtr]$Handle, [string]$Name) {
         $graphics.Dispose()
         $bitmap.Dispose()
     }
+}
+
+if ($TestKeyboard) {
+    $Output=(Resolve-Path -LiteralPath $Output).Path
+    $dashboard=[GuardUi]::FindWindow('FW3Guard.Window','FW3 Guard')
+    if ($dashboard -eq [IntPtr]::Zero -or [GuardUi]::FindWindow('FW3Guard.Options','FW3 Guard 옵션') -ne [IntPtr]::Zero) {
+        throw 'Run Guard with the options window closed.'
+    }
+    [void][GuardUi]::PostMessage($dashboard,0x111,104,0)
+    Wait-For { [GuardUi]::FindWindow('FW3Guard.Options','FW3 Guard 옵션') -ne [IntPtr]::Zero } 'options'
+    $options=[GuardUi]::FindWindow('FW3Guard.Options','FW3 Guard 옵션')
+    try {
+        [void][GuardUi]::SetForegroundWindow($options)
+        Wait-For { [GuardUi]::IsWindowEnabled([GuardUi]::GetDlgItem($options,500)) } 'menu'
+        [void][GuardUi]::SendMessage($options,0x111,500,0)
+        function Send-GuardKey([int]$Key) {
+            [void][GuardUi]::SetForegroundWindow($options)
+            $from=[GuardUi]::FocusId($options)
+            $destination=[GuardUi]::Focused($options)
+            if ($destination -eq [IntPtr]::Zero) {$destination=$options}
+            if (![GuardUi]::PostMessage($destination,0x100,$Key,1)) {throw 'Key delivery failed'}
+            Wait-For { $id=[GuardUi]::FocusId($options); $id -gt 0 -and $id -ne $from } "key $Key from $from"
+
+            [GuardUi]::FocusId($options)
+        }
+        if ([GuardUi]::FocusId($options) -ne 500 -and (Send-GuardKey 117) -ne 500) {throw 'F6 menu'}
+        if ((Send-GuardKey 40) -ne 501) {throw 'Down'}
+        if ((Send-GuardKey 38) -ne 500) {throw 'Up'}
+        if ((Send-GuardKey 9) -ne 501) {throw "Tab $([GuardUi]::FocusId($options))"}
+        for ($i=502;$i -le 510;$i++) {
+            if ($i -gt 506 -and $i -lt 510) {continue}
+            if ((Send-GuardKey 9) -ne $i) {throw "Tab $i"}
+        }
+        if ((Send-GuardKey 39) -ne 511 -or (Send-GuardKey 37) -ne 510) {throw 'Tab arrows'}
+        if ((Send-GuardKey 117) -ne 500) {throw 'Return to menu'}
+        $field=Send-GuardKey 117
+        if ($field -le 0 -or ($field -ge 500 -and $field -le 513)) {throw "F6 content $field"}
+        Save-Window $options 'keyboard-focus.png'
+        "Keyboard navigation passed, content control $field"
+    } finally {
+        [void][GuardUi]::PostMessage($options,0x10,0,0)
+    }
+    return
 }
 
 $gui = Join-Path $PSScriptRoot 'build/Release/FW3GuardApp.exe'
