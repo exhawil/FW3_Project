@@ -1,4 +1,5 @@
 #include "remote_login.hpp"
+#include "Updates/deployment.hpp"
 #include "../FW3 UI_Core/Fw3Json.hpp"
 #include "ssh_enroll.hpp"
 #include "relay_client.hpp"
@@ -6,6 +7,7 @@
 #include "Relay/relay_server.hpp"
 #include <windows.h>
 #include <shellapi.h>
+#include <process.h>
 #include "transfer.hpp"
 #include "folder_sync.hpp"
 #include "transfer_records.hpp"
@@ -97,6 +99,8 @@ void help(DWORD channel) {
                    L"  fw3lan peers [--versions]            Discover nearby devices and optionally their Transfer versions\n"
                    L"  fw3lan remote-login [IPv4 [host-key]] Open FW3 Linux remote login\n"
                    L"  fw3lan wifi-direct host              Open a Wi-Fi Direct group until Ctrl+C\n"
+                   L"  fw3lan images allow|revoke <client-key>  Authorize ZIP image conversion on this PC\n"
+                   L"  fw3lan images <IPv4> <host-key> <input.zip> <new-folder> <png|jpg|bmp|tiff>\n"
                    L"  fw3lan send [--device <key>] [--progress] [--retry] [--limit-kib <rate>] <IPv4|relay> <path> [path ...]\n"
                    L"  fw3lan receive [folder] [--once] [--progress] [--items <1,3,...>]\n"
                    L"  fw3lan name [display name | --reset]\n"
@@ -111,6 +115,10 @@ void help(DWORD channel) {
                    L"  fw3lan cloudflare-configure <.fw3tunnel>   Enable PC relay at next start\n"
                    L"  fw3lan relay-serve <bind-address> <port> <members-file>\n"
                    L"  fw3lan relay-clear                    Remove saved relay settings\n"
+                   L"  fw3lan update check|verify|run        List versions, verify packages, or wake service (admin)\n"
+                   L"  fw3lan deploy status|diff|pilot <device-id>|revoke <key-id>|cancel <device-id>\n"
+                   L"  fw3lan deploy list|publish            Show or publish newer MSIs in the deployment folder\n"
+                   L"  fw3lan deploy import <folder>         Import local MSI files and publish newer versions\n"
                    L"  fw3lan remote-id                     Show this PC's pairing fingerprint\n"
 #ifdef FW3_REMOTE_CONTROL
                    L"  fw3lan remote-host <viewer-key>      Accept control only from the specified device\n"
@@ -350,10 +358,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     if (channel->uses_video_datagrams()) {
         datagrams = std::jthread([&](std::stop_token finished) {
             try {
-                channel->receive_video_datagrams(finished, [&](std::vector<char>&& frame) {
-                    const auto readAt = Clock::now();
-                    return incoming.push({remote::Message::timedFrame, readAt, std::move(frame), readAt}, finished);
-                });
+                channel->receive_video_datagrams(finished, incoming);
             } catch (...) { incoming.fail(std::current_exception()); }
             if (!finished.stop_requested()) channel->stop();
         });
@@ -448,17 +453,19 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
         encodeTimes.push_back(lastHost[remote::encodeUs]);
         queueTimes.push_back(lastHost[remote::queueUs]);
         if (lastHost[remote::previousSendUs]) sendTimes.push_back(lastHost[remote::previousSendUs]);
-        const auto scheduled = display ? playout.presentation_time(timing.capture_time(), receivedAt) : Clock::time_point{};
-        const auto due = display && shown ? display->frame_deadline(scheduled,
+        auto due = display ? display->frame_deadline(playout, remote::RemotePlayout::budgetUs,
             receivedAt, timing.capture_time(), interpolate) : Clock::time_point{};
+        if (!shown) due = {};
         ++received;
         bytes += video.size();
         const auto decodeStart = Clock::now();
         // Follow the viewer's policy of decoding late references without preparing a display surface.
         const bool expired = display && decoded && !remote::RemotePlayout::fresh(due, decodeStart);
         expiredBeforeDecode += expired;
-        lateDrops += expired;
-        const auto valid = decoder.decode(video, !expired);
+        const bool skip = expired && incoming.has_newer_video();
+        lateDrops += skip;
+        const auto valid = decoder.decode(video, !skip);
+        if (valid && !display) decoder.wait_for_output();
         const auto decodedAt = Clock::now();
         decodeTimes.push_back(us(decodedAt - decodeStart));
         Clock::time_point presentedAt{}, intermediateAt{};
@@ -469,7 +476,7 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
             firstFrameDecoded.store(true);
             record_gap(decodeGaps, lastDecoded, decodedAt);
             if (display) {
-                const auto presentation = display->show_frame(*renderer, due, timing.capture_time(), interpolate, enhance);
+                const auto presentation = display->show_frame(*renderer, incoming, due, timing.capture_time(), interpolate, enhance);
                 interpolationCandidates += presentation.interpolationCandidate;
                 preparationTimeouts += presentation.preparationTimedOut;
                 presentationTimeouts += presentation.presentationTimedOut;
@@ -569,7 +576,8 @@ int remote_probe(std::wstring_view address, std::string_view key, transfer::remo
     if (details) output.report(std::wstring(L"path\t") + transfer::connection_path_label(channel->connection_path()) + L"\n");
     if (details) {
         output.report(std::wstring(L"decode_output\t") +
-              (decoder.uses_opaque_output() ? L"opaque\n" : L"linear\n"));
+              (decoder.uses_opaque_output() ? L"opaque\n" : L"linear\n") +
+              L"decode_timing\t" + (display && decoder.uses_opaque_output() ? L"submission\n" : L"completion\n"));
         const auto rtt = channel->round_trip_millis();
         if (rtt >= 0) output.report(L"tcp_rtt_ms\t" + std::to_wstring(rtt) + L"\n");
     }
@@ -651,9 +659,55 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
     const std::wstring_view command = argv[1];
+    if (command == L"update") {
+        if (argc != 3) { help(STD_ERROR_HANDLE); return 2; }
+        const std::wstring_view mode = argv[2];
+        if (mode != L"check" && mode != L"verify" && mode != L"run") { help(STD_ERROR_HANDLE); return 2; }
+        wchar_t path[MAX_PATH]{};
+        const auto size = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (!size || size >= MAX_PATH) return 1;
+        const auto exe = std::filesystem::path(path).parent_path() / L"FW3Update.exe";
+        const auto arg = std::wstring(L"--") + argv[2];
+        const auto result = _wspawnl(_P_WAIT, exe.c_str(), L"FW3Update.exe", arg.c_str(), static_cast<const wchar_t*>(nullptr));
+        if (result == -1) { std::fputs("Cannot start FW3Update.exe\n", stderr); return 1; }
+        return static_cast<int>(result);
+    }
     const auto stop = cancel.get_token();
     SetConsoleCtrlHandler(interrupt, TRUE);
     try {
+        if (command == L"images") {
+            const std::wstring_view action = argc > 2 ? argv[2] : L"";
+            if (argc == 4 && (action == L"allow" || action == L"revoke")) {
+                transfer::allow_image_job(transfer::data_folder(), transfer::utf8(argv[3]), action == L"allow");
+                print(STD_OUTPUT_HANDLE, std::wstring(action) + L"\t" + argv[3] + L"\n");
+                return 0;
+            }
+            if (argc != 7) { help(STD_ERROR_HANDLE); return 2; }
+            const transfer::Network network;
+            const auto count = transfer::run_image_job(action, transfer::utf8(argv[3]), transfer::data_folder(),
+                                                       argv[4], argv[5], argv[6], stop);
+            print(STD_OUTPUT_HANDLE, L"images\t" + std::to_wstring(count) + L"\t" + argv[5] + L"\n");
+            return 0;
+        }
+        if (command == L"deploy") {
+            const std::wstring_view mode = argc>=3 ? argv[2] : L"";
+            using fw3::deploy::Action;
+            Action action{};
+            if(argc==3 && mode==L"list") action=Action::inspect;
+            else if(argc==3 && mode==L"status") action=Action::dashboard;
+            else if(argc==3 && mode==L"diff") action=Action::compare;
+            else if(argc==3 && mode==L"publish") action=Action::publish;
+            else if(argc==4 && mode==L"pilot") action=Action::pilot;
+            else if(argc==4 && mode==L"revoke") action=Action::revoke;
+            else if(argc==4 && mode==L"cancel") action=Action::cancel;
+            else if(argc==4 && mode==L"import") action=Action::importFolder;
+            else {help(STD_ERROR_HANDLE);return 2;}
+            const auto report=fw3::deploy::run(transfer::data_folder(),action,argc==4?argv[3]:L"");
+            for (const auto& row:report.rows)
+                print(STD_OUTPUT_HANDLE,row.app+L"\t"+row.local+L"\t"+row.server+L"\t"+row.status+L"\n");
+            print(report.ok?STD_OUTPUT_HANDLE:STD_ERROR_HANDLE,report.message+L"\n");
+            return report.ok?0:1;
+        }
         if (command == L"sync" && argc == 5) {
             const auto data = transfer::data_folder();
             const auto settings = transfer::folder_sync::configure(data, argv[4], transfer::utf8(argv[3]));

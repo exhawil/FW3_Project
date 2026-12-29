@@ -243,11 +243,11 @@ final class FileInbox implements AutoCloseable {
         throw new IOException("파일을 받을 연결이 종료되었습니다.");
     }
 
-    Socket acceptTransferSocket(InetAddress expected, FileTransfer job) throws IOException {
+    Socket acceptTransferSocket(InetAddress expected, FileTransfer job, int timeoutMs) throws IOException {
         var server = listener;
         var events = lanEvents;
         if (server == null || events == null) throw new IOException("파일 수신이 종료되었습니다.");
-        long deadline = SystemClock.elapsedRealtime() + 7_000;
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         while (!closed && !job.isCancelled()) {
             Socket next = acceptSocket(server, events, job, deadline);
             synchronized (this) {

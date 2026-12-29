@@ -2,6 +2,7 @@
 #include "gpu_client.hpp"
 #include "../FW3 UI_Core/Fw3Cli.hpp"
 #include "remote_playout.hpp"
+#include "remote_incoming_frames.hpp"
 #include "wait_stop.hpp"
 
 #include <d3d11.h>
@@ -214,13 +215,18 @@ struct DisplayPresenter::State {
 
     enum class PresentResult { skipped, presented, timedOut };
 
-    PresentResult show(FramePresenter& presenter, Clock::time_point deadline, bool intermediate,
+    PresentResult show(FramePresenter& presenter, IncomingFrames& incoming, Clock::time_point deadline, bool intermediate,
                        Clock::time_point expires = {}) {
         using namespace std::chrono;
         if (expires == Clock::time_point{} && deadline != Clock::time_point{})
             expires = deadline + microseconds(RemotePlayout::frameIntervalUs);
         if (stop.stop_requested()) return PresentResult::skipped;
-        const auto expired = [&] { return expires != Clock::time_point{} && Clock::now() >= expires; };
+        // A late original can be the last change before the desktop goes idle.
+        // Recheck the queue across GPU waits, never extend an intermediate.
+        const auto expired = [&] {
+            return expires != Clock::time_point{} && Clock::now() >= expires &&
+                   (intermediate || incoming.has_newer_video());
+        };
         if (expired()) return PresentResult::timedOut;
         presenter.prepare_draw(intermediate);
         const auto ready = Clock::now();
@@ -232,7 +238,9 @@ struct DisplayPresenter::State {
             const auto remaining = expires == Clock::time_point{} ? limit :
                 std::clamp(intermediate ? floor<milliseconds>(budget) : ceil<milliseconds>(budget),
                            milliseconds::zero(), limit);
-            const auto result = wait_for(frameReady, static_cast<DWORD>(remaining.count()));
+            auto result = wait_for(frameReady, static_cast<DWORD>(remaining.count()));
+            if (result == WAIT_TIMEOUT && !intermediate && !incoming.has_newer_video())
+                result = wait_for(frameReady, 34);
             if (result == WAIT_TIMEOUT)
                 return expires != Clock::time_point{} && budget <= limit ? PresentResult::timedOut : PresentResult::skipped;
             if (result == WAIT_OBJECT_0 + 1 || stop.stop_requested()) return PresentResult::skipped;
@@ -243,7 +251,7 @@ struct DisplayPresenter::State {
         // Keep the acquired slot for the next frame if this one expired while waiting.
         if (expired()) return PresentResult::timedOut;
         presenter.draw(*target.Get(), intermediate);
-        if (intermediate && expired()) return PresentResult::timedOut;
+        if (expired()) return PresentResult::timedOut;
         const auto result = swap->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         frameSlot = false;
         if (result != DXGI_ERROR_WAS_STILL_DRAWING) check(result, "Cannot present the remote display");
@@ -260,22 +268,24 @@ void DisplayPresenter::discard_history() noexcept {
     state_->interpolationHold = {};
 }
 
-std::chrono::steady_clock::time_point DisplayPresenter::frame_deadline(std::chrono::steady_clock::time_point scheduled,
+std::chrono::steady_clock::time_point DisplayPresenter::frame_deadline(RemotePlayout& playout, std::int64_t budgetUs,
     std::chrono::steady_clock::time_point received, std::uint32_t captureTime, bool interpolate) {
     using namespace std::chrono_literals;
     auto& hold = state_->interpolationHold;
     if (!interpolate || !state_->previousCapture || captureTime - *state_->previousCapture > 83'000) {
         hold = {};
-        return scheduled;
+    } else {
+        const auto gap = state_->interpolation_gap(captureTime);
+        hold = std::max(0us, hold - 1ms);
+        // Reserve 2 ms for phase correction while the midpoint needs GPU time.
+        if (gap.count()) hold = std::max({37'000us, hold, gap / 2 + 17ms});
     }
-    const auto gap = state_->interpolation_gap(captureTime);
-    // Preserve display order when a shorter interval follows a longer one.
-    hold = std::max(0us, hold - 1ms);
-    if (gap.count()) hold = std::max({35'000us, hold, gap / 2 + 15ms});
-    return hold.count() ? std::max(scheduled, received + hold) : scheduled;
+    // Use one source clock. A delayed packet must not restart the hold on arrival.
+    return playout.presentation_time(captureTime, received, std::max<std::int64_t>(budgetUs, hold.count()),
+                                     hold.count() ? 2000 : RemotePlayout::frameIntervalUs);
 }
 
-DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& presenter,
+DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& presenter, IncomingFrames& incoming,
     std::chrono::steady_clock::time_point deadline, std::uint32_t captureTime, bool interpolate, bool enhance) {
     using namespace std::chrono;
     using namespace std::chrono_literals;
@@ -298,14 +308,14 @@ DisplayPresenter::Presentation DisplayPresenter::show_frame(FramePresenter& pres
             const auto prepared = presenter.prepare_intermediate(expires);
             result.preparationTimedOut = prepared == FramePresenter::Intermediate::timedOut;
             if (prepared == FramePresenter::Intermediate::ready) {
-                const auto shown = state.show(presenter, midpoint, true, expires);
+                const auto shown = state.show(presenter, incoming, midpoint, true, expires);
                 result.presentationTimedOut = shown == State::PresentResult::timedOut;
                 result.intermediate = shown == State::PresentResult::presented;
                 if (result.intermediate) result.intermediateAt = steady_clock::now();
             }
         }
     }
-    result.original = state.show(presenter, deadline, false) == State::PresentResult::presented;
+    result.original = state.show(presenter, incoming, deadline, false) == State::PresentResult::presented;
     if (result.original) result.originalAt = steady_clock::now();
     result.enhanced = result.original && presenter.enhancement_applied();
     if (result.original && interpolate) {

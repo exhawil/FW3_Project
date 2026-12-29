@@ -32,7 +32,7 @@ final class DownloadFolder {
     private static final ThreadPoolExecutor changes = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
         new LinkedBlockingQueue<>(), task -> new Thread(task, "FW3 download preference"));
 
-    static ReceiveNames names(ContentResolver resolver, Uri folder) {
+    static ReceiveNames names(ContentResolver resolver, Uri folder) throws IOException {
         var index = new ReceiveNames();
         var children = folder == null ? MediaStore.Downloads.EXTERNAL_CONTENT_URI :
             DocumentsContract.buildChildDocumentsUriUsingTree(folder, DocumentsContract.getTreeDocumentId(folder));
@@ -41,12 +41,19 @@ final class DownloadFolder {
         var columns = folder == null ? new String[]{OpenableColumns.DISPLAY_NAME} :
             new String[]{OpenableColumns.DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID};
         try (var result = resolver.query(children, columns, selection, arguments, null)) {
+            if (folder != null && (result == null || result.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING)))
+                throw new IOException("저장 위치의 기존 항목을 확인할 수 없습니다.");
             if (result != null) while (result.moveToNext()) {
                 var name = displayName(result, null);
                 if (name != null) index.remember(name);
-                if (folder != null && !result.isNull(1)) index.addDocument(result.getString(1));
+                if (folder != null) {
+                    if (name == null || result.isNull(1) || result.getString(1).isEmpty())
+                        throw new IOException("저장 위치에 확인할 수 없는 항목이 있습니다.");
+                    index.addDocument(result.getString(1));
+                }
             }
         } catch (RuntimeException unavailable) {
+            if (folder != null) throw new IOException("저장 위치의 목록을 읽지 못했습니다.", unavailable);
             android.util.Log.w("FW3File", "Existing receive names are unavailable", unavailable);
         }
         return index;

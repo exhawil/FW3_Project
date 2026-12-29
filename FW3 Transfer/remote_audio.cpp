@@ -363,8 +363,19 @@ void AudioBuffer::write(std::span<const char> data) {
 std::size_t AudioBuffer::read(std::span<char> data) {
     std::lock_guard hold(mutex_);
     if (data.empty()) return 0;
-    discard_stale(Clock::now());
-    if (!playing_ && size_ < startBytes_) return 0;
+    if (!size_) {
+        playing_ = false;
+        return 0;
+    }
+    const auto now = Clock::now();
+    discard_stale(now);
+    // The first packet is already here. If the sender goes silent before
+    // the queue fills, release the tail when the last packet would be due.
+    if (!playing_ && size_ && size_ < startBytes_) {
+        const auto wait = std::chrono::microseconds(
+            (startBytes_ - audioPacketBytes) * 1'000'000ULL / (audioRate * audioFrameBytes));
+        if (now - arrivals_.front().time < wait) return 0;
+    }
     const auto count = std::min(data.size(), size_);
     playing_ = count == data.size();
     if (!count) return 0;
@@ -390,8 +401,10 @@ void AudioBuffer::discard_stale(Clock::time_point now) {
     // Keep at most one additional packet interval beyond the ring's normal audio depth.
     const auto lifetime = std::chrono::milliseconds(
         1000 * (samples_.size() + audioPacketBytes) / (audioRate * audioFrameBytes));
-    while (!arrivals_.empty() && now - arrivals_.front().time >= lifetime)
+    while (!arrivals_.empty() && now - arrivals_.front().time >= lifetime) {
         consume(arrivals_.front().bytes);
+        if (!size_) playing_ = false;
+    }
 }
 
 void AudioBuffer::clear() {

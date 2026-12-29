@@ -169,9 +169,7 @@ Variant request(GDBusConnection* bus, const char* interface, const char* method,
         throw std::runtime_error("The desktop portal returned an unexpected request path");
     }
     const auto deadline = Clock::now() + 90s;
-    const auto tick = g_timeout_add(250, [](gpointer) -> gboolean { return G_SOURCE_CONTINUE; }, nullptr);
-    while (!reply && !stopping && Clock::now() < deadline) g_main_context_iteration(nullptr, true);
-    g_source_remove(tick);
+    while (!reply && !stopping && Clock::now() < deadline) wait_events({}, deadline);
     if (!reply) {
         call(bus, path.c_str(), requestInterface, "Close", nullptr);
         throw ConsentRequired(stopping ? "Host stopped" : "Screen-sharing approval timed out");
@@ -234,9 +232,7 @@ void wait_for_desktop() {
     locked = screen_locked(bus.get());
     if (!locked) return;
     std::cerr << "Waiting for the desktop to unlock.\n";
-    const auto tick = g_timeout_add(250, [](gpointer) -> gboolean { return G_SOURCE_CONTINUE; }, nullptr);
-    while (locked && !stopping) g_main_context_iteration(nullptr, true);
-    g_source_remove(tick);
+    while (locked && !stopping) wait_events({});
 }
 
 struct Desktop::State {
@@ -618,9 +614,7 @@ void Desktop::start_remote_display(Dimensions size, std::span<const std::uint64_
         }, &s.node, nullptr)};
     call(s.bus.get(), s.session.c_str(), mutterSession, "Start", nullptr, nullptr, mutterRemote);
     const auto deadline = Clock::now() + 8s;
-    const auto tick = g_timeout_add(200, [](gpointer) -> gboolean { return G_SOURCE_CONTINUE; }, nullptr);
-    while (!s.node && !s.closed && !stopping && Clock::now() < deadline) g_main_context_iteration(nullptr, true);
-    g_source_remove(tick);
+    while (!s.node && !s.closed && !stopping && Clock::now() < deadline) wait_events({}, deadline);
     if (!s.node || s.closed) throw std::runtime_error("Mutter did not start the remote screen stream");
     s.monitorsChangedSignal = g_dbus_connection_signal_subscribe(s.bus.get(), mutterDisplay, mutterDisplay,
         "MonitorsChanged", mutterDisplayPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
@@ -703,7 +697,6 @@ void Desktop::set_active(bool active) {
 }
 
 bool Desktop::open() const {
-    while (g_main_context_iteration(nullptr, false)) {}
     return !state_->closed;
 }
 

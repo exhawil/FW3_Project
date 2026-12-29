@@ -1,0 +1,20 @@
+[Unit]
+Description=FW3 signed deployment handler
+
+[Service]
+WorkingDirectory=/opt/fw3-updates
+ExecStart=/opt/fw3-updates/ingest
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=150
+MemoryMax=160M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/fw3-updates
+ReadOnlyPaths=/opt/fw3-updates/keys /opt/fw3-updates/tls
+CapabilityBoundingSet=
+UMask=0077

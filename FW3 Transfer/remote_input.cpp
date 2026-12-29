@@ -148,11 +148,6 @@ void apply_media_key(std::span<const char> payload) {
         throw std::runtime_error("Windows did not accept the media key");
 }
 
-std::array<char, 4> pointer_event(std::uint16_t x, std::uint16_t y) {
-    return {static_cast<char>(x & 0xff), static_cast<char>(x >> 8),
-            static_cast<char>(y & 0xff), static_cast<char>(y >> 8)};
-}
-
 std::array<char, 2> button_event(MouseButton button, bool down) {
     return {static_cast<char>(button), static_cast<char>(down)};
 }

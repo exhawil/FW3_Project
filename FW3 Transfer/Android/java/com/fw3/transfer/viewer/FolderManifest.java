@@ -2,6 +2,8 @@
 package com.fw3.transfer.viewer;
 
 import java.io.IOException;
+import java.io.File;
+import java.security.MessageDigest;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.CharBuffer;
@@ -18,10 +20,71 @@ final class FolderManifest {
 
     record Entry(String path, long size, boolean directory) {}
 
-    record EncodedEntry(String name, byte[] path, long size, byte[] identity) {
-        boolean directory() { return identity == null; }
-        int sizeOnWire() {
-            return 1 + Long.BYTES + path.length + (directory() ? 0 : Long.BYTES + FILE_ID_BYTES);
+    record Source<T>(String path, T document, File temporary, FolderSourceStamp stamp) {}
+    record Prepared<T>(List<Source<T>> files, long size, ByteBuffer manifest) {}
+    interface Checkpoint { void check() throws Exception; }
+
+    // Each parent came from an earlier checked directory in the traversal.
+    static String childPath(String parent, String child) throws IOException {
+        checkedName(child);
+        if (parent.isEmpty()) return child;
+        if (parent.length() + 1 + child.length() > MAX_PATH) throw invalid();
+        return parent + "\\" + child;
+    }
+
+    static final class Sender<T> {
+        private final ArrayList<Source<T>> items = new ArrayList<>();
+        private int bytes = DIGEST_BYTES;
+        private long total;
+
+        void add(String path, T document, File temporary, FolderSourceStamp stamp) throws IOException {
+            if (items.size() >= MAX_ITEMS || path.isEmpty() || path.length() > MAX_PATH ||
+                (stamp != null && (document == null || stamp.size() < 0))) throw invalid();
+            // checkedName has already rejected unpaired surrogates. A pair
+            // contributes four UTF-8 bytes, two per UTF-16 code unit.
+            int length = 1 + Long.BYTES + (stamp == null ? 0 : Long.BYTES + FILE_ID_BYTES);
+            for (int i = 0; i < path.length(); i++) {
+                char c = path.charAt(i);
+                length += c < 128 ? 1 : c < 2048 || Character.isSurrogate(c) ? 2 : 3;
+            }
+            if (length > MAX_BYTES - bytes) throw new IOException("폴더 목록 크기 한도를 초과했습니다.");
+            bytes += length;
+            if (stamp != null) total = Math.addExact(total, stamp.size());
+            items.add(new Source<>(path, document, temporary, stamp));
+        }
+
+        Prepared<T> finish(String root, Checkpoint checkpoint) throws Exception {
+            checkpoint.check();
+            items.sort((a, b) -> comparePaths(a.path(), b.path()));
+            checkpoint.check();
+            var hash = MessageDigest.getInstance("SHA-256");
+            var metadata = ByteBuffer.allocate(FolderSourceStamp.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            var fingerprint = new byte[FILE_ID_BYTES];
+            var output = ByteBuffer.allocateDirect(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            output.put(hash.digest(root.getBytes(StandardCharsets.UTF_8)));
+            int files = 0;
+            String previous = null;
+            for (int i = 0; i < items.size(); i++) {
+                if ((i & 255) == 0) checkpoint.check();
+                var item = items.get(i);
+                if (previous != null && comparePaths(previous, item.path()) == 0)
+                    throw new IOException("폴더 안에 중복된 이름이 있습니다.");
+                previous = item.path();
+                var path = item.path().getBytes(StandardCharsets.UTF_8);
+                boolean directory = item.stamp() == null;
+                output.put((byte)(directory ? 'D' : 'F')).putLong(path.length).put(path);
+                if (directory) continue;
+                hash.update(item.document().toString().getBytes(StandardCharsets.UTF_8));
+                item.stamp().update(hash, metadata);
+                hash.digest(fingerprint, 0, DIGEST_BYTES);
+                output.putLong(item.stamp().size()).put(fingerprint);
+                // Compact in place. Only files need an index during transmission.
+                if (files != i) items.set(files, item);
+                files++;
+            }
+            if (output.hasRemaining()) throw invalid();
+            items.subList(files, items.size()).clear();
+            return new Prepared<>(items, total, output.flip().asReadOnlyBuffer());
         }
     }
 
@@ -57,22 +120,6 @@ final class FolderManifest {
         return name;
     }
 
-    private static void checkPath(String path) throws IOException {
-        if (path.isEmpty() || path.length() > MAX_PATH) throw invalid();
-        int start = 0, separator;
-        while ((separator = path.indexOf('\\', start)) >= 0) {
-            checkedName(path.substring(start, separator));
-            start = separator + 1;
-        }
-        checkedName(path.substring(start));
-    }
-
-    static EncodedEntry encodedEntry(String path, long size, byte[] identity) throws IOException {
-        if (size < 0 || (identity != null && identity.length != FILE_ID_BYTES)) throw invalid();
-        checkPath(path);
-        return new EncodedEntry(path, path.getBytes(StandardCharsets.UTF_8), size, identity);
-    }
-
     static int comparePaths(String left, String right) {
         int length = Math.min(left.length(), right.length());
         for (int index = 0; index < length; ++index) {
@@ -86,24 +133,6 @@ final class FolderManifest {
 
     static byte[] number(long value) {
         return ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
-    }
-
-    static ByteBuffer encode(byte[] rootIdentity, List<EncodedEntry> entries) throws IOException {
-        if (rootIdentity.length != DIGEST_BYTES || entries.size() > MAX_ITEMS) throw invalid();
-        int length = rootIdentity.length;
-        for (var item : entries) {
-            int size = item.sizeOnWire();
-            if (size > MAX_BYTES - length) throw invalid();
-            length += size;
-        }
-        var output = ByteBuffer.allocateDirect(length).order(ByteOrder.LITTLE_ENDIAN);
-        output.put(rootIdentity);
-        for (var item : entries) {
-            boolean directory = item.directory();
-            output.put((byte)(directory ? 'D' : 'F')).putLong(item.path().length).put(item.path());
-            if (!directory) output.putLong(item.size()).put(item.identity());
-        }
-        return output.flip().asReadOnlyBuffer();
     }
 
     static Listing decode(ByteBuffer manifest, long expected) throws IOException {

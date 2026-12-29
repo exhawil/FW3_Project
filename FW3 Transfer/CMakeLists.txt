@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FW3Transfer VERSION 1.4.186 LANGUAGES CXX RC)
+project(FW3Transfer VERSION 1.4.236 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,18 +13,21 @@ add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Document
     "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Toast.cpp" "${FW3_UI_CORE}/Fw3Tabs.cpp")
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_link_libraries(fw3_ui PUBLIC comctl32 ole32 shell32 advapi32 comdlg32)
-add_library(transfer STATIC transfer.cpp folder_sync.cpp transfer_records.cpp peer_directory.cpp remote_tls.cpp android_usb.cpp
+add_library(transfer STATIC transfer.cpp Updates/deployment.cpp Updates/monitor.cpp folder_sync.cpp transfer_records.cpp peer_directory.cpp remote_tls.cpp android_usb.cpp
     relay_client.cpp relay_websocket.cpp wifi_direct.cpp remote_video_lane_win.cpp Relay/relay_wire.cpp Relay/relay.cpp)
 set_source_files_properties(Relay/relay.cpp PROPERTIES COMPILE_DEFINITIONS FW3_RELAY_EMBEDDED)
 target_compile_definitions(transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
-target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp windowsapp)
-add_executable(FW3Transfer WIN32 window.cpp android_toolbar.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
+target_link_libraries(transfer PUBLIC ws2_32 iphlpapi bcrypt crypt32 ncrypt secur32 shell32 ole32 winhttp windowsapp msi)
+add_executable(FW3Transfer WIN32 window.cpp Updates/deploy_dialog.cpp android_toolbar.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
 target_link_options(FW3Transfer PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core/controls.manifest")
 target_compile_definitions(FW3Transfer PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(FW3Transfer PRIVATE fw3_ui transfer)
 add_executable(fw3lan cli.cpp android_toolbar.cpp ssh_enroll.cpp transfer.rc "${FW3_TRANSFER_VERSION_RESOURCE}")
 target_link_libraries(fw3lan PRIVATE transfer fw3_ui)
 add_executable(FW3TransferService remote_service.cpp "${FW3_TRANSFER_VERSION_RESOURCE}")
+add_executable(FW3Update Updates/update.cpp "${FW3_TRANSFER_VERSION_RESOURCE}")
+target_compile_definitions(FW3Update PRIVATE FW3_TRANSFER_APP_VERSION="${PROJECT_VERSION}")
+target_link_libraries(FW3Update PRIVATE bcrypt shell32 winhttp crypt32 msi advapi32 ole32)
 target_link_libraries(FW3TransferService PRIVATE advapi32 ole32 userenv user32 wtsapi32)
 add_executable(FW3TransferConsent remote_secure_worker.cpp remote_input.cpp "${FW3_TRANSFER_VERSION_RESOURCE}")
 target_link_libraries(FW3TransferConsent PRIVATE advapi32 ole32 user32 d3d11 dxgi dwmapi)
@@ -84,11 +87,11 @@ if(FW3_NVENC_INCLUDE_DIR)
     target_compile_definitions(fw3lan PRIVATE FW3_REMOTE_CONTROL)
 endif()
 
-foreach(target fw3_ui transfer FW3Transfer fw3lan FW3TransferService FW3TransferConsent)
+foreach(target fw3_ui transfer FW3Transfer fw3lan FW3TransferService FW3TransferConsent FW3Update)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy;/Gw>)
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/Gy;/Gw;$<$<CONFIG:Release>:/Os>>)
 endforeach()
-foreach(target FW3Transfer fw3lan)
+foreach(target FW3Transfer fw3lan FW3Update)
     target_link_options(${target} PRIVATE /OPT:REF /OPT:ICF)
 endforeach()
 target_link_options(FW3Transfer PRIVATE
@@ -104,8 +107,10 @@ if(FW3_WIX)
     endif()
     add_custom_target(FW3TransferMsi
         COMMAND "${CMAKE_COMMAND}" "-DCONFIG=$<CONFIG>" "-DWIX=${FW3_WIX}"
+            "-DVERSION=${PROJECT_VERSION}"
             "-DGUI=$<TARGET_FILE:FW3Transfer>" "-DCLI=$<TARGET_FILE:fw3lan>"
             "-DSERVICE=$<TARGET_FILE:FW3TransferService>"
+            "-DUPDATER=$<TARGET_FILE:FW3Update>"
             "-DCONSENT=$<TARGET_FILE:FW3TransferConsent>"
             "-DRUNNER_INPUT=${FW3_RUNNER_FILE}"
             "-DRUNNER_INPUT32=${FW3_RUNNER_INPUT32}"
@@ -118,6 +123,6 @@ if(FW3_WIX)
             "-DGAMEPAD_DIR=${FW3_GAMEPAD_DIR}"
             "-DPACKAGE_OUTPUT_DIR=${FW3_PACKAGE_OUTPUT_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/package.cmake"
-        DEPENDS FW3Transfer fw3lan FW3TransferService FW3TransferConsent ${FW3_RUNNER_TARGETS}
+        DEPENDS FW3Transfer fw3lan FW3TransferService FW3TransferConsent FW3Update ${FW3_RUNNER_TARGETS}
         VERBATIM)
 endif()

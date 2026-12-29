@@ -9,6 +9,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/eventfd.h>
+#include <thread>
+#include <cerrno>
 
 namespace fw3::transfer::linux_host {
 namespace {
@@ -34,6 +37,39 @@ void save(const std::vector<std::string>& keys) {
     if (!output) throw std::runtime_error("Could not save the viewer approval");
     std::filesystem::rename(staged, path);
 }
+}
+
+// Only one approved local account request can be in flight. The listener
+// backlog queues the rest. The video loop waits on completion, never on I/O
+// from an enrollment client or the registry.
+struct LoginEnrollment::Request {
+    explicit Request(Fd client) : peer(std::move(client)) {}
+    Fd peer;
+    Fd done{eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    std::vector<std::string> updated;
+    bool accepted{};
+    std::jthread task; // joins before peer, done and result are destroyed
+
+    bool process(const std::string& hostKey, const std::vector<std::string>& viewers) {
+        pollfd incoming{peer.get(), POLLIN, 0};
+        if (poll(&incoming, 1, 200) != 1 || !(incoming.revents & POLLIN)) return false;
+        std::array<char, 128> key{};
+        const auto count = recv(peer.get(), key.data(), key.size(), MSG_TRUNC);
+        const std::string_view id(key.data(), 64);
+        if (count != static_cast<ssize_t>(key.size()) || !valid_fingerprint(id) ||
+            std::string_view(key.data() + 64, 64) != hostKey) return false;
+        if (std::ranges::find(viewers, id) == viewers.end()) {
+            updated = viewers;
+            updated.emplace_back(id);
+            save(updated);
+        }
+        return true;
+    }
+};
+
+int LoginEnrollment::fd() const {
+    if (pending_) return pending_->done.get();
+    return socket_ ? socket_->get() : -1;
 }
 
 LoginEnrollment::LoginEnrollment(std::string hostKey) : hostKey_(std::move(hostKey)) {
@@ -62,32 +98,45 @@ LoginEnrollment::LoginEnrollment(std::string hostKey) : hostKey_(std::move(hostK
 }
 
 LoginEnrollment::~LoginEnrollment() {
-    if (fd() >= 0) {
+    pending_.reset();
+    if (socket_) {
         unlink(commandPath);
         unlink(socketPath);
     }
 }
 
 void LoginEnrollment::receive() {
+    if (pending_) {
+        std::uint64_t ready{};
+        if (read(fd(), &ready, sizeof(ready)) != sizeof(ready)) return;
+        auto request = std::move(pending_);
+        request->task.join();
+        if (request->accepted) {
+            if (!request->updated.empty()) viewers_.swap(request->updated);
+            send(request->peer.get(), hostKey_.data(), hostKey_.size(), MSG_NOSIGNAL);
+        }
+        return;
+    }
     Fd peer(accept4(fd(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
     if (peer.get() < 0) return;
     ucred credential{};
     socklen_t length = sizeof(credential);
     if (getsockopt(peer.get(), SOL_SOCKET, SO_PEERCRED, &credential, &length) < 0 ||
         std::ranges::find(owners_, credential.uid) == owners_.end()) return;
-    pollfd incoming{peer.get(), POLLIN, 0};
-    if (poll(&incoming, 1, 200) != 1 || !(incoming.revents & POLLIN)) return;
-    std::array<char, 128> key{};
-    const auto count = recv(peer.get(), key.data(), key.size(), MSG_TRUNC);
-    const std::string_view id(key.data(), 64);
-    if (count != static_cast<ssize_t>(key.size()) || !valid_fingerprint(id) ||
-        std::string_view(key.data() + 64, 64) != hostKey_) return;
-    if (std::ranges::find(viewers_, id) == viewers_.end()) {
-        viewers_.emplace_back(id);
-        try { save(viewers_); }
-        catch (const std::exception&) { viewers_.pop_back(); return; }
+    try {
+        auto request = std::make_unique<Request>(std::move(peer));
+        if (request->done.get() < 0) return;
+        request->task = std::jthread([this, job = request.get()] {
+            try { job->accepted = job->process(hostKey_, viewers_); }
+            catch (const std::exception&) { job->accepted = false; }
+            const std::uint64_t one = 1;
+            while (write(job->done.get(), &one, sizeof(one)) < 0 && errno == EINTR) {}
+        });
+        pending_ = std::move(request);
+    } catch (const std::exception&) {
+        // Resource exhaustion must reject enrollment without ending a session.
+        return;
     }
-    send(peer.get(), hostKey_.data(), hostKey_.size(), MSG_NOSIGNAL);
 }
 
 std::string enroll_login_viewer(std::string_view key, std::string_view hostKey) {

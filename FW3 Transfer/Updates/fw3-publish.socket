@@ -1,0 +1,13 @@
+[Unit]
+Description=FW3 signed deployment requests
+
+[Socket]
+ListenStream=/opt/fw3-updates/public/.ingest.sock
+SocketMode=0660
+SocketGroup=101
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

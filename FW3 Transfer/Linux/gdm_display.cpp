@@ -76,7 +76,6 @@ GdmDisplay::~GdmDisplay() {
 }
 
 bool GdmDisplay::changed() {
-    while (g_main_context_iteration(nullptr, false)) {}
     return std::exchange(pending_, false);
 }
 

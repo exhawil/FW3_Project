@@ -269,6 +269,7 @@ struct Encoder::State {
     std::unique_ptr<VideoProcessing> vpp;
     bool useVideoProcessing{};
     bool overlapProcessing{}, reportedDma{};
+    bool forceIdr{true};
     SwsContext* scaler{};
     std::int64_t nextFrame{};
     std::deque<std::pair<std::int64_t, FrameStamp>> submitted;
@@ -324,6 +325,7 @@ void Encoder::State::open(Dimensions size, unsigned rate, const char* name, AVPi
     } else {
         check(av_opt_set(s.codec->priv_data, "preset", "ultrafast", 0), "Cannot set the video encoder preset");
         check(av_opt_set(s.codec->priv_data, "tune", "zerolatency", 0), "Cannot set the low-latency mode");
+        check(av_opt_set_int(s.codec->priv_data, "forced-idr", 1, 0), "Cannot enable H.264 recovery frames");
         check(av_opt_set(s.codec->priv_data, "x264-params", "repeat-headers=1:annexb=1", 0), "Cannot set Annex B");
     }
     check(avcodec_open2(s.codec.get(), encoder, nullptr), "Cannot open the video encoder");
@@ -350,6 +352,8 @@ Encoder::Encoder(Dimensions size, unsigned rate, unsigned fps) {
 
 Encoder::~Encoder() = default;
 
+void Encoder::request_key_frame() noexcept { state_->forceIdr = true; }
+
 std::vector<std::uint64_t> Encoder::capture_dma_modifiers() const {
     if (!state_->useVideoProcessing) return {};
     const auto& frames = *reinterpret_cast<AVHWFramesContext*>(state_->codec->hw_frames_ctx->data);
@@ -360,8 +364,12 @@ std::vector<std::uint64_t> Encoder::capture_dma_modifiers() const {
 std::optional<Encoder::Packet> Encoder::State::encode_surface(AVFrame& input, FrameStamp stamp) {
     const auto pts = nextFrame++;
     input.pts = pts;
+    // The software frame and VA surfaces are reused. Clear the override on
+    // subsequent frames so a single recovery never forces an all-intra stream.
+    input.pict_type = forceIdr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     av_packet_unref(packet.get());
     check(avcodec_send_frame(codec.get(), &input), "Cannot submit the desktop frame");
+    forceIdr = false;
     submitted.emplace_back(pts, stamp);
     const auto result = avcodec_receive_packet(codec.get(), packet.get());
     if (result == AVERROR(EAGAIN)) return {};
@@ -382,7 +390,12 @@ void Encoder::State::disable_vpp(const std::exception& error) {
 
 std::optional<Encoder::Packet> Encoder::State::encode_converted() {
     std::pair<AVFrame*, FrameStamp> converted;
-    try { converted = vpp->receive(); }
+    try {
+        // Finish the older conversion before releasing its DMA-BUF, but
+        // restart the reference chain with the most recent image.
+        if (forceIdr && vpp->ready_pair()) vpp->receive();
+        converted = vpp->receive();
+    }
     catch (const std::exception& error) {
         if (vpp->pending_dma()) {
             vpp.reset();
@@ -442,7 +455,7 @@ std::optional<Encoder::Packet> Encoder::encode(const Frame& frame) {
             }
             s.disable_vpp(error);
         }
-        if (s.vpp) return (!s.overlapProcessing || s.vpp->ready_pair()) ? s.encode_converted() : std::nullopt;
+        if (s.vpp) return (s.forceIdr || !s.overlapProcessing || s.vpp->ready_pair()) ? s.encode_converted() : std::nullopt;
     }
     if (frame.dma) throw DmaCaptureUnavailable("The video encoder cannot process PipeWire DMA-BUF input");
     if (!s.scaler) {

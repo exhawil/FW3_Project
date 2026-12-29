@@ -18,7 +18,6 @@ import android.system.OsConstants;
 import android.system.StructPollfd;
 
 import java.io.Closeable;
-import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -27,9 +26,6 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.SocketException;
-import java.net.SocketTimeoutException;
-import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -39,15 +35,12 @@ import java.util.Set;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
-import javax.net.ssl.SSLException;
-import javax.net.ssl.SSLHandshakeException;
-import javax.net.ssl.SSLPeerUnverifiedException;
 
 final class FileTransfer {
     private static final int PORT = 47639;
     private static final String MEMORY_FAILURE = "메모리가 부족해 전송을 완료할 수 없습니다.";
-    private static final int[] RETRY_DELAYS_MS = {750, 1500, 3000, 6000, 8000, 10000};
-    private static final int[] RECEIVE_RETRY_DELAYS_MS = {100, 250, 500, 1000, 2000, 3000};
+    private byte[] pendingDownloadId;
+    private boolean waitingForLanRetry;
     private final Context context;
     private final ContentResolver resolver;
     private final KeyStore.PrivateKeyEntry identity;
@@ -192,14 +185,16 @@ final class FileTransfer {
         return false;
     }
 
-    void prepareFolder(byte[] name, byte[] id, ByteBuffer manifest, long size, String sender) throws Exception {
+    byte[] prepareFolder(byte[] name, byte[] id, ByteBuffer manifest, long size, String sender) throws Exception {
         if (activeFolder != null) activeFolder.close();
         activeFolder = FolderTransfer.destination(context, this, folder, name, id, manifest, size, sender);
+        return activeFolder.existingParts();
     }
 
     int folderCount() { return activeFolder.fileCount(); }
     long folderSize(int index) { return activeFolder.fileSize(index); }
     int openFolderFile(int index) throws Exception { return activeFolder.openFile(index); }
+    void verifyFolderFile(int index) throws Exception { activeFolder.verifySource(index); }
     void closeFolderFile() throws Exception { activeFolder.closeFile(); }
 
     void publishFolder() throws Exception {
@@ -433,26 +428,28 @@ final class FileTransfer {
     void observeTransfer(Runnable changed) { transferChanged = changed; }
 
     boolean waitForFileRetry(int attempt, Throwable problem, boolean awaitingCompletion) throws InterruptedException {
-        boolean localConfirmation = awaitingCompletion && route == null;
         boolean leaveDirect = inbox == null && directRoute != null && (peer != null || route != null);
         boolean recoverDirect = directFallback || leaveDirect;
-        var delays = inbox == null && !localConfirmation && !recoverDirect ? RETRY_DELAYS_MS : RECEIVE_RETRY_DELAYS_MS;
-        if ((route == null && !localConfirmation && !recoverDirect) || attempt >= delays.length || !recoverable(problem))
-            return false;
+        boolean receiving = inbox != null;
+        boolean lan = route == null && !recoverDirect;
+        if (lan && (receiving ? !receiveApproved || progress == null : !lanOpened)) return false;
+        int delay = FileRetry.delay(attempt, problem, receiving, route != null, recoverDirect, awaitingCompletion);
+        if (delay < 0) return false;
         synchronized (this) {
             if (cancelled || paused) return false;
             if (leaveDirect) leaveDirectRoute();
         }
         if (inbox == null) closeSendSource();
+        else if (lan) waitingForLanRetry = true;
         else try { closeDownloadTarget(); }
         catch (IOException ignored) { /* The descriptor has already been detached. */ }
         if (activeFolder != null) try { activeFolder.closeFile(); }
         catch (IOException ignored) { /* The descriptor has already been detached. */ }
         message(leaveDirect ? "Wi-Fi Direct 연결이 끊겼습니다. 같은 전송을 다른 경로로 이어갑니다…" :
             awaitingCompletion ? "상대 기기의 저장 완료를 다시 확인하고 있습니다…" :
-                recoverDirect && route == null ? "일반 연결에서 같은 전송을 이어가고 있습니다…" :
+                route == null ? "일반 연결에서 같은 전송을 이어가고 있습니다…" :
                 "중계 연결이 끊겼습니다. 같은 전송에 다시 연결하고 있습니다…");
-        long deadline = SystemClock.elapsedRealtime() + delays[attempt];
+        long deadline = SystemClock.elapsedRealtime() + delay;
         synchronized (this) {
             for (long left; !cancelled && !paused && (left = deadline - SystemClock.elapsedRealtime()) > 0;)
                 wait(left);
@@ -463,18 +460,6 @@ final class FileTransfer {
     private void leaveDirectRoute() {
         directRoute = null;
         directFallback = true;
-    }
-
-    private static boolean recoverable(Throwable problem) {
-        if (problem == null) return true;
-        boolean retryable = false;
-        for (Throwable cause = problem; cause != null; cause = cause.getCause()) {
-            if (cause instanceof SSLHandshakeException || cause instanceof SSLPeerUnverifiedException) return false;
-            if (cause instanceof SocketException || cause instanceof SocketTimeoutException ||
-                    cause instanceof EOFException || cause instanceof UnknownHostException || cause instanceof SSLException)
-                retryable = true;
-        }
-        return retryable;
     }
 
     Transport fileSocket(boolean incoming, boolean allowRouteChange) throws Exception {
@@ -498,7 +483,7 @@ final class FileTransfer {
             }
             try {
                 transport.markWifiDirect();
-                transport.openFileStreams();
+                transport.openFileTls(socket, incoming, socket.getInetAddress().getHostAddress(), socket.getPort());
                 return transport;
             } catch (Exception failure) {
                 closeSocket(transport);
@@ -527,7 +512,10 @@ final class FileTransfer {
         if (incoming) {
             checkpoint();
             socket = takeFirstSocket();
-            if (socket == null) socket = inbox.acceptTransferSocket(peer, this);
+            if (socket == null) {
+                socket = inbox.acceptTransferSocket(peer, this, waitingForLanRetry ? 3000 : 7000);
+                waitingForLanRetry = false;
+            }
         } else {
             socket = new Socket();
         }
@@ -553,7 +541,7 @@ final class FileTransfer {
                 }
                 lanOpened = true;
             }
-            transport.openFileStreams();
+            transport.openFileTls(socket, incoming, socket.getInetAddress().getHostAddress(), socket.getPort());
             return transport;
         } catch (Exception problem) {
             closeSocket(transport);
@@ -627,9 +615,17 @@ final class FileTransfer {
     }
 
     int createDownload(byte[] filename, byte[] id) throws IOException {
+        // Native receive_item checked the authenticated token, index, name,
+        // length and ID. Keep the pending file private across the LAN retry.
+        if (route == null && target != null) {
+            if (!java.util.Arrays.equals(pendingDownloadId, id) || !downloadName.equals(filename(filename)))
+                throw new IOException("이어받을 파일 정보가 일치하지 않습니다.");
+            return target.getFd();
+        }
         discardDownload();
         try {
             downloadName = filename(filename);
+            pendingDownloadId = id;
             if (folder != null) DownloadFolder.validate(context, folder);
             if (route != null) {
                 File partials = new File(context.getCacheDir(), ReceiveStaging.RELAY_DIRECTORY);
@@ -645,13 +641,13 @@ final class FileTransfer {
             } else {
                 download = createMediaStoreEntry();
                 if (download == null) return -1;
-                target = resolver.openFileDescriptor(download, "w");
+                target = resolver.openFileDescriptor(download, "rw");
             }
             return target == null ? -1 : target.getFd();
         } catch (Exception problem) { return -1; }
     }
 
-    private ReceiveNames receiveNames() {
+    private ReceiveNames receiveNames() throws IOException {
         if (receiveNames == null) receiveNames = DownloadFolder.names(resolver, folder);
         return receiveNames;
     }
@@ -768,6 +764,7 @@ final class FileTransfer {
     private void closeDownloadTarget() throws IOException {
         var descriptor = target;
         target = null;
+        pendingDownloadId = null;
         if (descriptor != null) descriptor.close();
     }
 

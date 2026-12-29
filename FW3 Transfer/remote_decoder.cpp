@@ -55,6 +55,11 @@ struct OpaqueOutput {
     tcuArrayGetPlane* getPlane;
     tcuMemcpy2DAsync_v2* copy;
     tcuStreamSynchronize* sync;
+    tcuEventCreate* createEvent;
+    tcuEventDestroy_v2* destroyEvent;
+    tcuEventRecord* recordEvent;
+    tcuEventSynchronize* waitEvent;
+    CUevent completed{};
     tcuStreamDestroy_v2* destroyStream;
     tcuvidRegisterDecodeSurfaces* registerSurfaces;
     tcuvidDecodePictureAsync* decode;
@@ -66,10 +71,23 @@ struct OpaqueOutput {
     OpaqueOutput(const Library& cuda, const Library& cuvid)
         : createArray(cuda.get<tcuArray3DCreate>("cuArray3DCreate_v2")), destroyArray(cuda.get<tcuArrayDestroy>("cuArrayDestroy")),
           getPlane(cuda.get<tcuArrayGetPlane>("cuArrayGetPlane")), copy(cuda.get<tcuMemcpy2DAsync_v2>("cuMemcpy2DAsync_v2")),
-          sync(cuda.get<tcuStreamSynchronize>("cuStreamSynchronize")), destroyStream(cuda.get<tcuStreamDestroy_v2>("cuStreamDestroy_v2")),
+          sync(cuda.get<tcuStreamSynchronize>("cuStreamSynchronize")),
+          createEvent(cuda.get<tcuEventCreate>("cuEventCreate")),
+          destroyEvent(cuda.get<tcuEventDestroy_v2>("cuEventDestroy_v2")),
+          recordEvent(cuda.get<tcuEventRecord>("cuEventRecord")),
+          waitEvent(cuda.get<tcuEventSynchronize>("cuEventSynchronize")),
+          destroyStream(cuda.get<tcuStreamDestroy_v2>("cuStreamDestroy_v2")),
           registerSurfaces(cuvid.get<tcuvidRegisterDecodeSurfaces>("cuvidRegisterDecodeSurfaces")),
           decode(cuvid.get<tcuvidDecodePictureAsync>("cuvidDecodePictureAsync")) {
         check(cuda.get<tcuStreamCreate>("cuStreamCreate")(&stream, CU_STREAM_NON_BLOCKING), "Create NVDEC output stream");
+    }
+
+    // Without a draw to order the GPU work, bound the queue without CPU spinning.
+    void wait() {
+        if (!completed)
+            check(createEvent(&completed, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING), "Create NVDEC fence");
+        check(recordEvent(completed, stream), "Record NVDEC fence");
+        check(waitEvent(completed), "Wait for NVDEC fence");
     }
 
     void register_arrays(CUvideodecoder decoder, const CUVIDDECODECREATEINFO& format) {
@@ -102,6 +120,7 @@ struct OpaqueOutput {
 
     void close() noexcept {
         release_arrays();
+        if (completed) destroyEvent(completed);
         destroyStream(stream);
     }
 };
@@ -320,11 +339,11 @@ struct VideoDecoder::State {
                         region.WidthInBytes = state.width;
                         region.Height = state.height / rowStep;
                     }
+                    // cuGraphicsUnmapResources orders both plane copies before subsequent D3D11 draws.
                     state.copy_to_display(copies, opaque->stream);
+                } else {
+                    opaque->wait();
                 }
-                // Complete the copy before submitting D3D11 work to avoid deferring
-                // interop synchronization to the renderer on WDDM.
-                check(opaque->sync(opaque->stream), "Wait for NVDEC output");
                 state.presented = state.prepareOutput;
                 return 1;
             }
@@ -379,15 +398,15 @@ VideoDecoder::VideoDecoder(ID3D11Device& device, std::uint32_t width, std::uint3
           "Open CUDA context");
     State::CurrentContext current(state);
 #ifdef FW3_NVDEC_OPAQUE_OUTPUT
-    // The copy to D3D11 made the direct path favorable at 4K, with mixed results at 1080p.
-    if (width == 3840 && height == 2160) {
-        const auto getCaps = state.cuvid.optional<tcuvidGetDecoderCaps>("cuvidGetDecoderCaps");
+    if (const auto getCaps = state.cuvid.optional<tcuvidGetDecoderCaps>("cuvidGetDecoderCaps")) {
         CUVIDDECODECAPS caps{};
         caps.eCodecType = cudaVideoCodec_H264;
         caps.eChromaFormat = cudaVideoChromaFormat_420;
         const auto opaqueFormat = cudaVideoSurfaceFormat_NV12_Opaque;
-        if (getCaps && getCaps(&caps) == CUDA_SUCCESS && caps.bIsSupported && caps.nMaxWidth >= width &&
-            caps.nMaxHeight >= height && (caps.nOutputFormatMask & (1u << opaqueFormat))) {
+        if (getCaps(&caps) == CUDA_SUCCESS && caps.bIsSupported &&
+            width >= caps.nMinWidth && width <= caps.nMaxWidth && height >= caps.nMinHeight && height <= caps.nMaxHeight &&
+            ((width + 15) / 16) * ((height + 15) / 16) <= caps.nMaxMBCount &&
+            (caps.nOutputFormatMask & (1u << opaqueFormat))) {
             try { state.opaque = std::make_unique<OpaqueOutput>(state.cuda, state.cuvid); }
             catch (const std::runtime_error&) { /* The driver cannot initialize registered output surfaces. */ }
         }
@@ -447,6 +466,15 @@ bool VideoDecoder::decode(std::span<const std::byte> accessUnit, bool prepareOut
 
 std::array<ID3D11Texture2D*, 2> VideoDecoder::planes() const {
     return {state_->surface[0].Get(), state_->surface[1].Get()};
+}
+
+void VideoDecoder::wait_for_output() {
+#ifdef FW3_NVDEC_OPAQUE_OUTPUT
+    if (state_->opaque) {
+        State::CurrentContext current(*state_);
+        state_->opaque->wait();
+    }
+#endif
 }
 
 bool VideoDecoder::uses_opaque_output() const noexcept { return state_->opaque_output(); }

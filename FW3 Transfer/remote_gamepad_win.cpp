@@ -7,13 +7,19 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <mutex>
+#include <utility>
 
 namespace fw3::transfer::remote {
 namespace {
 
 using Microsoft::WRL::ComPtr;
 // Wire positions are shared with Android and the virtual Xbox controller report.
-constexpr std::array<std::pair<GameInputGamepadButtons, std::uint16_t>, 14> buttons{{
+struct ButtonMapping {
+    GameInputGamepadButtons button;
+    std::uint16_t mask;
+};
+constexpr std::array<ButtonMapping, 14> buttons{{
     {GameInputGamepadDPadUp, 0x0001}, {GameInputGamepadDPadDown, 0x0002},
     {GameInputGamepadDPadLeft, 0x0004}, {GameInputGamepadDPadRight, 0x0008},
     {GameInputGamepadMenu, 0x0010}, {GameInputGamepadView, 0x0020},
@@ -75,7 +81,6 @@ std::uint16_t hid_usage(const GameInputRawDeviceReportItemInfo* item, std::uint1
 }
 
 GamepadReport raw_gamepad(IGameInputReading& reading, const GameInputDeviceInfo& device) noexcept {
-    if (device.usage.page != 1 || device.usage.id != 5) return {}; // Generic Desktop / Game Pad
     GameInputGamepadState state{};
     constexpr std::array conventionalButtons{GameInputGamepadA, GameInputGamepadB, GameInputGamepadX, GameInputGamepadY,
         GameInputGamepadLeftShoulder, GameInputGamepadRightShoulder};
@@ -137,42 +142,78 @@ GamepadReport raw_gamepad(IGameInputReading& reading, const GameInputDeviceInfo&
 } // namespace
 
 struct GamepadSource::State {
+    Changed changed;
     HMODULE module{LoadLibraryExW(L"GameInput.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     ComPtr<IGameInput> input;
+    GameInputCallbackToken readings{}, devices{};
+    std::mutex lock;
+    ComPtr<IGameInputDevice> active;
+    std::uint64_t lastTime{};
 
-    State() {
+    void sample(IGameInputReading& reading) noexcept {
+        ComPtr<IGameInputDevice> device;
+        reading.GetDevice(device.GetAddressOf());
+        if (!device || !(device->GetDeviceStatus() & GameInputDeviceConnected)) return;
+        GameInputGamepadState state{};
+        GamepadReport report{};
+        if (reading.GetGamepadState(&state)) report = encode(state);
+        else {
+            const auto* info = device->GetDeviceInfo();
+            if (!info || info->usage.page != 1 || info->usage.id != 5) return;
+            report = raw_gamepad(reading, *info);
+        }
+        const auto timestamp = reading.GetTimestamp();
+        std::lock_guard hold(lock);
+        if (timestamp < lastTime) return;
+        lastTime = timestamp;
+        active = std::move(device);
+        changed(report);
+    }
+
+    static void CALLBACK on_reading(GameInputCallbackToken, void* context, IGameInputReading* reading, bool) noexcept {
+        static_cast<State*>(context)->sample(*reading);
+    }
+
+    static void CALLBACK on_device(GameInputCallbackToken, void* context, IGameInputDevice* device,
+                                   std::uint64_t timestamp, GameInputDeviceStatus current, GameInputDeviceStatus) noexcept {
+        if (current & GameInputDeviceConnected) return;
+        auto& self = *static_cast<State*>(context);
+        std::lock_guard hold(self.lock);
+        if (self.active.Get() != device || timestamp < self.lastTime) return;
+        self.active.Reset();
+        self.lastTime = timestamp;
+        self.changed({});
+    }
+
+    explicit State(Changed callback) : changed(std::move(callback)) {
         if (!module) return;
         const auto create = reinterpret_cast<decltype(&GameInputCreate)>(GetProcAddress(module, "GameInputCreate"));
-        if (create && SUCCEEDED(create(input.GetAddressOf())))
-            input->SetFocusPolicy(GameInputDisableBackgroundInput);
+        if (!create || FAILED(create(input.GetAddressOf()))) return;
+        input->SetFocusPolicy(GameInputDisableBackgroundInput);
+        const auto kinds = GameInputKindGamepad | GameInputKindController;
+        if (FAILED(input->RegisterDeviceCallback(nullptr, kinds, GameInputDeviceConnected,
+                GameInputNoEnumeration, this, on_device, &devices))) return;
+        if (FAILED(input->RegisterReadingCallback(nullptr, kinds, 0.0f, this, on_reading, &readings))) return;
+        // Subscriptions only deliver subsequent changes. Include a control already held at focus gain.
+        ComPtr<IGameInputReading> initial;
+        if (SUCCEEDED(input->GetCurrentReading(GameInputKindGamepad, nullptr, initial.GetAddressOf())) ||
+            SUCCEEDED(input->GetCurrentReading(GameInputKindController, nullptr, initial.ReleaseAndGetAddressOf())))
+            sample(*initial.Get());
     }
 
     ~State() {
+        // Destruction runs on the writer thread, never from a GameInput callback.
+        for (auto token : {readings, devices})
+            if (token) input->UnregisterCallback(token, UINT64_MAX);
+        active.Reset();
         input.Reset();
         if (module) FreeLibrary(module);
     }
 };
 
-GamepadSource::GamepadSource() : state_(std::make_unique<State>()) {}
+GamepadSource::GamepadSource(Changed changed) : state_(std::make_unique<State>(std::move(changed))) {}
 GamepadSource::~GamepadSource() = default;
 
-GamepadReport GamepadSource::read() const noexcept {
-    if (!state_->input) return {};
-    ComPtr<IGameInputReading> reading;
-    GameInputGamepadState state{};
-    if (SUCCEEDED(state_->input->GetCurrentReading(GameInputKindGamepad, nullptr, reading.GetAddressOf()))) {
-        ComPtr<IGameInputDevice> device;
-        reading->GetDevice(device.GetAddressOf());
-        if (device && (device->GetDeviceStatus() & GameInputDeviceConnected) && reading->GetGamepadState(&state))
-            return encode(state);
-    }
-    if (FAILED(state_->input->GetCurrentReading(GameInputKindController, nullptr, reading.ReleaseAndGetAddressOf())))
-        return {};
-    ComPtr<IGameInputDevice> device;
-    reading->GetDevice(device.GetAddressOf());
-    if (!device || !(device->GetDeviceStatus() & GameInputDeviceConnected)) return {};
-    const auto* info = device->GetDeviceInfo();
-    return info ? raw_gamepad(*reading.Get(), *info) : GamepadReport{};
-}
+bool GamepadSource::listening() const noexcept { return state_->readings && state_->devices; }
 
 } // namespace fw3::transfer::remote

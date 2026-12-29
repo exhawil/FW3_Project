@@ -128,7 +128,8 @@ struct TlsStream::State {
     SecPkgContext_StreamSizes sizes{};
     Binding channelBinding{};
     std::unique_ptr<char[]> encrypted;
-    std::vector<char> outgoing;
+    std::unique_ptr<char[]> outgoing;
+    std::size_t outputCapacity{};
     std::span<const char> plaintext;
     std::size_t cipherCapacity{}, cipherSize{}, cipherOffset{};
     bool server{};
@@ -144,7 +145,7 @@ struct TlsStream::State {
     void append_ciphertext() {
         const auto remaining = cipherSize - cipherOffset;
         if (remaining >= maximumBuffered) throw std::runtime_error("TLS record exceeds receive limit");
-        const auto block = std::min<std::size_t>(16 * 1024, maximumBuffered - remaining);
+        const auto block = std::min<std::size_t>(remaining ? 32 * 1024 + 512 : 16 * 1024 + 512, maximumBuffered - remaining);
         if (!remaining) cipherOffset = cipherSize = 0;
         if (remaining + block > cipherCapacity) {
             const auto capacity = std::min(maximumBuffered, std::max(remaining + block, cipherCapacity * 2));
@@ -159,7 +160,7 @@ struct TlsStream::State {
             cipherOffset = 0;
             cipherSize = remaining;
         }
-        const auto count = receive({encrypted.get() + cipherSize, block});
+        const auto count = receive({encrypted.get() + cipherSize, cipherCapacity - cipherSize});
         if (!count) throw std::runtime_error("Remote connection closed");
         cipherSize += count;
     }
@@ -214,7 +215,7 @@ struct TlsStream::State {
         check(QueryContextAttributesW(&context, SECPKG_ATTR_STREAM_SIZES, &sizes), "Read TLS record sizes");
         if (!sizes.cbMaximumMessage || sizes.cbMaximumMessage > maximumBuffered)
             throw std::runtime_error("TLS record size unavailable");
-        outgoing.resize(sizes.cbHeader + sizes.cbMaximumMessage + sizes.cbTrailer);
+
 
         PCCERT_CONTEXT peer{};
         if (!server) check(QueryContextAttributesW(&context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &peer),
@@ -272,28 +273,45 @@ bool TlsStream::buffered() const noexcept {
     return !state_->plaintext.empty() || state_->cipherOffset != state_->cipherSize;
 }
 
-std::size_t TlsStream::read_some(std::span<char> bytes) {
-    if (bytes.empty()) return 0;
+std::span<const char> TlsStream::read_view(std::size_t limit) {
+    if (!limit) return {};
     auto& state = *state_;
     if (state.plaintext.empty()) state.read_record();
-    const auto count = std::min(bytes.size(), state.plaintext.size());
-    std::memcpy(bytes.data(), state.plaintext.data(), count);
-    state.plaintext = state.plaintext.subspan(count);
-    return count;
+    const auto part = state.plaintext.first(std::min(limit, state.plaintext.size()));
+    state.plaintext = state.plaintext.subspan(part.size());
+    return part;
+}
+
+std::size_t TlsStream::read_some(std::span<char> bytes) {
+    const auto part = read_view(bytes.size());
+    if (!part.empty()) std::memcpy(bytes.data(), part.data(), part.size());
+    return part.size();
 }
 
 void TlsStream::read(std::span<char> bytes) {
     while (!bytes.empty()) bytes = bytes.subspan(read_some(bytes));
 }
 
-void TlsStream::write(std::span<const char> bytes, std::span<const char> tail) {
+void TlsStream::write(std::span<const char> bytes, std::span<const char> tail, Batch batch) {
     auto& state = *state_;
     const auto capacity = static_cast<std::size_t>(state.sizes.cbMaximumMessage);
+    if (bytes.empty() && tail.empty()) return;
+    // Batch only records already supplied by this write. Never wait for another input event.
+    const auto stride = state.sizes.cbHeader + capacity + state.sizes.cbTrailer;
+    // Bound the burst even if a previous foreground write grew the reusable buffer.
+    const auto records = std::min<std::size_t>(batch == Batch::background ? 2 : 6,
+                                               1 + (bytes.size() + tail.size() - 1) / capacity);
+    const auto limit = stride * records;
+    if (state.outputCapacity < limit) {
+        state.outgoing = std::make_unique_for_overwrite<char[]>(limit);
+        state.outputCapacity = limit;
+    }
+    std::size_t used{};
     while (!bytes.empty() || !tail.empty()) {
         const auto headCount = std::min(bytes.size(), capacity);
         const auto tailCount = std::min(tail.size(), capacity - headCount);
         const auto count = headCount + tailCount;
-        const auto start = state.outgoing.data();
+        const auto start = state.outgoing.get() + used;
         auto* const plaintext = start + state.sizes.cbHeader;
         if (headCount) std::memcpy(plaintext, bytes.data(), headCount);
         if (tailCount) std::memcpy(plaintext + headCount, tail.data(), tailCount);
@@ -303,7 +321,11 @@ void TlsStream::write(std::span<const char> bytes, std::span<const char> tail) {
                             {0, SECBUFFER_EMPTY, nullptr}};
         SecBufferDesc record{SECBUFFER_VERSION, 4, buffers};
         check(EncryptMessage(&state.context, 0, &record, 0), "Encrypt remote session record");
-        state.send({start, static_cast<std::size_t>(buffers[0].cbBuffer) + buffers[1].cbBuffer + buffers[2].cbBuffer});
+        used += static_cast<std::size_t>(buffers[0].cbBuffer) + buffers[1].cbBuffer + buffers[2].cbBuffer;
+        if (limit - used < stride || count == bytes.size() + tail.size()) {
+            state.send({state.outgoing.get(), used});
+            used = 0;
+        }
         bytes = bytes.subspan(headCount);
         tail = tail.subspan(tailCount);
         if (bytes.empty()) {

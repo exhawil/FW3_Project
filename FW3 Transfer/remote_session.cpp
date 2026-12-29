@@ -131,6 +131,7 @@ private:
         std::vector<std::byte> frame;
         std::array<char, audioPacketBytes> samples{};
         auto keepAlive = Clock::now() + 2s;
+        IdleFrameCheckpoints idle;
         bool audioReady{};
         std::uint32_t previousSend{};
         while (!stop.stop_requested()) {
@@ -138,7 +139,7 @@ private:
             bool drainAudio{};
             {
                 std::unique_lock hold(mutex_);
-                changed_.wait_until(hold, stop, keepAlive, [&] {
+                changed_.wait_until(hold, stop, idle.deadline(keepAlive), [&] {
                     return failure_ || !pending_.empty() || (clipboard_ && clipboard_->ready()) ||
                            (audioReady && audioEnabled_.enabled() && audioPending_);
                 });
@@ -162,6 +163,8 @@ private:
                     drainAudio = std::exchange(audioPending_, false);
             }
 
+            if ((!item || item->type != Message::timedFrame) && idle.take(Clock::now()))
+                channel_.send_video_checkpoint();
             if (item && item->type != Message::timedFrame) {
                 if (item->type == Message::appMenu) channel_.send(item->type, item->menu);
                 else channel_.send(item->type, {&item->value, 1});
@@ -177,6 +180,7 @@ private:
                 item->measurements[previousSendUs] = previousSend;
                 channel_.send_timed_frame(data, item->measurements, started);
                 previousSend = microseconds_since(started);
+                if (channel_.uses_video_datagrams()) idle.sent(Clock::now());
                 {
                     std::lock_guard hold(mutex_);
                     videoInFlight_.reset();

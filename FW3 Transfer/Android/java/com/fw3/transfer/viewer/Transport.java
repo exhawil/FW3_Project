@@ -312,11 +312,15 @@ final class Transport {
                 Thread.sleep(250);
             }
         }
+        openFileTls(plain, incoming, route.host(), route.port());
+    }
+
+    void openFileTls(Socket plain, boolean incoming, String host, int port) throws Exception {
         if (incoming) {
             var tls = (SSLSocket) RemoteHost.tls(hostTlsIdentity()).getSocketFactory()
-                .createSocket(plain, relayTlsHost(route.host()), route.port(), true);
+                .createSocket(plain, relayTlsHost(host), port, true);
             acceptHostSocket(tls, plain);
-        } else openTls(plain, route.host(), route.port());
+        } else openTls(plain, host, port);
     }
 
     private void openTls(Socket plain, String host, int port) throws Exception {
@@ -429,9 +433,6 @@ final class Transport {
         socket.startHandshake();
         publishStreams(socket, hash(socket.getSession().getLocalCertificates()[0].getEncoded()), null);
     }
-    void openFileStreams() throws Exception {
-        publishStreams(connectedSocket(), EMPTY, null);
-    }
 
     private void publishStreams(Socket socket, byte[] channelBinding, Socket direct) throws IOException {
         var opened = new Streams(socket.getInputStream(), socket.getOutputStream());
@@ -484,7 +485,6 @@ final class Transport {
     void fileTimeout(int milliseconds) throws Exception { connectedSocket().setSoTimeout(milliseconds); }
     void finishFileWrite() throws IOException {
         var socket = connectedSocket();
-        if (!(socket instanceof SSLSocket)) socket.shutdownOutput();
         synchronized (this) {
             if (connection != socket) throw new IOException("연결을 닫았습니다.");
             fileWriteFinished = true;
@@ -618,7 +618,7 @@ final class Transport {
     int readVideoDatagram(ByteBuffer destination, int timeout) throws Exception {
         var lane = videoDatagrams;
         if (lane == null) throw new IOException("Video connection closed");
-        return lane.read(destination, timeout);
+        return lane.readBurst(destination, timeout);
     }
 
     void requestVideoRecovery(long sequence) throws Exception {
@@ -641,9 +641,8 @@ final class Transport {
         if (lane != null) lane.checkpoint();
     }
 
-    int videoEncoderWaitMicros() {
-        var lane = videoDatagrams;
-        return lane == null ? 20000 : lane.encoderWaitMicros();
+    EncoderEvents<android.media.MediaFormat> encoderEvents() {
+        return new EncoderEvents<>(videoDatagrams);
     }
 
     boolean sendVideoDatagram(byte[] packet, int length, boolean keyFrame) throws Exception {

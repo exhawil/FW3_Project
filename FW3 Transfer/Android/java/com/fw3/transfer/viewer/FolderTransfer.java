@@ -6,11 +6,13 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
@@ -18,7 +20,7 @@ import java.nio.file.NoSuchFileException;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -27,12 +29,15 @@ import static android.provider.DocumentsContract.Document.*;
 
 final class FolderTransfer implements AutoCloseable {
     private static final String[] DOCUMENT_COLUMNS = {
-        COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE, COLUMN_LAST_MODIFIED
+        COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE
     };
-    private static final String[] SAVED_COLUMNS = {COLUMN_DOCUMENT_ID, COLUMN_DISPLAY_NAME, COLUMN_MIME_TYPE, COLUMN_SIZE};
 
-    private record Source(Uri document, File temporary) {}
-    private record SourceEntry(FolderManifest.EncodedEntry encoded, Uri document, File temporary) {}
+    private static FolderSourceStamp stamp(StructStat info) throws IOException {
+        if (!OsConstants.S_ISREG(info.st_mode) || info.st_size < 0)
+            throw new IOException("폴더 안의 파일 정보를 확인할 수 없습니다.");
+        return new FolderSourceStamp(info.st_dev, info.st_ino, info.st_size,
+            info.st_mtim.tv_sec, info.st_mtim.tv_nsec, info.st_ctim.tv_sec, info.st_ctim.tv_nsec);
+    }
     private record Directory(String id, String path) {}
     private record SavedChild(String name, boolean directory, long size) {}
     private record SavedDirectory(Uri uri, HashMap<String, SavedChild> children) {
@@ -42,10 +47,12 @@ final class FolderTransfer implements AutoCloseable {
     private final ContentResolver resolver;
     private final FileTransfer job;
     private final List<FolderManifest.Entry> entries;
-    private final List<Source> sources;
+    private final List<FolderManifest.Source<Uri>> sources;
     private final List<FolderManifest.Entry> files;
     private final File staging;
-    private final boolean incoming;
+    private enum Mode { SEND, RECEIVE }
+    private final BitSet existing;
+    private final Mode mode;
     private final String name;
     private ParcelFileDescriptor active;
     private boolean published;
@@ -53,21 +60,24 @@ final class FolderTransfer implements AutoCloseable {
     final ByteBuffer manifest;
 
     private FolderTransfer(ContentResolver resolver, FileTransfer job, List<FolderManifest.Entry> entries,
-                           List<Source> sources, File staging, boolean incoming, String name, long size, ByteBuffer manifest) {
+                           List<FolderManifest.Source<Uri>> sources, File staging, Mode mode, String name, long size, ByteBuffer manifest) throws Exception {
         this.resolver = resolver;
         this.job = job;
+        this.mode = mode;
+        boolean incoming = mode != Mode.SEND;
         this.entries = incoming ? entries : List.of();
         this.sources = sources;
         this.staging = staging;
-        this.incoming = incoming;
         this.name = name;
         this.size = size;
         this.manifest = manifest;
         if (incoming) {
             files = new ArrayList<>();
             for (var entry : entries) if (!entry.directory()) files.add(entry);
+            existing = ReceiveStaging.existingParts(staging, files.size(), job::checkpoint);
         } else {
-            files = entries;
+            files = List.of();
+            existing = null;
         }
     }
 
@@ -86,14 +96,11 @@ final class FolderTransfer implements AutoCloseable {
         }
         File staging = null;
         try {
-            var items = new ArrayList<SourceEntry>();
+            var items = new FolderManifest.Sender<Uri>();
             var directories = new ArrayDeque<Directory>();
             var visited = new HashSet<String>();
-            var identity = MessageDigest.getInstance("SHA-256");
-            var metadata = ByteBuffer.allocate(2 * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
             directories.push(new Directory(rootId, ""));
             visited.add(rootId);
-            long total = 0, manifestSize = 32;
             while (!directories.isEmpty()) {
                 job.checkpoint();
                 var directory = directories.pop();
@@ -102,66 +109,41 @@ final class FolderTransfer implements AutoCloseable {
                     if (cursor == null) throw new IOException("폴더 안의 항목을 읽을 수 없습니다.");
                     while (cursor.moveToNext()) {
                         job.checkpoint();
-                        String child = FolderManifest.checkedName(cursor.getString(1));
-                        String path = directory.path().isEmpty() ? child : directory.path() + "\\" + child;
+                        String path = FolderManifest.childPath(directory.path(), cursor.getString(1));
                         String id = cursor.getString(0);
-                        if (id == null || !visited.add(id) || items.size() >= FolderManifest.MAX_ITEMS)
+                        if (id == null || !visited.add(id) || visited.size() > FolderManifest.MAX_ITEMS + 1)
                             throw new IOException("중복된 항목이 있거나 폴더 항목 수 한도를 초과했습니다.");
                         boolean isDirectory = MIME_TYPE_DIR.equals(cursor.getString(2));
-                        Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, id);
-                        File temporary = null;
-                        long length = 0;
-                        byte[] fingerprint = null;
                         if (isDirectory) {
                             directories.push(new Directory(id, path));
+                            items.add(path, null, null, null);
                         } else {
-                            length = cursor.isNull(3) ? -1 : cursor.getLong(3);
-                            if (length < 0) {
-                                try (var descriptor = job.openSendDocument(document)) {
-                                    if (descriptor == null) throw new IOException("폴더 안의 파일을 열 수 없습니다.");
-                                    length = descriptor.getStatSize();
-                                    if (length < 0) {
-                                        if (staging == null)
-                                            staging = Files.createTempDirectory(context.getCacheDir().toPath(), SendStaging.TREE_PREFIX).toFile();
-                                        temporary = job.stageSendSource(staging, descriptor);
-                                        length = temporary.length();
-                                    }
+                            Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                            File temporary = null;
+                            FolderSourceStamp snapshot;
+                            try (var descriptor = job.openSendDocument(document)) {
+                                if (descriptor == null) throw new IOException("폴더 안의 파일을 열 수 없습니다.");
+                                var info = Os.fstat(descriptor.getFileDescriptor());
+                                if (!OsConstants.S_ISREG(info.st_mode)) {
+                                    // A provider pipe has no stable file identity. Read it exactly once.
+                                    if (staging == null)
+                                        staging = Files.createTempDirectory(context.getCacheDir().toPath(), SendStaging.TREE_PREFIX).toFile();
+                                    temporary = job.stageSendSource(staging, descriptor);
+                                    info = Os.stat(temporary.getAbsolutePath());
                                 }
+                                snapshot = stamp(info);
                             }
-                            total = Math.addExact(total, length);
-                            identity.update(document.toString().getBytes(StandardCharsets.UTF_8));
-                            metadata.putLong(0, length).putLong(Long.BYTES, cursor.getLong(4));
-                            identity.update(metadata.array());
-                            fingerprint = Arrays.copyOf(identity.digest(), 36);
+                            if (!cursor.isNull(3) && cursor.getLong(3) >= 0 && cursor.getLong(3) != snapshot.size())
+                                throw new IOException("폴더 목록을 읽는 동안 파일 크기가 변경되었습니다.");
+                            items.add(path, document, temporary, snapshot);
                         }
-                        var entry = FolderManifest.encodedEntry(path, length, fingerprint);
-                        manifestSize += entry.sizeOnWire();
-                        if (manifestSize > FolderManifest.MAX_BYTES)
-                            throw new IOException("폴더 목록 크기 한도를 초과했습니다.");
-                        items.add(new SourceEntry(entry, document, temporary));
                     }
                 }
             }
-            items.sort((left, right) -> FolderManifest.comparePaths(left.encoded().name(), right.encoded().name()));
-            job.checkpoint();
-            var entries = new ArrayList<FolderManifest.Entry>();
-            var encoded = new ArrayList<FolderManifest.EncodedEntry>(items.size());
-            var files = new ArrayList<Source>();
-            String previousPath = null;
-            for (var item : items) {
-                var entry = item.encoded();
-                if (previousPath != null && FolderManifest.comparePaths(previousPath, entry.name()) == 0)
-                    throw new IOException("폴더 안에 중복된 이름이 있습니다.");
-                previousPath = entry.name();
-                encoded.add(entry);
-                if (!entry.directory()) {
-                    entries.add(new FolderManifest.Entry(entry.name(), entry.size(), false));
-                    files.add(new Source(item.document(), item.temporary()));
-                }
-            }
-            byte[] rootIdentity = identity.digest(root.toString().getBytes(StandardCharsets.UTF_8));
-            return new FolderTransfer(resolver, job, entries, files, staging, false, name, total,
-                FolderManifest.encode(rootIdentity, encoded));
+            visited.clear();
+            var prepared = items.finish(root.toString(), job::checkpoint);
+            return new FolderTransfer(resolver, job, List.of(), prepared.files(), staging, Mode.SEND, name,
+                prepared.size(), prepared.manifest());
         } catch (Exception | Error problem) {
             try { removeStaging(staging); }
             catch (IOException | SecurityException cleanup) { problem.addSuppressed(cleanup); }
@@ -180,30 +162,36 @@ final class FolderTransfer implements AutoCloseable {
         var listing = FolderManifest.decode(manifest, size);
         String scope = Transport.hex(Transport.hash((peer + ":" + Transport.hex(id)).getBytes(StandardCharsets.US_ASCII)));
         var staging = new File(context.getCacheDir(), ReceiveStaging.TREE_PREFIX + scope);
-        if (!staging.isDirectory() && !staging.mkdir()) throw new IOException("폴더를 임시 저장할 수 없습니다.");
-        return new FolderTransfer(context.getContentResolver(), job, listing.entries(), List.of(), staging, true,
-            label, size, null);
+        return new FolderTransfer(context.getContentResolver(), job, listing.entries(), List.of(), staging,
+            Mode.RECEIVE, label, size, null);
     }
 
-    int fileCount() { return files.size(); }
-    long fileSize(int index) { return files.get(index).size(); }
+    byte[] existingParts() { return existing.toByteArray(); }
+    int fileCount() { return mode == Mode.SEND ? sources.size() : files.size(); }
+    long fileSize(int index) {
+        return mode == Mode.SEND ? sources.get(index).stamp().size() : files.get(index).size();
+    }
 
     int openFile(int index) throws Exception {
         job.checkpoint();
-        var item = files.get(index);
         closeFile();
-        job.folderItem(item.path());
-        if (incoming) {
-            active = ParcelFileDescriptor.open(partial(index), ParcelFileDescriptor.MODE_CREATE |
-                ParcelFileDescriptor.MODE_READ_WRITE);
+        job.folderItem(mode == Mode.SEND ? sources.get(index).path() : files.get(index).path());
+        if (mode != Mode.SEND) {
+            var part = partial(index);
+            ReceiveStaging.preparePart(part, !existing.get(index));
+            active = ParcelFileDescriptor.open(part, ParcelFileDescriptor.MODE_READ_WRITE);
         } else {
             var source = sources.get(index);
             active = source.temporary() == null ? job.openSendDocument(source.document()) :
                 ParcelFileDescriptor.open(source.temporary(), ParcelFileDescriptor.MODE_READ_ONLY);
-            if (active == null || (active.getStatSize() >= 0 && active.getStatSize() != item.size()))
-                throw new IOException("선택한 폴더의 파일이 변경되었습니다.");
+            verifySource(index);
         }
         return active.getFd();
+    }
+
+    void verifySource(int index) throws Exception {
+        if (active == null || !sources.get(index).stamp().equals(stamp(Os.fstat(active.getFileDescriptor()))))
+            throw new IOException("선택한 폴더의 파일이 변경되었습니다.");
     }
 
     void closeFile() throws IOException {
@@ -216,60 +204,73 @@ final class FolderTransfer implements AutoCloseable {
     String publish(Uri folder, ReceiveNames names) throws Exception {
         closeFile();
         job.checkpoint();
-        var requested = names.reserve(name, true);
         var parentFolder = DownloadFolder.document(folder);
-        var root = DocumentsContract.createDocument(resolver, parentFolder, MIME_TYPE_DIR, requested);
-        if (root == null) throw new IOException("선택한 위치에 폴더를 만들 수 없습니다.");
-        var rootId = DownloadFolder.createdDocumentId(parentFolder, root);
-        if (!names.addDocument(rootId)) throw new IOException("저장 위치에서 기존 폴더를 다시 반환했습니다.");
-        try {
-            var directories = new HashMap<String, SavedDirectory>();
-            directories.put("", new SavedDirectory(root));
-            var created = new HashSet<String>();
-            created.add(rootId);
-            int index = 0;
-            for (var entry : entries) {
-                job.checkpoint();
-                int separator = entry.path().lastIndexOf('\\');
-                var parent = directories.get(separator < 0 ? "" : entry.path().substring(0, separator));
-                String leaf = entry.path().substring(separator + 1);
-                if (parent == null) throw new IOException("상위 폴더를 열 수 없습니다.");
-                var destination = DocumentsContract.createDocument(resolver, parent.uri(),
-                    entry.directory() ? MIME_TYPE_DIR : DownloadFolder.mime(leaf), leaf);
-                if (destination == null) throw new IOException("폴더 항목을 만들 수 없습니다.");
-                var id = DownloadFolder.createdDocumentId(parent.uri(), destination);
-                if (names.knownDocument(id) || !created.add(id))
-                    throw new IOException("저장 위치에서 기존 항목을 다시 반환했습니다.");
-                parent.children().put(id, new SavedChild(leaf, entry.directory(), entry.size()));
-                if (entry.directory()) {
-                    directories.put(entry.path(), new SavedDirectory(destination));
-                } else {
-                    job.copyStagedDownload(partial(index++), destination, entry.size());
+        var commit = new FolderCommit<Uri>() {
+            @Override Uri create(String temporary) throws IOException {
+                return DocumentsContract.createDocument(resolver, parentFolder, MIME_TYPE_DIR, temporary);
+            }
+            @Override String id(Uri item) throws IOException {
+                return DownloadFolder.createdDocumentId(parentFolder, item);
+            }
+            @Override void populate(Uri root, String rootId) throws Exception {
+                try (var cursor = resolver.query(root, new String[]{COLUMN_FLAGS, COLUMN_MIME_TYPE}, null, null, null)) {
+                    if (cursor == null || !cursor.moveToFirst() || !MIME_TYPE_DIR.equals(cursor.getString(1)) ||
+                            (cursor.getInt(0) & FLAG_SUPPORTS_RENAME) == 0)
+                        throw new IOException("폴더 이름 변경을 지원하는 다운로드 위치를 선택하세요.");
                 }
+                copyAndVerify(root, rootId, names);
             }
-            for (var directory : directories.values()) verifySavedDirectory(directory);
-            job.checkpoint();
-        } catch (Exception | Error failure) {
-            try { job.removeUnfinishedDownload(root, false); }
-            catch (IOException cleanup) {
-                var problem = new IOException(failure.getMessage() + "\n" + cleanup.getMessage(), failure);
-                problem.addSuppressed(cleanup);
-                throw problem;
+            @Override Uri rename(Uri item, String requested) throws IOException {
+                return DocumentsContract.renameDocument(resolver, item, requested);
             }
-            throw failure;
-        }
+            @Override String savedName(Uri item) {
+                return DownloadFolder.savedName(resolver, item, null);
+            }
+            @Override void discard(Uri item) throws IOException {
+                job.removeUnfinishedDownload(item, false);
+            }
+        };
+        String notice = commit.publish(names, name);
         published = true;
-        String actual = DownloadFolder.savedName(resolver, root, requested);
-        names.remember(actual);
-        return ReceiveNames.notice(name, requested, actual, true);
+        return notice;
+    }
+
+    private void copyAndVerify(Uri root, String rootId, ReceiveNames names) throws Exception {
+        var directories = new HashMap<String, SavedDirectory>();
+        directories.put("", new SavedDirectory(root));
+        var created = new HashSet<String>();
+        created.add(rootId);
+        int index = 0;
+        for (var entry : entries) {
+            job.checkpoint();
+            int separator = entry.path().lastIndexOf('\\');
+            var parent = directories.get(separator < 0 ? "" : entry.path().substring(0, separator));
+            String leaf = entry.path().substring(separator + 1);
+            if (parent == null) throw new IOException("상위 폴더를 열 수 없습니다.");
+            var destination = DocumentsContract.createDocument(resolver, parent.uri(),
+                entry.directory() ? MIME_TYPE_DIR : DownloadFolder.mime(leaf), leaf);
+            if (destination == null) throw new IOException("폴더 항목을 만들 수 없습니다.");
+            var id = DownloadFolder.createdDocumentId(parent.uri(), destination);
+            if (names.knownDocument(id) || !created.add(id))
+                throw new IOException("저장 위치에서 기존 항목을 다시 반환했습니다.");
+            parent.children().put(id, new SavedChild(leaf, entry.directory(), entry.size()));
+            if (entry.directory()) {
+                directories.put(entry.path(), new SavedDirectory(destination));
+            } else {
+                job.copyStagedDownload(partial(index++), destination, entry.size());
+            }
+        }
+        for (var directory : directories.values()) verifySavedDirectory(directory);
+        job.checkpoint();
     }
 
     private void verifySavedDirectory(SavedDirectory directory) throws Exception {
         job.checkpoint();
         var children = DocumentsContract.buildChildDocumentsUriUsingTree(directory.uri(),
             DocumentsContract.getDocumentId(directory.uri()));
-        try (var cursor = resolver.query(children, SAVED_COLUMNS, null, null, null)) {
-            if (cursor == null) throw new IOException("저장된 폴더 목록을 확인할 수 없습니다.");
+        try (var cursor = resolver.query(children, DOCUMENT_COLUMNS, null, null, null)) {
+            if (cursor == null || cursor.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING))
+                throw new IOException("저장된 폴더 목록을 확인할 수 없습니다.");
             while (cursor.moveToNext()) {
                 job.checkpoint();
                 var id = cursor.getString(0);
@@ -312,7 +313,7 @@ final class FolderTransfer implements AutoCloseable {
     @Override public void close() {
         try { closeFile(); }
         catch (IOException ignored) {}
-        if (!incoming || published) {
+        if (mode == Mode.SEND || published) {
             try { removeStaging(staging); }
             catch (IOException | SecurityException cleanup) {
                 android.util.Log.w("FW3File", "Could not clean folder staging", cleanup);

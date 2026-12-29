@@ -140,9 +140,6 @@ final class PeerDirectory implements AutoCloseable {
                 linuxLogin == other.linuxLogin;
         }
 
-        boolean sameRow(Device other) {
-            return key.equals(other.key) && address.equals(other.address) && online() == other.online() && sameMetadata(other);
-        }
     }
 
     PeerDirectory(SharedPreferences settings, ConnectivityManager connectivity, String ownKey,

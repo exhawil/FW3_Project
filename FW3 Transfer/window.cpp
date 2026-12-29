@@ -1,8 +1,10 @@
 #include "remote_login.hpp"
+#include "Updates/deployment.hpp"
 #include "relay_client.hpp"
 #include "relay_websocket.hpp"
 #include "Relay/relay_server.hpp"
 #include "transfer.hpp"
+#include "peer_selection.hpp"
 #include "android_usb.hpp"
 #include "android_toolbar.hpp"
 #include "transfer_records.hpp"
@@ -52,6 +54,7 @@
 #include <thread>
 #include <utility>
 
+namespace fw3::deploy { void show(HWND, ui::Theme, const fs::path&); }
 namespace {
 
 namespace lan = fw3::transfer;
@@ -67,7 +70,7 @@ constexpr UINT dispatch = WM_APP + 1, trayEvent = WM_APP + 2, reopen = WM_APP + 
 constexpr UINT settingsLayoutChanged = WM_APP + 5;
 constexpr UINT remoteSettingsChanged = WM_APP + 6;
 constexpr UINT gameCatalogReady = WM_APP + 7;
-enum Command { sendMenu = 100, openFolder, cancelSend, settings, acceptFile, declineFile,
+enum Command { sendDeploymentKey=90, sendMenu = 100, openFolder, cancelSend, settings, acceptFile, declineFile,
                trayOpen, trayExit, sendFile = 110, sendFolder,
                pauseSend, resumeSend, stopReceive, pauseReceive, resumeReceive, transferHistory, sendQueue,
                peerFavorite, peerAutomatic, refreshPeers, remoteConnectAndroid, remoteStop, remoteSettings,
@@ -77,6 +80,20 @@ constexpr UINT_PTR androidUsbTimer = 715;
 constexpr UINT_PTR androidToolsTimer = 716;
 constexpr UINT_PTR idleDisplayTimer = 717;
 constexpr UINT_PTR wifiDirectCliTimer = 718;
+void request_update_check() {
+    wchar_t path[MAX_PATH]{};
+    const auto n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    const auto exe = lan::fs::path(path).parent_path() / L"FW3Update.exe";
+    wchar_t command[] = L"FW3Update.exe --notify";
+    STARTUPINFOW startup{sizeof startup};
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(exe.c_str(), command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, nullptr, &startup, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
 constexpr UINT_PTR transferSpeedTimer = 713;
 constexpr UINT transferSpeedInterval = 500;
 #ifdef FW3_REMOTE_CONTROL
@@ -185,6 +202,7 @@ private:
     App* app_;
     ULONG references_ = 1; // OLE invokes the target in the window's apartment.
     bool shellFiles_ = false;
+    lan::PeerDropSelection highlighted_;
 };
 
 struct Approval {
@@ -285,7 +303,7 @@ struct TransferSummary {
 };
 
 struct PreferencesLayout {
-    static constexpr size_t controlCount = 9;
+    static constexpr size_t controlCount = 10;
     struct Control {
         int id, left, right;
         bool bottom{}, combo{};
@@ -295,7 +313,7 @@ struct PreferencesLayout {
     std::array<Control, controlCount> controls{
         Control{3001, 0, 2}, Control{3003, 0, 2, false, true}, Control{3005, 0, 2, false, true},
         Control{3007, 0, 2}, Control{relaySettingsButton, 0, 1}, Control{connectionToolsButton, 1, 2},
-        Control{3004, 0, 2, true},
+        Control{3018, 0, 2}, Control{3004, 0, 2, true},
         Control{IDOK, 2, 2, true}, Control{IDCANCEL, 2, 2, true}
     };
     SIZE original{};
@@ -932,9 +950,17 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
                                ui::ToolIcon::network, ui::ButtonIconPlacement::leading);
         (void)ui::style_button(GetDlgItem(dialog, connectionToolsButton), ui::Button::secondary,
                                ui::ToolIcon::settings, ui::ButtonIconPlacement::leading);
+        (void)ui::style_button(GetDlgItem(dialog, 3018), ui::Button::secondary,
+                               ui::ToolIcon::folder, ui::ButtonIconPlacement::leading);
         ui::style_dialog_field(edit, input->appearance.core);
         input->layout.capture(dialog);
         (void)ui::prepare_window(dialog, input->placementFolder.c_str(), SW_SHOWNORMAL);
+        const auto minimum=input->layout.minimum(dialog);
+        RECT frame{};
+        GetWindowRect(dialog,&frame);
+        if (frame.right-frame.left<minimum.cx || frame.bottom-frame.top<minimum.cy)
+            SetWindowPos(dialog,nullptr,0,0,std::max(frame.right-frame.left,minimum.cx),
+                std::max(frame.bottom-frame.top,minimum.cy),SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER);
         input->layout.resize(dialog);
         return TRUE;
     }
@@ -961,6 +987,10 @@ INT_PTR CALLBACK settings_proc(HWND dialog, UINT message, WPARAM wp, LPARAM lp) 
     if (message != WM_COMMAND) return FALSE;
     if (LOWORD(wp) == relaySettingsButton) {
         input->openRelaySettings(dialog);
+        return TRUE;
+    }
+    if (LOWORD(wp) == 3018) {
+        fw3::deploy::show(dialog,input->appearance.theme,input->folder);
         return TRUE;
     }
     if (LOWORD(wp) == connectionToolsButton) {
@@ -1066,7 +1096,7 @@ struct App {
         stop_network();
         stop_android_displays();
         folderSync.reset();
-        for (auto* worker : {&cloudflareInstaller, &wifiDirectClient, &wifiDirectHost, &relayInviter, &historyReader,
+        for (auto* worker : {&cloudflareInstaller, &wifiDirectClient, &wifiDirectHost, &relayInviter, &keySender, &historyReader,
                              &relayInviteListener, &localRelay, &sender, &receiver, &peerSearch, &relayPresence})
             if (worker->joinable()) worker->join();
 #ifdef FW3_REMOTE_CONTROL
@@ -1135,7 +1165,7 @@ struct App {
     std::stop_source relayPresenceStop;
     std::vector<std::string> presenceContacts;
     std::uint64_t presenceGeneration{};
-    struct PeerToggle { std::string deviceId; HWND window{}; };
+    struct PeerToggle { std::string deviceId; HWND window{}; std::wstring name; };
     std::vector<PeerToggle> peerToggles;
     std::set<std::string> favorites, automaticPeers, removedDevices;
     std::mutex automaticMutex;
@@ -1168,7 +1198,8 @@ struct App {
     bool wifiDirectOnStartup{};
     std::wstring wifiDirectDetail;
     std::wstring wifiDirectTaskbarName;
-    std::jthread relayInviteListener, relayInviter;
+    std::jthread relayInviteListener, relayInviter, keySender;
+    bool keySending{};
     std::mutex localRelayMembersMutex;
     std::set<std::string> relayInvitationsSent, relayInvitationsShown;
     std::string relayInvitationTarget;
@@ -1847,7 +1878,7 @@ struct App {
         ui::add_tooltip(folder, L"받은 파일 폴더 열기");
         ui::add_tooltip(gear, L"설정");
         ui::add_tooltip(historyButton, L"전송 기록");
-        ui::add_tooltip(refreshButton, L"주변 PC 새로 고침");
+        ui::add_tooltip(refreshButton, L"주변 PC 새로 고침 · 기기 목록으로 이동 (F6)");
         ui::add_tooltip(queueButton, L"전송 대기열");
         toolbar.attach_file(window, context, toolbarFile.c_str());
         apply_theme(GetDpiForWindow(window));
@@ -1901,7 +1932,7 @@ struct App {
             const ui::ToolIcon actions[]{ui::ToolIcon::pause, ui::ToolIcon::play, ui::ToolIcon::stop};
             for (size_t index = 0; index < line->actions.size(); ++index)
                 (void)ui::style_tool_button(line->actions[index], context, actions[index], ui::ToolLabel::iconOnly);
-            ui::style_compact_progress(context, line->bar);
+            ui::style_progress(context, line->bar, line == &inbound ? L"받기 진행률" : L"보내기 진행률");
         }
         if (icons) set_pc_icon();
         for (const auto& toggle : peerToggles)
@@ -1950,9 +1981,8 @@ struct App {
             const int addressWidth = width < 420 ? 0 : context.px(108);
             const int stateWidth = context.px(62);
             const int versionWidth = context.px(66), directWidth = context.px(86);
-            ListView_SetColumnWidth(peerList, 0, std::max(context.px(72), context.px(width - edge * 2) -
-                                    addressWidth - stateWidth - versionWidth - directWidth -
-                                    (context.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL, context.dpi()) : 0)));
+            ListView_SetColumnWidth(peerList, 0, std::max(context.px(72), ui::report_width(context, peerList) -
+                                    addressWidth - stateWidth - versionWidth - directWidth));
             ListView_SetColumnWidth(peerList, 1, addressWidth);
             ListView_SetColumnWidth(peerList, 2, stateWidth);
             ListView_SetColumnWidth(peerList, 3, versionWidth);
@@ -2521,12 +2551,21 @@ struct App {
     bool approve_relay_invitation(const lan::RelayInvitation& invitation, std::stop_token stop,
                                   const lan::ConnectionAlive& connected) {
         return relay_invitation_on_ui([this, invitation](std::atomic_bool& cancelled) {
-            if (!compatible_relay_invitation(invitation)) return false;
-            if (!invitation.hosted && relayPeers.contains(invitation.peer)) return true;
-            if (relayInvitationsShown.size() >= 64) return false;
-            if (!relayInvitationsShown.insert(invitation.peer).second) return false;
-            const auto main = invitation.name + L"을(를) 외부망 기기로 등록할까요?";
-            const auto content = invitation.server + L":" + std::to_wstring(invitation.port) +
+            if (invitation.deployment) {
+                if (removedDevices.contains(invitation.peer) || std::ranges::none_of(peers,[&](const auto& p){
+                    return p.online && p.deviceId==invitation.peer && !p.android && !p.linuxDevice;
+                })) return false;
+            } else {
+                if (!compatible_relay_invitation(invitation)) return false;
+                if (!invitation.hosted && relayPeers.contains(invitation.peer)) return true;
+                if (relayInvitationsShown.size() >= 64) return false;
+                if (!relayInvitationsShown.insert(invitation.peer).second) return false;
+            }
+            const auto main = invitation.deployment ? invitation.name + L"에서 보낸 FW3 배포키를 등록할까요?" :
+                invitation.name + L"을(를) 외부망 기기로 등록할까요?";
+            const auto content = (invitation.deployment ?
+                L"이 계정에서 FW3 앱을 배포할 수 있습니다. 기존 배포키가 있으면 교체합니다.\n보낸 PC " + invitation.address :
+                invitation.server + L":" + std::to_wstring(invitation.port)) +
                                  L"\n기기 키 " + lan::wide(invitation.peer.substr(0, 12));
             TASKDIALOGCONFIG dialog{sizeof(dialog)};
             dialog.hwndParent = IsWindowVisible(window) ? window : nullptr;
@@ -2548,6 +2587,13 @@ struct App {
     }
 
     bool apply_relay_invitation(const lan::RelayInvitation& invitation, std::string_view credential, std::stop_token stop) {
+        if (invitation.deployment) {
+            bool ok=false;
+            try { ok=fw3::deploy::accept_key(data,credential); } catch(const std::exception&) {}
+            post([this,ok] { if (!exiting) MessageBoxW(window,ok?L"배포키를 등록했습니다. 설정에서 FW3 앱 배포를 열 수 있습니다.":
+                L"배포키 인증 실패. 서버 연결과 키를 확인하세요.",title,MB_OK|(ok?MB_ICONINFORMATION:MB_ICONERROR)); });
+            return ok;
+        }
         return relay_invitation_on_ui([this, invitation, secret = std::string(credential)](std::atomic_bool&) {
             if (!compatible_relay_invitation(invitation)) return false;
             if (invitation.hosted) {
@@ -2570,8 +2616,7 @@ struct App {
         if (online) relayStates.insert_or_assign(id, *online);
         else if (relayStates.empty()) return;
         else relayStates.clear();
-        const auto row = selected();
-        const auto previous = row >= 0 ? peers[row].address : std::wstring{};
+        const auto previous = selected_peer_id();
         sort_peers();
         populate_peers(previous);
         if (remoteSettingsDialog) PostMessageW(remoteSettingsDialog, remoteSettingsChanged, 0, 0);
@@ -2664,19 +2709,16 @@ struct App {
         relayPeers.swap(draft);
         removedDevices.erase(id);
         auto existing = std::ranges::find(peers, id, &lan::Peer::deviceId);
-        std::wstring address;
         if (existing == peers.end()) {
-            address = relay_address(id);
-            peers.push_back({contact.name, address, {}, false, id, contact.android});
+            peers.push_back({contact.name, relay_address(id), {}, false, id, contact.android});
         } else {
-            address = existing->address;
             if (!existing->online && existing->session.empty()) {
                 existing->name = contact.name;
                 existing->android = contact.android;
             }
         }
         sort_peers();
-        populate_peers(address);
+        populate_peers(id);
         update_commands();
         refresh_relay_presence();
         return true;
@@ -2702,7 +2744,7 @@ struct App {
         keepPeer |= remoteAllowed.contains(peer.deviceId);
 #endif
         if (!keepPeer) std::erase_if(peers, [&](const auto& item) { return item.deviceId == peer.deviceId; });
-        populate_peers(peer.online ? peer.address : std::wstring{});
+        populate_peers(peer.deviceId);
         update_commands();
         refresh_relay_presence();
         return true;
@@ -3224,14 +3266,15 @@ struct App {
             return;
         }
         if (std::ranges::equal(peerToggles, peers, [](const PeerToggle& toggle, const lan::Peer& peer) {
-            return toggle.deviceId == peer.deviceId && static_cast<bool>(toggle.window) == !peer.linuxLogin;
+            return toggle.deviceId == peer.deviceId && static_cast<bool>(toggle.window) == !peer.linuxLogin &&
+                   (!toggle.window || toggle.name == peer.name);
         })) {
             sync_peer_switches();
             return;
         }
-        std::multimap<std::string_view, HWND> existing;
+        std::multimap<std::string_view, const PeerToggle*> existing;
         for (const auto& toggle : peerToggles)
-            if (toggle.window) existing.emplace(toggle.deviceId, toggle.window);
+            if (toggle.window) existing.emplace(toggle.deviceId, &toggle);
         std::vector<PeerToggle> ordered;
         ordered.reserve(peers.size());
         for (const auto& peer : peers) {
@@ -3239,23 +3282,30 @@ struct App {
                 ordered.push_back({peer.deviceId});
                 continue;
             }
+            const auto label = [&](HWND toggle) {
+                const auto name = peer.name + L" · 파일 수신 자동 승인";
+                if (ui::set_accessible_name(toggle, name.c_str()))
+                    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, toggle, OBJID_CLIENT, CHILDID_SELF);
+            };
             if (const auto found = existing.find(peer.deviceId); found != existing.end()) {
-                ordered.push_back({peer.deviceId, found->second});
+                if (found->second->name != peer.name) label(found->second->window);
+                ordered.push_back({peer.deviceId, found->second->window, peer.name});
                 existing.erase(found);
                 continue;
             }
             const HWND toggle = CreateWindowExW(0, L"BUTTON", L"자동 승인",
                                                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
                                                0, 0, 0, 0, peerList, nullptr, GetModuleHandleW(nullptr), nullptr);
-            ordered.push_back({peer.deviceId, toggle});
+            ordered.push_back({peer.deviceId, toggle, peer.name});
             if (!toggle) continue;
             (void)ui::style_device_tile_toggle(toggle, context);
+            label(toggle);
             SendMessageW(toggle, BM_SETCHECK, approved_device(peer.deviceId) ? BST_CHECKED : BST_UNCHECKED, 0);
             EnableWindow(toggle, !peer.deviceId.empty());
             ui::add_tooltip(toggle, peer.deviceId.empty() ? L"자동 승인을 사용하려면 상대 PC의 FW3 Transfer를 업데이트하세요." :
                                                            L"이 PC의 전송 요청 자동 승인");
         }
-        for (const auto& [id, toggle] : existing) DestroyWindow(toggle);
+        for (const auto& [id, toggle] : existing) DestroyWindow(toggle->window);
         HWND previous = HWND_TOP;
         for (const auto& toggle : ordered) {
             if (!toggle.window) continue;
@@ -3327,7 +3377,8 @@ struct App {
         const auto peer = peers[row];
         if (point.x == -1 && point.y == -1) {
             RECT area{};
-            ListView_GetItemRect(peerList, row, &area, LVIR_BOUNDS);
+            ListView_EnsureVisible(peerList, row, FALSE);
+            if (!ListView_GetItemRect(peerList, row, &area, LVIR_BOUNDS)) return;
             point = {area.left, area.bottom};
             ClientToScreen(peerList, &point);
         }
@@ -3371,6 +3422,9 @@ struct App {
                     DestroyMenu(adb);
             }
         }
+        if (peer.online && !peer.android && !peer.linuxDevice && !peer.linuxLogin && !peer.deviceId.empty() &&
+            fw3::deploy::has_key(data))
+            AppendMenuW(menu, MF_STRING | (keySending ? MF_GRAYED : 0), sendDeploymentKey, L"FW3 배포키 보내기…");
         AppendMenuW(menu, MF_STRING, peerDelete, L"기기 삭제…");
         const auto command = ui::track_popup_menu(context, menu, TPM_RETURNCMD, point.x, point.y, window,
             {{peerAutomatic, ui::ToolIcon::apply}, {remoteSettings, ui::ToolIcon::settings},
@@ -3382,6 +3436,26 @@ struct App {
         if (command == remoteLogin) { remote_login(peer); return; }
         if (command == remoteLoginEnroll) { remote_login(peer, true); return; }
         if (command == remoteSettings) { show_remote_settings(window, peer); return; }
+        if (command == sendDeploymentKey && !keySending) {
+            const auto warning=peer.name+L"에 배포키를 보낼까요?\n"+peer.address+L" · 기기 키 "+
+                lan::wide(peer.deviceId.substr(0,12))+L"\n\n이 기기에 FW3 앱 배포 권한을 부여합니다. 재전달은 관리자만 가능합니다.";
+            if (MessageBoxW(window,warning.c_str(),title,MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return;
+            lan::RelayInvitation request{peer.deviceId,pcName.empty()?lan::default_pc_name():pcName,peer.address};
+            request.deployment=true;
+            keySending=true;
+            keySender=std::jthread([this,request](std::stop_token stop) {
+                bool ok=false;
+                try { ok=lan::invite_relay_peer(data,request,stop,[this,&request]{return fw3::deploy::issue_key(data,request.peer);}); }
+                catch(const lan::Error&) {} catch(const std::exception&) {}
+                post([this,ok] {
+                    keySending=false;
+                    if (!exiting) MessageBoxW(window,ok?L"상대 PC에 배포키를 등록했습니다.":
+                        L"배포키를 전달하지 못했습니다. 상대 PC의 버전과 승인 여부를 확인하세요.",
+                        title,MB_OK|(ok?MB_ICONINFORMATION:MB_ICONWARNING));
+                });
+            });
+            return;
+        }
         if (command == folderSyncSelect) { choose_folder_sync(peer); return; }
         if (command == peerDelete) { delete_device(peer); return; }
         if (command == androidUsb || command == androidUsbVirtual || command == androidWifiVirtual) {
@@ -3404,7 +3478,7 @@ struct App {
             if (!favorites.erase(choice)) favorites.insert(choice);
             save_peer_choices();
             sort_peers();
-            populate_peers(peer.address);
+            populate_peers(peer.deviceId);
         } else if (command == peerAutomatic) {
             const auto current = std::ranges::find(peers, peer.deviceId, &lan::Peer::deviceId);
             if (current != peers.end()) toggle_auto_approval(static_cast<size_t>(current - peers.begin()));
@@ -3444,6 +3518,8 @@ struct App {
     }
     void show_send_menu() {
         if (!IsWindowEnabled(sendButton)) return;
+        const auto recipient = selected_peer_id();
+        if (recipient.empty()) return;
         RECT bounds{};
         GetWindowRect(sendButton, &bounds);
         const HMENU menu = CreatePopupMenu();
@@ -3454,7 +3530,8 @@ struct App {
                                                   {{sendFile, ui::ToolIcon::files}, {sendFolder, ui::ToolIcon::tree}},
                                                   sendButton);
         DestroyMenu(menu);
-        if (command) choose_send(command == sendFolder);
+        if (command == sendFile || command == sendFolder)
+            choose_send(lan::peer_row(peers, recipient), command == sendFolder);
     }
     void open_received_folder() const {
         ShellExecuteW(window, L"open", destination.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3506,27 +3583,37 @@ struct App {
     }
     void set_peer_view(bool asIcons) {
         if (icons == asIcons) return;
-        const auto selection = selected();
-        const auto address = selection >= 0 ? peers[selection].address : std::wstring{};
+        const auto selection = selected_peer_id();
         icons = asIcons;
         std::ofstream(data / L"peer-view.txt") << (icons ? '1' : '0');
         ListView_SetView(peerList, icons ? LV_VIEW_ICON : LV_VIEW_DETAILS);
         apply_theme(GetDpiForWindow(window));
-        populate_peers(address);
+        populate_peers(selection);
     }
 
-    int selected() const { return ListView_GetNextItem(peerList, -1, LVNI_SELECTED); }
-    bool folder_sync_busy() const {
-        bool busy = exiting || sending || inbound.control || pending;
+    int selected() const {
+        const int row = ListView_GetNextItem(peerList, -1, LVNI_SELECTED);
+        return row >= 0 && static_cast<size_t>(row) < peers.size() ? row : -1;
+    }
+    bool remote_busy() const {
 #ifdef FW3_REMOTE_CONTROL
-        busy = busy || remoteActive.load() || appHostActive.load() || pendingDirectRemote ||
+        return remoteActive.load() || appHostActive.load() || pendingDirectRemote ||
             findingRemoteRoute || (remoteViewer && remoteViewer->open());
+#else
+        return false;
 #endif
-        return busy;
+    }
+
+    bool folder_sync_busy(bool remote) const {
+        return exiting || sending || inbound.control || pending || remote;
     }
 
     void update_folder_sync_busy() {
-        if (folderSync) folderSync->set_busy(folder_sync_busy());
+        const bool remote = remote_busy();
+        if (outbound.control) outbound.control->set_remote_active(remote);
+        const bool busy = folder_sync_busy(remote);
+        fw3::deploy::activity(busy);
+        if (folderSync) folderSync->set_busy(busy);
     }
 
     void update_folder_sync_peer() {
@@ -3554,7 +3641,7 @@ struct App {
                 post([this, generation] {
                     if (!exiting && generation == folderSyncGeneration) advertised.announce();
                 });
-            }, folder_sync_busy());
+            }, folder_sync_busy(remote_busy()));
         update_folder_sync_peer();
     }
 
@@ -3641,13 +3728,13 @@ struct App {
         }
         return 0;
     }
-    std::wstring selected_peer_address() const {
+    std::string selected_peer_id() const {
         const int index = selected();
-        return index >= 0 && static_cast<size_t>(index) < peers.size() ? peers[index].address : std::wstring{};
+        return index >= 0 ? peers[index].deviceId : std::string{};
     }
-    lan::PeerUpdate merge_peer(const lan::Peer& event, std::wstring& selectedAddress) {
+    lan::PeerUpdate merge_peer(const lan::Peer& event) {
         if (removedDevices.contains(peer_choice(event))) return {};
-        auto update = presenceSessions.merge(peers, event, &selectedAddress);
+        auto update = presenceSessions.merge(peers, event);
         if (update.changed) {
             const auto offer = wifiDirectOffers.find(event.deviceId);
             if (offer != wifiDirectOffers.end() && (!event.online || offer->second.session != event.session))
@@ -3660,8 +3747,8 @@ struct App {
         return update;
     }
     void update_peer(const lan::Peer& event) {
-        auto selection = selected_peer_address();
-        const auto update = merge_peer(event, selection);
+        auto selection = selected_peer_id();
+        const auto update = merge_peer(event);
         if (!update.accepted) return;
         if (event.deviceId == folderSyncSettings.peer) {
             if (update.changed) update_folder_sync_peer();
@@ -3701,7 +3788,7 @@ struct App {
                     changed = true;
                 }
             }
-            auto selection = selected_peer_address();
+            auto selection = selected_peer_id();
             for (const auto& reply : *found) {
                 if (observed(reply)) {
                     const auto live = std::ranges::find(peers, reply.deviceId, &lan::Peer::deviceId);
@@ -3710,7 +3797,7 @@ struct App {
                         (live->presenceRevision >= reply.presenceRevision && (!live->wifiDirect || reply.wifiDirect)))
                         continue;
                 }
-                changed |= merge_peer(reply, selection).changed;
+                changed |= merge_peer(reply).changed;
             }
             stop_stale_wifi_direct_client();
             if (changed) {
@@ -3756,13 +3843,13 @@ struct App {
             finish_peer_refresh(std::nullopt);
         }
     }
-    void populate_peers(const std::wstring& previous) {
+    void populate_peers(std::string_view previous) {
         refresh_linux_trust();
         SendMessageW(peerList, WM_SETREDRAW, FALSE, 0);
         const auto size = static_cast<int>(peers.size());
         const auto existing = ListView_GetItemCount(peerList);
         for (int row = existing - 1; row >= size; --row) ListView_DeleteItem(peerList, row);
-        int desiredSelection = -1;
+        const int desiredSelection = lan::restore_peer_row(peers, previous);
         for (int row = 0; row < size; ++row) {
             auto& peer = peers[row];
             LVITEMW item{};
@@ -3780,10 +3867,7 @@ struct App {
             ListView_SetItemText(peerList, row, 2, const_cast<wchar_t*>(text));
             ListView_SetItemText(peerList, row, 3, peer.appVersion.empty() ? const_cast<wchar_t*>(L"—") : peer.appVersion.data());
             ListView_SetItemText(peerList, row, 4, const_cast<wchar_t*>(direct_status(peer)));
-            if (peer.address == previous) desiredSelection = row;
         }
-        if (desiredSelection < 0 && !peers.empty() && peers.front().online && (peers.size() == 1 || !peers[1].online))
-            desiredSelection = 0;
         if (selected() != desiredSelection) {
             ListView_SetItemState(peerList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
             if (desiredSelection >= 0)
@@ -3879,8 +3963,7 @@ struct App {
         refresh_rates(line);
         update_commands();
     }
-    void choose_send(bool directory = false) {
-        const int index = selected();
+    void choose_send(int index, bool directory = false) {
         if (exiting || index < 0 || peers[index].linuxLogin) return;
         const auto peer = peers[index]; // Discovery may update the list while the picker is open.
         constexpr GUID picker{0x0cfac53d, 0xee2f, 0x4464, {0xa7, 0x8a, 0x7e, 0x60, 0xcb, 0x08, 0x42, 0xe7}};
@@ -3928,6 +4011,7 @@ struct App {
         const auto found = find_send_peer(job.peer);
         if (found != peers.end()) job.peer = *found;
         auto control = std::make_shared<lan::Control>();
+        control->set_remote_active(remote_busy());
         const bool preferRelay = !job.peer.online && fw3::relay::valid_id(job.peer.deviceId) && has_relay();
         const bool useDirect = !preferRelay && has_wifi_direct_connection(job.peer.deviceId);
         const auto address = useDirect ? wifiDirectEndpoint->remote : job.peer.address;
@@ -4124,7 +4208,9 @@ struct App {
             start_folder_sync();
         } catch (const lan::Error& error) { ui::update_tooltip(folderSyncSwitch, error.message.c_str()); }
           catch (const std::exception& error) { ui::update_tooltip(folderSyncSwitch, lan::wide(error.what()).c_str()); }
+        fw3::deploy::monitor(data);
         receiver = std::jthread([this](std::stop_token stop) {
+            request_update_check();
 #ifdef FW3_REMOTE_CONTROL
             refresh_app_catalog();
 #endif
@@ -4132,6 +4218,7 @@ struct App {
             double elapsed = 0;
             lan::Receiver callbacks;
             callbacks.name = &advertised;
+            callbacks.updatePublished = request_update_check;
             callbacks.identityFolder = data;
             callbacks.discoveryFailed = [this](std::wstring_view) {
                 post([this] {
@@ -4282,6 +4369,7 @@ struct App {
         relayPresence.request_stop();
         relayInviteListener.request_stop();
         relayInviter.request_stop();
+        keySender.request_stop();
 #ifdef FW3_REMOTE_CONTROL
         remoteViewer.reset();
 #endif
@@ -4657,7 +4745,8 @@ LRESULT CALLBACK peer_list_proc(HWND window, UINT message, WPARAM wp, LPARAM lp,
     if (message == WM_COMMAND && HIWORD(wp) == BN_CLICKED) {
         const auto toggle = std::ranges::find(app.peerToggles, reinterpret_cast<HWND>(lp), &App::PeerToggle::window);
         if (toggle != app.peerToggles.end()) {
-            app.toggle_auto_approval(static_cast<size_t>(toggle - app.peerToggles.begin()));
+            const int row = lan::peer_row(app.peers, toggle->deviceId);
+            if (row >= 0) app.toggle_auto_approval(static_cast<size_t>(row));
             return 0;
         }
     }
@@ -4670,6 +4759,13 @@ LRESULT CALLBACK peer_list_proc(HWND window, UINT message, WPARAM wp, LPARAM lp,
             const int row = app.icons ? app.peer_card_at(hit.pt) : ListView_HitTest(window, &hit);
             if (row < 0) return 0;
             ListView_SetItemState(window, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        } else {
+            const auto focused = std::ranges::find(app.peerToggles, GetFocus(), &App::PeerToggle::window);
+            if (focused != app.peerToggles.end() && focused->window) {
+                const int row = lan::peer_row(app.peers, focused->deviceId);
+                if (row < 0) return 0;
+                ListView_SetItemState(window, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            }
         }
         app.show_peer_menu(position);
         return 0;
@@ -4999,13 +5095,21 @@ HRESULT PeerDropTarget::QueryInterface(REFIID id, void** object) {
 
 HRESULT PeerDropTarget::DragEnter(IDataObject* data, DWORD keys, POINTL point, DWORD* effect) {
     auto format = shellPaths;
+    highlighted_ = {};
     shellFiles_ = data && data->QueryGetData(&format) == S_OK;
     return DragOver(keys, point, effect);
 }
 
 HRESULT PeerDropTarget::DragOver(DWORD, POINTL point, DWORD* effect) {
     if (!effect) return E_POINTER;
-    const int row = app_ && shellFiles_ && (*effect & DROPEFFECT_COPY) ? app_->drop_peer(point) : -1;
+    int row = app_ && shellFiles_ && (*effect & DROPEFFECT_COPY) ? app_->drop_peer(point) : -1;
+    try {
+        if (!highlighted_.hover(point, row >= 0 ? std::string_view(app_->peers[row].deviceId) : std::string_view{})) row = -1;
+    } catch (const std::bad_alloc&) {
+        highlighted_ = {};
+        *effect = DROPEFFECT_NONE;
+        return E_OUTOFMEMORY;
+    }
     if (app_) app_->highlight_drop_peer(row);
     *effect = row >= 0 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     return S_OK;
@@ -5013,6 +5117,7 @@ HRESULT PeerDropTarget::DragOver(DWORD, POINTL point, DWORD* effect) {
 
 HRESULT PeerDropTarget::DragLeave() {
     shellFiles_ = false;
+    highlighted_ = {};
     if (app_) app_->highlight_drop_peer(-1);
     return S_OK;
 }
@@ -5021,8 +5126,9 @@ HRESULT PeerDropTarget::Drop(IDataObject* data, DWORD, POINTL point, DWORD* effe
     if (!effect) return E_POINTER;
     const int row = app_ && data && shellFiles_ && (*effect & DROPEFFECT_COPY) ? app_->drop_peer(point) : -1;
     *effect = DROPEFFECT_NONE;
+    const bool confirmed = row >= 0 && highlighted_.matches(app_->peers[row]);
     DragLeave();
-    if (row < 0) return S_OK;
+    if (!confirmed) return S_OK;
     try {
         auto peer = app_->peers[row];
         std::vector<lan::fs::path> paths;
@@ -5050,9 +5156,7 @@ HRESULT PeerDropTarget::Drop(IDataObject* data, DWORD, POINTL point, DWORD* effe
         const int current = app_ ? app_->drop_peer(point) : -1;
         if (current >= 0 && !paths.empty()) {
             const auto& target = app_->peers[current];
-            const bool samePeer = !peer.deviceId.empty() ? target.deviceId == peer.deviceId :
-                target.deviceId.empty() && target.address == peer.address && target.session == peer.session;
-            if (samePeer) {
+            if (lan::same_peer(peer, target)) {
                 app_->start_send(target, std::move(paths));
                 *effect = DROPEFFECT_COPY;
             }
@@ -5082,6 +5186,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         app->reload_pc_name();
         return 0;
     }
+    if (message==WM_POWERBROADCAST && wp==PBT_APMRESUMEAUTOMATIC) request_update_check();
 #ifdef FW3_REMOTE_CONTROL
     if (app->appCatalogChanged && message == app->appCatalogChanged) {
         app->refresh_app_catalog();
@@ -5167,6 +5272,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                     if (peer.online && peer.hasApps) name += L" · 등록된 게임 있음";
                     if (peer.linuxLogin) name += L" · 원격 로그인";
                     else name += std::wstring(L" · Wi-Fi Direct ") + app->direct_status(peer);
+                    name += peer.linuxLogin ? L"\n원격 로그인 (Enter)" : L"\n파일 보내기 (Enter)";
+                    name += L" · 기기 메뉴 (Shift+F10)";
                     wcsncpy_s(tip.pszText, tip.cchTextMax, name.c_str(), _TRUNCATE);
                 }
                 return 0;
@@ -5177,7 +5284,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 if (row >= 0 && app->peers[row].linuxLogin) {
                     const auto& peer = app->peers[row];
                     if (peer.online && lan::remote_login_ipv4(peer.address)) app->remote_login(peer);
-                } else app->choose_send();
+                } else app->choose_send(row);
             }
         }
         break;
@@ -5285,6 +5392,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     case WM_DESTROY: {
         app->exiting = true;
         app->close_mailbox();
+        fw3::deploy::activity(false);
         app->toasts.clear();
         app->revoke_drop_target();
         app->stop_network();
@@ -5404,6 +5512,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         App app(lan::data_folder());
         std::error_code error;
         lan::fs::create_directories(app.data, error);
+        lan::fs::create_directories(app.data/L"배포", error);
         INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_TAB_CLASSES};
         InitCommonControlsEx(&controls);
         app.icon = LoadIconW(instance, MAKEINTRESOURCEW(101));
@@ -5432,6 +5541,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
         if (app.wifiDirectOnStartup) app.set_wifi_direct_enabled(true, false);
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (lan::handle_peer_key(window, app.peerList, message)) continue;
             if (!IsDialogMessageW(window, &message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);

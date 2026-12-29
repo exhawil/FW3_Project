@@ -22,6 +22,8 @@ public:
     // The caller serializes rendering and decoding. The return value indicates a new output texture.
     [[nodiscard]] bool decode(std::span<const std::byte> accessUnit, bool prepareOutput = true);
     [[nodiscard]] std::array<ID3D11Texture2D*, 2> planes() const;
+    // Only needed to measure completion without a D3D11 consumer.
+    void wait_for_output();
     [[nodiscard]] bool uses_opaque_output() const noexcept;
 
 private:

@@ -236,7 +236,7 @@ void Connection::write(std::span<const char> data) {
     require(data.empty(), "Host stopped");
 }
 
-bool Connection::pending() const { return SSL_pending(tls_.get()) > 0; }
+bool Connection::pending() const { return input_.ready() || SSL_pending(tls_.get()) > 0; }
 
 Dimensions Connection::authenticate(EVP_PKEY* identity, std::span<const std::string_view> viewers) {
     std::array<char, remote::screenProtocols.back().size()> version{};
@@ -297,7 +297,7 @@ Dimensions Connection::authenticate(EVP_PKEY* identity, std::span<const std::str
 }
 
 void Connection::send(Message type, std::span<const char> payload) {
-    if (type == Message::keepAlive && video_) video_->checkpoint();
+    if (type == Message::keepAlive) send_video_checkpoint();
     std::array<char, 5 + remote::audioPacketBytes> packet;
     require(payload.size() <= packet.size() - 5, "Invalid control packet size");
     const auto end = std::ranges::copy(packet_header(type, payload.size()), packet.begin()).out;
@@ -323,6 +323,10 @@ void Connection::send_frame(std::span<const char> payload, const remote::TimedFr
     if (count < payload.size()) write(payload.subspan(count));
 }
 
+void Connection::send_video_checkpoint() {
+    if (video_) video_->checkpoint();
+}
+
 void Connection::configure_video_transport() {
     if (!datagramOffered_) return;
     namespace wire = remote::video_datagram;
@@ -344,35 +348,28 @@ void Connection::configure_video_transport() {
 bool Connection::video_needs_key_frame() { return video_ && video_->needs_key_frame(); }
 int Connection::video_feedback_fd() const noexcept { return video_ ? video_->fd() : -1; }
 
+// Only the initial bitrate negotiation is synchronous.
 Message Connection::receive(std::vector<char>& payload) {
-    std::array<char, 5> header{};
-    read(header);
-    const auto type = static_cast<Message>(header[0]);
-    const auto size = read16(std::span(header).subspan(1));
-    unsigned expected{};
-    switch (type) {
-    case Message::pointer: expected = 4; break;
-    case Message::wheel:
-    case Message::key: expected = 3; break;
-    case Message::button:
-    case Message::mediaKey: expected = 2; break;
-    case Message::videoRate:
-    case Message::sourceFps:
-    case Message::audioControl: expected = 1; break;
-    case Message::linuxText:
-        require(size > 0 && size <= 1024, "Invalid remote text length");
-        expected = size;
-        break;
-    case Message::keepAlive:
-    case Message::release: break;
-    default: throw std::runtime_error("Unexpected viewer message");
+    auto bytes = input_.writable().first(6);
+    read(bytes);
+    input_.commit(bytes.size());
+    require(input_.ready() && static_cast<Message>(bytes.front()) == Message::videoRate, "Expected video bitrate");
+    return input_.take(payload);
+}
+
+std::optional<Message> Connection::try_receive(std::vector<char>& payload) {
+    if (!input_.ready()) {
+        const auto bytes = input_.writable();
+        std::size_t count{};
+        const auto status = SSL_read_ex(tls_.get(), bytes.data(), bytes.size(), &count);
+        if (status != 1) {
+            if (SSL_get_error(tls_.get(), status) == SSL_ERROR_WANT_READ) return {};
+            throw std::runtime_error("TLS control read failed");
+        }
+        input_.commit(count);
+        if (!input_.ready()) return {};
     }
-    require(size == expected && !header[3] && !header[4], "Invalid viewer message length");
-    payload.resize(size);
-    read(payload);
-    if (type == Message::audioControl) require(payload[0] == 0 || payload[0] == 1, "Invalid audio control");
-    if (type == Message::linuxText) require(payload[0] == 0 || payload[0] == 1, "Invalid remote text action");
-    return type;
+    return input_.take(payload);
 }
 
 } // namespace fw3::transfer::linux_host

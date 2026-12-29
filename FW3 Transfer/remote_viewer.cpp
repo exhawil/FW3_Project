@@ -8,8 +8,12 @@
 #include "remote_decoder.hpp"
 #include "remote_fps_meter.hpp"
 #include "remote_gamepad_win.hpp"
-#include "remote_input.hpp"
+#include "remote_gamepad_queue.hpp"
+#include "remote_paste.hpp"
+#include "remote_input_focus.hpp"
 #include "remote_incoming_frames.hpp"
+#include "remote_viewer_feedback.hpp"
+#include "remote_viewer_route.hpp"
 #include "remote_playout.hpp"
 #include "remote_presenter.hpp"
 #include "remote_tls.hpp"
@@ -46,11 +50,9 @@ using namespace std::chrono_literals;
 constexpr wchar_t viewerClass[] = L"FW3TransferRemoteViewer";
 constexpr wchar_t toolbarClass[] = L"FW3TransferRemoteToolbar";
 constexpr UINT finished = WM_APP + 1;
-constexpr UINT cursorChanged = WM_APP + 3;
 constexpr UINT videoRateInitialized = WM_APP + 4;
 constexpr UINT videoRateChanged = WM_APP + 5;
 constexpr UINT videoInitialized = WM_APP + 6;
-constexpr UINT inputStatusChanged = WM_APP + 7;
 constexpr UINT reconnecting = WM_APP + 8;
 constexpr UINT linkQualityChanged = WM_APP + 9;
 constexpr UINT sourceFpsChanged = WM_APP + 10;
@@ -63,7 +65,7 @@ constexpr int toolbarRow = (ui::metrics::toolbarRow * 4 + 2) / 5;
 constexpr int viewWidth = 92;
 constexpr int positionScale = 10000;
 constexpr int slideDuration = 150;
-constexpr ULONGLONG hideDelay = 550;
+constexpr UINT hideDelay = 550;
 constexpr DWORD windowedStyle = WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX;
 constexpr DWORD fullscreenStyle = WS_POPUP | WS_MINIMIZEBOX;
 struct ViewerIcon {
@@ -142,72 +144,17 @@ struct ViewerPreferences {
     }
 };
 
-struct Outgoing {
-    Message type;
-    std::array<char, 4> payload{};
-    std::size_t size{};
-    bool paste{};
-    std::uint64_t inputGeneration{};
-};
-
-bool enqueue_viewer_message(std::deque<Outgoing>& pending, const Outgoing& message) {
-    constexpr size_t limit = 256;
-    if (message.type == Message::pointer && !pending.empty() && pending.back().type == Message::pointer) {
-        pending.back() = message;
-        return true;
-    }
-    if (message.type == Message::relativePointer && !pending.empty() &&
-        pending.back().type == Message::relativePointer) {
-        const auto delta = [](const Outgoing& event, unsigned offset) {
-            return static_cast<SHORT>(static_cast<unsigned char>(event.payload[offset]) |
-                (static_cast<unsigned>(static_cast<unsigned char>(event.payload[offset + 1])) << 8));
-        };
-        auto& last = pending.back();
-        const auto x = delta(last, 0) + delta(message, 0);
-        const auto y = delta(last, 2) + delta(message, 2);
-        if (x >= SHRT_MIN && x <= SHRT_MAX && y >= SHRT_MIN && y <= SHRT_MAX) {
-            last.payload = pointer_event(static_cast<std::uint16_t>(x), static_cast<std::uint16_t>(y));
-            return true;
-        }
-    }
-    if (message.type == Message::release) {
-        // Focus loss supersedes input that has not reached the wire yet.
-        std::erase_if(pending, [](const Outgoing& entry) { return is_consent_input(entry.type); });
-        if (pending.size() >= limit) return false;
-        pending.push_front(message);
-        return true;
-    }
-    if (pending.size() >= limit) return false;
-    pending.push_back(message);
-    return true;
-}
-
-void write_viewer_message(Channel& channel, Clipboard* clipboard, const Outgoing& message,
+void write_viewer_message(Channel& channel, Clipboard* clipboard, std::span<const Outgoing> messages,
                           bool sendClipboard, std::stop_token stop, const std::atomic_uint64_t& inputGeneration) {
+    const auto& message = messages.front();
     const auto input = std::span(message.payload).first(message.size);
     const bool userInput = is_consent_input(message.type);
     const auto maySend = [&] {
         return !stop.stop_requested() && (!userInput || message.inputGeneration == inputGeneration.load());
     };
-    if (clipboard && message.paste) {
-        if (!maySend() || !clipboard->prepare_paste()) return;
-        bool allowReplacement = true;
-        while (maySend()) {
-            const auto packet = clipboard->next(allowReplacement);
-            if (!packet.empty()) {
-                channel.send(Message::clipboard, packet);
-                if (packet.front() == 'x') return;
-            }
-            if (packet.empty() || packet.front() == 'e') {
-                if (maySend()) channel.send(message.type, input);
-                return;
-            }
-            allowReplacement = false;
-        }
-        return;
-    }
     if (!maySend()) return;
-    if (message.type != Message::keepAlive || !sendClipboard) channel.send(message.type, input);
+    if (messages.size() > 1) channel.send_inputs(messages);
+    else if (message.type != Message::keepAlive || !sendClipboard) channel.send(message.type, input);
     if (clipboard && sendClipboard && !stop.stop_requested()) {
         const auto packet = clipboard->next();
         if (!packet.empty()) channel.send(Message::clipboard, packet);
@@ -249,6 +196,7 @@ struct Viewer::State {
     HWND toolbar{}, viewButton{}, fullscreenButton{}, minimizeButton{}, closeButton{};
     HWND fpsWindow{}, inputNotice{}, qualityWindow{};
     const wchar_t* inputNoticeText{};
+    InputStatus reportedInput{InputStatus::available};
     std::atomic<unsigned> preparationTimeouts{}, presentationTimeouts{};
     std::atomic_bool recordFps{}, fpsRefreshPending{};
     std::mutex fpsLock;
@@ -287,14 +235,14 @@ struct Viewer::State {
     unsigned activeRate{defaultVideoRate};
     unsigned pendingRate{};
     std::atomic<bool> videoReady{};
-    std::atomic<bool> switchToLan{};
+    std::stop_source lanRequest{std::nostopstate}; // protected by lock
     std::atomic<bool> minimized{};
     AudioRequest audioRequest;
     std::atomic<bool> audioSupported{};
     std::atomic<AudioState> playbackState{AudioState::starting};
     std::atomic<AudioState> hostAudioState{AudioState::starting};
     std::atomic<bool> sourceFpsSwitchAvailable{};
-    std::atomic<bool> gamepadAvailable{};
+    bool gamepadAvailable{}, gamepadFocused{};
     std::atomic<bool> timedPlaybackAvailable{};
     std::atomic<unsigned> bufferMs{50};
     std::atomic<bool> interpolateFrames{}, interpolationUnavailable{};
@@ -302,7 +250,9 @@ struct Viewer::State {
     POINT toolbarPosition{positionScale, 0};
     struct ToolbarDrag { POINT offset, origin; };
     std::optional<ToolbarDrag> toolbarDrag;
-    bool toolbarMenuOpen{};
+    ViewerInputFocus inputFocus;
+    bool toolbarMenuOpen{}, accessibleViewer{}, accessibleMenu{};
+    std::wstring viewerLabel, menuLabel;
     bool animations{true};
     int revealAmount{};
     SIZE capsuleRegion{};
@@ -313,7 +263,7 @@ struct Viewer::State {
     unsigned consumedShortcut{};
     std::bitset<5> capturedButtons;
     CursorShape cursorShape{CursorShape::arrow};
-    bool relativePointer{}, nativeRelativeAvailable{}, runnerRelativeAvailable{}, nativeAppMenu{}, pointerClipped{}, inMenuLoop{};
+    bool relativePointer{}, nativeRelativeAvailable{}, runnerRelativeAvailable{}, nativeAppMenu{}, pointerClipped{};
     POINT appMenuAnchor{};
     std::string pendingAppMenu;
     static inline thread_local State* keyboardOwner{};
@@ -327,7 +277,7 @@ struct Viewer::State {
 
     static LRESULT CALLBACK keyboard_proc(int code, WPARAM message, LPARAM data) {
         auto* state = keyboardOwner;
-        if (code != HC_ACTION || !state || GetForegroundWindow() != state->window || state->toolbarMenuOpen)
+        if (code != HC_ACTION || !state || !state->inputFocus.active() || GetForegroundWindow() != state->window)
             return CallNextHookEx(nullptr, code, message, data);
         const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
         if (key.dwExtraInfo == forwardedInput)
@@ -366,7 +316,7 @@ struct Viewer::State {
         if (down && (state->shortcutModifiers & 3) && (state->shortcutModifiers & 12)) {
             if (key.vkCode == VK_F12 || key.vkCode == VK_F10) {
                 state->consumedShortcut = key.vkCode;
-                state->queue(Message::release);
+                if (key.vkCode == VK_F12) state->queue(Message::release);
                 state->shortcutModifiers = 0;
                 PostMessageW(state->window, key.vkCode == VK_F12 ? WM_CLOSE : WM_COMMAND, showViews, 0);
                 return 1;
@@ -393,6 +343,17 @@ struct Viewer::State {
         consumedShortcut = 0;
     }
 
+    void reset_stream_state() {
+        videoReady.store(false);
+        timedPlaybackAvailable.store(false);
+        audioSupported.store(false);
+        playbackState.store(AudioState::starting);
+        hostAudioState.store(AudioState::starting);
+        sourceFpsSwitchAvailable.store(false);
+        interpolationUnavailable.store(false);
+        videoEnhanced.store(false);
+    }
+
     void start() {
         {
             std::lock_guard hold(lock);
@@ -405,21 +366,17 @@ struct Viewer::State {
         }
         preparationTimeouts.store(0, std::memory_order_relaxed);
         presentationTimeouts.store(0, std::memory_order_relaxed);
-        interpolationUnavailable.store(false);
-        videoEnhanced.store(false);
-        videoReady.store(false);
+        reset_stream_state();
         connection.reset();
-        audioSupported.store(false);
-        playbackState.store(AudioState::starting);
-        hostAudioState.store(AudioState::starting);
-        sourceFpsSwitchAvailable.store(false);
-        gamepadAvailable.store(false);
         requestedSourceFps = 0;
         rateResolution = {};
         lowerRatesAvailable = false;
         activeRate = defaultVideoRate;
         pendingRate = 0;
         cursorShape = CursorShape::arrow;
+        reportedInput = InputStatus::available;
+        show_notice(nullptr);
+        show_quality({});
         worker = std::jthread([this, target = window, initialMode = mode](auto stop) { run(target, initialMode, stop); });
     }
 
@@ -453,13 +410,45 @@ struct Viewer::State {
         return output && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
 
+    const wchar_t* view_caption() const noexcept {
+        return mode.view == View::game ? L"게임" : mode.view == View::current ? L"현재 화면" :
+            mode.view == View::guestDisplay ? L"단독 가상 화면" : L"확장 화면";
+    }
+
+    // Populate the native MSAA names on demand. Keep the remote image out
+    // of the accessibility tree and announce only semantic changes.
+    void update_accessible_name(HWND target, bool query = false) {
+        if (!target) return;
+        const bool menu = target == viewButton;
+        auto& active = menu ? accessibleMenu : accessibleViewer;
+        if (query ? active : !active) return; // Publish lazily, then refresh on state changes.
+        auto& current = menu ? menuLabel : viewerLabel;
+        std::wstring label;
+        if (!menu) {
+            label = name + L" · " + viewer_connection_label(connection) + L" · ";
+            if (inputNoticeText) label += std::wstring(inputNoticeText) + L" · ";
+        }
+        label += view_caption();
+        label += L" · 화면 및 입력 설정 Ctrl+Shift+F10";
+        if (!menu) label += L" · 연결 끊기 Ctrl+Shift+F12";
+        if (label == current) return;
+        active = true;
+        if (!ui::set_accessible_name(target, label.c_str())) {
+            active = false;
+            current.clear();
+            return;
+        }
+        current = std::move(label);
+        if (!query) NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, target, OBJID_CLIENT, 0);
+    }
+
     void update_toolbar() {
         if (!toolbar) return;
         (void)appearance.update_resources(GetDpiForWindow(window), theme);
-        const auto caption = mode.view == View::game ? L"게임" : mode.view == View::current ? L"현재 화면" :
-            mode.view == View::guestDisplay ? L"단독 가상 화면" : L"확장 화면";
+        const auto caption = view_caption();
         const auto fullLabel = fullscreen ? L"창으로 보기" : L"전체 화면";
         SetWindowTextW(viewButton, caption);
+        update_accessible_name(viewButton);
         SetWindowTextW(fullscreenButton, fullLabel);
         (void)ui::style_tool_button(viewButton, appearance, ui::ToolIcon::none, ui::ToolLabel::menu);
         (void)ui::style_tool_button(fullscreenButton, appearance,
@@ -467,7 +456,7 @@ struct Viewer::State {
         (void)ui::style_tool_button(minimizeButton, appearance, ui::ToolIcon::minimize, ui::ToolLabel::iconOnly);
         (void)ui::style_tool_button(closeButton, appearance, ui::ToolIcon::close, ui::ToolLabel::iconOnly);
         ui::update_tooltip(fullscreenButton, fullLabel);
-        ui::update_tooltip(viewButton, L"H.264 4:2:0 · 화면 및 단축키 설정");
+        ui::update_tooltip(viewButton, L"화면 및 입력 설정 (Ctrl+Shift+F10)");
         appearance.release_previous_fonts();
         layout_toolbar();
         layout_fps();
@@ -551,6 +540,7 @@ struct Viewer::State {
 
     void show_notice(const wchar_t* notice) {
         inputNoticeText = notice;
+        update_accessible_name(window);
         if (inputNoticeText && !inputNotice) {
             inputNotice = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 toolbarClass, inputNoticeText, WS_POPUP, 0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), this);
@@ -768,16 +758,43 @@ struct Viewer::State {
             revealAmount = positionScale;
             layout_toolbar();
         }
-        set_toolbar_timer(revealAmount == positionScale ? 72 : 16);
+        set_toolbar_timer(revealAmount == positionScale ? (toolbarMenuOpen || toolbarDrag ? 0 : hideDelay) : 16);
+    }
+
+    void toolbar_leave() {
+        if (!toolbarMenuOpen && !toolbarDrag && revealAmount == positionScale && !timerPeriod)
+            reveal_toolbar();
+    }
+
+    static LRESULT CALLBACK toolbar_button_proc(HWND button, UINT message, WPARAM w, LPARAM l,
+                                                 UINT_PTR id, DWORD_PTR data) {
+        auto& state = *reinterpret_cast<State*>(data);
+        if (message == WM_MOUSELEAVE) state.toolbar_leave();
+        if (message == WM_GETOBJECT && button == state.viewButton)
+            state.update_accessible_name(button, true);
+        if (message == WM_NCDESTROY) {
+            if (button == state.viewButton && state.accessibleMenu)
+                (void)ui::set_accessible_name(button, nullptr);
+            RemoveWindowSubclass(button, toolbar_button_proc, id);
+        }
+        return DefSubclassProc(button, message, w, l);
     }
 
     void animate_toolbar() {
+        if (!timerPeriod) return;
         const auto now = GetTickCount64();
-        POINT cursor{};
-        RECT frame{};
-        if (toolbarDrag || toolbarMenuOpen ||
-            (GetCursorPos(&cursor) && GetWindowRect(toolbar, &frame) && PtInRect(&frame, cursor)))
-            hideAfter = now + hideDelay;
+        if (revealAmount == positionScale) {
+            if (toolbarMenuOpen || toolbarDrag) return set_toolbar_timer(0);
+            if (now < hideAfter) return set_toolbar_timer(static_cast<UINT>(hideAfter - now));
+            POINT cursor{};
+            const auto hit = GetCursorPos(&cursor) ? WindowFromPoint(cursor) : nullptr;
+            if (hit && (hit == toolbar || IsChild(toolbar, hit))) {
+                TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, hit, 0};
+                if (TrackMouseEvent(&leave)) return set_toolbar_timer(0);
+            }
+            // The one-shot wait is not part of the slide animation.
+            if (timerPeriod != 16) animationTick = now;
+        }
         const auto show = now < hideAfter;
         const auto previous = revealAmount;
         const auto delta = animations
@@ -786,7 +803,8 @@ struct Viewer::State {
         animationTick = now;
         revealAmount = std::clamp(revealAmount + (show ? delta : -delta), 0, positionScale);
         if (revealAmount != previous) layout_toolbar();
-        set_toolbar_timer(revealAmount == positionScale ? 72 : (revealAmount || show ? 16 : 0));
+        if (revealAmount == positionScale && show) set_toolbar_timer(static_cast<UINT>(hideAfter - now));
+        else set_toolbar_timer(revealAmount || show ? 16 : 0);
     }
 
     void move_toolbar(POINT cursor) {
@@ -870,10 +888,31 @@ struct Viewer::State {
                          reinterpret_cast<UINT_PTR>(buffers), L"화면 버퍼")) DestroyMenu(buffers);
     }
 
+    void track_view_menu(HMENU menu) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, toggleFullscreen, fullscreen ? L"창으로 보기" : L"전체 화면");
+        AppendMenuW(menu, MF_STRING, minimizeViewer, L"최소화");
+        AppendMenuW(menu, MF_STRING, disconnect, L"연결 끊기\tCtrl+Shift+F12");
+        RECT anchor{};
+        GetWindowRect(viewButton, &anchor);
+        const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD, anchor.left, anchor.bottom, window);
+        DestroyMenu(menu);
+        toolbarMenuOpen = false;
+        change_input_focus(inputFocus.popup(false));
+        // Menu tracking may have consumed the shortcut key release itself.
+        if (consumedShortcut && !(GetAsyncKeyState(consumedShortcut) & 0x8000)) consumedShortcut = 0;
+        reveal_toolbar();
+        if (choice) SendMessageW(toolbar, WM_COMMAND, choice, 0);
+    }
+
     void show_view_menu() {
+        if (toolbarMenuOpen) return;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
+        // A popup runs its own input loop and may consume key-up/button-up.
+        // Release the guest state even when system shortcut forwarding is disabled.
         toolbarMenuOpen = true;
+        change_input_focus(inputFocus.popup(true));
         reveal_toolbar(true);
         append_connection_menu(menu, connection);
         if (mode.view == View::game) {
@@ -882,13 +921,7 @@ struct Viewer::State {
                             toggleRelativePointer, L"상대 마우스 입력");
             append_buffer_menu(menu);
             AppendMenuW(menu, MF_STRING | (fpsWindow ? MF_CHECKED : 0), toggleFps, L"프레임률 표시");
-            RECT anchor{};
-            GetWindowRect(viewButton, &anchor);
-            const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD, anchor.left, anchor.bottom, window);
-            DestroyMenu(menu);
-            toolbarMenuOpen = false;
-            reveal_toolbar();
-            if (choice) SendMessageW(toolbar, WM_COMMAND, choice, 0);
+            track_view_menu(menu);
             return;
         }
         AppendMenuW(menu, MF_STRING, showCurrent, L"현재 화면");
@@ -928,13 +961,7 @@ struct Viewer::State {
             AppendMenuW(menu, MF_STRING | (audioRequest.enabled() ? MF_CHECKED : 0) |
                         (audioSupported.load() ? 0 : MF_GRAYED), toggleAudio,
                         soundUnavailable && audioRequest.enabled() ? L"원격 소리 듣기 (장치 오류)" : L"원격 소리 듣기");
-        RECT anchor{};
-        GetWindowRect(viewButton, &anchor);
-        const auto choice = ui::track_popup_menu(appearance, menu, TPM_RETURNCMD, anchor.left, anchor.bottom, window);
-        DestroyMenu(menu);
-        toolbarMenuOpen = false;
-        reveal_toolbar();
-        if (choice) SendMessageW(toolbar, WM_COMMAND, choice, 0);
+        track_view_menu(menu);
     }
 
     void apply_view_command(UINT choice) {
@@ -1125,6 +1152,7 @@ struct Viewer::State {
         }
         switch (message) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_MOUSELEAVE: state->toolbar_leave(); return 0;
         case WM_SETCURSOR: {
             POINT point{};
             if (state->toolbarDrag || (state->revealAmount == positionScale && GetCursorPos(&point) &&
@@ -1139,7 +1167,7 @@ struct Viewer::State {
                 POINT cursor{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 ClientToScreen(overlay, &cursor);
                 state->move_toolbar(cursor);
-            } else if (!state->timerPeriod || state->revealAmount < positionScale) {
+            } else if (state->revealAmount < positionScale) {
                 state->reveal_toolbar();
             }
             return 0;
@@ -1227,6 +1255,8 @@ struct Viewer::State {
             const auto control = CreateWindowExW(0, L"Button", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                 0, 0, 0, 0, toolbar, reinterpret_cast<HMENU>(static_cast<INT_PTR>(command)), instance, nullptr);
             if (!control) throw Error{L"원격 제어 버튼을 만들 수 없습니다."};
+            if (!SetWindowSubclass(control, toolbar_button_proc, 1, reinterpret_cast<DWORD_PTR>(this)))
+                throw Error{L"원격 제어 버튼을 초기화할 수 없습니다."};
             ui::add_tooltip(control, label);
             return control;
         };
@@ -1255,50 +1285,79 @@ struct Viewer::State {
         requested = wanted;
     }
 
-    void write_input(Channel& channel, HWND target, View view, Clipboard* clipboard, std::stop_token stop) {
+    void gamepad_focus(bool focused) {
+        std::lock_guard hold(lock);
+        if (gamepadFocused != focused) {
+            gamepadFocused = focused;
+            changed.notify_one();
+        }
+    }
+
+    void write_input(Channel& channel, View view, Clipboard* clipboard, std::stop_token stop) {
         using Clock = std::chrono::steady_clock;
+        std::array<Outgoing, inputBatchLimit> batch;
+        GamepadQueue pad;
         std::optional<GamepadSource> gamepad;
-        std::optional<GamepadReport> previousPad;
+        std::uint64_t padGeneration{};
         bool requestedAudio{};
-        auto padRefresh = Clock::now(), nextPad = padRefresh, keepAlive = padRefresh + 2s;
+        auto keepAlive = Clock::now() + 2s;
         while (!stop.stop_requested()) {
             update_audio_request(channel, requestedAudio);
-            const bool padEnabled = view == View::game && gamepadAvailable.load();
-            const auto now = Clock::now();
-            if (padEnabled && now >= nextPad) {
-                if (!gamepad) gamepad.emplace();
-                const bool focused = GetForegroundWindow() == target;
-                const GamepadReport report = focused ? gamepad->read() : GamepadReport{};
-                nextPad = now + (focused ? 10ms : 50ms);
-                if (previousPad != report || now >= padRefresh) {
-                    channel.send(Message::gamepad, report);
-                    previousPad = report;
-                    padRefresh = now + 250ms;
-                    keepAlive = now + 2s;
-                }
-            }
-            Outgoing message{Message::keepAlive};
+            std::size_t count{};
+            std::optional<GamepadReport> report;
             bool sendClipboard{};
             {
                 std::unique_lock hold(lock);
-                changed.wait_until(hold, stop, padEnabled ? std::min(keepAlive, nextPad) : keepAlive, [&] {
-                    return switchToLan.load() || !outgoing.empty() || (clipboard && clipboard->ready()) ||
-                           (view == View::game && gamepadAvailable.load() != padEnabled) || wants_audio() != requestedAudio;
+                const auto wantsPad = [&] {
+                    return view == View::game && gamepadAvailable && gamepadFocused && videoReady.load();
+                };
+                const auto padChanged = [&] {
+                    return wantsPad() != gamepad.has_value() || (gamepad && padGeneration != inputGeneration.load());
+                };
+                const auto deadline = std::min(keepAlive, pad.deadline());
+                if (deadline > Clock::now()) changed.wait_until(hold, stop, deadline, [&] {
+                    return !outgoing.empty() || (clipboard && clipboard->ready()) ||
+                           padChanged() || pad.deadline() < deadline || wants_audio() != requestedAudio;
                 });
                 if (stop.stop_requested()) break;
-                if (switchToLan.load()) { channel.stop(); break; }
-                sendClipboard = clipboard && clipboard->ready();
-                if (!outgoing.empty()) {
-                    message = outgoing.front();
-                    outgoing.pop_front();
-                } else if (!sendClipboard && (wants_audio() != requestedAudio || Clock::now() < keepAlive)) continue;
+                const bool release = !outgoing.empty() && outgoing.front().type == Message::release;
+                if (!release && padChanged()) {
+                    const bool enable = wantsPad();
+                    padGeneration = inputGeneration.load();
+                    // Registration may deliver immediately. Unregistration joins callbacks.
+                    hold.unlock();
+                    gamepad.reset();
+                    if (pad.held()) channel.send(Message::gamepad, GamepadReport{});
+                    pad = {};
+                    if (enable) gamepad.emplace([&](const GamepadReport& value) {
+                        std::lock_guard guard(lock);
+                        const auto before = pad.deadline();
+                        if (pad.push(value) && pad.deadline() < before) changed.notify_one();
+                    });
+                    continue;
+                }
+                if (!release) report = pad.take(Clock::now());
+                if (!report) {
+                    if (!outgoing.empty()) {
+                        count = take_viewer_messages(outgoing, batch);
+                    } else {
+                        batch[count++] = Outgoing{Message::keepAlive};
+                        sendClipboard = clipboard && clipboard->ready();
+                        if (!sendClipboard && Clock::now() < keepAlive) continue;
+                    }
+                }
             }
-            write_viewer_message(channel, clipboard, message, sendClipboard, stop, inputGeneration);
+            if (report) {
+                if (padGeneration == inputGeneration.load()) channel.send(Message::gamepad, *report);
+            } else if (clipboard && batch[0].paste) {
+                send_viewer_paste(*clipboard, channel, batch[0], lock, changed, outgoing, stop, inputGeneration);
+            } else write_viewer_message(channel, clipboard, std::span(batch).first(count), sendClipboard, stop, inputGeneration);
             keepAlive = Clock::now() + 2s;
         }
     }
 
-    void run_session(HWND target, Mode& initialMode, std::stop_token stop, Attempt& attempt, bool previouslyConnected) {
+    void run_session(HWND target, Mode& initialMode, const ViewerRoute& route, Attempt& attempt, bool previouslyConnected) {
+        const auto stop = route.token();
         std::unique_ptr<Channel> channel;
         try {
             channel = remote::connect(address, id, identity, initialMode, stop, localApps, directEndpoint);
@@ -1363,9 +1422,10 @@ struct Viewer::State {
                 changed.notify_one();
             });
         }
+        gamepadAvailable = false;
         std::jthread writer([&](std::stop_token token) {
             try {
-                write_input(*channel, target, initialMode.view, clipboard.get(), token);
+                write_input(*channel, initialMode.view, clipboard.get(), token);
             } catch (const Error& failure) {
                 attempt.sendInterrupted.store(failure.interrupted || failure.unavailable);
                 channel->stop();
@@ -1389,19 +1449,17 @@ struct Viewer::State {
             if (audioRequest.enabled() && playbackState.load() == AudioState::ready) playback.write(samples);
         };
         std::jthread videoReceiver([&](std::stop_token readStop) {
-            std::vector<char> data, video;
             try {
-                const auto buffer = incoming.buffer_selector(data, video);
-                while (!readStop.stop_requested()) {
-                    const auto type = channel->receive(data, nullptr, buffer);
-                    if (type == Message::audioSamples) {
-                        playAudio(data);
-                        continue;
+                ViewerFeedback feedback(target, channel->can_receive_cursor(), streamAudio, initialMode.view == View::game);
+                const auto setGamepad = [&](bool available) {
+                    {
+                        std::lock_guard hold(lock);
+                        if (gamepadAvailable == available) return;
+                        gamepadAvailable = available;
                     }
-                    const auto received = Clock::now();
-                    auto& message = type == Message::timedFrame ? video : data;
-                    if (!incoming.push({type, received, std::move(message)}, readStop)) return;
-                }
+                    changed.notify_one();
+                };
+                feedback.read(*channel, incoming, readStop, playAudio, hostAudioState, setGamepad);
             } catch (...) {
                 incoming.fail(std::current_exception(), true);
             }
@@ -1410,9 +1468,7 @@ struct Viewer::State {
         if (channel->uses_video_datagrams()) {
             datagramReceiver = std::jthread([&](std::stop_token readStop) {
                 try {
-                    channel->receive_video_datagrams(readStop, [&](std::vector<char>&& frame) {
-                        return incoming.push({Message::timedFrame, Clock::now(), std::move(frame)}, readStop);
-                    });
+                    channel->receive_video_datagrams(readStop, incoming);
                 } catch (...) {
                     incoming.fail(std::current_exception(), true);
                 }
@@ -1427,7 +1483,7 @@ struct Viewer::State {
         } stopReceiver{*channel, videoReceiver, datagramReceiver};
         auto previousType = Message::ready;
         while (!stop.stop_requested()) {
-            auto next = incoming.take(payload, previousType, stop);
+            auto next = incoming.take(payload, previousType, stop, std::chrono::milliseconds(bufferMs.load()));
             if (!next) break;
             payload = std::move(next->data);
             const auto received = next->received;
@@ -1456,33 +1512,27 @@ struct Viewer::State {
                 }
                 PostMessageW(target, appMenuReady, 0, 0);
                 break;
-            case Message::gamepadStatus:
-                if (initialMode.view != View::game || payload.size() != 1 || (payload[0] != 0 && payload[0] != 1))
-                    throw Error{L"상대 PC가 올바르지 않은 게임패드 상태를 보냈습니다."};
-                gamepadAvailable.store(payload[0] == 1);
-                changed.notify_one();
-                break;
             case Message::timedFrame: {
+                if (next->discontinuity) player.discard_history();
                 const auto timing = read_timed_frame_header(payload.data());
                 if (!timing.valid()) throw Error{L"원격 영상 시각이 올바르지 않습니다."};
-                const auto due = playout.presentation_time(timing.capture_time(), received, 1000ll * bufferMs.load());
                 const auto frame = std::span<const char>(payload).subspan(sizeof(timing));
                 // Keep decoding references when a frame is already too late to show.
                 const bool first = attempt.firstFrame == Clock::time_point{};
                 const bool interpolate = interpolateFrames.load() && !interpolationUnavailable.load();
-                auto displayDeadline = first ? Clock::time_point{} :
-                    player.frame_deadline(due, received, timing.capture_time(), interpolate);
+                auto displayDeadline = player.frame_deadline(playout, 1000ll * bufferMs.load(), received,
+                                                             timing.capture_time(), interpolate);
+                if (first) displayDeadline = {};
                 const bool hidden = minimized.load(std::memory_order_relaxed);
                 if (hidden) player.discard_history();
                 const bool late = !RemotePlayout::fresh(displayDeadline, Clock::now());
                 const bool prepareOutput = !hidden && (!late || !incoming.has_newer_video());
-                if (late && prepareOutput) displayDeadline = {};
                 if (!decoder.decode(std::as_bytes(frame), prepareOutput) || !prepareOutput) break;
                 if (minimized.load(std::memory_order_relaxed)) {
                     player.discard_history();
                     break;
                 }
-                const auto presentation = player.show_frame(*presenter, displayDeadline, timing.capture_time(),
+                const auto presentation = player.show_frame(*presenter, incoming, displayDeadline, timing.capture_time(),
                                                             interpolate, enhanceVideo.load());
                 if (presentation.interpolationUnavailable) interpolationUnavailable.store(true);
                 if (presentation.preparationTimedOut)
@@ -1498,19 +1548,18 @@ struct Viewer::State {
                 videoEnhanced.store(presentation.enhanced);
                 if (first) {
                     attempt.firstFrame = Clock::now();
-                    videoReady.store(true);
+                    {
+                        std::lock_guard hold(lock);
+                        if (wifiDirect && !lanFallback.empty()) lanRequest = route.switch_request();
+                        videoReady.store(true);
+                    }
+                    changed.notify_one();
                     PostMessageW(target, videoInitialized, static_cast<WPARAM>(attempt.path), 0);
                 }
                 break;
             }
             case Message::clipboard:
                 if (clipboard) clipboard->accept(payload);
-                break;
-            case Message::inputStatus:
-                if (payload.size() != 1 || static_cast<unsigned char>(payload[0]) >
-                        static_cast<unsigned char>(InputStatus::rejected))
-                    throw Error{L"상대 PC가 올바르지 않은 입력 상태를 보냈습니다."};
-                PostMessageW(target, inputStatusChanged, static_cast<unsigned char>(payload[0]), 0);
                 break;
             case Message::keepAlive: break;
             case Message::videoRate:
@@ -1531,18 +1580,6 @@ struct Viewer::State {
                 PostMessageW(target, sourceFpsChanged, fps, 0);
                 break;
             }
-            case Message::audioStatus:
-                if (!streamAudio || payload.size() != 1 ||
-                    static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(AudioState::unavailable))
-                    throw Error{L"상대 PC가 올바르지 않은 오디오 상태를 보냈습니다."};
-                hostAudioState.store(static_cast<AudioState>(payload[0]));
-                break;
-            case Message::cursorShape:
-                if (!channel->can_receive_cursor() || payload.size() != 1 ||
-                    static_cast<unsigned char>(payload[0]) > static_cast<unsigned char>(CursorShape::hidden))
-                    throw Error{L"상대 PC가 올바르지 않은 포인터 모양을 보냈습니다."};
-                PostMessageW(target, cursorChanged, static_cast<unsigned char>(payload[0]), 0);
-                break;
             case Message::status: throw Error{wide({payload.data(), payload.size()})};
             default: throw Error{L"상대 PC가 올바르지 않은 원격 화면 메시지를 보냈습니다."};
             }
@@ -1556,9 +1593,11 @@ struct Viewer::State {
             Attempt attempt{};
             std::wstring failureText;
             bool interrupted = false;
+            ViewerRoute route(stop, !lanFallback.empty());
+            bool ended = false;
             try {
-                run_session(target, initialMode, stop, attempt, canReconnect);
-                break;
+                run_session(target, initialMode, route, attempt, canReconnect);
+                ended = true;
             } catch (const Error& failure) {
                 failureText = failure.message;
                 interrupted = failure.interrupted || failure.unavailable || attempt.sendInterrupted.load();
@@ -1568,32 +1607,28 @@ struct Viewer::State {
             } catch (const std::exception& failure) {
                 failureText = wide(failure.what());
             }
-            videoReady.store(false);
+            std::unique_lock hold(lock);
+            lanRequest = std::stop_source{std::nostopstate};
+            reset_stream_state();
+            outgoing.clear();
             if (stop.stop_requested()) break;
-            if (switchToLan.exchange(false) && !lanFallback.empty()) {
+            if (route.cancelled()) {
                 address = std::exchange(lanFallback, {});
                 directEndpoint.reset();
                 canReconnect = false;
                 retried = 0;
-                std::lock_guard hold(lock);
-                outgoing.clear();
                 PostMessageW(target, reconnecting, 0, 0);
                 continue;
             }
+            if (ended) break;
             if (attempt.firstFrame != std::chrono::steady_clock::time_point{}) {
                 canReconnect = attempt.path != ConnectionPath::lan && attempt.path != ConnectionPath::ethernet;
                 if (std::chrono::steady_clock::now() - attempt.firstFrame >= 10s) retried = 0;
             }
-            std::unique_lock hold(lock);
-            outgoing.clear();
             if (!canReconnect || !interrupted || retried == reconnectDelays.size()) {
                 error = std::move(failureText);
                 break;
             }
-            audioSupported.store(false);
-            playbackState.store(AudioState::starting);
-            hostAudioState.store(AudioState::starting);
-            sourceFpsSwitchAvailable.store(false);
             PostMessageW(target, reconnecting, 0, 0);
             changed.wait_for(hold, stop, reconnectDelays[retried++], [] { return false; });
         }
@@ -1601,9 +1636,11 @@ struct Viewer::State {
         PostMessageW(target, finished, 0, 0);
     }
 
-    void queue(Message type, std::span<const char> payload = {}, bool paste = false) {
+    void queue(Message type, std::span<const char> payload = {}, bool paste = false,
+               std::optional<Outgoing> position = {}) {
         if (!worker.joinable() || worker.get_stop_token().stop_requested()) return;
         Outgoing message{type, {}, payload.size(), paste};
+        if (payload.size() > message.payload.size()) { worker.request_stop(); return; }
         std::ranges::copy(payload, message.payload.begin());
         bool accepted;
         {
@@ -1611,19 +1648,29 @@ struct Viewer::State {
             if (!videoReady.load()) return;
             if (type == Message::release) ++inputGeneration;
             message.inputGeneration = inputGeneration.load();
-            accepted = enqueue_viewer_message(outgoing, message);
+            if (position) position->inputGeneration = message.inputGeneration;
+            accepted = (!position || enqueue_viewer_message(outgoing, *position)) &&
+                       enqueue_viewer_message(outgoing, message);
         }
         if (accepted) changed.notify_one();
         else worker.request_stop();
     }
 
-    void point(LPARAM value) {
-        if (relativePointer) return;
+    std::optional<Outgoing> pointer_position(LPARAM value) const {
+        if (relativePointer) {
+            if (nativeRelativeAvailable) return Outgoing{Message::relativePointer, {}, 4};
+            return {};
+        }
         RECT client{};
-        if (!GetClientRect(window, &client) || !client.right || !client.bottom) return;
+        if (!GetClientRect(window, &client) || !client.right || !client.bottom) return {};
         const auto x = std::clamp(MulDiv(GET_X_LPARAM(value), mode.width, client.right), 0, static_cast<int>(mode.width) - 1);
         const auto y = std::clamp(MulDiv(GET_Y_LPARAM(value), mode.height, client.bottom), 0, static_cast<int>(mode.height) - 1);
-        queue(Message::pointer, pointer_event(static_cast<std::uint16_t>(x), static_cast<std::uint16_t>(y)));
+        return Outgoing{Message::pointer, pointer_event(static_cast<std::uint16_t>(x), static_cast<std::uint16_t>(y)), 4};
+    }
+
+    void point(LPARAM value) {
+        if (relativePointer) return;
+        if (const auto position = pointer_position(value)) queue(position->type, position->payload);
     }
 
     void release_relative_pointer() {
@@ -1647,14 +1694,8 @@ struct Viewer::State {
         }
     }
 
-    void prepare_mouse_event(LPARAM coordinates) {
-        if (relativePointer && nativeRelativeAvailable)
-            queue(Message::relativePointer, pointer_event(0, 0));
-        else point(coordinates);
-    }
-
     void clip_relative_pointer() {
-        if (!relativePointer || !videoReady.load() || inMenuLoop || closing || IsIconic(window) || GetFocus() != window ||
+        if (!relativePointer || !videoReady.load() || !inputFocus.active() || closing || IsIconic(window) || GetFocus() != window ||
             GetForegroundWindow() != window) {
             release_relative_pointer();
             return;
@@ -1667,7 +1708,7 @@ struct Viewer::State {
     }
 
     void read_relative_pointer(HRAWINPUT input) {
-        if (!relativePointer || inMenuLoop || GetForegroundWindow() != window) return;
+        if (!relativePointer || !inputFocus.active() || GetForegroundWindow() != window) return;
         RAWINPUT raw{};
         UINT bytes = sizeof(raw);
         if (GetRawInputData(input, RID_INPUT, &raw, &bytes, sizeof(RAWINPUTHEADER)) == UINT(-1) ||
@@ -1684,7 +1725,7 @@ struct Viewer::State {
             std::lock_guard guard(lock);
             packet.swap(pendingAppMenu);
         }
-        if (packet.empty() || inMenuLoop || GetForegroundWindow() != window || !videoReady.load()) return;
+        if (packet.empty() || !inputFocus.active() || GetForegroundWindow() != window || !videoReady.load()) return;
         const HMENU root = CreatePopupMenu();
         if (!root) return;
         const std::unique_ptr<std::remove_pointer_t<HMENU>, decltype(&DestroyMenu)> menu(root, DestroyMenu);
@@ -1715,12 +1756,31 @@ struct Viewer::State {
             }
             offset += length;
         }
-        release_pointer();
-        if (GetCapture() == window) ReleaseCapture();
+        change_input_focus(inputFocus.popup(true));
         const auto selected = ui::track_popup_menu(appearance, root, TPM_RETURNCMD | TPM_NONOTIFY,
                                                     appMenuAnchor.x, appMenuAnchor.y, window);
-        if (selected) queue(Message::appMenuSelect, pointer_event(static_cast<std::uint16_t>(selected),
+        change_input_focus(inputFocus.popup(false));
+        if (selected && inputFocus.active()) queue(Message::appMenuSelect, pointer_event(static_cast<std::uint16_t>(selected),
                                                                   static_cast<std::uint16_t>(selected >> 16)));
+    }
+
+    void change_input_focus(ViewerInputFocus::Change change) {
+        using Change = ViewerInputFocus::Change;
+        if (change == Change::none) return;
+        if (change == Change::resume) {
+            gamepad_focus(true);
+            clip_relative_pointer();
+            return;
+        }
+        if (change == Change::suspend) {
+            gamepad_focus(false);
+            release_relative_pointer();
+        }
+        shortcutModifiers = 0;
+        const bool captured = capturedButtons.any();
+        capturedButtons.reset();
+        queue(Message::release);
+        if (captured && GetCapture() == window) ReleaseCapture();
     }
 
     void release_pointer() {
@@ -1738,13 +1798,16 @@ struct Viewer::State {
         auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (!state) return DefWindowProcW(window, message, w, l);
         switch (message) {
+        case WM_GETOBJECT:
+            if (state->window == window) state->update_accessible_name(window, true);
+            break;
         case WM_SETCURSOR:
             if (reinterpret_cast<HWND>(w) == window && LOWORD(l) == HTCLIENT) {
                 SetCursor(state->relativePointer ? nullptr : cursor_handle(state->cursorShape));
                 return TRUE;
             }
             break;
-        case cursorChanged: {
+        case ViewerFeedback::cursorChanged: {
             state->cursorShape = static_cast<CursorShape>(w);
             POINT point{};
             if (GetCapture() == window ||
@@ -1767,17 +1830,12 @@ struct Viewer::State {
         case WM_INPUT:
             state->read_relative_pointer(reinterpret_cast<HRAWINPUT>(l));
             break; // DefWindowProc frees the foreground raw input packet.
-        case WM_SETFOCUS:
-            state->clip_relative_pointer();
-            break;
-        case WM_ENTERMENULOOP:
-            state->inMenuLoop = true;
-            state->release_relative_pointer();
-            break;
-        case WM_EXITMENULOOP:
-            state->inMenuLoop = false;
-            state->clip_relative_pointer();
-            break;
+        case WM_SETFOCUS: case WM_KILLFOCUS: case WM_CANCELMODE:
+        case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
+        case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE:
+            if (message == WM_KILLFOCUS) state->consumedShortcut = 0;
+            state->change_input_focus(state->inputFocus.message(message));
+            break; // DefWindowProc must still cancel system capture and menus.
         case WM_SIZE:
             state->minimized.store(w == SIZE_MINIMIZED, std::memory_order_relaxed);
             [[fallthrough]];
@@ -1800,10 +1858,12 @@ struct Viewer::State {
             state->update_icon(LOWORD(w));
             state->update_toolbar();
             return 0;
-        case WM_MOUSEMOVE: state->point(l); return 0;
+        case WM_MOUSEMOVE:
+            if (state->inputFocus.active()) state->point(l);
+            return 0;
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: {
-            if (!state->videoReady.load()) return 0;
+            if (!state->inputFocus.active() || !state->videoReady.load()) return 0;
             const bool down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
                               message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN;
             MouseButton button = MouseButton::left;
@@ -1811,12 +1871,12 @@ struct Viewer::State {
             if (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP) button = MouseButton::middle;
             if (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP)
                 button = GET_XBUTTON_WPARAM(w) == XBUTTON1 ? MouseButton::back : MouseButton::forward;
-            state->prepare_mouse_event(l);
+            const auto position = state->pointer_position(l);
             if (down && button == MouseButton::left && state->nativeAppMenu) {
                 state->appMenuAnchor = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 ClientToScreen(window, &state->appMenuAnchor);
-                state->queue(Message::appMenuPress);
-            } else state->queue(Message::button, button_event(button, down));
+                state->queue(Message::appMenuPress, {}, false, position);
+            } else state->queue(Message::button, button_event(button, down), false, position);
             state->capturedButtons.set(static_cast<unsigned>(button), down);
             if (down) SetCapture(window);
             else if (state->capturedButtons.none() && GetCapture() == window)
@@ -1826,27 +1886,30 @@ struct Viewer::State {
         case WM_CAPTURECHANGED:
             state->release_pointer();
             return 0;
-        case WM_CANCELMODE:
-            state->release_pointer();
-            if (GetCapture() == window) ReleaseCapture();
-            return 0;
         case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+            if (!state->inputFocus.active()) return 0;
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ScreenToClient(window, &point);
-            state->prepare_mouse_event(MAKELPARAM(point.x, point.y));
-            state->queue(Message::wheel, wheel_event(GET_WHEEL_DELTA_WPARAM(w), message == WM_MOUSEHWHEEL));
+            state->queue(Message::wheel, wheel_event(GET_WHEEL_DELTA_WPARAM(w), message == WM_MOUSEHWHEEL),
+                         false, state->pointer_position(MAKELPARAM(point.x, point.y)));
             return 0;
         }
         case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
+            if (!state->inputFocus.active()) break;
             if (GetMessageExtraInfo() == static_cast<LPARAM>(forwardedInput) ||
                 (state->keyboardHook && is_modifier(static_cast<DWORD>(w)))) return 0;
             const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-            if (down && w == VK_F12 && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
-                PostMessageW(window, WM_CLOSE, 0, 0);
+            if (state->consumedShortcut == w) {
+                if (!down) state->consumedShortcut = 0;
                 return 0;
             }
-            if (down && w == VK_F10 && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
-                state->show_view_menu();
+            if (down && (w == VK_F10 || w == VK_F12) && (GetKeyState(VK_CONTROL) & 0x8000) &&
+                (GetKeyState(VK_SHIFT) & 0x8000)) {
+                state->consumedShortcut = static_cast<unsigned>(w);
+                if (w == VK_F12) {
+                    state->queue(Message::release);
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                } else state->show_view_menu();
                 return 0;
             }
             const auto scan = static_cast<unsigned char>((static_cast<ULONG_PTR>(l) >> 16) & 0xff);
@@ -1862,13 +1925,6 @@ struct Viewer::State {
             }
             return 0;
         }
-        case WM_KILLFOCUS:
-            state->release_relative_pointer();
-            state->shortcutModifiers = 0;
-            state->consumedShortcut = 0;
-            state->capturedButtons.reset();
-            state->queue(Message::release);
-            return 0;
         case WM_COMMAND:
             if (LOWORD(w) == showViews) { state->show_view_menu(); return 0; }
             break;
@@ -1886,8 +1942,9 @@ struct Viewer::State {
             state->requestedMode.reset();
             state->worker.request_stop();
             return 0;
-        case inputStatusChanged:
-            state->show_input_status(static_cast<InputStatus>(w));
+        case ViewerFeedback::inputStatusChanged:
+            state->reportedInput = static_cast<InputStatus>(w);
+            state->show_input_status(state->reportedInput);
             return 0;
         case reconnecting:
             if (!state->closing && !state->worker.get_stop_token().stop_requested()) {
@@ -1896,6 +1953,7 @@ struct Viewer::State {
                 state->capturedButtons.reset();
                 if (GetCapture() == window) ReleaseCapture();
                 state->cursorShape = CursorShape::arrow;
+                state->reportedInput = InputStatus::available;
                 state->relativePointer = false;
                 state->nativeRelativeAvailable = false;
                 state->runnerRelativeAvailable = false;
@@ -1913,13 +1971,18 @@ struct Viewer::State {
             if (state->closing || !state->videoReady.load()) return 0;
             const wchar_t* bars = rtt < 0 ? L"—" : rtt >= weakRoundTripMs ? L"▂··" : rtt >= 40 ? L"▂▄·" : L"▂▄▆";
             const auto label = rtt < 0 ? std::wstring(bars) : std::wstring(bars) + L" " + std::to_wstring(rtt) + L" ms";
+            const bool changed = state->qualityLabel != label;
             state->show_quality(label);
-            SetWindowTextW(window, (state->name + L" · Wi-Fi Direct " + label + L" | FW3 Transfer (Ctrl+Shift+F12)").c_str());
-            if (l && MessageBoxW(window, L"Wi-Fi Direct 응답이 느립니다. 일반 연결로 전환할까요?",
-                                 L"Wi-Fi Direct 연결 품질", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
-                !state->closing) {
-                state->switchToLan.store(true);
-                state->changed.notify_all();
+            if (changed) SetWindowTextW(window, (state->name + L" · Wi-Fi Direct " + label + L" | FW3 Transfer (Ctrl+Shift+F12)").c_str());
+            if (l) {
+                auto request = [&] {
+                    std::lock_guard hold(state->lock);
+                    return state->lanRequest;
+                }();
+                if (request.stop_possible() &&
+                    MessageBoxW(window, L"Wi-Fi Direct 응답이 느립니다. 일반 연결로 전환할까요?",
+                                L"Wi-Fi Direct 연결 품질", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+                    request.request_stop();
             }
             return 0;
         }
@@ -1928,7 +1991,7 @@ struct Viewer::State {
             state->clip_relative_pointer();
             SetWindowTextW(window, (state->name + L" · " + viewer_connection_label(state->connection) +
                                       L" | FW3 Transfer (Ctrl+Shift+F12)").c_str());
-            state->show_input_status(InputStatus::available);
+            state->show_input_status(state->reportedInput);
             if (state->rememberConnectedMode && !state->requestedMode &&
                 !state->worker.get_stop_token().stop_requested()) {
                 state->rememberConnectedMode = false;
@@ -1968,7 +2031,7 @@ struct Viewer::State {
                 state->preferences.sourceFps = static_cast<unsigned>(w);
                 state->save_preferences();
             }
-            if (requested && requested != w)
+            if (requested && requested != w && state->reportedInput == InputStatus::available)
                 state->show_notice(L"상대 PC가 기존 프레임률을 유지했습니다.");
             return 0;
         }
@@ -1998,6 +2061,7 @@ struct Viewer::State {
             state->release_relative_pointer();
             state->stop_fps();
             state->uninstall_keyboard_hook();
+            if (state->accessibleViewer) (void)ui::set_accessible_name(window, nullptr);
             if (state->toolbar) DestroyWindow(state->toolbar);
             if (state->fpsWindow) DestroyWindow(state->fpsWindow);
             if (state->qualityWindow) DestroyWindow(state->qualityWindow);

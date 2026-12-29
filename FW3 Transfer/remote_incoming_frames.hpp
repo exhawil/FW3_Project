@@ -1,6 +1,8 @@
 #pragma once
 
 #include "remote_channel.hpp"
+#include "remote_encoded_frame_pool.hpp"
+#include "remote_video_datagram.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,10 +22,16 @@ struct IncomingFrame {
     std::vector<char> data;
     std::chrono::steady_clock::time_point readStarted{};
     std::chrono::microseconds bodyRead{};
+    bool discontinuity{};
 };
 
 class IncomingFrames {
 public:
+    std::vector<char> video_buffer(std::size_t length) {
+        std::lock_guard hold(lock_);
+        return videoPool_.acquire(length);
+    }
+
     Channel::ReceiveBuffer buffer_selector(std::vector<char>& data, std::vector<char>& video) {
         return [this, &data, &video](Message type, std::size_t length) -> std::vector<char>& {
             if (type == Message::timedFrame) {
@@ -60,12 +68,15 @@ public:
         return false;
     }
 
-    std::optional<IncomingFrame> take(std::vector<char>& previous, Message previousType, std::stop_token stop) {
+    std::optional<IncomingFrame> take(std::vector<char>& previous, Message previousType, std::stop_token stop,
+                                      std::optional<std::chrono::milliseconds> displayBuffer = {}) {
         std::unique_lock hold(lock_);
         const auto ready = [&] { return queuedCount_ || failure_; };
         const bool available = ready_.wait(hold, stop, ready);
         if (!available || stop.stop_requested()) return {};
         if (!queuedCount_) std::rethrow_exception(failure_);
+        if (displayBuffer && queuedCount_ > 1 && !failure_ && queue_[head_].type == Message::timedFrame)
+            skip_expired(*displayBuffer);
         auto next = std::move(queue_[head_]);
         head_ = (head_ + 1) % queue_.size();
         --queuedCount_;
@@ -73,7 +84,7 @@ public:
         const auto capacity = previous.capacity();
         if (!failure_ && capacity) {
             if (previousType == Message::timedFrame) {
-                recycle_video(previous);
+                videoPool_.recycle(previous);
             } else if (capacity <= controlPoolLimit && capacity > recycledControl_.capacity()) {
                 recycledControl_ = std::move(previous);
             }
@@ -87,56 +98,47 @@ public:
         {
             std::lock_guard hold(lock_);
             failure_ = std::move(failure);
-            for (auto& buffer : recycled_) std::vector<char>{}.swap(buffer);
+            videoPool_ = {};
             std::vector<char>{}.swap(recycledControl_);
-            recycledCount_ = recycledBytes_ = 0;
-            if (discardVideo) discard_video();
+            if (discardVideo) discard_video(queuedCount_);
         }
         ready_.notify_all();
     }
 
 private:
-    void recycle_video(std::vector<char>& previous) {
-        const auto capacity = previous.capacity();
-        if (capacity > poolLimit) return;
-        // Make room for larger frames when a pool of smaller buffers can no longer serve them.
-        while (recycledCount_ == recycled_.size() || capacity > poolLimit - recycledBytes_) {
-            const auto active = std::span(recycled_).first(recycledCount_);
-            const auto smallest = std::ranges::min_element(active, {}, &std::vector<char>::capacity);
-            if (smallest->capacity() >= capacity) return;
-            take_recycled(static_cast<std::size_t>(smallest - active.begin()));
+    void skip_expired(std::chrono::milliseconds buffer) {
+        // Only jump if even the replacement is overdue. Respect the configured
+        // buffer and leave room for the presenter's interpolation hold.
+        // At most half of an 83 ms gap plus 15 ms, then one 60 Hz refresh.
+        const auto cutoff = std::chrono::steady_clock::now() - std::max(buffer, std::chrono::milliseconds(57))
+                            - std::chrono::milliseconds(17);
+        if (queue_[head_].received > cutoff) return;
+        std::size_t restart = 0;
+        for (std::size_t i = 0; i < queuedCount_; ++i) {
+            const auto& frame = queue_[(head_ + i) % queue_.size()];
+            if (frame.type != Message::timedFrame) continue;
+            if (frame.received > cutoff) break;
+            if (frame.data.size() <= sizeof(TimedFrameHeader) ||
+                !read_timed_frame_header(frame.data.data()).valid()) return;
+            if (!i) continue;
+            const auto data = std::span<const char>(frame.data).subspan(sizeof(TimedFrameHeader));
+            // Bound work under the queue lock. Long or unfamiliar prefixes
+            // simply stay on the normal sequential decoding path.
+            if (video_datagram::is_key_frame(data.first(std::min(data.size(), std::size_t{1024})), true))
+                restart = i;
         }
-        recycled_[recycledCount_++] = std::move(previous);
-        recycledBytes_ += capacity;
+        if (!restart) return;
+        queue_[(head_ + restart) % queue_.size()].discontinuity = true;
+        discard_video(restart);
     }
 
-    std::vector<char> take_recycled(std::size_t index) {
-        auto buffer = std::move(recycled_[index]);
-        --recycledCount_;
-        if (index != recycledCount_) recycled_[index] = std::move(recycled_[recycledCount_]);
-        recycledBytes_ -= buffer.capacity();
-        return buffer;
-    }
-
-    std::vector<char> video_buffer(std::size_t length) {
-        std::lock_guard hold(lock_);
-        auto best = recycledCount_;
-        const auto excess = std::max(length, std::size_t{64 * 1024});
-        for (std::size_t index = 0; index < recycledCount_; ++index) {
-            const auto capacity = recycled_[index].capacity();
-            if (capacity >= length && capacity - length <= excess &&
-                (best == recycledCount_ || capacity < recycled_[best].capacity())) best = index;
-        }
-        if (best == recycledCount_) return {};
-        return take_recycled(best);
-    }
-
-    void discard_video() {
+    void discard_video(std::size_t before) {
         std::size_t kept{};
         for (std::size_t index = 0; index < queuedCount_; ++index) {
             auto& frame = queue_[(head_ + index) % queue_.size()];
-            if (frame.type == Message::timedFrame) {
+            if (index < before && frame.type == Message::timedFrame) {
                 queuedBytes_ -= frame.data.capacity();
+                if (!failure_) videoPool_.recycle(frame.data);
                 frame = IncomingFrame{};
                 continue;
             }
@@ -156,10 +158,10 @@ private:
     std::mutex lock_;
     std::condition_variable_any ready_;
     std::array<IncomingFrame, 32> queue_{};
-    std::array<std::vector<char>, 8> recycled_{};
+    EncodedFramePool<8, poolLimit> videoPool_;
     std::vector<char> recycledControl_;
-    std::size_t head_{}, queuedCount_{}, recycledCount_{};
-    std::size_t queuedBytes_{}, recycledBytes_{};
+    std::size_t head_{}, queuedCount_{};
+    std::size_t queuedBytes_{};
     std::exception_ptr failure_;
 };
 

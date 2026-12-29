@@ -83,31 +83,39 @@ void SessionPipe::queue_control(Message type, std::span<const char> body) {
 }
 
 void SessionPipe::flush_controls() {
+    std::array<iovec, ControlStream::burst> parts;
     while (!controls_.empty()) {
-        auto& control = controls_.front();
-        const auto sent = ::send(fd(), control.bytes.data() + control.sent, control.size - control.sent,
-                                 MSG_DONTWAIT | MSG_NOSIGNAL);
+        msghdr message{};
+        message.msg_iov = parts.data();
+        for (auto& c : controls_) {
+            parts[message.msg_iovlen++] = {c.bytes.data() + c.sent, c.size - c.sent};
+            if (message.msg_iovlen == parts.size()) break;
+        }
+        const auto sent = sendmsg(fd(), &message, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (sent < 0 && errno == EINTR) continue;
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (sent <= 0) throw std::runtime_error("Graphical session worker closed");
-        control.sent += static_cast<std::size_t>(sent);
-        if (control.sent == control.size) controls_.pop_front();
+        auto left = static_cast<std::size_t>(sent);
+        while (left) {
+            auto& c = controls_.front();
+            const auto used = std::min(left, c.size - c.sent);
+            c.sent += used;
+            left -= used;
+            if (c.sent == c.size) controls_.pop_front();
+        }
     }
 }
 
-void SessionPipe::transfer(std::span<char> output) {
-    const auto deadline = Clock::now() + 4s;
-    while (!output.empty() && !stopping && Clock::now() < deadline) {
-        const auto count = recv(fd(), output.data(), output.size(), MSG_DONTWAIT);
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            wait_fd(fd(), POLLIN, deadline);
-            continue;
-        }
-        if (count <= 0) throw std::runtime_error("Graphical session worker closed");
-        output = output.subspan(count);
+std::optional<Message> SessionPipe::read_control(ControlStream& controls, std::vector<char>& body) {
+    if (!controls.ready()) {
+        auto buffer = controls.writable();
+        const auto n = recv(fd(), buffer.data(), buffer.size(), MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return {};
+        if (n <= 0) throw std::runtime_error("Graphical session worker closed");
+        controls.commit(n);
+        if (!controls.ready()) return {};
     }
-    if (!output.empty()) throw std::runtime_error("Graphical session read timed out or stopped");
+    return controls.take(body);
 }
 
 void SessionPipe::transfer(std::span<const char> input, std::span<const char> tail) {
@@ -134,18 +142,40 @@ void SessionPipe::transfer(std::span<const char> input, std::span<const char> ta
     if (!input.empty()) throw std::runtime_error("Graphical session write timed out or stopped");
 }
 
-Message SessionPipe::receive(std::vector<char>& body) {
-    std::array<char, 5> header{};
-    transfer(std::span<char>(header));
-    const auto type = static_cast<Message>(header[0]);
-    const auto length = read16(std::span(header).subspan(1)) |
-        (read16(std::span(header).subspan(3)) << 16);
-    const auto limit = type == Message::timedFrame ? remote::maximumFrame + sizeof(remote::TimedFrameHeader) :
-        type == Message::audioSamples ? remote::audioPacketBytes : 1024;
-    if (length > limit) throw std::runtime_error("Invalid graphical session packet");
-    body.resize(length);
-    if (length) transfer(std::span<char>(body));
-    return type;
+// One header and at most one bounded payload read per poll turn.
+std::optional<Message> SessionPipe::receive(std::span<const char>& body) {
+    body = {};
+    const auto readPart = [&](std::span<char> dest) -> std::size_t {
+        const auto n = recv(fd(), dest.data(), dest.size(), MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        if (n <= 0) throw std::runtime_error("Graphical session worker closed");
+        return n;
+    };
+    if (headerUsed_ < header_.size()) {
+        const auto n = readPart(std::span(header_).subspan(headerUsed_));
+        if (!n) return {};
+        if (!headerUsed_) deadline_ = Clock::now() + 4s;
+        headerUsed_ += n;
+        if (headerUsed_ < header_.size()) return {};
+        length_ = read16(std::span(header_).subspan(1)) | (read16(std::span(header_).subspan(3)) << 16);
+        const auto type = static_cast<Message>(header_[0]);
+        const bool valid = type == Message::timedFrame ?
+            length_ > sizeof(remote::TimedFrameHeader) && length_ <= remote::maximumFrame + sizeof(remote::TimedFrameHeader) :
+            type == Message::audioSamples ? length_ && length_ <= remote::audioPacketBytes && length_ % remote::audioFrameBytes == 0 :
+            type == Message::status ? length_ <= 1024 :
+            (type == Message::videoRate || type == Message::sourceFps || type == Message::audioStatus) && length_ == 1;
+        if (!valid) throw std::runtime_error("Invalid graphical session packet");
+    }
+    if (received_ < length_) {
+        const auto count = std::min<std::size_t>(length_ - received_, 256 * 1024);
+        if (storage_.size() < received_ + count) storage_.resize(received_ + count);
+        received_ += readPart(std::span(storage_).subspan(received_, count));
+        if (received_ < length_) return {};
+    }
+    body = std::span(storage_).first(length_);
+    headerUsed_ = received_ = 0;
+    deadline_ = Clock::time_point::max();
+    return static_cast<Message>(header_[0]);
 }
 
 void SessionPipe::send(Message type, std::span<const char> body) {
@@ -231,19 +261,20 @@ int run_session_worker(int fd, Dimensions size, unsigned rate, unsigned fps) {
         SpeakerCapture speaker;
         Frame frame;
         std::vector<char> input;
+        ControlStream controls(true);
         unsigned lastSequence{};
         std::uint32_t captured{}, skipped{};
         while (!stopping && desktop.open()) {
             bool refreshFrame{};
             std::array<pollfd, 3> events{{{pipe.fd(), POLLIN, 0}, {desktop.fd(), POLLIN, 0}, {speaker.fd(), POLLIN, 0}}};
-            const auto now = Clock::now();
-            const auto deadline = std::min(now + 1s, encoder->deadline());
-            const auto timeout = std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
-            if (poll(events.data(), events.size(), static_cast<int>(timeout.count())) < 0 && errno != EINTR)
-                throw std::runtime_error("Graphical session poll failed");
+            const bool buffered = controls.ready();
+            wait_events(events, buffered ? Clock::time_point{} : encoder->deadline());
+            if (stopping || !desktop.open()) break;
             if (events[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-            if (events[0].revents & POLLIN) {
-                const auto type = pipe.receive(input);
+            for (unsigned i = 0; i < ControlStream::burst && (buffered || (events[0].revents & POLLIN)); ++i) {
+                const auto message = pipe.read_control(controls, input);
+                if (!message) break;
+                const auto type = *message;
                 if (type == Message::videoRate && input.size() == 1) {
                     const auto nextRate = static_cast<unsigned char>(input[0]);
                     if (valid_rate(nextRate, size) && nextRate != rate) {
@@ -267,7 +298,7 @@ int run_session_worker(int fd, Dimensions size, unsigned rate, unsigned fps) {
                     const char accepted = static_cast<char>(fps);
                     pipe.send(type, {&accepted, 1});
                 } else if (type == Message::videoRecovery && input.empty()) {
-                    encoder = std::make_unique<Encoder>(size, rate, fps);
+                    encoder->request_key_frame();
                     cadence = CaptureCadence(fps);
                     refreshFrame = true;
                 } else if (type == Message::audioControl && input.size() == 1) {
@@ -276,11 +307,11 @@ int run_session_worker(int fd, Dimensions size, unsigned rate, unsigned fps) {
                     desktop.input(type, input, size, size);
                     if (type == Message::linuxText) OPENSSL_cleanse(input.data(), input.size());
                 }
+                if (refreshFrame || type == Message::linuxText) break;
             }
             if (speaker.fd() == events[2].fd && events[2].revents) speaker.dispatch();
             if (const auto state = speaker.state_change()) pipe.send(Message::audioStatus, {&*state, 1});
-            for (auto samples = speaker.take(); !samples.empty(); samples = speaker.take())
-                pipe.send(Message::audioSamples, samples);
+            speaker.drain([&](auto samples) { pipe.send(Message::audioSamples, samples); });
             std::optional<Encoder::Packet> packet;
             try {
                 const bool capturedFrame = (events[1].revents & POLLIN) && desktop.take(frame);

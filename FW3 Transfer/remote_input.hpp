@@ -21,7 +21,10 @@ inline constexpr ULONG_PTR forwardedInput = 0x46573352;
            message == Message::appMenuPress || message == Message::appMenuSelect;
 }
 
-[[nodiscard]] std::array<char, 4> pointer_event(std::uint16_t x, std::uint16_t y);
+[[nodiscard]] constexpr std::array<char, 4> pointer_event(std::uint16_t x, std::uint16_t y) {
+    return {static_cast<char>(x & 0xff), static_cast<char>(x >> 8),
+            static_cast<char>(y & 0xff), static_cast<char>(y >> 8)};
+}
 [[nodiscard]] std::array<char, 2> button_event(MouseButton button, bool down);
 [[nodiscard]] std::array<char, 3> wheel_event(std::int16_t delta, bool horizontal);
 [[nodiscard]] std::array<char, 3> key_event(unsigned char scan, bool extended, bool down);

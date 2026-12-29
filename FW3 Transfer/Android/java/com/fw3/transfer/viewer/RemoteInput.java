@@ -14,11 +14,17 @@ import android.view.accessibility.AccessibilityEvent;
 public final class RemoteInput extends AccessibilityService {
     private static volatile RemoteInput active;
     static boolean isConnected() { return active != null; }
-    @Override protected void onServiceConnected() { active = this; }
+    static final java.util.concurrent.atomic.AtomicReference<Runnable> connectionListener =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private static void changed() {
+        var listener = connectionListener.get();
+        if (listener != null) listener.run();
+    }
+    @Override protected void onServiceConnected() { active = this; changed(); }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
     @Override public void onInterrupt() {}
     @Override public void onDestroy() {
-        if (active == this) active = null;
+        if (active == this) { active = null; changed(); }
         super.onDestroy();
     }
 

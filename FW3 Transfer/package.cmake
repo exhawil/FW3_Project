@@ -8,9 +8,10 @@ endif()
 file(SIZE "${GUI}" guiBytes)
 file(SIZE "${CLI}" cliBytes)
 file(SIZE "${SERVICE}" serviceBytes)
+file(SIZE "${UPDATER}" updaterBytes)
 set(androidToolsScript "${SOURCE}/Install-AndroidTools.ps1")
 file(SIZE "${androidToolsScript}" androidToolsScriptBytes)
-math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${serviceBytes} + ${androidToolsScriptBytes}")
+math(EXPR installedBytes "${guiBytes} + ${cliBytes} + ${serviceBytes} + ${updaterBytes} + ${androidToolsScriptBytes}")
 set(consentPayload "${CONSENT}")
 set(consentCertificate "")
 if(CONSENT_SIGNER)
@@ -86,8 +87,9 @@ endif()
 set(package "${BUILD}/FW3Transfer-Setup.msi")
 execute_process(
     COMMAND "${WIX}" build -arch x64 "${SOURCE}/installer.wxs"
+        -d "Version=${VERSION}"
         -ext WixToolset.Firewall.wixext/4.0.6 -d "GUI=${GUI}" -d "CLI=${CLI}" -d "Service=${SERVICE}" -d "Consent=${consentPayload}"
-        -d "ConsentCertificate=${consentCertificate}"
+        -d "ConsentCertificate=${consentCertificate}" -d "Updater=${UPDATER}"
         -d "RunnerInput=${RUNNER_INPUT}"
         -d "RunnerInput32=${RUNNER_INPUT32}" -d "RunnerHost32=${RUNNER_HOST32}"
         -d "Remote=${REMOTE}" -d "VddDir=${VDD}" -d "VddSettings=${vddSettings}"

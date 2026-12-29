@@ -170,8 +170,10 @@ public:
         checked(env_);
     }
     void file_timeout(int ms) {
+        if (fileTimeout_ == ms) return;
         env_->CallVoidMethod(socket_, method("fileTimeout", "(I)V"), static_cast<jint>(ms));
         if (env_->ExceptionCheck()) throw IoFailure("전송 응답 대기 시간을 설정할 수 없습니다.");
+        fileTimeout_ = ms;
     }
     void finish_file_write() {
         env_->CallVoidMethod(socket_, method("finishFileWrite", "()V"));
@@ -255,6 +257,7 @@ private:
     jmethodID read_, write_;
     jbyteArray buffer_{};
     jint capacity_{};
+    int fileTimeout_{-1};
 };
 
 inline std::vector<Byte> join(std::initializer_list<Bytes> fields) {

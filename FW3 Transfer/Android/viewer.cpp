@@ -8,7 +8,9 @@
 #include "../remote_link_quality.hpp"
 #include "../remote_playout.hpp"
 #include "../remote_screen_protocol.hpp"
-#include "../remote_video_datagram.hpp"
+#include "video_burst.hpp"
+#include "codec_events.hpp"
+#include "../remote_encoded_frame_pool.hpp"
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <sys/system_properties.h>
@@ -23,7 +25,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -187,10 +188,13 @@ public:
         }); });
         video_ = std::thread([this, read, recover, repair] { worker([&](JNIEnv* env) {
             namespace wire = video_datagram;
-            std::array<char, wire::headerSize + wire::fragmentSize> bytes;
-            const LocalReference target{env, env->NewDirectByteBuffer(bytes.data(), bytes.size())};
+            VideoBurst burst;
+            const LocalReference target{env, env->NewDirectByteBuffer(burst.bytes.data(), burst.bytes.size())};
             checked(env);
-            wire::Receiver frames;
+            wire::Receiver frames([this](std::size_t length) {
+                std::lock_guard hold(lock_);
+                return pool_.acquire(length);
+            });
             auto retry = Clock::time_point{};
             jlong request{};
             for (;;) {
@@ -202,10 +206,11 @@ public:
                 const auto count = env->CallIntMethod(transport_, read, target.value, timeout);
                 checked(env);
                 const auto now = Clock::now();
-                if (count >= static_cast<jint>(wire::headerSize) && count <= static_cast<jint>(bytes.size())) {
-                    const auto header = wire::read_header(std::span(bytes).first<wire::headerSize>());
-                    frames.accept(header, std::span(bytes).first(count).subspan(wire::headerSize), now);
-                }
+                bool ready = false;
+                burst.visit(count, [&](const auto& header, auto payload) {
+                    if (frames.accept(header, payload, now)) ready = true;
+                });
+                if (!ready && now < due) continue;
                 while (auto frame = frames.take(now)) {
                     Packet packet;
                     packet.header = {timedFrameMessageId, frame->size()};
@@ -226,13 +231,15 @@ public:
         }); });
     }
 
-    Packet take() {
+    Packet take(std::vector<char>& previous) {
         std::unique_lock hold(lock_);
-        changed_.wait(hold, [&] { return stopped_ || !packets_.empty(); });
+        pool_.recycle(previous);
+        changed_.wait(hold, [&] { return stopped_ || queued_; });
         if (failure_) std::rethrow_exception(failure_);
         if (stopped_) throw std::runtime_error("원격 영상 연결이 종료되었습니다.");
-        auto packet = std::move(packets_.front());
-        packets_.pop_front();
+        auto packet = std::move(packets_[head_]);
+        head_ = (head_ + 1) % packets_.size();
+        --queued_;
         hold.unlock();
         changed_.notify_all();
         return packet;
@@ -255,9 +262,10 @@ private:
 
     bool push(Packet&& packet) {
         std::unique_lock hold(lock_);
-        changed_.wait(hold, [&] { return stopped_ || packets_.size() < 4; });
+        changed_.wait(hold, [&] { return stopped_ || queued_ < packets_.size(); });
         if (stopped_) return false;
-        packets_.push_back(std::move(packet));
+        packets_[(head_ + queued_) % packets_.size()] = std::move(packet);
+        ++queued_;
         hold.unlock();
         changed_.notify_all();
         return true;
@@ -277,7 +285,9 @@ private:
     jmethodID close_;
     std::mutex lock_;
     std::condition_variable changed_;
-    std::deque<Packet> packets_;
+    std::array<Packet, 4> packets_{};
+    std::size_t head_{}, queued_{};
+    EncodedFramePool<4, 2 * 1024 * 1024> pool_;
     std::exception_ptr failure_;
     bool stopped_{};
     std::thread control_, video_;
@@ -300,6 +310,7 @@ public:
           firstOutput_(std::move(firstOutput)), interruptReader_(std::move(interruptReader)), outputFailed_(outputFailed) {}
     ~Decoder() {
         stopOutput_.store(true);
+        events_.close();
         if (output_.joinable()) output_.join();
         if (codec_) { if (started_) AMediaCodec_stop(codec_); AMediaCodec_delete(codec_); }
     }
@@ -308,13 +319,7 @@ public:
 
     template<class Fill>
     unsigned submit(std::size_t length, std::uint32_t frameId, std::uint32_t captureTime, unsigned budgetMs, Fill fill) {
-        unsigned rendered = poll();
-        ssize_t index = -1;
-        for (int attempt = 0; attempt < 12 && index < 0; ++attempt) {
-            index = AMediaCodec_dequeueInputBuffer(codec_, 5000);
-            if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) rendered += poll();
-            else if (index < 0) fail();
-        }
+        const auto index = events_.wait_input();
         if (index < 0) fail();
         std::size_t capacity{};
         auto* input = AMediaCodec_getInputBuffer(codec_, static_cast<std::size_t>(index), &capacity);
@@ -323,7 +328,7 @@ public:
         const auto inputTime = time_us();
         const auto at = std::max(inputTime - clockUs_, lastPts_ + 1);
         lastPts_ = at;
-        if (frameId) {
+        {
             // One record per codec input slot, indexed by a monotonically increasing input count.
             const auto deadline = playout_.deadline(captureTime, received, 1000ll * budgetMs);
             std::lock_guard hold(samplesMutex_);
@@ -332,7 +337,7 @@ public:
         latestSubmitted_.store(at);
         if (AMediaCodec_queueInputBuffer(codec_, static_cast<std::size_t>(index), 0, length, at, 0) != AMEDIA_OK)
             fail();
-        return rendered;
+        return poll();
     }
 
     unsigned poll() {
@@ -351,9 +356,9 @@ private:
     Sample take_sample(std::int64_t pts) {
         std::lock_guard hold(samplesMutex_);
         for (auto& sample : samples_) {
-            if (sample.frameId && sample.pts == pts) {
+            if (pts > 0 && sample.pts == pts) {
                 const auto found = sample;
-                sample.frameId = 0;
+                sample.pts = 0;
                 return found;
             }
         }
@@ -362,7 +367,7 @@ private:
 
     unsigned release_timed_output(ssize_t index, Sample sample, std::int64_t dequeued) {
         // Do not submit a burst of stale frames at the same display refresh.
-        const bool show = !stopOutput_.load() && sample.frameId &&
+        const bool show = !stopOutput_.load() && sample.pts &&
             (!shownOutput_ || sample.pts == latestSubmitted_.load() ||
              sample.deadline >= dequeued - RemotePlayout::frameIntervalUs);
         const auto presentationNs = std::max(dequeued, sample.deadline) * 1000;
@@ -374,7 +379,7 @@ private:
             shownOutput_ = true;
             firstOutput_();
         }
-        if (diagnostic_ && sample.frameId)
+        if (diagnostic_ && sample.pts)
             __android_log_print(ANDROID_LOG_INFO, "FW3GameTiming", "output,%u,%lld,%lld,%lld,%d",
                 sample.frameId, static_cast<long long>(sample.input), static_cast<long long>(dequeued),
                 static_cast<long long>(presentationNs / 1000), show);
@@ -422,48 +427,52 @@ private:
         setParameter("csd-0", sps, pendingSps_);
         setParameter("csd-1", pps, pendingPps_);
         codec_ = AMediaCodec_createDecoderByType("video/avc");
-        if (!codec_ || AMediaCodec_configure(codec_, format.get(), window_, nullptr, 0) != AMEDIA_OK ||
+        const AMediaCodecOnAsyncNotifyCallback callbacks{
+            [](AMediaCodec*, void* context, int32_t index) {
+                static_cast<CodecEvents*>(context)->input(index);
+            },
+            [](AMediaCodec*, void* context, int32_t index, AMediaCodecBufferInfo* info) {
+                static_cast<CodecEvents*>(context)->output({index, info->flags, info->presentationTimeUs});
+            },
+            [](AMediaCodec*, void*, AMediaFormat*) {},
+            [](AMediaCodec*, void* context, media_status_t, int32_t, const char*) {
+                static_cast<CodecEvents*>(context)->close();
+            }
+        };
+        if (!codec_ || AMediaCodec_setAsyncNotifyCallback(codec_, callbacks, &events_) != AMEDIA_OK ||
+            AMediaCodec_configure(codec_, format.get(), window_, nullptr, 0) != AMEDIA_OK ||
             AMediaCodec_start(codec_) != AMEDIA_OK) fail();
         std::vector<Byte>().swap(pendingSps_);
         std::vector<Byte>().swap(pendingPps_);
         started_ = true;
         output_ = std::thread([this] {
             try {
-                while (!stopOutput_.load()) {
-                    const auto count = drain(16'000);
-                    if (count) presented_.fetch_add(count);
+                CodecEvents::Output buffer{};
+                while (events_.wait_output(buffer)) {
+                    if (stopOutput_.load()) return;
+                    if (buffer.index < 0) fail();
+                    const bool ended = (buffer.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if (ended || (buffer.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) {
+                        if (AMediaCodec_releaseOutputBuffer(codec_, buffer.index, false) != AMEDIA_OK || ended)
+                            fail();
+                        continue;
+                    }
+                    const auto at = time_us();
+                    if (release_timed_output(buffer.index, take_sample(buffer.pts), at))
+                        presented_.fetch_add(1);
                 }
             } catch (...) {
-                if (!stopOutput_.load()) {
-                    outputFailed_.store(true);
-                    interruptReader_();
-                }
+                events_.close();
+            }
+            if (!stopOutput_.load()) {
+                outputFailed_.store(true);
+                interruptReader_();
             }
         });
         return true;
     }
-    unsigned drain(std::int64_t wait) {
-        unsigned rendered = 0;
-        while (!stopOutput_.load()) {
-            AMediaCodecBufferInfo info{};
-            const auto index = AMediaCodec_dequeueOutputBuffer(codec_, &info, wait);
-            wait = 0;
-            if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) break;
-            if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
-                continue;
-            if (index < 0) fail();
-            const bool ended = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-            if (ended || stopOutput_.load() || (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) {
-                if (AMediaCodec_releaseOutputBuffer(codec_, static_cast<std::size_t>(index), false) != AMEDIA_OK)
-                    fail();
-                if (ended) fail();
-                continue;
-            }
-            const auto at = time_us();
-            rendered += release_timed_output(index, take_sample(info.presentationTimeUs), at);
-        }
-        return rendered;
-    }
+
+    CodecEvents events_;
     ANativeWindow* window_;
     unsigned width_, height_;
     AMediaCodec* codec_{};
@@ -663,10 +672,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
         unsigned frameNumber = 0, loggedKeyframes = 0;
         LinkQuality quality;
         auto nextQuality = Clock::now();
+        DatagramInput::Packet packet;
         for (;;) {
             ReceiveTimes times;
-            DatagramInput::Packet packet;
-            if (datagrams) packet = datagramInput.take();
+            if (datagrams) packet = datagramInput.take(packet.video);
             const auto header = datagrams ? packet.header : receive_header(link, false, &times);
             if (datagrams) times = packet.time;
             const auto message = header.type;
@@ -717,23 +726,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
                 checked(env);
                 continue;
             }
-            audio.drain();
+
             if (!video && message != keepAlive) continue;
             unsigned count{};
             if (video) {
-                std::array<Byte, sizeof(TimedFrameHeader)> prefix{};
-                if (datagrams) std::memcpy(prefix.data(), packet.video.data(), prefix.size());
-                else link.read(prefix);
-                const auto timing = read_timed_frame_header(prefix.data());
+                std::array<Byte, sizeof(TimedFrameHeader)> prefix;
+                if (!datagrams) link.read(prefix);
+                const Bytes assembled{reinterpret_cast<const Byte*>(packet.video.data()), packet.video.size()};
+                const auto timing = read_timed_frame_header(datagrams ? assembled.data() : prefix.data());
                 const auto& metrics = timing.measurements;
                 if (!metrics[capturedCount] || !timing.valid())
                     throw std::runtime_error("게임 프레임 시각이 올바르지 않습니다.");
                 const auto budgetMs = env->CallIntMethod(activity, bufferSetting);
                 checked(env);
                 const auto length = header.length - prefix.size();
-                const auto read_video = [&](std::span<Byte> image) {
-                    if (datagrams) std::memcpy(image.data(), packet.video.data() + prefix.size(), image.size());
-                    else link.read(image);
+                const auto record_video = [&](Bytes image) {
                     const auto completed = datagrams ? times.complete : time_us();
                     if (!diagnostic) return completed;
                     ++frameNumber;
@@ -759,14 +766,22 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_fw3_transfer_viewer_ViewerActivity
                 };
                 if (decoder.started()) {
                     count = decoder.submit(length, metrics[capturedCount], timing.capture_time(),
-                                           std::clamp(budgetMs, 0, 100), read_video);
+                                           std::clamp(budgetMs, 0, 100), [&](auto input) {
+                        if (datagrams) std::memcpy(input.data(), assembled.data() + prefix.size(), length);
+                        else link.read(input);
+                        return record_video(input);
+                    });
                 } else {
-                    payload.resize(length);
-                    const auto received = read_video(payload);
-                    if (decoder.start_from(payload)) {
+                    if (!datagrams) {
+                        payload.resize(length);
+                        link.read(payload);
+                    }
+                    const Bytes unit = datagrams ? assembled.subspan(prefix.size()) : Bytes(payload);
+                    const auto received = record_video(unit);
+                    if (decoder.start_from(unit)) {
                         count = decoder.submit(length, metrics[capturedCount], timing.capture_time(),
                                                std::clamp(budgetMs, 0, 100), [&](auto input) {
-                            std::ranges::copy(payload, input.begin());
+                            std::ranges::copy(unit, input.begin());
                             return received;
                         });
                         std::vector<Byte>().swap(payload);

@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <netinet/in.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -67,6 +68,11 @@ struct VideoLane::State {
         return count && send_packet(std::span(packet).first(count));
     }
 
+    static bool batch_rejected() noexcept {
+        const int error = errno;
+        return error == EMSGSIZE || error == EINVAL || error == EOPNOTSUPP || error == EIO;
+    }
+
     bool send_packet(std::span<const char> packet) {
         return ::send(socket.get(), packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL) ==
                static_cast<ssize_t>(packet.size());
@@ -94,7 +100,8 @@ struct VideoLane::State {
     std::uint64_t frame{}, recoverySequence{};
     wire::FrameCheckpoint checkpoint;
     bool localLoss{};
-    Clock::time_point protectUntil{};
+    std::size_t batchLimit{1};
+    wire::RepairProtection protection;
     std::array<wire::PacketCache, 2> cache;
     wire::PacketCache keyCache;
 };
@@ -108,11 +115,20 @@ std::unique_ptr<VideoLane> VideoLane::bind_to(int control, const wire::Key& key)
     if (getsockname(control, reinterpret_cast<sockaddr*>(&local), &size) != 0 || local.sin_family != AF_INET)
         return {};
     Fd socket(::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP));
-    if (socket.get() < 0 || bind(socket.get(), reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) return {};
+    if (socket.get() < 0) return {};
+    const auto address = reinterpret_cast<const sockaddr*>(&local);
+    if (bind(socket.get(), address, sizeof(local)) != 0) {
+        if (errno != EADDRINUSE) return {};
+        local.sin_port = 0;
+        if (bind(socket.get(), address, sizeof(local)) != 0) return {};
+    }
     const int bytes = 1024 * 1024;
     setsockopt(socket.get(), SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
     auto state = std::make_unique<State>(std::move(socket), key);
     if (!state->codec.ready()) return {};
+    constexpr int segment = wire::datagramSize;
+    if (setsockopt(state->socket.get(), IPPROTO_UDP, UDP_SEGMENT, &segment, sizeof(segment)) == 0)
+        state->batchLimit = wire::dataBatchSize;
     return std::unique_ptr<VideoLane>(new VideoLane(std::move(state)));
 }
 
@@ -137,7 +153,7 @@ bool VideoLane::accept() {
             opened = connect(state_->socket.get(), reinterpret_cast<const sockaddr*>(&source), size) == 0;
             return false;
         });
-        if (opened) return state_->emit(wire::Header{1, 0, 0, wire::Kind::opened}, wire::pathProbe);
+        if (opened) return wire::send_path_probe(*state_, state_->codec, wire::Kind::opened);
     }
     return false;
 }
@@ -150,16 +166,8 @@ void VideoLane::send(std::span<const char> payload, const remote::TimedFrameHead
     const bool keyFrame = wire::is_key_frame(payload);
     auto& cache = keyFrame ? state.keyCache : state.cache[id % state.cache.size()];
     cache.begin(id, sizeof(timing) + payload.size());
-    const auto sent = wire::emit_frame(id, timing, payload, keyFrame, Clock::now() < state.protectUntil,
-        [&](const auto& header, auto bytes) {
-            if (header.kind != wire::Kind::data) return state.emit(header, bytes);
-            if (header.index % wire::recoveryGroupSize == 0 && !cache.current()) return false;
-            const auto packet = cache.write(header.index);
-            const auto count = state.codec.protect(packet, header, bytes);
-            if (!count || !state.send_packet(packet.first(count))) return false;
-            cache.sent(header.index);
-            return true;
-        });
+    const auto sent = wire::send_cached_frame(state, state.codec, cache, id, timing, payload,
+                                              keyFrame, state.protection.active(Clock::now()));
     if (!sent) state.localLoss = true;
 }
 
@@ -173,20 +181,23 @@ bool VideoLane::needs_key_frame() {
     state_->drain([&](const wire::Header& header, const sockaddr_storage&, socklen_t) {
         if (header.kind == wire::Kind::repair) {
             auto& cache = state_->cache[header.frame % state_->cache.size()];
-            if (header.index == wire::finalFrameReplayIndex) {
+            if (header.index == wire::wholeFrameReplayIndex) {
                 const auto send = [&](auto packet) { return state_->send_packet(packet); };
-                if (!cache.replay_final_frame(header.frame, send)) state_->keyCache.replay_final_frame(header.frame, send);
+                if (state_->frame - header.frame <= 1 &&
+                    (cache.handle_replay(header.frame, recovery, send) ||
+                     state_->keyCache.handle_replay(header.frame, recovery, send)))
+                    state_->protection.requested(Clock::now());
                 return true;
             }
             auto packet = cache.read(header.frame, header.index);
             if (packet.empty()) packet = state_->keyCache.read(header.frame, header.index);
             if (!packet.empty()) {
                 state_->send_packet(packet);
-                state_->protectUntil = Clock::now() + 3s;
+                state_->protection.requested(Clock::now());
             }
         } else if (header.kind == wire::Kind::recover && header.frame > state_->recoverySequence) {
             state_->recoverySequence = header.frame;
-            state_->protectUntil = Clock::now() + 3s;
+            state_->protection.requested(Clock::now());
             recovery = true;
         }
         return true;

@@ -39,6 +39,9 @@ private:
     std::unique_ptr<State> state_;
 };
 
+class IncomingFrames;
+class RemotePlayout;
+
 class DisplayPresenter {
 public:
     struct Presentation {
@@ -49,10 +52,10 @@ public:
     DisplayPresenter(HWND window, DisplaySize size, std::stop_token stop);
     ~DisplayPresenter();
     [[nodiscard]] ID3D11Device& device() const;
-    [[nodiscard]] Presentation show_frame(FramePresenter& presenter, std::chrono::steady_clock::time_point deadline,
+    [[nodiscard]] Presentation show_frame(FramePresenter& presenter, IncomingFrames& incoming, std::chrono::steady_clock::time_point deadline,
                                           std::uint32_t captureTime, bool interpolate, bool enhance = false);
     [[nodiscard]] std::chrono::steady_clock::time_point frame_deadline(
-        std::chrono::steady_clock::time_point scheduled, std::chrono::steady_clock::time_point received,
+        RemotePlayout& playout, std::int64_t budgetUs, std::chrono::steady_clock::time_point received,
         std::uint32_t captureTime, bool interpolate);
     void discard_history() noexcept;
 

@@ -21,7 +21,7 @@ bool same_peer(const Peer& first, const Peer& second) {
     return !first.deviceId.empty() && first.deviceId == second.deviceId;
 }
 
-PeerUpdate PresenceSessions::merge(std::vector<Peer>& peers, const Peer& event, std::wstring* selectedAddress) {
+PeerUpdate PresenceSessions::merge(std::vector<Peer>& peers, const Peer& event) {
     if (event.deviceId.empty() || retired(event)) return {};
     if (event.departed) retire(event);
     auto existing = std::ranges::find(peers, event.deviceId, &Peer::deviceId);
@@ -40,7 +40,6 @@ PeerUpdate PresenceSessions::merge(std::vector<Peer>& peers, const Peer& event, 
         if (!existing->online || !existing->wifiDirect || event.wifiDirect || event.address.starts_with(L"relay/"))
             return {};
         // An older LAN announcement can supply the fallback address without rolling back the peer metadata.
-        if (selectedAddress && *selectedAddress == existing->address) *selectedAddress = event.address;
         existing->address = event.address;
         existing->wifiDirect = false;
         return {true, true};
@@ -62,7 +61,6 @@ PeerUpdate PresenceSessions::merge(std::vector<Peer>& peers, const Peer& event, 
     if (keepLan) updated.address = address;
     updated.wifiDirect = wifiDirect;
     if (existing->session != event.session) retire(*existing);
-    if (selectedAddress && *selectedAddress == existing->address && *selectedAddress != address) *selectedAddress = address;
     *existing = std::move(updated);
     return {true, true};
 }

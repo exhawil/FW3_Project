@@ -1,4 +1,5 @@
 #include "transport_link.hpp"
+#include "../folder_offsets.hpp"
 
 #include <array>
 #include <cerrno>
@@ -12,7 +13,7 @@
 
 namespace {
 using namespace fw3::android;
-constexpr std::string_view plan = "FW3PLAN1", file = "FW3FILE3", tree = "FW3TREE3", control = "FW3CTRL1";
+constexpr std::string_view plan = "FW3PLAN2", file = "FW3FILE4", tree = "FW3TREE4", control = "FW3CTRL2";
 constexpr size_t maxManifest = 64 * 1024 * 1024;
 constexpr size_t maxName = 1020;
 constexpr size_t planHeaderSize = 16 + 8 + 8;
@@ -48,8 +49,16 @@ std::vector<Byte> read(Link& link, size_t count) {
     return result;
 }
 
-uint64_t integer(Link& link) { return integer(read(link, 8)); }
-Byte get(Link& link) { return read(link, 1).front(); }
+uint64_t integer(Link& link) {
+    std::array<Byte, 8> data;
+    link.read(data);
+    return integer(data);
+}
+Byte get(Link& link) {
+    Byte value;
+    link.read({&value, 1});
+    return value;
+}
 void send(Link& link, Byte value) { link.send({&value, 1}); }
 
 struct Authentication {
@@ -63,6 +72,7 @@ struct Authentication {
 Authentication request(Link& link, std::string_view pin, Bytes payload) {
     Authentication auth;
     auth.binding = link.value("binding", "()[B");
+    if (auth.binding.size() != 32) invalid();
     auth.client = link.value("publicKey", "()[B");
     auth.clientNonce = link.random();
     link.send(join({auth.client, auth.clientNonce}));
@@ -84,6 +94,7 @@ Authentication request(Link& link, std::string_view pin, Bytes payload) {
 std::pair<Authentication, std::vector<Byte>> accept_request(Link& link, std::string_view pin, size_t limit) {
     Authentication auth;
     auth.binding = link.value("binding", "()[B");
+    if (auth.binding.size() != 32) invalid();
     auth.client = read(link, 72);
     auth.clientNonce = read(link, 16);
     if (!pin.empty() && hex(link.hash(auth.client)) != pin)
@@ -143,6 +154,7 @@ std::vector<Byte> byte_array(JNIEnv* env, jbyteArray data) {
     checked(env);
     if (!data) invalid();
     std::vector<Byte> result(env->GetArrayLength(data));
+    if (result.empty()) return result;
     env->GetByteArrayRegion(data, 0, static_cast<jsize>(result.size()), reinterpret_cast<jbyte*>(result.data()));
     checked(env);
     return result;
@@ -222,12 +234,12 @@ public:
         checked(env_);
         return fd;
     }
-    std::vector<Byte> prefix_hash(int fd, uint64_t size) {
+    std::array<Byte, 32> prefix_hash(int fd, uint64_t size) {
         const LocalArray data{env_, static_cast<jbyteArray>(
             env_->CallObjectMethod(job_, method("prefixHash", "(IJ)[B"), fd, static_cast<jlong>(size)))};
         checked(env_);
         if (!data.value || env_->GetArrayLength(data.value) != 32) invalid();
-        std::vector<Byte> digest(32);
+        std::array<Byte, 32> digest;
         env_->GetByteArrayRegion(data.value, 0, 32, reinterpret_cast<jbyte*>(digest.data()));
         checked(env_);
         return digest;
@@ -237,35 +249,49 @@ public:
         checked(env_);
         return result;
     }
-    void receive_folder(Bytes name, Bytes id, Bytes manifest, uint64_t size, std::string_view peer) {
+    std::vector<Byte> receive_folder(Bytes name, Bytes id, Bytes manifest, uint64_t size, std::string_view peer) {
         const auto label = array(env_, name), digest = array(env_, id);
         // The Java callback parses the listing synchronously and only keeps decoded entries.
         const LocalReference listing{env_, env_->NewDirectByteBuffer(const_cast<Byte*>(manifest.data()), manifest.size())};
         checked(env_);
         const LocalReference sender{env_, env_->NewStringUTF(std::string(peer).c_str())};
         checked(env_);
-        env_->CallVoidMethod(job_, method("prepareFolder", "([B[BLjava/nio/ByteBuffer;JLjava/lang/String;)V"),
-            label.value, digest.value, listing.value, static_cast<jlong>(size), sender.value);
-        checked(env_);
+        const LocalArray parts{env_, static_cast<jbyteArray>(env_->CallObjectMethod(job_,
+            method("prepareFolder", "([B[BLjava/nio/ByteBuffer;JLjava/lang/String;)[B"),
+            label.value, digest.value, listing.value, static_cast<jlong>(size), sender.value))};
+        return byte_array(env_, parts.value);
     }
     int folder_count() {
+        if (!openFolder_) {
+            openFolder_ = method("openFolderFile", "(I)I");
+            sizeFolder_ = method("folderSize", "(I)J");
+            closeFolder_ = method("closeFolderFile", "()V");
+        }
         const auto count = env_->CallIntMethod(job_, method("folderCount", "()I"));
         checked(env_);
         return count;
     }
     uint64_t folder_size(int index) {
-        const auto size = env_->CallLongMethod(job_, method("folderSize", "(I)J"), static_cast<jint>(index));
+        const auto size = env_->CallLongMethod(job_, sizeFolder_, static_cast<jint>(index));
         checked(env_);
         if (size < 0) invalid();
         return static_cast<uint64_t>(size);
     }
     int open_folder_file(int index) {
-        const auto fd = env_->CallIntMethod(job_, method("openFolderFile", "(I)I"), static_cast<jint>(index));
+        const auto fd = env_->CallIntMethod(job_, openFolder_, static_cast<jint>(index));
         checked(env_);
         if (fd < 0) invalid();
         return fd;
     }
-    void close_folder_file() { call("closeFolderFile"); }
+    void verify_folder_file(int index) {
+        if (!verifyFolder_) verifyFolder_ = method("verifyFolderFile", "(I)V");
+        env_->CallVoidMethod(job_, verifyFolder_, static_cast<jint>(index));
+        checked(env_);
+    }
+    void close_folder_file() {
+        env_->CallVoidMethod(job_, closeFolder_);
+        checked(env_);
+    }
     void publish_folder() { call("publishFolder"); }
     void publish(uint64_t size) {
         env_->CallVoidMethod(job_, method("publishDownload", "(J)V"), static_cast<jlong>(size));
@@ -366,6 +392,7 @@ private:
     jobject job_;
     LocalReference<jclass> type_;
     const jmethodID checkpoint_, updateProgress_, closeSocket_;
+    jmethodID openFolder_{}, sizeFolder_{}, closeFolder_{}, verifyFolder_{};
     std::unique_ptr<Byte[]> payloadBuffer_;
 };
 
@@ -373,7 +400,24 @@ void header(Link& link, std::string_view magic) {
     if (!std::ranges::equal(read(link, magic.size()), bytes(magic))) invalid();
 }
 
-void copy_payload(Transfer& job, Link& link, int fd, uint64_t size, uint64_t offset, bool incoming) {
+struct SourceCheck {
+    const struct stat* identity{};
+    int folderIndex{-1};
+
+    void verify(Transfer& job, int fd) const {
+        if (folderIndex >= 0) return job.verify_folder_file(folderIndex);
+        if (!identity) return;
+        struct stat current{};
+        if (::fstat(fd, &current) != 0 || current.st_dev != identity->st_dev ||
+            current.st_ino != identity->st_ino || current.st_size != identity->st_size ||
+            current.st_mtim.tv_sec != identity->st_mtim.tv_sec || current.st_mtim.tv_nsec != identity->st_mtim.tv_nsec ||
+            current.st_ctim.tv_sec != identity->st_ctim.tv_sec || current.st_ctim.tv_nsec != identity->st_ctim.tv_nsec)
+            throw std::runtime_error("승인 요청 후 원본 파일이 변경되었습니다.");
+    }
+};
+
+void copy_payload(Transfer& job, Link& link, int fd, uint64_t size, uint64_t offset, const SourceCheck* source) {
+    const bool incoming = !source;
     job.progress(offset, 0);
     if (size == offset) return;
     const auto buffer = job.payload_buffer();
@@ -403,7 +447,11 @@ void copy_payload(Transfer& job, Link& link, int fd, uint64_t size, uint64_t off
             used += static_cast<size_t>(count);
         }
         if (interrupted) std::rethrow_exception(interrupted);
-        if (!incoming) link.send(chunk);
+        if (source) {
+            // The receiver may publish immediately on the last byte.
+            if (remaining == chunk.size()) source->verify(job, fd);
+            link.send(chunk);
+        }
         remaining -= chunk.size();
         pending += chunk.size();
         const auto now = std::chrono::steady_clock::now();
@@ -415,21 +463,26 @@ void copy_payload(Transfer& job, Link& link, int fd, uint64_t size, uint64_t off
     }
 }
 
-void send_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resumable) {
+void send_payload(Transfer& job, Link& link, int fd, uint64_t size, SourceCheck source) {
     const auto offset = integer(link);
     if (offset > size) invalid();
     bool matched = false;
     if (offset) {
         link.file_timeout(120000);
-        const auto prefix = read(link, 32);
-        if (resumable && ::lseek(fd, 0, SEEK_SET) == 0) {
-            matched = job.prefix_hash(fd, offset) == prefix;
-            if (::lseek(fd, matched ? static_cast<off_t>(offset) : 0, SEEK_SET) < 0) invalid();
-        }
+        // The receiver has already sent the offset and is hashing its copy.
+        // Hash locally in parallel. Always consume the peer digest, including
+        // for a non-seekable source which must restart from the beginning.
+        const bool seekable = ::lseek(fd, 0, SEEK_SET) == 0;
+        std::array<Byte, 32> local{}, remote{};
+        if (seekable) local = job.prefix_hash(fd, offset);
+        link.read(remote);
+        matched = seekable && local == remote;
+        if (seekable && ::lseek(fd, matched ? static_cast<off_t>(offset) : 0, SEEK_SET) < 0) invalid();
+        if (matched && offset == size) source.verify(job, fd);
         send(link, matched ? 'C' : 'R');
     }
     link.file_timeout(20000);
-    copy_payload(job, link, fd, size, matched ? offset : 0, false);
+    copy_payload(job, link, fd, size, matched ? offset : 0, &source);
 }
 
 struct SendItem {
@@ -440,45 +493,55 @@ struct SendItem {
     std::vector<Byte> id{};
 };
 
+struct BatchSockets {
+    std::unique_ptr<Transfer::Connection> data, control;
+    void reset() { control.reset(); data.reset(); }
+};
+
 void send_approved(Transfer& job, std::string_view pin, Bytes token, const SendItem& item, size_t index,
-                   bool& awaitingCompletion) {
+                   bool& awaitingCompletion, BatchSockets& batch, bool more) {
     const auto& [name, size, manifest, identity, id] = item;
     const bool folder = !manifest.empty();
-    auto socket = job.socket(false);
+    const bool continuing = bool(batch.data);
+    if (!continuing) batch.data.reset(new Transfer::Connection(job.socket(false)));
+    auto& socket = *batch.data;
     auto& link = socket.link();
-    link.send(bytes(folder ? tree : file));
-    const auto auth = request(link, pin, join({token, number(index)}));
-    const auto decision = response(link, auth);
-    if (decision == 'D') {
-        finish_saved_item(link, true);
-        return;
-    }
-    if (decision != 'Y') {
-        send(link, 'A');
-        link.finish_file_write();
-        invalid();
+    if (continuing) {
+        link.file_timeout(20000);
+        link.send(number(index));
+    } else {
+        link.send(bytes(folder ? tree : file));
+        const auto auth = request(link, pin, join({token, number(index)}));
+        const auto decision = response(link, auth);
+        if (decision == 'D') {
+            finish_saved_item(link, true);
+            batch.reset();
+            return;
+        }
+        if (decision != 'Y') {
+            send(link, 'A');
+            link.finish_file_write();
+            invalid();
+        }
     }
     awaitingCompletion = false;
     const int fd = folder ? -1 : job.open_send_source(static_cast<int>(index));
+    const SourceCheck source{identity ? &*identity : nullptr};
     if (!folder) {
-        struct stat current{};
-        if (job.send_length() != size ||
-            (identity && (::fstat(fd, &current) != 0 || current.st_dev != identity->st_dev ||
-                current.st_ino != identity->st_ino || current.st_size != identity->st_size ||
-                current.st_mtim.tv_sec != identity->st_mtim.tv_sec || current.st_mtim.tv_nsec != identity->st_mtim.tv_nsec)))
-            throw std::runtime_error("승인 요청 후 원본 파일이 변경되었습니다.");
+        if (job.send_length() != size) throw std::runtime_error("승인 요청 후 원본 파일이 변경되었습니다.");
+        source.verify(job, fd);
     }
-    const auto key = link.random();
-    link.send(key);
-    if (get(link) != 'T') invalid();
-    auto commands = job.socket(false, false);
-    if (!commands.link().value("binding", "()[B").empty()) {
-        const auto controlAuth = request(commands.link(), pin, {});
+    if (!continuing) {
+        const auto key = link.random();
+        link.send(key);
+        if (get(link) != 'T') invalid();
+        batch.control.reset(new Transfer::Connection(job.socket(false, false)));
+        auto& commands = *batch.control;
+        commands.link().send(bytes(control));
+        const auto controlAuth = request(commands.link(), pin, key);
         if (response(commands.link(), controlAuth) != 'Y') invalid();
+        commands.attach_control(false);
     }
-    commands.link().send(join({bytes(control), key}));
-    if (get(commands.link()) != 'C') invalid();
-    commands.attach_control(false);
     link.send(join({id, number(size), number(name.size()), name}));
     if (get(link) != 'Y') throw std::runtime_error("상대 기기에서 항목을 저장할 수 없습니다.");
     socket.show_path();
@@ -489,11 +552,11 @@ void send_approved(Transfer& job, std::string_view pin, Bytes token, const SendI
         link.file_timeout(120000);
         if (get(link) != 'M') invalid();
         for (int index = 0, count = job.folder_count(); index < count; ++index) {
-            send_payload(job, link, job.open_folder_file(index), job.folder_size(index), true);
+            send_payload(job, link, job.open_folder_file(index), job.folder_size(index), {nullptr, index});
             job.close_folder_file();
         }
     } else {
-        send_payload(job, link, fd, size, !auth.binding.empty());
+        send_payload(job, link, fd, size, source);
     }
     awaitingCompletion = true;
     if (folder) {
@@ -501,7 +564,10 @@ void send_approved(Transfer& job, std::string_view pin, Bytes token, const SendI
         link.file_timeout(static_cast<int>(std::min<uint64_t>(commitTime, std::numeric_limits<int>::max())));
     }
     if (get(link) != 'D') invalid();
-    finish_saved_item(link, true);
+    if (more) {
+        try { send(link, 'N'); }
+        catch (const IoFailure&) { link.clear_io_exception(); batch.reset(); }
+    } else finish_saved_item(link, true);
 }
 
 void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<SendItem> items, size_t payloadSize) {
@@ -550,14 +616,18 @@ void send_batch(Transfer& job, std::string_view pin, Bytes sender, std::span<Sen
     if (std::ranges::find(decisions, 'Y') == decisions.end())
         throw std::runtime_error("상대 기기에서 전송 요청을 승인하지 않았습니다.");
     if (std::ranges::find(decisions, 'N') != decisions.end()) job.discard_rejected_sources(decisions);
+    BatchSockets batch;
+    auto remaining = std::ranges::count(decisions, 'Y');
     for (size_t index = 0; index < items.size(); ++index) {
         if (decisions[index] != 'Y') continue;
         bool awaitingCompletion = false;
         for (unsigned attempt = 0; ; ++attempt) {
             try {
-                send_approved(job, pin, token, items[index], index, awaitingCompletion);
+                send_approved(job, pin, token, items[index], index, awaitingCompletion, batch, remaining > 1);
+                --remaining;
                 break;
             } catch (const IoFailure&) {
+                batch.reset();
                 if (!job.retry(attempt, awaitingCompletion)) throw;
             }
         }
@@ -584,18 +654,48 @@ void send_files(Transfer& job, std::string_view pin, int count) {
     send_batch(job, pin, sender, items, payloadSize);
 }
 
-void receive_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resumable) {
+// Java BitSet.toByteArray stores entry zero in the low bit and omits
+// trailing zeros. Only missing runs can share a zero-offset window.
+template<class Receive>
+void receive_folder_files(Link& link, Bytes parts, int count, Receive receive) {
+    if (count < 0) invalid();
+    using Offsets = fw3::transfer::FolderOffsets<Byte>;
+    const auto missing = [&](int first) {
+        int end = first;
+        while (end < count) {
+            if (static_cast<size_t>(end / 8) >= parts.size()) return Offsets(count - first);
+            if (parts[end / 8] & (1u << (end % 8))) break;
+            ++end;
+        }
+        return Offsets(end - first);
+    };
+    auto offsets = missing(0);
+    link.send(offsets.initial());
+    for (int entry = 0; entry < count; ++entry) {
+        const bool announced = offsets.announced();
+        receive(entry, announced);
+        if (announced) {
+            if (const auto refill = offsets.advance(); !refill.empty()) link.send(refill);
+        } else if (entry + 1 < count) {
+            offsets = missing(entry + 1);
+            if (offsets.announced()) link.send(offsets.initial().subspan(1));
+        }
+    }
+}
+
+void receive_payload(Transfer& job, Link& link, int fd, uint64_t size, bool offsetSent = false) {
     uint64_t offset = 0;
-    if (resumable) {
+    {
         struct stat output{};
         if (::fstat(fd, &output) != 0 || output.st_size < 0) invalid();
         offset = static_cast<uint64_t>(output.st_size);
+        if (offsetSent && offset) invalid();
         if (offset > size) {
             if (::ftruncate(fd, 0) != 0) invalid();
             offset = 0;
         }
     }
-    link.send(number(offset));
+    if (!offsetSent) link.send(number(offset));
     if (offset) {
         link.file_timeout(120000);
         if (::lseek(fd, 0, SEEK_SET) != 0) invalid();
@@ -608,7 +708,7 @@ void receive_payload(Transfer& job, Link& link, int fd, uint64_t size, bool resu
         if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) invalid();
     }
     link.file_timeout(20000);
-    copy_payload(job, link, fd, size, offset, true);
+    copy_payload(job, link, fd, size, offset, nullptr);
     if (::fsync(fd) < 0) throw std::runtime_error("받은 파일을 저장하지 못했습니다.");
 }
 
@@ -645,50 +745,58 @@ void receive_item(Transfer& job, std::string_view pin, Bytes token, const std::v
         return;
     }
     respond(link, auth, bytes("Y"), false);
-    const auto& id = item->id;
-    const auto& name = item->name;
-    const auto size = item->size;
     const auto key = read(link, 16);
     send(link, 'T');
     auto commands = job.socket(true);
-    if (!commands.link().value("binding", "()[B").empty()) {
-        const auto controlAuth = accept_request(commands.link(), pin, 0).first;
-        respond(commands.link(), controlAuth, bytes("Y"), false);
-    }
     header(commands.link(), control);
-    if (read(commands.link(), 16) != key) invalid();
-    send(commands.link(), 'C');
+    const auto [controlAuth, session] = accept_request(commands.link(), pin, key.size());
+    if (session != key) invalid();
+    respond(commands.link(), controlAuth, bytes("Y"), false);
     commands.attach_control(true);
-    if (!std::ranges::equal(read(link, 32), id) || integer(link) != size || integer(link) != name.size() ||
-        !std::ranges::equal(read(link, name.size()), name)) invalid();
-    socket.show_path();
-    job.begin_item(name, size);
-    if (folder) {
-        send(link, 'Y');
-        const auto length = integer(link);
-        if (length < 32 || length > maxManifest) invalid();
-        job.receive_folder(name, id, read(link, static_cast<size_t>(length)), size, pin);
-        send(link, 'M');
-        for (int entry = 0, count = job.folder_count(); entry < count; ++entry) {
-            receive_payload(job, link, job.open_folder_file(entry), job.folder_size(entry), true);
-            job.close_folder_file();
+    for (;;) {
+        const auto& current = files[next];
+        const auto& id = current.id;
+        const auto& name = current.name;
+        const auto size = current.size;
+        if (!std::ranges::equal(read(link, 32), id) || integer(link) != size || integer(link) != name.size() ||
+            !std::ranges::equal(read(link, name.size()), name)) invalid();
+        socket.show_path();
+        job.begin_item(name, size);
+        if (current.folder) {
+            send(link, 'Y');
+            const auto length = integer(link);
+            if (length < 32 || length > maxManifest) invalid();
+            const auto parts = job.receive_folder(name, id, read(link, static_cast<size_t>(length)), size, pin);
+            receive_folder_files(link, parts, job.folder_count(), [&](int entry, bool announced) {
+                receive_payload(job, link, job.open_folder_file(entry), job.folder_size(entry), announced);
+                job.close_folder_file();
+            });
+            job.publish_folder();
+        } else {
+            const int fd = job.download(name, id);
+            if (fd < 0) {
+                send(link, 'Z');
+                link.finish_file_write();
+                throw std::runtime_error("다운로드 폴더에 파일을 만들지 못했습니다.");
+            }
+            send(link, 'Y');
+            receive_payload(job, link, fd, size);
+            job.publish(size);
         }
-        job.publish_folder();
-    } else {
-        const int fd = job.download(name, id);
-        if (fd < 0) {
-            send(link, 'Z');
+        ++next;
+        job.received_commit(pin, token, current.index, current.folder, true);
+        send(link, 'D');
+        link.file_timeout(8000);
+        const auto receipt = get(link);
+        if (receipt == 'A') {
             link.finish_file_write();
-            throw std::runtime_error("다운로드 폴더에 파일을 만들지 못했습니다.");
+            return;
         }
-        send(link, 'Y');
-        receive_payload(job, link, fd, size, !auth.binding.empty());
-        job.publish(size);
+        if (receipt != 'N' || next == files.size()) invalid();
+        link.file_timeout(120000);
+        if (integer(link) != files[next].index) invalid();
+        link.file_timeout(20000);
     }
-    ++next;
-    job.received_commit(pin, token, item->index, folder, true);
-    send(link, 'D');
-    finish_saved_item(link, false);
 }
 
 void receive_files(Transfer& job, std::string_view expected) {
@@ -752,6 +860,7 @@ void receive_files(Transfer& job, std::string_view expected) {
     size_t next = 0;
     unsigned retries = 0;
     for (;;) {
+        const auto before = next;
         try {
             receive_item(job, pin, token, files, next);
             if (next == files.size()) return;
@@ -761,6 +870,8 @@ void receive_files(Transfer& job, std::string_view expected) {
                 job.clear_io_exception();
                 return;
             }
+            // A single socket can publish several items before it breaks.
+            if (next != before) retries = 0;
             if (!job.retry(retries++)) throw;
         }
     }

@@ -113,7 +113,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private String wifiDirectKey = "";
     private WifiDirectLink.Route wifiDirectRoute;
     private java.util.Set<String> wifiDirectAvailable = java.util.Set.of();
-    private java.util.Set<String> displayedDirectKeys = java.util.Set.of();
     private static final String NOTIFICATION_PERMISSION_ANSWERED = "fileNotificationPermissionAnswered";
     private boolean askingNotificationPermission;
     private Button shareScreen;
@@ -122,8 +121,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private final AtomicInteger transferUiUpdates = new AtomicInteger();
     private String shareHost, shareKey, pendingFileKey;
     private RelayRoute shareRoute;
-    private List<PeerDirectory.Device> displayedDevices = List.of();
-    private List<String> displayedStates = List.of();
+    private TextView emptyDevices;
     private final BroadcastReceiver shareState = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (RemoteHost.STATE_CHANGED.equals(intent.getAction())) updateShareButton();
@@ -434,7 +432,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         var automaticFiles = new android.widget.Switch(this);
         automaticFiles.setText("승인한 모든 기기의 파일 자동 승인");
         automaticFiles.setChecked(DeviceService.automaticFiles(this));
-        automaticFiles.setOnCheckedChangeListener((view, enabled) -> DeviceService.setAutomaticFiles(this, enabled));
+        automaticFiles.setOnCheckedChangeListener((view, enabled) -> {
+            DeviceService.setAutomaticFiles(this, enabled);
+            renderDevices(directory());
+        });
         peerSettings.addView(automaticFiles, new LinearLayout.LayoutParams(-1, -2));
         folderSummary = text(DownloadFolder.DEFAULT_LABEL, 14);
         peerSettings.addView(folderSummary);
@@ -612,105 +613,135 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         }
     }
 
-    private static boolean sameDeviceRows(List<PeerDirectory.Device> before, List<PeerDirectory.Device> after) {
-        if (before.size() != after.size()) return false;
-        for (int i = 0; i < before.size(); i++)
-            if (!before.get(i).sameRow(after.get(i))) return false;
-        return true;
-    }
+    private final DeviceRows<PeerDirectory.Device, DeviceRow> rows = new DeviceRows<>() {
+        String key(PeerDirectory.Device peer) { return peer.key(); }
+        DeviceRow create() { return new DeviceRow(); }
+        void insert(DeviceRow row, int index) {
+            var layout = new LinearLayout.LayoutParams(-1, -2);
+            layout.topMargin = dp(6);
+            deviceRows.addView(row, index, layout);
+        }
+        void remove(DeviceRow row) { deviceRows.removeView(row); }
+        DeviceRow at(int index) { return (DeviceRow)deviceRows.getChildAt(index); }
+        void moveToEnd(DeviceRow row) { deviceRows.bringChildToFront(row); }
+    };
 
     private void renderDevices(PeerDirectory peers) {
         List<PeerDirectory.Device> devices = peers == null ? List.of() : peers.devices();
-        List<String> states = new ArrayList<>();
-        for (var peer : devices) {
-            Boolean external = peers.relayOnline(peer.key());
-            String presence = peer.online() ? "온라인" : !peers.relayPeer(peer.key()) ? "오프라인" :
-                external == null ? "외부망" : external ? "외부망 온라인" : "외부망 오프라인";
-            String approval = peer.linuxLogin() ? (linuxLoginTrusted(peer.key()) ? " · 인증됨" : " · 인증 안됨") :
-                peers.automatic(peer.key()) ? " · 자동 수신" : peers.paired(peer.key()) ? " · 승인됨" : " · 승인 전";
-            states.add(presence + approval + (peer.appVersion().isEmpty() ? "" : " · v" + peer.appVersion()));
-        }
-        var directKeys = new java.util.HashSet<String>();
-        for (var peer : devices)
-            if (peers.paired(peer.key()) && wifiDirectAvailable.contains(peer.key())) directKeys.add(peer.key());
-        if (deviceRows.getChildCount() != 0 && sameDeviceRows(displayedDevices, devices) && states.equals(displayedStates) &&
-            directKeys.equals(displayedDirectKeys)) return;
-        displayedDevices = devices;
-        displayedStates = states;
-        displayedDirectKeys = directKeys;
-        deviceRows.removeAllViews();
+        if (!devices.isEmpty() && emptyDevices != null && emptyDevices.getParent() != null)
+            deviceRows.removeView(emptyDevices);
+        boolean autoReceive = !devices.isEmpty() && DeviceService.automaticFiles(this);
+        rows.update(devices, (row, peer) -> row.bind(peer, peers, autoReceive));
         if (devices.isEmpty()) {
-            var empty = text("주변에 연결할 기기가 없습니다.", 14);
-            empty.setPadding(dp(8), dp(10), dp(8), dp(10));
-            deviceRows.addView(empty);
+            if (emptyDevices == null) {
+                emptyDevices = text("주변에 연결할 기기가 없습니다.", 14);
+                emptyDevices.setPadding(dp(8), dp(10), dp(8), dp(10));
+            }
+            if (emptyDevices.getParent() == null) deviceRows.addView(emptyDevices);
         }
-        for (int index = 0; index < devices.size(); index++) {
-            var peer = devices.get(index);
-            var state = states.get(index);
-            var row = new LinearLayout(this);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setMinimumHeight(dp(64));
-            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+    }
+
+    private final class DeviceRow extends LinearLayout {
+        private final ImageView device, arrow;
+        private final FrameLayout icon;
+        private ImageView directBadge, gameBadge;
+        private final TextView name, description;
+        private PeerDirectory.Device peer;
+        private String lastState;
+        private boolean lastDirect;
+
+        DeviceRow() {
+            super(ViewerActivity.this);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setMinimumHeight(dp(64));
+            setPadding(dp(12), dp(8), dp(12), dp(8));
             var surface = new android.graphics.drawable.GradientDrawable();
             surface.setCornerRadius(dp(8));
             surface.setColor(0xff20333b);
-            row.setBackground(new android.graphics.drawable.RippleDrawable(
+            setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x446bd6c3), surface, null));
-            var layout = new LinearLayout.LayoutParams(-1, -2);
-            layout.topMargin = dp(6);
-            deviceRows.addView(row, layout);
-            var device = new ImageView(this);
-            device.setImageResource(peer.android() ? R.drawable.ic_device_android :
-                peer.linuxDevice() ? R.drawable.ic_device_linux : R.drawable.ic_device_windows);
-            boolean online = peer.online() || Boolean.TRUE.equals(peers.relayOnline(peer.key()));
-            device.setAlpha(online ? 1f : .50f);
-            var iconFrame = new FrameLayout(this);
-            row.addView(iconFrame, new LinearLayout.LayoutParams(dp(28), dp(28)));
-            iconFrame.addView(device, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
-            boolean direct = directKeys.contains(peer.key());
-            if (direct) {
-                var badge = new ImageView(this);
-                badge.setImageResource(R.drawable.ic_wifi_direct);
-                iconFrame.addView(badge, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | Gravity.LEFT));
-            }
-            if (peer.online() && peer.hasApps()) {
-                var badge = new ImageView(this);
-                badge.setImageResource(R.drawable.ic_registered_games);
-                iconFrame.addView(badge, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | Gravity.RIGHT));
-            }
-            var labels = new LinearLayout(this);
+            icon = new FrameLayout(getContext());
+            addView(icon, new LinearLayout.LayoutParams(dp(28), dp(28)));
+            device = new ImageView(getContext());
+            icon.addView(device, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+            var labels = new LinearLayout(getContext());
             labels.setOrientation(LinearLayout.VERTICAL);
-            var labelLayout = new LinearLayout.LayoutParams(0, -2, 1);
-            labelLayout.setMarginStart(dp(12));
-            row.addView(labels, labelLayout);
-            var name = text(peer.name(), 17);
+            labels.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            var layout = new LinearLayout.LayoutParams(0, -2, 1);
+            layout.setMarginStart(dp(12));
+            addView(labels, layout);
+            name = text("", 17);
             name.setSingleLine(true);
-            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setEllipsize(TextUtils.TruncateAt.END);
             labels.addView(name);
-            var description = text(peer.linuxLogin() ? state + " · 원격 로그인" :
-                direct ? state + " · Wi-Fi Direct" : state, 12);
-            description.setTextColor(online ? 0xffa9f1df : 0xffb3c3c8);
+            description = text("", 12);
             labels.addView(description);
-            var arrow = new ImageView(this);
+            arrow = new ImageView(getContext());
             arrow.setImageResource(R.drawable.ic_more);
-            row.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            row.setContentDescription(peer.name() + ", " + state + (direct ? ", Wi-Fi Direct 연결 가능" : "") +
-                                      (peer.linuxLogin() ? ", 원격 로그인" : "") +
-                                      (peer.online() && peer.hasApps() ? ", 등록된 게임 있음" : ""));
-            row.setFocusable(true);
-            row.setOnClickListener(anchor -> {
-                if (peer.linuxLogin()) {
-                    if (peer.online()) showRemoteLogin(peer, false);
-                } else showDeviceMenu(anchor, peer);
+            addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            setFocusable(true);
+            setOnClickListener(anchor -> {
+                if (!peer.linuxLogin()) showDeviceMenu(anchor, peer);
+                else if (peer.online()) showRemoteLogin(peer, false);
             });
-            if (peer.linuxLogin() && peer.online())
-                row.setOnLongClickListener(anchor -> {
-                    var menu = new PopupMenu(this, anchor);
-                    menu.getMenu().add("SSH로 다시 인증…");
-                    menu.setOnMenuItemClickListener(item -> { showRemoteLogin(peer, true); return true; });
-                    menu.show();
-                    return true;
-                });
+            setOnLongClickListener(anchor -> {
+                var target = peer;
+                if (!target.linuxLogin() || !target.online()) return false;
+                var menu = new PopupMenu(getContext(), anchor);
+                menu.getMenu().add("SSH로 다시 인증…");
+                menu.setOnMenuItemClickListener(item -> { showRemoteLogin(target, true); return true; });
+                menu.show();
+                return true;
+            });
+        }
+
+        private ImageView badge(ImageView view, boolean visible, int resource, int side) {
+            if (visible && view == null) {
+                view = new ImageView(getContext());
+                view.setImageResource(resource);
+                icon.addView(view, new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.BOTTOM | side));
+            }
+            if (view != null) view.setVisibility(visible ? VISIBLE : GONE);
+            return view;
+        }
+
+        @Override public CharSequence getAccessibilityClassName() { return Button.class.getName(); }
+
+        void bind(PeerDirectory.Device next, PeerDirectory peers, boolean autoReceive) {
+            Boolean external = peers.relayOnline(next.key());
+            boolean paired = peers.paired(next.key());
+            boolean direct = paired && wifiDirectAvailable.contains(next.key());
+            String presence = next.online() ? "온라인" : !peers.relayPeer(next.key()) ? "오프라인" :
+                external == null ? "외부망" : external ? "외부망 온라인" : "외부망 오프라인";
+            String approval = next.linuxLogin() ? (linuxLoginTrusted(next.key()) ? " · 인증됨" : " · 인증 안됨") :
+                !paired ? " · 승인 전" : autoReceive || peers.automatic(next.key()) ? " · 자동 수신" : " · 승인됨";
+            String state = presence + approval + (next.appVersion().isEmpty() ? "" : " · v" + next.appVersion());
+            var previous = peer;
+            peer = next;
+            if (previous != null && previous.sameMetadata(next) && previous.online() == next.online() &&
+                state.equals(lastState) && direct == lastDirect) return;
+            lastState = state;
+            lastDirect = direct;
+            boolean online = next.online() || Boolean.TRUE.equals(external);
+            boolean games = next.online() && next.hasApps();
+            boolean available = !next.linuxLogin() || next.online();
+            device.setImageResource(next.android() ? R.drawable.ic_device_android :
+                next.linuxDevice() ? R.drawable.ic_device_linux : R.drawable.ic_device_windows);
+            device.setAlpha(online ? 1f : .50f);
+            directBadge = badge(directBadge, direct, R.drawable.ic_wifi_direct, Gravity.LEFT);
+            gameBadge = badge(gameBadge, games, R.drawable.ic_registered_games, Gravity.RIGHT);
+            if (!TextUtils.equals(name.getText(), next.name())) name.setText(next.name());
+            description.setText(next.linuxLogin() ? state + " · 원격 로그인" :
+                direct ? state + " · Wi-Fi Direct" : state);
+            description.setTextColor(online ? 0xffa9f1df : 0xffb3c3c8);
+            setContentDescription(next.name() + ", " + (next.android() ? "Android" :
+                next.linuxDevice() ? "Linux" : "Windows") + (next.linuxLogin() ? ", 원격 로그인" : ", 기기 메뉴"));
+            setStateDescription(state + (direct ? ", Wi-Fi Direct 연결 가능" : "") +
+                (games ? ", 등록된 게임 있음" : ""));
+            setEnabled(available);
+            setClickable(available);
+            setLongClickable(next.linuxLogin() && next.online());
+            arrow.setVisibility(available ? VISIBLE : INVISIBLE);
         }
     }
 
@@ -1214,7 +1245,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private final class TransferControls {
         private final LinearLayout panel;
         private final Button pause, resume, stop;
-        private final TextView name, amount, speed;
+        private final TextView heading, name, amount, speed;
+        private final String title;
+        private int percent = -1;
         private final boolean outgoing;
         private FileTransfer job;
         private final Runnable expireRate = this::updateSpeed;
@@ -1223,11 +1256,22 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             this.outgoing = outgoing;
             panel = new LinearLayout(ViewerActivity.this);
             panel.setOrientation(LinearLayout.VERTICAL);
-            panel.addView(text(title, 14));
+            this.title = title;
+            heading = text(title, 14);
+            heading.setAccessibilityHeading(true);
+            heading.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            panel.addView(heading);
             name = text("", 14);
             name.setSingleLine();
             name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             amount = text("", 13);
+            amount.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override public void onInitializeAccessibilityNodeInfo(View host,
+                        android.view.accessibility.AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    if (percent >= 0) info.setStateDescription(percent + "%");
+                }
+            });
             speed = text("", 13);
             for (var line : List.of(name, amount, speed)) {
                 line.setVisibility(View.GONE);
@@ -1237,8 +1281,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             pause = button("일시 정지", () -> request('P'));
             resume = button("재개", () -> request('R'));
             stop = button("정지", () -> request('S'));
-            for (var action : List.of(pause, resume, stop))
+            for (var action : List.of(pause, resume, stop)) {
+                action.setContentDescription((outgoing ? "파일 보내기 " : "파일 받기 ") + action.getText());
                 buttons.addView(action, new LinearLayout.LayoutParams(0, -2, 1));
+            }
             panel.addView(buttons);
             panel.setVisibility(View.GONE);
             form.addView(panel);
@@ -1249,6 +1295,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             var state = job == null ? FileTransfer.ControlState.unavailable : job.controlState();
             panel.setVisibility(job != null && (outgoing || state != FileTransfer.ControlState.unavailable) ?
                 View.VISIBLE : View.GONE);
+            String label = switch (state) {
+                case paused -> outgoing ? "보내기 일시 정지" : "받기 일시 정지";
+                case pending -> outgoing ? "보내기 요청 처리 중" : "받기 요청 처리 중";
+                default -> title;
+            };
+            if (!TextUtils.equals(heading.getText(), label)) heading.setText(label);
             pause.setEnabled(state == FileTransfer.ControlState.running);
             resume.setEnabled(state == FileTransfer.ControlState.paused);
             stop.setEnabled(state != FileTransfer.ControlState.pending);
@@ -1258,9 +1310,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             amount.setVisibility(visibility);
             speed.setVisibility(visibility);
             if (progress != null) {
-                name.setText(progress.file());
-                amount.setText(progress.route() + " · " + formatBytes(progress.done()) + " / " +
-                    formatBytes(progress.total()));
+                if (!TextUtils.equals(name.getText(), progress.file())) name.setText(progress.file());
+                String value = progress.route() + " · " + formatBytes(progress.done()) + " / " +
+                    formatBytes(progress.total());
+                percent = progress.total() <= 0 ? -1 : progress.done() >= progress.total() ? 100 :
+                    Math.min(99, (int)(100.0 * progress.done() / progress.total()));
+                if (!TextUtils.equals(amount.getText(), value)) amount.setText(value);
             }
             updateSpeed();
         }

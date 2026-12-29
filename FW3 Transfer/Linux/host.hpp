@@ -3,6 +3,8 @@
 #include "../remote_channel.hpp"
 
 #include <csignal>
+#include <poll.h>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -18,6 +20,8 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 extern volatile std::sig_atomic_t stopping;
+void install_signals();
+void wait_events(std::span<pollfd> events, Clock::time_point deadline = Clock::time_point::max());
 
 class Fd {
 public:
@@ -59,6 +63,77 @@ inline unsigned read16(std::span<const char> data) {
     return static_cast<unsigned char>(data[0]) | (static_cast<unsigned char>(data[1]) << 8);
 }
 
+// A single bounded read may contain multiple controls or only a prefix.
+// Leave incomplete input buffered so it cannot stall the media loop.
+class ControlStream {
+public:
+    static constexpr unsigned burst = 16;
+    static constexpr std::size_t maxBody = 1024;
+    explicit ControlStream(bool local = false) : local_(local) {}
+    ~ControlStream() { OPENSSL_cleanse(bytes_.data(), bytes_.size()); }
+    ControlStream(const ControlStream&) = delete;
+    ControlStream& operator=(const ControlStream&) = delete;
+
+    bool ready() const {
+        if (!end_) return false;
+        if (Clock::now() >= expires_) throw std::runtime_error("Incomplete control timed out");
+        if (end_ - begin_ < 5) return false;
+        const auto header = std::span(bytes_).subspan(begin_, 5);
+        const auto size = read16(header.subspan(1));
+        const auto type = static_cast<Message>(header[0]);
+        if (header[3] || header[4] || !valid_size(type, size))
+            throw std::runtime_error("Invalid control message");
+        return end_ - begin_ >= 5 + size;
+    }
+
+    std::span<char> writable() {
+        if (begin_) {
+            std::memmove(bytes_.data(), bytes_.data() + begin_, end_ - begin_);
+            OPENSSL_cleanse(bytes_.data() + end_ - begin_, begin_);
+            end_ -= begin_;
+            begin_ = 0;
+        }
+        return std::span(bytes_).subspan(end_);
+    }
+    void commit(std::size_t n) {
+        if (!n || n > bytes_.size() - end_) throw std::runtime_error("Invalid control read");
+        if (!end_) expires_ = Clock::now() + (local_ ? 4s : 8s);
+        end_ += n;
+    }
+    Message take(std::vector<char>& body) {
+        if (!ready()) throw std::runtime_error("Incomplete control");
+        const auto header = std::span(bytes_).subspan(begin_, 5);
+        const auto type = static_cast<Message>(header[0]);
+        const auto size = read16(header.subspan(1));
+        auto data = bytes_.data() + begin_ + 5;
+        if ((type == Message::linuxText || type == Message::audioControl) && data[0] != 0 && data[0] != 1)
+            throw std::runtime_error("Invalid control action");
+        body.assign(data, data + size);
+        if (type == Message::linuxText) OPENSSL_cleanse(data, size);
+        begin_ += 5 + size;
+        if (begin_ == end_) begin_ = end_ = 0;
+        else expires_ = Clock::now() + (local_ ? 4s : 8s);
+        return type;
+    }
+private:
+    bool valid_size(Message type, unsigned size) const {
+        switch (type) {
+        case Message::pointer: return size == 4;
+        case Message::wheel: case Message::key: return size == 3;
+        case Message::button: case Message::mediaKey: return size == 2;
+        case Message::videoRate: case Message::sourceFps: case Message::audioControl: return size == 1;
+        case Message::linuxText: return size > 0 && size <= maxBody;
+        case Message::keepAlive: case Message::release: return size == 0;
+        case Message::videoRecovery: return local_ && size == 0;
+        default: return false;
+        }
+    }
+    std::array<char, 4096> bytes_;
+    std::size_t begin_{}, end_{};
+    Clock::time_point expires_{};
+    bool local_;
+};
+
 struct Dimensions {
     unsigned width{}, height{};
 };
@@ -73,10 +148,12 @@ public:
     void send(Message type, std::span<const char> payload = {});
     void send_frame(std::span<const char> payload, const remote::TimedFrameHeader& timing);
     void configure_video_transport();
+    void send_video_checkpoint();
     [[nodiscard]] bool uses_video_datagrams() const { return video_ != nullptr; }
     [[nodiscard]] bool video_needs_key_frame();
     [[nodiscard]] int video_feedback_fd() const noexcept;
     Message receive(std::vector<char>& payload);
+    std::optional<Message> try_receive(std::vector<char>& payload);
     bool pending() const;
     int fd() const { return socket_.get(); }
 private:
@@ -85,6 +162,7 @@ private:
     void wait(int result, Clock::time_point deadline);
     Fd socket_;
     Handle<SSL, SSL_free> tls_;
+    ControlStream input_;
     unsigned fps_{60};
     bool datagramOffered_{};
     std::unique_ptr<VideoLane> video_;
@@ -155,6 +233,7 @@ public:
     };
     Encoder(Dimensions size, unsigned rate, unsigned fps = 60);
     ~Encoder();
+    void request_key_frame() noexcept;
     std::vector<std::uint64_t> capture_dma_modifiers() const;
     std::optional<Packet> encode(const Frame& frame);
     std::optional<Packet> drain_due(Clock::time_point now);

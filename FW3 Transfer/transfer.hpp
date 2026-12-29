@@ -52,7 +52,7 @@ struct PeerUpdate {
 
 class PresenceSessions {
 public:
-    PeerUpdate merge(std::vector<Peer>& peers, const Peer& event, std::wstring* selectedAddress = nullptr);
+    PeerUpdate merge(std::vector<Peer>& peers, const Peer& event);
 
 private:
     bool retired(const Peer& peer) const;
@@ -96,7 +96,9 @@ public:
     bool supports_remote() const;
     bool wait() const;
     void* pause_event() const;
-    void wait_until(std::chrono::steady_clock::time_point deadline) const;
+    void set_remote_active(bool active) noexcept;
+    bool remote_active() const noexcept;
+    void pace(std::uint64_t bytes, std::uint64_t rate) const;
     void cancel();
 private:
     struct State;
@@ -170,7 +172,7 @@ struct RelayInvitation {
     std::string peer;
     std::wstring name, address, server;
     unsigned port{};
-    bool hosted{}, android{};
+    bool hosted{}, android{}, deployment{};
 };
 using RelayInvitationApproval = std::function<bool(const RelayInvitation&, std::stop_token, const ConnectionAlive&)>;
 using RelayInvitationApply = std::function<bool(const RelayInvitation&, std::string_view, std::stop_token)>;
@@ -192,6 +194,7 @@ struct Receiver {
     std::function<void(const Offer&)> started;
     fs::path identityFolder;
     std::function<void(std::wstring_view)> discoveryFailed;
+    std::function<void()> updatePublished;
     std::function<void(const WifiDirectOffer&)> wifiDirectChanged;
     std::function<void()> listening;
 };
@@ -233,6 +236,9 @@ Result send(std::wstring_view address, const fs::path& source,
 void send_batch(std::wstring_view address, const std::vector<fs::path>& paths, std::stop_token stop,
                 const Progress& progress, const SendOptions& options, const BatchStarted& started,
                 const BatchResult& completed);
+void allow_image_job(const fs::path& identity, std::string_view peer, bool allow);
+size_t run_image_job(std::wstring_view address, std::string_view peer, const fs::path& identity,
+                     const fs::path& archive, const fs::path& destination, std::wstring_view format, std::stop_token stop);
 void receive(const fs::path& folder, std::stop_token stop, const Receiver& callbacks);
 
 } // namespace fw3::transfer

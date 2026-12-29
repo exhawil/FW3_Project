@@ -3,14 +3,16 @@
 #include "remote_gamepad.hpp"
 
 #include <memory>
+#include <functional>
 
 namespace fw3::transfer::remote {
 
 class GamepadSource {
 public:
-    GamepadSource();
+    using Changed = std::function<void(const GamepadReport&)>;
+    explicit GamepadSource(Changed changed);
     ~GamepadSource();
-    [[nodiscard]] GamepadReport read() const noexcept;
+    [[nodiscard]] bool listening() const noexcept;
 
 private:
     struct State;

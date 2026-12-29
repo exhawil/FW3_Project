@@ -103,37 +103,58 @@ struct VideoLane::State {
         return count && send_packet(std::span(packet).first(count));
     }
 
+    static bool batch_rejected() noexcept {
+        const int error = WSAGetLastError();
+        return error == WSAEMSGSIZE || error == WSAEINVAL || error == WSAEOPNOTSUPP;
+    }
+
     bool send_packet(std::span<const char> packet) {
         return ::send(socket, packet.data(), static_cast<int>(packet.size()), 0) == static_cast<int>(packet.size());
     }
-    template<class Consume>
+    template<bool connected = true, class Consume>
     bool drain(Consume&& consume) {
-        WSANETWORKEVENTS events{};
-        if (WSAEnumNetworkEvents(socket, readable, &events) != 0) return false;
+        bool rechecked = false;
         std::array<char, wire::datagramSize> packet;
         std::array<char, wire::fragmentSize> data;
-        for (;;) {
-            Address source;
-            const auto count = recvfrom(socket, packet.data(), static_cast<int>(packet.size()), 0,
-                                        source.data(), &source.size);
+        // Give cancellation and expired repairs a turn even when the socket stays readable.
+        Address source;
+        for (unsigned budget = 64; budget; --budget) {
+            const auto count = connected
+                ? recv(socket, packet.data(), static_cast<int>(packet.size()), 0)
+                : recvfrom(socket, packet.data(), static_cast<int>(packet.size()), 0, source.data(), &source.size);
             if (count == SOCKET_ERROR) {
                 const auto error = WSAGetLastError();
-                if (error == WSAEMSGSIZE || error == WSAECONNRESET) continue;
+                if (error == WSAEMSGSIZE || error == WSAECONNRESET) {
+                    rechecked = false;
+                    continue;
+                }
+                if (error == WSAEWOULDBLOCK && !rechecked && budget > 1) {
+                    // Clear FD_READ only after draining. Read once more to cover
+                    // packets arriving between the empty read and the reset.
+                    WSANETWORKEVENTS events{};
+                    if (WSAEnumNetworkEvents(socket, readable, &events) != 0) return false;
+                    rechecked = true;
+                    continue;
+                }
                 return error == WSAEWOULDBLOCK;
             }
+            rechecked = false;
             const auto header = receiver.unprotect(std::span(packet).first(count), data);
             if (header && !consume(*header, std::span(data).first(count - wire::headerSize - wire::authenticationSize),
                                    source)) return false;
         }
+        return true;
     }
 
+    std::size_t batchLimit{1};
     SOCKET socket{INVALID_SOCKET};
     WSAEVENT readable{WSA_INVALID_EVENT};
     wire::PacketCodec<Cipher> transmitter, receiver;
-    std::uint64_t frame{}, recoverySequence{};
+    std::atomic_uint64_t frame{};
+    std::uint64_t recoverySequence{};
     wire::FrameCheckpoint checkpoint;
     std::atomic_bool localLoss{};
-    std::atomic<Clock::time_point> protectUntil{};
+    wire::RepairProtection protection;
     std::array<std::atomic<std::shared_ptr<wire::PacketCache>>, 2> cache;
     std::atomic<std::shared_ptr<wire::PacketCache>> keyCache;
 };
@@ -150,10 +171,24 @@ std::unique_ptr<VideoLane> VideoLane::bind_to(SOCKET control, const wire::Key& k
     auto state = std::make_unique<State>(key);
     if (!state->transmitter.ready() || !state->receiver.ready()) return {};
     state->socket = socket(local.value.ss_family, SOCK_DGRAM, IPPROTO_UDP);
-    if (state->socket == INVALID_SOCKET || bind(state->socket, local.data(), local.size) != 0) return {};
+    if (state->socket == INVALID_SOCKET) return {};
+    if (bind(state->socket, local.data(), local.size) != 0) {
+        const auto error = WSAGetLastError();
+        // The control port can be occupied or excluded specifically for UDP.
+        // Keep the negotiated interface and let Windows choose an available port.
+        if (!host || (error != WSAEADDRINUSE && error != WSAEACCES)) return {};
+        local.port() = 0;
+        if (bind(state->socket, local.data(), local.size) != 0) return {};
+    }
     const int bytes = 1024 * 1024;
     setsockopt(state->socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes));
-    if (host) setsockopt(state->socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+    if (host) {
+        setsockopt(state->socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+        constexpr DWORD segment = wire::datagramSize;
+        if (setsockopt(state->socket, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
+                       reinterpret_cast<const char*>(&segment), sizeof(segment)) == 0)
+            state->batchLimit = wire::dataBatchSize;
+    }
     state->readable = WSACreateEvent();
     if (state->readable == WSA_INVALID_EVENT || WSAEventSelect(state->socket, state->readable, FD_READ) != 0) return {};
     return std::unique_ptr<VideoLane>(new VideoLane(std::move(state)));
@@ -172,7 +207,7 @@ bool VideoLane::announce(SOCKET control, std::uint16_t hostPort) {
     target.map_ipv4();
     target.port() = htons(hostPort);
     return ::connect(state_->socket, target.data(), target.size) == 0 &&
-           state_->emit(wire::Header{1, 0, 0, wire::Kind::open}, wire::pathProbe);
+           wire::send_path_probe(*state_, state_->transmitter, wire::Kind::open);
 }
 
 bool VideoLane::accept() {
@@ -182,12 +217,12 @@ bool VideoLane::accept() {
         if (WaitForSingleObject(state_->readable, static_cast<DWORD>(std::max(0ms, remaining).count())) != WAIT_OBJECT_0)
             return false;
         bool accepted{};
-        state_->drain([&](const wire::Header& header, auto, const Address& address) {
+        state_->drain<false>([&](const wire::Header& header, auto, const Address& address) {
             if (header.kind != wire::Kind::open) return true;
             accepted = ::connect(state_->socket, address.data(), address.size) == 0;
             return false;
         });
-        if (accepted) return state_->emit(wire::Header{1, 0, 0, wire::Kind::opened}, wire::pathProbe);
+        if (accepted) return wire::send_path_probe(*state_, state_->transmitter, wire::Kind::opened);
     }
     return false;
 }
@@ -216,17 +251,9 @@ bool VideoLane::send(std::span<const char> payload, const TimedFrameHeader& timi
     auto cache = slot.exchange({});
     if (!cache || cache.use_count() != 1) cache = std::make_shared<wire::PacketCache>();
     cache->begin(id, sizeof(timing) + payload.size());
-    const auto sent = wire::emit_frame(id, timing, payload, keyFrame, Clock::now() < state.protectUntil.load(),
-        [&](const auto& header, auto bytes) {
-            if (header.kind != wire::Kind::data) return state.emit(header, bytes);
-            if (header.index % wire::recoveryGroupSize == 0 && !cache->current()) return false;
-            const auto packet = cache->write(header.index);
-            const auto count = state.transmitter.protect(packet, header, bytes);
-            if (!count || !state.send_packet(packet.first(count))) return false;
-            cache->sent(header.index);
-            return true;
-        });
-    slot.store(std::move(cache));
+    slot.store(cache);
+    const auto sent = wire::send_cached_frame(state, state.transmitter, *cache, id, timing, payload,
+                                              keyFrame, state.protection.active(Clock::now()));
     if (!sent) state.localLoss.store(true);
     return sent;
 }
@@ -244,18 +271,20 @@ bool VideoLane::needs_key_frame() {
             const auto tryRepair = [&](const auto& slot) {
                 const auto cache = slot.load();
                 if (!cache) return false;
-                if (header.index == wire::finalFrameReplayIndex)
-                    return cache->replay_final_frame(header.frame, [&](auto packet) {
+                if (header.index == wire::wholeFrameReplayIndex) {
+                    const auto latest = state_->frame.load();
+                    return latest - header.frame <= 1 && cache->handle_replay(header.frame, recovery, [&](auto packet) {
                         return state_->send_packet(packet);
                     });
+                }
                 const auto packet = cache->read(header.frame, header.index);
                 return !packet.empty() && state_->send_packet(packet);
             };
             if (tryRepair(state_->cache[header.frame % state_->cache.size()]) || tryRepair(state_->keyCache))
-                state_->protectUntil.store(Clock::now() + 3s);
+                state_->protection.requested(Clock::now());
         } else if (header.kind == wire::Kind::recover && header.frame > state_->recoverySequence) {
             state_->recoverySequence = header.frame;
-            state_->protectUntil.store(Clock::now() + 3s);
+            state_->protection.requested(Clock::now());
             recovery = true;
         }
         return true;
@@ -263,24 +292,47 @@ bool VideoLane::needs_key_frame() {
     return recovery;
 }
 
-void VideoLane::receive(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver) {
+void VideoLane::receive(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver,
+                        wire::Receiver::Acquire acquire) {
     const StopEvent cancelled(stop);
     if (!cancelled) return;
-    wire::Receiver frames;
+    wire::Receiver frames(std::move(acquire));
     auto nextRecovery = Clock::time_point{};
     std::uint64_t request{};
-    const HANDLE handles[]{cancelled.get(), state_->readable};
+    // A coarse socket timeout can consume the entire repair window in one tick.
+    const std::unique_ptr<void, decltype(&CloseHandle)> timer{
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                               TIMER_MODIFY_STATE | SYNCHRONIZE), CloseHandle};
+    const HANDLE handles[]{cancelled.get(), state_->readable, timer.get()};
+    constexpr auto never = Clock::time_point::max();
+    auto armed = never;
     while (!stop.stop_requested()) {
         auto due = frames.next_expiration();
         if (frames.needs_key_frame_request()) due = std::min(due, nextRecovery);
-        const auto wait = due == Clock::time_point::max() ? INFINITE :
-            static_cast<DWORD>(std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(due - Clock::now())).count());
-        const auto ready = WaitForMultipleObjects(2, handles, FALSE, wait);
+        if (due == never && armed != never) {
+            CancelWaitableTimer(timer.get());
+            armed = never;
+        }
+        DWORD wait = INFINITE;
+        if (due != never && due < armed) {
+            const auto remaining = due - Clock::now();
+            LARGE_INTEGER delay{};
+            using Tick = std::chrono::duration<long long, std::ratio<1, 10000000>>;
+            delay.QuadPart = -std::max<long long>(1, std::chrono::ceil<Tick>(remaining).count());
+            if (timer && SetWaitableTimer(timer.get(), &delay, 0, nullptr, nullptr, FALSE))
+                armed = due;
+            else {
+                armed = never;
+                wait = static_cast<DWORD>(std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(remaining)).count());
+            }
+        }
+        const auto ready = WaitForMultipleObjects(armed == never ? 2 : 3, handles, FALSE, wait);
+        if (ready == WAIT_OBJECT_0 + 2) armed = never;
         if (ready == WAIT_OBJECT_0 || ready == WAIT_FAILED) return;
         if (ready == WAIT_OBJECT_0 + 1 && !state_->drain([&](const auto& header, auto payload, const auto&) {
                 if (stop.stop_requested()) return false;
                 const auto now = Clock::now();
-                frames.accept(header, payload, now);
+                if (!frames.accept(header, payload, now)) return true;
                 while (auto frame = frames.take(now)) {
                     if (!deliver(std::move(*frame))) return false;
                 }

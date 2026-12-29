@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
-  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="1.4.186" Scope="perMachine"
+  <Package Name="FW3 Transfer" Manufacturer="FW3" Version="$(var.Version)" Scope="perMachine"
            UpgradeCode="11BA849D-956A-41EE-B272-BBCC0C8BF855">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of FW3 Transfer is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -10,6 +10,16 @@
       <Directory Id="INSTALLFOLDER" Name="FW3 Transfer">
         <Component Id="AndroidToolsScript" Guid="*" Bitness="always64">
           <File Source="$(var.AndroidToolsScript)" KeyPath="yes" />
+        </Component>
+        <Component Id="UpdateService" Guid="*" Bitness="always64">
+          <File Id="UpdateExe" Source="$(var.Updater)" KeyPath="yes" />
+          <ServiceInstall Id="UpdateInstall" Name="FW3Update" DisplayName="FW3 Windows App Updates"
+                          Description="Checks signed FW3 releases and updates installed applications when not in use."
+                          Type="ownProcess" Start="auto" ErrorControl="normal" />
+          <ServiceControl Id="UpdateControl" Name="FW3Update" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          <RemoveFile Id="RemoveStagedUpdates" Name="FW3Update-*.msi" On="uninstall" />
+          <RemoveFile Id="RemoveStagedCatalog" Name="FW3Update-catalog.p7m" On="uninstall" />
+          <RemoveFile Id="RemoveStagedTemps" Name="FW3Update-*.tmp" On="uninstall" />
         </Component>
         <Component Id="RemoteService" Guid="*" Bitness="always64">
           <File Source="$(var.Service)" KeyPath="yes" />
@@ -47,6 +57,8 @@
                                   Protocol="tcp" Scope="any" Profile="private" />
             <fw:FirewallException Id="GuiRelayEnrollment" Name="FW3 Transfer (relay invitations)" Port="47642"
                                   Protocol="tcp" Scope="localSubnet" Profile="private" />
+            <fw:FirewallException Id="GuiPublicEnrollment" Name="FW3 Transfer (local device invitations)" Port="47642"
+                                  Protocol="tcp" Scope="localSubnet" Profile="public" />
             <?if $(var.Remote) = ON ?>
               <fw:FirewallException Id="GuiRemoteTcp" Name="FW3 Transfer (remote control)" Port="47640"
                                     Protocol="tcp" Scope="localSubnet" Profile="private" />
@@ -187,6 +199,7 @@
       <ComponentRef Id="Cli" />
       <ComponentRef Id="AndroidToolsScript" />
       <ComponentRef Id="RemoteService" />
+      <ComponentRef Id="UpdateService" />
       <ComponentRef Id="ConsentWorker" />
       <?if $(var.ConsentCertificate) != "" ?>
       <ComponentRef Id="ConsentPublicCertificate" />

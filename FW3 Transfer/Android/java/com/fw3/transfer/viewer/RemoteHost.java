@@ -17,6 +17,7 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -371,6 +372,9 @@ public final class RemoteHost extends Service {
         int initialRate = requestedRate(message);
         var ending = new AtomicBoolean();
         var input = new RemoteInput.Session();
+        var callbacks = new HandlerThread("FW3 encoder callbacks");
+        var events = transport.encoderEvents();
+        Runnable inputChanged = events::signal;
         var encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         Surface surface = null;
         Thread reader = null;
@@ -386,6 +390,21 @@ public final class RemoteHost extends Service {
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             // A still screen may only produce one frame. Give buffered decoders a follow-up sample.
             format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L);
+            callbacks.start();
+            encoder.setCallback(new MediaCodec.Callback() {
+                @Override public void onInputBufferAvailable(MediaCodec codec, int index) {
+                    // The virtual display writes to the input surface.
+                }
+                @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat changed) {
+                    events.offer(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED, 0, 0, 0, 0, changed);
+                }
+                @Override public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
+                    events.offer(index, info.offset, info.size, info.presentationTimeUs, info.flags, null);
+                }
+                @Override public void onError(MediaCodec codec, MediaCodec.CodecException error) {
+                    events.fail(error);
+                }
+            }, new Handler(callbacks.getLooper()));
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface = encoder.createInputSurface();
             encoder.start();
@@ -396,16 +415,23 @@ public final class RemoteHost extends Service {
             socket.setSoTimeout(20000);
             updateNotification("등록한 PC에 이 기기의 화면을 공유하는 중");
             Log.i("FW3Host", "Authenticated H.264 session: " + width + "x" + height);
-            reader = new Thread(() -> readInput(transport, plain, input, encoder, requestedWidth, requestedHeight,
-                    width, height, initialRate, ending, message),
-                "FW3 Android remote input");
+            reader = new Thread(() -> {
+                try {
+                    readInput(transport, plain, input, encoder, requestedWidth, requestedHeight,
+                              width, height, initialRate, ending, message);
+                } finally { events.close(); }
+            }, "FW3 Android remote input");
             reader.start();
-            encode(transport, plain, encoder, (capabilities & CAPABILITY_INPUT_STATUS) != 0);
+            boolean reportInput = (capabilities & CAPABILITY_INPUT_STATUS) != 0;
+            if (reportInput) RemoteInput.connectionListener.set(inputChanged);
+            encode(transport, plain, encoder, events, reportInput);
         } catch (Exception problem) {
             if (!stopped && reader == null && !plain.isClosed()) reportScreenFailure(transport);
             throw problem;
         } finally {
             ending.set(true);
+            RemoteInput.connectionListener.compareAndSet(inputChanged, null);
+            events.close();
             input.close();
             activeInput.compareAndSet(input, null);
             close(plain);
@@ -420,7 +446,10 @@ public final class RemoteHost extends Service {
                     } finally {
                         synchronized (encoder) {
                             try { if (started) encoder.stop(); }
-                            finally { encoder.release(); }
+                            finally {
+                                try { encoder.release(); }
+                                finally { callbacks.quit(); }
+                            }
                         }
                     }
                 }
@@ -521,8 +550,9 @@ public final class RemoteHost extends Service {
         }
     }
 
-    private void encode(Transport transport, Socket plain, MediaCodec encoder, boolean reportInput) throws Exception {
-        var info = new MediaCodec.BufferInfo();
+    private void encode(Transport transport, Socket plain, MediaCodec encoder, EncoderEvents<MediaFormat> events,
+                        boolean reportInput) throws Exception {
+        var info = new EncoderEvents.Event<MediaFormat>();
         var config = new AvcParameters();
         byte[] packet = EMPTY;
         final int prefix = timedFramePrefixSize();
@@ -551,18 +581,19 @@ public final class RemoteHost extends Service {
                 send(transport, 9, EMPTY);
                 nextKeepAlive = now + 2000;
             }
-            int index = encoder.dequeueOutputBuffer(info, transport.videoEncoderWaitMicros());
+            if (!events.next(info, nextKeepAlive - SystemClock.elapsedRealtime())) continue;
+            int index = info.index;
             if (stopped || plain.isClosed()) {
                 if (index >= 0) encoder.releaseOutputBuffer(index, false);
                 return;
             }
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                var format = encoder.getOutputFormat();
+                var format = info.format;
                 config.update(format.getByteBuffer("csd-0"));
                 config.update(format.getByteBuffer("csd-1"));
             }
             if (index < 0) continue;
-            long outputReady = System.nanoTime();
+            long outputReady = info.readyAt;
             int length = 0;
             try {
                 if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0)

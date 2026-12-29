@@ -22,7 +22,8 @@ public:
     bool send(std::span<const char> payload, const TimedFrameHeader& timing);
     void checkpoint();
     bool needs_key_frame();
-    void receive(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver);
+    void receive(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver,
+                 video_datagram::Receiver::Acquire acquire = {});
 
 private:
     struct State;

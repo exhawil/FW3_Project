@@ -16,20 +16,7 @@
 
 namespace fw3::transfer::linux_host {
 
-volatile std::sig_atomic_t stopping = 0;
-
 namespace {
-
-void request_stop(int) { stopping = 1; }
-
-void install_signals() {
-    struct sigaction action{};
-    action.sa_handler = request_stop;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, nullptr);
-    sigaction(SIGTERM, &action, nullptr);
-    std::signal(SIGPIPE, SIG_IGN);
-}
 
 void usage(std::ostream& output) {
     output << "FW3 Transfer Linux remote host\n"
@@ -55,18 +42,13 @@ Fd bind_address(in_addr address, unsigned short port = remote::port) {
     return fd;
 }
 
-void wait(std::span<pollfd> events, std::chrono::milliseconds timeout) {
-    if (poll(events.data(), events.size(), static_cast<int>(std::max(0ms, timeout).count())) < 0 && errno != EINTR)
-        throw std::runtime_error(std::string("Poll failed: ") + std::strerror(errno));
-}
-
 Frame first_frame(Desktop& desktop, Connection& viewer) {
     const auto deadline = Clock::now() + 6s;
     while (!stopping && desktop.open() && Clock::now() < deadline) {
         Frame frame;
         if (desktop.take(frame)) return frame;
         std::array<pollfd, 2> fds{{{desktop.fd(), POLLIN, 0}, {viewer.fd(), 0, 0}}};
-        wait(fds, 500ms);
+        wait_events(fds, deadline);
         if (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) throw std::runtime_error("Viewer disconnected");
     }
     throw std::runtime_error("No PipeWire desktop frame arrived");
@@ -114,6 +96,7 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
     SpeakerCapture speaker;
     viewer.send(Message::videoRate, payload);
     auto sendBy = Clock::now() + 2s;
+    remote::IdleFrameCheckpoints idle;
     auto lastSend = Clock::duration::zero();
     unsigned lastSequence = frame.sequence - 1;
     std::uint32_t captured{}, skipped{};
@@ -125,13 +108,17 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
             {presence ? presence->network_changes() : -1, POLLIN, 0}, {speaker.fd(), POLLIN, 0},
             {viewer.video_feedback_fd(), POLLIN, 0}}};
         const bool bufferedInput = viewer.pending();
-        if (!haveFrame && !bufferedInput) {
-            const auto deadline = std::min(sendBy, encoder->deadline());
-            wait(fds, std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()));
+        if (!haveFrame) {
+            const auto deadline = idle.deadline(std::min(sendBy, encoder->deadline()));
+            wait_events(fds, bufferedInput ? Clock::time_point{} : deadline);
+            if (stopping || !desktop.open()) break;
         }
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return;
-        if ((fds[0].revents & POLLIN) || bufferedInput) {
-            const auto type = viewer.receive(payload);
+        const bool readable = bufferedInput || (fds[0].revents & POLLIN);
+        for (unsigned i = 0; readable && i < ControlStream::burst && (!i || viewer.pending()); ++i) {
+            const auto message = viewer.try_receive(payload);
+            if (!message) break;
+            const auto type = *message;
             if (type == Message::videoRate) {
                 const auto nextRate = static_cast<unsigned char>(payload[0]);
                 if (nextRate != rate && valid_rate(nextRate)) {
@@ -158,11 +145,13 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
                 speaker.enable(payload[0] != 0);
             } else if (type != Message::keepAlive) {
                 desktop.input(type, payload, dimensions, frame.size);
+                if (type == Message::linuxText) OPENSSL_cleanse(payload.data(), payload.size());
             }
+            if (refreshFrame || type == Message::linuxText) break;
         }
         if (fds[1].revents & POLLIN) haveFrame = desktop.take(frame);
         if (viewer.video_needs_key_frame()) {
-            encoder = std::make_unique<Encoder>(dimensions, rate, fps);
+            encoder->request_key_frame();
             cadence = CaptureCadence(fps);
             refreshFrame = true;
         }
@@ -174,8 +163,7 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
         if (fds[3].revents & POLLIN) presence->network_changed();
         if (speaker.fd() == fds[4].fd && fds[4].revents) speaker.dispatch();
         if (const auto state = speaker.state_change()) viewer.send(Message::audioStatus, {&*state, 1});
-        for (auto samples = speaker.take(); !samples.empty(); samples = speaker.take())
-            viewer.send(Message::audioSamples, samples);
+        speaker.drain([&](auto samples) { viewer.send(Message::audioSamples, samples); });
         const auto packet = haveFrame && (fps == 60 || cadence.accept(frame.captured))
             ? encoder->encode(frame) : encoder->drain_due(Clock::now());
         if (packet && !packet->bytes.empty()) {
@@ -188,10 +176,12 @@ void stream(Desktop& desktop, Connection& viewer, Presence* presence, Dimensions
                 micros(packet->started - packet->captured), micros(lastSend)}, remote::monotonic_microseconds(sendStart)};
             viewer.send_frame(packet->bytes, timing);
             lastSend = Clock::now() - sendStart;
-            if (!viewer.uses_video_datagrams()) sendBy = Clock::now() + 2s;
+            if (viewer.uses_video_datagrams()) idle.sent(Clock::now());
+            else sendBy = Clock::now() + 2s;
             lastSequence = packet->sequence;
         }
         haveFrame = false;
+        if (idle.take(Clock::now())) viewer.send_video_checkpoint();
         if (Clock::now() >= sendBy) {
             viewer.send(Message::keepAlive);
             sendBy = Clock::now() + 2s;
@@ -215,7 +205,8 @@ int host(EVP_PKEY* key, std::span<const std::string_view> viewers, const std::st
     while (!stopping && desktop.open()) {
         std::array<pollfd, 4> fds{{{listener.get(), POLLIN, 0}, {desktop.fd(), POLLIN, 0},
             {presence ? presence->socket() : -1, POLLIN, 0}, {presence ? presence->network_changes() : -1, POLLIN, 0}}};
-        wait(fds, 1000ms);
+        wait_events(fds);
+        if (stopping || !desktop.open()) break;
         if (fds[1].revents & POLLIN) {
             Frame unused;
             desktop.take(unused);
@@ -264,7 +255,7 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
     const auto valid_rate = [&](unsigned rate) {
         return remote::valid_video_rate(rate, remote::supports_4k_low_rates(size.width, size.height));
     };
-    std::vector<char> fromViewer, fromWorker;
+    std::vector<char> fromViewer;
     if (viewer.receive(fromViewer) != Message::videoRate || !valid_rate(static_cast<unsigned char>(fromViewer[0])))
         throw std::runtime_error("Invalid initial video bitrate");
     auto rate = static_cast<unsigned char>(fromViewer[0]);
@@ -276,6 +267,7 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
     auto restartAt = Clock::now();
     auto frameDeadline = restartAt + 20s;
     auto keepAlive = restartAt + 2s;
+    remote::IdleFrameCheckpoints idle;
     bool receivedFrame{}, wantsAudio{}, pendingFpsChange{};
     std::string workerError;
     const auto acknowledgeFps = [&] {
@@ -312,15 +304,24 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
         std::array<pollfd, 6> events{{{viewer.fd(), static_cast<short>(canReadViewer ? POLLIN : 0), 0},
             {worker ? worker->pipe().fd() : -1, workerEvents, 0},
             {presence ? presence->socket() : -1, POLLIN, 0}, {presence ? presence->network_changes() : -1, POLLIN, 0},
-            {enrollment.fd(), POLLIN, 0}, {viewer.video_feedback_fd(), POLLIN, 0}}};
+            // Leave feedback queued until a recovery request can actually be forwarded.
+            {enrollment.fd(), POLLIN, 0}, {worker && canReadViewer ? viewer.video_feedback_fd() : -1, POLLIN, 0}}};
         const bool bufferedInput = canReadViewer && viewer.pending();
-        wait(events, bufferedInput ? 0ms : 250ms);
+        const auto packetDeadline = worker ? worker->pipe().receive_deadline() : Clock::time_point::max();
+        auto wake = idle.deadline(std::min(keepAlive, packetDeadline));
+        if (!receivedFrame) wake = std::min(wake, frameDeadline);
+        if (session && !worker) wake = std::min(wake, restartAt);
+        wait_events(events, bufferedInput ? Clock::time_point{} : wake);
+        if (stopping) break;
         if (events[3].revents & POLLIN) presence->network_changed();
         if (events[2].revents & POLLIN) presence->receive();
         if (events[4].revents & POLLIN) enrollment.receive();
         if (events[0].revents & (POLLHUP | POLLERR | POLLNVAL)) return;
-        if (canReadViewer && ((events[0].revents & POLLIN) || bufferedInput)) {
-            const auto type = viewer.receive(fromViewer);
+        const bool readable = canReadViewer && (bufferedInput || (events[0].revents & POLLIN));
+        for (unsigned i = 0; readable && i < ControlStream::burst && (!i || viewer.pending()); ++i) {
+            const auto message = viewer.try_receive(fromViewer);
+            if (!message) break;
+            const auto type = *message;
             if (type == Message::audioControl) wantsAudio = fromViewer[0] != 0;
             if (type == Message::videoRate && !worker) {
                 const auto wanted = static_cast<unsigned char>(fromViewer[0]);
@@ -341,34 +342,7 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
                 }
             }
             if (type == Message::linuxText) OPENSSL_cleanse(fromViewer.data(), fromViewer.size());
-        }
-        if (worker && (events[1].revents & POLLIN)) {
-            std::optional<Message> message;
-            try { message = worker->pipe().receive(fromWorker); }
-            catch (const std::exception& error) { workerError = error.what(); }
-            if (message == Message::timedFrame && fromWorker.size() > sizeof(remote::TimedFrameHeader)) {
-                const auto timing = remote::read_timed_frame_header(fromWorker.data());
-                if (!timing.valid()) throw std::runtime_error("Invalid graphical session timing");
-                viewer.send_frame(std::span(fromWorker).subspan(sizeof(timing)), timing);
-                receivedFrame = true;
-                if (!viewer.uses_video_datagrams()) keepAlive = Clock::now() + 2s;
-            } else if (message == Message::videoRate && fromWorker.size() == 1 &&
-                       valid_rate(static_cast<unsigned char>(fromWorker[0]))) {
-                rate = static_cast<unsigned char>(fromWorker[0]);
-                viewer.send(Message::videoRate, fromWorker);
-            } else if (message == Message::sourceFps && fromWorker.size() == 1 &&
-                       (fromWorker[0] == 30 || fromWorker[0] == 60)) {
-                fps = static_cast<unsigned char>(fromWorker[0]);
-                acknowledgeFps();
-            } else if (message == Message::audioSamples && fromWorker.size() == remote::audioPacketBytes) {
-                if (wantsAudio && !session->greeter) viewer.send(Message::audioSamples, fromWorker);
-            } else if (message == Message::audioStatus && fromWorker.size() == 1 &&
-                       static_cast<unsigned char>(fromWorker[0]) <= 2) {
-                if (wantsAudio && !session->greeter) viewer.send(Message::audioStatus, fromWorker);
-            } else {
-                if (message == Message::status) workerError.assign(fromWorker.begin(), fromWorker.end());
-                events[1].revents |= POLLHUP;
-            }
+            if (worker && (!worker->pipe().accepts_control() || (events[1].revents & POLLHUP))) break;
         }
         // A worker sending a frame may not be reading controls yet. Do not wait for it here.
         if (worker && worker->pipe().accepts_control() && viewer.video_needs_key_frame())
@@ -377,6 +351,42 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
             try { worker->pipe().flush_controls(); }
             catch (const std::exception& error) {
                 workerError = error.what();
+                events[1].revents |= POLLHUP;
+            }
+        }
+        if (worker && Clock::now() >= packetDeadline) {
+            workerError = "Graphical session packet timed out";
+            events[1].revents |= POLLHUP;
+        } else if (worker && (events[1].revents & POLLIN)) {
+            std::span<const char> fromWorker;
+            std::optional<Message> message;
+            try { message = worker->pipe().receive(fromWorker); }
+            catch (const std::exception& error) {
+                workerError = error.what();
+                events[1].revents |= POLLHUP;
+            }
+            if (message == Message::timedFrame) {
+                const auto timing = remote::read_timed_frame_header(fromWorker.data());
+                if (!timing.valid()) throw std::runtime_error("Invalid graphical session timing");
+                viewer.send_frame(std::span(fromWorker).subspan(sizeof(timing)), timing);
+                receivedFrame = true;
+                if (viewer.uses_video_datagrams()) idle.sent(Clock::now());
+                else keepAlive = Clock::now() + 2s;
+            } else if (message == Message::videoRate &&
+                       valid_rate(static_cast<unsigned char>(fromWorker[0]))) {
+                rate = static_cast<unsigned char>(fromWorker[0]);
+                viewer.send(Message::videoRate, fromWorker);
+            } else if (message == Message::sourceFps &&
+                       (fromWorker[0] == 30 || fromWorker[0] == 60)) {
+                fps = static_cast<unsigned char>(fromWorker[0]);
+                acknowledgeFps();
+            } else if (message == Message::audioSamples) {
+                if (wantsAudio && !session->greeter) viewer.send(Message::audioSamples, fromWorker);
+            } else if (message == Message::audioStatus &&
+                       static_cast<unsigned char>(fromWorker[0]) <= 2) {
+                if (wantsAudio && !session->greeter) viewer.send(Message::audioStatus, fromWorker);
+            } else if (message) {
+                if (message == Message::status) workerError.assign(fromWorker.begin(), fromWorker.end());
                 events[1].revents |= POLLHUP;
             }
         }
@@ -389,6 +399,7 @@ void login_session(Connection& viewer, const char* address, Dimensions size, Pre
             if (receivedFrame) frameDeadline = restartAt + 15s;
             receivedFrame = false;
         }
+        if (idle.take(Clock::now())) viewer.send_video_checkpoint();
         if (Clock::now() >= keepAlive) {
             viewer.send(Message::keepAlive);
             keepAlive = Clock::now() + 2s;
@@ -428,7 +439,8 @@ int login_host(EVP_PKEY* key, std::span<const std::string_view> viewers, const s
     while (!stopping) {
         std::array<pollfd, 4> events{{{listener.get(), POLLIN, 0}, {presence ? presence->socket() : -1, POLLIN, 0},
             {presence ? presence->network_changes() : -1, POLLIN, 0}, {enrollment.fd(), POLLIN, 0}}};
-        wait(events, 1000ms);
+        wait_events(events);
+        if (stopping) break;
         if (events[2].revents & POLLIN) presence->network_changed();
         if (events[1].revents & POLLIN) presence->receive();
         if (events[3].revents & POLLIN) enrollment.receive();

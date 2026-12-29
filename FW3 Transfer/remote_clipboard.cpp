@@ -460,7 +460,9 @@ struct Outbound {
             if (entry.size == 0) advance();
             return buffer;
         }
-        const auto count = static_cast<DWORD>(std::min<std::uint64_t>(clipboardPacket - 1, entry.size - offset));
+        // One TLS record including the channel header and clipboard opcode.
+        constexpr size_t body = 16 * 1024 - 5 - 1;
+        const auto count = static_cast<DWORD>(std::min<std::uint64_t>(body, entry.size - offset));
         buffer.resize(static_cast<size_t>(count) + 1);
         buffer.front() = '+';
         if (entry.type == 'f') {
@@ -644,11 +646,13 @@ struct Clipboard::State {
         if (message == WM_CLOSE) { PostQuitMessage(0); return 0; }
         if (state && (message == preparePaste || message == WM_CLIPBOARDUPDATE ||
                       (message == WM_TIMER && w == retryTimer))) {
+            const bool paste = message == preparePaste;
+            if (paste && state->preparation.load() != w) return 0;
             KillTimer(hwnd, retryTimer);
-            try {
-                const bool prepared = state->changed(hwnd, message == preparePaste);
-                return message == preparePaste && prepared;
-            } catch (...) {}
+            bool prepared{};
+            try { prepared = state->changed(hwnd, paste); } catch (...) {}
+            if (paste && state->preparation.compare_exchange_strong(w, w | (prepared ? 1u : 2u)))
+                if (state->wake) state->wake();
             return 0;
         }
         return DefWindowProcW(hwnd, message, w, l);
@@ -702,6 +706,8 @@ struct Clipboard::State {
     std::mutex mutex;
     std::optional<Entries> newest;
     std::atomic_bool waiting{};
+    // Low two bits encode pending, ready or failed. Ignore late completions after cancellation.
+    std::atomic<WPARAM> preparation{};
     std::unique_ptr<Outbound> sending;
     std::unique_ptr<Inbound> receiving;
     std::jthread listener;
@@ -711,10 +717,17 @@ Clipboard::Clipboard(fs::path directory, std::function<void()> wake)
     : state_(std::make_unique<State>(std::move(directory), std::move(wake))) {}
 Clipboard::~Clipboard() = default;
 bool Clipboard::ready() const noexcept { return state_->waiting.load(); }
-bool Clipboard::prepare_paste() {
-    if (!state_->window) return true;
-    DWORD_PTR prepared{};
-    return SendMessageTimeoutW(state_->window, preparePaste, 0, 0, SMTO_ABORTIFHUNG, 1500, &prepared) && prepared;
+void Clipboard::request_paste() {
+    const WPARAM ticket = (state_->preparation.load() & ~WPARAM{3}) + 4;
+    state_->preparation.store(ticket);
+    if (!state_->window || !PostMessageW(state_->window, preparePaste, ticket, 0))
+        state_->preparation.store(ticket | 2);
+}
+
+std::optional<bool> Clipboard::paste_result() const noexcept {
+    const auto result = state_->preparation.load() & 3;
+    if (!result) return {};
+    return result == 1;
 }
 
 Bytes Clipboard::next(bool allowReplacement) {

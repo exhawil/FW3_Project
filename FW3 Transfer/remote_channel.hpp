@@ -96,6 +96,8 @@ inline std::int64_t monotonic_microseconds(std::chrono::steady_clock::time_point
     return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
 }
 
+struct Outgoing;
+class IncomingFrames;
 class Channel {
 public:
     ~Channel();
@@ -104,6 +106,7 @@ public:
 
     // One reader and one writer may run at the same time. Stopping interrupts both.
     void send(Message type, std::span<const char> payload = {});
+    void send_inputs(std::span<const Outgoing> messages);
     // When supplied, video receives timed frames and payload receives all other messages.
     using ReceiveBuffer = std::function<std::vector<char>&(Message, std::size_t)>;
     Message receive(std::vector<char>& payload, std::chrono::microseconds* bodyRead = nullptr,
@@ -111,10 +114,11 @@ public:
     void send_timed_frame(std::span<const char> payload, const FrameMeasurements& measurements,
                           std::chrono::steady_clock::time_point sendStart);
     void configure_video_transport();
+    void send_video_checkpoint();
     [[nodiscard]] bool uses_video_datagrams() const noexcept;
     [[nodiscard]] bool video_needs_key_frame();
     [[nodiscard]] void* video_feedback_event() const noexcept;
-    void receive_video_datagrams(std::stop_token stop, const std::function<bool(std::vector<char>&&)>& deliver);
+    void receive_video_datagrams(std::stop_token stop, IncomingFrames& incoming);
     [[nodiscard]] Mode receive_ready(Mode requested);
     void stop() noexcept;
     [[nodiscard]] std::stop_token stop_token() const noexcept;

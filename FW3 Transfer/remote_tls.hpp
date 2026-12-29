@@ -25,9 +25,12 @@ public:
 
     [[nodiscard]] const Binding& binding() const;
     [[nodiscard]] bool buffered() const noexcept;
+    // Borrow authenticated plaintext until the next read on this stream.
+    [[nodiscard]] std::span<const char> read_view(std::size_t limit);
     std::size_t read_some(std::span<char> bytes);
     void read(std::span<char> bytes);
-    void write(std::span<const char> bytes, std::span<const char> tail = {});
+    enum class Batch { normal, background };
+    void write(std::span<const char> bytes, std::span<const char> tail = {}, Batch batch = Batch::normal);
 
 private:
     struct State;
