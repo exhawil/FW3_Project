@@ -31,8 +31,6 @@ void launch_editor(const fs::path& executable, const fs::path& file);
 int run_command(const fs::path& cli, std::span<const std::wstring> args, const Sink& output,
                 std::string& diagnostics, std::string_view input = {});
 fs::path find_textview();
-int run_textview(const fs::path& cli, std::span<const std::wstring> args, const Sink& output,
-                 std::string& diagnostics);
 std::string textview_output(const fs::path& cli, std::span<const std::wstring> args, size_t limit);
 
 struct Encoding {

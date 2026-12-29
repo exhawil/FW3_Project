@@ -83,12 +83,13 @@ public:
     uint32_t count() const {
         return reader ? static_cast<uint32_t>(reader->rows.size()) : mz_zip_reader_get_num_files(zip.get());
     }
-    ListingRow row(uint32_t index) const {
+    const ListingRow& row(uint32_t index, ListingRow& scratch) const {
         if (reader) return reader->rows[index];
         mz_zip_archive_file_stat entry{};
         if (!mz_zip_reader_file_stat(zip.get(), index, &entry)) fail("Cannot read ZIP entry");
-        return {wide(zip_filename(*zip, index), (entry.m_bit_flag & 0x800) ? CP_UTF8 : 437),
+        scratch = {wide(zip_filename(*zip, index), (entry.m_bit_flag & 0x800) ? CP_UTF8 : 437),
                 entry.m_uncomp_size, entry.m_is_directory != 0, 0, 0};
+        return scratch;
     }
     bool write_entry(HANDLE output, uint32_t index) {
         if (index >= count()) return send(output, Status::invalid);
@@ -153,8 +154,9 @@ static int run(const fs::path& path) {
     if (count > fw3::image_pipe::maxEntries) { send(output, Status::tooLarge); return 1; }
     if (!send(output, Status::ok) || !send(output, count)) return 1;
     fw3::image_pipe::CatalogWriter catalog(output);
+    ListingRow scratch{};
     for (uint32_t index = 0; index < count; ++index) {
-        const auto item = session->row(index);
+        const auto& item = session->row(index, scratch);
         const auto length = static_cast<uint32_t>(item.name.size());
         const uint32_t directory = item.directory ? 1 : 0;
         if (length > 32767 || !catalog.put(length) || !catalog.put(item.name.data(), length * sizeof(wchar_t))

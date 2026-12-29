@@ -303,6 +303,6 @@ struct SaveOptions {
 bool load(const std::filesystem::path& path, Document& doc, FileRevision* revision = nullptr);
 SaveResult save_with_options(const std::filesystem::path& path, const Document& doc,
                              SaveOptions options, FileRevision* revision = nullptr);
-bool save(const std::filesystem::path& path, const Document& doc);
+std::optional<std::string> save_and_serialize(const std::filesystem::path& path, const Document& doc);
 
 } // namespace fw3::design

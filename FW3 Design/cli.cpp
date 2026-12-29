@@ -835,7 +835,10 @@ int wmain(int argc, wchar_t** argv) {
             return output_status("cannot write the prompt to stdout.");
         }
         if (command == L"write" && argc == 4) {
-            if (!design::save(argv[3], doc)) return fail("cannot save the destination.");
+            const auto contents = design::save_and_serialize(argv[3], doc);
+            if (!contents) return fail("cannot save the destination.");
+            std::cout << *contents;
+            return output_status("cannot write JSON to stdout.");
         } else if (command == L"merge") {
             if (const int status = merge(Args(argv + 3, argc - 3), doc)) return status;
         } else if (command == L"console" && argc >= 4) {

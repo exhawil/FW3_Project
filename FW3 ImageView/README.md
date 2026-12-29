@@ -95,6 +95,8 @@ Windows x64용 C++20 이미지 뷰어입니다. 화면은 FW3 UI Core와 Windows
 .\fw3image.exe info 'D:\사진\album.zip' --page 12
 .\fw3image.exe info 'D:\사진\image.jpg'
 .\fw3image.exe preview 'D:\사진\image.jpg' 800 600
+.\fw3image.exe preview 'D:\사진\album.zip' 800 600 --page 12
+.\fw3image.exe preview 'D:\사진\album.zip' 800 600 --entry '내지/12.png'
 .\fw3image.exe save 'D:\사진\image.jpg' --output 'D:\사진\small.webp' --scale 50 --quality 85
 .\fw3image.exe save 'D:\사진\album.zip' --page 12 --output 'D:\사진\page12.png' --scale 400 --interpolation spanv2
 .\fw3image.exe register
@@ -105,6 +107,7 @@ Windows x64용 C++20 이미지 뷰어입니다. 화면은 FW3 UI Core와 Windows
 - `fw3image.exe open <폴더>`는 폴더 보기로 창을 엽니다.
 - `list`와 `info`는 창을 만들지 않고 UTF-8 JSON을 표준 출력에 기록합니다. `list`는 픽셀을 읽지 않습니다. `info`는 픽셀 디코딩 없이 크기와 프레임 수를 읽습니다.
 - `preview`는 창 없이 표시 영역에 맞춘 BGRA 이미지를 바이너리 표준 출력으로 씁니다. FW3 앱 간 미리 보기용 헤더는 UI Core의 `Fw3PreviewWire.hpp`에 있습니다.
+- `fw3image preview --stdin WIDTH HEIGHT --bytes N`은 파이프나 리디렉션된 파일에서 인코딩된 이미지 N바이트를 읽습니다. N은 1~104,857,600이고 양쪽 크기는 각각 1~2,048입니다. 입력을 전부 보낸 다음 출력에서 FWP1 헤더 16바이트와 픽셀을 읽으세요. 헤더의 32비트 정수 네 개는 리틀 엔디언으로 매직 값, 너비, 높이, 알파 유무입니다. 픽셀은 위에서 아래로 4바이트씩 이어집니다. 알파가 있으면 미리 곱한 값입니다.
 - `save`는 창을 만들지 않고 출력 확장자로 포맷을 고릅니다. `--scale`은 1~1000%이며 기본값은 100%입니다. `--interpolation`은 `auto`, `nearest`, `linear`, `cubic`, `area`, `fsr`, `artcnn`, `spanv2` 중 하나를 받습니다. 명령별 설정을 사용하며 기존 출력 파일을 덮어쓰려면 `--overwrite`를 지정합니다. 포맷별 옵션은 `--help`에 있습니다.
 - `list`의 `pages`는 `page`와 `entry` 객체의 배열입니다. `info`는 `name`, `page`, `pages`, `width`, `height`, `frames`를 반환합니다. 두 명령의 JSON 스키마 버전은 `version: 1`입니다.
 - 압축 페이지는 1부터 시작합니다. `--entry`에는 `list`의 `entry` 문자열을 그대로 전달합니다. 종료 코드는 성공 시 0, 작업 실패 시 1, 인수 오류 시 2입니다.

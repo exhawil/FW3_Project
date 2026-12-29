@@ -1,6 +1,7 @@
 #include "control.hpp"
 #include <iostream>
-#include <iterator>
+#include <io.h>
+#include <cstdio>
 
 int wmain(int argc,wchar_t** argv){
     if(argc==2 && std::wstring_view(argv[1])==L"--help"){
@@ -33,11 +34,15 @@ int wmain(int argc,wchar_t** argv){
     if((argc!=base+4 && argc!=base+5) || !nexus::operation(argv[1])){std::cerr<<"See fw3nexusctl --help\n";return 2;}
     std::string input;
     if(nexus::privileged(argv[1])){
-        char byte{};
-        while(std::cin.get(byte)){
-            input.push_back(byte);
-            if(input.size()>16384){std::cerr<<"Management input exceeds 16 KiB.\n";return 2;}
+        if(_isatty(_fileno(stdin))){std::cerr<<"Pipe management JSON to stdin.\n";return 2;}
+        constexpr size_t limit=16384;
+        input.resize(limit+1);
+        std::cin.read(input.data(),static_cast<std::streamsize>(input.size()));
+        input.resize(static_cast<size_t>(std::cin.gcount()));
+        if(std::cin.bad() || (std::cin.fail() && !std::cin.eof()) || input.empty()){
+            std::cerr<<"Cannot read management JSON from stdin.\n";return 2;
         }
+        if(input.size()>limit){std::cerr<<"Management input exceeds 16 KiB.\n";return 2;}
     }
     const nexus::Connection connection{argv[base],argv[base+1],argv[base+2],argv[base+3],argc==base+5?argv[base+4]:L""};
     const auto result=logo?nexus::upload_logo(connection,argv[2],input):nexus::run(connection,argv[1],input);

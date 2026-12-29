@@ -30,6 +30,17 @@ try {
     $one=$apps[0].Id
     $two=$apps[1].Id
     $w=(Invoke-Editor $one windows).hwnd
+    $filtered=@((& $ctl sessions --app imageedit | ConvertFrom-Json))
+    if ($LASTEXITCODE -or @($filtered | Where-Object pid -in $apps.Id).Count -ne 2 -or
+        @($filtered | Where-Object { $_.app -and $_.app -ne 'FW3ImageEdit.exe' }).Count) { throw 'Bad app filter' }
+    $byApp=& $ctl attach --app imageedit --hwnd $w status | ConvertFrom-Json
+    if ($LASTEXITCODE -or $byApp.pid -ne $one -or $byApp.hwnd -ne $w) { throw 'App selector picked the wrong window' }
+    & $ctl attach --app imageedit status 2>$null
+    if (!$LASTEXITCODE) { throw 'Accepted ambiguous app' }
+    & $ctl attach --app imageview --hwnd $w status 2>$null
+    if (!$LASTEXITCODE) { throw 'Accepted a different app' }
+    & $ctl sessions --app unknown 2>$null
+    if (!$LASTEXITCODE) { throw 'Accepted unknown app' }
     if(!(Invoke-Editor $one capabilities).commands.Contains('brush')){throw 'Missing brush capability'}
     $deadline=(Get-Date).AddSeconds(10)
     do {

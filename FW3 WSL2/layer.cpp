@@ -1,6 +1,6 @@
 #include "runtime.hpp"
 #include <thread>
-#include "Fw3AppLaunch.hpp"
+#include "Fw3Cli.hpp"
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winhttp.h>
@@ -244,13 +244,6 @@ struct RunTiming {
         lastDone=t.done;
     }
 };
-fs::path imageCLI(){
-    if(auto p=fw3::app::find(L"fw3image.exe");!p.empty())return p;
-    PWSTR base=nullptr;
-    if(FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64,0,nullptr,&base)))return {};
-    fs::path p(base);CoTaskMemFree(base);
-    return p/L"FW3 ImageView"/L"fw3image.exe";
-}
 struct Viewer{
     HANDLE writer=nullptr,process=nullptr;
     void reset(){viewerPid=0;if(writer)CloseHandle(writer);if(process)CloseHandle(process);writer=process=nullptr;}
@@ -271,7 +264,8 @@ struct Viewer{
             unsigned char b=jpeg[i];
             frames+=hex[b>>4];frames+=hex[b&15];
         }
-        send(frames+"\n@preview-end");
+        frames += "\n@preview-end";
+        send(std::move(frames));
     }
     fs::path folder;
     bool show(const fs::path& file){
@@ -287,23 +281,19 @@ struct Viewer{
             }
             return true;
         }
-        auto cli=imageCLI();
-        HANDLE reader{};
+        const auto cli=fw3::cli::companion(fw3::cli::imageView);
+        if(cli.empty())return false;
+        const std::wstring args[]{L"follow",file.native()};
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+        HANDLE reader{};
         if(!CreatePipe(&reader,&writer,&sa,0))return false;
-        SetHandleInformation(writer,HANDLE_FLAG_INHERIT,0);
-        Text command=fw3::app::quote(cli.native())+L" follow "+fw3::app::quote(file.native());
-        STARTUPINFOW si{sizeof(si)};
-        si.dwFlags=STARTF_USESTDHANDLES;
-        si.hStdInput=reader;
-        auto sink=CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_WRITE|FILE_SHARE_READ,&sa,OPEN_EXISTING,0,nullptr);
-        si.hStdOutput=si.hStdError=sink;
-        PROCESS_INFORMATION pi{};
-        BOOL ok=CreateProcessW(cli.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
-        CloseHandle(reader);CloseHandle(sink);
-        if(!ok)return false;
-        CloseHandle(pi.hThread);process=pi.hProcess;
-        viewerPid=pi.dwProcessId;
+        const std::unique_ptr<void,decltype(&CloseHandle)> input(reader,CloseHandle);
+        const auto sink=CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_WRITE|FILE_SHARE_READ,&sa,OPEN_EXISTING,0,nullptr);
+        if(sink==INVALID_HANDLE_VALUE){reset();return false;}
+        const std::unique_ptr<void,decltype(&CloseHandle)> output(sink,CloseHandle);
+        if(!SetHandleInformation(writer,HANDLE_FLAG_INHERIT,0) ||
+           !fw3::app::launch_cli(cli,args,reader,sink,sink,process)){reset();return false;}
+        viewerPid=GetProcessId(process);
         if(launcher)send("@owner "+std::to_string(reinterpret_cast<uintptr_t>(launcher)));
         return WaitForSingleObject(process,120)==WAIT_TIMEOUT;
     }

@@ -1,4 +1,5 @@
 #include "remote_login.hpp"
+#include "../FW3 UI_Core/Fw3Json.hpp"
 #include "ssh_enroll.hpp"
 #include "relay_client.hpp"
 #include "relay_websocket.hpp"
@@ -58,14 +59,22 @@ BOOL WINAPI interrupt(DWORD event) {
     return TRUE;
 }
 
-void write_output(HANDLE output, std::wstring_view value) {
+bool write_output(HANDLE output, std::wstring_view value) {
     DWORD mode{}, written{};
     if (GetConsoleMode(output, &mode)) {
-        WriteConsoleW(output, value.data(), static_cast<DWORD>(value.size()), &written, nullptr);
+        while (!value.empty()) {
+            if (!WriteConsoleW(output, value.data(), static_cast<DWORD>(value.size()), &written, nullptr) || !written) return false;
+            value.remove_prefix(written);
+        }
     } else {
         const auto encoded = transfer::utf8(value);
-        WriteFile(output, encoded.data(), static_cast<DWORD>(encoded.size()), &written, nullptr);
+        std::string_view bytes(encoded);
+        while (!bytes.empty()) {
+            if (!WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) || !written) return false;
+            bytes.remove_prefix(written);
+        }
     }
+    return true;
 }
 
 void print(DWORD channel, std::wstring_view value) {
@@ -92,7 +101,7 @@ void help(DWORD channel) {
                    L"  fw3lan receive [folder] [--once] [--progress] [--items <1,3,...>]\n"
                    L"  fw3lan name [display name | --reset]\n"
                    L"  fw3lan sync <IPv4> <peer-key> <folder>  Synchronize a Windows folder until Ctrl+C\n"
-                   L"  fw3lan history                       List recent transfers\n"
+                   L"  fw3lan history [--json]              List recent transfers\n"
                    L"  fw3lan android-usb [--virtual [--dpi N]]   Open an authorized USB Android screen\n"
                    L"  fw3lan android-wifi [--dpi N]        Open a virtual screen over paired wireless ADB\n"
                    L"  fw3lan android-pair <IP:port> [connection-IP:port]   Read the pairing code from stdin and connect\n"
@@ -186,6 +195,32 @@ std::wstring history_line(const transfer::TransferRecord& record) {
            (record.success ? L"ok" : L"failed") + L"\t" + record.peer + L"\t" +
            std::to_wstring(record.bytes) + L"\t" + std::to_wstring(record.seconds) + L"\t" +
            record.path.native() + L"\t" + record.status + L"\n";
+}
+
+int print_history(bool json) {
+    const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+    std::wstring buffer = json ? L"[" : L"";
+    bool first = true;
+    for (const auto& record : transfer::read_records(transfer::data_folder())) {
+        if (!json) buffer += history_line(record);
+        else {
+            constexpr auto quote = fw3::json::quoted_text<wchar_t>;
+            if (!first) buffer += L',';
+            first = false;
+            buffer += L"{\"time\":" + quote(transfer::record_time(record)) +
+                L",\"direction\":" + (record.incoming ? L"\"received\"" : L"\"sent\"") +
+                L",\"success\":" + (record.success ? L"true" : L"false") +
+                L",\"peer\":" + quote(record.peer) + L",\"bytes\":" + std::to_wstring(record.bytes) +
+                L",\"seconds\":" + std::to_wstring(record.seconds) + L",\"path\":" + quote(record.path.native()) +
+                L",\"status\":" + quote(record.status) + L"}";
+        }
+        if (buffer.size() >= 8192) {
+            if (!write_output(output, buffer)) return 1;
+            buffer.clear();
+        }
+    }
+    if (json) buffer += L"]\n";
+    return write_output(output, buffer) ? 0 : 1;
 }
 
 struct Handle {
@@ -1119,11 +1154,8 @@ int wmain(int argc, wchar_t* argv[]) {
             return 0;
         }
 #endif
-        if (command == L"history" && argc == 2) {
-            for (const auto& record : transfer::read_records(transfer::data_folder()))
-                print(STD_OUTPUT_HANDLE, history_line(record));
-            return 0;
-        }
+        if (command == L"history" && (argc == 2 || (argc == 3 && std::wstring_view(argv[2]) == L"--json")))
+            return print_history(argc == 3);
         if (command == L"remote-login-enroll" && argc == 4)
             return transfer::run_linux_ssh_enrollment(argv[2], transfer::utf8(argv[3]));
         if (command == L"remote-login" && argc >= 2 && argc <= 4) {

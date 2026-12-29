@@ -2,21 +2,31 @@
 #include "Fw3Ipc.hpp"
 #include <algorithm>
 #include <vector>
+#include <utility>
 
 namespace fw3::ipc {
 struct Target { HWND window; DWORD pid; };
 inline std::vector<Target> targets(DWORD pid=0,HWND window=nullptr) {
-    std::vector<Target> all;
-    EnumWindows([](HWND w,LPARAM p)->BOOL {
-        if(GetPropW(w,marker)) {
+    struct Query {
+        DWORD pid;
+        std::vector<Target> matches;
+        void consider(HWND w) {
+            if (!GetPropW(w,marker)) return;
             DWORD id{};
-            GetWindowThreadProcessId(w,&id);
-            reinterpret_cast<std::vector<Target>*>(p)->push_back({w,id});
+            if (GetWindowThreadProcessId(w,&id) && (!pid || pid == id))
+                matches.push_back({w,id});
         }
+    } query{pid,{}};
+    if (window) {
+        if (GetAncestor(window,GA_ROOT) == window) query.consider(window);
+    } else if (!EnumWindows([](HWND w,LPARAM p) noexcept -> BOOL {
+        try { reinterpret_cast<Query*>(p)->consider(w); }
+        catch (...) { return FALSE; }
         return TRUE;
-    },LPARAM(&all));
-    std::erase_if(all,[&](Target t){return (pid&&t.pid!=pid)||(window&&t.window!=window);});
-    return all;
+    },reinterpret_cast<LPARAM>(&query))) {
+        throw std::runtime_error("Cannot enumerate FW3 sessions");
+    }
+    return std::move(query.matches);
 }
 
 inline std::string call(Target t,const std::string& command,Handle* snapshot=nullptr) {
@@ -28,7 +38,9 @@ inline std::string call(Target t,const std::string& command,Handle* snapshot=nul
         auto h=CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
         if(h!=INVALID_HANDLE_VALUE) { pipe.reset(h); break; }
-        if(GetLastError()!=ERROR_PIPE_BUSY||GetTickCount64()>=deadline||!WaitNamedPipeW(name.c_str(),500))
+        const auto error = GetLastError();
+        const auto now = GetTickCount64();
+        if(error!=ERROR_PIPE_BUSY || now>=deadline || !WaitNamedPipeW(name.c_str(),DWORD(deadline-now)))
             throw std::runtime_error("Session unavailable, busy or access denied");
     }
     ULONG pid{};

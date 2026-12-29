@@ -1,4 +1,9 @@
 #include "document.hpp"
+#include "raster_simd.hpp"
+#include "../FW3 UI_Core/Fw3PreviewWire.hpp"
+#include <fcntl.h>
+#include <io.h>
+#include "../FW3 UI_Core/Fw3AppLaunch.hpp"
 #include "draw.hpp"
 #include "workflow.hpp"
 #include "live.hpp"
@@ -18,6 +23,7 @@ void help() {
         "  fw3imgedit show-create WIDTH HEIGHT AARRGGBB OUTPUT.fw3show RECIPE|- [MS] (default 180)\n"
         "  Open .fw3show in FW3ImageEdit.exe to play. Use info or export for headless inspection or rendering.\n"
         "  fw3imgedit info INPUT | layers INPUT | selections INPUT\n"
+        "  fw3imgedit preview INPUT WIDTH HEIGHT (binary FWP1, up to 2048 per side)\n"
         "  fw3imgedit frame INPUT NUMBER OUTPUT (1 = first frame)\n"
         "  fw3imgedit fonts\n"
         "  fw3imgedit sample INPUT X Y [RADIUS] [LAYER]\n"
@@ -152,24 +158,21 @@ class LivePreview {
 public:
     ~LivePreview() { release(); if(process_) CloseHandle(process_); }
     void start(const std::filesystem::path& output,int delay) {
-        wchar_t path[32768]{};
-        if(!GetModuleFileNameW(nullptr,path,32768)) throw std::runtime_error("Locate ImageEdit");
-        auto exe=std::filesystem::path(path).parent_path()/L"FW3ImageEdit.exe";
-        auto args=L"\""+exe.wstring()+L"\" --live-preview "+std::to_wstring(GetCurrentProcessId())+
-            L" \""+std::filesystem::absolute(output).wstring()+L"\"";
-        STARTUPINFOW si{sizeof(si)};
-        PROCESS_INFORMATION pi{};
-        if(!CreateProcessW(exe.c_str(),args.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi))
+        auto exe=fw3::app::executable();
+        if(exe.empty()) throw std::runtime_error("Locate ImageEdit");
+        exe.replace_filename(L"FW3ImageEdit.exe");
+        const std::wstring args[]{L"--live-preview",std::to_wstring(GetCurrentProcessId()),
+                                  std::filesystem::absolute(output).native()};
+        if(!fw3::app::launch(exe,args,nullptr,&process_))
             throw std::runtime_error("Start ImageEdit preview");
-        CloseHandle(pi.hThread);
-        process_=pi.hProcess;
+        const auto childId=GetProcessId(process_);
         delay_=delay;
         const auto deadline=GetTickCount64()+10000;
         do {
             for(HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"FW3ImageEdit.Window",nullptr));) {
                 DWORD pid{};
                 GetWindowThreadProcessId(w,&pid);
-                if(pid==pi.dwProcessId&&GetPropW(w,live::ready)) {window_=w;return;}
+                if(pid==childId&&GetPropW(w,live::ready)) {window_=w;return;}
             }
         } while(GetTickCount64()<deadline&&WaitForSingleObject(process_,10)==WAIT_TIMEOUT);
         throw std::runtime_error("ImageEdit preview unavailable");
@@ -273,6 +276,20 @@ int wmain(int argc,wchar_t** argv) {
             return 0;
         }
         Apartment com(COINIT_MULTITHREADED);
+        if(command==L"preview") {
+            namespace wire=fw3::preview_wire;
+            if(argc!=5) throw std::invalid_argument("Expected preview INPUT WIDTH HEIGHT");
+            const SIZE bounds{number(argv[3],1,wire::maxSide),number(argv[4],1,wire::maxSide)};
+            auto image=fit_preview(composite(open_document(argv[2])),bounds);
+            // The temporary document has been released. Convert its final raster in place.
+            premultiply(image->pixels.get(),image->pixels.get(),static_cast<int>(image->count()));
+            const wire::ImageHeader header{wire::imageMagic,static_cast<UINT>(image->width),
+                                           static_cast<UINT>(image->height),1};
+            if(_setmode(_fileno(stdout),_O_BINARY)==-1 ||
+               !wire::write_image(header,image->pixels.get(),image->count()*sizeof(Pixel)))
+                throw std::runtime_error("Cannot write preview");
+            return 0;
+        }
         if(command==L"show-create"&&(argc==7||argc==8)) {
             DrawingShow show{number(argv[2],1,maxSide),number(argv[3],1,maxSide),parse_color(argv[4]),
                 argc==8?number(argv[7],0,5000):180};

@@ -1,4 +1,6 @@
 #include "control.hpp"
+#include "../FW3 UI_Core/Fw3AppLaunch.hpp"
+#include <vector>
 #include "system_status.hpp"
 #include <windows.h>
 #include <bcrypt.h>
@@ -42,18 +44,6 @@ bool valid_host_key_alias(std::wstring_view alias){
     constexpr std::wstring_view alphanumeric=L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     return alias.empty() || (alias.size()<=120 && alphanumeric.find(alias.front())!=std::wstring_view::npos &&
         alias.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")==std::wstring_view::npos);
-}
-std::wstring quote(std::wstring_view text){
-    std::wstring result=L"\"";
-    size_t slashes=0;
-    for(auto character:text){
-        if(character==L'\\'){ ++slashes; continue; }
-        result.append(slashes*(character==L'"'?2:1)+(character==L'"'?1:0),L'\\');
-        result.push_back(character); slashes=0;
-    }
-    result.append(slashes*2,L'\\');
-    result.push_back(L'"');
-    return result;
 }
 bool regular(const std::wstring& value){
     std::error_code error;
@@ -109,13 +99,13 @@ std::wstring RemoteProcess::open(const Connection& connection,std::wstring_view 
     if(!GetSystemDirectoryW(system,MAX_PATH)) return L"Could not locate the Windows system folder.";
     const std::wstring ssh=std::wstring(system)+L"\\OpenSSH\\ssh.exe";
     if(!regular(ssh)) return L"The Windows OpenSSH Client component is unavailable.";
-    std::wstring command=quote(ssh)+L" -T -F NUL -o BatchMode=yes -o StrictHostKeyChecking=yes"
-        L" -o IdentitiesOnly=yes -o ClearAllForwardings=yes -o ConnectTimeout=6"
-        L" -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o GlobalKnownHostsFile=NUL -o "+
-        quote(L"UserKnownHostsFile=\""+connection.knownHosts+L"\"")+L" -i "+quote(connection.identity);
+    std::vector<std::wstring> args{L"-T",L"-F",L"NUL",L"-o",L"BatchMode=yes",L"-o",L"StrictHostKeyChecking=yes",
+        L"-o",L"IdentitiesOnly=yes",L"-o",L"ClearAllForwardings=yes",L"-o",L"ConnectTimeout=6",
+        L"-o",L"ServerAliveInterval=10",L"-o",L"ServerAliveCountMax=2",L"-o",L"GlobalKnownHostsFile=NUL",
+        L"-o",L"UserKnownHostsFile=\""+connection.knownHosts+L"\"",L"-i",connection.identity};
     if(!connection.hostKeyAlias.empty())
-        command+=L" -o CheckHostIP=no -o "+quote(L"HostKeyAlias="+connection.hostKeyAlias);
-    command+=L" -p "+connection.port+L" -- "+quote(connection.endpoint)+L" "+quote(remote);
+        args.insert(args.end(),{L"-o",L"CheckHostIP=no",L"-o",L"HostKeyAlias="+connection.hostKeyAlias});
+    args.insert(args.end(),{L"-p",connection.port,L"--",connection.endpoint,std::wstring(remote)});
     SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
     Handle writeOutput, readInput, thread;
     if(!CreatePipe(&readOutput.value,&writeOutput.value,&inheritable,65536) ||
@@ -126,14 +116,9 @@ std::wstring RemoteProcess::open(const Connection& connection,std::wstring_view 
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if(!job.value || !SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return L"Could not initialize the SSH job.";
-    STARTUPINFOW startup{};
-    startup.cb=sizeof(startup);
-    startup.dwFlags=STARTF_USESTDHANDLES;
-    startup.hStdInput=archive?archive:readInput.value;
-    startup.hStdOutput=writeOutput.value;
-    startup.hStdError=writeOutput.value;
     PROCESS_INFORMATION child{};
-    if(!CreateProcessW(ssh.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,&startup,&child))
+    if(!fw3::app::launch_cli(ssh,args,archive?archive:readInput.value,writeOutput.value,writeOutput.value,
+                             child,CREATE_NO_WINDOW|CREATE_SUSPENDED))
         return L"Could not start Windows OpenSSH.";
     process.value=child.hProcess;
     thread.value=child.hThread;

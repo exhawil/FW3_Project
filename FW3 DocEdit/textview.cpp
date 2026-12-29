@@ -1,12 +1,11 @@
 #include "docedit.hpp"
 #include "handle.hpp"
-#include "Fw3AppLaunch.hpp"
+#include "Fw3Cli.hpp"
 
 #include <shellapi.h>
 #include <algorithm>
 #include <array>
 #include <thread>
-#include <vector>
 
 namespace docedit {
 namespace {
@@ -21,21 +20,6 @@ void make_pipe(Handle& read, Handle& write, bool parentReads = true) {
     if (!SetHandleInformation(parentReads ? input : output, HANDLE_FLAG_INHERIT, 0))
         throw Error(L"앱 파이프를 설정할 수 없습니다.");
 }
-
-struct ChildHandles {
-    std::vector<BYTE> storage;
-    LPPROC_THREAD_ATTRIBUTE_LIST list{};
-    ChildHandles() {
-        SIZE_T size{};
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        storage.resize(size);
-        auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-        if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size))
-            throw Error(L"앱 실행 정보를 만들 수 없습니다.");
-        list = attributes;
-    }
-    ~ChildHandles() { DeleteProcThreadAttributeList(list); }
-};
 
 } // namespace
 
@@ -88,22 +72,7 @@ void write_output(DWORD stream, std::string_view utf8) {
 }
 
 fs::path find_textview() {
-    wchar_t module[32768];
-    const DWORD length = GetModuleFileNameW(nullptr, module, 32768);
-    if (length && length < 32768) {
-        const auto local = fs::path(module).replace_filename(L"fw3text.exe");
-        if (fs::is_regular_file(local)) return local;
-    }
-    constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\fw3text.exe";
-    wchar_t value[32768];
-    DWORD size = sizeof(value);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, nullptr, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
-                     nullptr, value, &size) == ERROR_SUCCESS) {
-        const fs::path cli(value);
-        std::error_code error;
-        if (cli.is_absolute() && fs::is_regular_file(cli, error)) return cli;
-    }
-    return {};
+    return fw3::cli::companion(fw3::cli::textView);
 }
 
 void launch_editor(const fs::path& executable, const fs::path& file) {
@@ -125,29 +94,10 @@ int run_command(const fs::path& cli, std::span<const std::wstring> args, const S
     else make_pipe(input, inWrite, false);
     if (!input) throw Error(L"앱 입력 스트림을 준비할 수 없습니다.");
 
-    HANDLE handles[]{input.get(), outWrite.get(), errWrite.get()};
-    ChildHandles attributes;
-    if (!UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   handles, sizeof(handles), nullptr, nullptr))
-        throw Error(L"앱 실행 정보를 설정할 수 없습니다.");
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = input.get();
-    startup.StartupInfo.hStdOutput = outWrite.get();
-    startup.StartupInfo.hStdError = errWrite.get();
-    startup.lpAttributeList = attributes.list;
-    std::wstring command = fw3::app::quote(cli.native());
-    for (const auto& arg : args) {
-        command += L' ';
-        command += fw3::app::quote(arg);
-    }
-
-    PROCESS_INFORMATION child{};
-    if (!CreateProcessW(cli.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
-                        &startup.StartupInfo, &child)) throw Error(L"연동 앱을 실행할 수 없습니다.");
-    Handle process(child.hProcess), thread(child.hThread);
+    HANDLE child{};
+    if (!fw3::app::launch_cli(cli,args,input.get(),outWrite.get(),errWrite.get(),child))
+        throw Error(L"연동 앱을 실행할 수 없습니다.");
+    Handle process(child);
     outWrite.reset();
     errWrite.reset();
     input.reset();
@@ -204,14 +154,9 @@ int run_command(const fs::path& cli, std::span<const std::wstring> args, const S
     return static_cast<int>(exitCode);
 }
 
-int run_textview(const fs::path& cli, std::span<const std::wstring> args, const Sink& output,
-                 std::string& diagnostics) {
-    return run_command(cli, args, output, diagnostics);
-}
-
 std::string textview_output(const fs::path& cli, std::span<const std::wstring> args, size_t limit) {
     std::string out, diagnostics;
-    const int result = run_textview(cli, args, [&](std::string_view chunk) {
+    const int result = run_command(cli, args, [&](std::string_view chunk) {
         if (chunk.size() > limit - out.size()) throw Error(L"파일이 편집 가능한 크기를 초과합니다.");
         out.append(chunk);
     }, diagnostics);

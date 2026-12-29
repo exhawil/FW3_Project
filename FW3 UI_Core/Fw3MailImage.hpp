@@ -11,6 +11,7 @@
 #include <wrl/implements.h>
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -76,20 +77,25 @@ inline BITMAPINFOHEADER dib_header(unsigned width,unsigned height) {
     return info;
 }
 
-inline Bitmap decode(std::string_view data) {
-    if (data.size() < sizeof(ImageHeader)) return {};
-    ImageHeader header{};
-    std::memcpy(&header,data.data(),sizeof(header));
-    data.remove_prefix(sizeof(header));
-    if (header.magic != fw3::preview_wire::imageMagic || header.alpha > 1 ||
-        !header.width || header.width > maxImageSide || !header.height || header.height > maxImageSide ||
-        data.size() != size_t(header.width) * header.height * 4) return {};
+// Input is top down, CF_DIB is bottom up. Convert a block of rows at a time.
+template<class Read>
+Bitmap decode_rows(const ImageHeader& header, Read read) {
+    if (!preview_wire::valid_header(header)) return {};
     const auto info = dib_header(header.width,header.height);
     const auto stride = info.biSizeImage / header.height;
     std::string dib(sizeof(info) + info.biSizeImage,'\0');
     std::memcpy(dib.data(),&info,sizeof(info));
+    const size_t rowBytes = header.width * 4;
+    BYTE buffer[65536];
+    const auto blockRows = sizeof(buffer) / rowBytes;
+    size_t next = 0;
+    const BYTE* source{};
     for (size_t y = 0; y < header.height; ++y) {
-        const auto* source = reinterpret_cast<const unsigned char*>(data.data()) + y * header.width * 4;
+        if (y == next) {
+            next = std::min<size_t>(y + blockRows,header.height);
+            if (!read(buffer,(next-y) * rowBytes)) return {};
+            source = buffer;
+        } else source += rowBytes;
         auto* dest = reinterpret_cast<BYTE*>(dib.data() + sizeof(info)) + (header.height - y - 1) * stride;
         for (size_t x = 0; x < header.width; ++x) {
             const unsigned white = header.alpha ? 255 - source[x * 4 + 3] : 0;
@@ -126,13 +132,14 @@ inline Bitmap decode_file(const wchar_t* path,unsigned bounds) {
         FAILED(converter->Initialize(source,GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,
                                      WICBitmapPaletteTypeCustom))) return {};
     const UINT stride = width * 4;
-    const UINT bytes = stride * height;
     const ImageHeader header{preview_wire::imageMagic,width,height,1};
-    std::string raster(sizeof(header) + bytes,'\0');
-    std::memcpy(raster.data(),&header,sizeof(header));
-    if (FAILED(converter->CopyPixels(nullptr,stride,bytes,reinterpret_cast<BYTE*>(raster.data() + sizeof(header)))))
-        return {};
-    return decode(raster);
+    WICRect rows{0,0,static_cast<INT>(width),0};
+    return decode_rows(header,[&](BYTE* buffer,size_t count) {
+        rows.Height = static_cast<INT>(count / stride);
+        if (FAILED(converter->CopyPixels(&rows,stride,static_cast<UINT>(count),buffer))) return false;
+        rows.Y += rows.Height;
+        return true;
+    });
 }
 
 inline std::string resize_dib(std::string_view dibBytes,unsigned inputWidth,unsigned inputHeight,unsigned width,unsigned height) {

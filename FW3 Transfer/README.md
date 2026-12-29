@@ -187,6 +187,7 @@ fw3lan send 192.168.1.25 "C:\파일\보고서.pdf"
 fw3lan send --progress 192.168.1.25 "C:\파일\프로젝트"
 fw3lan send --retry --limit-kib 2048 192.168.1.25 "C:\파일\프로젝트"
 fw3lan history
+fw3lan history --json
 fw3lan remote-id
 fw3lan remote-display status
 fw3lan remote-display layout
@@ -200,7 +201,9 @@ fw3lan remote-probe <IPv4> <host-key> [--login] [--4k] [--extend] [--fps 30|60] 
 
 `receive`는 실행한 동안 요청을 자동으로 받습니다. `--items`로 받을 항목의 번호를 지정할 수 있으며, 번호는 1부터 시작합니다. `name`은 다음 실행에 사용할 이름을 설정하며, `name --reset`은 Windows 컴퓨터 이름을 복원합니다. `--progress`는 파일별 진행 상황과 속도를 표준 오류에 출력합니다. 같은 PC에서 GUI와 CLI 수신을 전환하려면 트레이 메뉴에서 GUI를 종료합니다. `--once`는 승인한 파일이나 폴더 하나를 받으면 종료합니다. `send`는 선택한 파일과 폴더를 순서대로 전송합니다. `--retry`를 주면 1.3 이상의 상대 PC와 끊긴 연결을 최대 세 차례 재시도합니다. `--limit-kib`는 발신 상한을 KiB/s 단위로 지정합니다.
 
-표준 출력의 각 줄은 탭으로 구분됩니다. `peers`의 열은 IPv4 주소와 PC 이름입니다. `send`와 `receive`의 열은 동작, 총 바이트, 이어받은 바이트, 경로입니다. `history`의 열은 시간, 방향, 결과, 상대 PC, 바이트, 소요 초, 경로, 상태 메시지입니다. 리디렉션 시 UTF-8을 사용하며 오류는 표준 오류에 출력합니다.
+`history --json`은 최근 기록을 JSON 배열로 반환합니다. 각 객체에는 `time`, `direction`(sent 또는 received), `success`, `peer`, `bytes`, `seconds`, `path`, `status`가 있습니다.
+
+기본 텍스트 출력의 각 줄은 탭으로 구분됩니다. `peers`의 열은 IPv4 주소와 PC 이름입니다. `send`와 `receive`의 열은 동작, 총 바이트, 이어받은 바이트, 경로입니다. `history`의 열은 시간, 방향, 결과, 상대 PC, 바이트, 소요 초, 경로, 상태 메시지입니다. 리디렉션 시 UTF-8을 사용하며 오류는 표준 오류에 출력합니다.
 
 `remote-recover`는 남아 있는 가상 화면과 호스트 소리 복구를 다시 시도합니다. 복구가 필요 없는 항목이나 복구된 항목은 `ready`로 표시합니다. 활성 원격 세션이 사용 중이거나 장치 연결이 필요해 남은 항목은 `pending`으로 표시하고 종료 코드 1을 반환합니다.
 

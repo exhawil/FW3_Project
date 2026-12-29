@@ -163,6 +163,7 @@ Chrome 158.0.8127.89에 프록시 실행 인수를 따로 주지 않은 상태�
 ```powershell
 fw3guard --help
 fw3guard status --json
+fw3guard settings --json
 fw3guard start
 fw3guard stop
 fw3guard resolve example.com A
@@ -209,7 +210,7 @@ node verify-chrome.mjs 'C:/Program Files/Google/Chrome/Application/chrome.exe' 1
 
 - **C++ GUI**는 FW3 UI Core를 사용한다. 보호 상태, 사이트 예외 목록, 규칙 버전을 표시한다. 브라우저 확인을 기다리는 동안에도 첫 화면과 설정을 조작할 수 있게 한다.
 - **C++ Native Messaging 호스트**는 허용된 확장 ID의 설정 교환 요청이 있을 때 실행하고 응답 후 종료한다. 방문 URL과 요청별 차단 기록은 기본 저장 항목에서 제외한다.
-- **C++ CLI**의 초기 명령은 `fw3guard --help`, `fw3guard status --json`, `fw3guard allow add DOMAIN`, `fw3guard allow remove DOMAIN`이다. 저장된 설정과 브라우저가 마지막으로 확인한 상태를 구분한다.
+- `fw3guard settings --json`은 네트워크 설정을 한 번 읽어 `dpi`, `detection`, `compatibility`, `allowlist`, `youtube.ads`, `youtube.hideShorts`를 불리언으로 출력한다. 기존 개별 status 명령과 같은 기본값을 사용한다. 실행 중인 보호 및 프록시 상태는 `fw3guard status --json`으로 확인한다.
 - **설정 적용**은 GUI와 CLI의 원자적 파일 저장으로 시작한다. 확장은 프로필 시작이나 팝업을 여는 시점에 저장된 설정을 읽는다. 브라우저 확인이 돌아올 때까지 GUI와 CLI에는 적용 대기 상태를 표시하고, 적용에 실패하면 마지막 정상 규칙을 유지한다.
 - **설정과 배포**는 Windows 문서 폴더 아래 `FW3 Data\FW3 Guard`와 프로젝트 루트의 `FW3Guard-Setup.msi`를 사용한다. MSI와 설치되는 파일 합계는 각각 10,000,000바이트 이하로 확인한다. MSI 제거 시 설치 파일과 Native Messaging 등록을 정리한다. 일반 사용자용 Chrome 확장은 Chrome Web Store를 배포 경로로 삼는다.
 

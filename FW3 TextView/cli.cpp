@@ -1,4 +1,5 @@
 #include "document.hpp"
+#include "Fw3AppLaunch.hpp"
 #include "find.hpp"
 #include "pdf.hpp"
 #include "recent.hpp"
@@ -24,6 +25,18 @@ public:
         console_ = GetConsoleMode(handle_, &mode) != FALSE;
     }
 
+    bool console() const noexcept { return console_; }
+
+    void write_bytes(std::string_view data) const {
+        while (!data.empty()) {
+            DWORD written{};
+            const auto count = static_cast<DWORD>(std::min<size_t>(data.size(), 65536));
+            if (!WriteFile(handle_, data.data(), count, &written, nullptr) || !written)
+                throw std::runtime_error("Could not write output.");
+            data.remove_prefix(written);
+        }
+    }
+
     void write(std::wstring_view data) const {
         while (!data.empty()) {
             auto count = std::min<size_t>(data.size(), 8192);
@@ -39,10 +52,7 @@ public:
             const auto bytes = WideCharToMultiByte(CP_UTF8, 0, data.data(), static_cast<int>(count),
                                                   buffer, sizeof(buffer), nullptr, nullptr);
             if (!bytes) throw std::runtime_error("Could not encode output.");
-            for (int offset = 0; offset < bytes; offset += static_cast<int>(written)) {
-                if (!WriteFile(handle_, buffer + offset, bytes - offset, &written, nullptr) || !written)
-                    throw std::runtime_error("Could not write output.");
-            }
+            write_bytes({buffer,static_cast<size_t>(bytes)});
             data.remove_prefix(count);
         }
     }
@@ -93,18 +103,16 @@ unsigned parse_encoding(std::wstring_view value) {
 }
 
 void launch(const std::filesystem::path& path, unsigned encoding, bool encodingSpecified, size_t line, size_t page) {
-    std::wstring module(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
-    if (!length || length >= module.size()) throw std::runtime_error("Cannot find the viewer executable.");
-    module.resize(length);
-    const auto viewer = std::filesystem::path(module).replace_filename(L"FW3DocumentEdit.exe");
+    auto viewer = fw3::app::executable();
+    if (viewer.empty()) throw std::runtime_error("Cannot find the viewer executable.");
+    viewer.replace_filename(L"FW3DocumentEdit.exe");
     std::wstring parameters = L"--view ";
     if (encodingSpecified) parameters += L"--encoding " + std::to_wstring(encoding);
     if (line) parameters += L" --line " + std::to_wstring(line);
     if (page) parameters += L" --page " + std::to_wstring(page);
     if (!path.empty()) {
         if (path.native().find(L'"') != std::wstring::npos) throw std::invalid_argument("Invalid file path.");
-        parameters += L" -- \"" + std::filesystem::absolute(path).wstring() + L'"';
+        parameters += L" -- " + fw3::app::quote(std::filesystem::absolute(path).native());
     }
     SHELLEXECUTEINFOW execute{};
     execute.cbSize = sizeof(execute);
@@ -118,6 +126,53 @@ void launch(const std::filesystem::path& path, unsigned encoding, bool encodingS
 void number(std::wstring& chunk, size_t line) {
     if (line) chunk += std::to_wstring(line);
     chunk += L'\t';
+}
+
+void find_source(const Output& out, const std::filesystem::path& path, unsigned encoding,
+                 const tv::TextQuery& query) {
+    // Queries cannot contain line breaks. Keep only the suffix that could start
+    // a match in the next block, even for files with no newlines.
+    std::wstring window, result;
+    size_t row = 1, column = 1;
+    bool previousCR = false;
+    tv::stream_source(path, encoding, [&](std::wstring_view input) {
+        while (!input.empty()) {
+            const auto part = input.substr(0, 32768);
+            input.remove_prefix(part.size());
+            window.append(part);
+            size_t pos = 0;
+            const auto advance = [&](size_t end) {
+                while (pos < end) {
+                    const auto ch = window[pos++];
+                    if (ch == L'\r' || ch == L'\n') {
+                        if (ch != L'\n' || !previousCR) ++row;
+                        column = 1;
+                    } else ++column;
+                    previousCR = ch == L'\r';
+                }
+            };
+            while (window.size() - pos >= query.size()) {
+                const auto hit = query.next(window, pos);
+                if (hit == window.npos) {
+                    advance(window.size() - query.size() + 1);
+                    break;
+                }
+                advance(hit);
+                number(result, row);
+                result += std::to_wstring(column);
+                result += L'\n';
+                if (result.size() >= 8192) {
+                    out.write(result);
+                    result.clear();
+                }
+                pos += query.size();
+                column += query.size();
+                previousCR = false;
+            }
+            window.erase(0, pos);
+        }
+    });
+    out.write(result);
 }
 
 void source(const Output& out, const tv::Document& doc, bool numbered) {
@@ -291,24 +346,17 @@ int wmain(int argc, wchar_t** argv) {
                 return 0;
             }
             if (command == L"cat" && !numbered) {
-                tv::stream_source(path, encoding, [&](auto chunk) { out.write(chunk); });
+                std::function<void(std::string_view)> bytes;
+                if (!out.console()) bytes = [&](auto data) { out.write_bytes(data); };
+                tv::stream_source(path, encoding, [&](auto chunk) { out.write(chunk); }, bytes);
+                return 0;
+            }
+            if (findQuery) {
+                find_source(out, path, encoding, *findQuery);
                 return 0;
             }
             const auto doc = tv::load(path, encoding, command == L"render");
-            if (command == L"cat") source(out, doc, numbered);
-            else if (findQuery) {
-                std::wstring chunk;
-                tv::visit_matches(doc, *findQuery, false, [&](tv::FindMatch hit) {
-                    number(chunk, static_cast<size_t>(hit.row) + 1);
-                    chunk += std::to_wstring(static_cast<size_t>(hit.offset) + 1);
-                    chunk += L'\n';
-                    if (chunk.size() >= 8192) {
-                        out.write(chunk);
-                        chunk.clear();
-                    }
-                });
-                out.write(chunk);
-            }
+            if (command == L"cat") source(out, doc, true);
             else if (command == L"render") {
                 if (!doc.previewError.empty()) {
                     err.write(L"fw3text: " + doc.previewError + L"\n");

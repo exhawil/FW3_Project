@@ -78,26 +78,51 @@ inline void subscribe(Target t) {
     watched=t.window;
     auto hook=SetWinEventHook(EVENT_OBJECT_DESTROY,EVENT_OBJECT_VALUECHANGE,nullptr,notify,t.pid,0,WINEVENT_OUTOFCONTEXT);
     if(!hook) throw std::runtime_error("Cannot subscribe");
+    struct Hook {
+        HWINEVENTHOOK value;
+        ~Hook() { UnhookWinEvent(value); }
+    } cleanup{hook};
     std::puts(call(t,"status").c_str());
     std::fflush(stdout);
     MSG message{};
     while(IsWindow(watched)&&GetMessageW(&message,nullptr,0,0)>0) DispatchMessageW(&message);
-    UnhookWinEvent(hook);
+}
+
+inline bool matches_app(Target target,const fw3::cli::Program& app) {
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,target.pid),CloseHandle);
+    if(!process) return false;
+    std::wstring path(MAX_PATH,L'\0');
+    DWORD count=static_cast<DWORD>(path.size());
+    if(!QueryFullProcessImageNameW(process.get(),0,path.data(),&count)) {
+        if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER) return false;
+        path.resize(32768);
+        count=static_cast<DWORD>(path.size());
+        if(!QueryFullProcessImageNameW(process.get(),0,path.data(),&count)) return false;
+    }
+    path.resize(count);
+    const auto base=path.find_last_of(L'\\');
+    return base!=path.npos && !_wcsicmp(path.c_str()+base+1,app.windowFile);
 }
 inline int execute(int argc,wchar_t** argv) {
     const bool list=std::wstring_view(argv[1])==L"sessions";
-    if((list&&argc!=2)||(!list&&argc<4)) throw std::invalid_argument("See --help");
-    int i=3;
-    DWORD pid=list?0:DWORD(number(argv[2],10,MAXDWORD));
+    int i=2;
+    DWORD pid{};
     HWND hwnd{};
-    if(!list&&!pid) throw std::invalid_argument("Expected a positive PID");
-    if(!list&&std::wstring_view(argv[i])==L"--hwnd") {
-        if(argc<6) throw std::invalid_argument("Expected --hwnd HWND COMMAND");
-        hwnd=HWND(UINT_PTR(number(argv[4],0,UINTPTR_MAX)));
-        if(!hwnd) throw std::invalid_argument("Expected window handle");
-        i+=2;
+    const fw3::cli::Program* app=nullptr;
+    if(i<argc && std::wstring_view(argv[i])==L"--app") {
+        if(++i>=argc || !(app=fw3::cli::lookup(argv[i++])))
+            throw std::invalid_argument("Expected a known app ID. See fw3-control apps.");
+    } else if(!list) {
+        if(i>=argc || !(pid=DWORD(number(argv[i++],10,MAXDWORD))))
+            throw std::invalid_argument("Expected a positive PID or --app APP");
     }
+    if(!list && i<argc && std::wstring_view(argv[i])==L"--hwnd") {
+        if(++i>=argc || !(hwnd=HWND(UINT_PTR(number(argv[i++],0,UINTPTR_MAX)))))
+            throw std::invalid_argument("Expected --hwnd HWND COMMAND");
+    }
+    if(list ? i!=argc : i>=argc) throw std::invalid_argument("See --help");
     auto all=targets(pid,hwnd);
+    if(app) std::erase_if(all,[&](Target t){return !matches_app(t,*app);});
     if(list||(argc==i+1&&std::wstring_view(argv[i])==L"windows")) {
         if(!list&&all.empty()) throw std::runtime_error("No matching FW3 window");
         std::string result="[";

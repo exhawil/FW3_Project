@@ -9,6 +9,7 @@
 #include "kakao_banner.hpp"
 #include "loopback_proxy.hpp"
 #include "preferences.hpp"
+#include "network_settings.hpp"
 #include "protection.hpp"
 #include "startup.hpp"
 #include "windows_proxy.hpp"
@@ -53,6 +54,7 @@ void help(std::ostream& output) {
               "  fw3guard ports clear (elevated if any rules exist)\n"
               "  fw3guard dns list|add URL|remove URL|select URL|test [URL]|reset\n"
               "  fw3guard status --json\n"
+              "  fw3guard settings --json  (read six network switches)\n"
               "  fw3guard start [ALLOWED_HOSTS|- [HOST PATH_PREFIX CERT_THUMBPRINT]]\n"
               "  fw3guard startup protection|windows status|on|off\n"
               "  fw3guard stop\n"
@@ -160,6 +162,21 @@ const char* network_error(fw3::guard::NetworkResult result) {
 
 int main(int argc, char* argv[]) {
     using namespace fw3::guard;
+    if (argc == 3 && std::string_view(argv[1]) == "settings" && std::string_view(argv[2]) == "--json") {
+        const auto settings = read_network_settings();
+        std::cout << std::boolalpha
+                  << "{\"dpi\":" << settings.dpiProtection
+                  << ",\"detection\":" << settings.defuseDetectors
+                  << ",\"compatibility\":" << settings.autoCompatibility
+                  << ",\"allowlist\":" << settings.defaultAllowedSites
+                  << ",\"youtube\":{\"ads\":" << settings.youtube.ads
+                  << ",\"hideShorts\":" << settings.youtube.hideShorts << "}}\n";
+        if (!std::cout.flush()) {
+            std::cerr << "Cannot write Guard settings.\n";
+            return 1;
+        }
+        return 0;
+    }
     if (argc>=3 && std::string_view(argv[1])=="ai") {
         namespace det=fw3::guard::detection;
         const std::string_view action=argv[2];

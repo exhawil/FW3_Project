@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "../FW3 UI_Core/Fw3Json.hpp"
 #include <algorithm>
 #include <iostream>
 #include <fstream>
@@ -11,6 +12,7 @@ int wmain(int argc,wchar_t** argv) {
     try {
         if(argc<=2 && cmd==L"--help") {
             std::wcout<<L"FW3 WSL2 " FW3_VERSION "\nfw3wsl status | list | scan | repair | install [auto|cpu] | start [auto|cpu] | stop | run <desktop-id>\n"
+                         L"fw3wsl settings --json reads mode, VRAM policy and output folder without starting WSL.\n"
                          L"fw3wsl mode [fast|standard] reads or sets the GPU mode for the next start (default fast).\n"
                          L"fw3wsl vram [auto|estimate] reads or sets VRAM management for the next GPU start.\n"
                          L"fw3wsl disk [clean | compact (terminates FW3-WSL2, may require admin)]\n"
@@ -30,6 +32,13 @@ int wmain(int argc,wchar_t** argv) {
                          L"fw3wsl models lists supported SDXL checkpoints.\n"
                          L"fw3wsl convert <checkpoint.safetensors> [fast|balanced|compact] writes a new file (default fast).\n";
             return 0;
+        }
+        if(cmd==L"settings" && argc==3 && Text(argv[2])==L"--json"){
+            const auto folder=fw3::json::quoted_text<wchar_t>(imageFolder().native());
+            std::wcout<<L"{\"mode\":\""<<(fastMode()?L"fast":L"standard")
+                      <<L"\",\"vram\":\""<<(dynamicVram()?L"auto":L"estimate")
+                      <<L"\",\"outputFolder\":"<<folder<<L"}\n";
+            return std::wcout.flush()?0:1;
         }
         if(cmd==L"output-folder"&&(argc==2||argc==3)){
             if(argc==3)setImageFolder(Text(argv[2])==L"--default"?std::filesystem::path{}:std::filesystem::path(argv[2]));

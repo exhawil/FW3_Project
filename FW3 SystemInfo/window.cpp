@@ -1,6 +1,7 @@
 #include "Fw3Ui.hpp"
 #include "inventory.hpp"
 #include "network_map.hpp"
+#include "wifi.hpp"
 #include "program_ui.hpp"
 #include "service_advice.hpp"
 
@@ -42,7 +43,7 @@ enum Command { view_button = 1010, edit_button, delete_button, restore_button, r
                file_audit_button, target_filter_button, target_all, target_missing, target_unknown,
                startup_audit_button, startup_capture, startup_compare, startup_search_edit, startup_search_focus,
                service_links_button, file_audit_selected, file_audit_listing, file_reveal, startup_registration,
-               network_view, network_range_button, network_name_button, network_detail_button };
+               network_view, network_range_button, network_name_button, network_detail_button, wifi_view };
 enum class SearchMode { basic, detailed, forced };
 
 constexpr wchar_t system_cleanup_title[] = L"시스템 정리";
@@ -73,6 +74,7 @@ struct Response {
     std::optional<ProgramForcePlan> awaiting_uninstall;
     std::vector<ProgramScanSummary> batch_results;
     std::optional<std::vector<HiddenItem>> hidden_items;
+    std::optional<wifi::Snapshot> wireless;
     std::optional<network::ScanResults> network_results;
     size_t network_ports_saved = 0;
     bool visibility_only = false;
@@ -102,6 +104,10 @@ struct App {
     ui::ReportSort network_sort{0, true};
     int column_widths[8]{190, 118, 126, 132, 92, 64, 350, 168};
     int program_widths[8]{220, 146, 101, 114, 92, 104, 300, 104};
+    wifi::Snapshot wireless;
+    RECT spectrum{};
+    int wifi_widths[8]{190,90,268,116,110,320,180,165};
+    ui::ReportSort wifi_sort{4,false};
     int network_widths[8]{117, 126, 160, 145, 76, 136, 205};
     int service_impact_width = 100;
     ui::Theme theme = ui::Theme::light;
@@ -150,6 +156,7 @@ constexpr const wchar_t* columns[] = {L"이름", L"출처", L"시작 조건", L"
                                      L"명령 / 백업 ID", L"작업 날짜"};
 constexpr const wchar_t* program_columns[] = {L"이름", L"게시자", L"버전", L"설치 날짜", L"범위",
                                              L"등록 용량", L"설치 위치", L"스캔 용량"};
+constexpr const wchar_t* wifi_columns[]{L"SSID",L"대역",L"사용 채널 [중심] · 빨강은 겹침",L"대역폭 (MHz)",L"신호",L"겹침 · 상대 AP / 공유 폭 (비율)",L"AP 제조사",L"BSSID"};
 constexpr const wchar_t* network_columns[] = {L"IP", L"장비 종류", L"제조사", L"MAC 주소", L"연결 방식", L"이름", L"열린 포트"};
 
 bool in_history(const App& app) { return (app.page >= stopped_view && app.page <= backup_view) || app.page == hidden_view; }
@@ -183,6 +190,7 @@ void invalidate_startup_inventories(App& app) {
 }
 
 ui::ReportSort& sort_for(App& app) {
+    if (app.page == wifi_view) return app.wifi_sort;
     if (app.page == network_view) return app.network_sort;
     if (app.page == program_view) return app.program_sort;
     return in_history(app) ? app.history_sort : app.sort;
@@ -319,6 +327,7 @@ Text displayed_pids(const Entry& entry) {
 }
 
 Text cell(const App& app, int row, int column) {
+    if (app.page == wifi_view) return app.wireless.items[app.visible[row]].cell(column);
     if (app.page == network_view) {
         const auto& device = app.network_results.devices[app.visible[row]];
         switch (column) {
@@ -433,7 +442,7 @@ void enable_commands(App& app) {
         (entry->id.source != Source::service || entry->trigger != L"disabled"));
     ui::set_tool_button_enabled(app.remove, available && can_remove);
     ui::set_tool_button_enabled(app.restore, available && active_backup(backup));
-    ui::set_tool_button_enabled(app.hide, available && row >= 0 && !network_page && (!in_history(app) || app.page == hidden_view));
+    ui::set_tool_button_enabled(app.hide, available && row >= 0 && !network_page && app.page != wifi_view && (!in_history(app) || app.page == hidden_view));
     ui::set_tool_button_enabled(app.install, available && app.page == program_view);
     ui::set_tool_button_enabled(app.uninstall, available && program && program->removable);
     ui::set_tool_button_enabled(app.program_scan, available && program);
@@ -464,7 +473,11 @@ Text service_control_status(const Entry& entry, const ServiceDetails& data) {
 void show_details(App& app) {
     Text text;
     const int row = selected(app);
-    if (app.page == network_view) {
+    if (app.page == wifi_view) {
+        if (row>=0 && static_cast<size_t>(row)<app.visible.size())
+            text=app.wireless.details(app.visible[row]);
+        InvalidateRect(app.window,&app.spectrum,FALSE);
+    } else if (app.page == network_view) {
         if (row >= 0) {
             const auto& device = app.network_results.devices[app.visible[row]];
             if (!device.hostname.empty()) text = L"호스트 이름   " + device.hostname;
@@ -730,13 +743,13 @@ void fill_list(App& app) {
     app.row_ids.clear();
     if (changing_page) show_columns(app);
     const auto& startup = startup_inventory(app).entries;
-    const size_t count = network_page ? app.network_results.devices.size() : installed ? app.programs.entries.size() : hidden ? app.hidden_items.size() :
+    const size_t count = app.page == wifi_view ? app.wireless.items.size() : network_page ? app.network_results.devices.size() : installed ? app.programs.entries.size() : hidden ? app.hidden_items.size() :
         saved ? app.backups.size() : startup.size();
     for (size_t i = 0; i < count; ++i) {
         if (startup_page(app.page) && app.target_health_filter && startup[i].target.health != *app.target_health_filter)
             continue;
         if (startup_page(app.page) && !matches_startup_query(startup[i], app.startup_query)) continue;
-        if (network_page || saved || (installed ? app.hidden_items.empty() || !hidden_id(app, program_id(app.programs.entries[i])) :
+        if (app.page == wifi_view || network_page || saved || (installed ? app.hidden_items.empty() || !hidden_id(app, program_id(app.programs.entries[i])) :
             app.hidden_items.empty() || !hidden_id(app, id_text(startup[i].id))))
             app.visible.push_back(i);
     }
@@ -751,7 +764,15 @@ void fill_list(App& app) {
         const auto* program = program_at(app, row);
         std::optional<ULONGLONG> numeric;
         const bool by_date = saved && column == date_column;
-        if (network_page && column == 0) {
+        if (app.page == wifi_view) {
+            const auto& item=app.wireless.items[app.visible[row]];
+            const auto& r=item.radio;
+            if (column==1) numeric=r.band();
+            if (column==2) numeric=r.center;
+            if (column==3) numeric=r.width;
+            if (column==4) numeric=r.rssi+256;
+            if (column==5) numeric=item.overlaps;
+        } else if (network_page && column == 0) {
             numeric = app.network_results.devices[app.visible[row]].address;
         } else if (by_date) {
             const auto index = app.visible[row];
@@ -797,7 +818,7 @@ void fill_list(App& app) {
             auto text = cell(app, row, col);
             ListView_SetItemText(app.list, row, col, text.data());
         }
-        app.row_ids.push_back(network_page ? std::move(name) : installed ? program_id(*program_at(app, row)) : hidden ? hidden_at(app, row)->id :
+        app.row_ids.push_back(app.page == wifi_view ? cell(app,row,7)+L"/"+cell(app,row,1) : network_page ? std::move(name) : installed ? program_id(*program_at(app, row)) : hidden ? hidden_at(app, row)->id :
             saved ? backup_at(app, row)->token : id_text(entry_at(app, row)->id));
     }
     if (!current_sections.empty() && !keys.empty()) {
@@ -822,6 +843,117 @@ void fill_list(App& app) {
     show_details(app);
 }
 
+LRESULT paint_channels(const App& app, NMLVCUSTOMDRAW& draw) {
+    const auto row=static_cast<int>(draw.nmcd.dwItemSpec);
+    RECT box{};
+    if (row<0 || static_cast<size_t>(row)>=app.visible.size() ||
+        !ListView_GetSubItemRect(app.list,row,2,LVIR_BOUNDS,&box)) return CDRF_DODEFAULT;
+    const auto& item=app.wireless.items[app.visible[row]];
+    const auto& theme=app.ui;
+    const auto& colors=theme.colors();
+    const bool active=(ListView_GetItemState(app.list,row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
+    const bool contrast=theme.high_contrast();
+    const auto fg=contrast && active ? GetSysColor(COLOR_HIGHLIGHTTEXT) : colors.text;
+    const auto bg=!active ? colors.surface : contrast ? GetSysColor(COLOR_HIGHLIGHT) :
+        GetFocus()==app.list ? colors.pressed : colors.hover;
+    HDC dc=draw.nmcd.hdc;
+    ui::fill(dc,box,bg);
+    box.left+=theme.px(5);
+    box.right-=theme.px(4);
+    for (const auto& label:item.channels) {
+        const auto type=label.center ? ui::Type::strong : ui::Type::body;
+        const auto old=SelectObject(dc,theme.font(type));
+        SIZE extent{};
+        GetTextExtentPoint32W(dc,label.text.c_str(),static_cast<int>(label.text.size()),&extent);
+        SelectObject(dc,old);
+        if (box.left+extent.cx>box.right) {
+            theme.text(dc,box,L"…",ui::Type::body,fg);
+            break;
+        }
+        RECT part{box.left,box.top,box.left+extent.cx,box.bottom};
+        theme.text(dc,part,label.text.c_str(),type,label.shared && !contrast ? colors.error : fg,
+                   DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+        if (contrast && label.shared)
+            ui::fill(dc,{part.left,part.bottom-theme.px(3),part.right,part.bottom-theme.px(2)},fg);
+        box.left=part.right;
+    }
+    return CDRF_SKIPDEFAULT;
+}
+
+void paint_wifi(const App& app, HDC dc) {
+    const auto area=app.spectrum;
+    const auto& theme=app.ui;
+    const auto& c=theme.colors();
+    int left=theme.px(92), right=area.right-theme.px(20);
+    int block=(area.bottom-area.top)/3;
+    if (right<=left || block<theme.px(37)) return;
+    int saved=SaveDC(dc);
+    IntersectClipRect(dc,0,area.top,area.right,area.bottom);
+    SelectObject(dc,theme.font());
+    SetBkMode(dc,TRANSPARENT);
+    const auto row=selected(app);
+    const wifi::Radio* focus=row>=0 && static_cast<size_t>(row)<app.visible.size()
+        ? &app.wireless.items[app.visible[row]].radio : nullptr;
+    constexpr int lo[]{2400,5150,5925}, hi[]{2496,5895,7125};
+    constexpr const wchar_t* names[]{L"2.4 GHz",L"5 GHz",L"6 GHz"};
+    for (int band=0;band<3;++band) {
+        int top=area.top+block*band+theme.px(3), base=top+block-theme.px(24);
+        auto x=[&](int mhz) { return left+MulDiv(right-left,mhz-lo[band],hi[band]-lo[band]); };
+        auto y=[&](int dbm) { return base-MulDiv(base-top,std::clamp(dbm+100,3,80),80); };
+        ui::fill(dc,{left,top,right,base},c.subtle);
+        SetTextColor(dc,c.text);
+        RECT title{theme.px(5),top,left,base};
+        DrawTextW(dc,names[band],-1,&title,DT_SINGLELINE|DT_VCENTER);
+        SetTextColor(dc,c.muted);
+        if (block>=theme.px(81)) {
+            TextOutW(dc,title.left,top,L"-20 dBm",7);
+            TextOutW(dc,title.left,base-theme.px(17),L"-100 dBm",8);
+        }
+        int last=left-theme.px(36);
+        auto tick=[&](int ch) {
+            int xx=x(ch*5+(band==0 ? 2407 : band==1 ? 5000 : 5950));
+            if (xx-last<theme.px(34)) return;
+            last=xx;
+            ui::fill(dc,{xx,top,xx+1,base},c.line);
+            RECT label{xx-theme.px(20),base,xx+theme.px(20),base+theme.px(20)};
+            DrawTextW(dc,std::to_wstring(ch).c_str(),-1,&label,DT_CENTER|DT_SINGLELINE);
+        };
+        if (!band) for (int ch=1;ch<=13;++ch) tick(ch);
+        if (band==1) for (int ch:{36,44,52,60,100,108,116,124,132,140,149,157,165,173}) tick(ch);
+        if (band==2) for (int ch=1;ch<=233;ch+=16) tick(ch);
+        const int clip=SaveDC(dc);
+        IntersectClipRect(dc,left,top,right,base+1);
+        for (int pass=0;pass<3;++pass) for (const auto& item:app.wireless.items) {
+            const auto& r=item.radio;
+            if (r.band()!=band) continue;
+            bool overlap=focus && wifi::shared(*focus,r);
+            int layer=focus==&r ? 2 : overlap || (!focus && r.connected) ? 1 : 0;
+            if (layer!=pass) continue;
+            int a=x(r.center-r.span()/2), b=x(r.center+r.span()/2), peak=y(r.rssi);
+            int slope=(b-a)/5;
+            POINT points[]{{a,base},{a+slope,peak},{b-slope,peak},{b,base}};
+            auto pen=CreatePen(PS_SOLID,theme.px(layer==2 ? 3 : 1),
+                layer==2 ? c.text : layer==1 ? c.accent : c.muted);
+            const auto old=SelectObject(dc,pen);
+            Polyline(dc,points,4);
+            SelectObject(dc,old);
+            DeleteObject(pen);
+            if (layer==2 && base-top>=theme.px(22)) {
+                Text tag=item.cell(0)+L"  ·  "+item.cell(4);
+                int w=std::min(theme.px(240),right-left);
+                int start=std::clamp(x(r.center)-w/2,left,right-w);
+                int yy=peak-top>=theme.px(21) ? peak-theme.px(21) : peak+1;
+                RECT label{start,yy,start+w,yy+theme.px(20)};
+                ui::fill(dc,label,c.accent);
+                SetTextColor(dc,c.onAccent);
+                DrawTextW(dc,tag.c_str(),-1,&label,DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
+            }
+        }
+        RestoreDC(dc,clip);
+    }
+    RestoreDC(dc,saved);
+}
+
 void layout(App& app) {
     RECT client{};
     GetClientRect(app.window, &client);
@@ -843,11 +975,11 @@ void layout(App& app) {
     const bool services = app.page == service_view;
     const bool network_page = app.page == network_view;
     for (const auto control : {app.edit, app.stop, app.remove, app.restore})
-        ShowWindow(control, programs || hidden || cleanup || network_page ? SW_HIDE : SW_SHOWNA);
+        ShowWindow(control, programs || hidden || cleanup || app.page == wifi_view || network_page ? SW_HIDE : SW_SHOWNA);
     for (const auto control : {app.install, app.uninstall, app.program_scan, app.program_force, app.program_batch,
                                app.program_detail, app.program_trace})
         ShowWindow(control, programs ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(app.hide, !cleanup && !network_page && (!in_history(app) || hidden) ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(app.hide, !cleanup && !network_page && app.page != wifi_view && (!in_history(app) || hidden) ? SW_SHOWNA : SW_HIDE);
     ShowWindow(app.refresh, cleanup ? SW_HIDE : SW_SHOWNA);
     ShowWindow(app.all_services, services ? SW_SHOWNA : SW_HIDE);
     ShowWindow(app.service_source, services ? SW_SHOWNA : SW_HIDE);
@@ -862,6 +994,8 @@ void layout(App& app) {
     const RECT commands{pad, top, refresh_left - gap, top + button};
     if (cleanup) {
         app.toolbar.place({pad, top, history_left - gap, top + button}, {{{app.view, 151}}}, pad, right);
+    } else if (app.page == wifi_view) {
+        app.toolbar.place(commands, {{{app.view, 151}}}, pad, right);
     } else if (network_page) {
         app.toolbar.place(commands, {{{app.view, 165}},
             {{app.network_range, 99}, {app.network_name, 99}, {app.network_detail, 99}}}, pad, right);
@@ -949,7 +1083,13 @@ void layout_content(App& app, bool resized) {
     if (!resized && height == app.detail_height) return;
     app.detail_height = height;
     const LONG detail_top = status_top - height;
-    ui::place(app.list, {0, list_top, client.right, detail_top});
+    LONG bottom=detail_top;
+    if (app.page==wifi_view) {
+        bottom-=std::min<LONG>(ui.px(300),(detail_top-list_top)/2);
+        app.spectrum={0,bottom,client.right,detail_top};
+        InvalidateRect(app.window,nullptr,FALSE);
+    }
+    ui::place(app.list, {0, list_top, client.right, bottom});
     ui::place(app.detail, {pad, detail_top + std::min<LONG>(height, gap), right,
                            std::max(detail_top + std::min<LONG>(height, gap), status_top - gap)});
     if (resized) ui::place(app.status, {pad, status_top, right, client.bottom});
@@ -960,7 +1100,7 @@ void show_columns(App& app) {
     const bool installed = app.page == program_view;
     const bool services = app.page == service_view;
     const bool network_page = app.page == network_view;
-    ListView_SetExtendedListViewStyleEx(app.list, LVS_EX_GRIDLINES, network_page ? LVS_EX_GRIDLINES : 0);
+    ListView_SetExtendedListViewStyleEx(app.list, LVS_EX_GRIDLINES, app.page==wifi_view || network_page ? LVS_EX_GRIDLINES : 0);
     int inventory_order[]{0, 1, 2, 3, 4, 5, 6, date_column};
     int history_order[]{0, 1, 2, 3, date_column, 4, 5, 6};
     int service_order[]{0, 1, 2, 3, date_column, 4, 5, 6};
@@ -969,13 +1109,13 @@ void show_columns(App& app) {
     for (int i = 0; i < static_cast<int>(std::size(app.column_widths)); ++i) {
         LVCOLUMNW label{};
         label.mask = LVCF_TEXT;
-        label.pszText = const_cast<LPWSTR>(network_page ? (i < std::size(network_columns) ? network_columns[i] : L"") :
+        label.pszText = const_cast<LPWSTR>(app.page==wifi_view ? wifi_columns[i] : network_page ? (i < std::size(network_columns) ? network_columns[i] : L"") :
             installed ? program_columns[i] : services && i == date_column ? L"중지 영향" :
             app.page == hidden_view && i == date_column ? L"숨긴 날짜" : app.page == hidden_view && i == 6 ? L"항목 ID" : columns[i]);
         ListView_SetColumn(app.list, i, &label);
-        const bool hidden = network_page ? i >= std::size(network_columns) :
+        const bool hidden = app.page==wifi_view ? false : network_page ? i >= std::size(network_columns) :
             !installed && (saved ? i == 4 || i == 5 || (app.page == hidden_view && i == 2) : !services && i == date_column);
-        const int width = network_page ? app.network_widths[i] : installed ? app.program_widths[i] :
+        const int width = app.page==wifi_view ? app.wifi_widths[i] : network_page ? app.network_widths[i] : installed ? app.program_widths[i] :
                           services && i == date_column ? app.service_impact_width : app.column_widths[i];
         ListView_SetColumnWidth(app.list, i, hidden ? 0 : app.ui.px(width));
     }
@@ -1025,6 +1165,14 @@ void appearance(App& app, UINT dpi) {
 
 void status_text(App& app, View message = {}) {
     Text text(message);
+    if (app.page==wifi_view) {
+        if (!text.empty()) text+=L"   ·   ";
+        if (!app.wireless.time) text+=L"새로 고침을 눌러 주변 WiFi를 검색하세요.";
+        else text+=format_timestamp(app.wireless.time,true)+L"   ·   "+std::to_wstring(app.wireless.items.size())+
+            L"개 AP   ·   ● 스캔 시 연결   ·   ~20 폭 미확인   ·   굵은 선은 선택한 AP, 강조색은 겹치는 AP";
+        SetWindowTextW(app.status,text.c_str());
+        return;
+    }
     if (app.page == network_view) {
         if (!text.empty()) text += L"   ·   ";
         if (app.network_results.discovered_at) {
@@ -1489,7 +1637,7 @@ void select_view(App& app, int page) {
     (void)ui::style_tool_button(app.hide, app.ui, page == hidden_view ? ui::ToolIcon::preview : ui::ToolIcon::hide);
     if (!in_history(app)) {
         app.inventory_page = page;
-        SetWindowTextW(app.view, page == network_view ? network_title :
+        SetWindowTextW(app.view, page == wifi_view ? L"WiFi Map" : page == network_view ? network_title :
             page == system_cleanup_view ? system_cleanup_title : titles[page - run_view]);
     }
     ui::set_tool_button_active(app.view, !in_history(app));
@@ -1497,6 +1645,13 @@ void select_view(App& app, int page) {
     if (page == system_cleanup_view) {
         layout(app);
         SetFocus(app.cleanup);
+    } else if (page == wifi_view) {
+        try { app.wireless=wifi::load(); }
+        catch (const Failure& error) { MessageBoxW(app.window,error.message.c_str(),L"WiFi Map",MB_ICONERROR); }
+        fill_list(app);
+        layout(app);
+        status_text(app);
+        SetFocus(app.list);
     } else if (page == network_view) {
         try {
             app.network_profile = network::load_profile();
@@ -1534,7 +1689,7 @@ void change_view(App& app) {
     if (busy(app)) return;
     const int page = popup(app, app.view,
         {{run_view, titles[0]}, {service_view, titles[1]}, {folder_view, titles[2]}, {task_view, titles[3]},
-         {program_view, titles[program_view - run_view]}, {network_view, network_title}, {system_cleanup_view, system_cleanup_title},
+         {program_view, titles[program_view - run_view]}, {network_view, network_title}, {wifi_view,L"WiFi Map"}, {system_cleanup_view, system_cleanup_title},
          {benchmark_view, L"벤치마크"}},
         in_history(app) ? 0 : app.inventory_page);
     if (page == benchmark_view) show_disk_benchmark(app.window, app.theme);
@@ -1831,6 +1986,17 @@ bool create_children(App& app) {
         for (size_t i = 0; i < std::size(remapped); ++i)
             if (saved[i] >= 24 && saved[i] <= 10000) app.network_widths[remapped[i]] = saved[i];
     }
+    const bool currentWidths=ui::read_setting_data(settings_key,L"WifiWidthsV4",saved,sizeof(saved));
+    if (currentWidths || ui::read_setting_data(settings_key,L"WifiWidthsV3",saved,sizeof(saved)) ||
+        ui::read_setting_data(settings_key,L"WifiWidthsV2",saved,sizeof(saved)) ||
+        ui::read_setting_data(settings_key,L"WifiWidths",saved,sizeof(saved))) {
+        for (size_t i=0;i<std::size(saved);++i) {
+            if (saved[i]<24 || saved[i]>10000) continue;
+            if (!currentWidths && i==3 && saved[i]==252) continue;
+            if (!currentWidths && (i==2 || i==3 || i==5) && saved[i]<app.wifi_widths[i]) continue;
+            app.wifi_widths[i]=saved[i];
+        }
+    }
     const DWORD impact_width = ui::read_setting(settings_key, L"ServiceImpactWidth", 100);
     if (impact_width >= 24 && impact_width <= 10000) app.service_impact_width = static_cast<int>(impact_width);
     for (int i = 0; i < static_cast<int>(std::size(columns)); ++i) {
@@ -1926,6 +2092,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case refresh_button:
             if (app->page == system_cleanup_view) return 0;
+            if (app->page==wifi_view) {
+                if (busy(*app)) return 0;
+                app->worker=std::jthread([app,window] {
+                    auto result=std::make_unique<Response>();
+                    try { result->wireless=wifi::scan(); }
+                    catch (const Failure& e) { result->error=e.message; }
+                    catch (...) { result->error=L"WiFi 검색 실패"; }
+                    post_response(*app,window,std::move(result));
+                });
+                SetWindowTextW(app->status,L"주변 WiFi 검색 중…");
+                enable_commands(*app);
+                return 0;
+            }
             if (app->page == network_view) {
                 network_command(*app, refresh_button);
                 return 0;
@@ -2041,10 +2220,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         }
         const bool network_page = app->page == network_view;
-        auto& widths = network_page ? app->network_widths : programs ? app->program_widths : app->column_widths;
+        auto& widths = app->page==wifi_view ? app->wifi_widths : network_page ? app->network_widths : programs ? app->program_widths : app->column_widths;
         if (ui::report_column_resize(app->ui, app->list, *hdr, widths,
                 network_page ? std::size(network_columns) : std::size(widths))) {
-            ui::write_setting_data(settings_key, network_page ? L"NetworkColumnWidthsV2" :
+            ui::write_setting_data(settings_key, app->page==wifi_view ? L"WifiWidthsV4" : network_page ? L"NetworkColumnWidthsV2" :
                 programs ? L"ProgramColumnWidths" : L"ColumnWidths", widths, sizeof(widths));
             return 0;
         }
@@ -2052,6 +2231,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         if (hdr->code == NM_CUSTOMDRAW) {
             auto& draw = *reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
             if (app->updating) return CDRF_DODEFAULT;
+            if (app->page==wifi_view && draw.dwItemType==LVCDI_ITEM) {
+                if (draw.nmcd.dwDrawStage==CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (draw.nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM) && draw.iSubItem==2)
+                    return paint_channels(*app,draw);
+            }
             const auto group_drawing = !section_titles(app->page).empty() ?
                 ui::draw_report_groups(app->ui, draw) : CDRF_DODEFAULT;
             if (draw.nmcd.dwDrawStage == CDDS_PREPAINT) return group_drawing | CDRF_NOTIFYITEMDRAW;
@@ -2114,6 +2298,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             ui::paint_toolbar(dc, {0, top, client.right, top + row}, app->ui, {});
         }
         app->toolbar.paint(dc);
+        if (app->page==wifi_view) paint_wifi(*app,dc);
         if (startup_page(app->page) && IsWindowVisible(app->startup_search)) {
             RECT field{};
             GetWindowRect(app->startup_search, &field);
@@ -2157,6 +2342,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         if (!result) return 0;
         if (app->closing) {
             DestroyWindow(window);
+            return 0;
+        }
+        if (app->page==wifi_view) {
+            if (result->wireless) app->wireless=std::move(*result->wireless);
+            fill_list(*app);
+            status_text(*app,result->error.empty() ? L"검색 완료" : L"검색 실패");
+            if (!result->error.empty()) MessageBoxW(window,result->error.c_str(),L"WiFi Map",MB_ICONERROR);
             return 0;
         }
         if (app->page == network_view) {

@@ -11,6 +11,7 @@
 #include <cwctype>
 #include "ui.h"
 #include "Fw3Data.hpp"
+#include "Fw3AppLaunch.hpp"
 #include "volumes.h"
 #include <uxtheme.h>
 #include <shellapi.h>
@@ -461,16 +462,12 @@ static bool startListing(const std::wstring& path) {
     job->file=CreateFileW(tmpName,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
         &sa,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
     if(job->file==INVALID_HANDLE_VALUE){DeleteFileW(tmpName);return false;}
-    auto command=quote_argument(cli)+L" list-details "+quote_argument(path)+L" --result-handle "+
-        std::to_wstring(reinterpret_cast<uintptr_t>(job->file));
-    STARTUPINFOW si{sizeof(si)};
-    PROCESS_INFORMATION pi{};
-    if(!CreateProcessW(cli.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)) {
+    const std::wstring args[]{L"list-details",path,L"--result-handle",
+        std::to_wstring(reinterpret_cast<uintptr_t>(job->file))};
+    if(!fw3::app::launch(cli,args,job->file,&job->process,CREATE_NO_WINDOW)) {
         MessageBoxW(nullptr,L"fw3.exe를 실행할 수 없습니다.",L"FW3 Compress",MB_OK|MB_ICONERROR);
         return false;
     }
-    CloseHandle(pi.hThread);
-    job->process=pi.hProcess;
     try {
         std::thread([job] {
             try {readListing(*job);}catch(const std::exception&){}

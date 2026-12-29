@@ -1,5 +1,6 @@
 #include "filter_policy.hpp"
 #include "default_allowed_sites.hpp"
+#include "direct_downloads.hpp"
 #include "host_name.hpp"
 
 #include <windows.h>
@@ -31,6 +32,16 @@ constexpr auto defaultAllowedDomains = [] {
     return domains;
 }();
 static_assert(std::ranges::adjacent_find(defaultAllowedDomains) == defaultAllowedDomains.end());
+
+// Precompute conflicts when regenerating the PAC. Never enumerate subscriptions per request.
+constexpr auto downloadRoots = [] {
+    std::array<std::string_view, std::size(downloadHosts)+std::size(downloadDomains)> hosts;
+    auto next=std::ranges::copy(downloadHosts,hosts.begin()).out;
+    std::ranges::copy(downloadDomains,next);
+    std::ranges::sort(hosts);
+    return hosts;
+}();
+static_assert(std::ranges::adjacent_find(downloadRoots)==downloadRoots.end());
 
 // Encode sorted, reversed domains using common prefixes and a small literal
 // dictionary. PAC has no third-party dependencies or downloaded executable code.
@@ -183,6 +194,48 @@ void write_pac_dictionary(std::string& script) {
         "  }\n"
         "  return false;\n"
         "}\n";
+}
+
+bool write_download_routes(std::string& script, const DownloadedRules* rules,
+                           const std::vector<std::string>& inspected) {
+    script += "var fw3Downloads = {";
+    for (const auto host : downloadRoots) script += "'" + std::string(host) + "':1,";
+    script.back()='}';
+    script += ";\nfunction fw3Download(host) {\n  return fw3Downloads[host] === 1";
+    for (const auto domain : downloadDomains)
+        script += " || dnsDomainIs(host, '." + std::string(domain) + "')";
+    script += ";\n}\n";
+    std::set<std::string_view> conflicts;
+    const auto consider = [&](std::string_view name) {
+        if (name.empty() || name.front()=='!') return;
+        if (std::ranges::binary_search(downloadRoots,name) ||
+            std::ranges::any_of(downloadDomains,[&](auto root){return domain_matches(name,root);}))
+            conflicts.insert(name);
+    };
+    // A parent rule can also cover an exact host, e.g. a rule on epicgames.com.
+    for (const auto root : downloadRoots) {
+        if (std::ranges::any_of(inspected,[&](const auto& name){return domain_matches(root,name);}) ||
+            (rules && domain_list_matches(root,rules->blockedHosts))) conflicts.insert(root);
+    }
+    for (const auto& name : inspected) consider(name);
+    if (rules) {
+        for (const auto& host : rules->blockedHosts) {
+            if (std::ranges::any_of(downloadDomains,[&](auto root){return domain_matches(host,root);}))
+                conflicts.insert(host);
+        }
+        // A generic path filter for a parent (e.g. nvidia.com/api/client-logger)
+        // is not a host block. Keep paths specifically targeting a download endpoint.
+        for (const auto& rule : rules->dangerUrls) consider(rule.host);
+        for (const auto& rule : rules->blockedPaths) consider(rule.host);
+        for (const auto& rule : rules->networkRules) {
+            if (rule.allow) continue;
+            consider(rule.key);
+            for (const auto& host : rule.destinations) consider(host);
+        }
+    }
+    if (conflicts.empty()) return false;
+    script += "var fw3DownloadInspect = fw3Decode('" + encode_domains(conflicts) + "');\n";
+    return true;
 }
 
 void write_pac_block_candidates(std::string& script, const std::vector<std::string>& hosts) {
@@ -507,6 +560,7 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port, bool dpiProtecti
     const bool defaults = enabled_ && inspectAll_ && defaultAllowedSites_;
     std::string script;
     if (feed || danger || defaults) write_pac_dictionary(script);
+    const bool downloadConflicts = defaults && write_download_routes(script,downloaded_.get(),inspectedDomains_);
     if (feed) {
         write_pac_block_candidates(script, downloaded_->blockedHosts);
         script += "var fw3Allow = fw3Decode('" + encode_domains(downloaded_->allowedHosts) + "');\n";
@@ -561,6 +615,9 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port, bool dpiProtecti
     if (enabled_) {
         script += "  if (url.indexOf('https:') !== 0 && url.indexOf('http:') !== 0) return 'DIRECT';\n"
                   "  host = host.toLowerCase().replace(/\\.$/, '');\n";
+        // A broad site exception normally keeps DPI tunneling. For a dedicated
+        // download host, continue through danger and custom rules before DIRECT.
+        if (defaults) script += "  var download = fw3Download(host);\n  if (!download) {\n";
         const auto writeDomainException = [&script, &exceptionRoute](const std::string& host) {
             script += "  if (host === '" + host + "' || dnsDomainIs(host, '." + host + "')) return " + exceptionRoute + ";\n";
         };
@@ -569,6 +626,7 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port, bool dpiProtecti
             else script += "  if (host === '" + exception + "') return " + exceptionRoute + ";\n";
         }
         for (const auto& host : allowedHosts_) writeDomainException(host);
+        if (defaults) script += "  }\n";
         const auto proxy = proxyRoute + ";\n";
         const auto inspect = "'PROXY 127.0.0.1:" + std::to_string(port) + "; DIRECT';\n";
         if (feed || danger || defaults) script += "  var reversed = host.split('').reverse().join('');\n";
@@ -581,6 +639,12 @@ std::string FilterPolicy::proxy_auto_config(std::uint16_t port, bool dpiProtecti
             script += "  if (host === '" + rule.host + "') return " + inspect;
         }
         if (inspectAll_) {
+            if (defaults) {
+                script += "  if (download) {\n";
+                if (downloadConflicts)
+                    script += "    if (fw3Matches(fw3DownloadInspect, reversed)) return " + proxy;
+                script += "    return 'DIRECT';\n  }\n";
+            }
             for (const auto host : youtubeAssetHosts) {
                 if (connect_action(host) == ConnectAction::tunnel)
                     script += "  if (host === '" + std::string(host) + "') return " + exceptionRoute + ";\n";

@@ -279,6 +279,8 @@ stroke:82,100,95,smooth:232047:1960,1430,2;2100,1360,82;2370,1450,4
 camera:fit,900
 ```
 
+`fw3imgedit preview INPUT WIDTH HEIGHT`는 창을 띄우지 않고 프로젝트의 합성 결과 또는 드로잉 쇼의 완성 화면을 출력합니다. 두 변의 상한은 각각 1~2048픽셀입니다. 가로세로 비율을 유지하고 원본보다 확대하지 않습니다. 표준 출력은 ImageView와 같은 FWP1 바이너리 형식이며, Search가 이 결과를 바로 표시합니다. [픽셀 형식과 헤더](../FW3%20UI_Core/Fw3PreviewWire.hpp)
+
 탐색기에서 **.fw3show** 파일을 더블클릭하거나 ImageEdit에서 열면 그리기 순서대로 자동 재생합니다. 스페이스바로 일시 정지와 재개를 전환하고 End로 완성 화면으로 이동합니다. 재생 후에는 완성된 그림을 편집할 수 있습니다. 그림을 저장할 때는 원본 쇼와 별개의 파일을 선택합니다.
 
 새 캔버스에서 그린 후 **설정 → 드로잉 쇼 저장**을 선택하면 현재 단계까지의 작업과 재생 간격을 함께 저장합니다. 버전 1은 단일 캔버스의 브러시, 연필, 복제, 지우개, 선택, 채우기, 그라데이션, 래스터 도형과 텍스트를 지원합니다. 외부 파일 참조, 레이어 조작, 벡터 객체 및 필터 명령은 지원하지 않습니다.
@@ -288,6 +290,7 @@ UTF-8 첫 줄은 `FW3SHOW 1 WIDTH HEIGHT AARRGGBB INTERVAL_MS`입니다. 그 뒤
 ```powershell
 .\fw3imgedit.exe show-create 2400 2400 FFFFFF Stella.fw3show Stella.recipe 180
 .\fw3imgedit.exe info Stella.fw3show
+.\fw3imgedit.exe preview Stella.fw3show 640 480
 .\fw3imgedit.exe export Stella.fw3show Stella.png
 ```
 
@@ -307,6 +310,7 @@ UTF-8 첫 줄은 `FW3SHOW 1 WIDTH HEIGHT AARRGGBB INTERVAL_MS`입니다. 그 뒤
 .\fw3imgedit.exe --help
 .\fw3imgedit.exe new 960 640 00000000 '.\작업.fw3edit' 'layer-add:스케치' 'stroke:16:FF167B72:40,40;600,360'
 .\fw3imgedit.exe layers '.\작업.fw3edit'
+.\fw3imgedit.exe preview '.\작업.fw3edit' 640 480
 .\fw3imgedit.exe sample '.\작업.fw3edit' 40 40 1 2
 .\fw3imgedit.exe edit '.\작업.fw3edit' '.\결과.png' 'layer-opacity:80'
 .\fw3imgedit.exe edit '.\작업.fw3edit' '.\이동.fw3edit' 'select-ellipse:replace:10,10,360,280' 'move:24,0'

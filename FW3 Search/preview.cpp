@@ -1,10 +1,11 @@
 #include "preview.hpp"
 #include "Fw3PreviewWire.hpp"
+#include "Fw3PreviewProcess.hpp"
 #include "../FW3 ImageView/extensions.hpp"
-#include "../FW3 Compress/src/command_line.h"
+#include "Fw3Cli.hpp"
 #include "../FW3 Compress/src/image_protocol.h"
 #include "../FW3 Compress/src/volumes.h"
-#include <shlobj.h>
+#include <vector>
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -24,11 +25,10 @@ struct Handle {
 };
 
 struct Provider {
-    const wchar_t* folder;
-    const wchar_t* executable;
+    const fw3::cli::Program& program;
     const wchar_t* command;
     bool (*accepts)(const fs::path&, std::wstring_view);
-    std::wstring (*arguments)(SIZE);
+    bool needsSize;
     Result (*decode)(HANDLE, SIZE);
     const wchar_t* missing;
 };
@@ -41,9 +41,9 @@ Result error(const wchar_t* message) {
 
 Result image_result(HANDLE input, SIZE bounds) {
     wire::ImageHeader header{};
-    if (!pipe::receive(input, header) || header.magic != wire::imageMagic || !header.width || !header.height ||
-        header.width > static_cast<UINT>(bounds.cx) || header.height > static_cast<UINT>(bounds.cy) || header.alpha > 1)
-        return error(L"이미지 미리 보기를 읽지 못했습니다. FW3 ImageView 버전과 파일을 확인하세요.");
+    if (!pipe::receive(input, header) ||
+        !wire::valid_header(header,static_cast<UINT>(bounds.cx),static_cast<UINT>(bounds.cy)))
+        return error(L"이미지 미리 보기를 읽지 못했습니다. 미리 보기 앱 버전과 파일을 확인하세요.");
     Result result;
     result.image = {header.width, header.height, header.alpha == 1, {}};
     result.image.pixels.resize(size_t(header.width) * header.height);
@@ -84,35 +84,22 @@ Result archive_result(HANDLE input, SIZE) {
 }
 
 constexpr Provider providers[]{
-    {L"FW3 ImageView", L"fw3image.exe", L"preview",
+    {fw3::cli::imageEdit, L"preview",
+     [](const fs::path&, std::wstring_view ext) { return ext == L".fw3edit" || ext == L".fw3show"; },
+     true, image_result, L"편집 프로젝트 미리 보기를 사용하려면 FW3 ImageEdit을 설치하세요."},
+    {fw3::cli::imageView, L"preview",
      [](const fs::path&, std::wstring_view ext) {
          const auto& list = imageview::imageExtensions;
          return std::find(std::begin(list), std::end(list), ext) != std::end(list);
      },
-     [](SIZE size) { return L" " + std::to_wstring(size.cx) + L" " + std::to_wstring(size.cy); },
+     true,
      image_result, L"이미지 미리 보기를 사용하려면 FW3 ImageView를 설치하세요."},
-    {L"FW3 Compress", L"fw3.exe", L"image-stream",
+    {fw3::cli::compress, L"image-stream",
      [](const fs::path& path, std::wstring_view ext) { return ext == L".cbz" || volumes::supported(path); },
-     [](SIZE) { return std::wstring{}; }, archive_result,
+     false, archive_result,
      L"압축 미리 보기를 사용하려면 FW3 Compress를 설치하세요."},
 };
 
-struct Attributes {
-    PPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
-    std::unique_ptr<BYTE[]> bytes;
-    ~Attributes() { if (list) DeleteProcThreadAttributeList(list); }
-    bool init(HANDLE (&inherited)[2]) {
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        if (!size) return false;
-        bytes = std::make_unique<BYTE[]>(size);
-        auto* memory = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(bytes.get());
-        if (!InitializeProcThreadAttributeList(memory, 1, 0, &size)) return false;
-        list = memory;
-        return UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
-                                         sizeof(inherited), nullptr, nullptr) != FALSE;
-    }
-};
 } // namespace
 
 Loader::~Loader() {
@@ -185,18 +172,14 @@ Result Loader::read(const Request& request) {
         [&](const Provider& item) { return item.accepts(request.path, ext); });
     if (provider == std::end(providers)) return error(L"이 파일 형식의 미리 보기를 지원하지 않습니다.");
 
-    auto root = root_;
-    if (root.empty()) {
-        PWSTR value = nullptr;
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, nullptr, &value)))
-            return error(provider->missing);
-        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(value, CoTaskMemFree);
-        root = folder.get();
+    const auto exe = root_.empty() ? fw3::cli::installed_path(provider->program) :
+        root_ / provider->program.folder / provider->program.file;
+    if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return error(provider->missing);
+    std::vector<std::wstring> args{provider->command,request.path.native()};
+    if (provider->needsSize) {
+        args.emplace_back(std::to_wstring(request.size.cx));
+        args.emplace_back(std::to_wstring(request.size.cy));
     }
-    const auto exe = root / provider->folder / provider->executable;
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return error(provider->missing);
-    auto args = quote_argument(exe.native()) + L" " + provider->command + L" " +
-                quote_argument(request.path.native()) + provider->arguments(request.size);
 
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     Handle reader, writer, null;
@@ -204,22 +187,15 @@ Result Loader::read(const Request& request) {
                              &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (!null || !CreatePipe(&reader.value, &writer.value, &security, 65536) ||
         !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0)) return error(L"미리 보기 연결을 만들 수 없습니다.");
-    HANDLE inherited[]{null.value, writer.value};
-    Attributes attributes;
-    if (!attributes.init(inherited)) return error(L"미리 보기 연결을 만들 수 없습니다.");
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = startup.StartupInfo.hStdError = null.value;
-    startup.StartupInfo.hStdOutput = writer.value;
-    startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION child{};
     const auto directory = exe.parent_path();
-    if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, TRUE,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, directory.c_str(),
-            &startup.StartupInfo, &child)) return error(L"미리 보기 앱을 시작할 수 없습니다.");
+    if (!fw3::app::launch_cli(exe,args,null.value,writer.value,null.value,child,
+                              CREATE_NO_WINDOW | CREATE_SUSPENDED,directory.c_str()))
+        return error(L"미리 보기 앱을 시작할 수 없습니다.");
     Handle process{child.hProcess}, thread{child.hThread};
     writer.close();
+    fw3::preview::Deadline deadline(process.value,15000);
+    if (!deadline.timer) return error(L"미리 보기 제한 시간을 설정할 수 없습니다.");
     {
         const std::lock_guard guard(lock_);
         if (stopping_ || revision_ != request.revision || ResumeThread(thread.value) == DWORD(-1)) {

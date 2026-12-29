@@ -1,6 +1,7 @@
 #include "desktop.hpp"
+#include "../FW3 UI_Core/Fw3AppLaunch.hpp"
 #include "clock_options.hpp"
-#include "widget_layout.hpp"
+#include "preferences_file.hpp"
 
 #include <cstdio>
 #include <cwchar>
@@ -16,17 +17,11 @@ bool query(HWND window, Command command, DWORD_PTR& result, unsigned argument = 
 HWND controller() { return FindWindowW(controlClass, nullptr); }
 
 bool launch(bool background, PROCESS_INFORMATION& process) {
-    wchar_t exe[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
-    if (!length || length >= ARRAYSIZE(exe)) return false;
-    std::wstring path(exe, length);
-    const auto slash = path.find_last_of(L'\\');
-    if (slash == path.npos) return false;
-    path.resize(slash + 1);
-    path += L"FW3Wallpaper.exe";
-    std::wstring args = L"\"" + path + L"\"" + (background ? L" --controller" : L"");
-    STARTUPINFOW info{sizeof(info)};
-    return CreateProcessW(path.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &info, &process) != FALSE;
+    auto exe = fw3::app::executable();
+    if (exe.empty()) return false;
+    exe.replace_filename(L"FW3Wallpaper.exe");
+    const std::wstring controllerArg = L"--controller";
+    return fw3::app::launch_process(exe,{&controllerArg,background ? 1u : 0u},process);
 }
 
 int status(HWND window) {
@@ -154,6 +149,20 @@ int wmain(int argc, wchar_t** argv) {
     }
     HWND window = controller();
     if (arg == L"status") return status(window);
+    if (getLayout) {
+        DWORD_PTR value{};
+        if (!window) layout = read_widget_layout(preferences_path());
+        else if (!query(window, Command::widgetLayout, value) ||
+                 !WidgetLayout::unpack(static_cast<unsigned>(value), layout)) {
+            fputs("Cannot read the widget layout from the running Wallpaper version.\n", stderr);
+            return 1;
+        }
+        printf("{\"mode\":\"%s\",\"slots\":[\"%ls\",\"%ls\",\"%ls\",\"%ls\"]}\n",
+            layout.grid ? "grid" : "single", widgetNames[static_cast<unsigned>(layout.slots[0])],
+            widgetNames[static_cast<unsigned>(layout.slots[1])], widgetNames[static_cast<unsigned>(layout.slots[2])],
+            widgetNames[static_cast<unsigned>(layout.slots[3])]);
+        return fflush(stdout) || ferror(stdout) ? 1 : 0;
+    }
     Command cmd{};
     if (arg == L"start") cmd = Command::start;
     else if (arg == L"fullscreen") cmd = Command::fullscreen;
@@ -162,7 +171,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (arg == L"show") cmd = Command::show;
     else if (arg == L"quit") cmd = Command::quit;
     else if (arg == L"options") cmd = Command::setClockOptions;
-    else if (arg == L"layout") cmd = getLayout ? Command::widgetLayout : Command::setWidgetLayout;
+    else if (arg == L"layout") cmd = Command::setWidgetLayout;
     else if (arg == L"weather-city") cmd = Command::exitIfIdle; // The city itself is sent with WM_COPYDATA.
     else { fputs("Unknown command. Use fw3wall --help.\n", stderr); return 2; }
 
@@ -189,16 +198,12 @@ int wmain(int argc, wchar_t** argv) {
     DWORD_PTR result{};
     bool responded{};
     if (arg == L"layout") {
-        if (getLayout || keepSlots) {
-            WidgetLayout current;
-            if (!query(window, Command::widgetLayout, result) || !WidgetLayout::unpack(static_cast<unsigned>(result), current)) {
-                fputs("Cannot read the widget layout from the running Wallpaper version.\n", stderr);
-                return 1;
-            }
-            if (getLayout) layout = current;
-            else layout.slots = current.slots;
+        WidgetLayout current;
+        if (!keepSlots || (query(window, Command::widgetLayout, result) &&
+                           WidgetLayout::unpack(static_cast<unsigned>(result), current))) {
+            if (keepSlots) layout.slots = current.slots;
+            responded = query(window, cmd, result, layout.packed());
         }
-        responded = getLayout || query(window, cmd, result, layout.packed());
     } else if (arg == L"weather-city") {
         COPYDATASTRUCT data{weatherCityCopyData, static_cast<DWORD>((weatherCity.size() + 1) * sizeof(wchar_t)), weatherCity.data()};
         responded = window && SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
@@ -217,12 +222,6 @@ int wmain(int argc, wchar_t** argv) {
     if (FAILED(static_cast<HRESULT>(result))) {
         fprintf(stderr, "Command failed (0x%08lx).\n", static_cast<unsigned long>(result));
         return 1;
-    }
-    if (getLayout) {
-        printf("{\"mode\":\"%s\",\"slots\":[\"%ls\",\"%ls\",\"%ls\",\"%ls\"]}\n",
-            layout.grid ? "grid" : "single", widgetNames[static_cast<unsigned>(layout.slots[0])],
-            widgetNames[static_cast<unsigned>(layout.slots[1])], widgetNames[static_cast<unsigned>(layout.slots[2])],
-            widgetNames[static_cast<unsigned>(layout.slots[3])]);
     }
     return 0;
 }

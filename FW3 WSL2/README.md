@@ -122,6 +122,8 @@ WSL 내부의 NVIDIA 드라이버 API로 CUDA 지원 버전을 확인합니다. 
 
 설치 폴더에서 fw3wsl --help로 명령을 확인하세요. status와 list는 상태와 저장된 목록을 출력합니다. install [auto|cpu]는 설치만, start [auto|cpu]는 필요 시 설치 후 서버 실행과 URL 출력을 수행합니다. 프리셋은 신규 설치에 적용하며 기본값은 auto입니다. 진행 상황은 표준 오류로 보냅니다. stop은 해당 서버에 종료를 요청합니다. repair는 설치 점검 및 복구를 수행합니다. scan은 목록을 갱신하고 run <desktop-id>는 해당 WSLg 앱을 엽니다.
 
+`fw3wsl settings --json`은 WSL을 시작하지 않고 `mode`, `vram`, `outputFolder` 설정을 한 번에 읽습니다.
+
 fw3wsl mode는 다음 GPU 실행에 사용할 모드를 보여 줍니다. fw3wsl mode fast와 fw3wsl mode standard로 설정을 저장할 수 있습니다.
 
 원본 목록은 `fw3wsl models`로 확인합니다. `fw3wsl convert "이름.safetensors" [fast|balanced|compact]`에서 프리셋을 생략하면 fast입니다. 하위 폴더는 /로 구분합니다. 성공하면 표준 출력에 새 상대 경로를 표시하고 진행률은 표준 오류로 보냅니다.

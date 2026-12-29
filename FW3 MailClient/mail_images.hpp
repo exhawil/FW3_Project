@@ -5,7 +5,6 @@
 #include <windows.h>
 #include <memory>
 #include <functional>
-#include <span>
 #include <type_traits>
 
 namespace mail {
@@ -33,8 +32,6 @@ struct PreviewImages {
     HtmlMail html;
 };
 using PreviewAttachmentsReady = std::function<void(const std::vector<MailAttachment>&)>;
-std::optional<std::string> capture_local_cli(const fs::path& cli,std::span<const std::wstring> arguments,
-    const fs::path& output,size_t limit,std::stop_token stop,DWORD timeout = 10000);
 PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token stop,
                                   std::string& previewSource,Id& revision,const PreviewAttachmentsReady& attachmentsReady = {});
 bool insert_body_image(HWND body,const PreviewImage& image,int width,UINT dpi,unsigned displayWidth = 0,unsigned displayHeight = 0);

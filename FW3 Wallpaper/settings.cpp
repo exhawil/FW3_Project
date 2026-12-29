@@ -4,7 +4,7 @@
 #include "widget_art.hpp"
 
 #include <shellapi.h>
-#include <shlobj.h>
+#include "preferences_file.hpp"
 #include <algorithm>
 #include <filesystem>
 
@@ -20,13 +20,6 @@ constexpr const wchar_t* switchNames[]{L"연도 표시", L"월일 표시", L"요
 constexpr const wchar_t* slotNames[]{L"왼쪽 위", L"오른쪽 위", L"왼쪽 아래", L"오른쪽 아래"};
 constexpr int pane_width(int width) { return std::clamp(width * 27 / 100, 232, 320); }
 
-std::filesystem::path preferences_path() {
-    PWSTR documents = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &documents))) return {};
-    std::filesystem::path path(documents);
-    CoTaskMemFree(documents);
-    return path / L"FW3 Data" / L"FW3 Wallpaper" / L"settings.ini";
-}
 }
 
 void Preferences::load() {
@@ -42,7 +35,7 @@ void Preferences::load() {
     wchar_t monitor[512]{};
     GetPrivateProfileStringW(L"Clock", L"Monitor", L"", monitor, ARRAYSIZE(monitor), path.c_str());
     monitorId = monitor;
-    WidgetLayout::unpack(GetPrivateProfileIntW(L"Widgets", L"Layout", widgets.packed(), path.c_str()), widgets);
+    widgets = read_widget_layout(path);
     wchar_t city[maxWeatherCity + 2]{};
     GetPrivateProfileStringW(L"Widgets", L"WeatherCity", L"", city, ARRAYSIZE(city), path.c_str());
     if (valid_weather_city(city)) weatherCity = city;

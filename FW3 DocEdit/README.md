@@ -51,6 +51,7 @@ MailClient에서 받은 메일을 열면 Document Edit에서 본문, HTML 원본
 .\fw3docedit.exe cat '회의록.md'
 .\fw3docedit.exe render '회의록.md'
 .\fw3docedit.exe info '회의록.md'
+.\fw3docedit.exe find --query '결정 사항' '회의록.md'
 .\fw3docedit.exe formats
 '새 내용' | .\fw3docedit.exe write '회의록.md'  # UTF-8 출력을 사용하는 PowerShell 7
 ```

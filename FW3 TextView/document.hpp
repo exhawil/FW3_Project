@@ -71,7 +71,8 @@ struct Document {
 Document load(const std::filesystem::path& path, unsigned codePage, bool preview,
               std::stop_token stop = {});
 void stream_source(const std::filesystem::path& path, unsigned codePage,
-                   const std::function<void(std::wstring_view)>& write);
+                   const std::function<void(std::wstring_view)>& write,
+                   const std::function<void(std::string_view)>& writeUtf8 = {});
 std::wstring_view name(Format format) noexcept;
 std::wstring encoding_name(unsigned codePage);
 bool has_preview(Format format) noexcept;

@@ -28,8 +28,19 @@ void require(bool condition, std::source_location source = std::source_location:
 bool has(std::string_view text, std::string_view item) { return text.find(item) != text.npos; }
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace std::literals;
+    if (argc==2 && std::string_view(argv[1])=="--download-pac") {
+        auto rules=std::make_shared<DownloadedRules>();
+        import_threat_feed("danger.steamcontent.com\nhttps://unsafe.steamcontent.com/bad\n",*rules);
+        import_filter_feed("||blocked.steamcontent.com^\n||epicgames.com^\n||nvidia.com/api/client-logger\n"
+                           "||filtered.steamcontent.com/track/\n",*rules);
+        sort_filter_rules(*rules);
+        auto policy=FilterPolicy({"microsoft.com"},{{"custom.steamcontent.com","/ads"}},true,rules,true)
+            .with_inspected_domains({"manual.steamcontent.com"});
+        std::fputs(policy.proxy_auto_config(31234,true).c_str(),stdout);
+        return 0;
+    }
     require(event_kind(BlockReason::subscription, "List-KR") == EventKind::guardBlock);
     require(event_kind(BlockReason::userPath, "Site settings") == EventKind::guardBlock);
     require(event_kind(BlockReason::userPath, "Guard AI") == EventKind::aiBlock);
@@ -340,6 +351,9 @@ int main() {
     require(has(exceptionPac, "if (host === 'delivery.example') return 'DIRECT';"));
 
     const auto dpiPac = domainExceptions.proxy_auto_config(31234, true);
+    require(has(dpiPac,"fw3Download(host)") && has(dpiPac,"'.steamcontent.com'"));
+    require(!has(global.with_default_allowed_sites(false).proxy_auto_config(31234,true),"fw3Downloads"));
+    require(!has(FilterPolicy({}, {}, false).proxy_auto_config(31234,true),"fw3Downloads"));
     require(!has(exceptionPac, "fw3Exception("));
     require(has(dpiPac, "function fw3Exception(url, host)"));
     require(has(dpiPac, "if (host === 'delivery.example') return fw3Exception(url, host);"));

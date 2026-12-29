@@ -1,5 +1,7 @@
 #include "audio_output.hpp"
+#include "../FW3 UI_Core/Fw3AppLaunch.hpp"
 #include "audio_tools.hpp"
+#include "../FW3 UI_Core/Fw3Json.hpp"
 #include <cmath>
 #include "play_options.hpp"
 #include "motion.hpp"
@@ -33,15 +35,21 @@ private:
     HRESULT result_ = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 };
 
-int report(const wchar_t* path) {
+int report(std::span<wchar_t*> paths, bool batch) {
+    for (auto path : paths) if (!*path) return 2;
     const ComApartment apartment;
     if (!apartment) return 1;
-    int status = 1;
-    {
-        media::Platform platform;
+    media::Platform platform;
+    const HRESULT started = platform.start();
+    if (FAILED(started)) {
+        std::fprintf(stderr, "Media initialization failed (0x%08lX).\n", static_cast<unsigned long>(started));
+        return 1;
+    }
+    int status = 0;
+    for (auto path : paths) {
         ComPtr<IMFSourceReader> reader;
-        HRESULT hr = platform.start();
-        if (SUCCEEDED(hr)) hr = MFCreateSourceReaderFromURL(path, nullptr, &reader);
+        const HRESULT hr = MFCreateSourceReaderFromURL(path, nullptr, &reader);
+        if (batch) std::printf("{\"path\":%s,\"info\":", fw3::json::quote(path).c_str());
         if (SUCCEEDED(hr)) {
             PROPVARIANT value;
             PropVariantInit(&value);
@@ -76,30 +84,19 @@ int report(const wchar_t* path) {
                 }
                 std::printf("}");
             }
-            std::puts("]}");
-            status = 0;
+            std::puts(batch ? "]}}" : "]}");
         } else {
+            if (batch) std::printf("null,\"error\":\"0x%08lX\"}\n", static_cast<unsigned long>(hr));
             std::fprintf(stderr, "Cannot open media file (0x%08lX).\n", static_cast<unsigned long>(hr));
+            status = 1;
         }
+        if (std::fflush(stdout) || std::ferror(stdout)) return 1;
     }
     return status;
 }
 
 void write_json_string(std::wstring_view value) {
-    std::putchar('"');
-    if (!value.empty()) {
-        const int units = static_cast<int>(value.size());
-        const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), units, nullptr, 0, nullptr, nullptr);
-        std::string utf8(static_cast<size_t>(size), '\0');
-        if (size && WideCharToMultiByte(CP_UTF8, 0, value.data(), units, utf8.data(), size, nullptr, nullptr)) {
-            for (const unsigned char byte : utf8) {
-                if (byte == '"' || byte == '\\') std::putchar('\\');
-                if (byte < 0x20) std::printf("\\u%04x", static_cast<unsigned>(byte));
-                else std::putchar(byte);
-            }
-        }
-    }
-    std::putchar('"');
+    std::fputs(fw3::json::quote(value).c_str(), stdout);
 }
 
 int report_audio_outputs() {
@@ -144,30 +141,15 @@ std::wstring local_path(const wchar_t* path) {
 }
 
 void append_argument(std::wstring& command, std::wstring_view argument) {
-    if (!command.empty()) command += L' ';
-    command += L'"';
-    size_t slashes = 0;
-    for (const wchar_t ch : argument) {
-        if (ch == L'\\') {
-            ++slashes;
-            continue;
-        }
-        command.append(ch == L'"' ? slashes * 2 + 1 : slashes, L'\\');
-        command += ch;
-        slashes = 0;
-    }
-    command.append(slashes * 2, L'\\');
-    command += L'"';
+    command += L' ';
+    command += fw3::app::quote(argument);
 }
 
 int launch(std::span<wchar_t* const> paths, const media::PlayOptions& options, bool playlist = false) {
-    std::wstring exe(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    if (!length || length >= exe.size()) return 1;
-    exe.resize(exe.find_last_of(L'\\', length - 1) + 1);
-    exe += L"FW3MediaPlay.exe";
-    std::wstring command;
-    append_argument(command, exe);
+    auto exe = fw3::app::executable();
+    if (exe.empty()) return 1;
+    exe.replace_filename(L"FW3MediaPlay.exe");
+    auto command = fw3::app::quote(exe.native());
     if (playlist) command += L" --play-list";
     bool hasMedia = !playlist;
     for (const auto path : paths) {
@@ -377,6 +359,7 @@ void help(FILE* output) {
                "              --size=480|720|1080|1440|2160 --fps=24|25|30|50|60 --audio-kbps=128|192|256|320 --copy-video\n"
                "       fw3media export <input> <new.wav|flac|mp3|m4a> [start_sec end_sec]\n"
                "       fw3media spectrum|waveform <input> <new.png> <start_sec> <end_sec>  (48 kHz)\n"
+               "       fw3media info-list <file> ...   Print one JSON record per file, in order.\n"
                "       fw3media info <file>   Print container duration and track metadata as JSON.\n"
                "       fw3media audio-outputs   Print active output devices and the default device ID as JSON.\n"
                "       fw3media interpolate-d3d11-v1 <9 inherited handles>  FW3 GPU IPC (gpu_protocol.hpp)\n"
@@ -417,7 +400,8 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (argc == 2 && command == L"audio-outputs") return report_audio_outputs();
-    if (argc == 3 && *argv[2] && command == L"info") return report(argv[2]);
+    if (argc == 3 && *argv[2] && command == L"info") return report({argv + 2, 1}, false);
+    if (argc >= 3 && command == L"info-list") return report({argv + 2, size_t(argc - 2)}, true);
     if (argc >= 3 && *argv[2] && command == L"play") {
         if (const auto options = media::parse_play_options(argc - 3, argv + 3)) return launch({argv + 2, 1}, *options);
     }

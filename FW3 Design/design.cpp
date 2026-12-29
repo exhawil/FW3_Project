@@ -1679,7 +1679,8 @@ std::string json(const Document& doc) {
     } else {
         out << "null";
     }
-    return out.str() + "\n}\n";
+    out << "\n}\n";
+    return std::move(out).str();
 }
 
 std::string handoff_prompt(const Document& doc) {
@@ -2088,9 +2089,8 @@ bool load(const std::filesystem::path& path, Document& doc, FileRevision* revisi
     return true;
 }
 
-SaveResult save_with_options(const std::filesystem::path& path, const Document& doc,
-                             SaveOptions options, FileRevision* revision) {
-    const auto contents = json(doc);
+static SaveResult save_serialized(const std::filesystem::path& path, std::string_view contents,
+                                  SaveOptions options, FileRevision* revision) {
     if (contents.size() > maxFileBytes) return SaveResult::failed;
     GUID guid{};
     if (FAILED(CoCreateGuid(&guid))) return SaveResult::failed;
@@ -2144,7 +2144,14 @@ SaveResult save_with_options(const std::filesystem::path& path, const Document& 
     return SaveResult::saved;
 }
 
-bool save(const std::filesystem::path& path, const Document& doc) {
-    return save_with_options(path, doc, {}) == SaveResult::saved;
+SaveResult save_with_options(const std::filesystem::path& path, const Document& doc,
+                             SaveOptions options, FileRevision* revision) {
+    return save_serialized(path, json(doc), options, revision);
+}
+
+std::optional<std::string> save_and_serialize(const std::filesystem::path& path, const Document& doc) {
+    auto contents = json(doc);
+    if (save_serialized(path, contents, {}, nullptr) != SaveResult::saved) return std::nullopt;
+    return contents;
 }
 } // namespace fw3::design

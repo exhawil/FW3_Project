@@ -11,10 +11,15 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include "../FW3 UI_Core/Fw3Cli.hpp"
 
 namespace {
 constexpr auto help =
-    "fw3-control sessions\n"
+    "fw3-control apps\n"
+    "fw3-control run APP COMMAND [ARG ...]\n"
+    "  Use run APP --help for the target CLI. Streams and exit codes pass through.\n"
+    "fw3-control sessions [--app APP]\n"
+    "fw3-control attach --app APP [--hwnd HWND] COMMAND [ARG ...]\n"
     "fw3-control attach PID [--hwnd HWND] info|windows|status|capabilities|activate|subscribe\n"
     "fw3-control attach PID [--hwnd HWND] canvas info|canvas snapshot NEW.png|brush STROKE|undo|redo\n"
     "  ImageEdit example: fw3-control attach 1234 brush \"stroke:20,100,100,smooth:167B72:10,10;80,30\"\n"
@@ -182,15 +187,52 @@ void run(const Options& options) {
 
 #include "ipc.hpp"
 
+namespace {
+int list_apps() {
+    std::string result = "[";
+    for (const auto& app : fw3::cli::catalog) {
+        const auto path = fw3::cli::installed_path(app);
+        if (result.size() > 1) result += ',';
+        result += "{\"id\":" + fw3::ipc::quote(app.id) + ",\"executable\":" + fw3::ipc::quote(app.file) +
+                  ",\"windowExecutable\":" + fw3::ipc::quote(app.windowFile) + ",\"path\":" + (path.empty() ? "null" : fw3::ipc::quote(path.native())) + "}";
+    }
+    result += "]\n";
+    return std::fwrite(result.data(),1,result.size(),stdout) == result.size() && !std::fflush(stdout) ? 0 : 1;
+}
+
+int run_app(int argc, wchar_t** argv) {
+    if (argc < 4 || !*argv[3]) throw std::invalid_argument("Expected run APP COMMAND [ARG ...]");
+    if (const auto app = fw3::cli::lookup(argv[2])) {
+        const auto path = fw3::cli::installed_path(*app);
+        if (path.empty()) throw std::runtime_error("CLI unavailable. See fw3-control apps.");
+        std::vector<std::wstring> args(argv+3,argv+argc);
+        DWORD status{};
+        if (!fw3::app::forward_cli(path,args,status)) {
+            const auto error = GetLastError();
+            const auto name = fw3::ipc::utf8(app->file);
+            if (error == ERROR_ELEVATION_REQUIRED) {
+                std::fprintf(stderr,"%s requires administrator privileges. Run from an elevated terminal.\n",name.c_str());
+                return ERROR_ACCESS_DENIED;
+            }
+            throw std::runtime_error("Cannot run " + name + " (Windows error " + std::to_string(error) + ")");
+        }
+        return static_cast<int>(status);
+    }
+    throw std::invalid_argument("Unknown app. See fw3-control apps.");
+}
+}
+
 int wmain(int argc,wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--help") {
         std::fputs(help,stdout);
         return 0;
     }
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"apps") return list_apps();
+        if (argc >= 2 && std::wstring_view(argv[1]) == L"run") return run_app(argc,argv);
         if(argc>=2&&(std::wstring_view(argv[1])==L"sessions"||std::wstring_view(argv[1])==L"attach"))
             return control::execute(argc,argv);
-        if (argc < 2 || std::wstring_view(argv[1]) != L"list-keys") throw std::invalid_argument("Expected list-keys");
+        if (argc < 2 || std::wstring_view(argv[1]) != L"list-keys") throw std::invalid_argument("See fw3-control --help");
         run(parse(argc,argv));
         return 0;
     } catch (const std::exception& error) {

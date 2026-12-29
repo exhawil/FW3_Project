@@ -1,6 +1,6 @@
 #include "remote_presenter.hpp"
 #include "gpu_client.hpp"
-#include <shlobj.h>
+#include "../FW3 UI_Core/Fw3Cli.hpp"
 #include "remote_playout.hpp"
 #include "wait_stop.hpp"
 
@@ -439,14 +439,11 @@ void FramePresenter::initialize_interpolation() {
     auto& s = *state_;
     if (s.worker) return;
     s.worker = std::make_unique<State::Client>();
-    PWSTR root{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &root))) return;
-    std::wstring exe(root);
-    CoTaskMemFree(root);
-    exe += L"\\FW3 MediaPlay\\fw3media.exe";
+    const auto exe = fw3::cli::installed_path(fw3::cli::mediaPlay);
+    if (exe.empty()) return;
     ComPtr<ID3D11Device> device;
     s.context->GetDevice(&device);
-    if (s.worker->open(*device.Get(), s.sourceSize.width, s.sourceSize.height, exe)) {
+    if (s.worker->open(*device.Get(), s.sourceSize.width, s.sourceSize.height, exe.native())) {
         try { s.rgb_surfaces(); }
         catch (const std::runtime_error&) { s.worker = std::make_unique<State::Client>(); }
     }

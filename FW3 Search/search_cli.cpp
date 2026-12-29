@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
-#include <iostream>
+#include <vector>
 #include <stdexcept>
 
 namespace {
@@ -16,14 +16,14 @@ constexpr auto usage =
     "Writes matching decimal IDs, one per line, in input order.\n"
     "Use an empty argument for an unrestricted query or extension filter.\n";
 
-std::wstring filename(std::string_view input) {
+std::wstring_view filename(std::string_view input, std::vector<wchar_t>& buffer) {
     if (input.empty()) return {};
-    const auto bytes = static_cast<int>(input.size());
-    const auto length = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,input.data(),bytes,nullptr,0);
+    // A UTF-8 byte string never expands to more UTF-16 units than its byte count.
+    if (buffer.size() < input.size()) buffer.resize(input.size());
+    const auto length = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,input.data(),
+        static_cast<int>(input.size()),buffer.data(),static_cast<int>(buffer.size()));
     if (!length) throw std::runtime_error("Invalid UTF-8 filename");
-    std::wstring result(length,L'\0');
-    MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,input.data(),bytes,result.data(),length);
-    return result;
+    return {buffer.data(),static_cast<size_t>(length)};
 }
 
 void benchmarkIndex(const wchar_t* path) {
@@ -76,6 +76,7 @@ int wmain(int argc,wchar_t** argv) {
             if (_wfreopen_s(&input,argv[4],L"rb",stdin)) throw std::runtime_error("Could not open catalog");
         }
         const auto filter = ntfs::makeFilter(argv[2],ntfs::ItemKind::Files,argv[3]);
+        std::vector<wchar_t> name;
         char row[65536];
         while (std::fgets(row,sizeof(row),stdin)) {
             std::string_view line(row);
@@ -87,9 +88,15 @@ int wmain(int argc,wchar_t** argv) {
             const auto parsed = std::from_chars(line.data(),line.data()+boundary,id);
             if (parsed.ec != std::errc{} || parsed.ptr != line.data()+boundary)
                 throw std::runtime_error("Invalid catalog ID");
-            if (ntfs::catalogNameMatches(filename(line.substr(boundary+1)),filter) &&
-                std::printf("%llu\n",static_cast<unsigned long long>(id)) < 0)
-                throw std::runtime_error("Could not write matching IDs");
+            if (ntfs::catalogNameMatches(filename(line.substr(boundary+1),name),filter)) {
+                // The ID has already been validated. Reuse its decimal representation.
+                size_t start = 0;
+                while (start + 1 < boundary && row[start] == '0') ++start;
+                row[boundary] = '\n';
+                const auto size = boundary + 1 - start;
+                if (std::fwrite(row+start,1,size,stdout) != size)
+                    throw std::runtime_error("Could not write matching IDs");
+            }
         }
         if (std::ferror(stdin) || std::fflush(stdout)) throw std::runtime_error("Catalog stream failed");
         return 0;

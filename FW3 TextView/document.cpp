@@ -361,7 +361,8 @@ Document preview_draft(const std::filesystem::path& name, std::wstring text) {
 }
 
 void stream_source(const std::filesystem::path& path, unsigned codePage,
-                   const std::function<void(std::wstring_view)>& write) {
+                   const std::function<void(std::wstring_view)>& write,
+                   const std::function<void(std::string_view)>& writeUtf8) {
     if (!_wcsicmp(path.extension().c_str(), L".epub")) {
         write(load(path, 0, false).text);
         return;
@@ -387,6 +388,11 @@ void stream_source(const std::filesystem::path& path, unsigned codePage,
                     if (binary_control(ch)) ++controls;
                 }
                 validate_controls(controls, units);
+            }
+            // Only forward the original bytes once the entire input passed validation.
+            if (writeUtf8) {
+                writeUtf8({input, text.size()});
+                return;
             }
             std::array<wchar_t, 16384> buffer;
             for (size_t offset = 0; offset < text.size();) {

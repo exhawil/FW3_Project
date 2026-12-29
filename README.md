@@ -6,18 +6,24 @@ FW3는 Windows x64용 C++ 데스크톱 앱 모음입니다. 각 앱은 독립적
 
 | 앱 | 주요 기능 | CLI |
 | --- | --- | --- |
+| [FW3 App Player](FW3%20App%20Player/README.md) | Android 가상 기기와 APK 관리 | `fw3player` |
 | [FW3 Compress](FW3%20Compress/README.md) | ZIP·7z 압축과 압축 풀기, RAR 열기, 탐색기 메뉴 연동 | `fw3` |
 | [FW3 Design](FW3%20Design/README.md) | 도형과 간격 가이드로 LLM에 전달할 레이아웃 만들기 | `fw3design-cli` |
-| [FW3 DocEdit](FW3%20DocEdit/README.md) | 문서와 메일 편집, MailClient 연동 | `fw3docedit-cli` |
+| [FW3 DocEdit](FW3%20DocEdit/README.md) | 문서와 메일 편집, MailClient 연동 | `fw3docedit` |
 | [FW3 Guard](FW3%20Guard/DESIGN.md) | Windows 프록시를 통한 HTTPS 광고·추적 요청 차단 | `fw3guard` |
-| [FW3 ImageEdit](FW3%20ImageEdit/README.md) | 이미지 편집, 레이어와 선택 영역 작업 | `fw3imageedit-cli` |
+| [FW3 ImageEdit](FW3%20ImageEdit/README.md) | 이미지 편집, 레이어와 선택 영역 작업 | `fw3imgedit` |
 | [FW3 ImageView](FW3%20ImageView/README.md) | 이미지 보기, 확대, 압축 파일 안의 이미지 열기 | `fw3image` |
 | [FW3 MailClient](FW3%20MailClient/README.md) | 로컬 사서함, Gmail·IMAP·POP3·SMTP, 메일 가져오기 | `fw3mail` |
 | [FW3 MediaPlay](FW3%20MediaPlay/FORMAT-SUPPORT.md) | 오디오·동영상 재생, 자막, 재생 목록 | `fw3media` |
+| [FW3 Nexus Server](FW3%20Nexus%20Server/README.md) | Nexus 서버 상태 조회와 관리 | `fw3nexusctl` |
 | [FW3 Search](FW3%20Search/README.md) | NTFS 파일 검색, 미리보기, 열린 파일 확인 | `fw3search-cli` |
 | [FW3 SystemInfo](FW3%20SystemInfo/README.md) | 시스템 정보와 설치 프로그램, 서비스, 시작 항목 확인 | `fw3sysinfo` |
 | [FW3 TextView](FW3%20TextView/README.md) | 텍스트·소스 코드·PDF 보기와 검색 | `fw3text` |
 | [FW3 Transfer](FW3%20Transfer/README.md) | 같은 사설 네트워크의 Windows PC 간 파일과 폴더 전송 | `fw3lan` |
+| [FW3 Wallpaper](FW3%20Wallpaper/) | 바탕 화면 시계와 위젯 제어 | `fw3wall` |
+| [FW3 WSL2](FW3%20WSL2/README.md) | WSL 환경과 배포판 관리 | `fw3wsl` |
+
+[FW3 CLI_Set](FW3%20CLI_Set/README.md)에서 `fw3-control apps`로 설치된 명령을 확인하고 `fw3-control run imageview info "사진.png"`처럼 실행할 수 있습니다. TextView는 Document Edit에 함께 설치됩니다.
 
 [FW3 UI Core](FW3%20UI_Core/README.md)는 툴바, 테마, DPI 처리, 공용 컨트롤과 대화상자를 제공합니다. 앱 폴더와 UI Core는 같은 저장소 아래에 유지하세요. 공통 개발·CLI·패키징 규칙은 [AGENTS.md](AGENTS.md)에 있습니다.
 

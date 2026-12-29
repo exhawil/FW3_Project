@@ -611,7 +611,10 @@ int App::run(bool background, bool restore) {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
-    const std::wstring_view commandLine(args);
+    // WinMain receives the raw tail. The shared launcher quotes even a single switch.
+    std::wstring_view commandLine(args);
+    if (commandLine.size() >= 2 && commandLine.front() == L'"' && commandLine.back() == L'"')
+        commandLine = commandLine.substr(1, commandLine.size() - 2);
     const bool background = commandLine == L"--controller" || commandLine == L"--resume-background";
     const bool restore = commandLine == L"--resume-background" || commandLine == L"--resume-with-settings";
     const HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\FW3.Wallpaper.Instance.v1");

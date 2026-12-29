@@ -82,4 +82,4 @@ Markdown 파서는 MIT 라이선스의 MD4C 0.5.3을 정적 링크합니다. 포
 
 ## MSI 업데이트
 
-설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. installer.wxs, CMakeLists.txt와 textview.rc의 버전을 맞춥니다.
+설치해서 사용할 새 MSI를 빌드할 때는 [공통 MSI 업데이트 규칙](../AGENTS.md#배포)을 따릅니다. `FW3TextViewMsi`는 [Document Edit](../FW3%20DocEdit/README.md)의 `FW3DocEditMsi`를 빌드합니다. 버전과 설치 파일은 Document Edit의 `CMakeLists.txt`, `docedit.rc`, `installer.wxs`에서 관리합니다. 기존 단독 설치본의 UpgradeCode는 통합 MSI의 `OLDTEXTVIEW` 검색에 유지합니다.

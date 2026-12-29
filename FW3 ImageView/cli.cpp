@@ -1,4 +1,5 @@
 #include "image.hpp"
+#include "../FW3 UI_Core/Fw3Json.hpp"
 #include "image_save.hpp"
 #include "associations.hpp"
 #include "viewer.hpp"
@@ -19,7 +20,9 @@ constexpr char help[] =
     "  fw3image follow FILE.png|FOLDER (pipe UTF-8 PNG filenames, @progress 0..100, @status PERCENT ELAPSED_MS STAGE or @idle, @preview JPEG hex with @preview+ chunks and @preview-end)\n"
     "  fw3image list ARCHIVE\n"
     "  fw3image info FILE [--page N | --entry NAME]\n"
-    "  fw3image preview FILE WIDTH HEIGHT\n"
+    "  fw3image preview FILE WIDTH HEIGHT [--page N | --entry NAME]\n"
+    "  fw3image preview --stdin WIDTH HEIGHT --bytes N  (1..104857600 encoded bytes)\n"
+    "      Writes a binary FWP1 header and top-down BGRA pixels.\n"
     "  fw3image save FILE --output FILE [--page N | --entry NAME]\n"
     "      [--scale PERCENT] [--interpolation METHOD] [--overwrite]\n"
     "      METHOD: auto|nearest|linear|cubic|area|fsr|artcnn|spanv2\n"
@@ -34,34 +37,8 @@ constexpr char help[] =
     "Save uses the output extension (PNG, JPEG, TIFF, BMP, WebP).\n"
     "Scale preserves the aspect ratio. The default is 100 percent.\n";
 
-std::string utf8(std::wstring_view text) {
-    if (text.empty()) return {};
-    const auto chars = static_cast<int>(text.size());
-    const auto length = WideCharToMultiByte(CP_UTF8, 0, text.data(), chars, nullptr, 0, nullptr, nullptr);
-    std::string result(length, '\0');
-    if (length) WideCharToMultiByte(CP_UTF8, 0, text.data(), chars, result.data(), length, nullptr, nullptr);
-    return result;
-}
-
-std::string json_string(std::wstring_view text) {
-    auto bytes = utf8(text);
-    std::string json;
-    json.reserve(bytes.size() + 2);
-    json += '"';
-    for (const auto c : bytes) {
-        if (c == '"' || c == '\\') {
-            json += '\\';
-            json += c;
-        } else if (static_cast<unsigned char>(c) < 32) {
-            constexpr char hex[] = "0123456789abcdef";
-            json += "\\u00";
-            json += hex[c / 16];
-            json += hex[c % 16];
-        } else json += c;
-    }
-    json += '"';
-    return json;
-}
+using fw3::json::utf8;
+constexpr auto json_string = fw3::json::quote;
 
 void print_error(const wchar_t* message) {
     const auto console = GetStdHandle(STD_ERROR_HANDLE);
@@ -111,25 +88,53 @@ DWORD positive_number(std::wstring_view text, DWORD maximum, const wchar_t* erro
     return value;
 }
 
+Content preview_input(DWORD length) {
+    const auto input = GetStdHandle(STD_INPUT_HANDLE);
+    const auto type = GetFileType(input);
+    if (type != FILE_TYPE_PIPE && type != FILE_TYPE_DISK)
+        throw UsageError{L"Redirect an encoded image to stdin."};
+    Content result{std::make_unique_for_overwrite<unsigned char[]>(length), length};
+    for (DWORD offset = 0; offset < length;) {
+        DWORD received{};
+        if (!ReadFile(input, result.bytes.get() + offset, std::min<DWORD>(65536, length - offset), &received, nullptr)
+            || !received) throw Error{L"Incomplete image on stdin."};
+        offset += received;
+    }
+    return result;
+}
+
 void image_preview(int argc, wchar_t** argv) {
     namespace wire = fw3::preview_wire;
-    if (argc != 3) throw UsageError{L"Use fw3image preview FILE WIDTH HEIGHT."};
+    if (argc != 3 && argc != 5) throw UsageError{L"Use fw3image preview FILE WIDTH HEIGHT [--page N | --entry NAME]."};
     const auto width = positive_number(argv[1], wire::maxSide, L"Invalid preview width.");
     const auto height = positive_number(argv[2], wire::maxSide, L"Invalid preview height.");
-    const auto path = fs::absolute(argv[0]).lexically_normal();
-    if (is_archive(path)) throw UsageError{L"Preview requires an image file."};
+    fs::path path;
+    Content content;
+    if (argc == 5 && std::wstring_view(argv[0]) == L"--stdin" && std::wstring_view(argv[3]) == L"--bytes") {
+        content = preview_input(positive_number(argv[4], wire::maxInputBytes, L"Invalid image byte count."));
+    } else {
+        wchar_t* args[]{argv[0], argc == 5 ? argv[3] : nullptr, argc == 5 ? argv[4] : nullptr};
+        const auto target = parse_target(argc - 2, args);
+        path = fs::absolute(target.path).lexically_normal();
+        if (is_archive(path)) {
+            if (!target.selection.specified()) throw UsageError{L"Specify --page N or --entry NAME for archive previews."};
+            ArchiveJob job;
+            Archive archive;
+            const auto items = archive.open(job, path);
+            content = archive.read(items[select_page(items, target.selection)].index);
+        }
+    }
     const ComApartment com;
     if (FAILED(com.status)) throw Error{L"Windows image codecs could not be initialized."};
     Decoder decoder;
-    const auto image = decoder.read(path, nullptr, {static_cast<LONG>(width), static_cast<LONG>(height)});
+    const auto image = decoder.read(path, content.bytes ? &content : nullptr,
+                                    {static_cast<LONG>(width), static_cast<LONG>(height)});
     DIBSECTION dib{};
     if (!image || GetObjectW(image->bitmap, sizeof(dib), &dib) != sizeof(dib) || !dib.dsBm.bmBits ||
         dib.dsBm.bmWidthBytes != image->width * 4) throw Error{L"Could not create the preview bitmap."};
     const wire::ImageHeader header{wire::imageMagic, static_cast<uint32_t>(image->width),
                                   static_cast<uint32_t>(image->height), image->alpha ? 1u : 0u};
-    if (std::fwrite(&header, sizeof(header), 1, stdout) != 1 ||
-        std::fwrite(dib.dsBm.bmBits, 1, image->bytes(), stdout) != image->bytes() ||
-        std::fflush(stdout) != 0) throw Error{L"Could not write the preview."};
+    if (!wire::write_image(header,dib.dsBm.bmBits,image->bytes())) throw Error{L"Could not write the preview."};
 }
 
 void save_file(int argc, wchar_t** argv) {

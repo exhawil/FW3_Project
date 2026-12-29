@@ -1,7 +1,7 @@
 #include "archive.hpp"
 #include "extensions.hpp"
 #include "image_protocol.h"
-#include "command_line.h"
+#include "Fw3Cli.hpp"
 #include "volumes.h"
 #include <ShlObj.h>
 #include <Shlwapi.h>
@@ -72,34 +72,10 @@ static fs::path find_cli() {
         }
         throw Error{L"FW3_COMPRESS_CLI에 지정한 Compress 실행 파일을 찾을 수 없습니다."};
     }
-    PWSTR folder = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, nullptr, &folder))) {
-        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> programFiles(folder, CoTaskMemFree);
-        const auto installed = fs::path(programFiles.get()) / L"FW3 Compress" / L"fw3.exe";
-        if (available(installed)) return installed;
-    }
+    auto installed = fw3::cli::installed_path(fw3::cli::compress);
+    if (!installed.empty()) return installed;
     throw Error{L"압축 파일을 열려면 FW3 Compress를 설치하세요."};
 }
-
-struct ProcessAttributes {
-    PPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
-    std::unique_ptr<unsigned char[]> storage;
-    ProcessAttributes(HANDLE* handles, size_t bytes) {
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        if (!size) return;
-        storage = std::make_unique<unsigned char[]>(size);
-        const auto candidate = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
-        if (!InitializeProcThreadAttributeList(candidate, 1, 0, &size)) return;
-        list = candidate;
-        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                       handles, bytes, nullptr, nullptr)) {
-            DeleteProcThreadAttributeList(list);
-            list = nullptr;
-        }
-    }
-    ~ProcessAttributes() { if (list) DeleteProcThreadAttributeList(list); }
-};
 
 Archive::~Archive() {
     if (process && WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT) TerminateProcess(process.value, 1);
@@ -137,7 +113,7 @@ void ArchiveJob::cancel() {
 
 std::vector<Item> Archive::open(ArchiveJob& job, const fs::path& path) {
     const auto cli = long_path(find_cli());
-    auto command = quote_argument(cli.native()) + L" image-stream " + quote_argument(long_path(path).native());
+    const std::wstring args[]{L"image-stream", long_path(path).native()};
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     FileHandle childIn, childOut;
     FileHandle childError(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -148,25 +124,16 @@ std::vector<Item> Archive::open(ArchiveJob& job, const fs::path& path) {
         !SetHandleInformation(output.value, HANDLE_FLAG_INHERIT, 0))
         throw Error{L"압축 읽기를 시작할 수 없습니다."};
 
-    HANDLE inherited[] = {childIn.value, childOut.value, childError.value};
-    ProcessAttributes attributes(inherited, sizeof(inherited));
-    if (!attributes.list) throw Error{L"압축 읽기를 시작할 수 없습니다."};
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = childIn.value;
-    startup.StartupInfo.hStdOutput = childOut.value;
-    startup.StartupInfo.hStdError = childError.value;
-    startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION info{};
-    if (!CreateProcessW(cli.c_str(), command.data(), nullptr, nullptr, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-        nullptr, nullptr, &startup.StartupInfo, &info))
+    if (!fw3::app::launch_cli(cli,args,childIn.value,childOut.value,childError.value,
+                              info,CREATE_NO_WINDOW | CREATE_SUSPENDED))
         throw Error{L"FW3 Compress CLI를 시작할 수 없습니다."};
     process.reset(info.hProcess);
     const FileHandle thread(info.hThread);
-    if (!job.start(info))
+    if (!job.start(info)) {
+        TerminateProcess(process.value,1);
         throw Error{L"압축 읽기를 시작할 수 없습니다."};
+    }
     childIn.reset();
     childOut.reset();
     childError.reset();

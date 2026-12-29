@@ -18,28 +18,6 @@ D2D1::Matrix3x2F matrix(const Affine& m) {
     return D2D1::Matrix3x2F(m[0],m[1],m[2],m[3],m[4],m[5]);
 }
 
-void premultiply(const Pixel* source, Pixel* dest, int count) {
-    // SSE2 is part of Windows x64. Preserve alpha while rounding RGB/255.
-    const auto zero = _mm_setzero_si128();
-    int i = 0;
-    for (; i + 4 <= count; i += 4) {
-        const auto input = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + i));
-        auto output = input;
-        if (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(input, _mm_set1_epi32(-16777216)),
-                                                           _mm_set1_epi32(-16777216)))) != 15)
-            output = _mm_packus_epi16(premultiply_bgra16(_mm_unpacklo_epi8(input, zero)),
-                                      premultiply_bgra16(_mm_unpackhi_epi8(input, zero)));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + i), output);
-    }
-    for (; i < count; ++i) {
-        const auto p = source[i], alpha = p >> 24;
-        Pixel result = p & 0xff000000u;
-        for (unsigned bit = 0; bit < 24; bit += 8)
-            result |= ((((p >> bit) & 255) * alpha + 127) / 255) << bit;
-        dest[i] = result;
-    }
-}
-
 bool has_alpha(const Image& image,RECT area) {
     const auto alpha=_mm_set1_epi32(-16777216);
     const auto zero=_mm_setzero_si128();

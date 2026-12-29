@@ -1,29 +1,19 @@
 #include "mail_images.hpp"
-#include "Fw3AppLaunch.hpp"
-#include "Fw3MailImage.hpp"
+#include "Fw3Cli.hpp"
+#include "Fw3MailPreview.hpp"
 #include "Fw3MailDocument.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <cwctype>
 #include <map>
 #include <memory>
 #include <thread>
 #include <shlobj.h>
 #include <shellapi.h>
-#include <richedit.h>
-#include <richole.h>
-#include <ole2.h>
-#include <wincodec.h>
-#include <wrl/client.h>
-#include <wrl/implements.h>
-
-
 
 namespace mail {
 namespace {
-using fw3::preview_wire::ImageHeader;
 constexpr unsigned maxImageSide = fw3::preview_wire::maxSide;
 constexpr size_t maxImages = 6;
 
@@ -97,79 +87,6 @@ bool align_preview_images(std::string_view html,std::string_view plain,std::vect
     return true;
 }
 
-struct Handle {
-    HANDLE value{};
-    ~Handle() { if (*this) CloseHandle(value); }
-    explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
-};
-
-fs::path image_cli() {
-    if (auto path = fw3::app::find(L"fw3image.exe"); !path.empty()) return path;
-    PWSTR raw{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DONT_VERIFY,nullptr,&raw))) return {};
-    const std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> folder(raw,CoTaskMemFree);
-    auto path = fs::path(folder.get()) / L"FW3 ImageView" / L"fw3image.exe";
-    std::error_code ec;
-    return fs::is_regular_file(path,ec) ? path : fs::path{};
-}
-
-}
-
-std::optional<std::string> capture_local_cli(const fs::path& cli,std::span<const std::wstring> arguments,
-    const fs::path& output,size_t limit,std::stop_token stop,DWORD timeout) {
-    SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
-    Handle target{CreateFileW(output.c_str(),GENERIC_WRITE,FILE_SHARE_READ,&security,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr)};
-    Handle null{CreateFileW(L"NUL",GENERIC_READ | GENERIC_WRITE,FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &security,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
-    if (!target || !null) return {};
-    SIZE_T bytes{};
-    InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
-    std::vector<std::byte> storage(bytes);
-    const auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    if (!InitializeProcThreadAttributeList(attributes,1,0,&bytes)) return {};
-    struct AttributeGuard {
-        LPPROC_THREAD_ATTRIBUTE_LIST list;
-        ~AttributeGuard() { DeleteProcThreadAttributeList(list); }
-    } guard{attributes};
-    HANDLE inherited[]{target.value,null.value};
-    if (!UpdateProcThreadAttribute(attributes,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),nullptr,nullptr))
-        return {};
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = startup.StartupInfo.hStdError = null.value;
-    startup.StartupInfo.hStdOutput = target.value;
-    startup.lpAttributeList = attributes;
-    auto command = fw3::app::quote(cli.native());
-    for (const auto& argument : arguments) command += L" " + fw3::app::quote(argument);
-    PROCESS_INFORMATION info{};
-    if (!CreateProcessW(cli.c_str(),command.data(),nullptr,nullptr,TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,nullptr,nullptr,&startup.StartupInfo,&info)) return {};
-    CloseHandle(info.hThread);
-    Handle process{info.hProcess};
-    CloseHandle(target.value);
-    target.value = nullptr;
-    const auto started = GetTickCount64();
-    for (;;) {
-        if (WaitForSingleObject(process.value,40) == WAIT_OBJECT_0) break;
-        std::error_code ec;
-        const auto size = fs::file_size(output,ec);
-        if (stop.stop_requested() || GetTickCount64() - started > timeout || (!ec && size > limit)) {
-            TerminateProcess(process.value,1);
-            WaitForSingleObject(process.value,1000);
-            return {};
-        }
-    }
-    DWORD exitCode{};
-    if (!GetExitCodeProcess(process.value,&exitCode) || exitCode || stop.stop_requested()) return {};
-    return read_file(output,limit);
-}
-
-namespace {
-PreviewImage make_image(std::wstring name,std::string_view data) {
-    auto bitmap = fw3::mailimage::decode(data);
-    return {std::move(name),std::move(bitmap.dib),bitmap.width,bitmap.height};
-}
 }
 
 bool insert_body_image(HWND body,const PreviewImage& image,int width,UINT dpi,unsigned displayWidth,unsigned displayHeight) {
@@ -307,7 +224,7 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
         preserve_body();
         return result;
     }
-    const auto cli = image_cli();
+    const auto cli = fw3::cli::companion(fw3::cli::imageView);
     if (cli.empty()) {
         result.locations.clear();
         result.notice = L"본문 이미지를 표시하려면 FW3 ImageView를 설치하세요.";
@@ -315,39 +232,44 @@ PreviewImages read_preview_images(const fs::path& database,Id id,std::stop_token
         return result;
     }
     std::vector<PreviewImage> decoded(parts.size());
+    std::atomic<bool> legacy{false};
     const auto decodePart = [&](size_t job) {
         const auto index = parts[job];
         const auto* part = &message.attachments[index];
-        const auto stem = fs::temp_directory_path() / (L"fw3-mail-image-" + wide(random_hex(12)));
-        auto ext = fs::path(wide(part->name)).extension().native();
-        if (ext.empty() || ext.size() > 9 || ext.find_first_not_of(L".0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != ext.npos) {
-            auto type = part->type.substr(6);
-            if (type.empty() || type.size() > 8 || type.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz") != type.npos)
-                type = "bin";
-            ext = L"." + wide(type);
+        auto accept = [&](fw3::mailimage::Bitmap image) {
+            if (!image.width) return;
+            decoded[job] = {wide(part->name),std::move(image.dib),image.width,image.height};
+            decoded[job].partIndex = index;
+        };
+        if (!legacy.load(std::memory_order_relaxed)) {
+            auto result = fw3::mailimage::preview(cli,{},part->data,maxImageSide,stop);
+            if (!result.unsupported) {
+                accept(std::move(result.bitmap));
+                return;
+            }
+            legacy.store(true,std::memory_order_relaxed);
         }
-        struct Files {
-            fs::path input, output;
-            ~Files() { std::error_code ec; fs::remove(input,ec); fs::remove(output,ec); }
-        } files{stem.native() + ext,stem.native() + L".preview"};
-        try {
-            write_file(files.input,part->data);
-            const auto side = std::to_wstring(maxImageSide);
-            const std::wstring arguments[]{L"preview",files.input.native(),side,side};
-            constexpr size_t limit = sizeof(ImageHeader) + size_t(maxImageSide)*maxImageSide*4;
-            const auto bytes = capture_local_cli(cli,arguments,files.output,limit,stop);
-            if (!bytes) return;
-            auto image = make_image(wide(part->name),*bytes);
-            image.partIndex = index;
-            decoded[job] = std::move(image);
-        } catch (const std::exception&) {}
+        // Older ImageView builds reject --bytes with usage code 2.
+        if (stop.stop_requested()) return;
+        const auto folder = data_directory();
+        fs::create_directories(folder);
+        // Old ImageView dispatches WebP by extension. Other formats use WIC detection.
+        const bool webp = part->data.size() >= 12 && part->data.compare(0,4,"RIFF") == 0 &&
+                          part->data.compare(8,4,"WEBP") == 0;
+        const auto input = folder / (L"fw3-mail-image-" + wide(random_hex(12)) + (webp ? L".webp" : L".img"));
+        write_file(input,part->data,false,stop);
+        struct RemoveInput {
+            const fs::path& path;
+            ~RemoveInput() { std::error_code ec; fs::remove(path,ec); }
+        } cleanup{input};
+        accept(fw3::mailimage::preview(cli,input,{},maxImageSide,stop).bitmap);
     };
     std::atomic<size_t> next{};
     const auto decode = [&] {
         while (!stop.stop_requested()) {
             const auto job = next.fetch_add(1,std::memory_order_relaxed);
             if (job >= parts.size()) break;
-            // Each worker owns a distinct output slot and calls ImageView with its own files.
+            // Each worker owns a distinct output slot and has its own ImageView pipes.
             try { decodePart(job); }
             catch (const std::exception&) {}
         }

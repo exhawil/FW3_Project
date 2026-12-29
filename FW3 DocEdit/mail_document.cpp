@@ -1,10 +1,10 @@
 #include "mail_document.hpp"
 #include "Fw3AddressBook.hpp"
-#include "Fw3AppLaunch.hpp"
+#include "Fw3Cli.hpp"
 #include "Fw3DocumentUi.hpp"
 #include "Fw3MailDocument.hpp"
 #include "Fw3MailAttachment.hpp"
-#include "Fw3MailImage.hpp"
+#include "Fw3MailPreview.hpp"
 #include "Fw3MailRecipients.hpp"
 #include "Fw3ColorPicker.hpp"
 #include "Fw3Data.hpp"
@@ -1774,26 +1774,6 @@ void keep_reply_excerpt(wire::Document& document,std::wstring_view selected) {
     document.attachments.clear();
 }
 
-fs::path companion(const wchar_t* executable) {
-    const auto sibling = fw3::app::executable().parent_path() / executable;
-    std::error_code error;
-    return sibling.is_absolute() && fs::is_regular_file(sibling,error) ? sibling : fw3::app::find(executable);
-}
-
-fs::path image_cli() {
-    constexpr auto executable = L"fw3image.exe";
-    if (auto cli = companion(executable); !cli.empty()) return cli;
-
-    // Older ImageView installers ship the CLI without an App Paths entry.
-    PWSTR programFiles{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64,KF_FLAG_DONT_VERIFY,nullptr,&programFiles)))
-        return {};
-    const std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> folder(programFiles,CoTaskMemFree);
-    const auto cli = fs::path(folder.get()) / L"FW3 ImageView" / executable;
-    std::error_code error;
-    return fs::is_regular_file(cli,error) ? cli : fs::path{};
-}
-
 fw3::mailimage::Bitmap decode_image(const fs::path& cli,const fs::path& path,int bounds) {
     if (bounds <= 0) throw Error(L"그림 미리 보기를 만들 수 없습니다.");
     fw3::mailimage::Bitmap bitmap;
@@ -1804,15 +1784,13 @@ fw3::mailimage::Bitmap decode_image(const fs::path& cli,const fs::path& path,int
         struct Com { HRESULT status; ~Com() { if (SUCCEEDED(status)) CoUninitialize(); } } com{initialized};
         bitmap = fw3::mailimage::decode_file(path.c_str(),static_cast<unsigned>(bounds));
     } else {
-        const auto dim = std::to_wstring(bounds);
-        bitmap = fw3::mailimage::decode(command(cli,{}, {L"preview",path.native(),dim,dim},
-            sizeof(fw3::preview_wire::ImageHeader) + size_t(bounds) * bounds * 4));
+        bitmap = fw3::mailimage::preview(cli,path,{},static_cast<unsigned>(bounds)).bitmap;
     }
     if (!bitmap.width) throw Error(L"그림 미리 보기를 만들 수 없습니다.");
     return bitmap;
 }
 fw3::mailimage::Bitmap decode_image(const fs::path& path) {
-    return decode_image(image_cli(),path,1152);
+    return decode_image(fw3::cli::companion(fw3::cli::imageView),path,1152);
 }
 
 std::vector<BodyImage> load_body_images(const fs::path& cli,const fs::path& store,const std::wstring& id,
@@ -1833,7 +1811,7 @@ std::vector<BodyImage> load_body_images(const fs::path& cli,const fs::path& stor
     }
     std::erase_if(referenced,[](const auto& item) { return !item.second; });
     if (referenced.empty()) return {};
-    const auto decoder = image_cli();
+    const auto decoder = fw3::cli::companion(fw3::cli::imageView);
     GUID guid{};
     wchar_t name[40]{};
     if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid,name,40)) return {};
@@ -6426,7 +6404,7 @@ struct Editor {
         std::vector<std::wstring> args;
         if (!store.empty()) args = {L"--store",store.native()};
         args.insert(args.end(),{L"--draft",id});
-        if (!fw3::app::launch(companion(L"FW3MailClient.exe"),args))
+        if (!fw3::app::launch(fw3::cli::companion(fw3::cli::mailWindow),args))
             throw Error(L"MailClient를 열지 못했습니다. 초안 폴더에서 이 메일을 확인하세요.");
         DestroyWindow(window);
     }
@@ -7267,14 +7245,14 @@ int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show) {
         std::vector<std::wstring> readerArgs;
         if (!editor.store.empty()) readerArgs = {L"--store",editor.store.native()};
         readerArgs.insert(readerArgs.end(),{L"--read",editor.id});
-        if (!fw3::app::launch(fw3::app::find(L"FW3MailClient.exe"),readerArgs))
+        if (!fw3::app::launch(fw3::cli::companion(fw3::cli::mailWindow),readerArgs))
             throw Error(L"FW3 MailClient를 설치한 뒤 메일을 여세요.");
         return 0;
     }
     const auto rich = LoadLibraryExW(L"msftedit.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!rich) throw Error(L"메일 주소 입력란을 초기화할 수 없습니다.");
     struct RichEditModule { HMODULE value; ~RichEditModule() { FreeLibrary(value); } } richEdit{rich};
-    editor.cli=companion(L"fw3mail.exe");
+    editor.cli=fw3::cli::companion(fw3::cli::mailClient);
     if (editor.cli.empty()) throw Error(L"FW3 MailClient를 설치한 뒤 메일 문서를 여세요.");
     migrate_mail_settings();
     (void)ui::enable_per_monitor_dpi();

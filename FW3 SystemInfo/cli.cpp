@@ -9,6 +9,7 @@
 #include "startup_baseline.hpp"
 #include "disk_benchmark.hpp"
 #include "network_map.hpp"
+#include "wifi.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -23,7 +24,8 @@ void print(DWORD stream, View value) {
     if (GetConsoleMode(output, &mode)) {
         while (!value.empty()) {
             DWORD written = 0;
-            const auto length = static_cast<DWORD>(std::min<size_t>(value.size(), 8192));
+            auto length = static_cast<DWORD>(std::min<size_t>(value.size(), 8192));
+            if (length < value.size() && value[length-1] >= 0xd800 && value[length-1] <= 0xdbff) --length;
             if (!WriteConsoleW(output, value.data(), length, &written, nullptr) || !written)
                 win_fail(L"Write console output");
             value.remove_prefix(written);
@@ -48,6 +50,25 @@ void print(DWORD stream, View value) {
 
 void out(View value) { print(STD_OUTPUT_HANDLE, value); }
 void err(View value) { print(STD_ERROR_HANDLE, value); }
+
+// Batch only completed inventories. Progress and diagnostics stay immediate.
+template<class Entries, class Render>
+void write_rows(const Entries& entries, bool json, Render render) {
+    Text batch;
+    bool first = true;
+    for (const auto& entry : entries) {
+        if (json && !first) batch += L",\n";
+        batch += render(entry, json);
+        if (!json) batch += L'\n';
+        first = false;
+        if (batch.size() >= 8192) {
+            out(batch);
+            batch.clear();
+        }
+    }
+    if (json) batch += L"\n]\n";
+    if (!batch.empty()) out(batch);
+}
 
 Text escaped(View value, bool json) {
     Text result;
@@ -205,14 +226,7 @@ int cleanup_command(int argc, wchar_t** argv, View path_option, View heading,
         const auto scan = scan_entries({});
         if (json) out(L"[\n");
         else out(heading);
-        bool first = true;
-        for (const auto& entry : scan.entries) {
-            if (json && !first) out(L",\n");
-            out(render(entry, json));
-            if (!json) out(L"\n");
-            first = false;
-        }
-        if (json) out(L"\n]\n");
+        write_rows(scan.entries, json, render);
         warnings(scan.warnings);
         return scan.warnings.empty() ? 0 : 3;
     }
@@ -540,15 +554,10 @@ int services_command(int argc, wchar_t** argv) {
         const auto id = parse_id(name.starts_with(L"service:") ? Text(name) : L"service:" + Text(name));
         const auto links = inspect_service_links(id);
         out(json ? L"[\n" : L"relationship\tname\tdisplay_name\tstate\n");
-        bool first = true;
-        for (const auto& link : links.entries) {
-            if (json && !first) out(L",\n");
-            out(row({{L"relationship", service_link_kind(link.kind)}, {L"name", link.name},
-                {L"display_name", link.display_name}, {L"state", link.state}}, json));
-            if (!json) out(L"\n");
-            first = false;
-        }
-        if (json) out(L"\n]\n");
+        write_rows(links.entries, json, [](const auto& link, bool asJson) {
+            return row({{L"relationship", service_link_kind(link.kind)}, {L"name", link.name},
+                {L"display_name", link.display_name}, {L"state", link.state}}, asJson);
+        });
         warnings(links.warnings);
         return links.warnings.empty() ? 0 : 3;
     }
@@ -572,14 +581,7 @@ int services_command(int argc, wchar_t** argv) {
     const auto result = scan_service_inventory(!automatic);
     out(json ? L"[\n" : L"id\tdisplay_name\tstart_type\tstate\timpact\tnote\tbasis\tsource_url\tregistered_description"
                          L"\taccepts_stop\tactive_dependents\tdependent_count_complete\n");
-    bool first = true;
-    for (const auto& entry : result.entries) {
-        if (json && !first) out(L",\n");
-        out(service_details_row(entry, json));
-        if (!json) out(L"\n");
-        first = false;
-    }
-    if (json) out(L"\n]\n");
+    write_rows(result.entries, json, service_details_row);
     warnings(result.warnings);
     return result.warnings.empty() ? 0 : 3;
 }
@@ -608,14 +610,7 @@ int programs_command(int argc, wchar_t** argv) {
         const auto result = list_programs();
         out(json ? L"[\n" : L"id\tname\tpublisher\tversion\tinstall_date\tscope\tlocation\tregistry_path\t"
                            L"uninstall_command\testimated_bytes\tkind\tremovable\n");
-        bool first = true;
-        for (const auto& program : result.entries) {
-            if (json && !first) out(L",\n");
-            out(program_row(program, json));
-            if (!json) out(L"\n");
-            first = false;
-        }
-        if (json) out(L"\n]\n");
+        write_rows(result.entries, json, program_row);
         warnings(result.warnings);
         return result.warnings.empty() ? 0 : 3;
     }
@@ -743,6 +738,7 @@ Usage:
   fw3sysinfo --version
   fw3sysinfo network scan [<IPv4|CIDR|first-last>] [--details]
   fw3sysinfo network results [<IPv4>] [--json]
+  fw3sysinfo wifi scan|results|overlaps
   fw3sysinfo network range [<IPv4|CIDR|first-last>]
   fw3sysinfo network name <IPv4|MAC> <name>   (empty name clears it)
   fw3sysinfo network ports <IPv4> [common|<ports and ranges>]
@@ -1021,6 +1017,35 @@ int run(int argc, wchar_t** argv) {
         return 0;
     }
     const View command = argv[1];
+    if (command == L"wifi") {
+        if (argc==3 && View(argv[2])==L"overlaps") {
+            const auto data=wifi::load();
+            out(L"ssid_a\tbssid_a\tchannel_a\tssid_b\tbssid_b\tchannel_b\tlow_mhz\thigh_mhz\tshared_mhz\testimated\n");
+            for (size_t i=0;i<data.items.size();++i) {
+                const auto& a=data.items[i].radio;
+                for (size_t j=i+1;j<data.items.size();++j) {
+                    const auto& b=data.items[j].radio;
+                    if (const auto band=wifi::shared(a,b))
+                        out(Text(a.ssid)+L"\t"+a.mac+L"\t"+std::to_wstring(a.channel())+L"\t"+b.ssid+
+                            L"\t"+b.mac+L"\t"+std::to_wstring(b.channel())+L"\t"+std::to_wstring(band.low)+
+                            L"\t"+std::to_wstring(band.high)+L"\t"+std::to_wstring(band.width())+
+                            (a.width && b.width ? L"\t0\n" : L"\t1\n"));
+                }
+            }
+            return 0;
+        }
+        if (argc!=3 || (View(argv[2])!=L"scan" && View(argv[2])!=L"results")) fail(L"wifi scan | results | overlaps");
+        auto data=View(argv[2])==L"scan" ? wifi::scan() : wifi::load();
+        out(L"utc\tssid\tbssid\tconnected\tprimary_mhz\tcenter_mhz\tchannel\twidth_mhz\trssi_dbm\tquality_pct\toverlaps\tvendor\tphy_id\tbeacon_tu\tdetails\n");
+        for (auto& item:data.items) {
+            auto& r=item.radio;
+            Text line=format_timestamp(data.time,false)+L"\t"+r.ssid+L"\t"+r.mac;
+            for (int n:{r.connected,r.mhz,r.center,r.channel(),r.width,r.rssi,r.quality,item.overlaps})
+                line+=L"\t"+std::to_wstring(n);
+            out(line+L"\t"+item.vendor+L"\t"+std::to_wstring(r.phy)+L"\t"+std::to_wstring(r.beacon)+L"\t"+item.details()+L"\n");
+        }
+        return 0;
+    }
     if (command == L"network") return network_command(argc, argv);
     if (command == L"benchmark") return benchmark_command(argc, argv);
     if (command == L"migrate-backups" && argc == 2) {
@@ -1060,14 +1085,9 @@ int run(int argc, wchar_t** argv) {
         const bool json = argc == 3;
         const auto items = hidden_items();
         out(json ? L"[\n" : L"id\tname\thidden_at\n");
-        bool first = true;
-        for (const auto& item : items) {
-            if (json && !first) out(L",\n");
-            out(row({{L"id", item.id}, {L"name", item.name}, {L"hidden_at", format_timestamp(item.timestamp, false)}}, json));
-            if (!json) out(L"\n");
-            first = false;
-        }
-        if (json) out(L"\n]\n");
+        write_rows(items, json, [](const auto& item, bool asJson) {
+            return row({{L"id", item.id}, {L"name", item.name}, {L"hidden_at", format_timestamp(item.timestamp, false)}}, asJson);
+        });
         return 0;
     }
     if (command == L"list") {

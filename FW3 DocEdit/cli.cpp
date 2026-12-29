@@ -1,6 +1,8 @@
 #include "docedit.hpp"
+#include "Fw3AppLaunch.hpp"
 
 #include <array>
+#include <vector>
 #include <windows.h>
 
 namespace {
@@ -14,6 +16,7 @@ constexpr std::string_view help =
     "  cat FILE     Stream original text in UTF-8 via FW3 TextView.\n"
     "  render FILE  Stream the formatted text preview via FW3 TextView.\n"
     "  info FILE    Print format and encoding metadata via FW3 TextView.\n"
+    "  find --query TEXT [--match-case] [--] FILE  Print line and UTF-16 column as TSV.\n"
     "  formats      List FW3 TextView syntax patterns as TSV.\n"
     "  write FILE   Save replacement text from UTF-8 stdin and print the path.\n"
     "               Existing files keep their encoding. New files use UTF-8.\n";
@@ -42,26 +45,9 @@ std::string read_input() {
 }
 
 int forward(const fs::path& cli, std::span<const std::wstring> args) {
-    DWORD mode{};
-    const auto console = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode);
-    std::string pending, diagnostics;
-    const auto result = de::run_textview(cli, args, [&](std::string_view chunk) {
-        if (!console) {
-            de::write_output(STD_OUTPUT_HANDLE, chunk);
-            return;
-        }
-        pending.append(chunk);
-        size_t lead = pending.size() - 1;
-        while (lead && (static_cast<unsigned char>(pending[lead]) & 0xc0) == 0x80) --lead;
-        const auto first = static_cast<unsigned char>(pending[lead]);
-        const size_t width = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-        const auto complete = pending.size() - lead < width ? lead : pending.size();
-        de::write_output(STD_OUTPUT_HANDLE, std::string_view(pending).substr(0, complete));
-        pending.erase(0, complete);
-    }, diagnostics);
-    if (!pending.empty()) de::write_output(STD_OUTPUT_HANDLE, pending);
-    if (!diagnostics.empty()) de::write_output(STD_ERROR_HANDLE, diagnostics);
-    return result;
+    DWORD status{};
+    if (!fw3::app::forward_cli(cli,args,status)) throw de::Error(L"TextView를 실행할 수 없습니다.");
+    return static_cast<int>(status);
 }
 
 } // namespace
@@ -73,6 +59,11 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         const std::wstring_view command(argv[1]);
+        if (command == L"find") {
+            const auto cli = de::find_textview();
+            if (cli.empty()) throw de::Error(de::installTextView);
+            return forward(cli, std::vector<std::wstring>(argv+1,argv+argc));
+        }
         int index = 2;
         if (argc > index && std::wstring_view(argv[index]) == L"--") ++index;
         const bool hasFile = argc == index + 1 && *argv[index];
@@ -94,11 +85,9 @@ int wmain(int argc, wchar_t** argv) {
         auto file = hasFile ? fs::absolute(argv[index]) : fs::path{};
         if (command == L"open") {
             if (!file.empty() && !de::is_read_only_format(file)) de::require_text_path(file);
-            std::wstring module(32768, L'\0');
-            const auto count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
-            if (!count || count == module.size()) throw de::Error(L"편집기 실행 파일을 찾을 수 없습니다.");
-            module.resize(count);
-            de::launch_editor(fs::path(module).replace_filename(L"FW3DocumentEdit.exe"), file);
+            auto module = fw3::app::executable();
+            if (module.empty()) throw de::Error(L"편집기 실행 파일을 찾을 수 없습니다.");
+            de::launch_editor(module.replace_filename(L"FW3DocumentEdit.exe"), file);
         } else if (command == L"write") {
             de::require_text_path(file);
             const bool exists = fs::exists(file);
