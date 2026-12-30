@@ -20,6 +20,20 @@ void verify(std::string_view raw,std::string_view expected) {
 }
 
 int main() {
+    mail::Message draft;
+    draft.body = "Dear Mr. Hau,\vStock report.\v - \r\nNext line";
+    draft.html = "<p>Dear Mr. Hau,<br>Stock report.<br> - </p>";
+    const auto sent = mail::parse_preview_assets(mail::compose(draft,false));
+    if (sent.body != "Dear Mr. Hau,\r\nStock report.\r\n - \r\nNext line" || sent.html != draft.html)
+        throw std::runtime_error("Manual line break mismatch");
+    draft.from = "Test <test@example.invalid>";
+    draft.subject = "Stock <test> & details";
+    draft.html = "<html><body><!--FW3 Document Edit-->First\v\vSecond<table><tr><td>QT-55</td></tr></table>"
+                 "<img src=\"cid:photo\"></body></html>";
+    const auto quote = mail::quoted_message_html(draft,draft.html);
+    for (auto part : {"First<br><br>Second","<b>From: </b>Test &lt;test@example.invalid&gt;",
+                      "Stock &lt;test&gt; &amp; details","<td>QT-55</td>","cid:photo"})
+        if (quote.find(part)==quote.npos) throw std::runtime_error("Original HTML quote mismatch");
     std::string source(1555200,'\0');
     for (size_t i=0; i<source.size(); ++i) source[i]=static_cast<char>(i*73 + i/256);
     for (size_t n : {1,2,3,56,57,58,4095,4096,4097,65536,65537,65538,1555200}) {

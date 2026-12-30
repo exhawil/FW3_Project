@@ -233,6 +233,7 @@ size_t image_part_index(const Message& message, std::string_view source);
 std::vector<bool> inline_image_parts(const Message& message);
 std::vector<bool> referenced_image_parts(const Message& message);
 void prepend_html_text(std::string& html,std::string_view text);
+std::string quoted_message_html(const Message& original,std::string html);
 struct BccHeaderRange { size_t offset{}, bytes{}; };
 std::string compose(const Message& message,bool includeBcc = false,BccHeaderRange* bccHeader = nullptr);
 std::vector<std::string> recipients(std::string_view header);
@@ -300,6 +301,7 @@ public:
     bool in_sent_folder(Id id) const;
     std::string raw(Id id) const;
     static std::string read_raw(const fs::path& file,Id id,std::optional<Id> expectedRevision = {});
+    MailAddresses mail_addresses(Id id) const;
     static MailAddresses read_mail_addresses(const fs::path& file,Id id);
     void remember_draft_version(Id id,std::string_view revision);
     std::string draft_version(Id id,std::string_view revision);

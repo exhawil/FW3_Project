@@ -15,7 +15,7 @@ public:
     bool prepare(HWND owner, UINT notification);
     bool collect();
     bool paint(HWND output, SIZE size, const std::shared_ptr<Image>& image,
-               DrawRegion region, ViewTransform transform, Filter filter, COLORREF background);
+               DrawRegion region, ViewTransform transform, Filter filter, COLORREF canvas, COLORREF background);
     void release_image() noexcept;
     void release() noexcept;
 };

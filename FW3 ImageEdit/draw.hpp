@@ -168,5 +168,6 @@ void paste_object(Document& doc,std::shared_ptr<Image> image,POINT offset);
 void place_object(Document& doc,std::shared_ptr<Image> image);
 Affine parse_affine(std::wstring_view values);
 std::wstring describe_affine(const Affine& matrix);
+void transform_object_mask(Layer& layer,RECT canvas,const Affine& matrix);
 void transform_vector(Document& doc,const Affine& matrix,bool moveMask=true);
 }

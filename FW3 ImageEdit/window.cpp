@@ -1,4 +1,7 @@
 #include "canvas.hpp"
+#ifdef FW3_TIMING_TEST
+#include "tests/canvas-timing.hpp"
+#endif
 #include "Fw3Tabs.hpp"
 #include "Fw3Ipc.hpp"
 #include "output_dialogs.hpp"
@@ -52,6 +55,7 @@ constexpr UINT_PTR layerDragTimer=0x3A9;
 constexpr UINT_PTR liveTimer=0x3AA;
 constexpr UINT_PTR zoomNameTimer=0x3AB;
 constexpr UINT_PTR zoomFrameTimer=0x3AC;
+constexpr UINT_PTR compositeReleaseTimer=0x3AD;
 constexpr size_t undoBudget = 192u * 1024 * 1024;
 constexpr size_t undoSteps = 128;
 constexpr int canvasFitPadding=32;
@@ -203,11 +207,12 @@ struct BrushPreset {
     const wchar_t* name;
     int opacity,hardness,stabilize,speed,taper,pickup,grain;
     Operation::Tip tip{};
+    int startWidth=100;
 };
 constexpr BrushPreset brushPresets[]{
     {L"원형",100,100,0,0,0,0,0},
     {L"잉크펜",100,100,32,45,58,0,0},
-    {L"붓글씨",100,100,18,76,91,0,12,Operation::Tip::ink},
+    {L"붓글씨",100,100,18,76,91,0,12,Operation::Tip::ink,20},
     {L"납작붓",100,100,10,0,0,0,6,Operation::Tip::flat},
     {L"에어브러시",32,0,0,0,0,0,0},
     {L"마른붓",88,88,12,20,29,0,95,Operation::Tip::flat},
@@ -324,7 +329,7 @@ bool available_while_editing(int id) {
     }
 }
 constexpr int objectChoiceFirst=1200;
-struct OptionField {int id,width;size_t columns=1;};
+struct OptionField {int id,width;};
 enum class OptionMode {resize,adjust,layer,tolerance,batch,canvas,blur,sharpen,grow,shrink,alpha,posterize,
                        threshold,pixelate,sepia,rotate,whiteBalance,exposure,autoLevel,shadowsHighlights,selectionBorder,
                        roundCorners,luma,selectionMask,maskFeather,maskProperties,colorToAlpha,vignette,levels,curves};
@@ -350,11 +355,11 @@ OptionRows option_rows(OptionMode mode) {
     static constexpr OptionField canvas[]{{ID_CANVAS_ANCHOR,136}};
     static constexpr OptionField color[]{{ID_ADJUST_VALUE,94},{ID_ADJUST_VALUE+1,94},{ID_ADJUST_VALUE+2,96}};
     static constexpr OptionField levels[]{{ID_ADJUST_VALUE+3,94},{ID_ADJUST_VALUE+4,94},{ID_ADJUST_VALUE+5,94},{ID_ADJUST_ORIGINAL,85}};
-    static constexpr OptionField layer[]{{ID_LAYER_NAME,210,2},{ID_LAYER_BLEND,134}};
+    static constexpr OptionField layer[]{{ID_LAYER_NAME,210},{ID_LAYER_BLEND,134}};
     static constexpr OptionField opacity[]{{ID_LAYER_OPACITY,118},{ID_LAYER_VISIBLE,92}};
     static constexpr OptionField wand[]{{ID_WAND_PRESET,124},{ID_WAND_TOLERANCE,100}};
     static constexpr OptionField wandSource[]{{ID_WAND_MERGED,115},{ID_WAND_GLOBAL,109}};
-    static constexpr OptionField batch[]{{ID_BATCH_INPUT,132,2},{ID_BATCH_OUTPUT,132,2}};
+    static constexpr OptionField batch[]{{ID_BATCH_INPUT,132},{ID_BATCH_OUTPUT,132}};
     static constexpr OptionField browse[]{{ID_BATCH_PREVIOUS,28},{ID_BATCH_NEXT,28},{ID_BATCH_FORMAT,123},
         {ID_BATCH_JPEG_QUALITY,102}};
     static constexpr OptionField blur[]{{ID_FILTER_RADIUS,94}};
@@ -794,7 +799,8 @@ struct Entry {
     std::optional<Document> other;
     SelectionPtr selection;
     std::optional<SelectionPtr> deselected;
-    bool swapSelection{},keepComposite{};
+    std::optional<size_t> selectionLayer;
+    bool swapSelection{},keepComposite{},visibilityToggle{};
     std::optional<RECT> visibilityArea;
     size_t revision{}, retained{};
     size_t selection_bytes() const {
@@ -809,13 +815,14 @@ struct Entry {
 };
 
 size_t snapshot_bytes(const Document& before,const Document& after) {
-    using Buffers=std::array<const Image*,3*layerLimit>;
+    using Buffers=std::array<const Image*,4*layerLimit>;
     const std::less<const Image*> lower;
     const auto collect=[&](const Document& doc,Buffers& buffers) {
         auto end=buffers.begin();
         for(const auto& layer:doc.layers) {
             if(layer.image) *end++=layer.image.get();
             if(layer.mask) *end++=layer.mask.get();
+            if(layer.maskSource) *end++=layer.maskSource.get();
             if(layer.vector&&layer.vector->bitmap) *end++=layer.vector->bitmap.get();
         }
         std::sort(buffers.begin(),end,lower);
@@ -847,6 +854,14 @@ struct Playback {
 
 #ifdef FW3_EDIT_MEASURE
 using PreviewClock=std::chrono::steady_clock;
+thread_local PreviewClock::time_point applyMark;
+void measure_apply(HWND hwnd,const wchar_t* key) {
+    if(applyMark==PreviewClock::time_point{}) return;
+    const auto now=PreviewClock::now();
+    const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-applyMark).count();
+    SetPropW(hwnd,key,HANDLE(UINT_PTR(us+1)));
+    applyMark=PreviewClock::now();
+}
 #endif
 
 struct Job {
@@ -859,6 +874,7 @@ struct Job {
     Path path;
     std::shared_ptr<Image> image;
     RECT compositeArea{};
+    int previewScale{1};
     std::shared_ptr<Image> spareComposite;
     std::shared_ptr<LayerPreviewRows> previewRows;
     RECT previewArea{};
@@ -882,7 +898,7 @@ struct Job {
     SaveTarget saveTarget=SaveTarget::document;
     SIZE exportSize{};
     bool closeAfter{}, performed{}, recolor{},twoColors{};
-    bool localVisibility{};
+    bool localVisibility{},directVisibility{};
     std::optional<RECT> visibilityArea;
     bool quality{},imageObject{},newDocumentFromPaste{},restoring{},batchPreview{},importObject{},pasteAtOrigin{};
     ClipboardVersion clipboardRevision;
@@ -912,7 +928,7 @@ struct Job {
     void refresh_composite() {
         if(!localVisibility&&IsRectEmpty(&compositeArea)) image=composite(doc,stop);
         else image=composite_area(doc,IsRectEmpty(&compositeArea)?doc.bounds():compositeArea,
-                                  stop,&spareComposite,previewRows.get());
+                                  stop,&spareComposite,previewRows.get(),previewScale);
     }
     void publish_composite(std::shared_ptr<Image>& target) {
         if(IsRectEmpty(&compositeArea)) {
@@ -1020,6 +1036,7 @@ void CALLBACK run_job(PTP_CALLBACK_INSTANCE, void* raw) {
                     if(!job->visibilityArea) job->visibilityArea=visibility_bounds(job->doc);
                     if(IsRectEmpty(&*job->visibilityArea)) job->performed=false;
                     else job->limit_composite(*job->visibilityArea);
+                    if(!job->performed||!IsRectEmpty(&job->compositeArea)) job->previewScale=1;
                 }
 #ifdef FW3_EDIT_MEASURE
                 job->blendStart=PreviewClock::now();
@@ -1042,7 +1059,9 @@ void CALLBACK run_job(PTP_CALLBACK_INSTANCE, void* raw) {
             break;
         case Job::Type::move: {
             Apartment com(COINIT_MULTITHREADED);
+            const bool raster=!job->doc.current().vector;
             move_pixels(job->doc,job->selection.get(),job->delta);
+            if(raster&&job->doc.current().vector) job->selection.reset();
             if(!job->doc.current().vector)
                 job->selection=shift_selection(job->doc.bounds(),job->selection.get(),job->delta);
             job->image=composite(job->doc);
@@ -1231,7 +1250,6 @@ public:
     static LRESULT CALLBACK layers_drop_proc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     bool text_target(HWND target) const;
     bool dispatch_object_keys(const MSG& message) const;
-    void control_panel(bool down);
     bool dispatch_alt(const MSG& message) {
         if(message.wParam!=VK_MENU||editing_options()||text_target(message.hwnd)) return false;
         const bool down=message.message==WM_SYSKEYDOWN||message.message==WM_KEYDOWN;
@@ -1299,13 +1317,13 @@ private:
     } layerDrag_;
     std::vector<Thumb> thumbs_;
     ui::Context appearance_;
-    ui::ToolbarLayout toolbar_;
+    ui::ToolbarLayout toolbar_,optionToolbar_;
     std::array<ui::DockPane,3> panes_;
     ui::ColorPicker colors_;
     std::unique_ptr<ui::ColorPicker> effectPicker_;
     bool effectColorOpen_{};
     ui::ColorSlot paintSlot_{};
-    bool rightGesture_{},ctrlPanel_{};
+    bool rightGesture_{};
     bool temporary_picker() const {return altDown_&&alt_picker_tool();}
     bool alt_picker_tool() const {
         return (tool_==Mode::brush||tool_==Mode::pencil||tool_==Mode::erase||
@@ -1323,16 +1341,11 @@ private:
     std::shared_ptr<Image> image_;
     Document doc_;
     HWND textInput_{},optionsPane_{};
-    RECT floatingBounds_{};
-    std::optional<POINT> optionAnchor_;
-    std::optional<POINT> contextAnchor_;
-    std::optional<POINT> panelPosition_;
-    POINT panelGrip_{};
-    std::vector<std::pair<HWND,RECT>> visibleOptions_;
+    std::vector<HWND> visibleOptions_;
+    int mainBarHeight_{},optionTitleWidth_{};
+    bool optionsHidden_{};
+    const wchar_t* optionTitle_=L"";
     std::shared_ptr<const Ink> inspectedObject_;
-    const wchar_t* floatingTitle_=L"";
-    int floatingActionsWidth_{};
-    bool toolOptionsOpen_{},optionsHidden_{};
     std::optional<ObjectProperties> objectProperties_;
     TextArtwork caretText_;
     std::vector<DWRITE_HIT_TEST_METRICS> textSelection_;
@@ -1346,7 +1359,35 @@ private:
     std::optional<Document> draftDocument_;
     std::optional<OptionSession> options_;
     std::vector<std::pair<int,const wchar_t*>> optionLabels_;
-    std::unique_ptr<Job> optionResult_;
+    std::unique_ptr<Job> optionResult_,applyingLayer_;
+    std::shared_ptr<Image> retiredComposite_;
+    size_t retiredRevision_{};
+    // A brief two-frame window for repeated layer edits and immediate undo.
+    // Never keep a layer, a history image, or more than one private composite.
+    void retire_composite(size_t revision,UINT lifetime=750) {
+        if(image_.use_count()!=1||image_->count()<4u*1024*1024||image_->count()>32u*1024*1024) return;
+        MEMORYSTATUSEX memory{sizeof(MEMORYSTATUSEX)};
+        if(!GlobalMemoryStatusEx(&memory)||memory.dwMemoryLoad>=90||
+           memory.ullAvailPhys<4*image_->count()*sizeof(Pixel)) return;
+        if(!SetTimer(handle,compositeReleaseTimer,lifetime,nullptr)) return;
+        retiredRevision_=revision;
+        retiredComposite_=std::move(image_);
+    }
+    UINT comparison_lifetime() const {
+        const auto elapsed=GetTickCount64()-changedAt_;
+        return elapsed>250&&elapsed<=2000?UINT(elapsed)+500:750;
+    }
+    void compare_frames(size_t revision,const std::shared_ptr<Image>& next,UINT lifetime) {
+        canvas_.switch_visibility(image_,next);
+        retire_composite(revision,lifetime);
+        if(!retiredComposite_&&!SetTimer(handle,compositeReleaseTimer,lifetime,nullptr))
+            canvas_.drop_visibility();
+    }
+    void release_composite() {
+        canvas_.drop_visibility();
+        KillTimer(handle,compositeReleaseTimer);
+        retiredComposite_.reset();
+    }
     std::optional<std::stop_source> optionStop_;
     std::optional<std::stop_source> taskStop_;
     bool opening_{};
@@ -1411,6 +1452,7 @@ private:
     int queuedPaste_{};
     Operation brushOp_;
     int brushDynamics_{},brushTaper_{};
+    StrokeStart brushStart_;
     void repaint_brush(Patch* patch);
     DWORD brushTime_{};
     struct LastPaint {
@@ -1431,6 +1473,11 @@ private:
     std::shared_ptr<Image> cloneMergedImage_;
     Patch cloneMergedOriginal_;
     StrokeCoverage brushCoverage_;
+    void clear_stroke_sources() {
+        cloneMergedImage_.reset();
+        cloneMergedOriginal_=Patch{};
+        brushCoverage_=StrokeCoverage{};
+    }
     bool clonePicking_{},cloneSampleMerged_{};
     Mode tool_ = Mode::brush;
     HWND checkedTool_{};
@@ -1493,9 +1540,7 @@ private:
     void style();
     void layout();
     void layout_workspace(const ui::PaneLayoutPaint* frame=nullptr);
-    void layout_options();
-    std::optional<RECT> text_options_avoid() const;
-    void move_options(RECT placement);
+    void layout_options(bool resize=false);
     void sync_object_inspector();
     void load_object_fields(Ink ink,bool editing);
     void start_object_draft(bool focusText);
@@ -1547,8 +1592,10 @@ private:
     void finish_object_edit(bool apply);
     void refresh_object_preview();
     void update_object_colors();
-    size_t pick_object(LPARAM position) const;
-    void select_object(size_t index,POINT anchor);
+    size_t pick_object(LPARAM position,POINT* hit=nullptr) const;
+    void select_object(size_t index,POINT hit);
+    void select_layer_object(size_t index,std::optional<POINT> seed={});
+    void clear_raster_object();
     bool begin_group_pointer(LPARAM lp);
     void select_group(uint64_t selection);
     RECT object_group_bounds() const;
@@ -1566,7 +1613,7 @@ private:
     void paint_layer_row(const DRAWITEMSTRUCT& row);
     void toggle_group(int row);
     void paint_history_row(const DRAWITEMSTRUCT& row);
-    void refresh_pixels(RECT area);
+    void refresh_pixels(RECT area,const Patch* patch=nullptr,const StrokeDamage* damage=nullptr);
     void selection_change(SelectionOp operation);
     bool record_selection(const wchar_t* title,std::wstring command,SelectionPtr next,bool remember=false);
     void move_by(POINT delta);
@@ -1577,6 +1624,16 @@ private:
     void handle_drop(HDROP drop,bool intoLayers);
     void layer_command(int id,int notice);
     void redraw(RECT dirtyPixels = {});
+    bool stationary_selection() const {
+        return image_&&mask_&&!editingMask_&&!viewingMask_&&!pickerPoint_&&
+            (tool_==Mode::brush||tool_==Mode::pencil||tool_==Mode::erase);
+    }
+    RECT selection_dirty() const {
+        return selection_damage(*image_,image_rect(),mask_->bounds,appearance_.px(1));
+    }
+    bool partial_stroke() const {
+        return painting_&&(!mask_||stationary_selection())&&!editingMask_&&!viewingMask_&&tool_!=Mode::clone;
+    }
     void render(HDC dc,RECT damage);
     RECT image_rect() const;
     RECT image_rect(const Image& image) const;
@@ -1663,10 +1720,10 @@ void Window::init() {
                             WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0,0,0,0,handle,nullptr,nullptr,this);
     if(!tabsControl_.create(handle,GetModuleHandleW(nullptr),documentTabs,appearance_))
         throw std::runtime_error("Create document tabs");
-    optionsPane_=CreateWindowExW(WS_EX_CONTROLPARENT,L"STATIC",L"캔버스 옵션",
-        WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0,0,0,0,view_,nullptr,nullptr,nullptr);
+    optionsPane_=CreateWindowExW(WS_EX_CONTROLPARENT,L"STATIC",L"도구 옵션",
+        WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS|SS_NOTIFY,0,0,0,0,handle,nullptr,nullptr,nullptr);
     if(!optionsPane_||!SetWindowSubclass(optionsPane_,options_pane_proc,1,reinterpret_cast<DWORD_PTR>(this)))
-        throw std::runtime_error("Create floating options panel");
+        throw std::runtime_error("Create options toolbar");
     list_ = CreateWindowExW(0, L"LISTBOX", L"편집 히스토리", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
                             WS_CLIPSIBLINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
                             LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 0,0,0,0,pane(historyPane).window(),
@@ -1709,7 +1766,7 @@ void Window::init() {
         {L"객체 선택 (V) · Alt+드래그로 복제",I::objectPointer,F::iconOnly}, {L"선택 변형 대상",I::selectionOptions,F::menu},
         {L"객체 삽입",I::layerAdd,F::iconMenu}, {L"다른 이름으로 저장 (Ctrl+Shift+S)",I::saveAs,F::iconOnly},
         {L"이미지 파일 삽입",I::imageInsert,F::iconMenu},
-        {L"도구 옵션 (Ctrl 누르고 있기)",I::selectionOptions,F::iconOnly},
+        {L"옵션 툴바 표시 또는 숨기기",I::selectionOptions,F::iconOnly},
         {L"화살표",I::annotationArrow,F::iconOnly},{L"반투명 강조 표시",I::highlight,F::iconOnly},
         {L"자르기 (C)",I::crop,F::iconOnly},
         {L"다각형 올가미 (Shift+L)",I::polygonLasso,F::iconOnly},
@@ -1769,6 +1826,7 @@ void Window::init() {
     apply_panes(false);
     panesReady_=true;
     toolbar_.attach(handle, appearance_, profile);
+    optionToolbar_.attach_file(optionsPane_,appearance_,(data_folder(L"")/L"OptionsToolbar.dat").c_str(),0);
     DragAcceptFiles(handle, TRUE);
     layout();
     update(true);
@@ -1823,28 +1881,34 @@ void Window::layout() {
          {button(highlighterTool),width},{button(importImage),slot}},
         {{button(adjustmentMenu),slot},{button(effectMenu),slot},{button(outputMenu),slot}},
     },px(pad),client.right-px(pad));
-    barHeight_=px(row*int(toolbar_.rows()));
-    layout_workspace();
-    layout_options();
+    mainBarHeight_=px(row*int(toolbar_.rows()));
+    layout_options(true);
     const RECT bar{0,0,client.right,barHeight_};
     InvalidateRect(handle,&bar,FALSE);
 }
 
-void Window::layout_options() {
+void Window::layout_options(bool resize) {
     if(!optionsPane_) return;
     const auto px=[&](int dip){return appearance_.px(dip);};
     const bool draft=editing_object(), object=bool(inspectedObject_)&&!options_;
     const bool group=!options_&&!draft&&tool_==Mode::object&&std::popcount(objectGroup_)>1;
-    const bool cropToolActive=image_&&tool_==Mode::crop&&!choosing_;
+    const bool cropToolActive=image_&&tool_==Mode::crop;
     const bool cropping=cropToolActive&&!IsRectEmpty(&cropArea_);
-    const bool show=(options_||draft||object||cropToolActive||toolOptionsOpen_)&&!optionsHidden_&&!viewingMask_&&!foreground_busy()&&!panning_&&
-        transforming_.handle==noHandle&&!groupMoving_&&!groupChoosing_;
-    const auto hide=[&] {
-        ui::set_tool_button_active(button(toggleToolOptions),false);
-        if(!IsRectEmpty(&floatingBounds_)) ShowWindow(optionsPane_,SW_HIDE);
-        floatingBounds_={};
+    RECT client{};
+    GetClientRect(handle,&client);
+    const int width=client.right;
+    const auto reserve=[&](int height) {
+        const int next=mainBarHeight_+height;
+        const bool changed=next!=barHeight_;
+        barHeight_=next;
+        if(height) {
+            ui::place(optionsPane_,{0,mainBarHeight_,width,next});
+            if(!(GetWindowLongPtrW(optionsPane_,GWL_STYLE)&WS_VISIBLE)) ShowWindow(optionsPane_,SW_SHOWNA);
+        } else if(GetWindowLongPtrW(optionsPane_,GWL_STYLE)&WS_VISIBLE) ShowWindow(optionsPane_,SW_HIDE);
+        ui::set_tool_button_active(button(toggleToolOptions),height!=0);
+        if(changed||resize) layout_workspace();
     };
-    if(!show) {hide();return;}
+    if(!width||optionsHidden_||(!image_&&!options_)||viewingMask_) {reserve(0);return;}
     create_object_controls();
     constexpr OptionField defaultFields[]{{brushSize,80},{textSizeMenu,85},{shapeMenu,108},{smoothOption,94},
         {pickerMenu,87},{selectionMenu,115},{gradientMode,100},{gradientEnd,116},{transformTarget,83},
@@ -1856,7 +1920,7 @@ void Window::layout_options() {
         selection_tool(tool_)||tool_==Mode::move,tool_==Mode::gradient,tool_==Mode::gradient,
         selection_tool(tool_)||tool_==Mode::move||tool_==Mode::object,tool_==Mode::pattern,tool_==Mode::pattern};
     std::vector<OptionField> fields;
-    std::vector<size_t> rowBreaks;
+    std::vector<size_t> groupEnds;
     size_t breakBefore=0;
     if(options_) {
         const auto rows=option_rows(options_->mode);
@@ -1882,10 +1946,10 @@ void Window::layout_options() {
                 --breakBefore;
             }
             if(isText) {
-                rowBreaks.push_back(fields.size());
+                groupEnds.push_back(fields.size());
                 fields.insert(fields.end(),{{ID_TEXT_ALIGN,85},{ID_TEXT_LINE_SPACING,95},{ID_TEXT_TRACKING,78}});
             } else {
-                rowBreaks.push_back(fields.size());
+                groupEnds.push_back(fields.size());
                 fields.push_back({ID_VECTOR_DASH,104});
                 if(filled_shape(objectProperties_->shape)) fields.push_back({ID_VECTOR_OUTLINE,96});
                 if(line_shape(objectProperties_->shape)) {
@@ -1893,7 +1957,7 @@ void Window::layout_options() {
                     fields.push_back({ID_VECTOR_HEAD_END,137});
                 }
             }
-            rowBreaks.push_back(fields.size());
+            groupEnds.push_back(fields.size());
             fields.insert(fields.end(),std::begin(effectFields),std::end(effectFields));
         }
     } else if(cropToolActive) {
@@ -1915,13 +1979,15 @@ void Window::layout_options() {
             fields.push_back({ID_BRUSH_HARDNESS,98});
         }
         if(tool_==Mode::brush) {
-            rowBreaks.push_back(fields.size());
+            groupEnds.push_back(fields.size());
             if(!editingMask_) fields.push_back({brushPresetMenu,114});
             fields.push_back({ID_BRUSH_STABILIZE,118});
             if(!editingMask_) {
+                groupEnds.push_back(fields.size());
                 fields.push_back({ID_BRUSH_DYNAMICS,118});
-                rowBreaks.push_back(fields.size());
+                fields.push_back({ID_BRUSH_START_WIDTH,120});
                 fields.push_back({ID_BRUSH_TAPER,124});
+                groupEnds.push_back(fields.size());
                 fields.push_back({ID_BRUSH_PICKUP,96});
                 fields.push_back({ID_BRUSH_GRAIN,96});
             }
@@ -1931,7 +1997,7 @@ void Window::layout_options() {
         if(tool_==Mode::gradient) {
             fields.push_back({ID_GRADIENT_STOPS,105});
             if(!gradientStops_.empty()) {
-                rowBreaks.push_back(fields.size());
+                groupEnds.push_back(fields.size());
                 fields.push_back({ID_GRADIENT_POSITION,92});
                 fields.push_back({ID_GRADIENT_COLOR,112});
             }
@@ -1954,7 +2020,7 @@ void Window::layout_options() {
     else if(object) {
         if(objectProperties_&&objectProperties_->ink.kind==InkKind::text) actions.push_back(ID_FLOAT_EDIT);
         actions.insert(actions.end(),{ID_FLOAT_DUPLICATE,ID_FLOAT_DELETE,ID_OBJECT_CANCEL});
-    } else actions={ID_OBJECT_CANCEL};
+    }
     if(options_) title=optionTitles[unsigned(options_->mode)];
     else if(cropToolActive) title=L"자르기";
     else if(group) title=L"선택한 객체";
@@ -1962,143 +2028,77 @@ void Window::layout_options() {
         (objectProperties_->ink.kind==InkKind::text?L"텍스트":L"도형"):
         (inspectedObject_->kind==InkKind::bitmap?L"이미지 객체":L"잠긴 객체");
 
-    RECT viewport{};
-    GetClientRect(view_,&viewport);
-    const int pad=px(ui::space::xs),gap=px(ui::metrics::floatingToolbarGap);
-    const int header=px(ui::metrics::floatingToolbarHeader),buttonSize=px(ui::metrics::compactToolbarControl);
-    const int actionWidth=pad+int(actions.size())*(buttonSize+gap)-gap;
-    const auto startsRow=[&](size_t i){
-        return i==breakBefore||std::find(rowBreaks.begin(),rowBreaks.end(),i)!=rowBreaks.end();
-    };
-    std::vector<int> columns;
-    for(size_t col=0,i=0;i<fields.size();++i) {
-        if(startsRow(i)) col=0;
-        const auto field=fields[i];
-        if(columns.size()<col+field.columns) columns.resize(col+field.columns);
-        if(field.columns==1) columns[col]=std::max(columns[col],px(field.width));
-        col+=field.columns;
+    const int pad=px(ui::space::xs),rowHeight=px(ui::metrics::toolbarRow);
+    const int buttonSize=px(ui::metrics::toolbarButton);
+    const int right=width-pad-int(actions.size())*(buttonSize+pad);
+    if(optionTitle_!=title||resize) {
+        optionTitle_=title;
+        const auto dc=GetDC(optionsPane_);
+        const auto old=SelectObject(dc,appearance_.font(ui::Type::caption));
+        SIZE size{};
+        GetTextExtentPoint32W(dc,title,lstrlenW(title),&size);
+        SelectObject(dc,old);
+        ReleaseDC(optionsPane_,dc);
+        optionTitleWidth_=size.cx+3*pad;
     }
-    for(size_t col=0,i=0;i<fields.size();++i) {
-        if(startsRow(i)) col=0;
-        const auto field=fields[i];
-        if(field.columns>1) {
-            const int count=int(field.columns);
-            int span=gap*(count-1);
-            for(size_t j=0;j<field.columns;++j) span+=columns[col+j];
-            const int extra=std::max(0,px(field.width)-span);
-            for(size_t j=0;j<field.columns;++j) columns[col+j]+=extra/count+(int(j)<extra%count);
-        }
-        col+=field.columns;
-    }
-    int gridWidth=2*pad-(columns.empty()?0:gap);
-    for(const int column:columns) gridWidth+=column+gap;
-    const LONG width=std::min<LONG>(viewport.right-2*pad,
-        std::max(actionWidth+px(100),std::min(gridWidth,px(465))));
-    if(width<=actionWidth+2*pad) {hide();return;}
-    std::vector<std::pair<HWND,RECT>> controls;
-    int x=pad,y=header+pad;
-    for(size_t col=0,i=0;i<fields.size();++i) {
-        const auto field=fields[i];
-        if(startsRow(i)) {
-            col=0;
-            if(i) {x=pad;y+=buttonSize+gap;}
-        }
-        int fieldWidth=std::min(int(width)-2*pad,px(field.width));
-        if(gridWidth<=width) {
-            fieldWidth=gap*int(field.columns-1);
-            for(size_t j=0;j<field.columns;++j) fieldWidth+=columns[col+j];
-        } else if(x>pad&&x+fieldWidth>width-pad) {x=pad;y+=buttonSize+gap;}
+
+    using Button=ui::ToolbarLayout::Button;
+    std::vector<Button> buttons;
+    std::vector<std::span<const Button>> groups;
+    std::vector<HWND> visible;
+    buttons.reserve(fields.size());
+    size_t first=0;
+    for(size_t i=0;i<fields.size();++i) {
+        const auto& field=fields[i];
         const auto control=GetDlgItem(optionsPane_,field.id);
-        controls.push_back({control,{x,y,x+fieldWidth,y+buttonSize}});
-        x+=fieldWidth+gap;
-        col+=field.columns;
+        visible.push_back(control);
+        buttons.push_back({control,field.width});
+        const auto end=i+1;
+        if(end==fields.size()||end==breakBefore||end-first==4||
+           std::find(groupEnds.begin(),groupEnds.end(),end)!=groupEnds.end()) {
+            groups.emplace_back(buttons.data()+first,end-first);
+            first=end;
+        }
     }
-    int height=fields.empty()?header:y+buttonSize+pad;
+    optionToolbar_.place_dynamic({optionTitleWidth_,0,right,rowHeight},groups,pad,width-pad);
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Place");
+#endif
+    int height=px(ui::metrics::toolbarRow*int(optionToolbar_.rows()));
+    const auto place=[&](HWND control,RECT bounds) {
+        visible.push_back(control);
+        ui::place(control,bounds);
+    };
+    const int top=(rowHeight-buttonSize)/2;
+    int x=right+pad;
+    for(const auto id:actions) {
+        place(GetDlgItem(optionsPane_,id),{x,top,x+buttonSize,top+buttonSize});
+        x+=buttonSize+pad;
+    }
     if(options_&&tone_option(options_->mode)) {
         const int graphHeight=px(94);
-        controls.push_back({GetDlgItem(optionsPane_,ID_TONE_GRAPH),{pad,height,width-pad,height+graphHeight}});
+        place(GetDlgItem(optionsPane_,ID_TONE_GRAPH),{pad,height,std::min(width-pad,px(520)),height+graphHeight});
         height+=graphHeight+pad;
     }
     if((draft||object)&&objectProperties_&&effectColorOpen_&&effectPicker_) {
-        const int pickerHeight=std::clamp(int(viewport.bottom)-height-3*pad,px(128),px(195));
-        controls.push_back({effectPicker_->window(),{pad,height,width-pad,height+pickerHeight}});
+        const int pickerHeight=std::clamp(int(client.bottom)-mainBarHeight_-height-px(160),px(128),px(195));
+        place(effectPicker_->window(),{pad,height,std::min(width-pad,px(420)),height+pickerHeight});
         height+=pickerHeight+pad;
     }
-    const int top=(header-buttonSize)/2;
-    x=width-actionWidth;
-    for(const auto id:actions) {
-        const auto control=GetDlgItem(optionsPane_,id);
-        controls.push_back({control,{x,top,x+buttonSize,top+buttonSize}});
-        x+=buttonSize+gap;
-    }
-    POINT anchor{px(12),0};
-    if(cropping&&image_) {
-        const auto area=image_rect();
-        anchor={area.left+MulDiv(cropArea_.right,area.right-area.left,image_->width),
-                area.top+MulDiv(cropArea_.bottom,area.bottom-area.top,image_->height)};
-    } else if(draft||object) {
-        if(optionAnchor_) anchor=*optionAnchor_;
-        else if(const auto& layer=doc_.current();layer.vector&&!IsRectEmpty(&layer.vectorBounds)) {
-            const auto box=screen_box({layer.vectorBounds,matrix(layer.vector->matrix),true},identityAffine);
-            const auto& corner=box.handles[6];
-            anchor={LONG(std::lround(corner.x)),LONG(std::lround(corner.y))};
-        }
-    }
-    const auto avoid=text_options_avoid();
-    if(avoid) anchor={avoid->left,avoid->bottom};
-    else anchor=panelPosition_.value_or(contextAnchor_.value_or(anchor));
-    const auto placement=ui::floating_toolbar_bounds(viewport,anchor,{width,height},appearance_,
-                                                      !panelPosition_,avoid?&*avoid:nullptr);
-    if(IsRectEmpty(&placement)) {hide();return;}
-
-    const bool titleChanged=floatingTitle_!=title||floatingActionsWidth_!=actionWidth;
-    floatingTitle_=title;
-    floatingActionsWidth_=actionWidth;
-    for(const auto& previous:visibleOptions_)
-        if(std::none_of(controls.begin(),controls.end(),[&](const auto& field){return field.first==previous.first;}))
-            ShowWindow(previous.first,SW_HIDE);
-    for(const auto& [control,bounds]:controls) {
-        if(!control) continue;
-        const auto previous=std::find_if(visibleOptions_.begin(),visibleOptions_.end(),
-                                         [&](const auto& field){return field.first==control;});
-        if(previous==visibleOptions_.end()||!EqualRect(&previous->second,&bounds)) ui::place(control,bounds);
+    for(const auto control:visibleOptions_)
+        if(std::find(visible.begin(),visible.end(),control)==visible.end()) ShowWindow(control,SW_HIDE);
+    for(const auto control:visible)
         if(!(GetWindowLongPtrW(control,GWL_STYLE)&WS_VISIBLE)) ShowWindow(control,SW_SHOWNA);
-    }
-    visibleOptions_=std::move(controls);
+    visibleOptions_=std::move(visible);
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Visibility");
+#endif
     if(object&&!draft) {
         ui::set_tool_button_enabled(GetDlgItem(optionsPane_,ID_FLOAT_DUPLICATE),doc_.layers.size()<layerLimit);
         ui::set_tool_button_enabled(GetDlgItem(optionsPane_,ID_FLOAT_DELETE),doc_.layers.size()>1&&!doc_.current().locked);
     }
-    const bool hidden=IsRectEmpty(&floatingBounds_);
-    move_options(placement);
-    if(titleChanged) InvalidateRect(optionsPane_,nullptr,FALSE);
-    if(hidden) ShowWindow(optionsPane_,SW_SHOWNA);
-    ui::set_tool_button_active(button(toggleToolOptions),true);
-}
-
-std::optional<RECT> Window::text_options_avoid() const {
-    if(panelPosition_||!editing_object()||objectProperties_->ink.kind!=InkKind::text) return std::nullopt;
-    const auto& ink=caretText_.layout?caretInk_:objectProperties_->ink;
-    auto bounds=textDraftBounds_;
-    if(IsRectEmpty(&bounds)) {
-        bounds={ink.start.x,ink.start.y,ink.start.x+1,ink.start.y+std::max(1,ink.size*3/2)};
-    }
-    const auto box=screen_box({bounds,matrix(ink.matrix),true},identityAffine);
-    const auto& first=box.handles[0];
-    float left=first.x,top=first.y,right=first.x,bottom=first.y;
-    for(const auto& point:box.handles) {
-        left=std::min(left,point.x);
-        top=std::min(top,point.y);
-        right=std::max(right,point.x);
-        bottom=std::max(bottom,point.y);
-    }
-    return RECT{LONG(std::floor(left)),LONG(std::floor(top)),LONG(std::ceil(right)),LONG(std::ceil(bottom))};
-}
-
-void Window::move_options(RECT placement) {
-    if(EqualRect(&floatingBounds_,&placement)) return;
-    floatingBounds_=placement;
-    ui::place(optionsPane_,placement);
+    reserve(height);
+    InvalidateRect(optionsPane_,nullptr,FALSE);
 }
 
 LRESULT CALLBACK Window::options_pane_proc(HWND window,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref) {
@@ -2111,38 +2111,8 @@ LRESULT CALLBACK Window::options_pane_proc(HWND window,UINT msg,WPARAM wp,LPARAM
         break;
     case WM_ERASEBKGND:
         return 1;
-    case WM_SETCURSOR:
-        if(reinterpret_cast<HWND>(wp)==window&&LOWORD(lp)==HTCLIENT) {
-            POINT cursor{};
-            GetCursorPos(&cursor);
-            ScreenToClient(window,&cursor);
-            if(cursor.y<self.appearance_.px(ui::metrics::floatingToolbarHeader)) {
-                SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
-                return TRUE;
-            }
-        }
-        break;
-    case WM_LBUTTONDOWN:
-        if(GET_Y_LPARAM(lp)<self.appearance_.px(ui::metrics::floatingToolbarHeader)) {
-            self.panelGrip_={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-            SetCapture(window);
-        }
-        return 0;
-    case WM_MOUSEMOVE:
-        if(GetCapture()==window) {
-            POINT cursor{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-            MapWindowPoints(window,self.view_,&cursor,1);
-            self.panelPosition_=POINT{cursor.x-self.panelGrip_.x,cursor.y-self.panelGrip_.y};
-            RECT viewport{};
-            GetClientRect(self.view_,&viewport);
-            const auto& bounds=self.floatingBounds_;
-            const SIZE size{bounds.right-bounds.left,bounds.bottom-bounds.top};
-            const auto placement=ui::floating_toolbar_bounds(viewport,*self.panelPosition_,size,self.appearance_,false);
-            if(!IsRectEmpty(&placement)) self.move_options(placement);
-        }
-        return 0;
-    case WM_LBUTTONUP:
-        if(GetCapture()==window) ReleaseCapture();
+    case ui::toolbar_rows_changed:
+        self.layout_options();
         return 0;
     case WM_CTLCOLOREDIT:case WM_CTLCOLORSTATIC:
         return reinterpret_cast<LRESULT>(ui::toolbar_edit_colors(self.appearance_,reinterpret_cast<HDC>(wp),
@@ -2152,7 +2122,10 @@ LRESULT CALLBACK Window::options_pane_proc(HWND window,UINT msg,WPARAM wp,LPARAM
         const auto dc=BeginPaint(window,&paint);
         RECT area{};
         GetClientRect(window,&area);
-        ui::paint_floating_toolbar(dc,area,self.appearance_,self.floatingTitle_,self.floatingActionsWidth_);
+        ui::paint_toolbar(dc,area,self.appearance_,{});
+        self.optionToolbar_.paint(dc);
+        self.appearance_.text(dc,{self.appearance_.px(ui::space::xs),0,self.optionTitleWidth_,
+            self.appearance_.px(ui::metrics::toolbarRow)},self.optionTitle_,ui::Type::caption,self.appearance_.colors().text);
         EndPaint(window,&paint);
         return 0;
     }
@@ -2456,8 +2429,11 @@ void Window::update_canvas_name() {
             if(tool_==Mode::gradient) name+=gradientRadial_?L" 방사형":L" 선형";
         }
         name+=L", 레이어 "+std::to_wstring(doc_.active+1)+L" "+layer.name;
-        if(layerPreview) name+=L", 미리보기 불투명도 "+std::to_wstring(layer.opacity)+
-            L"%, "+blendLabels[unsigned(layer.blend)];
+        if(applyingLayer_) name+=L", 레이어 적용 중";
+        else {
+            name+=layerPreview?L", 미리보기 불투명도 ":L", 불투명도 ";
+            name+=std::to_wstring(layer.opacity)+L"%, "+blendLabels[unsigned(layer.blend)];
+        }
         if(!layer.visible) name+=L", 숨김";
         if(layer.locked) name+=L", 잠김";
         if(viewingMask_) name+=L", 마스크 보기";
@@ -2465,6 +2441,8 @@ void Window::update_canvas_name() {
         else if(layer.mask) name+=mask_description(layer);
         if(mask_) name+=L", 선택 "+std::to_wstring(mask_->bounds.right-mask_->bounds.left)+L" × "+
             std::to_wstring(mask_->bounds.bottom-mask_->bounds.top);
+        if(mask_&&tool_==Mode::object&&objectSelected_&&!doc_.current().vector)
+            name+=L", 선택 위치 X "+std::to_wstring(mask_->bounds.left)+L", Y "+std::to_wstring(mask_->bounds.top);
         name+=L", "+std::to_wstring(image_->width)+L" × "+std::to_wstring(image_->height)+L" 픽셀, ";
         if(fit_) name+=L"맞춤 ";
         name+=std::to_wstring(percent)+L"%";
@@ -2480,6 +2458,9 @@ void Window::update_canvas_name() {
 }
 
 void Window::update(bool rebuild,bool rebuildLayers) {
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Launch");
+#endif
     if(notifiedRevision_!=revision_||notifiedTab_!=activeTab_) {
         notifiedRevision_=revision_;
         notifiedTab_=activeTab_;
@@ -2505,6 +2486,9 @@ void Window::update(bool rebuild,bool rebuildLayers) {
              (id != redo || cursor_ < operations_.size()));
         ui::set_tool_button_enabled(button(id),canUse&&(!editing_options()||available_while_editing(id)));
     }
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Buttons");
+#endif
     const int toolButton=temporary_picker()?picker:tool_==Mode::shape&&shape_==InkKind::arrow?arrowTool:
         tool_==Mode::shape&&shape_==InkKind::highlighter?highlighterTool:toolButtons[unsigned(tool_)];
     cursorIcon_=toolButton?buttonIcons_[toolButton-open]:
@@ -2522,8 +2506,14 @@ void Window::update(bool rebuild,bool rebuildLayers) {
     ui::set_tool_button_active(button(gridMenu),pixelGrid_||workspace_.gridVisible||workspace_.gridSnap);
     update_options();
     sync_object_inspector();
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Tools");
+#endif
     layout_options();
     EnableWindow(list_, ready);
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Workspace");
+#endif
     if(rebuild&&(historyNeedsReset_||listedDropped_!=dropped_||listedHistory_!=entries_.size())) {
         const bool visible=!pane(historyPane).collapsed();
         if(visible) SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
@@ -2560,6 +2550,9 @@ void Window::update(bool rebuild,bool rebuildLayers) {
     if (image_ && SendMessageW(list_,LB_GETCURSEL,0,0)!=LRESULT(cursor_-dropped_))
         SendMessageW(list_,LB_SETCURSEL,WPARAM(cursor_-dropped_),0);
     update_layers(rebuild&&rebuildLayers);
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Layers");
+#endif
     const auto& filename = path_.empty() ? source_ : path_;
     auto name = image_ ? (filename.empty() ? std::wstring(L"제목 없음") : filename.filename().wstring()) : L"";
     if(liveProcess) name=startPath.filename().wstring()+L"  ·  LIVE";
@@ -2697,6 +2690,7 @@ void Window::paint_layer_row(const DRAWITEMSTRUCT& item) {
     const auto& p=context.colors();
     const auto px=[&](int n){return context.px(n);};
     const auto r=item.rcItem;
+    const auto contentRight=ui::scroll_content_right(context,item.hwndItem,r.right);
     const auto dc=item.hDC;
     const bool selected=(item.itemState&ODS_SELECTED)!=0;
     if(index<0) {
@@ -2705,7 +2699,7 @@ void Window::paint_layer_row(const DRAWITEMSTRUCT& item) {
         ui::draw_tool_icon(dc,context,collapsedGroups_&(1u<<group)?ui::ToolIcon::next:ui::ToolIcon::expandPane,
             {r.left+px(6),(r.top+r.bottom-px(16))/2},p.muted);
         const auto label=std::wstring(layerGroupNames[group])+L"  "+std::to_wstring(groupCounts_[group]);
-        context.text(dc,{r.left+px(26),r.top,r.right-px(5),r.bottom},label.c_str(),ui::Type::strong,p.text);
+        context.text(dc,{r.left+px(26),r.top,contentRight-px(5),r.bottom},label.c_str(),ui::Type::strong,p.text);
         if(item.itemState&ODS_FOCUS) DrawFocusRect(dc,&r);
         return;
     }
@@ -2723,14 +2717,14 @@ void Window::paint_layer_row(const DRAWITEMSTRUCT& item) {
     StretchDIBits(dc,square.left,square.top,square.right-square.left,square.bottom-square.top,0,0,32,24,
         thumbs_[index].pixels.data(),&bitmap,DIB_RGB_COLORS,SRCCOPY);
     ui::frame(dc,square,p.border,px(1));
-    if(layer.locked) ui::draw_tool_icon(dc,context,ui::ToolIcon::layerLock,{r.right-px(23),r.top+px(6)},p.muted);
-    context.text(dc,{r.left+px(76),r.top+px(5),r.right-px(layer.locked?26:7),r.top+px(24)},
+    if(layer.locked) ui::draw_tool_icon(dc,context,ui::ToolIcon::layerLock,{contentRight-px(23),r.top+px(6)},p.muted);
+    context.text(dc,{r.left+px(76),r.top+px(5),contentRight-px(layer.locked?26:7),r.top+px(24)},
         layer.name.c_str(),selected?ui::Type::strong:ui::Type::body,layer.visible?p.text:p.muted);
     const auto meta=std::wstring(layer.vector?(layer.vector->kind==InkKind::bitmap?L"이미지 객체":
         layer.vector->kind==InkKind::text?L"텍스트 벡터":L"도형 벡터"):
         blendLabels[unsigned(layer.blend)])+L"  ·  "+
         std::to_wstring(layer.opacity)+L"%"+(layer.mask?L" · 마스크":L"");
-    context.text(dc,{r.left+px(76),r.top+px(23),r.right-px(7),r.bottom-px(4)},
+    context.text(dc,{r.left+px(76),r.top+px(23),contentRight-px(7),r.bottom-px(4)},
         meta.c_str(),ui::Type::caption,p.muted);
     if(item.itemState&ODS_FOCUS) DrawFocusRect(dc,&r);
     if(layerDrag_.slot==int(item.itemID)||(
@@ -2761,7 +2755,8 @@ void Window::paint_history_row(const DRAWITEMSTRUCT& item) {
     }
     const auto text=item.itemID?entries_[item.itemID-1].title.c_str():
         dropped_?L"이전 편집":source_.empty()?L"새 이미지":L"이미지 열기";
-    context.text(item.hDC,{r.left+px(17),r.top,r.right-px(8),r.bottom},text,ui::Type::body,
+    const auto contentRight=ui::scroll_content_right(context,item.hwndItem,r.right);
+    context.text(item.hDC,{r.left+px(17),r.top,contentRight-px(8),r.bottom},text,ui::Type::body,
         item.itemID>cursor_-dropped_?p.muted:p.text);
     if(item.itemState&ODS_FOCUS) DrawFocusRect(item.hDC,&r);
 }
@@ -2827,7 +2822,7 @@ bool Window::polygon_close_point(LPARAM lp) const {
 POINT Window::polygon_target(LPARAM lp) const {
     if(polygon_close_point(lp)) return polygon_.points.front();
     auto p=snap(point(lp));
-    p={std::clamp(p.x,0L,LONG(image_->width-1)),std::clamp(p.y,0L,LONG(image_->height-1))};
+    p={std::clamp(p.x,-LONG(maxSide),2L*maxSide),std::clamp(p.y,-LONG(maxSide),2L*maxSide)};
     if(polygon_.points.empty()||!(GetKeyState(VK_SHIFT)&0x8000)) return p;
     const auto last=polygon_.points.back();
     const LONG dx=p.x-last.x,dy=p.y-last.y;
@@ -2835,16 +2830,13 @@ POINT Window::polygon_target(LPARAM lp) const {
     constexpr float diagonal=.41421356f;
     if(y<=x*diagonal) return {p.x,last.y};
     if(x<=y*diagonal) return {last.x,p.y};
-    const LONG availableX=dx<0?last.x:image_->width-1-last.x;
-    const LONG availableY=dy<0?last.y:image_->height-1-last.y;
+    const LONG availableX=dx<0?last.x+maxSide:2*maxSide-last.x;
+    const LONG availableY=dy<0?last.y+maxSide:2*maxSide-last.y;
     const LONG length=std::min({(x+y+1)/2,availableX,availableY});
     return {last.x+(dx<0?-length:length),last.y+(dy<0?-length:length)};
 }
 
 void Window::polygon_click(LPARAM lp,bool complete) {
-    const auto bounds=image_->bounds();
-    const auto raw=point(lp);
-    if(!PtInRect(&bounds,raw)) return;
     if(polygon_close_point(lp)) {finish_polygon();return;}
     if(polygon_.points.empty()) {
         polygon_.shape=Shape::lasso;
@@ -2905,22 +2897,60 @@ int Window::hit_handle(const TransformFrame& frame,LPARAM lp) const {
     return active;
 }
 
-size_t Window::pick_object(LPARAM lp) const {
+size_t Window::pick_object(LPARAM lp,POINT* hit) const {
     const auto area=image_rect();
     const int radius=std::clamp(int(std::ceil(appearance_.px(3)/
         std::max(.1,double(area.right-area.left)/image_->width))),1,4);
-    return pick_vector_layer(doc_,point(lp),radius);
+    const auto p=point(lp);
+    const auto bounds=doc_.bounds();
+    const auto& layer=doc_.current();
+    if(!PtInRect(&bounds,p)&&layer.visible&&layer.opacity&&layer.vector&&
+       (objectSelected_||tool_==Mode::move)) {
+        auto inverse=matrix(layer.vector->matrix);
+        if(inverse.Invert()) {
+            const auto local=inverse.TransformPoint(pointer_position(lp));
+            const auto& box=layer.vectorBounds;
+            if(local.x>=box.left&&local.x<box.right&&local.y>=box.top&&local.y<box.bottom) return doc_.active;
+        }
+    }
+    return pick_object_layer(doc_,p,radius,tool_==Mode::object,hit);
 }
 
-void Window::select_object(size_t index,POINT anchor) {
+void Window::clear_raster_object() {
+    if(!objectSelected_||doc_.current().vector) return;
+    objectSelected_=false;
+    if(mask_&&record_selection(label(Shape::clear),L"select-clear",{},true))
+        entries_.back().selectionLayer=doc_.active;
+}
+
+void Window::select_layer_object(size_t index,std::optional<POINT> seed) {
     objectGroup_=0;
-    if(doc_.active!=index) editingMask_=false;
+    editingMask_=false;
+    const auto previous=doc_.active;
+    const bool same=previous==index&&objectSelected_;
+    if(!same&&!raster_object(doc_,index)) clear_raster_object();
     doc_.active=index;
+    const auto& layer=doc_.current();
+    objectSelected_=layer.visible&&bool(layer.vector);
+    if(!raster_object(doc_,index)) return;
+    borderOnly_=false;
+    if(!same||!mask_||!seed||!mask_->contains(seed->x,seed->y)) {
+        auto pixels=select_raster_object(doc_,seed);
+        if(!pixels) {
+            if(same||mask_) record_selection(label(Shape::clear),L"select-clear",{},true);
+            return;
+        }
+        SelectionOp op;
+        op.shape=Shape::alpha;
+        if(seed) op.points.push_back(*seed);
+        if(record_selection(L"래스터 객체 선택",describe_selection(op),std::move(pixels)))
+            entries_.back().selectionLayer=previous;
+    }
     objectSelected_=true;
-    optionAnchor_=anchor;
-    contextAnchor_.reset();
-    optionsHidden_=false;
-    panelPosition_.reset();
+}
+
+void Window::select_object(size_t index,POINT hit) {
+    select_layer_object(index,hit);
     const unsigned group=1u<<layer_group(doc_.current());
     const bool reveal=groupedLayers_&&(collapsedGroups_&group);
     if(reveal) collapsedGroups_&=~group;
@@ -2937,14 +2967,13 @@ RECT Window::object_group_bounds() const {
 }
 
 void Window::select_group(uint64_t selection) {
+    clear_raster_object();
     objectGroup_=selection;
     objectSelected_=selection!=0;
     if(selection) {
         doc_.active=size_t(63-std::countl_zero(selection));
         editingMask_=false;
     }
-    toolOptionsOpen_=std::popcount(selection)>1;
-    optionsHidden_=false;
     update();
     redraw();
 }
@@ -2954,7 +2983,7 @@ bool Window::begin_group_pointer(LPARAM lp) {
     const auto picked=pick_object(lp);
     const bool add=(GetKeyState(VK_SHIFT)&0x8000)!=0;
     const auto position=point(lp);
-    if(add&&picked<doc_.layers.size()) {
+    if(add&&picked<doc_.layers.size()&&doc_.layers[picked].vector) {
         if(!doc_.layers[picked].locked) {
             const auto previous=objectGroup_?objectGroup_:
                 objectSelected_&&doc_.current().vector&&!doc_.current().locked?uint64_t{1}<<doc_.active:0;
@@ -3015,9 +3044,10 @@ bool Window::begin_transform(LPARAM lp) {
         return true;
     }
     if(hit==noHandle && tool_==Mode::object) {
-        const auto picked=pick_object(lp);
+        POINT seed{};
+        const auto picked=pick_object(lp,&seed);
         if(picked!=doc_.layers.size()) {
-            select_object(picked,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+            select_object(picked,seed);
             frame=transform_frame();
             hit=moveHandle;
         } else if(frame.object) {
@@ -3031,7 +3061,7 @@ bool Window::begin_transform(LPARAM lp) {
     }
     if(hit==noHandle && mask_ && !IsRectEmpty(&frame.bounds) && mask_->contains(pixel.x,pixel.y)) hit=moveHandle;
     if(hit==noHandle && tool_==Mode::object) {
-        if(objectSelected_) {objectSelected_=false;update();redraw();}
+        if(objectSelected_) {select_group(0);}
         return true;
     }
     if(hit==noHandle || IsRectEmpty(&frame.bounds)) return false;
@@ -3227,6 +3257,10 @@ void Window::render(HDC dc,RECT damage) {
     TransformBox box;
     std::optional<LiveTransform> live;
     overlay.grid=workspace_.gridVisible?workspace_.gridSize:0;
+    if(applyingLayer_) {
+        overlay.reducedPreview=applyingLayer_->image.get();
+        overlay.previewScale=applyingLayer_->previewScale;
+    }
     if(options_) {
         const auto mode=options_->mode;
         const auto* shown=image_.get();
@@ -3238,7 +3272,13 @@ void Window::render(HDC dc,RECT damage) {
             } else if(optionResult_->type==Job::Type::selection) selection=optionResult_->selection.get();
             else if(!compare_option(mode)||IsDlgButtonChecked(optionsPane_,ID_ADJUST_ORIGINAL)!=BST_CHECKED) {
                 const auto& area=mode==OptionMode::layer?optionResult_->compositeArea:optionResult_->previewArea;
-                if(IsRectEmpty(&area)) shown=optionResult_->image.get();
+                if(optionResult_->previewScale>1) {
+                    overlay.reducedPreview=optionResult_->image.get();
+                    overlay.previewScale=optionResult_->previewScale;
+                    // Keep the last valid frame visible while a zoom change is rendered.
+                    if(!optionRunning_&&!optionQueued_&&optionResult_->optionRevision==optionRevision_&&
+                       overlay.previewScale!=canvas_reduction(*image_,image_rect())) queue_option_preview();
+                } else if(IsRectEmpty(&area)) shown=optionResult_->image.get();
                 else {
                     overlay.adjustment=optionResult_->image.get();
                     overlay.adjustmentArea=area;
@@ -3351,6 +3391,11 @@ void Window::render(HDC dc,RECT damage) {
         const auto change=matrix(drag&&drag->frame.object?drag->result:identityAffine);
         overlay.line=std::array{change.TransformPoint(anchors[0]),change.TransformPoint(anchors[1])};
     }
+    if((overlay.live&&!overlay.live->fill&&!overlay.live->vectorGroup)||
+       (tool_==Mode::object&&objectSelected_&&std::popcount(objectGroup_)<=1)||
+       tool_==Mode::move) {
+        if(image_&&(overlay.live||doc_.current().vector)) overlay.outside=&doc_;
+    }
     const auto displayed=image_?image_rect():RECT{};
     if(cursorPosition_&&PtInRect(&a,*cursorPosition_)&&PtInRect(&displayed,*cursorPosition_)) {
         const auto combine=selection_hint_mode();
@@ -3358,7 +3403,14 @@ void Window::render(HDC dc,RECT damage) {
     }
     overlay.ants=int((GetTickCount64()/85)%8);
     if(live||transforming_.handle!=noHandle) lastTransformPaint_=GetTickCount64();
-    if(image_&&canvas_.paint(view_,dc,appearance_,*image_,displayed,overlay,pickerPoint_?damage:RECT{})) {
+    bool partial=pickerPoint_||partial_stroke();
+    if(stationary_selection()) {
+        const auto dirty=selection_dirty();
+        RECT visible{};
+        partial=IntersectRect(&visible,&dirty,&a)&&damage.left<=visible.left&&damage.top<=visible.top&&
+            damage.right>=visible.right&&damage.bottom>=visible.bottom;
+    }
+    if(image_&&canvas_.paint(view_,dc,appearance_,*image_,displayed,overlay,partial?damage:RECT{})) {
         selection_animation(canvas_.animated_outline());
         return;
     }
@@ -3419,32 +3471,8 @@ HCURSOR Window::tool_cursor(HCURSOR base) {
     return toolCursor_=result;
 }
 
-void Window::control_panel(bool down) {
-    if(!down) {
-        if(std::exchange(ctrlPanel_,false)) hide_canvas_options();
-        return;
-    }
-    if(!image_||busy_||viewingMask_||GetCapture()||editing_options()||
-       !IsRectEmpty(&floatingBounds_)) return;
-    POINT anchor{};
-    GetCursorPos(&anchor);
-    ScreenToClient(view_,&anchor);
-    RECT client{};
-    GetClientRect(view_,&client);
-    if(!PtInRect(&client,anchor)) return;
-    ctrlPanel_=true;
-    optionsHidden_=false;
-    toolOptionsOpen_=!inspectedObject_&&tool_!=Mode::crop;
-    contextAnchor_=anchor;
-    panelPosition_.reset();
-    layout_options();
-}
-
 void Window::hide_canvas_options() {
-    ctrlPanel_=false;
-    contextAnchor_.reset();
     optionsHidden_=true;
-    toolOptionsOpen_=false;
     if(IsChild(optionsPane_,GetFocus())) {
         const bool text=editing_object()&&objectProperties_->ink.kind==InkKind::text;
         SetFocus(text?textInput_:view_);
@@ -3595,7 +3623,8 @@ void Window::pointer_down(UINT msg, LPARAM lp) {
         if(begin_transform(lp)) return;
         const auto p = point(lp);
         const auto bounds = image_->bounds();
-        if (!PtInRect(&bounds,p)) return;
+        const bool dragSelect=tool_==Mode::select||tool_==Mode::ellipse||tool_==Mode::lasso;
+        if(!PtInRect(&bounds,p)&&!dragSelect&&!(tool_==Mode::move&&pick_object(lp)==doc_.active)) return;
         const bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;
         if(tool_==Mode::clone) {
             if(!can_edit_pixels()||!doc_.current().visible) return;
@@ -3652,9 +3681,6 @@ void Window::pointer_down(UINT msg, LPARAM lp) {
                 (!can_edit_pixels()||!doc_.current().visible)) return;
             if(tool_==Mode::text) {
                 const auto aligned=snap(p);
-                optionAnchor_=POINT{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-                contextAnchor_.reset();
-                panelPosition_.reset();
                 place_text({std::clamp(aligned.x,0L,bounds.right-1),std::clamp(aligned.y,0L,bounds.bottom-1)});
                 return;
             }
@@ -3701,6 +3727,8 @@ void Window::pointer_down(UINT msg, LPARAM lp) {
             }
             choosing_ = true;
             anchor_ = tool_==Mode::lasso?p:snap(p);
+            anchor_.x=std::clamp(anchor_.x,-LONG(maxSide),2L*maxSide);
+            anchor_.y=std::clamp(anchor_.y,-LONG(maxSide),2L*maxSide);
             if(tool_==Mode::crop) layout_options();
         } else {
             if(!(editingMask_?can_edit_layer():can_edit_pixels())) return;
@@ -3745,6 +3773,7 @@ void Window::pointer_down(UINT msg, LPARAM lp) {
                 return tool_==Mode::brush&&!editingMask_&&!erasing?
                     int(std::min(100u,GetDlgItemInt(optionsPane_,id,nullptr,FALSE))):0;
             };
+            brushStart_={tool_==Mode::brush&&!editingMask_&&!erasing?setting(ID_BRUSH_START_WIDTH):100};
             brushDynamics_=setting(ID_BRUSH_DYNAMICS);
             brushTaper_=setting(ID_BRUSH_TAPER);
             brushOp_.pickup=setting(ID_BRUSH_PICKUP);
@@ -3765,12 +3794,13 @@ void Window::pointer_down(UINT msg, LPARAM lp) {
                 // History versions share buffers in chronological order. Only live sibling
                 // layers must keep a separate mask when this layer is painted.
                 const bool shared=layer.mask&&std::any_of(doc_.layers.begin(),doc_.layers.end(),
-                    [&](const Layer& other){return &other!=&layer&&other.mask==layer.mask;});
-                if(!layer.mask||shared) {
+                    [&](const Layer& other){return &other!=&layer&&(other.mask==layer.mask||other.maskSource==layer.mask);});
+                if(!layer.mask||shared||layer.maskSource) {
                     if(!layer.mask) doc_.require_capacity(size_t(doc_.width)*doc_.height);
                     auto cloned=create(doc_.width,doc_.height,layer.mask?0:0xffffffffu);
                     if(layer.mask) std::copy_n(layer.mask->row(0),cloned->count(),cloned->row(0));
                     beforeStroke_=doc_;
+                    layer.maskSource.reset();
                     layer.mask=std::move(cloned);
                     if(image_==layer.image) image_=composite(doc_);
                 }
@@ -3831,7 +3861,10 @@ void Window::pointer_move(LPARAM lp,WPARAM keys) {
     } else if (choosing_) {
         const auto raw = gesture_.shape==Shape::lasso?point(lp):snap(point(lp));
         const bool grid=workspace_.gridSnap && gesture_.shape!=Shape::lasso;
-        POINT end{std::clamp(raw.x,0L,LONG(image_->width-!grid)), std::clamp(raw.y,0L,LONG(image_->height-!grid))};
+        // Preserve the drag geometry. Selection rasterization clips it to the document.
+        POINT end{std::clamp(raw.x,-LONG(maxSide),2L*maxSide),std::clamp(raw.y,-LONG(maxSide),2L*maxSide)};
+        if(tool_==Mode::crop) end={std::clamp(raw.x,0L,LONG(image_->width-!grid)),
+                                  std::clamp(raw.y,0L,LONG(image_->height-!grid))};
         if(gesture_.shape==Shape::lasso) {
             if(gesture_.points.size()<8192 && (gesture_.points.empty() ||
                 end.x!=gesture_.points.back().x || end.y!=gesture_.points.back().y)) gesture_.points.push_back(end);
@@ -3861,35 +3894,49 @@ void Window::pointer_move(LPARAM lp,WPARAM keys) {
 }
 
 void Window::paint_stroke_point(POINT p) {
-        if (!brushOp_.points.empty() && p.x == previous_.x && p.y == previous_.y) return;
-        if(brushDynamics_) {
-            const auto now=DWORD(GetMessageTime());
-            const auto elapsed=std::clamp<DWORD>(now-brushTime_,1,100);
-            const auto scale=double(image_rect().right-image_rect().left)/image_->width;
-            const double speed=std::hypot(p.x-previous_.x,p.y-previous_.y)*scale/elapsed;
-            const auto desired=brushOp_.brush*(1.-brushDynamics_*.01*std::min(1.,speed/1.5));
-            const auto d=brushOp_.diameters.empty()?brushOp_.brush:
-                std::lerp(double(brushOp_.diameters.back()),desired,1.-std::exp(-double(elapsed)/18.));
-            brushOp_.diameters.push_back(uint16_t(std::clamp(int(d+.5),1,brushOp_.brush)));
-            brushTime_=now;
-        }
-        brushOp_.points.push_back(p);
+    if (!brushOp_.points.empty() && p.x == previous_.x && p.y == previous_.y) return;
+    const size_t first=brushOp_.points.size();
+    int width=brushOp_.brush;
+    if(brushDynamics_) {
+        const auto now=DWORD(GetMessageTime());
+        const auto elapsed=std::clamp<DWORD>(now-brushTime_,1,100);
+        const auto scale=double(image_rect().right-image_rect().left)/image_->width;
+        const double speed=std::hypot(p.x-previous_.x,p.y-previous_.y)*scale/elapsed;
+        const auto desired=brushOp_.brush*(1.-brushDynamics_*.01*std::min(1.,speed/1.5));
+        const auto d=brushOp_.diameters.empty()?brushOp_.brush:
+            std::lerp(double(brushStart_.previousWidth),desired,1.-std::exp(-double(elapsed)/18.));
+        width=std::clamp(int(d+.5),1,brushOp_.brush);
+        brushTime_=now;
+    }
+    if(brushDynamics_||brushStart_.percent<100) brushStart_.append(brushOp_,p,width);
+    else brushOp_.points.push_back(p);
+    for(size_t i=first;i<brushOp_.points.size();++i) {
+        const auto sample=brushOp_.points[i];
         auto* patch=beforeStroke_?nullptr:&painting_->pixels;
         auto* coverage=feathered_brush(brushOp_)?&brushCoverage_:nullptr;
-        const auto area=painting_->mask?stroke(*doc_.current().mask,previous_,p,brushOp_,
+        // Track only long, thin diagonal moves. Keep short samples allocation-free.
+        std::optional<StrokeDamage> bands;
+        const auto dx=std::abs(sample.x-previous_.x),dy=std::abs(sample.y-previous_.y);
+        if(std::min(dx,dy)>std::max(128,brushOp_.brush*3)&&int64_t(dx)*dy>=65536)
+            bands.emplace();
+        auto* damage=bands?&*bands:nullptr;
+        const auto area=painting_->mask?stroke(*doc_.current().mask,previous_,sample,brushOp_,
             mask_?mask_->bounds:doc_.bounds(),patch,mask_.get(),
             {.coverage=coverage,.originalDestination=beforeStroke_?beforeStroke_->current().mask.get():nullptr,
-             .initialDestination=0xffffffffu,.mask=true}):
-            draw_segment(doc_,brushOp_,previous_,p,mask_.get(),patch,
+             .initialDestination=0xffffffffu,.mask=true,.damage=damage}):
+            draw_segment(doc_,brushOp_,previous_,sample,mask_.get(),patch,
                 {.image=cloneMergedImage_.get(),.snapshot=&cloneMergedOriginal_,
-                 .coverage=coverage,.sampleIndex=brushOp_.points.size()-1});
-        previous_ = p;
+                 .coverage=coverage,.sampleIndex=i,.damage=damage});
+        previous_=sample;
         if (!IsRectEmpty(&area)) {
             // Preserve the old composite tiles before live recomposition overwrites them.
-            if(cloneMergedImage_&&cloneMergedImage_==image_&&!direct_composite(doc_))
-                cloneMergedOriginal_.remember(*image_,area);
-            refresh_pixels(area);
+            if(cloneMergedImage_&&cloneMergedImage_==image_&&!direct_composite(doc_)) {
+                if(damage) damage->for_each_area([&](RECT r){cloneMergedOriginal_.remember(*image_,r);});
+                else cloneMergedOriginal_.remember(*image_,area);
+            }
+            refresh_pixels(area,nullptr,damage);
         }
+    }
 }
 
 void Window::finish_stroke() {
@@ -3942,6 +3989,7 @@ void Window::ipc_command(std::string_view cmd,fw3::ipc::Reply& reply) {
     }
     if(blocked||!image_) {result="{\"error\":\"canvas busy or unavailable\"}";return;}
     if(cmd=="canvas snapshot") {
+        release_composite(); // The shared mapping needs another full frame.
         GUID id{};
         wchar_t token[40]{};
         if(FAILED(CoCreateGuid(&id))||!StringFromGUID2(id,token,40)) throw std::runtime_error("GUID");
@@ -3967,7 +4015,7 @@ void Window::ipc_command(std::string_view cmd,fw3::ipc::Reply& reply) {
         travel(back?cursor_-1:cursor_+1);
     } else if(cmd.starts_with("brush ")) {
         cmd.remove_prefix(6);
-        if(!(cmd.starts_with("stroke:")||cmd.starts_with("taper:")||cmd.starts_with("stabilize:")||
+        if(!(cmd.starts_with("stroke:")||cmd.starts_with("start-width:")||cmd.starts_with("taper:")||cmd.starts_with("stabilize:")||
              cmd.starts_with("pencil:")||cmd.starts_with("keep-alpha:"))) return;
         if(!doc_.current().visible||doc_.current().locked||doc_.current().vector) {
             result="{\"error\":\"select an unlocked visible pixel layer\"}";return;
@@ -4012,7 +4060,7 @@ void Window::ipc_command(std::string_view cmd,fw3::ipc::Reply& reply) {
         brushOp_=std::move(op);
         painting_=std::move(patch);
         beforeStroke_=std::move(before);
-        refresh_pixels(area);
+        refresh_pixels(area,beforeStroke_?nullptr:&painting_->pixels);
         finish_stroke();
         lastPaint_.reset();
     } else return;
@@ -4044,8 +4092,6 @@ void Window::pointer_up() {
     if(transforming_.handle!=noHandle) {
         auto drag=std::exchange(transforming_,TransformDrag{});
         if(GetCapture()==view_) ReleaseCapture();
-        if(drag.frame.object&&drag.result!=identityAffine)
-            optionAnchor_=POINT{GET_X_LPARAM(drag.lastPosition),GET_Y_LPARAM(drag.lastPosition)};
         commit_transform(std::move(drag));
         layout_options();
         return;
@@ -4056,9 +4102,7 @@ void Window::pointer_up() {
             strokeStabilizer_.reset();
             paint_stroke_point(endpoint);
         }
-        cloneMergedImage_.reset();
-        cloneMergedOriginal_=Patch{};
-        brushCoverage_=StrokeCoverage{};
+        clear_stroke_sources();
         if(brushTaper_&&taper_end(brushOp_,brushTaper_))
             repaint_brush(beforeStroke_?nullptr:&painting_->pixels);
         finish_stroke();
@@ -4086,8 +4130,6 @@ void Window::pointer_up() {
             const auto canvas=doc_.bounds();
             IntersectRect(&cropArea_,&gesture_.area,&canvas);
             if(!crop_ratio()&&cropArea_.right-cropArea_.left==1&&cropArea_.bottom-cropArea_.top==1) cropArea_={};
-            contextAnchor_.reset();
-            panelPosition_.reset();
             optionsHidden_=false;
             note_=L"영역을 끌어 지정 · Enter로 자르기 · Esc로 취소";
             update(false,false);
@@ -4194,7 +4236,7 @@ void Window::repaint_brush(Patch* patch) {
             {.coverage=feathered_brush(brushOp_)?&coverage:nullptr,.sampleIndex=sampleIndex++});
         from=to;
     }
-    refresh_pixels(area);
+    refresh_pixels(area,patch);
 }
 
 void Window::commit_ink(Ink ink,bool editVector) {
@@ -4445,6 +4487,8 @@ void Window::create_object_controls() {
     number(ID_BRUSH_SIZE,L"크기",L"브러시 크기 (1–1024 px) · 입력 또는 마우스 휠",L"px",1,maxBrushSize);
     number(ID_BRUSH_DYNAMICS,L"속도 감도",L"빠르게 그릴 때 붓이 가늘어지는 정도 · 0%에서 끔 · 외곽선 부드럽게 적용",L"%",0,100);
     SetDlgItemInt(optionsPane_,ID_BRUSH_DYNAMICS,0,FALSE);
+    number(ID_BRUSH_START_WIDTH,L"시작 굵기",L"처음 닿는 붓의 굵기 · 0%는 1px, 100%는 원래 굵기 · 이동하면서 자연스럽게 굵어집니다",L"%",0,100);
+    SetDlgItemInt(optionsPane_,ID_BRUSH_START_WIDTH,100,FALSE);
     number(ID_BRUSH_TAPER,L"끝 가늘게",L"손을 떼면 획 끝을 가늘게 마무리합니다. 값이 클수록 긴 구간에 적용됩니다. 0%에서 끔",L"%",0,100);
     number(ID_BRUSH_PICKUP,L"혼색",L"붓이 아래 색을 묻혀 섞는 정도",L"%",0,100);
     number(ID_BRUSH_GRAIN,L"붓결",L"붓의 진행 방향을 따라 남는 결의 강도",L"%",0,100);
@@ -4584,11 +4628,10 @@ void Window::create_option_controls() {
 }
 
 void Window::begin_options(OptionMode mode) {
+    if(mode!=OptionMode::layer) release_composite();
     create_option_controls();
     options_.emplace(OptionSession{mode});
-    contextAnchor_.reset();
     optionsHidden_=false;
-    panelPosition_.reset();
     const auto rows=option_rows(mode);
     for(const auto row:{rows.first,rows.second})
         for(const auto field:row) appearance_.set_font(GetDlgItem(optionsPane_,field.id));
@@ -4741,7 +4784,6 @@ void Window::begin_options(OptionMode mode) {
     if(mode==OptionMode::tolerance) note_+=L" · 캔버스를 클릭해 미리보기";
     else if(mode==OptionMode::batch) note_+=L" · 원본 폴더와 출력 폴더를 선택하세요.";
     else note_+=L" · Ctrl+Enter 적용 · Esc 취소";
-    layout_options();
     update();
     if(!rows.first.empty()) {
         const auto first=GetDlgItem(optionsPane_,rows.first.front().id);
@@ -4928,7 +4970,7 @@ void Window::queue_option_preview() {
 #endif
     if(optionStop_) optionStop_->request_stop();
     ++optionRevision_;
-    // Keep the first deadline while dragging. A busy worker schedules its replacement on completion.
+    // Coalesce input without postponing the first deadline.
     if(optionQueued_||optionRunning_) return;
     if(options_&&options_->mode==OptionMode::layer&&PostMessageW(handle,layerPreviewQueued,0,0)) {
         optionQueued_=true;
@@ -4943,6 +4985,7 @@ void Window::launch_option_preview() {
     layerLaunch_=PreviewClock::now();
 #endif
     auto job=option_job(true);
+    if(retiredComposite_&&image_&&canvas_reduction(*image_,image_rect())==1) release_composite();
     if(!job) return;
     job->optionRevision=optionRevision_;
 #ifdef FW3_EDIT_MEASURE
@@ -4956,6 +4999,8 @@ void Window::launch_option_preview() {
         if(job->performed) {
             if(!options_->previewRows) options_->previewRows=std::make_shared<LayerPreviewRows>();
             job->previewRows=options_->previewRows;
+            if(image_->count()>=4u*1024*1024)
+                job->previewScale=canvas_reduction(*image_,image_rect());
             job->spareComposite=std::move(options_->spareComposite);
         }
     }
@@ -5004,6 +5049,10 @@ void Window::flag_option(OptionIssue issue) {
 }
 
 void Window::end_options(bool apply) {
+#ifdef FW3_EDIT_MEASURE
+    struct TraceEnd {~TraceEnd(){applyMark={};}} traceEnd;
+    if(apply&&options_&&options_->mode==OptionMode::layer) applyMark=PreviewClock::now();
+#endif
     if(!options_) return;
     const auto mode=options_->mode;
     std::unique_ptr<Job> job;
@@ -5059,14 +5108,20 @@ void Window::end_options(bool apply) {
     retryStart_={};
 #endif
     optionQueued_=false;
-    const auto rows=option_rows(mode);
-    for(const auto row:{rows.first,rows.second})
-        for(const auto field:row) ShowWindow(GetDlgItem(optionsPane_,field.id),SW_HIDE);
-    for(const int id:{ID_OBJECT_APPLY,ID_OBJECT_CANCEL}) ShowWindow(GetDlgItem(optionsPane_,id),SW_HIDE);
+    // update() lays out the new toolbar and hides controls no longer in use.
     auto result=std::move(optionResult_);
     if(job&&job->neutral_option()) job.reset();
+    // A reduced frame is display-only. Apply always composites the original
+    // document, but can reuse the row classifications once the worker is idle.
+    if(job&&job->performed&&result&&result->previewScale>1&&result->error.empty()&&
+       !optionRunning_&&result->optionRevision==optionRevision_) {
+        job->previewRows=std::move(result->previewRows);
+        // Retain exactly the preview being applied. The old document must not
+        // flash through during a repaint while the full composite is running.
+        applyingLayer_=std::move(result);
+    }
     const bool readyPreview=job&&result&&result->optionRevision==optionRevision_&&mode!=OptionMode::batch&&
-        IsRectEmpty(&result->previewArea)&&
+        result->previewScale==1&&IsRectEmpty(&result->previewArea)&&
         (IsRectEmpty(&result->compositeArea)||(job->image==image_&&image_.use_count()==2));
     const bool compare=compare_option(mode);
     if(compare) {
@@ -5083,7 +5138,9 @@ void Window::end_options(bool apply) {
     }
     options_.reset();
     SetFocus(view_);
-    layout_options();
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Focus");
+#endif
     note_.clear();
     if(reuseWorker) {
         taskStop_=std::exchange(optionStop_,std::nullopt);
@@ -5602,10 +5659,38 @@ void Window::place_text(POINT position) {
     begin_object_edit(std::move(ink),false);
 }
 
-void Window::refresh_pixels(RECT area) {
+void Window::refresh_pixels(RECT area,const Patch* patch,const StrokeDamage* damage) {
+    bool merge=false;
     if(auto direct=direct_composite(doc_)) image_=std::move(direct);
-    else compose_region(doc_,*image_,area);
-    redraw(area);
+    else if(image_.use_count()>(cloneMergedImage_==image_?2:1)) {
+        // A display source can still belong to a hidden layer or history.
+        // Painting must not write the merged pixels into that source.
+        if(auto source=display_source(doc_)) image_=std::move(source);
+        else image_=composite(doc_);
+    } else merge=true;
+
+    // A thin diagonal spans most of the canvas but its undo tiles cover
+    // only the stroke. Avoid a full composite and a full texture upload.
+    const size_t count=size_t(area.right-area.left)*(area.bottom-area.top);
+    if(damage||(patch&&count>=65536&&patch->bytes()&&patch->bytes()<count*sizeof(Pixel)/2)) {
+        const auto refresh=[&](RECT tile) {
+            if(merge) compose_region(doc_,*image_,tile);
+            canvas_.patch(tile);
+        };
+        if(damage) damage->for_each_area(refresh);
+        else patch->for_each_area(refresh);
+    } else {
+        if(merge) compose_region(doc_,*image_,area);
+        canvas_.patch(area);
+    }
+    if(partial_stroke()&&!IsRectEmpty(&area)) {
+        auto dirty=brush_damage(*image_,image_rect(),area);
+        if(mask_) {
+            const auto outline=selection_dirty();
+            UnionRect(&dirty,&dirty,&outline);
+        }
+        InvalidateRect(view_,&dirty,FALSE);
+    } else redraw();
 }
 
 void Window::selection_change(SelectionOp op) {
@@ -5678,7 +5763,8 @@ bool Window::translate_selection(POINT delta) {
     auto moved=bounds;
     const auto canvas=doc_.bounds();
     OffsetRect(&moved,delta.x,delta.y);
-    IntersectRect(&moved,&moved,&canvas);
+    // A clipped move must retain the source in the document, beyond the undo patch.
+    if(moved.left<0||moved.top<0||moved.right>canvas.right||moved.bottom>canvas.bottom) return false;
     RECT affected{};
     UnionRect(&affected,&bounds,&moved);
     if(size_t(affected.right-affected.left)*(affected.bottom-affected.top)>128u*1024u) return false;
@@ -5715,6 +5801,31 @@ void Window::layer_change(LayerChange change) {
     // These changes only edit flags on the private document. Dispatch pixel work only.
     if(job->layer.action==LayerAction::visible||job->layer.action==LayerAction::lock) {
         job->performed=change_layer(job->doc,job->layer);
+        if(job->performed&&job->layer.action==LayerAction::visible&&doc_.layers.size()>1) {
+            const auto& layer=job->doc.current();
+            const auto bounds=job->doc.bounds();
+            if(!layer.visible&&!layer.effective_mask()&&EqualRect(&layer.content,&bounds)) {
+                if(auto source=display_source(job->doc)) {
+                    job->image=std::move(source);
+                    job->visibilityArea=bounds;
+                }
+            }
+            if(retiredComposite_&&cursor_>dropped_) {
+                const auto& prior=entries_[cursor_-dropped_-1];
+                if(prior.visibilityToggle&&prior.revision==retiredRevision_&&prior.other&&
+                   prior.other->active==doc_.active&&prior.other->current().visible==layer.visible) {
+                    KillTimer(handle,compositeReleaseTimer);
+                    job->image=std::move(retiredComposite_);
+                    job->visibilityArea=prior.visibilityArea;
+                }
+            }
+            if(job->image!=image_) {
+                job->localVisibility=job->directVisibility=true;
+                yield_recovery();
+                completed(std::move(job));
+                return;
+            }
+        }
         if(!job->performed) {
             yield_recovery();
             completed(std::move(job));
@@ -5934,6 +6045,12 @@ void Window::start(std::unique_ptr<Job> job,const wchar_t* status) {
             }
         } else job->limit_composite(job->selection->bounds);
     }
+    if(retiredComposite_) {
+        if(job->localVisibility) {
+            KillTimer(handle,compositeReleaseTimer);
+            job->spareComposite=std::move(retiredComposite_);
+        } else release_composite();
+    }
     job->owner = handle;
     busy_ = true;
     note_ = status;
@@ -5947,6 +6064,7 @@ void Window::start(std::unique_ptr<Job> job,const wchar_t* status) {
     auto* raw = job.release();
     if (!TrySubmitThreadpoolCallback(run_job,raw,nullptr)) {
         delete raw;
+        if(applyingLayer_) {applyingLayer_.reset();canvas_.reset();redraw();}
         playback.reset();
         opening_=false;
         taskStop_.reset();
@@ -5956,6 +6074,9 @@ void Window::start(std::unique_ptr<Job> job,const wchar_t* status) {
     }
     update();
     if(!saving) redraw();
+#ifdef FW3_EDIT_MEASURE
+    measure_apply(handle,L"FW3.Measure.Title");
+#endif
 }
 
 void Window::clipboard_command(int id,std::optional<ClipboardVersion> expected) {
@@ -6150,6 +6271,12 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
 #endif
                 optionResult_=std::move(job);
                 redraw();
+                if(options_->mode==OptionMode::layer) {
+                    // A preview changes neither the document nor the available commands.
+                    update_canvas_name();
+                    invalidate_status();
+                    return;
+                }
 #ifdef FW3_EDIT_MEASURE
                 const auto& preview=*optionResult_;
                 if(preview.type==Job::Type::transform&&preview.image) {
@@ -6173,8 +6300,8 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
 #ifdef FW3_EDIT_MEASURE
                 retryStart_=PreviewClock::now();
 #endif
-                // An edit overtook the worker. Coalesce the burst without moving the deadline.
                 optionQueued_=SetTimer(handle,optionTimer,USER_TIMER_MINIMUM,nullptr)!=0;
+                if(optionQueued_) return; // Nothing visible changed for this discarded preview.
             }
             if(!optionQueued_) launch_option_preview();
         }
@@ -6228,6 +6355,15 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
     if(job->type==Job::Type::move) pendingMove_.reset();
     if(job->type==Job::Type::draw) pendingGradient_.reset();
     if(job->recolor&&lastPaint_) lastPaint_->preview.reset();
+    if(applyingLayer_&&job->type==Job::Type::layer) {
+#ifdef FW3_EDIT_MEASURE
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(job->blendEnd-job->blendStart).count();
+        SetPropW(handle,L"FW3.Measure.CommitBlend",HANDLE(UINT_PTR(us+1)));
+#endif
+        applyingLayer_.reset();
+        if(job->error.empty()) keepPreviewTiles=true;
+        else {canvas_.reset();redraw();}
+    }
     const bool finishedNudge=nudging_;
     opening_=false;
     taskStop_.reset();
@@ -6389,12 +6525,7 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
             entry.selection=mask_;
             tool_=job->imageObject?Mode::object:Mode::move;
             objectSelected_=job->imageObject;
-            if(job->importObject) {
-                optionAnchor_.reset();
-                contextAnchor_.reset();
-                panelPosition_.reset();
-                optionsHidden_=false;
-            }
+            if(job->importObject) optionsHidden_=false;
             editingMask_=false;
         } else if(job->type==Job::Type::mask) {
             command=job->recipeCommand;
@@ -6416,6 +6547,13 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
                 job->imports.size()>1?L"레이어 "+std::to_wstring(job->imports.size())+L"개 가져오기":
                 label(job->layer.action);
             command=job->imports.empty()?describe_layer(job->layer):std::move(job->recipeCommand);
+            if(tool_==Mode::object&&objectSelected_&&!doc_.current().vector&&mask_&&
+               (job->doc.active!=doc_.active||!raster_object(job->doc,job->doc.active))) {
+                entry.swapSelection=true;
+                entry.selection=mask_;
+                command+=L"\r\nselect-clear";
+                objectSelected_=false;
+            }
             if(job->layer.action==LayerAction::remove) objectSelected_=false;
             if(job->layer.action==LayerAction::lock&&job->layer.value) editingMask_=false;
             if(job->layer.action==LayerAction::flatten||job->layer.action==LayerAction::stamp||
@@ -6461,15 +6599,31 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
                 entry.selection=mask_;
             }
         }
+        if((job->type==Job::Type::move||job->type==Job::Type::freeTransform)&&
+           !doc_.current().vector&&job->doc.current().vector) {
+            objectGroup_=0;
+            objectSelected_=true;
+            tool_=Mode::object;
+        }
         entry.retained=snapshot_bytes(job->recolor?*entries_.back().other:doc_,job->doc);
         command=with_layer(std::move(command));
         entry.other.emplace(std::move(doc_));
         const bool geometry=entry.swapSelection;
         const bool resetReselect=geometry&&job->type==Job::Type::transform;
         if(resetReselect&&deselected_) entry.deselected=deselected_;
+        const auto previousRevision=revision_;
         const bool replacedImage=image_!=job->image;
+        UINT frameLifetime=750;
         if(job->type==Job::Type::layer) {
             entry.visibilityArea=job->visibilityArea;
+            entry.visibilityToggle=job->layer.action==LayerAction::visible;
+            // Follow the user's comparison cadence only for consecutive toggles
+            // of the same layer. One-off changes and fast edits keep the short timeout.
+            if(entry.visibilityToggle&&job->localVisibility&&cursor_>dropped_) {
+                const auto& prior=entries_[cursor_-dropped_-1];
+                if(prior.visibilityToggle&&prior.other&&prior.other->active==job->doc.active)
+                    frameLifetime=comparison_lifetime();
+            }
             entry.keepComposite=!replacedImage||!IsRectEmpty(&job->compositeArea);
         }
         if(job->recolor) {
@@ -6486,6 +6640,9 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
         }
         if(resetReselect) deselected_.reset();
         doc_=std::move(job->doc);
+        if(job->directVisibility) compare_frames(previousRevision,job->image,frameLifetime);
+        else if(job->localVisibility&&replacedImage&&IsRectEmpty(&job->compositeArea))
+            retire_composite(previousRevision,frameLifetime);
         job->publish_composite(image_);
         if(geometry) {
             cropArea_={};
@@ -6494,7 +6651,7 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
                 std::move(job->selection):nullptr;
             if(fit_ && job->type==Job::Type::transform) panOffset_={};
         }
-        if(!keepPreviewTiles&&!job->borderOnly&&(job->type!=Job::Type::layer||replacedImage)) {
+        if(!job->directVisibility&&!keepPreviewTiles&&!job->borderOnly&&(job->type!=Job::Type::layer||replacedImage)) {
             if(!IsRectEmpty(&job->compositeArea)) canvas_.patch(job->compositeArea);
             else if(mask_&&((job->type==Job::Type::transform&&is_layer_adjustment(job->operation.kind))||
                 (job->type==Job::Type::draw&&job->vector==Job::Vector::none)))
@@ -6561,6 +6718,7 @@ void Window::completed(std::unique_ptr<Job> job,bool keepPreviewTiles) {
 }
 
 void Window::swap_tab(Tab& tab) {
+    release_composite();
     // An inactive document is read-only until it returns to the editor.
     if(tab.writer&&!tab.writer->cancelled) tab.writer->interrupt();
     lastPaint_.reset();
@@ -6588,11 +6746,7 @@ void Window::reset_tab_view() {
     polygon_.points.clear();
     objectSelected_=false;
     objectGroup_=0;
-    optionAnchor_.reset();
-    contextAnchor_.reset();
     optionsHidden_=false;
-    toolOptionsOpen_=false;
-    panelPosition_.reset();
     canvas_.reset();
 }
 
@@ -6658,6 +6812,7 @@ void Window::finish_close_document() {
 }
 
 void Window::reset_document(Document doc,std::shared_ptr<Image> image,Path path,Pixel background) {
+    release_composite();
     lastPaint_.reset();
     tabs_.emplace_back();
     if(!tabsControl_.insert(int(tabs_.size()-1),L"제목 없음")) {
@@ -6735,13 +6890,22 @@ void Window::travel(size_t goal) {
     RECT pixels{};
     bool recompose=false,rebuildLayers=false,visibilityChanged=false;
     std::array<bool,layerLimit> changedThumbnails{};
+    const auto previousRevision=revision_;
     const auto previousLayer=doc_.active;
+    // A longer history jump can modify pixels in place, even when the
+    // destination has the same image pointer. Only compare one visibility step.
+    const bool single=goal+1==cursor_||cursor_+1==goal;
+    const Patch* patch=nullptr;
+    const bool compare=single&&
+        entries_[std::min(goal,cursor_)-dropped_].visibilityToggle;
+    const UINT lifetime=compare?comparison_lifetime():750;
     while (cursor_ != goal) {
         auto& entry = entries_[(goal < cursor_ ? --cursor_ : cursor_++)-dropped_];
         std::swap(revision_,entry.revision);
         if(entry.swapSelection||entry.deselected) {
             const size_t previous=entry.selection_bytes();
             if(entry.swapSelection) mask_.swap(entry.selection);
+            if(entry.selectionLayer) std::swap(doc_.active,*entry.selectionLayer);
             if(entry.deselected) deselected_.swap(*entry.deselected);
             historyBytes_=historyBytes_-previous+entry.selection_bytes();
         }
@@ -6761,16 +6925,38 @@ void Window::travel(size_t goal) {
             doc_.active=entry.pixels->layer;
             changedThumbnails[doc_.active]=true;
             const auto part=entry.pixels->swap(doc_);
+            if(single) patch=&entry.pixels->pixels;
             UnionRect(&pixels,&pixels,&part);
         }
     }
     mark_changed();
     if(doc_.active!=previousLayer||!doc_.current().mask||doc_.current().locked) editingMask_=false;
-    if(tool_==Mode::object) objectSelected_=bool(doc_.current().vector);
+    if(tool_==Mode::object) objectSelected_=bool(doc_.current().vector)||(mask_&&raster_object(doc_,doc_.active));
     note_.clear();
     // A history jump may span many disjoint patches. Keep large recompositions off the UI thread.
     const bool backgroundPatch=visibilityChanged&&
         (image_.use_count()!=1||size_t(pixels.right-pixels.left)*(pixels.bottom-pixels.top)>1024u*1024u);
+    // Revisions are unique within a tab. Cross-tab and document resets
+    // discard the old buffer, and its timer bounds the idle working set.
+    if(recompose) {
+        std::shared_ptr<Image> restored;
+        if(retiredComposite_&&retiredRevision_==revision_&&
+           retiredComposite_->width==doc_.width&&retiredComposite_->height==doc_.height) {
+            KillTimer(handle,compositeReleaseTimer);
+            restored=std::move(retiredComposite_);
+        } else if(doc_.layers.size()>1) restored=display_source(doc_);
+        if(restored) {
+            if(compare) compare_frames(previousRevision,restored,lifetime);
+            else {
+                retire_composite(previousRevision);
+                canvas_.reset();
+            }
+            image_=std::move(restored);
+            redraw();
+            update(true);
+            return;
+        }
+    }
     if((recompose||backgroundPatch)&&doc_.layers.size()>1) {
         auto job=std::make_unique<Job>(Job::Type::compose);
         job->doc=doc_;
@@ -6782,7 +6968,7 @@ void Window::travel(size_t goal) {
     if(recompose) {
         image_=composite(doc_);
         canvas_.reset();
-    } else if(!IsRectEmpty(&pixels)) refresh_pixels(pixels);
+    } else if(!IsRectEmpty(&pixels)) refresh_pixels(pixels,patch);
     redraw();
     if(rebuildLayers) update_layers(true);
     else for(size_t i=0;i<doc_.layers.size();++i)
@@ -6978,16 +7164,11 @@ void Window::layer_command(int id,int notice) {
         }
         const auto index=size_t(layerRows_[row]);
         if(index>=doc_.layers.size()) return;
-        doc_.active=index;
         editingMask_=false;
         if(tool_==Mode::object) {
-            optionAnchor_.reset();
-            contextAnchor_.reset();
-            optionsHidden_=false;
-            panelPosition_.reset();
-            objectSelected_=bool(doc_.current().vector);
+            select_layer_object(index);
             redraw();
-        }
+        } else doc_.active=index;
         if(notice==LBN_DBLCLK) layer_command(smartEdit,0);
         else update();
         return;
@@ -7384,7 +7565,7 @@ void Window::command(int id,int notice) {
         return;
     }
     if(id==ID_CLONE_STRENGTH||id==ID_CLONE_HARDNESS||id==ID_BRUSH_OPACITY||id==ID_BRUSH_HARDNESS||
-       id==ID_BRUSH_STABILIZE||id==ID_BRUSH_DYNAMICS||id==ID_BRUSH_TAPER||
+       id==ID_BRUSH_STABILIZE||id==ID_BRUSH_DYNAMICS||id==ID_BRUSH_START_WIDTH||id==ID_BRUSH_TAPER||
        id==ID_BRUSH_PICKUP||id==ID_BRUSH_GRAIN||id==ID_KEEP_ALPHA||id==ID_CLONE_HEAL) return;
     if(viewingMask_&&id&&!busy_&&id!=maskView&&id!=exportMask&&id!=importMaskLuma&&id!=importMaskAlpha&&id!=layerProps&&id!=zoomSelection&&
        !available_while_editing(id)) set_mask_view(false);
@@ -7416,8 +7597,6 @@ void Window::command(int id,int notice) {
         if(id==ID_OBJECT_APPLY) command(applyCrop,0);
         else {
             cropArea_={};
-            contextAnchor_.reset();
-            toolOptionsOpen_=false;
             SetFocus(view_);
             layout_options();
             redraw();
@@ -7425,9 +7604,7 @@ void Window::command(int id,int notice) {
         return;
     }
     if(id==ID_OBJECT_CANCEL&&!options_&&!editing_object()) {
-        toolOptionsOpen_=false;
         clonePicking_=false;
-        contextAnchor_.reset();
         if(inspectedObject_) objectSelected_=false;
         SetFocus(view_);
         update();
@@ -7595,6 +7772,10 @@ void Window::command(int id,int notice) {
         return;
     }
     if (!image_) return;
+    if(tool_==Mode::object&&id!=objectTool&&id!=moveTool&&
+       (std::find(std::begin(toolButtons),std::end(toolButtons),id)!=std::end(toolButtons)||
+        (id>=shapeLine&&id<=shapeFilledRoundedRectangle)||id==arrowTool||id==highlighterTool))
+        clear_raster_object();
     if(id>=shapeLine && id<=shapeFilledRoundedRectangle) {
         shape_=InkKind(id-shapeLine);tool_=Mode::shape;update();return;
     }
@@ -7691,22 +7872,16 @@ void Window::command(int id,int notice) {
     }
     case batchApply: batch_command();return;
     case toggleToolOptions:
-        if(!IsRectEmpty(&floatingBounds_)) {
+        if(!optionsHidden_) {
             hide_canvas_options();
         } else {
-            contextAnchor_.reset();
             optionsHidden_=false;
-            toolOptionsOpen_=!inspectedObject_;
-            panelPosition_.reset();
             layout_options();
         }
         return;
     case cropTool:
         tool_=Mode::crop;
-        toolOptionsOpen_=false;
         optionsHidden_=false;
-        contextAnchor_.reset();
-        panelPosition_.reset();
         note_=L"영역을 끌어 지정 · Enter로 자르기 · Esc로 취소";
         SetFocus(view_);
         update();redraw();return;
@@ -7720,13 +7895,15 @@ void Window::command(int id,int notice) {
             L"드래그로 그리기 · Alt로 가로·세로 1:1";
         update();redraw();return;
     case objectTool:
-        tool_=Mode::object;objectSelected_=false;optionAnchor_.reset();
+        tool_=Mode::object;
+        objectSelected_=false;
+        if(image_) select_layer_object(doc_.active);
         note_=L"객체를 클릭해 선택 · Ctrl+드래그로 도형 기준점에 붙이기";
         update();redraw();return;
     case freeTransform:
         if(tool_!=Mode::object || !objectSelected_) {
             if(mask_) tool_=Mode::move;
-            else {tool_=Mode::object;objectSelected_=bool(doc_.current().vector);}
+            else {tool_=Mode::object;select_layer_object(doc_.active);}
         }
         note_.clear();update();redraw();SetFocus(view_);
         return;
@@ -7757,6 +7934,7 @@ void Window::command(int id,int notice) {
         SetDlgItemInt(optionsPane_,ID_BRUSH_HARDNESS,p.hardness,FALSE);
         SetDlgItemInt(optionsPane_,ID_BRUSH_STABILIZE,p.stabilize,FALSE);
         SetDlgItemInt(optionsPane_,ID_BRUSH_DYNAMICS,p.speed,FALSE);
+        SetDlgItemInt(optionsPane_,ID_BRUSH_START_WIDTH,p.startWidth,FALSE);
         SetDlgItemInt(optionsPane_,ID_BRUSH_TAPER,p.taper,FALSE);
         SetDlgItemInt(optionsPane_,ID_BRUSH_PICKUP,p.pickup,FALSE);
         SetDlgItemInt(optionsPane_,ID_BRUSH_GRAIN,p.grain,FALSE);
@@ -8118,7 +8296,6 @@ void Window::command(int id,int notice) {
             const auto bounds=doc_.bounds();
             if(EqualRect(&cropArea_,&bounds)) {
                 cropArea_={};
-                contextAnchor_.reset();
                 note_=L"선택한 자르기 영역이 전체 캔버스와 같습니다.";
                 update();
                 redraw();
@@ -8145,7 +8322,6 @@ LRESULT Window::message(UINT msg,WPARAM wp,LPARAM lp) {
     case WM_CREATE: init(); return 0;
     case WM_ACTIVATE:
         if(LOWORD(wp)==WA_INACTIVE) {
-            control_panel(false);
             if(altDown_) {altDown_=false;update();}
         }
         if(view_) {if(LOWORD(wp)==WA_INACTIVE) selection_animation(false);else redraw();}
@@ -8266,8 +8442,8 @@ LRESULT Window::message(UINT msg,WPARAM wp,LPARAM lp) {
             EndPaint(handle,&ps);
             return 0;
         }
-        if(ps.rcPaint.top<barHeight_) {
-            ui::paint_toolbar(dc,{0,0,a.right,barHeight_},appearance_,{});
+        if(ps.rcPaint.top<mainBarHeight_) {
+            ui::paint_toolbar(dc,{0,0,a.right,mainBarHeight_},appearance_,{});
             toolbar_.paint(dc);
         }
         if(ps.rcPaint.top<statusTop_&&ps.rcPaint.bottom>barHeight_)
@@ -8428,6 +8604,7 @@ LRESULT Window::message(UINT msg,WPARAM wp,LPARAM lp) {
             if(zoomPending_) {lastZoomFrame_=0;refresh_zoom();}
             return 0;
         }
+        if(wp==compositeReleaseTimer) {release_composite();return 0;}
         if(wp==zoomNameTimer) {KillTimer(handle,zoomNameTimer);update_canvas_name();return 0;}
         if(wp==optionTimer) {KillTimer(handle,optionTimer);optionQueued_=false;launch_option_preview();return 0;}
         break;
@@ -8481,30 +8658,22 @@ LRESULT Window::message(UINT msg,WPARAM wp,LPARAM lp) {
 }
 
 LRESULT Window::canvas_message(UINT msg,WPARAM wp,LPARAM lp) {
+#ifdef FW3_TIMING_TEST
+    CanvasTiming timing(msg,wp,lp);
+#endif
     switch (msg) {
     case WM_SIZE:
         follow_picker();
         if(fit_&&image_) SetTimer(handle,zoomNameTimer,100,nullptr);
-        layout_options(); redraw(); return 0;
+        redraw(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         const auto dc=BeginPaint(view_,&ps);
         const auto before = canvas_.hardware();
-        const bool draftChanged=draftDirty_;
         try { render(dc,ps.rcPaint); }
         catch (...) { RECT a{}; GetClientRect(view_,&a); ui::fill(dc,a,appearance_.colors().canvas); }
         EndPaint(view_,&ps);
-        if(draftChanged&&!IsRectEmpty(&floatingBounds_)) {
-            if(const auto avoid=text_options_avoid()) {
-                RECT viewport{};
-                GetClientRect(view_,&viewport);
-                const SIZE size{floatingBounds_.right-floatingBounds_.left,floatingBounds_.bottom-floatingBounds_.top};
-                const auto placement=ui::floating_toolbar_bounds(viewport,{avoid->left,avoid->bottom},
-                    size,appearance_,true,&*avoid);
-                if(!IsRectEmpty(&placement)) move_options(placement);
-            }
-        }
         if (before != canvas_.hardware()) {
             RECT area{};
             GetClientRect(handle,&area);
@@ -8543,7 +8712,13 @@ LRESULT Window::canvas_message(UINT msg,WPARAM wp,LPARAM lp) {
         return TRUE;
     }
     case WM_TIMER:
-        if(wp==antsTimer && antsRunning_) {redraw();return 0;}
+        if(wp==antsTimer && antsRunning_) {
+            if(stationary_selection()) {
+                const auto dirty=selection_dirty();
+                InvalidateRect(view_,&dirty,FALSE);
+            } else redraw();
+            return 0;
+        }
         break;
     case WM_LBUTTONDOWN: case WM_MBUTTONDOWN: pointer_down(msg,lp); return 0;
     case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK:
@@ -8561,8 +8736,13 @@ LRESULT Window::canvas_message(UINT msg,WPARAM wp,LPARAM lp) {
         if(tool_!=Mode::object) {pointer_down(WM_LBUTTONDOWN,lp);return 0;}
         if(editing_options()) {pointer_down(WM_LBUTTONDOWN,lp);return 0;}
         if(image_&&!busy_&&transforming_.handle==noHandle) {
-            const auto index=pick_object(lp);
-            if(index<doc_.layers.size()) {select_object(index,{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});edit_vector();}
+            POINT seed{};
+            const auto index=pick_object(lp,&seed);
+            if(index<doc_.layers.size()) {
+                select_object(index,seed);
+                if(doc_.current().vector) edit_vector();
+                else redraw();
+            }
         }
         return 0;
     case WM_MOUSEMOVE:
@@ -8674,7 +8854,6 @@ LRESULT Window::canvas_message(UINT msg,WPARAM wp,LPARAM lp) {
                 choosing_=moving_=drawingShape_=false;transforming_={};ReleaseCapture();layout_options();redraw();
             }
             else if(mask_||objectSelected_) command(deselect,0);
-            else if(toolOptionsOpen_) command(ID_OBJECT_CANCEL,0);
             return 0;
         }
         if(transforming_.handle!=noHandle && (wp==VK_SHIFT||wp==VK_CONTROL)) {
@@ -8727,6 +8906,8 @@ LRESULT CALLBACK Window::canvas_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     try { return owner->canvas_message(msg,wp,lp); }
     catch (const std::exception&) {
         auto patch = std::exchange(owner->painting_,std::nullopt);
+        // The exception path detaches painting_ before pointer_up can clear this stroke.
+        owner->clear_stroke_sources();
         owner->strokeStabilizer_.reset();
         if(owner->beforeStroke_) {
             const bool direct=owner->image_==owner->doc_.current().image;
@@ -8823,12 +9004,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     while (GetMessageW(&msg,nullptr,0,0)>0) {
         if(state.show_key(msg)) continue;
         if(state.dispatch_alt(msg)) continue;
-        if(msg.message==WM_KEYUP&&msg.wParam==VK_CONTROL) state.control_panel(false);
-        if(msg.message==WM_KEYDOWN) {
-            if(msg.wParam==VK_CONTROL&&!(msg.lParam&(1LL<<30))&&!state.text_target(msg.hwnd))
-                state.control_panel(true);
-            else if(msg.wParam!=VK_CONTROL) state.control_panel(false);
-        }
         if(state.dispatch_object_keys(msg)) continue;
         if (!state.editing_options() && !state.text_target(msg.hwnd) && TranslateAcceleratorW(hwnd,accel,&msg)) continue;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB &&

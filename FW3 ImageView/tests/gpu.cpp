@@ -43,7 +43,7 @@ bool run(HWND window) {
             const double x = i;
             const DrawRegion region{0, 0, 3840, 2160, x, 0, x + 3200, 1800};
             const auto start = Clock::now();
-            if (!view.paint(window, size4k, image, region, {}, pass ? Filter::fsr : Filter::linear, 0))
+            if (!view.paint(window, size4k, image, region, {}, pass ? Filter::fsr : Filter::linear, 0, 0))
                 return false;
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             if (i >= 8) samples.push_back(ms);

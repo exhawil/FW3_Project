@@ -171,7 +171,7 @@ void Loader::run_local_previews() {
 void Loader::run() {
     const ComApartment com;
     Decoder decoder;
-    std::unique_ptr<Archive> archive;
+    std::shared_ptr<Archive> archive;
     std::shared_ptr<ArchiveJob> job;
     std::vector<Item> items;
     fs::path folder;
@@ -231,8 +231,12 @@ void Loader::run() {
             local.reset();
             allowPrefetch = true;
             try {
-                if (is_archive(request.path)) {
-                    archive = std::make_unique<Archive>();
+                if (request.selection.gallery) {
+                    archive = request.selection.gallery;
+                    request.page = select_page(archive->galleryItems,request.selection);
+                    allowPrefetch = false;
+                } else if (is_archive(request.path)) {
+                    archive = std::make_shared<Archive>();
                     if (!job) throw Error{L"압축 읽기를 시작할 수 없습니다."};
                     items = archive->open(*job, request.path);
                     if (items.empty()) throw Error{L"압축 파일에 지원되는 이미지가 없습니다."};
@@ -256,6 +260,10 @@ void Loader::run() {
             }
         }
         if (!current() || document != request.document) continue;
+        if (archive && !archive->galleryItems.empty()) {
+            read_page(decoder,archive.get(),{},archive->galleryItems,request);
+            continue;
+        }
         read_page(decoder, archive.get(), folder, local ? local->items : items, request);
 
         // Publish the selected file before enumerating the folder.

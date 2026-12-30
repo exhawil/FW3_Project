@@ -14,7 +14,8 @@ add_subdirectory("${FW3_WEBP}" EXCLUDE_FROM_ALL)
 
 set(FW3_COMPRESS "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 Compress")
 set(FW3_UI_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../FW3 UI_Core")
-add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Capture.cpp")
+add_library(fw3_ui STATIC "${FW3_UI_CORE}/Fw3Ui.cpp" "${FW3_UI_CORE}/Fw3Save.cpp" "${FW3_UI_CORE}/Fw3Capture.cpp"
+    "${FW3_UI_CORE}/Fw3ColorPicker.cpp")
 target_include_directories(fw3_ui PUBLIC "${FW3_UI_CORE}")
 target_compile_definitions(fw3_ui PRIVATE UNICODE _UNICODE)
 target_compile_options(fw3_ui PRIVATE /utf-8 /Gy /Gw)

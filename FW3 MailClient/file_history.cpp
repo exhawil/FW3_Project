@@ -1,4 +1,6 @@
 #include "file_history.hpp"
+#include "Fw3Cli.hpp"
+#include "../FW3 Compress/src/image_protocol.h"
 #include "file_history_match.hpp"
 #include "mail_window_text.hpp"
 #include "gmail.hpp"
@@ -139,6 +141,127 @@ struct Matches {
 
     size_t size() const { return all.value_or(indices.size()); }
     size_t operator[](size_t index) const { return all ? index : indices[index]; }
+};
+
+namespace wire = fw3::image_pipe;
+constexpr UINT galleryFailed = WM_APP+79;
+
+bool supports_gallery(const fs::path& cli) {
+    DWORD ignored{};
+    const DWORD count = GetFileVersionInfoSizeW(cli.c_str(),&ignored);
+    if (!count) return false;
+    std::vector<BYTE> info(count);
+    VS_FIXEDFILEINFO* version{};
+    UINT bytes{};
+    return GetFileVersionInfoW(cli.c_str(),0,count,info.data()) &&
+        VerQueryValueW(info.data(),L"\\",reinterpret_cast<void**>(&version),&bytes) &&
+        bytes >= sizeof(*version) && (version->dwFileVersionMS > MAKELONG(6,1) ||
+        (version->dwFileVersionMS == MAKELONG(6,1) && HIWORD(version->dwFileVersionLS) >= 44));
+}
+
+struct GalleryHandle {
+    HANDLE value{};
+    ~GalleryHandle() { close(); }
+    void close() {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = nullptr;
+    }
+};
+
+// Retain the immutable result order, not the visible 100-row page. Only the
+// requested attachment is decoded, and only its bytes leave the mail process.
+bool serve_gallery(const fs::path& cli,const Catalog& catalog,const Matches& matches,
+                   size_t selected,std::stop_token stop) {
+    std::vector<size_t> images;
+    uint32_t start = 0;
+    for (size_t i=0; i<matches.size() && !stop.stop_requested(); ++i) {
+        const auto index = matches[i];
+        if (!catalog[index].file->image) continue;
+        if (images.size() == wire::maxEntries) return false;
+        images.push_back(index);
+        if (i == selected) start = static_cast<uint32_t>(images.size());
+    }
+    if (!start || stop.stop_requested()) return false;
+    SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
+    GalleryHandle childIn, childOut, errors, writer, reader, viewer;
+    errors.value = CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&security,OPEN_EXISTING,0,nullptr);
+    if (errors.value == INVALID_HANDLE_VALUE ||
+        !CreatePipe(&childIn.value,&writer.value,&security,65536) ||
+        !CreatePipe(&reader.value,&childOut.value,&security,4096) ||
+        !SetHandleInformation(writer.value,HANDLE_FLAG_INHERIT,0) ||
+        !SetHandleInformation(reader.value,HANDLE_FLAG_INHERIT,0)) return false;
+    const std::wstring args[]{L"gallery",std::to_wstring(start)};
+    if (!fw3::app::launch_cli(cli,args,childIn.value,childOut.value,errors.value,viewer.value)) return false;
+    childIn.close();
+    childOut.close();
+    errors.close();
+    wire::CatalogWriter output(writer.value);
+    if (!output.put(wire::version) || !output.put(wire::Status::ok) ||
+        !output.put(static_cast<uint32_t>(images.size()))) return false;
+    for (auto index : images) {
+        if (stop.stop_requested()) return false;
+        const auto& file = *catalog[index].file;
+        auto name = std::wstring_view(file.name);
+        name.remove_prefix(name.find_last_of(L"/\\:")+1);
+        if (name.empty() || name == L"." || name == L"..") name = L"image";
+        name = name.substr(0,255);
+        if (!output.put(static_cast<uint32_t>(name.size())) ||
+            !output.put(name.data(),name.size()*sizeof(wchar_t)) ||
+            !output.put(file.bytes) || !output.put(uint32_t{})) return false;
+    }
+    if (!output.flush()) return false;
+    uint32_t index{};
+    bool requested = false;
+    while (!stop.stop_requested() && wire::receive(reader.value,index)) {
+        if (index >= images.size()) return false;
+        requested = true;
+        const auto entry = catalog[images[index]];
+        const auto& path = catalog.mailboxes[entry.store].path;
+        const auto& file = *entry.file;
+        const auto& identity = catalog.identities[entry.store];
+        std::string bytes;
+        try {
+            if (!identity || archive_identity(path) != identity) throw std::runtime_error("mailbox changed");
+            const auto raw = Store::read_raw(path,file.key.id);
+            if (stop.stop_requested()) break;
+            auto part = parse_attachment(raw,file.key.part);
+            if ((part.name.empty() ? L"attachment" : wide(part.name)) != file.name || part.data.size() != file.bytes ||
+                archive_identity(path) != identity) throw std::runtime_error("attachment changed");
+            bytes = std::move(part.data);
+        } catch (...) {
+            if (!wire::send(writer.value,wire::Status::invalid)) break;
+            continue;
+        }
+        if (bytes.empty() || bytes.size() > wire::maxEntryBytes) {
+            if (!wire::send(writer.value,wire::Status::tooLarge)) break;
+        } else if (!wire::send(writer.value,wire::Status::ok) ||
+                   !wire::send(writer.value,static_cast<uint64_t>(bytes.size())) ||
+                   !wire::send(writer.value,bytes.data(),bytes.size())) break;
+    }
+    return requested;
+}
+
+struct GallerySessions {
+    std::vector<std::jthread> workers;
+    ~GallerySessions() {
+        for (auto& worker : workers) worker.request_stop();
+        for (auto& worker : workers) {
+            while (WaitForSingleObject(worker.native_handle(),10) == WAIT_TIMEOUT)
+                CancelSynchronousIo(worker.native_handle());
+        }
+    }
+    bool open(HWND window,std::shared_ptr<const Catalog> catalog,std::shared_ptr<const Matches> matches,size_t selected) {
+        const auto cli = fw3::cli::companion(fw3::cli::imageView);
+        if (cli.empty() || !supports_gallery(cli)) return false;
+        std::erase_if(workers,[](auto& worker){ return WaitForSingleObject(worker.native_handle(),0) == WAIT_OBJECT_0; });
+        workers.emplace_back([=](std::stop_token stop) {
+            try {
+                if (serve_gallery(cli,*catalog,*matches,selected,stop)) return;
+            } catch (...) {}
+            if (!stop.stop_requested()) PostMessageW(window,galleryFailed,0,0);
+        });
+        return true;
+    }
 };
 
 struct HistoryCancelled {};
@@ -295,6 +418,7 @@ struct Dialog {
     std::shared_ptr<const Catalog> catalog = std::make_shared<Catalog>();
     std::shared_ptr<const Catalog> displayedCatalog;
     std::shared_ptr<const Matches> visible;
+    GallerySessions galleries;
     Criteria activeCriteria, displayedCriteria;
     std::vector<std::optional<Entry>> pageEntries;
     struct Snapshot {
@@ -884,15 +1008,20 @@ struct Dialog {
         return true;
     }
     void act(int row,HistoryAction action) {
-        if (const auto* entry=entry_at(row); entry && source_is_current(displayedCatalog,entry->store))
+        if (const auto* entry=entry_at(row); entry && source_is_current(displayedCatalog,entry->store)) {
+            if (entry->file.image && visible && (action == HistoryAction::openFileDirectly || action == HistoryAction::openFile) &&
+                galleries.open(window,displayedCatalog,visible,page*pageSize+row)) return;
             actions(window,fileStatus,displayedCatalog->mailboxes[entry->store].path,entry->file,action,
                     displayedCatalog->identities[entry->store]);
+        }
     }
     void menu(const NMITEMACTIVATE& item) {
         const auto* entry=entry_at(item.iItem);
         if (!entry) return;
         // Background updates can replace the visible page while the menu is open.
         const auto shown=displayedCatalog;
+        const auto results=visible;
+        const auto position=page*pageSize+item.iItem;
         const auto source=entry->store;
         const auto path=shown->mailboxes[source].path;
         const auto file=entry->file;
@@ -906,7 +1035,9 @@ struct Dialog {
         const auto action=ui::track_popup_menu(theme,popup,TPM_RIGHTBUTTON,at.x,at.y,window,
             {{openFile,ui::ToolIcon::folder},{saveFile,ui::ToolIcon::save},{openMail,ui::ToolIcon::mailRead}},list);
         DestroyMenu(popup);
-        if (action && source_is_current(shown,source)) actions(window,fileStatus,path,file,action == openFile ? HistoryAction::openFile :
+        if (!action || !source_is_current(shown,source)) return;
+        if (action == openFile && file.image && results && galleries.open(window,shown,results,position)) return;
+        actions(window,fileStatus,path,file,action == openFile ? HistoryAction::openFile :
             action == saveFile ? HistoryAction::saveFile : HistoryAction::openMail,shown->identities[source]);
     }
 };
@@ -981,6 +1112,9 @@ INT_PTR CALLBACK procedure(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             }
             break;
         }
+        case galleryFailed:
+            SetWindowTextW(state->fileStatus,L"ImageView에 이미지 목록을 전달하지 못했습니다.");
+            return TRUE;
         case catalogReady: state->catalog_ready(wp,lp != FALSE); return TRUE;
         case filterReady: state->filter_ready(); return TRUE;
         case WM_CLOSE: DestroyWindow(window); return TRUE;

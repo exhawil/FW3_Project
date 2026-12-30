@@ -41,6 +41,7 @@ using SelectionPtr = std::shared_ptr<const Selection>;
 std::optional<SelectionPtr> simple_selection(RECT canvas,const SelectionPtr& previous,const SelectionOp& operation);
 SelectionPtr select_region(RECT canvas,const SelectionPtr& previous,const SelectionOp& operation,const Image* sample,
                            std::stop_token stop={});
+SelectionPtr select_raster_object(const struct Document& doc,std::optional<POINT> seed);
 SelectionPtr select_document(const struct Document& document,const SelectionPtr& previous,const SelectionOp& operation,
                              const Image* merged=nullptr,std::stop_token stop={});
 Selection match_region(RECT canvas,POINT seed,int tolerance,bool global,const Image* sample,const Selection* clip,

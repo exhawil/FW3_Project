@@ -14,6 +14,7 @@ namespace ui = fw3::ui;
 constexpr auto windowClass = L"FW3MailMessageList";
 constexpr UINT textFlags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
 constexpr int messageLineGap = 2;
+constexpr int partySizeIncrease = 3;
 
 int group_title_left(const ui::Context& core) {
     return 2 * core.px(ui::space::sm) + core.px(ui::metrics::commandIcon);
@@ -56,6 +57,8 @@ void MessageList::measure_rows() {
 
 void MessageList::appearance() {
     const auto first = hit(scrollTop_);
+    if (partyStyle_.update_resources(core_->dpi(),core_->theme(),core_->body_text_size()+partySizeIncrease))
+        partyStyle_.release_previous_fonts();
     measure_rows();
     groupHeight_ = core_->px(ui::details_header_height(*core_));
     recalculate();
@@ -135,6 +138,8 @@ void MessageList::send_drag_point(MessageListAction value,POINT point) {
 bool MessageList::collapsed(const Section& item) const { return collapsed_.contains(item.day.key); }
 
 void MessageList::recalculate(const MessageListAnchor& anchor) {
+    foldingSection_ = -1;
+    fold_ = {};
     contentHeight_ = 0;
     for (auto& section : sections_) {
         section.top = contentHeight_;
@@ -228,10 +233,37 @@ void MessageList::ensure_visible(Hit item) {
     else if (top + height > scrollTop_ + pageHeight_) scroll_to(top + height - pageHeight_);
 }
 
+void MessageList::advance_fold(LPARAM available) {
+    const auto index = foldingSection_;
+    if (index < 0) return;
+    const auto& group = sections_[index];
+    const auto before = fold_.current.bottom;
+    const bool running = fold_.advance(window_,available);
+    const auto height = running ? std::int64_t(fold_.current.bottom) :
+        collapsed(group) ? 0 : std::int64_t(group.day.count) * rowHeight_;
+    if (!running) foldingSection_ = -1;
+    const auto delta = height - before;
+    if (!delta) return;
+    for (size_t i = index + 1; i < sections_.size(); ++i) sections_[i].top += delta;
+    contentHeight_ += delta;
+    const auto previous = scrollTop_;
+    sync_scrollbar();
+    RECT dirty{};
+    GetClientRect(window_,&dirty);
+    if (scrollTop_ == previous)
+        dirty.top = static_cast<LONG>(std::clamp<std::int64_t>(group.top + groupHeight_ - scrollTop_,0,dirty.bottom));
+    InvalidateRect(window_,&dirty,FALSE);
+}
+
 void MessageList::toggle(int section) {
     if (section < 0 || static_cast<size_t>(section) >= sections_.size()) return;
+    if (foldingSection_ != section) advance_fold(0);
     const auto& group = sections_[section];
     const auto& key = group.day.key;
+    const auto full = std::int64_t(group.day.count) * rowHeight_;
+    // Animate only what fits on screen, even for groups with millions of messages.
+    const int extent = static_cast<int>(std::min<std::int64_t>(full,pageHeight_));
+    const int start = foldingSection_ == section ? fold_.current.bottom : collapsed(group) ? 0 : extent;
     if (!collapsed_.erase(key)) {
         collapsed_.insert(key);
         remove_range(group.first,group.first + group.day.count);
@@ -241,7 +273,19 @@ void MessageList::toggle(int section) {
         focus_ = {section,-1};
         announce_selection();
     }
-    recalculate();
+    const int end = collapsed(group) ? 0 : extent;
+    if (start != end && group.top >= scrollTop_ && group.top < scrollTop_ + pageHeight_ &&
+        ui::detail::BarSlide::enabled() && fold_.start(window_,{0,0,1,start},{0,0,1,end})) {
+        foldingSection_ = section;
+        const auto currentEnd = static_cast<size_t>(section+1) < sections_.size() ?
+            sections_[section+1].top : contentHeight_;
+        const auto delta = group.top + groupHeight_ + start - currentEnd;
+        if (delta) {
+            for (size_t i = section+1; i < sections_.size(); ++i) sections_[i].top += delta;
+            contentHeight_ += delta;
+            sync_scrollbar();
+        }
+    } else recalculate();
     ensure_visible(focus_);
     InvalidateRect(window_,nullptr,FALSE);
 }
@@ -382,7 +426,7 @@ void MessageList::action(MessageListAction value) {
 
 RECT MessageList::row_action(RECT row,ui::ToolIcon icon) const {
     const int size = core_->px(ui::metrics::compactToolbarControl);
-    const LONG right = row.right - core_->px(ui::space::xs);
+    const LONG right = row.right - core_->px(2);
     const LONG middle = row.top + (row.bottom - row.top) / 2;
     const LONG top = icon == ui::ToolIcon::mailFlag ? middle - size : middle;
     return {right - size,top,right,top + size};
@@ -392,6 +436,7 @@ ui::ToolIcon MessageList::hit_action(int x,int y,Hit item) const {
     if (item.row < 0) return ui::ToolIcon::none;
     RECT row{};
     GetClientRect(window_,&row);
+    row.right = ui::scroll_content_right(*core_,window_,row.right);
     row.top = static_cast<LONG>(row_top(item) - scrollTop_);
     row.bottom = row.top + rowHeight_;
     for (const auto icon : {ui::ToolIcon::mailFlag,ui::ToolIcon::remove}) {
@@ -423,8 +468,10 @@ void MessageList::draw(HDC dc,RECT dirty) {
     const auto start = hit(scrollTop_ + dirty.top);
     if (start.section < 0) return;
     const auto pad = c.px(ui::space::sm);
+    const auto contentRight = ui::scroll_content_right(c,window_,client.right);
     const auto icon = c.px(ui::metrics::commandIcon);
     const auto line = c.px(c.body_text_size() + 4);
+    const auto partyLine = line + c.px(partySizeIncrease);
     const bool focused = GetFocus() == window_;
     for (size_t i = static_cast<size_t>(start.section); i < sections_.size(); ++i) {
         const auto& group = sections_[i];
@@ -436,17 +483,22 @@ void MessageList::draw(HDC dc,RECT dirty) {
         if (heading.bottom > dirty.top) {
             ui::fill(dc,heading,colors.filterBand);
             ui::fill(dc,{0,heading.bottom - c.px(1),heading.right,heading.bottom},colors.line);
-            ui::draw_tool_icon(dc,c,closed ? ui::ToolIcon::next : ui::ToolIcon::down,
+            ui::draw_tool_icon(dc,c,closed ? ui::ToolIcon::next : ui::ToolIcon::chevronDown,
                 {pad,(heading.top + heading.bottom - icon) / 2},colors.muted);
-            c.text(dc,{group_title_left(c),heading.top,heading.right - pad,heading.bottom},group.day.label.c_str(),
+            c.text(dc,{group_title_left(c),heading.top,contentRight - pad,heading.bottom},group.day.label.c_str(),
                    ui::Type::strong,colors.text,textFlags);
             if (focused && focus_ == Hit{static_cast<int>(i),-1}) ui::frame(dc,heading,colors.focus,c.px(1));
         }
-        if (closed) continue;
+        const bool folding = static_cast<int>(i) == foldingSection_;
+        if (closed && !folding) continue;
+        const auto bottom = folding ? std::min<LONG>(dirty.bottom,heading.bottom + fold_.current.bottom) : dirty.bottom;
+        if (bottom <= heading.bottom) continue;
+        const int saved = folding ? SaveDC(dc) : 0;
+        if (saved) IntersectClipRect(dc,0,heading.bottom,client.right,bottom);
         const auto first = i == static_cast<size_t>(start.section) && start.row >= 0 ? start.row : group.first;
         for (int row = first; row - group.first < group.day.count; ++row) {
             const auto top = relativeTop + groupHeight_ + std::int64_t(row - group.first) * rowHeight_;
-            if (top >= dirty.bottom) break;
+            if (top >= bottom) break;
             const auto* item = read_(row);
             if (!item) continue;
             const RECT area{0,static_cast<LONG>(top),client.right,static_cast<LONG>(top) + rowHeight_};
@@ -456,21 +508,23 @@ void MessageList::draw(HDC dc,RECT dirty) {
             ui::fill(dc,{0,area.bottom - c.px(1),area.right,area.bottom},colors.line);
             if (item->unread || selected) ui::fill(dc,{0,area.top,c.px(3),area.bottom - c.px(1)},colors.accent);
             if (focused && focus_.row == row) ui::frame(dc,area,colors.focus,c.px(1));
-            const auto right = area.right - pad - c.px(ui::metrics::compactToolbarControl);
+            const RECT content{area.left,area.top,contentRight,area.bottom};
+            const auto right = row_action(content,ui::ToolIcon::mailFlag).left - c.px(ui::space::xs);
             const auto timeWidth = item->time.empty() ? 0L : std::clamp<LONG>((right - pad) / 2,0,c.px(82));
             const auto innerGap = c.px(messageLineGap);
             const auto folderHeight = showFolders_ ? line + innerGap : 0;
-            const auto textStart = area.top + (rowHeight_ - line * 2 - innerGap - folderHeight) / 2;
+            const auto textStart = area.top + (rowHeight_ - partyLine - line - innerGap - folderHeight) / 2;
+            const auto subjectTop = textStart + partyLine + innerGap;
             const auto partyEnd = std::max<LONG>(pad,right - timeWidth);
-            c.text(dc,{pad,textStart,partyEnd,textStart + line},item->party.c_str(),
+            partyStyle_.text(dc,{pad,textStart,partyEnd,textStart + partyLine},item->party.c_str(),
                 ui::Type::body,colors.text,textFlags);
-            c.text(dc,{partyEnd,textStart,right,textStart + line},item->time.c_str(),
-                ui::Type::smallCaption,colors.muted,(textFlags & ~DT_LEFT) | DT_RIGHT);
-            c.text(dc,{pad,textStart + line + innerGap,right,textStart + line * 2 + innerGap},item->subject.c_str(),
+            c.text(dc,{partyEnd,textStart,right,textStart + partyLine},item->time.c_str(),
+                ui::Type::body,colors.muted,(textFlags & ~DT_LEFT) | DT_RIGHT);
+            c.text(dc,{pad,subjectTop,right,subjectTop + line},item->subject.c_str(),
                 item->unread ? ui::Type::strong : ui::Type::body,
                 item->unread && !c.high_contrast() ? colors.accent : colors.text,textFlags);
             if (showFolders_) {
-                const auto folderTop = textStart + 2 * (line + innerGap);
+                const auto folderTop = subjectTop + line + innerGap;
                 c.text(dc,{pad,folderTop,right,folderTop + line},item->folder.c_str(),
                     ui::Type::smallCaption,colors.muted,textFlags);
             }
@@ -478,18 +532,20 @@ void MessageList::draw(HDC dc,RECT dirty) {
                 const bool flag = command == ui::ToolIcon::mailFlag;
                 if (!flag && item->inTrash) continue;
                 if (!actions && !(flag && item->flagged)) continue;
-                const auto bounds = row_action(area,command);
+                const auto bounds = row_action(content,command);
                 const bool hovered = row == hover_.row && command == hoverAction_;
                 if (hovered) ui::fill(dc,bounds,colors.hover);
                 ui::draw_tool_icon(dc,c,command,{(bounds.left + bounds.right - icon) / 2,
                     (bounds.top + bounds.bottom - icon) / 2},flag && item->flagged ? colors.accent : colors.muted);
             }
         }
+        if (saved) RestoreDC(dc,saved);
     }
 }
 
 void MessageList::keyboard(WPARAM key) {
     if (sections_.empty()) return;
+    if (key != VK_SPACE && key != VK_RETURN && key != VK_LEFT && key != VK_RIGHT) advance_fold(0);
     const bool control = GetKeyState(VK_CONTROL) < 0;
     const bool shift = GetKeyState(VK_SHIFT) < 0;
     if (key == 'A' && control && !shift && GetKeyState(VK_MENU) >= 0) {
@@ -580,6 +636,11 @@ LRESULT CALLBACK MessageList::procedure(HWND hwnd,UINT message,WPARAM wp,LPARAM 
 }
 
 LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
+    if (message >= 0xc000 && message == ui::detail::BarSlide::message()) {
+        if (wp == fold_.frameToken) advance_fold(lp);
+        return 0;
+    }
+    if (message == WM_MOUSEWHEEL || message == WM_VSCROLL) advance_fold(0);
     switch (message) {
     case WM_ERASEBKGND: return 1;
     case WM_SIZE: {
@@ -640,6 +701,7 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         pressedPreviewVersion_.reset();
         if (item.section < 0) return 0;
         if (item.row < 0) {
+            if (scrollTop_ + y >= sections_[item.section].top + groupHeight_) return 0;
             if (x < group_title_left(*core_)) toggle(item.section);
             else {
                 const auto previous = std::exchange(focus_,item);
@@ -711,7 +773,9 @@ LRESULT MessageList::handle(UINT message,WPARAM wp,LPARAM lp) {
         const auto item = hit(scrollTop_ + y);
         if (item != pressed_) return 0;
         if (item.row < 0) {
-            if (x >= group_title_left(*core_)) toggle(item.section);
+            // Windows replaces the second button-down with a double-click.
+            // The chevron responds to both presses; the title only toggles here.
+            if (scrollTop_ + y < sections_[item.section].top + groupHeight_) toggle(item.section);
             return 0;
         }
         if (!(wp & (MK_SHIFT | MK_CONTROL)) && hit_action(x,y,item) == ui::ToolIcon::none) {

@@ -46,7 +46,7 @@ try{
     if($info.width -ne 4320){throw 'Test editor failed to open fixture'}
     $hwnd=[IntPtr](& $ctl attach $proc.Id info|ConvertFrom-Json).hwnd
     $view=[EditOptionsTest]::FindWindowEx($hwnd,0,'FW3ImageEdit.Canvas',0)
-    $panel=[EditOptionsTest]::FindWindowEx($view,0,'Static',0)
+    $panel=[EditOptionsTest]::FindWindowEx($hwnd,0,'Static',0)
     Invoke-EditCommand 1400
     Invoke-EditCommand 895
     $samples=@{0=@();1=@()}

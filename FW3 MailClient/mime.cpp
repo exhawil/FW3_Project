@@ -1,4 +1,5 @@
 #include "mail.hpp"
+#include "Fw3MailDate.hpp"
 #include "mail_quote_headers.hpp"
 #include "Fw3MailDocument.hpp"
 #include "Fw3MailRecipients.hpp"
@@ -939,7 +940,7 @@ std::string canonical_newlines(std::string_view body) {
     std::string out;
     out.reserve(body.size());
     for (size_t i = 0; i < body.size(); ++i) {
-        if (body[i] == '\r' || body[i] == '\n') {
+        if (body[i] == '\r' || body[i] == '\n' || body[i] == '\v') {
             if (body[i] == '\r' && i + 1 < body.size() && body[i + 1] == '\n') ++i;
             out += "\r\n";
         } else out += body[i];
@@ -1405,6 +1406,7 @@ std::string html_plain_text(std::string_view value) {
         case '\r':
             if (i+1 < value.size() && value[i+1] == '\n') ++i;
             [[fallthrough]];
+        case '\v':
         case '\n': result += "<br>"; break;
         default: result += value[i]; break;
         }
@@ -1422,17 +1424,18 @@ void remove_editable_markers(std::string& html) {
             html.erase(at,marker.size());
 }
 
-std::string original_message_headers(const Message& original) {
+std::string original_message_headers(const Message& original,bool html = false) {
     std::string result;
     const auto append = [&](std::string_view label,std::string_view value) {
         if (!value.empty()) {
-            if (!result.empty()) result += "\r\n";
-            result.append(label);
-            result.append(value);
+            if (!result.empty()) result += html ? "<br>" : "\r\n";
+            if (html) result.append("<b>").append(label).append("</b>").append(html_plain_text(value));
+            else result.append(label).append(value);
         }
     };
     append("From: ",original.from);
-    append("Sent: ",original.date);
+    const auto sentStamp = fw3::maildate::korean(original.date);
+    append("Sent: ",sentStamp.empty() ? original.date : utf8(sentStamp));
     append("To: ",original.to);
     append("Cc: ",original.cc);
     append("Subject: ",original.subject);
@@ -1442,6 +1445,31 @@ std::string original_message_headers(const Message& original) {
 
 void prepend_html_text(std::string& html,std::string_view text) {
     if (!html.empty() && !text.empty()) insert_html_prefix(html,html_plain_text(text)+"<br><br>");
+}
+
+std::string quoted_message_html(const Message& original,std::string html) {
+    if (html.empty() && !original.body.empty())
+        html = "<html><body><div style=\"white-space:pre-wrap\">" + html_plain_text(original.body) + "</div></body></html>";
+    if (html.empty()) return {};
+    // Older FW3 editor runs can contain raw RichEdit soft breaks.
+    if (html.find(fw3::maildoc::editableBegin) != html.npos || html.find("<!--FW3 Document Edit-->") != html.npos) {
+        if (html.find('\v') != html.npos) {
+            std::string fixed;
+            fixed.reserve(html.size());
+            for (const auto ch : html) {
+                if (ch == '\v') fixed += "<br>";
+                else fixed += ch;
+            }
+            html = std::move(fixed);
+        }
+    }
+    remove_editable_markers(html);
+    const auto headers = original_message_headers(original,true);
+    if (!headers.empty())
+        insert_html_prefix(html,"<div style=\"border-top:1px solid #d9d9d9;padding-top:4pt;"
+            "margin-bottom:12pt;font:10pt '맑은 고딕',sans-serif;color:#000;text-align:left;"
+            "overflow-wrap:anywhere\">" + headers + "</div>");
+    return html;
 }
 
 Message reply(const Message& original,std::string_view defaultSender,bool all,bool forward,
@@ -1454,12 +1482,7 @@ Message reply(const Message& original,std::string_view defaultSender,bool all,bo
     out.subject = lower(original.subject).starts_with(lower(prefix.substr(0, prefix.size() - 1)))
         ? original.subject : prefix + original.subject;
     const auto originalHeaders = original_message_headers(original);
-    out.html = original.html;
-    if (!out.html.empty()) {
-        remove_editable_markers(out.html);
-        if (!originalHeaders.empty())
-            insert_html_prefix(out.html,"<hr><div>" + html_plain_text(originalHeaders) + "</div><br>");
-    }
+    out.html = quoted_message_html(original,original.html);
     if (forward) {
         out.attachments = original.attachments;
         const auto referenced = referenced_image_parts(original);

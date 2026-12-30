@@ -47,8 +47,7 @@ void fill(Selection& sel,int y,int x1,int x2) {
     if (a<b) std::fill(row(sel,y)+(a-sel.storage.left),row(sel,y)+(b-sel.storage.left),uint8_t{1});
 }
 
-Selection alpha_selection(const Layer& layer,int threshold,std::stop_token stop) {
-    const auto area=layer.content;
+Selection alpha_selection(const Layer& layer,int threshold,std::stop_token stop,RECT area,bool single=false) {
     if(!layer.image||!layer.opacity||IsRectEmpty(&area)) return {};
     // Invert the compositor's two rounded alpha multiplications once for the entire selection.
     const unsigned required=(threshold*100-50+layer.opacity-1)/layer.opacity;
@@ -72,8 +71,31 @@ Selection alpha_selection(const Layer& layer,int threshold,std::stop_token stop)
         }
         if(solid) return {area,{},{},{}};
     }
-    auto result=masked(area);
     const unsigned product=required*255-127;
+    // No eight-connected path can cross a completely transparent row.
+    // Detect separated islands before allocating the full automatic selection.
+    if(single) {
+        bool seen=false,gap=false;
+        for(int y=area.top;y<area.bottom;++y) {
+            if(stop.stop_requested()) return {};
+            const auto input=layer.image->row(y);
+            const auto alpha=mask?mask->row(y):nullptr;
+            int x=area.left;
+            if(!alpha) {
+                const auto limit=_mm_set1_epi32(required-1);
+                for(;x+4<=area.right;x+=4) {
+                    const auto pixels=_mm_loadu_si128(reinterpret_cast<const __m128i*>(input+x));
+                    if(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_srli_epi32(pixels,24),limit))) break;
+                }
+            }
+            while(x<area.right&&(input[x]>>24)*(alpha?layer.mask_alpha(alpha[x]):255)<product) ++x;
+            if(x==area.right) gap=seen;
+            else if(gap) return {};
+            else seen=true;
+        }
+        if(!seen) return {};
+    }
+    auto result=masked(area);
     for(int y=area.top;y<area.bottom;++y) {
         if(stop.stop_requested()) return {};
         const auto input=layer.image->row(y);
@@ -186,13 +208,14 @@ Selection polygon(RECT canvas,const SelectionOp& op,std::stop_token stop) {
 }
 
 template<class Match,class Seeds>
-bool flood_spans(Selection& selection,uint8_t mark,Match match,Seeds seeds,std::stop_token stop={}) {
+bool flood_spans(Selection& selection,uint8_t mark,Match match,Seeds seeds,std::stop_token stop={},
+                 bool diagonal=false,uint8_t unvisited=0) {
     const auto area=selection.storage;
     struct Span {int left,right,y;};
     std::vector<Span> work;
     const auto scan=[&](int left,int right,int y) {
         const auto pixels=row(selection,y);
-        const auto available=[&](int x) {return !pixels[x-area.left]&&match(x,y);};
+        const auto available=[&](int x) {return pixels[x-area.left]==unvisited&&match(x,y);};
         for(int x=left;x<right;) {
             if(!available(x)) {++x;continue;}
             int first=x,last=x+1;
@@ -208,8 +231,10 @@ bool flood_spans(Selection& selection,uint8_t mark,Match match,Seeds seeds,std::
         if(stop.stop_requested()) return false;
         const auto span=work.back();
         work.pop_back();
-        if(span.y>area.top) scan(span.left,span.right,span.y-1);
-        if(span.y+1<area.bottom) scan(span.left,span.right,span.y+1);
+        const int left=span.left-int(diagonal&&span.left>area.left);
+        const int right=span.right+int(diagonal&&span.right<area.right);
+        if(span.y>area.top) scan(left,right,span.y-1);
+        if(span.y+1<area.bottom) scan(left,right,span.y+1);
     }
     return !stop.stop_requested();
 }
@@ -778,6 +803,66 @@ SelectionPtr select_region(RECT canvas,const SelectionPtr& previous,const Select
     return combine_selection(make_shape(canvas,op,image,stop),previous,op.combine,stop);
 }
 
+// Use the effective alpha mask as the visit map. Without a click only a
+// single connected object can be selected unambiguously.
+static Selection alpha_component_in(RECT region,const Layer& layer,int threshold,std::optional<POINT> seed,std::stop_token stop) {
+    auto result=alpha_selection(layer,threshold,stop,region,!seed);
+    if(seed&&!result.contains(seed->x,seed->y)) return {};
+    if(result.mask.empty()) return result;
+    const auto area=result.storage;
+    POINT start{};
+    if(seed) start=*seed;
+    else {
+        const auto first=std::find(result.mask.begin(),result.mask.end(),uint8_t{1});
+        if(first==result.mask.end()) return {};
+        const auto offset=first-result.mask.begin();
+        const auto width=area.right-area.left;
+        start={area.left+LONG(offset%width),area.top+LONG(offset/width)};
+    }
+    constexpr uint8_t visited=2;
+    if(!flood_spans(result,visited,[](int,int){return true;},[&](auto scan) {
+        scan(start.x,start.x+1,start.y);
+    },stop,true,1)) return {};
+    if(!seed&&std::find(result.mask.begin(),result.mask.end(),uint8_t{1})!=result.mask.end()) return {};
+    for(auto& value:result.mask) value=uint8_t(value==visited);
+    return result;
+}
+
+static Selection alpha_component(const Layer& layer,int threshold,std::optional<POINT> seed,std::stop_token stop) {
+    const auto full=layer.content;
+    if(!seed) return alpha_component_in(full,layer,threshold,seed,stop);
+    if(!PtInRect(&full,*seed)) return {};
+    // A component that does not touch a clipped side cannot continue outside it.
+    // Grow only through touched sides, including diagonals at the corners.
+    RECT region{std::max(full.left,seed->x-64),std::max(full.top,seed->y-64),
+                std::min(full.right,seed->x+65),std::min(full.bottom,seed->y+65)};
+    for(;;) {
+        auto result=alpha_component_in(region,layer,threshold,seed,stop);
+        finish_mask(result,false,stop);
+        if(stop.stop_requested()||IsRectEmpty(&result.bounds)) return {};
+        const auto used=result.bounds;
+        const LONG dx=3*(region.right-region.left),dy=3*(region.bottom-region.top);
+        const auto before=region;
+        if(used.left==region.left) region.left=std::max(full.left,region.left-dx);
+        if(used.right==region.right) region.right=std::min(full.right,region.right+dx);
+        if(used.top==region.top) region.top=std::max(full.top,region.top-dy);
+        if(used.bottom==region.bottom) region.bottom=std::min(full.bottom,region.bottom+dy);
+        if(!EqualRect(&region,&before)) continue;
+        if(result.mask.empty()||EqualRect(&region,&used)) return result;
+        auto compact=masked(used);
+        for(int y=used.top;y<used.bottom;++y) {
+            if(stop.stop_requested()) return {};
+            std::copy_n(result.mask_row(used.left,y),used.right-used.left,row(compact,y));
+        }
+        return compact;
+    }
+}
+
+SelectionPtr select_raster_object(const Document& doc,std::optional<POINT> seed) {
+    if(!raster_object(doc,doc.active)) return {};
+    return combine_selection(alpha_component(doc.current(),1,seed,{}),nullptr,Combine::replace,{});
+}
+
 SelectionPtr select_document(const Document& doc,const SelectionPtr& previous,const SelectionOp& op,
                              const Image* merged,std::stop_token stop) {
     if(op.shape==Shape::fillHoles) return fill_selection_holes(previous,stop);
@@ -790,7 +875,8 @@ SelectionPtr select_document(const Document& doc,const SelectionPtr& previous,co
     if(op.shape==Shape::alpha||op.shape==Shape::luma) {
         const auto& layer=doc.current();
         Selection source;
-        if(op.shape==Shape::alpha) source=alpha_selection(layer,op.minimumAlpha,stop);
+        if(op.shape==Shape::alpha) source=op.points.empty()?alpha_selection(layer,op.minimumAlpha,stop,layer.content):
+            alpha_component(layer,op.minimumAlpha,op.points.front(),stop);
         else if(op.merged) {
             const auto compositeImage=merged?nullptr:composite(doc);
             source=luma_selection(merged?*merged:*compositeImage,doc.bounds(),nullptr,100,op,stop);
@@ -900,7 +986,10 @@ SelectionOp parse_selection(std::wstring_view text) {
     if(mode==std::end(modes)) throw std::invalid_argument("Unknown selection combine mode");
     op.combine=Combine(mode-std::begin(modes));
     if(op.shape==Shape::alpha) {
-        op.minimumAlpha=number(fields[2],1,255);
+        const auto values=split(fields[2],L',');
+        if(values.size()!=1&&values.size()!=3) throw std::invalid_argument("Use select-alpha:MODE:MIN[,X,Y]");
+        op.minimumAlpha=number(values[0],1,255);
+        if(values.size()==3) op.points.push_back({number(values[1],0,maxSide-1),number(values[2],0,maxSide-1)});
         return op;
     }
     if(op.shape==Shape::luma) {
@@ -931,7 +1020,9 @@ SelectionOp parse_selection(std::wstring_view text) {
         } else {
             if(args.size()!=4) throw std::invalid_argument("Shape needs X,Y,WIDTH,HEIGHT");
             const int x=coord(args[0]),y=coord(args[1]);
-            op.area={x,y,x+number(args[2],1,maxSide),y+number(args[3],1,maxSide)};
+            // Both endpoints may lie on opposite sides of the canvas.
+            constexpr int span=maxSide*3+1;
+            op.area={x,y,x+number(args[2],1,span),y+number(args[3],1,span)};
         }
     }
     return op;
@@ -942,7 +1033,11 @@ std::wstring describe_selection(const SelectionOp& op) {
     if(selection_uses_distance(op.shape)) return result+L":"+std::to_wstring(op.radius);
     if(op.shape>=Shape::all&&op.shape!=Shape::alpha&&op.shape!=Shape::luma) return result;
     result+=L":"+std::wstring(modes[unsigned(op.combine)])+L":";
-    if(op.shape==Shape::alpha) return result+std::to_wstring(op.minimumAlpha);
+    if(op.shape==Shape::alpha) {
+        result+=std::to_wstring(op.minimumAlpha);
+        if(!op.points.empty()) result+=L","+std::to_wstring(op.points.front().x)+L","+std::to_wstring(op.points.front().y);
+        return result;
+    }
     if(op.shape==Shape::luma)
         return result+std::to_wstring(op.minimumLuma)+L","+std::to_wstring(op.maximumLuma)+L","+std::to_wstring(op.merged);
     if(op.shape==Shape::lasso || op.shape==Shape::wand) {

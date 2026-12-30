@@ -1,4 +1,5 @@
 #include "../document.hpp"
+#include "../raster_simd.hpp"
 #include "../workflow.hpp"
 #include <fstream>
 #include <objbase.h>
@@ -11,6 +12,356 @@
 
 using namespace edit;
 using Clock=std::chrono::steady_clock;
+
+static void check_soft_over() {
+    // Sweep all strengths and coverage bytes, then every pair of source
+    // and destination alphas. Include transparent pixels with hidden RGB.
+    unsigned cases=0;
+    const auto check=[&](unsigned strength,unsigned color,unsigned base,unsigned start){
+        const unsigned samples=start*0x01010101u+0x03020100u;
+        Pixel input[4],output[4];
+        for(unsigned i=0;i<4;++i) input[i]=(base<<24)|((0x1245abu*(start+i+1))&0xffffffu);
+        const auto v=_mm_loadu_si128(reinterpret_cast<const __m128i*>(input));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output),soft_over_four(v,color,strength,samples));
+        for(unsigned i=0;i<4;++i) {
+            const unsigned weight=((start+i)*strength+127)/255;
+            const unsigned alpha=((color>>24)*weight+128)/256;
+            const unsigned front=alpha*255,back=base*(255-alpha),sum=front+back;
+            Pixel expected=sum?((sum+127)/255)<<24:input[i];
+            if(sum) for(unsigned bit=0;bit<24;bit+=8)
+                expected|=((((color>>bit)&255)*front+((input[i]>>bit)&255)*back+sum/2)/sum)<<bit;
+            if(output[i]!=expected) throw std::runtime_error("Soft brush blend rounding mismatch");
+            ++cases;
+        }
+    };
+    for(unsigned s=1;s<=256;++s) for(unsigned x=0;x<256;x+=4)
+        check(s,0xffef2088u,(s+x)&255,x);
+    for(unsigned a=0;a<256;++a) for(unsigned b=0;b<256;++b)
+        check(256,(a<<24)|0x2355aau,b,252);
+    std::printf("%u soft brush blends matched integer rounding.\n",cases);
+}
+
+static void check_faint_edge() {
+    // This clipped row is 64.5px from the centre of a 130px stroke.
+    // Its fade rounds to coverage 1, which has zero weight below 50%.
+    constexpr int width=131;
+    Operation op;
+    op.kind=Kind::stroke;
+    op.color=0xffffffffu;
+    op.brush=130;
+    op.smoothStroke=true;
+    op.hardness=0;
+    const RECT row{0,65,width,66};
+    for(int percent=1;percent<=100;++percent) {
+        auto image=create(width,66,0xff000000u);
+        StrokeCoverage coverage;
+        Patch undo(op.brush);
+        op.strength=percent;
+        const auto dirty=stroke(*image,{-1,0},{width,0},op,row,&undo,nullptr,{.coverage=&coverage});
+        const bool visible=percent>=50;
+        if((visible?!EqualRect(&dirty,&row):!IsRectEmpty(&dirty))||bool(undo.bytes())!=visible)
+            throw std::runtime_error("Soft edge changed undo or damage at wrong opacity");
+        for(int x=0;x<width;++x) {
+            constexpr int side=StrokeCoverage::side;
+            const auto amount=coverage.tile(x,65).amount[(65%side)*side+x%side];
+            if(amount!=int(visible)||image->row(65)[x]!=(visible?0xff010101u:0xff000000u))
+                throw std::runtime_error("Soft edge pixel or coverage mismatch");
+        }
+    }
+    std::puts("100 faint edge opacities matched pixels, coverage, damage and undo presence.");
+}
+
+static void check_coverage_spans() {
+    constexpr int side=StrokeCoverage::side;
+    auto image=create(side,side,0);
+    Operation op;
+    op.kind=Kind::stroke;
+    op.brush=32;
+    op.smoothStroke=true;
+    op.color=0xff2468acu;
+    // Finish on the very last tile byte. Try every alignment, both full
+    // and with a single almost-covered pixel at each possible position.
+    int cases=0;
+    for(int left=0;left<side;++left) for(int hole=left;hole<=side;++hole) {
+        StrokeCoverage coverage;
+        auto* amounts=coverage.tile(0,side-1).amount+(side-1)*side;
+        auto* row=image->row(side-1);
+        std::fill_n(amounts,side,uint8_t{255});
+        std::fill_n(row,side,op.color);
+        if(hole<side) {
+            amounts[hole]=254;
+            row[hole]=0;
+        }
+        const auto dirty=stroke(*image,{0,side-1},{side-1,side-1},op,
+                                {left,side-1,side,side},nullptr,nullptr,{.coverage=&coverage});
+        if((IsRectEmpty(&dirty)!=FALSE)!=(hole==side))
+            throw std::runtime_error("Covered span damage mismatch");
+        for(int x=0;x<side;++x)
+            if(row[x]!=op.color||amounts[x]!=255) throw std::runtime_error("Skipped coverage gap");
+        ++cases;
+    }
+    std::printf("%d coverage spans passed including single-byte gaps.\n",cases);
+}
+
+static void check_long_patterns() {
+    constexpr int w=4320,h=405;
+    auto actual=create(w,h,0),ref=create(w,h,0);
+    auto mask=select_region(actual->bounds(),{},parse_selection(L"select-ellipse:replace:5,0,4311,404"),nullptr);
+    int count=0;
+    for(int diameter:{31,130,210}) for(bool vertical:{false,true}) {
+        for(size_t i=0;i<actual->count();++i)
+            actual->row(0)[i]=ref->row(0)[i]=unsigned(i*729077u);
+        Operation op;
+        op.kind=Kind::stroke;
+        op.color=0xb2633941;
+        op.brush=diameter;
+        op.hardness=31;
+        op.smoothStroke=true;
+        op.strength=diameter==31?1:70;
+        auto direct=op;
+        direct.diameters={uint16_t(diameter)};
+        Patch a(diameter),b(diameter);
+        StrokeCoverage ca,cb;
+        for(int i=0;i<18;++i) {
+            const int offset=i*13;
+            POINT from=vertical?POINT{110+offset,-3}:POINT{-4,78+offset};
+            POINT to=vertical?POINT{113+offset,h+3}:POINT{w+4,95+offset};
+            if(i%2) std::swap(from,to);
+            const auto* selection=vertical?nullptr:mask.get();
+            const auto r=stroke(*actual,from,to,op,actual->bounds(),&a,selection,{.coverage=&ca});
+            const auto s=stroke(*ref,from,to,direct,selection?selection->bounds:ref->bounds(),&b,selection,{.coverage=&cb});
+            if(!EqualRect(&r,&s)||a.bytes()!=b.bytes()||
+               !std::equal(actual->row(0),actual->row(0)+actual->count(),ref->row(0)))
+                throw std::runtime_error("Long soft stamp mismatch");
+            ++count;
+        }
+        for(int y=0;y<h;y+=64) for(int x=0;x<w;x+=64)
+            if(std::memcmp(ca.tile(x,y).amount,cb.tile(x,y).amount,64*64))
+                throw std::runtime_error("Long soft coverage mismatch");
+    }
+    std::printf("%d horizontal and vertical segments matched uncached coverage and pixels.\n",count);
+}
+
+static void check_soft_patterns() {
+    check_long_patterns();
+    constexpr int w=353,h=293;
+    auto actual=create(w,h,0),ref=create(w,h,0);
+    auto mask=select_region(actual->bounds(),{},parse_selection(L"select-ellipse:replace:3,0,350,289"),nullptr);
+    int count=0;
+    for(int diameter:{16,17,24,31,64,129,130,207,224})
+    for(int strength:{1,49,70,100}) for(bool smooth:{false,true}) {
+        for(size_t i=0;i<actual->count();++i)
+            actual->row(0)[i]=ref->row(0)[i]=unsigned(i*820017u);
+        Operation op;
+        op.kind=Kind::stroke;
+        op.color=0xac396870;
+        op.brush=diameter;
+        op.hardness=strength==100?99:30;
+        op.smoothStroke=smooth;
+        op.strength=strength;
+        auto direct=op;
+        // An explicit width uses the uncached sample calculation.
+        direct.diameters={uint16_t(diameter)};
+        Patch a(diameter),b(diameter);
+        StrokeCoverage ca,cb;
+        const auto* selection=strength==49||strength==100?mask.get():nullptr;
+        for(int n=0;n<12;++n) {
+            const int dx=n%2?-(n+1):n,dy=n%3?11-n:0;
+            for(POINT from:{POINT{-3,1},POINT{w-2,h-1},POINT{130,95},POINT{172,208}}) {
+                POINT to{from.x+dx,from.y+dy};
+                const auto r=stroke(*actual,from,to,op,actual->bounds(),&a,selection,{.coverage=&ca});
+                const auto s=stroke(*ref,from,to,direct,selection?selection->bounds:ref->bounds(),&b,selection,{.coverage=&cb});
+                if(!EqualRect(&r,&s)||a.bytes()!=b.bytes()||
+                   !std::equal(actual->row(0),actual->row(0)+actual->count(),ref->row(0)))
+                    throw std::runtime_error("Translated soft pattern mismatch");
+                ++count;
+            }
+        }
+        for(int y=0;y<h;y+=64) for(int x=0;x<w;x+=64)
+            if(std::memcmp(ca.tile(x,y).amount,cb.tile(x,y).amount,64*64))
+                throw std::runtime_error("Translated coverage mismatch");
+    }
+    std::printf("%d soft pattern segments matched uncached pixels, bounds, coverage and undo sizes.\n",count);
+}
+
+static void check_brush_columns() {
+    check_soft_patterns();
+    for(int w:{65,129,4320,maxSide-1,maxSide}) {
+        auto base=create(w,135,0),paint=create(w,135,0),ref=create(w,135,0);
+        for(size_t i=0;i<base->count();++i)
+            base->row(0)[i]=paint->row(0)[i]=ref->row(0)[i]=unsigned(i*387713u);
+        Operation op;
+        op.kind=Kind::stroke;
+        op.color=0xac396870;
+        op.brush=130;
+        op.hardness=30;
+        op.smoothStroke=true;
+        Patch patch(op.brush);
+        StrokeCoverage live,direct;
+        POINT from{-2,12};
+        for(POINT to:{POINT{w+5,132},POINT{0,111},POINT{w-1,0}}) {
+            stroke(*paint,from,to,op,paint->bounds(),&patch,nullptr,{.coverage=&live});
+            stroke(*ref,from,to,op,ref->bounds(),nullptr,nullptr,
+                   {.coverage=&direct,.originalDestination=base.get()});
+            if(!std::equal(ref->row(0),ref->row(0)+ref->count(),paint->row(0)))
+                throw std::runtime_error("Stroke original column mismatch");
+            from=to;
+        }
+        patch.swap(*paint);
+        if(!std::equal(base->row(0),base->row(0)+base->count(),paint->row(0)))
+            throw std::runtime_error("Stroke undo column mismatch");
+    }
+    std::puts("Stroke columns matched immutable input and undo through maxSide.");
+}
+
+static void check_brush_blocks() {
+    check_brush_columns();
+    constexpr int w=271,h=157;
+    auto fast=create(w,h,0),reference=create(w,h,0);
+    // Two disjoint checkerboards force per-pixel blending even when a whole
+    // tile lies inside the selection. Share the original undo snapshot.
+    Selection selected,even,odd;
+    for(auto* mask:{&selected,&even,&odd}) {
+        mask->bounds=mask->storage=fast->bounds();
+        mask->mask.resize(fast->count());
+    }
+    unsigned seed=137;
+    const auto next=[&]{return seed=seed*1664525u+1013904223u;};
+    int samples=0;
+    for(const int diameter:{15,16,17,23,24,25,32,63,64,65,128,255})
+    for(const auto tip:{Operation::Tip::round,Operation::Tip::ink,Operation::Tip::flat})
+    for(int mode=0;mode<24;++mode) {
+        const bool blank=mode==16||mode==17||mode>=22;
+        const bool soft=(mode>=8&&mode<14)||mode>=16;
+        if(soft&&tip!=Operation::Tip::round) continue;
+        for(size_t i=0;i<fast->count();++i)
+            fast->row(0)[i]=reference->row(0)[i]=mode==0?0:mode==1?0xffaacceeu:next();
+        Operation op;
+        op.kind=Kind::stroke;
+        op.brush=diameter;
+        op.smoothStroke=true;
+        op.tip=tip;
+        op.strength=mode==5?1:mode==3?37:100;
+        op.color=mode==2?0xffaacc11u:next();
+        op.points={{0,0},{270,156},{3,155},{160,2},{161,2},{161,2},{-30,71},{302,71}};
+        // Exercise shallow fixed-width strokes at the full-span cutoff,
+        // in both directions, including the first and last clipped tiles.
+        if(soft) {
+            constexpr int strength[]{49,50,51,70,99,100};
+            constexpr int hardness[]{0,1,30,53,80,99};
+            constexpr int light[]{1,2,12,25,1,12};
+            op.strength=mode>=18?light[mode-18]:blank?50:strength[mode-8];
+            op.hardness=mode>=16?17:hardness[mode-8];
+            op.points={{0,2},{270,33},{8,26},{266,62},{268,139},{13,110},{270,82},{0,67}};
+            for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+                const Pixel base=blank?0:y<48?0:y<96?0x80345612u:x<150?0xffabcd01u:next();
+                fast->row(y)[x]=reference->row(y)[x]=base;
+            }
+            if(blank) {
+                op.points={{270,43},{2,52},{269,54},{1,55},{270,56},{0,53},{267,55},{4,50}};
+                if(mode%2) std::reverse(op.points.begin(),op.points.end());
+            }
+        } else if(mode>=6) {
+            op.points={{-32768,18},{32768,41},{-32767,55},{32770,112},
+                       {270,144},{1,141},{273,122},{4,86}};
+            if(mode==7||mode==15) std::reverse(op.points.begin(),op.points.end());
+            if(mode>=14) {
+                const auto d=uint16_t(diameter);
+                op.diameters={d,2,d,3,d,7,d,1};
+                op.strength=61;
+            }
+        } else if(mode%2) op.diameters={1,uint16_t(diameter),3,uint16_t(diameter),1,8,7,uint16_t(diameter)};
+        const bool masked=mode%2!=0;
+        for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+            const auto index=y*w+x;
+            const bool allowed=!masked||((x<64||x>=128||y%7==0)&&x!=(y*31)%w);
+            selected.mask[index]=uint8_t(allowed);
+            even.mask[index]=uint8_t(allowed&&!(x%2));
+            odd.mask[index]=uint8_t(allowed&&x%2);
+        }
+        Patch a(diameter),b(diameter);
+        StrokeCoverage ca,cb,cc;
+        auto from=op.points.front();
+        for(size_t i=0;i<op.points.size();++i) {
+            const auto to=op.points[i];
+            const auto dirty=stroke(*fast,from,to,op,fast->bounds(),blank?nullptr:&a,masked?&selected:nullptr,{.coverage=&ca,.sampleIndex=i});
+            const auto left=stroke(*reference,from,to,op,reference->bounds(),blank?nullptr:&b,&even,{.coverage=&cb,.sampleIndex=i});
+            const auto right=stroke(*reference,from,to,op,reference->bounds(),blank?nullptr:&b,&odd,{.coverage=&cc,.sampleIndex=i});
+            RECT expected{};
+            UnionRect(&expected,&left,&right);
+            if(!EqualRect(&dirty,&expected)||a.bytes()!=b.bytes()||
+               !std::equal(fast->row(0),fast->row(0)+fast->count(),reference->row(0)))
+                throw std::runtime_error("Brush block differs from scalar coverage");
+            if(soft) for(int y=0;y<h;y+=StrokeCoverage::side)
+                for(int x=0;x<w;x+=StrokeCoverage::side) {
+                    const auto& actual=ca.tile(x,y).amount;
+                    const auto& first=cb.tile(x,y).amount;
+                    const auto& second=cc.tile(x,y).amount;
+                    for(size_t j=0;j<std::size(actual);++j)
+                        if(actual[j]!=(first[j]|second[j]))
+                            throw std::runtime_error("Overlapping soft coverage differs from scalar");
+                }
+            from=to;
+            ++samples;
+        }
+    }
+    std::printf("%d brush segments matched scalar pixels, bounds and undo sizes.\n",samples);
+}
+
+static void check_components() {
+    constexpr int w=1031,h=773;
+    auto doc=make_document(w,h,0);
+    change_layer(doc,{LayerAction::add,L"Islands"});
+    auto& layer=doc.current();
+    layer.content=doc.bounds();
+    layer.image=allocate(w,h);
+    auto verify=[&](POINT seed) {
+        // Compare with an independent full-canvas eight-neighbour search.
+        std::vector<uint8_t> seen(w*h);
+        std::vector<POINT> queue;
+        const auto visible=[&](int x,int y) {
+            const auto alpha=layer.image->row(y)[x]>>24;
+            const auto coverage=layer.effective_mask()?layer.mask_alpha(layer.mask->row(y)[x]):255;
+            return ((alpha*coverage+127)/255)*layer.opacity>=50;
+        };
+        const auto add=[&](int x,int y) {
+            if(unsigned(x)>=w||unsigned(y)>=h||seen[y*w+x]||!visible(x,y)) return;
+            seen[y*w+x]=1;
+            queue.push_back({x,y});
+        };
+        add(seed.x,seed.y);
+        for(size_t i=0;i<queue.size();++i) {
+            const auto p=queue[i];
+            for(int j=-1;j<=1;++j) for(int k=-1;k<=1;++k) add(p.x+k,p.y+j);
+        }
+        const auto result=select_raster_object(doc,seed);
+        bool other=false;
+        for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+            if((result&&result->contains(x,y))!=bool(seen[y*w+x])) throw std::runtime_error("Incorrect component");
+            if(!seen[y*w+x]&&visible(x,y)) other=true;
+        }
+        if(result&&!result->mask.empty()&&result->mask.size()!=size_t(result->bounds.right-result->bounds.left)*
+            (result->bounds.bottom-result->bounds.top)) throw std::runtime_error("Oversized component history");
+        if(result&&bool(select_raster_object(doc,{}))==other) throw std::runtime_error("Incorrect automatic selection");
+    };
+    for(int y=0;y<h;++y) layer.image->row(y)[y]=0xff000000;
+    verify({0,0});
+    verify({h-1,h-1});
+    for(int x=0;x<w;++x) layer.image->row(h-1)[x]=0xffffffff;
+    layer.image->row(3)[w-2]=0xff000000;
+    verify({500,500});
+    verify({w-2,3});
+    verify({0,h-1});
+    layer.image=create(w,h,0xff000000);
+    verify({w/2,h/2});
+    layer.opacity=37;
+    layer.mask=create(w,h,0xffffffff);
+    for(int y=0;y<h;++y) layer.mask->row(y)[452]=0x01000000;
+    verify({0,0});
+    verify({452,0});
+    verify({w-1,h-1});
+    std::puts("Connected selection, automatic detection, mask and compact history checks passed.");
+}
 
 static void check_half() {
     auto source=allocate(2050,1026);
@@ -182,6 +533,41 @@ static void check_scanlines() {
     std::puts("Streamed quality and nearest reductions matched and cancellation stopped at the first stripe.");
 }
 
+static void check_display_source() {
+    auto doc=make_document(201,129,0xff334455);
+    auto image=doc.current().image;
+    image->row(0)[0]=0x00123456;
+    doc.layers.push_back({L"top",create(doc.width,doc.height,0x80445566),doc.bounds()});
+    auto& top=doc.layers.back();
+    auto& base=doc.layers.front();
+    if(display_source(doc)) throw std::runtime_error("Ignored a visible layer");
+    top.visible=false;
+    const auto check=[&](const std::shared_ptr<Image>& expected) {
+        const auto source=display_source(doc);
+        if(source!=expected) throw std::runtime_error("Invalid display alias");
+        if(source) {
+            const auto composed=composite(doc);
+            if(composed==source||!std::equal(source->row(0),source->row(0)+source->count(),composed->row(0)))
+                throw std::runtime_error("Borrowed layer differs from private composite");
+        }
+    };
+    check(image);
+    base.opacity=99;
+    check({});
+    base.opacity=100;
+    base.mask=create(doc.width,doc.height,0x80000000);
+    check({});
+    base.maskEnabled=false;
+    check(image);
+    base.content.left=1;
+    check({});
+    base.visible=false;
+    check({});
+    top.visible=true;
+    check(top.image);
+    std::puts("Single visible layer, transparent RGB, mask and bounds matched.");
+}
+
 static void check_visibility() {
     auto doc=make_document(259,131,0xff526477);
     doc.layers.push_back({L"mark",create(259,131,0x99dd33cc),{3,2,259,131},78});
@@ -293,6 +679,10 @@ static void check_backdrop() {
         base->row(4)[x]=0xff0088aa;
         layer.image->row(6)[x]=0x94662211;
     }
+    for(int x=0;x<doc.width;++x) {
+        base->row(9)[x]=0xff112233;
+        layer.image->row(9)[x]=(Pixel((x*17)%256)<<24)|0x654321;
+    }
     LayerPreviewRows preview;
     const auto verify=[&](RECT bounds) {
         for(int opacity:{37,10,100,0,78}) {
@@ -312,7 +702,8 @@ static void check_backdrop() {
     if(preview.rows.size()!=54||preview.rows[0]!=LayerPreviewRows::Kind::flat||
        preview.rows[1]!=LayerPreviewRows::Kind::constantAlpha||
        preview.rows[3]!=LayerPreviewRows::Kind::flatBackdrop||
-       preview.rows[5]!=LayerPreviewRows::Kind::flatSource)
+       preview.rows[5]!=LayerPreviewRows::Kind::flatSource||
+       preview.rows[8]!=LayerPreviewRows::Kind::varyingOverSolid)
         throw std::runtime_error("Missing cached row classifications");
     verify(doc.bounds());
     layer.maskEnabled=true;
@@ -324,7 +715,7 @@ static void check_backdrop() {
     layer.image=create(doc.width,doc.height,0x80223344);
     layer.image->row(1)[65]=0x01112233;
     verify(doc.bounds());
-    if(preview.rows[1]!=LayerPreviewRows::Kind::variable)
+    if(preview.rows[1]!=LayerPreviewRows::Kind::varyingOverSolid)
         throw std::runtime_error("Changed source retained previous row");
     verify({66,0,137,57});
     if(preview.rows[1]!=LayerPreviewRows::Kind::flat)
@@ -669,7 +1060,7 @@ static void measure_area() {
 }
 
 static void measure_layer_rows() {
-    for(int pattern=0;pattern<3;++pattern) {
+    for(int pattern=0;pattern<5;++pattern) {
         auto doc=make_document(4320,7680,0xff334455);
         doc.layers.push_back({L"top",create(doc.width,doc.height,0x80ee3366),doc.bounds()});
         auto& layer=doc.layers.back();
@@ -677,14 +1068,24 @@ static void measure_layer_rows() {
             unsigned seed=432;
             for(size_t i=0;i<layer.image->count();++i) {
                 seed=seed*1664525u+1013904223u;
-                layer.image->row(0)[i]=pattern==1?(seed&0xffffffu)|0x80000000u:seed;
+                if(pattern==4) {
+                    const auto group=(i/4)%5;
+                    doc.layers[0].image->row(0)[i]=group==0?0u:group==1?seed:0xff998877u;
+                    layer.image->row(0)[i]=group==2?0u:group==3?0xff669933u:seed;
+                    continue;
+                }
+                if(pattern==3) {
+                    doc.layers[0].image->row(0)[i]=0xff000000u|(seed>>8);
+                    if((i/doc.width)%2) continue;
+                }
+                layer.image->row(0)[i]=pattern!=2?(seed&0xffffffu)|0x80000000u:seed;
             }
         }
         LayerPreviewRows cache;
         std::shared_ptr<Image> out[2];
         std::vector<double> times[2];
         for(int i=0;i<=16;++i) {
-            layer.opacity=1+(i*37)%99;
+            layer.opacity=i==16?100:1+(i*37)%99;
             for(int path:{i%2,1-i%2}) {
                 const auto start=Clock::now();
                 out[path]=composite_area(doc,doc.bounds(),{},&out[path],path?&cache:nullptr);
@@ -695,12 +1096,109 @@ static void measure_layer_rows() {
                 throw std::runtime_error("Large cached preview differs");
         }
         for(auto& values:times) std::sort(values.begin(),values.end());
-        std::printf("8K %s uncached %.3f cached %.3f ms\n",pattern==0?"flat":pattern==1?"RGB":"ARGB",
+        std::printf("8K %s uncached %.3f cached %.3f ms\n",pattern==0?"flat":pattern==1?"RGB":pattern==2?"ARGB":pattern==3?"mixed":"coverage",
                     (times[0][7]+times[0][8])/2,(times[1][7]+times[1][8])/2);
     }
 }
 
+// Isolate the two synchronous pixel operations used by Window::paint_stroke_point.
+// No input queue, texture uploads or presentation are included in these timings.
+static void measure_stroke_stages(bool shortMoves=false,bool fresh=false,bool direct=false,bool startup=false) {
+    auto doc=make_document(4320,7680,0xff334455);
+    doc.layers.push_back({L"paint",allocate(doc.width,doc.height),doc.bounds()});
+    doc.active=1;
+    auto& paint=*doc.current().image;
+    for(int x=0;x<doc.width;++x)
+        paint.row(0)[x]=(unsigned(128+112*x/(doc.width-1))<<24)|(0x306090u+unsigned(x*160/(doc.width-1))*65536u);
+    for(int y=1;y<doc.height;++y) std::copy_n(paint.row(0),doc.width,paint.row(y));
+    auto merged=composite(doc);
+    auto mask=select_region(doc.bounds(),{},parse_selection(L"select-ellipse:replace:287,598,3745,6483"),nullptr);
+    if(!mask||mask->edges.empty()) throw std::runtime_error("Missing benchmark selection");
+    Operation op;
+    op.kind=Kind::stroke;
+    op.brush=130;
+    op.hardness=30;
+    op.strength=70;
+    op.color=0xff19a38b;
+    op.smoothStroke=true;
+    if(shortMoves) {
+        mask.reset();
+        for(int i=0;i<=1010;++i) {
+            const int step=i%220;
+            op.points.push_back({int(220+(step<110?step:219-step)*35.5),(fresh?180+i*7:3840)+(i%2?27:-27)});
+        }
+    } else if(startup) {
+        for(int i=0;i<=32;++i) op.points.push_back({i%2?4280:40,3520+i*18});
+    } else for(int i=0;i<=310;++i) op.points.push_back({i%2?4280:40,1050+i*18});
+    if(direct) op.diameters.assign(op.points.size(),uint16_t(op.brush));
+    const auto cycles=[] {
+        ULONG64 count{};
+        if(!QueryThreadCycleTime(GetCurrentThread(),&count)) throw std::runtime_error("Thread cycles");
+        return count;
+    };
+    std::vector<double> times[3];
+    std::vector<ULONG64> work;
+    int empty=0;
+    std::vector<double> phases[4];
+    for(int run=0;run<(startup?24:4);++run) {
+        Patch patch(op.brush);
+        StrokeCoverage coverage;
+        for(size_t i=1;i<op.points.size();++i) {
+            const auto before=cycles();
+            const auto start=Clock::now();
+            const auto area=draw_segment(doc,op,op.points[i-1],op.points[i],mask.get(),&patch,
+                                         {.coverage=&coverage,.sampleIndex=i});
+            const auto drawn=Clock::now();
+            const auto used=cycles()-before;
+            if(!IsRectEmpty(&area)) compose_region(doc,*merged,area);
+            else if(!shortMoves) throw std::runtime_error("Unexpected empty benchmark stroke");
+            else if(i>10) ++empty;
+            const auto done=Clock::now();
+            if(startup)
+                phases[i<=2?0:i<=4?1:i<=16?2:3].push_back(std::chrono::duration<double,std::milli>(drawn-start).count());
+            if(startup||i>10) {
+                work.push_back(used);
+                times[0].push_back(std::chrono::duration<double,std::milli>(drawn-start).count());
+                times[1].push_back(std::chrono::duration<double,std::milli>(done-drawn).count());
+                times[2].push_back(std::chrono::duration<double,std::milli>(done-start).count());
+            }
+        }
+        const auto check=composite(doc);
+        if(!std::equal(check->row(0),check->row(0)+check->count(),merged->row(0)))
+            throw std::runtime_error("Live stroke composite mismatch");
+        compose_region(doc,*merged,patch.swap(paint));
+    }
+    if(startup) {
+        const char* names[]{"first","second","third-eighth","ninth-sixteenth"};
+        for(int i=0;i<4;++i) {
+            auto& t=phases[i];
+            std::sort(t.begin(),t.end());
+            const auto n=t.size();
+            std::printf("%s %zu samples median %.4f p95 %.4f max %.4f ms\n",names[i],n,
+                        (t[n/2-1]+t[n/2])/2,t[(n*95+99)/100-1],t.back());
+        }
+    }
+    const auto slow=std::max_element(times[0].begin(),times[0].end())-times[0].begin();
+    const auto worstWork=work[slow];
+    std::sort(work.begin(),work.end());
+    std::printf("Draw cycles median %llu p95 %llu p99 %llu at slowest %llu empty %d\n",
+                work[work.size()/2],work[work.size()*95/100-1],work[work.size()*99/100-1],worstWork,empty);
+    const char* labels[]{"draw","compose","combined"};
+    for(int j=0;j<3;++j) {
+        auto& t=times[j];
+        std::sort(t.begin(),t.end());
+        const auto n=t.size();
+        std::printf("%s %zu samples median %.4f p95 %.4f p99 %.4f max %.4f ms\n",
+            labels[j],n,(t[n/2-1]+t[n/2])/2,t[n*95/100-1],t[n*99/100-1],t.back());
+    }
+}
+
 int wmain(int argc,wchar_t** argv) try {
+    if(argc==2&&std::wstring_view(argv[1])==L"--stamp-start") {measure_stroke_stages(false,false,false,true);return 0;}
+    if(argc==2&&std::wstring_view(argv[1])==L"--fresh-direct") {measure_stroke_stages(true,true,true);return 0;}
+    if(argc==2&&std::wstring_view(argv[1])==L"--fresh-stages") {measure_stroke_stages(true,true);return 0;}
+    if(argc==2&&std::wstring_view(argv[1])==L"--short-stages") {measure_stroke_stages(true);return 0;}
+    if(argc==2&&std::wstring_view(argv[1])==L"--stroke-stages") {measure_stroke_stages();return 0;}
     if(argc==2&&std::wstring_view(argv[1])==L"--layer-bench") {measure_layer_rows();return 0;}
     if(argc==2&&std::wstring_view(argv[1])==L"--area-bench") {measure_area();return 0;}
     if(argc==2&&std::wstring_view(argv[1])==L"--stripe-stress") {stress_stripes();return 0;}
@@ -767,7 +1265,7 @@ int wmain(int argc,wchar_t** argv) try {
                 if(j) hits[j]=pick_object_file(argv[2],point,0);
                 else {
                     const auto doc=open_document(argv[2]);
-                    const auto hit=pick_vector_layer(doc,point,0);
+                    const auto hit=pick_object_layer(doc,point,0);
                     hits[j]=hit==doc.layers.size()?0:hit+1;
                 }
                 const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
@@ -786,7 +1284,7 @@ int wmain(int argc,wchar_t** argv) try {
             int count=0;
             for(int y=0;y<=8;++y) for(int x=0;x<=8;++x) for(int radius:{0,1,5,25}) {
                 const POINT point{x*(doc.width-1)/8,y*(doc.height-1)/8};
-                const auto hit=pick_vector_layer(doc,point,radius);
+                const auto hit=pick_object_layer(doc,point,radius);
                 const auto expected=hit==doc.layers.size()?0:hit+1;
                 if(pick_object_file(argv[i],point,radius)!=expected)
                     throw std::runtime_error("Object pick mismatch");
@@ -804,12 +1302,18 @@ int wmain(int argc,wchar_t** argv) try {
     if(argc==3&&std::wstring_view(argv[1])==L"--project") {check_project(argv[2]);return 0;}
     if(argc==2) {measure_thumbnail(argv[1]);return 0;}
     check_memory_png();
+    check_components();
+    check_soft_over();
+    check_faint_edge();
+    check_coverage_spans();
+    check_brush_blocks();
     check_half();
     check_boxes();
     check_fractional();
     check_scanlines();
     check_backdrop();
     check_composition();
+    check_display_source();
     check_visibility();
     auto doc=make_document(4320,7680,0xff436297);
     const auto image=doc.current().image;

@@ -202,6 +202,13 @@ std::shared_ptr<Image> Decoder::read(const fs::path& path, Content* content, SIZ
     image->sourceHeight = displayHeight;
     require(source->CopyPixels(nullptr, static_cast<UINT>(image->width) * 4,
                                static_cast<UINT>(image->bytes()), pixels));
+    // A BGRA decoder output does not imply the picture has transparent pixels.
+    if (alpha) {
+        const auto* end = pixels + image->bytes();
+        const auto* p = pixels;
+        while (p != end && p[3] == 255) p += 4;
+        image->alpha = p != end;
+    }
     return image;
 }
 }

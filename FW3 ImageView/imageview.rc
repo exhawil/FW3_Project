@@ -6,8 +6,8 @@
 101 ICON "FW3ImageView.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,6,41,0
-PRODUCTVERSION 1,6,41,0
+FILEVERSION 1,6,46,0
+PRODUCTVERSION 1,6,46,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -17,15 +17,24 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FW3"
             VALUE "FileDescription", "FW3 ImageView"
-            VALUE "FileVersion", "1.6.41"
+            VALUE "FileVersion", "1.6.46"
             VALUE "ProductName", "FW3 ImageView"
-            VALUE "ProductVersion", "1.6.41"
+            VALUE "ProductVersion", "1.6.46"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
         VALUE "Translation", 0x0409, 1200
     END
+END
+
+305 DIALOGEX 0, 0, 245, 202
+STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+CAPTION "투명 이미지 배경색"
+FONT 9, "Segoe UI"
+BEGIN
+    DEFPUSHBUTTON "적용", IDOK, 130, 179, 50, 16
+    PUSHBUTTON "취소", IDCANCEL, 186, 179, 50, 16
 END
 
 IDD_IMMICH_PROFILE DIALOGEX 0, 0, 264, 120

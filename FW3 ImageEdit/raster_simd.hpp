@@ -159,6 +159,38 @@ inline __m128i divide_u24(__m128i numerator,__m128i denominator) {
     return _mm_cvttps_epi32(_mm_div_ps(_mm_cvtepi32_ps(numerator),_mm_cvtepi32_ps(denominator)));
 }
 
+// Four independent straight-alpha source-over blends for a single pigment.
+// Match stroke_pixel's separate rounding of weight, pigment alpha and RGB.
+inline __m128i soft_over_four(__m128i original,std::uint32_t color,unsigned strength,unsigned samples) {
+    const auto zero=_mm_setzero_si128(),max=_mm_set1_epi16(255);
+    const auto coverage=_mm_unpacklo_epi8(_mm_cvtsi32_si128(int(samples)),zero);
+    const auto product=_mm_mullo_epi16(coverage,_mm_set1_epi16(short(strength)));
+    // Exact /255 for a 16-bit dividend, including full strength (256).
+    const auto biased=_mm_add_epi16(product,_mm_set1_epi16(127));
+    const auto weight=_mm_srli_epi16(_mm_mulhi_epu16(biased,_mm_set1_epi16(short(-32639))),7);
+    const auto pigment=_mm_mullo_epi16(weight,_mm_set1_epi16(short(color>>24)));
+    const auto alpha=_mm_srli_epi16(_mm_add_epi16(pigment,_mm_set1_epi16(128)),8);
+    const auto base=_mm_packs_epi32(_mm_srli_epi32(original,24),zero);
+    const auto front=_mm_mullo_epi16(alpha,max);
+    const auto back=_mm_mullo_epi16(base,_mm_sub_epi16(max,alpha));
+    const auto total=_mm_add_epi16(front,back);
+    const auto empty=_mm_cmpeq_epi16(total,zero);
+    // Preserve hidden RGB if both alphas vanish by giving the original unit weight.
+    const auto f=_mm_cvtepi32_ps(_mm_unpacklo_epi16(front,zero));
+    const auto b=_mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_sub_epi16(back,empty),zero));
+    const auto denominator=_mm_add_ps(f,b);
+    const auto rounding=_mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_srli_epi16(total,1),zero));
+    // Products and sums are exact below 2^24. Same quotient bound as divide_u24.
+    const auto channel=[&](int shift) {
+        const auto src=_mm_set1_ps(float((color>>shift)&255));
+        const auto dst=_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(original,shift),_mm_set1_epi32(255)));
+        const auto sum=_mm_add_ps(_mm_mul_ps(src,f),_mm_mul_ps(dst,b));
+        return _mm_slli_epi32(_mm_cvttps_epi32(_mm_div_ps(_mm_add_ps(sum,rounding),denominator)),shift);
+    };
+    const auto a=_mm_slli_epi32(_mm_unpacklo_epi16(round_bgra16_div255(total),zero),24);
+    return _mm_or_si128(_mm_or_si128(a,channel(16)),_mm_or_si128(channel(8),channel(0)));
+}
+
 inline __m128i premultiply_bgra16(__m128i channels) {
     const auto alpha=_mm_or_si128(bgra16_alpha(channels),_mm_set_epi16(255,0,0,0,255,0,0,0));
     return round_bgra16_div255(_mm_mullo_epi16(channels,alpha));

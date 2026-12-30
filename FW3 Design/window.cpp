@@ -2365,7 +2365,7 @@ void Window::layout_floating_body() {
                       static_cast<UINT>(area.bottom)};
     const auto scrollY = SetScrollInfo(floatingBody, SB_VERT, &scroll, TRUE);
     GetClientRect(floatingBody, &area);
-    const int left = px(8), right = area.right - left, gap = px(5);
+    const int left = px(8), right = ui::scroll_content_right(appearance,floatingBody,area.right) - left, gap = px(5);
     const auto place = [&](int id, int x, int width, int top, int height = 24) {
         if (const auto control = GetDlgItem(floatingBody, id))
             ui::place(control, {x, px(top) - scrollY, x + width, px(top + height) - scrollY});

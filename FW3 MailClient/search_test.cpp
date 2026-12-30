@@ -1,4 +1,5 @@
 #include "mail.hpp"
+#include <windows.h>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -42,6 +43,32 @@ void benchmark(const fs::path& file,const std::string& query) {
 }
 
 void exercise(const fs::path& directory) {
+    {
+        const auto path = directory / "local-day.fw3mail";
+        Store dated(path);
+        dated.enable_view_revision();
+        for (int hour=0; hour<24; ++hour) {
+            const auto clock = std::to_string(100+hour).substr(1);
+            dated.save(inbox,"From: sender@example.invalid\r\nDate: Tue, 29 Dec 2026 "+clock+
+                ":52:00 +0000\r\nSubject: midnight\r\n\r\nbody");
+        }
+        for (bool ascending : {false,true}) {
+            const auto browse = Store::browse_summaries(path,{inbox,"",false,ascending});
+            const auto search = Store::search_summaries(path,{inbox,"midnight",false,ascending});
+            check(search.ids.size()==24 && browse.groups.size()==search.groups.size());
+            int index=0;
+            for (size_t i=0;i<browse.groups.size();++i) {
+                const auto& group = browse.groups[i];
+                check(group.day==search.groups[i].day && group.count==search.groups[i].count);
+                for (Id n=0;n<group.count;++n,++index) {
+                    SYSTEMTIME utc{2026,12,0,29,static_cast<WORD>(ascending ? index : 23-index),52},local{};
+                    check(SystemTimeToTzSpecificLocalTime(nullptr,&utc,&local));
+                    check(group.day=="202612"+std::to_string(local.wDay));
+                }
+            }
+            check(index==24);
+        }
+    }
     const auto file = directory / "fixture.fw3mail";
     Store store(file);
     store.enable_view_revision();

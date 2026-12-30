@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <charconv>
 #include <sstream>
 #include <string_view>
 
@@ -70,18 +71,51 @@ inline SYSTEMTIME at_offset(const Date& date, int offset) {
     return FileTimeToSystemTime(&adjusted,&value) && value.wYear <= 9999 ? value : SYSTEMTIME{};
 }
 
+inline SYSTEMTIME compact_timestamp(std::string_view key) {
+    if (key.size() != 8 && key.size() != 14) return {};
+    const auto part = [&](size_t start,size_t len) {
+        unsigned value{};
+        const auto last = key.data() + start + len;
+        const auto result = std::from_chars(key.data() + start,last,value);
+        return static_cast<WORD>(result.ec == std::errc{} && result.ptr == last ? value : 0);
+    };
+    SYSTEMTIME time{part(0,4),part(4,2),0,part(6,2)};
+    if (key.size() == 14) {
+        time.wHour = part(8,2);
+        time.wMinute = part(10,2);
+        time.wSecond = part(12,2);
+    }
+    return time;
+}
+
+inline SYSTEMTIME local_time(const SYSTEMTIME& utc, const DYNAMIC_TIME_ZONE_INFORMATION* zone = nullptr) {
+    SYSTEMTIME local{};
+    return utc.wYear && SystemTimeToTzSpecificLocalTimeEx(zone,&utc,&local) ? local : SYSTEMTIME{};
+}
+
 inline std::wstring korean(std::string_view text, bool compact = false) {
     auto date = parse(text);
     if (!date.time.wYear) date = parse(text,true);
     if (!date.time.wYear) return {};
-    const auto time = date.hasZone ? at_offset(date,9 * 60) : date.time;
+    const auto utc = at_offset(date,0);
+    const auto time = date.hasZone ? local_time(utc) : date.time;
     if (!time.wYear) return {};
+    wchar_t suffix[24]{};
+    if (date.hasZone && !compact) {
+        const auto minutes = [](const SYSTEMTIME& t) {
+            FILETIME ft{};
+            SystemTimeToFileTime(&t,&ft);
+            return ((static_cast<std::int64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / 600000000LL;
+        };
+        const int offset = static_cast<int>(minutes(time) - minutes(utc));
+        swprintf_s(suffix,L" (UTC%c%02d:%02d)",offset < 0 ? L'-' : L'+',abs(offset)/60,abs(offset)%60);
+    }
     wchar_t value[64]{};
     if (compact)
         swprintf_s(value,L"%u.%02u.%02u %02u:%02u",time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute);
     else
         swprintf_s(value,L"%u년 %u월 %u일 %02u:%02u:%02u%ls",time.wYear,time.wMonth,time.wDay,time.wHour,
-                   time.wMinute,time.wSecond,date.hasZone ? L" (UTC+09:00)" : L"");
+                   time.wMinute,time.wSecond,suffix);
     return value;
 }
 

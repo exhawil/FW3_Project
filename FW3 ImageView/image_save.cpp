@@ -362,8 +362,9 @@ void save_image(const ImageSaveSource& source, const ui::SaveSelection& selectio
     const Apartment apartment;
     if (FAILED(apartment.status)) throw Error{L"Windows 이미지 인코더를 시작할 수 없습니다."};
     Content content;
-    const bool archived = is_archive(source.path);
-    if (archived) {
+    const bool archived = source.selection.gallery || is_archive(source.path);
+    if (source.selection.gallery) content = source.selection.gallery->read(source.entryIndex);
+    else if (archived) {
         ArchiveJob job;
         Archive archive;
         const auto items = archive.open(job, source.path);

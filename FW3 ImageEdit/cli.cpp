@@ -17,7 +17,7 @@ namespace {
 using namespace edit;
 void help() {
     std::cout <<
-        "FW3 ImageEdit 1.0.74\n"
+        "FW3 ImageEdit 1.0.111\n"
         "  Drawing show camera: camera:X,Y,HEIGHT,MS or camera:fit,MS (0..5000 ms)\n"
         "  Brush diameter 1..1024 px. For variable widths use stroke:MAX,100,100,smooth:ARGB:X,Y,D;X,Y,D;...\n"
         "  fw3imgedit show-create WIDTH HEIGHT AARRGGBB OUTPUT.fw3show RECIPE|- [MS] (default 180)\n"
@@ -72,7 +72,7 @@ void help() {
         "  select-border:WIDTH (1..256 px, extra pixel on the inside for odd widths)\n"
         "  select-round:RADIUS (1..256 px, round selection corners)\n"
         "  select-fill-holes (fill enclosed gaps in the selection)\n"
-        "  select-alpha:MODE:MINIMUM (1..255, active layer with its mask and opacity)\n"
+        "  select-alpha:MODE:MINIMUM[,X,Y] (1..255, optional connected object at X,Y)\n"
         "  select-luma:MODE:MIN,MAX,MERGED (0..255 inclusive; MERGED=0 active layer, 1 composite)\n"
         "  select-layer-bounds (active layer's rectangular bounds before mask and opacity)\n"
         "  rotate90 | rotate90-ccw | rotate180 | flip-x | flip-y | invert | invert-alpha | grayscale | trim\n"
@@ -101,6 +101,7 @@ void help() {
         "    PATH may be an image or a .fw3edit project (use the visible composite).\n"
         "  pixels-quality:A,B,C,D,X,Y\n"
         "  stroke:DIAMETER[,OPACITY[,HARDNESS[,smooth|pixel]]]:AARRGGBB:X,Y;X,Y;...\n"
+        "  start-width:PERCENT:stroke:... (0..100, may follow taper:PERCENT:)\n"
         "  taper:PERCENT:stroke:... (thin the end, 0 disables)\n"
         "  stroke:D,OPACITY,HARDNESS,smooth|flat|ink,PICKUP,GRAIN:ARGB:X,Y;... (pickup and grain 0..100)\n"
         "  stabilize:STRENGTH:stroke:... (path smoothing, 0..100 percent)\n"
@@ -456,7 +457,7 @@ int wmain(int argc,wchar_t** argv) {
             }
             const auto* selection=state.selection.get();
             const auto source=mode==L"active"?doc.current().image:
-                mode==L"merged"?direct_composite(doc):nullptr;
+                mode==L"merged"?display_source(doc):nullptr;
             RECT output{};
             if(source) {
                 const PixelExtraction pixels{*source,selection,mode==L"active"?&doc.current():nullptr};

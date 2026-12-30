@@ -133,6 +133,7 @@ void style_source(HWND view, const ui::Context& ui, const SyntaxProfile* profile
         return SendMessageW(view, message, wp, lp);
     };
     const auto& c = ui.colors();
+    send(SCI_SETMARGINRIGHT, 0, ui.high_contrast() ? 0 : ui.px(ui::metrics::verticalScrollbarWidth));
     const bool customText = foreground != CLR_INVALID && !ui.high_contrast();
     const auto text = customText ? foreground : ui::document_color(ui, ui::SyntaxColor::normal);
     const auto paper = background != CLR_INVALID && !ui.high_contrast() ? background : c.surface;

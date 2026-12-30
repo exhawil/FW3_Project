@@ -23,6 +23,34 @@ try {
     $doc = Join-Path $root 'layers.fw3edit'
     $saved = Join-Path $root 'saved.fw3edit'
     $flat = Join-Path $root 'flatten.png'
+    $edge=Join-Path $root 'edge.fw3edit'
+    # Corner contact connects colors, a transparent gap separates matching colors.
+    $null=Run @('new','32','24','00000000',$edge,'layer-add:Islands',
+        'select-rect:replace:2,2,5,5','fill:FFFF0000','select-rect:replace:7,7,5,5','fill:FF0000FF',
+        'select-rect:replace:13,7,5,5','fill:FFFF0000','select-clear')
+    $null=Run @('edit',$edge,$saved,'select-alpha:replace:1,3,3','invert')
+    ColorAt $saved 3 3 'FF00FFFF'
+    ColorAt $saved 9 9 'FFFFFF00'
+    ColorAt $saved 13 9 'FFFF0000'
+    $null=Run @('edit',$edge,$saved,'select-alpha:replace:1,14,9','move:5,0')
+    ColorAt $saved 3 3 'FFFF0000'
+    ColorAt $saved 14 9 '00000000'
+    ColorAt $saved 19 9 'FFFF0000'
+    $null=Run @('new','32','24','FF112233',$edge,'select-rect:replace:4,5,10,9','fill:FFFF2200','move:-9,0')
+    ColorAt $edge 0 6 'FFFF2200'
+    $null=Run @('edit',$edge,$edge,'move:9,0')
+    ColorAt $edge 4 6 'FFFF2200'
+    ColorAt $edge 0 6 'FF112233'
+    $null=Run @('new','32','24','FF112233',$edge,'move:40,0')
+    ColorAt $edge 0 6 '00000000'
+    $null=Run @('edit',$edge,$edge,'move:-40,0')
+    ColorAt $edge 31 23 'FF112233'
+    $null=Run @('new','16','12','FF101010',$edge,'vector-add:shape:rect-fill:pixel:1:FFFF0000:1,1,8,8',
+        'select-rect:replace:2,2,2,2','mask-set','vector-transform:1,0,0,1,-5,0')
+    ColorAt $edge 2 2 'FF101010'
+    $null=Run @('edit',$edge,$edge,'vector-transform:1,0,0,1,5,0')
+    ColorAt $edge 2 2 'FFFF0000'
+    ColorAt $edge 4 4 'FF101010'
     $null = Run @('new','64','48','FF102030',$doc,'layer-add:보라','layer-opacity:50',
         'stroke:8:FFFF0000:10,10;40,10','layer-add:초록','select-ellipse:replace:20,20,20,20',
         'stroke:50:FF00FF00:30,30','select-clear','layer-mode:screen')

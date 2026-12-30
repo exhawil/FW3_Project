@@ -52,7 +52,7 @@ try {
     Start-Sleep -Milliseconds 1300
     $main=[IntPtr](& $ctl attach $proc.Id info|ConvertFrom-Json).hwnd
     $view=[CancelTest]::FindWindowEx($main,0,'FW3ImageEdit.Canvas',0)
-    $panel=[CancelTest]::FindWindowEx($view,0,'Static',0)
+    $panel=[CancelTest]::FindWindowEx($main,0,'Static',0)
     $original=Wait-Free
     $hash=Save-Snapshot 'before'
     $element=[Windows.Automation.AutomationElement]::FromHandle($view)

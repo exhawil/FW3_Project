@@ -855,7 +855,7 @@ struct Window {
         ui::place(rows,resultArea);
         if(showingRows){
             const int columns=Header_GetItemCount(ListView_GetHeader(rows));
-            const int space=resultArea.right-resultArea.left-context.px(24);
+            const int space=ui::report_width(context,rows);
             const bool audit=page==Page::history && columns==4;
             const bool serviceSummary=(view_query()==L"services" || view_query()==L"translation-status") && columns==2;
             const int timeWidth=context.px(150);

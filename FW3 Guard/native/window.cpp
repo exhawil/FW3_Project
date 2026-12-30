@@ -1973,7 +1973,7 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
     const auto background = selected ? (contrast ? colors.accent : colors.pressed) : colors.surface;
     const auto primary = contrast ? colors.onAccent : colors.text;
     const auto secondary = contrast ? colors.onAccent : colors.muted;
-    const auto box = item.rcItem;
+    auto box = item.rcItem;
     const auto& url = w.shownEntries[item.itemID];
     const std::string_view host(url.data(), std::min(url.find('\t'), url.size()));
     const auto record = w.page == Page::history && !w.viewingExceptions && item.itemID < w.data.recent.size() ?
@@ -1983,6 +1983,7 @@ void draw_entry(const Window& w, const DRAWITEMSTRUCT& item) {
     ui::fill(item.hDC, box, background);
     if (selected) ui::fill(item.hDC, {box.left, box.top, box.left + c.px(3), box.bottom}, colors.accent);
     ui::fill(item.hDC, {box.left, box.bottom - c.px(1), box.right, box.bottom}, colors.line);
+    box.right = ui::scroll_content_right(c,item.hwndItem,box.right);
     if (w.page == Page::requestLog && item.itemID < w.requestLog.size()) {
         const auto& entry = w.requestLog[item.itemID];
         const auto style = event_style(entry.reason, entry.source);
@@ -2066,7 +2067,7 @@ void draw_port(const Window& w, const DRAWITEMSTRUCT& item) {
     const auto& row = w.ports.data.entries[item.itemID];
     const auto& c = w.optionsUi;
     const auto& colors = c.colors();
-    const auto box = item.rcItem;
+    auto box = item.rcItem;
     const bool selected = (item.itemState & ODS_SELECTED) != 0;
     const bool contrast = selected && c.high_contrast();
     const auto primary = contrast ? colors.onAccent : colors.text;
@@ -2074,6 +2075,7 @@ void draw_port(const Window& w, const DRAWITEMSTRUCT& item) {
     ui::fill(item.hDC, box, selected ? (contrast ? colors.accent : colors.pressed) : colors.surface);
     if (selected) ui::fill(item.hDC, {box.left, box.top, box.left + c.px(3), box.bottom}, colors.accent);
     ui::fill(item.hDC, {box.left, box.bottom - c.px(1), box.right, box.bottom}, colors.line);
+    box.right = ui::scroll_content_right(c,item.hwndItem,box.right);
     auto title = port_name(row);
     if (row.blocked) title += w.ports.data.policyApplies ? L"  ·  차단 규칙 켜짐" : L"  ·  차단 규칙 저장됨";
     constexpr UINT alignRight = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;

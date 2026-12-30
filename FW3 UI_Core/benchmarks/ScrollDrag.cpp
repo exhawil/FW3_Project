@@ -1,4 +1,6 @@
 #include "Fw3Ui.hpp"
+#include <algorithm>
+#include <richedit.h>
 #include <cstdio>
 #include <cwchar>
 namespace ui=fw3::ui;
@@ -118,14 +120,14 @@ static int standalone() {
     const RECT viewport{5,5,385,285};
     const auto content=surface.content(viewport);
     surface.layout(viewport,0,0);
-    if (!EqualRect(&viewport,&content) || FindWindowExW(host,nullptr,WC_SCROLLBARW,nullptr)) return 15;
+    if (content.right!=viewport.right-core.px(12) || FindWindowExW(host,nullptr,WC_SCROLLBARW,nullptr)) return 15;
     surface.layout(viewport,199501,0);
     const auto bar=FindWindowExW(host,nullptr,WC_SCROLLBARW,L"썸네일 스크롤");
     if (!bar) return 16;
     RECT bounds{};
     GetWindowRect(bar,&bounds);
     MapWindowPoints(nullptr,host,reinterpret_cast<POINT*>(&bounds),2);
-    if (bounds.right!=viewport.right || bounds.left!=viewport.right-core.px(16) ||
+    if (bounds.right!=viewport.right || bounds.left!=content.right || surface.content(viewport).right!=content.right ||
         bounds.top!=viewport.top || bounds.bottom!=viewport.bottom ||
         surface.destination(bar,SB_PAGEDOWN,10)!=280 || surface.destination(bar,SB_LINEDOWN,10)!=10 ||
         surface.destination(bar,SB_BOTTOM,10)!=199501 || surface.destination(host,SB_TOP,10)) return 20;
@@ -157,6 +159,25 @@ static int standalone() {
         EnableWindow(bar,TRUE);
     }
     RemoveWindowSubclass(host,track,1);
+    if (core.high_contrast()) return 0;
+    if (!LoadLibraryW(L"Msftedit.dll")) return 23;
+    for (const auto cls:{WC_EDITW,MSFTEDIT_CLASS}) {
+        const auto edit=CreateWindowW(cls,L"",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|WS_VSCROLL,
+            0,0,300,120,host,nullptr,instance,nullptr);
+        if (!edit || !ui::style_scrollbars(core,edit)) return 24;
+        for (int margin:{4,30,4}) {
+            SendMessageW(edit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(6,margin));
+            for (UINT dpi:{96u,144u,96u}) {
+                if (!core.update_resources(dpi,ui::Theme::dark) || !ui::style_scrollbars(core,edit)) return 25;
+                const auto value=SendMessageW(edit,EM_GETMARGINS,0,0);
+                if (LOWORD(value)!=6 || HIWORD(value)!=std::max(margin,core.px(12))) {
+                    std::printf("margin %ls style=%lx dpi=%u got=%u,%u\n",cls,GetWindowLongW(edit,GWL_STYLE),dpi,LOWORD(value),HIWORD(value));
+                    return 26;
+                }
+            }
+        }
+        DestroyWindow(edit);
+    }
     return 0;
 }
 

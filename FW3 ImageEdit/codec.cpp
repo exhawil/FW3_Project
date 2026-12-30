@@ -778,7 +778,7 @@ void save(const PixelExtraction& pixels,const std::filesystem::path& path,Format
 
 void save_composite(const Document& doc,const std::filesystem::path& path,Format format,bool replace,JpegOptions jpeg,
                     std::stop_token stop) {
-    if(auto image=direct_composite(doc)) save(*image,path,format,replace,jpeg,stop);
+    if(auto image=display_source(doc)) save(*image,path,format,replace,jpeg,stop);
     else save_output({nullptr,format,jpeg,false,&doc,stop},path,replace);
 }
 

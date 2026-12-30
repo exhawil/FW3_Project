@@ -595,7 +595,7 @@ void refresh_vector(Document& doc,IDWriteTextLayout* textLayout) {
     const auto& source=*ink.bitmap;
     layer.vectorBounds=source.bounds();
     const SelectionMapping mapping(doc.bounds(),layer.vectorBounds,ink.matrix);
-    if(IsRectEmpty(&mapping.bounds)) return;
+    if(IsRectEmpty(&mapping.bounds)) {doc.require_capacity(0);return;}
     doc.require_capacity(size_t(doc.width)*doc.height);
     auto image=allocate(doc.width,doc.height);
     const auto& r=mapping.bounds;
@@ -726,6 +726,35 @@ void change_vector(Document& doc,Ink ink,bool create) {
     refresh_vector(doc);
 }
 
+void transform_object_mask(Layer& layer,RECT canvas,const Affine& matrix) {
+    const auto source=layer.maskSource?layer.maskSource:layer.mask;
+    const auto m=affine(layer.maskSource?layer.maskMatrix:identityAffine)*affine(matrix);
+    const Affine combined{m._11,m._12,m._21,m._22,m._31,m._32};
+    if(std::any_of(combined.begin(),combined.end(),[](float x){return !std::isfinite(x)||std::abs(x)>1.e7f;}))
+        throw std::invalid_argument("Object mask transform is outside the supported range");
+    const auto bounds=source->bounds();
+    if(combined==identityAffine&&EqualRect(&bounds,&canvas)) {
+        layer.mask=source;
+        layer.maskSource.reset();
+        return;
+    }
+    std::shared_ptr<Image> mask;
+    if(const auto delta=integer_translation(combined);delta&&EqualRect(&bounds,&canvas)) {
+        mask=translate_pixels(*source,bounds,*delta).first;
+    } else {
+        mask=allocate(canvas.right,canvas.bottom);
+        const SelectionMapping mapping(canvas,bounds,combined);
+        for(int y=mapping.bounds.top;y<mapping.bounds.bottom;++y)
+            for(int x=mapping.bounds.left;x<mapping.bounds.right;++x) {
+                const auto point=mapping.source_at(x,y);
+                if(PtInRect(&bounds,point)) mask->row(y)[x]=source->row(point.y)[point.x];
+            }
+    }
+    layer.maskSource=source;
+    layer.maskMatrix=combined;
+    layer.mask=std::move(mask);
+}
+
 void transform_vector(Document& doc,const Affine& matrix,bool moveMask) {
     if(moveMask) doc.current().require_unlocked();
     Ink ink=*doc.current().vector;
@@ -733,20 +762,9 @@ void transform_vector(Document& doc,const Affine& matrix,bool moveMask) {
     ink.matrix={result._11,result._12,result._21,result._22,result._31,result._32};
     if(std::any_of(ink.matrix.begin(),ink.matrix.end(),[](float x){return !std::isfinite(x)||std::abs(x)>1.e7f;}))
         throw std::invalid_argument("Transformed vector is outside the supported range");
-    if(const auto old=doc.current().mask;moveMask&&old&&matrix!=identityAffine) {
-        const auto bounds=old->bounds(),canvas=doc.bounds();
-        if(const auto delta=integer_translation(matrix)) {
-            doc.current().mask=translate_pixels(*old,bounds,*delta).first;
-        } else {
-            auto mask=allocate(doc.width,doc.height);
-            const SelectionMapping mapping(canvas,bounds,matrix);
-            for(int y=mapping.bounds.top;y<mapping.bounds.bottom;++y)
-                for(int x=mapping.bounds.left;x<mapping.bounds.right;++x) {
-                    const auto point=mapping.source_at(x,y);
-                    if(PtInRect(&bounds,point)) mask->row(y)[x]=old->row(point.y)[point.x];
-                }
-            doc.current().mask=std::move(mask);
-        }
+    if(moveMask&&doc.current().mask&&matrix!=identityAffine) {
+        transform_object_mask(doc.current(),doc.bounds(),matrix);
+        if(!ink.bitmap) doc.require_capacity(0);
     }
     doc.current().vector=std::make_shared<const Ink>(std::move(ink));
     refresh_vector(doc);

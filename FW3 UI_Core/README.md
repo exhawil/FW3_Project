@@ -81,7 +81,9 @@ Win32 상세 목록의 행 높이는 작은 이미지 목록의 높이를 따릅
 
 `ToolbarLayout`에 이동 가능한 그룹과 DIP 너비를 전달하면 Core가 컨트롤 배치와 이동을 처리합니다. 후속 줄의 좌우 경계를 지정하면 공간이 부족한 그룹을 다음 줄에 배치합니다. 앱은 `rows()`를 기준으로 작업 영역을 배치하고 `toolbar_rows_changed`에서 작업 영역의 위치를 갱신합니다. `item()`은 검색 입력 테두리와 같은 그룹 안의 그리기 영역을 반환합니다. 앱은 배경을 그린 후 `paint`를 호출합니다. 기본 손잡이는 13 DIP 영역 중앙에 2 DIP 점 세 개를 세로로 배치합니다. 손잡이에 마우스를 올리거나 드래그할 때만 그룹 테두리를 표시합니다. 고대비 모드는 테두리를 유지합니다. 떠 있는 툴바에서도 `ToolbarLayout::paint_grip`을 사용합니다. 그룹 순서와 위치는 앱별 설정 키에 저장됩니다. 일부 그룹이 잠시 빠졌다가 돌아와도 기존 배치가 유지됩니다. `track_popup_menu`는 네이티브 팝업과 하위 메뉴를 현재 팔레트로 그립니다.
 
-목록과 트리에는 `style_list`와 `style_tree`, 그 밖의 스크롤 창에는 `style_scrollbars`, 독립 세로 스크롤바에는 `fw3::ui::VerticalScrollbar`를 사용합니다. 보고서 목록은 `report_width(ui, list)`로 열을 배치하고 독립 스크롤 영역은 `content`와 `layout`으로 배치합니다. 손잡이는 콘텐츠 위에 겹쳐 그리므로 일반 모드에서는 레이아웃에 스크롤바 공간을 따로 두지 않습니다. 평소에는 4 DIP와 불투명도 68%, 포인터가 올라오면 7 DIP와 92%를 사용하며 입력 폭은 16 DIP입니다. 고대비에서는 Windows 기본 스크롤바와 해당 공간을 유지합니다. 직접 스크롤 메시지를 처리할 때는 큰 범위의 위치가 잘리지 않도록 `scroll_track_position(hwnd, bar, info)`를 사용합니다.
+목록과 트리에는 `style_list`와 `style_tree`, 그 밖의 스크롤 창에는 `style_scrollbars`, 독립 세로 스크롤바에는 `fw3::ui::VerticalScrollbar`를 사용합니다. 세로 스크롤바의 입력 폭은 12 DIP이고 손잡이는 오른쪽 끝에서 2 DIP 떨어집니다. 가로 스크롤바의 입력 높이는 16 DIP입니다. 손잡이는 평소 4 DIP와 불투명도 68%, 포인터가 올라오면 7 DIP와 92%로 표시합니다.
+
+스크롤바가 나타나거나 사라져도 조작 위치가 바뀌지 않게 합니다. 보고서 목록은 `report_width(ui, list)`로 자동 열 너비를 계산하고 독립 스크롤 영역은 `content`와 `layout`으로 배치합니다. 직접 그리는 행은 배경과 구분선을 전체 폭에 그리고, 글자·아이콘과 클릭 판정 모두 `scroll_content_right(ui, control, client.right)`를 오른쪽 기준으로 사용합니다. 이 함수들은 고대비에서 Windows가 이미 차감한 스크롤바 폭을 다시 빼지 않습니다. 직접 스크롤 메시지를 처리할 때는 큰 범위의 위치가 잘리지 않도록 `scroll_track_position(hwnd, bar, info)`를 사용합니다.
 
 `Context::apply_window_theme`는 자식 창까지 다시 그리도록 요청합니다. 즉시 전환할 때는 색상과 선택 상태를 모두 바꾼 후 보이는 창에서 `RedrawWindow`에 `RDW_UPDATENOW | RDW_ALLCHILDREN`을 지정합니다.
 

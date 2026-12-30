@@ -1,25 +1,45 @@
 param(
     [string]$Baseline = "$PSScriptRoot/../build/quality-baseline/fw3imgedit.exe",
     [string]$Candidate = "$PSScriptRoot/../build/Release/fw3imgedit.exe",
-    [ValidateRange(3,51)][int]$Runs=7
+    [ValidateRange(3,51)][int]$Runs=7,
+    [ValidateSet('hairline','paint','soft','fixed32','fixed96','softGradient','softOverlap')]
+    [string[]]$Scenarios=@('hairline','paint','soft','fixed32','fixed96'),
+    [ValidateRange(1,100)][int]$SoftOpacity=70,[switch]$Ellipse
 )
 $ErrorActionPreference='Stop'
 $root=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('fw3-brush-'+[guid]::NewGuid().ToString('N')))
 $apps=@((Resolve-Path $Baseline).Path,(Resolve-Path $Candidate).Path)
 try {
-    foreach($scenario in 'hairline','paint','soft') {
+    foreach($scenario in $Scenarios) {
         $recipe=Join-Path $root 'brush.recipe'
-        $count=if($scenario -eq 'hairline'){360}else{44}
+        $count=if($scenario -eq 'hairline'){360}elseif($scenario -eq 'softOverlap'){1}else{44}
         $lines=for($i=0;$i -lt $count;$i++) {
             $y=80+($i*157)%6300
             $x=30+($i*113)%500
             $end=4180-$x
             $tip=@('smooth','ink','flat')[$i%3]
             switch($scenario) {
+                'fixed32' {"stroke:32,100,100,smooth:FF763E20:$x,$y;$end,$($y+35)"}
+                'fixed96' {"stroke:96,100,100,smooth:FF763E20:$x,$y;$end,$($y+35)"}
                 'hairline' {"stroke:3,85,100,$($tip):C81B807C:$x,$y,1;$end,$($y+1111),3"}
                 'paint' {"stroke:172,100,100,$($tip):CC763E20:$x,$y,172;2010,$($y+500),91;$end,$($y+1111),3"}
-                'soft' {"stroke:130,70,30,smooth:BC4C7D99:$x,$y;$end,$($y+1111)"}
+                'softOverlap' {
+                    'gradient:linear:80306090:F0D0E0F0:0,0,4319,0'
+                    $points=for($step=0;$step -le 110;$step++){
+                        $column=if($step%2){4100}else{220}
+                        "$column,$(1900+16*$step)"
+                    }
+                    "stroke:130,$SoftOpacity,30,smooth:BC4C7D99:"+($points -join ';')
+                }
+                'softGradient' {
+                    if(!$i){'gradient:linear:80306090:F0D0E0F0:0,0,4319,0'}
+                    "stroke:130,$SoftOpacity,30,smooth:BC4C7D99:$x,$y;$end,$($y+1111)"
+                }
+                'soft' {"stroke:130,$SoftOpacity,30,smooth:BC4C7D99:$x,$y;$end,$($y+1111)"}
             }
+        }
+        if($Ellipse){
+            $lines=@('select-ellipse:replace:100,240,4120,6800')+$lines+@('select-clear')
         }
         $lines|Set-Content -LiteralPath $recipe -Encoding ascii
         $samples=@{0=@();1=@()}

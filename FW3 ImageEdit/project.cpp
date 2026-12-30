@@ -28,6 +28,8 @@ constexpr uint32_t lockedFlag=1u<<20;
 constexpr uint64_t maskBlockSignature=0x06304445335746ull;
 constexpr uint64_t maskPropertiesSignature=0x07304445335746ull;
 constexpr uint64_t constantRasterSignature=0x08304445335746ull;
+constexpr uint64_t objectMaskSignature=0x0a304445335746ull;
+constexpr uint32_t objectMaskFlag=1u<<29;
 constexpr uint64_t savedSelectionSignature=0x09304445335746ull;
 constexpr unsigned densityShift=21;
 constexpr uint32_t maskDisabledFlag=1u<<28;
@@ -256,6 +258,8 @@ HRESULT write_project(IStream* stream,void* state) {
         else if(layer.vector) version=std::max(version,vectorSignature);
     }
     if(!doc.savedSelections.empty()) version=savedSelectionSignature;
+    if(std::any_of(doc.layers.begin(),doc.layers.end(),[](const Layer& l){return bool(l.maskSource);}))
+        version=objectMaskSignature;
     write(stream,version);
     for(uint32_t value : {uint32_t(doc.width),uint32_t(doc.height),uint32_t(doc.layers.size()),uint32_t(doc.active)})
         write(stream,value);
@@ -272,7 +276,7 @@ HRESULT write_project(IStream* stream,void* state) {
             (layer.maskEnabled?0u:maskDisabledFlag):0u;
         write(stream,uint32_t(layer.opacity | (unsigned(layer.blend)<<8) | (unsigned(layer.visible)<<16) |
                               (layer.vector?vectorFlag:0)|(layer.mask?maskFlag:0)|(bitmap?bitmapFlag:0)|
-                              (layer.locked?lockedFlag:0)|maskProperties));
+                              (layer.locked?lockedFlag:0)|maskProperties|(layer.maskSource?objectMaskFlag:0)));
         if(layer.mask) {
             alpha.resize(blockTarget);
             for(size_t at=0;at<layer.mask->count();at+=blockTarget) {
@@ -297,6 +301,12 @@ HRESULT write_project(IStream* stream,void* state) {
                 } else {write(stream,rawFlag|bytes);write(stream,alpha.data(),bytes);}
             }
         }
+        if(layer.maskSource) {
+            write(stream,layer.maskMatrix);
+            write(stream,uint32_t(layer.maskSource->width));
+            write(stream,uint32_t(layer.maskSource->height));
+            if(!write_pixels(stream,*layer.maskSource,layer.maskSource->bounds(),compressor,input,packed,recovery,stop)) return E_ABORT;
+        }
         if(bitmap) {
             write(stream,layer.vector->matrix);
             write(stream,uint32_t(bitmap->width));
@@ -314,7 +324,7 @@ HRESULT write_project(IStream* stream,void* state) {
         write(stream,region);
         if(layer.image&&!write_pixels(stream,*layer.image,region,compressor,input,packed,recovery,stop)) return E_ABORT;
     }
-    if(version==savedSelectionSignature) {
+    if(version>=savedSelectionSignature) {
         write(stream,uint32_t(doc.savedSelections.size()));
         for(const auto& item:doc.savedSelections) {
             const auto& selection=*item.selection;
@@ -394,7 +404,7 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
     std::ifstream file(path,std::ios::binary);
     if(!file) throw std::runtime_error("Open project");
     const auto version=read<uint64_t>(file);
-    const int validBits=version==savedSelectionSignature||version==constantRasterSignature||version==maskPropertiesSignature?29:
+    const int validBits=version==objectMaskSignature?30:version==savedSelectionSignature||version==constantRasterSignature||version==maskPropertiesSignature?29:
         version==maskBlockSignature||version==lockedSignature?21:version==bitmapSignature?20:
         version==maskSignature?19:version==vectorSignature?18:version==signature?17:0;
     if(!validBits)
@@ -436,6 +446,7 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
         const auto flags=read<uint32_t>(file),opacity=flags&255,blend=(flags>>8)&255;
         const auto densityLoss=(flags>>densityShift)&127u;
         if(opacity>100||blend>=unsigned(Blend::count)||(flags>>validBits)||((flags&bitmapFlag)&&!(flags&vectorFlag))||
+           ((flags&objectMaskFlag)&&(!(flags&maskFlag)||!(flags&vectorFlag)))||
            (flags&maskPropertiesFlags&&!(flags&maskFlag))||densityLoss>100)
             throw std::runtime_error("Invalid project layer properties");
         layer.opacity=int(opacity);
@@ -472,6 +483,19 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
                 payload.read_block(file,entry,bytes,target);
                 if(dest) decode_alpha(alpha.data()+(first-at),dest,uint32_t(end-first));
             }
+        }
+        if(flags&objectMaskFlag) {
+            layer.maskMatrix=read<Affine>(file);
+            const auto& m=layer.maskMatrix;
+            if(std::any_of(m.begin(),m.end(),[](float x){return !std::isfinite(x)||std::abs(x)>1.e7f;})||
+               std::abs(double(m[0])*m[3]-double(m[1])*m[2])<1.e-9)
+                throw std::runtime_error("Invalid object mask transform");
+            const auto w=read<uint32_t>(file),h=read<uint32_t>(file);
+            if(w>maxSide||h>maxSide||!size_valid(int(w),int(h)))
+                throw std::runtime_error("Invalid object mask dimensions");
+            reservePixels(size_t(w)*h);
+            if(!index&&!query&&!preview) layer.maskSource=allocate(int(w),int(h));
+            read_pixels(file,layer.maskSource.get(),{0,0,LONG(w),LONG(h)},payload,decoded,true);
         }
         std::wstring description;
         if(flags&bitmapFlag) {
@@ -533,7 +557,7 @@ Document read_project(const std::filesystem::path& path,ProjectInfo* index=nullp
             layer.visible,layer.locked,(flags&maskFlag)!=0,layer.maskEnabled,layer.blend,layer.maskDensity});
         else doc.layers.push_back(std::move(layer));
     }
-    if(version==savedSelectionSignature) {
+    if(version>=savedSelectionSignature) {
         const auto countSaved=read<uint32_t>(file);
         if(countSaved>namedSelectionLimit) throw std::runtime_error("Invalid saved selection count");
         std::vector<std::wstring> names;
@@ -701,7 +725,7 @@ size_t pick_object_file(const std::filesystem::path& path,POINT point,int radius
     const auto doc=is_project(path)?read_project(path,nullptr,&query):open_document(path);
     if(unsigned(query.point.x)>=unsigned(doc.width)||unsigned(query.point.y)>=unsigned(doc.height))
         throw std::invalid_argument("Number out of range");
-    const auto picked=pick_vector_layer(doc,query.point,radius);
+    const auto picked=pick_object_layer(doc,query.point,radius);
     return picked==doc.layers.size()?0:picked+1;
 }
 
@@ -717,7 +741,7 @@ Pixel sample_file(const std::filesystem::path& path,POINT point,int radius,int l
     if(unsigned(point.x)>=unsigned(doc.width)||unsigned(point.y)>=unsigned(doc.height)||
        unsigned(layer)>doc.layers.size()) throw std::invalid_argument("Number out of range");
     if(layer) return sample(doc.layers[layer-1].image.get(),point,radius);
-    if(auto direct=direct_composite(doc)) return sample(direct.get(),point,radius);
+    if(auto direct=display_source(doc)) return sample(direct.get(),point,radius);
     RECT area{point.x-radius,point.y-radius,point.x+radius+1,point.y+radius+1};
     const auto bounds=doc.bounds();
     IntersectRect(&area,&area,&bounds);

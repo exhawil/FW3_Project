@@ -103,8 +103,15 @@ struct ViewGeometry {
         if (ratio <= 0.0) return {};
         const auto width = image.sourceWidth * ratio;
         const auto height = image.sourceHeight * ratio;
-        const auto left = (area.cx - width) / 2 + panX;
-        const auto top = (area.cy - height) / 2 + panY;
+        // At 1:1 a half-pixel origin puts nearest samples on texel boundaries.
+        // Snap before clipping so both the destination and source stay aligned.
+        const bool pixelGrid = filter == Filter::nearest && !halfDegrees &&
+                               std::abs(ratio - 1.0) < 1e-12;
+        const auto origin = [pixelGrid](double value) {
+            return pixelGrid ? std::floor(value + 0.5) : value;
+        };
+        const auto left = origin((area.cx - width) / 2 + panX);
+        const auto top = origin((area.cy - height) / 2 + panY);
         double clipLeft = 0, clipTop = 0, clipRight = area.cx, clipBottom = area.cy;
         if (transform.active()) {
             // The inverse of the orthogonal transform is its transpose.

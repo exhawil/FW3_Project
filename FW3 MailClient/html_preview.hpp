@@ -42,6 +42,7 @@ std::string organized_html_mail(std::string_view html);
 
 enum class PreviewShortcut { search, nextPane, previousPane, findNext, findPrevious, closeFind };
 inline constexpr UINT htmlCopyMenuRequested = WM_APP + 184;
+inline constexpr UINT htmlCopySelection = WM_APP + 190;
 inline constexpr UINT htmlFrameReady = WM_APP + 186;
 
 class HtmlPreview {
@@ -58,6 +59,7 @@ public:
     void capture(HtmlMail& message);
     void present(WPARAM token);
     void show_copy_menu(const fw3::ui::Context& ui);
+    void copy_selection(WPARAM generation);
     void layout(RECT bounds,bool visible);
     bool focus();
     bool find(std::wstring_view text,bool previous,std::function<void(int)> completed);

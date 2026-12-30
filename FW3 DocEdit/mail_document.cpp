@@ -44,22 +44,23 @@ constexpr UINT fontWheel = WM_APP + 42;
 constexpr UINT confirmPendingSend = WM_APP + 43;
 constexpr UINT suggestionsReady = WM_APP + 44;
 constexpr UINT fitComposeBody = WM_APP + 45;
+constexpr UINT resizeReplyBody = WM_APP + 46;
 constexpr UINT_PTR suggestionTimer = 51;
 constexpr UINT_PTR draftTimer = 52;
 constexpr UINT draftInterval = 3*60*1000;
 constexpr GUID attachDialog{0x80c797e1,0x7b92,0x4fd4,{0xb0,0xe9,0x98,0x71,0x73,0x40,0x2b,0xfd}};
 constexpr GUID inlineImageDialog{0xe115ff5d,0xab79,0x4e04,{0x9c,0xe1,0x8b,0xee,0x9a,0xce,0x62,0x0f}};
 enum Command { saveDraft = 301, sendMail, attach, removeFile, extract, format, body, files,
-    to, cc, bcc, subject, addressBook, insertImage, contactSuggestions, undoEdit, redoEdit,
+    to, cc, bcc, subject, pickTo, insertImage, contactSuggestions, undoEdit, redoEdit,
     cutText, copyText, pasteText, selectText, boldText, italicText, underlineText, strikeText, superscriptText, subscriptText,
-    alignLeft, alignCenter, alignRight, insertTable, insertRule, insertSymbol, sizeIcon, sizeField, sizeSpinner, textColor,
+    alignLeft, alignCenter, alignRight, insertTable, insertRule, insertSymbol, sizeField = insertSymbol + 2, textColor = sizeField + 2,
     cellBackground, cellPadding, highlightText, bulletParagraph, numberedParagraph, fontFamily, insertLink,
     decreaseIndent, increaseIndent, lineSpacing, lineSpacingSingle, lineSpacing115, lineSpacing125,
     lineSpacing150, lineSpacing200, textColorPalette, highlightPalette, copyTextFormat, resizeInlineImage,
-    openAttachment, clearTextFormat, restoreInlineImage, pastePlainText, mailSignature, insertSignature, editSignature,
-    findBody, replaceBody, searchBody, composeSettings, rememberComposeFormat, resetComposeFormat, tableBorder,
-    checkSpelling, chooseSender, pasteTableData, toggleOriginalQuote, recoverDraft, editImageDescription, spellingOptions,
-    rememberReplyFormat, resetReplyFormat, composeStatus };
+    openAttachment, clearTextFormat, restoreInlineImage, pastePlainText, insertSignature = pastePlainText + 2,
+    findBody = insertSignature + 2, replaceBody, searchBody, composeSettings, rememberComposeFormat, resetComposeFormat, tableBorder,
+    checkSpelling, chooseSender, pasteTableData, recoverDraft, editImageDescription, spellingOptions,
+    rememberReplyFormat, resetReplyFormat, composeStatus, pickCc, pickBcc };
 HACCEL create_compose_accelerators() {
     ACCEL keys[]{{FVIRTKEY|FCONTROL,'S',saveDraft},{FVIRTKEY|FCONTROL,VK_RETURN,sendMail}};
     return CreateAcceleratorTableW(keys,static_cast<int>(std::size(keys)));
@@ -108,6 +109,7 @@ unsigned parse_image_width(std::wstring_view digits) {
     return width <= maxLayoutSide ? width : 0;
 }
 constexpr int minimumFontSize = 8, maximumFontSize = 72;
+constexpr int fontPresets[]{8,9,10,11,12,14,16,18,20,22,24,26,28,36,48,72};
 constexpr wchar_t richMarker = 0xe123;
 constexpr int twipsPerPixel = 15;
 constexpr int maximumBorderWidth = 12*twipsPerPixel;
@@ -145,7 +147,7 @@ std::string_view attachment_path(const wire::Attachment& item) {
     return item.index == wire::newInlineImage ? value.substr(value.find('\n') + 1) : value;
 }
 
-std::wstring html_text(std::wstring_view text) {
+std::wstring html_text(std::wstring_view text,bool body = false,wchar_t previous = L'\r') {
     std::wstring result;
     for (size_t i = 0; i < text.size(); ++i) {
         switch (text[i]) {
@@ -153,10 +155,22 @@ std::wstring html_text(std::wstring_view text) {
         case L'<': result += L"&lt;"; break;
         case L'>': result += L"&gt;"; break;
         case L'"': result += L"&quot;"; break;
+        case L'\t':
+            if (body) result += L"&nbsp;&nbsp;&nbsp;&nbsp;";
+            else result += L'\t';
+            break;
+        case L' ':
+            if (body && std::wstring_view(L" \r\n\v\t").find(previous) != std::wstring_view::npos)
+                result += L"&nbsp;";
+            else result += L' ';
+            break;
         case L'\r': if (i + 1 < text.size() && text[i + 1] == L'\n') ++i; [[fallthrough]];
+        // RichEdit keeps a manual line break (Shift+Enter) as U+000B.
+        case L'\v':
         case L'\n': result += L"<br>\r\n"; break;
         default: result += text[i]; break;
         }
+        previous = text[i];
     }
     return result;
 }
@@ -721,7 +735,7 @@ std::optional<std::vector<TextRun>> read_rich_body(std::wstring_view html) {
             if (semicolon == html.npos || semicolon > 6) return std::nullopt;
             const auto entity = html.substr(0,semicolon+1);
             constexpr std::pair<std::wstring_view,wchar_t> entities[]{
-                {L"&amp;",L'&'},{L"&lt;",L'<'},{L"&gt;",L'>'},{L"&quot;",L'"'}};
+                {L"&amp;",L'&'},{L"&lt;",L'<'},{L"&gt;",L'>'},{L"&quot;",L'"'},{L"&nbsp;",L' '}};
             const auto pair = std::ranges::find(entities,entity,&std::pair<std::wstring_view,wchar_t>::first);
             if (pair == std::end(entities)) return std::nullopt;
             append(pair->second);
@@ -1293,8 +1307,7 @@ std::wstring visible_body_text(HWND edit) {
     return value;
 }
 
-std::wstring write_rich_body(HWND edit,std::span<const BodyImage> images,std::span<const SizedImage> sizes = {},
-                             const CHARFORMAT2W* standardFormat = nullptr) {
+std::wstring write_rich_body(HWND edit,std::span<const BodyImage> images,std::span<const SizedImage> sizes = {}) {
     using Microsoft::WRL::ComPtr;
     ComPtr<IRichEditOle> ole;
     SendMessageW(edit,EM_GETOLEINTERFACE,0,reinterpret_cast<LPARAM>(ole.GetAddressOf()));
@@ -1341,9 +1354,6 @@ std::wstring write_rich_body(HWND edit,std::span<const BodyImage> images,std::sp
             }
         }
     }
-    CHARFORMAT2W defaultFont{sizeof(defaultFont)};
-    if (standardFormat) defaultFont = *standardFormat;
-    else SendMessageW(edit,EM_GETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&defaultFont));
     std::wstring html;
     long first = 0;
     long linkEnd{};
@@ -1595,9 +1605,10 @@ std::wstring write_rich_body(HWND edit,std::span<const BodyImage> images,std::sp
         font->GetName(&name);
         const std::wstring face(name ? name : L"",SysStringLen(name));
         SysFreeString(name);
-        const bool fontFamily = valid_face(face) && _wcsicmp(face.c_str(),defaultFont.szFaceName) != 0;
+        // The receiving client and the quoted document have their own defaults.
+        const bool fontFamily = valid_face(face);
         const auto points = static_cast<int>(size + 0.5f);
-        const bool sized = points >= minimumFontSize && points <= maximumFontSize && points*20 != defaultFont.yHeight;
+        const bool sized = points >= minimumFontSize && points <= maximumFontSize;
         const bool colored = color >= 0 && color <= 0xffffff;
         const bool highlighted = highlight >= 0 && highlight <= 0xffffff;
         if (fontFamily) html += L"<span style=\"font-family:'" + html_text(face) + L"'\">";
@@ -1611,7 +1622,7 @@ std::wstring write_rich_body(HWND edit,std::span<const BodyImage> images,std::sp
             formatted = true;
             html += L'<'; html += styleTags[i]; html += L'>';
         }
-        html += html_text(plain.substr(first,last-first));
+        html += html_text(plain.substr(first,last-first),true,first ? plain[first-1] : L'\r');
         for (size_t i = styles.size(); i-- > 0;) {
             if (!active(i)) continue;
             html += L"</"; html += styleTags[i]; html += L'>';
@@ -1890,7 +1901,7 @@ HWND control(HWND parent, const wchar_t* kind, const wchar_t* name, DWORD flags,
 struct Signature { std::wstring body; bool newMail{}, replies{}; };
 constexpr auto mailSettings = L"FW3 MailClient";
 constexpr auto colorSettings = L"FW3 MailClient\\MailColors";
-constexpr auto toolbarSettings = L"FW3 MailClient\\MailToolbar";
+
 constexpr auto formattingSettings = L"FW3 MailClient\\MailFormattingToolbar";
 constexpr size_t signatureLimit = 4096;
 
@@ -1943,7 +1954,7 @@ void migrate_mail_settings() {
     copy(L"FW3 Document Edit",mailSettings,
          {L"MailSignature",composeFormatKey,newComposeFormatKey,replyComposeFormatKey,composeSpellingKey});
     copy(L"FW3 Document Edit\\MailColors",colorSettings,{L"Text",L"Highlight",L"Recent"});
-    copy(L"FW3 Document Edit\\MailToolbar",toolbarSettings,{L"ToolbarLayout"});
+
     copy(L"FW3 Document Edit\\MailFormattingToolbar",formattingSettings,{L"ToolbarLayout"});
 }
 
@@ -2019,12 +2030,38 @@ std::optional<bool> choose_spelling_options(HWND owner,ui::Theme theme) {
     return state.enabled;
 }
 
-ComposeFormat read_compose_format(bool reply = false) {
+ComposeFormat saved_compose_format(bool reply = false) {
     ComposeFormat value;
     if (ui::read_setting_data(mailSettings,reply ? replyComposeFormatKey : newComposeFormatKey,&value,sizeof(value)))
         return value;
     if (!ui::read_setting_data(mailSettings,composeFormatKey,&value,sizeof(value))) return {};
     return value;
+}
+
+ComposeFormat read_compose_format(bool reply = false) {
+    auto value = saved_compose_format(reply);
+    if (value.valid()) return value;
+    // Outlook stores its simple stationery as an ANSI CHARFORMAT, including
+    // the code page of the face name. Ignore incomplete or unknown records.
+    CHARFORMATA font{};
+    DWORD bytes = sizeof(font);
+    if (RegGetValueW(HKEY_CURRENT_USER,LR"(Software\Microsoft\Office\16.0\Common\MailSettings)",
+            reply ? L"ReplyFontSimple" : L"ComposeFontSimple",RRF_RT_REG_BINARY,nullptr,&font,&bytes) == ERROR_SUCCESS &&
+        bytes == sizeof(font) && font.cbSize == sizeof(font) &&
+        (font.dwMask & (CFM_FACE|CFM_SIZE)) == (CFM_FACE|CFM_SIZE) &&
+        std::ranges::find(font.szFaceName,'\0') != std::end(font.szFaceName)) {
+        CHARSETINFO info{};
+        const auto codepage = TranslateCharsetInfo(reinterpret_cast<DWORD*>(static_cast<ULONG_PTR>(font.bCharSet)),
+            &info,TCI_SRCCHARSET) ? info.ciACP : CP_ACP;
+        value = {};
+        value.height = font.yHeight;
+        value.charset = font.bCharSet;
+        value.pitch = font.bPitchAndFamily;
+        if ((font.dwMask & CFM_COLOR) && !(font.dwEffects & CFE_AUTOCOLOR)) value.color = font.crTextColor;
+        if (MultiByteToWideChar(codepage,MB_ERR_INVALID_CHARS,font.szFaceName,-1,value.face,LF_FACESIZE) &&
+            value.valid()) return value;
+    }
+    return ComposeFormat{L"맑은 고딕",220,CLR_INVALID,HANGEUL_CHARSET,DEFAULT_PITCH | FF_SWISS};
 }
 
 bool write_compose_format(bool reply,const ComposeFormat& value) {
@@ -2658,7 +2695,7 @@ std::optional<LinkValue> choose_link(HWND owner,ui::Theme theme,LinkValue value,
 
 LRESULT CALLBACK font_size_proc(HWND edit,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR) {
     if (message == WM_NCDESTROY) RemoveWindowSubclass(edit,font_size_proc,id);
-    if (message == WM_MOUSEWHEEL) return SendMessageW(GetParent(edit),fontWheel,wp,0);
+    if (message == WM_MOUSEWHEEL) return SendMessageW(GetParent(GetParent(edit)),fontWheel,wp,0);
     return DefSubclassProc(edit,message,wp,lp);
 }
 
@@ -2970,32 +3007,35 @@ struct Editor {
     fs::path cli, store, sourceStore;
     std::wstring id = L"0", mode = L"new";
     wire::Document document;
-    HWND window{}, sendButton{}, attachButton{}, removeButton{}, extractButton{}, formatBox{}, addressButton{}, imageButton{};
-    HWND bodyEdit{}, attachments{}, attachmentLabel{}, status{}, undoButton{}, redoButton{}, quoteLabel{}, quoteEdit{};
-    HWND signatureButton{};
+    HWND window{}, sendButton{}, attachButton{}, removeButton{}, extractButton{}, imageButton{};
+    HWND bodyEdit{}, attachments{}, attachmentLabel{}, status{}, undoButton{}, redoButton{}, quoteEdit{};
+    QuotePreview* originalView{};
+    HIMAGELIST sendImages{};
     std::wstring replyExcerpt;
     HWND senderButton{};
     HWND searchButton{};
     HWND composeSettingsButton{};
     HWND focusedTextEdit{};
     ui::FindReplaceDialog findDialog;
-    std::optional<CHARFORMAT2W> standardBodyFormat;
     ComposeFormat initialBodyFormat;
     std::array<HWND,styleEffects.size()> styleButtons{};
     std::array<HWND,3> alignmentButtons{};
     HWND bulletsButton{}, numberingButton{};
-    HWND tableButton{}, ruleButton{}, symbolButton{}, sizeButton{}, fontSize{}, spinSize{}, colorButton{}, highlightButton{};
+    HWND tableButton{}, ruleButton{}, symbolButton{}, sizeCombo{}, fontSize{}, colorButton{}, highlightButton{};
     HWND colorMenuButton{}, highlightMenuButton{};
     HWND formatCopyButton{}, clearFormatButton{};
     HWND imageResizeButton{};
     struct FormatCopy { CHARFORMAT2W style; CHARRANGE source; };
     std::optional<FormatCopy> copiedFormat;
     COLORREF lastTextColor = CLR_INVALID, lastHighlightColor = RGB(255,255,0);
-    HWND familyButton{}, linkButton{};
+    HWND familyCombo{}, linkButton{};
     HWND spellingField{};
     HWND outdentButton{}, indentButton{}, spacingButton{};
     HWND cellBackgroundButton{}, cellPaddingButton{}, tableBorderButton{};
-    RECT formattingBand{}, statusBand{};
+    RECT formattingBand{}, statusBand{}, subjectRule{};
+    RECT replyBounds{};
+    int contentHeight{}, placedHeight{};
+    bool resizePending{};
     bool syncingSize{}, sizeEdited{}, tableToolsVisible{}, rulePresent{};
     enum class TableEdge { column, row };
     struct WidthTarget { LONG row; unsigned column; bool balance; };
@@ -3013,9 +3053,11 @@ struct Editor {
     std::array<HWND,4> labels{}, fields{};
     int headingWidth{82};
     ui::Context core, paper;
-    ui::ToolbarLayout toolbar, formatting;
+    ui::ToolbarLayout formatting;
     bool loading{}, dirty{}, html{}, bodyChanged{}, plainEdited{}, htmlEdited{};
-    int toolbarHeight{};
+    static constexpr int sendWidth = 2*ui::metrics::toolbarRow;
+    static constexpr int attachWidth = 94;
+    static constexpr int fixedToolsWidth = attachWidth + ui::metrics::toolbarButton + ui::space::xs;
     size_t recipientField{};
     HWND suggestionEdit{};
     int pressedSuggestion{-1};
@@ -3039,7 +3081,6 @@ struct Editor {
     std::map<std::wstring,std::shared_ptr<std::remove_pointer_t<HICON>>,std::less<>> fileIcons;
     std::wstring completedId, failure;
     std::optional<QuotedHtml> quote;
-    bool quoteExpanded{}, quoteNeedsText{};
     std::optional<wire::Document> savedDocument;
     std::vector<BodyImage> bodyImages, openedImages;
     std::vector<SizedImage> sizedImages;
@@ -3207,7 +3248,7 @@ struct Editor {
         auto area = item.rcItem;
         ui::fill(item.hDC,area,selected ? colors.accent : colors.surface);
         area.left += paper.px(ui::space::sm);
-        area.right -= paper.px(ui::space::sm);
+        area.right = ui::scroll_content_right(paper,item.hwndItem,area.right) - paper.px(ui::space::sm);
         const auto label = suggestion_label(matches[item.itemID]);
         paper.text(item.hDC,area,label.c_str(),ui::Type::body,selected ? colors.onAccent : colors.text,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -3322,7 +3363,7 @@ struct Editor {
         const std::string* values[]{&document.to,&document.cc,&document.bcc,&document.subject};
         for (size_t i = 0; i < fields.size(); ++i) fill_text(fields[i],*values[i]);
         update_sender_caption();
-        SendMessageW(formatBox, CB_SETCURSEL, html, 0);
+
         show_body();
         bodyChanged = false;
         loading = false;
@@ -3381,10 +3422,9 @@ struct Editor {
             plainEdited = false;
             htmlEdited = true;
         } else {
-            const auto formatted = write_rich_body(bodyEdit,bodyImages,sizedImages,
-                standardBodyFormat ? &*standardBodyFormat : nullptr);
+            const auto formatted = write_rich_body(bodyEdit,bodyImages,sizedImages);
             if (quote) {
-                const auto markup = formatted.empty() ? html_text(from_utf8(value)) :
+                const auto markup = formatted.empty() ? html_text(from_utf8(value),true) :
                     formatted.substr(richOpen.size(),formatted.size()-richOpen.size()-richClose.size());
                 quote->prefix = to_utf8(markup);
                 document.html = merge_quoted_html(*quote);
@@ -3939,13 +3979,18 @@ struct Editor {
             fill_text(bodyEdit,document.text);
         }
         SendMessageW(bodyEdit,EM_EMPTYUNDOBUFFER,0,0);
-        quoteNeedsText = quote.has_value() && !html;
-        fill_expanded_quote();
+        SendMessageW(bodyEdit,EM_SETEVENTMASK,0,ENM_CHANGE | ENM_SELCHANGE |
+            (quote && !html ? ENM_REQUESTRESIZE : 0));
+        if (quote && !html) {
+            SendMessageW(bodyEdit,EM_REQUESTRESIZE,0,0);
+            SetWindowTextW(quoteEdit,quote->plain.c_str());
+            if (originalView) originalView->load(window,quoteEdit,sourceStore.empty() ? store : sourceStore,id,quote->original);
+        }
         update_edit_buttons();
     }
     void change_format() {
         keep_body();
-        const bool source = SendMessageW(formatBox,CB_GETCURSEL,0,0) == 1;
+        const bool source = !html;
         if (!source && sourceChanged && !read_rich_body(from_utf8(document.html))) {
             preparingBody = true;
             failure.clear();
@@ -3977,17 +4022,16 @@ struct Editor {
         const bool editable = !worker.joinable() && !review;
         update_edit_buttons();
         ui::set_tool_button_enabled(sendButton,(editable || autoSaving || review) && !sendRequested);
-        ui::set_tool_button_enabled(senderButton, editable);
-        ui::set_tool_button_enabled(addressButton,!review);
+        ui::set_tool_button_enabled(senderButton,editable);
+        for (size_t i=0; i<3; ++i) EnableWindow(labels[i],editable || autoSaving);
         ui::set_tool_button_enabled(attachButton,can_attach_files());
         ui::set_tool_button_enabled(imageButton,editable);
-        ui::set_tool_button_enabled(signatureButton,editable);
         ui::set_tool_button_enabled(composeSettingsButton,editable);
         ui::set_tool_button_enabled(removeButton,can_attach_files() && selected);
         ui::set_tool_button_enabled(extractButton,can_use_attachment(index));
         for (auto field : fields) SendMessageW(field, EM_SETREADONLY, !editable && !autoSaving, 0);
         SendMessageW(bodyEdit, EM_SETREADONLY, !editable && !autoSaving, 0);
-        EnableWindow(formatBox,editable);
+
     }
     void update_history_buttons() {
         const auto target = focusedTextEdit ? focusedTextEdit : bodyEdit;
@@ -4031,24 +4075,28 @@ struct Editor {
         for (const auto button : {bulletsButton,numberingButton}) ui::set_tool_button_enabled(button,editable && !html);
         ui::set_tool_button_active(bulletsButton,(paragraph.dwMask & PFM_NUMBERING) && paragraph.wNumbering == PFN_BULLET);
         ui::set_tool_button_active(numberingButton,(paragraph.dwMask & PFM_NUMBERING) && paragraph.wNumbering == PFN_ARABIC);
-        for (const auto button : {tableButton,ruleButton,sizeButton,colorButton,highlightButton,
-                                  colorMenuButton,highlightMenuButton,familyButton,linkButton,formatCopyButton,
+        for (const auto button : {tableButton,ruleButton,colorButton,highlightButton,
+                                  colorMenuButton,highlightMenuButton,familyCombo,linkButton,formatCopyButton,
                                   clearFormatButton})
             ui::set_tool_button_enabled(button,editable && !html);
         for (const auto button : {outdentButton,indentButton,spacingButton})
             ui::set_tool_button_enabled(button,editable && !html);
         const std::wstring_view family = (selection.dwMask & CFM_FACE) && *selection.szFaceName ?
             selection.szFaceName : L"글꼴";
-        if (text(familyButton) != family) SetWindowTextW(familyButton,family.data());
+        if (text(familyCombo) != family && !SendMessageW(familyCombo,CB_GETDROPPEDSTATE,0,0)) {
+            auto index = SendMessageW(familyCombo,CB_FINDSTRINGEXACT,static_cast<WPARAM>(-1),reinterpret_cast<LPARAM>(family.data()));
+            if (index == CB_ERR) index = SendMessageW(familyCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(family.data()));
+            SendMessageW(familyCombo,CB_SETCURSEL,index,0);
+        }
         ui::set_tool_button_enabled(symbolButton,editable);
         ui::set_tool_button_enabled(imageResizeButton,editable && !html && selected_image().has_value());
-        EnableWindow(fontSize,editable && !html);
-        EnableWindow(spinSize,editable && !html);
+        EnableWindow(sizeCombo,editable && !html);
         if (!syncingSize && GetFocus() != fontSize) {
             const auto points = (selection.dwMask & CFM_SIZE) ? std::clamp<int>(MulDiv(selection.yHeight,1,20),
                 minimumFontSize,maximumFontSize) : 0;
-            SetWindowTextW(fontSize,points ? std::to_wstring(points).c_str() : L"");
-            if (points) SendMessageW(spinSize,UDM_SETPOS32,0,points);
+            const auto display = points ? std::to_wstring(points) : std::wstring{};
+            if (text(fontSize) != display) SetWindowTextW(fontSize,display.c_str());
+            SendMessageW(fontSize,EM_SETSEL,0,0);
         }
     }
     void cancel_format_copy() {
@@ -4111,7 +4159,6 @@ struct Editor {
             mark_dirty(true);
         }
         SetWindowTextW(fontSize,std::to_wstring(points).c_str());
-        SendMessageW(spinSize,UDM_SETPOS32,0,points);
         syncingSize = false;
         sizeEdited = false;
     }
@@ -4119,7 +4166,7 @@ struct Editor {
         if (!delta || worker.joinable() || html || loading) return;
         const auto next_size = [&](int points) {
             if (!preset) return std::clamp(points+delta,minimumFontSize,maximumFontSize);
-            constexpr int sizes[]{8,9,10,11,12,14,16,18,20,22,24,26,28,36,48,72};
+            constexpr auto& sizes = fontPresets;
             if (delta > 0) {
                 const auto next = std::ranges::upper_bound(sizes,points);
                 return next == std::end(sizes) ? maximumFontSize : *next;
@@ -5470,20 +5517,34 @@ struct Editor {
         mark_dirty(true);
         update_edit_buttons();
     }
+    bool familiesLoaded{};
+    void load_families() {
+        if (familiesLoaded) return;
+        const auto dc = GetDC(window);
+        if (!dc) return;
+        LOGFONTW query{};
+        query.lfCharSet = DEFAULT_CHARSET;
+        SendMessageW(familyCombo,WM_SETREDRAW,FALSE,0);
+        EnumFontFamiliesExW(dc,&query,[](const LOGFONTW* font,const TEXTMETRICW*,DWORD,LPARAM data) -> int {
+            auto combo = reinterpret_cast<HWND>(data);
+            auto face = reinterpret_cast<LPARAM>(font->lfFaceName);
+            if (font->lfFaceName[0] != L'@' && valid_face(font->lfFaceName) &&
+                SendMessageW(combo,CB_FINDSTRINGEXACT,static_cast<WPARAM>(-1),face) == CB_ERR)
+                SendMessageW(combo,CB_ADDSTRING,0,face);
+            return 1;
+        },reinterpret_cast<LPARAM>(familyCombo),0);
+        ReleaseDC(window,dc);
+        SendMessageW(familyCombo,WM_SETREDRAW,TRUE,0);
+        familiesLoaded = true;
+    }
     void select_font_family() {
+        const auto index = SendMessageW(familyCombo,CB_GETCURSEL,0,0);
         CHARFORMAT2W selection{sizeof(selection)};
-        SendMessageW(bodyEdit,EM_GETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&selection));
-        LOGFONTW font{};
-        font.lfCharSet = DEFAULT_CHARSET;
-        font.lfHeight = -MulDiv(std::max(200L,selection.yHeight),paper.dpi(),1440);
-        font.lfWeight = FW_NORMAL;
-        if (selection.dwMask & CFM_FACE) wcscpy_s(font.lfFaceName,selection.szFaceName);
-        else wcscpy_s(font.lfFaceName,L"Segoe UI");
-        if (!ui::choose_font_family(window,font) || !valid_face(font.lfFaceName)) return;
+        if (index == CB_ERR || SendMessageW(familyCombo,CB_GETLBTEXTLEN,index,0) >= LF_FACESIZE ||
+            SendMessageW(familyCombo,CB_GETLBTEXT,index,reinterpret_cast<LPARAM>(selection.szFaceName)) == CB_ERR ||
+            !valid_face(selection.szFaceName) || !wcscmp(selection.szFaceName,L"글꼴")) return;
         selection.dwMask = CFM_FACE | CFM_CHARSET;
-        selection.bCharSet = font.lfCharSet;
-        selection.bPitchAndFamily = font.lfPitchAndFamily;
-        wcscpy_s(selection.szFaceName,font.lfFaceName);
+        selection.bCharSet = DEFAULT_CHARSET;
         SetFocus(bodyEdit);
         SendMessageW(bodyEdit,EM_SETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&selection));
         mark_dirty(true);
@@ -5512,10 +5573,10 @@ struct Editor {
         update_edit_buttons();
     }
     static constexpr int composePadding = ui::space::md, fieldPitch = 30, statusHeight = 31;
-    static constexpr int bodyGap = 3, bodyMargin = 5, minimumBodyHeight = 96, quoteHeader = 24;
+    static constexpr int bodyGap = 3, bodyMargin = 5, minimumBodyHeight = 96, minimumQuoteHeight = 72;
 
     int attachment_room(int width) const {
-        return std::max(1,core.px(width-2*composePadding-headingWidth-ui::space::xs));
+        return std::max(1,core.px(width-2*composePadding-sendWidth-headingWidth-3*ui::space::xs-2*ui::metrics::toolbarButton));
     }
 
     int attachment_height(int room,int tileWidth) const {
@@ -5529,13 +5590,11 @@ struct Editor {
         AdjustWindowRectExForDpi(&frame,static_cast<DWORD>(GetWindowLongPtrW(window,GWL_STYLE)),FALSE,
             static_cast<DWORD>(GetWindowLongPtrW(window,GWL_EXSTYLE)),core.dpi());
         const int width = core.dip(std::max(1,proposedWidth-static_cast<int>(frame.right-frame.left)));
-        const int formattingWidth = core.px(width-composePadding)-core.px(composePadding);
-        const int toolbarWidth = core.px(width-composePadding-ui::metrics::toolbarButton-ui::space::xs)-core.px(composePadding);
-        const auto toolRows = toolbar.rows_for_width(toolbarWidth,toolbarWidth) +
-            formatting.rows_for_width(formattingWidth,formattingWidth);
+        const int formattingWidth = core.px(width-composePadding-fixedToolsWidth)-core.px(composePadding);
+        const auto toolRows = formatting.rows_for_width(formattingWidth,formattingWidth);
         const auto room = attachment_room(width);
         const int attach = tiles.empty() ? 0 : attachment_height(room,std::min(room,core.px(ui::mailAttachmentTileWidth))) + bodyMargin;
-        const int quoteSpace = quote && !html ? quoteHeader + bodyMargin : 0;
+        const int quoteSpace = quote && !html ? minimumQuoteHeight + bodyMargin : 0;
         const int clientHeight = core.px(composePadding + static_cast<int>(toolRows)*ui::metrics::toolbarRow +
             static_cast<int>(fields.size())*fieldPitch + attach + bodyGap + minimumBodyHeight + quoteSpace + bodyMargin + statusHeight);
         const int required = std::max(core.px(470),clientHeight+static_cast<int>(frame.bottom-frame.top)+1);
@@ -5564,44 +5623,13 @@ struct Editor {
         const int width = core.dip(area.right);
         constexpr int pad = composePadding, row = ui::metrics::toolbarRow, button = ui::metrics::toolbarButton;
         const int y = (row - button) / 2;
-        const int movableRight = width-pad-button-ui::space::xs;
-        ui::place(composeSettingsButton,core.rect(width-pad-button,y,width-pad,y+button));
-        toolbar.place(core.rect(pad, y, movableRight, y+button),
-            {{{formatBox,136,{0,1,0,0}}},
-             {{sendButton,deliveryState == DeliveryState::draft ? 76 : 104},{senderButton,document.from.empty() ? 104 : 215}},
-             {{undoButton,button},{redoButton,button}},
-             {{attachButton,74},{removeButton,button},{extractButton,button}},
-             {{addressButton,76},{signatureButton,73}},
-             {{searchButton,button}}},
-             core.px(pad), core.px(movableRight));
-        toolbarHeight = static_cast<int>(toolbar.rows()) * row;
-        int top = toolbarHeight + pad;
-        constexpr int fieldHeight = 25;
-        const int labelRight = pad + headingWidth;
-        const int fieldLeft = labelRight + ui::space::xs;
-        std::array<ui::WindowPlacement,2 * std::tuple_size_v<decltype(fields)> + 2> headings{};
-        auto* nextHeading = headings.data();
-        for (size_t i = 0; i < fields.size(); ++i) {
-            if (i == 3) {
-                const int available = attachment_room(width);
-                const int tileWidth = std::min(core.px(ui::mailAttachmentTileWidth),available);
-                const int attachmentHeight = attachment_height(available,tileWidth);
-                SendMessageW(attachments,LB_SETCOLUMNWIDTH,tileWidth,0);
-                const int show = tiles.empty() ? -1 : 1;
-                *nextHeading++ = {attachmentLabel,core.rect(pad,top,labelRight,top+ui::mailAttachmentTileHeight),show};
-                *nextHeading++ = {attachments,core.rect(fieldLeft,top,width-pad,top+attachmentHeight),show};
-                if (show > 0) top += attachmentHeight + bodyMargin;
-            }
-            *nextHeading++ = {labels[i],core.rect(pad,top,labelRight,top+fieldHeight)};
-            *nextHeading++ = {fields[i],core.rect(fieldLeft,top,width-pad,top+fieldHeight)};
-            top += fieldPitch;
-        }
-        ui::place_windows(headings);
-        const int toolsTop = top;
-        formatting.place(core.rect(pad,top+y,width-pad,top+y+button),
-            {{{sizeButton,button},{fontSize,34,{2,3,2,1}},{spinSize,17,{0,2,0,0}},
-              {colorButton,button},{colorMenuButton,18},{highlightButton,button},{highlightMenuButton,18}},
-             {{familyButton,130}},
+        const int movableRight = width-pad-fixedToolsWidth;
+        const int settingsLeft = width-pad-button;
+        ui::place(attachButton,core.rect(settingsLeft-attachWidth,y,settingsLeft,y+button));
+        ui::place(composeSettingsButton,core.rect(settingsLeft,y,width-pad,y+button));
+        formatting.place(core.rect(pad,y,movableRight,y+button),
+            {{{familyCombo,158,{0,1,0,0}},{sizeCombo,60,{0,1,0,0}}},
+             {{colorButton,button},{colorMenuButton,18},{highlightButton,button},{highlightMenuButton,18}},
              {{styleButtons[0],button},{styleButtons[1],button},{styleButtons[2],button},{styleButtons[3],button},
               {styleButtons[4],button},{styleButtons[5],button},
               {formatCopyButton,button},{clearFormatButton,button}},
@@ -5611,55 +5639,93 @@ struct Editor {
               {cellBackgroundButton,tableToolsVisible ? button : 0},{cellPaddingButton,tableToolsVisible ? button : 0},
               {imageResizeButton,button}},
              {{outdentButton,button},{indentButton,button},{spacingButton,button},
-              {tableBorderButton,tableToolsVisible ? button : 0}}},
-            core.px(pad),core.px(width-pad));
-        top += static_cast<int>(formatting.rows())*row;
-        formattingBand = core.rect(pad,toolsTop,width-pad,top);
+              {tableBorderButton,tableToolsVisible ? button : 0}},
+             {{undoButton,button},{redoButton,button},{searchButton,button}}},
+            core.px(pad),core.px(movableRight));
+        // Resizing a native editable combo selects its entire edit field.
+        if (GetFocus() != fontSize) SendMessageW(fontSize,EM_SETSEL,static_cast<WPARAM>(-1),0);
+        int top = static_cast<int>(formatting.rows())*row;
+        formattingBand = core.rect(0,0,width,top);
+        top += pad;
+        constexpr int fieldHeight = 25;
+        const int labelLeft = pad + sendWidth + ui::space::xs;
+        const int labelRight = labelLeft + headingWidth;
+        ui::place(sendButton,core.rect(pad,top,pad+sendWidth,top+2*fieldPitch+fieldHeight));
+        const int fieldLeft = labelRight + ui::space::xs;
+        std::array<ui::WindowPlacement,2 * std::tuple_size_v<decltype(fields)> + 5> headings{};
+        auto* nextHeading = headings.data();
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (i == 3) {
+                const int available = attachment_room(width);
+                const int tileWidth = std::min(core.px(ui::mailAttachmentTileWidth),available);
+                const int attachmentHeight = attachment_height(available,tileWidth);
+                SendMessageW(attachments,LB_SETCOLUMNWIDTH,tileWidth,0);
+                const int show = tiles.empty() ? -1 : 1;
+                *nextHeading++ = {attachmentLabel,core.rect(labelLeft,top,labelRight,top+ui::mailAttachmentTileHeight),show};
+                const int tools = width-pad-2*button;
+                *nextHeading++ = {attachments,core.rect(fieldLeft,top,tools-ui::space::xs,top+attachmentHeight),show};
+                *nextHeading++ = {extractButton,core.rect(tools,top,tools+button,top+button),show};
+                *nextHeading++ = {removeButton,core.rect(tools+button,top,width-pad,top+button),show};
+                if (show > 0) top += attachmentHeight + bodyMargin;
+            }
+            if (i == 3) *nextHeading++ = {senderButton,core.rect(pad,top,pad+sendWidth,top+fieldHeight)};
+            *nextHeading++ = {labels[i],core.rect(labelLeft,top,labelRight,top+fieldHeight)};
+            *nextHeading++ = {fields[i],core.rect(fieldLeft,top,width-pad,top+fieldHeight)};
+            top += fieldPitch;
+        }
+        ui::place_windows(headings);
         statusBand = {0,std::max(0L,area.bottom-core.px(statusHeight)),area.right,area.bottom};
         const int bottom = core.dip(statusBand.top);
         const int bodyTop = std::min(top+bodyGap,bottom);
+        const int ruleY = core.px((top-fieldPitch+fieldHeight+bodyTop)/2);
+        subjectRule = {core.px(pad),ruleY,area.right-core.px(pad),ruleY+core.px(1)};
         const int bodyLimit = std::max(bodyTop,bottom-bodyMargin);
         const int availableHeight = bodyLimit-bodyTop;
-        const int spareForQuote = availableHeight - minimumBodyHeight - bodyMargin;
-        const bool hasQuote = quote && !html && spareForQuote >= quoteHeader;
-        const int quoteHeight = hasQuote && quoteExpanded ?
-            std::min({availableHeight/3,200,spareForQuote-quoteHeader}) : 0;
-        const int quoteTop = bodyLimit-(hasQuote ? quoteHeader+quoteHeight : 0);
-        const int quoteBottom = quoteTop+(hasQuote ? quoteHeader : 0);
+        replyBounds = core.rect(pad,bodyTop,width-pad,bodyLimit);
+        place_body(true);
         const auto inset = core.px(pad);
-        // Resize the adjacent child windows together without copying their old window pixels.
-        ui::place_windows(std::array{
-            ui::WindowPlacement{bodyEdit,core.rect(pad,bodyTop,width-pad,quoteTop-(hasQuote ? bodyMargin : 0))},
-            ui::WindowPlacement{quoteLabel,core.rect(pad,quoteTop,width-pad,quoteBottom),hasQuote ? 1 : -1},
-            ui::WindowPlacement{quoteEdit,core.rect(pad,quoteBottom,width-pad,quoteBottom+quoteHeight),
-                hasQuote && quoteHeight ? 1 : -1},
-            ui::WindowPlacement{status,{inset,statusBand.top+core.px(1),area.right-inset,statusBand.bottom}}
-        });
-        if ((availableHeight < minimumBodyHeight || (quote && !html && !hasQuote)) && !IsIconic(window) && !IsZoomed(window))
+        ui::place(status,{inset,statusBand.top+core.px(1),area.right-inset,statusBand.bottom});
+        if (availableHeight < minimumBodyHeight + (quote && !html ? minimumQuoteHeight + bodyMargin : 0) &&
+            !IsIconic(window) && !IsZoomed(window))
             PostMessageW(window,fitComposeBody,0,0);
         InvalidateRect(window,nullptr,FALSE);
     }
-    void update_quote_button() {
-        const auto label = quoteExpanded ? L"원본 본문 접기" : L"원본 본문 펼치기";
-        SetWindowTextW(quoteLabel,label);
-        ui::update_tooltip(quoteLabel,label);
-        (void)ui::style_tool_button(quoteLabel,paper,quoteExpanded ? ui::ToolIcon::up : ui::ToolIcon::chevronDown,
-            ui::ToolLabel::besideIcon);
-    }
-    void fill_expanded_quote() {
-        if (!quoteExpanded || !quoteNeedsText) return;
-        SetWindowTextW(quoteEdit,quote->plain.c_str());
-        quoteNeedsText = false;
+    void place_body(bool force) {
+        const int available = replyBounds.bottom-replyBounds.top;
+        const int gap = core.px(bodyMargin);
+        const bool hasQuote = quote && !html && available >= core.px(minimumBodyHeight+minimumQuoteHeight)+gap;
+        // Let RichEdit measure wrapped lines, font changes and inline objects.
+        // Leave room for typing and keep the original reachable on long replies.
+        const int height = hasQuote ? std::min(available-gap-core.px(minimumQuoteHeight),
+            std::max(core.px(18),contentHeight)+core.px(36)) : available;
+        if (!force && height == placedHeight) return;
+        placedHeight = height;
+        RECT bodyArea = replyBounds, quoteArea = replyBounds;
+        bodyArea.bottom = bodyArea.top+height;
+        quoteArea.top = bodyArea.bottom+(hasQuote ? gap : 0);
+        ui::place_windows(std::array{
+            ui::WindowPlacement{bodyEdit,bodyArea},
+            ui::WindowPlacement{quoteEdit,quoteArea,hasQuote && !(originalView && originalView->rendered()) ? 1 : -1}
+        });
+        if (originalView) originalView->layout(quoteArea,hasQuote);
+        if (!force) InvalidateRect(window,&replyBounds,FALSE);
     }
     void appearance(UINT dpi) {
         if (!core.update_resources(dpi, ui::read_theme(L"FW3 MailClient")) ||
             !paper.update_resources(dpi,ui::Theme::light)) return;
         core.apply_window_theme(window);
-        for (const auto item : {attachments,formatBox,status,suggestions,fontSize}) core.set_font(item);
+        for (const auto item : {attachments,familyCombo,status,suggestions,sizeCombo}) core.set_font(item);
+        ui::style_dialog_combo(familyCombo,core);
+        ui::style_dialog_combo(sizeCombo,core);
+        SendMessageW(familyCombo,CB_SETDROPPEDWIDTH,core.px(275),0);
+        for (auto combo : {familyCombo,sizeCombo}) {
+            SendMessageW(combo,CB_SETITEMHEIGHT,static_cast<WPARAM>(-1),core.px(ui::metrics::toolbarButton-7));
+            SendMessageW(combo,CB_SETMINVISIBLE,14,0);
+        }
         SendMessageW(suggestions,LB_SETITEMHEIGHT,0,paper.px(paper.body_text_size() + 7));
         SendMessageW(attachments,LB_SETITEMHEIGHT,0,paper.px(ui::mailAttachmentTileHeight));
         if (const auto dc = GetDC(window)) {
-            const auto font = SelectObject(dc,paper.font());
+            const auto font = SelectObject(dc,paper.font(ui::Type::strong));
             int textWidth = 0;
             const auto measure = [&](HWND label) {
                 const auto caption = text(label);
@@ -5669,7 +5735,7 @@ struct Editor {
             };
             for (const auto label : labels) measure(label);
             measure(attachmentLabel);
-            headingWidth = std::max(82,core.dip(textWidth)+ui::metrics::commandIcon+2*ui::space::sm);
+            headingWidth = std::max(96,core.dip(textWidth)+ui::metrics::commandIcon+2*ui::space::sm+ui::space::xs+2);
             SelectObject(dc,font);
             ReleaseDC(window,dc);
         }
@@ -5681,32 +5747,39 @@ struct Editor {
             const auto format = initialBodyFormat.rich_format();
             SendMessageW(bodyEdit,EM_SETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&format));
         }
-        paper.set_font(quoteLabel);
         paper.set_font(quoteEdit);
-        update_quote_button();
         SendMessageW(bodyEdit,EM_SETMARGINS,EC_LEFTMARGIN | EC_RIGHTMARGIN,
             MAKELPARAM(paper.px(ui::space::sm),paper.px(ui::space::sm)));
-        constexpr ui::ToolIcon labelIcons[]{ui::ToolIcon::mailAccount,ui::ToolIcon::files,ui::ToolIcon::hide,ui::ToolIcon::edit};
-        for (size_t i = 0; i < labels.size(); ++i) ui::style_dialog_label(labels[i],paper,labelIcons[i]);
+        for (size_t i = 0; i < 3; ++i)
+            (void)ui::style_tool_button(labels[i],paper,ui::ToolIcon::addressBook,ui::ToolLabel::flatOutlined);
+        paper.set_font(senderButton);
+        (void)ui::style_tool_button(senderButton,paper,ui::ToolIcon::mailAccount,ui::ToolLabel::flatOutlined);
+        ui::style_dialog_label(labels[3],paper,ui::ToolIcon::edit);
+        paper.set_font(sendButton);
+        constexpr std::array icons{ui::ToolIcon::mailSend};
+        ui::Context sendIcon;
+        if (sendIcon.update_resources(MulDiv(paper.dpi(),3,2),paper.theme())) {
+            const auto images = ui::make_tool_images(window,sendIcon,icons,ui::metrics::commandIcon);
+            if (images) {
+                BUTTON_IMAGELIST list{images,{0,paper.px(14),0,paper.px(4)},BUTTON_IMAGELIST_ALIGN_TOP};
+                Button_SetImageList(sendButton,&list);
+                if (sendImages) ImageList_Destroy(sendImages);
+                sendImages = images;
+            }
+        }
         ui::style_dialog_label(attachmentLabel,paper,ui::ToolIcon::files);
         for (const auto& [item, icon, label] :
-             {std::tuple{sendButton,ui::ToolIcon::mailSend,ui::ToolLabel::besideIcon},
-              std::tuple{senderButton,ui::ToolIcon::mailAccount,ui::ToolLabel::menu},
-              std::tuple{addressButton,ui::ToolIcon::addressBook,ui::ToolLabel::besideIcon},
-              std::tuple{signatureButton,ui::ToolIcon::edit,ui::ToolLabel::menu},
-              std::tuple{searchButton,ui::ToolIcon::search,ui::ToolLabel::iconMenu},
+             {std::tuple{searchButton,ui::ToolIcon::search,ui::ToolLabel::iconMenu},
               std::tuple{composeSettingsButton,ui::ToolIcon::settings,ui::ToolLabel::iconMenu},
               std::tuple{attachButton,ui::ToolIcon::files,ui::ToolLabel::besideIcon},
               std::tuple{imageButton,ui::ToolIcon::imageInsert,ui::ToolLabel::iconOnly},
               std::tuple{imageResizeButton,ui::ToolIcon::imageResize,ui::ToolLabel::iconOnly},
-              std::tuple{familyButton,ui::ToolIcon::textTool,ui::ToolLabel::besideIcon},
               std::tuple{linkButton,ui::ToolIcon::hyperlink,ui::ToolLabel::iconOnly},
               std::tuple{outdentButton,ui::ToolIcon::indentDecrease,ui::ToolLabel::iconOnly},
               std::tuple{indentButton,ui::ToolIcon::indentIncrease,ui::ToolLabel::iconOnly},
               std::tuple{spacingButton,ui::ToolIcon::lineSpacing,ui::ToolLabel::iconMenu},
               std::tuple{formatCopyButton,ui::ToolIcon::brush,ui::ToolLabel::iconOnly},
               std::tuple{clearFormatButton,ui::ToolIcon::eraser,ui::ToolLabel::iconOnly},
-              std::tuple{sizeButton,ui::ToolIcon::textTool,ui::ToolLabel::iconOnly},
               std::tuple{colorButton,ui::ToolIcon::textTool,ui::ToolLabel::colorIcon},
               std::tuple{colorMenuButton,ui::ToolIcon::chevronDown,ui::ToolLabel::iconOnly},
               std::tuple{highlightButton,ui::ToolIcon::highlight,ui::ToolLabel::colorIcon},
@@ -5747,13 +5820,12 @@ struct Editor {
             ui::add_tooltip(item,tooltip ? tooltip : name);
             return item;
         };
-        sendButton = button(sendMail,L"보내기",L"보내기 (Ctrl+Enter)");
-        senderButton = button(chooseSender,L"보낸 사람");
-        addressButton = button(addressBook,L"주소록");
-        signatureButton = button(mailSignature,L"서명");
+        sendButton = button(sendMail,L"보내기(&S)",L"보내기 (Ctrl+Enter)");
+        senderButton = button(chooseSender,L"계정",L"발신 계정 선택");
+
         searchButton = button(searchBody,L"본문 찾기 및 바꾸기");
         composeSettingsButton = button(composeSettings,L"메일 작성 설정");
-        attachButton = button(attach,L"첨부…");
+        attachButton = button(attach,L"파일 첨부",L"파일 첨부…");
         imageButton = button(insertImage,L"이미지 삽입");
         imageResizeButton = button(resizeInlineImage,L"선택한 본문 이미지 크기");
         removeButton = button(removeFile,L"첨부 제거");
@@ -5765,9 +5837,7 @@ struct Editor {
             button(superscriptText,L"위 첨자 (Ctrl+Shift+=)"),button(subscriptText,L"아래 첨자 (Ctrl+=)")};
         alignmentButtons = {button(alignLeft,L"왼쪽 정렬"),button(alignCenter,L"가운데 정렬"),
             button(alignRight,L"오른쪽 정렬")};
-        sizeButton = button(sizeIcon,L"글자 크기");
-        ui::update_tooltip(sizeButton,L"글자 크기 (Ctrl+[ / ], Ctrl+Shift+< / >)");
-        familyButton = button(fontFamily,L"글꼴 선택");
+
         linkButton = button(insertLink,L"링크 삽입 또는 편집 (Ctrl+K)");
         outdentButton = button(decreaseIndent,L"들여쓰기 줄이기");
         indentButton = button(increaseIndent,L"들여쓰기 늘리기");
@@ -5793,18 +5863,23 @@ struct Editor {
         ShowWindow(tableBorderButton,SW_HIDE);
         ruleButton = button(insertRule,L"수평선 삽입");
         symbolButton = button(insertSymbol,L"유니코드 삽입");
-        fontSize = control(window,WC_EDITW,L"",WS_TABSTOP | ES_NUMBER | ES_CENTER,sizeField);
-        SendMessageW(fontSize,EM_SETLIMITTEXT,2,0);
-        spinSize = control(window,UPDOWN_CLASSW,L"글자 크기 조절",UDS_ARROWKEYS, sizeSpinner);
-        SendMessageW(spinSize,UDM_SETRANGE32,minimumFontSize,maximumFontSize);
+        familyCombo = control(window,WC_COMBOBOXW,L"글꼴",WS_TABSTOP|CBS_DROPDOWNLIST|CBS_SORT|WS_VSCROLL,fontFamily);
+        sizeCombo = control(window,WC_COMBOBOXW,L"글자 크기",WS_TABSTOP|CBS_DROPDOWN|WS_VSCROLL,sizeField);
+        COMBOBOXINFO info{sizeof(info)};
+        if (!GetComboBoxInfo(sizeCombo,&info)) throw Error(L"글자 크기 입력란을 만들 수 없습니다.");
+        fontSize = info.hwndItem;
+        SetWindowLongPtrW(fontSize,GWL_STYLE,(GetWindowLongPtrW(fontSize,GWL_STYLE)&~LONG_PTR(ES_NOHIDESEL))|ES_NUMBER);
+        SendMessageW(sizeCombo,CB_LIMITTEXT,2,0);
+        for (auto points : fontPresets)
+            SendMessageW(sizeCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(std::to_wstring(points).c_str()));
+        ui::add_tooltip(familyCombo,L"글꼴");
+        ui::add_tooltip(sizeCombo,L"글자 크기 (Ctrl+[ / ], Ctrl+Shift+< / >)");
         SetWindowSubclass(fontSize,font_size_proc,1,0);
-        formatBox = control(window,WC_COMBOBOXW,L"본문 형식",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,format);
-        SendMessageW(formatBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"본문"));
-        SendMessageW(formatBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"HTML 원본"));
-        SendMessageW(formatBox,CB_SETMINVISIBLE,2,0);
         const wchar_t* names[]{L"받는 사람",L"참조",L"숨은 참조",L"제목"};
         for (size_t i = 0; i < fields.size(); ++i) {
-            labels[i] = control(window,WC_STATICW,names[i],SS_NOPREFIX | SS_CENTERIMAGE);
+            constexpr int pickCommands[]{pickTo,pickCc,pickBcc};
+            labels[i] = i < 3 ? button(pickCommands[i],names[i],L"주소록에서 선택")
+                              : control(window,WC_STATICW,names[i],SS_NOPREFIX | SS_CENTERIMAGE);
             fields[i] = control(window,MSFTEDIT_CLASS,L"",
                 WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,to+static_cast<int>(i));
             SendMessageW(fields[i],EM_SETEVENTMASK,0,ENM_CHANGE);
@@ -5814,7 +5889,7 @@ struct Editor {
             if (i < 3) SetWindowSubclass(fields[i],recipients_proc,1,reinterpret_cast<DWORD_PTR>(this));
         }
         bodyEdit = control(window,MSFTEDIT_CLASS,L"",
-            WS_BORDER | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+            WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
                 ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,body);
         SetWindowSubclass(bodyEdit,body_proc,1,reinterpret_cast<DWORD_PTR>(this));
         SendMessageW(bodyEdit,EM_SETTEXTMODE,TM_RICHTEXT | TM_MULTILEVELUNDO,0);
@@ -5822,9 +5897,8 @@ struct Editor {
         SendMessageW(bodyEdit,EM_EXLIMITTEXT,0,wire::limit);
         SendMessageW(bodyEdit,EM_SETEVENTMASK,0,ENM_CHANGE | ENM_SELCHANGE);
         SendMessageW(bodyEdit,EM_SETBKGNDCOLOR,0,ui::documentPaper);
-        quoteLabel = button(toggleOriginalQuote,L"원본 본문 펼치기");
         quoteEdit = control(window,MSFTEDIT_CLASS,L"",
-            WS_BORDER | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY);
+            WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY);
         SendMessageW(quoteEdit,EM_EXLIMITTEXT,0,wire::limit);
         SendMessageW(quoteEdit,EM_SETBKGNDCOLOR,0,ui::documentPaper);
         attachmentLabel = control(window,WC_STATICW,L"첨부 파일",SS_NOPREFIX | SS_CENTERIMAGE);
@@ -5836,7 +5910,7 @@ struct Editor {
             WS_BORDER | WS_CLIPSIBLINGS | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT | WS_VSCROLL,
             contactSuggestions);
         ShowWindow(suggestions,SW_HIDE);
-        toolbar.attach(window,core,toolbarSettings);
+
         formatting.attach(window,core,formattingSettings);
         DragAcceptFiles(window,TRUE);
         for (const auto edit : {bodyEdit,fields[0],fields[1],fields[2],fields[3]}) {
@@ -5853,10 +5927,7 @@ struct Editor {
         const auto format = profile.rich_format();
         const auto wasLoading = std::exchange(loading,true);
         if (!GetWindowTextLengthW(bodyEdit)) {
-            CHARFORMAT2W standard{sizeof(standard)};
-            SendMessageW(bodyEdit,EM_GETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&standard));
             initialBodyFormat = profile;
-            standardBodyFormat = standard;
             SendMessageW(bodyEdit,EM_SETCHARFORMAT,SCF_DEFAULT,reinterpret_cast<LPARAM>(&format));
         }
         SendMessageW(bodyEdit,EM_SETSEL,0,0);
@@ -5976,12 +6047,18 @@ struct Editor {
     void compose_settings_menu() {
         const auto menu = CreatePopupMenu();
         if (!menu) return;
+        AppendMenuW(menu,MF_STRING,saveDraft,L"초안 저장\tCtrl+S");
+        AppendMenuW(menu,MF_STRING,format,html ? L"본문 편집으로 전환" : L"HTML 원본 편집");
+        const auto signature = read_signature();
+        AppendMenuW(menu,MF_STRING | (html || signature.body.find_first_not_of(L" \t\r\n") == std::wstring::npos ?
+            MF_GRAYED : 0),insertSignature,L"서명 삽입");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         const auto current = html ? std::nullopt : current_compose_format();
         AppendMenuW(menu,MF_STRING | (current ? 0 : MF_GRAYED),rememberComposeFormat,L"새 메일 기본 서식으로 저장");
         AppendMenuW(menu,MF_STRING | (current ? 0 : MF_GRAYED),rememberReplyFormat,L"회신·전달 기본 서식으로 저장");
-        AppendMenuW(menu,MF_STRING | (read_compose_format().valid() ? 0 : MF_GRAYED),
+        AppendMenuW(menu,MF_STRING | (saved_compose_format().valid() ? 0 : MF_GRAYED),
             resetComposeFormat,L"새 메일 기본 서식 초기화");
-        AppendMenuW(menu,MF_STRING | (read_compose_format(true).valid() ? 0 : MF_GRAYED),
+        AppendMenuW(menu,MF_STRING | (saved_compose_format(true).valid() ? 0 : MF_GRAYED),
             resetReplyFormat,L"회신·전달 기본 서식 초기화");
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         AppendMenuW(menu,MF_STRING,checkSpelling,L"맞춤법 검사…");
@@ -5990,6 +6067,16 @@ struct Editor {
         const auto selected = formatting_menu(composeSettingsButton,menu);
         DestroyMenu(menu);
         if (!selected) return;
+        if (selected == saveDraft || selected == format) {
+            click(selected,0);
+            return;
+        }
+        if (selected == insertSignature) {
+            SetFocus(bodyEdit);
+            SendMessageW(bodyEdit,EM_STOPGROUPTYPING,0,0);
+            SendMessageW(bodyEdit,EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(signature.body.c_str()));
+            return;
+        }
         if (selected == checkSpelling) {
             check_spelling();
             return;
@@ -6100,32 +6187,6 @@ struct Editor {
         loading = false;
         bodyChanged = true;
     }
-    void signature_menu() {
-        auto signature = read_signature();
-        const auto menu = CreatePopupMenu();
-        if (!menu) return;
-        const bool available = !html && signature.body.find_first_not_of(L" \t\r\n") != std::wstring::npos;
-        AppendMenuW(menu,MF_STRING | (available ? 0 : MF_GRAYED),insertSignature,L"서명 삽입");
-        AppendMenuW(menu,MF_STRING,editSignature,L"서명 설정…");
-        RECT bounds{};
-        GetWindowRect(signatureButton,&bounds);
-        const auto selected = ui::track_popup_menu(core,menu,TPM_LEFTALIGN | TPM_RIGHTBUTTON,bounds.left,bounds.bottom,
-            window,{{insertSignature,ui::ToolIcon::edit},{editSignature,ui::ToolIcon::settings}},signatureButton);
-        DestroyMenu(menu);
-        if (selected == editSignature) {
-            if (const auto change = choose_signature(window,core.theme(),std::move(signature))) {
-                const auto value = std::wstring{change->newMail ? L'1' : L'0',change->replies ? L'1' : L'0',L'\n'}+
-                    change->body;
-                if (!ui::write_setting_text(mailSettings,L"MailSignature",value.c_str()))
-                    throw Error(L"메일 서명 설정을 저장하지 못했습니다.");
-            }
-        }
-        if (selected == insertSignature && available) {
-            SetFocus(bodyEdit);
-            SendMessageW(bodyEdit,EM_STOPGROUPTYPING,0,0);
-            SendMessageW(bodyEdit,EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(signature.body.c_str()));
-        }
-    }
     void open_existing() {
         if (mode == L"new") {
             set_initial_compose_format(read_compose_format());
@@ -6177,7 +6238,7 @@ struct Editor {
     }
     void update_sender_caption() {
         const auto address = from_utf8(document.from);
-        SetWindowTextW(senderButton,address.empty() ? L"보낸 사람" : address.c_str());
+        ui::update_tooltip(senderButton,address.empty() ? L"발신 계정 선택" : address.c_str());
     }
     void choose_sender() {
         const auto accounts = sender_accounts(cli);
@@ -6503,7 +6564,7 @@ struct Editor {
             preparingBody = false;
             update();
             if (!failure.empty()) {
-                SendMessageW(formatBox,CB_SETCURSEL,1,0);
+
                 SetWindowTextW(status,L"HTML 원본을 유지했습니다.");
                 throw Error(failure);
             }
@@ -6819,20 +6880,24 @@ struct Editor {
     void click(int action, int state) {
         if (deliveryState != DeliveryState::draft && action != sendMail && action != extract &&
             action != openAttachment && action != files && action != searchBody && action != findBody &&
-            action != toggleOriginalQuote && action != copyText && action != selectText) return;
+            action != copyText && action != selectText) return;
         if (action == sizeField) {
-            if (state == EN_CHANGE && !syncingSize && GetFocus() == fontSize) sizeEdited = true;
-            if (state == EN_KILLFOCUS && sizeEdited) {
+            if (state == CBN_EDITCHANGE && !syncingSize) sizeEdited = true;
+            if (state == CBN_SELENDOK && !html) {
+                const auto index = SendMessageW(sizeCombo,CB_GETCURSEL,0,0);
+                if (index >= 0 && static_cast<size_t>(index) < std::size(fontPresets)) {
+                    apply_font_size(fontPresets[index]);
+                    SetFocus(bodyEdit);
+                }
+            }
+            if (state == CBN_KILLFOCUS && sizeEdited) {
                 if (GetWindowTextLengthW(fontSize)) apply_font_size(font_points());
                 else {
                     sizeEdited = false;
                     update_edit_buttons();
                 }
             }
-            if (state == EN_SETFOCUS || state == EN_KILLFOCUS) {
-                const auto bounds = formatting.item(0,1);
-                InvalidateRect(window,&bounds,FALSE);
-            }
+            if (state == CBN_KILLFOCUS) SendMessageW(fontSize,EM_SETSEL,static_cast<WPARAM>(-1),0);
             return;
         }
         if (!loading && state == EN_CHANGE && (action == body || (action >= to && action <= subject))) {
@@ -6850,14 +6915,13 @@ struct Editor {
             focusedTextEdit = action == body ? bodyEdit : fields[action - to];
             update_history_buttons();
         }
-        if (action == format && state == CBN_SELCHANGE) change_format();
+        if (action == format) change_format();
         if (action >= to && action <= bcc && state == EN_SETFOCUS) recipientField = action - to;
         if (action >= to && action <= bcc && state == EN_KILLFOCUS && GetFocus() != suggestions) hide_suggestions();
-        if (action == addressBook) {
+        if (action == pickTo || action == pickCc || action == pickBcc) {
             hide_suggestions();
-            const auto initial = recipientField;
-            if (worker.joinable()) (void)ui::show_address_book(window,core.theme(),false);
-            else {
+            const size_t initial = action == pickTo ? 0 : action == pickCc ? 1 : 2;
+            if (!worker.joinable() || autoSaving) {
                 const auto picked = ui::pick_mail_recipients(window,core.theme(),initial);
                 std::array<std::wstring,3> results;
                 for (size_t i=0; i<picked.size(); ++i) {
@@ -6891,12 +6955,6 @@ struct Editor {
         if (action == extract) use_attachment(false);
         if (action == openAttachment || (action == files && state == LBN_DBLCLK)) use_attachment(true);
         if (action == searchBody) body_search_menu();
-        if (action == toggleOriginalQuote && quote && !html) {
-            quoteExpanded = !quoteExpanded;
-            fill_expanded_quote();
-            update_quote_button();
-            layout();
-        }
         if (action == pasteTableData) paste_table_data();
         if (action == chooseSender && !worker.joinable()) choose_sender();
         if (action == findBody || action == replaceBody) show_body_search(action == replaceBody);
@@ -6930,7 +6988,7 @@ struct Editor {
         }
         if (action == pasteText && autoSaving && paste_file_list()) return;
         if (worker.joinable()) return;
-        if (action == mailSignature) signature_menu();
+
         if (action == recoverDraft && draftConflict) {
             persist(false,false,true,true);
             manualDraftSave = autoSaving;
@@ -6943,10 +7001,6 @@ struct Editor {
                     throw Error(L"맞춤법 옵션을 저장하지 못했습니다.");
             }
             return;
-        }
-        if (action == sizeIcon && !html) {
-            SetFocus(fontSize);
-            SendMessageW(fontSize,EM_SETSEL,0,-1);
         }
         if (action >= alignLeft && action <= alignRight && !html) {
             SetFocus(bodyEdit);
@@ -6965,7 +7019,10 @@ struct Editor {
             if (clear_body_formatting(bodyEdit) && selection.cpMin != selection.cpMax) mark_dirty(true);
             update_edit_buttons();
         }
-        if (action == fontFamily && !html) select_font_family();
+        if (action == fontFamily && !html) {
+            if (state == CBN_DROPDOWN) load_families();
+            if (state == CBN_SELENDOK) select_font_family();
+        }
         if (action == insertLink && !html) edit_link();
         if ((action == decreaseIndent || action == increaseIndent) && !html) {
             SetFocus(bodyEdit);
@@ -7014,6 +7071,8 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     }
     if (!editor) return DefWindowProcW(hwnd,message,wp,lp);
     try {
+        if (message >= WM_APP && editor->originalView && editor->originalView->handle(message,wp,editor->paper))
+            return 0;
         if (message >= 0xc000 && message == ui::FindReplaceDialog::notification()) {
             if (const auto* request = editor->findDialog.receive(lp)) editor->body_search(*request);
             return 0;
@@ -7025,6 +7084,10 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             [[fallthrough]];
         case ui::toolbar_rows_changed: editor->hide_suggestions(); editor->layout(); return 0;
         case fitComposeBody: editor->give_body_room(); return 0;
+        case resizeReplyBody:
+            editor->resizePending = false;
+            if (editor->quote && !editor->html) editor->place_body(false);
+            return 0;
         case WM_SIZING:
             if (editor->status) {
                 auto& bounds = *reinterpret_cast<RECT*>(lp);
@@ -7060,9 +7123,12 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_NOTIFY:
             if (const auto* note = reinterpret_cast<const NMHDR*>(lp);
-                note->hwndFrom == editor->spinSize && note->code == UDN_DELTAPOS) {
-                editor->adjust_font_size(reinterpret_cast<const NMUPDOWN*>(lp)->iDelta);
-                return TRUE;
+                note->hwndFrom == editor->bodyEdit && note->code == EN_REQUESTRESIZE) {
+                const auto& rc = reinterpret_cast<const REQRESIZE*>(lp)->rc;
+                editor->contentHeight = std::max(0L,rc.bottom-rc.top);
+                if (!editor->resizePending)
+                    editor->resizePending = PostMessageW(hwnd,resizeReplyBody,0,0) != FALSE;
+                return 0;
             }
             if (const auto* note = reinterpret_cast<const NMHDR*>(lp);
                 note->hwndFrom == editor->bodyEdit && note->code == EN_SELCHANGE && !editor->loading) {
@@ -7137,16 +7203,13 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             RECT area{};
             GetClientRect(hwnd,&area);
             ui::fill(dc,paint.rcPaint,editor->core.colors().canvas);
-            const auto toolbarBottom=editor->core.px(editor->toolbarHeight);
+            const auto toolbarBottom=editor->formattingBand.bottom;
             ui::fill(dc,{area.left,toolbarBottom,area.right,editor->statusBand.top},ui::documentPaper);
+            ui::fill(dc,editor->subjectRule,editor->paper.colors().line);
             ui::paint_status_bar(dc,editor->statusBand,editor->core);
-            area.bottom=toolbarBottom;
-            ui::paint_toolbar(dc,area,editor->core,{});
-            editor->toolbar.paint(dc);
             ui::paint_toolbar(dc,editor->formattingBand,editor->core,{});
             editor->formatting.paint(dc);
-            ui::paint_toolbar_field(dc,editor->formatting.item(0,1),editor->core,
-                GetFocus() == editor->fontSize,false);
+            // Both combo boxes own their frame, including the drop arrow.
             EndPaint(hwnd,&paint);
             return 0;
         }
@@ -7157,7 +7220,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             const bool onPaper = item == editor->bodyEdit || item == editor->attachments || item == editor->suggestions ||
                 std::ranges::find(editor->fields,item) != editor->fields.end() ||
                 std::ranges::find(editor->labels,item) != editor->labels.end() || item == editor->attachmentLabel ||
-                item == editor->quoteLabel || item == editor->quoteEdit;
+                item == editor->quoteEdit;
             return reinterpret_cast<LRESULT>(onPaper ? ui::document_edit_colors(dc) : ui::edit_colors(editor->core,dc));
         }
         case WM_CLOSE:
@@ -7177,6 +7240,8 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            if (editor->sendImages) ImageList_Destroy(editor->sendImages);
+            if (editor->originalView) editor->originalView->close();
             if (const auto dialog = editor->findDialog.window()) SendMessageW(dialog,WM_CLOSE,0,0);
             if (editor->suggestionWorker.joinable()) {
                 editor->suggestionWorker.request_stop();
@@ -7194,6 +7259,14 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd,message,wp,lp);
 }
+}
+
+void configure_mail_signature(HWND owner,fw3::ui::Theme theme) {
+    if (auto change = choose_signature(owner,theme,read_signature())) {
+        const auto value = std::wstring{change->newMail ? L'1' : L'0',change->replies ? L'1' : L'0',L'\n'} + change->body;
+        if (!ui::write_setting_text(mailSettings,L"MailSignature",value.c_str()))
+            MessageBoxW(owner,L"메일 서명 설정을 저장하지 못했습니다.",L"서명 설정",MB_OK|MB_ICONERROR);
+    }
 }
 
 DWORD color_argb(COLORREF color) {
@@ -7224,11 +7297,12 @@ void new_mail_document() {
     if (!fw3::app::launch(fw3::app::executable(),args)) throw Error(L"메일 작성 창을 시작할 수 없습니다.");
 }
 
-int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show) {
+int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show, QuotePreview* preview) {
     const INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_UPDOWN_CLASS};
     InitCommonControlsEx(&controls);
     if (args.empty()) throw Error(L"메일 문서 열기 모드가 필요합니다.");
     Editor editor;
+    editor.originalView = preview;
     editor.mode = args[0];
     size_t i=1;
     if (editor.mode != L"new") {
@@ -7311,17 +7385,32 @@ int run_mail_document(HINSTANCE instance, std::span<wchar_t*> args, int show) {
         } else if (clipboard) {
             SendMessageW(msg.hwnd,clipboard,0,0);
         } else if (msg.hwnd == editor.fontSize && msg.message == WM_KEYDOWN &&
+            !SendMessageW(editor.sizeCombo,CB_GETDROPPEDSTATE,0,0) &&
             (msg.wParam == VK_RETURN || msg.wParam == VK_UP || msg.wParam == VK_DOWN)) {
             const int change = msg.wParam == VK_UP ? 1 : msg.wParam == VK_DOWN ? -1 : 0;
             if (change) editor.adjust_font_size(change);
             else if (editor.sizeEdited && GetWindowTextLengthW(editor.fontSize)) editor.apply_font_size(editor.font_points());
             if (!change) SetFocus(editor.bodyEdit);
-        } else if (msg.hwnd == editor.bodyEdit && msg.message == WM_KEYDOWN && msg.wParam == VK_TAB &&
-                   editor.in_table()) {
-            if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
-                !editor.navigate_table(GetKeyState(VK_SHIFT) < 0)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        } else if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && GetKeyState(VK_MENU) >= 0 &&
+                   (msg.hwnd == editor.bodyEdit || std::ranges::find(editor.fields,msg.hwnd) != editor.fields.end())) {
+            const bool back = GetKeyState(VK_SHIFT) < 0;
+            const bool control = GetKeyState(VK_CONTROL) < 0;
+            editor.hide_suggestions();
+            if (msg.hwnd != editor.bodyEdit) {
+                const auto index = std::ranges::find(editor.fields,msg.hwnd)-editor.fields.begin();
+                if (back && !index) SetFocus(editor.labels.front());
+                else if (!back && index == 3) SetFocus(editor.bodyEdit);
+                else SetFocus(editor.fields[index+(back ? -1 : 1)]);
+            } else if (editor.in_table() && !control) {
+                editor.navigate_table(back);
+            } else if (back && !control) {
+                SetFocus(editor.fields.back());
+            } else if (!(GetWindowLongPtrW(editor.bodyEdit,GWL_STYLE) & ES_READONLY) &&
+                       !editor.imageDrag && !editor.tableResize) {
+                editor.cancel_format_copy();
+                // An isolated WM_CHAR for Tab can be ignored after ordinary typing.
+                SendMessageW(editor.bodyEdit,EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(L"\t"));
+                SendMessageW(editor.bodyEdit,EM_SCROLLCARET,0,0);
             }
         } else if (msg.hwnd == editor.attachments && msg.message == WM_KEYDOWN && msg.wParam == VK_DELETE) {
             editor.click(removeFile,0);

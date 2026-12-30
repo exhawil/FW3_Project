@@ -27,6 +27,7 @@ struct GpuView::State {
     ComPtr<ID2D1DeviceContext> context;
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID2D1Bitmap1> target, bitmap;
+    ComPtr<ID2D1SolidColorBrush> matte;
     std::weak_ptr<Image> uploaded;
     FsrView fsr;
     SIZE size{};
@@ -93,7 +94,7 @@ struct GpuView::State {
         return SUCCEEDED(swap->ResizeBuffers(0, static_cast<UINT>(dimensions.cx),
             static_cast<UINT>(dimensions.cy), DXGI_FORMAT_UNKNOWN, 0)) && bind(dimensions);
     }
-    bool draw(const std::shared_ptr<Image>& image, DrawRegion region, ViewTransform transform, Filter filter, COLORREF background) {
+    bool draw(const std::shared_ptr<Image>& image, DrawRegion region, ViewTransform transform, Filter filter, COLORREF canvas, COLORREF background) {
         ID2D1Bitmap1* upscaled = nullptr;
         if (filter == Filter::fsr) {
             if (region.visible() && region.right - region.left > region.sourceRight - region.sourceLeft + 0.5 &&
@@ -113,18 +114,28 @@ struct GpuView::State {
         }
         constexpr D2D1_INTERPOLATION_MODE methods[] = {D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC};
+        const auto color = [](COLORREF c) {
+            return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f);
+        };
+        const bool fillImage = region.visible() && canvas != background;
+        if (fillImage) {
+            if (matte) matte->SetColor(color(background));
+            else if (FAILED(context->CreateSolidColorBrush(color(background), &matte))) return false;
+        }
         context->BeginDraw();
-        context->Clear(D2D1::ColorF(GetRValue(background) / 255.f, GetGValue(background) / 255.f,
-                                   GetBValue(background) / 255.f));
+        context->Clear(color(canvas));
         context->SetTransform(D2D1::Matrix3x2F(float(transform.m11), float(transform.m12), float(transform.m21),
                                              float(transform.m22), float(transform.x), float(transform.y)));
+        // Use the same transform and pixel bounds as the image, including FSR rounding.
+        const auto dst = upscaled
+            ? D2D1::RectF(float(std::lround(region.left)), float(std::lround(region.top)),
+                          float(std::lround(region.right)), float(std::lround(region.bottom)))
+            : D2D1::RectF(float(region.left), float(region.top), float(region.right), float(region.bottom));
+        if (fillImage) context->FillRectangle(dst, matte.Get());
         if (upscaled) {
-            const auto dst = D2D1::RectF(float(std::lround(region.left)), float(std::lround(region.top)),
-                float(std::lround(region.right)), float(std::lround(region.bottom)));
             const auto sampling = transform.active() ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
             context->DrawBitmap(upscaled, &dst, 1.f, sampling, nullptr, nullptr);
         } else if (region.visible()) {
-            const auto dst = D2D1::RectF(float(region.left), float(region.top), float(region.right), float(region.bottom));
             const auto src = D2D1::RectF(float(region.sourceLeft), float(region.sourceTop),
                                          float(region.sourceRight), float(region.sourceBottom));
             context->DrawBitmap(bitmap.Get(), dst, 1.f, methods[static_cast<size_t>(filter)], src);
@@ -163,11 +174,11 @@ bool GpuView::collect() {
 }
 
 bool GpuView::paint(HWND output, SIZE size, const std::shared_ptr<Image>& image,
-                    DrawRegion region, ViewTransform transform, Filter filter, COLORREF background) {
+                    DrawRegion region, ViewTransform transform, Filter filter, COLORREF canvas, COLORREF background) {
     if (size.cx <= 0 || size.cy <= 0 || GetTickCount64() < retryAt) return false;
     if (!state) return false;
     if (!state->swap && !state->initialize(output, size)) state.reset();
-    if (state && state->resize(size) && state->draw(image, region, transform, filter, background)) return true;
+    if (state && state->resize(size) && state->draw(image, region, transform, filter, canvas, background)) return true;
     state.reset();
     retryAt = GetTickCount64() + 1000;
     return false;

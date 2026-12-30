@@ -184,7 +184,11 @@ void DockPane::change_side(DockSide side,const POINT* at) {
 }
 
 void DockPane::place(RECT area) {
-    if(window_ && placement_.side!=DockSide::floating && placement_.visible) ui::place(window_,area);
+    if(!window_ || placement_.side==DockSide::floating || !placement_.visible) return;
+    // A composited pane can move and resize together when the tab strip
+    // appears. Copying its old pixels also copies stale child controls.
+    const WindowPlacement pane{window_,area};
+    place_windows({&pane,1});
 }
 
 RECT DockPane::body() const {

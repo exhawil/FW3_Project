@@ -69,6 +69,7 @@ std::string fit_media(std::string_view html) {
         ":root :is(img,svg,video,canvas,object,embed){"
         "max-width:min(100%,calc(100vw - 16px))!important;height:auto!important}"
         ":root table{max-width:100%}"
+        "img:focus{outline:2px solid Highlight!important;outline-offset:-2px}"
         ".fw3-quote-headers .fw3-quote-recipients>summary{cursor:pointer}"
         ".fw3-quote-headers .fw3-quote-recipients>summary::marker,"
         ".fw3-quote-headers .fw3-quote-expand,.fw3-quote-headers .fw3-quote-collapse{color:#2452cd}"
@@ -401,6 +402,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
     }
 
     void cancel_image_requests() {
+        pendingCopy.reset();
         auto pending = std::move(requests);
         requests.clear();
         queuedImages.clear();
@@ -601,11 +603,55 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
             });
         view->CallDevToolsProtocolMethod(L"Page.getFrameTree",L"{}",callback.Get());
     }
+    DWORD copySequence{};
+    std::shared_ptr<DWORD> pendingCopy;
+    void install_selection() {
+        // Fixed host code only. Mail scripts, host objects and web messages stay disabled.
+        view->ExecuteScript(L"for(const img of document.images) if(!img.closest('a[href]')) img.tabIndex=0",nullptr);
+    }
+    static constexpr auto selectionQuery = LR"JS((() => {
+                const sel = getSelection();
+                const img = document.activeElement;
+                if (sel.isCollapsed && img instanceof HTMLImageElement && img.naturalWidth)
+                    return {image:img.currentSrc};
+                if (!sel.rangeCount || sel.isCollapsed) return;
+                const text = sel.toString();
+                if (!text) {
+                    const fragment = sel.getRangeAt(0).cloneContents();
+                    const imgs = fragment.querySelectorAll('img');
+                    if (imgs.length === 1) return {image:imgs[0].src};
+                }
+                if (!text.includes('\n\n')) return;
+                const range = sel.getRangeAt(0);
+                const paragraph = node => (node.nodeType === 1 ? node : node.parentElement)?.closest('p');
+                const first = paragraph(range.startContainer);
+                const last = paragraph(range.endContainer);
+                if (!first || !last || first === last) return;
+                // Chromium inserts an extra LF between paragraphs even when Word
+                // gives them zero spacing. Only correct verified paragraph boundaries.
+                let fixed = '', offset = 0;
+                for (let p = first; p !== last; p = p.nextElementSibling) {
+                    const next = p.nextElementSibling;
+                    if (!next || next.tagName !== 'P') return;
+                    const split = text.indexOf('\n\n', offset);
+                    if (split < 0) return;
+                    const line = text.slice(offset,split);
+                    if (!line || !(p === first ? p.innerText.endsWith(line) : p.innerText === line)) return;
+                    fixed += line + (getComputedStyle(p).marginBottom === '0px' &&
+                        getComputedStyle(next).marginTop === '0px' ? '\n' : '\n\n');
+                    offset = split+2;
+                }
+                if (!last.innerText.startsWith(text.slice(offset))) return;
+                fixed += text.slice(offset);
+                if (fixed === text) return;
+                return {text,fixed};
+        })())JS";
     void complete(bool success) {
         loaded = success && mail;
         // Fit independently. A reused surface can still show the previous frame
         // at DOMContentLoaded. Only synchronize when switching messages.
         if (loaded) {
+            install_selection();
             remember_frame();
             fit_document();
             if (switchingMessage && revealFrame.request(parent,htmlFrameReady,0)) return;
@@ -636,6 +682,7 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                 if (FAILED(hr)) state->load_document();
                 else {
                     state->loaded = true;
+                    state->install_selection();
                     state->fit_document();
                     // The initial sandbox is empty. Only an existing message
                     // needs a frame handoff, including a cached first viewport.
@@ -692,6 +739,14 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
             status == 200 ? L"OK" : L"Forbidden",headers,&response);
         return FAILED(hr) ? hr : args->put_Response(response.Get());
     }
+    const HtmlImage* inline_image(std::wstring_view url) const {
+        if (!mail || assets.empty() || !url.starts_with(assets)) return nullptr;
+        size_t index{};
+        const auto number = utf8(url.substr(assets.size()));
+        const auto parsed = std::from_chars(number.data(),number.data()+number.size(),index);
+        return parsed.ec == std::errc{} && parsed.ptr == number.data()+number.size() && index < mail->images.size()
+            ? &mail->images[index] : nullptr;
+    }
     HRESULT resource(ICoreWebView2WebResourceRequestedEventArgs* args) {
         ComPtr<ICoreWebView2WebResourceRequest> request;
         if (FAILED(args->get_Request(&request))) return E_FAIL;
@@ -711,15 +766,11 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
             serving = true;
             return respond(args,fit_media(organized ? mail->organizedBody : mail->body),headers.c_str());
         }
-        if (mail && !assets.empty() && url.starts_with(assets) && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) {
-            size_t index{};
-            const auto number = utf8(url.substr(assets.size()));
-            const auto parsed = std::from_chars(number.data(),number.data()+number.size(),index);
-            if (parsed.ec == std::errc{} && parsed.ptr == number.data()+number.size() && index < mail->images.size()) {
-                const auto& image = mail->images[index];
-                const auto headers = L"Content-Type: " + wide(image.type) +
+        if (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) {
+            if (const auto image = inline_image(url)) {
+                const auto headers = L"Content-Type: " + wide(image->type) +
                     L"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff";
-                return respond(args,image.bytes,headers.c_str());
+                return respond(args,image->bytes,headers.c_str());
             }
         }
         if (mail && external && serving && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE &&
@@ -785,11 +836,16 @@ struct HtmlPreview::State : std::enable_shared_from_this<HtmlPreview::State> {
                 const auto state = weak.lock();
                 COREWEBVIEW2_KEY_EVENT_KIND kind{};
                 UINT key{};
-                if (!state || !state->shortcutMessage || !state->interactive() ||
+                if (!state || !state->interactive() ||
                     FAILED(args->get_KeyEventKind(&kind)) || kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
                     FAILED(args->get_VirtualKey(&key)) || GetKeyState(VK_MENU) < 0) return S_OK;
                 const bool control = GetKeyState(VK_CONTROL) < 0;
                 const bool shift = GetKeyState(VK_SHIFT) < 0;
+                if (control && !shift && (key == 'C' || key == VK_INSERT)) {
+                    state->copySequence = GetClipboardSequenceNumber();
+                    PostMessageW(state->parent,htmlCopySelection,state->generation,0);
+                }
+                if (!state->shortcutMessage) return S_OK;
                 if (key == 'F' && control && !shift) {
                     PostMessageW(state->parent,state->shortcutMessage,static_cast<WPARAM>(PreviewShortcut::search),0);
                     return args->put_Handled(TRUE);
@@ -1011,10 +1067,12 @@ struct SurfaceDecode {
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))) ||
             FAILED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder)) ||
             FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) ||
-            w != static_cast<UINT>(result->width) || h != static_cast<UINT>(result->height) ||
+            (!result->width ? (!w || !h || w > 16384 || h > 16384 || w*h > 16000000) :
+                w != static_cast<UINT>(result->width) || h != static_cast<UINT>(result->height)) ||
             FAILED(factory->CreateFormatConverter(&converter)) ||
             FAILED(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppBGRA,WICBitmapDitherTypeNone,
                 nullptr,0,WICBitmapPaletteTypeCustom))) return;
+        if (!result->width) { result->width = w; result->height = h; }
         result->pixels.resize(w*h*4);
         if (SUCCEEDED(converter->CopyPixels(nullptr,w*4,w*h*4,result->pixels.data())))
             result->decoded.store(true,std::memory_order_release);
@@ -1087,6 +1145,128 @@ void HtmlPreview::finish_image_requests() {
     if (state_) state_->finish_image_requests();
 }
 
+namespace {
+void put_clipboard(UINT format,const void* bytes,size_t size) {
+    const auto block = GlobalAlloc(GMEM_MOVEABLE,size);
+    if (!block) return;
+    if (auto data = GlobalLock(block)) {
+        memcpy(data,bytes,size);
+        GlobalUnlock(block);
+        if (SetClipboardData(format,block)) return;
+    }
+    GlobalFree(block);
+}
+
+struct ImageCopy {
+    HWND owner{};
+    std::weak_ptr<DWORD> ticket;
+    HtmlImage image;
+    std::string key;
+    std::wstring url;
+
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE,void* context) noexcept {
+        std::unique_ptr<ImageCopy> task(static_cast<ImageCopy*>(context));
+        const auto hr = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        if (FAILED(hr)) return;
+        try {
+            if (!task->ticket.expired()) task->copy();
+        } catch (...) {}
+        CoUninitialize();
+    }
+    void copy();
+};
+
+void ImageCopy::copy() {
+    if (!url.empty()) {
+        auto cached = external_images::load(key,url);
+        if (!cached) return;
+        image = std::move(*cached);
+    }
+    if (image.bytes.empty() || image.bytes.size() > external_images::maxImageBytes) return;
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE*>(image.bytes.data()),static_cast<UINT>(image.bytes.size())));
+    if (!stream) return;
+    SurfaceDecode job{stream,std::make_shared<HtmlSurface>()};
+    job.decode();
+    const auto& bitmap = *job.result;
+    if (!bitmap.decoded || ticket.expired()) return;
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = bitmap.width;
+    info.biHeight = -bitmap.height;
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    std::vector<BYTE> dib(sizeof(info)+bitmap.pixels.size());
+    memcpy(dib.data(),&info,sizeof(info));
+    memcpy(dib.data()+sizeof(info),bitmap.pixels.data(),bitmap.pixels.size());
+    const auto sequence = ticket.lock();
+    if (!sequence || !IsWindow(owner) || !OpenClipboard(owner)) return;
+    if (*sequence == GetClipboardSequenceNumber() && EmptyClipboard()) {
+        put_clipboard(CF_DIB,dib.data(),dib.size());
+        if (image.type == "image/png") put_clipboard(RegisterClipboardFormatW(L"PNG"),image.bytes.data(),image.bytes.size());
+    }
+    CloseClipboard();
+}
+}
+
+void HtmlPreview::copy_selection(WPARAM generation) {
+    const auto state = state_;
+    if (!state || !state->interactive() || state->generation != generation) return;
+    state->pendingCopy.reset();
+    const auto done = Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [weak=state->weak_from_this(),generation,sequence=state->copySequence](HRESULT hr,PCWSTR value) noexcept -> HRESULT {
+            auto s = weak.lock();
+            if (!s || !s->interactive() || !s->mail || generation != s->generation || FAILED(hr) || !value) return S_OK;
+            try {
+                const auto data = nlohmann::json::parse(utf8(value));
+                if (data.contains("image")) {
+                    const auto src = data.at("image").get<std::string>();
+                    const auto url = wide(src);
+                    auto task = std::make_unique<ImageCopy>();
+                    if (const auto image = s->inline_image(url)) {
+                        if (image->bytes.size() > external_images::maxImageBytes) return S_OK;
+                        task->image = *image;
+                    } else if (s->external && web_address(url) && !url.starts_with(previewOrigin)) {
+                        task->key = s->messageKey;
+                        task->url = url;
+                    } else if (src.starts_with("data:image/") && src.size() < 2*external_images::maxImageBytes) {
+                        const auto pos = src.find(";base64,");
+                        if (pos == src.npos) return S_OK;
+                        task->image = {src.substr(5,pos-5),unbase64(src.substr(pos+8))};
+                    } else return S_OK;
+                    task->owner = s->parent;
+                    s->pendingCopy = std::make_shared<DWORD>(sequence);
+                    task->ticket = s->pendingCopy;
+                    auto raw = task.release();
+                    if (!TrySubmitThreadpoolCallback(ImageCopy::run,raw,nullptr)) delete raw;
+                } else if (data.contains("fixed")) {
+                    const auto crlf = [](const std::string& text) {
+                        std::wstring out;
+                        for (auto c : wide(text)) {
+                            if (c == L'\n') out += L'\r';
+                            out += c;
+                        }
+                        return out;
+                    };
+                    const auto expected = crlf(data.at("text").get<std::string>());
+                    const auto fixed = crlf(data.at("fixed").get<std::string>());
+                    if (GetClipboardSequenceNumber() != sequence && OpenClipboard(s->parent)) {
+                        auto block = GetClipboardData(CF_UNICODETEXT);
+                        if (auto text = static_cast<const wchar_t*>(GlobalLock(block))) {
+                            const bool match = GlobalSize(block) >= (expected.size()+1)*sizeof(wchar_t) &&
+                                !memcmp(text,expected.c_str(),(expected.size()+1)*sizeof(wchar_t));
+                            GlobalUnlock(block);
+                            if (match) put_clipboard(CF_UNICODETEXT,fixed.c_str(),(fixed.size()+1)*sizeof(wchar_t));
+                        }
+                        CloseClipboard();
+                    }
+                }
+            } catch (...) {}
+            return S_OK;
+        });
+    state->view->ExecuteScript(State::selectionQuery,done.Get());
+}
+
 void HtmlPreview::show_copy_menu(const fw3::ui::Context& core) {
     const auto state = state_;
     if (!state) return;
@@ -1103,8 +1283,11 @@ void HtmlPreview::show_copy_menu(const fw3::ui::Context& core) {
     const auto selected = fw3::ui::track_popup_menu(core,menu,TPM_RIGHTBUTTON,point.x,point.y,state->parent,
         {{copy,fw3::ui::ToolIcon::clipboard}});
     DestroyMenu(menu);
-    if (selected == copy && state->interactive() && request->generation == state->generation)
+    if (selected == copy && state->interactive() && request->generation == state->generation) {
+        state->copySequence = GetClipboardSequenceNumber();
         request->args->put_SelectedCommandId(request->command);
+        PostMessageW(state->parent,htmlCopySelection,state->generation,0);
+    }
 }
 
 void HtmlPreview::layout(RECT bounds,bool visible) {

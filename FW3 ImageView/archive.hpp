@@ -42,9 +42,11 @@ struct Content {
 struct Error {
     const wchar_t* message;
 };
+class Archive;
 struct Selection {
     uint32_t page = 0;
     std::wstring entry;
+    std::shared_ptr<Archive> gallery;
     bool specified() const { return page || !entry.empty(); }
 };
 
@@ -66,7 +68,11 @@ public:
 
 class Archive {
     FileHandle input, output, process;
+    std::mutex streamLock;
+    std::vector<Item> catalog(bool gallery);
 public:
+    std::vector<Item> galleryItems;
+    void connect_gallery();
     ~Archive();
     std::vector<Item> open(ArchiveJob& job, const fs::path& path);
     Content read(uint32_t index);

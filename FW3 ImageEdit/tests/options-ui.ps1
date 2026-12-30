@@ -6,6 +6,7 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class OptionTest {
+[DllImport("user32.dll",EntryPoint="GetWindowLongW")] public static extern int GetWindowLong(IntPtr h,int id);
 [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h,int m,int w,int l);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int m,int w,int l);
 [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageW")] public static extern IntPtr Set(IntPtr h,int m,int w,string l);
@@ -62,7 +63,7 @@ try{
     Start-Sleep -Milliseconds 1200
     $main=[IntPtr](& $ctl attach $process.Id info|ConvertFrom-Json).hwnd
     $view=[OptionTest]::FindWindowEx($main,0,'FW3ImageEdit.Canvas',0)
-    $panel=[OptionTest]::FindWindowEx($view,0,'Static',0)
+    $panel=[OptionTest]::FindWindowEx($main,0,'Static',0)
     Invoke-CommandId 828
     Assert-Field 1010 ''
     Set-Field 1011 '101'
@@ -130,6 +131,12 @@ try{
         Assert-Clear
         Invoke-CommandId 1120
         if([OptionTest]::Focus($main) -ne $view){throw 'Apply did not restore canvas focus'}
+        foreach($id in 1010,1011){
+            if([OptionTest]::GetWindowLong((Get-Field $id),-16) -band 0x10000000){
+                throw "Layer field $id still visible after apply"
+            }
+        }
+        if(!(Get-Name $view).Contains(', 불투명도 100%, 일반')){throw 'Missing committed layer properties'}
         Assert-Clear
     }
     $state=& $ctl attach $process.Id canvas info|ConvertFrom-Json

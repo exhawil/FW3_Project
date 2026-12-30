@@ -216,10 +216,12 @@ void paint_combo(HWND control, HDC dc, const Context& ui) noexcept {
     const auto& c = ui.colors();
     const bool enabled = IsWindowEnabled(control) != FALSE;
     const bool open = SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) != 0;
-    const bool focused = GetFocus() == control;
     COMBOBOXINFO info{};
     info.cbSize = sizeof(info);
     if (!GetComboBoxInfo(control, &info)) return;
+    const bool editable = (GetWindowLongPtrW(control,GWL_STYLE)&3) == CBS_DROPDOWN;
+    const auto focus = GetFocus();
+    const bool focused = focus == control || (editable && focus == info.hwndItem);
     auto button = info.rcButton;
     const bool rtl = (GetWindowLongPtrW(control, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
     const auto width = std::min(area.right,std::max(button.right-button.left,LONG(ui.px(22))));
@@ -236,12 +238,15 @@ void paint_combo(HWND control, HDC dc, const Context& ui) noexcept {
         const auto tint = open ? c.pressed : c.hover;
         detail::rounded_face(dc,indicator,ui,tint,tint,ui.px(metrics::controlCorner-1),1);
     }
-    wchar_t selected[512]{};
-    GetWindowTextW(control, selected, static_cast<int>(std::size(selected)));
-    RECT caption{ui.px(8), 0, button.left - ui.px(4), area.bottom};
-    if (rtl) caption = {button.right + ui.px(4), 0, area.right - ui.px(8), area.bottom};
-    ui.text(dc, caption, selected, Type::body, text,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | (rtl ? DT_RIGHT | DT_RTLREADING : DT_LEFT));
+    // An editable combo's child owns the text, selection and IME caret.
+    if (!editable) {
+        wchar_t selected[512]{};
+        GetWindowTextW(control, selected, static_cast<int>(std::size(selected)));
+        RECT caption{ui.px(8), 0, button.left - ui.px(4), area.bottom};
+        if (rtl) caption = {button.right + ui.px(4), 0, area.right - ui.px(8), area.bottom};
+        ui.text(dc, caption, selected, Type::body, text,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | (rtl ? DT_RIGHT | DT_RTLREADING : DT_LEFT));
+    }
     paint_chevron(dc,ui,{(button.left+button.right)/2,(button.top+button.bottom)/2},
                   enabled ? (open ? c.focus : c.muted) : c.disabledText,open);
 }
@@ -379,7 +384,8 @@ LRESULT CALLBACK dialog_control_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM 
     case CB_SETCURSEL:
         // Reselecting the same entry still scrolls the native drop list.
         // Preserve that operation without repainting the closed selection field.
-        if (id==2 && wp<=INT_MAX && SendMessageW(hwnd,CB_GETCURSEL,0,0)==LRESULT(wp) &&
+        if (id==2 && (GetWindowLongPtrW(hwnd,GWL_STYLE)&3)==CBS_DROPDOWNLIST &&
+            wp<=INT_MAX && SendMessageW(hwnd,CB_GETCURSEL,0,0)==LRESULT(wp) &&
             !SendMessageW(hwnd,CB_GETDROPPEDSTATE,0,0)) {
             if (SendMessageW(hwnd,CB_GETTOPINDEX,0,0)==LRESULT(wp) ||
                 SendMessageW(hwnd,CB_SETTOPINDEX,wp,0)!=CB_ERR)
@@ -413,10 +419,13 @@ void theme_combo_popup(HWND combo, const Context& ui) noexcept {
     constexpr wchar_t property[]=L"FW3.UI.ComboPopupTheme";
     const bool contrast=ui.high_contrast();
     const auto mode=reinterpret_cast<HANDLE>(UINT_PTR(contrast ? 2 : 1));
-    if (GetPropW(info.hwndList,property)==mode) return;
-    const auto name=contrast ? nullptr : L"";
-    if (SUCCEEDED(SetWindowTheme(info.hwndList,name,name)))
-        SetPropW(info.hwndList,property,mode);
+    if (GetPropW(info.hwndList,property)!=mode) {
+        const auto name=contrast ? nullptr : L"";
+        if (SUCCEEDED(SetWindowTheme(info.hwndList,name,name)))
+            SetPropW(info.hwndList,property,mode);
+    }
+    if ((GetWindowLongPtrW(combo,GWL_STYLE)&3) != CBS_SIMPLE)
+        (void)style_scrollbars(ui,info.hwndList);
 }
 
 BOOL CALLBACK theme_dialog_child(HWND child, LPARAM data) noexcept {
@@ -1437,6 +1446,7 @@ void paint_tool_icon(HDC dc, const Context& ui, ToolIcon icon, POINT origin, COL
 }
 
 constexpr unsigned toolLabelBits = 4;
+static_assert(static_cast<unsigned>(ToolLabel::flatOutlined) < (1u << toolLabelBits));
 constexpr wchar_t toolHotProperty[] = L"FW3.Core.ToolHot";
 constexpr wchar_t deviceTileToggleProperty[] = L"FW3.Core.DeviceTileToggle";
 constexpr wchar_t checkPendingProperty[] = L"FW3.Core.CheckPending";
@@ -1828,6 +1838,25 @@ bool hides_caption(ToolLabel label) noexcept {
            label == ToolLabel::colorChip || label == ToolLabel::colorIcon || label == ToolLabel::gridCell;
 }
 
+// Rounded faces and the animated selection strip share the host band's background.
+COLORREF tool_backdrop(HWND control,HDC dc,const Context& ui) noexcept {
+    const auto parent = GetParent(control);
+    const int saved = parent ? SaveDC(dc) : 0;
+    auto color = ui.colors().subtle;
+    if (saved) {
+        const auto brush = reinterpret_cast<HBRUSH>(SendMessageW(parent,WM_CTLCOLORBTN,
+            reinterpret_cast<WPARAM>(dc),reinterpret_cast<LPARAM>(control)));
+        if (brush == GetStockObject(DC_BRUSH)) color = GetDCBrushColor(dc);
+        else if (brush && brush != GetSysColorBrush(COLOR_BTNFACE)) {
+            LOGBRUSH source{};
+            if (GetObjectW(brush,sizeof(source),&source) && source.lbStyle == BS_SOLID)
+                color = source.lbColor;
+        }
+        RestoreDC(dc,saved);
+    }
+    return color;
+}
+
 void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, ToolLabel label) noexcept {
     RECT area{};
     GetClientRect(control, &area);
@@ -1852,6 +1881,14 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
     const int navigationInset = navigation ? ui.px(9) : 0;
     const bool detachedActiveBar = label == ToolLabel::segment;
     const bool segment = detachedActiveBar || swatch || gridCell;
+    const bool compactSegment = detachedActiveBar && icon != ToolIcon::none &&
+                                area.right <= ui.px(metrics::toolbarButton);
+    const bool iconOnly = compactSegment || hides_caption(label);
+    const auto uiState = (!iconOnly || (state & BST_FOCUS))
+        ? SendMessageW(control,WM_QUERYUISTATE,0,0) : 0;
+    const bool showFocus = !tileToggle && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS);
+    const bool bandControl = !field && (detachedActiveBar || label == ToolLabel::menu || label == ToolLabel::iconOnly);
+    const bool roundedFocus = showFocus && bandControl && !ui.high_contrast();
     const bool active=enabled&&(down||(!toggle&&checked)||(field&&focused));
     const auto foreground=toolbar_field_text(ui,enabled,field?active:checked,c.text);
     if (tileToggle) {
@@ -1862,23 +1899,26 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         if(hot&&!active&&!ui.high_contrast()) fill(dc,area,c.hover);
         else fill(dc,area,toolbar_field_background(ui,active));
     } else {
-        const bool outlined = label == ToolLabel::outlined;
+        const bool flat = label == ToolLabel::flatOutlined;
+        const bool outlined = label == ToolLabel::outlined || flat;
         const auto body = checked&&enabled&&ui.high_contrast() ? c.accent : active ? c.pressed : hot ? c.hover :
-            outlined&&enabled ? c.hover : c.subtle;
+            flat ? c.surface : outlined&&enabled ? c.hover : c.subtle;
         const bool framed = ((!toggle&&checked)||hot||down||segment||outlined||label==ToolLabel::outlinedIcon)&&(!toggle||down);
         const auto edge = checked&&enabled ? c.focus : outlined&&!enabled ? c.line : c.border;
         const auto outline = framed ? soft_outline(ui,body,edge,gridCell ? 100 : checked&&enabled ? 40 : 54) : body;
+        const auto backdrop = bandControl ? tool_backdrop(control,dc,ui) : flat ? c.surface : c.subtle;
         if (detachedActiveBar) {
+            fill(dc,area,backdrop);
             const auto bar = detail::active_bar(ui,area);
             area = detail::tab_face(ui,area);
-            fill(dc, {area.left, area.bottom, area.right, bar.bottom}, c.subtle);
             paint_bar(control,dc,ui,bar,false,checked,enabled);
         }
         auto face = area;
         face.left += navigationInset;
         if (navigation) fill(dc,area,c.surface);
-        fill(dc,face,c.subtle);
-        if (body != c.subtle || outline != c.subtle) paint_control_face(dc,face,ui,body,outline,gridCell);
+        if (!detachedActiveBar) fill(dc,face,backdrop);
+        if (roundedFocus || body != backdrop || outline != backdrop)
+            paint_control_face(dc,face,ui,body,roundedFocus ? c.focus : outline,gridCell);
         if (navigation) {
             paint_bar(control,dc,ui,area,true,checked,enabled);
         } else if (checked && enabled && !toggle && !gridCell && !detachedActiveBar && !ui.high_contrast()) {
@@ -1890,7 +1930,6 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         }
     }
 
-    const bool iconOnly = hides_caption(label);
     const int size = ui.px(metrics::commandIcon);
     const bool iconMenuArrow=label==ToolLabel::iconMenu&&area.right>=size+ui.px(8);
     const LONG x = iconOnly ? std::max(0L,(area.right-size-ui.px(iconMenuArrow?10:0))/2) :
@@ -1918,9 +1957,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
         paint_tool_icon(dc,ui,icon,{x,y},foreground);
         if (enabled) paint_color_swatch(dc,{x,y+size,x+size,y+size+ui.px(4)},ui,
             DWORD(reinterpret_cast<UINT_PTR>(GetPropW(control,toolSwatchProperty))));
-    } else if (!segment) paint_tool_icon(dc, ui, icon, {x, (area.bottom - size) / 2}, foreground);
-    const auto uiState = (!iconOnly || (state & BST_FOCUS))
-        ? SendMessageW(control,WM_QUERYUISTATE,0,0) : 0;
+    } else if (!segment || compactSegment) paint_tool_icon(dc, ui, icon, {x, (area.bottom - size) / 2}, foreground);
     if (!iconOnly) {
         wchar_t caption[256]{};
         GetWindowTextW(control, caption, static_cast<int>(std::size(caption)));
@@ -1941,7 +1978,7 @@ void paint_tool_button(HWND control, HDC dc, const Context& ui, ToolIcon icon, T
             area.right-ui.px(8);
         paint_chevron(dc,ui,{center,area.bottom/2},foreground);
     }
-    if (!tileToggle && enabled && (state & BST_FOCUS) && !(uiState & UISF_HIDEFOCUS)) {
+    if (showFocus && !roundedFocus) {
         area.left += navigationInset;
         InflateRect(&area, -ui.px(2), -ui.px(2));
         frame(dc, area, (field || checked) && ui.high_contrast() ? c.onAccent : c.focus, ui.px(1));
@@ -2150,7 +2187,8 @@ LRESULT CALLBACK tool_button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
                     return;
                 }
                 const auto& c = ui.colors();
-                fill(target,paint.rcPaint,vertical ? c.surface : c.subtle);
+                if (vertical) fill(target,paint.rcPaint,c.surface);
+                else fill(target,paint.rcPaint,tool_backdrop(hwnd,target,ui));
                 paint_bar(hwnd,target,ui,area,vertical,false,IsWindowEnabled(hwnd) != FALSE);
             });
             if (has_bar(label) && !stripOnly) {
@@ -2331,7 +2369,6 @@ LRESULT draw_header(const Context& ui, NMCUSTOMDRAW& view) noexcept {
 
 // The native control owns the range, page, keyboard and wheel behavior. The
 // layered child owns only the thumb and its wider pointer target.
-constexpr int scrollbarHitWidth=16;
 struct ScrollbarView {
     bool vertical;
     HWND window{}, target{};
@@ -2339,7 +2376,7 @@ struct ScrollbarView {
     RECT bounds{};
     int start{}, length{}, travel{}, grab = -1;
     int grabPoint{}, grabPosition{}, lastPoint{};
-    bool hot{}, standalone{};
+    bool hot{}, standalone{}, comboPopup{};
     COLORREF color{};
     BYTE opacity{};
     int thickness{};
@@ -2354,6 +2391,7 @@ struct ListStyle {
     bool sizeGroupHeaders = false;
     HIMAGELIST groupHeaderImages = nullptr;
     bool richEdit = false;
+    int editRightMargin = -1;
     int alertColumn = -1;
     bool updating{};
     bool contrast{};
@@ -2391,7 +2429,7 @@ bool render_scrollbar(const ScrollbarView& view, HDC print = nullptr, POINT orig
     }
     const int across = view.vertical ? w : h;
     const int width = std::min({view.thickness, across, view.length});
-    const int offset = std::max(0,across-width-view.ui->px(4));
+    const int offset = std::max(0,across-width-view.ui->px(view.vertical ? 2 : 4));
     const double radius = width * .5;
     for (int y=0; y<h; ++y) std::fill_n(bitmap.pixels+y*surface.width,w,0x01000000u);
     for (int i=0; i<view.length; ++i) {
@@ -2529,9 +2567,8 @@ void update_scrollbars(HWND list,ListStyle& state,bool repaint=false) noexcept {
         if ((style&WS_VSCROLL) && !fit(SB_VERT,ListView_GetCountPerPage(list))) return;
     }
     auto v=client, h=client;
-    const int width=state.ui->px(scrollbarHitWidth);
-    v.left=std::max(v.left,v.right-width);
-    h.top=std::max(h.top,h.bottom-width);
+    v.left=std::max(v.left,v.right-state.ui->px(metrics::verticalScrollbarWidth));
+    h.top=std::max(h.top,h.bottom-state.ui->px(metrics::horizontalScrollbarHeight));
     if ((style&WS_HSCROLL) && h.top>0) v.bottom=h.top;
     if ((style&WS_VSCROLL) && v.left>0) h.right=v.left;
     if (state.report && (style&WS_VSCROLL)) {
@@ -2555,7 +2592,9 @@ void update_scrollbars(HWND list,ListStyle& state,bool repaint=false) noexcept {
 void scroll_to_thumb(ScrollbarView& view,int coordinate) noexcept {
     // A pixel can represent hundreds of rows. Repeated input must not round
     // the current row to the nearest thumb pixel, even on button release.
-    if (coordinate==view.lastPoint || GetCapture()!=view.window) return;
+    const auto capture=GetCapture();
+    if (coordinate==view.lastPoint ||
+        (capture!=view.window && !(view.comboPopup && capture==view.target))) return;
     view.lastPoint=coordinate;
     SCROLLINFO range{sizeof(range),SIF_RANGE|SIF_PAGE|SIF_POS};
     const int axis=scroll_axis(view);
@@ -2569,7 +2608,7 @@ void scroll_to_thumb(ScrollbarView& view,int coordinate) noexcept {
     if (next==range.nPos) return;
     wchar_t name[32]{};
     GetClassNameW(target,name,32);
-    if (!_wcsicmp(name,WC_LISTBOXW)) {
+    if (view.comboPopup || !_wcsicmp(name,WC_LISTBOXW)) {
         RECT client{};
         GetClientRect(target,&client);
         const int rows = view.vertical ? 1 : std::max(1L,client.bottom /
@@ -2629,9 +2668,12 @@ bool scrollbar_input(HWND hwnd, ScrollbarView& view, UINT msg, WPARAM wp, LPARAM
                 point<view.start?SB_PAGEUP:SB_PAGEDOWN,view.standalone?reinterpret_cast<LPARAM>(hwnd):0);
             return true;
         }
-        SetCapture(hwnd);
-        // The old capture owner can synchronously cancel or destroy this bar.
-        if (GetCapture()!=hwnd) return true;
+        // ComboLBox dismisses itself if its scrollbar takes mouse capture.
+        if (!view.comboPopup || GetCapture()!=view.target) {
+            SetCapture(hwnd);
+            // The old capture owner can synchronously cancel or destroy this bar.
+            if (GetCapture()!=hwnd) return true;
+        }
         view.grab=point-view.start;
         view.grabPoint=view.lastPoint=point;
         view.grabPosition=GetScrollPos(view.target,scroll_axis(view));
@@ -2647,6 +2689,7 @@ bool scrollbar_input(HWND hwnd, ScrollbarView& view, UINT msg, WPARAM wp, LPARAM
         break;
     case WM_LBUTTONUP:
         if (view.grab>=0) scroll_to_thumb(view,point);
+        if (view.comboPopup && GetCapture()==view.target) view.grab=-1;
         // The final scroll notification can transfer capture to another window.
         [[fallthrough]];
     case WM_CANCELMODE:
@@ -2797,6 +2840,27 @@ LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
                             UINT_PTR id, DWORD_PTR ref) noexcept {
     auto& state = *reinterpret_cast<ListStyle*>(ref);
     const auto& ui = *state.ui;
+    if (message==EM_SETMARGINS && (wParam&EC_RIGHTMARGIN) && state.editRightMargin>=0) {
+        // Keep the caller's margin separately so DPI changes never accumulate padding.
+        state.editRightMargin=HIWORD(lParam);
+        if (!ui.high_contrast() && state.editRightMargin!=EC_USEFONTINFO)
+            lParam=MAKELPARAM(LOWORD(lParam),std::max(state.editRightMargin,ui.px(metrics::verticalScrollbarWidth)));
+        return DefSubclassProc(hwnd,message,wParam,lParam);
+    }
+    if (state.vertical.comboPopup && !ui.high_contrast()) {
+        auto& bar = state.vertical;
+        if (message==WM_CAPTURECHANGED || message==WM_CANCELMODE || (message==WM_SHOWWINDOW && !wParam))
+            bar.grab=-1;
+        if (bar.window && GetCapture()==hwnd &&
+            (message==WM_LBUTTONDOWN || message==WM_LBUTTONDBLCLK ||
+             message==WM_LBUTTONUP || message==WM_MOUSEMOVE)) {
+            const POINT pt{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+            if (bar.grab>=0 || PtInRect(&bar.bounds,pt)) {
+                const auto local=MAKELPARAM(pt.x-bar.bounds.left,pt.y-bar.bounds.top);
+                if (scrollbar_input(bar.window,bar,message,wParam,local)) return 0;
+            }
+        }
+    }
     if (message==WM_NCCALCSIZE && !ui.high_contrast()) {
         auto& area=wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0] : *reinterpret_cast<RECT*>(lParam);
         const RECT outer=area;
@@ -2911,12 +2975,23 @@ bool attach_scrollbars(const Context& ui, HWND control, bool report) noexcept {
         wchar_t className[32]{};
         GetClassNameW(control,className,static_cast<int>(std::size(className)));
         state->richEdit = _wcsicmp(className,MSFTEDIT_CLASS) == 0 || _wcsnicmp(className,L"RichEdit",8) == 0;
+        if (state->richEdit || !_wcsicmp(className,WC_EDITW)) {
+            const auto style=GetWindowLongPtrW(control,GWL_STYLE);
+            // RichEdit removes WS_VSCROLL while the contents fit.
+            if ((style&ES_MULTILINE) && (style&(WS_VSCROLL|ES_AUTOVSCROLL)))
+                state->editRightMargin=HIWORD(SendMessageW(control,EM_GETMARGINS,0,0));
+        }
+        state->vertical.comboPopup = !_wcsicmp(className,L"ComboLBox");
         if (!styledScrollbarCount++)
             scrollbarEvents = SetWinEventHook(EVENT_OBJECT_VALUECHANGE,EVENT_OBJECT_VALUECHANGE,nullptr,
                 scrollbar_value_changed,GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT);
         state->contrast=ui.high_contrast();
         SetWindowPos(control,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
         update_scrollbars(control, *state);
+    }
+    if (GetWindowSubclass(control,list_proc,subclassId,&data)) {
+        const int margin=reinterpret_cast<ListStyle*>(data)->editRightMargin;
+        if (margin>=0) SendMessageW(control,EM_SETMARGINS,EC_RIGHTMARGIN,MAKELPARAM(0,margin));
     }
     RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
     return true;
@@ -3836,7 +3911,8 @@ void paint_dialog_field_frame(HWND edit,HDC dc,const DialogField& field) noexcep
             hint,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
     } else {
         fill(dc,full,c.surface);
-        frame(dc,full,focused ? c.focus : enabled ? c.border : c.line,ui.px(1));
+        paint_control_face(dc,full,ui,c.surface,focused ? c.focus :
+            soft_outline(ui,c.surface,enabled ? c.border : c.line,78));
     }
     if(field.unit) {
         ui.text(dc,{client.right,field.label?client.top:0,full.right-ui.px(field.label?6:9),
@@ -4096,8 +4172,12 @@ void style_dialog_field(HWND edit,const Context& ui,const wchar_t* unit,const wc
 void style_dialog_combo(HWND combo,const Context& ui) noexcept {
     if (!combo) return;
     const auto style = GetWindowLongPtrW(combo, GWL_STYLE);
-    if ((style & 3) == CBS_DROPDOWNLIST && !(style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)))
+    const auto kind = style & 3;
+    if ((kind == CBS_DROPDOWNLIST || kind == CBS_DROPDOWN) && !(style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE))) {
+        if (kind == CBS_DROPDOWN && !(style & WS_CLIPCHILDREN))
+            SetWindowLongPtrW(combo,GWL_STYLE,style | WS_CLIPCHILDREN);
         SetWindowSubclass(combo, dialog_control_proc, 2, reinterpret_cast<DWORD_PTR>(&ui));
+    }
     theme_combo_popup(combo, ui);
 }
 
@@ -4509,6 +4589,49 @@ void paint_toolbar(HDC dc, RECT area, const Context& ui, std::initializer_list<i
 }
 
 namespace {
+// Native popup menus have their own HWND. Limit the hook to this thread and
+// the lifetime of TrackPopupMenuEx, including submenus created during tracking.
+class PopupCorners {
+    static LRESULT CALLBACK outline(HWND window,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR) noexcept {
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(window,outline,id);
+        const auto result = DefSubclassProc(window,message,wp,lp);
+        // Rounded edges extend into the client area. Native menu painting can
+        // erase the arcs after WM_NCPAINT, especially when opened by mouse.
+        if (message == WM_NCPAINT || message == WM_PAINT || message == WM_PRINT ||
+            (message == WM_WINDOWPOSCHANGED && IsWindowVisible(window))) {
+            const auto shape = CreateRectRgn(0,0,0,0);
+            if (shape && GetWindowRgn(window,shape) == COMPLEXREGION) {
+                const auto dc = message == WM_PRINT ? reinterpret_cast<HDC>(wp) : GetWindowDC(window);
+                if (dc) {
+                    FrameRgn(dc,shape,GetSysColorBrush(COLOR_3DSHADOW),1,1);
+                    if (message != WM_PRINT) ReleaseDC(window,dc);
+                }
+            }
+            if (shape) DeleteObject(shape);
+        }
+        return result;
+    }
+    static LRESULT CALLBACK observe(int code, WPARAM wp, LPARAM lp) noexcept {
+        const auto* call = reinterpret_cast<const CWPSTRUCT*>(lp);
+        if (code == HC_ACTION && call->message == WM_WINDOWPOSCHANGED &&
+            GetClassLongPtrW(call->hwnd,GCW_ATOM) == 32768) {
+            const auto& pos = *reinterpret_cast<const WINDOWPOS*>(call->lParam);
+            if (!(pos.flags & SWP_NOSIZE) && pos.cx > 0 && pos.cy > 0) {
+                const int diameter = MulDiv(2*metrics::controlCorner,GetDpiForWindow(call->hwnd),96);
+                const auto region = CreateRoundRectRgn(0,0,pos.cx+1,pos.cy+1,diameter,diameter);
+                if (region) {
+                    SetWindowSubclass(call->hwnd,outline,1,0);
+                    if (!SetWindowRgn(call->hwnd,region,TRUE)) DeleteObject(region);
+                }
+            }
+        }
+        return CallNextHookEx(nullptr,code,wp,lp);
+    }
+    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC,observe,nullptr,GetCurrentThreadId());
+public:
+    ~PopupCorners() { if (hook) UnhookWindowsHookEx(hook); }
+};
+
 class PopupAppearance {
     struct Row {
         HMENU menu;
@@ -4725,8 +4848,10 @@ static UINT track_menu(const Context& ui,HMENU menu,UINT flags,int x,int y,HWND 
         if (!ui.high_contrast()) {
             try {
                 PopupAppearance popup(owner,ui,icons,swatches);
-                if (popup.attach(menu) && popup.listen())
+                if (popup.attach(menu) && popup.listen()) {
+                    PopupCorners corners;
                     return TrackPopupMenuEx(menu, flags | TPM_RETURNCMD, x, y, owner, nullptr);
+                }
             } catch (...) {}
         }
         return TrackPopupMenuEx(menu, flags | TPM_RETURNCMD, x, y, owner, nullptr);
@@ -5737,7 +5862,15 @@ void PaneLayoutPaint::repaint(const RECT& bounds) const noexcept {
         // Snapshot the region before synchronous WM_PAINT can re-enter layout.
         if (const auto clip=CreateRectRgnIndirect(&dirty)) {
             const int result=CombineRgn(clip,clip,root_->pieces_,RGN_AND);
-            if (result!=ERROR && result!=NULLREGION) draw(nullptr,clip);
+            if (result!=ERROR && result!=NULLREGION) {
+                // The owner draws bands, icons and separators between children.
+                // Their positions follow the panes but are absent from pieces_.
+                // Queue that background for the same paint without touching
+                // stationary children or painting over their client areas.
+                if (GetWindowLongPtrW(owner_,GWL_STYLE)&WS_CLIPCHILDREN)
+                    RedrawWindow(owner_,&dirty,nullptr,RDW_INVALIDATE|RDW_NOCHILDREN);
+                draw(nullptr,clip);
+            }
             DeleteObject(clip);
             if (result!=ERROR) return;
         }
@@ -6117,9 +6250,18 @@ LRESULT CALLBACK vertical_scrollbar_proc(HWND window,UINT msg,WPARAM wp,LPARAM l
 }
 }
 
+static int vertical_scrollbar_width(const Context& ui) noexcept {
+    return ui.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL,ui.dpi()) : ui.px(metrics::verticalScrollbarWidth);
+}
+
+LONG scroll_content_right(const Context& ui,HWND control,LONG right) noexcept {
+    // Native high-contrast scrollbars already reduce GetClientRect when visible.
+    if (ui.high_contrast() && (GetWindowLongPtrW(control,GWL_STYLE)&WS_VSCROLL)) return right;
+    return std::max(0L,right-vertical_scrollbar_width(ui));
+}
+
 RECT VerticalScrollbar::content(RECT viewport) const noexcept {
-    if (ui_.high_contrast())
-        viewport.right=std::max(viewport.left,viewport.right-GetSystemMetricsForDpi(SM_CXVSCROLL,ui_.dpi()));
+    viewport.right=std::max(viewport.left,viewport.right-vertical_scrollbar_width(ui_));
     return viewport;
 }
 
@@ -6146,7 +6288,7 @@ void VerticalScrollbar::layout(RECT viewport,int maximum,int position) noexcept 
     const auto style=GetWindowLongPtrW(window_,GWL_EXSTYLE);
     const auto desired=native ? style&~LONG_PTR(WS_EX_LAYERED) : style|WS_EX_LAYERED;
     if (style!=desired) SetWindowLongPtrW(window_,GWL_EXSTYLE,desired);
-    const int width=native ? GetSystemMetricsForDpi(SM_CXVSCROLL,ui_.dpi()) : ui_.px(scrollbarHitWidth);
+    const int width=vertical_scrollbar_width(ui_);
     viewport.left=std::max(viewport.left,viewport.right-width);
     place(window_,viewport);
     const int height=viewport.bottom-viewport.top;
@@ -6298,9 +6440,7 @@ bool style_content_frame(HWND control, const Context& ui) noexcept {
 int report_width(const Context& ui,HWND list) noexcept {
     RECT area{};
     if (!GetClientRect(list,&area)) return 0;
-    if (ui.high_contrast() && !(GetWindowLongPtrW(list,GWL_STYLE)&WS_VSCROLL))
-        area.right-=GetSystemMetricsForDpi(SM_CXVSCROLL,ui.dpi());
-    return std::max(0L,area.right);
+    return scroll_content_right(ui,list,area.right);
 }
 
 bool style_list(const Context& ui, HWND control) noexcept {

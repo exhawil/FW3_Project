@@ -85,6 +85,7 @@ private:
     void scroll_to(std::int64_t top);
     void ensure_visible(Hit item);
     void toggle(int section);
+    void advance_fold(LPARAM available);
     void choose(Hit item, bool reveal = false, bool extend = false, bool flip = false);
     void select_range(int first,int end);
     void remove_range(int first,int end);
@@ -106,11 +107,14 @@ private:
 
     HWND window_{};
     const fw3::ui::Context* core_{};
+    fw3::ui::Context partyStyle_;
     std::function<const MessageListRow*(int)> read_;
     std::vector<Section> sections_;
     std::vector<MessageRange> selection_;
     std::uint64_t selectionVersion_{};
     std::unordered_set<std::string> collapsed_;
+    fw3::ui::detail::BarSlide fold_;
+    int foldingSection_{-1};
     Hit focus_, hover_;
     Hit pressed_;
     std::optional<POINT> dragOrigin_;

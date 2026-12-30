@@ -53,6 +53,8 @@ inline constexpr int activeBarGap = 3;
 inline constexpr int toolbarFieldResizeGrip = 12;
 inline constexpr int paneDivider = 6;
 inline constexpr int compactToolbarControl = 24;
+inline constexpr int verticalScrollbarWidth = 12;
+inline constexpr int horizontalScrollbarHeight = 16;
 inline constexpr int controlCorner = 5;
 inline constexpr int floatingToolbarHeader = 30;
 inline constexpr int floatingToolbarGap = 3;
@@ -62,7 +64,7 @@ enum class Theme { light, dark };
 enum class Type { caption, body, strong, title, smallCaption, fineCaption };
 enum class Button { secondary, primary };
 enum class ButtonIconPlacement { centered, leading };
-enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation, outlinedIcon };
+enum class ToolLabel { besideIcon, iconOnly, menu, toggle, segment, iconMenu, colorSegment, colorMenu, outlined, colorChip, colorIcon, gridCell, navigation, outlinedIcon, flatOutlined };
 enum class Status { normal, positive, error };
 
 struct Palette {
@@ -370,6 +372,9 @@ private:
 // Read full precision thumb positions for both overlay and system scroll events.
 [[nodiscard]] int scroll_track_position(HWND target, int bar, const SCROLLINFO& info) noexcept;
 [[nodiscard]] bool style_scrollbars(const Context& ui, HWND control) noexcept;
+// Right edge for row content and hit testing, even when the thumb is hidden.
+// Backgrounds and separators still span the full client.
+[[nodiscard]] LONG scroll_content_right(const Context& ui,HWND control,LONG right) noexcept;
 // Standalone scroll surface for custom, owner-drawn content. The parent owns
 // the child window. Keep the context and accessible name alive with it.
 class VerticalScrollbar final {
@@ -389,7 +394,7 @@ private:
     const wchar_t* name_;
 };
 [[nodiscard]] bool style_list(const Context& ui, HWND control) noexcept;
-// Usable column width, reserving a native high-contrast gutter only once.
+// Usable column width, reserving the scrollbar gutter only once.
 [[nodiscard]] int report_width(const Context& ui,HWND list) noexcept;
 void set_report_alert_column(HWND control, int column) noexcept;
 // Records a user-resized report column in DIPs.

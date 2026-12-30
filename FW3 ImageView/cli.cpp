@@ -16,6 +16,7 @@ namespace {
 constexpr char help[] =
     "FW3 ImageView\n"
     "  fw3image open FILE [--page N | --entry NAME]\n"
+    "  fw3image gallery PAGE  (1-based, ordered FIV1 catalog on stdin, requests on stdout)\n"
     "  fw3image open FOLDER\n"
     "  fw3image follow FILE.png|FOLDER (pipe UTF-8 PNG filenames, @progress 0..100, @status PERCENT ELAPSED_MS STAGE or @idle, @preview JPEG hex with @preview+ chunks and @preview-end)\n"
     "  fw3image list ARCHIVE\n"
@@ -373,6 +374,16 @@ int wmain(int argc, wchar_t** argv) {
         if (command == L"preview") {
             image_preview(argc - 2, argv + 2);
             return 0;
+        }
+        if (command == L"gallery") {
+            if (argc != 3) throw UsageError{L"gallery needs a starting page."};
+            Target target{L"파일 이력",{}};
+            auto& selection = target.selection;
+            selection.page = positive_number(argv[2],1000000,L"Invalid gallery page.");
+            selection.gallery = std::make_shared<Archive>();
+            selection.gallery->connect_gallery();
+            if (selection.page > selection.gallery->galleryItems.size()) throw UsageError{L"Invalid gallery page."};
+            return run_viewer(GetModuleHandleW(nullptr),SW_SHOWNORMAL,std::move(target));
         }
         if (command == L"immich") return immich_command(argc - 2, argv + 2);
         const bool listing = command == L"list", metadata = command == L"info", opening = command == L"open";

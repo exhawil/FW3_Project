@@ -29,9 +29,12 @@ struct Layer {
     bool locked{};
     int maskDensity=100;
     bool maskEnabled=true;
+    // Original coverage of a transformed object. mask is the canvas-sized view.
+    std::shared_ptr<Image> maskSource{};
+    Affine maskMatrix=identityAffine;
     const Image* effective_mask() const {return maskEnabled&&maskDensity?mask.get():nullptr;}
     unsigned mask_alpha(Pixel value) const {return 255-((255-(value>>24))*maskDensity+50)/100;}
-    void reset_mask_properties() {maskDensity=100;maskEnabled=true;}
+    void reset_mask_properties() {maskSource.reset();maskDensity=100;maskEnabled=true;}
     void require_unlocked() const;
 };
 
@@ -112,8 +115,11 @@ bool needs_layer_visibility_change(const Document& doc,bool activeOnly);
 RECT layer_selection_bounds(const Document& doc);
 RECT vector_selection_bounds(const Document& doc,size_t index);
 std::vector<size_t> change_vector_group(Document& doc,std::wstring_view command);
-size_t pick_vector_layer(const Document& doc,POINT point,int radius);
+bool raster_object(const Document& doc,size_t index);
+size_t pick_object_layer(const Document& doc,POINT point,int radius,bool includeRaster=false,POINT* hit=nullptr);
 std::shared_ptr<Image> direct_composite(const Document& doc);
+// May alias a live layer in a multilayer document. Never patch the returned image.
+std::shared_ptr<Image> display_source(const Document& doc);
 std::shared_ptr<Image> composite(const Document& doc,std::stop_token stop={});
 void compose_region(const Document& doc, Image& output, RECT region,POINT origin={});
 void composite_layer_at(const Layer& layer,Image& output,POINT offset);
@@ -134,14 +140,15 @@ std::shared_ptr<Image> extract_composite_pixels(const Document& doc,const Select
 // Only for successive renders of immutable pixels in one layer properties session.
 // Each worker owns disjoint rows. Never share between concurrent renders.
 struct LayerPreviewRows {
-    enum class Kind : unsigned char { unknown, variable, constantAlpha, flatSource, flatBackdrop, flat };
+    enum class Kind : unsigned char { unknown, variable, constantAlpha, flatSource, flatBackdrop, varyingOverSolid, flat };
     std::weak_ptr<Image> source,backdrop;
     RECT area{};
     std::vector<Kind> rows;
+    std::array<std::shared_ptr<Image>,6> bands;
 };
 // A cancelled render returns no image. The caller may keep its unpublished storage.
 std::shared_ptr<Image> composite_area(const Document& doc,RECT area,std::stop_token stop={},
-                                      std::shared_ptr<Image>* spare=nullptr,LayerPreviewRows* preview=nullptr);
+                                      std::shared_ptr<Image>* spare=nullptr,LayerPreviewRows* preview=nullptr,int reduction=1);
 RECT paste_pixels(Document& doc,const std::shared_ptr<Image>& source,bool newLayer,POINT offset);
 void sample_transform(const Document& doc,const struct Selection* selection,const Affine& matrix,
                       float left,float top,float stepX,float stepY,int width,int height,Pixel* output,

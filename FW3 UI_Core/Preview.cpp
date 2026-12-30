@@ -1160,6 +1160,22 @@ int verify_resources() {
         }
     }
     if (count()!=3 || !matches(GetDlgItem(dock.window(),2),L"패널 숨기기")) return 195;
+    // Opening the first document moves and shrinks a composited dock.
+    // A normal placement must repaint children without copying old pixels.
+    UINT flags{};
+    const SUBCLASSPROC observe=[](HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR ref)->LRESULT {
+        if (msg==WM_WINDOWPOSCHANGING)
+            *reinterpret_cast<UINT*>(ref)=reinterpret_cast<const WINDOWPOS*>(b)->flags;
+        return DefSubclassProc(w,msg,a,b);
+    };
+    if (!SetWindowSubclass(dock.window(),observe,9,reinterpret_cast<DWORD_PTR>(&flags))) return 270;
+    const auto before=layouts;
+    dock.place({0,30,260,220});
+    const auto moved=flags;
+    flags=0;
+    dock.place({0,30,260,220});
+    RemoveWindowSubclass(dock.window(),observe,9);
+    if (!(moved&SWP_NOCOPYBITS) || (moved&SWP_NOREDRAW) || flags || layouts!=before+1) return 271;
     return 0;
 }
 
@@ -1858,7 +1874,8 @@ int verify_scrollbars() {
             } else {
                 RECT before{},after{};
                 if (!bar || !EqualRect(&empty,&full) || !GetWindowRect(bar,&before)) return 104;
-                if ((horizontal?before.bottom-before.top:before.right-before.left)!=core.px(16)) return 105;
+                const auto thickness=horizontal ? ui::metrics::horizontalScrollbarHeight : ui::metrics::verticalScrollbarWidth;
+                if ((horizontal?before.bottom-before.top:before.right-before.left)!=core.px(thickness)) return 105;
                 const int p=core.px(10);
                 SendMessageW(bar,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(p,p));
                 SendMessageW(bar,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(full.right,full.bottom));

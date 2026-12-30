@@ -1,7 +1,7 @@
 param([string]$Baseline="$PSScriptRoot/../build/pre-layer54/FW3ImageEdit.exe",
       [string]$Candidate="$PSScriptRoot/../build/Release/FW3ImageEdit.exe",[int]$Runs=100,[switch]$Reverse,
       [switch]$Full,[switch]$PaintFrame,[switch]$ZeroOpacity,[switch]$Probe,[switch]$Jump,[switch]$Lock,[switch]$Rename,[switch]$Opacity,[switch]$WaitPreview,
-      [switch]$WaitBoth,[switch]$Interleave,[switch]$Precise,[switch]$Stages,[switch]$Burst,[switch]$Gradient,
+      [switch]$WaitBoth,[switch]$Interleave,[switch]$Precise,[switch]$Stages,[switch]$Burst,[switch]$Gradient,[switch]$AlphaGradient,[switch]$PrimeCanvas,[switch]$CheckRelease,[switch]$Resources,[switch]$ApplyLoop,[switch]$UndoLoop,[switch]$EditAfterHide,[ValidateRange(0,10000)][int]$IdleMs=0,[switch]$CheckOpacity,
       [ValidateSet('Feather','Large','Empty','Disabled','Partial','Edges','NoMask')][string]$Mask='Feather')
 $ErrorActionPreference='Stop'
 $ctl=(Resolve-Path "$PSScriptRoot/../../FW3 CLI_Set/build/release/Release/fw3-control.exe").Path
@@ -11,6 +11,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class LayerTest {
 public static bool PaintFrame;
+[DllImport("user32.dll")]public static extern uint GetGuiResources(IntPtr process,uint flag);
 [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr GetProp(IntPtr h,string key);
 public static bool Lock;
 public static bool Probe;
@@ -66,6 +67,29 @@ public static void WaitPreview(IntPtr view,int opacity){
     }
     throw new Exception("Expected "+expected+" got "+name);
 }
+public static void WaitCommit(IntPtr view,int index,int opacity){
+    var watch=System.Diagnostics.Stopwatch.StartNew();
+    var name=new System.Text.StringBuilder(1024);
+    string expected=", 레이어 2 Test"+index+",";
+    if(opacity>=0) expected+=" 불투명도 "+opacity+"%, 일반";
+    while(watch.ElapsedMilliseconds<10000){
+        if(GetWindowText(view,name,1024)>0 && name.ToString().Contains(expected)
+           && !name.ToString().Contains("미리보기 불투명도"))return;
+        System.Threading.Thread.Sleep(1);
+    }
+    throw new Exception("Expected "+expected+" got "+name);
+}
+[DllImport("user32.dll")]static extern bool IsWindowEnabled(IntPtr h);
+public static IntPtr LayerList;
+public static void FindLayerList(IntPtr main){
+    LayerList=IntPtr.Zero;
+    EnumChildWindows(main,(h,p)=>{
+        if(GetDlgCtrlID(h)!=401)return true;
+        LayerList=h;
+        return false;
+    },IntPtr.Zero);
+    if(LayerList==IntPtr.Zero)throw new Exception("Missing layer list");
+}
 public static double Toggle(IntPtr main,IntPtr view,int id,bool hidden){
     var name=new System.Text.StringBuilder(1024);
     var watch=System.Diagnostics.Stopwatch.StartNew();
@@ -77,7 +101,7 @@ public static double Toggle(IntPtr main,IntPtr view,int id,bool hidden){
             SendMessage(main,0,0,0);
             Worst=Math.Max(Worst,(System.Diagnostics.Stopwatch.GetTimestamp()-before)*1000.0/System.Diagnostics.Stopwatch.Frequency);
         }
-        if(GetWindowText(view,name,1024)>0 && name.ToString().Contains(Lock?", 잠김":", 숨김")==hidden){
+        if((LayerList==IntPtr.Zero||IsWindowEnabled(LayerList))&&GetWindowText(view,name,1024)>0 && name.ToString().Contains(Lock?", 잠김":", 숨김")==hidden){
             if(PaintFrame)SendMessage(view,15,0,0);
             return watch.Elapsed.TotalMilliseconds;
         }
@@ -87,6 +111,18 @@ public static double Toggle(IntPtr main,IntPtr view,int id,bool hidden){
 }
 }
 '@
+function Write-Resources([string]$stage){
+    $memory=@(Get-CimInstance -ClassName Win32_PerfRawData_GPUPerformanceCounters_GPUProcessMemory -Filter "Name LIKE 'pid_$($proc.Id)_%'" |
+        Where-Object {$_.Name.StartsWith("pid_$($proc.Id)_")})
+    $gpu='unavailable'
+    if($memory.Count){
+        $gpu=(@('DedicatedUsage','SharedUsage','TotalCommitted')|ForEach-Object {
+            [math]::Round(($memory|Measure-Object -Property $_ -Sum).Sum/1MB,2)
+        }) -join '/'
+    }
+    $proc.Refresh()
+    Write-Host "$build $stage GDI=$([LayerTest]::GetGuiResources($proc.Handle,0)) USER=$([LayerTest]::GetGuiResources($proc.Handle,1)) handles=$($proc.HandleCount) privateMiB=$([math]::Round($proc.PrivateMemorySize64/1MB,1)) GPUdedicated/shared/commitMiB=$gpu"
+}
 function Get-State { & $ctl attach $proc.Id canvas info|ConvertFrom-Json }
 function Set-LayerField([int]$id,[string]$value) {
     $box=[LayerTest]::GetDlgItem($panel,$id)
@@ -115,6 +151,13 @@ function Get-CanvasHash($name) {
     }while($true)
     (Get-FileHash "$dir/$name.png").Hash
 }
+if($IdleMs -and !$ApplyLoop -and ($Interleave -or $Opacity -or $Rename)){throw 'Use IdleMs with ApplyLoop or visibility tests'}
+if($Resources -and !$UndoLoop){throw 'Resource sampling requires UndoLoop'}
+if($CheckRelease -and ($IdleMs -ne 1000 -or !$Full -or $Mask -ne 'Disabled' -or $UndoLoop -or $EditAfterHide -or $Jump -or $ApplyLoop -or $Interleave -or $Opacity -or $Rename -or $Lock)){throw 'CheckRelease requires repeated full visibility toggles at 1000 ms with mask disabled'}
+if($EditAfterHide -and ($Interleave -or $Opacity -or $Rename -or $Jump -or $UndoLoop -or $Lock)){throw 'Use EditAfterHide with visibility tests'}
+if($UndoLoop -and ($Interleave -or $Rename -or $Opacity -or $Jump -or $Lock)){throw 'UndoLoop requires visibility mode'}
+if($CheckOpacity -and !$ApplyLoop){throw 'CheckOpacity requires ApplyLoop'}
+if($ApplyLoop -and (!$Interleave -or $Burst)){throw 'Use ApplyLoop with Interleave without Burst'}
 if($Runs -lt 2 -or $Runs%2){throw 'Use an even run count'}
 [LayerTest]::PaintFrame=$PaintFrame.IsPresent
 [LayerTest]::Lock=$Lock.IsPresent
@@ -123,6 +166,7 @@ $dir=New-Item -ItemType Directory -Path "$PSScriptRoot/../build/layer-$([guid]::
 try {
     $paint=if($Full){'fill:80EE3366'}else{'shape:rect-fill:pixel:1:CFEE3366:1850,3500,2450,4050'}
     if($Gradient){$paint='gradient:linear:80EE3366:8023ABF2:0,0,4319,7679'}
+    if($AlphaGradient){$paint='gradient:linear:10EE3366:F023ABF2:0,0,4319,7679'}
     $initialOpacity=if($ZeroOpacity){'layer-opacity:0'}else{'layer-opacity:100'}
     $ops=@('select-ellipse:replace:1950,3600,400,350','mask-from-selection:8','select-clear')
     switch($Mask){
@@ -140,7 +184,12 @@ try {
     if($Interleave){
         # Run both versions on the same document, one request at a time in AB/BA order.
         $metrics=@('Times','Input','Ready','Paint')
-        if($Stages){$metrics+=@('Queue','Retry','Blend')}
+        if($Stages){
+            $stagesToRead=if($ApplyLoop){
+                'Focus','Launch','Buttons','Tools','Place','Visibility','Workspace','Layers','Title','CommitBlend'
+            }else{'Queue','Retry','Blend'}
+            $metrics+=$stagesToRead
+        }
         $apps=@{}
         $period=$null
         try {
@@ -153,11 +202,23 @@ try {
                 $hwnd=$app.Main=[IntPtr](& $ctl attach $proc.Id info|ConvertFrom-Json).hwnd
                 if((Get-State).width -ne 4320){throw 'Missing canvas'}
                 $view=$app.View=[LayerTest]::FindWindowEx($hwnd,0,'FW3ImageEdit.Canvas',0)
-                $panel=$app.Panel=[LayerTest]::FindWindowEx($view,0,'Static',0)
+                $panel=$app.Panel=[LayerTest]::FindWindowEx($hwnd,0,'Static',0)
                 $null=[LayerTest]::SendMessage($hwnd,273,828,0)
+                if($PrimeCanvas){
+                    $prime=[Diagnostics.Stopwatch]::StartNew()
+                    $null=[LayerTest]::SendMessage($view,15,0,0)
+                    Write-Host "$build original canvas ms $($prime.Elapsed.TotalMilliseconds)"
+                }
+                $faultsBefore=[LayerTest]::PageFaults($proc.Handle)
+                $initial=[Diagnostics.Stopwatch]::StartNew()
                 Set-LayerField 1011 '43'
+                $sent=$initial.Elapsed.TotalMilliseconds
                 [LayerTest]::WaitPreview($view,43)
+                $ready=$initial.Elapsed.TotalMilliseconds
                 $null=[LayerTest]::SendMessage($view,15,0,0)
+                $app.FirstMs=$initial.Elapsed.TotalMilliseconds
+                Write-Host "$build initial send $sent wait $($ready-$sent) paint $($app.FirstMs-$ready)"
+                $app.FirstFaults=[LayerTest]::PageFaults($proc.Handle)-$faultsBefore
             }
             foreach($app in $apps.Values){
                 $app.Cpu=$app.Process.TotalProcessorTime
@@ -169,12 +230,16 @@ try {
                 if($period -ne 0){throw 'Timer unavailable'}
             }
             foreach($i in 1..$Runs){
-                $value=($i*37)%100
+                # Avoid comparing only the background on the final snapshot.
+                $value=if($ApplyLoop -and $i -eq $Runs -and ($i*37)%100 -eq 0){43}else{($i*37)%100}
                 foreach($index in 0,1){
                     $app=$apps[$order[($index+$i)%2]]
                     $hwnd=$app.Main
                     $view=$app.View
                     $panel=$app.Panel
+                    if($ApplyLoop -and $i -gt 1){
+                        $null=[LayerTest]::SendMessage($hwnd,273,828,0)
+                    }
                     if($Burst){
                         foreach($offset in 7..1){
                             Set-LayerField 1011 "$(($value+$offset)%100)"
@@ -187,13 +252,25 @@ try {
                     [LayerTest]::WaitPreview($view,$value)
                     $start=$timer.Elapsed.TotalMilliseconds
                     $null=[LayerTest]::SendMessage($view,15,0,0)
+                    if($ApplyLoop){
+                        Set-LayerField 1010 "Test$i"
+                        if($IdleMs){Start-Sleep -Milliseconds $IdleMs}
+                        $timer.Restart()
+                        $null=[LayerTest]::SendMessage($hwnd,273,1120,0)
+                        $sent=$timer.Elapsed.TotalMilliseconds
+                        $check=if($CheckOpacity -and $app -eq $apps.Candidate){$value}else{-1}
+                        [LayerTest]::WaitCommit($view,$i,$check)
+                        $start=$timer.Elapsed.TotalMilliseconds
+                        $null=[LayerTest]::SendMessage($view,15,0,0)
+                    }
                     $ms=$timer.Elapsed.TotalMilliseconds
+                    if($i -eq 1){$app.NextFaults=[LayerTest]::PageFaults($app.Process.Handle)-$app.Faults}
                     $app.Times+=$ms
                     $app.Input+=$sent
                     $app.Ready+=($start-$sent)
                     $app.Paint+=($ms-$start)
                     if($Stages){
-                        foreach($metric in 'Queue','Retry','Blend'){
+                        foreach($metric in $stagesToRead){
                             $us=[long][LayerTest]::GetProp($hwnd,"FW3.Measure.$metric")
                             if(!$us){throw 'Stages requires a FW3_EDIT_MEASURE build'}
                             $app[$metric]+=($us-1)/1000.0
@@ -204,14 +281,33 @@ try {
             foreach($build in $order){
                 $app=$apps[$build]
                 $app.Process.Refresh()
+                Write-Host "$build peak working set MiB $([math]::Round($app.Process.PeakWorkingSet64/1MB,1)) private MiB $([math]::Round($app.Process.PrivateMemorySize64/1MB,1))"
                 $cpu=($app.Process.TotalProcessorTime-$app.Cpu).TotalMilliseconds
                 $faults=[LayerTest]::PageFaults($app.Process.Handle)-$app.Faults
                 $at=[Array]::IndexOf($app.Times,($app.Times|Measure-Object -Maximum).Maximum)
+                $laterMax=($app.Times|Select-Object -Skip 1|Measure-Object -Maximum).Maximum
+                if($ApplyLoop){
+                    Write-Host "$build Apply-to-paint ms, CPU and faults include all open/preview/apply cycles"
+                }else{
+                    Write-Host "$build first preview ms $($app.FirstMs) faults $($app.FirstFaults) first timed ms $($app.Times[0]) faults $($app.NextFaults) later max ms $laterMax faults $($faults-$app.NextFaults)"
+                }
                 Write-Host "$build slowest input $($at+1) send $($app.Input[$at]) ready $($app.Ready[$at]) paint $($app.Paint[$at])"
                 foreach($metric in $metrics){
                     $sorted=@($app[$metric]|Sort-Object)
                     [pscustomobject]@{Build=$build;Metric=$metric;Runs=$Runs;Median=($sorted[$Runs/2-1]+$sorted[$Runs/2])/2;P95=$sorted[[math]::Ceiling($Runs*.95)-1];Max=$sorted[-1];ProcessCPUms=$cpu;PageFaults=$faults}
                 }
+            }
+            if($ApplyLoop){
+                # Observe release after both editors have finished the timed work.
+                Start-Sleep -Milliseconds 1500
+                foreach($build in $order){
+                    $proc=$apps[$build].Process
+                    $proc.Refresh()
+                    Write-Host "$build after idle private MiB $([math]::Round($proc.PrivateMemorySize64/1MB,1)) working MiB $([math]::Round($proc.WorkingSet64/1MB,1))"
+                    $hashes[$build]=Get-CanvasHash "$build-final"
+                    if((Get-State).revision -ne $Runs){throw "Wrong revision $build"}
+                }
+                if($hashes.Baseline -ne $hashes.Candidate){throw "Apply loop image mismatch"}
             }
         } finally {
             if($period -eq 0){$null=[LayerTest]::timeEndPeriod(1)}
@@ -219,6 +315,16 @@ try {
                 if($app.Main){
                     $null=[LayerTest]::SendMessage($app.Main,273,1121,0)
                     $null=[LayerTest]::PostMessage($app.Main,16,0,0)
+                    if($ApplyLoop){
+                        foreach($attempt in 1..50){
+                            if($app.Process.WaitForExit(60)){break}
+                            $dlg=[LayerTest]::GetLastActivePopup($app.Main)
+                            if($dlg -and $dlg -ne $app.Main -and [LayerTest]::GetDlgItem($dlg,7)){
+                                $null=[LayerTest]::PostMessage($dlg,273,7,0)
+                                break
+                            }
+                        }
+                    }
                 }
                 if(!$app.Process.WaitForExit(5000)){ $app.Process.Kill();$app.Process.WaitForExit() }
                 $app.Process.Dispose()
@@ -241,7 +347,7 @@ try {
             if($Rename -or $Opacity){
                 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
                 $element=[Windows.Automation.AutomationElement]::FromHandle($view)
-                $panel=[LayerTest]::FindWindowEx($view,0,'Static',0)
+                $panel=[LayerTest]::FindWindowEx($hwnd,0,'Static',0)
                 $null=[LayerTest]::SendMessage($hwnd,273,828,0)
                 Set-LayerField 1010 '이름만'
                 $null=[LayerTest]::SendMessage($hwnd,273,1120,0)
@@ -300,7 +406,20 @@ try {
                     if(!$element.Current.Name.Contains('미리보기 불투명도 43%, 일반')){throw 'UIA layer preview missing'}
                 }
                 if($Opacity){Set-LayerField 1010 "작업 $Runs"}
+                $apply=[Diagnostics.Stopwatch]::StartNew()
                 $null=[LayerTest]::SendMessage($hwnd,273,1120,0)
+                if($measurePreview){
+                    $sent=$apply.Elapsed.TotalMilliseconds
+                    do {
+                        $label=$element.Current.Name
+                        if($label.Contains("레이어 2 작업 $Runs,") -and !$label.Contains("미리보기 불투명도")){break}
+                        if($apply.ElapsedMilliseconds -gt 10000){throw "Apply timed out $label"}
+                        [Threading.Thread]::Sleep(1)
+                    }while($true)
+                    $ready=$apply.Elapsed.TotalMilliseconds
+                    $null=[LayerTest]::SendMessage($view,15,0,0)
+                    Write-Host "$build Apply ms send $sent ready $ready total $($apply.Elapsed.TotalMilliseconds)"
+                }
                 $changed=Assert-Layer "작업 $Runs" 2
                 if($changed -eq $shown){throw 'Lost opacity change'}
                 $null=[LayerTest]::SendMessage($hwnd,273,205,0)
@@ -333,24 +452,60 @@ try {
                 [pscustomobject]@{Build=$build;Runs=$Runs;CPUms=$cpu;ElapsedMs=$timer.ElapsedMilliseconds;PeakMiB=$peak;PageFaults=$faults}
                 continue
             }
+            if($UndoLoop -or $EditAfterHide){[LayerTest]::FindLayerList($hwnd)}
+            if($PrimeCanvas){$null=[LayerTest]::SendMessage($view,15,0,0)}
             $first=[LayerTest]::Toggle($hwnd,$view,402,$true)
             $hidden=Get-CanvasHash "$build-hidden"
             if(($shown -eq $hidden) -ne ($Lock.IsPresent -or $ZeroOpacity.IsPresent -or $Mask -eq 'Empty')){throw 'Unexpected layer result'}
             $hashes[$build]="$shown-$hidden"
+            if($EditAfterHide){
+                $list=[LayerTest]::LayerList
+                $null=[LayerTest]::SendMessage($list,0x186,1,0)
+                $null=[LayerTest]::SendMessage($hwnd,273,65536+401,0)
+                if((Get-State).layer -ne 1){throw "Background selection failed"}
+                $null=& $ctl attach $proc.Id brush 'stroke:21,100,100,smooth:167B72:2000,3700;2270,3700'
+                if($LASTEXITCODE){throw 'Brush failed'}
+                $painted=Get-CanvasHash "$build-painted"
+                if($painted -eq $hidden){throw 'Missing background edit'}
+                $null=& $ctl attach $proc.Id undo
+                if($LASTEXITCODE -or (Get-CanvasHash "$build-restored") -ne $hidden){throw 'Undo damaged background'}
+                $null=[LayerTest]::SendMessage($list,0x186,0,0)
+                $null=[LayerTest]::SendMessage($hwnd,273,65536+401,0)
+                if((Get-State).layer -ne 2){throw 'Top selection failed'}
+                $null=[LayerTest]::Toggle($hwnd,$view,402,$false)
+                if((Get-CanvasHash "$build-restored-top") -ne $shown){throw 'Restoring top layer damaged image'}
+                $hashes[$build]+="-$painted"
+                Write-Host "$build hidden layer, paint, undo and show matched"
+                continue
+            }
             $null=[LayerTest]::Toggle($hwnd,$view,402,$false)
             $proc.Refresh()
+            if($Resources){Write-Resources 'start'}
             $cpu=$proc.TotalProcessorTime
+            $pageStart=[LayerTest]::PageFaults($proc.Handle)
             $probes=[Collections.Generic.List[double]]::new()
+            $hideTimes=[Collections.Generic.List[double]]::new()
+            $showTimes=[Collections.Generic.List[double]]::new()
             if([LayerTest]::timeBeginPeriod(1)){throw 'Timer unavailable'}
             try {
                 $times=foreach($i in 1..$Runs){
-                    [LayerTest]::Toggle($hwnd,$view,402,($i%2 -eq 1))
+                    if($IdleMs){Start-Sleep -Milliseconds $IdleMs}
+                    $id=if($UndoLoop){if($i%2){205}else{206}}else{402}
+                    $elapsed=[LayerTest]::Toggle($hwnd,$view,$id,($i%2 -eq 1))
+                    if($Resources -and ($i%250 -eq 0 -or $i -eq $Runs)){Write-Resources "$i"}
+                    if($i%2){$hideTimes.Add($elapsed)}else{$showTimes.Add($elapsed)}
+                    $elapsed
                     if($Probe){$probes.Add([LayerTest]::Worst)}
                 }
             } finally {$null=[LayerTest]::timeEndPeriod(1)}
             $proc.Refresh()
             $ms=($proc.TotalProcessorTime-$cpu).TotalMilliseconds
-            if((Get-State).revision -ne ($Runs+2) -or (Get-CanvasHash "$build-after") -ne $shown){throw 'Toggle mismatch'}
+            $faults=[LayerTest]::PageFaults($proc.Handle)-$pageStart
+            Write-Host "$build faults $faults private MiB $([math]::Round($proc.PrivateMemorySize64/1MB,1))"
+            $expectedRevision=if($UndoLoop){2}else{$Runs+2}
+            if((Get-State).revision -ne $expectedRevision){throw 'Wrong toggle revision'}
+            if($Resources){Start-Sleep -Milliseconds 3000;Write-Resources 'idle'}
+            if((Get-CanvasHash "$build-after") -ne $shown){throw 'Toggle mismatch'}
             $null=[LayerTest]::Toggle($hwnd,$view,205,$true)
             if((Get-CanvasHash "$build-undo") -ne $hidden){throw 'Undo mismatch'}
             $null=[LayerTest]::Toggle($hwnd,$view,206,$false)
@@ -364,6 +519,32 @@ try {
                     }
                 }
             }
+            if($CheckRelease){
+                # Capture memory before exporting a snapshot, which itself drops spare frames.
+                $null=[LayerTest]::Toggle($hwnd,$view,402,$true)
+                Start-Sleep -Milliseconds 1000
+                $null=[LayerTest]::Toggle($hwnd,$view,402,$false)
+                Start-Sleep -Milliseconds 1000
+                $null=[LayerTest]::Toggle($hwnd,$view,402,$true)
+                $proc.Refresh()
+                $initial=$proc.PrivateMemorySize64
+                Start-Sleep -Milliseconds 1000
+                $proc.Refresh()
+                $held=$proc.PrivateMemorySize64
+                Start-Sleep -Milliseconds 2000
+                $proc.Refresh()
+                $released=$proc.PrivateMemorySize64
+                Write-Host "$build private MiB after hide / 1s / 3s: $([math]::Round($initial/1MB,1)) / $([math]::Round($held/1MB,1)) / $([math]::Round($released/1MB,1))"
+                if($released -gt $initial-100MB){throw 'Composite still retained after 3 seconds'}
+                if((Get-CanvasHash "$build-after-expiration") -ne $hidden){throw 'Expired hidden image changed'}
+                $null=[LayerTest]::Toggle($hwnd,$view,402,$false)
+                if((Get-CanvasHash "$build-rebuilt") -ne $shown){throw 'Expired composite rebuild mismatch'}
+            }
+            $hideTimes.Sort()
+            $showTimes.Sort()
+            $lo=[int][Math]::Floor(($Runs/2-1)/2)
+            $hi=[int][Math]::Floor($Runs/4)
+            Write-Host "$build hide/undo median $(($hideTimes[$lo]+$hideTimes[$hi])/2) show/redo median $(($showTimes[$lo]+$showTimes[$hi])/2)"
             $sorted=@($times|Sort-Object)
             if($Probe){
                 $probes.Sort()

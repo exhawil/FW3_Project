@@ -42,6 +42,46 @@ try {
         }
     }
     'Soft round strokes matched at 8 diameters on 3 alpha backgrounds.'
+    # Check repeated directed paths, overlapping AA edges, brush changes at
+    # fixed coordinates, carry-over pigment and a clipped selection.
+    $path='17,13;502,477;17,13;502,477;17,13;502,477;250,77;17,13;502,477'
+    foreach($op in @(
+        "stroke:11,85,100,smooth:CC3355FF:$path",
+        "stroke:35,61,18,smooth:9944DD22:$path",
+        "stroke:29,100,100,ink,0,12:FF010203:$path",
+        "stroke:27,90,100,smooth,36,0:CCFC0304:$path",
+        'stroke:52,80,100,ink:DD362271:17,13,2;502,477,9;17,13,2;502,477,9;17,13,22;502,477,52',
+        "clone:27,90,60,smooth:4,12:$path"
+    )){
+        foreach($build in 'Baseline','Candidate'){
+            $exe=if($build -eq 'Baseline'){$Baseline}else{$Candidate}
+            $null=& $exe new 513 481 80334455 "$dir/$build.png" 'gradient:linear:80334455:FF49B1D7:0,0,512,480' 'select-ellipse:replace:7,8,502,468' $op
+            if($LASTEXITCODE){throw "Retrace render failed $op"}
+        }
+        if((Get-FileHash "$dir/Baseline.png").Hash -ne (Get-FileHash "$dir/Candidate.png").Hash){
+            throw "Retrace mismatch $op"
+        }
+    }
+    'Repeated AA edges, soft brushes, grain, pickup, variable widths and clone matched.'
+    # Offset selection storage, partial rows, complete holes and a one-pixel slit.
+    foreach($cut in 31,63,64,65,127,128,129){
+        $steps=@('gradient:linear:00334455:FF49B1D7:0,0,512,480',
+            'select-lasso:replace:7,9;505,21;376,257;506,462;13,477;39,314',
+            'select-rect:subtract:160,70,179,330',"select-rect:subtract:$cut,5,1,470",
+            'stroke:130,12,30,smooth:BC4C7D99:0,108;512,119;0,128;512,140',
+            'stroke:96,100,100,smooth:FFFFFFFF:0,258;512,254',
+            'stroke:135,70,100,flat:ABDE1567:501,333,8;3,351,135',
+            'stroke:65,100,100,ink:CC00FFFF:3,425;485,415')
+        foreach($build in 'Baseline','Candidate'){
+            $exe=if($build -eq 'Baseline'){$Baseline}else{$Candidate}
+            $null=& $exe new 513 481 80334455 "$dir/$build.png" @steps
+            if($LASTEXITCODE){throw "Masked stroke failed at slit $cut"}
+        }
+        if((Get-FileHash "$dir/Baseline.png").Hash -ne (Get-FileHash "$dir/Candidate.png").Hash){
+            throw "Lasso mismatch at slit $cut"
+        }
+    }
+    'Lasso strokes matched at seven slit positions.'
 } finally {
     Remove-Item -LiteralPath $dir.FullName -Recurse -Force
 }

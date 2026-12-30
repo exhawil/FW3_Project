@@ -117,6 +117,12 @@ struct StrokeStabilizer {
 constexpr bool feathered_brush(const Operation& op) {
     return !op.diameters.empty()||op.smoothStroke||op.heal||(op.brush>1&&op.hardness<100);
 }
+struct StrokeStart {
+    int percent=100;
+    double distance{};
+    int previousWidth{};
+    void append(Operation& op,POINT point,int width);
+};
 bool taper_end(Operation& op,int percent);
 constexpr bool blended_brush(const Operation& op) {return op.keepAlpha||op.strength<100||feathered_brush(op);}
 constexpr bool neutral_adjustment(const Operation& op) {
@@ -176,6 +182,9 @@ public:
     void remember(const Image& image, RECT region);
     const Pixel* original_row(const Image& image,int x,int y) const;
     RECT swap(Image& image,bool restoreOnly=false);
+    template<class Visit> void for_each_area(Visit visit) const {
+        for(const auto& item:tiles_) visit(item.second.area);
+    }
     size_t bytes() const { return bytes_; }
 private:
     struct Tile { RECT area; std::unique_ptr<Pixel[]> data; };
@@ -210,10 +219,42 @@ public:
         std::unique_ptr<uint16_t[]> edges;
     };
     Tile& tile(int x,int y);
+    // Coverage belongs to one stroke, with a fixed tip, selection and destination.
+    bool repeated(POINT a,POINT b,int startWidth,int endWidth);
+    const uint8_t* soft_pattern(int dx,int dy,int width,int height,float bias,float inverseLength,
+                                float outerSquared,float inverseFade,unsigned ignored);
     std::optional<Pixel> pigment;
     std::optional<std::array<int,3>> healOffset;
 private:
+    struct Segment {
+        LONG ax,ay,bx,by;
+        int start,end;
+        bool operator==(const Segment&) const=default;
+    };
+    // One stroke has fixed hardness, strength and tip. Only constant-width
+    // round strokes use these translated samples.
+    struct Pattern {
+        int dx{},dy{},width{},height{};
+        std::unique_ptr<uint8_t[]> samples;
+    };
+    std::array<Pattern,8> patterns_{};
+    unsigned nextPattern_{};
+    std::array<Segment,8> recent_{};
+    unsigned next_{};
     std::unordered_map<int,Tile> tiles_;
+};
+
+// Per pointer sample, independent of undo tiles accumulated by earlier samples.
+struct StrokeDamage {
+    static constexpr int rows=64;
+    RECT bands[(maxSide+rows-1)/rows]{};
+    void include(RECT r) {
+        auto& band=bands[r.top/rows];
+        UnionRect(&band,&band,&r);
+    }
+    template<class Visit> void for_each_area(Visit visit) const {
+        for(const auto& band:bands) if(!IsRectEmpty(&band)) visit(band);
+    }
 };
 
 struct StrokeSource {
@@ -225,6 +266,7 @@ struct StrokeSource {
     Pixel initialDestination{};
     bool mask{};
     size_t sampleIndex{};
+    StrokeDamage* damage{};
 };
 
 RECT stroke(Image& image, POINT a, POINT b, const Operation& op, RECT clip, Patch* undo = nullptr,

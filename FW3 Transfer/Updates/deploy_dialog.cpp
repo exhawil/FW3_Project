@@ -57,12 +57,12 @@ struct State {
         }
     }
 };
-void fit(HWND list) {
-    RECT client{};
-    GetClientRect(list,&client);
+void fit(HWND list,const ui::Context& core,bool dashboard) {
+    const int available=ui::report_width(core,list);
     int x=0,i=0;
-    for (int percent:{36,54,72,100}) {
-        const int right=client.right*percent/100;
+    const int regular[]{36,54,72,100}, summary[]{24,51,79,100};
+    for (int percent : (dashboard ? summary : regular)) {
+        const int right=available*percent/100;
         ListView_SetColumnWidth(list,i++,right-x);
         x=right;
     }
@@ -90,14 +90,14 @@ INT_PTR CALLBACK proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
         (void)ui::style_tool_button(GetDlgItem(dlg,automatic),state->appearance.core,ui::ToolIcon::none,ui::ToolLabel::toggle);
         for (int id:{open,upload,diff,devices,operate,IDCANCEL}) (void)ui::style_button(GetDlgItem(dlg,id),ui::Button::secondary);
         (void)ui::prepare_window(dlg,nullptr,SW_SHOWNORMAL);
-        fit(list);
+        fit(list,state->appearance.core,state->dashboard);
         state->start(dlg,Action::inspect);
         return TRUE;
     }
     if (!state) return FALSE;
     if (msg==WM_DRAWITEM) return ui::draw_button(state->appearance.core,*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
     if (msg==WM_DPICHANGED) {PostMessageW(dlg,WM_APP+202,0,0);return FALSE;}
-    if (msg==WM_APP+202) {fit(GetDlgItem(dlg,table));return TRUE;}
+    if (msg==WM_APP+202) {fit(GetDlgItem(dlg,table),state->appearance.core,state->dashboard);return TRUE;}
     if(msg==WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->idFrom==table &&
         reinterpret_cast<NMHDR*>(lp)->code==LVN_ITEMCHANGED && !state->worker.joinable()) state->selection(dlg);
     if (msg==done && state->worker.joinable()) {
@@ -124,12 +124,7 @@ INT_PTR CALLBACK proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
             ListView_SetItemText(list,i,3,row.status.data());
             ++i;
         }
-        if(state->dashboard) {
-            RECT rect{};
-            GetClientRect(list,&rect);
-            int column=0;
-            for(int width:{24,27,28,21}) ListView_SetColumnWidth(list,column++,rect.right*width/100);
-        } else fit(list);
+        fit(list,state->appearance.core,state->dashboard);
         SetDlgItemTextW(dlg,status,state->result.message.c_str());
         state->controls(dlg,false);
         return TRUE;

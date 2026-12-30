@@ -4,6 +4,7 @@
 #include "mail_window_text.hpp"
 #include "mail_images.hpp"
 #include "mail_document.hpp"
+#include "compose_quote.hpp"
 #include "file_history.hpp"
 #include "folder_destination.hpp"
 #include "external_images.hpp"
@@ -87,7 +88,6 @@ constexpr UINT searchDone = WM_APP + 167;
 constexpr UINT mailFileDone = WM_APP + 168;
 constexpr UINT folderUnreadDone = WM_APP + 169;
 constexpr UINT htmlShortcut = WM_APP + 170;
-constexpr UINT addressesReady = WM_APP + 174;
 constexpr UINT previewReadDone = WM_APP + 175;
 constexpr UINT previewReadQueued = WM_APP + 176;
 constexpr UINT gmailInboxChanged = WM_APP + 177;
@@ -133,11 +133,11 @@ enum Command : int {
     themeLight = copyBodyImage + 2, themeDark, signIn, configureGoogle, naverAccount, serverAccount, defaultSender, syncAccount, syncAll,
     readMail, archiveMail, trashMail, moveMail, cancelJob, editDraft, toggleRecipients, addLocalFolder, renameLocalFolder, fileHistory,
     deleteLocalFolder, renameMailbox, additionalFoldersView, syncGmailAll, externalImageMenu, flagMail, restoreMail,
-    toggleAutoReceive, searchScopeMenu, openOriginFolder, markFolderRead, markSelectedUnread, toggleReadingFormat,
+    toggleAutoReceive, searchScopeMenu, openOriginFolder, markFolderRead, markSelectedUnread,
     emptyTrashFolder, editServerAccount, restoreGoogleClient, undoTrash, saveAllAttachments, focusSearch, nextPane, previousPane,
     copyMailboxMail, readerFindEdit, readerFindNext, readerFindPrevious, readerFindClose,
     folderOrderUp, folderOrderDown, toggleNewMailSound, hideWebFolder, restoreWebFolders,
-    trayOpen, exitApplication, toggleAdditional, moveMailboxMail, checkAccountConnection,
+    trayOpen, exitApplication, toggleAdditional, moveMailboxMail, checkAccountConnection, signatureSettings,
     accountChoice = 4000
 };
 struct Tool {
@@ -407,7 +407,7 @@ struct ViewPage {
 
 struct App {
     HWND window{}, folders{}, additionalFolders{}, list{}, subject{}, metadata{}, previewDate{}, expandMetadata{}, openSelected{}, readingReply{},
-        readingReplyAll{}, readingForward{}, attachmentFiles{}, saveSelectedAttachment{}, readingFormat{}, externalImages{},
+        readingReplyAll{}, readingForward{}, attachmentFiles{}, saveSelectedAttachment{}, externalImages{},
         body{}, previewCover{}, status{}, search{};
     HWND allFilter{}, unreadFilter{}, dateOrder{}, direction{}, cacheStatus{}, clockStatus{}, searchScope{}, undoButton{};
     ui::Context core, paper;
@@ -496,10 +496,6 @@ struct App {
     std::optional<std::stop_source> imageCancel;
     std::jthread imageWorker;
     size_t previewSequence{};
-    std::jthread addressesWorker;
-    std::optional<MailAddresses> mailAddresses, receivedAddresses;
-    size_t addressesSequence{};
-    bool addressesFailed{};
     bool imagePending{}, loadingTextImages{};
     ULONGLONG lastPreviewRequest{};
     int selectedImage{-1};
@@ -613,16 +609,16 @@ struct App {
     SearchField searchField{}, listField{};
     bool searchWholeMailbox{}, listWholeMailbox{}, searchIndexMissing{};
     SummaryOrder order{SummaryOrder::date}, listOrder{SummaryOrder::date};
-    int dateLineHeight{}, dateTextWidth{}, bodyWheelRemainder{}, metadataLines{}, metadataMeasureWidth{-1};
+    int dateLineHeight{}, dateTextWidth{}, bodyWheelRemainder{}, metadataLines{}, collapsedLines{}, metadataMeasureWidth{-1};
     unsigned ignoredReadButtons{};
     int preferredLeft = 190, preferredRight = 450, preferredSearch = 166;
     int preferredAdditionalHeight{}, displayedAdditionalHeight{};
     int displayedLeft{}, displayedRight{}, displayedSearch{};
     int resizeStart{}, resizeOriginal{};
     HWND navigationBar{}, readingBar{};
-    RECT navigationDivider{}, readingDivider{}, navigationHeader{}, listHeader{}, readingHeader{}, readingArea{}, subjectRule{},
+    RECT navigationDivider{}, readingDivider{}, navigationHeader{}, listHeader{}, readingHeader{}, readingArea{},
         attachmentLabel{}, statusArea{};
-    RECT partyBand{}, dateBand{}, attachmentBand{}, bodyRule{}, readingBody{};
+    RECT partyBand{}, attachmentBand{}, bodyRule{}, readingBody{};
     int attachmentTileWidth{};
     ResizeTarget resizing = ResizeTarget::none;
     HWND buttons[std::size(tools)]{};
@@ -694,7 +690,6 @@ struct App {
         if (worker.joinable()) { worker.request_stop(); worker.join(); }
         if (imageCancel) imageCancel->request_stop();
         if (imageWorker.joinable()) { imageWorker.request_stop(); imageWorker.join(); }
-        if (addressesWorker.joinable()) { addressesWorker.request_stop(); addressesWorker.join(); }
         if (historyProcess) {
             // Let the history process release its mailbox readers before the conversion child starts.
             if (closingForConversion) WaitForSingleObject(historyProcess,5000);
@@ -831,25 +826,8 @@ std::wstring display_date(std::string_view date) {
     return value.empty() ? wide(date) : value;
 }
 
-SYSTEMTIME compact_timestamp(std::string_view key) {
-    if (key.size() != 8 && key.size() != 14) return {};
-    const auto part = [&](size_t start,size_t len) {
-        unsigned value{};
-        const auto last = key.data() + start + len;
-        const auto result = std::from_chars(key.data() + start,last,value);
-        return static_cast<WORD>(result.ec == std::errc{} && result.ptr == last ? value : 0);
-    };
-    SYSTEMTIME time{part(0,4),part(4,2),0,part(6,2)};
-    if (key.size() == 14) {
-        time.wHour = part(8,2);
-        time.wMinute = part(10,2);
-        time.wSecond = part(12,2);
-    }
-    return time;
-}
-
 std::wstring summary_time(std::string_view date) {
-    const auto time = fw3::maildate::at_offset({compact_timestamp(date)},9 * 60);
+    const auto time = fw3::maildate::local_time(fw3::maildate::compact_timestamp(date));
     if (!time.wYear) return {};
     wchar_t label[24]{};
     swprintf_s(label,L"%ls %u:%02u",time.wHour >= 12 ? L"오후" : L"오전",(time.wHour + 11) % 12 + 1,time.wMinute);
@@ -864,7 +842,7 @@ std::uint64_t calendar_ticks(SYSTEMTIME time) {
 }
 
 std::wstring group_label(std::string_view key, std::uint64_t today) {
-    const auto date = compact_timestamp(key);
+    const auto date = fw3::maildate::compact_timestamp(key);
     const auto ticks = calendar_ticks(date);
     if (!date.wYear || !ticks) return L"날짜 없음";
     constexpr auto oneDay = 864000000000ULL;
@@ -969,12 +947,12 @@ void render_mail_addresses(App& a) {
     a.metadataMeasureWidth = -1;
     const auto party = wide(a.previewParty);
     const auto primary = a.previewOutgoing ? L"받는 사람  " : L"보낸 사람  ";
-    if (!a.recipientsExpanded) {
+    if (!a.previewImages.addresses) {
         ui::show_mail_addresses(a.metadata,a.paper,primary,party);
-    } else if (a.mailAddresses) {
-        const auto from = wide(a.mailAddresses->from), to = wide(a.mailAddresses->to);
-        const auto cc = wide(a.mailAddresses->cc);
-        const auto bcc = a.previewOutgoing ? wide(a.mailAddresses->bcc) : std::wstring{};
+    } else {
+        const auto from = wide(a.previewImages.addresses->from), to = wide(a.previewImages.addresses->to);
+        const auto cc = wide(a.previewImages.addresses->cc);
+        const auto bcc = a.previewOutgoing ? wide(a.previewImages.addresses->bcc) : std::wstring{};
         const ui::MailAddressField fields[]{
             {L"보낸 사람  ",from.empty() ? L"—" : std::wstring_view(from)},
             {L"받는 사람  ",to.empty() ? L"—" : std::wstring_view(to)},
@@ -984,27 +962,7 @@ void render_mail_addresses(App& a) {
         std::array<ui::MailAddressField,std::size(fields)> visible;
         auto end = std::ranges::copy_if(fields,visible.begin(),[](const auto& field) { return !field.addresses.empty(); }).out;
         ui::show_mail_addresses(a.metadata,a.paper,std::span(visible.begin(),end));
-    } else {
-        const ui::MailAddressField fields[]{
-            {primary,party},
-            {L"",a.addressesFailed ? L"주소 정보를 읽을 수 없습니다." : L"주소 정보를 불러오는 중…"}
-        };
-        ui::show_mail_addresses(a.metadata,a.paper,fields);
     }
-}
-
-void request_mail_addresses(App& a) {
-    if (!a.recipientsExpanded || !a.previewId || a.mailAddresses || a.addressesWorker.joinable()) return;
-    a.addressesFailed = false;
-    a.addressesWorker = std::jthread([&a,database=a.database,id=a.previewId,sequence=a.previewSequence]
-                                    (std::stop_token stop) {
-        a.receivedAddresses.reset();
-        try {
-            if (!stop.stop_requested()) a.receivedAddresses = Store::read_mail_addresses(database,id);
-        } catch (const std::exception&) {}
-        a.addressesSequence = sequence;
-        PostMessageW(a.window,addressesReady,0,0);
-    });
 }
 
 void measure_preview_date(App& a) {
@@ -1014,7 +972,11 @@ void measure_preview_date(App& a) {
     if (const auto dc = GetDC(a.previewDate)) {
         const auto font = SelectObject(dc,a.paper.font());
         SIZE extent{};
-        if (GetTextExtentPoint32W(dc,value.c_str(),static_cast<int>(value.size()),&extent)) a.dateTextWidth = extent.cx;
+        const auto split = value.find(L"\r\n");
+        const std::wstring_view stamp(value);
+        for (const auto part : {stamp.substr(0,split),split == stamp.npos ? std::wstring_view{} : stamp.substr(split+2)})
+            if (!part.empty() && GetTextExtentPoint32W(dc,part.data(),static_cast<int>(part.size()),&extent))
+                a.dateTextWidth = std::max<int>(a.dateTextWidth,extent.cx);
         SelectObject(dc,font);
         ReleaseDC(a.previewDate,dc);
     }
@@ -1049,7 +1011,9 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     }
     if (a.previewPartyPending) render_mail_addresses(a);
     if (std::exchange(a.previewDatePending,false)) {
-        SetWindowTextW(a.previewDate,display_date(a.previewDateValue).c_str());
+        auto stamp = display_date(a.previewDateValue);
+        if (const auto pos = stamp.find(L"일 "); pos != stamp.npos) stamp.replace(pos+1,1,L"\r\n");
+        SetWindowTextW(a.previewDate,stamp.c_str());
         measure_preview_date(a);
     }
     const auto& c = a.core;
@@ -1064,7 +1028,9 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     const int labeledOpenWidth = c.px(100);
     const int labeledActionWidth = c.px(84);
     const int labeledReplyAllWidth = c.px(94);
-    const bool compact = right-actionsLeft < labeledOpenWidth+labeledActionWidth*2+labeledReplyAllWidth+gap*3;
+    const bool imageOptions = a.previewId && a.imageOptionsVisible && a.previewImages.html.externalImages;
+    const int optionsWidth = imageOptions ? c.px(140) : 0;
+    const bool compact = right-actionsLeft-optionsWidth < labeledOpenWidth+labeledActionWidth*2+labeledReplyAllWidth+gap*3;
     if (compact != a.compactActions) {
         a.compactActions = compact;
         style_reading_actions(a);
@@ -1076,21 +1042,16 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     const int replyAllStart = replyEnd+gap;
     const int replyAllEnd = replyAllStart+(compact ? actionHeight : labeledReplyAllWidth);
     const int subjectTop = a.readingHeader.bottom + gap;
-    const int subjectBottom = subjectTop + c.px(30);
-    a.subjectRule = {left,subjectBottom,right,subjectBottom + c.px(1)};
     const int fieldLeft = left + 2 * gap + c.px(ui::metrics::commandIcon);
     const int line = ui::mail_address_line_height(a.paper);
     const bool hasMessage = a.previewId != 0;
     const int fieldRight = std::max(fieldLeft + 1,right - gap);
     const int dateLine = std::max(1,a.dateLineHeight);
     const bool showDate = hasMessage && a.dateTextWidth > 0;
-    const int dateHeight = a.dateTextWidth > fieldRight - fieldLeft ? 2 * dateLine : dateLine;
-    const int dateTop = a.subjectRule.bottom + margin;
-    const RECT date{fieldLeft,dateTop + gap,fieldRight,dateTop + gap + dateHeight};
-    a.dateBand = showDate ? RECT{left,dateTop,right,date.bottom + gap} : RECT{};
-    // Lay out the blank pane at the ordinary HTML viewport size so that
-    // first selection does not have to reallocate the compositor surface.
-    const int partyTop = showDate || !hasMessage ? date.bottom + 2*gap : dateTop;
+    const int subjectBottom = subjectTop + std::max(c.px(30),2*dateLine);
+    const RECT date{std::max(left,right-a.dateTextWidth-gap),subjectTop,right,subjectBottom};
+    const int subjectRight = showDate ? std::max<int>(left+1,date.left-margin) : right;
+    const int partyTop = subjectBottom + gap;
     const int top = partyTop + gap;
     const int buttonSize = c.px(ui::metrics::compactToolbarControl);
     const bool attachments = hasMessage && !a.previewImages.attachments.empty();
@@ -1103,18 +1064,8 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     const int tileWidth = std::min(c.px(ui::mailAttachmentTileWidth),available);
     const bool scrollingFiles = attachments && a.previewImages.attachments.size() > static_cast<size_t>(available / tileWidth);
     const int attachmentHeight = itemHeight + (scrollingFiles && c.high_contrast() ? GetSystemMetricsForDpi(SM_CYHSCROLL,c.dpi()) : 0);
-    const bool imageOptions = hasMessage && a.imageOptionsVisible && a.previewImages.html.externalImages;
-    const bool readingFormat = hasMessage && !a.previewImages.html.body.empty();
-    const int formatHeight = c.px(ui::metrics::toolbarButton);
-    const int formatWidth = c.px(150);
-    // Keep the renderer at its final size while the selected row is read.
-    // Hiding and restoring the format bar otherwise resizes the Chromium
-    // surface twice and forces it to reflow the outgoing document.
-    const int bodyOptionsHeight = readingFormat || imageOptions || !hasMessage || a.previewPreparing
-        ? formatHeight + gap : 0;
     const int belowMetadata = c.px(2) + gap + margin
         + (attachments ? attachmentHeight + 3*gap + margin + c.px(1) : 0)
-        + bodyOptionsHeight
         + (a.readerFind.open ? actionHeight + 3*gap : 0);
     const auto bodyRoom = a.readingArea.bottom - top - margin - belowMetadata - c.px(100);
     const int maxLines = std::max<int>(1,bodyRoom / line);
@@ -1126,10 +1077,24 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
             SetWindowPos(a.metadata,nullptr,0,0,rightEdge - fieldLeft,std::max<int>(outer.bottom - outer.top,2 * line),
                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
         GetClientRect(a.metadata,&format);
-        format.right = std::max(1L,format.right);
+        format.right = std::max(1L,ui::scroll_content_right(a.paper,a.metadata,format.right));
         format.bottom = std::max<LONG>(format.bottom,2 * line);
         SendMessageW(a.metadata,EM_SETRECTNP,0,reinterpret_cast<LPARAM>(&format));
-        return static_cast<int>(SendMessageW(a.metadata,EM_GETLINECOUNT,0,0));
+        const int lines = static_cast<int>(SendMessageW(a.metadata,EM_GETLINECOUNT,0,0));
+        a.collapsedLines = lines;
+        if (a.previewImages.addresses && !a.previewImages.addresses->cc.empty()) {
+            // RichEdit counts soft wraps as lines. Locate the third paragraph (Cc).
+            wchar_t newline[] = L"\r";
+            FINDTEXTEXW find{{0,-1},newline,{}};
+            for (int i=0; i<2; ++i) {
+                if (SendMessageW(a.metadata,EM_FINDTEXTEXW,FR_DOWN,reinterpret_cast<LPARAM>(&find)) < 0)
+                    return lines;
+                find.chrg.cpMin = find.chrgText.cpMax;
+            }
+            const int first = static_cast<int>(SendMessageW(a.metadata,EM_EXLINEFROMCHAR,0,find.chrg.cpMin));
+            if (first >= 0) a.collapsedLines = std::min(lines,first+2);
+        }
+        return lines;
     };
     const int metadataRight = std::max(fieldLeft+1,fieldRight-buttonSize-gap);
     const int measureWidth = metadataRight - fieldLeft;
@@ -1146,8 +1111,16 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
         }
     }
     const auto lines = a.metadataLines;
-    const int displayed = std::clamp(lines,1,a.recipientsExpanded ? maxLines : std::min(maxLines,2));
+    const bool overflow = hasMessage && lines > std::min(maxLines,a.collapsedLines);
+    if (!overflow && hasMessage) expand_recipients(a,false);
+    const int displayed = std::clamp(a.recipientsExpanded ? lines : a.collapsedLines,1,maxLines);
     int y = top + displayed * line + c.px(2);
+    if (displayed < lines && !a.recipientsExpanded) {
+        const auto index = SendMessageW(a.metadata,EM_LINEINDEX,displayed,0);
+        POINTL point{};
+        if (index >= 0) SendMessageW(a.metadata,EM_POSFROMCHAR,reinterpret_cast<WPARAM>(&point),index);
+        if (point.y > 0) y = top + point.y;
+    }
     const RECT metadata{fieldLeft,top,metadataRight,y};
     a.partyBand = {left,partyTop,right,std::max(y + gap,partyTop + buttonSize + 2*gap)};
     y = a.partyBand.bottom;
@@ -1173,17 +1146,8 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
         a.bodyRule = {left,y,right,y+c.px(1)};
         y = a.bodyRule.bottom + gap;
     }
-    RECT imageOptionsArea{}, readingFormatArea{};
-    auto optionLeft = left;
-    if (readingFormat) {
-        const int width = imageOptions ? std::min(formatWidth,std::max(1,(right-left-gap)/2)) : formatWidth;
-        readingFormatArea = {left,y,std::min<int>(right,left+width),y+formatHeight};
-        optionLeft = readingFormatArea.right + gap;
-    }
-    if (imageOptions) {
-        imageOptionsArea = {optionLeft,y,std::min<int>(right,optionLeft+formatWidth),y+formatHeight};
-    }
-    y += bodyOptionsHeight;
+    const RECT imageOptionsArea{std::max(replyAllEnd+2*gap+actionWidth,right-optionsWidth),
+                                actionsTop,right,actionsBottom};
     auto& find = a.readerFind;
     RECT previousMatch{}, nextMatch{}, closeFind{}, findStatus{}, findField{};
     find.bar = find.input = {};
@@ -1217,13 +1181,12 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
         {a.readingReply,{replyStart,actionsTop,replyEnd,actionsBottom}},
         {a.readingReplyAll,{replyAllStart,actionsTop,replyAllEnd,actionsBottom}},
         {a.readingForward,{replyAllEnd+gap,actionsTop,replyAllEnd+gap+actionWidth,actionsBottom}},
-        {a.subject,{left,subjectTop,right,subjectBottom},show},
+        {a.subject,{left,subjectTop,subjectRight,subjectBottom},show},
         {a.metadata,metadata,show},
-        {a.expandMetadata,expand,show},
+        {a.expandMetadata,expand,overflow ? 1 : -1},
         {a.previewDate,date,showDate ? 1 : -1},
         {a.attachmentFiles,attachmentsArea,attachments ? 1 : -1},
         {a.saveSelectedAttachment,saveAttachmentArea,IsRectEmpty(&saveAttachmentArea) ? -1 : 1},
-        {a.readingFormat,readingFormatArea,readingFormat ? 1 : -1},
         {a.externalImages,imageOptionsArea,imageOptions ? 1 : -1},
         {find.field,findField,find.open ? 1 : -1},
         {find.status,findStatus,find.open ? 1 : -1},
@@ -1247,6 +1210,7 @@ void layout_reading(App& a, std::span<const ui::WindowPlacement> panes = {}) {
     if (hasMessage) {
         RECT format{};
         GetClientRect(a.metadata,&format);
+        format.right = std::max(1L,ui::scroll_content_right(a.paper,a.metadata,format.right));
         RECT previous{};
         SendMessageW(a.metadata,EM_GETRECT,0,reinterpret_cast<LPARAM>(&previous));
         if (!EqualRect(&format,&previous))
@@ -1428,7 +1392,7 @@ void layout(App& a, bool panesOnly = false) {
         a.compactListControls = compact;
         style_list_controls(a);
     }
-    const int compactFilterWidth = c.px(28);
+    const int compactFilterWidth = c.px(ui::metrics::toolbarButton);
     const auto allEnd = filterStart + (compact ? compactFilterWidth : allWidth);
     const auto unreadStart = allEnd + buttonGap;
     const ui::WindowPlacement panes[]{
@@ -1457,9 +1421,6 @@ void layout(App& a, bool panesOnly = false) {
 }
 
 void style_list_controls(App& a) {
-    const auto filterStyle = a.compactListControls ? ToolLabel::iconOnly : ToolLabel::besideIcon;
-    (void)ui::style_tool_button(a.allFilter,a.core,ToolIcon::mailInbox,filterStyle);
-    (void)ui::style_tool_button(a.unreadFilter,a.core,ToolIcon::mailUnread,filterStyle);
     (void)ui::style_tool_button(a.dateOrder,a.core,ToolIcon::none,ToolLabel::menu);
     (void)ui::style_tool_button(a.direction,a.core,a.ascending ? ToolIcon::up : ToolIcon::down,ToolLabel::iconOnly);
     ui::set_tool_button_active(a.allFilter,!a.unreadOnly);
@@ -1479,10 +1440,10 @@ void appearance(App& a, UINT dpi) {
     a.core.apply_window_theme(a.window);
     if (a.additionalHeader) style_additional_header(a);
     for (const auto control : {a.folders,a.additionalFolders,a.status,a.cacheStatus,a.clockStatus,a.search,a.allFilter,a.unreadFilter,
-                              a.dateOrder,a.direction,a.openSelected,a.readingReply,a.readingReplyAll,a.readingForward,a.undoButton})
+                              a.dateOrder,a.direction,a.openSelected,a.readingReply,a.readingReplyAll,a.readingForward,a.externalImages,a.undoButton})
         a.core.set_font(control);
-    for (const auto control : {a.metadata,a.previewDate,a.expandMetadata,a.attachmentFiles,a.saveSelectedAttachment,a.readingFormat,
-                              a.externalImages,a.body,a.previewCover})
+    for (const auto control : {a.metadata,a.previewDate,a.expandMetadata,a.attachmentFiles,a.saveSelectedAttachment,
+                              a.body,a.previewCover})
         a.paper.set_font(control);
     a.paper.set_font(a.subject, ui::Type::title);
     if (a.reader) {
@@ -1508,11 +1469,12 @@ void appearance(App& a, UINT dpi) {
     style_reading_actions(a);
     (void)ui::style_tool_button(a.expandMetadata,a.paper,a.recipientsExpanded ? ToolIcon::up : ToolIcon::down,
         ToolLabel::iconOnly);
-    (void)ui::style_tool_button(a.externalImages,a.paper,ToolIcon::none,ToolLabel::menu);
-    (void)ui::style_tool_button(a.readingFormat,a.paper,ToolIcon::none,ToolLabel::outlined);
+    (void)ui::style_tool_button(a.externalImages,a.core,ToolIcon::none,ToolLabel::menu);
     (void)ui::style_tool_button(a.saveSelectedAttachment,a.paper,ToolIcon::save,ToolLabel::iconOnly);
     if (!a.reader) {
         (void)ui::style_tool_button(a.undoButton,a.core,ToolIcon::restore,ToolLabel::outlined);
+        (void)ui::style_tool_button(a.allFilter,a.core,ToolIcon::mailInbox,ToolLabel::segment);
+        (void)ui::style_tool_button(a.unreadFilter,a.core,ToolIcon::mailUnread,ToolLabel::segment);
         style_list_controls(a);
         a.messageList.appearance();
         ui::style_tree(a.core,a.folders,120,50);
@@ -1728,13 +1690,7 @@ void request_preview_images(App& a) {
     KillTimer(a.window,capturePreviewTimer);
     ++a.previewSequence;
     a.previewRevisionPending = false;
-    a.mailAddresses.reset();
-    a.addressesFailed = false;
-    if (a.addressesWorker.joinable()) a.addressesWorker.request_stop();
-    if (a.previewId && a.recipientsExpanded) {
-        request_mail_addresses(a);
-        render_mail_addresses(a);
-    }
+    a.previewPartyPending = true;
     a.bodyWheelRemainder = 0;
     a.htmlPreview.clear(a.previewId != 0);
     a.htmlVisible = a.htmlRequested = a.htmlFailed = a.organizedHtml = a.imageOptionsVisible = a.externalImagesAllowed = false;
@@ -1774,6 +1730,13 @@ std::wstring external_image_setting(std::wstring_view sender) {
     return L"ExternalImages-" + wide(sha256(utf8(sender)));
 }
 
+bool allow_external_images(const Row* row,external_images::Permission permission) {
+    if (permission != external_images::Permission::inherit)
+        return permission == external_images::Permission::allow;
+    const auto sender = external_image_sender(row);
+    return !sender.empty() && ui::read_setting(appName,external_image_setting(sender).c_str(),0) != 0;
+}
+
 void present_recent_surface(App& a) {
     if (!a.previewImages.html.surface || IsWindowVisible(a.previewCover)) return;
     SetWindowPos(a.previewCover,HWND_TOP,0,0,0,0,SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1807,8 +1770,6 @@ void show_html_preview(App& a,bool allowImages) {
     present_recent_surface(a);
     const bool needsCover = !IsWindowVisible(a.previewCover);
 
-    SetWindowTextW(a.readingFormat,a.organizedHtml ? L"원본 HTML 보기" :
-        a.previewImages.html.organizedBody.empty() ? L"텍스트 본문 보기" : L"정리된 본문 보기");
     a.externalImagesAllowed = allowImages;
     SetWindowTextW(a.externalImages,allowImages ? L"외부 이미지 설정" : L"외부 이미지 표시");
     a.htmlPreview.show(a.window,a.previewCover,a.previewImages.html,a.organizedHtml,allowImages,a.previewImageKey,[&a](bool ready) {
@@ -1820,7 +1781,6 @@ void show_html_preview(App& a,bool allowImages) {
         if (!ready) {
             a.htmlRequested = false;
             a.organizedHtml = false;
-            SetWindowTextW(a.readingFormat,L"원본 HTML 다시 열기");
             SetWindowTextW(a.status,loadFailure);
         }
         a.htmlVisible = ready;
@@ -1840,29 +1800,6 @@ void show_html_preview(App& a,bool allowImages) {
         RedrawWindow(a.previewCover,nullptr,nullptr,RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
 }
 
-void toggle_reading_format(App& a) {
-    if (a.previewImages.html.body.empty()) return;
-    if (a.htmlRequested && !a.previewImages.html.organizedBody.empty()) {
-        a.organizedHtml = !a.organizedHtml;
-        show_html_preview(a,a.externalImagesAllowed);
-        return;
-    }
-    if (!a.htmlRequested) {
-        show_html_preview(a,a.externalImagesAllowed);
-        return;
-    }
-    a.htmlPreview.clear();
-    a.htmlVisible = a.htmlRequested = a.imageOptionsVisible = false;
-    a.previewPreparing = false;
-    SetWindowTextW(a.readingFormat,a.htmlFailed ? L"원본 HTML 다시 열기" : L"원본 HTML 보기");
-    prepare_text_preview(a);
-    layout_reading(a);
-    if (a.readerFind.open) {
-        a.readerFind.textMatch.clear();
-        SetTimer(a.window,readerFindTimer,1,nullptr);
-    }
-}
-
 void external_image_options(App& a) {
     using external_images::Permission;
     const auto generation = a.previewSequence;
@@ -1876,7 +1813,7 @@ void external_image_options(App& a) {
         menu.add(always,L"이 발신자의 외부 이미지 항상 표시");
     if (a.externalImagesAllowed) menu.add(block,L"이 메일의 외부 이미지 차단");
     if (senderAllowed) menu.add(stopSender,L"이 발신자의 자동 표시 해제");
-    const auto selected = menu.show(a.window,a.externalImages,a.paper);
+    const auto selected = menu.show(a.window,a.externalImages,a.core);
     if (generation != a.previewSequence) return;
     const auto remember = [&](Permission value) {
         if (!external_images::set_permission(a.previewImageKey,value))
@@ -1941,6 +1878,7 @@ bool restore_recent_preview(App& a) {
     a.previewSource = std::move(entry.source);
     a.preview = std::move(entry.text);
     a.previewImages = std::move(entry.assets);
+    a.previewPartyPending = true;
     auto files = std::exchange(a.previewImages.attachments,{});
     show_preview_attachments(a,std::move(files),entry.revision);
     a.organizedHtml = !a.previewImages.html.organizedBody.empty();
@@ -2326,9 +2264,9 @@ void apply_rows(App& a,std::string_view search,const std::vector<DayGroup>& days
             return day.day == *anchor.group;
         }))));
     if (restoreBrowse) a.searchOrigin.reset();
-    SYSTEMTIME utc{};
-    GetSystemTime(&utc);
-    const auto today = calendar_ticks(fw3::maildate::at_offset({utc},9 * 60));
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    const auto today = calendar_ticks(now);
     std::vector<MessageListDay> sections;
     sections.reserve(days.size());
     int count = 0;
@@ -3574,10 +3512,8 @@ INT_PTR CALLBACK hidden_web_folder_proc(HWND dialog,UINT message,WPARAM wp,LPARA
         const auto list = GetDlgItem(dialog,IDC_HIDDEN_WEB_LIST);
         (void)ui::style_list(core,list);
         ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        RECT bounds{};
-        GetClientRect(list,&bounds);
         LVCOLUMNW column{LVCF_WIDTH};
-        column.cx = bounds.right - (core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi()) : 0);
+        column.cx = ui::report_width(core,list);
         ListView_InsertColumn(list,0,&column);
         for (int i = 0; i < static_cast<int>(form->paths.size()); ++i) {
             auto label = wide(std::string_view(form->paths[i]).substr(form->account.size()+1));
@@ -4035,9 +3971,7 @@ void setup_health_list(App& a,HWND list) {
     (void)ui::style_list(core,list);
     ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     constexpr const wchar_t* labels[]{L"메일 계정",L"수신",L"발신",L"최근 동기화"};
-    RECT bounds{};
-    GetClientRect(list,&bounds);
-    const int available = bounds.right - GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi());
+    const int available = ui::report_width(core,list);
     const int status = available * 21 / 100;
     for (int i = 0; i < 4; ++i) {
         LVCOLUMNW column{LVCF_WIDTH | LVCF_TEXT};
@@ -6828,10 +6762,7 @@ void layout_mailbox_dialog(HWND dialog,const ui::Context& core) {
     ui::place_windows(controls);
     const auto list = GetDlgItem(dialog,IDC_MAILBOX_LIST);
     const int fixed[]{core.px(110),core.px(94),core.px(128)};
-    RECT listClient{};
-    GetClientRect(list,&listClient);
-    const int scroll = (core.high_contrast() ? GetSystemMetricsForDpi(SM_CXVSCROLL,core.dpi()) : 0);
-    const int widths[]{std::max(core.px(60),static_cast<int>(listClient.right)-fixed[0]-fixed[1]-fixed[2]-scroll),
+    const int widths[]{std::max(core.px(60),ui::report_width(core,list)-fixed[0]-fixed[1]-fixed[2]),
                        fixed[0],fixed[1],fixed[2]};
     for (int i = 0; i < static_cast<int>(std::size(widths)); ++i)
         if (ListView_GetColumnWidth(list,i) != widths[i]) ListView_SetColumnWidth(list,i,widths[i]);
@@ -7171,6 +7102,7 @@ void settings_menu(App& a) {
     menu.add(serverAccount, L"IMAP / POP3 / SMTP 직접 설정…", a.worker.joinable() ? MF_GRAYED : 0);
     if (!servers.empty()) menu.add(editServerAccount,L"연결된 서버 계정 수정…",a.worker.joinable() ? MF_GRAYED : 0);
     menu.add(defaultSender, L"기본 발신 계정…", a.worker.joinable() ? MF_GRAYED : 0);
+    menu.add(signatureSettings,L"서명 설정…");
     menu.separator();
     menu.add(toggleNewMailSound,L"새 메일 알림음 재생",a.newMailSoundEnabled ? MF_CHECKED : 0);
     menu.separator();
@@ -7182,7 +7114,7 @@ void settings_menu(App& a) {
     }
     const auto selected = menu.show(a.window, a.button(settings), a.core,{
         {manageStore,ToolIcon::database},{importMail,ToolIcon::folder},
-        {scanData,ToolIcon::search},
+        {scanData,ToolIcon::search},{signatureSettings,ToolIcon::edit},
         {checkAccountConnection,ToolIcon::mailAccount},{signIn,ToolIcon::mailAccount},{configureGoogle,ToolIcon::files},
         {restoreGoogleClient,ToolIcon::refresh},
         {naverAccount,ToolIcon::mailInbox},{serverAccount,ToolIcon::hierarchy},{defaultSender,ToolIcon::mailSend},
@@ -7228,6 +7160,7 @@ void settings_menu(App& a) {
     case checkAccountConnection: open_account_status(a,mail_accounts()); break;
     case editServerAccount: edit_server_account(a,servers); break;
     case defaultSender: choose_default_sender(a, a.button(settings)); break;
+    case signatureSettings: docedit::configure_mail_signature(a.window,a.theme); break;
     case toggleNewMailSound:
         if (!ui::write_setting(appName,newMailSoundSetting,a.newMailSoundEnabled ? 0 : 1))
             throw std::runtime_error("새 메일 알림음 설정을 저장할 수 없습니다.");
@@ -7350,7 +7283,7 @@ void create(App& a) {
     SendMessageW(a.metadata,EM_SETEVENTMASK,0,ENM_LINK);
     hide_reading_caret(a.metadata);
     SetWindowSubclass(a.metadata,reading_text_proc,1,reinterpret_cast<DWORD_PTR>(&a));
-    a.previewDate = child(a.window,WC_STATICW,L"",SS_NOPREFIX);
+    a.previewDate = child(a.window,WC_STATICW,L"",SS_NOPREFIX | SS_RIGHT);
     a.expandMetadata = child(a.window,WC_BUTTONW,L"주소 정보 펼치기",WS_TABSTOP,toggleRecipients);
     ui::add_tooltip(a.expandMetadata,L"보낸 사람, 받는 사람, 참조 보기");
     a.openSelected = child(a.window, WC_BUTTONW, L"메일 열기", WS_TABSTOP, openMessage);
@@ -7362,7 +7295,6 @@ void create(App& a) {
         attachmentList);
     a.saveSelectedAttachment = child(a.window,WC_BUTTONW,L"첨부 파일 저장",WS_TABSTOP,saveAttachment);
     ui::add_tooltip(a.saveSelectedAttachment,L"첨부 파일 저장");
-    a.readingFormat = child(a.window,WC_BUTTONW,L"원본 HTML 보기",WS_TABSTOP,toggleReadingFormat);
     a.externalImages = child(a.window,WC_BUTTONW,L"외부 이미지 표시",WS_TABSTOP,externalImageMenu);
     ui::add_tooltip(a.openSelected,L"별도 창에서 메일 읽기");
     ui::add_tooltip(a.readingReply,L"회신 작성");
@@ -7445,7 +7377,7 @@ void focus_mail_pane(App& a,bool backwards,bool fromHtml = false) {
     const auto focus = GetFocus();
     const HWND panes[]{a.search,a.folders,a.additionalFolders,a.list,a.body};
     const HWND readingControls[]{a.body,a.metadata,a.openSelected,a.readingReply,a.readingReplyAll,a.readingForward,
-        a.expandMetadata,a.attachmentFiles,a.saveSelectedAttachment,a.readingFormat,a.externalImages};
+        a.expandMetadata,a.attachmentFiles,a.saveSelectedAttachment,a.externalImages};
     int current = backwards ? search : reading;
     if (focus == a.search || focus == a.searchScope) current = search;
     else if (focus == a.folders || (focus && IsChild(a.folders,focus))) current = primaryFolders;
@@ -7580,12 +7512,10 @@ LRESULT command(App& a, int id, int notification) {
     case sendDraft: send_draft(a); break;
     case messageMenu: message_menu(a); break;
     case externalImageMenu: external_image_options(a); break;
-    case toggleReadingFormat: toggle_reading_format(a); break;
     case toggleRecipients:
         if (!a.previewId) break;
         expand_recipients(a,!a.recipientsExpanded);
-        request_mail_addresses(a);
-        render_mail_addresses(a);
+        a.metadataMeasureWidth = -1;
         layout_reading(a);
         if (!a.recipientsExpanded) {
             SendMessageW(a.metadata,EM_SETSEL,0,0);
@@ -7943,6 +7873,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             ui::apply_dpi_rect(window, *reinterpret_cast<const RECT*>(lp));
             appearance(*a, HIWORD(wp));
             return 0;
+        case WM_TIMECHANGE:
+            if (a->store && a->body) {
+                a->folderBrowseCache = std::make_shared<FolderBrowseCache>();
+                a->mailSearchCache = std::make_shared<MailSearchCache>();
+                a->previewDatePending = a->previewId != 0;
+                if (!a->reader) refresh_rows(*a);
+                layout_reading(*a);
+            }
+            return 0;
         case WM_SETTINGCHANGE: case WM_THEMECHANGED:
             if (a->body) appearance(*a, GetDpiForWindow(window));
             return 0;
@@ -8060,9 +7999,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 ui::fill(dc, a->readingArea, ui::documentPaper);
                 const auto& paper = a->paper;
                 const auto gap = c.px(ui::space::xs);
-                ui::fill(dc,a->subjectRule,paper.colors().line);
                 ui::fill(dc,a->partyBand,paper.colors().subtle);
-                ui::fill(dc,a->dateBand,paper.colors().hover);
                 const int iconSize = paper.px(ui::metrics::commandIcon);
                 if (!IsRectEmpty(&a->attachmentLabel)) {
                     ui::fill(dc,a->attachmentBand,paper.colors().subtle);
@@ -8076,9 +8013,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 const int addressOffset = (ui::mail_address_line_height(paper) - iconSize) / 2;
                 ui::draw_tool_icon(dc,paper,ToolIcon::mailAccount,{a->partyBand.left + gap,a->partyBand.top + gap + addressOffset},
                                    paper.colors().muted);
-                if (!IsRectEmpty(&a->dateBand))
-                    ui::draw_tool_icon(dc,paper,ToolIcon::clock,
-                        {a->dateBand.left + gap,a->dateBand.top + gap + (a->dateLineHeight - iconSize) / 2},paper.colors().muted);
             }
             ui::paint_section_header(dc,a->navigationHeader,c,L"메일함");
             ui::paint_section_header(dc,a->listHeader,c,L"",true);
@@ -8099,20 +8033,27 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             EndPaint(window, &ps);
             return 0;
         }
+        case WM_CTLCOLORBTN: {
+            const auto button = reinterpret_cast<HWND>(lp);
+            if (button != a->allFilter && button != a->unreadFilter &&
+                button != a->dateOrder && button != a->direction) break;
+            SetDCBrushColor(reinterpret_cast<HDC>(wp),a->core.colors().filterBand);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
         case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: {
             const auto dc = reinterpret_cast<HDC>(wp);
             const auto control = reinterpret_cast<HWND>(lp);
             if (control == a->search || control == a->readerFind.field)
                 return reinterpret_cast<LRESULT>(ui::toolbar_edit_colors(a->core, dc, control));
-            if (control == a->metadata || control == a->previewDate || control == a->attachmentFiles) {
+            if (control == a->metadata || control == a->attachmentFiles) {
                 const auto& paper = a->paper.colors();
-                const auto background = control == a->previewDate ? paper.hover : paper.subtle;
+                const auto background = paper.subtle;
                 SetTextColor(dc,paper.text);
                 SetBkColor(dc,background);
                 SetDCBrushColor(dc,background);
                 return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
             }
-            if (control == a->subject || control == a->body)
+            if (control == a->subject || control == a->previewDate || control == a->body)
                 return reinterpret_cast<LRESULT>(ui::document_edit_colors(dc));
             if (control == a->status || control == a->cacheStatus || control == a->clockStatus)
                 return reinterpret_cast<LRESULT>(ui::status_bar_colors(a->core,dc));
@@ -8148,6 +8089,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case htmlFrameReady: a->htmlPreview.present(wp); return 0;
         case htmlCopyMenuRequested: a->htmlPreview.show_copy_menu(a->paper); return 0;
+        case htmlCopySelection: a->htmlPreview.copy_selection(wp); return 0;
         case WM_CONTEXTMENU:
             if (reinterpret_cast<HWND>(wp) == a->attachmentFiles) {
                 attachment_menu(*a,lp);
@@ -8390,17 +8332,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 show_preview_attachments(*a,std::move(batch->files),batch->contentRevision);
             return 0;
         }
-        case addressesReady:
-            if (a->addressesWorker.joinable()) a->addressesWorker.join();
-            if (a->addressesSequence == a->previewSequence) {
-                a->mailAddresses = std::move(a->receivedAddresses);
-                a->addressesFailed = !a->mailAddresses;
-                if (a->recipientsExpanded) {
-                    render_mail_addresses(*a);
-                    layout_reading(*a);
-                }
-            } else request_mail_addresses(*a);
-            return 0;
         case selectionCommands:
             if (wp) {
                 if (!a->headerFrame.take(wp)) return 0;
@@ -8439,6 +8370,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                     a->previewImageKey = std::move(result.imageKey);
                     a->previewImagePermission = result.permission;
                     a->previewImages.html = std::move(result.assets.html);
+                    a->previewImages.addresses = std::move(result.assets.addresses);
+                    a->previewPartyPending = true;
                 }
                 a->previewImages.deferredTextImages = result.assets.deferredTextImages;
                 a->preview = std::move(result.text);
@@ -8449,12 +8382,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 a->previewImages.body = std::move(result.assets.body);
                 a->previewImages.notice = std::move(result.assets.notice);
                 if (!textView && !a->previewImages.html.body.empty()) {
-                    const auto sender = a->previewImages.html.externalImages ?
-                        external_image_sender(a->selected()) : std::wstring{};
                     const bool allowed = a->previewImages.html.externalImages &&
-                        a->previewImagePermission != external_images::Permission::block &&
-                        (a->previewImagePermission == external_images::Permission::allow || (!sender.empty() &&
-                            ui::read_setting(appName,external_image_setting(sender).c_str(),0) != 0));
+                        allow_external_images(a->selected(),a->previewImagePermission);
                     a->externalImagesAllowed = allowed;
                     a->organizedHtml = !a->previewImages.html.organizedBody.empty();
                     show_html_preview(*a,allowed);
@@ -8780,8 +8709,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             if (FAILED(co)) throw std::runtime_error("메일 작성 기능을 초기화할 수 없습니다.");
             INITCOMMONCONTROLSEX editorControls{sizeof(editorControls),ICC_STANDARD_CLASSES | ICC_TAB_CLASSES};
             InitCommonControlsEx(&editorControls);
+            mail::ComposeQuote preview(allow_external_images);
             const auto result = docedit::run_mail_document(instance,
-                std::span(commandLine.get()+2,static_cast<size_t>(argc-2)),show);
+                std::span(commandLine.get()+2,static_cast<size_t>(argc-2)),show,&preview);
             OleUninitialize();
             return result;
         }

@@ -23,6 +23,7 @@ struct MailAttachment {
 };
 struct PreviewImagePlacement { size_t offset, index; unsigned width{}, height{}; };
 struct PreviewImages {
+    std::optional<MailAddresses> addresses;
     std::vector<PreviewImage> items;
     std::vector<MailAttachment> attachments;
     std::string body;

@@ -34,7 +34,7 @@ void validate_show(DrawingShow& show,std::stop_token stop={}) {
        show.commands.size()>100000) throw std::invalid_argument("Invalid drawing show dimensions, interval or length");
     // Only self-contained painting commands. Never resolve paths from a downloaded show.
     constexpr std::wstring_view allowed[]{
-        L"stroke",L"taper",L"stabilize",L"keep-alpha",L"erase",L"pencil",L"clone",L"clone-merged",L"heal",L"heal-merged",L"shape",
+        L"stroke",L"start-width",L"taper",L"stabilize",L"keep-alpha",L"erase",L"pencil",L"clone",L"clone-merged",L"heal",L"heal-merged",L"shape",
         L"text",L"styled-text",L"font",L"paragraph",L"ink-style",L"fill",L"gradient",L"pattern",
         L"bucket",L"clear-pixels",L"select-rect",L"select-ellipse",L"select-lasso",L"select-wand",
         L"select-clear",L"select-all",L"select-invert",L"select-reselect",L"select-grow",
@@ -264,7 +264,9 @@ void apply_operation(Document& doc,WorkflowState& state,std::wstring_view comman
     }
     if(command.starts_with(L"move:")) {
         const auto delta=parse_offset(command.substr(5));
+        const bool raster=!doc.current().vector;
         move_pixels(doc,selection.get(),delta);
+        if(raster&&doc.current().vector) selection.reset();
         if(!doc.current().vector) selection=shift_selection(doc.bounds(),selection.get(),delta);
         return;
     }

@@ -503,14 +503,48 @@ std::string hex(const unsigned char* bytes, size_t length) {
     return out;
 }
 
-std::string date_key(std::string_view date) {
-    const auto result = fw3::maildate::at_offset(fw3::maildate::parse(date),0);
+std::string timestamp_key(const SYSTEMTIME& result) {
     if (!result.wYear) return {};
     char out[32]{};
     sprintf_s(out, "%04u%02u%02u%02u%02u%02u", result.wYear, result.wMonth, result.wDay,
               result.wHour, result.wMinute, result.wSecond);
     return out;
 }
+
+std::string date_key(std::string_view date) {
+    return timestamp_key(fw3::maildate::at_offset(fw3::maildate::parse(date),0));
+}
+
+// Resolve each local midnight independently: DST days need not span 24 hours.
+struct LocalDay {
+    DYNAMIC_TIME_ZONE_INFORMATION zone{};
+    std::string day, lower, upper;
+    LocalDay() { GetDynamicTimeZoneInformation(&zone); }
+
+    std::string edge(SYSTEMTIME local,bool next) const {
+        local.wHour = local.wMinute = local.wSecond = 0;
+        if (next) local = fw3::maildate::at_offset({local},24*60);
+        SYSTEMTIME utc{};
+        return TzSpecificLocalTimeToSystemTimeEx(&zone,&local,&utc) ? timestamp_key(utc) : std::string{};
+    }
+
+    bool resolve(std::string_view date) {
+        if (date.size() != 14) return false;
+        if (date >= lower && date < upper) return true;
+        const auto local = fw3::maildate::local_time(fw3::maildate::compact_timestamp(date),&zone);
+        if (!local.wYear) return false;
+        day = timestamp_key(local).substr(0,8);
+        lower = edge(local,false);
+        upper = edge(local,true);
+        return !lower.empty() && date >= lower && date < upper;
+    }
+
+    void append(std::vector<DayGroup>& groups,std::string_view date) {
+        const auto key = resolve(date) ? std::string_view(day) : std::string_view{};
+        if (groups.empty() || groups.back().day != key) groups.push_back({std::string(key),0});
+        ++groups.back().count;
+    }
+};
 }
 
 std::string utf8(std::wstring_view value) {
@@ -2062,22 +2096,19 @@ std::vector<Summary> Store::summaries(SummaryFilter filter, int limit, int offse
 
     if (days && byDate && filter.search.empty() && !filter.wholeMailbox) {
         const auto [firstDay,lastDay] = std::minmax(days->firstDay,days->lastDay);
-        // A Korean calendar day starts at 15:00 UTC on the preceding date.
-        const auto date = [](std::string_view day) {
-            return std::string(day.substr(0,4)) + '-' + std::string(day.substr(4,2)) + '-' + std::string(day.substr(6,2));
-        };
+        const LocalDay local;
         const auto sql = std::string("WITH page AS (SELECT m.id,m.sort_date FROM messages m CROSS JOIN locations l "
             "ON l.folder=?1 AND l.id=m.id WHERE (SELECT revision FROM fw3_view_revision WHERE id=1)=?6 "
-            "AND m.sort_date >= strftime('%Y%m%d',?2,'-1 day')||'150000' AND m.sort_date < strftime('%Y%m%d',?5)||'150000'") +
+            "AND m.sort_date >= ?2 AND m.sort_date < ?5") +
             (filter.unreadOnly ? " AND m.unread=1" : "") +
             " ORDER BY m.sort_date" + direction + ",m.id" + direction + " LIMIT ?3 OFFSET ?4) " + columns +
             "page.sort_date FROM page JOIN messages m ON m.id=page.id ORDER BY page.sort_date" + direction + ",page.id" + direction;
         Query query(db_,sql.c_str());
         query.text(1,filter.folder);
-        query.text(2,date(firstDay));
+        query.text(2,local.edge(fw3::maildate::compact_timestamp(firstDay),false));
         query.number(3,limit);
         query.number(4,days->offset);
-        query.text(5,date(lastDay));
+        query.text(5,local.edge(fw3::maildate::compact_timestamp(lastDay),true));
         query.number(6,days->revision);
         auto rows = read(query);
         if (rows.size() == static_cast<size_t>(limit)) return rows;
@@ -2099,25 +2130,11 @@ std::vector<Summary> Store::summaries(SummaryFilter filter, int limit, int offse
 }
 
 namespace {
-constexpr auto koreanDayBounds =
-    "SELECT strftime('%Y%m%d',?1,?2),strftime('%Y%m%d',?1,?3)||'150000',"
-    "strftime('%Y%m%d',?1,?2)||'150000'";
-
-bool bind_korean_day(Query& bounds,std::string_view date) {
-    if (date.size() != 14 || date.find_first_not_of("0123456789") != date.npos) return false;
-    const auto utcDay = std::string(date.substr(0,4)) + '-' + std::string(date.substr(4,2)) + '-' + std::string(date.substr(6,2));
-    const bool nextDay = date.substr(8,2) >= "15";
-    bounds.text(1,utcDay);
-    bounds.text(2,nextDay ? "+1 day" : "+0 days");
-    bounds.text(3,nextDay ? "+0 days" : "-1 day");
-    return bounds.next() && !bounds.is_null(0) && !bounds.is_null(1);
-}
-
 std::optional<std::vector<DayGroup>> read_indexed_days(sqlite3* db,SummaryFilter filter,std::stop_token stop) {
     Query latest(db,"SELECT sort_date FROM messages INDEXED BY message_date WHERE sort_date<?1 ORDER BY sort_date DESC LIMIT 1");
     Query count(db,"SELECT count(*) FROM messages m INDEXED BY message_date CROSS JOIN locations l "
                    "ON l.folder=?1 AND l.id=m.id WHERE m.sort_date>=?2 AND m.sort_date<?3");
-    Query bounds(db,koreanDayBounds);
+    LocalDay bounds;
     // A SQLite BLOB sorts after every TEXT date key, including the empty date.
     latest.blob(1,{});
     count.blob(3,{});
@@ -2130,11 +2147,9 @@ std::optional<std::vector<DayGroup>> read_indexed_days(sqlite3* db,SummaryFilter
         DayGroup group;
         std::string lower;
         if (!date.empty()) {
-            if (!bind_korean_day(bounds,date)) return std::nullopt;
-            group.day = bounds.text(0);
-            lower = bounds.text(1);
-            if (date < lower || date >= bounds.text_view(2)) return std::nullopt;
-            bounds.reset();
+            if (!bounds.resolve(date)) return std::nullopt;
+            group.day = bounds.day;
+            lower = bounds.lower;
         }
         count.text(2,lower);
         if (!count.next()) return std::nullopt;
@@ -2169,13 +2184,16 @@ std::vector<DayGroup> read_summary_groups(sqlite3* db,SummaryFilter filter,DateG
         predicate.sql = "FROM messages m INDEXED BY message_date CROSS JOIN locations l "
                         "WHERE l.folder=?1 AND l.id=m.id AND ?2=''";
     }
-    // Stored dates are UTC. Group dates before converting the groups that cross midnight in Korea.
-    const auto sql = (filter.order == SummaryOrder::date
-        ? "WITH utc_groups AS (SELECT substr(m.sort_date,1,8) AS utc_day,substr(m.sort_date,9,2)>='15' AS next_day,"
-          "count(*) AS total " + predicate.sql + " GROUP BY utc_day,next_day) "
-          "SELECT coalesce(CASE WHEN next_day THEN strftime('%Y%m%d',substr(utc_day,1,4)||'-'||substr(utc_day,5,2)"
-          "||'-'||substr(utc_day,7,2),'+1 day') ELSE utc_day END,'') AS group_key,sum(total) FROM utc_groups"
-        : std::string("SELECT m.") + summary_key(filter.order) + " AS group_key,count(*) " + predicate.sql) +
+    if (filter.order == SummaryOrder::date) {
+        const auto sql = "SELECT m.sort_date " + predicate.sql + " ORDER BY m.sort_date" + (filter.ascending ? " ASC" : " DESC");
+        Query query(db,sql.c_str());
+        bind_summary(query,filter,predicate);
+        LocalDay local;
+        std::vector<DayGroup> groups;
+        while (!stop.stop_requested() && query.next()) local.append(groups,query.text_view(0));
+        return groups;
+    }
+    const auto sql = std::string("SELECT m.") + summary_key(filter.order) + " AS group_key,count(*) " + predicate.sql +
         " GROUP BY group_key COLLATE NOCASE ORDER BY group_key COLLATE NOCASE" + (filter.ascending ? " ASC" : " DESC");
     Query query(db,sql.c_str());
     bind_summary(query,filter,predicate);
@@ -2212,9 +2230,10 @@ std::optional<Id> read_position_in_day(sqlite3* db,SummaryFilter filter,Id id,
     target.number(2,id);
     if (!target.next()) return Id{-1};
     const auto date = target.text_view(0);
-    Query bounds(db,koreanDayBounds);
-    if (!bind_korean_day(bounds,date) || bounds.is_null(2)) return std::nullopt;
-    const auto day = bounds.text_view(0), edge = bounds.text_view(filter.ascending ? 1 : 2);
+    LocalDay bounds;
+    if (!bounds.resolve(date)) return std::nullopt;
+    const auto& day = bounds.day;
+    const auto& edge = filter.ascending ? bounds.lower : bounds.upper;
     Id preceding = 0;
     for (const auto& group : groups) {
         if (group.day != day) {
@@ -2420,40 +2439,21 @@ SummarySearch Store::search_summaries(const fs::path& file,SummaryFilter filter,
     const bool byDate = filter.order == SummaryOrder::date;
     const auto key = std::string(summary_key(filter.order));
     const auto direction = filter.ascending ? " ASC" : " DESC";
-    const auto group = byDate ? "substr(m.sort_date,1,8),substr(m.sort_date,9,2)>='15'" : "m." + key;
+    const auto group = byDate ? "m.sort_date" : "m." + key;
     const auto order = byDate ? std::string{} : "m." + key + " COLLATE NOCASE" + direction + ',';
     const auto sql = "SELECT m.id," + group + ' ' + predicate.sql +
         (refine ? " AND m.id=?3" : " ORDER BY " + order + "m.sort_date" + direction + ",m.id" + direction);
     Query matches(db,sql.c_str());
     bind_summary(matches,filter,predicate);
-    std::optional<Query> nextDay;
-    std::string previousUtcDay;
-    bool previousRollover{};
-    const auto appendGroup = [&](std::string groupKey) {
-        if (result.groups.empty() || sqlite3_stricmp(result.groups.back().day.c_str(),groupKey.c_str()) != 0)
-            result.groups.push_back({std::move(groupKey),0});
-    };
+    LocalDay local;
     const auto add_match = [&] {
-        auto groupKey = matches.text(1);
-        if (byDate) {
-            // Results are already sorted in UTC order. Resolve the KST day once per contiguous UTC range.
-            const bool rollover = matches.number(2) != 0;
-            if (result.groups.empty() || previousUtcDay != groupKey || previousRollover != rollover) {
-                previousUtcDay = groupKey;
-                previousRollover = rollover;
-                if (rollover) {
-                    if (!nextDay) nextDay.emplace(db,
-                        "SELECT coalesce(strftime('%Y%m%d',substr(?1,1,4)||'-'||substr(?1,5,2)||'-'||substr(?1,7,2),'+1 day'),'')");
-                    nextDay->text(1,groupKey);
-                    groupKey = nextDay->next() ? nextDay->text(0) : std::string{};
-                    nextDay->reset();
-                }
-                appendGroup(std::move(groupKey));
-            }
-        } else if (filter.order == SummaryOrder::subject) {
-            if (result.groups.empty()) appendGroup({});
-        } else appendGroup(std::move(groupKey));
-        ++result.groups.back().count;
+        if (byDate) local.append(result.groups,matches.text_view(1));
+        else {
+            auto keyValue = filter.order == SummaryOrder::subject ? std::string{} : matches.text(1);
+            if (result.groups.empty() || sqlite3_stricmp(result.groups.back().day.c_str(),keyValue.c_str()) != 0)
+                result.groups.push_back({std::move(keyValue),0});
+            ++result.groups.back().count;
+        }
         result.ids.push_back(matches.number(0));
     };
     if (refine) {
@@ -2624,12 +2624,8 @@ std::string Store::read_raw(const fs::path& file,Id id,std::optional<Id> expecte
     return read_raw_message(db.get(),id,schema == schemaVersion);
 }
 
-MailAddresses Store::read_mail_addresses(const fs::path& file,Id id) {
-    auto db = open_archive_db(file,SQLITE_OPEN_READONLY);
-    check(db.get(),sqlite3_busy_timeout(db.get(),250));
-    check(db.get(),sqlite3_exec(db.get(),"BEGIN",nullptr,nullptr,nullptr));
-    const auto schema = archive_schema(db.get());
-    Query raw(db.get(),schema == schemaVersion
+static MailAddresses fetch_mail_addresses(sqlite3* db,Id id,bool packed) {
+    Query raw(db,packed
         ? "SELECT CASE WHEN raw_size=0 THEN substr(raw,1,?2) ELSE raw END,raw_size FROM contents WHERE id=?1"
         : "SELECT substr(raw,1,?2),0 FROM contents WHERE id=?1");
     raw.number(1,id);
@@ -2638,6 +2634,16 @@ MailAddresses Store::read_mail_addresses(const fs::path& file,Id id) {
     const auto size = raw.number(1);
     return size ? parse_mail_addresses(unpack_mail(raw.blob_view(0),size))
                 : parse_mail_addresses(raw.blob_view(0));
+}
+MailAddresses Store::mail_addresses(Id id) const {
+    return fetch_mail_addresses(db_,id,packedContents_);
+}
+
+MailAddresses Store::read_mail_addresses(const fs::path& file,Id id) {
+    auto db = open_archive_db(file,SQLITE_OPEN_READONLY);
+    check(db.get(),sqlite3_busy_timeout(db.get(),250));
+    check(db.get(),sqlite3_exec(db.get(),"BEGIN",nullptr,nullptr,nullptr));
+    return fetch_mail_addresses(db.get(),id,archive_schema(db.get()) == schemaVersion);
 }
 namespace {
 bool has_packed_draft_versions(sqlite3* db) {

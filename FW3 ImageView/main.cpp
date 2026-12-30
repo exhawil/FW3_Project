@@ -1,5 +1,6 @@
 #include "loader.hpp"
 #include "Fw3Ui.hpp"
+#include "Fw3ColorPicker.hpp"
 #include "Fw3Data.hpp"
 #include "Fw3Paint.hpp"
 #include "Fw3Capture.hpp"
@@ -80,6 +81,70 @@ constexpr int toolbarInset = ui::space::sm;
 constexpr const wchar_t* modeNames[]{L"원래 크기", L"세로 채우기", L"가로 채우기", L"비율 채우기"};
 constexpr const wchar_t* backgroundNames[]{L"테마", L"흰색", L"회색", L"검은색"};
 constexpr COLORREF backgroundColors[]{0, RGB(255, 255, 255), RGB(128, 128, 128), RGB(0, 0, 0)};
+constexpr DWORD customBackground = static_cast<DWORD>(std::size(backgroundNames));
+
+struct BackgroundDialog {
+    ui::DialogAppearance appearance;
+    ui::ColorPicker picker;
+    COLORREF value;
+
+    static INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<BackgroundDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+        if (message == WM_INITDIALOG) {
+            self = reinterpret_cast<BackgroundDialog*>(lp);
+            SetWindowLongPtrW(dialog, DWLP_USER, lp);
+            self->appearance.apply(dialog, GetDpiForWindow(dialog));
+            auto& picker = self->picker;
+            if (!picker.create(dialog, dialog, self->appearance.core, 500, nullptr, nullptr, false, false)) {
+                EndDialog(dialog, -1);
+                return TRUE;
+            }
+            picker.set_live_input(true);
+            const auto c = self->value;
+            picker.set_color(0xff000000u | RGB(GetBValue(c), GetGValue(c), GetRValue(c)));
+            picker.add_quick_colors();
+            self->layout(dialog);
+            SetFocus(picker.text_field());
+            SendMessageW(picker.text_field(), EM_SETSEL, 0, -1);
+            return FALSE;
+        }
+        if (!self) return FALSE;
+        if (message == WM_DPICHANGED) {
+            self->appearance.apply(dialog, HIWORD(wp));
+            self->picker.refresh_style();
+        }
+        if (message == WM_SIZE && self->picker.window()) self->layout(dialog);
+        if (message == WM_COMMAND && LOWORD(wp) == IDOK) {
+            if (!self->picker.has_valid_hex()) {
+                SetFocus(self->picker.text_field());
+                MessageBeep(MB_ICONWARNING);
+                return TRUE;
+            }
+            const auto c = self->picker.color();
+            self->value = RGB(GetBValue(c), GetGValue(c), GetRValue(c));
+            EndDialog(dialog, IDOK);
+            return TRUE;
+        }
+        if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    void layout(HWND dialog) {
+        const auto& theme = appearance.core;
+        RECT area{};
+        GetClientRect(dialog, &area);
+        const int margin = theme.px(ui::space::md);
+        InflateRect(&area, -margin, -margin);
+        const HWND actions[]{GetDlgItem(dialog, IDOK), GetDlgItem(dialog, IDCANCEL)};
+        ui::layout_dialog_actions(theme, area, {}, actions);
+        area.bottom -= theme.px(ui::metrics::dialogActionHeight + ui::space::sm);
+        picker.place(area);
+    }
+};
+
 constexpr const wchar_t* filterNames[]{L"최근접 (픽셀 유지)", L"선형", L"고품질 큐빅", L"AMD FSR 1",
                                         L"ArtCNN 2배", L"SPANV2 4배"};
 constexpr wchar_t viewKey[] = L"FW3 ImageView\\View";
@@ -362,7 +427,7 @@ class Window {
         std::weak_ptr<Image> source;
         DrawRegion region{};
         SIZE size{};
-        COLORREF background{};
+        COLORREF background{}, canvas{};
         int quality = 0;
 
         void release() {
@@ -377,6 +442,7 @@ class Window {
     ULONG_PTR gdiplus = 0;
     std::wstring source, filename, nextAfterRecycle;
     fs::path documentPath;
+    std::shared_ptr<Archive> gallery;
     uint32_t entryIndex = 0;
     std::thread saveThread, copyThread;
     std::atomic<bool> stopCopy{false};
@@ -384,7 +450,8 @@ class Window {
     DWORD copySequence = 0;
     bool copyPrepared = false;
     bool captureSaving = false;
-    DWORD alphaBackground = 0;
+    DWORD alphaBackground = 1;
+    COLORREF customColor = CLR_INVALID;
     UINT captureGridTenths = 50;
     const wchar_t* error = nullptr;
     uint64_t document = 0, serial = 0;
@@ -484,7 +551,8 @@ class Window {
                   status.c_str(), ui::Type::caption, remoteFailed ? colors.error : colors.muted);
     }
     COLORREF picture_background() const {
-        return image && image->alpha && alphaBackground ? backgroundColors[alphaBackground] : core.colors().canvas;
+        if (!image || !image->alpha || !alphaBackground) return core.colors().canvas;
+        return alphaBackground == customBackground ? customColor : backgroundColors[alphaBackground];
     }
     RECT start_panel(RECT area) const {
         const int margin = core.px(ui::space::lg);
@@ -798,7 +866,9 @@ class Window {
         const double scale = std::min({1.0, view.scale(area, *image), 8192 / width, 8192 / height,
                                        std::sqrt(12000000.0 / (width * height))});
         const SIZE needed{std::max(1L, std::lround(width * scale)), std::max(1L, std::lround(height * scale))};
-        if ((needed.cx > image->width * 1.12 || needed.cy > image->height * 1.12) &&
+        // A slightly undersized fit decode still loses lines at actual size.
+        const double threshold = view.scale(area, *image) >= 1.0 ? 1.0 : 1.12;
+        if ((needed.cx > image->width * threshold || needed.cy > image->height * threshold) &&
             (needed.cx > decodeBounds.cx || needed.cy > decodeBounds.cy)) {
             decodeBounds = needed;
             pending = true;
@@ -879,17 +949,30 @@ class Window {
         repaint_view();
         show_toast(saved ? L"보기 모드" : L"보기 모드 · 저장 실패", modeNames[static_cast<size_t>(mode)]);
     }
+    void choose_background() {
+        const auto initial = customColor != CLR_INVALID ? customColor :
+            (alphaBackground ? backgroundColors[alphaBackground] : core.colors().canvas);
+        BackgroundDialog dialog{ui::DialogAppearance(core.theme()), {}, initial};
+        const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(305), hwnd,
+            BackgroundDialog::procedure, reinterpret_cast<LPARAM>(&dialog));
+        if (result == IDOK) {
+            customColor = dialog.value;
+            set_alpha_background(customBackground);
+        } else if (result == -1) show_toast(L"투명 배경", L"색상 선택기를 열 수 없습니다.");
+    }
     void set_alpha_background(DWORD color) {
         alphaBackground = color;
-        const bool saved = fw3::data::write(L"FW3 ImageView", L"TransparencyBackground", &color, sizeof(color));
+        const bool saved = (color != customBackground ||
+            fw3::data::write(L"FW3 ImageView", L"TransparencyColor", &customColor, sizeof(customColor))) &&
+            fw3::data::write(L"FW3 ImageView", L"TransparencyBackground", &color, sizeof(color));
         refresh_picture();
-        show_toast(saved ? L"투명 배경" : L"투명 배경 · 저장 실패", backgroundNames[color]);
+        show_toast(saved ? L"투명 배경" : L"투명 배경 · 저장 실패", color == customBackground ? L"사용자 지정" : backgroundNames[color]);
     }
     void set_filter(Filter filter) {
         const bool saved = save_view_setting(filterValue, static_cast<DWORD>(filter));
         if (view.filter != filter) neural.cancel(!neural_filter(filter));
         view.filter = filter;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        repaint_view();
         show_toast(saved ? L"확대 보간" : L"확대 보간 · 저장 실패", filterNames[static_cast<size_t>(filter)]);
     }
     void fill_monitor(const RECT& monitor) {
@@ -1008,7 +1091,8 @@ class Window {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(filters), L"확대 보간\tI");
         for (UINT i = 0; i < std::size(backgroundNames); ++i)
             AppendMenuW(backgrounds, MF_STRING, backgroundId + i, backgroundNames[i]);
-        CheckMenuRadioItem(backgrounds, backgroundId, backgroundId + static_cast<UINT>(std::size(backgroundNames)) - 1,
+        AppendMenuW(backgrounds, MF_STRING, backgroundId + customBackground, L"사용자 지정 색상…");
+        CheckMenuRadioItem(backgrounds, backgroundId, backgroundId + customBackground,
                            backgroundId + alphaBackground, MF_BYCOMMAND);
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(backgrounds), L"투명 배경\tB");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1045,6 +1129,7 @@ class Window {
         GetWindowRect(optionsButton, &anchor);
         using Icon = ui::ToolIcon;
         const std::initializer_list<ui::MenuIcon> icons{
+            {backgroundId + customBackground, Icon::palette},
             {pickFolderId, Icon::folder}, {backId, Icon::up}, {saveId, Icon::saveAs}, {copyId, Icon::clipboard},
             {captureId, Icon::crop}, {zoomInId, Icon::zoomIn}, {zoomOutId, Icon::zoomOut},
             {largerId, Icon::zoomIn}, {smallerId, Icon::zoomOut}, {shortcutsId, Icon::help},
@@ -1072,6 +1157,7 @@ class Window {
         else if (selected == captureGridId) capture_grid_options();
         else if (selected >= actualId && selected <= proportionalId) set_mode(static_cast<FitMode>(selected - actualId));
         else if (selected >= nearestId && selected <= spanv2Id) set_filter(static_cast<Filter>(selected - nearestId));
+        else if (selected == backgroundId + customBackground) choose_background();
         else if (selected >= backgroundId && selected < backgroundId + std::size(backgroundNames))
             set_alpha_background(selected - backgroundId);
         else if (selected == fullscreenId) toggle_fullscreen();
@@ -1123,7 +1209,7 @@ class Window {
                 sampling = Filter::cubic;
             } else sampling = Filter::fsr;
         }
-        return gpu.paint(gpuCanvas, {output.right, output.bottom}, picture, region, transform, sampling, background);
+        return gpu.paint(gpuCanvas, {output.right, output.bottom}, picture, region, transform, sampling, core.colors().canvas, background);
     }
     void update_title(bool announceSelection = false) {
         std::wstring title = L"FW3 ImageView";
@@ -1147,6 +1233,7 @@ class Window {
         SetWindowTextW(hwnd, title.c_str());
     }
     void stop_archive() {
+        gallery.reset();
         if (job) job->cancel();
         job.reset();
     }
@@ -1315,6 +1402,7 @@ class Window {
         } else if (documentPath.empty()) localTabTarget = {};
         else if (archive) {
             localTabTarget = {documentPath, {}};
+            localTabTarget.selection.gallery = gallery;
             if (image && shownPage < count) localTabTarget.selection.page = static_cast<uint32_t>(shownPage + 1);
         } else {
             localTabTarget = {filename.empty() ? documentPath : documentPath.parent_path() / filename, {}};
@@ -1656,6 +1744,7 @@ class Window {
 
     ImageSaveSource save_source() const {
         if (remoteOriginal) return {remoteOriginal->path()};
+        if (gallery) return {documentPath,filename,entryIndex,{.gallery=gallery}};
         return {archive ? documentPath : documentPath.parent_path() / filename,
                 archive ? filename : std::wstring{}, entryIndex};
     }
@@ -1841,7 +1930,7 @@ class Window {
     void paint_gdi(HDC dc, RECT area, DrawRegion region, COLORREF background) {
         if (!bitmapDc) bitmapDc = CreateCompatibleDC(dc);
         if (!bitmapDc || !region.visible()) {
-            ui::fill(dc, area, background);
+            ui::fill(dc, area, core.colors().canvas);
             return;
         }
         const int x = static_cast<int>(std::lround(region.left)), y = static_cast<int>(std::lround(region.top));
@@ -1851,13 +1940,12 @@ class Window {
         const int sy = std::clamp(static_cast<int>(std::floor(region.sourceTop)), 0, image->height - 1);
         const int sw = std::clamp(static_cast<int>(std::ceil(region.sourceRight)) - sx, 1, image->width - sx);
         const int sh = std::clamp(static_cast<int>(std::ceil(region.sourceBottom)) - sy, 1, image->height - sy);
-        if (image->alpha) ui::fill(dc, area, background);
-        else {
-            ui::fill(dc, {0, 0, area.right, y}, background);
-            ui::fill(dc, {0, y + h, area.right, area.bottom}, background);
-            ui::fill(dc, {0, y, x, y + h}, background);
-            ui::fill(dc, {x + w, y, area.right, y + h}, background);
-        }
+        const auto canvas = core.colors().canvas;
+        ui::fill(dc, {0, 0, area.right, y}, canvas);
+        ui::fill(dc, {0, y + h, area.right, area.bottom}, canvas);
+        ui::fill(dc, {0, y, x, y + h}, canvas);
+        ui::fill(dc, {x + w, y, area.right, y + h}, canvas);
+        if (image->alpha) ui::fill(dc, {x, y, x + w, y + h}, background);
         const auto old = SelectObject(bitmapDc, image->bitmap);
         if (image->alpha) {
             constexpr BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -1887,13 +1975,14 @@ class Window {
         const int quality = navigationUntil || image->preview || view.filter == Filter::nearest ? COLORONCOLOR : HALFTONE;
         const bool sameSize = frame.size.cx == area.right && frame.size.cy == area.bottom;
         const bool same = sameSize && frame.region == region && frame.background == background &&
-                          frame.quality == quality && frame.source.lock() == image;
+                          frame.canvas == core.colors().canvas && frame.quality == quality && frame.source.lock() == image;
         if (!sameSize || (!same && !composite && frame.surface)) frame.release();
         frame.source = image;
         frame.region = region;
         frame.size = {area.right, area.bottom};
         frame.quality = quality;
         frame.background = background;
+        frame.canvas = core.colors().canvas;
         if (!same && !composite) {
             paint_gdi(dc, area, region, background);
             return;
@@ -1916,7 +2005,7 @@ class Window {
     }
     void paint_transformed_cpu(HDC dc, RECT area, DrawRegion region, ViewTransform transform, COLORREF background) {
         using namespace Gdiplus;
-        ui::fill(dc, area, background);
+        ui::fill(dc, area, core.colors().canvas);
         if (!region.visible()) return;
         if (!gdiplus) {
             const GdiplusStartupInput options;
@@ -1936,6 +2025,10 @@ class Window {
         graphics.SetTransform(&matrix);
         const RectF dest(float(region.left), float(region.top), float(region.right - region.left),
                          float(region.bottom - region.top));
+        if (background != core.colors().canvas) {
+            SolidBrush matte(Color(GetRValue(background), GetGValue(background), GetBValue(background)));
+            graphics.FillRectangle(&matte, dest);
+        }
         graphics.DrawImage(&pixels, dest, float(region.sourceLeft), float(region.sourceTop),
                            float(region.sourceRight - region.sourceLeft), float(region.sourceBottom - region.sourceTop),
                            UnitPixel);
@@ -2164,8 +2257,12 @@ public:
     }
     int prepare_startup(int show) {
         DWORD color{}, bytes = sizeof(color);
+        if (!fw3::data::read(L"FW3 ImageView", L"TransparencyColor", &customColor, bytes) ||
+            bytes != sizeof(customColor) || customColor > 0xffffffu) customColor = CLR_INVALID;
+        bytes = sizeof(color);
         if (fw3::data::read(L"FW3 ImageView", L"TransparencyBackground", &color, bytes) &&
-            bytes == sizeof(color) && color < std::size(backgroundNames)) alphaBackground = color;
+            bytes == sizeof(color) && (color < customBackground ||
+            (color == customBackground && customColor != CLR_INVALID))) alphaBackground = color;
         const auto legacy = read_view_setting(captureKey, L"GridPercent", 5, 100);
         captureGridTenths = read_view_setting(captureKey, captureGridValue, legacy * 10, 1000);
         view.filter = static_cast<Filter>(read_view_setting(viewKey, filterValue, static_cast<DWORD>(view.filter),
@@ -2220,9 +2317,10 @@ public:
             gpu.release_image();
         }
         view.reset_image();
-        archive = is_archive(path);
+        gallery = target.selection.gallery;
+        archive = gallery || is_archive(path);
         error = nullptr;
-        if (archive) job = std::make_shared<ArchiveJob>();
+        if (archive && !gallery) job = std::make_shared<ArchiveJob>();
         submit_file(std::move(path), std::move(target.selection), bounds());
         if (updateToolbar) {
             layout();
@@ -2789,7 +2887,9 @@ public:
             }
             const auto steps = std::max<WORD>(1, LOWORD(lp));
             switch (wp) {
-            case 'B': if (!repeat) set_alpha_background((alphaBackground + 1) % std::size(backgroundNames)); return 0;
+            case 'B':
+                if (!repeat) set_alpha_background((alphaBackground + 1) % (customBackground + (customColor != CLR_INVALID)));
+                return 0;
             case 'S': if (!repeat) begin_capture(); return 0;
             case '0': case VK_NUMPAD0:
                 if (!repeat) set_mode(static_cast<FitMode>((static_cast<size_t>(view.mode) + 1) % std::size(modeNames)));
@@ -3074,7 +3174,7 @@ int run_viewer(HINSTANCE instance, int show, Target target, ImmichStartup remote
     const auto hwnd = CreateWindowExW(0, windowClass, L"FW3 ImageView", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
         width, height, nullptr, nullptr, instance,
-        !follow && remote.photo.empty() && !target.path.empty() && !target.folder && !is_archive(target.path)
+        !follow && !target.selection.gallery && remote.photo.empty() && !target.path.empty() && !target.folder && !is_archive(target.path)
             ? &target : nullptr);
     if (!hwnd) return 1;
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));

@@ -113,7 +113,10 @@ PreviewImages read_preview_images(Store& store,Id id,std::stop_token stop,bool t
     previewSource = store.preview(id);
     if (stop.stop_requested()) return result;
     const auto indexed = store.cached_file_history(id);
-    if (!indexed && !store.may_have_mime_parts(id,true)) return result;
+    if (!indexed && !store.may_have_mime_parts(id,true)) {
+        result.addresses = store.mail_addresses(id);
+        return result;
+    }
     std::map<std::wstring,ShellFileIcon> icons;
     const auto append = [&](size_t i,std::string_view filename,size_t bytes) {
         auto name = filename.empty() ? L"첨부 파일 " + std::to_wstring(i + 1) : wide(filename);
@@ -146,7 +149,10 @@ PreviewImages read_preview_images(Store& store,Id id,std::stop_token stop,bool t
         }
         publish();
         textOnly = std::ranges::none_of(*indexed,[](const auto& file) { return file.embedded || file.image; });
-        if (textOnly && !store.may_have_mime_parts(id,true)) return result;
+        if (textOnly && !store.may_have_mime_parts(id,true)) {
+            result.addresses = store.mail_addresses(id);
+            return result;
+        }
     }
     if (stop.stop_requested()) return {};
     auto message = [&] {
@@ -165,6 +171,7 @@ PreviewImages read_preview_images(Store& store,Id id,std::stop_token stop,bool t
         }
         publish();
     }
+    result.addresses = MailAddresses{std::move(message.from),std::move(message.to),std::move(message.cc),std::move(message.bcc)};
     if (message.html.empty()) return result;
     size_t skipped = 0;
     std::vector<size_t> queued(message.attachments.size(),SIZE_MAX);

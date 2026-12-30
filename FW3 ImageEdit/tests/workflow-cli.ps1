@@ -66,6 +66,15 @@ try {
     Pixel $showResult 80 50 'FFFFFFFF'
     $null=Run @('new','1024','1024','FFFFFF',$showResult,'stroke:1024:123456:512,512;515,532')
     Pixel $showResult 220 220 'FF123456'
+    $null=Run @('new','240','64','FFFFFF',$showResult,'taper:91:start-width:20:stroke:31,100,100,ink:000000:25,32;215,32')
+    Pixel $showResult 25 32 'FF000000'
+    Pixel $showResult 25 40 'FFFFFFFF'
+    Pixel $showResult 90 40 'FF000000'
+    Pixel $showResult 214 40 'FFFFFFFF'
+    $null=Run @('new','100','64','FFFFFF',$showResult,'start-width:0:stroke:31:000000:25,32')
+    Pixel $showResult 25 34 'FFFFFFFF'
+    $null=Run @('new','100','64','FFFFFF',$showResult,'start-width:100:stroke:31:000000:25,32')
+    Pixel $showResult 25 40 'FF000000'
     $null=Run @('new','200','64','FFFFFF',$showResult,'taper:80:stroke:21:000000:15,32;180,32')
     Pixel $showResult 30 40 'FF000000'
     Pixel $showResult 177 38 'FFFFFFFF'

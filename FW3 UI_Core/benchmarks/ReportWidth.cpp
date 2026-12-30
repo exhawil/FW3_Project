@@ -52,7 +52,7 @@ static int run(bool owner,bool border,ui::Theme theme) {
         std::printf("owner=%d edge=%d n=%d client=%ld,%ld header=%ld..%ld last=%ld row=%ld v=%d h=%d line=%06lx/%06lx\n",
             owner,border,count,r.right,r.bottom,h.left,h.right,last.right,row.right,!!(style&WS_VSCROLL),!!(style&WS_HSCROLL),a,b);
         if (!core.high_contrast()) {
-            valid &= ui::report_width(core,list)==r.right && h.right>=r.right && a==b && a==core.colors().line && EqualRect(&empty,&r) &&
+            valid &= ui::report_width(core,list)==r.right-core.px(12) && h.right>=r.right && a==b && a==core.colors().line && EqualRect(&empty,&r) &&
                 !(style&WS_HSCROLL) && bool(style&WS_VSCROLL)==(count>0);
             if (count) valid &= row.right==r.right && last.right==r.right;
         }

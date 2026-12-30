@@ -138,6 +138,23 @@ std::vector<Item> Archive::open(ArchiveJob& job, const fs::path& path) {
     childOut.reset();
     childError.reset();
 
+    return catalog(false);
+}
+
+void Archive::connect_gallery() {
+    const auto self = GetCurrentProcess();
+    const auto copy = [&](DWORD which,HANDLE& handle) {
+        const auto pipeHandle = GetStdHandle(which);
+        if (GetFileType(pipeHandle) != FILE_TYPE_PIPE ||
+            !DuplicateHandle(self,pipeHandle,self,&handle,0,FALSE,DUPLICATE_SAME_ACCESS))
+            throw Error{L"이미지 목록을 보내는 앱에 연결할 수 없습니다."};
+    };
+    copy(STD_INPUT_HANDLE,output.value);
+    copy(STD_OUTPUT_HANDLE,input.value);
+    galleryItems = catalog(true);
+}
+
+std::vector<Item> Archive::catalog(bool gallery) {
     uint32_t version = 0, count = 0;
     if (!pipe::receive(output.value, version) || version != pipe::version)
         throw Error{L"압축 미리보기를 지원하는 최신 FW3 Compress CLI가 필요합니다."};
@@ -156,20 +173,27 @@ std::vector<Item> Archive::open(ArchiveJob& job, const fs::path& path) {
         name.resize(length);
         connected(catalog.get(name.data(), length * sizeof(wchar_t)) &&
                   catalog.get(bytes) && catalog.get(directory));
-        if (directory || !bytes || !is_image(name)) continue;
+        if (gallery) {
+            if (directory || name.empty() || name.find_first_of(L"\\/:") != name.npos ||
+                name.find(L'\0') != name.npos || name == L"." || name == L"..")
+                throw Error{L"이미지 목록의 파일 이름이 올바르지 않습니다."};
+        } else if (directory || !bytes || !is_image(name)) continue;
         nameBytes += length * sizeof(wchar_t) + sizeof(Item);
         if (nameBytes > 64ull * 1024 * 1024) throw Error{L"압축 파일의 이미지 항목이 너무 많습니다."};
         std::replace(name.begin(), name.end(), L'\\', L'/');
         items.push_back({name, index});
     }
-    sort_items(items);
+    if (!gallery) sort_items(items);
     return items;
 }
 
 Content Archive::read(uint32_t index) {
+    const std::lock_guard guard(streamLock);
+    if (!galleryItems.empty() && index >= galleryItems.size()) throw Error{L"잘못된 이미지 번호입니다."};
     connected(pipe::send(input.value, index));
     pipe::Status status{};
     connected(pipe::receive(output.value, status));
+    if (!galleryItems.empty() && status != pipe::Status::ok) throw Error{L"이 이미지를 열 수 없습니다. 파일 이력을 갱신하세요."};
     check_status(status);
     uint64_t size = 0;
     connected(pipe::receive(output.value, size) && size && size <= pipe::maxEntryBytes);
