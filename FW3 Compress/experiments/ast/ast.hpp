@@ -45,6 +45,17 @@ struct Plan {
 Format identify(Bytes prefix) noexcept;
 Plan analyze(Bytes block, Format hint = Format::unknown) noexcept;
 
+// First-block decision and record-wide repeat policy for immutable input.
+struct PreparedBlock {
+    std::uint32_t length{};
+    Recipe recipe{};
+    Filter filter{};
+    Byte format{};
+    bool collectRepeats=true;
+    MatchSeed seed{};
+};
+Plan prepareFirst(Bytes block,std::size_t prefix,PreparedBlock& prepared) noexcept;
+
 // Equal sizes, disjoint buffers. Only branch also accepts identical buffers.
 // No allocation or OS calls.
 // The inverse needs only the filter ID, never the classifier or file name.

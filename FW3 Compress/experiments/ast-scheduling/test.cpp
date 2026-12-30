@@ -1,5 +1,6 @@
 #include "dispatch.hpp"
 #include "records.hpp"
+#include "resident_order.hpp"
 #include "stream.hpp"
 #include "tree.hpp"
 #include <array>
@@ -8,6 +9,44 @@
 using namespace fw3::ast::io;
 namespace fs=std::filesystem;
 int main() {
+    {
+        std::array<std::uint8_t,8192> block{};
+        for(std::size_t workers=0;workers<=20;++workers) {
+            for(std::size_t count=0;count<=41;++count) {
+                std::size_t calls=0;
+                auto order=research::residentOrder(count,workers,[&](std::size_t i) {
+                    ++calls;
+                    return View(block).first(i%4==0?4095:4096+i);
+                });
+                if(count<=workers || count>=2*workers) {
+                    if(!order.empty() || calls)return 86;
+                    continue;
+                }
+                if(order.size()!=count || calls!=count)return 87;
+                std::sort(order.begin(),order.end());
+                for(std::size_t i=0;i<count;++i)if(order[i]!=i)return 88;
+            }
+        }
+        auto ranked=research::residentOrder(4,3,[&](std::size_t i) {
+            return View(block).first(i==3?8192:4096);
+        });
+        if(ranked!=std::vector<std::size_t>{3,0,1,2})return 89;
+        if(research::residentCost(View(block).first(4095))!=0 ||
+           research::residentCost(View(block).first(4096))!=4096)return 90;
+        // The final word of the fourth window must participate. A byte
+        // immediately after it must not change the estimate.
+        constexpr auto last=(4096-256)*4/5+255;
+        block[last]=1;
+        const auto changed=research::residentCost(View(block).first(4096));
+        if(changed<=4096)return 91;
+        block[last+1]=1;
+        if(research::residentCost(View(block).first(4096))!=changed)return 92;
+        for(unsigned i=0;i<4;++i)for(unsigned j=0;j<64;++j) {
+            const auto p=(4096-256)*(i+1)/5+j*4;
+            block[p]=std::uint8_t(i*64+j);
+        }
+        if(research::residentCost(View(block).first(4096))!=0)return 93;
+    }
     checkEnds(std::array<std::size_t,3>{2,5,6},6,3);
     for(auto cuts:std::array<std::array<std::size_t,3>,5>{{
         {0,3,6},{2,2,6},{2,4,5},{2,4,7},{1,5,6}}}) {

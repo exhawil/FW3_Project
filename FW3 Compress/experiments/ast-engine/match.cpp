@@ -82,7 +82,20 @@ struct Reader {
 };
 } // namespace
 
-Size pack(Input src, Output dst, Table& table) noexcept {
+Size emitRuns(Input src,Output dst,std::span<const Repeat> repeats) noexcept {
+    Writer writer{dst};
+    Size cursor=0,last=0;
+    for(auto r:repeats) {
+        auto distance=r.destination-r.source;
+        if(!writer.emit(src.subspan(cursor,r.destination-cursor),r.length,distance,last))return 0;
+        cursor=r.destination+r.length;
+        last=distance;
+    }
+    if(cursor<src.size() && !writer.emit(src.subspan(cursor),0,0,last))return 0;
+    return writer.p;
+}
+
+Size pack(Input src, Output dst, Table& table,const MatchSeed* seed) noexcept {
     if (src.empty() || src.size()>limit) return 0;
     const unsigned bits=src.size()<16384 ? 12 : 15;
     std::fill_n(table.begin(),1u<<bits,0);
@@ -99,6 +112,11 @@ Size pack(Input src, Output dst, Table& table) noexcept {
         entry=(h<<20)|std::uint32_t(offset+1);
         return ((previous^entry)>>20)==0 ? previous&0xfffffu : 0u;
     };
+    // The first lookup in a cleared table is always a miss.
+    if(seed && src.size()>=4) {
+        remember(0,seed->word);
+        i=misses=1;
+    }
     while (i+4<=src.size()) {
         const auto x=word(src.data()+i);
         const Size prior=remember(i,x);

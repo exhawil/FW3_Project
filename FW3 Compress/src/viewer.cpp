@@ -11,6 +11,7 @@
 #include <cwctype>
 #include "ui.h"
 #include "Fw3Data.hpp"
+#include "Fw3Save.hpp"
 #include "Fw3AppLaunch.hpp"
 #include "volumes.h"
 #include <uxtheme.h>
@@ -106,7 +107,7 @@ struct ListingJob {
     }
 };
 static std::shared_ptr<ListingJob> listing;
-static HWND list, tree, status, searchBox, buttons[11];
+static HWND list, tree, status, searchBox, buttons[12];
 static ui::Context viewUi;
 static ui::ToolbarLayout toolbarLayout;
 static ui::DetailImages detailIcons;
@@ -128,6 +129,7 @@ static bool refreshAfterMutation=false;
 static constexpr int searchId=9;
 static constexpr int previewChangesId=10;
 static constexpr int editZipId=11,saveZipId=12;
+static constexpr int extractToId=13;
 static constexpr UINT_PTR viewTimer=4;
 static constexpr UINT_PTR selectionTimer=5;
 static constexpr UINT viewDebounce=56;
@@ -487,7 +489,9 @@ static void updateActions() {
     int first=ListView_GetNextItem(list,-1,LVNI_SELECTED);
     bool selected=first>=0 && (rowAt(first)>=0 || ListView_GetNextItem(list,first,LVNI_SELECTED)>=0);
     const bool selectionReady=loaded && !extraction && !selectionBeforeSort;
-    EnableWindow(buttons[1],selectionReady && (selected || first<0));
+    const bool canExtract=selectionReady && (selected || first<0);
+    EnableWindow(buttons[1],canExtract);
+    EnableWindow(buttons[11],canExtract);
     EnableWindow(buttons[3],selectionReady && (selected || folderSelected));
     EnableWindow(buttons[4],current!=0);
     EnableWindow(buttons[7],loaded && !extraction);
@@ -1315,9 +1319,7 @@ static void layoutPanes(HWND w,const RECT& client) {
         InvalidateRect(w,&old,FALSE);
         InvalidateRect(w,&splitter,FALSE);
     }
-    RECT listClient{};
-    GetClientRect(list,&listClient);
-    int nameWidth=listClient.right;
+    int nameWidth=ui::report_width(viewUi,list);
     for(int i=1;i<5;i++) {
         int size=visible[i]?viewUi.px(widths[i]):0;
         if(ListView_GetColumnWidth(list,i)!=size) ListView_SetColumnWidth(list,i,size);
@@ -1339,7 +1341,7 @@ static void layout(HWND w,bool placeToolbar=true) {
     ui::place(buttons[10],viewUi.rect(saveLeft,top,saveLeft+28,bottom));
     ui::place(buttons[6],viewUi.rect(right-toolWidths[6],top,right,bottom));
     if(placeToolbar) toolbarLayout.place(viewUi.rect(saveLeft+32,top,right-toolWidths[6]-4,bottom),
-                        {{{buttons[1],toolWidths[1]},{buttons[3],toolWidths[3]}},
+                        {{{buttons[1],toolWidths[1]},{buttons[3],toolWidths[3]},{buttons[11],100}},
                          {{buttons[2],toolWidths[2]}},
                          {{buttons[4],toolWidths[4]},{buttons[5],toolWidths[5]}},
                          {{buttons[7],toolWidths[7]},{buttons[8],28}},
@@ -1602,18 +1604,31 @@ static void command(HWND w,int id) {
         if(choice)chooseFile(w,true,choice==2);break;
     }
     case 2:
+    case extractToId:
     case 4: {
         if(!loaded || extraction || selectionBeforeSort) break;
-        const auto args=L"extract "+quote_argument(archivePath);
+        auto args=L"extract "+quote_argument(archivePath);
         std::vector<std::wstring> selected;
         for(int item=-1;(item=ListView_GetNextItem(list,item,LVNI_SELECTED))>=0;) {
             int index=rowAt(item);
             if(index>=0)selected.emplace_back(rows[index].path);
         }
         if(selected.empty() && folderSelected)selected.emplace_back(rows[current].path);
+        if(id==extractToId) {
+            if(!IsWindowEnabled(buttons[11]))break;
+            std::filesystem::path destination;
+            const auto hr=ui::choose_folder(w,L"압축을 풀 폴더 선택",
+                std::filesystem::path(archivePath).parent_path(),destination);
+            if(hr==S_FALSE)break;
+            if(FAILED(hr) || destination.empty()) {
+                MessageBoxW(w,L"압축을 풀 폴더를 선택할 수 없습니다.",L"FW3 Compress",MB_ICONERROR);
+                break;
+            }
+            args+=L" --archive-folder "+quote_argument(destination.native());
+        }
         if(!selected.empty()) {
             if(!launchSelected(w,args,selected))MessageBoxW(w,L"선택 항목 목록을 준비할 수 없습니다.",L"FW3 Compress",MB_ICONERROR);
-        }else if(id==2 && ListView_GetSelectedCount(list)==0) {
+        }else if(id!=4 && ListView_GetSelectedCount(list)==0) {
             launch(w,args,true);
         }
         break;
@@ -1703,6 +1718,8 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
             reinterpret_cast<HMENU>(INT_PTR(editZipId)),nullptr,nullptr);
         buttons[10]=CreateWindowW(WC_BUTTONW,L"ZIP 변경 저장",base|WS_TABSTOP,0,0,0,0,w,
             reinterpret_cast<HMENU>(INT_PTR(saveZipId)),nullptr,nullptr);
+        buttons[11]=CreateWindowW(WC_BUTTONW,L"폴더로 풀기",base|WS_TABSTOP,0,0,0,0,w,
+            reinterpret_cast<HMENU>(INT_PTR(extractToId)),nullptr,nullptr);
         if(!status || !searchBox)return -1;
         SendMessageW(searchBox,EM_SETLIMITTEXT,256,0);
         ui::add_tooltip(searchBox,L"압축 파일 전체 검색 (Ctrl+F) · 영역 이동 (F6 / Shift+F6)");
@@ -1719,6 +1736,8 @@ static LRESULT CALLBACK viewerProc(HWND w,UINT m,WPARAM a,LPARAM b) {
         if(!buttons[8] || !ui::style_tool_button(buttons[8],viewUi,ui::ToolIcon::preview,ui::ToolLabel::iconOnly))return -1;
         if(!buttons[9] || !ui::style_tool_button(buttons[9],viewUi,ui::ToolIcon::edit,ui::ToolLabel::iconMenu))return -1;
         if(!buttons[10] || !ui::style_tool_button(buttons[10],viewUi,ui::ToolIcon::save,ui::ToolLabel::iconOnly))return -1;
+        if(!buttons[11] || !ui::style_tool_button(buttons[11],viewUi,ui::ToolIcon::folder,ui::ToolLabel::besideIcon))return -1;
+        ui::add_tooltip(buttons[11],L"지정한 위치에 압축 파일 이름으로 폴더를 만들어 선택 항목 또는 전체를 풉니다.");
         ui::add_tooltip(buttons[8],L"변경 미리보기");
         ui::add_tooltip(buttons[9],L"ZIP 편집 또는 비밀번호 추가");
         ui::add_tooltip(buttons[10],L"ZIP 변경 저장");

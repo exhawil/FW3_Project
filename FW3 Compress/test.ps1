@@ -76,6 +76,16 @@ foreach($s in $scenarios){
  $path=Join-Path "$test\archives" ($s.Name+'.zip');$f=[IO.File]::Open($path,[IO.FileMode]::CreateNew);$z=[IO.Compression.ZipArchive]::new($f,[IO.Compression.ZipArchiveMode]::Create)
  foreach($name in $s.Entries){$entry=$z.CreateEntry($name);$writer=[IO.StreamWriter]::new($entry.Open());$writer.Write('test');$writer.Dispose()};$z.Dispose();$f.Dispose()
  $out=Join-Path $test $s.Name;& $fw3 extract $path --output $out;if($LASTEXITCODE){throw "Failed $($s.Name)"};if(!(Test-Path (Join-Path $out $s.Expected))){throw "Wrong root rule: $($s.Name)"}
+ $chosen=Join-Path $test '지정 폴더'
+ & $fw3 extract $path --archive-folder $chosen
+ if($LASTEXITCODE){throw "Folder extraction failed: $($s.Name)"}
+ foreach($member in $s.Entries){
+  if(!(Test-Path -LiteralPath "$chosen\$($s.Name)\$member")){throw "Missing archive folder: $member"}
+ }
+}
+& $fw3 extract "$test\archives\two.zip" --archive-folder "$test\선택 대상" --include a
+if($LASTEXITCODE -or !(Test-Path "$test\선택 대상\two\a\f.txt") -or (Test-Path "$test\선택 대상\two\b")){
+ throw 'Invalid archive folder selection'
 }
 $path=Join-Path $test 'unsafe.zip';$f=[IO.File]::Open($path,[IO.FileMode]::CreateNew);$z=[IO.Compression.ZipArchive]::new($f,[IO.Compression.ZipArchiveMode]::Create);$entry=$z.CreateEntry('../escape.txt');$entry.Open().Dispose();$z.Dispose();$f.Dispose()
 & $fw3 extract $path --output "$test\unsafe-output" 2>$null

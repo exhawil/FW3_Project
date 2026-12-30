@@ -563,8 +563,13 @@ Format identify(Bytes b) noexcept {
     return Format::unknown;
 }
 
-Plan analyze(Bytes b, Format hint) noexcept {
-    if (hint == Format::unknown) hint = identify(b);
+namespace {
+struct FirstWindow {
+    Stats stats;
+    unsigned nonprint=UINT32_MAX;
+};
+template<bool reuse>
+Plan classify(Bytes b, Format hint,FirstWindow* first) noexcept {
     unsigned sampled = 0, extra = 0;
     auto plan = [&](Kind k, Filter f = Filter::none) { return Plan{hint,k,f,sampled+extra}; };
     if (b.size() < 128) return plan(Kind::tiny);
@@ -662,6 +667,14 @@ Plan analyze(Bytes b, Format hint) noexcept {
         for (Size offset : {Size(0),last/3,last-last/3,last}) {
             auto p = b.data()+(offset & ~Size(7));
             unsigned nonprint = 0;
+            if constexpr(reuse) {
+                if(!offset && first->nonprint!=UINT32_MAX) {
+                    other+=first->nonprint;
+                    textWindows+=first->nonprint<=1;
+                    if(other>2 && !textWindows)break;
+                    continue;
+                }
+            }
 #ifdef FW3_AST_SSE2
             for (unsigned i=0;i<window;i+=16)
                 nonprint+=std::popcount(~printableMask(load16(p+i))&0x8421u);
@@ -671,6 +684,7 @@ Plan analyze(Bytes b, Format hint) noexcept {
                 nonprint += (x-32 >= 95) & (x-9 >= 2) & (x != 13);
             }
 #endif
+            if constexpr(reuse)if(!offset)first->nonprint=nonprint;
             other += nonprint;
             textWindows += nonprint <= 1;
             if (other > 2 && textWindows == 0) break;
@@ -684,8 +698,11 @@ Plan analyze(Bytes b, Format hint) noexcept {
     if (b.size() <= 4*window) s.add(b);
     else {
         const Size last = b.size()-window;
-        for (Size offset : {Size(0), last/3, last-last/3, last})
-            s.add(b.subspan(offset & ~Size(7),window));
+        if constexpr(reuse) {
+            if(!first->stats.n)first->stats.add(b.first(window));
+            s=first->stats;
+        } else s.add(b.first(window));
+        for (Size offset : {last/3, last-last/3, last})s.add(b.subspan(offset & ~Size(7),window));
     }
     sampled=s.n;
     const unsigned n = s.n, words = n/8;
@@ -757,6 +774,36 @@ Plan analyze(Bytes b, Format hint) noexcept {
     return plan(Kind::binary);
 }
 
+} // namespace
+Plan analyze(Bytes b, Format hint) noexcept {
+    return classify<false>(b,hint==Format::unknown?identify(b):hint,nullptr);
+}
+
+Plan prepareFirst(Bytes block,Size prefix,PreparedBlock& prepared) noexcept {
+    const auto head=block.first(std::min(prefix,block.size()));
+    const auto format=identify(head);
+    Plan rank,full;
+    if(head.size()==block.size()) {
+        full=rank=classify<false>(head,format,nullptr);
+    } else {
+        // PE, TIFF, ICO and WAVE can refer to header data beyond the prefix.
+        const bool extended=head.size()<1024 || starts(head,"MZ") || starts(head,"II*\0") ||
+            starts(head,"MM\0*") || starts(head,"\0\0\x01\0") || starts(head,"RIFF");
+        const auto actual=extended?identify(block):format;
+        FirstWindow shared;
+        rank=classify<true>(head,format,&shared);
+        // The mixed header-only formats and mono PCM use no body samples.
+        // A sampled mixed verdict (e.g. text/binary) must be reconsidered.
+        if(actual==format && head.size()>=128 &&
+           ((rank.kind==Kind::mixed && !rank.sampled) || format==Format::pcm16))
+            full=rank;
+        else full=classify<true>(block,actual,&shared);
+    }
+    prepared={std::uint32_t(block.size()),full.recipe(),full.filter,Byte(full.format),true,{}};
+    if(full.recipe()==Recipe::match && block.size()>=4)
+        std::memcpy(&prepared.seed.word,block.data(),4);
+    return rank;
+}
 bool forward(Filter f, Bytes in, Output out) noexcept { return transform<false>(f,in,out); }
 bool inverse(Filter f, Bytes in, Output out) noexcept { return transform<true>(f,in,out); }
 } // namespace fw3::ast

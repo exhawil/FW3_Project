@@ -29,6 +29,7 @@ using namespace std;
 static bool changedOnly=false, recovery=false;
 static unsigned compressionLevel=1;
 static bool autoTune=true, stagedSelection=false;
+static bool forceArchiveFolder=false;
 static SharedProgress* progress=nullptr;
 static bool cancelled(){return progress && InterlockedCompareExchange(&progress->cancelled,0,0)!=0;}
 static void advance(uint64_t n){if(progress) InterlockedAdd64(&progress->done,(LONG64)n);}
@@ -186,6 +187,7 @@ static bool included(const fs::path& path) {
     }
 }
 static fs::path extraction_root(const fs::path& parent,const fs::path& archive,bool rootFile,const PathNames& roots) {
+    if(forceArchiveFolder)return parent/checked_archive_path(archive.stem().wstring());
     if(stagedSelection || (!rootFile && roots.size()==1))return parent;
     const auto stem=archive.stem();
     auto candidate=parent/stem;
@@ -1397,12 +1399,13 @@ static void verify_archive(const fs::path& path,bool passwordFromStdin,unsigned 
     cout<<"Test passed: "<<utf8(path.wstring())<<" ("<<count<<" entries)\n";
 }
 static int show_help(ostream& out,int result) {
-    out<<"FW3 Compress 1.1.74\n"
+    out<<"FW3 Compress 1.1.76\n"
         "FW3 AST: fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
         "Usage: fw3 compress <file-or-folder>... [--output <archive>] [--threads <n|auto>] [--level <0-9>]\n"
         "                     [--incremental] [--exclude-common] [--volume-size <bytes> [--recovery]]\n"
-        "       fw3 extract <archive>... [--output <dir>] [--threads <n|auto>] [--include <path>] [--include-file <UTF-8 file>]\n"
+        "       fw3 extract <archive>... [--output <dir> | --archive-folder <dir>] [--threads <n|auto>] [--include <path>] [--include-file <UTF-8 file>]\n"
         "                   [--changed-only | --preview-changes] [--password-stdin] [--on-conflict <ask|overwrite|skip|fail>]\n"
+        "       --archive-folder always extracts under <dir>/<archive name without extension>.\n"
         "       fw3 list <archive> [--json] [--password-stdin]\n"
         "       fw3 test <archive> [--threads <n|auto>] [--password-stdin]\n"
         "       fw3 update <zip> [--within <member-folder>] [--add <file-or-folder>]... [--remove <member>]...\n"
@@ -1476,7 +1479,14 @@ int wmain(int argc,wchar_t** argv) {
                 else if(policy==L"skip")conflictPolicy=Conflict::Skip;
                 else if(policy==L"fail")conflictPolicy=Conflict::Fail;
                 else fail("Invalid conflict policy");
-            }else if(a==L"--output" && i+1<argc)output=argv[++i];
+            }else if(a==L"--archive-folder" && cmd==L"extract" && i+1<argc) {
+                if(!output.empty() || !argv[i+1][0])fail("Specify one extraction destination");
+                output=argv[++i];
+                forceArchiveFolder=true;
+            }else if(a==L"--output" && i+1<argc) {
+                if(forceArchiveFolder)fail("Specify one extraction destination");
+                output=argv[++i];
+            }
             else if(a==L"--result-handle" && i+1<argc)resultHandle=reinterpret_cast<HANDLE>(static_cast<uintptr_t>(stoull(argv[++i])));
             else if(a==L"--ipc-handle" && i+1<argc) {
                 Handle mapping;

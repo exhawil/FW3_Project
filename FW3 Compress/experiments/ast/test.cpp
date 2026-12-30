@@ -2,6 +2,7 @@
 #include "references.hpp"
 #include "record_plan.hpp"
 #include "similarity.hpp"
+#include "body_plan.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -173,7 +174,250 @@ static void edge_tests() {
     CHECK(!invalid.length(64,0)&&!invalid.length(64,21));
 }
 
+static void repeat_plan_tests() {
+    RepeatPlan p;
+    p.append(0,128,256);
+    p.append(64,320,128);
+    CHECK(p.covered()==320 && p.runs()[1].source==128 && p.end()==448);
+    p.truncate(360);
+    CHECK(p.covered()==232 && p.end()==360);
+    p.truncate(160);
+    CHECK(p.runs().empty() && !p.covered());
+    std::mt19937 rng(291);
+    References refs;
+    // A shifted body where only a line boundary supplies a common anchor.
+    for(unsigned offset=0;offset<32;++offset) {
+        Buffer prior(1024,1),current(1024,3),lit(1024),cmd(1024),restored(1024);
+        for(unsigned j=0;j<480;++j)prior[100+j]=Byte(20+j%59);
+        prior[190+offset]=10;
+        std::copy_n(prior.begin()+100,480,current.begin()+117);
+        refs.reset();
+        refs.split<256,14>({},prior,lit,cmd,p);
+        auto m=refs.split<256,14>(prior,current,lit,cmd,p);
+        CHECK(m.metadata && m.literals<=544);
+        CHECK(References::join(prior,Bytes(lit).first(m.literals),
+                               Bytes(cmd).first(m.metadata),restored) && current==restored);
+    }
+    refs.reset();
+    {
+        RepeatPlan small;
+        small.append<32>(0,48,33);
+        small.truncate<32>(80);
+        CHECK(small.covered()==32);
+        small.truncate<32>(79);
+        CHECK(!small.covered());
+        Buffer raw(8192),tmp(raw.size()),cmd(raw.size()),restored(raw.size());
+        std::mt19937 runRng(58);
+        for(auto& b:raw)b=Byte(runRng());
+        std::fill(raw.begin()+113,raw.begin()+701,0);
+        std::copy_n(raw.begin()+1024,2048,raw.begin()+4096);
+        raw[1024]=raw[4096]=0x5d;
+        for(unsigned i=0;i<260;++i) {
+            refs.reset();
+            auto m=refs.split<256,4>({},raw,tmp,cmd,p);
+            CHECK(m.metadata && References::join({},Bytes(tmp).first(m.literals),
+                  Bytes(cmd).first(m.metadata),restored) && raw==restored);
+            CHECK(!p.runs().empty() && p.runs()[0].length==587);
+            for(auto r:p.runs()) {
+                CHECK(r.source<r.destination && r.destination+r.length<=m.literals);
+                CHECK(!std::memcmp(tmp.data()+r.source,tmp.data()+r.destination,r.length));
+            }
+        }
+        refs.reset();
+    }
+    {
+        Buffer periodic(65536),lit(periodic.size()),commands(periodic.size());
+        for(std::size_t i=0;i<periodic.size();++i)periodic[i]=Byte((i%233)%79);
+        refs.split({},periodic,lit,commands,p);
+        CHECK(p.runs().size()==1 && p.runs()[0].destination==233);
+        CHECK(p.covered()==periodic.size()-233);
+        Recipe recipe=Recipe::store;
+        RepeatSession session;
+        session.plan.append(0,233,periodic.size()-233);
+        CHECK(session.select(periodic.size(),recipe).size()==1 && recipe==Recipe::match);
+        periodic[32000]^=42;
+        refs.reset();
+        refs.split({},periodic,lit,commands,p);
+        for(auto r:p.runs())
+            CHECK(!std::memcmp(periodic.data()+r.source,periodic.data()+r.destination,r.length));
+    }
+    Buffer history(4096),block(8192),literals(block.size()),commands(block.size()),out(block.size());
+    for(auto& b:history)b=Byte(rng());
+    for(unsigned pass=0;pass<64;++pass) {
+        refs.reset();
+        refs.split({},history,literals,commands);
+        std::copy(history.begin(),history.end(),block.begin());
+        auto stride=160+pass*9;
+        for(unsigned j=4096;j<block.size();++j)
+            block[j]=j<4096+stride?Byte(rng()):block[j-stride];
+        block[4100]=0x5d;
+        for(unsigned j=4100+stride;j<block.size();j+=stride)block[j]=0x5d;
+        auto m=refs.split(history,block,literals,commands,p);
+        CHECK(m.metadata && References::join(history,Bytes(literals).first(m.literals),
+            Bytes(commands).first(m.metadata),out) && block==out);
+        for(auto r:p.runs()) {
+            CHECK(r.source<r.destination && r.destination+r.length<=m.literals);
+            CHECK(!std::memcmp(literals.data()+r.source,literals.data()+r.destination,r.length));
+        }
+        if(pass==0)CHECK(p.covered()>3000);
+        refs.reset();
+        refs.split({},history,literals,commands);
+        refs.split(history,block,literals,{},p);
+        CHECK(p.runs().empty());
+    }
+}
+
+static void prepared_tests() {
+    std::mt19937 rng(921);
+    auto compare=[](Bytes data,std::size_t prefix) {
+        PreparedBlock first{};
+        auto rank=prepareFirst(data,prefix,first);
+        auto expected=analyze(data.first(std::min(data.size(),prefix)));
+        auto full=analyze(data);
+        CHECK(rank.kind==expected.kind && rank.filter==expected.filter &&
+              rank.format==expected.format && rank.sampled==expected.sampled);
+        CHECK(first.length==data.size() && first.recipe==full.recipe() &&
+              first.filter==full.filter && first.format==Byte(full.format));
+        if(first.recipe==Recipe::match && data.size()>=4)
+            CHECK(!std::memcmp(&first.seed.word,data.data(),4));
+    };
+    for(unsigned i=0;i<1024;++i) {
+        Buffer data(i<512?i:1024+rng()%8192);
+        for(auto& b:data)b=Byte(rng());
+        if(i%3==0)std::fill_n(data.begin(),std::min<std::size_t>(1024,data.size()),Byte('a'));
+        if(i%3==1 && data.size()>1024)std::fill(data.begin()+1024,data.end(),0);
+        compare(data,1024);
+        compare(data,i%384);
+    }
+    Buffer pe(4096);
+    pe[0]='M';pe[1]='Z';pe[61]=8;pe[2048]='P';pe[2049]='E';
+    CHECK(identify(pe)==Format::pe && identify(Bytes(pe).first(1024))==Format::unknown);
+    compare(pe,1024);
+}
+
+static void body_tests() {
+    Buffer band(65,0);
+    for(unsigned i=0;i<=64;++i) {
+        if(i<64)band[i+1]=0xad;
+        for(bool simd:{false,true})CHECK(body::anchor(band.data()+1,simd)==i);
+        if(i<64)band[i+1]=0;
+    }
+    // Different lengths, different headers, identical shifted interior.
+    std::mt19937 rng(316);
+    Buffer a(8192),b(8201);
+    for(auto& x:a)x=Byte((rng()&15)*16+2);
+    a[1045]=13;
+    std::copy(a.begin()+100,a.end()-100,b.begin()+107);
+    std::vector<Buffer> data{a,b};
+    auto view=[&](std::size_t i)->Bytes{return data.at(i);};
+    CHECK(planBodies(2,view,32768,4,3).links==0);
+    CHECK(planBodies(2,view,32768,4,7).links==1);
+    CHECK(planBodies(2,view,32768,4,8).links==1);
+    auto shifted=planBodies(2,view,32768,4);
+    CHECK(shifted.links==1 && shifted.detailed==2);
+    auto single=planBodies(1,view,32768,4);
+    CHECK(single.screened==1 && !single.probes && single.ends.back()==1);
+    // A repeated sample within one file and a table collision cannot promote it.
+    std::vector<body::Screen> samples(3);
+    samples[0].keys[0]=samples[0].keys[1]=1;
+    samples[1].keys[2]=257;
+    CHECK(body::candidates(samples)==Buffer({0,0,0}));
+    samples[2].keys[3]=1;
+    CHECK(body::candidates(samples)==Buffer({1,0,1}));
+    CHECK(planBodies(2,view,16384,4,7).links==0);
+    CHECK(planBodies(2,view,32768,1,7).links==0);
+    // No screening signature is needed for an exact interior header.
+    // The 8-byte key alone, or a group without room, must not link files.
+    {
+        Buffer x(8192),y(8192);
+        std::mt19937 gen(740);
+        for(auto& c:x)c=Byte(gen());
+        for(auto& c:y)c=Byte(gen());
+        auto pair=[&](std::size_t id)->Bytes{return id?y:x;};
+        std::copy_n(x.begin()+1024,8,y.begin()+1024);
+        CHECK(planBodies(2,pair,16384,2,15).links==0);
+        std::copy_n(x.begin()+1024,512,y.begin()+1024);
+        for(auto stage:{15,16}) {
+            CHECK(planBodies(2,pair,16384,2,stage).links==1);
+            CHECK(planBodies(2,pair,16384,1,stage).links==0);
+            CHECK(planBodies(2,pair,16383,2,stage).links==0);
+        }
+    }
+    CHECK(planBodies(0,view,32768,4).ends.empty());
+    try {planBodies(2,view,8192,4);CHECK(false);}catch(const std::length_error&) {}
+    for(unsigned n:{0u,1u,7u,8u,127u,159u,160u,383u,384u,4096u,8193u,16384u})
+        data.emplace_back(n,0);
+    for(unsigned i=0;i<200;++i) {
+        Buffer file(rng()%8193);
+        for(auto& x:file)x=Byte(rng());
+        data.push_back(file);
+        if(i%4==0)data.push_back(file);
+    }
+    {
+        Buffer fill(256,0);
+        CHECK(body::estimate(fill)==0);
+        for(unsigned i=0;i<fill.size();++i)fill[i]=Byte(i%16);
+        CHECK(body::estimate(fill)==0);
+        for(unsigned i=0;i<fill.size();++i)fill[i]=Byte(i);
+        CHECK(body::estimate(fill)==247);
+        CHECK(body::estimate(Bytes(fill).first(63))==0);
+    }
+    for(unsigned stage=1;stage<=19;++stage) {
+        auto p=planBodies(data.size(),view,16384,7,stage);
+        std::vector<bool> seen(data.size());
+        std::size_t pos=0;
+        for(auto end:p.ends) {
+            CHECK(pos<end && end-pos<=7 && end<=data.size());
+            std::size_t size=0,begin=pos;
+            while(pos<end) {
+                auto id=p.order.at(pos++);
+                CHECK(!seen.at(id));
+                seen[id]=true;
+                size+=view(id).size();
+                if(view(id).size()>8192)CHECK(end-begin==1);
+            }
+            CHECK(size<=16384);
+        }
+        CHECK(pos==data.size() && pos==p.order.size());
+        if(stage==6 || stage==7) {
+            auto scalar=planBodies(data.size(),view,16384,7,5);
+            CHECK(p.ends==scalar.ends && p.order==scalar.order && p.probes==scalar.probes);
+        }
+        if(stage==7)CHECK(p.restoreCost.size()==p.ends.size());
+    }
+    data.resize(2112);
+    for(std::size_t i=220;i<data.size();++i)data[i]=data[i%201];
+    auto one=planBodies(data.size(),view,16384,7,8,1);
+    auto many=planBodies(data.size(),view,16384,7,8,20);
+    CHECK(one.order==many.order && one.ends==many.ends);
+    CHECK(one.restoreCost==many.restoreCost && one.probes==many.probes);
+    one=planBodies(data.size(),view,16384,7,9,1);
+    many=planBodies(data.size(),view,16384,7,9,20);
+    CHECK(one.order==many.order && one.ends==many.ends);
+    CHECK(one.restoreCost==many.restoreCost && one.detailed==many.detailed);
+    CHECK(one.detailed && one.screened && one.probes==many.probes);
+    auto prepared=planBodies(data.size(),view,16384,7,10,20,4096);
+    CHECK(one.order==prepared.order && one.ends==prepared.ends && one.probes==prepared.probes);
+    CHECK(prepared.restoreCost==one.restoreCost && prepared.first.size()==data.size());
+    for(auto stage:{15,16,17,18,19}) {
+        auto serial=planBodies(data.size(),view,32768,7,stage,1,4096);
+        auto parallel=planBodies(data.size(),view,32768,7,stage,20,4096);
+        CHECK(serial.order==parallel.order && serial.ends==parallel.ends);
+        CHECK(serial.links==parallel.links && serial.probes==parallel.probes);
+    }
+    for(std::size_t id=0;id<data.size();++id) {
+        auto block=view(id).first(std::min<std::size_t>(4096,data[id].size()));
+        auto expected=analyze(block);
+        const auto& first=prepared.first[id];
+        CHECK(first.length==block.size() && first.format==Byte(expected.format));
+        CHECK(first.filter==expected.filter && first.recipe==expected.recipe());
+    }
+}
+
 int main() {
+    prepared_tests();
+    repeat_plan_tests();
+    body_tests();
     {
         using Sizes=std::vector<std::uint64_t>;
         using Ends=std::vector<std::size_t>;

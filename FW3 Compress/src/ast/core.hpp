@@ -74,10 +74,13 @@ io::Modified takeTime(io::View& data) {
 }
 struct TreeEncoder {
     Encoder enc;
-    auto operator()(io::View window,std::size_t offset,io::Data dest) {
+    explicit TreeEncoder(unsigned parallelGroups=1):enc{.engine=Engine(parallelGroups)} {}
+    template<std::size_t Stride=0,bool ProbeFiltered=false,unsigned Level=0>
+    auto operator()(io::View window,std::size_t offset,io::Data dest,
+                    const ast::PreparedBlock* first=nullptr) {
         auto data=window.subspan(offset);
         auto plan=ast::recordPlan(window.first(offset),data);
-        if(plan.kind==ast::RecordKind::normal)return enc(window,offset,dest);
+        if(plan.kind==ast::RecordKind::normal)return enc.encode<0,Stride,ProbeFiltered,Level>(window,offset,dest,{},first);
         if(!offset)enc.refs.reset();
         std::size_t n=plan.kind==ast::RecordKind::tiny?data.size():plan.kind==ast::RecordKind::uniform?1:4;
         require(dest.size()>=1+n);
@@ -233,8 +236,10 @@ struct Tree {
         if(diagnostics)std::cout<<"metadata "<<h.raw<<" packed "<<h.packed<<std::endl;
         phase("scan_meta",t);
         auto start=sizeof(h)+packed.size()+table().size();
+        const auto parallelGroups=std::min(workers,unsigned(ends.size()));
         U tail=io::collect(archive,start,index,limits,workers,
-            [&](auto i){return input(files[i]);},[]{return std::make_unique<TreeEncoder>();},large,ends,progress);
+            [&](auto i){return input(files[i]);},
+            [parallelGroups]{return std::make_unique<TreeEncoder>(parallelGroups);},large,ends,progress);
         checkSizes();
         h.indexHash=Engine::digest(table());
         archive.write(0,bytes(h));

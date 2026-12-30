@@ -3,6 +3,9 @@
 #include "ast.hpp"
 #include "references.hpp"
 #include "engine.hpp"
+#ifdef AST_LOCAL_SCREEN
+#include "../../experiments/ast-pipeline/local_screen.hpp"
+#endif
 #include "records.hpp"
 #include <array>
 #include <cstdio>
@@ -24,31 +27,60 @@ struct Encoder {
     Engine engine;
     std::unique_ptr<Byte[]> scratch=std::make_unique_for_overwrite<Byte[]>(eng::limit);
     ast::References refs;
-    template<std::size_t Unit=0>
-    auto encode(io::View window,std::size_t offset,io::Data output,std::span<const io::View> pages={}) {
+    ast::RepeatSession repeatSession;
+    template<std::size_t Unit=0,std::size_t Stride=0,bool ProbeFiltered=false,unsigned Level=0>
+    auto encode(io::View window,std::size_t offset,io::Data output,std::span<const io::View> pages={},
+                const ast::PreparedBlock* first=nullptr) {
         if constexpr(Unit) {
             static_assert(Unit<=eng::limit);
             require(!offset && window.size()==Unit);
         }
         if(!offset && pages.empty())refs.reset();
         auto input=window.subspan(offset);
-        const auto hint=ast::identify(input.first(std::min(input.size(),eng::limit)));
+        eng::RecordDigest record(input);
+        const auto initial=input.first(std::min(input.size(),eng::limit));
+        if(first && first->length!=initial.size())first=nullptr;
+        const bool collect=first && first->collectRepeats;
+        auto hint=first?ast::Format(first->format):ast::Format::unknown;
         auto src=input;
         std::size_t pos=0;
         do {
             auto n=std::min(src.size(),eng::limit);
             auto block=src.first(n);
-            auto plan=ast::analyze(block,hint);
+            ast::Filter filter;
+            ast::Recipe recipe;
+            if(first) {
+                filter=first->filter;
+                recipe=first->recipe;
+            } else {
+                auto plan=ast::analyze(block,hint);
+                if(!pos)hint=plan.format;
+                filter=plan.filter;
+                recipe=plan.recipe();
+            }
             const auto header=pos;
             require(output.size()-pos>=5+n+eng::header);
-            Byte tag=Byte(plan.filter);
-            if(plan.filter==ast::Filter::none && n>=160) {
+            Byte tag=Byte(filter);
+            // The normal archive path has no prepared first-block plan.
+            // Collect local candidates in the same pass as archive references.
+            const bool local=!Unit && !Level && !first && !collect && !tag &&
+                             recipe==ast::Recipe::balanced && n>=Engine::localMinimum;
+#ifdef AST_LOCAL_SCREEN
+            const bool useLocal=local && eng::research::wantsLocalMatches(block);
+#else
+            const bool useLocal=local;
+#endif
+            std::span<const ast::Repeat> spans;
+            if((filter==ast::Filter::none || (ProbeFiltered && collect &&
+                ast::RepeatSession::probeRaw<Level>(filter))) && n>=160) {
                 auto literals=io::Data(scratch.get(),n);
                 auto commands=output.subspan(pos+7);
                 ast::References::Match match;
                 if constexpr(Unit)match=refs.splitPages<Unit>(pages,block,literals,commands);
+                else if(collect || useLocal)match=refs.split<Stride,Level>(window.first(window.size()-src.size()),block,
+                                                 literals,commands,repeatSession.plan);
                 else match=refs.split(window.first(window.size()-src.size()),block,literals,commands);
-                if(match.metadata) {
+                if(match.metadata && (!tag || match.literals*4<=n*3)) {
                     const auto count=match.metadata/ast::References::entry;
                     require(count<=65535);
                     tag=128;
@@ -57,13 +89,25 @@ struct Encoder {
                     pos+=2+match.metadata;
                     block=io::View(scratch.get(),match.literals);
                 }
-            } else if(plan.filter!=ast::Filter::none) {
+                if constexpr(!Unit)if(collect && (!tag || tag==128))spans=repeatSession.select<Level>(block.size(),recipe);
+            }
+            if(tag && tag!=128) {
                 io::Data tmp(scratch.get(),n);
-                require(ast::forward(plan.filter,block,tmp));
+                require(ast::forward(filter,block,tmp));
                 block=tmp;
             }
-            auto result=engine.encode(plan.recipe(),block,output.subspan(pos+5));
+            if constexpr(Level==7)if((!tag || tag==128) && spans.empty())
+                recipe=ast::RepeatSession::literalRecipe(block,recipe);
+            auto seed=first && !tag && recipe==ast::Recipe::match?&first->seed:nullptr;
+            auto dest=output.subspan(pos+5);
+            auto* shared=!tag && input.size()>eng::limit?&record:nullptr;
+            auto result=useLocal ? engine.encodeBalanced(block,dest,repeatSession.plan.runs(),repeatSession.plan.covered(),shared)
+                              : engine.encode(recipe,block,dest,seed,spans,shared);
+            first=nullptr;
             require(bool(result));
+            // A filtered frame or reference list represents different bytes.
+            // Advance only the record digest using the original input.
+            if(tag && src.size()>n)record.includeCompleted(src.first(n));
             output[header]=tag;
             for(unsigned j=0;j<4;++j)output[header+1+j]=Byte(result.bytes>>(8*j));
             pos+=5+result.bytes;
@@ -72,7 +116,7 @@ struct Encoder {
                 return std::pair{pos,result.digest};
             src=src.subspan(n);
         } while(!src.empty());
-        return std::pair{pos,Engine::digest(input)};
+        return std::pair{pos,record.finish()};
     }
     auto operator()(io::View window,std::size_t offset,io::Data output) {
         return encode(window,offset,output);
@@ -83,6 +127,7 @@ struct Decoder {
     std::unique_ptr<Byte[]> scratch=std::make_unique_for_overwrite<Byte[]>(eng::limit);
     void operator()(io::Data window,std::size_t offset,io::View src,std::uint64_t expected) {
         auto output=window.subspan(offset);
+        eng::RecordDigest record(output);
         auto dst=output;
         do {
             require(src.size()>=5 && (src[0]==128 || src[0]<=Byte(ast::Filter::last)));
@@ -103,7 +148,8 @@ struct Decoder {
             auto block=dst.first(std::min(dst.size(),eng::limit));
             const bool direct=filter==ast::Filter::none || filter==ast::Filter::branch;
             auto target=direct?block:io::Data(scratch.get(),block.size());
-            auto result=engine.decode(src.first(n),target);
+            auto result=engine.decode(src.first(n),target,
+                filter==ast::Filter::none && output.size()>eng::limit?&record:nullptr);
             require(bool(result));
             if(!refs.empty()) {
                 // Never expose the current block or future bytes as a copy source.
@@ -118,9 +164,11 @@ struct Decoder {
                     return;
                 }
             }
+            // The original block exists only after joining or undoing its filter.
+            if(filter!=ast::Filter::none && dst.size()>block.size())record.includeCompleted(block);
             dst=dst.subspan(block.size());
             src=src.subspan(n);
         } while(!dst.empty());
-        require(src.empty() && Engine::digest(output)==expected);
+        require(src.empty() && record.finish()==expected);
     }
 };
