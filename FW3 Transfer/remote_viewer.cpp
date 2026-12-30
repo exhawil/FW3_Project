@@ -59,6 +59,32 @@ constexpr UINT sourceFpsChanged = WM_APP + 10;
 constexpr UINT refreshFps = WM_APP + 11;
 constexpr UINT appPointerChanged = WM_APP + 12;
 constexpr UINT appMenuReady = WM_APP + 13;
+constexpr UINT clipboardOffer = WM_APP + 14;
+constexpr UINT clipboardProgress = WM_APP + 15;
+
+struct FileProgress {
+    std::uint64_t size{}, done{};
+    int percent{-1};
+    void update(HWND target, bool incoming, std::span<const char> packet) {
+        if (packet.empty()) return;
+        int next = -1;
+        if (packet[0] == 'f' && packet.size() >= 13) {
+            size = done = 0;
+            for (unsigned i = 0; i < 8; ++i)
+                size |= std::uint64_t(static_cast<unsigned char>(packet[5+i])) << (8*i);
+            next = size ? 0 : 100;
+        } else if (packet[0] == '+' && size) {
+            done += packet.size()-1;
+            next = static_cast<int>(100.0 * std::min(done, size) / size);
+        } else {
+            size = 0;
+        }
+        if (percent != next) {
+            percent = next;
+            PostMessageW(target, clipboardProgress, incoming, next);
+        }
+    }
+};
 constexpr std::array reconnectDelays{750ms, 1500ms, 3000ms, 6000ms, 8000ms, 10000ms};
 constexpr UINT_PTR toolbarTimer = 1;
 constexpr int toolbarRow = (ui::metrics::toolbarRow * 4 + 2) / 5;
@@ -97,7 +123,7 @@ enum Command { showViews = 100, showCurrent, showExtended, showGuestDisplay, tog
                toggleFps, toggleAudio, rateLowest, rateHighest = rateLowest + videoRates.size() - 1,
                minimizeViewer, bufferLowest, bufferHighest = bufferLowest + 4, connectionStatus, toggleInterpolation,
                toggleEnhancement, source30, source60, resolution1080, resolution1440, resolution2160,
-               toggleRelativePointer };
+               toggleRelativePointer, fetchClipboard };
 
 const wchar_t* viewer_connection_label(std::optional<ConnectionPath> connection) {
     if (!connection) return L"접속 확인 중";
@@ -223,6 +249,15 @@ struct Viewer::State {
     std::condition_variable_any changed;
     std::deque<Outgoing> outgoing;
     std::atomic_uint64_t inputGeneration{};
+    unsigned fileOffer{};
+    int sendingPercent{-1}, receivingPercent{-1};
+
+    bool cancel_files() {
+        if (sendingPercent < 0 && receivingPercent < 0) return false;
+        if (sendingPercent >= 0) queue(Message::release);
+        if (receivingPercent >= 0) queue(Message::clipboard, std::span<const char>("c", 1));
+        return true;
+    }
     std::wstring error;
     bool disconnectedWithError{};
     bool closing{};
@@ -311,6 +346,10 @@ struct Viewer::State {
         }
         if (state->consumedShortcut == key.vkCode) {
             if (!down) state->consumedShortcut = 0;
+            return 1;
+        }
+        if (down && key.vkCode == VK_ESCAPE && state->cancel_files()) {
+            state->consumedShortcut = VK_ESCAPE;
             return 1;
         }
         if (down && (state->shortcutModifiers & 3) && (state->shortcutModifiers & 12)) {
@@ -784,7 +823,8 @@ struct Viewer::State {
         if (!timerPeriod) return;
         const auto now = GetTickCount64();
         if (revealAmount == positionScale) {
-            if (toolbarMenuOpen || toolbarDrag) return set_toolbar_timer(0);
+            if (toolbarMenuOpen || toolbarDrag || sendingPercent >= 0 || receivingPercent >= 0)
+                return set_toolbar_timer(0);
             if (now < hideAfter) return set_toolbar_timer(static_cast<UINT>(hideAfter - now));
             POINT cursor{};
             const auto hit = GetCursorPos(&cursor) ? WindowFromPoint(cursor) : nullptr;
@@ -924,6 +964,7 @@ struct Viewer::State {
             track_view_menu(menu);
             return;
         }
+        if (fileOffer) AppendMenuW(menu, MF_STRING, fetchClipboard, L"원격 파일 가져오기");
         AppendMenuW(menu, MF_STRING, showCurrent, L"현재 화면");
         if (!androidHost && !mode.remoteLogin) {
             AppendMenuW(menu, MF_STRING, showExtended, L"확장 화면");
@@ -1219,6 +1260,12 @@ struct Viewer::State {
         case WM_COMMAND:
             switch (LOWORD(w)) {
             case showViews: state->show_view_menu(); return 0;
+            case fetchClipboard:
+                if (const auto id = std::exchange(state->fileOffer, 0u)) {
+                    const std::array request{'r', char(id), char(id >> 8), char(id >> 16)};
+                    state->queue(Message::clipboard, request);
+                }
+                return 0;
             case toggleFullscreen: state->switch_fullscreen(); return 0;
             case minimizeViewer: ShowWindow(state->window, SW_MINIMIZE); return 0;
             case disconnect: PostMessageW(state->window, WM_CLOSE, 0, 0); return 0;
@@ -1350,7 +1397,10 @@ struct Viewer::State {
             if (report) {
                 if (padGeneration == inputGeneration.load()) channel.send(Message::gamepad, *report);
             } else if (clipboard && batch[0].paste) {
-                send_viewer_paste(*clipboard, channel, batch[0], lock, changed, outgoing, stop, inputGeneration);
+                FileProgress progress;
+                send_viewer_paste(*clipboard, channel, batch[0], lock, changed, outgoing, stop, inputGeneration,
+                    [&](auto packet) { progress.update(window, false, packet); });
+                progress.update(window, false, std::span<const char>("x", 1));
             } else write_viewer_message(channel, clipboard, std::span(batch).first(count), sendClipboard, stop, inputGeneration);
             keepAlive = Clock::now() + 2s;
         }
@@ -1415,6 +1465,7 @@ struct Viewer::State {
             });
         }
         sourceFpsSwitchAvailable.store(channel->can_switch_source_fps());
+        FileProgress incomingFiles;
         std::unique_ptr<Clipboard> clipboard;
         if (channel->shares_clipboard()) {
             clipboard = std::make_unique<Clipboard>(identity / L"Clipboard", [&] {
@@ -1559,7 +1610,16 @@ struct Viewer::State {
                 break;
             }
             case Message::clipboard:
-                if (clipboard) clipboard->accept(payload);
+                if (clipboard && !payload.empty()) {
+                    if (payload[0] == 'o' && payload.size() == 4) {
+                        const auto ticket = static_cast<unsigned char>(payload[1]) |
+                            (static_cast<unsigned char>(payload[2]) << 8) |
+                            (static_cast<unsigned char>(payload[3]) << 16);
+                        PostMessageW(target, clipboardOffer, ticket, 0);
+                    } else if (payload[0] == 'b') PostMessageW(target, clipboardOffer, 0, 0);
+                    incomingFiles.update(target, true, payload);
+                    clipboard->accept(payload);
+                }
                 break;
             case Message::keepAlive: break;
             case Message::videoRate:
@@ -1903,6 +1963,10 @@ struct Viewer::State {
                 if (!down) state->consumedShortcut = 0;
                 return 0;
             }
+            if (down && w == VK_ESCAPE && state->cancel_files()) {
+                state->consumedShortcut = VK_ESCAPE;
+                return 0;
+            }
             if (down && (w == VK_F10 || w == VK_F12) && (GetKeyState(VK_CONTROL) & 0x8000) &&
                 (GetKeyState(VK_SHIFT) & 0x8000)) {
                 state->consumedShortcut = static_cast<unsigned>(w);
@@ -1946,7 +2010,24 @@ struct Viewer::State {
             state->reportedInput = static_cast<InputStatus>(w);
             state->show_input_status(state->reportedInput);
             return 0;
+        case clipboardOffer:
+            state->fileOffer = static_cast<unsigned>(w);
+            return 0;
+        case clipboardProgress: {
+            (w ? state->receivingPercent : state->sendingPercent) = static_cast<int>(l);
+            const bool sending = state->sendingPercent >= 0;
+            const int percent = sending ? state->sendingPercent : state->receivingPercent;
+            const auto caption = percent < 0 ? std::wstring(state->view_caption()) :
+                (sending ? L"보냄 " : L"받음 ") + std::to_wstring(percent) + L"%";
+            SetWindowTextW(state->viewButton, caption.c_str());
+            ui::update_tooltip(state->viewButton, percent < 0 ? L"화면 및 입력 설정 (Ctrl+Shift+F10)" :
+                               L"클립보드 파일 전송 취소 (Esc)");
+            if (percent == 0 || percent < 0) state->reveal_toolbar();
+            return 0;
+        }
         case reconnecting:
+            state->fileOffer = 0;
+            state->sendingPercent = state->receivingPercent = -1;
             if (!state->closing && !state->worker.get_stop_token().stop_requested()) {
                 state->connection.reset();
                 state->show_quality({});
@@ -1987,6 +2068,8 @@ struct Viewer::State {
             return 0;
         }
         case videoInitialized:
+            state->fileOffer = 0;
+            state->sendingPercent = state->receivingPercent = -1;
             state->connection = static_cast<ConnectionPath>(w);
             state->clip_relative_pointer();
             SetWindowTextW(window, (state->name + L" · " + viewer_connection_label(state->connection) +

@@ -364,7 +364,7 @@ void stream_desktop(Channel& channel, Mode mode, std::wstring_view managedEvent,
     DesktopOutput output(channel, audio, sendAudio, viewerClosed);
     std::unique_ptr<Clipboard> clipboard;
     if (channel.shares_clipboard()) {
-        clipboard = std::make_unique<Clipboard>(data_folder() / L"Clipboard", [&] { output.wake_clipboard(); });
+        clipboard = std::make_unique<Clipboard>(data_folder() / L"Clipboard", [&] { output.wake_clipboard(); }, true);
         output.clipboard(*clipboard);
     }
     std::jthread audioWorker;

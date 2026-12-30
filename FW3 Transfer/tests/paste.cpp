@@ -1,5 +1,5 @@
-// Never read or change the user's clipboard. Exercise the production packetizer,
-// viewer scheduling and Schannel record boundaries with a synthetic clipboard.
+// Never read or change the user's clipboard. Run clipboard integration checks
+// on a private window station before exercising the scheduler and Schannel.
 #include <winsock2.h>
 #include "loopback.hpp"
 #include "../remote_clipboard.cpp"
@@ -8,6 +8,101 @@
 
 namespace fw3::transfer::remote {
 using namespace std::chrono_literals;
+void clipboard_files() {
+    const auto original = GetProcessWindowStation();
+    const auto station = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    check(station && SetProcessWindowStation(station) && GetProcessWindowStation() != original);
+    const auto desktop = CreateDesktopW(L"PasteTest", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    check(desktop && SetThreadDesktop(desktop));
+    const auto owner = CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
+    check(owner != nullptr);
+    auto copy = [&](UINT format, const void* data, size_t size) {
+        OpenClipboardScope opened(owner);
+        check(opened.open && EmptyClipboard() && write_global(format,data,size));
+    };
+    auto wait = [](auto done) {
+        for (int i=0; i<200 && !done(); ++i) std::this_thread::sleep_for(10ms);
+        check(done());
+    };
+    const auto root = unique_folder(fs::temp_directory_path());
+    const auto file = root / L"sample" / L"test.bin";
+    fs::create_directory(file.parent_path());
+    std::ofstream(file, std::ios::binary) << std::string(65536,'f');
+    const auto paths = drop_data(root,{L"sample"});
+    {
+        Clipboard viewer(root, []{});
+        Clipboard host(root, []{}, true);
+        copy(CF_HDROP,paths.data(),paths.size());
+        wait([&]{return host.ready();});
+        auto offer = host.next();
+        check(offer.size()==4 && offer.front()=='o' && !host.ready() && !viewer.ready());
+        std::array request{'r',offer[1],offer[2],offer[3]};
+        viewer.accept(request);
+        viewer.request_paste();
+        wait([&]{return viewer.paste_result().has_value();});
+        check(viewer.paste_result().value() && !viewer.ready());
+        auto forward = [&](bool first, char kind) {
+            const auto p=viewer.next(first,true);
+            check(!p.empty() && p.front()==kind);
+            host.accept(p);
+        };
+        forward(true,'b');
+        forward(false,'d');
+        forward(false,'f');
+        forward(false,'+');
+        auto folders=[&]{return std::distance(fs::directory_iterator(root),fs::directory_iterator{});};
+        check(folders()==2);
+        check(viewer.cancel_paste() && !viewer.ready() && viewer.next().empty());
+        host.accept({"x",1});
+        check(folders()==1 && fs::file_size(file)==65536);
+        host.accept(request);
+        wait([&]{return host.ready();});
+        size_t bytes=0;
+        while(host.ready()) {
+            auto p=host.next();
+            check(!p.empty() && p.front()!='x');
+            if (p.front()=='+') bytes+=p.size()-1;
+        }
+        check(bytes==65536);
+        viewer.request_paste();
+        wait([&]{return viewer.paste_result().has_value();});
+        check(viewer.paste_result().value());
+        forward(true,'b');
+        forward(false,'d');
+        forward(false,'f');
+        for (int i=0;i<5;i++) forward(false,'+');
+        forward(false,'e');
+        check(folders()==2);
+        fs::path received;
+        for (const auto& item:fs::directory_iterator(root))
+            if(item.path()!=file.parent_path()) received=item.path();
+        check(!received.empty());
+        const auto copyPath=received / L"sample" / L"test.bin";
+        std::ifstream in(copyPath,std::ios::binary);
+        check(std::string(std::istreambuf_iterator<char>(in),{})==std::string(65536,'f'));
+        in.close();
+        fs::remove(copyPath);
+        fs::remove(copyPath.parent_path());
+        fs::remove(received);
+        const wchar_t text[]=L"test";
+        copy(CF_UNICODETEXT,text,sizeof(text));
+        wait([&]{return viewer.ready();});
+        check(viewer.next().front()=='b' && viewer.next().front()=='m');
+        while(viewer.ready()) (void)viewer.next();
+        copy(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW),text,sizeof(text));
+        wait([&]{return host.ready();});
+        std::this_thread::sleep_for(100ms);
+        check(!viewer.ready() && host.next().front()=='o');
+        host.accept(request);
+        std::this_thread::sleep_for(100ms);
+        check(!host.ready());
+    }
+    DestroyWindow(owner);
+    fs::remove(file);
+    fs::remove(file.parent_path());
+    fs::remove(root);
+    std::puts("PASS isolated clipboard: deferred directory, explicit paste, cancel, reverse fetch, text, virtual files, stale ticket");
+}
 struct PasteTest {
     Outbound source;
     std::mutex lock;
@@ -21,7 +116,9 @@ struct PasteTest {
     TlsStream* tls{};
     void request_paste() { prepared = true; prepared.notify_one(); }
     std::optional<bool> paste_result() { return result; }
-    Bytes next(bool first) {
+    bool cancel_paste() { return source.started; }
+    Bytes next(bool first, bool paste) {
+        check(paste);
         check(first == !source.started);
         if (fail) return {"x",1};
         return source.packet();
@@ -49,7 +146,7 @@ struct PasteTest {
         if (cancel) ++generation;
     }
     void run() {
-        send_viewer_paste(*this,*this,{Message::key,{0x2f,0,1},3,true},lock,changed,queue,{},generation);
+        send_viewer_paste(*this,*this,{Message::key,{0x2f,0,1},3,true},lock,changed,queue,{},generation, [](Bytes){});
         check(prepared);
     }
 };
@@ -134,5 +231,5 @@ void ordering() {
 int main(){
     using namespace fw3::transfer::remote;
     WSADATA data{};check(!WSAStartup(MAKEWORD(2,2),&data));
-    ordering();stress(false);stress(true);
+    clipboard_files();ordering();stress(false);stress(true);
 }

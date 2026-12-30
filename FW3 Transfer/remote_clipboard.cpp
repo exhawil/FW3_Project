@@ -32,6 +32,8 @@ constexpr wchar_t marker[] = L"FW3Transfer.RemoteClipboard";
 constexpr wchar_t windowClass[] = L"FW3TransferClipboardListener";
 constexpr UINT retryTimer = 1;
 constexpr UINT preparePaste = WM_APP + 1;
+constexpr UINT fetchFiles = WM_APP + 2;
+constexpr UINT cancelFetch = WM_APP + 3;
 
 struct OpenClipboardScope {
     explicit OpenClipboardScope(HWND owner) : open(OpenClipboard(owner) != FALSE) {}
@@ -313,8 +315,17 @@ Entries virtual_files(const fs::path& staging, std::stop_token stop) {
     return {};
 }
 
+enum class Capture { automatic, paste, fetch };
+
+bool file_formats() {
+    return IsClipboardFormatAvailable(CF_HDROP) ||
+           IsClipboardFormatAvailable(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW)) ||
+           IsClipboardFormatAvailable(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORA)) ||
+           IsClipboardFormatAvailable(RegisterClipboardFormatW(CFSTR_FILECONTENTS));
+}
+
 Entries snapshot(HWND window, UINT bridgeMarker, std::stop_token stop, bool& opened, DWORD& sequence,
-                 const fs::path& staging) {
+                 const fs::path& staging, Capture mode, bool& deferred) {
     Entries entries;
     std::vector<fs::path> paths;
     bool hasVirtual{};
@@ -324,22 +335,31 @@ Entries snapshot(HWND window, UINT bridgeMarker, std::stop_token stop, bool& ope
         if (!opened || IsClipboardFormatAvailable(bridgeMarker) ||
             IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing")))
             return {};
-        if (const auto files = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+        // Check formats before GetClipboardData: delayed rendering can itself spool huge files.
+        const bool filesAvailable = file_formats();
+        if (mode == Capture::automatic && filesAvailable) {
+            deferred = true;
+            sequence = GetClipboardSequenceNumber();
+            return {};
+        }
+        if (mode == Capture::fetch && (!filesAvailable || GetClipboardSequenceNumber() != sequence)) return {};
+        if (IsClipboardFormatAvailable(CF_HDROP)) {
+            const auto files = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+            if (!files) throw std::runtime_error("Clipboard file list unavailable");
             const auto count = DragQueryFileW(files, UINT_MAX, nullptr, 0);
-            if (count > maxManifestEntries) return {};
+            if (!count || count > maxManifestEntries) bad_packet();
             for (UINT i = 0; i < count; ++i) {
                 const auto length = DragQueryFileW(files, i, nullptr, 0);
-                if (!length || length > 32767) return {};
+                if (!length || length > 32767) bad_packet();
                 std::wstring path(length + 1, L'\0');
-                if (DragQueryFileW(files, i, path.data(), length + 1) != length) return {};
+                if (DragQueryFileW(files, i, path.data(), length + 1) != length) bad_packet();
                 path.resize(length);
                 paths.emplace_back(path);
             }
         } else {
-            hasVirtual = IsClipboardFormatAvailable(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW)) ||
-                         IsClipboardFormatAvailable(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORA));
+            hasVirtual = filesAvailable;
             size_t total{};
-            for (UINT id = 0; (id = EnumClipboardFormats(id)) != 0 && entries.size() < 128;) {
+            for (UINT id = 0; !hasVirtual && (id = EnumClipboardFormats(id)) != 0 && entries.size() < 128;) {
                 if (stop.stop_requested()) return {};
                 std::wstring name;
                 if (id >= 0xc000) {
@@ -373,10 +393,9 @@ Entries snapshot(HWND window, UINT bridgeMarker, std::stop_token stop, bool& ope
         sequence = GetClipboardSequenceNumber();
     }
     if (hasVirtual && !stop.stop_requested()) {
-        try {
-            auto attachments = virtual_files(staging, stop);
-            if (!attachments.empty()) return attachments;
-        } catch (const std::exception&) {} // Keep any portable representation supplied by the app.
+        auto attachments = virtual_files(staging, stop);
+        if (attachments.empty()) throw std::runtime_error("Clipboard attachment unavailable");
+        return attachments;
     }
     append_paths(entries, paths, stop);
     return entries;
@@ -599,8 +618,8 @@ struct Inbound {
 } // namespace
 
 struct Clipboard::State {
-    explicit State(fs::path directory, std::function<void()> notify)
-        : folder(std::move(directory)), wake(std::move(notify)) {
+    explicit State(fs::path directory, std::function<void()> notify, bool isHost)
+        : folder(std::move(directory)), wake(std::move(notify)), host(isHost) {
         std::promise<HWND> result;
         auto available = result.get_future();
         listener = std::jthread([this, result = std::move(result)](std::stop_token token) mutable {
@@ -644,31 +663,51 @@ struct Clipboard::State {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         }
         if (message == WM_CLOSE) { PostQuitMessage(0); return 0; }
+        if (state && state->host && (message == fetchFiles || message == cancelFetch)) {
+            try {
+                if (message == cancelFetch) state->replace({});
+                else if (state->offer && state->offer == w && state->sequence == GetClipboardSequenceNumber()) {
+                    state->offer = 0;
+                    state->changed(hwnd, Capture::fetch);
+                }
+            } catch (...) {}
+            return 0;
+        }
         if (state && (message == preparePaste || message == WM_CLIPBOARDUPDATE ||
                       (message == WM_TIMER && w == retryTimer))) {
             const bool paste = message == preparePaste;
             if (paste && state->preparation.load() != w) return 0;
             KillTimer(hwnd, retryTimer);
             bool prepared{};
-            try { prepared = state->changed(hwnd, paste); } catch (...) {}
+            try { prepared = state->changed(hwnd, paste ? Capture::paste : Capture::automatic, w); } catch (...) {}
             if (paste && state->preparation.compare_exchange_strong(w, w | (prepared ? 1u : 2u)))
                 if (state->wake) state->wake();
             return 0;
         }
         return DefWindowProcW(hwnd, message, w, l);
     }
-    bool changed(HWND hwnd, bool paste) {
+    bool changed(HWND hwnd, Capture mode, WPARAM ticket = 0) {
         auto current = GetClipboardSequenceNumber();
         if (stop.stop_requested()) return false;
-        if (current == sequence && (!paste || exported)) return true;
-        bool opened{};
-        auto entries = snapshot(hwnd, format, stop, opened, current, folder);
+        if (current == sequence && mode == Capture::automatic) return true;
+        if (mode == Capture::paste && current == sequence && memoryExported) {
+            std::lock_guard hold(mutex);
+            if (preparation.load() != ticket) return false;
+            preparedEntries.reset(); // Finish the existing memory transaction before the shortcut.
+            return true;
+        }
+        if (mode == Capture::fetch && current != sequence) return false;
+        bool opened{}, deferred{};
+        auto entries = snapshot(hwnd, format, stop, opened, current, folder, mode, deferred);
         if (!opened) {
             if (++attempts < 12) SetTimer(hwnd, retryTimer, 25, nullptr);
             else {
-                if (sequence != current) replace({});
+                if (sequence != current) {
+                    offer = 0;
+                    memoryExported = false;
+                    replace({});
+                }
                 sequence = current;
-                exported = false;
                 attempts = 0;
             }
             return false;
@@ -676,18 +715,32 @@ struct Clipboard::State {
         attempts = 0;
         const bool changedSequence = sequence != current;
         sequence = current;
-        exported = false;
+        memoryExported = false;
         if (stop.stop_requested() || current != GetClipboardSequenceNumber()) return false;
-        exported = !entries.empty();
-        if (exported || changedSequence) replace(std::move(entries));
+        if (mode == Capture::paste) {
+            // A timed-out or cancelled paste must never leak into the automatic sender.
+            std::lock_guard hold(mutex);
+            if (preparation.load() != ticket) return false;
+            preparedEntries = std::move(entries);
+            return true;
+        }
+        offer = 0;
+        if (host && deferred) {
+            // Offer a session-local ticket only. Never include a path or file contents.
+            offer = (lastOffer % 0xffffff) + 1;
+            lastOffer = offer;
+        }
+        memoryExported = !entries.empty() && entries.front().type == 'm';
+        if (!entries.empty() || changedSequence || offer) replace(std::move(entries), offer);
         return true;
     }
 
-    void replace(Entries entries) {
+    void replace(Entries entries, unsigned ticket = 0) {
         std::optional<Entries> replaced;
         {
             std::lock_guard lock(mutex);
-            if (entries.empty() && !waiting.load()) return;
+            if (!ticket && entries.empty() && !waiting.load()) return;
+            pendingOffer = ticket;
             replaced.swap(newest);
             newest = std::move(entries);
             waiting.store(true);
@@ -701,7 +754,11 @@ struct Clipboard::State {
     HWND window{};
     DWORD sequence{};
     unsigned attempts{};
-    bool exported{};
+    const bool host;
+    std::atomic_bool memoryExported{};
+    unsigned offer{}, lastOffer{}, pendingOffer{};
+    std::array<char, 4> offerPacket{};
+    std::optional<Entries> preparedEntries;
     std::stop_token stop;
     std::mutex mutex;
     std::optional<Entries> newest;
@@ -713,8 +770,8 @@ struct Clipboard::State {
     std::jthread listener;
 };
 
-Clipboard::Clipboard(fs::path directory, std::function<void()> wake)
-    : state_(std::make_unique<State>(std::move(directory), std::move(wake))) {}
+Clipboard::Clipboard(fs::path directory, std::function<void()> wake, bool host)
+    : state_(std::make_unique<State>(std::move(directory), std::move(wake), host)) {}
 Clipboard::~Clipboard() = default;
 bool Clipboard::ready() const noexcept { return state_->waiting.load(); }
 void Clipboard::request_paste() {
@@ -730,11 +787,33 @@ std::optional<bool> Clipboard::paste_result() const noexcept {
     return result == 1;
 }
 
-Bytes Clipboard::next(bool allowReplacement) {
+bool Clipboard::cancel_paste() {
+    state_->preparation.fetch_or(3);
+    state_->memoryExported.store(false);
+    std::lock_guard lock(state_->mutex);
+    state_->preparedEntries.reset();
+    const bool started = !!state_->sending;
+    state_->sending.reset();
+    state_->waiting.store(state_->newest.has_value());
+    return started;
+}
+
+Bytes Clipboard::next(bool allowReplacement, bool paste) {
     std::optional<Entries> entries;
     if (allowReplacement || !state_->sending) {
         std::lock_guard lock(state_->mutex);
-        entries.swap(state_->newest);
+        if (paste && allowReplacement && state_->preparedEntries) {
+            entries.swap(state_->preparedEntries);
+            state_->newest.reset();
+        } else if (!paste || allowReplacement) {
+            entries.swap(state_->newest);
+            if (const auto ticket = std::exchange(state_->pendingOffer, 0u)) {
+                state_->sending.reset();
+                state_->waiting.store(false);
+                state_->offerPacket = {'o', char(ticket), char(ticket >> 8), char(ticket >> 16)};
+                return state_->offerPacket;
+            }
+        }
     }
     // An empty replacement discards pending data. If a transaction was already started,
     // a fresh empty transaction tells the receiver to discard its partial copy as well.
@@ -759,6 +838,14 @@ void Clipboard::accept(Bytes packet) {
     const auto kind = packet.front();
     packet = packet.subspan(1);
     try {
+        if (state_->host && kind == 'r' && packet.size() == 3) {
+            PostMessageW(state_->window, fetchFiles, static_cast<WPARAM>(integer(packet, 3)), 0);
+            return;
+        }
+        if (state_->host && kind == 'c' && packet.empty()) {
+            PostMessageW(state_->window, cancelFetch, 0, 0);
+            return;
+        }
         if (kind == 'b' && packet.empty()) {
             state_->receiving = std::make_unique<Inbound>(GetClipboardSequenceNumber());
             return;

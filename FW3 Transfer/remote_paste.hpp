@@ -24,10 +24,10 @@ inline auto paste_hover(std::deque<Outgoing>& queue) {
     return queue.end();
 }
 
-template<class Source, class Sink>
+template<class Source, class Sink, class Progress>
 void send_viewer_paste(Source& clipboard, Sink& channel, const Outgoing& shortcut,
                        std::mutex& lock, std::condition_variable_any& changed, std::deque<Outgoing>& queue,
-                       std::stop_token stop, const std::atomic_uint64_t& generation) {
+                       std::stop_token stop, const std::atomic_uint64_t& generation, Progress progress) {
     using Clock = std::chrono::steady_clock;
     const auto active = [&] { return !stop.stop_requested() && generation.load() == shortcut.inputGeneration; };
     if (!active()) return;
@@ -43,7 +43,7 @@ void send_viewer_paste(Source& clipboard, Sink& channel, const Outgoing& shortcu
                     return !active() || clipboard.paste_result().has_value() || paste_hover(queue) != queue.end();
                 });
             }
-            if (!active()) return;
+            if (!active()) break;
             if (auto it = paste_hover(queue); it != queue.end()) {
                 hover = *it;
                 queue.erase(it);
@@ -51,16 +51,17 @@ void send_viewer_paste(Source& clipboard, Sink& channel, const Outgoing& shortcu
         }
         if (hover && active() && hover->inputGeneration == shortcut.inputGeneration)
             channel.send(hover->type, std::span(hover->payload).first(hover->size));
-        if (!active()) return;
+        if (!active()) break;
         if (first) {
             const auto result = clipboard.paste_result();
             if (!result && Clock::now() < deadline) continue;
-            if (!result.value_or(false)) return;
+            if (!result.value_or(false)) break;
         }
-        const auto packet = clipboard.next(first);
+        const auto packet = clipboard.next(first, true);
         first = false;
         if (!packet.empty()) {
             channel.send(Message::clipboard, packet);
+            progress(packet);
             if (packet.front() == 'x') return;
         }
         if (packet.empty() || packet.front() == 'e') {
@@ -68,6 +69,8 @@ void send_viewer_paste(Source& clipboard, Sink& channel, const Outgoing& shortcu
             return;
         }
     }
+    if (clipboard.cancel_paste() && !stop.stop_requested())
+        channel.send(Message::clipboard, std::span<const char>("x", 1));
 }
 
 } // namespace fw3::transfer::remote
