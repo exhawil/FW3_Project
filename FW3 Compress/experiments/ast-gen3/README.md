@@ -1897,3 +1897,13 @@ At width 20, total compression time fell 1.86% across 60 final pairs.
 The reverse library slice took 2.19% longer by paired median. All encoded
 streams and restored bytes matched. Other workloads keep the R243 path.
 R254 and R257 remain the file references. No product or MSI change.
+
+## R278-297. Predict sparse changes in four-byte records
+
+**R297 adopted for private Gen3 research.** [Desktop evidence and reproduction](results/desktop-r278/README.md)
+cover three disjoint sets of decoded Windows wallpaper pixels. Compared
+to R277, stream bytes fell 28.97% and summed pack time fell 23.56% at
+20 workers. Restore time fell 2.95% in total but one set regressed.
+Peak working set rose 40-46 MiB. All 14 non-photo controls retained
+their stream fingerprints. The independent packet kind requires this
+research reader. No product, MSI or installed archive format changes.
