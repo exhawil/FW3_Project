@@ -3,6 +3,7 @@
 #include "borrow.hpp"
 #define XXH_INLINE_ALL
 #include <xxhash.h>
+#include <libdeflate.h>
 namespace ast3 {
 // A complete independent packet, including lengths and encoded checksum.
 // The Duo payload includes the original checksum internally. New records
@@ -21,7 +22,7 @@ inline Record read(View wire){
     need(wire.size()>=header && load(wire.data())==magic);
     auto n=load(wire.data()+4),field=load(wire.data()+8);
     U type=field>>24;
-    need(type<=Bundle && n<=frame && (field&0xffffffu)==wire.size()-header && wire.size()<=header+room);
+    need(type<=Short && n<=frame && (field&0xffffffu)==wire.size()-header && wire.size()<=header+room);
     auto body=wire.subspan(header);
     if(type==Direct){
         need(n>=131072 && n==body.size());
@@ -220,7 +221,7 @@ struct Engine{
         base.unpack(s.first(s.size()-links.trailer()),y.subspan(gaps.offset,n-links.length));
         gaps.shift(y.data(),true);
     }
-    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr,Out writable={}){
+    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr,Out writable={},bool defer=false,Out predicted={},const B** landed=nullptr){
         if(skip)*skip=0;
         need(x.size()<=frame && wire.size()>=header+room);
         auto out=wire.subspan(header,room);
@@ -284,7 +285,11 @@ struct Engine{
             return finish(Pages,prefix+size);
         }
         if(n>=131072){
-            size_t z=compress(x,out,writable);
+            size_t z=0;
+            if(defer){
+                need(skip && writable.empty());
+                z=base.pack(x,out,writable,true,predicted,landed);
+            }else z=compress(x,out,writable);
             if(skip && z==n+13 && out[0]==151 && load(out.data()+9)==139){
                 *skip=13;
                 return direct(wire.subspan(13),n,key(out.data()+1));
@@ -292,6 +297,14 @@ struct Engine{
             if(z)return finish(Duo,z);
         }
         put(out.data(),hash(x));
+        if(n>=96 && n<131072){
+            auto codec=libdeflate_alloc_compressor(4);
+            if(codec){
+                auto z=libdeflate_deflate_compress(codec,x.data(),n,out.data()+8,n-1);
+                libdeflate_free_compressor(codec);
+                if(z)return finish(Short,z+8);
+            }
+        }
         if(n)std::memcpy(out.data()+8,x.data(),n);
         return finish(Raw,n+8);
     }
@@ -306,6 +319,16 @@ struct Engine{
         const auto original=key(s.data());
         s=s.subspan(8);
         switch(kind){
+        case Short:{
+            need(n>=96 && n<131072 && !s.empty() && s.size()<n);
+            auto reader=libdeflate_alloc_decompressor();
+            if(!reader)throw std::bad_alloc();
+            size_t consumed=0;
+            auto rc=libdeflate_deflate_decompress_ex(reader,s.data(),s.size(),y.data(),n,&consumed,nullptr);
+            libdeflate_free_decompressor(reader);
+            need(rc==LIBDEFLATE_SUCCESS && consumed==s.size());
+            break;
+        }
         case Raw:
             need(s.size()==n);
             if(n)std::memcpy(y.data(),s.data(),n);

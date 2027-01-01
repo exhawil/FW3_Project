@@ -528,14 +528,17 @@ static bool windowed_store(const Entry& entry) noexcept {
     return entry.method==0 && entry.size>=(32u<<20);
 }
 
-static bool publish_new_small_file(const Entry& entry,const fs::path& dest,span<const unsigned char> bytes,
-                                   atomic<bool>& supported) {
-    if(!supported.load(memory_order_relaxed))return false;
-    Handle file;
-    // The data has already passed CRC verification. An unfinished file is
-    // unreadable to other handles and is deleted when this handle closes.
-    file.h=CreateFileW(dest.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+static HANDLE create_reserved_output(const fs::path& dest) {
+    return CreateFileW(dest.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+}
+static bool publish_new_small_file(const Entry& entry,const fs::path& dest,span<const unsigned char> bytes,
+                                   atomic<bool>& supported,Handle* reserved=nullptr) {
+    Handle file;
+    if(reserved)file.h=exchange(reserved->h,INVALID_HANDLE_VALUE);
+    if(!supported.load(memory_order_relaxed))return false;
+    // Only a complete, verified file can clear delete-on-close.
+    if(file.h==INVALID_HANDLE_VALUE)file.h=create_reserved_output(dest);
     if(file.h==INVALID_HANDLE_VALUE)return false;
     if(!bytes.empty() && !write_output(file.h,bytes.data(),static_cast<DWORD>(bytes.size()),&dest))
         fail("Cannot write output file");
@@ -1399,8 +1402,8 @@ static void verify_archive(const fs::path& path,bool passwordFromStdin,unsigned 
     cout<<"Test passed: "<<utf8(path.wstring())<<" ("<<count<<" entries)\n";
 }
 static int show_help(ostream& out,int result) {
-    out<<"FW3 Compress 1.1.78\n"
-        "FW3 AST Gen3 (R127): fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
+    out<<"FW3 Compress 1.1.80\n"
+        "FW3 AST Gen3 (R148): fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
         "Usage: fw3 compress <file-or-folder>... [--output <archive>] [--threads <n|auto>] [--level <0-9>]\n"
         "                     [--incremental] [--exclude-common] [--volume-size <bytes> [--recovery]]\n"
         "       fw3 extract <archive>... [--output <dir> | --archive-folder <dir>] [--threads <n|auto>] [--include <path>] [--include-file <UTF-8 file>]\n"

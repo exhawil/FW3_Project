@@ -63,6 +63,33 @@ foreach($i in 6,49,100,($original.Length-1)){
 }
 [IO.File]::WriteAllBytes("$($work.FullName)\short.ast",[byte[]]$original[0..60])
 Test-Rejection 'short.ast'
+# Check the new small packet and the boundaries of the resident route.
+$cases=(New-Item -ItemType Directory 'cases').FullName
+foreach($size in 95,96,131071,131072,4194303,4194304,8388609,83886080,83886081){
+    $dir=(New-Item -ItemType Directory "$cases\size$size").FullName
+    $bytes=[byte[]]::new($size)
+    $bytes[0]=7
+    if($size -ge 131072){
+        [Random]::new($size).NextBytes($bytes)
+        if($size -eq 8388609){[Array]::Clear($bytes,12345,32768)}
+    }
+    [IO.File]::WriteAllBytes("$dir\data.bin",$bytes)
+    $bytes=$null
+    Invoke-Archive @('compress',$dir,'--output',"size$size.ast",'--threads','20')
+    if($size -eq 8388609){
+        Invoke-Archive @('compress',$dir,'--output','control.ast','--threads','1')
+        & "$env:windir\system32\fc.exe" /b "size$size.ast" control.ast | Out-Null
+        if($LASTEXITCODE){throw 'serial and parallel packet mismatch'}
+        'Displaced Direct packet matches serial archive'
+    }
+    if($size -eq 131071){
+        $wire=[IO.File]::ReadAllBytes("$($work.FullName)\size$size.ast")
+        if($wire.Length -ge 4096 -or $wire[91] -ne 9){throw 'expected Short record'}
+    }
+    Invoke-Archive @('test',"size$size.ast",'--threads','1')
+    Invoke-Archive @('extract',"size$size.ast",'--output',"verify$size",'--threads','20')
+    Compare-Tree $dir "$($work.FullName)\verify$size\size$size"
+}
 foreach($name in '02-medium','01-easy','03-hard','04-random'){
     $source=Join-Path $base $name
     $path="$name.ast"
@@ -75,7 +102,12 @@ foreach($name in '02-medium','01-easy','03-hard','04-random'){
     foreach($target in 'restored',$path){
         $item=Get-Item -LiteralPath $target
         if($item.FullName -ne (Join-Path $work.FullName $target) -or $item.LinkType){throw 'scratch path'}
-        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+        if(!$item.PSIsContainer){Remove-Item -LiteralPath $item.FullName;continue}
+        $children=Get-ChildItem -LiteralPath $item.FullName -Recurse -Force
+        foreach($child in $children){if($child.LinkType -or !$child.FullName.StartsWith($item.FullName+'\')){throw 'link'}}
+        foreach($child in $children){if(!$child.PSIsContainer){[IO.File]::Delete($child.FullName)}}
+        foreach($child in ($children|Where-Object PSIsContainer|Sort-Object FullName -Descending)){[IO.Directory]::Delete($child.FullName)}
+        [IO.Directory]::Delete($item.FullName)
     }
 }
 'PASS'

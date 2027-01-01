@@ -55,7 +55,8 @@ struct RouteApi {
     void (*select)(U);
     bool parallel;
     RouteApi(const wchar_t* file,bool pack,bool multi):active(file),
-        select(pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr),parallel(multi){
+        select(file && pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr),parallel(multi){
+        if(!file)return;
         if(pack)owned=(Mutable)GetProcAddress(active.mod,"AstPackOwned");
         need(!pack || (select && owned));
     }
@@ -66,10 +67,10 @@ struct RouteBase {
     std::vector<U> slots;
     explicit RouteBase(RouteApi& a):api(a),active(a.active){}
     void unpack(View x,Out y){need(!api.select);active.unpack(x,y);}
-    size_t pack(View x,Out y,Out writable={}){
+    size_t pack(View x,Out y,Out writable={},bool defer=false,Out predicted={},const B** landed=nullptr){
         need(api.select);
         U profile=chooseProfile(x,4);
-        if(profile==42)return sparse::encode<30|128>(x,y,slots,api.parallel);
+        if(profile==42)return sparse::encode<30|128>(x,y,slots,api.parallel,defer,predicted,landed);
         api.select(profile);
         if(profile==74 && !writable.empty()){
             need(x.data()==writable.data() && x.size()==writable.size());

@@ -149,6 +149,7 @@ struct Target {
     uint64_t modified=0,size=0;
     bool overwrite=false;
     unique_ptr<Pending> pending;
+    unique_ptr<Handle> reserved;
 };
 static void extract(const fs::path& path,fs::path output,unsigned threads,const ExtractionSources& sources,bool aggregate) {
     if(previewChanges)fail("Change preview is unavailable for AST");
@@ -160,6 +161,13 @@ static void extract(const fs::path& path,fs::path output,unsigned threads,const 
     PathNames roots;
     bool rootFile=false;
     fw3::archive::Extraction extraction;
+    extraction.reserve=[&](size_t i,const auto& plan) {
+        if(cancelled())fail("Cancelled");
+        auto& t=targets.at(i);
+        auto file=make_unique<Handle>();
+        file->h=create_reserved_output(plan.output(output,i));
+        if(file->h!=INVALID_HANDLE_VALUE)t.reserved=move(file);
+    };
     extraction.finish=[&](const auto& plan) {
         if(!aggregate)set_phase(OperationPhase::finalizing);
         if(lazy)plan.finish(output,threads);
@@ -221,10 +229,12 @@ static void extract(const fs::path& path,fs::path output,unsigned threads,const 
         auto& t=targets.at(i);
         if(lazy && !t.pending)t.path=plan.output(output,i);
         if(t.path.empty()){advance(data.size());return;}
-        if(!offset && last && !t.pending && !t.overwrite && direct.load(memory_order_relaxed)) {
+        // Split files still use the rename transaction.
+        if(!last)t.reserved.reset();
+        if(!offset && last && !t.pending && !t.overwrite && (t.reserved || direct.load(memory_order_relaxed))) {
             Entry info;
             info.modified=t.modified;
-            if(publish_new_small_file(info,t.path,data,direct))return;
+            if(publish_new_small_file(info,t.path,data,direct,t.reserved.get()))return;
         }
         if(!t.pending)t.pending=make_unique<Pending>(t.path,changedOnly && t.overwrite,t.size);
         if(offset!=t.pending->written || offset>t.size || data.size()>t.size-offset ||

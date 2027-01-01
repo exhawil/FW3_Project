@@ -23,6 +23,7 @@ struct Extraction {
     // Runs after the last output worker joins, while the validated tree is alive.
     std::function<void(const ast::io::DirectoryPlan&)> finish;
     bool freshLocalNtfs=false;
+    std::function<void(size_t,const ast::io::DirectoryPlan&)> reserve;
     // Empty means all files. Otherwise indexed by catalog entry.
     std::vector<std::uint8_t> selected;
 };

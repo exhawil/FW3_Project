@@ -67,7 +67,7 @@ static bool transfer(Input src,Byte* dst,uint64_t& digest,Detector detector={}){
         const bool full=stream && n-i>=1024+shift;
         for(size_t j=0;j<16;++j){
             auto q=p+64*j;
-            if constexpr(!stream)std::memcpy(dst+i+64*j,q,64);
+            if constexpr(!stream && method!=4)std::memcpy(dst+i+64*j,q,64);
             else if constexpr(method==1){if(full)line(i+shift+64*j);}
 #if defined(__AVX2__) || defined(_M_AVX2)
             if constexpr(method>=2){
@@ -96,7 +96,7 @@ static bool transfer(Input src,Byte* dst,uint64_t& digest,Detector detector={}){
             if(detector.repeated(base+pos,islands::landmarks<255>(base+pos)))return false;
     }
     if constexpr(!stream)copied=i;
-    if(copied<n)std::memcpy(dst+copied,base+copied,n-copied);
+    if(method!=4 && copied<n)std::memcpy(dst+copied,base+copied,n-copied);
     XXH3_accumulate(acc,base+i,secret,(n-i-1)/64);
     XXH3_accumulate_512(acc,base+n-64,secret+128-XXH_SECRET_LASTACC_START);
     digest=XXH3_finalizeLong_64b(acc,secret,n);

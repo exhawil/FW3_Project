@@ -87,8 +87,8 @@ struct Batch {
     std::array<U,slots> codes{};
     size_t count=0;
     // The region experiment is instantiated only by parcel and its checks.
-    template<bool regions=false>
-    void plan(Out data,Counts& stats){
+    template<bool regions=false,class T>
+    void plan(std::span<T> data,Counts& stats){
         std::array<uint64_t,slots> anchors{};
         jobs.clear();count=0;
         size_t parent=0,forced=0;
@@ -125,7 +125,7 @@ struct Batch {
             }else{
                 codes[count]=0;anchors[m]=a;
                 jobs.push_back({v,{},{}});
-                jobs.back().disposable=v;
+                if constexpr(!std::is_const_v<T>)jobs.back().disposable=v;
             }
             ++count;data=data.subspan(n);
         }
@@ -144,6 +144,7 @@ template<class T>inline T fetch(auto& file){
 }
 template<bool regions=false>
 inline Counts pack(auto& src,auto& dst,auto& pool){
+    constexpr bool reserved=requires{dst.reservePackets(size_t{});src.borrow(size_t{});};
     Counts stats;
     struct InputGroup {
         std::unique_ptr<B[]> raw;
@@ -163,8 +164,12 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
     // after all jobs and packet writes for that group have completed.
     std::atomic<bool> readDone{false};
     auto load=[&](InputGroup* g,size_t n,bool prepare,bool boost){
-        Out data;
-        if constexpr(requires{src.readGroup(g->raw,n,boost);}){
+        constexpr bool resident=requires{src.borrow(n);};
+        std::conditional_t<resident,View,Out> data;
+        if constexpr(resident){
+            data=src.borrow(n);
+            need(data.size()==n);
+        }else if constexpr(requires{src.readGroup(g->raw,n,boost);}){
             data=src.readGroup(g->raw,n,boost);
             need(data.size()==n);
         }else{
@@ -185,11 +190,12 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
     };
     if(left)load(current,std::min<uint64_t>(left,groupBytes),false,true);
     bool first=true,boost=false;
+    bool immediate=reserved;
     size_t phase=SIZE_MAX;
     if constexpr(requires{dst.alignDirect();})if(dst.alignDirect())phase=16;
     auto checked=[aligned=phase!=SIZE_MAX](const Job& j){
         need(!aligned || j.headroom>=page);
-        return j.wire();
+        return j.writableWire();
     };
     auto send=[&dst,aligned=phase!=SIZE_MAX](Out x){
         if constexpr(requires{dst.sendPacket(x);})if(aligned){
@@ -211,8 +217,24 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
         auto s=current->local;
         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
         if(phase!=SIZE_MAX)phase=(phase+12+4*batch.count)&(page-1);
+        size_t predicted=0;
+        if constexpr(reserved)if(immediate){
+            packetsOut.previous=0;
+            size_t tableBytes=12+4*batch.count;
+            if(tableBytes<=dst.data.size()){
+                auto rest=dst.data.subspan(tableBytes);
+                for(auto& job:batch.jobs){
+                    auto size=job.raw.size();
+                    if(size<131072 || size+header>rest.size() || weight(job.raw)>size*6)break;
+                    job.predicted=rest.subspan(header,size);
+                    rest=rest.subspan(header+size);
+                    predicted+=size+header;
+                }
+            }
+        }
         packetsOut.bind(batch.jobs,phase);
-        pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
+        if(immediate)pool.run(batch.jobs,first?Full4:Prepared,true,nullptr,true);
+        else pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
         if(phase!=SIZE_MAX){
             std::array<size_t,slots> shifts;
             size_t index=0,total=0,moved=0;
@@ -226,7 +248,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
             if(total>=n*3/4 && moved>=4*frame)pool.realign({shifts.data(),index});
         }
         first=false;
-        for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+        for(auto& j:batch.jobs)if(linkedKind(j.wire()[11])){
             ++stats.links;stats.omitted+=j.borrow.length;
         }
         std::array<B,12+4*slots> info;
@@ -247,7 +269,41 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
         tag=batch.stamp(tag);put(info.data()+4+4*batch.count,tag);
         if(pending.valid())pending.get();
         dst.write({info.data(),12+4*batch.count});
-        if(left){
+        bool published=false;
+        if constexpr(reserved)if(immediate){
+            published=true;
+            std::array<Out,slots> targets;
+            size_t count=0;
+            for(auto& work:batch.jobs)targets[count++]=dst.reservePackets(work.length);
+            bool landed=true;
+            for(size_t i=0;i<count && landed;++i){
+                auto& job=batch.jobs[i];
+                landed=job.landed && job.wire()[11]==Direct && targets[i].size()==header+job.raw.size()
+                    && job.landed==targets[i].data()+header;
+            }
+            if(landed){
+                // The encoder barrier already covers all stores and fences.
+                for(size_t i=0;i<count;++i)
+                    std::memcpy(targets[i].data(),batch.jobs[i].wire().data(),header);
+            }else{
+                pool.publish(std::span(targets).first(count));
+                // A single codec lane benefits from overlapping the next
+                // encode with writes. Make one transition, never reverse it
+                // while a writer might still own packet buffers.
+                if(pool.serial())immediate=false;
+            }
+            // A prediction may have extended beyond the real end of the
+            // group. Never leave raw source material in private spare space.
+            if(predicted){
+                size_t actual=0;
+                for(auto& job:batch.jobs)actual+=job.length;
+                if(actual<predicted){
+                    need(predicted-actual<=dst.data.size());
+                    std::memset(dst.data.data(),0,predicted-actual);
+                }
+            }
+        }
+        if(!published && left){
             std::array<Out,slots> packets{};
             size_t count=0;
             for(auto& work:batch.jobs)packets[count++]=checked(work);
@@ -260,7 +316,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
                 }catch(...){fence.publish(SIZE_MAX);throw;}
                 fence.publish(SIZE_MAX);
             });
-        }else for(auto& work:batch.jobs)send(checked(work));
+        }else if(!published)for(auto& work:batch.jobs)send(checked(work));
         if(left){
             // A scheduling hint only. Late planning or search needs no extra readers.
             boost=!readDone.load(std::memory_order_relaxed);
@@ -272,6 +328,8 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
     return stats;
 }
 inline Counts unpack(auto& src,auto& dst,auto& pool){
+    constexpr bool borrow=requires{src.borrow(size_t{});};
+    constexpr bool directOut=requires{dst.reserveGroup(size_t{});};
     Counts stats;Batch batch;Packets storage;
     need(fetch<uint64_t>(src)==fileMagic);
     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
@@ -288,7 +346,11 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
         batch.jobs.clear();
         src.read({reinterpret_cast<B*>(batch.codes.data()),4*batch.count});
         uint64_t signature=fetch<uint64_t>(src);
-        if(!buf){
+        if constexpr(directOut){
+            auto range=dst.reserveGroup(n);
+            need(range.size()==n);
+            buf=range.data();
+        }else if(!buf){
             buffer=std::make_unique_for_overwrite<B[]>(n+page);
             buf=buffer.get()+((-uintptr_t(buffer.get()))&(page-1));
         }
@@ -302,13 +364,17 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
             if(code&alias){need((code^alias)<count);continue;}
             need(code>=header && code<=header+room && code<=src.left()-bytes);
             bytes+=code;
-            spans[count]=storage.packet(count);
+            if constexpr(!borrow)spans[count]=storage.packet(count);
             lengths[count]=code;
             ++count;
         }
         auto packets=std::span(spans).first(count);
         auto sizes=std::span(lengths).first(count);
-        if constexpr(requires{src.packets(packets,sizes);})src.packets(packets,sizes);
+        View borrowed;
+        if constexpr(borrow){
+            borrowed=src.borrow(bytes);
+            need(borrowed.size()==bytes);
+        }else if constexpr(requires{src.packets(packets,sizes);})src.packets(packets,sizes);
         else for(size_t i=0;i<count;++i){
             packets[i]=packets[i].first(sizes[i]);
             src.read(packets[i]);
@@ -323,10 +389,21 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
                 need(len<=n-pos);pos+=len;
                 ++stats.reused;stats.saved+=len;
             }else{
-                auto packet=packets[batch.jobs.size()];
+                View packet;
+                if constexpr(borrow){
+                    need(code<=borrowed.size());
+                    packet=borrowed.first(code);
+                    borrowed=borrowed.subspan(code);
+                }else{
+                    packet=packets[batch.jobs.size()];
+                    need(packet.size()==code);
+                }
                 auto len=load(packet.data()+4);
                 need(len && len<=frame && len<=n-pos);
-                batch.jobs.push_back({{},packet,{buf+pos,len},{},code});
+                auto& job=batch.jobs.emplace_back();
+                job.restored={buf+pos,len};
+                job.encoded=packet;
+                job.length=code;
                 pos+=len;
                 batch.jobs.back().releaseAt=pos;
             }
@@ -358,7 +435,11 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
             std::memcpy(tail && offset>=split?tail+(offset-split):buf+offset,y.data(),y.size());
         }
         left-=n;
-        if(left){
+        if constexpr(directOut){
+            // No background writer can hold this output. All dependent
+            // jobs and aliases are finished before reserving the next range.
+            continue;
+        }else if(left){
             fence.begin();
             pending=std::async(std::launch::async,[&dst,&fence,n,b=buf,tail]{
                 try{

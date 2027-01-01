@@ -36,7 +36,18 @@ struct Job {
     // Optional exclusive staging span, never a caller-owned read-only view.
     Out disposable;
     size_t releaseAt=0,headroom=0;
-    Out wire()const{
+    // A decode job may borrow immutable encoded bytes. They are never
+    // passed to pack, alignment or any in-place transform.
+    View encoded;
+    Out predicted;
+    const B* landed=nullptr;
+    View wire()const{
+        if(encoded.empty())return writableWire();
+        need(packet.empty() && !skip && length==encoded.size());
+        return encoded;
+    }
+    Out writableWire()const{
+        need(encoded.empty());
         need(skip<=packet.size() && length<=packet.size()-skip);
         return packet.subspan(skip,length);
     }
@@ -83,6 +94,39 @@ class Pool {
     std::vector<size_t> scans;
     Policy mode{};
     std::span<const size_t> shifts;
+    std::span<Out> destinations;
+    bool residentWriter=false;
+    static void transferPacket(View x,Out y){
+        need(x.size()==y.size());
+        if(x.size()>=(256u<<10)){
+            auto head=(-uintptr_t(y.data()))&63;
+            if(head)std::memcpy(y.data(),x.data(),head);
+            size_t i=head;
+            for(;i+64<=x.size();i+=64){
+                auto src=(const __m256i*)(x.data()+i);
+                auto dst=(__m256i*)(y.data()+i);
+                _mm256_stream_si256(dst,_mm256_loadu_si256(src));
+                _mm256_stream_si256(dst+1,_mm256_loadu_si256(src+1));
+            }
+            if(i<x.size())std::memcpy(y.data()+i,x.data()+i,x.size()-i);
+            _mm_sfence();
+            return;
+        }
+        std::memcpy(y.data(),x.data(),x.size());
+    }
+    static void publishPacket(const Job& job,Out y){
+        auto wire=job.wire();
+        need(y.size()==wire.size() && y.size()>=header);
+        // On the deferred path only the Direct header is initialized.
+        if(wire[11]==Direct){
+            need(job.raw.size()==y.size()-header);
+            std::memcpy(y.data(),wire.data(),header);
+            if(job.landed!=y.data()+header)transferPacket(job.raw,y.subspan(header));
+            return;
+        }
+        transferPacket(wire,y);
+    }
+
     const WriteFence* writer=nullptr;
     alignas(64) std::atomic<size_t> cursor{0};
     std::vector<std::jthread> threads;
@@ -90,11 +134,16 @@ class Pool {
         auto& w=*workers[id];
         for(;;){
             auto k=cursor.fetch_add(1,std::memory_order_relaxed);
+            if(!destinations.empty()){
+                if(k>=jobs.size())return;
+                publishPacket(jobs[k],destinations[k]);
+                continue;
+            }
             if(!shifts.empty()){
                 if(k>=jobs.size())return;
                 auto& j=jobs[k];
                 if(auto delta=shifts[k]){
-                    auto x=j.wire();
+                    auto x=j.writableWire();
                     need(delta<page && j.headroom>=page+delta);
                     std::memmove(x.data()-delta,x.data(),x.size());
                     j.packet={x.data()-delta,x.size()};
@@ -144,12 +193,12 @@ class Pool {
                         if(scans.empty() || gates[order[k]/cohort].count.load(std::memory_order_acquire)==cohort)
                             owned=j.disposable;
                     }
-                    j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr,owned);
+                    j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr,owned,residentWriter,j.predicted,&j.landed);
                 }
             }else{
-                need(j.length>=header && j.length<=j.packet.size());
+                need(j.wire().size()>=header);
                 if(writer)writer->wait(j.releaseAt);
-                if(j.wire()[11]>=Linked)w.residual(j.wire(),j.restored,j.borrow);
+                if(linkedKind(j.wire()[11]))w.residual(j.wire(),j.restored,j.borrow);
                 else w.decode(j.wire(),j.restored);
                 if(linked)finish(order[k],0);
             }
@@ -178,13 +227,21 @@ public:
     ~Pool(){
         if(!threads.empty()){stop=true;sync.arrive_and_wait();}
     }
+    bool serial()const{return workers.size()==1;}
+    void publish(std::span<Out> spans){
+        need(residentWriter && write && !writer && spans.size()==jobs.size());
+        destinations=spans;
+        try{dispatch();}catch(...){destinations={};throw;}
+        destinations={};
+    }
     void realign(std::span<const size_t> offsets){
         need(offsets.size()==jobs.size() && write);
         shifts=offsets;
         try{dispatch();}catch(...){shifts={};throw;}
         shifts={};
     }
-    void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr){
+    void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr,bool reserved=false){
+        residentWriter=reserved;
         writer=fence;
         jobs=work;mode=policy;write=encode;
         order.resize(work.size());
@@ -197,9 +254,9 @@ public:
             auto cost=[&](size_t i){
                 auto& j=jobs[i];
                 if(write)return size_t(j.plan.weight);
-                need(j.length>=header && j.length<=j.packet.size());
+                need(j.wire().size()>=header);
                 auto tag=B(j.wire()[11]);
-                return j.restored.size()+((tag==Duo || tag>=Linked) && j.length<j.restored.size()?j.length*5:0);
+                return j.restored.size()+((tag==Duo || linkedKind(tag) || tag==Short) && j.length<j.restored.size()?j.length*5:0);
             };
             // Leave bandwidth-bound and roughly uniform queues in input order.
             size_t low=SIZE_MAX,high=0;
@@ -212,7 +269,7 @@ public:
             for(size_t i=0;i<jobs.size();++i){
                 auto wire=jobs[i].wire();
                 need(wire.size()>=header);
-                if(wire[11]<Linked)continue;
+                if(!linkedKind(wire[11]))continue;
                 if(!linked){
                     linked=true;
                     if(allocated<jobs.size()){
@@ -261,7 +318,7 @@ private:
     void finish(size_t i,size_t depth){
         need(depth<cohort);
         auto& j=jobs[i];
-        if(j.wire()[11]>=Linked){
+        if(linkedKind(j.wire()[11])){
             if(nodes[i].pending.fetch_sub(1,std::memory_order_acq_rel)!=1)return;
             for(U k=0;k<j.borrow.count;++k){
                 auto b=j.borrow.spans[k];

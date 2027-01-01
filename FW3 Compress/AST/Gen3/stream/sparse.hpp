@@ -138,14 +138,24 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
     return used+s.size()-anchor;
 }
 template<unsigned mode>
-inline size_t encode(View s,Out dst,std::vector<U>& table,bool parallel){
+inline size_t encode(View s,Out dst,std::vector<U>& table,bool parallel,bool defer=false,Out predicted={},const B** landed=nullptr){
     need(s.size()>=131072 && s.size()<=frame && dst.size()>=s.size()+13);
     if(table.size()<flat::entries)table.resize(flat::entries);
     std::fill_n(table.data(),flat::entries,0u);
     dst[0]=151;dst[9]=139;
     uint64_t digest=0;
     size_t n=3+s.size();
-    if(flat::dispatch<true>(parallel?210:211,s,dst.data()+13,digest,{table.data(),s.data()}))
+    if(!predicted.empty()){
+        need(defer && landed && predicted.size()==s.size());
+        if(flat::transfer<true,2>(s,predicted.data(),digest,{table.data(),s.data()})){
+            *landed=predicted.data();
+            islands::put(dst.data()+10,0);
+        }else{
+            n=parse<mode>(s,dst.subspan(10),table.data(),digest);
+            if(islands::get(dst.data()+10))dst[9]=244;
+        }
+    }else if(defer ? flat::transfer<true,4>(s,dst.data()+13,digest,{table.data(),s.data()})
+             : flat::dispatch<true>(parallel?210:211,s,dst.data()+13,digest,{table.data(),s.data()}))
         islands::put(dst.data()+10,0);
     else{
         n=parse<mode>(s,dst.subspan(10),table.data(),digest);
