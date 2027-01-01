@@ -1987,3 +1987,12 @@ dependent jobs by remaining work and chain length. Across 38 resident
 inputs at 20 workers restoration time fell 1.75%. The 14 ranked inputs
 saved 3.48%. WinSxS executables remain a weak point. R725 headers use
 the R650 backend. No encoder, disk path or installer change.
+
+**R811 adopted for private Gen3 resident research on R725.**
+[Desktop evidence and replay](results/desktop-r784/README.md) cover
+nonoverlapping match copies and parallel execution in batches of 32
+commands. Repeated restoration fell 1.97% on 31 inputs at 20 workers
+and 3.32% on 12 inputs at one worker. Repacking before each restore
+saved 0.75% on restore with identical archives and no clear encoder
+gain. Use grouped.py for stream headers and backend.py for the DLL.
+The disk path, generation directories and installer are unchanged.
