@@ -1923,3 +1923,9 @@ size and 2.00% in summed pack time. Restore was effectively unchanged.
 The 20-worker versus single-worker size gap narrowed 16.88%. All 23
 general controls and the original Silesia tar kept their fingerprints.
 Shrink modes 6 and 7 stay private to the research reader.
+
+**R416 adopted for private Gen3 resident research.** [Paired desktop results and replay](results/desktop-r383/README.md)
+cover reuse of the preceding group's index. On medium at 20 workers
+the stream shrank 1.18% and restore time fell 7.62% across 18 pairs.
+Pack time rose 1.24%. All 22 other controls retained their wire
+fingerprints. The two new reference kinds require the private reader.

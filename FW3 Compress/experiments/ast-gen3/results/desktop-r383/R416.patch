@@ -1,0 +1,366 @@
+--- a/engine.hpp
++++ b/engine.hpp
+@@ -165,8 +165,9 @@
+ }
+ namespace fringe {
+ struct Budget{
+     U width=0;
++    bool history=false;
+     bool adaptive=false;
+     explicit operator bool()const{return width>0;}
+ };
+ inline bool repeated(View x){
+@@ -351,9 +352,9 @@
+ inline Record read(View wire){
+     need(wire.size()>=header && load(wire.data())==magic);
+     auto n=load(wire.data()+4),field=load(wire.data()+8);
+     U type=field>>24;
+-    need((type<=Short || type==DiffMap || type==Shrink) && n<=frame && (field&0xffffffu)==wire.size()-header && wire.size()<=header+room);
++    need((type<=Short || type==DiffMap || type==Shrink || type==Past || type==PastMany) && n<=frame && (field&0xffffffu)==wire.size()-header && wire.size()<=header+room);
+     auto body=wire.subspan(header);
+     if(type==Direct){
+         need(n>=131072 && n==body.size());
+         return {Direct,n,body}; // verify while materializing the output
+@@ -448,11 +449,11 @@
+ }
+ inline Links parseLinks(View wire,size_t n){
+     need(wire.size()>=header+35 && n<=frame && load(wire.data()+4)==n);
+     Links links;
+-    if(wire[11]==Linked)links.count=1;
++    if(wire[11]==Linked || wire[11]==Past)links.count=1;
+     else{
+-        need(wire[11]==Bundle);
++        need(wire[11]==Bundle || wire[11]==PastMany);
+         links.count=load(wire.last(4).data());
+         need(links.count>=2 && links.count<=Links::limit);
+     }
+     need(wire.size()>=header+11+links.trailer());
+@@ -511,9 +512,9 @@
+     size_t compress(View x,Out y,Out writable){
+         if constexpr(requires {base.pack(x,y,writable);})return base.pack(x,y,writable);
+         else return base.pack(x,y);
+     }
+-    size_t link(View x,Out wire,const Links& links,Out disposable={}){
++    size_t link(View x,Out wire,const Links& links,Out disposable={},bool past=false){
+         need(wire.size()>=header+room);
+         links.validate(x.size());
+         const auto digest=hash(x);
+         const auto left=x.size()-links.length;
+@@ -541,13 +542,13 @@
+             auto b=links.spans[i];
+             put(p,b.back);put(p+4,b.src);put(p+8,b.dst);put(p+12,b.length);
+         }
+         if(links.count>1)put(p,links.count);
+-        return seal(wire,links.count>1?Bundle:Linked,U(x.size()),links.trailer()+z);
++        return seal(wire,past?(links.count>1?PastMany:Past):(links.count>1?Bundle:Linked),U(x.size()),links.trailer()+z);
+     }
+     void residual(View wire,Out y,const Links& links){
+         auto [kind,n,s]=read(wire);
+-        need((kind==Linked || kind==Bundle) && n==y.size());
++        need((kind==Linked || kind==Bundle || pastKind(kind)) && n==y.size());
+         Gaps gaps(links,n);
+         base.unpack(s.first(s.size()-links.trailer()),y.subspan(gaps.offset,n-links.length));
+         gaps.shift(y.data(),true);
+     }
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -22,9 +22,10 @@
+ template<class T> inline T get(const B* s){T v;std::memcpy(&v,s,sizeof v);return v;}
+ template<class T> inline void put(B* s,T v){std::memcpy(s,&v,sizeof v);}
+ inline U load(const B* s){return get<U>(s);}
+ inline uint64_t key(const B* p){return get<uint64_t>(p);}
+-enum Kind:B {Duo,Raw,Cycle,Linear,Pages,Repair,Direct,Linked,Bundle,Short,DiffMap=12,Shrink=14};
++enum Kind:B {Duo,Raw,Cycle,Linear,Pages,Repair,Direct,Linked,Bundle,Short,DiffMap=12,Shrink=14,Past=15,PastMany=16};
++inline bool pastKind(B kind){return kind==Past || kind==PastMany;}
+ inline bool linkedKind(B kind){return kind==Linked || kind==Bundle;}
+ struct Plan {
+     Kind kind=Duo;
+     U param=0,weight=0;
+--- a/resident.hpp
++++ b/resident.hpp
+@@ -29,8 +29,9 @@
+         data=data.subspan(x.size());
+     }
+ };
+ struct Reserved:Destination {
++    void keepsPrior(){}
+     using Destination::Destination;
+     Out reserveGroup(size_t n){
+         need(n<=data.size());
+         auto slice=data.first(n);
+--- a/route-run.hpp
++++ b/route-run.hpp
+@@ -51,8 +51,9 @@
+ struct RouteApi {
+     bool predict=false;
+     bool word=false;
+     bool fringe=false;
++    bool history=false;
+     Api active;
+     using Mutable=size_t(*)(char*,B*,size_t,B*,size_t);
+     Mutable owned=nullptr;
+     void (*select)(U);
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -25,8 +25,75 @@
+             n=through.load(std::memory_order_acquire);
+         }
+     }
+ };
++// A previous, fully published group is a read-only dictionary for the
++// next group. Only its index is temporary. It is never sent to the decoder.
++struct Prefix {
++    View bytes;
++    std::unique_ptr<U[]> slots;
++    U offset[cohort]{};
++    U used=0;
++    size_t gain=0;
++    void keep(View x,auto range,Scout& scout,bool enabled){
++        if(!enabled || !scout.slots)return;
++        size_t amount=0;
++        for(auto& job:range)amount+=job.borrow.length;
++        if(amount<frame/4 || amount<=gain)return;
++        gain=amount;bytes=x;used=U(range.size());
++        for(U i=0;i<used;++i)offset[i]=U(range[i].raw.data()-x.data());
++        slots=std::move(scout.slots);
++    }
++    Links match(View x)const{
++        Links b;
++        if(x.size()<262144)return b;
++        auto p=x.data(),q=bytes.data();
++        U step=1021;
++        U end=0,spent=0;
++        for(U k=0;k+96<=x.size() && spent<x.size();k+=step){
++            if(k+31<end)continue;
++            U i=k+Scout::landmark(p+k);
++            auto bits=key(p+i);
++            auto h=bits*0x9e3779b185ebca87ULL;
++            U record=slots[h>>47];
++            if(!record || ((record^U(h))>>24))continue;
++            U lane=((record>>19)&31)-1;
++            if(lane>=used)continue;
++            U stripe=(record>>5)&16383;
++            constexpr U jump=509*40503u>>16;
++            U j=offset[lane]+stripe*509+stripe*((lane+1)*jump%509)%509+(record&31);
++            if(j+64>bytes.size())continue;
++            if(key(p+i)!=key(q+j) || key(p+i+56)!=key(q+j+56))continue;
++            if(key(p+i)==key(p+i+1) && key(p+i)==key(p+i+56))continue;
++            U m=U(std::min(x.size()-i,bytes.size()-j));
++            U before=0,after=0;
++            while(after+32<=m){
++                auto a=words::fetch(p+i+after),c=words::fetch(q+j+after);
++                U diff=~U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a,c)));
++                after+=std::countr_zero(diff);
++                if(diff)break;
++            }
++            if(after<64)continue;
++            while(after<m && p[i+after]==q[j+after])++after;
++            while(before+32<=std::min(i,j)){
++                auto a=words::fetch(p+i-before-32),c=words::fetch(q+j-before-32);
++                U diff=~U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a,c)));
++                before+=std::countl_zero(diff);
++                if(diff)break;
++            }
++            while(before<std::min(i,j) && p[i-before-1]==q[j-before-1])++before;
++            end=i+after;spent+=before+after;
++            U n=std::min<U>(before+after,U(x.size())-131072);
++            if(n>=4096){
++                b.offer<16>({1,j-before,i-before,n},U(x.size()));
++                if(b.length)step=263;
++            }
++        }
++        if(b.length<65536)return {};
++        return b;
++    }
++};
++
+ struct Job {
+     View raw;
+     Out packet;
+     Out restored;
+@@ -38,8 +105,10 @@
+     size_t releaseAt=0,headroom=0;
+     // A decode job may borrow immutable encoded bytes. They are never
+     // passed to pack, alignment or any in-place transform.
+     View encoded;
++    const Prefix* prefix=nullptr;
++    View prior;
+     Out predicted;
+     const B* landed=nullptr;
+     View wire()const{
+         if(encoded.empty())return writableWire();
+@@ -200,12 +269,17 @@
+                 if(mode!=Reference)j.plan=probe(j.raw);
+                 if(!scans.empty())gates[order[k]/cohort].wait(U(order[k]%cohort));
+                 if(writer && j.releaseAt)writer->wait(j.releaseAt);
+                 j.skip=0;
++                bool past=false;
++                if(j.prefix && j.plan.kind==Duo && !j.plan.inspect){
++                    auto b=j.prefix->match(j.raw);
++                    if(b.length>j.borrow.length)j.borrow=b,past=true;
++                }
+                 if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect){
+                     // A later probe in this cohort can still read this frame.
+                     if(!j.disposable.empty() && !scans.empty())gates[order[k]/cohort].wait(cohort-1);
+-                    j.length=w.link(j.raw,j.packet,j.borrow,j.disposable);
++                    j.length=w.link(j.raw,j.packet,j.borrow,j.disposable,past);
+                 }else{
+                     // A scan may still use a previously published job as a match source.
+                     // If any such reader remains, leave the source immutable.
+                     Out owned;
+@@ -217,9 +291,21 @@
+                 }
+             }else{
+                 need(j.wire().size()>=header);
+                 if(writer)writer->wait(j.releaseAt);
+-                if(linkedKind(j.wire()[11]))w.residual(j.wire(),j.restored,j.borrow);
++                if(pastKind(j.wire()[11])){
++                    auto b=parseLinks(j.wire(),j.restored.size());
++                    for(U k=0;k<b.count;k++){
++                        const auto& r=b.spans[k];
++                        need(r.back==1 && r.src<j.prior.size() && r.length<=j.prior.size()-r.src);
++                    }
++                    w.residual(j.wire(),j.restored,b);
++                    for(U k=0;k<b.count;k++){
++                        const auto& r=b.spans[k];
++                        std::memcpy(j.restored.data()+r.dst,j.prior.data()+r.src,r.length);
++                    }
++                    need(hash(j.restored)==b.check);
++                }else if(linkedKind(j.wire()[11]))w.residual(j.wire(),j.restored,j.borrow);
+                 else w.decode(j.wire(),j.restored);
+                 if(linked)finish(order[k],0);
+             }
+         }
+@@ -251,9 +337,9 @@
+     fringe::Budget wordWidth()const{
+         auto& api=workers.front()->base.api;
+         if(!api.word)return {};
+         auto width=U(workers.size());
+-        return {width,api.fringe};
++        return {width,api.history,api.fringe};
+     }
+     void publish(std::span<Out> spans){
+         need(residentWriter && write && !writer && spans.size()==jobs.size());
+         destinations=spans;
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -97,8 +97,9 @@
+         return standard;
+     return cap((budget.width*9+2)/5);
+ }
+ struct Batch {
++    Prefix prefix;
+     std::vector<Job> jobs;
+     std::array<U,slots> codes{};
+     size_t count=0;
+     // The region experiment is instantiated only by parcel and its checks.
+@@ -106,8 +107,9 @@
+     void plan(std::span<T> data,Counts& stats,fringe::Budget width={}){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
+         auto maximum=quota(data,width);
++        prefix=Prefix{};
+         size_t parent=0,forced=0;
+         while(!data.empty()){
+             need(count<slots);
+             bool fresh=!parent;
+@@ -263,9 +265,9 @@
+             }
+             if(total>=n*3/4 && moved>=4*frame)pool.realign({shifts.data(),index});
+         }
+         first=false;
+-        for(auto& j:batch.jobs)if(linkedKind(j.wire()[11])){
++        for(auto& j:batch.jobs)if(linkedKind(j.wire()[11]) || pastKind(j.wire()[11])){
+             ++stats.links;stats.omitted+=j.borrow.length;
+         }
+         std::array<B,12+4*slots> info;
+         put(info.data(),U(batch.count));
+@@ -351,8 +353,9 @@
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
+     need(left==dst.expected);
+     constexpr size_t extra=2*frame,split=groupBytes-extra;
+     std::unique_ptr<B[]> buffer,spare;
++    View prior;
+     bool lastSpare=false;
+     B* buf=nullptr;
+     WriteFence fence;
+     std::future<void> pending;
+@@ -417,8 +420,9 @@
+                 auto len=load(packet.data()+4);
+                 need(len && len<=frame && len<=n-pos);
+                 auto& job=batch.jobs.emplace_back();
+                 job.restored={buf+pos,len};
++                job.prior=prior;
+                 job.encoded=packet;
+                 job.length=code;
+                 pos+=len;
+                 batch.jobs.back().releaseAt=pos;
+@@ -451,8 +455,9 @@
+             std::memcpy(tail && offset>=split?tail+(offset-split):buf+offset,y.data(),y.size());
+         }
+         left-=n;
+         if constexpr(directOut){
++            if constexpr(requires{dst.keepsPrior();})prior={buf,n};
+             // No background writer can hold this output. All dependent
+             // jobs and aliases are finished before reserving the next range.
+             continue;
+         }else if(left){
+--- a/window.hpp
++++ b/window.hpp
+@@ -34,9 +34,12 @@
+                 Scout scout;
+                 auto jobs=std::span(batches[i].jobs);
+                 while(!jobs.empty()){
+                     auto range=jobs.first(std::min(cohort,jobs.size()));
+-                    if(scanGroup(range,Full4))scout.scan<509,true,true,true,true,16,4096>(range,[](U){});
++                    if(scanGroup(range,Full4)){
++                        scout.scan<509,true,true,true,true,16,4096>(range,[](U){});
++                        batches[i].prefix.keep(slices[i],range,scout,width.history);
++                    }
+                     jobs=jobs.subspan(range.size());
+                 }
+             };
+             std::future<void> tasks[3];
+@@ -44,8 +47,9 @@
+             prepare(0);
+             for(size_t i=1;i<count;++i)tasks[i-1].get();
+         }
+     };
++    Prefix retained;
+     Window a,b;auto* now=&a;auto* spare=&b;
+     Counts stats;std::vector<Job> jobs;
+     std::vector<Out> targets;
+     std::array<std::unique_ptr<B[]>,slots*4> storage;
+@@ -59,9 +63,11 @@
+         jobs.clear();targets.clear();
+         for(size_t i=0;i<now->count;++i){
+             auto& b=now->batches[i];auto& s=now->part[i];
+             stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
++            auto& prefix=i?now->batches[i-1].prefix:retained;
+             for(auto& j:b.jobs){
++                if(prefix.slots && b.prefix.slots)j.prefix=&prefix;
+                 auto& ptr=storage[jobs.size()];
+                 if(!ptr)ptr=std::make_unique_for_overwrite<B[]>(room+header);
+                 j.packet={ptr.get(),room+header};
+                 jobs.push_back(j);
+@@ -72,9 +78,9 @@
+         for(size_t i=0;i<now->count;++i){
+             auto& b=now->batches[i];
+             for(auto& j:b.jobs){
+                 j=jobs[index++];
+-                if(linkedKind(j.wire()[11])){++stats.links;stats.omitted+=j.borrow.length;}
++                if(linkedKind(j.wire()[11]) || pastKind(j.wire()[11])){++stats.links;stats.omitted+=j.borrow.length;}
+             }
+             emit(dst,U(b.count));size_t k=0;
+             for(size_t j=0;j<b.count;++j){
+                 auto& code=b.codes[j];
+@@ -88,8 +94,9 @@
+             for(auto& j:b.jobs)targets.push_back(dst.reservePackets(j.length));
+         }
+         pool.publish(targets);
+         if(!future.valid())break;
++        retained=std::move(now->batches[now->count-1].prefix);
+         future.get();std::swap(now,spare);
+     }
+     emit(dst,~tag);return stats;
+ }
