@@ -1825,3 +1825,12 @@ and overlaps compressed packet reads. Its initial win did not repeat.
 The 1.1.80 CLI took 2.45-2.72 times as long to repack freshly extracted
 trees as to repeat the same work. All 24 archives matched byte-for-byte.
 Measure first opens in native pack next. Shipping files remain unchanged.
+
+## R184-192. Overlap input opens with native pack
+
+**R192 adopted for Gen3 compression research.** [Measurements and reproduction](results/desktop-r184/README.md)
+show 16/16 wins and 28.33% less total elapsed time packing freshly
+extracted trees against 1.1.80, with byte-identical archives. Immediate
+repeats saved 3.61% in sum with 9/16 wins. A separate Windows library
+layout saved 3.30% on the first pack. The tradeoff is up to 1024 lookahead
+slots and higher handle use. R169 remains the restore reference. No MSI change.
