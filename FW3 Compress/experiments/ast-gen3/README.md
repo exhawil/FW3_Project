@@ -1798,3 +1798,11 @@ On 610 MB random input the paired median time reduction was 63.01% with
 20 codec workers and 24.43% with one. Actual DEFLATE streams gained
 10.46% in parallel but lost 3.49% with one worker. The separate R143
 file reader, MSI and Silesia goal are unchanged.
+
+## R150-156. Displacement, sparse packets and actual file paths
+
+The [R150 displacement audit](results/desktop-r150/README.md) did not justify extending matches by coverage alone. [R151-154](results/desktop-r151/README.md) isolated fixed-start packet copies and split sparse commands. [R155-156](results/desktop-r155/README.md) measured the actual generations on disk, separated I/O costs from codec phases, and found no consistent end-to-end advantage from changing the sparse format. Keep that format isolated.
+
+## R157-169. Populate reserved outputs before the last scatter
+
+**R169 adopted for Gen3 file restoration research.** [NL Desktop trials](results/desktop-r157/README.md) reduced total wall time by 6.52% over 16 pairs with unchanged 1.1.80 archives. The median paired change in sampled peak was +7.51 MiB. Medium and random won all four pairs each. Hard won two and lost two. The candidate verifies a bounded preview against the sequential decoder before ordinary publication. Keep the shipping app unchanged.

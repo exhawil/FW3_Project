@@ -1,0 +1,4 @@
+edge bytes=167772160 threads=20 exact=165
+beyond bytes=167772161 threads=20 exact=165
+far bytes=202375168 threads=20 exact=165
+few bytes=168820736 threads=4 exact=165
