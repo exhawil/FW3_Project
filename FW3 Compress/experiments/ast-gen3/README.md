@@ -1943,3 +1943,10 @@ Silesia tar and 5.89% across the five active standard panels at 20
 workers. The 23-input sum fell 1.64% with byte-identical streams.
 Wallpaper pixels B lost 3.37%. The inverted medium and other 610 MB
 inputs keep R460 scheduling. No change to file I/O or the decoder.
+
+**R557 adopted for private Gen3 resident research on R514.**
+[Desktop evidence and replay](results/desktop-r525/README.md) cover adaptive
+four-byte prediction, split masks and two- or three-bit residuals. Three
+decoded wallpaper sets shrank 13.26% in aggregate. Summed pack and restore
+time fell 4.43% and 4.63% at 20 workers. The 12 general controls kept their
+stream sizes and fingerprints. New kind 17 is private. No shipping changes.
