@@ -1915,3 +1915,11 @@ the complete stream shrank 7.04% versus R297 and summed compression and
 restore times fell 7.83% and 7.54%. The 14 general controls kept the
 same stream fingerprints. Frame boundaries can depend on worker count.
 The new packet stays in the private research reader.
+
+**R382 adopted for private Gen3 research.** [Paired desktop results and replay](results/desktop-r329/README.md)
+cover sparse exceptions, forward expansion and queue sizing. Relative
+to R328 the four Windows groups at 20 workers saved 2.33% in stream
+size and 2.00% in summed pack time. Restore was effectively unchanged.
+The 20-worker versus single-worker size gap narrowed 16.88%. All 23
+general controls and the original Silesia tar kept their fingerprints.
+Shrink modes 6 and 7 stay private to the research reader.
