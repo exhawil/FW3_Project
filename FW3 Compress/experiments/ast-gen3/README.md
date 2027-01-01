@@ -1680,3 +1680,15 @@ the independent DLL panel. Medium saved 357,729 bytes and the DLL panel
 saved 307,504. Serial RAM packing took about 0.3% longer. File timings
 were mixed. All 100 file restores matched their inputs byte for byte.
 R81 remains available at 43b11e4. The installed codec is unchanged.
+
+## R90–95, choosing a longer match at the initial probe
+
+**R95 adopted for density in Gen3.** The [mapped repeat probe](route-recent.inc)
+checks whether a short recent match hides a 12-byte candidate at the
+literal anchor. The eight-byte comparison also provides the short
+match length. [Desktop tests](results/desktop-r90/README.md) saved
+280,458 bytes on medium, 295,111 on DLLs and 99,663 on previously
+unseen executables. File timings were mixed, including a 1.20% medium
+pack cost and a 3.11% DLL restore cost. The 100 file comparisons,
+the RAM screens and the scalar oracle passed. Keep the installed
+codec unchanged. R88 is available at 809d391.

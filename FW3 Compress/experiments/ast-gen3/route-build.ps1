@@ -17,22 +17,17 @@ $body=[IO.File]::ReadAllText($file)
 if(!$body.Contains('static unsigned selectProfile(Input src)')){throw 'profile source changed'}
 $body=$body.Replace('static unsigned selectProfile(Input src)','static unsigned stockProfile(Input src)')
 [IO.File]::WriteAllText($file,$body+[environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot/route-hook.hpp"))
-# A continuation in the three-byte walk can recover both skipped bytes.
-# Only the private Gen3 parser changes. Preserve the initial probe and short prefix.
+# Only patch the private Gen3 parser in the scratch tree.
 $path="$lab/scout.inc"
 $s=[IO.File]::ReadAllText($path)
-$one='            if(q-r0>first && q[-1]==(q-r0)[-1])--q;'
-if($s.IndexOf($one) -lt 0 -or $s.IndexOf($one) -ne $s.LastIndexOf($one)){throw 'recent match source changed'}
-$two=@'
-            if constexpr(initial || experiment!=650){
-                if(q-r0>first && q[-1]==(q-r0)[-1])--q;
-            }else if(r0<=pos-lower){
-                // Keep the largest matching suffix of the two skipped bytes.
-                const U32 v=U32((x^MEM_readLE16(p-r0))&65535);
-                q=p+U32(v!=0)+U32(v>255);
-            }else if(q-r0>first && q[-1]==(q-r0)[-1])--q;
-'@
-[IO.File]::WriteAllText($path,$s.Replace($one,$two))
+$from='        const bool recent=r0<=pos+2-lower && U32(x>>16)==MEM_read32(p+2-r0);'
+$to='        const BYTE* q;'
+$i=$s.IndexOf($from,[StringComparison]::Ordinal)
+if($i -lt 0 -or $i -ne $s.LastIndexOf($from,[StringComparison]::Ordinal)){throw 'recent probe source changed'}
+$j=$s.IndexOf($to,$i,[StringComparison]::Ordinal)
+if($j -lt 0 -or !$s.Substring($i,$j-$i).Contains('if(q-r0>first && q[-1]==(q-r0)[-1])--q;')){throw 'recent match source changed'}
+$recent=[IO.File]::ReadAllText("$PSScriptRoot/route-recent.inc")
+[IO.File]::WriteAllText($path,$s.Substring(0,$i)+$recent+[environment]::NewLine+$s.Substring($j))
 
 # Only the disposable copy of the Duo sources gains the writable entry point.
 $path="$lab/filtered.hpp"
