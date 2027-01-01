@@ -1843,3 +1843,12 @@ restored trees, with 3.29% longer first pack and 0.30% longer immediate
 repeat across 16 pairs. All 64 timed archives matched Release. Four
 controlled source mutations between early close and reopen were rejected.
 Keep R192 for speed and R169 for restore. Shipping files are unchanged.
+
+## R200-211. Reading disjoint ranges of the same file
+
+**R210 adopted for Gen3 parallel input research.** [Measurements and verification](results/desktop-r200/README.md)
+show an 81.54% drop in peak handles vs R192 on the four standard panels.
+Fresh pack was effectively tied (8/16 wins). Immediate repeat took 5.56%
+less elapsed time with 19.46% more sampled CPU time. Against R199, R210
+lost all four hard first packs but saved 7.80% across all repeats. Keep
+the original controls. R211 remains experimental. No shipping changes.

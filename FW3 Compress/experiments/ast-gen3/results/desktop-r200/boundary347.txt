@@ -1,0 +1,3 @@
+files=159 dirs=6 earlyClose=False gate_equal=1 trial_equal=1
+files=160 dirs=6 earlyClose=False gate_equal=1 trial_equal=1
+files=161 dirs=6 earlyClose=True gate_equal=1 trial_equal=1
