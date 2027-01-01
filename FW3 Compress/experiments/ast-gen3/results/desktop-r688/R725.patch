@@ -1,0 +1,42 @@
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -177,6 +177,31 @@
+     // Only the private joined reader lends checks to other workers. A frame
+     // is immutable after its last splice. Descendants may read those bytes
+     // before verification, but restore cannot publish them until all checks pass.
++    // Joined resident reads already have a validated forward graph.
++    // Give the parents of deep chains a head start. A local link and a
++    // previous-group link both save residual work, regardless of tag.
++    void prioritize(){
++        std::array<size_t,maxJoinedJobs> cost,height;
++        size_t mapped=0;
++        for(size_t i=jobs.size();i-->0;){
++            auto& j=jobs[i];
++            auto wire=j.wire();
++            auto tag=wire[11];
++            bool link=linkedKind(tag)||pastKind(tag);
++            size_t bytes=j.restored.size();
++            size_t raw=link?bytes-j.borrow.length:bytes;
++            // A wrapper hint only. Never trust it for parsing or validation.
++            mapped+=(tag==Duo || link) && wire.size()>header &&
++                (wire[header]==243 || wire[header]==130);
++            size_t h=0;
++            for(auto k=nodes[i].first;k!=SIZE_MAX;k=edges[k].next)
++                h=std::max(h,height[edges[k].child]+1);
++            height[i]=h;
++            cost[i]=bytes+raw+wire.size()+h*frame;
++        }
++        if(mapped*4<jobs.size())return;
++        std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return cost[a]>cost[b];});
++    }
+     bool lend=false;
+     std::array<std::atomic<U>,maxJoinedJobs> checks;
+     std::atomic<size_t> posted{0},taken{0};
+@@ -518,6 +543,7 @@
+             if(!scans.empty() && workers.size()>1 && !heavy)
+                 std::stable_sort(order.begin(),order.end(),[](auto a,auto b){return a%cohort<b%cohort;});
+         }
++        if(joinPrior && linked && !heavy)prioritize();
+         lend=linked && joinPrior;
+         if(lend){
+             for(size_t i=0;i<jobs.size();++i)checks[i].store(0,std::memory_order_relaxed);

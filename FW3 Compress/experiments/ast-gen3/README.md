@@ -1980,3 +1980,10 @@ linked-frame checks among workers. At 20 workers time fell 1.68% across
 30 resident inputs, with the largest gains on long dependency chains.
 Use R687 reference headers with the R650 backend. The wire format, disk
 path and installer are unchanged.
+
+**R725 adopted for private Gen3 resident research on R687.**
+[Desktop evidence and replay](results/desktop-r688/README.md) cover ranking
+dependent jobs by remaining work and chain length. Across 38 resident
+inputs at 20 workers restoration time fell 1.75%. The 14 ranked inputs
+saved 3.48%. WinSxS executables remain a weak point. R725 headers use
+the R650 backend. No encoder, disk path or installer change.
