@@ -1788,3 +1788,13 @@ median paired extraction time by 21.88-34.58% across the fixed sets.
 All 32,000 files matched exactly. An independent layout showed a smaller
 5.91% reduction in one pair. Process termination, corruption, conflict,
 selection and boundary cases passed. The MSI remains unchanged.
+
+## R144-149, direct packet placement
+
+**R148 adopted for resident Gen3 compression research.** [NL Desktop tests](results/desktop-r144/README.md)
+preserved every measured stream length and hash. Speculate only in private,
+disjoint output memory and repair displaced packets from immutable input.
+On 610 MB random input the paired median time reduction was 63.01% with
+20 codec workers and 24.43% with one. Actual DEFLATE streams gained
+10.46% in parallel but lost 3.49% with one worker. The separate R143
+file reader, MSI and Silesia goal are unchanged.

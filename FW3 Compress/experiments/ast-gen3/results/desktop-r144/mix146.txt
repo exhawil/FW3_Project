@@ -1,0 +1,1 @@
+equivalent=72 shorter=54 wiped=0 rejected=96
