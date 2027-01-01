@@ -1,0 +1,3 @@
+Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio,Filename
+zstd 1.6.0 -1,710.30,2194.66,211947520,73301257,34.58,silesia.tar
+zstd 1.6.0 -4,359.98,1958.66,211947520,65436305,30.87,silesia.tar
