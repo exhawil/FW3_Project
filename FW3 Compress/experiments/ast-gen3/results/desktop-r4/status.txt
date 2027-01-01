@@ -1,0 +1,16 @@
+Start 2027-01-01  9:42:51.09 
+synth 1 
+synth 20 
+01-easy 1 
+01-easy 20 
+02-medium 1 
+02-medium 20 
+03-hard 1 
+03-hard 20 
+04-random 1 
+04-random 20 
+hold-Fonts 1 
+hold-Fonts 20 
+hold-System32 1 
+hold-System32 20 
+Done  9:43:58.04 

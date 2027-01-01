@@ -1,0 +1,14 @@
+diff --git a/main.cpp b/main.cpp
+index 3fe8b57..fde13c4 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -175,6 +175,9 @@ struct Output:File{
+             return;
+         }
+         need(!(uintptr_t(data.data())%block) && written==bytes);
++        FILE_END_OF_FILE_INFO eof{};
++        eof.EndOfFile.QuadPart=written+data.size();
++        win(SetFileInformationByHandle(h,FileEndOfFileInfo,&eof,sizeof(eof)));
+         constexpr size_t step=1u<<20;
+         static_assert(groupBytes%step==0);
+         size_t done=0;

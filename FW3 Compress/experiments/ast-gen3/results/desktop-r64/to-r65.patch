@@ -1,0 +1,127 @@
+diff --git a/parcel.cpp b/parcel.cpp
+index ca5c3e6..2891580 100644
+--- a/parcel.cpp
++++ b/parcel.cpp
+@@ -23,7 +23,7 @@ int wmain(int argc,wchar_t** argv)try{
+     for(int t=-1;t<rounds;++t)for(size_t arm=0;arm<arms.size();++arm){
+         U mode=arms[(arm+std::max(0,t))%arms.size()]-L'0';
+ #ifdef ROUTE_TRIAL
+-        need(mode<=2);
++        need(mode<=4);
+         api.arm=mode;
+         constexpr bool regional=false;
+ #else
+diff --git a/route-check.cpp b/route-check.cpp
+index 37a38eb..3133482 100644
+--- a/route-check.cpp
++++ b/route-check.cpp
+@@ -28,6 +28,7 @@ int wmain(int argc,wchar_t** argv) try{
+         }
+         auto e=echoes(x);
+         need(textMix(x)==(n>=131072 && e.ascii>=2048 && e.low-e.zeros<=32));
++        if(n>=131072)need(hasPairs(x)==(e.pairs>=32));
+     }
+     puts("4096 SIMD and scalar checks passed");
+     for(auto n:{131071u,131072u,131073u,262144u,4194303u,4194304u}){
+@@ -39,7 +40,7 @@ int wmain(int argc,wchar_t** argv) try{
+                      kind==3?B(i%2?0:'A'+i%24):kind==4?B(i%2?127:c):B(i%1024?32:13);
+             }
+             printf("%u,%u,%u",n,kind,U(textMix(x)));
+-            for(U arm=0;arm<3;++arm){
++            for(U arm=0;arm<5;++arm){
+                 api.arm=arm;
+                 auto size=base.pack(x,packet);
+                 std::fill_n(restored.data(),n,0xcc);
+@@ -50,6 +51,6 @@ int wmain(int argc,wchar_t** argv) try{
+             puts("");
+         }
+     }
+-    puts("108 round trips passed");
++    puts("180 round trips passed");
+     return 0;
+ }catch(...){return 1;}
+diff --git a/route-panels.ps1 b/route-panels.ps1
+index 979288b..a415e7b 100644
+--- a/route-panels.ps1
++++ b/route-panels.ps1
+@@ -1,4 +1,4 @@
+-param([string]$Bench,[string]$Output)
++param([string]$Bench,[string]$Output,[switch]$Fast)
+ $ErrorActionPreference='Stop'
+ $dll="$env:ProgramFiles/FW3 Compress/FW3Ast.dll"
+ if((Get-FileHash $dll).Hash -ne '4DB41EEFDCB7982A4FB3E1409EA184C65B4A0D133EEBAA44E23170A1C74DC557'){throw 'Duo'}
+@@ -32,11 +32,20 @@ function Invoke-Panel([string]$name,[string]$base,[string]$extension){
+ }
+ function Measure-Stream([string]$name,[string]$scratch){
+         foreach($n in 20,1){
+-            & $Bench $dll $scratch $n 6 '012' |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
++            $arms=if($Fast){'034'}else{'012'}
++            & $Bench $dll $scratch $n 6 $arms |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
+             if($LASTEXITCODE){throw 'bench'}
+         }
+ }
+ $Output=(Resolve-Path -LiteralPath $Output).Path
++if($Fast){
++    Invoke-Panel 'edge-pak' "${env:ProgramFiles(x86)}/Microsoft/Edge/Application" '*.pak'
++    Invoke-Panel 'kit-xml' "${env:ProgramFiles(x86)}/Windows Kits/10" '*.xml'
++    Invoke-Panel 'locale-mui' "$env:windir/System32" '*.mui'
++    Invoke-Panel 'sdk-json' "$env:ProgramFiles/dotnet/sdk" '*.json'
++    Invoke-Panel 'studio-xml' "${env:ProgramFiles(x86)}/Microsoft Visual Studio/2022/BuildTools" '*.xml'
++    return
++}
+ Invoke-Panel 'dotnet-xml' "$env:ProgramFiles/dotnet/packs" '*.xml'
+ Invoke-Panel 'edge-pak' "${env:ProgramFiles(x86)}/Microsoft/Edge/Application" '*.pak'
+ Invoke-Panel 'driver-dll' "$env:windir/System32/DriverStore/FileRepository" '*.dll'
+diff --git a/route-run.hpp b/route-run.hpp
+index 788a77c..53dd47a 100644
+--- a/route-run.hpp
++++ b/route-run.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ #include "route-signals.hpp"
++using Input=View;
++#include "../ast-research/profile.hpp"
+ namespace ast3 {
+ inline bool textMix(View x){
+     if(x.size()<131072)return false;
+@@ -20,6 +22,29 @@ inline bool textMix(View x){
+     }
+     return ascii>=2048;
+ }
++inline bool hasPairs(View x){
++    // Same last-slot replacement and exact matches as echoes(). No loads
++    // beyond the sampled windows. A hit never substitutes any input bytes.
++    U slots[2048]{},count=0;
++    for(U i=0;i<32;++i){
++        auto p=x.data()+i*(x.size()-128)/31;
++        for(U j=0;j<=112;j+=4){
++            U v=load(p+j);
++            if(!v || v==load(p+j+4))continue;
++            auto& cell=slots[(v*2654435761u)>>21];
++            if(cell && key(x.data()+(cell-1))==key(p+j) && ++count==32)return true;
++            cell=U(p+j-x.data())+1;
++        }
++    }
++    return false;
++}
++inline U chooseProfile(View x,U arm){
++    if(!arm || x.size()<131072)return 0;
++    if(arm<3)return textMix(x) && (arm==1 || echoes(x).pairs>=32)?77:0;
++    U mode=selectProfile(x);
++    if(arm==4 && mode==74 && textMix(x) && hasPairs(x))return 77;
++    return mode;
++}
+ struct RouteApi {
+     Api trial,installed;
+     void (*select)(U);
+@@ -32,9 +57,7 @@ struct RouteBase {
+     DuoBase encoder,decoder;
+     explicit RouteBase(RouteApi& a):api(a),encoder(a.trial),decoder(a.installed){}
+     size_t pack(View x,Out y){
+-        bool use=api.arm && textMix(x);
+-        if(use && api.arm==2)use=echoes(x).pairs>=32;
+-        api.select(use?77:0);
++        api.select(chooseProfile(x,api.arm));
+         return encoder.pack(x,y);
+     }
+     void unpack(View x,Out y){decoder.unpack(x,y);}

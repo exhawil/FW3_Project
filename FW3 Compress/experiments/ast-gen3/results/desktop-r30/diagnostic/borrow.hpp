@@ -1,0 +1,156 @@
+#pragma once
+#include "plan.hpp"
+#include <memory>
+namespace ast3 {
+// References use the order of unique jobs, never the completion order.
+constexpr size_t cohort=20;
+struct Borrow {
+    U back=0,src=0,dst=0,length=0;
+};
+struct Links {
+    static constexpr U limit=4;
+    std::array<Borrow,limit> spans{};
+    U count=0,length=0;
+    uint64_t check=0;
+    // The scout visits seeds in order and skips the remainder of a
+    // confirmed match. Keep only disjoint spans and leave a Duo residual.
+    void offer(Borrow b,U n){
+        U cut=count;
+        while(cut && spans[cut-1].dst+spans[cut-1].length>b.dst)--cut;
+        U drop=0;
+        for(U i=cut;i<count;++i)drop+=spans[i].length;
+        if(b.length<=drop)return;
+        if(cut==limit){
+            auto low=std::min_element(spans.begin(),spans.end(),
+                [](auto a,auto b){return a.length<b.length;});
+            if(low->length>=b.length || length-low->length+b.length>n-131072)return;
+            drop=low->length;
+            std::move(low+1,spans.end(),low);
+            --cut;
+        }
+        if(length-drop+b.length>n-131072)return;
+        spans[cut]=b;count=cut+1;length=length-drop+b.length;
+    }
+    size_t trailer()const{return count==1?24:12+16*count;}
+    void validate(size_t n)const{
+        need(count && count<=limit && n<=frame);
+        U end=0,sum=0;
+        for(U i=0;i<count;++i){
+            auto b=spans[i];
+            need(b.back && b.back<cohort && b.dst>=end && b.dst<n &&
+                 b.length>=16384 && b.length<=n-b.dst);
+            end=b.dst+b.length;sum+=b.length;
+        }
+        need(sum==length && length>=65536 && n-length>=131072);
+    }
+};
+inline U scanEnd[cohort],tries[cohort]; struct Scout {
+    std::unique_ptr<U[]> slots;
+    static bool structured(View x){
+        if(x.size()<262144)return false;
+        unsigned zeros=0;
+        uint64_t high=0;
+        for(U i=0;i<8;++i){
+            auto p=x.data()+i*(x.size()-32)/7;
+            for(U j=0;j<32;j+=8){
+                auto v=key(p+j);
+                high|=v;
+                zeros+=std::popcount((v-0x0101010101010101ULL)&~v&0x8080808080808080ULL);
+            }
+        }
+        return zeros>=6 && zeros<220 && (high&0x8080808080808080ULL);
+    }
+    static U landmark(const B* p){
+#if defined(__AVX2__) || defined(_M_AVX2)
+        auto x=_mm_xor_si128(_mm_loadu_si128((const __m128i*)p),_mm_set1_epi8(char(0xa5)));
+        auto m=_mm_min_epu8(x,_mm_srli_epi16(x,8));
+        auto z=_mm_minpos_epu16(_mm_and_si128(m,_mm_set1_epi16(255)));
+        auto low=_mm_shuffle_epi8(z,_mm_setzero_si128());
+        return std::countr_zero(U(_mm_movemask_epi8(_mm_cmpeq_epi8(x,low))));
+#else
+        U k=0;
+        for(U i=1;i<16;++i)if((p[i]^0xa5)<(p[k]^0xa5))k=i;
+        return k;
+#endif
+    }
+    template<U step,bool selective=false,bool witness=false,bool multi=false,bool local=false> void scan(auto jobs,auto publish){
+        constexpr U cells=1u<<17,div=1u<<14,mask=(1u<<19)-1;
+        static_assert(frame/step<div);
+        need(jobs.size()<=cohort);
+        bool ready=false;
+        bool found=false;
+        size_t examined=0;
+        for(U id=0;id<jobs.size();++id){
+            if(id)publish(id);
+            auto& job=jobs[id];
+            job.borrow={};
+            auto x=job.raw;
+            if(!structured(x))continue;
+            if constexpr(selective){
+                // Stop spending a full dictionary pass on a cohort with
+                // no useful hits in its first third. Remaining decisions
+                // were initialized to "independent" before dispatch.
+                if(!found && examined>=std::max<size_t>(3,(jobs.size()+2)/3))break;
+                ++examined;
+            }
+            if(!ready){
+                if(!slots)slots=std::make_unique_for_overwrite<U[]>(cells);
+                std::fill_n(slots.get(),cells,0u);
+                ready=true;
+            }
+            // A distinct slope per frame over a prime stripe width.
+            // For any pair, even a non-aligned shift can yield equal seeds.
+            auto at=[](U stripe,U lane){
+                constexpr U jump=local?(step*40503u>>16):1;
+                return stripe*step+(stripe*((lane+1)*jump%step))%step;
+            };
+            auto p=x.data();
+            U end=0,attempts=0;
+            for(U k=0;(k+1)*step+(local?30:15)<=x.size();++k){
+#if defined(__AVX2__) || defined(_M_AVX2)
+                if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
+#endif
+                U i=at(k,id);
+                if constexpr(local)i+=landmark(p+i);
+                scanEnd[id]=i;auto bits=key(p+i);
+                auto hash=bits*0x9e3779b185ebca87ULL;
+                auto& slot=slots[hash>>47];
+                U old=slot,tag=U(hash)&~mask;
+                slot=tag|((id+1)*div+k);
+                if(((old^tag)&~mask) || !old || i<end)continue;
+                U lane=(old&mask)/div-1;
+                if(lane>=id)continue;
+                auto y=jobs[lane].raw;
+                U j=at(old%div,lane);
+                auto q=y.data();
+                if constexpr(local)j+=landmark(q+j);
+                if(key(q+j)!=bits || bits==key(p+i+1) || key(p+i+8)!=key(q+j+8))continue;
+                if constexpr(witness){
+                    // One side of a qualifying span has at least this
+                    // much space, including the eight-byte witness.
+                    constexpr U delta=(multi?8192:32768)-8;
+                    if(!(i>=delta && j>=delta && key(p+i-delta)==key(q+j-delta)) &&
+                       !(i+delta+8<=x.size() && j+delta+8<=y.size() &&
+                         key(p+i+delta)==key(q+j+delta)))continue;
+                }
+                if(++attempts>128)break;
+                U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));
+                while(before+8<=std::min(i,j) && key(p+i-before-8)==key(q+j-before-8))before+=8;
+                while(before<std::min(i,j) && p[i-before-1]==q[j-before-1])++before;
+                while(after+8<=limit && key(p+i+after)==key(q+j+after))after+=8;
+                while(after<limit && p[i+after]==q[j+after])++after;
+                end=i+after;
+                U len=std::min(U(x.size()-131072),before+after);
+                Borrow b{id-lane,j-before,i-before,len};
+                if constexpr(multi){
+                    if(len>=16384)job.borrow.offer(b,U(x.size()));
+                }else if(len>=65536 && len>job.borrow.length){
+                    job.borrow.spans[0]=b;job.borrow.count=1;job.borrow.length=len;
+                }
+                if(job.borrow.length>=65536)found=true;
+            }
+            tries[id]=attempts;if(job.borrow.length<65536)job.borrow={};
+        }
+    }
+};
+}

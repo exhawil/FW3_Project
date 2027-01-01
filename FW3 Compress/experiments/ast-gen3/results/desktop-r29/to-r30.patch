@@ -1,0 +1,16 @@
+diff --git a/borrow.hpp b/borrow.hpp
+index ce6206f..d9df044 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -100,7 +100,10 @@ struct Scout {
+             }
+             // A distinct slope per frame over a prime stripe width.
+             // For any pair, even a non-aligned shift can yield equal seeds.
+-            auto at=[](U stripe,U lane){return stripe*step+(stripe*(lane+1))%step;};
++            auto at=[](U stripe,U lane){
++                constexpr U jump=local?(step*40503u>>16):1;
++                return stripe*step+(stripe*((lane+1)*jump%step))%step;
++            };
+             auto p=x.data();
+             U end=0,attempts=0;
+             for(U k=0;(k+1)*step+(local?30:15)<=x.size();++k){

@@ -1,0 +1,78 @@
+diff --git a/check.cpp b/check.cpp
+index 15464ea..b147eb2 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -304,7 +304,7 @@ static void regionChecks(Api& api){
+     }
+     Batch batch;
+     for(auto n:{groupBytes,groupBytes-1,frame+1,grain*7+1,grain*4-1}){
+-        Counts stats;batch.plan(Out(data).first(n),stats);
++        Counts stats;batch.plan<true>(Out(data).first(n),stats);
+         need(batch.count<=slots && batch.count==batch.jobs.size());
+         if(n==groupBytes)need(batch.count==slots);
+         size_t size=0;
+@@ -316,7 +316,7 @@ static void regionChecks(Api& api){
+     }
+     Pool<DuoBase> team(7,api);
+     Reader input{data};SlowSink archive;archive.delay=0;
+-    auto stats=pack(input,archive,team);need(stats.cuts && !input.left());
++    auto stats=pack<true>(input,archive,team);need(stats.cuts && !input.left());
+     Reader compressed{archive.data};SlowSink output;output.delay=0;
+     unpack(compressed,output,team);need(!compressed.left() && output.data==data);
+     puts("regional split, 48-slot saturation, partial tails, SIMD agreement and complete file verified");
+diff --git a/parcel.cpp b/parcel.cpp
+index a08c4ca..34dd77e 100644
+--- a/parcel.cpp
++++ b/parcel.cpp
+@@ -20,7 +20,9 @@ int wmain(int argc,wchar_t** argv)try{
+         for(size_t i=0;i<x.size();i+=groupBytes){
+             auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
+             auto a=Clock::now();
+-            batch.plan(data,stats,mode);buffers.bind(batch.jobs);
++            if(mode)batch.plan<true>(data,stats);
++            else batch.plan(data,stats);
++            buffers.bind(batch.jobs);
+             for(auto& j:batch.jobs){
+                 j.restored=Out(restored).subspan(j.raw.data()-data.data(),j.raw.size());
+                 j.disposable={};
+diff --git a/stream.hpp b/stream.hpp
+index 5074d46..4219e77 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -64,7 +64,9 @@ struct Batch {
+     std::vector<Job> jobs;
+     std::array<U,slots> codes{};
+     size_t count=0;
+-    void plan(Out data,Counts& stats,bool regions=true){
++    // The region experiment is instantiated only by parcel and its checks.
++    template<bool regions=false>
++    void plan(Out data,Counts& stats){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
+         size_t parent=0,forced=0;
+@@ -78,7 +80,7 @@ struct Batch {
+             }else if(count+1+(data.size()-parent+frame-1)/frame<slots){
+                 n=boundary(data.first(parent));
+                 // Reserve both optional cuts and all still-unseen frames.
+-                if(fresh && regions && count+3+(data.size()-parent+frame-1)/frame<=slots){
++                if constexpr(regions)if(fresh && count+3+(data.size()-parent+frame-1)/frame<=slots){
+                     auto region=regionalCut(data.first(parent));
+                     if(region.end){
+                         need(region.begin<region.end && region.end<=parent);
+@@ -118,6 +120,7 @@ inline void emit(auto& file,const auto& value){file.write({(const B*)&value,size
+ template<class T>inline T fetch(auto& file){
+     T value;file.read({(B*)&value,sizeof(value)});return value;
+ }
++template<bool regions=false>
+ inline Counts pack(auto& src,auto& dst,auto& pool){
+     Counts stats;
+     struct InputGroup {
+@@ -149,7 +152,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         }
+         readDone.store(true,std::memory_order_relaxed);
+         g->local={};
+-        g->batch.plan(data,g->local);
++        g->batch.template plan<regions>(data,g->local);
+         if(!prepare)return;
+         auto jobs=std::span<Job>(g->batch.jobs);
+         while(!jobs.empty()){

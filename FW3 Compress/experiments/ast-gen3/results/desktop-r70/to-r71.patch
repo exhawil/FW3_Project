@@ -1,0 +1,80 @@
+diff --git a/main.cpp b/main.cpp
+index c83cfd7..9495a57 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -6,6 +6,11 @@
+ #include <system_error>
+ namespace fs=std::filesystem;
+ using namespace ast3;
++#ifdef ROUTE_FILE
++#define SPARSE_TRIAL
++#include "route-run.hpp"
++static_assert(ROUTE_FILE==4 || ROUTE_FILE==5 || ROUTE_FILE==6);
++#endif
+ static void win(bool ok){
+     if(!ok)throw std::system_error(int(GetLastError()),std::system_category());
+ }
+@@ -250,7 +255,7 @@ int wmain(int argc,wchar_t** argv)try{
+     wchar_t folder[32768];
+     auto n=GetEnvironmentVariableW(L"ProgramW6432",folder,32768);
+     need(n && n<32768);
+-    Api api((fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll").c_str());
++    auto installed=fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll";
+     auto path=fs::absolute(argv[2]);
+     Input src(path,op==L"unpack" && Output::local(path) && fs::file_size(path)>=frame);
+     auto dest=fs::absolute(argv[3]);
+@@ -260,7 +265,15 @@ int wmain(int argc,wchar_t** argv)try{
+     Output dst(tmp,src.left()>=frame && Output::local(tmp));
+     auto count=std::clamp(std::thread::hardware_concurrency(),1u,32u);
+     if(op==L"pack")count=unsigned(std::min<uint64_t>(count,1+src.left()/frame));
++#ifdef ROUTE_FILE
++    RouteApi api(installed.c_str());
++    api.arm=ROUTE_FILE;
++    api.parallel=count>1;
++    Pool<RouteBase> pool(count,api);
++#else
++    Api api(installed.c_str());
+     Pool<DuoBase> pool(count,api);
++#endif
+     auto stats=op==L"pack"?pack(src,dst,pool):unpack(src,dst,pool);
+     dst.commit(dest);
+     printf("bytes=%llu unique=%zu cuts=%zu shared=%zu shared_bytes=%zu links=%zu omitted=%zu\n",
+diff --git a/route-run.hpp b/route-run.hpp
+index ff5e8c2..f5eb282 100644
+--- a/route-run.hpp
++++ b/route-run.hpp
+@@ -3,8 +3,10 @@
+ #ifdef SPARSE_TRIAL
+ #include "sparse.hpp"
+ #endif
++namespace ast3::classifier {
+ using Input=View;
+ #include "../ast-research/profile.hpp"
++}
+ namespace ast3 {
+ inline bool textMix(View x){
+     if(x.size()<131072)return false;
+@@ -44,7 +46,7 @@ inline bool hasPairs(View x){
+ inline U chooseProfile(View x,U arm){
+     if(!arm || x.size()<131072)return 0;
+     if(arm<3)return textMix(x) && (arm==1 || echoes(x).pairs>=32)?77:0;
+-    U mode=selectProfile(x);
++    U mode=classifier::selectProfile(x);
+     if(arm==4 && mode==74 && textMix(x) && hasPairs(x))return 77;
+     return mode;
+ }
+@@ -53,7 +55,13 @@ struct RouteApi {
+     void (*select)(U);
+     U arm=0;
+     bool parallel=false;
+-    explicit RouteApi(const wchar_t* file):trial(fs::absolute(L"route.dll").c_str()),installed(file),
++    static fs::path trialPath(){
++        wchar_t path[32768];
++        auto n=GetModuleFileNameW(nullptr,path,32768);
++        need(n && n<32768);
++        return fs::path(path).parent_path()/L"route.dll";
++    }
++    explicit RouteApi(const wchar_t* file):trial(trialPath().c_str()),installed(file),
+         select((void(*)(U))GetProcAddress(trial.mod,"AstRoute")){need(select);}
+ };
+ struct RouteBase {

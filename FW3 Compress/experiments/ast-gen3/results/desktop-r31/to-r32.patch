@@ -1,0 +1,39 @@
+diff --git a/borrow.hpp b/borrow.hpp
+index ddfcaad..73bfaaa 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -105,7 +105,7 @@ struct Scout {
+                 return stripe*step+(stripe*((lane+1)*jump%step))%step;
+             };
+             auto p=x.data();
+-            U end=0,attempts=0;
++            U end=0,attempts=0,waste=0;
+             for(U k=0;(k+1)*step+(local?30:15)<=x.size();++k){
+ #if defined(__AVX2__) || defined(_M_AVX2)
+                 if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
+@@ -117,7 +117,7 @@ struct Scout {
+                 auto& slot=slots[hash>>47];
+                 U old=slot,tag=U(hash)&~mask;
+                 slot=tag|((id+1)*div+k);
+-                if(((old^tag)&~mask) || !old || i<end)continue;
++                if(((old^tag)&~mask) || !old || i<end || (local && waste>=524288))continue;
+                 U lane=(old&mask)/div-1;
+                 if(lane>=id)continue;
+                 auto y=jobs[lane].raw;
+@@ -140,7 +140,7 @@ struct Scout {
+                     if(!(i>=delta && j>=delta && agrees(p+i-delta,q+j-delta)) &&
+                        !(i+delta+8<=x.size() && j+delta+8<=y.size() && agrees(p+i,q+j)))continue;
+                 }
+-                if(++attempts>128)break;
++                if constexpr(!local){if(++attempts>128)break;}
+                 U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));
+                 while(before+8<=std::min(i,j) && key(p+i-before-8)==key(q+j-before-8))before+=8;
+                 while(before<std::min(i,j) && p[i-before-1]==q[j-before-1])++before;
+@@ -148,6 +148,7 @@ struct Scout {
+                 while(after<limit && p[i+after]==q[j+after])++after;
+                 end=i+after;
+                 U len=std::min(U(x.size()-131072),before+after);
++                if constexpr(local)if(len<16384)waste+=len+64;
+                 Borrow b{id-lane,j-before,i-before,len};
+                 if constexpr(multi){
+                     if(len>=16384)job.borrow.offer(b,U(x.size()));

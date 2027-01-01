@@ -1,0 +1,167 @@
+diff --git a/sparse-audit.cpp b/sparse-audit.cpp
+new file mode 100644
+index 0000000..918214d
+--- /dev/null
++++ b/sparse-audit.cpp
+@@ -0,0 +1,41 @@
++#define wmain bench_entry
++#include "bench.cpp"
++#undef wmain
++#include "stream.hpp"
++#include "sparse.hpp"
++using Input=View;
++#include "../ast-research/profile.hpp"
++using Fn=size_t(*)(View,Out,std::vector<U>&,bool);
++int wmain(int argc,wchar_t** argv)try{
++    need(argc==4 && SetThreadAffinityMask(GetCurrentThread(),1));
++    Api api(argv[1]);DuoBase installed(api);
++    auto x=input(argv[2]);auto digest=hash(x);
++    int rounds=std::stoi(argv[3]);need(rounds>0 && rounds<=16);
++    Bytes ref(room),buf(room),out(frame);std::vector<U> table;
++    Counts stats;
++    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<1>,sparse::encode<2>,sparse::encode<3>,sparse::encode<7>};
++    puts("pos,n,trial,arm,bytes,records,pack_us,unpack_us,wire");
++    for(size_t i=0;i<x.size();i+=groupBytes){
++        auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
++        Batch batch;batch.plan(data,stats);
++        for(auto& j:batch.jobs){
++            View s=j.raw;
++            if(s.size()<131072 || selectProfile(s)!=42)continue;
++            auto size=installed.pack(s,ref);
++            for(int t=-1;t<rounds;++t)for(size_t k=0;k<std::size(fn);++k){
++                U arm=U((k+std::max(t,0))%std::size(fn));
++                auto a=Clock::now();
++                auto n=arm?fn[arm](s,buf,table,false):installed.pack(s,buf);
++                auto b=Clock::now();
++                installed.unpack(View(buf).first(n),Out(out).first(s.size()));
++                auto c=Clock::now();
++                need(n<=room && !std::memcmp(out.data(),s.data(),s.size()));
++                if(arm<=1)need(n==size && !std::memcmp(buf.data(),ref.data(),n));
++                printf("%zu,%zu,%d,%u,%zu,%zu,%.3f,%.3f,%016llx\n",size_t(s.data()-x.data()),s.size(),t,arm,
++                    n,sparse::islands::get(buf.data()+10),ms(b-a)*1000,ms(c-b)*1000,(unsigned long long)hash(View(buf).first(n)));
++            }
++            fflush(stdout);
++        }
++    }
++    need(hash(x)==digest);return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/sparse.hpp b/sparse.hpp
+new file mode 100644
+index 0000000..fcbd393
+--- /dev/null
++++ b/sparse.hpp
+@@ -0,0 +1,114 @@
++#pragma once
++// Private profile 42 encoder. Preserve the installed 151/244 record layout.
++#include "engine.hpp"
++namespace ast3::sparse {
++using Input=View;
++using Output=Out;
++using Byte=B;
++constexpr size_t limit=frame;
++inline void expect(bool ok){need(ok);}
++#include "../ast-research/islands.hpp"
++#define RESEARCH_CLUSTER
++#define RESEARCH_GAP_FIXED
++#include "../ast-research/flat.hpp"
++#undef RESEARCH_GAP_FIXED
++#undef RESEARCH_CLUSTER
++inline U starts(const B* p,size_t distance){
++    auto a=_mm256_loadu_si256((const __m256i*)p);
++    auto b=_mm256_loadu_si256((const __m256i*)(p-distance));
++    U v=U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a,b)));
++    v&=v>>1;
++    v&=v>>2;
++    return v&(v>>4)&(v>>8);
++}
++struct Span{size_t start,end;};
++template<unsigned mode>
++inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
++    flat::GapCopy<false,true,2048> copy{s};
++    std::fill_n(table,flat::entries,0u);
++    size_t anchor=0,used=3,count=0,previous=0;
++    const B* base=s.data();
++    auto emit=[&](size_t first,size_t end,size_t distance){
++        auto gap=first-anchor;
++        used+=islands::mini::write<4>(dst.data()+used,gap,end-first,distance,previous);
++        previous=distance;
++        if(gap)copy(dst.data()+used,base+anchor,gap);
++        used+=gap;++count;anchor=end;
++    };
++    size_t i=0;
++    while(i+39<=s.size()){
++        auto bits=flat::cluster<false>(base+i);
++        while(bits){
++            auto pos=i+std::countr_zero(bits);
++            bits&=bits-1;
++            auto p=base+pos;
++            auto word=islands::word(p),h=word*uint64_t(0x9e3779b185ebca87ULL);
++            auto& cell=table[h>>50];
++            U old=cell,tag=U(h>>9)&0xffc00000u;
++            cell=tag|U(pos+1);
++            if(!old || (old&0xffc00000u)!=tag)continue;
++            size_t prev=(old&0x3fffffu)-1;
++            auto q=base+prev;
++            if(word!=islands::word(q))continue;
++            auto back=islands::leftMatch(p,q,std::min(prev,pos-anchor));
++            auto forward=islands::rightMatch(p,q,s.size()-pos);
++            if(back+forward<12)continue;
++            auto distance=pos-prev,first=pos-back;
++            if constexpr(mode&2){
++                Span pending[4];U n=0;
++                size_t end=first,left=std::max(anchor,distance);
++                while(end-left>=32 && n<4){
++                    auto m=starts(base+end-32,distance);
++                    if(!m)break;
++                    size_t tail=end-32+(31-std::countl_zero(m))+12;
++                    auto a=base+tail;
++                    size_t len=islands::leftMatch(a,a-distance,tail-left);
++                    end=tail-len;
++                    pending[n++]={end,tail};
++                }
++                while(n){auto z=pending[--n];emit(z.start,z.end,distance);}
++            }
++            emit(first,pos+forward,distance);
++            if constexpr(mode&1){
++                while(s.size()-anchor>=32){
++                    size_t offset=anchor;
++                    auto m=starts(base+offset,distance);
++                    if constexpr(mode&4){
++                        if(!m && s.size()-anchor>=52){
++                            offset+=20;m=starts(base+offset,distance);
++                        }
++                    }
++                    if(!m)break;
++                    auto a=offset+std::countr_zero(m);
++                    auto n=islands::rightMatch(base+a,base+a-distance,s.size()-a);
++                    emit(a,a+n,distance);
++                }
++            }
++            if(anchor>=i+32)break;
++            bits&=~0u<<unsigned(anchor-i);
++        }
++        i=std::max(i+32,anchor);
++    }
++    islands::put(dst.data(),count);
++    if(anchor<s.size())copy(dst.data()+used,base+anchor,s.size()-anchor);
++    digest=copy.finish();
++    return used+s.size()-anchor;
++}
++template<unsigned mode>
++inline size_t encode(View s,Out dst,std::vector<U>& table,bool parallel){
++    need(s.size()>=131072 && s.size()<=frame && dst.size()>=s.size()+13);
++    if(table.size()<flat::entries)table.resize(flat::entries);
++    std::fill_n(table.data(),flat::entries,0u);
++    dst[0]=151;dst[9]=139;
++    uint64_t digest=0;
++    size_t n=3+s.size();
++    if(flat::dispatch<true>(parallel?210:211,s,dst.data()+13,digest,{table.data(),s.data()}))
++        islands::put(dst.data()+10,0);
++    else{
++        n=parse<mode>(s,dst.subspan(10),table.data(),digest);
++        if(islands::get(dst.data()+10))dst[9]=244;
++    }
++    ast3::put(dst.data()+1,digest);
++    return n+10;
++}
++}

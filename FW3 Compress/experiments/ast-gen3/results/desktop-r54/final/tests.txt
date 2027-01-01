@@ -1,0 +1,11 @@
+balanced16 bytes 44 control 4194337
+384 direct alignments and tails ok
+Duo 94 raw 599 cycle 31 linear 1 pages 4 repair 15 direct 9 rejected 6827
+worker failure recovery ok
+linked round trips widths 1 2 7 20 verified, rejected 40, recovered
+512 gap layouts, 96 multi-source restores, 56 rejected bundles, recovery ok
+16 references, 48 dependent restores verified
+264 malformed extended packets rejected and recovered
+delayed output, write exceptions on both paths, aliases, partial tail and reuse verified
+alternating final write spans, aliases, delayed failure and reuse verified
+4096 scalar and SIMD sample checks ok

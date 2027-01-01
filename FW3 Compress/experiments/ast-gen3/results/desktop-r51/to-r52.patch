@@ -1,0 +1,260 @@
+diff --git a/build.ps1 b/build.ps1
+index 8d4d911..49fcfcd 100644
+--- a/build.ps1
++++ b/build.ps1
+@@ -9,10 +9,10 @@ $dir=New-Item -ItemType Directory -Force -Path $Out
+ $include=(Resolve-Path $Xxh).Path
+ Push-Location -LiteralPath $dir.FullName
+ try{
+-    foreach($item in 'main','bench','check','asan','io-pairs','read-check','read-asan'){
+-        $source=if($item -eq 'asan'){'check'}elseif($item -eq 'read-asan'){'read-check'}else{$item}
++    foreach($item in 'main','bench','check','asan','io-pairs','read-check','read-asan','io-study','io-grid','study-check','study-asan'){
++        $source=if($item -eq 'asan'){'check'}elseif($item -eq 'read-asan'){'read-check'}elseif($item -eq 'study-asan'){'study-check'}else{$item}
+         $name=if($item -eq 'main'){'ast3'}elseif($item -eq 'check'){'test'}else{$item}
+-        $extra=if($item -in 'asan','read-asan'){'/fsanitize=address /Zi'}else{''}
++        $extra=if($item -in 'asan','read-asan','study-asan'){'/fsanitize=address /Zi'}else{''}
+         @"
+ @echo off
+ call "$Vcvars" >nul
+diff --git a/io-grid.cpp b/io-grid.cpp
+new file mode 100644
+index 0000000..a828dab
+--- /dev/null
++++ b/io-grid.cpp
+@@ -0,0 +1,41 @@
++// Run the study executable with a balanced crossover and a frozen wire oracle.
++#define wmain pairs_entry
++#include "io-pairs.cpp"
++#undef wmain
++int wmain(int argc,wchar_t** argv)try{
++    check(argc==6,"io-grid frozen-cli study-cli panel scratch arms");
++    auto oracle=fs::absolute(argv[1]),exe=fs::absolute(argv[2]);
++    auto panel=fs::absolute(argv[3]),work=fs::absolute(argv[4]);
++    std::wstring arms=argv[5];
++    size_t count=arms.size();
++    check(count==4 && arms.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZ")==arms.npos,"arms");
++    check(fs::create_directory(work),"scratch");
++    auto src=work/L"src.bin",ref=work/L"ref.ag3",actual=work/L"temp.ag3",restored=work/L"out.bin";
++    Bytes x(4<<20),y(x.size());
++    std::ofstream file(src,std::ios::binary);
++    for(int i=0;i<1000;++i){
++        wchar_t name[24];swprintf_s(name,L"%04d.bin",i);
++        transfer(panel/name,file,x);
++    }
++    file.close();
++    check(file.good() && fs::file_size(src)==610000000,"panel");
++    run(oracle,true,src,ref);
++    run(oracle,false,ref,restored);
++    compare(src,restored,x,y);
++    check(fs::remove(restored),"initial cleanup");
++    puts("trial,arm,bytes,pack_ms,unpack_ms,pack_peak,unpack_peak,cpu_ms,read_bytes");
++    for(int t=-1;t<4;++t)for(int j:{0,1,3,2}){
++        wchar_t arm=arms[(std::max(t,0)+j)%count];
++        auto a=run(exe,true,src,actual,std::wstring(1,arm));
++        check(a.read>=fs::file_size(src),"read accounting");
++        auto b=run(oracle,false,actual,restored);
++        compare(src,restored,x,y);
++        compare(ref,actual,x,y);
++        printf("%d,%c,%llu,%.4f,%.4f,%zu,%zu,%.4f,%llu\n",t,char(arm),
++               (unsigned long long)fs::file_size(actual),a.ms,b.ms,a.peak,b.peak,a.cpu,a.read);
++        fflush(stdout);
++        check(fs::remove(actual)&&fs::remove(restored),"trial cleanup");
++    }
++    check(fs::remove(ref)&&fs::remove(src)&&fs::remove(work),"cleanup");
++    return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/io-pairs.cpp b/io-pairs.cpp
+index ad8a75c..811c6e4 100644
+--- a/io-pairs.cpp
++++ b/io-pairs.cpp
+@@ -16,9 +16,10 @@ static void check(bool ok,const char* reason){
+     if(!ok)throw std::runtime_error(reason);
+ }
+ static std::wstring quote(const fs::path& p){return L"\""+p.native()+L"\"";}
+-struct Run{double ms;size_t peak;};
+-static Run run(const fs::path& exe,bool encode,const fs::path& src,const fs::path& dst){
+-    auto cmd=quote(exe)+(encode?L" pack ":L" unpack ")+quote(src)+L" "+quote(dst);
++struct Run{double ms;size_t peak;double cpu;uint64_t read;};
++static Run run(const fs::path& exe,bool encode,const fs::path& src,const fs::path& dst,
++               const std::wstring& pack=L"pack"){
++    auto cmd=quote(exe)+(encode?L" "+pack+L" ":L" unpack ")+quote(src)+L" "+quote(dst);
+     STARTUPINFOW si{sizeof(si)};
+     PROCESS_INFORMATION pi{};
+     auto start=Clock::now();
+@@ -33,9 +34,14 @@ static Run run(const fs::path& exe,bool encode,const fs::path& src,const fs::pat
+     }
+     double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+     auto ok=GetExitCodeProcess(pi.hProcess,&code);
++    FILETIME startTime{},endTime{},kernel{},user{};
++    IO_COUNTERS io{};
++    ok=ok && GetProcessTimes(pi.hProcess,&startTime,&endTime,&kernel,&user)
++        && GetProcessIoCounters(pi.hProcess,&io);
+     CloseHandle(pi.hProcess);
+     check(status==WAIT_OBJECT_0 && ok && !code && peak,encode?"pack":"unpack");
+-    return {ms,peak};
++    auto ticks=[](FILETIME t){return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
++    return {ms,peak,(ticks(kernel)+ticks(user))/10000.,io.ReadTransferCount};
+ }
+ static void transfer(const fs::path& input,std::ostream& out,Bytes& buffer){
+     std::ifstream in(input,std::ios::binary);
+diff --git a/io-study.cpp b/io-study.cpp
+new file mode 100644
+index 0000000..44514a7
+--- /dev/null
++++ b/io-study.cpp
+@@ -0,0 +1,74 @@
++// Lab-only pack front end. Every direct arm uses the same codec and file writer.
++#define wmain buffered_cli
++#include "main.cpp"
++#undef wmain
++struct StudyInput:Input {
++    wchar_t mode;
++    StudyInput(const fs::path& path,wchar_t variant):Input(path,true),mode(variant){}
++    Out readGroup(std::unique_ptr<B[]>& raw,size_t n,bool boost){
++        need(n && n<=groupBytes && n==std::min<uint64_t>(remaining,groupBytes) && !(position%page));
++        static_assert(groupBytes%page==0);
++        // Subsequent groups cannot grow. Allow space for both alignment and EOF.
++        if(!raw)raw=std::make_unique_for_overwrite<B[]>(n+2*page);
++        auto head=(-uintptr_t(raw.get()))&(page-1);
++        Out area{raw.get()+head,(n+page-1)&~(page-1)};
++        if(mode==L'A'||mode==L'B'){
++            unsigned lanes=n<(16u<<20)?1u:mode==L'B' && boost && std::thread::hardware_concurrency()>=16?8u:4u;
++            size_t stride=((n+lanes-1)/lanes+page-1)&~(page-1);
++            size_t cap=mode==L'A'?stride:lanes==4?1u<<20:frame;
++            auto lane=[=,this](size_t i){
++                auto limit=std::min(area.size(),(i+1)*stride);
++                Request r;
++                for(size_t off=i*stride;off<limit;off+=cap){
++                    auto bytes=std::min(limit-off,cap);
++                    r.issue(h,area.subspan(off,bytes),position+off,std::min(bytes,n-off));
++                    r.finish(h);
++                }
++            };
++            std::array<std::future<void>,7> tasks;
++            for(unsigned i=0;i+1<lanes;++i)tasks[i]=std::async(std::launch::async,lane,i);
++            lane(lanes-1);
++            for(auto& t:tasks)if(t.valid())t.get();
++        }else{
++            size_t cap=mode==L'C'?1u<<20:256u<<10;
++            size_t k=0;
++            try{
++                for(size_t off=0;off<n;off+=cap){
++                    auto& r=pending[k++%pending.size()];
++                    if(r.busy)r.finish(h);
++                    auto bytes=std::min(area.size()-off,cap);
++                    r.issue(h,area.subspan(off,bytes),position+off,std::min(bytes,n-off));
++                }
++                for(auto& r:pending)if(r.busy)r.finish(h);
++            }catch(...){
++                for(auto& r:pending)r.drain(h);
++                throw;
++            }
++        }
++        position+=n;remaining-=n;
++        return area.first(n);
++    }
++};
++#ifndef AST3_INPUT_TEST
++int wmain(int argc,wchar_t** argv)try{
++    if(argc!=4 || std::wstring_view(argv[1]).size()!=1)return buffered_cli(argc,argv);
++    wchar_t mode=argv[1][0];
++    need(mode>=L'A' && mode<=L'D');
++    auto srcPath=fs::absolute(argv[2]),dstPath=fs::absolute(argv[3]);
++    need(Output::local(srcPath) && Output::local(dstPath) && !fs::exists(dstPath));
++    StudyInput src(srcPath,mode);
++    wchar_t folder[32768];
++    auto n=GetEnvironmentVariableW(L"ProgramW6432",folder,32768);
++    need(n && n<32768);
++    Api api((fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll").c_str());
++    auto tmp=dstPath;
++    tmp+=L".part-"+std::to_wstring(GetCurrentProcessId());
++    Output dst(tmp,true);
++    auto width=std::clamp(std::thread::hardware_concurrency(),1u,32u);
++    Pool<DuoBase> pool(unsigned(std::min<uint64_t>(width,1+src.left()/frame)),api);
++    pack(src,dst,pool);
++    need(!src.left());
++    dst.commit(dstPath);
++    return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
++#endif
+diff --git a/stream.hpp b/stream.hpp
+index 25c51e2..447d5d2 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -115,11 +115,18 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     // after all jobs and packet writes for that group have completed.
+     std::atomic<bool> readDone{false};
+     auto load=[&](InputGroup* g,size_t n,bool prepare,bool boost){
+-        if(!g->raw)g->raw=std::make_unique_for_overwrite<B[]>(n);
+-        src.read({g->raw.get(),n},boost);
++        Out data;
++        if constexpr(requires{src.readGroup(g->raw,n,boost);}){
++            data=src.readGroup(g->raw,n,boost);
++            need(data.size()==n);
++        }else{
++            if(!g->raw)g->raw=std::make_unique_for_overwrite<B[]>(n);
++            data={g->raw.get(),n};
++            src.read(data,boost);
++        }
+         readDone.store(true,std::memory_order_relaxed);
+         g->local={};
+-        g->batch.plan({g->raw.get(),n},g->local);
++        g->batch.plan(data,g->local);
+         if(!prepare)return;
+         auto jobs=std::span<Job>(g->batch.jobs);
+         while(!jobs.empty()){
+diff --git a/study-check.cpp b/study-check.cpp
+new file mode 100644
+index 0000000..cccedbc
+--- /dev/null
++++ b/study-check.cpp
+@@ -0,0 +1,49 @@
++#define AST3_INPUT_TEST
++#include "io-study.cpp"
++#include <winioctl.h>
++
++int wmain()try{
++    auto path=fs::absolute(L"ast3-direct-"+std::to_wstring(GetCurrentProcessId())+L".bin");
++    constexpr uint64_t pos=(1ull<<32)-(8u<<20);
++    constexpr size_t split=16u<<20;
++    struct Cleanup{fs::path name;bool mine=false;~Cleanup(){if(mine)DeleteFileW(name.c_str());}} cleanup{path};
++    std::vector<B> source(split+1);
++    U v=6427;
++    for(auto& b:source){v=1664525*v+1013904223;b=B(v>>24);}
++    {
++        File f(path,true);
++        cleanup.mine=true;
++        DWORD size=0;
++        win(DeviceIoControl(f.h,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&size,nullptr));
++        LARGE_INTEGER start{};start.QuadPart=pos;
++        win(SetFilePointerEx(f.h,start,nullptr,FILE_BEGIN));
++        win(WriteFile(f.h,source.data(),DWORD(source.size()),&size,nullptr));
++        need(size==source.size());
++    }
++    for(auto mode:std::wstring(L"ABCD"))for(bool boost:{false,true}){
++        StudyInput in(path,mode);
++        need(in.left()==pos+source.size());
++        auto read=[&](size_t n,bool bad){
++            in.position=pos;in.remaining=n;
++            std::unique_ptr<B[]> raw;
++            Out result;
++            bool failed=false;
++            try{result=in.readGroup(raw,n,boost);}
++            catch(const std::exception&){failed=true;}
++            need(failed==bad);
++            for(auto& req:in.pending)need(!req.busy);
++            if(bad)need(in.position==pos && in.left()==n);
++            else need(!in.left() && in.position==pos+n && result.size()==n &&
++                      !std::memcmp(result.data(),source.data(),n));
++        };
++        for(auto k:{page,256u*page,frame,split})
++            for(size_t n=k-1;n<=k+1;++n)read(n,false);
++        read(1,false);
++        read(source.size()+1,true);
++        read(2*split,true);
++        read(source.size(),false);
++    }
++    win(DeleteFileW(path.c_str()));cleanup.mine=false;
++    puts("Direct input alignment, 4 GiB, split points, stale length, completion drain and recovery passed");
++    return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}

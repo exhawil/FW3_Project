@@ -1,0 +1,56 @@
+diff --git a/sparse-audit.cpp b/sparse-audit.cpp
+index fd4df11..a092a94 100644
+--- a/sparse-audit.cpp
++++ b/sparse-audit.cpp
+@@ -13,7 +13,7 @@ int wmain(int argc,wchar_t** argv)try{
+     int rounds=std::stoi(argv[3]);need(rounds>0 && rounds<=16);
+     Bytes ref(room),buf(room),out(frame);std::vector<U> table;
+     Counts stats;
+-    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<8>,sparse::encode<10>,sparse::encode<14>,sparse::encode<3>};
++    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<14>,sparse::encode<14|16>,sparse::encode<14|32|16>,sparse::encode<14|64>};
+     puts("pos,n,trial,arm,bytes,records,pack_us,unpack_us,wire");
+     for(size_t i=0;i<x.size();i+=groupBytes){
+         auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
+diff --git a/sparse.hpp b/sparse.hpp
+index c2671fc..18ea587 100644
+--- a/sparse.hpp
++++ b/sparse.hpp
+@@ -23,6 +23,18 @@ inline U starts(const B* p,size_t distance){
+ }
+ struct Span{size_t start,end;};
+ template<unsigned mode>
++inline U landmarks(const B* p){
++    auto read=[&](size_t k){return _mm256_loadu_si256((const __m256i*)(p+k));};
++    auto a=read(0);
++    auto hits=_mm256_or_si256(_mm256_cmpeq_epi8(a,_mm256_setzero_si256()),_mm256_cmpeq_epi8(a,read(4)));
++    if constexpr(mode&16)hits=_mm256_or_si256(hits,_mm256_cmpeq_epi8(a,read(1)));
++    if constexpr(mode&64){
++        auto eq=_mm256_cmpeq_epi8(a,read(1));
++        hits=_mm256_or_si256(hits,_mm256_and_si256(eq,_mm256_cmpeq_epi8(a,read(2))));
++    }
++    return U(_mm256_movemask_epi8(hits));
++}
++template<unsigned mode>
+ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+     flat::GapCopy<false,true,2048> copy{s};
+     std::fill_n(table,flat::entries,0u);
+@@ -54,7 +66,18 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+     };
+     size_t i=0;
+     while(i+39<=s.size()){
+-        auto bits=flat::cluster<false>(base+i);
++        if constexpr(mode&32){
++            while(i+71<=s.size()){
++                auto a=landmarks<mode>(base+i);
++                auto b=landmarks<mode>(base+i+32);
++                auto hits=std::popcount(a)+std::popcount(b);
++                if(hits>=4)break;
++                i+=64;
++            }
++            if(i+39>s.size())break;
++        }
++        auto bits=landmarks<mode>(base+i);
++        if(std::popcount(bits)<3)bits=0;
+         while(bits){
+             auto pos=i+std::countr_zero(bits);
+             bits&=bits-1;

@@ -1,3 +1,5 @@
 # The Duo generator checks the exact bytes of its source inputs.
 /vendor/ast1989/** -text
 /experiments/ast-research/** -text
+# Reverse patches must reproduce the original Gen3 source bytes.
+/experiments/ast-gen3/** -text

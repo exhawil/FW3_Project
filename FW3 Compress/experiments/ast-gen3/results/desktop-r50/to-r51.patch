@@ -1,0 +1,148 @@
+diff --git a/check.cpp b/check.cpp
+index 54a10c6..beecebf 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -199,7 +199,7 @@ static void extendedChecks(Api& api){
+ struct Reader{
+     View view;
+     uint64_t left()const{return view.size();}
+-    void read(Out buf){
++    void read(Out buf,bool=false){
+         need(buf.size()<=view.size());
+         std::memcpy(buf.data(),view.data(),buf.size());
+         view=view.subspan(buf.size());
+diff --git a/main.cpp b/main.cpp
+index 4889aa1..95560d0 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -66,11 +66,12 @@ struct Input:File{
+         }
+     };
+     std::array<Request,8> pending;
+-    size_t range(Out x,uint64_t pos)const{
++    size_t range(Out x,uint64_t pos,size_t cap=SIZE_MAX)const{
+         Request r;
++        need(cap!=0);
+         size_t size=x.size();
+         while(!x.empty()){
+-            auto piece=direct?x:x.first(std::min(x.size(),frame));
++            auto piece=x.first(std::min(x.size(),cap));
+             r.issue(h,piece,pos,1);
+             DWORD n=r.finish(h);
+             need(n<=piece.size());
+@@ -80,7 +81,7 @@ struct Input:File{
+         return size;
+     }
+ 
+-    void read(Out x){
++    void read(Out x,bool boost=false){
+         need(x.size()<=remaining && x.size()<=groupBytes);
+         if(direct){
+             need(x.size()<=page);
+@@ -94,13 +95,15 @@ struct Input:File{
+             position+=x.size();remaining-=x.size();return;
+         }
+         std::array<std::future<size_t>,7> tasks;
+-        auto stride=((x.size()+7)/8+4095)&~size_t(4095);
++        auto lanes=x.size()<(16u<<20)?1u:boost && std::thread::hardware_concurrency()>=16?8u:4u;
++        auto stride=((x.size()+lanes-1)/lanes+4095)&~size_t(4095);
++        size_t cap=lanes==4?1u<<20:frame;
+         size_t offset=0;
+-        if(x.size()>=16u<<20)for(auto& task:tasks){
+-            task=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),position+offset);
++        for(unsigned i=0;i+1<lanes;++i){
++            tasks[i]=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),position+offset,cap);
+             offset+=stride;
+         }
+-        range(x.subspan(offset),position+offset);
++        range(x.subspan(offset),position+offset,cap);
+         for(auto& task:tasks)if(task.valid())task.get();
+         remaining-=x.size();position+=x.size();
+     }
+diff --git a/read-check.cpp b/read-check.cpp
+index 0dc815e..287f196 100644
+--- a/read-check.cpp
++++ b/read-check.cpp
+@@ -26,25 +26,25 @@ int wmain()try{
+         win(WriteFile(file.h,source.data(),DWORD(source.size()),&n,nullptr));
+         need(n==source.size());
+     }
+-    {
++    for(bool boost:{false,true}){
+         Input input(path);
+         need(input.left()==start+source.size());
+         for(size_t size:{split-1,split,split+1}){
+             std::fill(target.begin(),target.end(),0);
+             input.position=start;input.remaining=source.size();
+-            input.read(Out(target).first(size));
++            input.read(Out(target).first(size),boost);
+             need(input.position==start+size && input.left()==source.size()-size);
+             if(input.left())input.read(Out(target).subspan(size));
+             need(input.position==start+source.size() && !input.left() && target==source);
+         }
+-        // A simulated stale length makes the last two ranges start at EOF.
++        // Simulate a stale length with the second half of the reads at EOF.
+         input.position=start+source.size()-split/2;
+         input.remaining=split;
+         bool rejected=false;
+-        try{input.read(Out(target).first(split));}catch(const std::exception&){rejected=true;}
++        try{input.read(Out(target).first(split),boost);}catch(const std::exception&){rejected=true;}
+         need(rejected && input.remaining==split && input.position==start+source.size()-split/2);
+         input.position=start;input.remaining=source.size();
+-        input.read(target);need(target==source);
++        input.read(target,boost);need(target==source);
+     }
+     for(bool raw:{false,true}){
+         Input input(path,raw);
+diff --git a/stream.hpp b/stream.hpp
+index 0f2a841..25c51e2 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -113,9 +113,11 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     auto tag=left^fileMagic;
+     // Group lengths never increase. Recycle the previous input only
+     // after all jobs and packet writes for that group have completed.
+-    auto load=[&](InputGroup* g,size_t n,bool prepare){
++    std::atomic<bool> readDone{false};
++    auto load=[&](InputGroup* g,size_t n,bool prepare,bool boost){
+         if(!g->raw)g->raw=std::make_unique_for_overwrite<B[]>(n);
+-        src.read({g->raw.get(),n});
++        src.read({g->raw.get(),n},boost);
++        readDone.store(true,std::memory_order_relaxed);
+         g->local={};
+         g->batch.plan({g->raw.get(),n},g->local);
+         if(!prepare)return;
+@@ -126,13 +128,16 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+             jobs=jobs.subspan(range.size());
+         }
+     };
+-    if(left)load(current,std::min<uint64_t>(left,groupBytes),false);
+-    bool first=true;
++    if(left)load(current,std::min<uint64_t>(left,groupBytes),false,true);
++    bool first=true,boost=false;
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         left-=n;
+         std::future<void> next;
+-        if(left)next=std::async(std::launch::async,load,spare,std::min<uint64_t>(left,groupBytes),true);
++        if(left){
++            readDone.store(false,std::memory_order_relaxed);
++            next=std::async(std::launch::async,load,spare,std::min<uint64_t>(left,groupBytes),true,boost);
++        }
+         auto& batch=current->batch;
+         auto s=current->local;
+         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
+@@ -167,7 +172,12 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+                 fence.publish(SIZE_MAX);
+             });
+         }else for(auto& work:batch.jobs)dst.write(work.wire());
+-        if(left){next.get();std::swap(current,spare);}
++        if(left){
++            // A scheduling hint only. Late planning or search needs no extra readers.
++            boost=!readDone.load(std::memory_order_relaxed);
++            next.get();
++            std::swap(current,spare);
++        }
+     }
+     emit(dst,~tag);
+     return stats;

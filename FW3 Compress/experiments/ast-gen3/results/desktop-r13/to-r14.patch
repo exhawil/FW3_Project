@@ -1,0 +1,221 @@
+diff --git a/engine.hpp b/engine.hpp
+index 6a6429a..06dde81 100644
+--- a/engine.hpp
++++ b/engine.hpp
+@@ -123,22 +123,37 @@ struct Engine{
+     PagePlan map;
+     std::vector<B> temp;
+     explicit Engine(auto& backend):base(backend){}
+-    size_t link(View x,Out wire,const Borrow& b){
++    size_t link(View x,Out wire,const Borrow& b,Out disposable={}){
+         // The reference is part of the encoded checksum. A second
+         // check covers all restored bytes including both splice points.
+         need(x.size()<=frame && wire.size()>=header+room);
+         need(b.back && b.back<cohort && b.dst<x.size() && b.length>=65536 &&
+              b.length<=x.size()-b.dst && x.size()-b.length>=131072);
+-        if(!residualBytes)residualBytes=std::make_unique_for_overwrite<B[]>(frame);
+-        auto gap=residualBytes.get();
++        const auto digest=hash(x);
+         auto tail=x.subspan(b.dst+b.length);
+-        std::memcpy(gap,x.data(),b.dst);
+-        std::memcpy(gap+b.dst,tail.data(),tail.size());
+         size_t left=x.size()-b.length;
+-        size_t z=base.pack({gap,left},wire.subspan(header,room));
++        View residual;
++        if(!disposable.empty()){
++            need(disposable.data()==x.data() && disposable.size()==x.size());
++            auto p=disposable.data();
++            if(b.dst<tail.size()){
++                std::memmove(p+b.length,p,b.dst);
++                residual=disposable.last(left);
++            }else{
++                std::memmove(p+b.dst,tail.data(),tail.size());
++                residual=disposable.first(left);
++            }
++        }else{
++            if(!residualBytes)residualBytes=std::make_unique_for_overwrite<B[]>(frame);
++            auto gap=residualBytes.get();
++            std::memcpy(gap,x.data(),b.dst);
++            std::memcpy(gap+b.dst,tail.data(),tail.size());
++            residual={gap,left};
++        }
++        size_t z=base.pack(residual,wire.subspan(header,room));
+         need(z<=room-24);
+         auto p=wire.data()+header+z;
+-        put(p,hash(x));
++        put(p,digest);
+         put(p+8,b.back);put(p+12,b.src);put(p+16,b.dst);put(p+20,b.length);
+         return seal(wire,Linked,U(x.size()),24+z);
+     }
+diff --git a/io-pairs.cpp b/io-pairs.cpp
+new file mode 100644
+index 0000000..85ca939
+--- /dev/null
++++ b/io-pairs.cpp
+@@ -0,0 +1,85 @@
++// Windows file-path comparison for the lab. Exit on the first mismatch.
++#include <windows.h>
++#include <psapi.h>
++#include <filesystem>
++#include <fstream>
++#include <vector>
++#include <chrono>
++#include <cstdio>
++#include <algorithm>
++#include <stdexcept>
++namespace fs=std::filesystem;
++using Clock=std::chrono::steady_clock;
++using Bytes=std::vector<char>;
++static void check(bool ok,const char* reason){
++    if(!ok)throw std::runtime_error(reason);
++}
++static std::wstring quote(const fs::path& p){return L"\""+p.native()+L"\"";}
++struct Run{double ms;size_t peak;};
++static Run run(const fs::path& exe,bool encode,const fs::path& src,const fs::path& dst){
++    auto cmd=quote(exe)+(encode?L" pack ":L" unpack ")+quote(src)+L" "+quote(dst);
++    STARTUPINFOW si{sizeof(si)};
++    PROCESS_INFORMATION pi{};
++    auto start=Clock::now();
++    check(CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
++        nullptr,nullptr,&si,&pi)!=0,"launch");
++    CloseHandle(pi.hThread);
++    DWORD status=0,code=1;
++    size_t peak=0;
++    while((status=WaitForSingleObject(pi.hProcess,2))==WAIT_TIMEOUT){
++        PROCESS_MEMORY_COUNTERS mem{};
++        if(GetProcessMemoryInfo(pi.hProcess,&mem,sizeof(mem)))peak=std::max(peak,mem.PeakWorkingSetSize);
++    }
++    double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
++    auto ok=GetExitCodeProcess(pi.hProcess,&code);
++    CloseHandle(pi.hProcess);
++    check(status==WAIT_OBJECT_0 && ok && !code && peak,encode?"pack":"unpack");
++    return {ms,peak};
++}
++static void transfer(const fs::path& input,std::ostream& out,Bytes& buffer){
++    std::ifstream in(input,std::ios::binary);
++    check(bool(in),"source open");
++    while(in.read(buffer.data(),buffer.size()) || in.gcount())
++        out.write(buffer.data(),in.gcount());
++    check(in.eof() && !in.bad() && out.good(),"source read");
++}
++static void compare(const fs::path& a,const fs::path& b,Bytes& x,Bytes& y){
++    auto left=fs::file_size(a);
++    check(left==fs::file_size(b),"length");
++    std::ifstream f(a,std::ios::binary),g(b,std::ios::binary);
++    while(left){
++        auto n=std::min<size_t>(left,x.size());
++        check(f.read(x.data(),n) && g.read(y.data(),n) && !std::memcmp(x.data(),y.data(),n),"bytes");
++        left-=n;
++    }
++}
++int wmain(int argc,wchar_t** argv)try{
++    check(argc==5,"io-pairs control candidate panel new-folder");
++    const fs::path exe[]={fs::absolute(argv[1]),fs::absolute(argv[2])};
++    const fs::path panel=argv[3],work=fs::absolute(argv[4]);
++    check(fs::create_directory(work),"new scratch directory");
++    auto source=work/L"input.bin",orig=work/L"control.ag3",temp=work/L"actual.ag3",out=work/L"out.bin";
++    Bytes x(4<<20),y(x.size());
++    std::ofstream file(source,std::ios::binary);
++    for(int i=0;i<1000;++i){
++        wchar_t name[24];swprintf_s(name,L"%04d.bin",i);
++        transfer(panel/name,file,x);
++    }
++    file.close();
++    check(file.good() && fs::file_size(source)==610000000,"panel size");
++    puts("trial,arm,bytes,pack_ms,unpack_ms,pack_peak,unpack_peak");
++    for(int t=-1;t<4;++t)for(int k=0;k<2;++k){
++        int arm=k^(std::max(t,0)&1);
++        auto& wire=t==-1 && !arm?orig:temp;
++        auto a=run(exe[arm],true,source,wire);
++        auto b=run(exe[arm],false,wire,out);
++        compare(source,out,x,y);
++        if(wire!=orig)compare(orig,wire,x,y);
++        printf("%d,%d,%llu,%.4f,%.4f,%zu,%zu\n",t,arm,(unsigned long long)fs::file_size(wire),
++               a.ms,b.ms,a.peak,b.peak);
++        fflush(stdout);
++        check(fs::remove(out) && (wire==orig || fs::remove(temp)),"output cleanup");
++    }
++    check(fs::remove(orig) && fs::remove(source) && fs::remove(work),"scratch cleanup");
++    return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/schedule.hpp b/schedule.hpp
+index 9ad396d..73002da 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -18,6 +18,8 @@ struct Job {
+     Plan plan;
+     size_t length=0,skip=0;
+     Borrow borrow;
++    // Optional exclusive staging span, never a caller-owned read-only view.
++    Out disposable;
+     Out wire()const{
+         need(skip<=packet.size() && length<=packet.size()-skip);
+         return packet.subspan(skip,length);
+@@ -81,9 +83,11 @@ class Pool {
+                 if(mode!=Reference)j.plan=probe(j.raw);
+                 if(!scans.empty())gates[order[k]/cohort].wait(U(order[k]%cohort));
+                 j.skip=0;
+-                if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect)
+-                    j.length=w.link(j.raw,j.packet,j.borrow);
+-                else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
++                if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect){
++                    // A later probe in this cohort can still read this frame.
++                    if(!j.disposable.empty())gates[order[k]/cohort].wait(cohort-1);
++                    j.length=w.link(j.raw,j.packet,j.borrow,j.disposable);
++                }else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
+             }else{
+                 need(j.length>=header && j.length<=j.packet.size());
+                 j.borrow={};
+diff --git a/stream.hpp b/stream.hpp
+index bd7ea08..94ee9a5 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -39,7 +39,7 @@ struct Batch {
+         if(!storage[i])storage[i]=std::make_unique_for_overwrite<B[]>(room+header);
+         return {storage[i].get(),room+header};
+     }
+-    void plan(View data,Counts& stats){
++    void plan(Out data,Counts& stats){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
+         size_t parent=0;
+@@ -61,6 +61,7 @@ struct Batch {
+             }else{
+                 codes[count]=0;anchors[m]=a;
+                 jobs.push_back({v,packet(m),{}});
++                jobs.back().disposable=v;
+             }
+             ++count;data=data.subspan(n);
+         }
+@@ -132,7 +133,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+     need(fetch<uint64_t>(src)==fileMagic);
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
+     std::unique_ptr<B[]> buf;
+-    std::future<std::unique_ptr<B[]>> pending;
++    std::future<void> pending;
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         batch.count=fetch<U>(src);need(batch.count && batch.count<=slots);
+@@ -164,18 +165,17 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+         need(pos==n && batch.stamp(tag)==signature);
+         tag=signature;
+         stats.jobs+=batch.jobs.size();
++        // Reading packet bytes overlaps the previous write. The sole
++        // restored buffer is writable again only after that write exits.
++        if(pending.valid())pending.get();
+         pool.run(batch.jobs,Islands,false);
+         for(size_t i=0;i<batch.count;++i)if(batch.codes[i]&alias){
+             auto y=batch.jobs[batch.codes[i]^alias].restored;
+             std::memcpy(buf.get()+offsets[i],y.data(),y.size());
+         }
+-        auto spare=pending.valid()?pending.get():std::unique_ptr<B[]>{};
+         left-=n;
+         if(left){
+-            pending=std::async(std::launch::async,[&dst,n,b=std::move(buf)]()mutable{
+-                dst.write({b.get(),n});return std::move(b);
+-            });
+-            buf=std::move(spare);
++            pending=std::async(std::launch::async,[&dst,n,b=buf.get()]{dst.write({b,n});});
+         }else dst.write({buf.get(),n});
+     }
+     need(fetch<uint64_t>(src)==~tag && !src.left());

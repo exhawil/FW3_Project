@@ -1,0 +1,106 @@
+diff --git a/plan.hpp b/plan.hpp
+index 52f62cb..e3cb6f0 100644
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -55,7 +55,7 @@ inline U spread(View x){
+     for(auto v:hist)score+=(v-128)*(v-128);
+     return score;
+ }
+-inline bool regionalSignal(View x){
++inline U regionalSignal(View x){
+     unsigned hits=0;
+     for(size_t i=0;i<16;++i){
+         auto p=x.data()+i*(x.size()-128)/15;
+@@ -68,41 +68,29 @@ inline bool regionalSignal(View x){
+         for(size_t k=0;k<32;++k)hits+=!p[k]||p[k]==p[k+4];
+ #endif
+     }
+-    return hits>=13;
++    return hits;
+ }
+-inline bool joinsAcross(View x,size_t mid){
+-    // Two coprime pitches sample all relative offsets over 256 KiB.
+-    // Preserve a large repeated run that a new boundary would separate.
+-    std::array<U,4096> table{};
+-    auto p=x.data();
+-    auto bucket=[&](size_t i){return (key(p+i)*0x9e3779b185ebca87ULL)>>52;};
+-    for(size_t i=0;i+64<=mid;i+=512)table[bucket(i)]=U(i)+1;
+-    for(size_t i=mid;i+64<=x.size();i+=513){
+-        U slot=table[bucket(i)];
+-        if(slot && key(p+i)!=key(p+i+1) && !std::memcmp(p+i,p+slot-1,64)){
+-            size_t j=slot-1;
+-            constexpr size_t span=32768;
+-            if((j>=span && !std::memcmp(p+i-span,p+j-span,span))||
+-               (i+span<=x.size() && !std::memcmp(p+i,p+j,span)))return true;
+-        }
++struct Region{size_t begin=0,end=0;};
++inline Region regionalCut(View x,U method){
++    constexpr size_t grain=256u<<10;
++    size_t count=x.size()/grain;
++    if(!method || count<4 || weight(x)>=12*x.size())return {};
++    U top=0;size_t at=0;
++    std::array<U,frame/grain> signals{};
++    for(size_t i=0;i<count;++i){
++        U v=regionalSignal(x.subspan(i*grain,grain));
++        signals[i]=v;
++        if(v>top){at=i;top=v;}
+     }
+-    return false;
+-}
+-inline size_t regionalCut(View x,U method){
+-    auto n=x.size();
+-    if(!method || n<524288 || weight(x)>=12*n)return n;
+-    auto mid=n/2;
+-    if(!regionalSignal(x.first(mid)) && !regionalSignal(x.subspan(mid)))return n;
+-    if(spread(x)>=8192)return n;
+-    auto high=std::max(spread(x.first(mid)),spread(x.subspan(mid)));
+-    auto cut=mid;
+-    if(high<8192 && method==3){
+-        for(auto k:{n/4,n-n/4}){
+-            auto score=std::max(spread(x.first(k)),spread(x.subspan(k)));
+-            if(score>high){cut=k;high=score;}
+-        }
++    if(top<24 || spread(x)>=8192)return {};
++    auto score=spread(x.subspan(at*grain,grain));
++    if(score<(method==1?131072u:65536u))return {};
++    size_t l=at,r=at+1;
++    if(method==3){
++        if(l && signals[l-1]>=24)--l;
++        if(r<count && signals[r]>=24)++r;
+     }
+-    return high>=8192 && (method==1 || !joinsAcross(x,cut))?cut:n;
++    return {l*grain,x.size()-r*grain<grain/2?x.size():r*grain};
+ }
+ inline Plan probe(View x){
+     const size_t n=x.size();
+diff --git a/stream.hpp b/stream.hpp
+index 47a4b6d..9899847 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -67,15 +67,23 @@ struct Batch {
+     void plan(Out data,Counts& stats,U regions=0){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
+-        size_t parent=0;
++        size_t parent=0,forced=0;
+         while(!data.empty()){
+             need(count<slots);
+             bool fresh=!parent;
+             if(fresh)parent=std::min(data.size(),frame);
+             size_t n=parent;
+-            if(count+1+(data.size()-parent+frame-1)/frame<slots){
++            if(forced){
++                n=forced;forced=0;
++            }else if(count+1+(data.size()-parent+frame-1)/frame<slots){
+                 n=boundary(data.first(parent));
+-                if(fresh && n==parent && regions)n=regionalCut(data.first(parent),regions);
++                if(fresh && regions && count+3+(data.size()-parent+frame-1)/frame<=slots){
++                    auto region=regionalCut(data.first(parent),regions);
++                    if(region.end){
++                        n=region.begin?region.begin:region.end;
++                        if(region.begin)forced=region.end-region.begin;
++                    }
++                }
+             }
+             stats.cuts+=n<parent;
+             parent-=n;

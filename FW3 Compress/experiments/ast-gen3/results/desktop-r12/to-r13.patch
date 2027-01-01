@@ -1,0 +1,152 @@
+diff --git a/file_summary.py b/file_summary.py
+new file mode 100644
+index 0000000..8324ce7
+--- /dev/null
++++ b/file_summary.py
+@@ -0,0 +1,32 @@
++"""Check desktop file trials. Compare paired times and separate medians."""
++from pathlib import Path
++from statistics import median
++import csv
++
++root=Path(__file__).parent/'results'
++print('input,control,candidate,bytes_before,bytes_after,pack_before_ms,pack_after_ms,unpack_before_ms,unpack_after_ms,paired_pack_pct,paired_unpack_pct,pack_wins,unpack_wins')
++seen={}
++sizes={}
++for rev,name,size,base,candidate in [(11,'pairs',200,6,11),(12,'reuse',610,11,12),
++                                      (12,'full',610,6,12),(12,'single',200,6,12),
++                                      (13,'reuse',610,12,13),(13,'full',610,6,13),
++                                      (13,'single',200,6,13)]:
++    with (root/f'desktop-r{rev}'/f'{name}.txt').open(encoding='utf-8-sig') as f:
++        rows=list(csv.DictReader(f))
++    assert len(rows)==10
++    for row in rows:
++        assert seen.setdefault(size,row['source_hash'])==row['source_hash']
++        key=size,(base,candidate)[int(row['arm'])]
++        assert sizes.setdefault(key,int(row['bytes']))==int(row['bytes'])
++    def arm(idx):
++        r=[row for row in rows if int(row['arm'])==idx]
++        assert [int(row['trial']) for row in r]==[-1,0,1,2,3]
++        return r[1:]
++    def times(field):
++        a,b=([float(row[field]) for row in arm(i)] for i in (0,1))
++        rel=[(y/x-1)*100 for x,y in zip(a,b)]
++        return round(median(a),3),round(median(b),3),round(median(rel),2),sum(r<0 for r in rel)
++    p,u=times('pack_ms'),times('unpack_ms')
++    print(size,base,candidate,sizes[size,base],sizes[size,candidate],*p[:2],*u[:2],p[2],u[2],p[3],u[3],sep=',')
++for size in (200,610):
++    assert sizes[size,11]==sizes[size,12]==sizes[size,13]
+diff --git a/stream-check.ps1 b/stream-check.ps1
+index f481abe..b208fd9 100644
+--- a/stream-check.ps1
++++ b/stream-check.ps1
+@@ -1,4 +1,4 @@
+-param([string]$R6,[string]$R11,[string]$R12,[string]$Medium,[string]$Work)
++param([string]$R6,[string]$R11,[string]$R12,[string]$Medium,[string]$Work,[switch]$Profile)
+ $ErrorActionPreference='Stop'
+ $dir=(New-Item -ItemType Directory -Path $Work).FullName
+ $inputFile=Join-Path $dir 'groups.bin'
+@@ -19,6 +19,38 @@ try{
+     if($LASTEXITCODE){throw 'R12'}
+     $null=& "$env:SystemRoot/System32/fc.exe" /b $a $b
+     if($LASTEXITCODE){throw 'wire changed'}
++    if($Profile){
++        $reports=foreach($exe in @($R6,$R11,$R12)){
++            $packed=Join-Path $dir 'memory.ag3'
++            $restored=Join-Path $dir 'memory.bin'
++            foreach($op in 'pack','unpack'){
++                $argsText=if($op -eq 'pack'){'pack "'+$inputFile+'" "'+$packed+'"'}
++                     else{'unpack "'+$packed+'" "'+$restored+'"'}
++                $p=Start-Process -FilePath (Resolve-Path -LiteralPath $exe).Path -ArgumentList $argsText -PassThru -WindowStyle Hidden
++                try{
++                    $peak=0L
++                    while(!$p.WaitForExit(5)){
++                        $p.Refresh()
++                        try{$peak=[math]::Max($peak,$p.PeakWorkingSet64)}catch [InvalidOperationException]{}
++                    }
++                    if($p.ExitCode -ne 0 -or !$peak){throw 'profile'}
++                    "$exe $op $peak"
++                }finally{$p.Dispose()}
++            }
++            $null=& "$env:SystemRoot/System32/fc.exe" /b $inputFile $restored
++            if($LASTEXITCODE){throw 'profile mismatch'}
++            Remove-Item -LiteralPath $packed,$restored
++        }
++        $reports |Set-Content -Encoding ascii "$dir/working-set.txt"
++        $bad=[IO.File]::OpenWrite($b)
++        try{$bad.SetLength([long]($bad.Length/2))}finally{$bad.Dispose()}
++        $ErrorActionPreference='Continue'
++        & $R12 unpack $b $restored 2>$null
++        $code=$LASTEXITCODE
++        $ErrorActionPreference='Stop'
++        if($code -ne 1 -or (Test-Path $restored) -or (Get-ChildItem $dir -Filter '*.part-*')){throw 'partial publication'}
++        'truncated mid-stream rejected, no output or partial file' | Set-Content "$dir/truncated.txt"
++    }
+     Remove-Item -LiteralPath $a,$b
+     $pair=Join-Path $PSScriptRoot 'file-pairs.ps1'
+     & $pair $R11 $R12 $inputFile (Join-Path $dir 'reuse') |Set-Content -Encoding ascii "$dir/reuse.txt"
+diff --git a/stream.hpp b/stream.hpp
+index fe5518e..bd7ea08 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -78,7 +78,10 @@ template<class T>inline T fetch(auto& file){
+     T value;file.read({(B*)&value,sizeof(value)});return value;
+ }
+ inline Counts pack(auto& src,auto& dst,auto& pool){
+-    Counts stats;Batch batch;
++    Counts stats;
++    std::array<Batch,2> batches;
++    size_t index=0;
++    std::future<void> pending;
+     uint64_t left=src.left();
+     emit(dst,fileMagic);emit(dst,left);
+     auto tag=left^fileMagic;
+@@ -91,6 +94,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     std::unique_ptr<B[]> raw,spare;
+     if(left)raw=load({},std::min<uint64_t>(left,groupBytes));
+     while(left){
++        auto& batch=batches[index++%2];
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         left-=n;
+         std::future<std::unique_ptr<B[]>> next;
+@@ -109,8 +113,15 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+             put(info.data()+4+4*i,code);
+         }
+         tag=batch.stamp(tag);put(info.data()+4+4*batch.count,tag);
++        if(pending.valid())pending.get();
+         dst.write({info.data(),12+4*batch.count});
+-        for(auto& work:batch.jobs)dst.write(work.wire());
++        // Only the packet spans belong to the writer. No access to raw
++        // input from the preceding group after this handoff.
++        auto flush=[&dst,&batch]{
++            for(auto& work:batch.jobs)dst.write(work.wire());
++        };
++        if(left)pending=std::async(std::launch::async,flush);
++        else flush();
+         if(left){spare=std::move(raw);raw=next.get();}
+     }
+     emit(dst,~tag);
+@@ -121,6 +132,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+     need(fetch<uint64_t>(src)==fileMagic);
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
+     std::unique_ptr<B[]> buf;
++    std::future<std::unique_ptr<B[]>> pending;
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         batch.count=fetch<U>(src);need(batch.count && batch.count<=slots);
+@@ -157,8 +169,14 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+             auto y=batch.jobs[batch.codes[i]^alias].restored;
+             std::memcpy(buf.get()+offsets[i],y.data(),y.size());
+         }
+-        dst.write({buf.get(),n});
++        auto spare=pending.valid()?pending.get():std::unique_ptr<B[]>{};
+         left-=n;
++        if(left){
++            pending=std::async(std::launch::async,[&dst,n,b=std::move(buf)]()mutable{
++                dst.write({b.get(),n});return std::move(b);
++            });
++            buf=std::move(spare);
++        }else dst.write({buf.get(),n});
+     }
+     need(fetch<uint64_t>(src)==~tag && !src.left());
+     return stats;

@@ -1,0 +1,115 @@
+diff --git a/check.cpp b/check.cpp
+index beecebf..aebb6ab 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -245,7 +245,45 @@ static void streamChecks(Api& api){
+     pass(0);
+     puts("delayed output, write exceptions on both paths, aliases, partial tail and reuse verified");
+ }
++static void phaseChecks(Api& api){
++    // Force a phase error in each group. The first job collapses to a tiny
++    // packet, while every full group still has enough data to relocate.
++    Bytes data(2*groupBytes+7*frame+23);
++    uint64_t state=31;
++    for(size_t i=0;i<data.size();++i){
++        state^=state<<13;state^=state>>7;state^=state<<17;
++        data[i]=B(state>>21);
++    }
++    for(size_t off=0;off<data.size();off+=groupBytes)
++        std::memset(data.data()+off,0,frame);
++    Pool<DuoBase> pool(7,api);
++    Reader input{data};
++    SlowSink ref;ref.delay=0;ref.data.reserve(data.size());
++    pack(input,ref,pool);
++    struct Verify {
++        View remain;
++        size_t bytes=0,calls=0;
++        bool alignDirect()const{return true;}
++        void write(View x){
++            need(x.size()<=remain.size() && !std::memcmp(x.data(),remain.data(),x.size()));
++            remain=remain.subspan(x.size());
++            bytes+=x.size();
++        }
++        void sendPacket(Out padded){
++            if(++calls==1)std::this_thread::sleep_for(std::chrono::milliseconds(32));
++            auto x=padded.subspan(page);
++            need(uintptr_t(x.data())%page==bytes%page);
++            std::memset(padded.data(),0xcc,page);
++            write(x);
++        }
++    } dst{ref.data};
++    Reader next{data};
++    pack(next,dst,pool);
++    need(!next.left() && dst.remain.empty() && dst.calls>=47);
++    puts("multi-group relocation, padded prefix overwrite and byte-identical output verified");
++}
+ static void alternateChecks(Api& api){
++    phaseChecks(api);
+     Bytes source(4*groupBytes);
+     for(size_t i=0;i<source.size()/frame;++i)
+         std::memset(source.data()+i*frame,int(i+1),frame);
+diff --git a/schedule.hpp b/schedule.hpp
+index 898635c..5a24c29 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -35,7 +35,7 @@ struct Job {
+     Links borrow;
+     // Optional exclusive staging span, never a caller-owned read-only view.
+     Out disposable;
+-    size_t releaseAt=0;
++    size_t releaseAt=0,headroom=0;
+     Out wire()const{
+         need(skip<=packet.size() && length<=packet.size()-skip);
+         return packet.subspan(skip,length);
+@@ -95,8 +95,10 @@ class Pool {
+                 auto& j=jobs[k];
+                 if(auto delta=shifts[k]){
+                     auto x=j.wire();
++                    need(delta<page && j.headroom>=page+delta);
+                     std::memmove(x.data()-delta,x.data(),x.size());
+                     j.packet={x.data()-delta,x.size()};
++                    j.headroom-=delta;
+                     j.skip=0;
+                 }
+                 continue;
+diff --git a/stream.hpp b/stream.hpp
+index 2acc570..dcb0713 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -54,6 +54,7 @@ struct Packets {
+                 storageView=storageView.subspan(2*page+pad);
+                 predict=(predict+header+jobs[m].raw.size())&(page-1);
+             }
++            jobs[m].headroom=predict==SIZE_MAX?0:2*page;
+             jobs[m].packet=storageView.first(room+header);
+             jobs[m].releaseAt=fork?0:m+1;
+         }
+@@ -146,6 +147,10 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     bool first=true,boost=false;
+     size_t phase=SIZE_MAX;
+     if constexpr(requires{dst.alignDirect();})if(dst.alignDirect())phase=16;
++    auto checked=[aligned=phase!=SIZE_MAX](const Job& j){
++        need(!aligned || j.headroom>=page);
++        return j.wire();
++    };
+     auto send=[&dst,aligned=phase!=SIZE_MAX](Out x){
+         if constexpr(requires{dst.sendPacket(x);})if(aligned){
+             // Only bind's padded slots are admitted to this path.
+@@ -198,7 +203,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         if(left){
+             std::array<Out,slots> packets{};
+             size_t count=0;
+-            for(auto& work:batch.jobs)packets[count++]=work.wire();
++            for(auto& work:batch.jobs)packets[count++]=checked(work);
+             fence.begin();
+             pending=std::async(std::launch::async,[send,&fence,packets,count]{
+                 try{
+@@ -208,7 +213,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+                 }catch(...){fence.publish(SIZE_MAX);throw;}
+                 fence.publish(SIZE_MAX);
+             });
+-        }else for(auto& work:batch.jobs)send(work.wire());
++        }else for(auto& work:batch.jobs)send(checked(work));
+         if(left){
+             // A scheduling hint only. Late planning or search needs no extra readers.
+             boost=!readDone.load(std::memory_order_relaxed);

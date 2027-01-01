@@ -1,0 +1,361 @@
+diff --git a/bench.cpp b/bench.cpp
+index 21a1f17..353ff4d 100644
+--- a/bench.cpp
++++ b/bench.cpp
+@@ -52,7 +52,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Api api(argv[1]);auto x=input(argv[2]);
+     unsigned width=std::stoul(argv[3]);int rounds=std::stoi(argv[4]);
+     std::wstring arms=argv[5];need(rounds>=1 && rounds<=32 && !arms.empty());
+-    for(auto c:arms)need((c>=L'0' && c<=L'9') || (c>=L'A' && c<=L'U'));
++    for(auto c:arms)need((c>=L'0' && c<=L'9') || (c>=L'A' && c<=L'F'));
+     if(width==1)need(SetThreadAffinityMask(GetCurrentThread(),1)!=0);
+     auto count=(x.size()+frame-1)/frame;
+     Bytes data((header+room)*count),results(x.size());
+@@ -66,7 +66,7 @@ int wmain(int argc,wchar_t** argv)try{
+     puts("threads,trial,policy,raw,bytes,pack_ms,unpack_ms,duo,raw_blocks,cycle,linear,pages,repair,direct,peak_ws,source,wire,linked,bundle");
+     for(int t=-1;t<rounds;++t)for(size_t k=0;k<arms.size();++k){
+         auto cpolicy=arms[(k+size_t(t<0?0:t))%arms.size()];
+-        auto m=cpolicy>=L'A'?10+cpolicy-L'A'+(cpolicy>=L'G'):cpolicy-L'0';
++        auto m=cpolicy>=L'A'?10+cpolicy-L'A':cpolicy-L'0';
+         auto a=Clock::now();
+         team.run(jobs,Policy(m),true);
+         auto b=Clock::now();
+diff --git a/borrow.hpp b/borrow.hpp
+index a75c956..ae6a93d 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -33,19 +33,6 @@ struct Links {
+         spans[cut]=b;count=cut+1;length=length-drop+b.length;
+     }
+     size_t trailer()const{return count==1?24:12+16*count;}
+-    template<unsigned scale> bool valuable(U n)const{
+-        if(!count)return false;
+-        U parents=0,end=0,largest=0;
+-        for(U i=0;i<count;++i){
+-            auto b=spans[i];
+-            parents|=1u<<b.back;
+-            largest=std::max(largest,b.dst-end);
+-            end=b.dst+b.length;
+-        }
+-        largest=std::max(largest,n-end);
+-        U moved=n-largest-length;
+-        return length>=(n+moved)/scale+2048u*std::popcount(parents);
+-    }
+     void validate(size_t n)const{
+         need(count && count<=limit && n<=frame);
+         U end=0,sum=0;
+@@ -86,29 +73,11 @@ struct Scout {
+         U k=0;
+         for(U i=1;i<32;++i)if((p[i]^0xa5)<(p[k]^0xa5))k=i;
+         return k;
+-#endif
+-    }
+-    static U landmark64(const B* p){
+-#if defined(__AVX2__) || defined(_M_AVX2)
+-        auto a=_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)p),_mm256_set1_epi8(char(0xa5)));
+-        auto b=_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(p+32)),_mm256_set1_epi8(char(0xa5)));
+-        auto t=_mm256_min_epu8(a,b);
+-        auto x=_mm_min_epu8(_mm256_castsi256_si128(t),_mm256_extracti128_si256(t,1));
+-        auto m=_mm_min_epu8(x,_mm_srli_epi16(x,8));
+-        auto z=_mm_minpos_epu16(_mm_and_si128(m,_mm_set1_epi16(255)));
+-        auto low=_mm256_broadcastsi128_si256(_mm_shuffle_epi8(z,_mm_setzero_si128()));
+-        uint64_t lo=U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a,low)));
+-        uint64_t hi=U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(b,low)));
+-        return std::countr_zero(lo|(hi<<32));
+-#else
+-        U k=0;
+-        for(U i=1;i<64;++i)if((p[i]^0xa5)<(p[k]^0xa5))k=i;
+-        return k;
+ #endif
+     }
+     template<U step,bool selective=false,bool witness=false,bool multi=false,bool local=false,
+-             U capacity=4,U minimum=16384,U reach=0,U scale=0,bool wider=false,U batch=1> void scan(auto jobs,auto publish){
+-        constexpr U shift=wider?6:local?5:0,cells=1u<<17,div=1u<<14,mask=(1u<<(19+shift))-1;
++             U capacity=4,U minimum=16384> void scan(auto jobs,auto publish){
++        constexpr U shift=local?5:0,cells=1u<<17,div=1u<<14,mask=(1u<<(19+shift))-1;
+         static_assert(frame/step<div);
+         need(jobs.size()<=cohort);
+         bool ready=false;
+@@ -136,109 +105,86 @@ struct Scout {
+             // For any pair, even a non-aligned shift can yield equal seeds.
+             auto at=[](U stripe,U lane){
+                 constexpr U jump=local?(step*40503u>>16):1;
+-                U pos=stripe*step+(stripe*((lane+1)*jump%step))%step;
+-                return wider?pos&~63u:pos;
++                return stripe*step+(stripe*((lane+1)*jump%step))%step;
+             };
+             auto p=x.data();
+             U end=0,attempts=0,waste=0,compared=0;
+-            struct Candidate{U i,j,lane;};
+-            std::array<Candidate,batch> hits;
+-            constexpr U pad=wider?78:local?46:15;
+-            U stripes=U(x.size()-pad)/step;
+-            bool stopped=false;
+-            for(U base=0;base<stripes && !stopped;base+=batch){
+-                U count=0;
+-                auto stop=std::min(stripes,base+batch);
+-                for(U k=base;k<stop;++k){
++            for(U k=0;(k+1)*step+(local?46:15)<=x.size();++k){
+ #if defined(__AVX2__) || defined(_M_AVX2)
+-                    if(k+16<stripes)_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
++                if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
+ #endif
+-                    U i=at(k,id),dx=0;
+-                    if constexpr(local){dx=wider?landmark64(p+i):landmark(p+i);i+=dx;}
+-                    auto seed=key(p+i);
+-                    if constexpr(reach){
+-                        if(i+reach+8<=x.size())seed^=std::rotl(key(p+i+reach),29);
+-                        if(i>=reach)seed^=std::rotl(key(p+i-reach),11);
+-                    }
+-                    auto hash=seed*0x9e3779b185ebca87ULL;
+-                    auto& slot=slots[hash>>47];
+-                    U old=slot,tag=U(hash)&~mask;
+-                    slot=tag|(((id+1)*div+k)<<shift)|dx;
+-                    if(((old^tag)&~mask) || !old || i<end)continue;
+-                    U lane=((old&mask)>>shift)/div-1;
+-                    if(lane>=id)continue;
+-                    U j=at((old>>shift)%div,lane);
+-                    if constexpr(local)j+=old&((1u<<shift)-1);
+-#if defined(__AVX2__) || defined(_M_AVX2)
+-                    if constexpr(batch>1)_mm_prefetch((const char*)(jobs[lane].raw.data()+j),_MM_HINT_T0);
+-#endif
+-                    hits[count++]={i,j,lane};
++                U i=at(k,id),dx=0;
++                if constexpr(local){dx=landmark(p+i);i+=dx;}
++                auto bits=key(p+i);
++                auto hash=bits*0x9e3779b185ebca87ULL;
++                auto& slot=slots[hash>>47];
++                U old=slot,tag=U(hash)&~mask;
++                slot=tag|(((id+1)*div+k)<<shift)|dx;
++                if(((old^tag)&~mask) || !old || i<end ||
++                   (local && (waste>=524288 || compared>=2*x.size())))continue;
++                U lane=((old&mask)>>shift)/div-1;
++                if(lane>=id)continue;
++                auto y=jobs[lane].raw;
++                U j=at((old>>shift)%div,lane);
++                auto q=y.data();
++                if constexpr(local)j+=old&31;
++                if(key(q+j)!=bits || bits==key(p+i+1) || key(p+i+8)!=key(q+j+8))continue;
++                if constexpr(witness){
++                    // One side of a qualifying span has at least this
++                    // much space, including the eight-byte witness.
++                    constexpr U delta=(multi?minimum/2:32768)-8;
++                    auto agrees=[](const B* a,const B* b){
++                        if(key(a)!=key(b))return false;
++                        if constexpr(local){
++                            constexpr U d=16384/minimum;
++                            if(key(a+257/d)!=key(b+257/d) || key(a+2311/d)!=key(b+2311/d) ||
++                               key(a+6971/d)!=key(b+6971/d))return false;
++                        }
++                        return key(a+delta)==key(b+delta);
++                    };
++                    if(!(i>=delta && j>=delta && agrees(p+i-delta,q+j-delta)) &&
++                       !(i+delta+8<=x.size() && j+delta+8<=y.size() && agrees(p+i,q+j)))continue;
+                 }
+-                for(U h=0;h<count;++h){
+-                    auto [i,j,lane]=hits[h];
+-                    if(i<end || (local && (waste>=524288 || compared>=2*x.size())))continue;
+-                    auto y=jobs[lane].raw;
+-                    auto q=y.data();
+-                    auto bits=key(p+i);
+-                    if(key(q+j)!=bits || bits==key(p+i+1) || key(p+i+8)!=key(q+j+8))continue;
+-                    if constexpr(witness){
+-                        // One side of a qualifying span has at least this
+-                        // much space, including the eight-byte witness.
+-                        constexpr U delta=(multi?minimum/2:32768)-8;
+-                        auto agrees=[](const B* a,const B* b){
+-                            if(key(a)!=key(b))return false;
+-                            if constexpr(local){
+-                                constexpr U d=16384/minimum;
+-                                if(key(a+257/d)!=key(b+257/d) || key(a+2311/d)!=key(b+2311/d) ||
+-                                   key(a+6971/d)!=key(b+6971/d))return false;
+-                            }
+-                            return key(a+delta)==key(b+delta);
+-                        };
+-                        if(!(i>=delta && j>=delta && agrees(p+i-delta,q+j-delta)) &&
+-                           !(i+delta+8<=x.size() && j+delta+8<=y.size() && agrees(p+i,q+j)))continue;
+-                    }
+-                    if constexpr(!local){if(++attempts>128){stopped=true;break;}}
+-                    U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));
++                if constexpr(!local){if(++attempts>128)break;}
++                U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));
+ #if defined(__AVX2__) || defined(_M_AVX2)
+-                    if constexpr(local){
+-                        auto equal=[](const B* a,const B* b){
+-                            auto va=_mm256_loadu_si256((const __m256i*)a);
+-                            auto vb=_mm256_loadu_si256((const __m256i*)b);
+-                            return U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va,vb)));
+-                        };
+-                        while(before+32<=std::min(i,j)){
+-                            U diff=~equal(p+i-before-32,q+j-before-32);
+-                            before+=std::countl_zero(diff);
+-                            if(diff)break;
+-                        }
+-                        while(after+32<=limit){
+-                            U diff=~equal(p+i+after,q+j+after);
+-                            after+=std::countr_zero(diff);
+-                            if(diff)break;
+-                        }
+-                    }
+-#endif
+-                    while(before+8<=std::min(i,j) && key(p+i-before-8)==key(q+j-before-8))before+=8;
+-                    while(before<std::min(i,j) && p[i-before-1]==q[j-before-1])++before;
+-                    while(after+8<=limit && key(p+i+after)==key(q+j+after))after+=8;
+-                    while(after<limit && p[i+after]==q[j+after])++after;
+-                    end=i+after;
+-                    U len=std::min(U(x.size()-131072),before+after);
+-                    if constexpr(local){
+-                        compared+=before+after+64;
+-                        if(len<minimum)waste+=len+64;
++                if constexpr(local){
++                    auto equal=[](const B* a,const B* b){
++                        auto va=_mm256_loadu_si256((const __m256i*)a);
++                        auto vb=_mm256_loadu_si256((const __m256i*)b);
++                        return U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va,vb)));
++                    };
++                    while(before+32<=std::min(i,j)){
++                        U diff=~equal(p+i-before-32,q+j-before-32);
++                        before+=std::countl_zero(diff);
++                        if(diff)break;
+                     }
+-                    Borrow b{id-lane,j-before,i-before,len};
+-                    if constexpr(multi){
+-                        if(len>=minimum)job.borrow.template offer<capacity>(b,U(x.size()));
+-                    }else if(len>=65536 && len>job.borrow.length){
+-                        job.borrow.spans[0]=b;job.borrow.count=1;job.borrow.length=len;
++                    while(after+32<=limit){
++                        U diff=~equal(p+i+after,q+j+after);
++                        after+=std::countr_zero(diff);
++                        if(diff)break;
+                     }
+                 }
++#endif
++                while(before+8<=std::min(i,j) && key(p+i-before-8)==key(q+j-before-8))before+=8;
++                while(before<std::min(i,j) && p[i-before-1]==q[j-before-1])++before;
++                while(after+8<=limit && key(p+i+after)==key(q+j+after))after+=8;
++                while(after<limit && p[i+after]==q[j+after])++after;
++                end=i+after;
++                U len=std::min(U(x.size()-131072),before+after);
++                if constexpr(local){
++                    compared+=before+after+64;
++                    if(len<minimum)waste+=len+64;
++                }
++                Borrow b{id-lane,j-before,i-before,len};
++                if constexpr(multi){
++                    if(len>=minimum)job.borrow.template offer<capacity>(b,U(x.size()));
++                }else if(len>=65536 && len>job.borrow.length){
++                    job.borrow.spans[0]=b;job.borrow.count=1;job.borrow.length=len;
++                }
++                if(job.borrow.length>=4*minimum)found=true;
+             }
+             if(job.borrow.length<4*minimum)job.borrow={};
+-            if constexpr(scale!=0)if(!job.borrow.template valuable<scale>(U(x.size())))job.borrow={};
+-            found|=job.borrow.count>0;
+         }
+     }
+ };
+diff --git a/schedule.hpp b/schedule.hpp
+index ca28fac..63ed373 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -11,11 +11,7 @@
+ 
+ namespace ast3 {
+ enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5,Multi=6,Witness=7,Fine=8,Step263=9,
+-             Local383=10,Local509=11,Local769=12,Full16=13,Full8=14,Full4=15,Prepared=16,
+-             Near=17,Mid=18,Far=19,Budget128=20,Budget64=21,Context64=22,
+-             Line769=23,Line1021=24,Line1531=25,
+-             Context509=26,Context641=27,Context769=28,
+-             Tile32=29,Tile128=30,Tile128Cost=31};
++             Local383=10,Local509=11,Local769=12,Full16=13,Full8=14,Full4=15,Prepared=16};
+ // One sequential writer publishes its consumed prefix. No worker may
+ // overwrite a range while an I/O call can still read it.
+ struct WriteFence {
+@@ -98,22 +94,7 @@ class Pool {
+                 auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+                 auto publish=[&](U n){gates[group].publish(n);};
+                 try{
+-                    if(mode==Tile32)w.scout.template scan<509,true,true,true,true,16,4096,0,0,false,32>(range,publish);
+-                    else if(mode==Tile128)w.scout.template scan<509,true,true,true,true,16,4096,0,0,false,128>(range,publish);
+-                    else if(mode==Tile128Cost)w.scout.template scan<509,true,true,true,true,16,4096,8,128,false,128>(range,publish);
+-                    else if(mode==Context509)w.scout.template scan<509,true,true,true,true,16,4096,255,128,true>(range,publish);
+-                    else if(mode==Context641)w.scout.template scan<641,true,true,true,true,16,4096,255,128,true>(range,publish);
+-                    else if(mode==Context769)w.scout.template scan<769,true,true,true,true,16,4096,255,128,true>(range,publish);
+-                    else if(mode==Line769)w.scout.template scan<769,true,true,true,true,16,4096,0,128,true>(range,publish);
+-                    else if(mode==Line1021)w.scout.template scan<1021,true,true,true,true,16,4096,0,128,true>(range,publish);
+-                    else if(mode==Line1531)w.scout.template scan<1531,true,true,true,true,16,4096,0,128,true>(range,publish);
+-                    else if(mode==Budget128)w.scout.template scan<509,true,true,true,true,16,4096,0,128>(range,publish);
+-                    else if(mode==Budget64)w.scout.template scan<509,true,true,true,true,16,4096,0,64>(range,publish);
+-                    else if(mode==Context64)w.scout.template scan<509,true,true,true,true,16,4096,255,64>(range,publish);
+-                    else if(mode==Near)w.scout.template scan<509,true,true,true,true,16,4096,24>(range,publish);
+-                    else if(mode==Mid)w.scout.template scan<509,true,true,true,true,16,4096,255>(range,publish);
+-                    else if(mode==Far)w.scout.template scan<509,true,true,true,true,16,4096,1021>(range,publish);
+-                    else if(mode==Full16)w.scout.template scan<509,true,true,true,true,16,16384>(range,publish);
++                    if(mode==Full16)w.scout.template scan<509,true,true,true,true,16,16384>(range,publish);
+                     else if(mode==Full8)w.scout.template scan<509,true,true,true,true,16,8192>(range,publish);
+                     else if(mode==Full4)w.scout.template scan<509,true,true,true,true,16,4096>(range,publish);
+                     else if(mode==Local383)w.scout.template scan<383,true,true,true,true>(range,publish);
+diff --git a/stream.hpp b/stream.hpp
+index 9a66cee..9d90d9e 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -31,11 +31,11 @@ inline uint64_t anchor(View v){
+     return key(v.data())^std::rotl(key(v.data()+v.size()/2),13)^std::rotl(key(v.data()+v.size()-8),29);
+ }
+ struct Packets {
+-    // Alternate just the last four normal output slots. They are the
+-    // last to drain and can otherwise delay a full frame of codec work.
++    // Track the previous writer's actual slot even when the policy changes.
+     static constexpr size_t ahead=4;
+-    std::array<std::unique_ptr<B[]>,slots+ahead> storage;
+-    bool alternate=false;
++    std::array<std::unique_ptr<B[]>,slots+cohort> storage;
++    std::array<bool,cohort> inSpare{};
++    bool overlap=false;
+     Out packet(size_t i){
+         // Address alignment and up to one partial sector at each end.
+         constexpr auto capacity=room+header+3*page;
+@@ -43,14 +43,19 @@ struct Packets {
+         return {storage[i].get(),capacity};
+     }
+     void bind(std::span<Job> jobs){
+-        alternate=!alternate;
+         for(size_t m=0;m<jobs.size();++m){
+-            bool fork=m>=cohort-ahead && m<cohort;
+-            auto slot=fork && alternate?slots+(m-(cohort-ahead)):m;
+-            jobs[m].packet=packet(slot).first(room+header);
+-            jobs[m].releaseAt=fork?0:m+1;
++            bool wasSpare=m<cohort && inSpare[m];
++            bool spare=m<cohort && (m>=cohort-ahead || overlap) && !wasSpare;
++            jobs[m].packet=packet(spare?slots+m:m).first(room+header);
++            jobs[m].releaseAt=spare||wasSpare?0:m+1;
++            if(m<cohort)inSpare[m]=spare;
+         }
+     }
++    void produced(std::span<Job> jobs){
++        size_t total=0;
++        for(auto& j:jobs)total+=j.length;
++        overlap=total>=groupBytes/8 && total<groupBytes/2;
++    }
+ };
+ struct Batch {
+     std::vector<Job> jobs;
+@@ -122,7 +127,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         auto jobs=std::span<Job>(g->batch.jobs);
+         while(!jobs.empty()){
+             auto range=jobs.first(std::min(cohort,jobs.size()));
+-            if(scanGroup(range,Tile128))scout.scan<509,true,true,true,true,16,4096,0,0,false,128>(range,[](U){});
++            if(scanGroup(range,Full4))scout.scan<509,true,true,true,true,16,4096>(range,[](U){});
+             jobs=jobs.subspan(range.size());
+         }
+     };
+@@ -137,7 +142,8 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         auto s=current->local;
+         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
+         packetsOut.bind(batch.jobs);
+-        pool.run(batch.jobs,first?Tile128:Prepared,true,pending.valid()?&fence:nullptr);
++        pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
++        packetsOut.produced(batch.jobs);
+         first=false;
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;

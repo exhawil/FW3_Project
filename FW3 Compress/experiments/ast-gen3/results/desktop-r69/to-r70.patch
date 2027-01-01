@@ -1,0 +1,103 @@
+diff --git a/route-run.hpp b/route-run.hpp
+index 0e4a4a4..ff5e8c2 100644
+--- a/route-run.hpp
++++ b/route-run.hpp
+@@ -67,8 +67,8 @@ struct RouteBase {
+         U profile=chooseProfile(x,std::min(api.arm,4u));
+ #ifdef SPARSE_TRIAL
+         if(profile==42 && api.arm>=5){
+-            if(api.arm==5)return sparse::encode<14>(x,y,slots,api.parallel);
+-            return sparse::encode<30>(x,y,slots,api.parallel);
++            if(api.arm==5)return sparse::encode<14|128>(x,y,slots,api.parallel);
++            return sparse::encode<30|128>(x,y,slots,api.parallel);
+         }
+ #endif
+         api.select(profile);
+diff --git a/sparse-audit.cpp b/sparse-audit.cpp
+index a092a94..5300d75 100644
+--- a/sparse-audit.cpp
++++ b/sparse-audit.cpp
+@@ -13,7 +13,7 @@ int wmain(int argc,wchar_t** argv)try{
+     int rounds=std::stoi(argv[3]);need(rounds>0 && rounds<=16);
+     Bytes ref(room),buf(room),out(frame);std::vector<U> table;
+     Counts stats;
+-    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<14>,sparse::encode<14|16>,sparse::encode<14|32|16>,sparse::encode<14|64>};
++    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<14>,sparse::encode<30>,sparse::encode<14|128>,sparse::encode<30|128>};
+     puts("pos,n,trial,arm,bytes,records,pack_us,unpack_us,wire");
+     for(size_t i=0;i<x.size();i+=groupBytes){
+         auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
+diff --git a/sparse-check.cpp b/sparse-check.cpp
+index 80cc9a2..d363925 100644
+--- a/sparse-check.cpp
++++ b/sparse-check.cpp
+@@ -7,7 +7,7 @@ int wmain(int argc,wchar_t** argv)try{
+     need(argc==2);
+     Api api(argv[1]);DuoBase decoder(api);
+     std::mt19937 gen(0x573172);
+-    Fn fn[]={sparse::encode<0>,sparse::encode<14>,sparse::encode<30>};
++    Fn fn[]={sparse::encode<0>,sparse::encode<14>,sparse::encode<30>,sparse::encode<14|128>,sparse::encode<30|128>};
+     size_t tests=0,saved=0,bad=0,kept=0;
+     std::vector<U> slots;
+     for(U trial=0;trial<384;++trial){
+@@ -39,8 +39,8 @@ int wmain(int argc,wchar_t** argv)try{
+             }
+         }
+         auto original=hash(x);
+-        Bytes wires[3];
+-        for(int nt=0;nt<2;++nt)for(int m=0;m<3;++m){
++        Bytes wires[5];
++        for(int nt=0;nt<2;++nt)for(int m=0;m<5;++m){
+             auto z=fn[m](x,y,slots,nt!=0);need(z<=n+13);
+             if(m==1){
+                 need(z<=wires[0].size());saved+=wires[0].size()-z;
+@@ -48,6 +48,7 @@ int wmain(int argc,wchar_t** argv)try{
+             }
+             if(nt)need(z==wires[m].size() && !std::memcmp(y.data(),wires[m].data(),z));
+             else wires[m].assign(y.begin(),y.begin()+z);
++            if(m>=3)need(wires[m]==wires[m-2]);
+             std::fill(out.begin(),out.end(),0xcc);
+             decoder.unpack(y.first(z),out);
+             need(!std::memcmp(out.data(),x.data(),n));
+diff --git a/sparse.hpp b/sparse.hpp
+index 18ea587..66062ef 100644
+--- a/sparse.hpp
++++ b/sparse.hpp
+@@ -76,8 +76,19 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+             }
+             if(i+39>s.size())break;
+         }
+-        auto bits=landmarks<mode>(base+i);
+-        if(std::popcount(bits)<3)bits=0;
++        auto filtered=[&](const B* p)->U{
++            U m=landmarks<mode>(p);
++            return std::popcount(m)<3?0u:m;
++        };
++        using Ballot=std::conditional_t<(mode&128)!=0,uint64_t,U>;
++        Ballot bits=filtered(base+i);
++        size_t step=32;
++        if constexpr(mode&128){
++            if(i+71<=s.size()){
++                bits|=uint64_t(filtered(base+i+32))<<32;
++                step=64;
++            }
++        }
+         while(bits){
+             auto pos=i+std::countr_zero(bits);
+             bits&=bits-1;
+@@ -112,10 +123,13 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+             }
+             emit(first,pos+forward,distance);
+             if constexpr(mode&1)resume(s.size());
+-            if(anchor>=i+32)break;
+-            bits&=~0u<<unsigned(anchor-i);
++            if constexpr(mode&128){
++                if(anchor>=i+32 && pos<i+32){step=32;break;}
++            }
++            if(anchor>=i+step)break;
++            bits&=Ballot(~Ballot(0)<<unsigned(anchor-i));
+         }
+-        i=std::max(i+32,anchor);
++        i=std::max(i+step,anchor);
+     }
+     if constexpr(mode&8)resume(s.size());
+     islands::put(dst.data(),count);

@@ -1,0 +1,24 @@
+diff --git a/borrow.hpp b/borrow.hpp
+index d9df044..ddfcaad 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -129,9 +129,16 @@ struct Scout {
+                     // One side of a qualifying span has at least this
+                     // much space, including the eight-byte witness.
+                     constexpr U delta=(multi?8192:32768)-8;
+-                    if(!(i>=delta && j>=delta && key(p+i-delta)==key(q+j-delta)) &&
+-                       !(i+delta+8<=x.size() && j+delta+8<=y.size() &&
+-                         key(p+i+delta)==key(q+j+delta)))continue;
++                    auto agrees=[](const B* a,const B* b){
++                        if(key(a)!=key(b))return false;
++                        if constexpr(local){
++                            if(key(a+257)!=key(b+257) || key(a+2311)!=key(b+2311) ||
++                               key(a+6971)!=key(b+6971))return false;
++                        }
++                        return key(a+delta)==key(b+delta);
++                    };
++                    if(!(i>=delta && j>=delta && agrees(p+i-delta,q+j-delta)) &&
++                       !(i+delta+8<=x.size() && j+delta+8<=y.size() && agrees(p+i,q+j)))continue;
+                 }
+                 if(++attempts>128)break;
+                 U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));

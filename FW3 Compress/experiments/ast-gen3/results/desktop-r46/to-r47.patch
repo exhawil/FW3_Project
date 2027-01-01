@@ -1,0 +1,22 @@
+diff --git a/stream.hpp b/stream.hpp
+index 0f2a841..9a66cee 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -122,7 +122,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         auto jobs=std::span<Job>(g->batch.jobs);
+         while(!jobs.empty()){
+             auto range=jobs.first(std::min(cohort,jobs.size()));
+-            if(scanGroup(range,Full4))scout.scan<509,true,true,true,true,16,4096>(range,[](U){});
++            if(scanGroup(range,Tile128))scout.scan<509,true,true,true,true,16,4096,0,0,false,128>(range,[](U){});
+             jobs=jobs.subspan(range.size());
+         }
+     };
+@@ -137,7 +137,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         auto s=current->local;
+         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
+         packetsOut.bind(batch.jobs);
+-        pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
++        pool.run(batch.jobs,first?Tile128:Prepared,true,pending.valid()?&fence:nullptr);
+         first=false;
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;

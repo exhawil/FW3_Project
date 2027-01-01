@@ -1,0 +1,192 @@
+diff --git a/schedule.hpp b/schedule.hpp
+index 0503536..b18e41d 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -10,7 +10,7 @@
+ #include <latch>
+ 
+ namespace ast3 {
+-enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5,Multi=6,Witness=7,Fine=8,Step263=9};
++enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5,Multi=6,Witness=7,Fine=8,Step263=9,Prepared=10};
+ // One sequential writer publishes its consumed prefix. No worker may
+ // overwrite a range while an I/O call can still read it.
+ struct WriteFence {
+@@ -40,6 +40,11 @@ struct Job {
+         return packet.subspan(skip,length);
+     }
+ };
++inline bool scanGroup(std::span<Job> group,Policy mode){
++    size_t hits=0;
++    for(auto& j:group){j.borrow={};hits+=Scout::structured(j.raw);}
++    return hits>=2 && hits*3>=group.size()*(mode>=Multi?2:1);
++}
+ // Reusable workers, one codec state per thread, one owner per output.
+ // Only the initiating thread constructs the queue and publishes results.
+ template<class Base>
+@@ -108,7 +113,7 @@ class Pool {
+                 j.skip=0;
+                 if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect){
+                     // A later probe in this cohort can still read this frame.
+-                    if(!j.disposable.empty())gates[order[k]/cohort].wait(cohort-1);
++                    if(!j.disposable.empty() && !scans.empty())gates[order[k]/cohort].wait(cohort-1);
+                     j.length=w.link(j.raw,j.packet,j.borrow,j.disposable);
+                 }else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
+             }else{
+@@ -197,15 +202,13 @@ public:
+                 }
+             }
+         }
+-        if(write && mode>=Wide){
++        if(write && mode>=Wide && mode!=Prepared){
+             size_t count=(jobs.size()+cohort-1)/cohort;
+             if(count>capacity){gates=std::make_unique<Gate[]>(count);capacity=count;}
+             for(size_t g=0;g<count;++g){
+                 auto start=g*cohort;
+                 auto group=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+-                size_t hits=0;
+-                for(auto& j:group){j.borrow={};hits+=Scout::structured(j.raw);}
+-                bool scan=hits>=2 && hits*3>=group.size()*(mode>=Multi?2:1);
++                bool scan=scanGroup(group,mode);
+                 gates[g].count.store(scan?0:cohort,std::memory_order_relaxed);
+                 if(scan)scans.push_back(g);
+             }
+diff --git a/stream.hpp b/stream.hpp
+index 8725770..a0f6ebc 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -30,23 +30,33 @@ inline uint64_t anchor(View v){
+     if(v.size()<64)return hash(v);
+     return key(v.data())^std::rotl(key(v.data()+v.size()/2),13)^std::rotl(key(v.data()+v.size()-8),29);
+ }
+-struct Batch {
+-    std::vector<Job> jobs;
++struct Packets {
+     // Alternate just the last four normal output slots. They are the
+     // last to drain and can otherwise delay a full frame of codec work.
+     static constexpr size_t ahead=4;
+     std::array<std::unique_ptr<B[]>,slots+ahead> storage;
+     bool alternate=false;
+-    std::array<U,slots> codes{};
+-    size_t count=0;
+     Out packet(size_t i){
+         if(!storage[i])storage[i]=std::make_unique_for_overwrite<B[]>(room+header);
+         return {storage[i].get(),room+header};
+     }
++    void bind(std::span<Job> jobs){
++        alternate=!alternate;
++        for(size_t m=0;m<jobs.size();++m){
++            bool fork=m>=cohort-ahead && m<cohort;
++            auto slot=fork && alternate?slots+(m-(cohort-ahead)):m;
++            jobs[m].packet=packet(slot);
++            jobs[m].releaseAt=fork?0:m+1;
++        }
++    }
++};
++struct Batch {
++    std::vector<Job> jobs;
++    std::array<U,slots> codes{};
++    size_t count=0;
+     void plan(Out data,Counts& stats){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
+-        alternate=!alternate;
+         size_t parent=0;
+         while(!data.empty()){
+             need(count<slots);
+@@ -65,11 +75,8 @@ struct Batch {
+                 ++stats.reused;stats.saved+=n;
+             }else{
+                 codes[count]=0;anchors[m]=a;
+-                bool fork=m>=cohort-ahead && m<cohort;
+-                auto slot=fork && alternate?slots+(m-(cohort-ahead)):m;
+-                jobs.push_back({v,packet(slot),{}});
++                jobs.push_back({v,{},{}});
+                 jobs.back().disposable=v;
+-                jobs.back().releaseAt=fork?0:m+1;
+             }
+             ++count;data=data.subspan(n);
+         }
+@@ -88,7 +95,15 @@ template<class T>inline T fetch(auto& file){
+ }
+ inline Counts pack(auto& src,auto& dst,auto& pool){
+     Counts stats;
+-    Batch batch;
++    struct InputGroup {
++        std::unique_ptr<B[]> raw;
++        Batch batch;
++        Counts local;
++    };
++    InputGroup a,b;
++    auto current=&a,spare=&b;
++    Scout scout;
++    Packets packetsOut;
+     WriteFence fence;
+     std::future<void> pending;
+     uint64_t left=src.left();
+@@ -96,19 +111,32 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     auto tag=left^fileMagic;
+     // Group lengths never increase. Recycle the previous input only
+     // after all jobs and packet writes for that group have completed.
+-    auto load=[&](std::unique_ptr<B[]> p,size_t n){
+-        if(!p)p=std::make_unique_for_overwrite<B[]>(n);
+-        src.read({p.get(),n});return p;
++    auto load=[&](InputGroup* g,size_t n,bool prepare){
++        if(!g->raw)g->raw=std::make_unique_for_overwrite<B[]>(n);
++        src.read({g->raw.get(),n});
++        g->local={};
++        g->batch.plan({g->raw.get(),n},g->local);
++        if(!prepare)return;
++        auto jobs=std::span<Job>(g->batch.jobs);
++        while(!jobs.empty()){
++            auto range=jobs.first(std::min(cohort,jobs.size()));
++            if(scanGroup(range,Step263))scout.scan<263,true,true,true>(range,[](U){});
++            jobs=jobs.subspan(range.size());
++        }
+     };
+-    std::unique_ptr<B[]> raw,spare;
+-    if(left)raw=load({},std::min<uint64_t>(left,groupBytes));
++    if(left)load(current,std::min<uint64_t>(left,groupBytes),false);
++    bool first=true;
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         left-=n;
+-        std::future<std::unique_ptr<B[]>> next;
+-        if(left)next=std::async(std::launch::async,load,std::move(spare),std::min<uint64_t>(left,groupBytes));
+-        batch.plan({raw.get(),n},stats);
+-        pool.run(batch.jobs,Step263,true,pending.valid()?&fence:nullptr);
++        std::future<void> next;
++        if(left)next=std::async(std::launch::async,load,spare,std::min<uint64_t>(left,groupBytes),true);
++        auto& batch=current->batch;
++        auto s=current->local;
++        stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
++        packetsOut.bind(batch.jobs);
++        pool.run(batch.jobs,first?Step263:Prepared,true,pending.valid()?&fence:nullptr);
++        first=false;
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;
+         }
+@@ -137,13 +165,13 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+                 fence.publish(SIZE_MAX);
+             });
+         }else for(auto& work:batch.jobs)dst.write(work.wire());
+-        if(left){spare=std::move(raw);raw=next.get();}
++        if(left){next.get();std::swap(current,spare);}
+     }
+     emit(dst,~tag);
+     return stats;
+ }
+ inline Counts unpack(auto& src,auto& dst,auto& pool){
+-    Counts stats;Batch batch;
++    Counts stats;Batch batch;Packets packets;
+     need(fetch<uint64_t>(src)==fileMagic);
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
+     std::unique_ptr<B[]> buffer;
+@@ -173,7 +201,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+                 ++stats.reused;stats.saved+=len;
+             }else{
+                 need(code>=header && code<=header+room && code<=src.left());
+-                auto packet=batch.packet(batch.jobs.size()).first(code);
++                auto packet=packets.packet(batch.jobs.size()).first(code);
+                 src.read(packet);
+                 auto len=load(packet.data()+4);
+                 need(len && len<=frame && len<=n-pos);

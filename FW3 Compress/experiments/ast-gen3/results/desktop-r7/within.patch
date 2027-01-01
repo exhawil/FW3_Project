@@ -1,0 +1,192 @@
+diff --git a/plan.hpp b/plan.hpp
+index f8a41ff..e18c641 100644
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -105,7 +105,7 @@ inline bool confirm(View x,const Plan& p){
+     }
+     return false;
+ }
+-struct Edit{uint16_t first,from,count;};
++struct Edit{U first,from,count;};
+ struct PagePlan{
+     std::array<Edit,frame/page> edits;
+     size_t used=0,removed=0;
+@@ -130,5 +130,43 @@ struct PagePlan{
+         }
+         return removed>=std::max<size_t>(page,x.size()/16);
+     }
++    // One fixed sample and one drifting sample per stripe. The drifting
++    // probe visits all byte phases over stride^2 bytes. The index is lossy
++    // but every substitution extends from an exact, nonconstant seed.
++    bool spans(View x,U stride){
++        used=removed=0;
++        if(x.size()<262144)return false;
++        std::array<U,16384> table{};
++        const U n=U(x.size());
++        auto p=x.data();
++        U end=0;
++        auto sample=[&](U i){
++            auto bits=key(p+i);
++            auto h=bits*0x9e3779b185ebca87ULL;
++            auto& cell=table[h>>50];
++            constexpr U mask=(1u<<22)-1;
++            U old=cell,tag=U(h)&~mask;
++            cell=tag|(i+1);
++            if(((old^tag)&~mask) || !old || i<end)return;
++            auto j=(old&mask)-1;
++            if(i-j<4096 || key(p+j)!=bits || key(p+i+1)==bits || key(p+j+8)!=key(p+i+8))return;
++            auto dist=i-j;
++            U a=i,b=i+16;
++            auto low=std::max(end,dist);
++            while(a-low>=8 && key(p+a-8)==key(p+a-dist-8))a-=8;
++            while(a>low && p[a-1]==p[a-1-dist])--a;
++            while(n-b>=8 && key(p+b)==key(p+b-dist))b+=8;
++            while(b<n && p[b]==p[b-dist])++b;
++            if(b-a<8192)return;
++            edits[used++]={a,a-dist,b-a};removed+=b-a;end=b;
++        };
++        for(U i=0,k=0;i+stride+15<=n;i+=stride,++k){
++            if(i+stride<=end)continue;
++            sample(i);
++            U shift=k&(stride-1);
++            if(shift)sample(i+shift);
++        }
++        return removed>=n/32 && n-removed>=131072;
++    }
+ };
+ }
+diff --git a/engine.hpp b/engine.hpp
+index 696660b..4f8ed84 100644
+--- a/engine.hpp
++++ b/engine.hpp
+@@ -120,7 +120,7 @@ struct Engine{
+     PagePlan map;
+     std::vector<B> temp;
+     explicit Engine(auto& backend):base(backend){}
+-    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr){
++    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr,U stride=0){
+         if(skip)*skip=0;
+         need(x.size()<=frame && wire.size()>=header+room);
+         auto out=wire.subspan(header,room);
+@@ -157,9 +157,10 @@ struct Engine{
+                 }
+             }
+         }
+-        if(pages && p.inspect && x.size()>=page*2 && map.plan(x)){
+-            auto prefix=13+map.used*6;
+-            bool direct=weight(x)<=4*n;
++        bool aligned=pages && p.inspect && x.size()>=page*2 && map.plan(x);
++        if(aligned || (stride && map.spans(x,stride))){
++            auto prefix=13+map.used*(aligned?6:12);
++            bool direct=aligned && weight(x)<=4*n;
+             if(!direct && temp.empty())temp.resize(frame+room);
+             B* literals=direct?out.data()+prefix:temp.data();
+             size_t taken=0,pos=0;
+@@ -167,17 +168,22 @@ struct Engine{
+             auto table=out.data()+13;
+             for(size_t i=0;i<map.used;++i){
+                 auto [start,from,count]=map.edits[i];
+-                put(table+6*i,start);put(table+6*i+2,from);put(table+6*i+4,count);
+-                size_t gap=start*page-pos;
++                if(aligned){
++                    put(table+6*i,uint16_t(start));put(table+6*i+2,uint16_t(from));put(table+6*i+4,uint16_t(count));
++                    start*=page;count*=page;
++                }else{
++                    put(table+12*i,start);put(table+12*i+4,from);put(table+12*i+8,count);
++                }
++                size_t gap=start-pos;
+                 std::memcpy(literals+taken,x.data()+pos,gap);
+-                taken+=gap;pos=(start+count)*page;
++                taken+=gap;pos=start+count;
+             }
+             std::memcpy(literals+taken,x.data()+pos,n-pos);taken+=n-pos;
+             need(taken==n-map.removed);
+             if(direct){out[12]=0;return finish(Pages,prefix+taken);}
+             size_t z=taken>=131072?base.pack({temp.data(),taken},{temp.data()+frame,room}):0;
+             bool compact=z && z<taken;
+-            out[12]=compact;
++            out[12]=B((aligned?0:2)+compact);
+             auto size=compact?z:taken;
+             need(size+prefix<=room);
+             std::memcpy(out.data()+prefix,temp.data()+(compact?frame:0),size);
+@@ -230,18 +236,21 @@ struct Engine{
+         case Pages:{
+             need(s.size()>=5);
+             auto k=load(s.data());B method=s[4];
+-            need(k && k<=n/page && method<=1 && s.size()>=5+6*k);
+-            auto data=s.subspan(5+6*k);
++            const bool aligned=method<2;
++            const size_t width=aligned?6:12;
++            need(k && k<=n/page && method<=3 && s.size()>=5+width*k);
++            auto data=s.subspan(5+width*k);
+             size_t pos=0,removed=0;
+             for(size_t i=0;i<k;++i){
+-                auto q=s.data()+5+6*i;
++                auto q=s.data()+5+width*i;
+                 auto& e=map.edits[i];
+-                e={get<uint16_t>(q),get<uint16_t>(q+2),get<uint16_t>(q+4)};
+-                need(e.first>=pos && e.from<e.first && e.count && e.first+e.count<=n/page);
+-                pos=e.first+e.count;removed+=page*e.count;
++                if(aligned)e={U(page)*get<uint16_t>(q),U(page)*get<uint16_t>(q+2),U(page)*get<uint16_t>(q+4)};
++                else e={load(q),load(q+4),load(q+8)};
++                need(e.first>=pos && e.first<n && e.from<e.first && e.count && e.count<=n-e.first);
++                pos=e.first+e.count;removed+=e.count;
+             }
+             size_t left=n-removed;
+-            if(method){
++            if(method&1){
+                 need(left>=131072 && data.size()>=11 && data.size()<left);
+                 if(temp.empty())temp.resize(frame+room);
+                 base.unpack(data,{temp.data(),left});
+@@ -251,12 +260,12 @@ struct Engine{
+             pos=0;
+             for(size_t i=0;i<k;++i){
+                 auto [start,from,count]=map.edits[i];
+-                auto gap=start*page-pos;
++                auto gap=start-pos;
+                 need(data.size()>=gap);
+                 std::memcpy(y.data()+pos,data.data(),gap);
+                 data=data.subspan(gap);
+-                slide(y,page*start,page*(start-from),page*count);
+-                pos=page*(start+count);
++                slide(y,start,start-from,count);
++                pos=start+count;
+             }
+             need(data.size()==n-pos);
+             std::memcpy(y.data()+pos,data.data(),data.size());break;
+diff --git a/bench.cpp b/bench.cpp
+index d0a10ec..6850f9c 100644
+--- a/bench.cpp
++++ b/bench.cpp
+@@ -52,7 +52,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Api api(argv[1]);auto x=input(argv[2]);
+     unsigned width=std::stoul(argv[3]);int rounds=std::stoi(argv[4]);
+     std::wstring arms=argv[5];need(rounds>=1 && rounds<=32 && !arms.empty());
+-    for(auto c:arms)need(c>=L'0' && c<=L'3');
++    for(auto c:arms)need(c>=L'0' && c<=L'5');
+     if(width==1)need(SetThreadAffinityMask(GetCurrentThread(),1)!=0);
+     auto count=(x.size()+frame-1)/frame;
+     Bytes data((header+room)*count),results(x.size());
+diff --git a/schedule.hpp b/schedule.hpp
+index d7f5e11..0c257ed 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -10,7 +10,7 @@
+ #include <latch>
+ 
+ namespace ast3 {
+-enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3};
++enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5};
+ struct Job {
+     View raw;
+     Out packet;
+@@ -46,7 +46,8 @@ class Pool {
+             if(write){
+                 if(mode!=Reference)j.plan=probe(j.raw);
+                 j.skip=0;
+-                j.length=w.encode(j.raw,j.packet,j.plan,mode==Islands,mode==Islands?&j.skip:nullptr);
++                j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr,
++                    mode==Wide?512:mode==Dense?256:0);
+             }else{
+                 need(j.length<=j.packet.size());
+                 w.decode(j.wire(),j.restored);

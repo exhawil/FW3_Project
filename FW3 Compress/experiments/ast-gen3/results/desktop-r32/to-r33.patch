@@ -1,0 +1,43 @@
+diff --git a/borrow.hpp b/borrow.hpp
+index 73bfaaa..8154030 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -8,24 +8,24 @@ struct Borrow {
+     U back=0,src=0,dst=0,length=0;
+ };
+ struct Links {
+-    static constexpr U limit=4;
++    static constexpr U limit=8;
+     std::array<Borrow,limit> spans{};
+     U count=0,length=0;
+     uint64_t check=0;
+     // The scout visits seeds in order and skips the remainder of a
+     // confirmed match. Keep only disjoint spans and leave a Duo residual.
+-    void offer(Borrow b,U n){
++    void offer(Borrow b,U n,U capacity=4){
+         U cut=count;
+         while(cut && spans[cut-1].dst+spans[cut-1].length>b.dst)--cut;
+         U drop=0;
+         for(U i=cut;i<count;++i)drop+=spans[i].length;
+         if(b.length<=drop)return;
+-        if(cut==limit){
+-            auto low=std::min_element(spans.begin(),spans.end(),
++        if(cut==capacity){
++            auto low=std::min_element(spans.begin(),spans.begin()+capacity,
+                 [](auto a,auto b){return a.length<b.length;});
+             if(low->length>=b.length || length-low->length+b.length>n-131072)return;
+             drop=low->length;
+-            std::move(low+1,spans.end(),low);
++            std::move(low+1,spans.begin()+capacity,low);
+             --cut;
+         }
+         if(length-drop+b.length>n-131072)return;
+@@ -151,7 +151,7 @@ struct Scout {
+                 if constexpr(local)if(len<16384)waste+=len+64;
+                 Borrow b{id-lane,j-before,i-before,len};
+                 if constexpr(multi){
+-                    if(len>=16384)job.borrow.offer(b,U(x.size()));
++                    if(len>=16384)job.borrow.offer(b,U(x.size()),local?8:4);
+                 }else if(len>=65536 && len>job.borrow.length){
+                     job.borrow.spans[0]=b;job.borrow.count=1;job.borrow.length=len;
+                 }

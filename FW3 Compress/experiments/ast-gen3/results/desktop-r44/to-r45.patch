@@ -1,0 +1,39 @@
+diff --git a/bench.cpp b/bench.cpp
+index 226d9ec..e3e6ef0 100644
+--- a/bench.cpp
++++ b/bench.cpp
+@@ -52,7 +52,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Api api(argv[1]);auto x=input(argv[2]);
+     unsigned width=std::stoul(argv[3]);int rounds=std::stoi(argv[4]);
+     std::wstring arms=argv[5];need(rounds>=1 && rounds<=32 && !arms.empty());
+-    for(auto c:arms)need((c>=L'0' && c<=L'9') || (c>=L'A' && c<=L'O'));
++    for(auto c:arms)need((c>=L'0' && c<=L'9') || (c>=L'A' && c<=L'R'));
+     if(width==1)need(SetThreadAffinityMask(GetCurrentThread(),1)!=0);
+     auto count=(x.size()+frame-1)/frame;
+     Bytes data((header+room)*count),results(x.size());
+diff --git a/schedule.hpp b/schedule.hpp
+index 756c86c..eba2e3a 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -13,7 +13,8 @@ namespace ast3 {
+ enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5,Multi=6,Witness=7,Fine=8,Step263=9,
+              Local383=10,Local509=11,Local769=12,Full16=13,Full8=14,Full4=15,Prepared=16,
+              Near=17,Mid=18,Far=19,Budget128=20,Budget64=21,Context64=22,
+-             Line769=23,Line1021=24,Line1531=25};
++             Line769=23,Line1021=24,Line1531=25,
++             Context509=26,Context641=27,Context769=28};
+ // One sequential writer publishes its consumed prefix. No worker may
+ // overwrite a range while an I/O call can still read it.
+ struct WriteFence {
+@@ -96,7 +97,10 @@ class Pool {
+                 auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+                 auto publish=[&](U n){gates[group].publish(n);};
+                 try{
+-                    if(mode==Line769)w.scout.template scan<769,true,true,true,true,16,4096,0,128,true>(range,publish);
++                    if(mode==Context509)w.scout.template scan<509,true,true,true,true,16,4096,255,128,true>(range,publish);
++                    else if(mode==Context641)w.scout.template scan<641,true,true,true,true,16,4096,255,128,true>(range,publish);
++                    else if(mode==Context769)w.scout.template scan<769,true,true,true,true,16,4096,255,128,true>(range,publish);
++                    else if(mode==Line769)w.scout.template scan<769,true,true,true,true,16,4096,0,128,true>(range,publish);
+                     else if(mode==Line1021)w.scout.template scan<1021,true,true,true,true,16,4096,0,128,true>(range,publish);
+                     else if(mode==Line1531)w.scout.template scan<1531,true,true,true,true,16,4096,0,128,true>(range,publish);
+                     else if(mode==Budget128)w.scout.template scan<509,true,true,true,true,16,4096,0,128>(range,publish);

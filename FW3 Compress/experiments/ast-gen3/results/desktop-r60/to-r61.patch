@@ -1,0 +1,249 @@
+diff --git a/build.ps1 b/build.ps1
+index 49fcfcd..f2f7b1f 100644
+--- a/build.ps1
++++ b/build.ps1
+@@ -9,7 +9,7 @@ $dir=New-Item -ItemType Directory -Force -Path $Out
+ $include=(Resolve-Path $Xxh).Path
+ Push-Location -LiteralPath $dir.FullName
+ try{
+-    foreach($item in 'main','bench','check','asan','io-pairs','read-check','read-asan','io-study','io-grid','study-check','study-asan'){
++    foreach($item in 'main','bench','check','asan','io-pairs','read-check','read-asan','io-study','io-grid','study-check','study-asan','parcel','inside-audit','split-audit'){
+         $source=if($item -eq 'asan'){'check'}elseif($item -eq 'read-asan'){'read-check'}elseif($item -eq 'study-asan'){'study-check'}else{$item}
+         $name=if($item -eq 'main'){'ast3'}elseif($item -eq 'check'){'test'}else{$item}
+         $extra=if($item -in 'asan','read-asan','study-asan'){'/fsanitize=address /Zi'}else{''}
+diff --git a/check.cpp b/check.cpp
+index aebb6ab..15464ea 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -282,7 +282,47 @@ static void phaseChecks(Api& api){
+     need(!next.left() && dst.remain.empty() && dst.calls>=47);
+     puts("multi-group relocation, padded prefix overwrite and byte-identical output verified");
+ }
++static void regionChecks(Api& api){
++    Bytes data(groupBytes);
++    std::mt19937 rng(1240);
++    for(size_t i=0;i<data.size();i+=4)put(data.data()+i,U(rng()));
++    auto first=Out(data).first(frame);
++    need(!regionalCut(first).end);
++    for(size_t i=0;i<groupBytes;i+=frame){
++        for(size_t j=i+6*grain;j<i+7*grain;j+=4)data[j]=0;
++    }
++    auto cut=regionalCut(first);
++    need(cut.begin==6*grain && cut.end==7*grain);
++    for(size_t i=0;i<frame;i+=grain){
++        auto x=first.subspan(i,grain);
++        U hits=0;
++        for(size_t k=0;k<16;++k){
++            auto p=x.data()+k*(grain-128)/15;
++            for(size_t j=0;j<32;++j)hits+=!p[j]||p[j]==p[j+4];
++        }
++        need(hits==regionalSignal<16>(x));
++    }
++    Batch batch;
++    for(auto n:{groupBytes,groupBytes-1,frame+1,grain*7+1,grain*4-1}){
++        Counts stats;batch.plan(Out(data).first(n),stats);
++        need(batch.count<=slots && batch.count==batch.jobs.size());
++        if(n==groupBytes)need(batch.count==slots);
++        size_t size=0;
++        for(auto& j:batch.jobs){
++            need(j.raw.data()==data.data()+size && j.raw.size() && j.raw.size()<=frame);
++            size+=j.raw.size();
++        }
++        need(size==n);
++    }
++    Pool<DuoBase> team(7,api);
++    Reader input{data};SlowSink archive;archive.delay=0;
++    auto stats=pack(input,archive,team);need(stats.cuts && !input.left());
++    Reader compressed{archive.data};SlowSink output;output.delay=0;
++    unpack(compressed,output,team);need(!compressed.left() && output.data==data);
++    puts("regional split, 48-slot saturation, partial tails, SIMD agreement and complete file verified");
++}
+ static void alternateChecks(Api& api){
++    regionChecks(api);
+     phaseChecks(api);
+     Bytes source(4*groupBytes);
+     for(size_t i=0;i<source.size()/frame;++i)
+diff --git a/parcel.cpp b/parcel.cpp
+index aed4267..a08c4ca 100644
+--- a/parcel.cpp
++++ b/parcel.cpp
+@@ -13,7 +13,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Packets buffers;Bytes restored(groupBytes);
+     puts("threads,trial,policy,raw,bytes,plan_ms,pack_ms,unpack_ms,parts,links,source,wire");
+     for(int t=-1;t<rounds;++t)for(size_t arm=0;arm<arms.size();++arm){
+-        U mode=arms[(arm+std::max(0,t))%arms.size()]-L'0';need(mode<=3);
++        U mode=arms[(arm+std::max(0,t))%arms.size()]-L'0';need(mode<=1);
+         double plan=0,pack=0,unpack=0;size_t total=24,parts=0,links=0;
+         auto tag=fileMagic^x.size();uint64_t fingerprint=0;
+         Counts stats;Batch batch;
+diff --git a/plan.hpp b/plan.hpp
+index 20fbe44..bc7f7ac 100644
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -46,16 +46,19 @@ inline U weight(View x){
+ // Match the high-nibble statistic used by Duo when routing to its
+ // sparse-match path. Sample exactly the same windows on each prospective part.
+ inline U spread(View x){
++    need(x.size()>=128);
+     U hist[16]{};
+     for(size_t i=0;i<16;++i){
+         auto p=x.data()+i*(x.size()-128)/15;
+         for(U j=0;j<128;++j)++hist[p[j]>>4];
+     }
+     U score=0;
+-    for(auto v:hist)score+=(v-128)*(v-128);
++    for(auto v:hist){int delta=int(v)-128;score+=U(delta*delta);}
+     return score;
+ }
+ template<size_t count> inline U regionalSignal(View x){
++    static_assert(count==4 || count==16);
++    need(x.size()>=128);
+     unsigned hits=0;
+     for(size_t i=0;i<count;++i){
+         auto p=x.data()+(count==4?i*(x.size()/4):i*(x.size()-128)/15);
+@@ -71,22 +74,22 @@ template<size_t count> inline U regionalSignal(View x){
+     return hits;
+ }
+ struct Region{size_t begin=0,end=0;};
+-inline Region regionalCut(View x,U method){
+-    constexpr size_t grain=256u<<10;
++constexpr size_t grain=256u<<10;
++inline Region regionalCut(View x){
+     size_t count=x.size()/grain;
+-    if(!method || count<4 || weight(x)>=12*x.size())return {};
++    if(count<4 || x.size()>frame || weight(x)>=12*x.size())return {};
+     U top=0;size_t at=0;
+-    std::array<U,frame/grain> signals{};
++    // Four probes per cell. Only strong zero or four-byte-lag signals
++    // warrant additional samples.
+     for(size_t i=0;i<count;++i){
+         auto cell=x.subspan(i*grain,grain);
+         if(regionalSignal<4>(cell)<4)continue;
+         U v=regionalSignal<16>(cell);
+-        signals[i]=v;
+         if(v>top){at=i;top=v;}
+     }
+     if(top<24 || spread(x)>=8192)return {};
+     auto score=spread(x.subspan(at*grain,grain));
+-    if(score<(method==1?131072u:method==2?65536u:32768u))return {};
++    if(score<131072)return {};
+     size_t l=at,r=at+1;
+     if(l && regionalSignal<16>(x.subspan((l-1)*grain,grain))>=24)--l;
+     if(r<count && regionalSignal<16>(x.subspan(r*grain,grain))>=24)++r;
+diff --git a/region-panels.ps1 b/region-panels.ps1
+new file mode 100644
+index 0000000..a5bad0a
+--- /dev/null
++++ b/region-panels.ps1
+@@ -0,0 +1,70 @@
++param([string]$Bench,[string]$Output)
++$ErrorActionPreference='Stop'
++$dll="$env:ProgramFiles/FW3 Compress/FW3Ast.dll"
++if((Get-FileHash $dll).Hash -ne '4DB41EEFDCB7982A4FB3E1409EA184C65B4A0D133EEBAA44E23170A1C74DC557'){throw 'Duo'}
++$known=@{}
++foreach($r in Import-Csv (Join-Path $PSScriptRoot 'validation-files.csv')){$known[$r.sha256]=$true}
++function Invoke-Panel([string]$name,[string]$base,[string]$extension){
++    $scratch=Join-Path $Output "$name.bin"
++    $limit=224MB
++    $count=0
++    $file=[IO.File]::Open($scratch,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
++    try{
++        try{
++            $items=Get-ChildItem -LiteralPath $base -Recurse -File -Filter $extension -ErrorAction SilentlyContinue |
++                Where-Object { $_.Length -ge 4096 -and $_.Length -le 128MB -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
++                Sort-Object FullName
++            foreach($item in $items){
++                if($file.Length+$item.Length -gt $limit){continue}
++                $digest=(Get-FileHash -LiteralPath $item.FullName).Hash
++                if($known.ContainsKey($digest)){continue}
++                $known[$digest]=$true
++                $src=[IO.File]::OpenRead($item.FullName)
++                try{$src.CopyTo($file)}finally{$src.Dispose()}
++                $count++
++            }
++        }finally{$file.Dispose()}
++        $bytes=(Get-Item $scratch).Length
++        if($bytes -lt 8MB){throw 'small panel'}
++        "$name $count $bytes $((Get-FileHash $scratch).Hash)" |Add-Content -Encoding ascii "$Output/panels.txt"
++        Measure-Stream $name $scratch
++        if($name -ne 'hold-pdb'){[IO.File]::Move($scratch,(Join-Path $Output "$name.data"))}
++    }finally{if(Test-Path -LiteralPath $scratch){Remove-Item -LiteralPath $scratch}}
++}
++function Measure-Stream([string]$name,[string]$scratch){
++        foreach($n in 20,1){
++            & $Bench $dll $scratch $n 4 '01' |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
++            if($LASTEXITCODE){throw 'bench'}
++        }
++}
++$Output=(Resolve-Path -LiteralPath $Output).Path
++$cab=Join-Path $Output 'hold-cab.data'
++$sys=Join-Path $Output 'hold-drivers.data'
++$mix=Join-Path $Output 'mixed.bin'
++foreach($file in $cab,$sys,$mix){if(Test-Path -LiteralPath $file){throw 'new output required'}}
++try{
++    Invoke-Panel 'hold-cab' "$env:windir/System32" '*.cab'
++    Invoke-Panel 'hold-drivers' "$env:windir/System32/DriverStore/FileRepository" '*.sys'
++    Invoke-Panel 'hold-pdb' "${env:ProgramFiles(x86)}/Microsoft Visual Studio/2022/BuildTools" '*.pdb'
++    # Independently chosen lengths. Alternate compressed and structured data,
++    # keeping all bytes in their original order within each source.
++    $rnd=[Random]::new(3301)
++    $a=[IO.File]::OpenRead($cab)
++    try{
++        $b=[IO.File]::OpenRead($sys)
++        try{
++            $o=[IO.File]::Open($mix,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
++            try{
++                $buf=New-Object byte[] (6MB)
++                while($a.Position -lt $a.Length -and $b.Position -lt $b.Length){
++                    $n=$a.Read($buf,0,$rnd.Next(2MB,6MB));$o.Write($buf,0,$n)
++                    $n=$b.Read($buf,0,$rnd.Next(128KB,768KB));$o.Write($buf,0,$n)
++                }
++            }finally{$o.Dispose()}
++        }finally{$b.Dispose()}
++    }finally{$a.Dispose()}
++    "mixed $((Get-Item $mix).Length) $((Get-FileHash $mix).Hash)"|Add-Content -Encoding ascii "$Output/panels.txt"
++    Measure-Stream 'mixed' $mix
++}finally{
++    foreach($file in $cab,$sys,$mix){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file}}
++}
+diff --git a/stream.hpp b/stream.hpp
+index 9899847..5074d46 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -5,7 +5,7 @@
+ namespace ast3 {
+ // A group has a bounded working set. Vary the frame sizes inside the
+ // group. Unrelated frames in subsequent groups never need a prefix.
+-constexpr size_t groupBytes=80u<<20,slots=48,grain=256u<<10;
++constexpr size_t groupBytes=80u<<20,slots=48;
+ constexpr U alias=1u<<31;
+ constexpr uint64_t fileMagic=0x0001003354534146ULL;
+ struct Counts{size_t jobs=0,cuts=0,reused=0,saved=0,links=0,omitted=0;};
+@@ -64,7 +64,7 @@ struct Batch {
+     std::vector<Job> jobs;
+     std::array<U,slots> codes{};
+     size_t count=0;
+-    void plan(Out data,Counts& stats,U regions=0){
++    void plan(Out data,Counts& stats,bool regions=true){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
+         size_t parent=0,forced=0;
+@@ -77,14 +77,17 @@ struct Batch {
+                 n=forced;forced=0;
+             }else if(count+1+(data.size()-parent+frame-1)/frame<slots){
+                 n=boundary(data.first(parent));
++                // Reserve both optional cuts and all still-unseen frames.
+                 if(fresh && regions && count+3+(data.size()-parent+frame-1)/frame<=slots){
+-                    auto region=regionalCut(data.first(parent),regions);
++                    auto region=regionalCut(data.first(parent));
+                     if(region.end){
++                        need(region.begin<region.end && region.end<=parent);
+                         n=region.begin?region.begin:region.end;
+                         if(region.begin)forced=region.end-region.begin;
+                     }
+                 }
+             }
++            need(n && n<=parent);
+             stats.cuts+=n<parent;
+             parent-=n;
+             auto v=data.first(n);

@@ -1,0 +1,122 @@
+diff --git a/io-study.cpp b/io-study.cpp
+index 0a02aca..e64391b 100644
+--- a/io-study.cpp
++++ b/io-study.cpp
+@@ -54,23 +54,6 @@ struct StudyOutput:Output {
+     bool aligned;
+     StudyOutput(const fs::path& path,wchar_t mode):Output(path,true),aligned(mode==L'F'||mode==L'G'){}
+     bool alignDirect()const{return aligned;}
+-    void sendPacket(Out padded){
+-        static_assert(page==block);
+-        need(padded.size()>=page+header);
+-        auto x=padded.subspan(page);
+-        if(x[11]!=Direct || used>=block || uintptr_t(x.data())%block!=used){
+-            write(x);
+-            return;
+-        }
+-        // Only the fence owner may touch the bytes preceding a packet.
+-        auto head=padded.subspan(page-used);
+-        if(used)std::memcpy(head.data(),staging,used);
+-        size_t n=head.size()/block*block;
+-        issue(head.first(n));
+-        bytes+=n-used;
+-        used=0;
+-        write(head.subspan(n));
+-    }
+ };
+ #ifndef AST3_INPUT_TEST
+ int wmain(int argc,wchar_t** argv)try{
+diff --git a/main.cpp b/main.cpp
+index 95560d0..ebe3836 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -190,6 +190,24 @@ struct Output:File{
+             if(used==chunk){issue({staging,chunk});used=0;}
+         }
+     }
++    bool alignDirect()const{return uncached;}
++    void sendPacket(Out padded){
++        static_assert(page==block);
++        need(padded.size()>=page+header);
++        auto x=padded.subspan(page);
++        if(!uncached || x.size()<block || x[11]!=Direct || used>=block || uintptr_t(x.data())%block!=used){
++            write(x);
++            return;
++        }
++        // Only the fence owner may touch the bytes preceding a packet.
++        auto head=padded.subspan(page-used);
++        if(used)std::memcpy(head.data(),staging,used);
++        size_t n=head.size()/block*block;
++        issue(head.first(n));
++        bytes+=n-used;
++        used=0;
++        write(head.subspan(n));
++    }
+     void commit(const fs::path& target){
+         if(used){
+             auto aligned=(used+block-1)&~(block-1);
+diff --git a/study-check.cpp b/study-check.cpp
+index cccedbc..c8fe0cc 100644
+--- a/study-check.cpp
++++ b/study-check.cpp
+@@ -2,6 +2,44 @@
+ #include "io-study.cpp"
+ #include <winioctl.h>
+ 
++// Exercise carry, aligned bulk, mismatched offsets, the buffered remainder
++// and the final EOF correction below the codec layer.
++static void checkOutput(){
++    constexpr size_t step=page*2+1;
++    auto path=fs::absolute(L"ast3-sector-"+std::to_wstring(GetCurrentProcessId())+L".bin");
++    auto tmp=path;tmp+=L".part";
++    struct Cleanup{fs::path name;bool mine=false;~Cleanup(){if(mine)DeleteFileW(name.c_str());}} cleanup{path};
++    std::vector<B> expected,buf(3*page+step);
++    expected.reserve(step*(page+3));
++    {
++        Output out(tmp,true);
++        for(size_t i=0;i<page+3;++i){
++            size_t phase=i<page?i:7;
++            size_t off=page+((phase-uintptr_t(buf.data()))&(page-1));
++            auto x=Out(buf).subspan(off,step);
++            for(size_t j=0;j<step;++j)x[j]=B(i*31+j*19+(i>>8));
++            x[11]=i==page+1?Duo:Direct;
++            expected.insert(expected.end(),x.begin(),x.end());
++            if(i<page)need(out.used==i);
++            out.sendPacket(Out(buf).subspan(off-page,page+step));
++            if(i<page)need(out.used==(i+1)%page);
++            need(out.bytes==expected.size() && !std::memcmp(expected.data()+i*step,x.data(),step));
++        }
++        out.commit(path);
++        cleanup.mine=true;
++    }
++    {
++        Input f(path);
++        need(f.left()==expected.size());
++        for(size_t off=0;off<expected.size();off+=step){
++            f.read(Out(buf).first(step));
++            need(!std::memcmp(buf.data(),expected.data()+off,step));
++        }
++        need(!f.left());
++    }
++    win(DeleteFileW(path.c_str()));cleanup.mine=false;
++    puts("4096 packet phases, fallbacks, final length and complete output verified");
++}
+ int wmain()try{
+     auto path=fs::absolute(L"ast3-direct-"+std::to_wstring(GetCurrentProcessId())+L".bin");
+     constexpr uint64_t pos=(1ull<<32)-(8u<<20);
+@@ -20,7 +58,7 @@ int wmain()try{
+         win(WriteFile(f.h,source.data(),DWORD(source.size()),&size,nullptr));
+         need(size==source.size());
+     }
+-    for(auto mode:std::wstring(L"ABCD"))for(bool boost:{false,true}){
++    for(auto mode:std::wstring(L"ABCDEFG"))for(bool boost:{false,true}){
+         StudyInput in(path,mode);
+         need(in.left()==pos+source.size());
+         auto read=[&](size_t n,bool bad){
+@@ -45,5 +83,6 @@ int wmain()try{
+     }
+     win(DeleteFileW(path.c_str()));cleanup.mine=false;
+     puts("Direct input alignment, 4 GiB, split points, stale length, completion drain and recovery passed");
++    checkOutput();
+     return 0;
+ }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}

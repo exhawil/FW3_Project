@@ -1,0 +1,87 @@
+diff --git a/sparse-audit.cpp b/sparse-audit.cpp
+index 918214d..fd4df11 100644
+--- a/sparse-audit.cpp
++++ b/sparse-audit.cpp
+@@ -13,7 +13,7 @@ int wmain(int argc,wchar_t** argv)try{
+     int rounds=std::stoi(argv[3]);need(rounds>0 && rounds<=16);
+     Bytes ref(room),buf(room),out(frame);std::vector<U> table;
+     Counts stats;
+-    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<1>,sparse::encode<2>,sparse::encode<3>,sparse::encode<7>};
++    Fn fn[]={nullptr,sparse::encode<0>,sparse::encode<8>,sparse::encode<10>,sparse::encode<14>,sparse::encode<3>};
+     puts("pos,n,trial,arm,bytes,records,pack_us,unpack_us,wire");
+     for(size_t i=0;i<x.size();i+=groupBytes){
+         auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
+diff --git a/sparse.hpp b/sparse.hpp
+index fcbd393..c2671fc 100644
+--- a/sparse.hpp
++++ b/sparse.hpp
+@@ -35,6 +35,23 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+         if(gap)copy(dst.data()+used,base+anchor,gap);
+         used+=gap;++count;anchor=end;
+     };
++    auto resume=[&](size_t stop){
++        if(!previous)return;
++        while(stop-anchor>=12 && s.size()-anchor>=32){
++            size_t offset=anchor;
++            auto m=starts(base+offset,previous);
++            if constexpr(mode&4){
++                if(!m && stop-anchor>=52){
++                    offset+=20;m=starts(base+offset,previous);
++                }
++            }
++            if(!m)break;
++            auto a=offset+std::countr_zero(m);
++            if(a+12>stop)break;
++            auto n=islands::rightMatch(base+a,base+a-previous,stop-a);
++            emit(a,a+n,previous);
++        }
++    };
+     size_t i=0;
+     while(i+39<=s.size()){
+         auto bits=flat::cluster<false>(base+i);
+@@ -54,13 +71,15 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+             auto forward=islands::rightMatch(p,q,s.size()-pos);
+             if(back+forward<12)continue;
+             auto distance=pos-prev,first=pos-back;
++            if constexpr(mode&8)resume(first);
+             if constexpr(mode&2){
+                 Span pending[4];U n=0;
+                 size_t end=first,left=std::max(anchor,distance);
+-                while(end-left>=32 && n<4){
++                while(end-left>=12 && end>=distance+32 && n<4){
+                     auto m=starts(base+end-32,distance);
+                     if(!m)break;
+                     size_t tail=end-32+(31-std::countl_zero(m))+12;
++                    if(tail<left+12)break;
+                     auto a=base+tail;
+                     size_t len=islands::leftMatch(a,a-distance,tail-left);
+                     end=tail-len;
+@@ -69,26 +88,13 @@ inline size_t parse(View s,Out dst,U* table,uint64_t& digest){
+                 while(n){auto z=pending[--n];emit(z.start,z.end,distance);}
+             }
+             emit(first,pos+forward,distance);
+-            if constexpr(mode&1){
+-                while(s.size()-anchor>=32){
+-                    size_t offset=anchor;
+-                    auto m=starts(base+offset,distance);
+-                    if constexpr(mode&4){
+-                        if(!m && s.size()-anchor>=52){
+-                            offset+=20;m=starts(base+offset,distance);
+-                        }
+-                    }
+-                    if(!m)break;
+-                    auto a=offset+std::countr_zero(m);
+-                    auto n=islands::rightMatch(base+a,base+a-distance,s.size()-a);
+-                    emit(a,a+n,distance);
+-                }
+-            }
++            if constexpr(mode&1)resume(s.size());
+             if(anchor>=i+32)break;
+             bits&=~0u<<unsigned(anchor-i);
+         }
+         i=std::max(i+32,anchor);
+     }
++    if constexpr(mode&8)resume(s.size());
+     islands::put(dst.data(),count);
+     if(anchor<s.size())copy(dst.data()+used,base+anchor,s.size()-anchor);
+     digest=copy.finish();

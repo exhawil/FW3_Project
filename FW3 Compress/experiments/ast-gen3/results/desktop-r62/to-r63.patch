@@ -1,0 +1,120 @@
+diff --git a/route-audit.cpp b/route-audit.cpp
+new file mode 100644
+index 0000000..1941a36
+--- /dev/null
++++ b/route-audit.cpp
+@@ -0,0 +1,71 @@
++// Hold bytes and the original packet boundaries fixed while changing only
++// the profile decision in an isolated, otherwise identical Duo build.
++#define wmain bench_entry
++#include "bench.cpp"
++#undef wmain
++#include "stream.hpp"
++#include <map>
++using Input=View;
++#include "../ast-research/profile.hpp"
++#include "../ast-research/wide-policy.hpp"
++int wmain(int argc,wchar_t** argv)try{
++    need(argc==5 && SetThreadAffinityMask(GetCurrentThread(),1));
++    Api stock(argv[1]),test(fs::absolute(argv[2]).c_str());
++    auto select=(void(*)(unsigned))GetProcAddress(test.mod,"AstRoute");need(select);
++    Engine<DuoBase> original(stock),trial(test);
++    Bytes x=input(argv[3]),a(room+header),b(room+header),out(frame);
++    auto digest=hash(x);int rounds=std::stoi(argv[4]);need(rounds>0 && rounds<=8);
++    std::map<std::pair<size_t,size_t>,U> ranges;
++    Counts stats;
++    for(size_t i=0;i<x.size();i+=groupBytes){
++        auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
++        Batch first,second;
++        first.plan(data,stats);second.plan<true>(data,stats);
++        for(auto& j:first.jobs)ranges[{j.raw.data()-x.data(),j.raw.size()}]|=1;
++        for(auto& j:second.jobs)ranges[{j.raw.data()-x.data(),j.raw.size()}]|=2;
++    }
++    puts("pos,n,layouts,profile,votes,spread,weight,peak,zeros,adjacent,rep,trial,mode,bytes,kind,prefix,code,pack_us,unpack_us,wire");
++    for(auto [range,layouts]:ranges){
++        auto [at,n]=range;
++        auto s=View(x).subspan(at,n);auto restored=Out(out).first(n);
++        auto plan=probe(s);
++        size_t skip=0;
++        auto z=original.encode(s,a,plan,true,&skip);
++        auto ref=View(a).subspan(skip,z);
++        unsigned score=n>=128?spread(s):0,peak=0,zeros=0,adj=0,rep=0;
++        std::array<U,2048> slots{};
++        for(size_t k=0;k+grain<=n;k+=grain)peak=std::max(peak,spread(s.subspan(k,grain)));
++        if(n>=128)for(U i=0;i<32;++i){
++            auto p=s.data()+i*(n-128)/31;
++            for(U k=0;k<128;k+=4){
++                auto v=load(p+k);
++                zeros+=!v;
++                adj+=k && v==load(p+k-4);
++                auto& cell=slots[(v*2654435761u)>>21];
++                rep+=cell==v && v;cell=v;
++            }
++        }
++        unsigned profile=selectProfile(s),votes=wide::votes(s.data(),n);
++        const U modes[]={0,42,74,77};
++        for(int r=-1;r<rounds;++r)for(int k=0;k<4;++k){
++            auto mode=modes[(k+std::max(r,0))%4];
++            select(mode);
++            auto start=Clock::now();
++            auto size=trial.encode(s,b,plan,true,&skip);
++            auto wire=View(b).subspan(skip,size);
++            auto encoded=Clock::now();
++            original.decode(wire,restored);
++            auto end=Clock::now();
++            need(!std::memcmp(restored.data(),s.data(),n));
++            if(!mode || mode==profile)need(size==z && !std::memcmp(wire.data(),ref.data(),size));
++            auto type=wire[11];
++            printf("%zu,%zu,%u,%u,%u,%u,%zu,%u,%u,%u,%u,%d,%u,%zu,%d,%u,%u,%.3f,%.3f,%016llx\n",
++                   at,n,layouts,profile,votes,score,weight(s)/n,peak,zeros,adj,rep,r,mode,size,
++                   int(type),type==Duo?U(wire[header]):0,type==Duo?U(wire[header+9]):0,
++                   ms(encoded-start)*1e3,ms(end-encoded)*1e3,(unsigned long long)hash(wire));
++        }
++        fflush(stdout);
++    }
++    need(hash(x)==digest);
++    return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/route-build.ps1 b/route-build.ps1
+new file mode 100644
+index 0000000..3dfd217
+--- /dev/null
++++ b/route-build.ps1
+@@ -0,0 +1,23 @@
++param([Parameter(Mandatory)][string]$Scratch,
++      [string]$Vcvars="C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat")
++$ErrorActionPreference='Stop'
++$homeDir=(Resolve-Path "$PSScriptRoot/../..").Path
++$llvm=((Get-Content "$homeDir/build/CMakeCache.txt" | Where-Object { $_.StartsWith('AST_LLVM_DIR:PATH=') }) -split '=',2)[1]
++if(!(Test-Path "$llvm/clang-cl.exe")){throw 'Configure the application build first'}
++$work=(New-Item -ItemType Directory -Path $Scratch).FullName
++$src=New-Item -ItemType Directory "$work/src/ast"
++$lab=New-Item -ItemType Directory "$work/experiments/ast-research"
++$vendor=New-Item -ItemType Directory "$work/vendor/ast1989"
++Copy-Item "$homeDir/vendor/ast1989/lib" $vendor -Recurse
++Copy-Item "$homeDir/src/ast/duo-api.cpp","$homeDir/src/ast/codecs.h","$homeDir/src/ast/build-duo.ps1" $src
++Get-ChildItem "$homeDir/experiments/ast-research" -File |
++    Where-Object Extension -in '.hpp','.h','.inc','.ps1','.cpp','.c' | Copy-Item -Destination $lab
++$file=Join-Path $lab 'profile.hpp'
++$body=[IO.File]::ReadAllText($file)
++if(!$body.Contains('static unsigned selectProfile(Input src)')){throw 'profile source changed'}
++$body=$body.Replace('static unsigned selectProfile(Input src)','static unsigned stockProfile(Input src)')
++[IO.File]::WriteAllText($file,$body+[environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot/route-hook.hpp"))
++$env:TEMP=$env:TMP=$work
++& "$src/build-duo.ps1" -Out $work -Llvm $llvm -Vcvars $Vcvars -Xxh "$homeDir/build/_deps/engine_xxhash-src"
++Copy-Item "$work/FW3Ast.dll" "$work/route.dll"
++Get-FileHash "$work/route.dll"
+diff --git a/route-hook.hpp b/route-hook.hpp
+new file mode 100644
+index 0000000..0a9ba69
+--- /dev/null
++++ b/route-hook.hpp
+@@ -0,0 +1,8 @@
++// Only included by the isolated lab build after the original classifier.
++static thread_local unsigned overrideProfile=0;
++extern "C" __declspec(dllexport) void AstRoute(unsigned mode){
++    overrideProfile=mode;
++}
++static unsigned selectProfile(Input src){
++    return overrideProfile && src.size()>=131072?overrideProfile:stockProfile(src);
++}

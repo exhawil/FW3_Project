@@ -1,0 +1,144 @@
+diff --git a/file-pairs.ps1 b/file-pairs.ps1
+new file mode 100644
+index 0000000..265cbf0
+--- /dev/null
++++ b/file-pairs.ps1
+@@ -0,0 +1,29 @@
++param([string]$Control,[string]$Candidate,[string]$Source,[string]$Work)
++$ErrorActionPreference='Stop'
++$readers=@((Resolve-Path -LiteralPath $Control).Path,(Resolve-Path -LiteralPath $Candidate).Path)
++$inputPath=(Resolve-Path -LiteralPath $Source).Path
++$original=(Get-FileHash -LiteralPath $inputPath).Hash
++$dir=New-Item -ItemType Directory -Path $Work
++$wire=Join-Path $dir.FullName 'trial.ag3'
++$raw=Join-Path $dir.FullName 'trial.bin'
++'trial,arm,source_hash,bytes,pack_ms,unpack_ms'
++for($i=-1;$i -lt 4;$i++){
++    foreach($arm in 0,1){
++        $idx=($arm+[math]::Max(0,$i))%2
++        $exe=$readers[$idx]
++        $clock=[Diagnostics.Stopwatch]::StartNew()
++        $null=& $exe pack $inputPath $wire
++        if($LASTEXITCODE){throw 'pack failed'}
++        $p=$clock.Elapsed.TotalMilliseconds
++        $clock.Restart()
++        $null=& $exe unpack $wire $raw
++        if($LASTEXITCODE){throw 'unpack failed'}
++        $u=$clock.Elapsed.TotalMilliseconds
++        $null=& "$env:SystemRoot/System32/fc.exe" /b $inputPath $raw
++        if($LASTEXITCODE){throw 'restored bytes differ'}
++        $bytes=(Get-Item -LiteralPath $wire).Length
++        [string]::Format([cultureinfo]::InvariantCulture,'{0},{1},{2},{3},{4:F4},{5:F4}',$i,$idx,$original,$bytes,$p,$u)
++        Remove-Item -LiteralPath $wire,$raw
++    }
++}
++if((Get-FileHash -LiteralPath $inputPath).Hash -ne $original){throw 'source changed'}
+diff --git a/schedule.hpp b/schedule.hpp
+index fba2b78..9ad396d 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -34,7 +34,14 @@ class Pool {
+     std::span<Job> jobs;
+     std::barrier<> sync;
+     std::latch ready{1};
+-    bool abortLaunch=false,stop=false,write=false,repair=false;
++    bool abortLaunch=false,stop=false,write=false;
++    struct Node {
++        size_t child=SIZE_MAX,next=SIZE_MAX;
++        std::atomic<bool> arrived{false};
++    };
++    std::unique_ptr<Node[]> nodes;
++    size_t allocated=0;
++    bool linked=false;
+     struct alignas(64) Gate {
+         std::atomic<U> count{0};
+         void publish(U n){count.store(n,std::memory_order_release);count.notify_all();}
+@@ -56,11 +63,6 @@ class Pool {
+         auto& w=*workers[id];
+         for(;;){
+             auto k=cursor.fetch_add(1,std::memory_order_relaxed);
+-            if(repair){
+-                if(k>=scans.size())break;
+-                restore(scans[k]);
+-                continue;
+-            }
+             if(k<scans.size()){
+                 auto group=scans[k],start=group*cohort;
+                 auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+@@ -87,6 +89,7 @@ class Pool {
+                 j.borrow={};
+                 if(j.wire()[11]==Linked)j.borrow=w.residual(j.wire(),j.restored);
+                 else w.decode(j.wire(),j.restored);
++                if(linked)finish(order[k],0);
+             }
+         }
+     }
+@@ -135,7 +138,31 @@ public:
+             if(high>2*low && high>4*frame)
+                 std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return cost(a)>cost(b);});
+         }
+-        scans.clear();repair=false;
++        scans.clear();linked=false;
++        if(!write){
++            for(size_t i=0;i<jobs.size();++i){
++                auto wire=jobs[i].wire();
++                need(wire.size()>=header);
++                if(wire[11]!=Linked)continue;
++                if(!linked){
++                    linked=true;
++                    if(allocated<jobs.size()){
++                        nodes=std::make_unique<Node[]>(jobs.size());
++                        allocated=jobs.size();
++                    }
++                    for(size_t k=0;k<jobs.size();++k){
++                        nodes[k].child=nodes[k].next=SIZE_MAX;
++                        nodes[k].arrived.store(false,std::memory_order_relaxed);
++                    }
++                }
++                // Only validated, strictly backward indices may form edges.
++                need(wire.size()>=header+35);
++                U back=load(wire.last(16).data());
++                need(back && back<=i%cohort);
++                nodes[i].next=nodes[i-back].child;
++                nodes[i-back].child=i;
++            }
++        }
+         if(write && mode>=Wide){
+             size_t count=(jobs.size()+cohort-1)/cohort;
+             if(count>capacity){gates=std::make_unique<Gate[]>(count);capacity=count;}
+@@ -154,25 +181,24 @@ public:
+                 std::stable_sort(order.begin(),order.end(),[](auto a,auto b){return a%cohort<b%cohort;});
+         }
+         dispatch();
+-        if(!write){
+-            for(size_t i=0;i<jobs.size();++i)if(jobs[i].borrow.length &&
+-                (scans.empty() || scans.back()!=i/cohort))scans.push_back(i/cohort);
+-            if(scans.size()==1)restore(scans.front());
+-            else if(!scans.empty()){repair=true;dispatch();}
+-        }
+     }
+ private:
+-    void restore(size_t group){
+-        for(size_t i=group*cohort;i<std::min(jobs.size(),(group+1)*cohort);++i){
+-            auto& j=jobs[i];auto b=j.borrow;
+-            if(!b.length)continue;
+-            need(b.back<=i%cohort);
++    // The second arrival owns the splice. Either its source or its
++    // residual can finish first. No waiting and no serial validation pass.
++    void finish(size_t i,size_t depth){
++        need(depth<cohort);
++        auto& j=jobs[i];
++        if(j.wire()[11]==Linked){
++            if(!nodes[i].arrived.exchange(true,std::memory_order_acq_rel))return;
++            auto b=j.borrow;
++            need(b.length && b.back && b.back<=i%cohort);
+             auto src=jobs[i-b.back].restored;
+             need(b.src<src.size() && b.length<=src.size()-b.src);
+             auto fragment=src.subspan(b.src,b.length);
+             std::memcpy(j.restored.data()+b.dst,fragment.data(),b.length);
+             need(hash(j.restored)==b.check);
+         }
++        for(auto k=nodes[i].child;k!=SIZE_MAX;k=nodes[k].next)finish(k,depth+1);
+     }
+     void dispatch(){
+         cursor.store(0,std::memory_order_relaxed);

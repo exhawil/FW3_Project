@@ -1,0 +1,506 @@
+diff --git a/bench.cpp b/bench.cpp
+index d0a10ec..943f303 100644
+--- a/bench.cpp
++++ b/bench.cpp
+@@ -52,7 +52,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Api api(argv[1]);auto x=input(argv[2]);
+     unsigned width=std::stoul(argv[3]);int rounds=std::stoi(argv[4]);
+     std::wstring arms=argv[5];need(rounds>=1 && rounds<=32 && !arms.empty());
+-    for(auto c:arms)need(c>=L'0' && c<=L'3');
++    for(auto c:arms)need(c>=L'0' && c<=L'5');
+     if(width==1)need(SetThreadAffinityMask(GetCurrentThread(),1)!=0);
+     auto count=(x.size()+frame-1)/frame;
+     Bytes data((header+room)*count),results(x.size());
+@@ -63,15 +63,15 @@ int wmain(int argc,wchar_t** argv)try{
+     }
+     auto original=hash(x);
+     Pool<DuoBase> team(width,api);
+-    puts("threads,trial,policy,raw,bytes,pack_ms,unpack_ms,duo,raw_blocks,cycle,linear,pages,repair,direct,peak_ws,source,wire");
++    puts("threads,trial,policy,raw,bytes,pack_ms,unpack_ms,duo,raw_blocks,cycle,linear,pages,repair,direct,peak_ws,source,wire,linked");
+     for(int t=-1;t<rounds;++t)for(size_t k=0;k<arms.size();++k){
+         auto m=arms[(k+size_t(t<0?0:t))%arms.size()]-L'0';
+         auto a=Clock::now();
+         team.run(jobs,Policy(m),true);
+         auto b=Clock::now();
+-        U tags[7]{};size_t z=0;uint64_t fingerprint=0;
++        U tags[8]{};size_t z=0;uint64_t fingerprint=0;
+         for(auto& j:jobs){
+-            need(j.length && j.length<=j.packet.size() && j.wire()[11]<=Direct);
++            need(j.length && j.length<=j.packet.size() && j.wire()[11]<=Linked);
+             ++tags[j.wire()[11]];z+=j.length;
+             fingerprint=hash(j.wire(),fingerprint);
+         }
+@@ -82,9 +82,9 @@ int wmain(int argc,wchar_t** argv)try{
+         need(x==results && hash(x)==original);
+         PROCESS_MEMORY_COUNTERS mem{};
+         need(K32GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof mem));
+-        printf("%u,%d,%d,%zu,%zu,%.6f,%.6f,%u,%u,%u,%u,%u,%u,%u,%zu,%016llx,%016llx\n",
++        printf("%u,%d,%d,%zu,%zu,%.6f,%.6f,%u,%u,%u,%u,%u,%u,%u,%zu,%016llx,%016llx,%u\n",
+                width,t,m,x.size(),z,ms(b-a),ms(d-c),tags[0],tags[1],tags[2],tags[3],tags[4],tags[5],tags[6],
+-               mem.PeakWorkingSetSize,(unsigned long long)original,(unsigned long long)fingerprint);
++               mem.PeakWorkingSetSize,(unsigned long long)original,(unsigned long long)fingerprint,tags[7]);
+         std::fflush(stdout);
+     }
+     return 0;
+diff --git a/borrow.hpp b/borrow.hpp
+new file mode 100644
+index 0000000..36fe65f
+--- /dev/null
++++ b/borrow.hpp
+@@ -0,0 +1,79 @@
++#pragma once
++#include "plan.hpp"
++#include <memory>
++namespace ast3 {
++// References use the order of unique jobs, never the completion order.
++constexpr size_t cohort=20;
++struct Borrow {
++    U back=0,src=0,dst=0,length=0;
++    uint64_t check=0;
++};
++struct Scout {
++    std::unique_ptr<U[]> slots;
++    static bool structured(View x){
++        if(x.size()<262144)return false;
++        unsigned zeros=0;
++        uint64_t high=0;
++        for(U i=0;i<8;++i){
++            auto p=x.data()+i*(x.size()-32)/7;
++            for(U j=0;j<32;j+=8){
++                auto v=key(p+j);
++                high|=v;
++                zeros+=std::popcount((v-0x0101010101010101ULL)&~v&0x8080808080808080ULL);
++            }
++        }
++        return zeros>=6 && zeros<220 && (high&0x8080808080808080ULL);
++    }
++    template<U step> void scan(auto jobs,auto publish){
++        constexpr U cells=1u<<17,div=1u<<14,mask=(1u<<19)-1;
++        static_assert(frame/step<div);
++        need(jobs.size()<=cohort);
++        bool ready=false;
++        for(U id=0;id<jobs.size();++id){
++            if(id)publish(id);
++            auto& job=jobs[id];
++            job.borrow={};
++            auto x=job.raw;
++            if(!structured(x))continue;
++            if(!ready){
++                if(!slots)slots=std::make_unique_for_overwrite<U[]>(cells);
++                std::fill_n(slots.get(),cells,0u);
++                ready=true;
++            }
++            // A distinct slope per frame over a prime stripe width.
++            // For any pair, even a non-aligned shift can yield equal seeds.
++            auto at=[](U stripe,U lane){return stripe*step+(stripe*(lane+1))%step;};
++            auto p=x.data();
++            U end=0,attempts=0;
++            for(U k=0;(k+1)*step+15<=x.size();++k){
++#if defined(__AVX2__) || defined(_M_AVX2)
++                if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
++#endif
++                U i=at(k,id);
++                auto bits=key(p+i);
++                auto hash=bits*0x9e3779b185ebca87ULL;
++                auto& slot=slots[hash>>47];
++                U old=slot,tag=U(hash)&~mask;
++                slot=tag|((id+1)*div+k);
++                if(((old^tag)&~mask) || !old || i<end)continue;
++                U lane=(old&mask)/div-1;
++                if(lane>=id)continue;
++                auto y=jobs[lane].raw;
++                U j=at(old%div,lane);
++                auto q=y.data();
++                if(key(q+j)!=bits || bits==key(p+i+1) || key(p+i+8)!=key(q+j+8))continue;
++                if(++attempts>128)break;
++                U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));
++                while(before+8<=std::min(i,j) && key(p+i-before-8)==key(q+j-before-8))before+=8;
++                while(before<std::min(i,j) && p[i-before-1]==q[j-before-1])++before;
++                while(after+8<=limit && key(p+i+after)==key(q+j+after))after+=8;
++                while(after<limit && p[i+after]==q[j+after])++after;
++                end=i+after;
++                U len=std::min(U(x.size()-131072),before+after);
++                if(len>=65536 && len>job.borrow.length)
++                    job.borrow={id-lane,j-before,i-before,len};
++            }
++        }
++    }
++};
++}
+diff --git a/check.cpp b/check.cpp
+index fca399f..7b25c90 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -4,6 +4,52 @@
+ #include <cstdio>
+ using namespace ast3;
+ using Bytes=std::vector<B>;
++static void linkedChecks(Api& api){
++    constexpr size_t n=2u<<20,cut=900013;
++    Bytes src(n*3),wire((header+room)*3),out(n*3);
++    std::mt19937 rng(5753);
++    for(size_t i=0;i<src.size();i+=4)put(src.data()+i,U(rng()&0x00ffffff));
++    std::memcpy(src.data()+n+127,src.data()+269,cut);
++    std::memcpy(src.data()+3*n-cut,src.data()+n+127,cut);
++    Job jobs[3]{};
++    for(size_t i=0;i<3;++i){
++        jobs[i].raw=View(src).subspan(i*n,n);
++        jobs[i].packet=Out(wire).subspan(i*(header+room),header+room);
++        jobs[i].restored=Out(out).subspan(i*n,n);
++    }
++    unsigned rejected=0;
++    uint64_t first=0;
++    for(unsigned width:{1,2,7,20}){
++        Pool<DuoBase> pool(width,api);
++        pool.run(jobs,Dense,true);
++        need(jobs[1].wire()[11]==Linked && jobs[2].wire()[11]==Linked);
++        uint64_t digest=0;
++        for(auto& j:jobs)digest=hash(j.wire(),digest);
++        if(width==1)first=digest;
++        need(first==digest);
++        pool.run(jobs,Islands,false);need(src==out);
++        auto packet=jobs[1].wire();
++        auto end=packet.last(24);
++        auto reject=[&](U pos,U value){
++            auto old=load(end.data()+pos);
++            put(end.data()+pos,value);
++            seal(packet,Linked,n,packet.size()-header);
++            bool failed=false;
++            try{pool.run(jobs,Islands,false);}catch(const std::runtime_error&){failed=true;}
++            need(failed);++rejected;
++            put(end.data()+pos,old);
++            seal(packet,Linked,n,packet.size()-header);
++        };
++        reject(0,load(end.data())^1);
++        reject(8,0);reject(8,2);reject(8,cohort);
++        reject(12,UINT32_MAX);reject(12,load(end.data()+12)+1);
++        reject(16,UINT32_MAX);reject(16,load(end.data()+16)+1);
++        reject(20,0);reject(20,UINT32_MAX);
++        std::fill(out.begin(),out.end(),0xcc);
++        pool.run(jobs,Islands,false);need(src==out);
++    }
++    printf("linked round trips widths 1 2 7 20 verified, rejected %u, recovered\n",rejected);
++}
+ int wmain(int argc,wchar_t** argv)try{
+     need(argc==2);Api api(argv[1]);Engine<DuoBase> codec(api);
+     std::mt19937 rng(50321);
+@@ -99,5 +145,5 @@ int wmain(int argc,wchar_t** argv)try{
+         }
+         pool.run({},Ordered,true);
+     }
+-    puts("worker failure recovery ok");return 0;
++    puts("worker failure recovery ok");linkedChecks(api);return 0;
+ }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/engine.hpp b/engine.hpp
+index 696660b..6a6429a 100644
+--- a/engine.hpp
++++ b/engine.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "plan.hpp"
++#include "borrow.hpp"
+ #define XXH_INLINE_ALL
+ #include <xxhash.h>
+ namespace ast3 {
+@@ -20,7 +21,7 @@ inline Record read(View wire){
+     need(wire.size()>=header && load(wire.data())==magic);
+     auto n=load(wire.data()+4),field=load(wire.data()+8);
+     U type=field>>24;
+-    need(type<=Direct && n<=frame && (field&0xffffffu)==wire.size()-header && wire.size()<=header+room);
++    need(type<=Linked && n<=frame && (field&0xffffffu)==wire.size()-header && wire.size()<=header+room);
+     auto body=wire.subspan(header);
+     if(type==Direct){
+         need(n>=131072 && n==body.size());
+@@ -117,9 +118,50 @@ inline void slide(Out y,size_t start,size_t distance,size_t len){
+ template<class Base>
+ struct Engine{
+     Base base;
++    Scout scout;
++    std::unique_ptr<B[]> residualBytes;
+     PagePlan map;
+     std::vector<B> temp;
+     explicit Engine(auto& backend):base(backend){}
++    size_t link(View x,Out wire,const Borrow& b){
++        // The reference is part of the encoded checksum. A second
++        // check covers all restored bytes including both splice points.
++        need(x.size()<=frame && wire.size()>=header+room);
++        need(b.back && b.back<cohort && b.dst<x.size() && b.length>=65536 &&
++             b.length<=x.size()-b.dst && x.size()-b.length>=131072);
++        if(!residualBytes)residualBytes=std::make_unique_for_overwrite<B[]>(frame);
++        auto gap=residualBytes.get();
++        auto tail=x.subspan(b.dst+b.length);
++        std::memcpy(gap,x.data(),b.dst);
++        std::memcpy(gap+b.dst,tail.data(),tail.size());
++        size_t left=x.size()-b.length;
++        size_t z=base.pack({gap,left},wire.subspan(header,room));
++        need(z<=room-24);
++        auto p=wire.data()+header+z;
++        put(p,hash(x));
++        put(p+8,b.back);put(p+12,b.src);put(p+16,b.dst);put(p+20,b.length);
++        return seal(wire,Linked,U(x.size()),24+z);
++    }
++    Borrow residual(View wire,Out y){
++        auto [kind,n,s]=read(wire);
++        need(kind==Linked && n==y.size() && s.size()>=35);
++        auto p=s.last(24).data();
++        s=s.first(s.size()-24);
++        Borrow b{load(p+8),load(p+12),load(p+16),load(p+20),key(p)};
++        need(b.back && b.back<cohort && b.dst<n && b.length>=65536 && b.length<=n-b.dst);
++        U left=n-b.length;
++        need(left>=131072);
++        // Move only the shorter side of the residual after decompression.
++        U suffix=left-b.dst;
++        if(b.dst<suffix){
++            base.unpack(s,y.last(left));
++            std::memmove(y.data(),y.data()+b.length,b.dst);
++        }else{
++            base.unpack(s,y.first(left));
++            std::memmove(y.data()+b.dst+b.length,y.data()+b.dst,suffix);
++        }
++        return b;
++    }
+     size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr){
+         if(skip)*skip=0;
+         need(x.size()<=frame && wire.size()>=header+room);
+diff --git a/main.cpp b/main.cpp
+index ca0e261..bc19cad 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -89,7 +89,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Pool<DuoBase> pool(count,api);
+     auto stats=op==L"pack"?pack(src,dst,pool):unpack(src,dst,pool);
+     dst.commit(dest);
+-    printf("bytes=%llu unique=%zu cuts=%zu shared=%zu shared_bytes=%zu\n",
+-        (unsigned long long)dst.bytes,stats.jobs,stats.cuts,stats.reused,stats.saved);
++    printf("bytes=%llu unique=%zu cuts=%zu shared=%zu shared_bytes=%zu links=%zu omitted=%zu\n",
++        (unsigned long long)dst.bytes,stats.jobs,stats.cuts,stats.reused,stats.saved,stats.links,stats.omitted);
+     return 0;
+ }catch(const std::exception& e){fprintf(stderr,"ast3: %s\n",e.what());return 1;}
+diff --git a/measure.ps1 b/measure.ps1
+index ae8bb39..65294d1 100644
+--- a/measure.ps1
++++ b/measure.ps1
+@@ -16,7 +16,7 @@ foreach($p in $panels){
+     $from=if($p -eq 'synth'){'synth'}elseif($p -like 'hold-*'){Join-Path $Validation $p}else{Join-Path $Baseline $p}
+     foreach($n in 1,20){
+         $csv=Join-Path $dir.FullName "$p-$n.csv"
+-        & $exe $dll $from $n 4 03 |Set-Content -LiteralPath $csv -Encoding ascii
++        & $exe $dll $from $n 4 35 |Set-Content -LiteralPath $csv -Encoding ascii
+         if($LASTEXITCODE){throw "round trip failed $p $n"}
+     }
+ }
+diff --git a/plan.hpp b/plan.hpp
+index f8a41ff..5cec666 100644
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -23,7 +23,7 @@ template<class T> inline T get(const B* s){T v;std::memcpy(&v,s,sizeof v);return
+ template<class T> inline void put(B* s,T v){std::memcpy(s,&v,sizeof v);}
+ inline U load(const B* s){return get<U>(s);}
+ inline uint64_t key(const B* p){return get<uint64_t>(p);}
+-enum Kind:B {Duo,Raw,Cycle,Linear,Pages,Repair,Direct};
++enum Kind:B {Duo,Raw,Cycle,Linear,Pages,Repair,Direct,Linked};
+ struct Plan {
+     Kind kind=Duo;
+     U param=0,weight=0;
+diff --git a/schedule.hpp b/schedule.hpp
+index d7f5e11..fba2b78 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -10,13 +10,14 @@
+ #include <latch>
+ 
+ namespace ast3 {
+-enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3};
++enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5};
+ struct Job {
+     View raw;
+     Out packet;
+     Out restored;
+     Plan plan;
+     size_t length=0,skip=0;
++    Borrow borrow;
+     Out wire()const{
+         need(skip<=packet.size() && length<=packet.size()-skip);
+         return packet.subspan(skip,length);
+@@ -33,7 +34,21 @@ class Pool {
+     std::span<Job> jobs;
+     std::barrier<> sync;
+     std::latch ready{1};
+-    bool abortLaunch=false,stop=false,write=false;
++    bool abortLaunch=false,stop=false,write=false,repair=false;
++    struct alignas(64) Gate {
++        std::atomic<U> count{0};
++        void publish(U n){count.store(n,std::memory_order_release);count.notify_all();}
++        void wait(U lane){
++            U n=count.load(std::memory_order_acquire);
++            while(n<=lane){
++                count.wait(n,std::memory_order_relaxed);
++                n=count.load(std::memory_order_acquire);
++            }
++        }
++    };
++    std::unique_ptr<Gate[]> gates;
++    size_t capacity=0;
++    std::vector<size_t> scans;
+     Policy mode{};
+     alignas(64) std::atomic<size_t> cursor{0};
+     std::vector<std::jthread> threads;
+@@ -41,15 +56,37 @@ class Pool {
+         auto& w=*workers[id];
+         for(;;){
+             auto k=cursor.fetch_add(1,std::memory_order_relaxed);
++            if(repair){
++                if(k>=scans.size())break;
++                restore(scans[k]);
++                continue;
++            }
++            if(k<scans.size()){
++                auto group=scans[k],start=group*cohort;
++                auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
++                auto publish=[&](U n){gates[group].publish(n);};
++                try{
++                    if(mode==Dense)w.scout.template scan<509>(range,publish);
++                    else w.scout.template scan<1021>(range,publish);
++                }catch(...){publish(cohort);throw;}
++                publish(cohort);
++                continue;
++            }
++            k-=scans.size();
+             if(k>=order.size())break;
+             auto& j=jobs[order[k]];
+             if(write){
+                 if(mode!=Reference)j.plan=probe(j.raw);
++                if(!scans.empty())gates[order[k]/cohort].wait(U(order[k]%cohort));
+                 j.skip=0;
+-                j.length=w.encode(j.raw,j.packet,j.plan,mode==Islands,mode==Islands?&j.skip:nullptr);
++                if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect)
++                    j.length=w.link(j.raw,j.packet,j.borrow);
++                else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
+             }else{
+-                need(j.length<=j.packet.size());
+-                w.decode(j.wire(),j.restored);
++                need(j.length>=header && j.length<=j.packet.size());
++                j.borrow={};
++                if(j.wire()[11]==Linked)j.borrow=w.residual(j.wire(),j.restored);
++                else w.decode(j.wire(),j.restored);
+             }
+         }
+     }
+@@ -90,7 +127,7 @@ public:
+                 if(write)return size_t(j.plan.weight);
+                 need(j.length>=header && j.length<=j.packet.size());
+                 auto tag=B(j.wire()[11]);
+-                return j.restored.size()+(tag==Duo && j.length<j.restored.size()?j.length*5:0);
++                return j.restored.size()+((tag==Duo || tag==Linked) && j.length<j.restored.size()?j.length*5:0);
+             };
+             // Leave bandwidth-bound and roughly uniform queues in input order.
+             size_t low=SIZE_MAX,high=0;
+@@ -98,6 +135,46 @@ public:
+             if(high>2*low && high>4*frame)
+                 std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return cost(a)>cost(b);});
+         }
++        scans.clear();repair=false;
++        if(write && mode>=Wide){
++            size_t count=(jobs.size()+cohort-1)/cohort;
++            if(count>capacity){gates=std::make_unique<Gate[]>(count);capacity=count;}
++            for(size_t g=0;g<count;++g){
++                auto start=g*cohort;
++                auto group=jobs.subspan(start,std::min(cohort,jobs.size()-start));
++                size_t hits=0;
++                for(auto& j:group){j.borrow={};hits+=Scout::structured(j.raw);}
++                bool scan=hits>=2 && hits*3>=group.size();
++                gates[g].count.store(scan?0:cohort,std::memory_order_relaxed);
++                if(scan)scans.push_back(g);
++            }
++            // Start early lanes from different groups while their later
++            // neighbours are still being sampled.
++            if(!scans.empty() && workers.size()>1)
++                std::stable_sort(order.begin(),order.end(),[](auto a,auto b){return a%cohort<b%cohort;});
++        }
++        dispatch();
++        if(!write){
++            for(size_t i=0;i<jobs.size();++i)if(jobs[i].borrow.length &&
++                (scans.empty() || scans.back()!=i/cohort))scans.push_back(i/cohort);
++            if(scans.size()==1)restore(scans.front());
++            else if(!scans.empty()){repair=true;dispatch();}
++        }
++    }
++private:
++    void restore(size_t group){
++        for(size_t i=group*cohort;i<std::min(jobs.size(),(group+1)*cohort);++i){
++            auto& j=jobs[i];auto b=j.borrow;
++            if(!b.length)continue;
++            need(b.back<=i%cohort);
++            auto src=jobs[i-b.back].restored;
++            need(b.src<src.size() && b.length<=src.size()-b.src);
++            auto fragment=src.subspan(b.src,b.length);
++            std::memcpy(j.restored.data()+b.dst,fragment.data(),b.length);
++            need(hash(j.restored)==b.check);
++        }
++    }
++    void dispatch(){
+         cursor.store(0,std::memory_order_relaxed);
+         if(threads.empty()){consume(0);return;}
+         for(auto& e:errors)e=nullptr;
+diff --git a/stream.hpp b/stream.hpp
+index 05a4fcd..2a31519 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -8,7 +8,7 @@ namespace ast3 {
+ constexpr size_t groupBytes=80u<<20,slots=48,grain=256u<<10;
+ constexpr U alias=1u<<31;
+ constexpr uint64_t fileMagic=0x0001003354534146ULL;
+-struct Counts{size_t jobs=0,cuts=0,reused=0,saved=0;};
++struct Counts{size_t jobs=0,cuts=0,reused=0,saved=0,links=0,omitted=0;};
+ inline size_t boundary(View v){
+     auto n=std::min(frame,v.size());
+     if(n<grain*4)return n;
+@@ -94,7 +94,10 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         std::future<std::unique_ptr<B[]>> next;
+         if(left)next=std::async(std::launch::async,load,std::min<uint64_t>(left,groupBytes));
+         batch.plan({raw.get(),n},stats);
+-        pool.run(batch.jobs,Islands,true);
++        pool.run(batch.jobs,Dense,true);
++        for(auto& j:batch.jobs)if(j.wire()[11]==Linked){
++            ++stats.links;stats.omitted+=j.borrow.length;
++        }
+         emit(dst,U(batch.count));
+         size_t j=0;
+         for(size_t i=0;i<batch.count;++i){
+diff --git a/summarize.py b/summarize.py
+index c7babcc..e80b785 100644
+--- a/summarize.py
++++ b/summarize.py
+@@ -7,8 +7,12 @@ import sys
+ root=Path(__file__).parent/'results'
+ folder=root/(sys.argv[1] if len(sys.argv)>1 else 'desktop-r6')
+ assert folder.is_dir()
+-print('set,workers,reference,gen3,enc2_ms,enc3_ms,dec2_ms,dec3_ms,paired_enc_pct,paired_dec_pct,enc_wins,dec_wins,process_peak_MiB')
++arms=sys.argv[2] if len(sys.argv)>2 else '03'
++assert arms in ('03','35')
++columns='reference,gen3,enc2_ms,enc3_ms,dec2_ms,dec3_ms' if arms=='03' else 'r6,candidate,r6_pack_ms,pack_ms,r6_unpack_ms,unpack_ms'
++print('set,workers,'+columns+',paired_enc_pct,paired_dec_pct,enc_wins,dec_wins,process_peak_MiB')
+ seen={}
++digests={}
+ for f in sorted(folder.glob('*.csv')):
+     with f.open(encoding='utf-8-sig') as source:
+         rows=list(csv.DictReader(source))
+@@ -17,14 +21,16 @@ for f in sorted(folder.glob('*.csv')):
+     assert len({r['source'] for r in rows})==1
+     assert seen.setdefault(name,rows[0]['source'])==rows[0]['source']
+     for r in rows:
+-        count=sum(int(r.get(k,0)) for k in ['duo','raw_blocks','cycle','linear','pages','repair','direct'])
++        count=sum(int(r.get(k,0)) for k in ['duo','raw_blocks','cycle','linear','pages','repair','direct','linked'])
+         assert count==(int(r['raw'])+4194303)//4194304
++        sig=r['wire'],r['bytes']
++        assert digests.setdefault((name,r['policy']),sig)==sig
+     def arm(policy):
+         run=[r for r in rows if int(r['policy'])==policy]
+         assert [int(r['trial']) for r in run]==[-1,0,1,2,3]
+         assert len({(r['wire'],r['bytes']) for r in run})==1
+         return run[1:]
+-    a,b=arm(0),arm(3)
++    a,b=map(arm,map(int,arms))
+     def stats(k):
+         x,y=([float(r[k]) for r in t] for t in (a,b))
+         return round(median(x),3),round(median(y),3),round(median((j/i-1)*100 for i,j in zip(x,y)),2),sum(j<i for i,j in zip(x,y))

@@ -1,0 +1,187 @@
+diff --git a/main.cpp b/main.cpp
+index fde13c4..2a52cdb 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -18,6 +18,18 @@ struct File {
+     }
+     File(const File&)=delete;
+     ~File(){CloseHandle(h);}
++};
++struct Input:File{
++    uint64_t remaining,position=0;
++    bool direct;
++    alignas(page) std::array<B,page*2> metadata;
++    uint64_t cached=0,end=0;
++    explicit Input(const fs::path& path,bool raw=false):File(path,false,FILE_FLAG_OVERLAPPED|(raw?FILE_FLAG_NO_BUFFERING:0)),direct(raw){
++        LARGE_INTEGER size{};
++        win(GetFileSizeEx(h,&size));need(size.QuadPart>=0);
++        remaining=size.QuadPart;
++    }
++    uint64_t left()const{return remaining;}
+     struct Request {
+         OVERLAPPED op{};
+         bool busy=false;
+@@ -25,17 +37,14 @@ struct File {
+         Request()=default;
+         Request(const Request&)=delete;
+         ~Request(){if(op.hEvent)CloseHandle(op.hEvent);}
+-        template<class T>void issue(HANDLE h,std::span<T> data,uint64_t offset,size_t required){
++        void issue(HANDLE h,Out data,uint64_t offset,size_t required){
+             need(!busy && required && required<=data.size() && data.size()<=MAXDWORD);
+             auto event=op.hEvent;
+             if(!event){event=CreateEventW(nullptr,TRUE,FALSE,nullptr);win(event!=nullptr);}
+             op={};op.hEvent=event;
+             op.Offset=DWORD(offset);op.OffsetHigh=DWORD(offset>>32);
+             minimum=DWORD(required);
+-            BOOL ok;
+-            if constexpr(std::is_const_v<T>)ok=WriteFile(h,data.data(),DWORD(data.size()),nullptr,&op);
+-            else ok=ReadFile(h,data.data(),DWORD(data.size()),nullptr,&op);
+-            if(!ok){
++            if(!ReadFile(h,data.data(),DWORD(data.size()),nullptr,&op)){
+                 const auto error=GetLastError();
+                 if(error!=ERROR_IO_PENDING)throw std::system_error(int(error),std::system_category());
+             }
+@@ -56,18 +65,6 @@ struct File {
+             busy=false;
+         }
+     };
+-};
+-struct Input:File{
+-    uint64_t remaining,position=0;
+-    bool direct;
+-    alignas(page) std::array<B,page*2> metadata;
+-    uint64_t cached=0,end=0;
+-    explicit Input(const fs::path& path,bool raw=false):File(path,false,FILE_FLAG_OVERLAPPED|(raw?FILE_FLAG_NO_BUFFERING:0)),direct(raw){
+-        LARGE_INTEGER size{};
+-        win(GetFileSizeEx(h,&size));need(size.QuadPart>=0);
+-        remaining=size.QuadPart;
+-    }
+-    uint64_t left()const{return remaining;}
+     std::array<Request,8> pending;
+     size_t range(Out x,uint64_t pos)const{
+         Request r;
+@@ -160,49 +157,8 @@ struct Output:File{
+             !wcscmp(name,L"NTFS") &&
+             GetDiskFreeSpaceW(volume,&cluster,&sector,&free,&total) && sector && !(block%sector);
+     }
+-    bool queued;
+-    uint64_t written=0;
+-    std::array<Request,8> queue;
+-    Output(const fs::path& path,bool direct,bool restoring=false)
+-        :File(path,true,direct?(FILE_FLAG_NO_BUFFERING|(restoring?FILE_FLAG_OVERLAPPED:0)):0),
+-        uncached(direct),queued(direct && restoring){}
+-    void group(View data,WriteFence& fence){
+-        need(data.size()==groupBytes && !used);
+-        if(!queued){
+-            for(size_t i=0;i<data.size();i+=2*frame){
+-                write(data.subspan(i,2*frame));fence.publish(i+2*frame);
+-            }
+-            return;
+-        }
+-        need(!(uintptr_t(data.data())%block) && written==bytes);
+-        FILE_END_OF_FILE_INFO eof{};
+-        eof.EndOfFile.QuadPart=written+data.size();
+-        win(SetFileInformationByHandle(h,FileEndOfFileInfo,&eof,sizeof(eof)));
+-        constexpr size_t step=1u<<20;
+-        static_assert(groupBytes%step==0);
+-        size_t done=0;
+-        auto release=[&]{
+-            queue[(done/step)%queue.size()].finish(h);
+-            done+=step;fence.publish(done);
+-        };
+-        try{
+-            for(size_t i=0;i<data.size();i+=step){
+-                if(i-done==queue.size()*step)release();
+-                queue[(i/step)%queue.size()].issue(h,data.subspan(i,step),written+i,step);
+-            }
+-            while(done<data.size())release();
+-        }catch(...){
+-            for(auto& r:queue)r.drain(h);
+-            throw;
+-        }
+-        written+=data.size();bytes+=data.size();
+-    }
++    Output(const fs::path& path,bool direct):File(path,true,direct?FILE_FLAG_NO_BUFFERING:0),uncached(direct){}
+     void issue(View x){
+-        if(queued){
+-            queue.front().issue(h,x,written,x.size());
+-            written+=queue.front().finish(h);
+-            return;
+-        }
+         while(!x.empty()){
+             DWORD n=0;
+             win(WriteFile(h,x.data(),DWORD(x.size()),&n,nullptr));
+@@ -279,7 +235,7 @@ int wmain(int argc,wchar_t** argv)try{
+     need(!fs::exists(dest) && !dest.filename().empty());
+     auto tmp=dest;
+     tmp+=L".part-"+std::to_wstring(GetCurrentProcessId());
+-    Output dst(tmp,src.left()>=frame && Output::local(tmp),op==L"unpack");
++    Output dst(tmp,src.left()>=frame && Output::local(tmp));
+     auto count=std::clamp(std::thread::hardware_concurrency(),1u,32u);
+     if(op==L"pack")count=unsigned(std::min<uint64_t>(count,1+src.left()/frame));
+     Pool<DuoBase> pool(count,api);
+diff --git a/stream.hpp b/stream.hpp
+index d81c75e..7c47b5d 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -148,7 +148,9 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+     Counts stats;Batch batch;
+     need(fetch<uint64_t>(src)==fileMagic);
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
+-    std::unique_ptr<B[]> buffer;
++    constexpr size_t extra=2*frame,split=groupBytes-extra;
++    std::unique_ptr<B[]> buffer,spare;
++    bool lastSpare=false;
+     B* buf=nullptr;
+     WriteFence fence;
+     std::future<void> pending;
+@@ -203,27 +205,44 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+         }
+         need(pos==n && batch.stamp(tag)==signature);
+         tag=signature;
++        // A compressible group may catch up to the preceding writer.
++        // Alternate only its last full write, at a verified packet boundary.
++        B* tail=nullptr;
++        if(pending.valid() && n==groupBytes && bytes<n/2 && !lastSpare &&
++            std::find(offsets.begin(),offsets.begin()+batch.count,split)!=offsets.begin()+batch.count){
++            if(!spare)spare=std::make_unique_for_overwrite<B[]>(extra+page);
++            tail=spare.get()+((-uintptr_t(spare.get()))&(page-1));
++        }
++        if(tail || lastSpare)for(auto& j:batch.jobs){
++            auto start=j.releaseAt-j.restored.size();
++            if(start<split)continue;
++            if(tail)j.restored={tail+(start-split),j.restored.size()};
++            j.releaseAt=0;
++        }
++        lastSpare=tail!=nullptr;
+         stats.jobs+=batch.jobs.size();
+         pool.run(batch.jobs,Islands,false,pending.valid()?&fence:nullptr);
+         // Aliases may occupy ranges that no decode job has claimed.
+         if(pending.valid())pending.get();
+         for(size_t i=0;i<batch.count;++i)if(batch.codes[i]&alias){
+             auto y=batch.jobs[batch.codes[i]^alias].restored;
+-            std::memcpy(buf+offsets[i],y.data(),y.size());
++            auto offset=offsets[i];
++            std::memcpy(tail && offset>=split?tail+(offset-split):buf+offset,y.data(),y.size());
+         }
+         left-=n;
+         if(left){
+             fence.begin();
+-            pending=std::async(std::launch::async,[&dst,&fence,n,b=buf]{
++            pending=std::async(std::launch::async,[&dst,&fence,n,b=buf,tail]{
+                 try{
+-                    if constexpr(requires{dst.group(View{b,n},fence);})dst.group({b,n},fence);
+-                    else for(size_t i=0;i<n;){
++                    for(size_t i=0;i<n;){
+                         auto chunk=std::min(2*frame,n-i);
+-                        dst.write({b+i,chunk});
++                        dst.write({tail && i==split?tail:b+i,chunk});
+                         i+=chunk;fence.publish(i);
+                     }
+                 }catch(...){fence.publish(SIZE_MAX);throw;}
+             });
++        }else if(tail){
++            dst.write({buf,split});dst.write({tail,extra});
+         }else dst.write({buf,n});
+     }
+     need(fetch<uint64_t>(src)==~tag && !src.left());

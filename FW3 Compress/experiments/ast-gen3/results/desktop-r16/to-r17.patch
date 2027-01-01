@@ -1,0 +1,154 @@
+diff --git a/main.cpp b/main.cpp
+index bc19cad..a6bede6 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -11,9 +11,9 @@ static void win(bool ok){
+ }
+ struct File {
+     HANDLE h;
+-    File(const fs::path& path,bool output):h(CreateFileW(path.c_str(),
++    File(const fs::path& path,bool output,DWORD extra=0):h(CreateFileW(path.c_str(),
+         output?GENERIC_WRITE|DELETE:GENERIC_READ,output?0:FILE_SHARE_READ,nullptr,
+-        output?CREATE_NEW:OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr)){
++        output?CREATE_NEW:OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN|extra,nullptr)){
+         win(h!=INVALID_HANDLE_VALUE);
+     }
+     File(const File&)=delete;
+@@ -37,18 +37,64 @@ struct Input:File{
+     }
+ };
+ struct Output:File{
+-    bool published=false;
++    static constexpr size_t block=4096,chunk=4u<<20;
++    bool published=false,uncached;
+     uint64_t bytes=0;
+-    explicit Output(const fs::path& path):File(path,true){}
++    std::unique_ptr<B[]> storage;
++    B* staging=nullptr;
++    size_t used=0;
++    static bool local(const fs::path& path){
++        wchar_t volume[MAX_PATH]{},name[32]{};
++        DWORD cluster=0,sector=0,free=0,total=0;
++        return GetVolumePathNameW(path.parent_path().c_str(),volume,MAX_PATH) &&
++            GetDriveTypeW(volume)==DRIVE_FIXED &&
++            GetVolumeInformationW(volume,nullptr,0,nullptr,nullptr,nullptr,name,32) &&
++            !wcscmp(name,L"NTFS") &&
++            GetDiskFreeSpaceW(volume,&cluster,&sector,&free,&total) && sector && !(block%sector);
++    }
++    Output(const fs::path& path,bool direct):File(path,true,direct?FILE_FLAG_NO_BUFFERING:0),uncached(direct){}
++    void issue(View x){
++        while(!x.empty()){
++            DWORD n=0;
++            win(WriteFile(h,x.data(),DWORD(x.size()),&n,nullptr));
++            need(n && n<=x.size() && (!uncached || n%block==0));
++            x=x.subspan(n);
++        }
++    }
+     void write(View x){
+         need(x.size()<=groupBytes);
++        bytes+=x.size();
++        if(!uncached){issue(x);return;}
+         while(!x.empty()){
+-            DWORD n=0;
+-            win(WriteFile(h,x.data(),DWORD(x.size()),&n,nullptr));need(n>0);
+-            bytes+=n;x=x.subspan(n);
++            if(!used && !(uintptr_t(x.data())%block) && x.size()>=block){
++                size_t n=x.size()/block*block;
++                issue(x.first(n));x=x.subspan(n);
++                continue;
++            }
++            if(!staging){
++                storage=std::make_unique_for_overwrite<B[]>(chunk+block);
++                staging=storage.get()+((-uintptr_t(storage.get()))&(block-1));
++            }
++            size_t n=std::min(chunk-used,x.size());
++            std::memcpy(staging+used,x.data(),n);
++            x=x.subspan(n);used+=n;
++            if(used==chunk){issue({staging,chunk});used=0;}
+         }
+     }
+     void commit(const fs::path& target){
++        if(used){
++            auto aligned=(used+block-1)&~(block-1);
++            std::memset(staging+used,0,aligned-used);
++            issue({staging,aligned});
++            if(aligned!=used){
++                FILE_END_OF_FILE_INFO eof{};
++                eof.EndOfFile.QuadPart=bytes;
++                win(SetFileInformationByHandle(h,FileEndOfFileInfo,&eof,sizeof(eof)));
++            }
++        }
++        LARGE_INTEGER lengthOnDisk{};
++        win(GetFileSizeEx(h,&lengthOnDisk));
++        need(lengthOnDisk.QuadPart>=0 && uint64_t(lengthOnDisk.QuadPart)==bytes);
+         win(FlushFileBuffers(h));
+         auto length=target.native().size()*sizeof(wchar_t);
+         need(length && length<=65534);
+@@ -83,7 +129,7 @@ int wmain(int argc,wchar_t** argv)try{
+     need(!fs::exists(dest) && !dest.filename().empty());
+     auto tmp=dest;
+     tmp+=L".part-"+std::to_wstring(GetCurrentProcessId());
+-    Output dst(tmp);
++    Output dst(tmp,src.left()>=frame && Output::local(tmp));
+     auto count=std::clamp(std::thread::hardware_concurrency(),1u,32u);
+     if(op==L"pack")count=unsigned(std::min<uint64_t>(count,1+src.left()/frame));
+     Pool<DuoBase> pool(count,api);
+diff --git a/stream.hpp b/stream.hpp
+index bdf08b5..ce39bd5 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -146,7 +146,8 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+     Counts stats;Batch batch;
+     need(fetch<uint64_t>(src)==fileMagic);
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
+-    std::unique_ptr<B[]> buf;
++    std::unique_ptr<B[]> buffer;
++    B* buf=nullptr;
+     WriteFence fence;
+     std::future<void> pending;
+     while(left){
+@@ -155,7 +156,10 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+         batch.jobs.clear();
+         src.read({reinterpret_cast<B*>(batch.codes.data()),4*batch.count});
+         uint64_t signature=fetch<uint64_t>(src);
+-        if(!buf)buf=std::make_unique_for_overwrite<B[]>(n);
++        if(!buf){
++            buffer=std::make_unique_for_overwrite<B[]>(n+page);
++            buf=buffer.get()+((-uintptr_t(buffer.get()))&(page-1));
++        }
+         size_t pos=0;
+         std::array<size_t,slots> offsets{};
+         for(size_t i=0;i<batch.count;++i){
+@@ -173,7 +177,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+                 src.read(packet);
+                 auto len=load(packet.data()+4);
+                 need(len && len<=frame && len<=n-pos);
+-                batch.jobs.push_back({{},packet,{buf.get()+pos,len},{},code});
++                batch.jobs.push_back({{},packet,{buf+pos,len},{},code});
+                 pos+=len;
+                 batch.jobs.back().releaseAt=pos;
+             }
+@@ -186,12 +190,12 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+         if(pending.valid())pending.get();
+         for(size_t i=0;i<batch.count;++i)if(batch.codes[i]&alias){
+             auto y=batch.jobs[batch.codes[i]^alias].restored;
+-            std::memcpy(buf.get()+offsets[i],y.data(),y.size());
++            std::memcpy(buf+offsets[i],y.data(),y.size());
+         }
+         left-=n;
+         if(left){
+             fence.begin();
+-            pending=std::async(std::launch::async,[&dst,&fence,n,b=buf.get()]{
++            pending=std::async(std::launch::async,[&dst,&fence,n,b=buf]{
+                 try{
+                     for(size_t i=0;i<n;){
+                         auto chunk=std::min(2*frame,n-i);
+@@ -200,7 +204,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+                     }
+                 }catch(...){fence.publish(SIZE_MAX);throw;}
+             });
+-        }else dst.write({buf.get(),n});
++        }else dst.write({buf,n});
+     }
+     need(fetch<uint64_t>(src)==~tag && !src.left());
+     return stats;

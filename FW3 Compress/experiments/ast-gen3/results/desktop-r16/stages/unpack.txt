@@ -1,0 +1,14 @@
+start 0.000
+pool 2.576
+predecode 11.854
+decoded 19.461
+writing 20.040
+predecode 26.241
+wrote 41.182
+decoded 44.684
+writing 44.903
+predecode 47.152
+decoded 56.522
+wrote 65.789
+stream 82.484
+flushed 131.519

@@ -1,0 +1,3 @@
+original verifier labels R56=R62 executable R61=sparse-light R62=sparse-ref 
+base/current 592731707 identical, regional trial 592332477
+R56/R62 read R61, R61 read R62, R62 read R56. All bytes verified.

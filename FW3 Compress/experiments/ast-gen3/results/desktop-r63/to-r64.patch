@@ -1,0 +1,275 @@
+diff --git a/parcel.cpp b/parcel.cpp
+index 34dd77e..ca5c3e6 100644
+--- a/parcel.cpp
++++ b/parcel.cpp
+@@ -4,23 +4,39 @@
+ #include "bench.cpp"
+ #undef wmain
+ #include "stream.hpp"
++#ifdef ROUTE_TRIAL
++#include "route-run.hpp"
++using Backend=RouteApi;
++using Codec=RouteBase;
++#else
++using Backend=Api;
++using Codec=DuoBase;
++#endif
+ int wmain(int argc,wchar_t** argv)try{
+-    need(argc==6);Api api(argv[1]);auto x=input(argv[2]);auto original=hash(x);
++    need(argc==6);Backend api(argv[1]);auto x=input(argv[2]);auto original=hash(x);
+     unsigned width=std::stoul(argv[3]);int rounds=std::stoi(argv[4]);
+     std::wstring arms=argv[5];need(rounds>0 && rounds<=32 && !arms.empty());
+     if(width==1)need(SetThreadAffinityMask(GetCurrentThread(),1));
+-    Pool<DuoBase> pool(width,api);
++    Pool<Codec> pool(width,api);
+     Packets buffers;Bytes restored(groupBytes);
+     puts("threads,trial,policy,raw,bytes,plan_ms,pack_ms,unpack_ms,parts,links,source,wire");
+     for(int t=-1;t<rounds;++t)for(size_t arm=0;arm<arms.size();++arm){
+-        U mode=arms[(arm+std::max(0,t))%arms.size()]-L'0';need(mode<=1);
++        U mode=arms[(arm+std::max(0,t))%arms.size()]-L'0';
++#ifdef ROUTE_TRIAL
++        need(mode<=2);
++        api.arm=mode;
++        constexpr bool regional=false;
++#else
++        need(mode<=1);
++        bool regional=mode!=0;
++#endif
+         double plan=0,pack=0,unpack=0;size_t total=24,parts=0,links=0;
+         auto tag=fileMagic^x.size();uint64_t fingerprint=0;
+         Counts stats;Batch batch;
+         for(size_t i=0;i<x.size();i+=groupBytes){
+             auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
+             auto a=Clock::now();
+-            if(mode)batch.plan<true>(data,stats);
++            if(regional)batch.plan<true>(data,stats);
+             else batch.plan(data,stats);
+             buffers.bind(batch.jobs);
+             for(auto& j:batch.jobs){
+diff --git a/route-check.cpp b/route-check.cpp
+new file mode 100644
+index 0000000..37a38eb
+--- /dev/null
++++ b/route-check.cpp
+@@ -0,0 +1,55 @@
++#define wmain bench_entry
++#include "bench.cpp"
++#undef wmain
++#include "route-run.hpp"
++int wmain(int argc,wchar_t** argv) try{
++    need(argc==2);RouteApi api(argv[1]); RouteBase base(api);
++    std::mt19937 gen(233716);
++    Bytes mem(frame+64),packet(room),restored(frame);
++    for(U k=0;k<4096;++k){
++        size_t n=k<64?131040+k:k<128?frame-(k-64):128+gen()%(frame-127);
++        auto x=Out(mem).subspan(k%64,n);
++        U num=0;
++        for(U i=0;i<32;++i){
++            auto p=x.data()+i*(n-128)/31;
++            for(U j=0;j<128;++j){
++                B v=B(gen());
++                switch(k%8){
++                case 0:v=B(k/8);break;
++                case 1:v=num<k%65?1:32;break;
++                case 2:v=num<2047+k%3?126:0;break;
++                case 3:v=num<32?31:num<2080?32:127;break;
++                case 4:v=num<33?1:126;break;
++                case 5:v=B(32+gen()%95);break;
++                case 6:v=num<2048?32:B(9+gen()%2);break;
++                }
++                ++num;p[j]=v;
++            }
++        }
++        auto e=echoes(x);
++        need(textMix(x)==(n>=131072 && e.ascii>=2048 && e.low-e.zeros<=32));
++    }
++    puts("4096 SIMD and scalar checks passed");
++    for(auto n:{131071u,131072u,131073u,262144u,4194303u,4194304u}){
++        for(U kind=0;kind<6;++kind){
++            auto x=Out(mem).first(n);
++            for(size_t i=0;i<n;++i){
++                B c=B(32+gen()%95);
++                x[i]=kind==0?B(gen()):kind==1?B(i%2?0:c):kind==2?B(i%2?128+gen()%128:c):
++                     kind==3?B(i%2?0:'A'+i%24):kind==4?B(i%2?127:c):B(i%1024?32:13);
++            }
++            printf("%u,%u,%u",n,kind,U(textMix(x)));
++            for(U arm=0;arm<3;++arm){
++                api.arm=arm;
++                auto size=base.pack(x,packet);
++                std::fill_n(restored.data(),n,0xcc);
++                base.unpack(View(packet).first(size),Out(restored).first(n));
++                need(!std::memcmp(x.data(),restored.data(),n));
++                printf(",%zu",size);
++            }
++            puts("");
++        }
++    }
++    puts("108 round trips passed");
++    return 0;
++}catch(...){return 1;}
+diff --git a/route-map.cpp b/route-map.cpp
+new file mode 100644
+index 0000000..b398709
+--- /dev/null
++++ b/route-map.cpp
+@@ -0,0 +1,23 @@
++#define wmain bench_entry
++#include "bench.cpp"
++#undef wmain
++#include "stream.hpp"
++#include "route-signals.hpp"
++using Input=View;
++#include "../ast-research/profile.hpp"
++int wmain(int argc,wchar_t** argv)try{
++    need(argc==2);
++    auto x=input(argv[1]);Counts stats;
++    puts("pos,n,profile,words,pairs,chains,ascii,low,zeros,run");
++    for(size_t i=0;i<x.size();i+=groupBytes){
++        auto data=Out(x).subspan(i,std::min(groupBytes,x.size()-i));
++        Batch batch; batch.plan(data,stats);
++        for(auto& j:batch.jobs){
++            auto s=j.raw;if(s.size()<128)continue;
++            auto e=echoes(s);
++            printf("%zu,%zu,%u,%u,%u,%u,%u,%u,%u,%u\n",size_t(s.data()-x.data()),s.size(),selectProfile(s),
++                   e.words,e.pairs,e.chains,e.ascii,e.low,e.zeros,e.run);
++        }
++    }
++    return 0;
++}catch(...){return 1;}
+diff --git a/route-panels.ps1 b/route-panels.ps1
+new file mode 100644
+index 0000000..979288b
+--- /dev/null
++++ b/route-panels.ps1
+@@ -0,0 +1,44 @@
++param([string]$Bench,[string]$Output)
++$ErrorActionPreference='Stop'
++$dll="$env:ProgramFiles/FW3 Compress/FW3Ast.dll"
++if((Get-FileHash $dll).Hash -ne '4DB41EEFDCB7982A4FB3E1409EA184C65B4A0D133EEBAA44E23170A1C74DC557'){throw 'Duo'}
++$known=@{}
++foreach($r in Import-Csv (Join-Path $PSScriptRoot 'validation-files.csv')){$known[$r.sha256]=$true}
++function Invoke-Panel([string]$name,[string]$base,[string]$extension){
++    $scratch=Join-Path $Output "$name.bin"
++    $limit=160MB
++    $count=0
++    $file=[IO.File]::Open($scratch,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
++    try{
++        try{
++            $items=Get-ChildItem -LiteralPath $base -Recurse -File -Filter $extension -ErrorAction SilentlyContinue |
++                Where-Object { $_.Length -ge 4096 -and $_.Length -le 128MB -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
++                Sort-Object FullName
++            foreach($item in $items){
++                if($file.Length+$item.Length -gt $limit){continue}
++                $digest=(Get-FileHash -LiteralPath $item.FullName).Hash
++                if($known.ContainsKey($digest)){continue}
++                $known[$digest]=$true
++                $src=[IO.File]::OpenRead($item.FullName)
++                try{$src.CopyTo($file)}finally{$src.Dispose()}
++                $count++
++            }
++        }finally{$file.Dispose()}
++        $bytes=(Get-Item $scratch).Length
++        if($bytes -lt 4MB){"$name skipped $bytes" |Add-Content -Encoding ascii "$Output/panels.txt";return}
++        "$name $count $bytes $((Get-FileHash $scratch).Hash)" |Add-Content -Encoding ascii "$Output/panels.txt"
++        Measure-Stream $name $scratch
++    }finally{if(Test-Path -LiteralPath $scratch){Remove-Item -LiteralPath $scratch}}
++}
++function Measure-Stream([string]$name,[string]$scratch){
++        foreach($n in 20,1){
++            & $Bench $dll $scratch $n 6 '012' |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
++            if($LASTEXITCODE){throw 'bench'}
++        }
++}
++$Output=(Resolve-Path -LiteralPath $Output).Path
++Invoke-Panel 'dotnet-xml' "$env:ProgramFiles/dotnet/packs" '*.xml'
++Invoke-Panel 'edge-pak' "${env:ProgramFiles(x86)}/Microsoft/Edge/Application" '*.pak'
++Invoke-Panel 'driver-dll' "$env:windir/System32/DriverStore/FileRepository" '*.dll'
++Invoke-Panel 'studio-js' "${env:ProgramFiles(x86)}/Microsoft Visual Studio/2022/BuildTools" '*.js'
++Invoke-Panel 'windows-xml' "$env:windir/System32" '*.xml'
+diff --git a/route-run.hpp b/route-run.hpp
+new file mode 100644
+index 0000000..788a77c
+--- /dev/null
++++ b/route-run.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++#include "route-signals.hpp"
++namespace ast3 {
++inline bool textMix(View x){
++    if(x.size()<131072)return false;
++    U ascii=0,controls=0;
++    for(U i=0;i<32;++i){
++        auto p=x.data()+i*(x.size()-128)/31;
++        for(U k=0;k<128;k+=32){
++            auto a=_mm256_loadu_si256((const __m256i*)(p+k));
++            auto lt=[&](int v){return _mm256_cmpgt_epi8(_mm256_set1_epi8(char(v)),a);};
++            auto eq=[&](int v){return _mm256_cmpeq_epi8(_mm256_set1_epi8(char(v)),a);};
++            auto low=lt(32);
++            auto allow=_mm256_or_si256(_mm256_or_si256(eq(9),eq(10)),eq(13));
++            auto bad=_mm256_and_si256(low,_mm256_cmpgt_epi8(a,_mm256_setzero_si256()));
++            controls+=std::popcount(U(_mm256_movemask_epi8(_mm256_andnot_si256(allow,bad))));
++            ascii+=std::popcount(U(_mm256_movemask_epi8(_mm256_andnot_si256(low,lt(127)))));
++        }
++        if(controls>32)return false;
++    }
++    return ascii>=2048;
++}
++struct RouteApi {
++    Api trial,installed;
++    void (*select)(U);
++    U arm=0;
++    explicit RouteApi(const wchar_t* file):trial(fs::absolute(L"route.dll").c_str()),installed(file),
++        select((void(*)(U))GetProcAddress(trial.mod,"AstRoute")){need(select);}
++};
++struct RouteBase {
++    RouteApi& api;
++    DuoBase encoder,decoder;
++    explicit RouteBase(RouteApi& a):api(a),encoder(a.trial),decoder(a.installed){}
++    size_t pack(View x,Out y){
++        bool use=api.arm && textMix(x);
++        if(use && api.arm==2)use=echoes(x).pairs>=32;
++        api.select(use?77:0);
++        return encoder.pack(x,y);
++    }
++    void unpack(View x,Out y){decoder.unpack(x,y);}
++};
++}
+diff --git a/route-signals.hpp b/route-signals.hpp
+new file mode 100644
+index 0000000..d6b9a54
+--- /dev/null
++++ b/route-signals.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++#include "plan.hpp"
++namespace ast3 {
++struct Echo {
++    U words=0,pairs=0,chains=0,ascii=0,low=0,zeros=0,run=0;
++};
++inline Echo echoes(View x){
++    need(x.size()>=128 && x.size()<=frame);
++    U slots[2048]{};
++    Echo e;
++    for(U i=0;i<32;++i){
++        auto p=x.data()+i*(x.size()-128)/31;
++        for(U j=0;j<128;++j){
++            e.ascii+=U(p[j]-32)<95;
++            e.low+=(p[j]<32 && p[j]!=9 && p[j]!=10 && p[j]!=13);
++            e.zeros+=p[j]==0;
++        }
++        for(U j=0;j<=112;j+=4){
++            const auto v=load(p+j);
++            if(!v || v==load(p+j+4)){++e.run;continue;}
++            auto& cell=slots[(v*2654435761u)>>21];
++            if(cell){
++                auto q=x.data()+cell-1;
++                e.words+=load(q)==v;
++                e.pairs+=key(q)==key(p+j);
++                e.chains+=key(q)==key(p+j) && key(q+8)==key(p+j+8);
++            }
++            cell=U(p+j-x.data())+1;
++        }
++    }
++    return e;
++}
++}

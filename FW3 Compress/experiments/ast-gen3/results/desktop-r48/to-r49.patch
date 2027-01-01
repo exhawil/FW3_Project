@@ -1,0 +1,70 @@
+diff --git a/main.cpp b/main.cpp
+index 2a52cdb..977803a 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -70,9 +70,10 @@ struct Input:File{
+         Request r;
+         size_t size=x.size();
+         while(!x.empty()){
+-            r.issue(h,x,pos,1);
++            auto piece=direct?x:x.first(std::min(x.size(),size_t(1)<<20));
++            r.issue(h,piece,pos,1);
+             DWORD n=r.finish(h);
+-            need(n<=x.size());
++            need(n<=piece.size());
+             if(direct)return n;
+             pos+=n;x=x.subspan(n);
+         }
+diff --git a/stream.hpp b/stream.hpp
+index 9d90d9e..0f2a841 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -31,11 +31,11 @@ inline uint64_t anchor(View v){
+     return key(v.data())^std::rotl(key(v.data()+v.size()/2),13)^std::rotl(key(v.data()+v.size()-8),29);
+ }
+ struct Packets {
+-    // Track the previous writer's actual slot even when the policy changes.
++    // Alternate just the last four normal output slots. They are the
++    // last to drain and can otherwise delay a full frame of codec work.
+     static constexpr size_t ahead=4;
+-    std::array<std::unique_ptr<B[]>,slots+cohort> storage;
+-    std::array<bool,cohort> inSpare{};
+-    bool overlap=false;
++    std::array<std::unique_ptr<B[]>,slots+ahead> storage;
++    bool alternate=false;
+     Out packet(size_t i){
+         // Address alignment and up to one partial sector at each end.
+         constexpr auto capacity=room+header+3*page;
+@@ -43,19 +43,14 @@ struct Packets {
+         return {storage[i].get(),capacity};
+     }
+     void bind(std::span<Job> jobs){
++        alternate=!alternate;
+         for(size_t m=0;m<jobs.size();++m){
+-            bool wasSpare=m<cohort && inSpare[m];
+-            bool spare=m<cohort && (m>=cohort-ahead || overlap) && !wasSpare;
+-            jobs[m].packet=packet(spare?slots+m:m).first(room+header);
+-            jobs[m].releaseAt=spare||wasSpare?0:m+1;
+-            if(m<cohort)inSpare[m]=spare;
++            bool fork=m>=cohort-ahead && m<cohort;
++            auto slot=fork && alternate?slots+(m-(cohort-ahead)):m;
++            jobs[m].packet=packet(slot).first(room+header);
++            jobs[m].releaseAt=fork?0:m+1;
+         }
+     }
+-    void produced(std::span<Job> jobs){
+-        size_t total=0;
+-        for(auto& j:jobs)total+=j.length;
+-        overlap=total>=groupBytes/8 && total<groupBytes/2;
+-    }
+ };
+ struct Batch {
+     std::vector<Job> jobs;
+@@ -143,7 +138,6 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
+         packetsOut.bind(batch.jobs);
+         pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
+-        packetsOut.produced(batch.jobs);
+         first=false;
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;

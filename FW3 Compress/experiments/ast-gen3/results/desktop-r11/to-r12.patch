@@ -1,0 +1,100 @@
+diff --git a/stream-check.ps1 b/stream-check.ps1
+new file mode 100644
+index 0000000..f481abe
+--- /dev/null
++++ b/stream-check.ps1
+@@ -0,0 +1,27 @@
++param([string]$R6,[string]$R11,[string]$R12,[string]$Medium,[string]$Work)
++$ErrorActionPreference='Stop'
++$dir=(New-Item -ItemType Directory -Path $Work).FullName
++$inputFile=Join-Path $dir 'groups.bin'
++$stream=[IO.File]::Open($inputFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
++try{
++    for($i=0;$i -lt 1000;$i++){
++        $src=[IO.File]::OpenRead((Join-Path $Medium ('{0:D4}.bin' -f $i)))
++        try{$src.CopyTo($stream)}finally{$src.Dispose()}
++    }
++    if($stream.Length -ne 610000000){throw 'unexpected panel size'}
++}finally{$stream.Dispose()}
++try{
++    $a=Join-Path $dir 'a.ag3'
++    $b=Join-Path $dir 'b.ag3'
++    $null=& $R11 pack $inputFile $a
++    if($LASTEXITCODE){throw 'R11'}
++    $null=& $R12 pack $inputFile $b
++    if($LASTEXITCODE){throw 'R12'}
++    $null=& "$env:SystemRoot/System32/fc.exe" /b $a $b
++    if($LASTEXITCODE){throw 'wire changed'}
++    Remove-Item -LiteralPath $a,$b
++    $pair=Join-Path $PSScriptRoot 'file-pairs.ps1'
++    & $pair $R11 $R12 $inputFile (Join-Path $dir 'reuse') |Set-Content -Encoding ascii "$dir/reuse.txt"
++    & $pair $R6 $R12 $inputFile (Join-Path $dir 'full') |Set-Content -Encoding ascii "$dir/full.txt"
++    & $pair $R6 $R12 (Join-Path $Medium '0000.bin') (Join-Path $dir 'single') |Set-Content -Encoding ascii "$dir/single.txt"
++}finally{Remove-Item -LiteralPath $inputFile}
+diff --git a/stream.hpp b/stream.hpp
+index 2a31519..fe5518e 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -82,32 +82,36 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     uint64_t left=src.left();
+     emit(dst,fileMagic);emit(dst,left);
+     auto tag=left^fileMagic;
+-    auto load=[&](size_t n){
+-        auto p=std::make_unique_for_overwrite<B[]>(n);
++    // Group lengths never increase. Recycle the previous input only
++    // after all jobs and packet writes for that group have completed.
++    auto load=[&](std::unique_ptr<B[]> p,size_t n){
++        if(!p)p=std::make_unique_for_overwrite<B[]>(n);
+         src.read({p.get(),n});return p;
+     };
+-    std::unique_ptr<B[]> raw;
+-    if(left)raw=load(std::min<uint64_t>(left,groupBytes));
++    std::unique_ptr<B[]> raw,spare;
++    if(left)raw=load({},std::min<uint64_t>(left,groupBytes));
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         left-=n;
+         std::future<std::unique_ptr<B[]>> next;
+-        if(left)next=std::async(std::launch::async,load,std::min<uint64_t>(left,groupBytes));
++        if(left)next=std::async(std::launch::async,load,std::move(spare),std::min<uint64_t>(left,groupBytes));
+         batch.plan({raw.get(),n},stats);
+         pool.run(batch.jobs,Dense,true);
+         for(auto& j:batch.jobs)if(j.wire()[11]==Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;
+         }
+-        emit(dst,U(batch.count));
++        std::array<B,12+4*slots> info;
++        put(info.data(),U(batch.count));
+         size_t j=0;
+         for(size_t i=0;i<batch.count;++i){
+             auto& code=batch.codes[i];
+             if(!code)code=U(batch.jobs[j++].length);
+-            emit(dst,code);
++            put(info.data()+4+4*i,code);
+         }
+-        tag=batch.stamp(tag);emit(dst,tag);
++        tag=batch.stamp(tag);put(info.data()+4+4*batch.count,tag);
++        dst.write({info.data(),12+4*batch.count});
+         for(auto& work:batch.jobs)dst.write(work.wire());
+-        if(left)raw=next.get();
++        if(left){spare=std::move(raw);raw=next.get();}
+     }
+     emit(dst,~tag);
+     return stats;
+@@ -116,13 +120,14 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+     Counts stats;Batch batch;
+     need(fetch<uint64_t>(src)==fileMagic);
+     auto left=fetch<uint64_t>(src),tag=left^fileMagic;
++    std::unique_ptr<B[]> buf;
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         batch.count=fetch<U>(src);need(batch.count && batch.count<=slots);
+         batch.jobs.clear();
+-        for(size_t i=0;i<batch.count;++i)batch.codes[i]=fetch<U>(src);
++        src.read({reinterpret_cast<B*>(batch.codes.data()),4*batch.count});
+         uint64_t signature=fetch<uint64_t>(src);
+-        auto buf=std::make_unique_for_overwrite<B[]>(n);
++        if(!buf)buf=std::make_unique_for_overwrite<B[]>(n);
+         size_t pos=0;
+         std::array<size_t,slots> offsets{};
+         for(size_t i=0;i<batch.count;++i){

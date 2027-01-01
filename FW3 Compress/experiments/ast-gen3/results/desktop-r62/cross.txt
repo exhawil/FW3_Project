@@ -1,0 +1,2 @@
+base/current 592731707 identical, regional trial 592254899
+R56/R62 read R61, R61 read R62, R62 read R56. All bytes verified.

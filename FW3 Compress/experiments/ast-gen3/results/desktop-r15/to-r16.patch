@@ -1,0 +1,172 @@
+diff --git a/build.ps1 b/build.ps1
+index 5281f4a..b0b4ad8 100644
+--- a/build.ps1
++++ b/build.ps1
+@@ -9,7 +9,7 @@ $dir=New-Item -ItemType Directory -Force -Path $Out
+ $include=(Resolve-Path $Xxh).Path
+ Push-Location -LiteralPath $dir.FullName
+ try{
+-    foreach($item in 'main','bench','check','asan'){
++    foreach($item in 'main','bench','check','asan','io-pairs'){
+         $source=if($item -eq 'asan'){'check'}else{$item}
+         $name=if($item -eq 'main'){'ast3'}elseif($item -eq 'check'){'test'}else{$item}
+         $extra=if($item -eq 'asan'){'/fsanitize=address /Zi'}else{''}
+diff --git a/check.cpp b/check.cpp
+index 7b25c90..ca73fde 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -1,4 +1,4 @@
+-#include "schedule.hpp"
++#include "stream.hpp"
+ #include "duo_win.hpp"
+ #include <random>
+ #include <cstdio>
+@@ -28,6 +28,22 @@ static void linkedChecks(Api& api){
+         if(width==1)first=digest;
+         need(first==digest);
+         pool.run(jobs,Islands,false);need(src==out);
++        Bytes owned=src;
++        for(size_t i=0;i<3;++i){
++            auto& job=jobs[i];
++            job.disposable=Out(owned).subspan(i*n,n);
++            job.raw=job.disposable;
++        }
++        pool.run(jobs,Dense,true);
++        need(owned!=src);
++        uint64_t inplace=0;
++        for(size_t i=0;i<3;++i){
++            inplace=hash(jobs[i].wire(),inplace);
++            jobs[i].raw=View(src).subspan(i*n,n);jobs[i].disposable={};
++        }
++        need(inplace==first);
++        std::fill(out.begin(),out.end(),0x11);
++        pool.run(jobs,Islands,false);need(src==out);
+         auto packet=jobs[1].wire();
+         auto end=packet.last(24);
+         auto reject=[&](U pos,U value){
+@@ -50,6 +66,55 @@ static void linkedChecks(Api& api){
+     }
+     printf("linked round trips widths 1 2 7 20 verified, rejected %u, recovered\n",rejected);
+ }
++struct Reader{
++    View view;
++    uint64_t left()const{return view.size();}
++    void read(Out buf){
++        need(buf.size()<=view.size());
++        std::memcpy(buf.data(),view.data(),buf.size());
++        view=view.subspan(buf.size());
++    }
++};
++struct SlowSink {
++    Bytes data;
++    size_t calls=0,fail=0,delay=1;
++    void write(View bytes){
++        ++calls;
++        if(calls==delay)std::this_thread::sleep_for(std::chrono::milliseconds(32));
++        if(calls==fail)throw std::logic_error("injected write failure");
++        data.insert(data.end(),bytes.begin(),bytes.end());
++    }
++};
++static void streamChecks(Api& api){
++    Bytes data(groupBytes+3*frame+33);
++    std::mt19937 rng(6617);
++    for(size_t i=0;i<frame;++i)data[i]=B(rng());
++    for(size_t i=frame;i<groupBytes;i+=frame)std::memcpy(data.data()+i,data.data(),frame);
++    std::fill(data.begin()+groupBytes,data.end(),0x29);
++    // The second group needs more independent slots than the first.
++    data[groupBytes+frame+23]=3;
++    data[groupBytes+2*frame+17]=31;
++    Pool<DuoBase> team(7,api);
++    auto pass=[&](int failure){
++        Reader input{data};SlowSink archive;
++        archive.delay=4;
++        if(failure==1)archive.fail=archive.delay;
++        auto stats=pack(input,archive,team);
++        need(!input.left() && stats.reused==19);
++        Reader compressed{archive.data};SlowSink output;
++        if(failure==2)output.fail=1;
++        output.data.reserve(data.size());
++        unpack(compressed,output,team);
++        need(!compressed.left() && output.data==data);
++    };
++    for(int i:{1,2}){
++        bool rejected=false;
++        try{pass(i);}catch(const std::logic_error& e){rejected=std::string_view(e.what())=="injected write failure";}
++        need(rejected);
++    }
++    pass(0);
++    puts("delayed output, write exceptions on both paths, aliases, partial tail and reuse verified");
++}
+ int wmain(int argc,wchar_t** argv)try{
+     need(argc==2);Api api(argv[1]);Engine<DuoBase> codec(api);
+     std::mt19937 rng(50321);
+@@ -145,5 +210,5 @@ int wmain(int argc,wchar_t** argv)try{
+         }
+         pool.run({},Ordered,true);
+     }
+-    puts("worker failure recovery ok");linkedChecks(api);return 0;
++    puts("worker failure recovery ok");linkedChecks(api);streamChecks(api);return 0;
+ }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/io-pairs.cpp b/io-pairs.cpp
+index 85ca939..c69818b 100644
+--- a/io-pairs.cpp
++++ b/io-pairs.cpp
+@@ -6,6 +6,7 @@
+ #include <vector>
+ #include <chrono>
+ #include <cstdio>
++#include <cstring>
+ #include <algorithm>
+ #include <stdexcept>
+ namespace fs=std::filesystem;
+diff --git a/schedule.hpp b/schedule.hpp
+index 5834273..68039b6 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -98,7 +98,7 @@ class Pool {
+             if(write){
+                 if(mode!=Reference)j.plan=probe(j.raw);
+                 if(!scans.empty())gates[order[k]/cohort].wait(U(order[k]%cohort));
+-                if(writer)writer->wait(order[k]+1);
++                if(writer && j.releaseAt)writer->wait(j.releaseAt);
+                 j.skip=0;
+                 if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect){
+                     // A later probe in this cohort can still read this frame.
+diff --git a/stream.hpp b/stream.hpp
+index f1c641b..bdf08b5 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -32,7 +32,11 @@ inline uint64_t anchor(View v){
+ }
+ struct Batch {
+     std::vector<Job> jobs;
+-    std::array<std::unique_ptr<B[]>,slots> storage;
++    // Alternate just the last four normal output slots. They are the
++    // last to drain and can otherwise delay a full frame of codec work.
++    static constexpr size_t ahead=4;
++    std::array<std::unique_ptr<B[]>,slots+ahead> storage;
++    bool alternate=false;
+     std::array<U,slots> codes{};
+     size_t count=0;
+     Out packet(size_t i){
+@@ -42,6 +46,7 @@ struct Batch {
+     void plan(Out data,Counts& stats){
+         std::array<uint64_t,slots> anchors{};
+         jobs.clear();count=0;
++        alternate=!alternate;
+         size_t parent=0;
+         while(!data.empty()){
+             need(count<slots);
+@@ -60,8 +65,11 @@ struct Batch {
+                 ++stats.reused;stats.saved+=n;
+             }else{
+                 codes[count]=0;anchors[m]=a;
+-                jobs.push_back({v,packet(m),{}});
++                bool fork=m>=cohort-ahead && m<cohort;
++                auto slot=fork && alternate?slots+(m-(cohort-ahead)):m;
++                jobs.push_back({v,packet(slot),{}});
+                 jobs.back().disposable=v;
++                jobs.back().releaseAt=fork?0:m+1;
+             }
+             ++count;data=data.subspan(n);
+         }

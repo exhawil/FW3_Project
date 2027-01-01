@@ -1,0 +1,43 @@
+diff --git a/plan.hpp b/plan.hpp
+index e3cb6f0..20fbe44 100644
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -55,10 +55,10 @@ inline U spread(View x){
+     for(auto v:hist)score+=(v-128)*(v-128);
+     return score;
+ }
+-inline U regionalSignal(View x){
++template<size_t count> inline U regionalSignal(View x){
+     unsigned hits=0;
+-    for(size_t i=0;i<16;++i){
+-        auto p=x.data()+i*(x.size()-128)/15;
++    for(size_t i=0;i<count;++i){
++        auto p=x.data()+(count==4?i*(x.size()/4):i*(x.size()-128)/15);
+ #if defined(__AVX2__) || defined(_M_AVX2)
+         auto a=_mm256_loadu_si256((const __m256i*)p);
+         auto b=_mm256_loadu_si256((const __m256i*)(p+4));
+@@ -78,18 +78,18 @@ inline Region regionalCut(View x,U method){
+     U top=0;size_t at=0;
+     std::array<U,frame/grain> signals{};
+     for(size_t i=0;i<count;++i){
+-        U v=regionalSignal(x.subspan(i*grain,grain));
++        auto cell=x.subspan(i*grain,grain);
++        if(regionalSignal<4>(cell)<4)continue;
++        U v=regionalSignal<16>(cell);
+         signals[i]=v;
+         if(v>top){at=i;top=v;}
+     }
+     if(top<24 || spread(x)>=8192)return {};
+     auto score=spread(x.subspan(at*grain,grain));
+-    if(score<(method==1?131072u:65536u))return {};
++    if(score<(method==1?131072u:method==2?65536u:32768u))return {};
+     size_t l=at,r=at+1;
+-    if(method==3){
+-        if(l && signals[l-1]>=24)--l;
+-        if(r<count && signals[r]>=24)++r;
+-    }
++    if(l && regionalSignal<16>(x.subspan((l-1)*grain,grain))>=24)--l;
++    if(r<count && regionalSignal<16>(x.subspan(r*grain,grain))>=24)++r;
+     return {l*grain,x.size()-r*grain<grain/2?x.size():r*grain};
+ }
+ inline Plan probe(View x){

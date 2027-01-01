@@ -1,0 +1,89 @@
+diff --git a/main.cpp b/main.cpp
+index ebe3836..c83cfd7 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -195,7 +195,7 @@ struct Output:File{
+         static_assert(page==block);
+         need(padded.size()>=page+header);
+         auto x=padded.subspan(page);
+-        if(!uncached || x.size()<block || x[11]!=Direct || used>=block || uintptr_t(x.data())%block!=used){
++        if(!uncached || x.size()<block || used>=block || uintptr_t(x.data())%block!=used){
+             write(x);
+             return;
+         }
+diff --git a/schedule.hpp b/schedule.hpp
+index 63ed373..898635c 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -82,6 +82,7 @@ class Pool {
+     size_t capacity=0;
+     std::vector<size_t> scans;
+     Policy mode{};
++    std::span<const size_t> shifts;
+     const WriteFence* writer=nullptr;
+     alignas(64) std::atomic<size_t> cursor{0};
+     std::vector<std::jthread> threads;
+@@ -89,6 +90,17 @@ class Pool {
+         auto& w=*workers[id];
+         for(;;){
+             auto k=cursor.fetch_add(1,std::memory_order_relaxed);
++            if(!shifts.empty()){
++                if(k>=jobs.size())return;
++                auto& j=jobs[k];
++                if(auto delta=shifts[k]){
++                    auto x=j.wire();
++                    std::memmove(x.data()-delta,x.data(),x.size());
++                    j.packet={x.data()-delta,x.size()};
++                    j.skip=0;
++                }
++                continue;
++            }
+             if(k<scans.size()){
+                 auto group=scans[k],start=group*cohort;
+                 auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+@@ -155,6 +167,12 @@ public:
+     ~Pool(){
+         if(!threads.empty()){stop=true;sync.arrive_and_wait();}
+     }
++    void realign(std::span<const size_t> offsets){
++        need(offsets.size()==jobs.size() && write);
++        shifts=offsets;
++        try{dispatch();}catch(...){shifts={};throw;}
++        shifts={};
++    }
+     void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr){
+         writer=fence;
+         jobs=work;mode=policy;write=encode;
+diff --git a/stream.hpp b/stream.hpp
+index e580fba..2acc570 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -51,7 +51,7 @@ struct Packets {
+             if(predict!=SIZE_MAX){
+                 // A direct frame starts 13 bytes into the codec's output.
+                 size_t pad=(predict-13-uintptr_t(storageView.data()))&(page-1);
+-                storageView=storageView.subspan(page+pad);
++                storageView=storageView.subspan(2*page+pad);
+                 predict=(predict+header+jobs[m].raw.size())&(page-1);
+             }
+             jobs[m].packet=storageView.first(room+header);
+@@ -168,7 +168,18 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         if(phase!=SIZE_MAX)phase=(phase+12+4*batch.count)&(page-1);
+         packetsOut.bind(batch.jobs,phase);
+         pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
+-        if(phase!=SIZE_MAX)for(auto& work:batch.jobs)phase=(phase+work.length)&(page-1);
++        if(phase!=SIZE_MAX){
++            std::array<size_t,slots> shifts;
++            size_t index=0,total=0,moved=0;
++            for(auto& work:batch.jobs){
++                auto delta=(uintptr_t(work.wire().data())-phase)&(page-1);
++                shifts[index++]=delta;
++                total+=work.length;
++                if(delta)moved+=work.length;
++                phase=(phase+work.length)&(page-1);
++            }
++            if(total>=n*3/4 && moved>=4*frame)pool.realign({shifts.data(),index});
++        }
+         first=false;
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;

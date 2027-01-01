@@ -1,0 +1,145 @@
+diff --git a/borrow.hpp b/borrow.hpp
+index ae6a93d..630f2f5 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -75,8 +75,25 @@ struct Scout {
+         return k;
+ #endif
+     }
++    template<U step,bool local>static U at(U stripe,U lane){
++        constexpr U jump=local?(step*40503u>>16):1;
++        return stripe*step+(stripe*((lane+1)*jump%step))%step;
++    }
++    // One word carries a 17-bit dictionary index, eight tag bits and
++    // a five-bit displacement. The scanner verifies every candidate.
++    static constexpr size_t stride=509,words=frame/stride;
++    static void sample(View x,U lane,U* out){
++        if(!structured(x))return;
++        auto p=x.data();
++        for(U k=0;(k+1)*stride+46<=x.size();++k){
++            U i=at<stride,true>(k,lane);
++            U dx=landmark(p+i);
++            auto h=key(p+i+dx)*0x9e3779b185ebca87ULL;
++            out[k]=(U(h)&0xff000000u)|(U(h>>47)<<5)|dx;
++        }
++    }
+     template<U step,bool selective=false,bool witness=false,bool multi=false,bool local=false,
+-             U capacity=4,U minimum=16384> void scan(auto jobs,auto publish){
++             U capacity=4,U minimum=16384> void scan(auto jobs,auto publish,const U* prepared=nullptr){
+         constexpr U shift=local?5:0,cells=1u<<17,div=1u<<14,mask=(1u<<(19+shift))-1;
+         static_assert(frame/step<div);
+         need(jobs.size()<=cohort);
+@@ -103,31 +120,34 @@ struct Scout {
+             }
+             // A distinct slope per frame over a prime stripe width.
+             // For any pair, even a non-aligned shift can yield equal seeds.
+-            auto at=[](U stripe,U lane){
+-                constexpr U jump=local?(step*40503u>>16):1;
+-                return stripe*step+(stripe*((lane+1)*jump%step))%step;
+-            };
++            auto index=[](U stripe,U lane){return at<step,local>(stripe,lane);};
+             auto p=x.data();
+             U end=0,attempts=0,waste=0,compared=0;
+             for(U k=0;(k+1)*step+(local?46:15)<=x.size();++k){
+ #if defined(__AVX2__) || defined(_M_AVX2)
+-                if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
++                if(!prepared && (k+17)*step<=x.size())_mm_prefetch((const char*)(p+index(k+16,id)),_MM_HINT_T0);
+ #endif
+-                U i=at(k,id),dx=0;
+-                if constexpr(local){dx=landmark(p+i);i+=dx;}
+-                auto bits=key(p+i);
+-                auto hash=bits*0x9e3779b185ebca87ULL;
+-                auto& slot=slots[hash>>47];
+-                U old=slot,tag=U(hash)&~mask;
++                U i=index(k,id),dx=0,bucket,tag;
++                if(prepared){
++                    U s=prepared[id*words+k];
++                    dx=s&31;i+=dx;bucket=(s>>5)&(cells-1);tag=s&~mask;
++                }else{
++                    if constexpr(local){dx=landmark(p+i);i+=dx;}
++                    auto hash=key(p+i)*0x9e3779b185ebca87ULL;
++                    bucket=U(hash>>47);tag=U(hash)&~mask;
++                }
++                auto& slot=slots[bucket];
++                U old=slot;
+                 slot=tag|(((id+1)*div+k)<<shift)|dx;
+                 if(((old^tag)&~mask) || !old || i<end ||
+                    (local && (waste>=524288 || compared>=2*x.size())))continue;
+                 U lane=((old&mask)>>shift)/div-1;
+                 if(lane>=id)continue;
+                 auto y=jobs[lane].raw;
+-                U j=at((old>>shift)%div,lane);
++                U j=index((old>>shift)%div,lane);
+                 auto q=y.data();
+                 if constexpr(local)j+=old&31;
++                auto bits=key(p+i);
+                 if(key(q+j)!=bits || bits==key(p+i+1) || key(p+i+8)!=key(q+j+8))continue;
+                 if constexpr(witness){
+                     // One side of a qualifying span has at least this
+diff --git a/schedule.hpp b/schedule.hpp
+index 98ae378..d321f8a 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -76,6 +76,9 @@ class Pool {
+     std::unique_ptr<Gate[]> gates;
+     size_t capacity=0;
+     std::vector<size_t> scans;
++    bool sampling=false,prepared=false;
++    std::unique_ptr<U[]> samples;
++    size_t sampleCapacity=0;
+     Policy mode{};
+     const WriteFence* writer=nullptr;
+     alignas(64) std::atomic<size_t> cursor{0};
+@@ -84,6 +87,12 @@ class Pool {
+         auto& w=*workers[id];
+         for(;;){
+             auto k=cursor.fetch_add(1,std::memory_order_relaxed);
++            if(sampling){
++                if(k>=scans.size()*cohort)break;
++                auto i=scans[k/cohort]*cohort+k%cohort;
++                if(i<jobs.size())Scout::sample(jobs[i].raw,U(i%cohort),samples.get()+i*Scout::words);
++                continue;
++            }
+             if(k<scans.size()){
+                 auto group=scans[k],start=group*cohort;
+                 auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+@@ -91,7 +100,8 @@ class Pool {
+                 try{
+                     if(mode==Full16)w.scout.template scan<509,true,true,true,true,16,16384>(range,publish);
+                     else if(mode==Full8)w.scout.template scan<509,true,true,true,true,16,8192>(range,publish);
+-                    else if(mode==Full4)w.scout.template scan<509,true,true,true,true,16,4096>(range,publish);
++                    else if(mode==Full4)w.scout.template scan<509,true,true,true,true,16,4096>(range,publish,
++                        prepared?samples.get()+start*Scout::words:nullptr);
+                     else if(mode==Local383)w.scout.template scan<383,true,true,true,true>(range,publish);
+                     else if(mode==Local509)w.scout.template scan<509,true,true,true,true>(range,publish);
+                     else if(mode==Local769)w.scout.template scan<769,true,true,true,true>(range,publish);
+@@ -115,10 +125,8 @@ class Pool {
+                 j.skip=0;
+                 if(mode>=Wide && j.borrow.length && j.plan.kind==Duo && !j.plan.inspect){
+                     // A later probe in this cohort can still read this frame.
+-                    auto dst=j.disposable;
+-                    if(!dst.empty() && gates[order[k]/cohort].count.load(std::memory_order_acquire)<cohort)
+-                        dst={};
+-                    j.length=w.link(j.raw,j.packet,j.borrow,dst);
++                    if(!j.disposable.empty())gates[order[k]/cohort].wait(cohort-1);
++                    j.length=w.link(j.raw,j.packet,j.borrow,j.disposable);
+                 }else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
+             }else{
+                 need(j.length>=header && j.length<=j.packet.size());
+@@ -223,6 +231,16 @@ public:
+             if(!scans.empty() && workers.size()>1)
+                 std::stable_sort(order.begin(),order.end(),[](auto a,auto b){return a%cohort<b%cohort;});
+         }
++        prepared=mode==Full4 && workers.size()>=4 && !scans.empty() && jobs.size()<=256;
++        if(prepared){
++            if(sampleCapacity<jobs.size()){
++                samples=std::make_unique_for_overwrite<U[]>(jobs.size()*Scout::words);
++                sampleCapacity=jobs.size();
++            }
++            sampling=true;
++            try{dispatch();}catch(...){sampling=false;throw;}
++            sampling=false;
++        }
+         dispatch();
+     }
+ private:

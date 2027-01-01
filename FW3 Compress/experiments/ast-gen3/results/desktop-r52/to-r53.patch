@@ -1,0 +1,142 @@
+diff --git a/io-study.cpp b/io-study.cpp
+index 44514a7..0a02aca 100644
+--- a/io-study.cpp
++++ b/io-study.cpp
+@@ -12,10 +12,11 @@ struct StudyInput:Input {
+         if(!raw)raw=std::make_unique_for_overwrite<B[]>(n+2*page);
+         auto head=(-uintptr_t(raw.get()))&(page-1);
+         Out area{raw.get()+head,(n+page-1)&~(page-1)};
+-        if(mode==L'A'||mode==L'B'){
+-            unsigned lanes=n<(16u<<20)?1u:mode==L'B' && boost && std::thread::hardware_concurrency()>=16?8u:4u;
++        if(mode!=L'C' && mode!=L'D'){
++            bool wide=mode==L'E'||mode==L'G'||(mode==L'B' && boost && std::thread::hardware_concurrency()>=16);
++            unsigned lanes=n<(16u<<20)?1u:wide?8u:4u;
+             size_t stride=((n+lanes-1)/lanes+page-1)&~(page-1);
+-            size_t cap=mode==L'A'?stride:lanes==4?1u<<20:frame;
++            size_t cap=mode!=L'B'?stride:lanes==4?1u<<20:frame;
+             auto lane=[=,this](size_t i){
+                 auto limit=std::min(area.size(),(i+1)*stride);
+                 Request r;
+@@ -49,11 +50,33 @@ struct StudyInput:Input {
+         return area.first(n);
+     }
+ };
++struct StudyOutput:Output {
++    bool aligned;
++    StudyOutput(const fs::path& path,wchar_t mode):Output(path,true),aligned(mode==L'F'||mode==L'G'){}
++    bool alignDirect()const{return aligned;}
++    void sendPacket(Out padded){
++        static_assert(page==block);
++        need(padded.size()>=page+header);
++        auto x=padded.subspan(page);
++        if(x[11]!=Direct || used>=block || uintptr_t(x.data())%block!=used){
++            write(x);
++            return;
++        }
++        // Only the fence owner may touch the bytes preceding a packet.
++        auto head=padded.subspan(page-used);
++        if(used)std::memcpy(head.data(),staging,used);
++        size_t n=head.size()/block*block;
++        issue(head.first(n));
++        bytes+=n-used;
++        used=0;
++        write(head.subspan(n));
++    }
++};
+ #ifndef AST3_INPUT_TEST
+ int wmain(int argc,wchar_t** argv)try{
+     if(argc!=4 || std::wstring_view(argv[1]).size()!=1)return buffered_cli(argc,argv);
+     wchar_t mode=argv[1][0];
+-    need(mode>=L'A' && mode<=L'D');
++    need(mode>=L'A' && mode<=L'G');
+     auto srcPath=fs::absolute(argv[2]),dstPath=fs::absolute(argv[3]);
+     need(Output::local(srcPath) && Output::local(dstPath) && !fs::exists(dstPath));
+     StudyInput src(srcPath,mode);
+@@ -63,7 +86,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Api api((fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll").c_str());
+     auto tmp=dstPath;
+     tmp+=L".part-"+std::to_wstring(GetCurrentProcessId());
+-    Output dst(tmp,true);
++    StudyOutput dst(tmp,mode);
+     auto width=std::clamp(std::thread::hardware_concurrency(),1u,32u);
+     Pool<DuoBase> pool(unsigned(std::min<uint64_t>(width,1+src.left()/frame)),api);
+     pack(src,dst,pool);
+diff --git a/stream.hpp b/stream.hpp
+index 447d5d2..e580fba 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -42,12 +42,19 @@ struct Packets {
+         if(!storage[i])storage[i]=std::make_unique_for_overwrite<B[]>(capacity);
+         return {storage[i].get(),capacity};
+     }
+-    void bind(std::span<Job> jobs){
++    void bind(std::span<Job> jobs,size_t predict=SIZE_MAX){
+         alternate=!alternate;
+         for(size_t m=0;m<jobs.size();++m){
+             bool fork=m>=cohort-ahead && m<cohort;
+             auto slot=fork && alternate?slots+(m-(cohort-ahead)):m;
+-            jobs[m].packet=packet(slot).first(room+header);
++            auto storageView=packet(slot);
++            if(predict!=SIZE_MAX){
++                // A direct frame starts 13 bytes into the codec's output.
++                size_t pad=(predict-13-uintptr_t(storageView.data()))&(page-1);
++                storageView=storageView.subspan(page+pad);
++                predict=(predict+header+jobs[m].raw.size())&(page-1);
++            }
++            jobs[m].packet=storageView.first(room+header);
+             jobs[m].releaseAt=fork?0:m+1;
+         }
+     }
+@@ -137,6 +144,16 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     };
+     if(left)load(current,std::min<uint64_t>(left,groupBytes),false,true);
+     bool first=true,boost=false;
++    size_t phase=SIZE_MAX;
++    if constexpr(requires{dst.alignDirect();})if(dst.alignDirect())phase=16;
++    auto send=[&dst,aligned=phase!=SIZE_MAX](Out x){
++        if constexpr(requires{dst.sendPacket(x);})if(aligned){
++            // Only bind's padded slots are admitted to this path.
++            dst.sendPacket({x.data()-page,x.size()+page});
++            return;
++        }
++        dst.write(x);
++    };
+     while(left){
+         auto n=size_t(std::min<uint64_t>(left,groupBytes));
+         left-=n;
+@@ -148,8 +165,10 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         auto& batch=current->batch;
+         auto s=current->local;
+         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
+-        packetsOut.bind(batch.jobs);
++        if(phase!=SIZE_MAX)phase=(phase+12+4*batch.count)&(page-1);
++        packetsOut.bind(batch.jobs,phase);
+         pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
++        if(phase!=SIZE_MAX)for(auto& work:batch.jobs)phase=(phase+work.length)&(page-1);
+         first=false;
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;
+@@ -166,19 +185,19 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         if(pending.valid())pending.get();
+         dst.write({info.data(),12+4*batch.count});
+         if(left){
+-            std::array<View,slots> packets{};
++            std::array<Out,slots> packets{};
+             size_t count=0;
+             for(auto& work:batch.jobs)packets[count++]=work.wire();
+             fence.begin();
+-            pending=std::async(std::launch::async,[&dst,&fence,packets,count]{
++            pending=std::async(std::launch::async,[send,&fence,packets,count]{
+                 try{
+                     for(size_t i=0;i<count;++i){
+-                        dst.write(packets[i]);fence.publish(i+1);
++                        send(packets[i]);fence.publish(i+1);
+                     }
+                 }catch(...){fence.publish(SIZE_MAX);throw;}
+                 fence.publish(SIZE_MAX);
+             });
+-        }else for(auto& work:batch.jobs)dst.write(work.wire());
++        }else for(auto& work:batch.jobs)send(work.wire());
+         if(left){
+             // A scheduling hint only. Late planning or search needs no extra readers.
+             boost=!readDone.load(std::memory_order_relaxed);

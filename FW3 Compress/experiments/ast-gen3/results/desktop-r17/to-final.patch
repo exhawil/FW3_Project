@@ -1,0 +1,87 @@
+diff --git a/io_summary.py b/io_summary.py
+new file mode 100644
+index 0000000..319885a
+--- /dev/null
++++ b/io_summary.py
+@@ -0,0 +1,38 @@
++"""Summarize paired file benchmark logs and check byte counts across runs."""
++import csv
++from pathlib import Path
++from statistics import median
++import sys
++
++root=Path(__file__).parent/'results'
++writer=csv.writer(sys.stdout,lineterminator='\n')
++metrics=['pack_ms','unpack_ms','pack_peak','unpack_peak']
++writer.writerow(['version','set','bytes']+
++    [f'{m}_{stat}' for m in metrics for stat in ('r13','candidate','paired_pct','wins')])
++sizes={}
++for version in ['r14','r15','r16','r17','r17-final']:
++    folder=root/('desktop-'+version)
++    expected={'02-medium'}
++    if version=='r15':
++        expected.add('04-random')
++    if version=='r17-final':
++        expected.update(['01-easy','03-hard','04-random'])
++    files=sorted(folder.glob('*.csv'))
++    assert {f.stem for f in files}==expected
++    for f in files:
++        with f.open(encoding='utf-8-sig') as stream:
++            rows=list(csv.DictReader(stream))
++        assert [(int(r['trial']),int(r['arm'])) for r in rows]==[
++            (t,k^(max(t,0)&1)) for t in range(-1,4) for k in (0,1)]
++        for row in rows:
++            assert sizes.setdefault(f.stem,int(row['bytes']))==int(row['bytes'])
++        line=[version,f.stem,sizes[f.stem]]
++        for key in metrics:
++            scale=1048576 if key.endswith('_peak') else 1
++            x,y=([float(r[key])/scale for r in rows if r['trial']!='-1' and r['arm']==arm]
++                 for arm in ('0','1'))
++            assert min(x+y)>0
++            pct=[(b/a-1)*100 for a,b in zip(x,y)]
++            line.extend([round(median(x),3),round(median(y),3),round(median(pct),2),sum(v<0 for v in pct)])
++        writer.writerow(line)
++assert sizes['02-medium']==226857889
+diff --git a/roundtrip.ps1 b/roundtrip.ps1
+index 1dceee7..4a56000 100644
+--- a/roundtrip.ps1
++++ b/roundtrip.ps1
+@@ -25,6 +25,38 @@ try{
+     $noise=Join-Path $base '04-random/0000.bin'
+     Invoke-CheckedRoundtrip $medium 'medium'
+     Remove-Item -LiteralPath medium.ag3
++    # Exercise the output tail around the direct-I/O threshold and
++    # a group boundary. Force a read error after writing a valid group.
++    $noiseInput=[IO.File]::OpenRead($noise)
++    try{
++        foreach($size in @(4194303,4194304,4194305,4194815,4194816,4194817,4198399,4198400,4198401,83886081)){
++            $file=[IO.File]::Open("$pwd/tail.bin",[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
++            try{
++                $noiseInput.Position=0
++                $buf=New-Object byte[] (1MB)
++                $left=$size
++                while($left){
++                    $n=$noiseInput.Read($buf,0,[math]::Min($left,$buf.Length))
++                    if(!$n){throw 'short input'}
++                    $file.Write($buf,0,$n)
++                    $left-=$n
++                }
++            }finally{$file.Dispose()}
++            Invoke-CheckedRoundtrip "$pwd/tail.bin" 'tail'
++            if($size -gt 80MB){
++                $cut=[IO.File]::OpenWrite("$pwd/tail.ag3")
++                try{$cut.SetLength($cut.Length-9)}finally{$cut.Dispose()}
++                $original=$ErrorActionPreference
++                $ErrorActionPreference='Continue'
++                & $exe unpack tail.ag3 incomplete.out 2>$null
++                $exit=$LASTEXITCODE
++                $ErrorActionPreference=$original
++                if($exit -ne 1 -or (Test-Path incomplete.out) -or (Get-ChildItem -Filter '*.part-*')){throw 'truncation'}
++                'truncated second group rejected, no output or partial file'
++            }
++            Remove-Item -LiteralPath tail.bin,tail.ag3
++        }
++    }finally{$noiseInput.Dispose()}
+     [IO.File]::WriteAllBytes("$pwd/empty.bin",[byte[]]@())
+     Invoke-CheckedRoundtrip "$pwd/empty.bin" 'empty'
+     $stream=[IO.File]::Create("$pwd/mix.bin")

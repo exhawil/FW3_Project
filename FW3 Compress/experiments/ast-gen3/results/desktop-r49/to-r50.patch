@@ -1,0 +1,24 @@
+diff --git a/main.cpp b/main.cpp
+index 977803a..4889aa1 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -70,7 +70,7 @@ struct Input:File{
+         Request r;
+         size_t size=x.size();
+         while(!x.empty()){
+-            auto piece=direct?x:x.first(std::min(x.size(),size_t(1)<<20));
++            auto piece=direct?x:x.first(std::min(x.size(),frame));
+             r.issue(h,piece,pos,1);
+             DWORD n=r.finish(h);
+             need(n<=piece.size());
+@@ -93,8 +93,8 @@ struct Input:File{
+             std::memcpy(x.data(),metadata.data()+size_t(position-cached),x.size());
+             position+=x.size();remaining-=x.size();return;
+         }
+-        std::array<std::future<size_t>,3> tasks;
+-        auto stride=((x.size()+3)/4+4095)&~size_t(4095);
++        std::array<std::future<size_t>,7> tasks;
++        auto stride=((x.size()+7)/8+4095)&~size_t(4095);
+         size_t offset=0;
+         if(x.size()>=16u<<20)for(auto& task:tasks){
+             task=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),position+offset);

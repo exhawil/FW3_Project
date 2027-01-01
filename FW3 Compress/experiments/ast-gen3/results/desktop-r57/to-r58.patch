@@ -1,0 +1,62 @@
+diff --git a/plan.hpp b/plan.hpp
+index 38394f2..52f62cb 100644
+--- a/plan.hpp
++++ b/plan.hpp
+@@ -55,13 +55,54 @@ inline U spread(View x){
+     for(auto v:hist)score+=(v-128)*(v-128);
+     return score;
+ }
++inline bool regionalSignal(View x){
++    unsigned hits=0;
++    for(size_t i=0;i<16;++i){
++        auto p=x.data()+i*(x.size()-128)/15;
++#if defined(__AVX2__) || defined(_M_AVX2)
++        auto a=_mm256_loadu_si256((const __m256i*)p);
++        auto b=_mm256_loadu_si256((const __m256i*)(p+4));
++        auto mask=_mm256_or_si256(_mm256_cmpeq_epi8(a,b),_mm256_cmpeq_epi8(a,_mm256_setzero_si256()));
++        hits+=std::popcount(U(_mm256_movemask_epi8(mask)));
++#else
++        for(size_t k=0;k<32;++k)hits+=!p[k]||p[k]==p[k+4];
++#endif
++    }
++    return hits>=13;
++}
++inline bool joinsAcross(View x,size_t mid){
++    // Two coprime pitches sample all relative offsets over 256 KiB.
++    // Preserve a large repeated run that a new boundary would separate.
++    std::array<U,4096> table{};
++    auto p=x.data();
++    auto bucket=[&](size_t i){return (key(p+i)*0x9e3779b185ebca87ULL)>>52;};
++    for(size_t i=0;i+64<=mid;i+=512)table[bucket(i)]=U(i)+1;
++    for(size_t i=mid;i+64<=x.size();i+=513){
++        U slot=table[bucket(i)];
++        if(slot && key(p+i)!=key(p+i+1) && !std::memcmp(p+i,p+slot-1,64)){
++            size_t j=slot-1;
++            constexpr size_t span=32768;
++            if((j>=span && !std::memcmp(p+i-span,p+j-span,span))||
++               (i+span<=x.size() && !std::memcmp(p+i,p+j,span)))return true;
++        }
++    }
++    return false;
++}
+ inline size_t regionalCut(View x,U method){
+     auto n=x.size();
+-    if(!method || n<524288 || weight(x)>=12*n || spread(x)>=8192)return n;
++    if(!method || n<524288 || weight(x)>=12*n)return n;
+     auto mid=n/2;
++    if(!regionalSignal(x.first(mid)) && !regionalSignal(x.subspan(mid)))return n;
++    if(spread(x)>=8192)return n;
+     auto high=std::max(spread(x.first(mid)),spread(x.subspan(mid)));
+-    auto limit=method==1?8192u:method==2?12288u:16384u;
+-    return high>=limit?mid:n;
++    auto cut=mid;
++    if(high<8192 && method==3){
++        for(auto k:{n/4,n-n/4}){
++            auto score=std::max(spread(x.first(k)),spread(x.subspan(k)));
++            if(score>high){cut=k;high=score;}
++        }
++    }
++    return high>=8192 && (method==1 || !joinsAcross(x,cut))?cut:n;
+ }
+ inline Plan probe(View x){
+     const size_t n=x.size();

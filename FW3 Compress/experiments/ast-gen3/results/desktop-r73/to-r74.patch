@@ -1,0 +1,90 @@
+diff --git a/main.cpp b/main.cpp
+index 9495a57..dd42081 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -256,6 +256,11 @@ int wmain(int argc,wchar_t** argv)try{
+     auto n=GetEnvironmentVariableW(L"ProgramW6432",folder,32768);
+     need(n && n<32768);
+     auto installed=fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll";
++#ifdef ROUTE_FILE
++    RouteApi api(installed.c_str(),op==L"pack");
++#else
++    Api api(installed.c_str());
++#endif
+     auto path=fs::absolute(argv[2]);
+     Input src(path,op==L"unpack" && Output::local(path) && fs::file_size(path)>=frame);
+     auto dest=fs::absolute(argv[3]);
+@@ -266,12 +271,10 @@ int wmain(int argc,wchar_t** argv)try{
+     auto count=std::clamp(std::thread::hardware_concurrency(),1u,32u);
+     if(op==L"pack")count=unsigned(std::min<uint64_t>(count,1+src.left()/frame));
+ #ifdef ROUTE_FILE
+-    RouteApi api(installed.c_str());
+     api.arm=ROUTE_FILE;
+     api.parallel=count>1;
+     Pool<RouteBase> pool(count,api);
+ #else
+-    Api api(installed.c_str());
+     Pool<DuoBase> pool(count,api);
+ #endif
+     auto stats=op==L"pack"?pack(src,dst,pool):unpack(src,dst,pool);
+diff --git a/route-run.hpp b/route-run.hpp
+index f5eb282..a62fecc 100644
+--- a/route-run.hpp
++++ b/route-run.hpp
+@@ -51,7 +51,11 @@ inline U chooseProfile(View x,U arm){
+     return mode;
+ }
+ struct RouteApi {
++#ifdef ROUTE_FILE
++    Api active;
++#else
+     Api trial,installed;
++#endif
+     void (*select)(U);
+     U arm=0;
+     bool parallel=false;
+@@ -61,17 +65,30 @@ struct RouteApi {
+         need(n && n<32768);
+         return fs::path(path).parent_path()/L"route.dll";
+     }
++#ifdef ROUTE_FILE
++    RouteApi(const wchar_t* file,bool pack):active(pack?trialPath().c_str():file),
++        select(pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr){need(!pack || select);}
++#else
+     explicit RouteApi(const wchar_t* file):trial(trialPath().c_str()),installed(file),
+         select((void(*)(U))GetProcAddress(trial.mod,"AstRoute")){need(select);}
++#endif
+ };
+ struct RouteBase {
+     RouteApi& api;
++#ifdef ROUTE_FILE
++    DuoBase active;
++    explicit RouteBase(RouteApi& a):api(a),active(a.active){}
++    void unpack(View x,Out y){need(!api.select);active.unpack(x,y);}
++#else
+     DuoBase encoder,decoder;
++    explicit RouteBase(RouteApi& a):api(a),encoder(a.trial),decoder(a.installed){}
++    void unpack(View x,Out y){decoder.unpack(x,y);}
++#endif
+ #ifdef SPARSE_TRIAL
+     std::vector<U> slots;
+ #endif
+-    explicit RouteBase(RouteApi& a):api(a),encoder(a.trial),decoder(a.installed){}
+     size_t pack(View x,Out y){
++        need(api.select);
+         U profile=chooseProfile(x,std::min(api.arm,4u));
+ #ifdef SPARSE_TRIAL
+         if(profile==42 && api.arm>=5){
+@@ -80,8 +97,11 @@ struct RouteBase {
+         }
+ #endif
+         api.select(profile);
++#ifdef ROUTE_FILE
++        return active.pack(x,y);
++#else
+         return encoder.pack(x,y);
++#endif
+     }
+-    void unpack(View x,Out y){decoder.unpack(x,y);}
+ };
+ }

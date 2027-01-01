@@ -1,0 +1,6 @@
+..\AST-Gen3\Gen3D03\ast3.exe pack 349204480
+..\AST-Gen3\Gen3D03\ast3.exe unpack 153980928
+..\Gen3D12\ast3.exe pack 429412352
+..\Gen3D12\ast3.exe unpack 153989120
+.\ast3.exe pack 472195072
+.\ast3.exe unpack 239009792

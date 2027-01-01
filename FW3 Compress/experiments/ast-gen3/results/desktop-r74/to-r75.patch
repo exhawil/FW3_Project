@@ -1,0 +1,172 @@
+diff --git a/main.cpp b/main.cpp
+index dd42081..767d89b 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -99,18 +99,45 @@ struct Input:File{
+             std::memcpy(x.data(),metadata.data()+size_t(position-cached),x.size());
+             position+=x.size();remaining-=x.size();return;
+         }
++        striped(x,position,boost);
++        remaining-=x.size();position+=x.size();
++    }
++    void striped(Out x,uint64_t start,bool boost)const{
+         std::array<std::future<size_t>,7> tasks;
+         auto lanes=x.size()<(16u<<20)?1u:boost && std::thread::hardware_concurrency()>=16?8u:4u;
+         auto stride=((x.size()+lanes-1)/lanes+4095)&~size_t(4095);
+         size_t cap=lanes==4?1u<<20:frame;
+         size_t offset=0;
+         for(unsigned i=0;i+1<lanes;++i){
+-            tasks[i]=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),position+offset,cap);
++            tasks[i]=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),start+offset,cap);
+             offset+=stride;
+         }
+-        range(x.subspan(offset),position+offset,cap);
++        range(x.subspan(offset),start+offset,cap);
+         for(auto& task:tasks)if(task.valid())task.get();
+-        remaining-=x.size();position+=x.size();
++    }
++    // Only range reads run concurrently with setup. The coordinator owns
++    // position and remaining. Join before publication and before closing h.
++    std::future<std::unique_ptr<B[]>> first;
++    void prepare(){
++        if(remaining<groupBytes || std::thread::hardware_concurrency()<8)return;
++        need(!direct && !position && !first.valid());
++        first=std::async(std::launch::async,[this]{
++            auto buf=std::make_unique_for_overwrite<B[]>(groupBytes);
++            striped({buf.get(),groupBytes},0,true);
++            return buf;
++        });
++    }
++    Out readGroup(std::unique_ptr<B[]>& raw,size_t n,bool boost){
++        need(n==std::min<uint64_t>(remaining,groupBytes) && n && !direct);
++        if(first.valid()){
++            need(!position && n==groupBytes && !raw);
++            raw=first.get();
++            remaining-=n;position+=n;
++        }else{
++            if(!raw)raw=std::make_unique_for_overwrite<B[]>(n);
++            read({raw.get(),n},boost);
++        }
++        return {raw.get(),n};
+     }
+     void packets(std::span<Out> spans,std::span<const size_t> sizes){
+         size_t total=0;
+@@ -256,15 +283,16 @@ int wmain(int argc,wchar_t** argv)try{
+     auto n=GetEnvironmentVariableW(L"ProgramW6432",folder,32768);
+     need(n && n<32768);
+     auto installed=fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll";
++    auto path=fs::absolute(argv[2]);
++    Input src(path,op==L"unpack" && Output::local(path) && fs::file_size(path)>=frame);
++    auto dest=fs::absolute(argv[3]);
++    need(!fs::exists(dest) && !dest.filename().empty());
++    if(op==L"pack")src.prepare();
+ #ifdef ROUTE_FILE
+     RouteApi api(installed.c_str(),op==L"pack");
+ #else
+     Api api(installed.c_str());
+ #endif
+-    auto path=fs::absolute(argv[2]);
+-    Input src(path,op==L"unpack" && Output::local(path) && fs::file_size(path)>=frame);
+-    auto dest=fs::absolute(argv[3]);
+-    need(!fs::exists(dest) && !dest.filename().empty());
+     auto tmp=dest;
+     tmp+=L".part-"+std::to_wstring(GetCurrentProcessId());
+     Output dst(tmp,src.left()>=frame && Output::local(tmp));
+diff --git a/pipeline-check.cpp b/pipeline-check.cpp
+new file mode 100644
+index 0000000..771de81
+--- /dev/null
++++ b/pipeline-check.cpp
+@@ -0,0 +1,92 @@
++#define wmain file_entry
++#include "main.cpp"
++#undef wmain
++#include <array>
++#include <cstdlib>
++static void reuse(){
++    Packets store;
++    std::array<Out,slots> old{};
++    std::array<Job,slots> jobs{};
++    size_t count=0,transitions=0;
++    auto bind=[&](size_t n){
++        auto batch=std::span(jobs).first(n);
++        store.bind(batch,(transitions*1397)&(page-1));
++        size_t waits=0;
++        for(size_t i=0;i<n;++i){
++            auto& job=batch[i];
++            auto p=uintptr_t(job.packet.data());
++            need(job.headroom>=page && job.packet.size()==room+header);
++            for(size_t k=0;k<count;++k){
++                auto q=uintptr_t(old[k].data());
++                if(p-2*page<q+old[k].size() && q-2*page<p+job.packet.size())
++                    need(job.releaseAt==k+1);
++            }
++            for(size_t k=0;k<i;++k){
++                auto q=uintptr_t(batch[k].packet.data());
++                need(p-2*page>=q+batch[k].packet.size() || q-2*page>=p+job.packet.size());
++            }
++            if(job.releaseAt)++waits;
++            else job.packet[0]=0xee;
++        }
++        need(waits+std::min(Packets::ahead,std::min(n,count))==std::min(n,count));
++        for(size_t i=0;i<count;++i)need(old[i][0]==B(i));
++        for(size_t i=0;i<n;++i){
++            old[i]=batch[i].packet;
++            old[i][0]=B(i);
++        }
++        count=n;++transitions;
++    };
++    for(size_t i=0;i<=slots;++i)for(size_t j=0;j<=slots;++j){bind(i);bind(j);}
++    printf("all %zu adjacent slot count pairs passed\n",(slots+1)*(slots+1));
++}
++static void prefetch(){
++    auto path=fs::absolute(L"lead-"+std::to_wstring(GetCurrentProcessId())+L".bin");
++    auto tmp=path;tmp+=L".part";
++    struct Guard{fs::path p;bool mine=false;~Guard(){if(mine)DeleteFileW(p.c_str());}} guard{path};
++    std::vector<B> block(1<<20);
++    for(size_t i=0;i<block.size();++i)block[i]=B((i*90733)^(i>>4));
++    {
++        Output file(tmp,false);
++        for(size_t i=0;i<groupBytes/block.size();++i){
++            block[0]=B(i);file.write(block);
++        }
++        file.write(View(block).first(137));
++        file.commit(path);guard.mine=true;
++    }
++    {
++        Input abandon(path);abandon.prepare();
++        need(abandon.first.valid());
++    }
++    {
++        Input f(path);f.prepare();
++        need(f.first.valid() && f.left()==groupBytes+137 && !f.position);
++        std::unique_ptr<B[]> owner;
++        auto x=f.readGroup(owner,groupBytes,false);
++        need(!f.first.valid() && f.left()==137 && f.position==groupBytes);
++        for(size_t i=0;i<groupBytes/block.size();++i){
++            block[0]=B(i);
++            need(!std::memcmp(x.data()+i*block.size(),block.data(),block.size()));
++        }
++        auto tail=f.readGroup(owner,137,false);
++        need(!f.left() && !std::memcmp(tail.data(),block.data(),137));
++    }
++    {
++        Input f(path);
++        f.position=0;
++        bool failed=false;
++        f.first=std::async(std::launch::async,[&]{
++            auto data=std::make_unique_for_overwrite<B[]>(groupBytes);
++            f.striped({data.get(),groupBytes},page,true);
++            return data;
++        });
++        std::unique_ptr<B[]> owner;
++        try{(void)f.readGroup(owner,groupBytes,true);}catch(const std::exception&){failed=true;}
++        need(failed && !owner && f.left()==groupBytes+137 && !f.position);
++        f.prepare();
++        need(f.readGroup(owner,groupBytes,false).size()==groupBytes && f.left()==137);
++    }
++}
++int wmain()try{
++    reuse();prefetch();
++    puts("read ahead, abandoned handle and short read passed");return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}

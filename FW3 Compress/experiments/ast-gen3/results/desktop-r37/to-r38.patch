@@ -1,0 +1,184 @@
+diff --git a/additional-panels.ps1 b/additional-panels.ps1
+index 1555d85..82d6369 100644
+--- a/additional-panels.ps1
++++ b/additional-panels.ps1
+@@ -28,7 +28,7 @@ function Invoke-Panel([string]$name,[string]$base,[string]$extension){
+         if($bytes -lt 8MB){throw 'small panel'}
+         "$name $count $bytes $((Get-FileHash $scratch).Hash)" |Add-Content -Encoding ascii "$Output/panels.txt"
+         foreach($n in 20,1){
+-            & $Bench $dll $scratch $n 4 9B |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
++            & $Bench $dll $scratch $n 4 9F |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
+             if($LASTEXITCODE){throw 'bench'}
+         }
+     }finally{Remove-Item -LiteralPath $scratch}
+diff --git a/check.cpp b/check.cpp
+index 73cd3ca..54a10c6 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -144,6 +144,58 @@ static void bundleChecks(Api& api){
+     }
+     printf("512 gap layouts, 96 multi-source restores, %u rejected bundles, recovery ok\n",rejected);
+ }
++static void extendedChecks(Api& api){
++    constexpr U n=512u<<10;
++    std::mt19937 rng(730001);
++    Bytes raw(3*n),out(3*n),wire((header+room)*3),tmp(n),aux(header+room);
++    for(auto& v:raw)v=B(rng());
++    Engine<DuoBase> coder(api);
++    Job jobs[3]{};
++    for(U i=0;i<3;++i){
++        auto& j=jobs[i];
++        j.raw=View(raw).subspan(i*n,n);
++        j.packet=Out(wire).subspan((header+room)*i,header+room);
++        j.restored=Out(out).subspan(i*n,n);
++        if(i==0){j.length=coder.encode(j.raw,j.packet,probe(j.raw),true,&j.skip);continue;}
++        Links links;
++        for(U k=0;k<16;++k){
++            Borrow b{1u+(i==2 && k%2),k*31097,k*32768,4096+U(rng()%12000)};
++            if(k==0)b.length=4096;
++            std::memcpy(raw.data()+i*n+b.dst,raw.data()+(i-b.back)*n+b.src,b.length);
++            links.offer<16>(b,n);
++        }
++        need(links.count==16);
++        j.length=coder.link(j.raw,j.packet,links);
++        std::memcpy(tmp.data(),j.raw.data(),n);
++        need(j.length==coder.link(tmp,aux,links,tmp) && !std::memcmp(aux.data(),j.wire().data(),j.length));
++    }
++    auto p=jobs[1].wire();
++    auto t=p.last(268);
++    U rejects=0;
++    for(auto width:{1,2,7,20}){
++        Pool<DuoBase> pool(width,api);
++        auto reject=[&](U at,U value){
++            auto old=load(t.data()+at);
++            put(t.data()+at,value);seal(p,Bundle,n,p.size()-header);
++            bool bad=false;
++            try{pool.run(jobs,Islands,false);}catch(const std::runtime_error&){bad=true;}
++            need(bad);++rejects;
++            put(t.data()+at,old);seal(p,Bundle,n,p.size()-header);
++        };
++        for(U i=0;i<16;++i){
++            reject(8+16*i,2);reject(12+16*i,n-2);
++            reject(16+16*i,i?0:UINT32_MAX);reject(20+16*i,4095);
++        }
++        reject(264,17);reject(264,UINT32_MAX);
++        for(U i=0;i<12;++i){
++            std::fill(out.begin(),out.end(),B(i));
++            pool.run(jobs,Islands,false);need(out==raw);
++        }
++    }
++    puts("16 references, 48 dependent restores verified");
++    need(rejects==264);
++    puts("264 malformed extended packets rejected and recovered");
++}
+ struct Reader{
+     View view;
+     uint64_t left()const{return view.size();}
+@@ -334,5 +386,5 @@ int wmain(int argc,wchar_t** argv)try{
+         }
+         pool.run({},Ordered,true);
+     }
+-    puts("worker failure recovery ok");linkedChecks(api);bundleChecks(api);streamChecks(api);alternateChecks(api);landmarkChecks();return 0;
++    puts("worker failure recovery ok");linkedChecks(api);bundleChecks(api);extendedChecks(api);streamChecks(api);alternateChecks(api);landmarkChecks();return 0;
+ }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/measure.ps1 b/measure.ps1
+index a6da877..033ca44 100644
+--- a/measure.ps1
++++ b/measure.ps1
+@@ -16,7 +16,7 @@ foreach($p in $panels){
+     $from=if($p -eq 'synth'){'synth'}elseif($p -like 'hold-*'){Join-Path $Validation $p}else{Join-Path $Baseline $p}
+     foreach($n in 1,20){
+         $csv=Join-Path $dir.FullName "$p-$n.csv"
+-        & $exe $dll $from $n 4 9B |Set-Content -LiteralPath $csv -Encoding ascii
++        & $exe $dll $from $n 4 9F |Set-Content -LiteralPath $csv -Encoding ascii
+         if($LASTEXITCODE){throw "round trip failed $p $n"}
+     }
+ }
+diff --git a/progress_summary.py b/progress_summary.py
+index e4880eb..3ef90c9 100644
+--- a/progress_summary.py
++++ b/progress_summary.py
+@@ -7,9 +7,9 @@ def folder(n):return root/f'desktop-r{n}'
+ def load(f):
+     with f.open(encoding='utf-8-sig') as stream:
+         return list(csv.DictReader(stream))
+-def by(rows,k,v):
++def by(rows,k,v,rounds=4):
+     series=[t for t in rows if int(t[k])==v]
+-    assert [int(t['trial']) for t in series]==[-1,0,1,2,3]
++    assert [int(t['trial']) for t in series]==list(range(-1,rounds))
+     assert len({(t['bytes'],t.get('wire')) for t in series})==1
+     return series[1:]
+ def changes(a,b,key):
+@@ -26,27 +26,31 @@ def report(v,f,arm,a,b):
+     writer.writerow(line)
+ writer.writerow(['rev','panel','policy','base_bytes','bytes']+
+     [k+'_'+s for k in ('pack_ms','unpack_ms','pack_peak','unpack_peak') for s in ('base','candidate','paired_pct','wins')])
+-for v in (26,28,35):
+-    directory=folder(v)/'files' if v==35 else folder(v)
++for v in (26,28,35,38):
++    directory=folder(v)/'files' if v>=35 else folder(v)
+     files=sorted(directory.glob('*.csv'))
+-    assert len(files)==(4 if v==35 else 2)
++    assert len(files)==(4 if v>=35 else 2)
+     for f in files:
+         rows=load(f)
+         assert [(int(r['trial']),int(r['arm'])) for r in rows]==[
+             (t,k^(max(t,0)&1)) for t in range(-1,4) for k in (0,1)]
+         a,b=(by(rows,'arm',i) for i in (0,1))
+         assert a[0]['bytes']==by(load(folder(25)/f.name),'arm',1)[0]['bytes']
+-        if v!=35:assert a[0]['bytes']==b[0]['bytes']
++        if v<35:assert a[0]['bytes']==b[0]['bytes']
+         report(v,f,'file',a,b)
+-for v in (29,30,31,32,33,34,35):
++for v in range(29,39):
+     for f in sorted(folder(v).glob('*.csv')):
+         rows=load(f)
+-        policies=[9,11] if v==35 else [9,10,11,12]
++        policies={35:[9,11],36:[9,11,13,14,15],37:[9,11,13,14,15],38:[9,15]}.get(v,[9,10,11,12])
++        rounds=5 if v in (36,37) else 4
+         assert [int(r['policy']) for r in rows]==[
+-            policies[(max(t,0)+i)%len(policies)] for t in range(-1,4) for i in range(len(policies))]
++            policies[(max(t,0)+i)%len(policies)] for t in range(-1,rounds) for i in range(len(policies))]
+         ref=by(load(folder(20)/f.name),'policy',9)
+-        a=by(rows,'policy',9)
++        a=by(rows,'policy',9,rounds)
+         assert all(t['source']==ref[0]['source'] for t in rows)
+         assert a[0]['wire']==ref[0]['wire'] and a[0]['bytes']==ref[0]['bytes']
+         for mode in policies[1:]:
+-            report(v,f,mode,a,by(rows,'policy',mode))
++            b=by(rows,'policy',mode,rounds)
++            if v==37:
++                assert b[0]['wire']==by(load(folder(36)/f.name),'policy',mode,5)[0]['wire']
++            report(v,f,mode,a,b)
+diff --git a/stream.hpp b/stream.hpp
+index e939a13..7ecd23a 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -110,7 +110,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         std::future<std::unique_ptr<B[]>> next;
+         if(left)next=std::async(std::launch::async,load,std::move(spare),std::min<uint64_t>(left,groupBytes));
+         batch.plan({raw.get(),n},stats);
+-        pool.run(batch.jobs,Local509,true,pending.valid()?&fence:nullptr);
++        pool.run(batch.jobs,Full4,true,pending.valid()?&fence:nullptr);
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;
+         }
+diff --git a/summarize.py b/summarize.py
+index 219485a..e59189d 100644
+--- a/summarize.py
++++ b/summarize.py
+@@ -8,11 +8,11 @@ root=Path(__file__).parent/'results'
+ folder=root/(sys.argv[1] if len(sys.argv)>1 else 'desktop-r6')
+ assert folder.is_dir()
+ arms=sys.argv[2] if len(sys.argv)>2 else '03'
+-assert arms in ('03','35','59','9B')
++assert arms in ('03','35','59','9B','9F')
+ columns='reference,gen3,enc2_ms,enc3_ms,dec2_ms,dec3_ms' if arms=='03' else 'r6,candidate,r6_pack_ms,pack_ms,r6_unpack_ms,unpack_ms'
+ if arms=='59':
+     columns='r17,candidate,r17_pack_ms,pack_ms,r17_unpack_ms,unpack_ms'
+-if arms=='9B':
++if arms in ('9B','9F'):
+     columns='r25,candidate,r25_pack_ms,pack_ms,r25_unpack_ms,unpack_ms'
+ print('set,workers,'+columns+',paired_enc_pct,paired_dec_pct,enc_wins,dec_wins,process_peak_MiB')
+ seen={}

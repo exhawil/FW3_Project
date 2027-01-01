@@ -1,0 +1,106 @@
+diff --git a/bench.cpp b/bench.cpp
+index 943f303..178cd86 100644
+--- a/bench.cpp
++++ b/bench.cpp
+@@ -52,7 +52,7 @@ int wmain(int argc,wchar_t** argv)try{
+     Api api(argv[1]);auto x=input(argv[2]);
+     unsigned width=std::stoul(argv[3]);int rounds=std::stoi(argv[4]);
+     std::wstring arms=argv[5];need(rounds>=1 && rounds<=32 && !arms.empty());
+-    for(auto c:arms)need(c>=L'0' && c<=L'5');
++    for(auto c:arms)need(c>=L'0' && c<=L'8');
+     if(width==1)need(SetThreadAffinityMask(GetCurrentThread(),1)!=0);
+     auto count=(x.size()+frame-1)/frame;
+     Bytes data((header+room)*count),results(x.size());
+diff --git a/borrow.hpp b/borrow.hpp
+index 36fe65f..bb775a8 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -24,17 +24,26 @@ struct Scout {
+         }
+         return zeros>=6 && zeros<220 && (high&0x8080808080808080ULL);
+     }
+-    template<U step> void scan(auto jobs,auto publish){
++    template<U step,bool selective=false,bool witness=false> void scan(auto jobs,auto publish){
+         constexpr U cells=1u<<17,div=1u<<14,mask=(1u<<19)-1;
+         static_assert(frame/step<div);
+         need(jobs.size()<=cohort);
+         bool ready=false;
++        bool found=false;
++        size_t examined=0;
+         for(U id=0;id<jobs.size();++id){
+             if(id)publish(id);
+             auto& job=jobs[id];
+             job.borrow={};
+             auto x=job.raw;
+             if(!structured(x))continue;
++            if constexpr(selective){
++                // Stop spending a full dictionary pass on a cohort with
++                // no useful hits in its first third. Remaining decisions
++                // were initialized to "independent" before dispatch.
++                if(!found && examined>=std::max<size_t>(3,(jobs.size()+2)/3))break;
++                ++examined;
++            }
+             if(!ready){
+                 if(!slots)slots=std::make_unique_for_overwrite<U[]>(cells);
+                 std::fill_n(slots.get(),cells,0u);
+@@ -62,6 +71,14 @@ struct Scout {
+                 U j=at(old%div,lane);
+                 auto q=y.data();
+                 if(key(q+j)!=bits || bits==key(p+i+1) || key(p+i+8)!=key(q+j+8))continue;
++                if constexpr(witness){
++                    // A 64 KiB span containing this 16-byte seed must
++                    // also match eight bytes at least this far on one side.
++                    constexpr U delta=32760;
++                    if(!(i>=delta && j>=delta && key(p+i-delta)==key(q+j-delta)) &&
++                       !(i+delta+8<=x.size() && j+delta+8<=y.size() &&
++                         key(p+i+delta)==key(q+j+delta)))continue;
++                }
+                 if(++attempts>128)break;
+                 U before=0,after=16,limit=U(std::min(x.size()-i,y.size()-j));
+                 while(before+8<=std::min(i,j) && key(p+i-before-8)==key(q+j-before-8))before+=8;
+@@ -70,8 +87,10 @@ struct Scout {
+                 while(after<limit && p[i+after]==q[j+after])++after;
+                 end=i+after;
+                 U len=std::min(U(x.size()-131072),before+after);
+-                if(len>=65536 && len>job.borrow.length)
++                if(len>=65536 && len>job.borrow.length){
+                     job.borrow={id-lane,j-before,i-before,len};
++                    found=true;
++                }
+             }
+         }
+     }
+diff --git a/schedule.hpp b/schedule.hpp
+index 68039b6..2954f2f 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -10,7 +10,7 @@
+ #include <latch>
+ 
+ namespace ast3 {
+-enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5};
++enum Policy {Reference=0,Inline=1,Ordered=2,Islands=3,Wide=4,Dense=5,Selective=6,Witness=7,Fine=8};
+ // One sequential writer publishes its consumed prefix. No worker may
+ // overwrite a range while an I/O call can still read it.
+ struct WriteFence {
+@@ -86,7 +86,10 @@ class Pool {
+                 auto range=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+                 auto publish=[&](U n){gates[group].publish(n);};
+                 try{
+-                    if(mode==Dense)w.scout.template scan<509>(range,publish);
++                    if(mode==Fine)w.scout.template scan<383,true,true>(range,publish);
++                    else if(mode==Witness)w.scout.template scan<509,true,true>(range,publish);
++                    else if(mode==Selective)w.scout.template scan<509,true>(range,publish);
++                    else if(mode==Dense)w.scout.template scan<509>(range,publish);
+                     else w.scout.template scan<1021>(range,publish);
+                 }catch(...){publish(cohort);throw;}
+                 publish(cohort);
+@@ -194,7 +197,7 @@ public:
+                 auto group=jobs.subspan(start,std::min(cohort,jobs.size()-start));
+                 size_t hits=0;
+                 for(auto& j:group){j.borrow={};hits+=Scout::structured(j.raw);}
+-                bool scan=hits>=2 && hits*3>=group.size();
++                bool scan=hits>=2 && hits*3>=group.size()*(mode>=Selective?2:1);
+                 gates[g].count.store(scan?0:cohort,std::memory_order_relaxed);
+                 if(scan)scans.push_back(g);
+             }

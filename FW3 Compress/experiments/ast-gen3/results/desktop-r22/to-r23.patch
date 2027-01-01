@@ -1,0 +1,123 @@
+diff --git a/main.cpp b/main.cpp
+index e4aacd1..7cb97c6 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -21,8 +21,7 @@ struct File {
+ };
+ struct Input:File{
+     uint64_t remaining,position=0;
+-    bool parallel;
+-    Input(const fs::path& path,bool split):File(path,false,split?FILE_FLAG_OVERLAPPED:0),parallel(split){
++    explicit Input(const fs::path& path):File(path,false,FILE_FLAG_OVERLAPPED){
+         LARGE_INTEGER size{};
+         win(GetFileSizeEx(h,&size));need(size.QuadPart>=0);
+         remaining=size.QuadPart;
+@@ -45,23 +44,36 @@ struct Input:File{
+     }
+     void read(Out x){
+         need(x.size()<=remaining && x.size()<=groupBytes);
+-        if(parallel){
+-            std::array<std::future<void>,3> tasks;
+-            auto stride=((x.size()+3)/4+4095)&~size_t(4095);
+-            size_t offset=0;
+-            if(x.size()>=16u<<20)for(auto& task:tasks){
+-                task=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),position+offset);
+-                offset+=stride;
+-            }
+-            range(x.subspan(offset),position+offset);
+-            for(auto& task:tasks)if(task.valid())task.get();
+-            remaining-=x.size();position+=x.size();return;
++        std::array<std::future<void>,3> tasks;
++        auto stride=((x.size()+3)/4+4095)&~size_t(4095);
++        size_t offset=0;
++        if(x.size()>=16u<<20)for(auto& task:tasks){
++            task=std::async(std::launch::async,&Input::range,this,x.subspan(offset,stride),position+offset);
++            offset+=stride;
+         }
+-        while(!x.empty()){
+-            DWORD n=0;
+-            win(ReadFile(h,x.data(),DWORD(x.size()),&n,nullptr));need(n>0);
+-            remaining-=n;x=x.subspan(n);
++        range(x.subspan(offset),position+offset);
++        for(auto& task:tasks)if(task.valid())task.get();
++        remaining-=x.size();position+=x.size();
++    }
++    void packets(std::span<Out> spans){
++        size_t total=0;
++        for(auto x:spans){need(x.size()<=remaining-total);total+=x.size();}
++        // Partition by wire bytes. Keep disjoint ranges of adjacent packets
++        // together and fill their final buffers without a gather copy.
++        auto readPart=[this](std::span<Out> part,uint64_t pos){
++            for(auto x:part){range(x,pos);pos+=x.size();}
++        };
++        std::array<std::future<void>,3> tasks;
++        size_t first=0,offset=0;
++        if(total>=16u<<20)for(size_t k=0;k<tasks.size();++k){
++            auto end=first,limit=offset;
++            while(end<spans.size() && limit<(k+1)*total/4)limit+=spans[end++].size();
++            if(first!=end)tasks[k]=std::async(std::launch::async,readPart,spans.subspan(first,end-first),position+offset);
++            first=end;offset=limit;
+         }
++        readPart(spans.subspan(first),position+offset);
++        for(auto& task:tasks)if(task.valid())task.get();
++        remaining-=total;position+=total;
+     }
+ };
+ struct Output:File{
+@@ -152,7 +164,7 @@ int wmain(int argc,wchar_t** argv)try{
+     auto n=GetEnvironmentVariableW(L"ProgramW6432",folder,32768);
+     need(n && n<32768);
+     Api api((fs::path(folder)/L"FW3 Compress"/L"FW3Ast.dll").c_str());
+-    Input src(fs::absolute(argv[2]),op==L"pack");
++    Input src(fs::absolute(argv[2]));
+     auto dest=fs::absolute(argv[3]);
+     need(!fs::exists(dest) && !dest.filename().empty());
+     auto tmp=dest;
+diff --git a/read-check.cpp b/read-check.cpp
+index 983cf7f..febb1ee 100644
+--- a/read-check.cpp
++++ b/read-check.cpp
+@@ -27,7 +27,7 @@ int wmain()try{
+         need(n==source.size());
+     }
+     {
+-        Input input(path,true);
++        Input input(path);
+         need(input.left()==start+source.size());
+         for(size_t size:{split-1,split,split+1}){
+             std::fill(target.begin(),target.end(),0);
+diff --git a/stream.hpp b/stream.hpp
+index 8725770..18950b0 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -162,6 +162,19 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+         }
+         size_t pos=0;
+         std::array<size_t,slots> offsets{};
++        std::array<Out,slots> spans{};
++        size_t count=0,bytes=0;
++        for(size_t i=0;i<batch.count;++i){
++            auto code=batch.codes[i];
++            if(code&alias){need((code^alias)<count);continue;}
++            need(code>=header && code<=header+room && code<=src.left()-bytes);
++            bytes+=code;
++            spans[count]=batch.packet(count).first(code);
++            ++count;
++        }
++        auto packets=std::span(spans).first(count);
++        if constexpr(requires{src.packets(packets);})src.packets(packets);
++        else for(auto p:packets)src.read(p);
+         for(size_t i=0;i<batch.count;++i){
+             auto code=batch.codes[i];
+             offsets[i]=pos;
+@@ -172,9 +185,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
+                 need(len<=n-pos);pos+=len;
+                 ++stats.reused;stats.saved+=len;
+             }else{
+-                need(code>=header && code<=header+room && code<=src.left());
+-                auto packet=batch.packet(batch.jobs.size()).first(code);
+-                src.read(packet);
++                auto packet=packets[batch.jobs.size()];
+                 auto len=load(packet.data()+4);
+                 need(len && len<=frame && len<=n-pos);
+                 batch.jobs.push_back({{},packet,{buf+pos,len},{},code});

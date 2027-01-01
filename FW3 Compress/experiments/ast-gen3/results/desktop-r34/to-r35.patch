@@ -1,0 +1,223 @@
+diff --git a/additional-panels.ps1 b/additional-panels.ps1
+index 469de28..1555d85 100644
+--- a/additional-panels.ps1
++++ b/additional-panels.ps1
+@@ -28,7 +28,7 @@ function Invoke-Panel([string]$name,[string]$base,[string]$extension){
+         if($bytes -lt 8MB){throw 'small panel'}
+         "$name $count $bytes $((Get-FileHash $scratch).Hash)" |Add-Content -Encoding ascii "$Output/panels.txt"
+         foreach($n in 20,1){
+-            & $Bench $dll $scratch $n 4 59 |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
++            & $Bench $dll $scratch $n 4 9B |Set-Content -LiteralPath "$Output/$name-$n.csv" -Encoding ascii
+             if($LASTEXITCODE){throw 'bench'}
+         }
+     }finally{Remove-Item -LiteralPath $scratch}
+diff --git a/borrow.hpp b/borrow.hpp
+index d6b7cb6..935982e 100644
+--- a/borrow.hpp
++++ b/borrow.hpp
+@@ -106,7 +106,7 @@ struct Scout {
+                 return stripe*step+(stripe*((lane+1)*jump%step))%step;
+             };
+             auto p=x.data();
+-            U end=0,attempts=0,waste=0;
++            U end=0,attempts=0,waste=0,compared=0;
+             for(U k=0;(k+1)*step+(local?46:15)<=x.size();++k){
+ #if defined(__AVX2__) || defined(_M_AVX2)
+                 if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
+@@ -118,7 +118,8 @@ struct Scout {
+                 auto& slot=slots[hash>>47];
+                 U old=slot,tag=U(hash)&~mask;
+                 slot=tag|((id+1)*div+k);
+-                if(((old^tag)&~mask) || !old || i<end || (local && waste>=524288))continue;
++                if(((old^tag)&~mask) || !old || i<end ||
++                   (local && (waste>=524288 || compared>=2*x.size())))continue;
+                 U lane=(old&mask)/div-1;
+                 if(lane>=id)continue;
+                 auto y=jobs[lane].raw;
+@@ -149,7 +150,10 @@ struct Scout {
+                 while(after<limit && p[i+after]==q[j+after])++after;
+                 end=i+after;
+                 U len=std::min(U(x.size()-131072),before+after);
+-                if constexpr(local)if(len<16384)waste+=len+64;
++                if constexpr(local){
++                    compared+=before+after+64;
++                    if(len<16384)waste+=len+64;
++                }
+                 Borrow b{id-lane,j-before,i-before,len};
+                 if constexpr(multi){
+                     if(len>=16384)job.borrow.offer(b,U(x.size()));
+diff --git a/check.cpp b/check.cpp
+index 3717a59..73cd3ca 100644
+--- a/check.cpp
++++ b/check.cpp
+@@ -193,6 +193,52 @@ static void streamChecks(Api& api){
+     pass(0);
+     puts("delayed output, write exceptions on both paths, aliases, partial tail and reuse verified");
+ }
++static void alternateChecks(Api& api){
++    Bytes source(4*groupBytes);
++    for(size_t i=0;i<source.size()/frame;++i)
++        std::memset(source.data()+i*frame,int(i+1),frame);
++    // One reference to the first lane from a spare tail, and a
++    // reference to the first spare lane in the final group.
++    std::memcpy(source.data()+39*frame,source.data()+20*frame,frame);
++    std::memcpy(source.data()+79*frame,source.data()+78*frame,frame);
++    Pool<DuoBase> team(7,api);
++    Reader input{source};SlowSink archive;
++    auto stats=pack(input,archive,team);
++    need(!input.left() && stats.reused==2);
++    struct Verify{
++        View remaining;
++        size_t calls=0,fail=0;
++        void write(View x){
++            ++calls;
++            if(calls==10 || calls==20)std::this_thread::sleep_for(std::chrono::milliseconds(20));
++            if(calls==fail)throw std::logic_error("tail write");
++            need(x.size()<=remaining.size() && !std::memcmp(x.data(),remaining.data(),x.size()));
++            remaining=remaining.subspan(x.size());
++        }
++    };
++    for(size_t fail:{20,0}){
++        Reader src{archive.data};Verify dst{source,0,fail};
++        bool caught=false;
++        try{unpack(src,dst,team);}catch(const std::logic_error& e){caught=std::string_view(e.what())=="tail write";}
++        need(caught==(fail!=0));
++        if(!fail)need(!src.left() && dst.remaining.empty() && dst.calls==32);
++    }
++    puts("alternating final write spans, aliases, delayed failure and reuse verified");
++}
++static void landmarkChecks(){
++    std::mt19937 rng(3241);
++    std::array<B,65> v{};
++    for(size_t i=0;i<4096;++i){
++        for(auto& b:v)b=B(rng());
++        auto p=v.data()+(i%33);
++        if(i<32){std::fill_n(p,32,0);p[i]=0xa5;}
++        if(i==32)std::fill_n(p,32,0xff);
++        U k=0;
++        for(U j=1;j<32;++j)if((p[j]^0xa5)<(p[k]^0xa5))k=j;
++        need(Scout::landmark(p)==k);
++    }
++    puts("4096 scalar and SIMD sample checks ok");
++}
+ int wmain(int argc,wchar_t** argv)try{
+     need(argc==2);Api api(argv[1]);Engine<DuoBase> codec(api);
+     std::mt19937 rng(50321);
+@@ -288,5 +334,5 @@ int wmain(int argc,wchar_t** argv)try{
+         }
+         pool.run({},Ordered,true);
+     }
+-    puts("worker failure recovery ok");linkedChecks(api);bundleChecks(api);streamChecks(api);return 0;
++    puts("worker failure recovery ok");linkedChecks(api);bundleChecks(api);streamChecks(api);alternateChecks(api);landmarkChecks();return 0;
+ }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/measure.ps1 b/measure.ps1
+index 8620083..a6da877 100644
+--- a/measure.ps1
++++ b/measure.ps1
+@@ -16,7 +16,7 @@ foreach($p in $panels){
+     $from=if($p -eq 'synth'){'synth'}elseif($p -like 'hold-*'){Join-Path $Validation $p}else{Join-Path $Baseline $p}
+     foreach($n in 1,20){
+         $csv=Join-Path $dir.FullName "$p-$n.csv"
+-        & $exe $dll $from $n 4 59 |Set-Content -LiteralPath $csv -Encoding ascii
++        & $exe $dll $from $n 4 9B |Set-Content -LiteralPath $csv -Encoding ascii
+         if($LASTEXITCODE){throw "round trip failed $p $n"}
+     }
+ }
+diff --git a/progress_summary.py b/progress_summary.py
+new file mode 100644
+index 0000000..e4880eb
+--- /dev/null
++++ b/progress_summary.py
+@@ -0,0 +1,52 @@
++"""Recheck R26-R35 experiments. Preserve negative results and arm order."""
++import csv,sys
++from statistics import median
++from pathlib import Path
++root=Path(__file__).parent/'results'
++def folder(n):return root/f'desktop-r{n}'
++def load(f):
++    with f.open(encoding='utf-8-sig') as stream:
++        return list(csv.DictReader(stream))
++def by(rows,k,v):
++    series=[t for t in rows if int(t[k])==v]
++    assert [int(t['trial']) for t in series]==[-1,0,1,2,3]
++    assert len({(t['bytes'],t.get('wire')) for t in series})==1
++    return series[1:]
++def changes(a,b,key):
++    scale=1048576 if key.endswith('peak') else 1
++    x,y=([float(t[key])/scale for t in run] for run in (a,b))
++    assert min(x+y)>0
++    pct=[(j/i-1)*100 for i,j in zip(x,y)]
++    return [round(median(x),3),round(median(y),3),round(median(pct),2),sum(v<0 for v in pct)]
++writer=csv.writer(sys.stdout,lineterminator='\n')
++def report(v,f,arm,a,b):
++    line=[v,f.stem,arm,a[0]['bytes'],b[0]['bytes']]
++    for k in ('pack_ms','unpack_ms','pack_peak','unpack_peak'):
++        line.extend(changes(a,b,k) if k in a[0] else ['']*4)
++    writer.writerow(line)
++writer.writerow(['rev','panel','policy','base_bytes','bytes']+
++    [k+'_'+s for k in ('pack_ms','unpack_ms','pack_peak','unpack_peak') for s in ('base','candidate','paired_pct','wins')])
++for v in (26,28,35):
++    directory=folder(v)/'files' if v==35 else folder(v)
++    files=sorted(directory.glob('*.csv'))
++    assert len(files)==(4 if v==35 else 2)
++    for f in files:
++        rows=load(f)
++        assert [(int(r['trial']),int(r['arm'])) for r in rows]==[
++            (t,k^(max(t,0)&1)) for t in range(-1,4) for k in (0,1)]
++        a,b=(by(rows,'arm',i) for i in (0,1))
++        assert a[0]['bytes']==by(load(folder(25)/f.name),'arm',1)[0]['bytes']
++        if v!=35:assert a[0]['bytes']==b[0]['bytes']
++        report(v,f,'file',a,b)
++for v in (29,30,31,32,33,34,35):
++    for f in sorted(folder(v).glob('*.csv')):
++        rows=load(f)
++        policies=[9,11] if v==35 else [9,10,11,12]
++        assert [int(r['policy']) for r in rows]==[
++            policies[(max(t,0)+i)%len(policies)] for t in range(-1,4) for i in range(len(policies))]
++        ref=by(load(folder(20)/f.name),'policy',9)
++        a=by(rows,'policy',9)
++        assert all(t['source']==ref[0]['source'] for t in rows)
++        assert a[0]['wire']==ref[0]['wire'] and a[0]['bytes']==ref[0]['bytes']
++        for mode in policies[1:]:
++            report(v,f,mode,a,by(rows,'policy',mode))
+diff --git a/stream.hpp b/stream.hpp
+index 7c47b5d..e939a13 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -110,7 +110,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         std::future<std::unique_ptr<B[]>> next;
+         if(left)next=std::async(std::launch::async,load,std::move(spare),std::min<uint64_t>(left,groupBytes));
+         batch.plan({raw.get(),n},stats);
+-        pool.run(batch.jobs,Step263,true,pending.valid()?&fence:nullptr);
++        pool.run(batch.jobs,Local509,true,pending.valid()?&fence:nullptr);
+         for(auto& j:batch.jobs)if(j.wire()[11]>=Linked){
+             ++stats.links;stats.omitted+=j.borrow.length;
+         }
+diff --git a/summarize.py b/summarize.py
+index 2ca8fcc..219485a 100644
+--- a/summarize.py
++++ b/summarize.py
+@@ -8,10 +8,12 @@ root=Path(__file__).parent/'results'
+ folder=root/(sys.argv[1] if len(sys.argv)>1 else 'desktop-r6')
+ assert folder.is_dir()
+ arms=sys.argv[2] if len(sys.argv)>2 else '03'
+-assert arms in ('03','35','59')
++assert arms in ('03','35','59','9B')
+ columns='reference,gen3,enc2_ms,enc3_ms,dec2_ms,dec3_ms' if arms=='03' else 'r6,candidate,r6_pack_ms,pack_ms,r6_unpack_ms,unpack_ms'
+ if arms=='59':
+     columns='r17,candidate,r17_pack_ms,pack_ms,r17_unpack_ms,unpack_ms'
++if arms=='9B':
++    columns='r25,candidate,r25_pack_ms,pack_ms,r25_unpack_ms,unpack_ms'
+ print('set,workers,'+columns+',paired_enc_pct,paired_dec_pct,enc_wins,dec_wins,process_peak_MiB')
+ seen={}
+ digests={}
+@@ -32,7 +34,7 @@ for f in sorted(folder.glob('*.csv')):
+         assert [int(r['trial']) for r in run]==[-1,0,1,2,3]
+         assert len({(r['wire'],r['bytes']) for r in run})==1
+         return run[1:]
+-    a,b=map(arm,map(int,arms))
++    a,b=(arm(int(c,16)) for c in arms)
+     def stats(k):
+         x,y=([float(r[k]) for r in t] for t in (a,b))
+         return round(median(x),3),round(median(y),3),round(median((j/i-1)*100 for i,j in zip(x,y)),2),sum(j<i for i,j in zip(x,y))

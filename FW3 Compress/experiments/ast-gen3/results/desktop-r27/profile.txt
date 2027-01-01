@@ -1,0 +1,3 @@
+panel,links,startup,read,decode_phase,join,write_active,write_idle,tail,flush,end,gate_thread_ms,decode_thread_ms,finish_thread_ms
+01-easy,0.0,4.945,14.568,120.154,8.82,132.884,9.026,3.872,1.567,157.436,1196.935,210.306,0.009
+02-medium,41.0,5.76,55.353,113.868,7.288,141.69,22.181,3.89,2.193,192.338,698.313,508.654,12.218

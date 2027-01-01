@@ -1,0 +1,1 @@
+384 inputs, 2304 restores, 3140 corruptions rejected, 468 improvements (47407792 B across both store paths)
