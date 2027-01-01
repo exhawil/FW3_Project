@@ -1,0 +1,90 @@
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -120,8 +120,9 @@
+         need(skip<=packet.size() && length<=packet.size()-skip);
+         return packet.subspan(skip,length);
+     }
+ };
++template<bool compact=false>
+ inline U rankJob(const Job& job){
+     auto x=job.raw;
+     const U n=U(x.size());
+     if(n<128)return weight(x);
+@@ -137,8 +138,11 @@
+             mass+=!(v&0x80808080u) || !(v&0xff00);
+         }
+         dups+=32-std::popcount(mask);
+     }
++    // Three dense groups have few jobs left to absorb a cost underestimate.
++    // Charge every byte for some work even on apparently sparse input.
++    if constexpr(compact)return n*(320-dups);
+     U rate=(mass<28 && dups<66)?1:dups<69?16:dups<93?23:dups<133?15:dups<190?9:4;
+     return rate*left;
+ }
+ inline bool scanGroup(std::span<Job> group,Policy mode){
+@@ -342,8 +346,9 @@
+     ~Pool(){
+         if(!threads.empty()){stop=true;sync.arrive_and_wait();}
+     }
+     // Only the initial resident plan can borrow the idle codec team.
++    bool compactRank=true;
+     bool parallelScout=true;
+     void parallelFor(size_t count,auto f){
+         if(!count)return;
+         pieces=count;assistance=f;
+@@ -368,18 +373,29 @@
+         shifts=offsets;
+         try{dispatch();}catch(...){shifts={};throw;}
+         shifts={};
+     }
+-    void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr,bool reserved=false,bool ranked=false){
++    void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr,bool reserved=false,bool ranked=false,bool compact=false){
+         residentWriter=reserved;
+         writer=fence;
+         jobs=work;mode=policy;write=encode;
+         order.resize(work.size());
+         std::iota(order.begin(),order.end(),size_t(0));
+         bool heavy=workers.size()>1 && !jobs.empty() &&
+             (write?(wordWidth() && words::choose(jobs.front().raw)):
+              std::any_of(jobs.begin(),jobs.end(),[](auto& j){return j.wire().size()>=header && j.wire()[11]==Shrink;}));
+-        if(write)for(auto& j:jobs){
++        bool smooth=write && compact && compactRank && !heavy;
++        if(smooth){
++            size_t repeated=0;
++            for(auto& j:jobs){
++                j.plan={};
++                j.plan.weight=rankJob<true>(j);
++                repeated+=j.plan.weight<160*j.raw.size();
++            }
++            // In highly repetitive queues add back the old signal to
++            // distinguish isolated expensive jobs from cheap neighbours.
++            if(repeated*2>jobs.size())for(auto& j:jobs)j.plan.weight+=8*weight(j.raw);
++        }else if(write)for(auto& j:jobs){
+             j.plan={};
+             if(mode>=Ordered && workers.size()>1)j.plan.weight=ranked || heavy?rankJob(j):weight(j.raw);
+         }
+         if(mode>=Ordered && workers.size()>1){
+@@ -393,9 +409,9 @@
+             };
+             // Leave bandwidth-bound and roughly uniform queues in input order.
+             size_t low=SIZE_MAX,high=0;
+             for(auto i:order){auto v=cost(i);low=std::min(low,v);high=std::max(high,v);}
+-            if(heavy || ((high>2*low || (write && ranked)) && high>4*frame))
++            if(smooth || heavy || ((high>2*low || (write && ranked)) && high>4*frame))
+                 std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return cost(a)>cost(b);});
+         }
+         scans.clear();linked=false;
+         if(!write){
+--- a/window.hpp
++++ b/window.hpp
+@@ -108,9 +108,9 @@
+                 j.packet={ptr.get(),room+header};
+                 jobs.push_back(j);
+             }
+         }
+-        pool.run(jobs,Prepared,true,nullptr,true,ranked);
++        pool.run(jobs,Prepared,true,nullptr,true,ranked,depth==3);
+         size_t index=0;
+         for(size_t i=0;i<now->count;++i){
+             auto& b=now->batches[i];
+             for(auto& j:b.jobs){

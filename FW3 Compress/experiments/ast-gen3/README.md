@@ -1936,3 +1936,10 @@ At 20 workers the 23-input sum of mean pack times fell 3.24% against
 R416 with identical compressed bytes. Restore was effectively flat.
 Medium recovered its R416 pack cost against R382. Inverted medium
 still took 0.59% longer to pack than R382. No file I/O change.
+
+**R514 adopted for private Gen3 resident research.** [Desktop evidence and replay](results/desktop-r461/README.md)
+cover three-group job scheduling. Mean pack time fell 11.64% on the
+Silesia tar and 5.89% across the five active standard panels at 20
+workers. The 23-input sum fell 1.64% with byte-identical streams.
+Wallpaper pixels B lost 3.37%. The inverted medium and other 610 MB
+inputs keep R460 scheduling. No change to file I/O or the decoder.
