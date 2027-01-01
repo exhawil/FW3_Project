@@ -1704,3 +1704,14 @@ winning 28/28 pairs. Parallel and file times were mixed. Hard file
 packing showed a small, unexplained increase in peak working set.
 The private format, installed codec and inverse transform are unchanged.
 R95 is available at ed42e32.
+
+## R100, faster Gen3 initialization
+
+**R100 adopted for the research DLL.** The [phrase transition table](route-transition.inc)
+now expands common suffixes in place. All 196,608 states match R99.
+On NL Desktop median warm DLL load fell from 1.212 to 0.693 ms.
+Fresh CLI packing on a 512 KiB sample took 18.18 vs 19.00 ms.
+Steady-state throughput varied, and the DLL grew by 1,536 bytes.
+The [comparison](results/desktop-r100/README.md) also records the
+deferred R101 histogram. The format and decoder stay unchanged.
+The previous Gen3 source is available at 08d8b09.

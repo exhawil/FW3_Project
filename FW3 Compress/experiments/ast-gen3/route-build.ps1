@@ -17,6 +17,13 @@ $body=[IO.File]::ReadAllText($file)
 if(!$body.Contains('static unsigned selectProfile(Input src)')){throw 'profile source changed'}
 $body=$body.Replace('static unsigned selectProfile(Input src)','static unsigned stockProfile(Input src)')
 [IO.File]::WriteAllText($file,$body+[environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot/route-hook.hpp"))
+# Expand the phrase transitions once in the private DLL.
+$path="$lab/phrase-scan.hpp"
+$s=[IO.File]::ReadAllText($path).Replace("`r`n","`n")
+$i=$s.IndexOf('    Transition(){',[StringComparison]::Ordinal)
+$j=$s.IndexOf("};`nstatic const Transition lut;",[StringComparison]::Ordinal)
+if($i -lt 0 -or $j -lt $i -or !$s.Contains('U bits[65536];') -or !$s.Contains('<<(10*carry);')){throw 'phrase transition layout changed'}
+[IO.File]::WriteAllText($path,$s.Substring(0,$i)+[IO.File]::ReadAllText("$PSScriptRoot/route-transition.inc")+$s.Substring($j))
 # Only patch the private Gen3 parser in the scratch tree.
 $path="$lab/scout.inc"
 $s=[IO.File]::ReadAllText($path)

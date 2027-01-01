@@ -1,0 +1,1 @@
+2146240 scalar comparisons, 43184 longer table matches passed
