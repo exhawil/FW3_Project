@@ -1907,3 +1907,11 @@ to R277, stream bytes fell 28.97% and summed pack time fell 23.56% at
 Peak working set rose 40-46 MiB. All 14 non-photo controls retained
 their stream fingerprints. The independent packet kind requires this
 research reader. No product, MSI or installed archive format changes.
+
+**R328 adopted for private Gen3 research.** [Desktop results and replay](results/desktop-r298/README.md)
+cover reversible compaction of verified zero byte lanes, adaptive framing
+and job ordering. On four Windows text and metadata panels at 20 workers
+the complete stream shrank 7.04% versus R297 and summed compression and
+restore times fell 7.83% and 7.54%. The 14 general controls kept the
+same stream fingerprints. Frame boundaries can depend on worker count.
+The new packet stays in the private research reader.
