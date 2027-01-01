@@ -1,0 +1,8 @@
+unpack_ms R107 191.035 R112 190.390 median change -1.357% wins 10/16
+R107 first +1.954% R112 first -2.596%
+unpack_peak R107 157.693 R112 157.746 median change +0.055% wins 3/16
+R107 first +0.033% R112 first +0.088%
+cpu_ms R107 570.312 R112 546.875 median change -5.128% wins 8/16
+R107 first -13.603% R112 first +13.514%
+read R107 216796136.000 R112 216796136.000 median change +0.000% wins 2/16
+R107 first +0.000% R112 first +0.000%

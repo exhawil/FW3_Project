@@ -45,9 +45,29 @@ struct Packets {
     void bind(std::span<Job> jobs,size_t predict=SIZE_MAX){
         need(jobs.size()<=slots);
         const size_t overlap=std::min(previous,jobs.size());
+        const size_t blocked=overlap-std::min(ahead,overlap);
+        std::array<size_t,slots> release{};
+        for(size_t i=blocked;i<overlap;++i)
+            std::swap(storage[i],storage[slots+overlap-i-1]);
+        if(blocked){
+            struct Rank {size_t index; U score;};
+            std::array<Rank,slots> rank;
+            for(size_t i=0;i<jobs.size();++i)rank[i]={i,weight(jobs[i].raw)};
+            std::sort(rank.begin(),rank.begin()+jobs.size(),[](Rank a,Rank b){
+                return a.score!=b.score?a.score>b.score:a.index<b.index;
+            });
+            // Assign free storage first, then in the previous writer's release order.
+            // Move owners only. Release numbers follow the physical allocation.
+            std::array<std::unique_ptr<B[]>,slots> owners;
+            for(size_t i=0;i<jobs.size();++i){
+                size_t m=(i+blocked)%jobs.size();
+                auto k=rank[i].index;
+                owners[k]=std::move(storage[m]);
+                if(m<blocked)release[k]=m+1;
+            }
+            for(size_t i=0;i<jobs.size();++i)storage[i]=std::move(owners[i]);
+        }
         for(size_t m=0;m<jobs.size();++m){
-            bool fork=m<overlap && overlap-m<=ahead;
-            if(fork)std::swap(storage[m],storage[slots+overlap-m-1]);
             auto storageView=packet(m);
             if(predict!=SIZE_MAX){
                 // A direct frame starts 13 bytes into the codec's output.
@@ -57,7 +77,7 @@ struct Packets {
             }
             jobs[m].headroom=predict==SIZE_MAX?0:2*page;
             jobs[m].packet=storageView.first(room+header);
-            jobs[m].releaseAt=fork || m>=overlap?0:m+1;
+            jobs[m].releaseAt=release[m];
         }
         previous=jobs.size();
     }

@@ -9,9 +9,15 @@ static void reuse(){
     std::array<Job,slots> jobs{};
     size_t count=0,transitions=0;
     auto bind=[&](size_t n){
+        static std::array<B,65536> probe{};
+        for(size_t i=0;i<n;++i){
+            size_t len=(transitions*109+i*14323)&65535;
+            jobs[i].raw=View(probe).first(len);
+        }
         auto batch=std::span(jobs).first(n);
         store.bind(batch,(transitions*1397)&(page-1));
         size_t waits=0;
+        std::array<bool,slots> seen{};
         for(size_t i=0;i<n;++i){
             auto& job=batch[i];
             auto p=uintptr_t(job.packet.data());
@@ -25,7 +31,11 @@ static void reuse(){
                 auto q=uintptr_t(batch[k].packet.data());
                 need(p-2*page>=q+batch[k].packet.size() || q-2*page>=p+job.packet.size());
             }
-            if(job.releaseAt)++waits;
+            if(job.releaseAt){
+                need(job.releaseAt<=count && !seen[job.releaseAt-1]);
+                seen[job.releaseAt-1]=true;
+                ++waits;
+            }
             else job.packet[0]=0xee;
         }
         need(waits+std::min(Packets::ahead,std::min(n,count))==std::min(n,count));

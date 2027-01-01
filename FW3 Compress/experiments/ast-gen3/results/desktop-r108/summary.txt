@@ -1,0 +1,36 @@
+arm 0 8
+0 run=7.11 align=2.33 join=0.00 next=4.48 io=17.50 moved=81.07 wait=0.00 idle=0.00 blocking=2.33
+1 run=12.09 align=2.10 join=0.00 next=0.00 io=15.72 moved=80.81 wait=88.58 idle=0.88 blocking=0.86
+2 run=12.68 align=2.15 join=1.26 next=0.00 io=15.43 moved=81.22 wait=111.36 idle=0.03 blocking=0.00
+3 run=14.34 align=2.04 join=0.00 next=0.00 io=15.39 moved=80.08 wait=119.34 idle=0.65 blocking=0.63
+4 run=11.49 align=2.14 join=2.01 next=0.00 io=15.38 moved=81.79 wait=88.83 idle=0.04 blocking=0.00
+5 run=12.87 align=2.20 join=0.56 next=0.00 io=15.05 moved=82.10 wait=103.28 idle=0.03 blocking=0.00
+6 run=12.65 align=2.16 join=0.58 next=0.00 io=13.96 moved=82.13 wait=101.66 idle=0.03 blocking=0.00
+7 run=3.81 align=0.76 join=9.39 next=0.00 io=3.94 moved=22.72 wait=2.24 idle=0.01 blocking=0.00
+-1 open=3.38 read=58.76 plan=1.10 first=6.87 run=87.35 align=15.87 join=14.05 submit=3.94 next=4.48 writer=114.94 io=113.32 commit=9.81 total=145.76 staged=0.32 moved=591.91 work=314.77 wait=619.76 ticks=1152.59 idle=1.70 blocking=3.78 finish=86.97 prep=54.50
+arm 1 8
+0 run=7.43 align=2.33 join=0.00 next=4.43 io=17.53 moved=81.07 wait=0.00 idle=0.00 blocking=2.33
+1 run=12.34 align=2.10 join=0.00 next=0.00 io=15.77 moved=80.81 wait=82.40 idle=0.95 blocking=0.93
+2 run=12.69 align=2.10 join=1.27 next=0.00 io=15.52 moved=81.22 wait=111.73 idle=0.04 blocking=0.00
+3 run=13.93 align=2.06 join=0.01 next=0.00 io=15.31 moved=80.08 wait=119.86 idle=0.15 blocking=0.12
+4 run=11.50 align=2.13 join=2.01 next=0.00 io=15.44 moved=81.79 wait=89.16 idle=0.04 blocking=0.00
+5 run=13.04 align=2.20 join=0.54 next=0.00 io=15.06 moved=82.10 wait=104.81 idle=0.03 blocking=0.00
+6 run=12.66 align=2.14 join=0.59 next=0.00 io=14.18 moved=82.13 wait=101.51 idle=0.03 blocking=0.00
+7 run=3.81 align=0.67 join=9.69 next=0.00 io=3.93 moved=22.72 wait=2.23 idle=0.02 blocking=0.00
+-1 open=3.35 read=59.08 plan=1.09 first=6.80 run=89.14 align=15.80 join=14.18 submit=3.95 next=4.43 writer=118.10 io=116.37 commit=10.13 total=149.94 staged=0.33 moved=591.91 work=316.72 wait=630.21 ticks=1154.84 idle=1.33 blocking=3.52 finish=88.68 prep=56.57
+sum of intervals per run, paired change in native units
+read +0.010 4/8
+plan +0.009 4/8
+first -0.139 5/8
+run +1.212 4/8
+align -0.168 5/8
+join +0.613 2/8
+io +1.455 3/8
+writer +1.611 3/8
+idle -0.207 6/8
+blocking -0.231 6/8
+work -1.795 4/8
+wait +16.996 2/8
+ticks -6.004 5/8
+commit +0.145 4/8
+total +1.110 3/8

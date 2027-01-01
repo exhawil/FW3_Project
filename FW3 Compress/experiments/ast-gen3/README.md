@@ -1725,3 +1725,14 @@ reports 527,742 bytes saved on medium, 505,357 on DLLs, 143,118
 on executables and 177,881 on a separate .NET native image stream.
 Speed was mixed. Hard file packing cost 1.77% more over 16 pairs.
 No format or installed app changes. R100 is available at dfeecb9.
+
+## R108-113, scheduling packet reuse
+
+**R112 adopted for standalone Gen3 file packing.** Assign the
+heaviest jobs to the first available buffers. On the four standard
+desktop panels paired median pack time fell 0.74-0.90% with identical
+archives. Medium peak working set rose 3.61 MiB. DLL packing was
+0.25% slower and a 3.27% unpack loss did not recur in isolation.
+See the [measurements and safety checks](results/desktop-r108/README.md).
+The format, decoder and installed app are unchanged. Restore R107
+from 99e2c7f.
