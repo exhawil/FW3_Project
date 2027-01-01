@@ -1,0 +1,45 @@
+FW3 Compress 1.1.78
+FW3 AST Gen3 (R127): fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract
+compress sample 24 ms
+list mixed.ast 17 ms
+test mixed.ast 15 ms
+extract mixed.ast 18 ms
+3 files byte-identical and times match
+extract mixed.ast 19 ms
+1 files byte-identical and times match
+compress sample\zero 18 ms
+extract zero.ast 22 ms
+compress sample 19 ms
+test mixed.zip 17 ms
+extract mixed.zip 20 ms
+3 files byte-identical and times match
+Rejected bad6.ast (1)
+Rejected bad49.ast (1)
+Rejected bad100.ast (1)
+Rejected bad629.ast (1)
+Rejected short.ast (1)
+compress 02-medium 246 ms
+02-medium 220898406 archive bytes
+list 02-medium.ast 20 ms
+test 02-medium.ast 129 ms
+extract 02-medium.ast 469 ms
+1000 files byte-identical and times match
+compress 01-easy 174 ms
+01-easy 50819969 archive bytes
+list 01-easy.ast 21 ms
+test 01-easy.ast 61 ms
+extract 01-easy.ast 390 ms
+1000 files byte-identical and times match
+compress 03-hard 238 ms
+03-hard 591911244 archive bytes
+list 03-hard.ast 20 ms
+test 03-hard.ast 164 ms
+extract 03-hard.ast 428 ms
+1000 files byte-identical and times match
+compress 04-random 232 ms
+04-random 610006766 archive bytes
+list 04-random.ast 20 ms
+test 04-random.ast 157 ms
+extract 04-random.ast 413 ms
+1000 files byte-identical and times match
+PASS

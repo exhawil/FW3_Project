@@ -1752,3 +1752,16 @@ with identical packets. Process cycles fell on 31 of 40 parallel pairs.
 Parallel elapsed time and CLI results varied by panel and run.
 See the [measurements and exhaustive interval tests](results/desktop-r125/README.md).
 The installed reader, Gen1 and Gen2 are unchanged. R112 is at fe4bead.
+
+## R128-134, small archive handling
+
+[The R128-131 histogram screen](results/desktop-r128/README.md) retained R127.
+[R134](results/desktop-r132/README.md) is the small-archive research
+candidate. Run its build.ps1 on the 4862299 Release objects to assemble a
+separate CLI. It uses a new checked short DEFLATE packet and skips the DLL
+for inputs below 128 KiB. On 80 independent validation files, one archive
+per file, total bytes fell 68.68% and median paired pack and extract
+times fell 0.922 and 2.079 ms. The four 610 MB streams retained their
+encoded lengths and hashes. Medium 20-worker extraction was 1-2% slower
+in both run orders. Production 1.1.78 remains R127 and cannot read the
+new packet. Silesia remains open.
