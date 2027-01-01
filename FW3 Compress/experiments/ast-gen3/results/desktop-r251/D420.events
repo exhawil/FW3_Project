@@ -1,0 +1,10 @@
+wrapped,1,254,fresh,select,83886080,83871160
+wrapped,1,254,fresh,finish,260167085,250277888
+wrapped,1,254,repeat,select,83886080,83871160
+wrapped,1,254,repeat,finish,260167085,250277888
+packed_first,1,254,fresh,select,83886080,83871160
+packed_first,1,254,fresh,finish,377804452,250277888
+packed_first,1,254,repeat,select,83886080,83871160
+packed_first,1,254,repeat,finish,377804452,250277888
+raw_first,1,254,fresh,select,83886080,31266508
+raw_first,1,254,repeat,select,83886080,31266508

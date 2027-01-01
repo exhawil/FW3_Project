@@ -1870,3 +1870,12 @@ medium and hard. Random took 2.78% longer. Peak working set increased
 by up to 100.22 MiB on these panels. Stream bytes remained identical
 and boundary checks passed. R219 remains the file scheduling reference.
 The product, MSI and decoder are unchanged.
+
+## R251-254. Select the archive writer after the first group
+
+**R254 adopted for Gen3 high-output file scheduling research.** [Desktop timings and safety checks](results/desktop-r251/README.md)
+show a 16.00% drop in total repeat time across the four standard panels.
+Hard and random repeats won 8/8 pairs. First passes split 8/16 with a
+2.47% reduction overall. Windows library repeats regressed 4.64%.
+Keep R219 as the buffered control and R243 for resident input.
+The product, MSI, decoder and compressed bytes are unchanged.
