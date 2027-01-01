@@ -1929,3 +1929,10 @@ cover reuse of the preceding group's index. On medium at 20 workers
 the stream shrank 1.18% and restore time fell 7.62% across 18 pairs.
 Pack time rose 1.24%. All 22 other controls retained their wire
 fingerprints. The two new reference kinds require the private reader.
+
+**R460 adopted for private Gen3 resident research.** [Paired desktop results and replay](results/desktop-r417/README.md)
+cover parallel verification of repeat candidates in the first window.
+At 20 workers the 23-input sum of mean pack times fell 3.24% against
+R416 with identical compressed bytes. Restore was effectively flat.
+Medium recovered its R416 pack cost against R382. Inverted medium
+still took 0.59% longer to pack than R382. No file I/O change.
