@@ -1,0 +1,20 @@
+counts-01-easy
+0 miss 2293226 raw ticks 91.74 reference 76.37 avg length 0.00
+0 recent 996126 raw ticks 145.86 reference 74.38 avg length 77.44
+0 table 11361582 raw ticks 105.06 reference 79.14 avg length 36.81
+1 miss 4913267 raw ticks 76.20 reference 75.15 avg length 0.00
+1 recent 142427 raw ticks 111.93 reference 74.80 avg length 47.95
+1 table 2150638 raw ticks 128.89 reference 76.28 avg length 25.43
+2 miss 7206493 raw ticks 81.14 reference 75.54 avg length 0.00
+2 recent 1138553 raw ticks 141.79 reference 74.43 avg length 73.75
+2 table 13512220 raw ticks 108.76 reference 78.70 avg length 35.00
+counts-02-medium
+0 miss 13414867 raw ticks 106.91 reference 85.52 avg length 0.00
+0 recent 6337515 raw ticks 99.22 reference 85.52 avg length 15.15
+0 table 10405246 raw ticks 120.52 reference 87.57 avg length 13.04
+1 miss 47050488 raw ticks 81.81 reference 84.93 avg length 0.00
+1 recent 2407434 raw ticks 102.24 reference 84.51 avg length 17.60
+1 table 11005775 raw ticks 127.09 reference 86.53 avg length 9.89
+2 miss 60465355 raw ticks 87.37 reference 85.06 avg length 0.00
+2 recent 8744949 raw ticks 100.06 reference 85.24 avg length 15.82
+2 table 21411021 raw ticks 123.89 reference 87.04 avg length 11.42

@@ -1669,3 +1669,14 @@ still took 941.74 worker-ms and is the next target.
   Guard regions and immutable retries passed for 64 mutable transforms.
   Linked jobs at 1, 2, 7 and 20 workers produced the same packets and
   decoded bytes. The separate DLLs were release builds outside ASan.
+
+## R82–89, recovering the full skipped suffix
+
+**R88 adopted for the standalone Gen3 encoder.** Only mapped continuation
+probes can move a recent match back by a second byte. The three-byte
+walk can miss this byte. The [experiment and reproduction notes](results/desktop-r82/README.md)
+include unsuccessful alternatives, RAM screens, both file orders and
+the independent DLL panel. Medium saved 357,729 bytes and the DLL panel
+saved 307,504. Serial RAM packing took about 0.3% longer. File timings
+were mixed. All 100 file restores matched their inputs byte for byte.
+R81 remains available at 43b11e4. The installed codec is unchanged.
