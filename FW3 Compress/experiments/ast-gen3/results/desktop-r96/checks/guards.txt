@@ -1,0 +1,1 @@
+79584 guarded forward/scalar/534 comparisons and inverse restores passed

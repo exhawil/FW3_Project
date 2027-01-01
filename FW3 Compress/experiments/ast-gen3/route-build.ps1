@@ -29,6 +29,18 @@ if($j -lt 0 -or !$s.Substring($i,$j-$i).Contains('if(q-r0>first && q[-1]==(q-r0)
 $recent=[IO.File]::ReadAllText("$PSScriptRoot/route-recent.inc")
 [IO.File]::WriteAllText($path,$s.Substring(0,$i)+$recent+[environment]::NewLine+$s.Substring($j))
 
+# The shipped Gen2 transform and the inverse path remain unchanged.
+$path="$lab/operand.hpp"
+$s=[IO.File]::ReadAllText($path)
+$i=$s.IndexOf('template<bool inverse,unsigned policy>',[StringComparison]::Ordinal)
+$op='#define OP(i)'
+if($i -lt 0 -or !$s.Contains($op) -or $s.IndexOf($op) -ne $s.LastIndexOf($op)){throw 'operand dispatch changed'}
+$forward=[IO.File]::ReadAllText("$PSScriptRoot/route-operand.inc")
+$s=$s.Insert($i,$forward+[environment]::NewLine)
+$s=$s.Replace($op,'    if constexpr(!inverse)if(policy==534)return forward99(data,origin);
+#define OP(i)')
+[IO.File]::WriteAllText($path,$s)
+
 # Only the disposable copy of the Duo sources gains the writable entry point.
 $path="$lab/filtered.hpp"
 $s=[IO.File]::ReadAllText($path)

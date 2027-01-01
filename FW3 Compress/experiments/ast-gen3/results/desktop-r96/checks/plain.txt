@@ -1,0 +1,15 @@
+medium bytes=66852867 unique=48 cuts=0 shared=0 shared_bytes=0 links=42 omitted=20313659 pack_ms=120.6806 unpack_ms=74.6002 sha256=20322BF59B16DDDD1D15B3F79590F8C5D8CDF9ED5524B97C41E7C10B1BC03046
+tail bytes=4194363 unique=1 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=16.4444 unpack_ms=18.6647 sha256=B56709A5DC97149E0868DEDFE1F25F1E549431929C6213B255C54BC538DBA56E
+tail bytes=4194364 unique=1 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=13.7612 unpack_ms=16.9438 sha256=EFA3C647CC0510207442F37254F5B425B4527374CDBB6F5F42B8AF6E0110728F
+tail bytes=4194397 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=13.4997 unpack_ms=16.9093 sha256=0D2AE1A3F1B6060DF80A2A04988605EB34744CEA6677077B5B31A1A99E5E34AC
+tail bytes=4194907 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=12.842 unpack_ms=17.1306 sha256=CD2B92C9861928E4CE5C55FEDF05F29B93841C44FA48DA5DF7BCFFE9CB61CEA9
+tail bytes=4194908 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=13.1338 unpack_ms=17.193 sha256=B827923F538B99F522E37E1D3E5AF0BC0551AC43F78762C294FEB9186407A4F3
+tail bytes=4194909 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=12.781 unpack_ms=15.8527 sha256=CD317EB51D5241D334CAFB349AECC81C6AA87F567873C1D47FD688FB961ED0E2
+tail bytes=4198491 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=14.1888 unpack_ms=16.5702 sha256=306F0AF749D92B165A9FE74550A3F3BB4F733935AC0702CBEC97571B5CC1C9AB
+tail bytes=4198492 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=13.634 unpack_ms=16.744 sha256=B61990E684646E32D21663DD372AB6788E761A9624933E6BE410F468E363C81C
+tail bytes=4198493 unique=2 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=13.2962 unpack_ms=17.0958 sha256=FDD370DBEF470E79D3B1EACA9B88A6978A00F5BAED73ADCE23ABDA884DB62475
+tail bytes=83886641 unique=21 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=43.1232 unpack_ms=50.0383 sha256=F563D6CB9E64CA164D64808709E443728D46EB68E60CA15BF7D71EA026758842
+truncated second group rejected, no output or partial file
+empty bytes=24 unique=0 cuts=0 shared=0 shared_bytes=0 links=0 omitted=0 pack_ms=12.0505 unpack_ms=13.6898 sha256=E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855
+mix bytes=6422680 unique=4 cuts=1 shared=1 shared_bytes=4194304 links=0 omitted=0 pack_ms=18.4117 unpack_ms=22.139 sha256=9E9777ECC7A06F28DD388AE9FAA05A406371E538D7BD40F42D1D943068FD766B
+rejected=7 overwrite-protected

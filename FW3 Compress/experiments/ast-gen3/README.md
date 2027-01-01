@@ -1692,3 +1692,15 @@ unseen executables. File timings were mixed, including a 1.20% medium
 pack cost and a 3.11% DLL restore cost. The 100 file comparisons,
 the RAM screens and the scalar oracle passed. Keep the installed
 codec unchanged. R88 is available at 809d391.
+
+## R96–99, scanning mapped tiles without changing any packet
+
+**R99 adopted for the Gen3 experiment.** The new [forward scan](route-operand.inc)
+reduces the dependency between 64-byte groups. The mapped transform
+including its digest took 15.01% less time on the isolated screen.
+[Desktop results](results/desktop-r96/README.md) show a serial pack
+time reduction of 1.01% on medium and 0.83% on 511 executables,
+winning 28/28 pairs. Parallel and file times were mixed. Hard file
+packing showed a small, unexplained increase in peak working set.
+The private format, installed codec and inverse transform are unchanged.
+R95 is available at ed42e32.
