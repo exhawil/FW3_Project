@@ -1973,3 +1973,10 @@ bounded multi-group restore queue and verified cross-group dependencies.
 The same 30 streams restored in 20.69% less time at 20 workers. The 21
 inputs above 80 MiB won all 168 measured pairs. Use the R663 reference
 headers with the R650 backend. No changes to encoding, file I/O or MSI.
+
+**R687 adopted for private Gen3 resident research on R663.**
+[Desktop evidence and replay](results/desktop-r664/README.md) cover sharing
+linked-frame checks among workers. At 20 workers time fell 1.68% across
+30 resident inputs, with the largest gains on long dependency chains.
+Use R687 reference headers with the R650 backend. The wire format, disk
+path and installer are unchanged.
