@@ -1966,3 +1966,10 @@ cover the existing plain packet emitted by the direct DLL below 4096 bytes.
 All 4095 lengths passed with four patterns. Twelve resident workloads kept
 byte-identical streams. R649 dense search remains experimental. Build with
 the R650 backend.py and the same R557 stream headers. No shipping changes.
+
+**R663 adopted for private Gen3 resident research on R650.**
+[Desktop evidence and replay](results/desktop-r651/README.md) cover the
+bounded multi-group restore queue and verified cross-group dependencies.
+The same 30 streams restored in 20.69% less time at 20 workers. The 21
+inputs above 80 MiB won all 168 measured pairs. Use the R663 reference
+headers with the R650 backend. No changes to encoding, file I/O or MSI.

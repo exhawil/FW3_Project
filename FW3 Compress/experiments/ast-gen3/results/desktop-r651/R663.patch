@@ -1,0 +1,197 @@
+--- a/resident.hpp
++++ b/resident.hpp
+@@ -39,6 +39,40 @@
+         return slice;
+     }
+ };
++// All inputs and output spans must remain live and disjoint through flush.
++template<class Team>struct Pending {
++    Team& pool;
++    static constexpr unsigned limit=8;
++    static_assert(limit*slots<=maxJoinedJobs && slots<=256);
++    unsigned queued=0;
++    std::vector<Job> jobs;
++    std::vector<B> local;
++    struct Copy {Out to; View from;};
++    std::vector<Copy> copies;
++    Pending(Team& p,size_t bytes):pool(p){
++        size_t n=std::min<size_t>(limit,1+(bytes-1)/groupBytes);
++        jobs.reserve(n*slots);local.reserve(n*slots);
++    }
++    void flush(){
++        if(!queued)return;
++        pool.run(jobs,Islands,false,nullptr,false,false,false,local);
++        for(auto c:copies)std::memcpy(c.to.data(),c.from.data(),c.from.size());
++        jobs.clear();local.clear();copies.clear();queued=0;
++    }
++    bool hadAlias=false;
++    void submit(Batch& b,const std::array<size_t,slots>& offsets,B* buf){
++        if(queued && hadAlias)for(auto& j:b.jobs)if(pastKind(j.wire()[11])){flush();break;}
++        hadAlias=b.count!=b.jobs.size();
++        for(size_t k=0;k<b.jobs.size();++k)local.push_back(B(k));
++        jobs.insert(jobs.end(),b.jobs.begin(),b.jobs.end());
++        for(size_t k=0;k<b.count;k++)if(b.codes[k]&alias){
++            View v=b.jobs[b.codes[k]^alias].restored;
++            copies.push_back({Out(buf+offsets[k],v.size()),v});
++        }
++        if(++queued==limit)flush();
++    }
++};
++
+ // A caller owns the immutable input and private, unpublished output
+ // until return. A failed restore leaves the output unspecified.
+ template<bool borrow=true,bool directOut=true>
+@@ -48,7 +82,14 @@
+         need(a<=b?input.size()<=b-a:output.size()<=a-b);
+     std::conditional_t<borrow,Borrowed,Source> source{input};
+     std::conditional_t<directOut,Reserved,Destination> dest(output);
+-    auto stats=unpack(source,dest,pool);
++    Counts stats;
++    if constexpr(borrow && directOut){
++        if(!pool.serial() && output.size()>groupBytes){
++            Pending pending{pool,output.size()};
++            stats=unpack(source,dest,pending);
++            pending.flush();
++        }else stats=unpack(source,dest,pool);
++    }else stats=unpack(source,dest,pool);
+     need(dest.data.empty() && !source.left());
+     return stats;
+ }
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -151,6 +151,9 @@
+     return hits>=2 && hits*3>=group.size()*(mode>=Multi?2:1);
+ }
+ // Reusable workers, one codec state per thread, one owner per output.
++// Bound the dependency graph and the longest possible chain.
++// Each edge points strictly backwards in packet order.
++constexpr size_t maxJoinedJobs=384;
+ // Only the initiating thread constructs the queue and publishes results.
+ template<class Base>
+ class Pool {
+@@ -170,7 +173,7 @@
+     std::vector<Edge> edges;
+     std::unique_ptr<Node[]> nodes;
+     size_t allocated=0;
+-    bool linked=false;
++    bool linked=false,joinPrior=false;
+     struct alignas(64) Gate {
+         std::atomic<U> count{0};
+         void publish(U n){count.store(n,std::memory_order_release);count.notify_all();}
+@@ -305,7 +308,7 @@
+             }else{
+                 need(j.wire().size()>=header);
+                 if(writer)writer->wait(j.releaseAt);
+-                if(pastKind(j.wire()[11])){
++                if(!joinPrior && pastKind(j.wire()[11])){
+                     auto b=parseLinks(j.wire(),j.restored.size());
+                     for(U k=0;k<b.count;k++){
+                         const auto& r=b.spans[k];
+@@ -317,7 +320,7 @@
+                         std::memcpy(j.restored.data()+r.dst,j.prior.data()+r.src,r.length);
+                     }
+                     need(hash(j.restored)==b.check);
+-                }else if(linkedKind(j.wire()[11]))w.residual(j.wire(),j.restored,j.borrow);
++                }else if(linkedKind(j.wire()[11]) || pastKind(j.wire()[11]))w.residual(j.wire(),j.restored,j.borrow);
+                 else w.decode(j.wire(),j.restored);
+                 if(linked)finish(order[k],0);
+             }
+@@ -374,7 +377,7 @@
+         try{dispatch();}catch(...){shifts={};throw;}
+         shifts={};
+     }
+-    void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr,bool reserved=false,bool ranked=false,bool compact=false){
++    void run(std::span<Job> work,Policy policy,bool encode,const WriteFence* fence=nullptr,bool reserved=false,bool ranked=false,bool compact=false,std::span<const B> localIndex={}){
+         residentWriter=reserved;
+         writer=fence;
+         jobs=work;mode=policy;write=encode;
+@@ -413,12 +416,14 @@
+             if(smooth || heavy || ((high>2*low || (write && ranked)) && high>4*frame))
+                 std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return cost(a)>cost(b);});
+         }
+-        scans.clear();linked=false;
++        scans.clear();linked=false;joinPrior=!localIndex.empty();
++        if(joinPrior)need(!write && jobs.size()==localIndex.size() && jobs.size()<=maxJoinedJobs);
+         if(!write){
+             for(size_t i=0;i<jobs.size();++i){
+                 auto wire=jobs[i].wire();
+                 need(wire.size()>=header);
+-                if(!linkedKind(wire[11]))continue;
++                const bool prior=joinPrior && pastKind(wire[11]);
++                if(!linkedKind(wire[11]) && !prior)continue;
+                 if(!linked){
+                     linked=true;
+                     if(allocated<jobs.size()){
+@@ -432,10 +437,38 @@
+                 }
+                 auto& b=jobs[i].borrow;
+                 b=parseLinks(wire,jobs[i].restored.size());
++                if(prior){
++                    // In a joined queue each source range may straddle several
++                    // parent frames. Count each parent once for each such span.
++                    auto view=jobs[i].prior;
++                    need(localIndex[i]<=i);
++                    size_t start=i-localIndex[i];
++                    U waiting=1;
++                    for(U k=0;k<b.count;++k){
++                        auto r=b.spans[k];
++                        need(r.back==1 && r.src<view.size() && r.length<=view.size()-r.src);
++                        if(!start)continue; // prior window is fully materialized
++                        need(localIndex[start-1]<start);
++                        size_t pos=0;
++                        for(size_t p=start-1-localIndex[start-1];p<start;++p){
++                            auto out=jobs[p].restored;
++                            need(out.size()<=view.size()-pos && out.data()==view.data()+pos);
++                            if(pos<r.src+r.length && pos+out.size()>r.src){
++                                edges.push_back({i,nodes[p].first});nodes[p].first=edges.size()-1;
++                                ++waiting;
++                            }
++                            pos+=out.size();
++                        }
++                        need(pos==view.size());
++                    }
++                    nodes[i].pending.store(waiting,std::memory_order_relaxed);
++                    continue;
++                }
+                 nodes[i].pending.store(b.count+1,std::memory_order_relaxed);
+                 for(U k=0;k<b.count;++k){
+                     auto span=b.spans[k];
+-                    need(span.back<=i%cohort);
++                    need(localIndex.empty() || (localIndex.size()==jobs.size() && localIndex[i]<=i));
++                    need(span.back<=(localIndex.empty()?i:localIndex[i])%cohort);
+                     auto parent=i-span.back;
+                     size_t size=jobs[parent].restored.size();
+                     need(span.src<size && span.length<=size-span.src);
+@@ -465,13 +498,14 @@
+     // The last arrival owns the splice. One event per source span plus
+     // one for the residual, including repeated edges to the same parent.
+     void finish(size_t i,size_t depth){
+-        need(depth<cohort);
++        need(depth<(joinPrior?jobs.size():cohort));
+         auto& j=jobs[i];
+-        if(linkedKind(j.wire()[11])){
++        const bool prior=joinPrior && pastKind(j.wire()[11]);
++        if(prior || linkedKind(j.wire()[11])){
+             if(nodes[i].pending.fetch_sub(1,std::memory_order_acq_rel)!=1)return;
+             for(U k=0;k<j.borrow.count;++k){
+                 auto b=j.borrow.spans[k];
+-                auto fragment=jobs[i-b.back].restored.subspan(b.src,b.length);
++                auto fragment=prior?j.prior.subspan(b.src,b.length):View(jobs[i-b.back].restored.subspan(b.src,b.length));
+                 std::memcpy(j.restored.data()+b.dst,fragment.data(),b.length);
+             }
+             need(hash(j.restored)==j.borrow.check);
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -446,7 +446,11 @@
+         }
+         lastSpare=tail!=nullptr;
+         stats.jobs+=batch.jobs.size();
+-        pool.run(batch.jobs,Islands,false,pending.valid()?&fence:nullptr);
++        if constexpr(borrow && directOut && requires{pool.submit(batch,offsets,buf);}){
++            static_assert(requires{dst.keepsPrior();});
++            pool.submit(batch,offsets,buf);
++            left-=n;prior={buf,n};continue;
++        }else pool.run(batch.jobs,Islands,false,pending.valid()?&fence:nullptr);
+         // Aliases may occupy ranges that no decode job has claimed.
+         if(pending.valid())pending.get();
+         for(size_t i=0;i<batch.count;++i)if(batch.codes[i]&alias){
