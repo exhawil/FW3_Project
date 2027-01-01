@@ -1,0 +1,18 @@
+sourceFiles=1240 bytes=505346424 base=0D2084079400EBE166CAB5770894920A5A7ADB0613329DF113489E0328D375D5
+blocked=0000 open_error=1 published=0 temporary=0
+blocked=0900 open_error=1 published=0 temporary=0
+blocked=1100 open_error=1 published=0 temporary=0
+blocked=1190 open_error=1 published=0 temporary=0
+kill=observed handles=173 temporary_before_restart=1 temporary_after_restart=0 archive_equal=1
+threads=1 archive_equal=1
+threads=3 archive_equal=1
+threads=4 archive_equal=1
+threads=5 archive_equal=1
+threads=8 archive_equal=1
+threads=32 archive_equal=1
+release_restored=1240 byte_exact=1 timestamps=1 empty_dir=1
+edit rejected=1 published=0 temp=0 source_preserved=1
+replace rejected=1 published=0 temp=0 source_preserved=1
+delete rejected=1 published=0 temp=0 source_preserved=1
+resize rejected=1 published=0 temp=0 source_preserved=1
+after_changes archive_equal=1

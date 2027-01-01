@@ -1,0 +1,10 @@
+n=127 workers=7 ahead=False clean_equal=1 proof_equal=1
+n=127 workers=8 ahead=False clean_equal=1 proof_equal=1
+n=127 workers=20 ahead=False clean_equal=1 proof_equal=1
+n=128 workers=7 ahead=False clean_equal=1 proof_equal=1
+n=128 workers=8 ahead=True clean_equal=1 proof_equal=1
+n=128 workers=20 ahead=True clean_equal=1 proof_equal=1
+n=129 workers=7 ahead=False clean_equal=1 proof_equal=1
+n=129 workers=8 ahead=True clean_equal=1 proof_equal=1
+n=129 workers=20 ahead=True clean_equal=1 proof_equal=1
+locked_suffix=129 rejected=1 published=0 temp=0

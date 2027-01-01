@@ -1,0 +1,7 @@
+delta=-1 ahead=True bytes_equal=1
+delta=0 ahead=True bytes_equal=1
+trial read_failed=1 published=0 temp=0
+proof read_failed=1 published=0 temp=0
+unlocked_exact=1
+delta=1 ahead=False bytes_equal=1
+comparator_rejects_edit_and_wrong_length=1

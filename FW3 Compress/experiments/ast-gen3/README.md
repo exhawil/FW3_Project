@@ -1852,3 +1852,12 @@ Fresh pack was effectively tied (8/16 wins). Immediate repeat took 5.56%
 less elapsed time with 19.46% more sampled CPU time. Against R199, R210
 lost all four hard first packs but saved 7.80% across all repeats. Keep
 the original controls. R211 remains experimental. No shipping changes.
+
+## R212-219. Read an independent suffix during the preceding group
+
+**R219 adopted for Gen3 input scheduling research.** [Timing and verification](results/desktop-r212/README.md)
+show 3.94% less first-pack elapsed and 3.22% less repeat elapsed vs R210
+over 16 pairs on the standard panels. With 505 trailing small Windows
+libraries, repeat saved 9.13% in six wins but first pack took 2.74% longer.
+The last input buffer can overlap the previous group by up to 32 MiB.
+R210 remains the control. Shipping behavior and the codec are unchanged.
