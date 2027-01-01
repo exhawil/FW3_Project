@@ -1879,3 +1879,11 @@ Hard and random repeats won 8/8 pairs. First passes split 8/16 with a
 2.47% reduction overall. Windows library repeats regressed 4.64%.
 Keep R219 as the buffered control and R243 for resident input.
 The product, MSI, decoder and compressed bytes are unchanged.
+
+## R255-259. Look ahead for packed files after a compressible first group
+
+**R257 adopted for Gen3 research on mixtures of large files.** [Desktop evidence and reproduction](results/desktop-r255/README.md)
+cover 28 pairs per pass across seven layouts. Time fell 6.78% on the
+first pass and 6.99% on the repeat. The four 1000-file standard panels
+saved 0.38% first and took 1.02% longer on repeat. Keep R254 as the
+general file control and R243 for resident input. No product changes.

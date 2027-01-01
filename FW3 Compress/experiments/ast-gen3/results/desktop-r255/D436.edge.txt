@@ -1,0 +1,14 @@
+lock0 rejected=1 published=0
+lock1 rejected=1 published=0
+lock2 rejected=1 published=0
+probe1 rejected=1 published=0
+probe2 rejected=1 published=0
+stopped=50335744 pending=1
+after threads=20 equal=1
+logged threads=20 equal=1
+t1 threads=1 equal=1
+t3 threads=3 equal=1
+t4 threads=4 equal=1
+t8 threads=8 equal=1
+t32 threads=32 equal=1
+source=1 restore=1 temporary=0
