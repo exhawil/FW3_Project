@@ -1715,3 +1715,13 @@ Steady-state throughput varied, and the DLL grew by 1,536 bytes.
 The [comparison](results/desktop-r100/README.md) also records the
 deferred R101 histogram. The format and decoder stay unchanged.
 The previous Gen3 source is available at 08d8b09.
+
+## R102-107, sharing two recent-distance probes
+
+**R107 adopted for density in Gen3.** One comparison now tests
+the initial repeat and a [four-byte fallback](route-fallback.inc)
+after both table misses. The [desktop study](results/desktop-r102/README.md)
+reports 527,742 bytes saved on medium, 505,357 on DLLs, 143,118
+on executables and 177,881 on a separate .NET native image stream.
+Speed was mixed. Hard file packing cost 1.77% more over 16 pairs.
+No format or installed app changes. R100 is available at dfeecb9.

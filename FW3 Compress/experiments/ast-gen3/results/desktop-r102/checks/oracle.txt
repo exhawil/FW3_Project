@@ -1,0 +1,2 @@
+3219360 scalar comparisons, 43184 longer table matches passed
+257294 exact four-byte fallbacks passed

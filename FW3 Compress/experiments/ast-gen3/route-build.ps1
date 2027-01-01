@@ -26,7 +26,7 @@ if($i -lt 0 -or $j -lt $i -or !$s.Contains('U bits[65536];') -or !$s.Contains('<
 [IO.File]::WriteAllText($path,$s.Substring(0,$i)+[IO.File]::ReadAllText("$PSScriptRoot/route-transition.inc")+$s.Substring($j))
 # Only patch the private Gen3 parser in the scratch tree.
 $path="$lab/scout.inc"
-$s=[IO.File]::ReadAllText($path)
+$s=[IO.File]::ReadAllText($path).Replace("`r`n","`n")
 $from='        const bool recent=r0<=pos+2-lower && U32(x>>16)==MEM_read32(p+2-r0);'
 $to='        const BYTE* q;'
 $i=$s.IndexOf($from,[StringComparison]::Ordinal)
@@ -34,6 +34,10 @@ if($i -lt 0 -or $i -ne $s.LastIndexOf($from,[StringComparison]::Ordinal)){throw 
 $j=$s.IndexOf($to,$i,[StringComparison]::Ordinal)
 if($j -lt 0 -or !$s.Substring($i,$j-$i).Contains('if(q-r0>first && q[-1]==(q-r0)[-1])--q;')){throw 'recent match source changed'}
 $recent=[IO.File]::ReadAllText("$PSScriptRoot/route-recent.inc")
+$mark="        }else{`n#ifdef MISS_AUDIT`n            trace.fail();"
+$k=$s.IndexOf($mark,[StringComparison]::Ordinal)
+if($k -lt $j -or $k -ne $s.LastIndexOf($mark,[StringComparison]::Ordinal)){throw 'table miss source changed'}
+$s=$s.Insert($k+"        }else{`n".Length,[IO.File]::ReadAllText("$PSScriptRoot/route-fallback.inc"))
 [IO.File]::WriteAllText($path,$s.Substring(0,$i)+$recent+[environment]::NewLine+$s.Substring($j))
 
 # The shipped Gen2 transform and the inverse path remain unchanged.
