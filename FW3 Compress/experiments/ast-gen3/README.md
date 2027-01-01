@@ -1765,3 +1765,14 @@ times fell 0.922 and 2.079 ms. The four 610 MB streams retained their
 encoded lengths and hashes. Medium 20-worker extraction was 1-2% slower
 in both run orders. Production 1.1.78 remains R127 and cannot read the
 new packet. Silesia remains open.
+
+## R135-140, resident memory
+
+**R140 with R137 adopted for Gen3 resident-memory research.** The
+[study](results/desktop-r135/README.md) measures immutable borrowed input
+and exclusive output separately and together. Both applied to the 610 MB
+panels reduced median paired 20-worker compression times by 13.24-40.90%
+and restoration times by 39.14-76.43%, retaining stream lengths and hashes.
+One-worker medium compression lost 1.53%. R139 improved integrity checks,
+but gains did not carry over consistently to real NTFS extractions.
+Leave general file I/O and the released MSI unchanged.
