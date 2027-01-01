@@ -1950,3 +1950,12 @@ four-byte prediction, split masks and two- or three-bit residuals. Three
 decoded wallpaper sets shrank 13.26% in aggregate. Summed pack and restore
 time fell 4.43% and 4.63% at 20 workers. The 12 general controls kept their
 stream sizes and fingerprints. New kind 17 is private. No shipping changes.
+
+**R604 adopted for private Gen3 resident research on R557.**
+[Desktop evidence and replay](results/desktop-r558/README.md) cover the
+backend transform for tables of three 32-bit words. Eleven of 30 groups
+shrank, saving 10,087,860 bytes in total. The others kept their stream
+fingerprints. Pack time fell 0.32% and restore time rose 0.58% across
+the 30 groups at 20 workers. Keep the R557 stream headers and build
+the private backend with R604.patch. Marker 130 requires the research
+reader. The shipping app and disk scheduler are unchanged.
