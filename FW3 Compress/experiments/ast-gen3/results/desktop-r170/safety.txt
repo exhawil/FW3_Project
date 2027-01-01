@@ -1,0 +1,3 @@
+kill observed=True temporaryBeforeRestart=1 verifiedLargeAfterRestart=1 single=1000
+selection=1 conflict=preserved archive=unchanged
+corruption=rejected verifiedLarge=9

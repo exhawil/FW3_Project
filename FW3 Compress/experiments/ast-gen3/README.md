@@ -1806,3 +1806,12 @@ The [R150 displacement audit](results/desktop-r150/README.md) did not justify ex
 ## R157-169. Populate reserved outputs before the last scatter
 
 **R169 adopted for Gen3 file restoration research.** [NL Desktop trials](results/desktop-r157/README.md) reduced total wall time by 6.52% over 16 pairs with unchanged 1.1.80 archives. The median paired change in sampled peak was +7.51 MiB. Medium and random won all four pairs each. Hard won two and lost two. The candidate verifies a bounded preview against the sequential decoder before ordinary publication. Keep the shipping app unchanged.
+
+## R170-181. Bound the writer cost on aligned NTFS restores
+
+**R181 adopted for Gen3 restore research.** [Desktop diagnostics and pairs](results/desktop-r170/README.md)
+show why a shorter sum of worker waits can leave elapsed time unchanged.
+Avoid staging copies by using direct I/O only on eligible aligned large
+file streams in new local NTFS destinations. R181 won 12/16 pairs over
+R169 and reduced total restore time by 4.44%. Medium was inconclusive.
+All 32,000 files matched. No codec, format or installer changes.
