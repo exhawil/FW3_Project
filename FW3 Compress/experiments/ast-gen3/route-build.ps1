@@ -9,7 +9,7 @@ $src=New-Item -ItemType Directory "$work/src/ast"
 $lab=New-Item -ItemType Directory "$work/experiments/ast-research"
 $vendor=New-Item -ItemType Directory "$work/vendor/ast1989"
 Copy-Item "$homeDir/vendor/ast1989/lib" $vendor -Recurse
-Copy-Item "$homeDir/src/ast/duo-api.cpp","$homeDir/src/ast/codecs.h","$homeDir/src/ast/build-duo.ps1" $src
+Copy-Item "$homeDir/AST/Gen2/src/ast/duo-api.cpp","$homeDir/AST/Gen2/src/ast/codecs.h","$homeDir/AST/Gen2/src/ast/build-duo.ps1" $src
 Get-ChildItem "$homeDir/experiments/ast-research" -File |
     Where-Object Extension -in '.hpp','.h','.inc','.ps1','.cpp','.c' | Copy-Item -Destination $lab
 $file=Join-Path $lab 'profile.hpp'

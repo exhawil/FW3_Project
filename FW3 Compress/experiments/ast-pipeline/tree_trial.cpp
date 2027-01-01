@@ -1,5 +1,5 @@
 #define FW3_AST_DIAGNOSTICS
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 namespace {
 struct Trial:Tree {
     void pack(const fs::path& input,unsigned workers) {

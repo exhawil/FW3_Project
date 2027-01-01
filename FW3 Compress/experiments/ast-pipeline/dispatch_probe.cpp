@@ -1,6 +1,6 @@
 // In-memory diagnostic. Time the archive scheduler and record codec together.
 // Alternate both parsers in a single binary, keeping the input and boundaries fixed.
-#include "../../src/ast/codec.hpp"
+#include "../../AST/Gen2/src/ast/codec.hpp"
 #include "../ast-scheduling/resident_order.hpp"
 #include <string_view>
 #include <chrono>

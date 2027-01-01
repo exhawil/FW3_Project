@@ -1,6 +1,6 @@
 // Diagnostic only. Run the pinned matcher on a snapshot of each live prefix
 // before letting the normal encoder consume the same bytes and history.
-#include "../../src/ast/codec.hpp"
+#include "../../AST/Gen2/src/ast/codec.hpp"
 #include "../ast-engine/prefix_profile.hpp"
 #include <algorithm>
 #include <cstring>

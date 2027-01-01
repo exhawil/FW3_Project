@@ -40,7 +40,7 @@ static size_t peak(){
 #endif
 }
 #ifdef ORIGINAL
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 static size_t pack(int,In src,Out dst){
     Tree tree;
     tree.entries.push_back({"sample.bin",src.size(),io::Modified{},false});

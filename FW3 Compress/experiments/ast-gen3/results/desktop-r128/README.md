@@ -1,0 +1,3 @@
+# Gen3 R128-131 screen (NL Desktop)
+
+D258 recorded R127 histograms. D259 score.cpp estimated ideal tANS data cost plus adjacent header cost for seven objectives. Mode 7 local search estimated 17442/20796 bytes saved on easy/medium, mode 3 estimated 2092/4060. D260 fit (R129) rescaled on excess only, saving 1936/3629 bytes at up to ~7% cost. D261 scan (R130) split sum and max, mixed single-worker times. D262 suffix (R131) vectorized count maxima. Four paired runs per input at 1 and 20 workers, identical lengths and single-worker cycles within 0.06% of R127. See fit, scan and suffix summaries for actual results. No promotion. Retain R127 for integration.

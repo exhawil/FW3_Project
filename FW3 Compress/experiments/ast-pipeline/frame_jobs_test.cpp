@@ -1,4 +1,4 @@
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 #include <random>
 
 // Exercise reservations with and without metadata, plus an intervening

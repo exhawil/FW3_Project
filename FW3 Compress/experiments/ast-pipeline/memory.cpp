@@ -1,6 +1,6 @@
 // Exercise the archive path with bounded RAM buffers, including the index
 // and metadata. File reads, comparison and decoding are outside the timer.
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 #include <random>
 
 namespace {

@@ -4,7 +4,7 @@ import csv
 base=Path(__file__).resolve().parents[2]
 def cpp(folder,names):
     return [base/'experiments'/folder/(name+'.cpp') for name in names.split()]
-app=cpp('ast','ast anchor_avx2')+cpp('ast-scheduling','file tree placement')+[base/'src/ast/archive.cpp']
+app=cpp('ast','ast anchor_avx2')+cpp('ast-scheduling','file tree placement')+[base/'AST/Gen2/src/ast/archive.cpp']
 core=cpp('ast-engine','engine match avx2 sequence_bridge decode_dispatch gap_index prefix_pair compact_prefix vector_codes code_histogram encode_dispatch bits huffman_tree literal_bits')
 dep=base/'build/_deps'
 external=[dep/'engine_lz4-src/lib/lz4.c']

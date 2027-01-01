@@ -1,6 +1,6 @@
 // Attribute work to independently encoded records, including the final short record.
 // This diagnostic includes timers inside the codecs. It is not a throughput test.
-#include "../../src/ast/codec.hpp"
+#include "../../AST/Gen2/src/ast/codec.hpp"
 #include "../ast-engine/probe.hpp"
 #include <atomic>
 #include <barrier>

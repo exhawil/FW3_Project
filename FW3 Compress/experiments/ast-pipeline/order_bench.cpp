@@ -1,5 +1,5 @@
 // Compare planning choices on the same in-memory bytes. No archive or filesystem timings.
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 #include "similarity.hpp"
 #include "content_order.hpp"
 #include "body_plan.hpp"

@@ -1,4 +1,4 @@
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 
 static void append(Vec& data,std::u8string_view path) {
     put(data,U(0));

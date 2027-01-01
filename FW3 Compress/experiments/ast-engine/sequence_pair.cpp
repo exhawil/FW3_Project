@@ -1,6 +1,6 @@
 // Paired RAM restore on identical records. Sequence code is the only
 // independently linked stage. Workers stay alive across alternating runs.
-#include "../../src/ast/codec.hpp"
+#include "../../AST/Gen2/src/ast/codec.hpp"
 #include "avx_support.hpp"
 #include <algorithm>
 #include <cstdlib>

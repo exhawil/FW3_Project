@@ -1,5 +1,5 @@
 // Exercise the same default, unprepared record path as the archive CLI.
-#include "../../src/ast/codec.hpp"
+#include "../../AST/Gen2/src/ast/codec.hpp"
 #include <random>
 #include <vector>
 

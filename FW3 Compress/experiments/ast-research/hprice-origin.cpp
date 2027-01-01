@@ -1,5 +1,5 @@
 #define NOMINMAX
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 // Reference encode in a separate image linked with the untouched static libraries.
 extern "C" __declspec(dllexport) size_t origin(Byte* dst,size_t cap,const Byte** files,size_t* sizes){
     Tree t;

@@ -1,6 +1,6 @@
 #pragma once
 #include <optional>
-#include "ast/archive.hpp"
+#include <archive.hpp>
 #include "tree.hpp"
 
 namespace ast_commands {

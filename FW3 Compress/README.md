@@ -4,7 +4,7 @@ Windows x64 CLI and Win32 archive viewer. ZIP remains the default for ordinary c
 
 ## FW3 AST
 
-When extracting selected AST entries, FW3 checks the archive metadata and index, then verifies the selected file data and any shared history groups needed to restore it. Unrelated payloads and existing files skipped by the conflict policy are omitted unless another selected file needs them. Use `fw3 test archive.ast` to check every payload.
+The Gen3 writer stores one packet stream across file boundaries. Selected extraction verifies the entire stream and publishes only selected entries. The list command reads just the header and catalog. For a packet shared by several files, the displayed stored size is its proportional share by input bytes. Reused packets are counted once.
 
 With `--changed-only`, FW3 compares verified AST data directly with existing files. Identical files keep their timestamps. When the contents differ, a temporary replacement is assembled and published only after verification and overwrite approval.
 
@@ -15,7 +15,7 @@ With `--changed-only`, FW3 compares verified AST data directly with existing fil
 .\fw3.exe extract "C:\Data\photos.ast" --output "D:\Restore" --on-conflict fail
 ```
 
-FW3 Compress 1.1.77 reads FW3AST versions 1 and 2. Use 1.1.77 or later on an x86-64-v3 CPU (including AVX2 and BMI2) to extract new Duo compressed records. Older readers reject version 2. The writer automatically uses version 1 when it needs no Duo records, including on older CPUs. See [Duo format and release verification](src/ast/duo.md).
+FW3 Compress 1.1.78 reads and writes only FW3AST version 3. Compression, integrity checks and extraction require x86-64-v3 (including AVX2 and BMI2). Keep 1.1.77 available separately if you need to read Gen1 or Gen2 archives. See [generation builds and release verification](AST/README.md).
 
 AST stores relative paths, ordinary file contents, empty directories and modification times. It rejects links and device inputs. Alternate streams and ACLs are outside this format. The reader checks metadata, record ranges and decoded contents. Checksums do not authenticate the creator. As with ZIP, a failed job may leave independent files that completed successfully.
 
@@ -87,7 +87,7 @@ Opening the viewer or starting another archive-writing command checks for interr
 
 ## Build
 
-Use CMake 3.22 or newer, PowerShell 7 and LLVM with clang-cl and ld.lld. Set `AST_LLVM_DIR` in CMake to the LLVM binary directory if needed. Duo uses a separate pinned Zstd source tree in `vendor/ast1989`. The AST engine fetches pinned Zstd, LZ4 and xxHash sources on first configure. Their redistribution notices are in `vendor/AST-LICENSE.txt`. Keep `FW3 UI_Core` next to `FW3 Compress`. The build links UI Core into the viewer and the engine's own dialogs. Use an x64 Visual Studio developer command prompt with CMake:
+Use CMake 3.22 or newer, PowerShell 7 and LLVM with clang-cl and ld.lld. Set `AST_LLVM_DIR` in CMake to the LLVM binary directory if needed. Gen3 uses the pinned Zstd source tree in `vendor/ast1989` and fetches pinned xxHash sources on first configure. Their redistribution notices are in `vendor/AST-LICENSE.txt`. Keep `FW3 UI_Core` next to `FW3 Compress`. The build links UI Core into the viewer and the engine's own dialogs. Use an x64 Visual Studio developer command prompt with CMake:
 
 ```cmd
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

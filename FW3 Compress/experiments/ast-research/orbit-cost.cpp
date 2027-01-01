@@ -1,5 +1,5 @@
 #define NOMINMAX
-#include "../../src/ast/core.hpp"
+#include "../../AST/Gen2/src/ast/core.hpp"
 #include <cstdio>
 #include <fstream>
 #include <array>

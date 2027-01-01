@@ -3,3 +3,5 @@
 /experiments/ast-research/** -text
 # Reverse patches must reproduce the original Gen3 source bytes.
 /experiments/ast-gen3/** -text
+/AST/Gen2/experiments/ast-research/** -text
+/AST/Gen3/experiments/ast-research/** -text

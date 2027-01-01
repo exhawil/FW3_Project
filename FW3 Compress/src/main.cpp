@@ -1399,8 +1399,8 @@ static void verify_archive(const fs::path& path,bool passwordFromStdin,unsigned 
     cout<<"Test passed: "<<utf8(path.wstring())<<" ("<<count<<" entries)\n";
 }
 static int show_help(ostream& out,int result) {
-    out<<"FW3 Compress 1.1.77\n"
-        "FW3 AST: fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
+    out<<"FW3 Compress 1.1.78\n"
+        "FW3 AST Gen3 (R127): fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
         "Usage: fw3 compress <file-or-folder>... [--output <archive>] [--threads <n|auto>] [--level <0-9>]\n"
         "                     [--incremental] [--exclude-common] [--volume-size <bytes> [--recovery]]\n"
         "       fw3 extract <archive>... [--output <dir> | --archive-folder <dir>] [--threads <n|auto>] [--include <path>] [--include-file <UTF-8 file>]\n"
