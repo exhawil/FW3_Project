@@ -40,6 +40,30 @@ if($k -lt $j -or $k -ne $s.LastIndexOf($mark,[StringComparison]::Ordinal)){throw
 $s=$s.Insert($k+"        }else{`n".Length,[IO.File]::ReadAllText("$PSScriptRoot/route-fallback.inc"))
 [IO.File]::WriteAllText($path,$s.Substring(0,$i)+$recent+[environment]::NewLine+$s.Substring($j))
 
+# Retain Gen2 source verbatim. Replace only the private encoder's state map.
+Copy-Item -LiteralPath "$PSScriptRoot/route-stripe.hpp" -Destination "$lab/stripe.hpp"
+$path="$lab/cmd-state.hpp"
+$s=[IO.File]::ReadAllText($path).Replace("`r`n","`n")
+foreach($token in '#include "cmd-core.hpp"','uint16_t index[M];','U head=0,at[K];B labels[M];','            at[i]=head;'){
+    if(!$s.Contains($token) -or $s.IndexOf($token,[StringComparison]::Ordinal) -ne $s.LastIndexOf($token,[StringComparison]::Ordinal)){throw 'state setup source changed'}
+}
+$s=$s.Replace('#include "cmd-core.hpp"','#include "cmd-core.hpp"
+#include "stripe.hpp"
+#define CHANNEL_VEC 1').Replace('uint16_t index[M];','uint16_t index[M+15];').Replace('U head=0,at[K];B labels[M];','U head=0;')
+$i=$s.IndexOf('            at[i]=head;',[StringComparison]::Ordinal)
+$j=$s.IndexOf('#ifdef CMD_PEAK',$i,[StringComparison]::Ordinal)
+if($j -lt $i -or !$s.Substring($i,$j-$i).Contains('enc.index[at[labels[j]]++]')){throw 'state permutation source changed'}
+$s=$s.Substring(0,$i)+'            static_assert(M==256 && layout==4 && !mapOrder);
+            stripe::emit((flat?states:enc.index)+head,head,f);
+            head+=f;
+        }
+'+$s.Substring($j)
+[IO.File]::WriteAllText($path,$s.Replace("`r`n","`n"))
+$path="$lab/cmd-weave.hpp"
+$s=[IO.File]::ReadAllText($path)
+if(!$s.Contains('uint16_t states[6*M];')){throw 'flat state storage changed'}
+[IO.File]::WriteAllText($path,$s.Replace('uint16_t states[6*M];','uint16_t states[6*M+15];'))
+
 # The shipped Gen2 transform and the inverse path remain unchanged.
 $path="$lab/operand.hpp"
 $s=[IO.File]::ReadAllText($path)

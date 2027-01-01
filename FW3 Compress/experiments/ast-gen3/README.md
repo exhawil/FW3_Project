@@ -1736,3 +1736,19 @@ archives. Medium peak working set rose 3.61 MiB. DLL packing was
 See the [measurements and safety checks](results/desktop-r108/README.md).
 The format, decoder and installed app are unchanged. Restore R107
 from 99e2c7f.
+
+## R114-124, short copies and length coding
+
+The [experiments](results/desktop-r114/README.md) saved up to 1,119,169
+bytes on medium but made encoding slower. R124 changed private packet
+semantics. None of these candidates are active.
+
+## R125-127, vectorized command table construction
+
+**R127 adopted for lower encoder cost.** Construct bit-reversed
+intervals in groups of up to sixteen states and normalize counters
+in AVX2 lanes. On NL Desktop all 36 single-worker pairs were faster
+with identical packets. Process cycles fell on 31 of 40 parallel pairs.
+Parallel elapsed time and CLI results varied by panel and run.
+See the [measurements and exhaustive interval tests](results/desktop-r125/README.md).
+The installed reader, Gen1 and Gen2 are unchanged. R112 is at fe4bead.

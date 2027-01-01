@@ -1,0 +1,3 @@
+intervals=32896
+normalized pairs=954473585
+masked arrays passed
