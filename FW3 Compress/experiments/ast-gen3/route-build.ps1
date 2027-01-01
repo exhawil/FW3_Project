@@ -17,6 +17,26 @@ $body=[IO.File]::ReadAllText($file)
 if(!$body.Contains('static unsigned selectProfile(Input src)')){throw 'profile source changed'}
 $body=$body.Replace('static unsigned selectProfile(Input src)','static unsigned stockProfile(Input src)')
 [IO.File]::WriteAllText($file,$body+[environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot/route-hook.hpp"))
+# Only the disposable copy of the Duo sources gains the writable entry point.
+$path="$lab/filtered.hpp"
+$s=[IO.File]::ReadAllText($path)
+if(!$s.Contains('namespace filtered {') -or !$s.Contains('        if(tune>=487)MEASURE_STEP(8,')){throw 'filter source changed'}
+$s=$s.Replace('namespace filtered {', 'namespace filtered {
+static thread_local Byte* exclusive;
+static thread_local size_t exclusiveSize;')
+$s=$s.Replace('        if(tune>=487)MEASURE_STEP(8,','        if(variant==573 && s.data()==exclusive && s.size()==exclusiveSize)tmp={exclusive,exclusiveSize};
+        if(tune>=487)MEASURE_STEP(8,')
+[IO.File]::WriteAllText($path,$s)
+@'
+extern "C" FWEXPORT size_t AstPackOwned(char* p,Byte* src,size_t n,Byte* dest,size_t cap) noexcept {
+    filtered::exclusive=src;
+    filtered::exclusiveSize=n;
+    auto result=AstPack(p,src,n,dest,cap);
+    filtered::exclusive=nullptr;
+    filtered::exclusiveSize=0;
+    return result;
+}
+'@|Add-Content -LiteralPath "$work/src/ast/duo-api.cpp" -Encoding ascii
 $env:TEMP=$env:TMP=$work
 & "$src/build-duo.ps1" -Out $work -Llvm $llvm -Vcvars $Vcvars -Xxh "$homeDir/build/_deps/engine_xxhash-src"
 Copy-Item "$work/FW3Ast.dll" "$work/route.dll"

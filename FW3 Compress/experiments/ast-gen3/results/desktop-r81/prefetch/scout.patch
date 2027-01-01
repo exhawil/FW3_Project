@@ -1,0 +1,20 @@
+diff --git a/scout.inc b/scout.inc
+index 734dcff..db87707 100644
+--- a/scout.inc
++++ b/scout.inc
+@@ -69,6 +69,15 @@ if constexpr(route>=64 && ((mode==285 && experiment==573) ||
+         U32& b=table[bucket(g)];
+         const U32 left=a,right=b,l=encode(x,h,pos),r=encode(y,g,pos+1);
+         a=l;b=r;
++        if constexpr(experiment==650 && !initial){
++            // Only the continuation has a phase-independent successor.
++            size_t delta=step+size_t(p-anchor)/128;
++            if(delta+12<=size_t(end-p)){
++                U64 next=MEM_readLE64(p+delta);
++                _mm_prefetch((const char*)&table[bucket(index(next))],_MM_HINT_T0);
++                _mm_prefetch((const char*)&table[bucket(index(next>>8))],_MM_HINT_T0);
++            }
++        }
+ #ifdef MISS_AUDIT
+         misses::Pair trace(experiment==420?2:mode==290,pos-1,U32(p-anchor),&a==&b,
+             ((left^l)>>22)!=0 && ((right^r)>>22)!=0,previousPlain);

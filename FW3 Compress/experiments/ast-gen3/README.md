@@ -1582,3 +1582,90 @@ give −11.08% pack time, +0.59% restore time, −0.59% archive bytes.
 R75 won 12 of 16 packs and 8 of 16 restores. Restore peak working
 set medians rose from 60–76 to 129–206 MiB. Prioritize the medium
 encode path and hard/random restore pipeline in further experiments.
+
+## R76–81, ownership of the input during mapped encoding
+
+**R81 adopted for the Gen3 file experiment.** The private encoder can
+transform an exclusively owned input in place. The installed 1.1.77
+library and the reader are unchanged. Rebuild route.dll with
+[route-build.ps1](route-build.ps1) for the standalone arm 6 application.
+A missing AstPackOwned export fails setup. The standard pack entry
+point still treats its input as immutable.
+
+* [R76](results/desktop-r76/README.md) cut aggregate output waits
+  without a reproducible medium gain. [R77](results/desktop-r77/README.md)
+  moved landmark work into idle packet storage. Both were rejected.
+* [R78](results/desktop-r78/README.md) isolated the first two targets.
+  Repeat search used 946.28 worker-ms and the reversible address
+  transform including checksumming and copying used 169.65 worker-ms
+  on medium. These are sums across concurrently running workers.
+* R79 [prefetched both continuation slots](results/desktop-r81/prefetch/scout.patch)
+  when an additional pair was in bounds on route 650. [D136](results/desktop-r81/prefetch/times.txt)
+  lost three of four pairs at +1.44% paired pack time. Reject.
+* R80 allowed writable input only on prepared groups, after the first
+  group. Medium peak fell by about 54 MiB in [D137](results/desktop-r81/prepared)
+  and [D138](results/desktop-r81/prepared-reversed). Peak remained
+  higher than necessary because some first-group jobs still touched
+  a full private copy.
+* R81 passes the exact writable span down the call stack. Plain jobs
+  require no outstanding readers in the cohort. A scanner publishes
+  the final gate with release ordering, and the consumer checks it
+  with acquire ordering. If still busy, use the read-only path.
+  Linked jobs already wait for their last reader before shifting
+  their gaps. Pass just the compacted region. The original input
+  digest precedes compaction. The library accepts a writable span only
+  for the same pointer and size during one synchronous call. Each
+  transformed 16 KiB tile enters the input digest before any changes.
+  Fallback paths, page literals, and read-only caller data keep their
+  existing buffer semantics. Never pass a mapped source file as disposable.
+
+### Results against R75 on NL Desktop
+
+[Paired results](results/desktop-r81/combined.txt) from the same CLI
+driver. Each row combines four timed pairs per arm assignment with
+one untimed warmup per executable per session. Pack and restore columns
+are elapsed medians in ms. Peak is the median of per-process peak
+working sets in MiB during packing. Wins compare individual pack pairs.
+
+| 610 MB input | Pack R75 → R81 | Restore R75 → R81 | Peak R75 → R81 | Pack wins |
+|---|---:|---:|---:|---:|
+| Easy | 109.32 → 110.67 | 146.54 → 142.58 | 229.75 → 229.84 | 3/8 |
+| Medium | 196.25 → 188.71 | 184.79 → 187.58 | 353.28 → 273.65 | 7/8 |
+| Hard | 172.34 → 171.25 | 224.14 → 225.90 | 329.38 → 328.67 | 6/8 |
+| Random | 158.22 → 158.99 | 221.24 → 216.83 | 294.83 → 294.77 | 3/8 |
+| System DLLs | 188.99 → 184.88 | 180.09 → 178.71 | 356.59 → 313.26 | 6/8 |
+
+The decision is driven by lower peak memory in all 16 medium and DLL
+pairs and faster packing in 13 of them. Working set and virtual
+allocation differ. The fallback retains its scratch reservation.
+Easy and random packing slowed slightly. Medium and hard restore
+medians also rose. No restore optimization is claimed. The DLL panel
+is separate from the four development sets and was also used in R76.
+All 100 restores in this comparison matched their input. The archives
+matched R75 byte for byte. These are single-stream results only.
+[D144](results/desktop-r81/deep/summary.txt) measured 114.08 worker-ms
+for the mapped transform compared with 169.65 in D135. Match search
+still took 941.74 worker-ms and is the next target.
+
+### Reproduction and checks
+
+* Use [R75](results/desktop-r75/to-r81.patch) in reverse on a copy of
+  the R81 lab sources, or check out commit 3fb8619. Keep each executable
+  beside its own route.dll. The control for D134–144 is lead75.exe in
+  Gen3D134. [Staged binary hashes](results/desktop-r81/inventory.txt).
+  The first R81 binary used an incremental library build. The second
+  used a clean library build. Their executable code sections matched.
+* Run io-pairs without --per-arm. D139 puts R81 second in
+  [panels](results/desktop-r81/panels) and D141 puts R81 first in
+  [reversed](results/desktop-r81/reversed). For D142 and D143 run the
+  [DLL panel script](results/desktop-r76/independent.ps1) with the
+  R75 and R81 executable paths in that order, then the reverse order.
+  Both manifests matched D130. Run [paired.py](results/desktop-r81/paired.py)
+  to normalize assignment order. D144 uses the R78 deep.py generator
+  on R81 with the R81 library and the two instrumentation defines.
+* [D140](results/desktop-r81/checks) used the D117 suite plus
+  [owned-check.cpp](owned-check.cpp) built with the same MSVC ASan
+  settings as pipeline-check.cpp. Pass the installed FW3Ast.dll path.
+  Guard regions and immutable retries passed for 64 mutable transforms.
+  Linked jobs at 1, 2, 7 and 20 workers produced the same packets and
+  decoded bytes. The separate DLLs were release builds outside ASan.

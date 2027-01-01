@@ -136,7 +136,16 @@ class Pool {
                     // A later probe in this cohort can still read this frame.
                     if(!j.disposable.empty() && !scans.empty())gates[order[k]/cohort].wait(cohort-1);
                     j.length=w.link(j.raw,j.packet,j.borrow,j.disposable);
-                }else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
+                }else{
+                    // A scan may still use a previously published job as a match source.
+                    // If any such reader remains, leave the source immutable.
+                    Out owned;
+                    if constexpr(requires {w.base.pack(j.raw,j.packet,j.disposable);}){
+                        if(scans.empty() || gates[order[k]/cohort].count.load(std::memory_order_acquire)==cohort)
+                            owned=j.disposable;
+                    }
+                    j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr,owned);
+                }
             }else{
                 need(j.length>=header && j.length<=j.packet.size());
                 if(writer)writer->wait(j.releaseAt);

@@ -1,0 +1,93 @@
+diff --git a/schedule.hpp b/schedule.hpp
+index 5a24c29..23a068c 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -82,6 +82,7 @@ class Pool {
+     size_t capacity=0;
+     std::vector<size_t> scans;
+     Policy mode{};
++    B* gathered=nullptr;
+     std::span<const size_t> shifts;
+     const WriteFence* writer=nullptr;
+     alignas(64) std::atomic<size_t> cursor{0};
+@@ -93,7 +94,10 @@ class Pool {
+             if(!shifts.empty()){
+                 if(k>=jobs.size())return;
+                 auto& j=jobs[k];
+-                if(auto delta=shifts[k]){
++                if(gathered){
++                    auto x=j.wire();
++                    std::memcpy(gathered+shifts[k],x.data(),x.size());
++                }else if(auto delta=shifts[k]){
+                     auto x=j.wire();
+                     need(delta<page && j.headroom>=page+delta);
+                     std::memmove(x.data()-delta,x.data(),x.size());
+@@ -169,6 +173,20 @@ public:
+     ~Pool(){
+         if(!threads.empty()){stop=true;sync.arrive_and_wait();}
+     }
++    void gather(Out dst){
++        std::array<size_t,48> offsets;
++        size_t at=0;
++        need(write && jobs.size()<=offsets.size());
++        for(size_t i=0;i<jobs.size();++i){
++            offsets[i]=at;
++            need(jobs[i].length<=dst.size()-at);
++            at+=jobs[i].length;
++        }
++        need(at==dst.size());
++        gathered=dst.data();
++        try{realign({offsets.data(),jobs.size()});}catch(...){gathered=nullptr;throw;}
++        gathered=nullptr;
++    }
+     void realign(std::span<const size_t> offsets){
+         need(offsets.size()==jobs.size() && write);
+         shifts=offsets;
+diff --git a/stream.hpp b/stream.hpp
+index 079a764..ad5ae3d 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -134,6 +134,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     auto current=&a,spare=&b;
+     Scout scout;
+     Packets packetsOut;
++    std::unique_ptr<B[]> slab;
+     WriteFence fence;
+     std::future<void> pending;
+     uint64_t left=src.left();
+@@ -193,7 +194,9 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         if(phase!=SIZE_MAX)phase=(phase+12+4*batch.count)&(page-1);
+         packetsOut.bind(batch.jobs,phase);
+         pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
++        Out compact;
+         if(phase!=SIZE_MAX){
++            const auto begin=phase;
+             std::array<size_t,slots> shifts;
+             size_t index=0,total=0,moved=0;
+             for(auto& work:batch.jobs){
+@@ -203,6 +206,12 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+                 if(delta)moved+=work.length;
+                 phase=(phase+work.length)&(page-1);
+             }
++            constexpr size_t limit=40u<<20;
++            if(left && total>=2*frame && total<=limit && total<n*3/4){
++                if(!slab)slab=std::make_unique_for_overwrite<B[]>(limit+2*page);
++                auto pad=(begin-uintptr_t(slab.get()))&(page-1);
++                compact={slab.get()+page+pad,total};
++            }
+             if(total>=n*3/4 && moved>=4*frame)pool.realign({shifts.data(),index});
+         }
+         first=false;
+@@ -223,7 +232,11 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         if(left){
+             std::array<Out,slots> packets{};
+             size_t count=0;
+-            for(auto& work:batch.jobs)packets[count++]=checked(work);
++            if(!compact.empty()){
++                pool.gather(compact);
++                packetsOut.previous=0;
++                packets[count++]=compact;
++            }else for(auto& work:batch.jobs)packets[count++]=checked(work);
+             fence.begin();
+             pending=std::async(std::launch::async,[send,&fence,packets,count]{
+                 try{

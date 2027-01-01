@@ -1,0 +1,4 @@
+all jobs=157.000 input=610000000.000 inner=585703650.000 wire=222060190.000 scoutwait=88.011 writerwait=404.915 work=1694.513 probe=2.788 route=0.941 digest=37.632 gaps=12.359 codec=1522.020 seal=9.889
+plain jobs=104.000 input=387701888.000 inner=387701888.000 wire=147084849.000 scoutwait=0.399 writerwait=270.181 work=985.933 probe=1.993 route=0.742 digest=0.000 gaps=0.000 codec=978.071 seal=6.704
+linked jobs=53.000 input=222298112.000 inner=198001762.000 wire=74975341.000 scoutwait=87.612 writerwait=136.655 work=702.850 probe=0.795 route=0.197 digest=37.632 gaps=12.359 codec=537.043 seal=3.016
+last jobs=8.000 input=33554432.000 inner=32743084.000 wire=12742689.500 scoutwait=4.741 writerwait=43.183 work=99.834 probe=0.159 route=0.054 digest=2.038 gaps=0.858 codec=90.360 seal=0.303

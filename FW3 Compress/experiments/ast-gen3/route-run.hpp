@@ -53,6 +53,8 @@ inline U chooseProfile(View x,U arm){
 struct RouteApi {
 #ifdef ROUTE_FILE
     Api active;
+    using Mutable=size_t(*)(char*,B*,size_t,B*,size_t);
+    Mutable owned=nullptr;
 #else
     Api trial,installed;
 #endif
@@ -67,7 +69,11 @@ struct RouteApi {
     }
 #ifdef ROUTE_FILE
     RouteApi(const wchar_t* file,bool pack):active(pack?trialPath().c_str():file),
-        select(pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr){need(!pack || select);}
+        select(pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr){
+        need(!pack || select);
+        if(pack)owned=(Mutable)GetProcAddress(active.mod,"AstPackOwned");
+        need(!pack || owned);
+    }
 #else
     explicit RouteApi(const wchar_t* file):trial(trialPath().c_str()),installed(file),
         select((void(*)(U))GetProcAddress(trial.mod,"AstRoute")){need(select);}
@@ -87,7 +93,7 @@ struct RouteBase {
 #ifdef SPARSE_TRIAL
     std::vector<U> slots;
 #endif
-    size_t pack(View x,Out y){
+    size_t pack(View x,Out y,Out writable={}){
         need(api.select);
         U profile=chooseProfile(x,std::min(api.arm,4u));
 #ifdef SPARSE_TRIAL
@@ -98,6 +104,12 @@ struct RouteBase {
 #endif
         api.select(profile);
 #ifdef ROUTE_FILE
+        if(profile==74 && !writable.empty()){
+            need(x.data()==writable.data() && x.size()==writable.size());
+            auto n=api.owned(active.ctx,writable.data(),x.size(),y.data(),y.size());
+            need(n>10 && n<=y.size());
+            return n;
+        }
         return active.pack(x,y);
 #else
         return encoder.pack(x,y);

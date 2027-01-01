@@ -51,7 +51,7 @@ static void report(unsigned arm){
 }'''),
 ('if(mode!=Reference)j.plan=probe(j.raw);','auto& wt=timeline::rows[timeline::current].w[order[k]];wt.start=timeline::now();if(mode!=Reference)j.plan=probe(j.raw);'),
 ('if(writer && j.releaseAt)writer->wait(j.releaseAt);','wt.gate=timeline::now();if(writer && j.releaseAt)writer->wait(j.releaseAt);wt.go=timeline::now();auto begin=timeline::cycles();'),
-('mode>=Islands?&j.skip:nullptr);','mode>=Islands?&j.skip:nullptr);wt.ticks=timeline::cycles()-begin;wt.done=timeline::now();wt.n=j.raw.size();wt.bytes=j.length;wt.release=j.releaseAt;')])
+('mode>=Islands?&j.skip:nullptr,owned);\n                }','mode>=Islands?&j.skip:nullptr,owned);\n                }wt.ticks=timeline::cycles()-begin;wt.done=timeline::now();wt.n=j.raw.size();wt.bytes=j.length;wt.release=j.releaseAt;')])
 stage('stream.hpp',[
 ('struct InputGroup {','struct InputGroup { size_t index=0;'),
 ('bool prepare,bool boost){','bool prepare,bool boost){auto& row=timeline::rows[g->index];row.read=timeline::now();'),

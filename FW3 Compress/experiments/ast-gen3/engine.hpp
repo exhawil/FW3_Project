@@ -177,6 +177,10 @@ struct Engine{
     PagePlan map;
     std::vector<B> temp;
     explicit Engine(auto& backend):base(backend){}
+    size_t compress(View x,Out y,Out writable){
+        if constexpr(requires {base.pack(x,y,writable);})return base.pack(x,y,writable);
+        else return base.pack(x,y);
+    }
     size_t link(View x,Out wire,const Links& links,Out disposable={}){
         need(wire.size()>=header+room);
         links.validate(x.size());
@@ -197,7 +201,8 @@ struct Engine{
             }
             residual={gap,left};
         }
-        size_t z=base.pack(residual,wire.subspan(header,room));
+        auto writable=disposable.empty()?Out{}:disposable.subspan(gaps.offset,left);
+        size_t z=compress(residual,wire.subspan(header,room),writable);
         need(z<=room-links.trailer());
         auto p=wire.data()+header+z;
         put(p,digest);p+=8;
@@ -215,7 +220,7 @@ struct Engine{
         base.unpack(s.first(s.size()-links.trailer()),y.subspan(gaps.offset,n-links.length));
         gaps.shift(y.data(),true);
     }
-    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr){
+    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr,Out writable={}){
         if(skip)*skip=0;
         need(x.size()<=frame && wire.size()>=header+room);
         auto out=wire.subspan(header,room);
@@ -279,7 +284,7 @@ struct Engine{
             return finish(Pages,prefix+size);
         }
         if(n>=131072){
-            size_t z=base.pack(x,out);
+            size_t z=compress(x,out,writable);
             if(skip && z==n+13 && out[0]==151 && load(out.data()+9)==139){
                 *skip=13;
                 return direct(wire.subspan(13),n,key(out.data()+1));

@@ -1,0 +1,2 @@
+all 2401 adjacent slot count pairs passed
+read ahead, abandoned handle and short read passed

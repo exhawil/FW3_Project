@@ -1,0 +1,252 @@
+diff --git a/engine.hpp b/engine.hpp
+index 4dceefe..38a890d 100644
+--- a/engine.hpp
++++ b/engine.hpp
+@@ -177,6 +177,10 @@ struct Engine{
+     PagePlan map;
+     std::vector<B> temp;
+     explicit Engine(auto& backend):base(backend){}
++    size_t compress(View x,Out y,Out writable){
++        if constexpr(requires {base.pack(x,y,writable);})return base.pack(x,y,writable);
++        else return base.pack(x,y);
++    }
+     size_t link(View x,Out wire,const Links& links,Out disposable={}){
+         need(wire.size()>=header+room);
+         links.validate(x.size());
+@@ -197,7 +201,8 @@ struct Engine{
+             }
+             residual={gap,left};
+         }
+-        size_t z=base.pack(residual,wire.subspan(header,room));
++        auto writable=disposable.empty()?Out{}:disposable.subspan(gaps.offset,left);
++        size_t z=compress(residual,wire.subspan(header,room),writable);
+         need(z<=room-links.trailer());
+         auto p=wire.data()+header+z;
+         put(p,digest);p+=8;
+@@ -215,7 +220,7 @@ struct Engine{
+         base.unpack(s.first(s.size()-links.trailer()),y.subspan(gaps.offset,n-links.length));
+         gaps.shift(y.data(),true);
+     }
+-    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr){
++    size_t encode(View x,Out wire,Plan p,bool pages,size_t* skip=nullptr,Out writable={}){
+         if(skip)*skip=0;
+         need(x.size()<=frame && wire.size()>=header+room);
+         auto out=wire.subspan(header,room);
+@@ -279,7 +284,7 @@ struct Engine{
+             return finish(Pages,prefix+size);
+         }
+         if(n>=131072){
+-            size_t z=base.pack(x,out);
++            size_t z=compress(x,out,writable);
+             if(skip && z==n+13 && out[0]==151 && load(out.data()+9)==139){
+                 *skip=13;
+                 return direct(wire.subspan(13),n,key(out.data()+1));
+diff --git a/owned-check.cpp b/owned-check.cpp
+new file mode 100644
+index 0000000..7d0b42c
+--- /dev/null
++++ b/owned-check.cpp
+@@ -0,0 +1,89 @@
++// R81. Verify the private input contract against the immutable encoder.
++#define ROUTE_FILE 6
++#define wmain lab_cli_main
++#include "main.cpp"
++#undef wmain
++#include <random>
++using Bytes=std::vector<B>;
++static void fillCode(Out x,U seed){
++    std::mt19937 gen(seed);
++    for(auto& c:x)c=B(gen());
++    for(size_t i=0;i+8<=x.size();i+=8){
++        x[i]=232;
++        put(x.data()+i+1,gen()&0x003fffffu);
++        x[i+5]=0;
++    }
++}
++int wmain(int argc,wchar_t** argv)try{
++    need(argc==2);
++    RouteApi api(argv[1],true);
++    api.arm=6;
++    Api installed(argv[1]);
++    DuoBase decoder(installed);
++    RouteBase coder(api);
++    Bytes reference(room),wire(room),output(frame),input(frame),arena(frame+128);
++    size_t mutated=0,checked=0;
++    for(size_t i=0;i<64;++i){
++        size_t n=i<16?131072+i:i<32?frame-(i-16):i<48?262136+i-32:524280+i-48;
++        auto x=Out(input).first(n);
++        fillCode(x,U(i+39));
++        std::fill(arena.begin(),arena.end(),0xad);
++        auto z=Out(arena).subspan(i+1,n);
++        std::memcpy(z.data(),x.data(),n);
++        auto bytes=coder.pack(x,reference);
++        need(std::equal(x.begin(),x.end(),z.begin()));
++        need(bytes==coder.pack(z,wire,z));
++        need(!std::memcmp(wire.data(),reference.data(),bytes));
++        mutated+=!std::equal(x.begin(),x.end(),z.begin());
++        need(std::all_of(arena.begin(),arena.begin()+i+1,[](B v){return v==0xad;}));
++        need(std::all_of(arena.begin()+i+1+n,arena.end(),[](B v){return v==0xad;}));
++        decoder.unpack(View(wire).first(bytes),Out(output).first(n));
++        need(std::equal(x.begin(),x.end(),output.begin()));
++        need(bytes==coder.pack(x,wire) && !std::memcmp(wire.data(),reference.data(),bytes));
++        need(std::equal(x.begin(),x.end(),output.begin()));
++        ++checked;
++    }
++    need(mutated==checked);
++    printf("%zu private transforms, guard regions and immutable retries passed\n",checked);
++    constexpr size_t n=384*1024,count=8;
++    Bytes original(n*count),copy,restored(n*count);
++    std::vector<Job> jobs(count);
++    std::vector<Bytes> packets(count),saved(count);
++    api.parallel=true;
++    for(size_t i=0;i<count;++i){
++        auto frameBytes=Out(original).subspan(i*n,n);
++        fillCode(frameBytes,U(1230+i));
++        if(i)std::memcpy(frameBytes.data()+9000,original.data()+5000,174000);
++        packets[i].resize(header+room);
++        jobs[i].packet=packets[i];
++        jobs[i].raw=frameBytes;
++        jobs[i].restored=Out(restored).subspan(i*n,n);
++    }
++    Pool<DuoBase> restore(4,installed);
++    for(size_t width:{1,2,7,20}){
++        Pool<RouteBase> pool(width,api);
++        for(unsigned trial=0;trial<6;++trial){
++            copy=original;
++            for(size_t i=0;i<count;++i){
++                auto x=Out(copy).subspan(i*n,n);
++                jobs[i].raw=x;
++                jobs[i].disposable=trial?x:Out{};
++            }
++            pool.run(jobs,Full4,true);
++            if(!trial)need(copy==original);
++            size_t linked=0;
++            for(size_t i=0;i<count;++i){
++                auto bytes=jobs[i].wire();
++                linked+=bytes[11]>=Linked;
++                if(!trial && width==1)saved[i].assign(bytes.begin(),bytes.end());
++                else need(std::equal(bytes.begin(),bytes.end(),saved[i].begin(),saved[i].end()));
++            }
++            need(linked);
++            std::fill(restored.begin(),restored.end(),0);
++            restore.run(jobs,Islands,false);
++            need(original==restored);
++        }
++    }
++    puts("linked immutable and disposable inputs identical at 1, 2, 7, 20 workers");
++    return 0;
++}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+diff --git a/route-build.ps1 b/route-build.ps1
+index 3dfd217..0af367c 100644
+--- a/route-build.ps1
++++ b/route-build.ps1
+@@ -17,6 +17,26 @@ $body=[IO.File]::ReadAllText($file)
+ if(!$body.Contains('static unsigned selectProfile(Input src)')){throw 'profile source changed'}
+ $body=$body.Replace('static unsigned selectProfile(Input src)','static unsigned stockProfile(Input src)')
+ [IO.File]::WriteAllText($file,$body+[environment]::NewLine+[IO.File]::ReadAllText("$PSScriptRoot/route-hook.hpp"))
++# Only the disposable copy of the Duo sources gains the writable entry point.
++$path="$lab/filtered.hpp"
++$s=[IO.File]::ReadAllText($path)
++if(!$s.Contains('namespace filtered {') -or !$s.Contains('        if(tune>=487)MEASURE_STEP(8,')){throw 'filter source changed'}
++$s=$s.Replace('namespace filtered {', 'namespace filtered {
++static thread_local Byte* exclusive;
++static thread_local size_t exclusiveSize;')
++$s=$s.Replace('        if(tune>=487)MEASURE_STEP(8,','        if(variant==573 && s.data()==exclusive && s.size()==exclusiveSize)tmp={exclusive,exclusiveSize};
++        if(tune>=487)MEASURE_STEP(8,')
++[IO.File]::WriteAllText($path,$s)
++@'
++extern "C" FWEXPORT size_t AstPackOwned(char* p,Byte* src,size_t n,Byte* dest,size_t cap) noexcept {
++    filtered::exclusive=src;
++    filtered::exclusiveSize=n;
++    auto result=AstPack(p,src,n,dest,cap);
++    filtered::exclusive=nullptr;
++    filtered::exclusiveSize=0;
++    return result;
++}
++'@|Add-Content -LiteralPath "$work/src/ast/duo-api.cpp" -Encoding ascii
+ $env:TEMP=$env:TMP=$work
+ & "$src/build-duo.ps1" -Out $work -Llvm $llvm -Vcvars $Vcvars -Xxh "$homeDir/build/_deps/engine_xxhash-src"
+ Copy-Item "$work/FW3Ast.dll" "$work/route.dll"
+diff --git a/route-run.hpp b/route-run.hpp
+index a62fecc..8289a34 100644
+--- a/route-run.hpp
++++ b/route-run.hpp
+@@ -53,6 +53,8 @@ inline U chooseProfile(View x,U arm){
+ struct RouteApi {
+ #ifdef ROUTE_FILE
+     Api active;
++    using Mutable=size_t(*)(char*,B*,size_t,B*,size_t);
++    Mutable owned=nullptr;
+ #else
+     Api trial,installed;
+ #endif
+@@ -67,7 +69,11 @@ struct RouteApi {
+     }
+ #ifdef ROUTE_FILE
+     RouteApi(const wchar_t* file,bool pack):active(pack?trialPath().c_str():file),
+-        select(pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr){need(!pack || select);}
++        select(pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr){
++        need(!pack || select);
++        if(pack)owned=(Mutable)GetProcAddress(active.mod,"AstPackOwned");
++        need(!pack || owned);
++    }
+ #else
+     explicit RouteApi(const wchar_t* file):trial(trialPath().c_str()),installed(file),
+         select((void(*)(U))GetProcAddress(trial.mod,"AstRoute")){need(select);}
+@@ -87,7 +93,7 @@ struct RouteBase {
+ #ifdef SPARSE_TRIAL
+     std::vector<U> slots;
+ #endif
+-    size_t pack(View x,Out y){
++    size_t pack(View x,Out y,Out writable={}){
+         need(api.select);
+         U profile=chooseProfile(x,std::min(api.arm,4u));
+ #ifdef SPARSE_TRIAL
+@@ -98,6 +104,12 @@ struct RouteBase {
+ #endif
+         api.select(profile);
+ #ifdef ROUTE_FILE
++        if(profile==74 && !writable.empty()){
++            need(x.data()==writable.data() && x.size()==writable.size());
++            auto n=api.owned(active.ctx,writable.data(),x.size(),y.data(),y.size());
++            need(n>10 && n<=y.size());
++            return n;
++        }
+         return active.pack(x,y);
+ #else
+         return encoder.pack(x,y);
+diff --git a/schedule.hpp b/schedule.hpp
+index 5a24c29..fda5fe0 100644
+--- a/schedule.hpp
++++ b/schedule.hpp
+@@ -136,7 +136,16 @@ class Pool {
+                     // A later probe in this cohort can still read this frame.
+                     if(!j.disposable.empty() && !scans.empty())gates[order[k]/cohort].wait(cohort-1);
+                     j.length=w.link(j.raw,j.packet,j.borrow,j.disposable);
+-                }else j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr);
++                }else{
++                    // A scan may still use a previously published job as a match source.
++                    // If any such reader remains, leave the source immutable.
++                    Out owned;
++                    if constexpr(requires {w.base.pack(j.raw,j.packet,j.disposable);}){
++                        if(scans.empty() || gates[order[k]/cohort].count.load(std::memory_order_acquire)==cohort)
++                            owned=j.disposable;
++                    }
++                    j.length=w.encode(j.raw,j.packet,j.plan,mode>=Islands,mode>=Islands?&j.skip:nullptr,owned);
++                }
+             }else{
+                 need(j.length>=header && j.length<=j.packet.size());
+                 if(writer)writer->wait(j.releaseAt);
+diff --git a/trace-pack.py b/trace-pack.py
+index 707685c..2e32b62 100644
+--- a/trace-pack.py
++++ b/trace-pack.py
+@@ -51,7 +51,7 @@ static void report(unsigned arm){
+ }'''),
+ ('if(mode!=Reference)j.plan=probe(j.raw);','auto& wt=timeline::rows[timeline::current].w[order[k]];wt.start=timeline::now();if(mode!=Reference)j.plan=probe(j.raw);'),
+ ('if(writer && j.releaseAt)writer->wait(j.releaseAt);','wt.gate=timeline::now();if(writer && j.releaseAt)writer->wait(j.releaseAt);wt.go=timeline::now();auto begin=timeline::cycles();'),
+-('mode>=Islands?&j.skip:nullptr);','mode>=Islands?&j.skip:nullptr);wt.ticks=timeline::cycles()-begin;wt.done=timeline::now();wt.n=j.raw.size();wt.bytes=j.length;wt.release=j.releaseAt;')])
++('mode>=Islands?&j.skip:nullptr,owned);\n                }','mode>=Islands?&j.skip:nullptr,owned);\n                }wt.ticks=timeline::cycles()-begin;wt.done=timeline::now();wt.n=j.raw.size();wt.bytes=j.length;wt.release=j.releaseAt;')])
+ stage('stream.hpp',[
+ ('struct InputGroup {','struct InputGroup { size_t index=0;'),
+ ('bool prepare,bool boost){','bool prepare,bool boost){auto& row=timeline::rows[g->index];row.read=timeline::now();'),

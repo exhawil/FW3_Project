@@ -1,0 +1,115 @@
+diff --git a/stream.hpp b/stream.hpp
+index 079a764..bd32eb5 100644
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -36,18 +36,26 @@ struct Packets {
+     static constexpr size_t ahead=4;
+     std::array<std::unique_ptr<B[]>,slots+ahead> storage;
+     size_t previous=0;
++    static size_t reserve(size_t peak,size_t written){
++        // Recycle inactive physical slots first. Grow the live set only
++        // for packed groups where serial staging held up the next wave.
++        return written>=2*frame && written<=groupBytes/2 && peak<32-ahead ? 32-peak : ahead;
++    }
+     Out packet(size_t i){
+         // Address alignment and up to one partial sector at each end.
+         constexpr auto capacity=room+header+3*page;
+         if(!storage[i])storage[i]=std::make_unique_for_overwrite<B[]>(capacity);
+         return {storage[i].get(),capacity};
+     }
+-    void bind(std::span<Job> jobs,size_t predict=SIZE_MAX){
++    void bind(std::span<Job> jobs,size_t predict=SIZE_MAX,size_t written=0){
+         need(jobs.size()<=slots);
+         const size_t overlap=std::min(previous,jobs.size());
++        const size_t peak=std::max(previous,jobs.size());
++        const size_t available=reserve(peak,written);
++        const size_t base=available==ahead?slots:peak;
+         for(size_t m=0;m<jobs.size();++m){
+-            bool fork=m<overlap && overlap-m<=ahead;
+-            if(fork)std::swap(storage[m],storage[slots+overlap-m-1]);
++            bool fork=m<overlap && overlap-m<=available;
++            if(fork)std::swap(storage[m],storage[base+overlap-m-1]);
+             auto storageView=packet(m);
+             if(predict!=SIZE_MAX){
+                 // A direct frame starts 13 bytes into the codec's output.
+@@ -134,6 +142,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+     auto current=&a,spare=&b;
+     Scout scout;
+     Packets packetsOut;
++    size_t priorBytes=0;
+     WriteFence fence;
+     std::future<void> pending;
+     uint64_t left=src.left();
+@@ -191,7 +200,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+         auto s=current->local;
+         stats.jobs+=s.jobs;stats.cuts+=s.cuts;stats.reused+=s.reused;stats.saved+=s.saved;
+         if(phase!=SIZE_MAX)phase=(phase+12+4*batch.count)&(page-1);
+-        packetsOut.bind(batch.jobs,phase);
++        packetsOut.bind(batch.jobs,phase,priorBytes);
+         pool.run(batch.jobs,first?Full4:Prepared,true,pending.valid()?&fence:nullptr);
+         if(phase!=SIZE_MAX){
+             std::array<size_t,slots> shifts;
+@@ -203,6 +212,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
+                 if(delta)moved+=work.length;
+                 phase=(phase+work.length)&(page-1);
+             }
++            priorBytes=total;
+             if(total>=n*3/4 && moved>=4*frame)pool.realign({shifts.data(),index});
+         }
+         first=false;
+diff --git a/pipeline-check.cpp b/pipeline-check.cpp
+index 771de81..f15e6ca 100644
+--- a/pipeline-check.cpp
++++ b/pipeline-check.cpp
+@@ -8,9 +8,9 @@ static void reuse(){
+     std::array<Out,slots> old{};
+     std::array<Job,slots> jobs{};
+     size_t count=0,transitions=0;
+-    auto bind=[&](size_t n){
++    auto bind=[&](size_t n,size_t bytes){
+         auto batch=std::span(jobs).first(n);
+-        store.bind(batch,(transitions*1397)&(page-1));
++        store.bind(batch,(transitions*1397)&(page-1),bytes);
+         size_t waits=0;
+         for(size_t i=0;i<n;++i){
+             auto& job=batch[i];
+@@ -28,7 +28,10 @@ static void reuse(){
+             if(job.releaseAt)++waits;
+             else job.packet[0]=0xee;
+         }
+-        need(waits+std::min(Packets::ahead,std::min(n,count))==std::min(n,count));
++        size_t limit=4;
++        if(bytes>=(8u<<20) && bytes<=(40u<<20) && std::max(n,count)<28)
++            limit=32-std::max(n,count);
++        need(waits+std::min(limit,std::min(n,count))==std::min(n,count));
+         for(size_t i=0;i<count;++i)need(old[i][0]==B(i));
+         for(size_t i=0;i<n;++i){
+             old[i]=batch[i].packet;
+@@ -36,8 +39,12 @@ static void reuse(){
+         }
+         count=n;++transitions;
+     };
+-    for(size_t i=0;i<=slots;++i)for(size_t j=0;j<=slots;++j){bind(i);bind(j);}
+-    printf("all %zu adjacent slot count pairs passed\n",(slots+1)*(slots+1));
++    for(auto bytes:{0u,(8u<<20)-1,8u<<20,40u<<20,(40u<<20)+1,80u<<20}){
++        for(size_t i=0;i<=slots;++i)for(size_t j=0;j<=slots;++j){
++            bind(i,0);bind(j,bytes);
++        }
++    }
++    printf("all %zu adjacent slot count pairs at 6 output sizes passed\n",(slots+1)*(slots+1));
+ }
+ static void prefetch(){
+     auto path=fs::absolute(L"lead-"+std::to_wstring(GetCurrentProcessId())+L".bin");
+diff --git a/trace-pack.py b/trace-pack.py
+index 707685c..8eebedc 100644
+--- a/trace-pack.py
++++ b/trace-pack.py
+@@ -62,7 +62,7 @@ stage('stream.hpp',[
+         std::future<void> next;
+         if(left){
+             need(index+1<64);spare->index=index+1;'''),
+-('packetsOut.bind(batch.jobs,phase);','st.start=timeline::now();st.count=batch.jobs.size();packetsOut.bind(batch.jobs,phase);'),
++('packetsOut.bind(batch.jobs,phase,priorBytes);','st.start=timeline::now();st.count=batch.jobs.size();packetsOut.bind(batch.jobs,phase,priorBytes);'),
+ ('        if(phase!=SIZE_MAX){','        st.encoded=timeline::now();if(phase!=SIZE_MAX){'),
+ ('pool.realign({shifts.data(),index});','{st.moved=moved;pool.realign({shifts.data(),index});}'),
+ ('        first=false;', '        st.aligned=timeline::now();first=false;'),
