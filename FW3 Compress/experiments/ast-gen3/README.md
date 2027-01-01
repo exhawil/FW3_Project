@@ -1834,3 +1834,12 @@ extracted trees against 1.1.80, with byte-identical archives. Immediate
 repeats saved 3.61% in sum with 9/16 wins. A separate Windows library
 layout saved 3.30% on the first pack. The tradeoff is up to 1024 lookahead
 slots and higher handle use. R169 remains the restore reference. No MSI change.
+
+## R193-199. Reducing open handles during compression
+
+**R199 adopted as the low-handle Gen3 research reference.** [Trials and reproduction](results/desktop-r193/README.md)
+show a reduction in peak sampled handles from 1187 to 216 on freshly
+restored trees, with 3.29% longer first pack and 0.30% longer immediate
+repeat across 16 pairs. All 64 timed archives matched Release. Four
+controlled source mutations between early close and reopen were rejected.
+Keep R192 for speed and R169 for restore. Shipping files are unchanged.
