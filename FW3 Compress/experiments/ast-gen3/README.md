@@ -1887,3 +1887,13 @@ cover 28 pairs per pass across seven layouts. Time fell 6.78% on the
 first pass and 6.99% on the repeat. The four 1000-file standard panels
 saved 0.38% first and took 1.02% longer on repeat. Keep R254 as the
 general file control and R243 for resident input. No product changes.
+
+## R260-277. Schedule large resident windows by estimated search work
+
+**R277 adopted for Gen3 resident research.** [Desktop results and builders](results/desktop-r260/README.md)
+compare R277 to R243 with the same Release encoder and decoder. The new
+ranking and parallel plans apply at depth four with at least 20 workers.
+At width 20, total compression time fell 1.86% across 60 final pairs.
+The reverse library slice took 2.19% longer by paired median. All encoded
+streams and restored bytes matched. Other workloads keep the R243 path.
+R254 and R257 remain the file references. No product or MSI change.

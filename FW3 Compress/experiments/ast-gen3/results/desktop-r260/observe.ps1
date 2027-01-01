@@ -1,0 +1,117 @@
+param([int]$Id,[int]$N=1,[string]$Arms="192,199",[string]$Sets="01-easy,02-medium,03-hard,04-random")
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+$bin=(Get-Item .).FullName
+if($bin -ne "$env:USERPROFILE\Documents\FW3 Data\FW3 Transfer\Received\Gen3D$Id" -or (Get-Item .).LinkType){throw 'scope'}
+$result=New-Item -ItemType Directory "ResultsGen3D$Id"
+$work=New-Item -ItemType Directory out
+if($work.Parent.FullName -ne $bin -or $work.LinkType){throw 'work'}
+$report="$result\trace.csv"
+'panel,round,pass,arm,ms,peak,handles,cpu'|Set-Content $report -Encoding ascii
+function Invoke-CLI([string]$ExeFile,[string]$Arguments){
+    $p=[Diagnostics.Process]::new()
+    $p.StartInfo.FileName=$ExeFile
+    $p.StartInfo.Arguments=$Arguments
+    $p.StartInfo.UseShellExecute=$false
+    $p.StartInfo.CreateNoWindow=$true
+    $p.StartInfo.RedirectStandardError=$true
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    if(!$p.Start()){throw 'start'}
+    $err=$p.StandardError.ReadToEndAsync()
+    [long]$peak=0
+    [int]$handles=0
+    [double]$cpu=0
+    while(!$p.WaitForExit(5)){
+        $p.Refresh()
+        try{
+            $peak=[Math]::Max($peak,$p.PeakWorkingSet64)
+            $handles=[Math]::Max($handles,$p.HandleCount)
+            $cpu=$p.TotalProcessorTime.TotalMilliseconds
+        }catch{}
+    }
+    $ms=$watch.Elapsed.TotalMilliseconds
+    if($p.ExitCode){throw $err.Result}
+    $cpu=$p.TotalProcessorTime.TotalMilliseconds
+    $p.Dispose()
+    "$ms,$peak,$handles,$cpu"
+}
+function Remove-VerifiedData([string]$Folder){
+    $f=Get-Item -LiteralPath $Folder
+    if($f.FullName -ne $Folder -or $f.LinkType -or $f.Parent.FullName -ne $work.FullName){throw 'path'}
+    $items=Get-ChildItem $Folder -Force -Recurse
+    foreach($item in $items){
+        if($item.LinkType -or !$item.FullName.StartsWith($Folder+'\')){throw 'link'}
+    }
+    $files=@($items|Where-Object {!$_.PSIsContainer})
+    if($files.Count -ne $seq.Count){throw 'count'}
+    foreach($item in $files){[IO.File]::Delete($item.FullName)}
+}
+function Remove-Archive([string]$FilePath){
+    $f=Get-Item -LiteralPath $FilePath
+    if($f.DirectoryName -ne $work.FullName -or $f.LinkType -or $f.Extension -ne '.ast'){throw 'path'}
+    Remove-Item -LiteralPath $f.FullName
+}
+$files=@(foreach($panel in '01-easy','02-medium','03-hard','04-random'){
+    $dir=Get-Item -LiteralPath "..\AST948Bench1231\Baseline\$panel"
+    if($dir.LinkType){throw 'input'}
+    $f=Get-ChildItem -LiteralPath $dir.FullName -File -Recurse|Sort-Object Length -Descending|Select-Object -First 1
+    if($f.LinkType -or $f.Length -ne 200000000){throw 'size'}
+    $f.FullName
+})
+'200000000,200000000,200000000'|Set-Content "$result\layout.txt" -Encoding ascii
+$env:AST_METERS="$result\meters.csv"
+$order=0
+foreach($set in $Sets.Split(',')){
+    $inputDir=(New-Item -ItemType Directory "$work\$set").FullName
+    $seq=switch($set){
+        'easy_lead'{0,2,3}
+        'hard_lead'{2,3,0}
+        'mixed_lead'{1,0,3}
+        'easy_tail'{3,1,0}
+        default{throw 'order'}
+    }
+    foreach($i in 0..($seq.Count-1)){Copy-Item -LiteralPath $files[$seq[$i]] -Destination "$inputDir\$i.bin"}
+    $archive="$work\$set.ast"
+    $release="$bin\fw3.exe"
+    $null=Invoke-CLI $release ('compress "'+$inputDir+'" --output "'+$archive+'" --threads 20')
+    $hash=(Get-FileHash $archive).Hash
+    "$set $hash"|Add-Content "$result\archives.txt" -Encoding ascii
+    $list=$Arms.Split(',')
+    foreach($k in 1..$N){
+      $line=$list.Clone()
+      if($line.Count -eq 2 -and ($order+$k)%2 -eq 0){[array]::Reverse($line)}
+      foreach($j in 0..($line.Count-1)){
+        $arm=if($line.Count -eq 3){$line[($j+$k+$order-1)%3]}else{$line[$j]}
+        $env:AST_TRIAL=$arm
+        $exe=if($arm -in 254,255,258){"$bin\trial.exe"}else{throw "arm"}
+        $dir="$work\verify$set-$arm-$k"
+        if(Test-Path -LiteralPath $dir){throw 'existing path'}
+        $a="$work\first.ast"
+        $b="$work\repeat.ast"
+        $extract=Invoke-CLI $release ('extract "'+$archive+'" --output "'+$dir+'" --threads 20 --on-conflict fail')
+        $env:AST_CASE="$set,$k,$arm,fresh"
+        $first=Invoke-CLI $exe ('compress "'+$dir+'\'+$set+'" --output "'+$a+'" --threads 20')
+        $env:AST_CASE="$set,$k,$arm,repeat"
+        $repeat=Invoke-CLI $exe ('compress "'+$dir+'\'+$set+'" --output "'+$b+'" --threads 20')
+        foreach($f in Get-ChildItem -LiteralPath $inputDir -File){
+            $copy=Get-Item -LiteralPath "$dir\$set\$($f.Name)"
+            if($f.Length -ne $copy.Length -or $f.LastWriteTimeUtc.Ticks -ne $copy.LastWriteTimeUtc.Ticks){throw 'metadata'}
+            & "$env:windir\system32\fc.exe" /b $f.FullName $copy.FullName |Out-Null
+            if($LASTEXITCODE){throw 'content'}
+        }
+        if($LASTEXITCODE){throw 'restored content'}
+        & "$bin\equal.exe" $archive $a $b
+        if($LASTEXITCODE){throw 'archive mismatch'}
+        Remove-Archive $a
+        Remove-Archive $b
+        "$set,$k,fresh,$arm,$first"|Add-Content $report -Encoding ascii
+        "$set,$k,repeat,$arm,$repeat"|Add-Content $report -Encoding ascii
+        "$set $arm $first $repeat"
+        Remove-VerifiedData $dir
+      }
+    }
+    if($hash -ne (Get-FileHash $archive).Hash){throw 'changed'}
+    Remove-Archive $archive
+    ++$order
+}
+'PASS'
