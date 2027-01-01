@@ -1959,3 +1959,10 @@ fingerprints. Pack time fell 0.32% and restore time rose 0.58% across
 the 30 groups at 20 workers. Keep the R557 stream headers and build
 the private backend with R604.patch. Marker 130 requires the research
 reader. The shipping app and disk scheduler are unchanged.
+
+**R650 adopted for private Gen3 resident research on R604.**
+[Decoder boundary checks and probe experiments](results/desktop-r632/README.md)
+cover the existing plain packet emitted by the direct DLL below 4096 bytes.
+All 4095 lengths passed with four patterns. Twelve resident workloads kept
+byte-identical streams. R649 dense search remains experimental. Build with
+the R650 backend.py and the same R557 stream headers. No shipping changes.
