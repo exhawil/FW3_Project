@@ -1776,3 +1776,15 @@ and restoration times by 39.14-76.43%, retaining stream lengths and hashes.
 One-worker medium compression lost 1.53%. R139 improved integrity checks,
 but gains did not carry over consistently to real NTFS extractions.
 Leave general file I/O and the released MSI unchanged.
+
+## R141-143, overlapping NTFS file creation
+
+**R143 adopted for Gen3 research extraction.** The [study](results/desktop-r141/README.md)
+found that the last scatter alone took 192-198 ms in these mixed-size
+archives. Reserve up to 1,024 exclusive delete-on-close handles after the
+first verified output to a new local folder. Stop when the writer catches
+up. R143 won all 16 paired 20-worker CLI comparisons with R134, cutting
+median paired extraction time by 21.88-34.58% across the fixed sets.
+All 32,000 files matched exactly. An independent layout showed a smaller
+5.91% reduction in one pair. Process termination, corruption, conflict,
+selection and boundary cases passed. The MSI remains unchanged.
