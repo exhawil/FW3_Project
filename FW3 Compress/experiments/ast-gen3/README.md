@@ -1861,3 +1861,12 @@ over 16 pairs on the standard panels. With 505 trailing small Windows
 libraries, repeat saved 9.13% in six wins but first pack took 2.74% longer.
 The last input buffer can overlap the previous group by up to 32 MiB.
 R210 remains the control. Shipping behavior and the codec are unchanged.
+
+## R228-243. Match costs and concurrent resident groups
+
+**R243 adopted for Gen3 resident compression research.** [Desktop evidence and reproduction](results/desktop-r228/README.md)
+show 19.25%, 12.58% and 4.85% lower paired median time on easy,
+medium and hard. Random took 2.78% longer. Peak working set increased
+by up to 100.22 MiB on these panels. Stream bytes remained identical
+and boundary checks passed. R219 remains the file scheduling reference.
+The product, MSI and decoder are unchanged.
