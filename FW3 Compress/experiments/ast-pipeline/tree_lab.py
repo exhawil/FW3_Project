@@ -26,7 +26,7 @@ def summarize(archive):
         magic=struct.unpack('<Q',f.read(8))[0]
         if magic==0x3154454552545341:
             packed,count,_,_=struct.unpack('<4Q',f.read(32))
-        elif magic==0x0001545341335746:
+        elif magic in (0x0001545341335746,0x0002545341335746):
             _,packed,count,_,_=struct.unpack('<5Q',f.read(40))
         else:raise ValueError('Unknown study format')
         if count>1000000:raise ValueError('Invalid record count')
@@ -65,12 +65,13 @@ def run(exe,source,log,workers,manifest=None,codec='ast'):
         archive=work/('bundle.'+codec.split('-')[0])
         restored=work/'ast-out'
         inputs=sorted(source.iterdir(),key=lambda p:p.name.lower())
+        folder_input=codec=='ast-release' and sum(len(str(p))+3 for p in inputs)>30000
         for mode in ['pack','unpack']:
             args=[exe,mode,str(workers)]
             if mode=='pack':args.append(source)
             if codec!='ast':
                 if mode=='pack':
-                    args=[exe,'compress',*inputs,'--output',archive,'--threads',str(workers)]
+                    args=[exe,'compress',*([source] if folder_input else inputs),'--output',archive,'--threads',str(workers)]
                 else:
                     args=[exe,'extract',archive,'--output',restored,'--threads',str(workers),'--on-conflict','fail']
             t=time.perf_counter()
@@ -81,7 +82,9 @@ def run(exe,source,log,workers,manifest=None,codec='ast'):
             f.flush()
             print(mode,round(elapsed,6),size,flush=True)
         if codec!='zip':summarize(archive)
-        if codec!='ast' and [p.name for p in restored.iterdir()]==[archive.stem] and len(inputs)>1:
+        if folder_input:
+            restored=restored/source.name
+        elif codec!='ast' and [p.name for p in restored.iterdir()]==[archive.stem] and len(inputs)>1:
             restored=restored/archive.stem
         after=scan(restored)
         missing=before.keys()-after.keys()

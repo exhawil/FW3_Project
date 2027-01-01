@@ -11,6 +11,117 @@ using namespace fw3::ast;
 using Buffer = std::vector<Byte>;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"line %d: %s\n",__LINE__,#x); std::exit(1); } } while(false)
 
+static void anchor_boundary_tests() {
+#if defined(FW3_AST_ANCHOR_AVX2) && !defined(FW3_AST_SCALAR)
+    if(detail::wideAnchors())for(Byte key:{Byte(0),Byte(0xff),defaultAnchor}) {
+        for(unsigned n=0;n<=1024;++n) {
+            Buffer bytes(n+1,Byte(key^1));
+            auto p=bytes.data()+1;
+            CHECK(!detail::locateAnchor256(p,n,key));
+            if(!n)continue;
+            p[n-1]=key;
+            CHECK(detail::locateAnchor256(p,n,key)==p+n-1);
+            const auto first=(n*37u%97u)%n;
+            p[first]=key;
+            CHECK(detail::locateAnchor256(p,n,key)==p+first);
+        }
+    }
+#endif
+    References refs;
+    Buffer literals(1100),commands(1100);
+    // Exercise all 64 lanes, short final chunks and epoch wrap. The
+    // shifted second block must find the same landmark as the first.
+    for(Byte anchor:{defaultAnchor,Byte(0x20)})for(unsigned i=0;i<1024;++i) {
+        const auto n=std::max(160u,i+16);
+        Buffer history(n,0x81),block(n+7,0x83),out(n+7);
+        history[i]=anchor;
+        std::copy(history.begin(),history.end(),block.begin()+7);
+        refs.reset();
+        Plan plan{};
+        plan.referenceAnchor=anchor;
+        refs.selectAnchor(plan);
+        CHECK(!refs.split({},history,literals,commands).metadata);
+        auto m=refs.split(history,block,literals,commands);
+        // A landmark just beyond the first 1024-byte window may
+        // fall inside the gap before the next dictionary update.
+        if(i+7>=1024)continue;
+        CHECK(m.metadata==References::entry && m.literals==7);
+        CHECK(References::join(history,Bytes(literals).first(m.literals),
+                               Bytes(commands).first(m.metadata),out));
+        CHECK(out==block);
+    }
+}
+
+static void binary_anchor_tests() {
+    std::mt19937 rng(886);
+    Buffer history(4096),block(4096),literals(4096),commands(4096),restored(4096);
+    for(auto* buffer:{&history,&block})
+        for(auto& b:*buffer)b=Byte(128+rng()%128);
+    for(unsigned i=3;i<history.size();i+=11)history[i]=0;
+    history[444]=0x20;
+    std::copy_n(history.begin()+100,600,block.begin()+227);
+    const auto plan=analyze(history);
+    CHECK(plan.referenceAnchor==0x20);
+    References refs;
+    refs.selectAnchor(plan);
+    refs.split({},history,literals,commands);
+    auto found=refs.split(history,block,literals,commands);
+    CHECK(found.metadata==References::entry && found.literals<=block.size()-600);
+    CHECK(References::join(history,Bytes(literals).first(found.literals),
+                           Bytes(commands).first(found.metadata),restored));
+    CHECK(restored==block);
+    refs.reset();
+    refs.split({},history,literals,commands);
+    CHECK(!refs.split(history,block,literals,commands).metadata);
+}
+
+static void aligned_reference_tests() {
+    constexpr std::size_t frame=1u<<20;
+    Buffer raw(4*frame-1),restored(frame);
+    std::array<Byte,10*References::entry> commands{};
+    std::mt19937 rng(873);
+    for(std::size_t period=1024;period<frame;period*=2) {
+        for(std::size_t j=0;j<period;++j)raw[j]=Byte(rng());
+        for(std::size_t j=period;j<raw.size();++j)raw[j]=raw[j-period];
+        // A late mismatch outside all quick samples must not inherit
+        // the preceding period. The last frame is truncated by one byte.
+        raw[3*frame-99]^=1;
+        References::Aligned<frame> scan(raw);
+        CHECK(!scan.split(1,commands).metadata);
+        CHECK(!scan.split(SIZE_MAX,commands).metadata);
+        const auto needed=References::entry*std::countr_zero(frame/period);
+        CHECK(!scan.split(0,Output(commands).first(needed-1)).metadata);
+        CHECK(!scan.split(0,commands).metadata);
+        References::Aligned<frame> exact(Bytes(raw).first(2*frame));
+        CHECK(!exact.split(0,Output(commands).first(needed-1)).metadata);
+        auto first=exact.split(0,commands);
+        CHECK(first.literals==period && first.metadata==needed);
+        CHECK(References::join({},Bytes(raw).first(period),Bytes(commands).first(needed),restored));
+        CHECK(std::equal(restored.begin(),restored.end(),raw.begin()));
+        auto next=exact.split(frame,commands);
+        CHECK(!next.literals && next.metadata==References::entry);
+        CHECK(References::join(Bytes(raw).first(frame),{},Bytes(commands).first(next.metadata),restored));
+        CHECK(std::equal(restored.begin(),restored.end(),raw.begin()+frame));
+        CHECK(!scan.split(2*frame,commands).metadata);
+        References::Aligned<frame> partial(Bytes(raw).first(2*frame-1));
+        CHECK(partial.split(0,commands).metadata==needed);
+        auto tail=partial.split(frame,commands);
+        CHECK(!tail.literals && tail.metadata==References::entry);
+        CHECK(References::join(Bytes(raw).first(frame),{},Bytes(commands).first(tail.metadata),
+                               Output(restored).first(frame-1)));
+        CHECK(std::equal(restored.begin(),restored.end()-1,raw.begin()+frame));
+    }
+    // A matching older frame need not be adjacent.
+    for(auto& b:raw)b=Byte(rng());
+    std::copy_n(raw.begin(),frame,raw.begin()+2*frame);
+    References::Aligned<frame> scan(raw);
+    CHECK(!scan.split(frame,commands).metadata);
+    auto old=scan.split(2*frame,commands);
+    CHECK(!old.literals && old.metadata==References::entry);
+    CHECK(References::join(Bytes(raw).first(2*frame),{},Bytes(commands).first(old.metadata),restored));
+    CHECK(std::equal(restored.begin(),restored.end(),raw.begin()));
+}
+
 static void paged_reference_tests() {
     constexpr unsigned unit=4096;
     std::mt19937 rng(19563);
@@ -414,7 +525,123 @@ static void body_tests() {
     }
 }
 
+static void history_record_tests() {
+    {
+        RecordHistory group;
+        Buffer prior,source(2048);
+        for(std::size_t i=0;i<source.size();++i)source[i]=Byte(i*13);
+        auto append=[&](const Buffer& data) {
+            auto p=group.plan(prior,data);
+            prior.insert(prior.end(),data.begin(),data.end());
+            return p;
+        };
+        append(source);
+        for(unsigned i=1;i<23;++i)append(Buffer(2048-i,Byte(i)));
+        auto shorter=source;
+        shorter.erase(shorter.begin()+480,shorter.begin()+520);
+        const auto d=append(shorter).delta;
+        CHECK(d.before==480 && d.from==0 && d.after==1528 && d.suffixFrom==520);
+        // No sample or boundary may survive into a new scheduler window.
+        prior.clear();
+        append(Buffer(2048,11));
+        append(Buffer(2025,13));
+        auto miss=append(shorter);
+        CHECK(miss.kind==RecordKind::normal && !miss.delta.before && !miss.delta.after);
+        prior.clear();
+        append(source);
+        append(Buffer(2025,11));
+        auto prefix=source;
+        prefix.resize(2008);
+        auto hit=append(prefix);
+        CHECK(hit.kind==RecordKind::previous && hit.offset==0);
+        // Identical samples and final 16 bytes do not prove a prefix.
+        prior.clear();
+        append(source);
+        append(Buffer(2025,11));
+        prefix[800]^=1;
+        CHECK(append(prefix).kind==RecordKind::normal);
+    }
+    {
+        Buffer old(2048);
+        for(std::size_t i=0;i<old.size();++i)old[i]=Byte(i);
+        Buffer history(71,0);
+        history.insert(history.end(),old.begin(),old.end());
+        auto edited=old;
+        edited.erase(edited.begin()+512,edited.begin()+522);
+        auto d=recordPlan(history,edited,old.size()).delta;
+        CHECK(d.from==71 && d.before==512 && d.after==1526 && d.suffixFrom==593);
+        edited[512]^=128;
+        edited[672]^=128;
+        CHECK(!recordPlan(history,edited,old.size()).delta.middle);
+        edited[672]^=128;
+        edited[673]^=128;
+        d=recordPlan(history,edited,old.size()).delta;
+        CHECK(d.middle==160 && d.firstLiterals==1 && d.after==1364);
+        edited[1000]^=128;
+        d=recordPlan(history,edited,old.size()).delta;
+        CHECK(!d.middle && !d.before && !d.after);
+        auto prefix=recordPlan(history,Bytes(old).first(2000),old.size());
+        CHECK(prefix.kind==RecordKind::previous && prefix.offset==71);
+        CHECK(recordPlan({},edited,old.size()).kind==RecordKind::normal);
+    }
+    Buffer original(1024,41);
+    original[5]=19;
+    for(unsigned i:{0u,15u,16u,159u,160u,512u,863u,864u,1007u,1008u,1023u}) {
+        auto changed=original;
+        changed[i]^=1;
+        auto plan=recordPlan(original,changed);
+        CHECK(plan.kind==RecordKind::normal);
+        const auto d=plan.delta;
+        if(i<16 || (i>=160 && i<=863) || i>=1008) {
+            CHECK(d.before==(i<160?0:i) && d.after==(i>863?0:1023-i));
+        } else CHECK(!d.before && !d.after);
+        auto history=changed;
+        history.insert(history.end(),original.begin(),original.end());
+        plan=recordPlan(history,changed);
+        CHECK(plan.kind==RecordKind::previous && !plan.offset && !plan.delta.before && !plan.delta.after);
+    }
+    auto field=original;
+    field[320]^=1;
+    field[335]^=1;
+    CHECK(recordPlan(original,field).delta.after==688);
+    field[336]^=1;
+    CHECK(!recordPlan(original,field).delta.after);
+    for(unsigned n:{0u,1u,4u,5u,16u,17u,63u,10000u}) {
+        Buffer data(n,42);
+        if(n>4)data[1]=17;
+        Buffer history;
+        for(std::size_t i=0;i<historyRecords;++i) {
+            auto candidate=data;
+            if(i && n>4)candidate[n-2]=Byte(80+i);
+            history.insert(history.end(),candidate.begin(),candidate.end());
+            const auto plan=recordPlan(history,data);
+            if(n<=4)CHECK(plan.kind==RecordKind::tiny);
+            else if(i+1<historyRecords) {
+                CHECK(plan.kind==RecordKind::previous && plan.offset==0);
+                Buffer result(n);
+                CHECK(restoreRepeat(history,plan.offset,result) && result==data);
+            } else CHECK(plan.kind==(n<=16?RecordKind::tiny:RecordKind::normal));
+        }
+        if(n>4) {
+            // Every candidate matches the three initial samples. Changing
+            // the mismatch position must never manufacture a reference.
+            for(unsigned i=0;i<n;++i) {
+                if(n>100 && i>32 && i<n-32)continue;
+                auto miss=data;
+                miss[i]^=1;
+                CHECK(!repeatOffset(history,miss));
+            }
+        }
+    }
+    Buffer same(17,9);
+    CHECK(recordPlan(same,same).kind==RecordKind::uniform);
+}
+
 int main() {
+    anchor_boundary_tests();
+    binary_anchor_tests();
+    aligned_reference_tests();
+    history_record_tests();
     prepared_tests();
     repeat_plan_tests();
     body_tests();

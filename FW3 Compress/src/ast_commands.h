@@ -1,21 +1,23 @@
 #pragma once
+#include <optional>
 #include "ast/archive.hpp"
 #include "tree.hpp"
 
 namespace ast_commands {
 using fw3::archive::Catalog;
 static bool is_ast(const fs::path& path) {return lower(path.extension().wstring())==L".ast";}
-static uint64_t total(const Catalog& rows) {
+static uint64_t total(const Catalog& rows,bool selection=false) {
     uint64_t n=0;
     for(auto& row:rows) {
+        if(selection && !included(row.name))continue;
         if(row.size>INT64_MAX-n)fail("AST size overflow");
         n+=row.size;
     }
     return n;
 }
-static vector<ListingRow> list(const fs::path& path) {
+static vector<ListingRow> list(const fs::path& path,unsigned threads) {
     vector<ListingRow> result;
-    fw3::archive::read(path,1,[&](auto& rows){
+    fw3::archive::read(path,threads,[&](auto& rows){
         result.reserve(rows.size());
         for(auto& row:rows) {
             auto name=row.name.generic_wstring();
@@ -31,7 +33,7 @@ static size_t test(const fs::path& path,unsigned threads) {
         count=rows.size();
         set_total(total(rows));
         set_phase(OperationPhase::processing);
-    },[](size_t,uint64_t,auto data,bool){
+    },[](size_t,uint64_t,auto data,bool,const auto&){
         if(cancelled())fail("Cancelled");
         advance(data.size());
     });
@@ -78,7 +80,7 @@ static void create(const vector<fs::path>& inputs,fs::path dest,unsigned threads
     set_phase(OperationPhase::processing);
     Handle file;
     TemporaryOutput tmp(dest,&file);
-    fw3::archive::pack(rows,file.h,threads,[&](size_t i){return items[i].source;},[](uint64_t n){
+    fw3::archive::pack(move(rows),file.h,threads,[&](size_t i){return cref(items[i].source);},[](uint64_t n){
         if(cancelled())fail("Cancelled");
         advance(n);
     });
@@ -89,43 +91,79 @@ static void create(const vector<fs::path>& inputs,fs::path dest,unsigned threads
 }
 
 struct Pending {
-    Handle file;
-    TemporaryOutput temp;
-    explicit Pending(const fs::path& path):temp(path,&file) {}
+    Handle file,existing;
+    optional<TemporaryOutput> temp;
+    uint64_t written=0;
+    Pending(const fs::path& path,bool compare,uint64_t size) {
+        if(compare) {
+            existing.h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                                   OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            if(existing.h!=INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION info{};
+                if(!GetFileInformationByHandle(existing.h,&info) ||
+                   (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+                    fail("Cannot compare AST file");
+                if(((uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow)==size)return;
+                closeExisting();
+            }
+        }
+        temp.emplace(path,&file);
+    }
+    void closeExisting() {
+        CloseHandle(existing.h);
+        existing.h=INVALID_HANDLE_VALUE;
+    }
+    // Keep one read handle across verified pieces. Readers may coexist,
+    // but the matching prefix cannot be modified or replaced underneath us.
+    bool matches(const fs::path& path,span<const unsigned char> bytes) {
+        unsigned char buffer[65536];
+        auto read=[&](DWORD n) {
+            if(cancelled())fail("Cancelled");
+            DWORD got=0;
+            if(!ReadFile(existing.h,buffer,n,&got,nullptr) || got!=n)fail("Cannot compare AST file");
+        };
+        while(!bytes.empty()) {
+            const auto n=DWORD(min(bytes.size(),sizeof(buffer)));
+            read(n);
+            if(memcmp(buffer,bytes.data(),n)) {
+                // Only earlier, fully compared pieces need replay. The caller
+                // still owns the complete current piece, including its prefix.
+                temp.emplace(path,&file);
+                if(written && !SetFilePointerEx(existing.h,{},nullptr,FILE_BEGIN))fail("Cannot compare AST file");
+                for(auto left=written;left;) {
+                    const auto chunk=DWORD(min<uint64_t>(left,sizeof(buffer)));
+                    read(chunk);
+                    if(!write_output(file.h,buffer,chunk,&path))fail("Cannot write AST output");
+                    left-=chunk;
+                }
+                closeExisting();
+                return false;
+            }
+            bytes=bytes.subspan(n);
+        }
+        return true;
+    }
 };
 struct Target {
     fs::path path;
-    uint64_t modified=0;
+    uint64_t modified=0,size=0;
     bool overwrite=false;
     unique_ptr<Pending> pending;
 };
-static bool identical(HANDLE fresh,const fs::path& old) {
-    Handle other;
-    other.h=CreateFileW(old.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-    if(other.h==INVALID_HANDLE_VALUE)return false;
-    LARGE_INTEGER a{},b{};
-    if(!GetFileSizeEx(other.h,&a)||!GetFileSizeEx(fresh,&b)||a.QuadPart!=b.QuadPart)return false;
-    if(!SetFilePointerEx(fresh,{},nullptr,FILE_BEGIN))fail("Cannot compare AST file");
-    vector<unsigned char> x(65536),y(x.size());
-    while(a.QuadPart>0) {
-        DWORD n=static_cast<DWORD>(min<LONGLONG>(a.QuadPart,x.size())),m=0;
-        if(!ReadFile(fresh,x.data(),n,&m,nullptr)||m!=n || !ReadFile(other.h,y.data(),n,&m,nullptr)||m!=n)
-            fail("Cannot compare AST file");
-        if(memcmp(x.data(),y.data(),n))return false;
-        a.QuadPart-=n;
-    }
-    return true;
-}
 static void extract(const fs::path& path,fs::path output,unsigned threads,const ExtractionSources& sources,bool aggregate) {
     if(previewChanges)fail("Change preview is unavailable for AST");
     vector<Target> targets;
-    vector<fw3::ast::io::Entry> tree;
-    unique_ptr<fw3::ast::io::DirectoryPlan> lazy;
+    bool lazy=false;
     mutex conflictLock;
     map<fs::path,uint64_t> times;
     atomic<bool> direct{false};
     PathNames roots;
     bool rootFile=false;
+    fw3::archive::Extraction extraction;
+    extraction.finish=[&](const auto& plan) {
+        if(!aggregate)set_phase(OperationPhase::finalizing);
+        if(lazy)plan.finish(output,threads);
+    };
     output=output.empty()?fs::absolute(path).parent_path():fs::absolute(output).lexically_normal();
     fw3::archive::read(path,threads,[&](const Catalog& rows){
         for(auto& e:rows) {
@@ -135,74 +173,87 @@ static void extract(const fs::path& path,fs::path output,unsigned threads,const 
         output=extraction_root(output,path,rootFile,roots);
         ExtractionDirectories dirs;
         const bool fresh=dirs.ensure(output);
-        if(fresh && includePaths.empty()) {
-            tree.reserve(rows.size());
-            for(auto& e:rows)tree.push_back({e.name,e.size,
-                fs::file_time_type(fs::file_time_type::duration(e.modified)),e.directory});
-            lazy=make_unique<fw3::ast::io::DirectoryPlan>(tree);
-        }
+        lazy=fresh && includePaths.empty();
         direct=local_ntfs(output);
+        extraction.freshLocalNtfs=lazy && direct.load(memory_order_relaxed);
         targets.resize(rows.size());
+        if(!includePaths.empty())extraction.selected.resize(rows.size());
+        uint64_t skipped=0;
         for(size_t i=0;i<rows.size();++i) {
             if(cancelled())fail("Cancelled");
             auto& e=rows[i];
             if(!included(e.name))continue;
+            if(!extraction.selected.empty())extraction.selected[i]=1;
+            if(lazy) {
+                targets[i].modified=e.modified;
+                targets[i].size=e.size;
+                continue;
+            }
             auto dest=output/e.name;
             if(e.directory) {
-                if(!lazy && dirs.ensure(dest) && e.modified)times.emplace(dest,e.modified);
+                if(dirs.ensure(dest) && e.modified)times.emplace(dest,e.modified);
                 continue;
             }
             auto& t=targets[i];
-            if(!lazy && !dirs.ensure(dest.parent_path())) {
+            if(!dirs.ensure(dest.parent_path())) {
                 auto attr=GetFileAttributesW(dest.c_str());
                 if(attr!=INVALID_FILE_ATTRIBUTES) {
                     if(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT) || sources.contains(dest))
                         fail("Unsafe AST output conflict");
-                    if(!changedOnly && !choose_overwrite(dest.wstring(),true))continue;
+                    if((!changedOnly || conflictPolicy==Conflict::Skip) && !choose_overwrite(dest.wstring(),true)) {
+                        if(extraction.selected.empty())extraction.selected.assign(rows.size(),1);
+                        extraction.selected[i]=0;
+                        skipped+=e.size;
+                        continue;
+                    }
                     t.overwrite=true;
                 }
             }
             t.path=move(dest);
             t.modified=e.modified;
+            t.size=e.size;
         }
-        if(!aggregate)set_total(total(rows));
+        if(!aggregate)set_total(total(rows,!includePaths.empty())-skipped);
+        else if(skipped)advance(skipped);
         set_phase(OperationPhase::processing);
-    },[&](size_t i,uint64_t offset,span<const unsigned char> data,bool last) {
+    },[&](size_t i,uint64_t offset,span<const unsigned char> data,bool last,const auto& plan) {
         if(cancelled())fail("Cancelled");
         auto& t=targets.at(i);
+        if(lazy && !t.pending)t.path=plan.output(output,i);
         if(t.path.empty()){advance(data.size());return;}
-        if(lazy && !t.pending)lazy->output(output,i);
         if(!offset && last && !t.pending && !t.overwrite && direct.load(memory_order_relaxed)) {
             Entry info;
             info.modified=t.modified;
             if(publish_new_small_file(info,t.path,data,direct))return;
         }
-        if(!t.pending)t.pending=make_unique<Pending>(t.path);
+        if(!t.pending)t.pending=make_unique<Pending>(t.path,changedOnly && t.overwrite,t.size);
+        if(offset!=t.pending->written || offset>t.size || data.size()>t.size-offset ||
+           last!=(offset+data.size()==t.size))fail("Unexpected AST output offset");
+        if(!t.pending->temp && t.pending->matches(t.path,data)) {
+            t.pending->written+=data.size();
+            if(last)t.pending.reset();
+            advance(data.size());
+            return;
+        }
         auto h=t.pending->file.h;
-        LARGE_INTEGER pos{};
-        pos.QuadPart=offset;
-        if(!SetFilePointerEx(h,pos,nullptr,FILE_BEGIN) ||
-           (!data.empty() && !write_output(h,data.data(),DWORD(data.size()),&t.path)))
+        if(!data.empty() && !write_output(h,data.data(),DWORD(data.size()),&t.path))
             fail("Cannot write AST output");
+        t.pending->written+=data.size();
         if(last) {
-            if(!changedOnly || !t.overwrite || !identical(h,t.path)) {
-                if(changedOnly && t.overwrite) {
-                    lock_guard guard(conflictLock);
-                    if(!choose_overwrite(t.path.wstring(),true)) {
-                        t.pending.reset();
-                        advance(data.size());
-                        return;
-                    }
+            if(changedOnly && t.overwrite) {
+                lock_guard guard(conflictLock);
+                if(!choose_overwrite(t.path.wstring(),true)) {
+                    t.pending.reset();
+                    advance(data.size());
+                    return;
                 }
-                restore_modified(h,t.modified);
-                t.pending->temp.commit(t.path,t.overwrite);
             }
+            restore_modified(h,t.modified);
+            t.pending->temp->commit(t.path,t.overwrite);
             t.pending.reset();
         }
         advance(data.size());
-    });
-    if(!aggregate)set_phase(OperationPhase::finalizing);
-    if(lazy)lazy->finish(output,threads);
+    },&extraction);
     restore_directory_times(times);
     if(includePaths.size()==1) {
         auto path=output/fs::path(*includePaths.begin());

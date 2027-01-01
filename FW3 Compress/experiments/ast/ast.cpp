@@ -771,7 +771,12 @@ Plan classify(Bytes b, Format hint,FirstWindow* first) noexcept {
         for (auto mask : seen) distinct += std::popcount(mask);
         if (distinct >= 146) return plan(Kind::dense);
     }
-    return plan(Kind::binary);
+    // Binary tables and code frequently repeat at irregular offsets.
+    // Select a denser landmark using the existing sample, without an
+    // extra pass over the block. Leave dense and zero-heavy data alone.
+    auto binary=plan(Kind::binary);
+    if(n==256 && s.zeros>=8 && s.ascii*5<n*2)binary.referenceAnchor=0x20;
+    return binary;
 }
 
 } // namespace

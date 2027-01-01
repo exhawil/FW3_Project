@@ -37,6 +37,8 @@ class RecordDigest {
     std::uint64_t append(Input block,Output target={},bool restore=false) noexcept;
 public:
     explicit RecordDigest(Input bytes) noexcept : record(bytes) {}
+    // A short final stripe may depend on bytes in the preceding block.
+    bool supportsViews() const noexcept;
     // Report a full, non-final block after its original bytes are available.
     // A transform or reference may have made the codec operate on other data.
     void includeCompleted(Input block) noexcept;
@@ -48,6 +50,17 @@ public:
 class Engine {
 public:
     static std::uint64_t digest(Input bytes) noexcept;
+    // Exactly header bytes reserved before the payload. Nonempty parts
+    // supply disjoint source views instead of an already assembled payload.
+    static Result sealStored(Output frame,std::span<const Input> parts={}) noexcept;
+    // Reserve a stored frame. After copying the prefix into the final
+    // buffer, finish it with the same immutable input before publication.
+    static Result prepareStored(Input input,Output prefix,RecordDigest& record) noexcept;
+    static bool finishStored(Output frame,Input input) noexcept;
+    // Keep the fused streaming copy when parallel writers would evict output.
+    bool prefersDirectStore(std::size_t blockSize) const noexcept;
+    // Validate a complete record before exposing any stored payload.
+    static bool verifyStored(std::span<const Input> frames,std::uint64_t expected) noexcept;
     // Estimated concurrent writers of independent in-memory records.
     // This affects cache use only. It never starts workers or changes bytes.
     explicit Engine(unsigned parallelGroups=1);
@@ -67,7 +80,13 @@ public:
     Result encodeBalanced(Input input,Output destination,std::span<const Repeat> candidates,
                           std::size_t covered,RecordDigest* record=nullptr) noexcept;
     Result decode(Input frame, Output destination,RecordDigest* record=nullptr) noexcept;
+    // A verified store frame can be read directly from the immutable input.
+    // Other methods return a view of scratch. Both buffers must outlive view.
+    // With a record, start only if supportsViews() and report every block
+    // in order. Discard the record on any failure before publishing views.
+    Result decodeView(Input frame,Output scratch,Input& view,RecordDigest* record=nullptr) noexcept;
 private:
+    Result decodeImpl(Input frame,Output destination,RecordDigest* record,Input* view) noexcept;
     struct State;
     std::unique_ptr<State> state;
 };

@@ -7,6 +7,15 @@
 #include <windows.h>
 #endif
 namespace astprobe {
+#ifdef _WIN32
+inline bool threadTime(U& ns) noexcept {
+    FILETIME created,ended,kernel,user;
+    if(!GetThreadTimes(GetCurrentThread(),&created,&ended,&kernel,&user))return false;
+    auto ticks=[](FILETIME t){return (U(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+    ns=(ticks(kernel)+ticks(user))*100;
+    return true;
+}
+#endif
 inline U cycles() noexcept {
 #ifdef _WIN32
     ULONG64 n{};
@@ -34,12 +43,24 @@ struct Worker {
     Data& result;
     Worker(U start,Data& dst):base(start),initial(cycles()),result(dst) {
         current=&data;
+#ifdef _WIN32
+        data.firstCpu=GetCurrentProcessorNumber();
+        data.cpuSamples=threadTime(data.cpuNs);
+#endif
         data.start=now()-base;
     }
     ~Worker(){
         data.end=now()-base;
         auto c=cycles();
         if(initial && c>initial)data.cycles=c-initial;
+#ifdef _WIN32
+        data.lastCpu=GetCurrentProcessorNumber();
+        U finish{};
+        if(data.cpuSamples && threadTime(finish) && finish>=data.cpuNs) {
+            data.cpuNs=finish-data.cpuNs;
+            ++data.cpuSamples;
+        }
+#endif
         result=data;
         current=nullptr;
     }
@@ -69,6 +90,8 @@ inline void dump(int trial,bool pack,const std::vector<Data>& workers) {
                 (unsigned long long)n,(unsigned long long)bytes,(unsigned long long)ns,(unsigned long long)out);
         };
         emit("worker",d.jobs,d.start,d.end-d.start,d.cycles);
+        // Coarse OS accounting. Endpoint CPUs are samples, not a migration count.
+        if(d.cpuSamples==2)emit("cpu",2,d.firstCpu,d.cpuNs,d.lastCpu);
         emit("last",d.id,d.lastSize,d.lastStart,d.longest);
         for(unsigned j=0;j<total;++j) {
             auto r=d.rows[j];

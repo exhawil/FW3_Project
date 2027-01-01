@@ -1181,8 +1181,8 @@ static void read_zip_listing(const fs::path& path,Begin begin,Receive receive) {
             entry.m_uncomp_size,entry.m_is_directory!=0,entry.m_comp_size,modified?unix_seconds(modified):0,modified});
     }
 }
-static vector<ListingRow> list_archive(const fs::path& path,bool interactive,bool passwordFromStdin) {
-    if(ast_commands::is_ast(path))return ast_commands::list(path);
+static vector<ListingRow> list_archive(const fs::path& path,bool interactive,bool passwordFromStdin,unsigned threads) {
+    if(ast_commands::is_ast(path))return ast_commands::list(path,threads);
     if(advanced::needed(path))return advanced::Reader(path,interactive,passwordFromStdin).rows;
     vector<ListingRow> rows;
     read_zip_listing(path,[&](DWORD count){rows.reserve(count);},[&](ListingRow row){rows.push_back(move(row));});
@@ -1399,7 +1399,7 @@ static void verify_archive(const fs::path& path,bool passwordFromStdin,unsigned 
     cout<<"Test passed: "<<utf8(path.wstring())<<" ("<<count<<" entries)\n";
 }
 static int show_help(ostream& out,int result) {
-    out<<"FW3 Compress 1.1.76\n"
+    out<<"FW3 Compress 1.1.77\n"
         "FW3 AST: fw3 compress <paths> --output <name.ast> (automatic codec); list, test, extract\n"
         "Usage: fw3 compress <file-or-folder>... [--output <archive>] [--threads <n|auto>] [--level <0-9>]\n"
         "                     [--incremental] [--exclude-common] [--volume-size <bytes> [--recovery]]\n"
@@ -1526,7 +1526,7 @@ int wmain(int argc,wchar_t** argv) {
             if(cmd==L"list-details" && resultHandle && GetFileType(resultHandle)==FILE_TYPE_PIPE) {
                 listingPipe.reset(new ListingWriter{resultHandle});
                 if(ast_commands::is_ast(inputs[0])) {
-                    auto rows=ast_commands::list(inputs[0]);
+                    auto rows=ast_commands::list(inputs[0],threads);
                     listingPipe->count(static_cast<DWORD>(rows.size()));
                     for(auto& row:rows)listingPipe->row(row,true);
                 }else if(advanced::needed(inputs[0])) {
@@ -1541,7 +1541,7 @@ int wmain(int argc,wchar_t** argv) {
                 listingError=nullptr;
                 listingPipe.reset();
             }else {
-                const auto rows=list_archive(inputs[0],cmd==L"list-details" && resultHandle,passwordFromStdin);
+                const auto rows=list_archive(inputs[0],cmd==L"list-details" && resultHandle,passwordFromStdin,threads);
                 if(resultHandle) {
                     write_listing(resultHandle,rows,cmd==L"list-details");
                     resultHandle=nullptr;
@@ -1591,7 +1591,7 @@ int wmain(int argc,wchar_t** argv) {
                 auto add=[&](uint64_t n){if(UINT64_MAX-total<n)fail("Archive size overflow");total+=n;};
                 for(const auto& job:jobs) {
                     if(job.reader){for(const auto& row:job.reader->rows)if(!row.directory)add(row.size);}
-                    else if(ast_commands::is_ast(job.path))fw3::archive::read(job.path,1,[&](auto& rows){add(ast_commands::total(rows));});
+                    else if(ast_commands::is_ast(job.path))fw3::archive::read(job.path,1,[&](auto& rows){add(ast_commands::total(rows,!includePaths.empty()));});
                     else add(archive_size(job.path));
                 }
                 set_total(total);

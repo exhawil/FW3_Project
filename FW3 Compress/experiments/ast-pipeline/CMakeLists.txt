@@ -1,7 +1,25 @@
 add_subdirectory(../ast-scheduling scheduling)
+set_property(SOURCE frame_jobs_test.cpp metadata_test.cpp order_bench.cpp tree_trial.cpp APPEND PROPERTY
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../src/ast/core.hpp")
 set_property(SOURCE order_bench.cpp local_bench.cpp local_repeats.cpp APPEND PROPERTY
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../src/ast/codec.hpp;${CMAKE_CURRENT_SOURCE_DIR}/../ast-engine/engine.hpp")
 if(BUILD_TESTING)
+    add_executable(ast_metadata_test metadata_test.cpp)
+    target_link_libraries(ast_metadata_test PRIVATE fw3_ast ast_engine ast_io)
+    add_test(NAME ast_metadata_test COMMAND ast_metadata_test)
+    add_executable(ast_frame_jobs_test frame_jobs_test.cpp)
+    add_executable(ast_memory_test memory.cpp)
+    target_link_libraries(ast_memory_test PRIVATE fw3_ast ast_engine ast_io)
+    add_test(NAME ast_memory_test COMMAND ast_memory_test)
+    set_property(SOURCE memory.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../src/ast/core.hpp;${CMAKE_CURRENT_SOURCE_DIR}/../../src/ast/codec.hpp;${CMAKE_CURRENT_SOURCE_DIR}/../ast-scheduling/records.hpp")
+    add_executable(ast_restore_profile EXCLUDE_FROM_ALL restore_profile.cpp)
+    target_link_libraries(ast_restore_profile PRIVATE fw3_ast ast_engine ast_io)
+    set_property(SOURCE restore_profile.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../src/ast/core.hpp;${CMAKE_CURRENT_SOURCE_DIR}/../../src/ast/codec.hpp;${CMAKE_CURRENT_SOURCE_DIR}/../ast-scheduling/records.hpp")
+    target_link_libraries(ast_frame_jobs_test PRIVATE fw3_ast ast_engine ast_io)
+    add_test(NAME ast_frame_jobs_test COMMAND ast_frame_jobs_test)
+    set_tests_properties(ast_frame_jobs_test PROPERTIES TIMEOUT 60)
     add_executable(ast_local_repeats local_repeats.cpp)
     target_link_libraries(ast_local_repeats PRIVATE fw3_ast ast_engine ast_io)
     add_test(NAME ast_local_repeats COMMAND ast_local_repeats)

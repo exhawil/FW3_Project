@@ -64,6 +64,7 @@ mark("/* 16-32 symbols per loop (4-8 symbols per stream) */"
                 op4=ast_fixed_run(&bitD4,op4,oend,dt,width);
                 endSignal=0;
             }
+#include "literal_wide_x2.inc"
         }
         /* 16-32 symbols per loop (4-8 symbols per stream) */]=])
 set(huf_copy "${CMAKE_CURRENT_BINARY_DIR}/ast_huf_decode.c")

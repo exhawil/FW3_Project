@@ -30,24 +30,38 @@ std::vector<Entry> enumerateTree(const fs::path& root,[[maybe_unused]] unsigned 
     const auto attributes=GetFileAttributesW(root.c_str());
     if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))
         throw std::runtime_error("unsupported root");
-    // Windows enumeration already supplies the size and last-write time.
+    // Use enumeration data for files. A recently populated directory's
+    // timestamp in its parent's listing may still precede the last write.
     // Scan siblings concurrently but retain the original stack traversal order.
     // Each directory refers into its parent's completed, immutable listing.
     struct Listing {
-        const fs::path* relative;
+        Entry* directory;
         std::vector<Entry> items;
         std::size_t firstChild=0, endChild=0;
     };
     fs::path empty;
     std::deque<Listing> tree;
-    tree.push_back({&empty,{}});
+    tree.push_back({nullptr,{}});
     auto scan=[&](Listing& listing) {
-        const auto& relative=*listing.relative;
+        const auto& relative=listing.directory?listing.directory->relative:empty;
+        const auto folder=root/relative;
+        if(listing.directory) {
+            WIN32_FILE_ATTRIBUTE_DATA current{};
+            if(!GetFileAttributesExW(folder.c_str(),GetFileExInfoStandard,&current))
+                throw std::system_error(int(GetLastError()),std::system_category(),"inspect directory");
+            if(!(current.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ||
+               (current.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE)))
+                throw std::runtime_error("unsupported directory");
+            const auto& ft=current.ftLastWriteTime;
+            const auto ticks=(std::uint64_t(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;
+            if(ticks>INT64_MAX)throw std::runtime_error("unsupported timestamp");
+            listing.directory->modified=Modified(Modified::duration(ticks));
+        }
         WIN32_FIND_DATAW info{};
         struct Search {
             HANDLE handle;
             ~Search(){if(handle!=INVALID_HANDLE_VALUE)FindClose(handle);}
-        } search{FindFirstFileExW((root/relative/L"*").c_str(),FindExInfoBasic,&info,
+        } search{FindFirstFileExW((folder/L"*").c_str(),FindExInfoBasic,&info,
             FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH)};
         if(search.handle==INVALID_HANDLE_VALUE) {
             auto error=GetLastError();
@@ -78,7 +92,7 @@ std::vector<Entry> enumerateTree(const fs::path& root,[[maybe_unused]] unsigned 
             auto& parent=tree[i];
             total+=parent.items.size();
             parent.firstChild=tree.size();
-            for(auto& e:parent.items)if(e.directory)tree.push_back({&e.relative,{}});
+            for(auto& e:parent.items)if(e.directory)tree.push_back({&e,{}});
             parent.endChild=tree.size();
         }
         first=end;

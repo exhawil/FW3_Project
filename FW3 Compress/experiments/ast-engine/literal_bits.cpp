@@ -26,18 +26,43 @@ inline Word group(const BYTE* p,const HUF_CElt* table,unsigned& n) {
 template<unsigned k,bool roomy>
 size_t stream(BYTE* dst,size_t cap,const BYTE* src,size_t n,const HUF_CElt* table) {
     if(cap<=8)return 0;
-    size_t pos=0;
     Word bits=0;
-    unsigned count=0;
-    while(n>=k) {
-        n-=k;
+    auto pack=[&](const BYTE* input) {
         unsigned tail=0,head=0;
-        const Word x=group<k/2>(src+n,table,head);
-        const Word y=group<k-k/2>(src+n+k/2,table,tail);
+        const Word x=group<k/2>(input,table,head);
+        const Word y=group<k-k/2>(input+k/2,table,tail);
         const auto length=head+tail;
         const auto packed=(y>>head)|x;
         bits=(bits>>length)|(packed&~Word(15));
-        count+=length;
+        return length;
+    };
+    size_t pos=0;
+    unsigned count=0;
+    if constexpr(k==5 && roomy) {
+        // Logs 10 and 11 dominate mixed inputs. The absolute position
+        // fits in 32 bits (at most 32768 symbols). Only residual bits
+        // contribute to this word, even after many complete groups.
+        unsigned total=0;
+        auto append=[&](const BYTE* input) {
+            const auto length=pack(input);
+            const auto pending=(total&7)+length;
+            const auto at=total/8;
+            total+=length;
+            const Word bytes=bits>>((0u-pending)&63);
+            std::memcpy(dst+at,&bytes,8);
+        };
+        while(n>=3*k) {
+            n-=3*k;
+            append(src+n+2*k);
+            append(src+n+k);
+            append(src+n);
+        }
+        pos=total/8;
+        count=total&7;
+    }
+    while(n>=k) {
+        n-=k;
+        count+=pack(src+n);
         if constexpr(!roomy)if(pos>cap-8)return 0;
         const Word bytes=bits>>((64-count)&63);
         std::memcpy(dst+pos,&bytes,8);

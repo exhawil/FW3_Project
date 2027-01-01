@@ -1,11 +1,22 @@
 #pragma once
 #include "ast.hpp"
 #include "repeat_plan.hpp"
+#if defined(FW3_AST_ANCHOR_AVX2) && !defined(FW3_AST_SCALAR)
+#include "../ast-contract/avx2.hpp"
+namespace fw3::ast::detail {
+const Byte* locateAnchor256(const Byte*,std::size_t,Byte) noexcept;
+inline bool wideAnchors() noexcept {
+    static const bool available=cpu::supportsAVX2();
+    return available;
+}
+}
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #if (defined(__SSE2__) || defined(_M_X64)) && !defined(FW3_AST_SCALAR)
 #include <emmintrin.h>
 #endif
@@ -15,12 +26,16 @@ namespace fw3::ast {
 // No file IDs, archive offsets, I/O, or dependency on a codec.
 class References {
     using Size=std::size_t;
-    static constexpr Size minimum=160, localMinimum=1024, slots=1u<<15;
+    static constexpr Size minimum=referenceMinimum, localMinimum=1024, slots=1u<<15;
     std::array<std::uint32_t,slots> positions{};
+    // One byte per slot can reject a collision without loading distant
+    // history. An equal tag is never sufficient to emit a copy.
+    std::array<Byte,slots> tags{};
     // Retain a second, older candidate when a closer word replaces it.
     using Far=std::array<std::uint32_t,slots>;
     std::unique_ptr<Far> far;
     std::uint32_t epoch=0x01000000u;
+    Byte anchor=defaultAnchor;
     static std::uint64_t word(const Byte* p) noexcept {
         std::uint64_t v;
         std::memcpy(&v,p,8);
@@ -35,6 +50,27 @@ class References {
         return !std::memcmp(a,b,32);
 #endif
     }
+    static const Byte* locate(const Byte* p,Size n,Byte value) noexcept {
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(FW3_AST_SCALAR)
+        const auto key=_mm_set1_epi8(static_cast<char>(value));
+        while(n>=64) {
+            auto compare=[&](Size i) {
+                return _mm_cmpeq_epi8(key,_mm_loadu_si128(reinterpret_cast<const __m128i*>(p+i)));
+            };
+            const auto a=compare(0),b=compare(16),c=compare(32),d=compare(48);
+            if(_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a,b),_mm_or_si128(c,d)))) {
+                const auto mask=std::uint64_t(_mm_movemask_epi8(a)) |
+                    (std::uint64_t(_mm_movemask_epi8(b))<<16) |
+                    (std::uint64_t(_mm_movemask_epi8(c))<<32) |
+                    (std::uint64_t(_mm_movemask_epi8(d))<<48);
+                return p+std::countr_zero(mask);
+            }
+            p+=64;
+            n-=64;
+        }
+#endif
+        return n?static_cast<const Byte*>(std::memchr(p,value,n)):nullptr;
+    }
     static void put(Byte* p,Size x) noexcept {
         p[0]=Byte(x); p[1]=Byte(x>>8); p[2]=Byte(x>>16);
     }
@@ -44,9 +80,17 @@ class References {
 public:
     struct Match { Size literals,metadata; };
     static constexpr Size entry=9;
+    static void command(Output out,Size prefix,Size from,Size length) {
+        if(out.size()<entry || prefix>0xffffff || from>0xffffff ||
+           length<minimum || length>0xffffff)throw std::length_error("invalid AST reference");
+        put(out.data(),prefix);
+        put(out.data()+3,from);
+        put(out.data()+6,length);
+    }
     // Offsets need only 24 bits. The upper byte invalidates the old window
     // without writing 128 KiB on every group. Never reuse stale epochs.
     void reset() noexcept {
+        anchor=defaultAnchor;
         epoch+=0x01000000u;
         if(!epoch) {
             positions.fill(0);
@@ -55,10 +99,106 @@ public:
         }
     }
 
+    void selectAnchor(const Plan& plan) noexcept { anchor=plan.referenceAnchor; }
+
+    // One immutable record per scan. Check a period across the whole
+    // record before skipping anchor insertion. Shifted or edited frames
+    // may still need those anchors for partial matches.
+    template<Size frame>
+    class Aligned {
+        static_assert(std::has_single_bit(frame) && frame>=2*localMinimum && frame<0x1000000);
+        Bytes input;
+        bool periodic=false;
+    public:
+        explicit Aligned(Bytes record) noexcept :input(record) {}
+        template<class Completed>
+        Match split(Size offset,Output refs,Completed completed) {
+            if(offset%frame || offset>input.size())return {0,0};
+            const auto n=std::min(frame,input.size()-offset);
+            const Match miss{n,0};
+            if(n<minimum || offset+n>0xffffff || refs.size()<entry)return miss;
+            if(offset && periodic) {
+                command(refs,0,0,n);
+                return {0,entry};
+            }
+            const auto p=input.data()+offset;
+            const auto key=word(p+64);
+            for(auto at=offset;at;) {
+                at-=frame;
+                const auto q=input.data()+at;
+                if(key!=word(q+64) || word(p+n-8)!=word(q+n-8) ||
+                   word(p+n/2)!=word(q+n/2) || word(p)!=word(q))continue;
+                // Bound false positives to one full comparison per frame.
+                if(std::memcmp(p,q,n))return miss;
+                command(refs,0,at,n);
+                return {0,entry};
+            }
+            if(offset || n!=frame || input.size()>0xffffff)return miss;
+            // Every candidate period divides half a frame. Reject all
+            // of them together before probing any of the shorter strides.
+            if(key!=word(p+frame/2+64))return miss;
+            for(Size step=localMinimum;step<=frame/2;step*=2) {
+                if(key!=word(p+step+64) || word(p+frame-8)!=word(p+frame-step-8) ||
+                   word(p+step/2)!=word(p+step+step/2))continue;
+                const auto bytes=entry*std::countr_zero(frame/step);
+                if(refs.size()<bytes || std::memcmp(p,p+step,frame-step))return miss;
+                // Consume verified frames while their bytes are still hot.
+                // A later mismatch does not invalidate the original bytes.
+                for(Size at=frame;at<input.size();at+=frame) {
+                    completed(input.subspan(at-frame,frame));
+                    if(std::memcmp(p+at-step,p+at,std::min(frame,input.size()-at)))return miss;
+                }
+                // Each copy doubles the already reconstructed prefix.
+                // Source and destination never overlap.
+                for(auto len=step;len<frame;len*=2) {
+                    command(refs,len==step?step:0,offset,len);
+                    refs=refs.subspan(entry);
+                }
+                periodic=true;
+                return {step,bytes};
+            }
+            return miss;
+        }
+        Match split(Size offset,Output refs) {
+            return split(offset,refs,[](Bytes){});
+        }
+    };
     // History ends immediately before the block and includes completed
     // blocks of this file. Only exact comparisons can introduce references.
     Match split(Bytes history,Bytes block,Output literals,Output refs) noexcept {
         return find<false>(history,block,literals,refs,nullptr);
+    }
+    // Only the command count determines where the final payload begins.
+    // Replay our own commands once instead of staging the gaps in scratch.
+    Match splitStored(Bytes history,Bytes block,Output refs,Size gap,
+                      std::span<Bytes>* parts=nullptr) noexcept {
+        // A successful split saves at least one match minus one command.
+        constexpr Size saving=std::min(minimum,localMinimum)-entry;
+        if(gap>refs.size() || (block.size()>saving && block.size()-saving>refs.size()-gap))
+            return {block.size(),0};
+        auto m=find<false,0,0,true>(history,block,{},refs,nullptr);
+        if(!m.metadata)return m;
+        // Each command can expose one prefix and there is at most one tail.
+        // Fall back to final-buffer assembly if the caller's list is too small.
+        const bool scatter=parts && m.metadata/entry<parts->size();
+        Size count=0;
+        auto dst=refs.data()+m.metadata+gap;
+        auto emit=[&](Bytes bytes) {
+            if(bytes.empty())return;
+            if(scatter)(*parts)[count++]=bytes;
+            else {
+                std::memcpy(dst,bytes.data(),bytes.size());
+                dst+=bytes.size();
+            }
+        };
+        for(Size i=0;i<m.metadata;i+=entry) {
+            const Size prefix=get(refs.data()+i);
+            emit(block.first(prefix));
+            block=block.subspan(prefix+get(refs.data()+i+6));
+        }
+        emit(block);
+        if(parts)*parts=parts->first(count);
+        return m;
     }
     template<Size stride=0,unsigned level=0>
     Match split(Bytes history,Bytes block,Output literals,Output refs,RepeatPlan& plan) noexcept {
@@ -108,15 +248,19 @@ public:
     }
 
 private:
-    template<bool collect,Size stride=0,unsigned level=0,class History>
+    template<bool collect,Size stride=0,unsigned level=0,bool defer=false,class History>
     Match find(History history,Bytes block,Output literals,Output refs,RepeatPlan* plan) noexcept {
+        static_assert(!defer || (!collect && minimum>=entry && localMinimum>=entry));
         static_assert(!stride || (stride>=16 && stride<=1024));
         const Size n=block.size();
         if(n<minimum || n>0xffffff || history.size()>0xffffff ||
            n>0xffffff-history.size() ||
-           literals.size()<n)return {n,0};
+           (!defer && literals.size()<n))return {n,0};
         const Byte* p=block.data();
         Size pos=0,base=0,used=0,meta=0;
+#if defined(FW3_AST_ANCHOR_AVX2) && !defined(FW3_AST_SCALAR)
+        const bool wide=detail::wideAnchors();
+#endif
         while(pos+16<=n) {
             const auto window=std::min<Size>(stride?stride:1024,n-pos);
             const Byte* hit=nullptr;
@@ -134,7 +278,12 @@ private:
                 if(!hit)for(;j<window;++j)if(p[pos+j]==93 || p[pos+j]==10 ||
                     (level==12 && p[pos+j]==255)){hit=p+pos+j;break;}
             } else {
-                hit=static_cast<const Byte*>(std::memchr(p+pos,level==13?10:0x5d,window));
+                const Byte value=level==13?10:anchor;
+#if defined(FW3_AST_ANCHOR_AVX2) && !defined(FW3_AST_SCALAR)
+                if(wide)hit=detail::locateAnchor256(p+pos,window,value);
+                else
+#endif
+                    hit=locate(p+pos,window,value);
             }
             const auto k=hit?Size(hit-p):(stride?pos:pos+window);
             if(k+16>n)break;
@@ -161,7 +310,12 @@ private:
             const auto h=((x^std::rotl(y,23))*0x9e3779b97f4a7c15ull)>>(64-15);
             auto& slot=positions[h];
             auto at=slot;
+            const auto priorTag=tags[h];
+            const auto tag=Byte((x>>32)^(y>>48));
+            tags[h]=tag;
             slot=epoch|std::uint32_t(history.size()+k);
+            // A second candidate can still match when the latest one did not.
+            if constexpr(level<2 || level>=6)if(priorTag!=tag)continue;
             if((at&0xff000000u)!=epoch)continue;
             if constexpr(level>=2 && level<6) {
                 if(far) {
@@ -240,7 +394,7 @@ private:
             }
             const Size prefix=k-left-base;
             if constexpr(collect)plan->truncate<(level>=3 && level<14?32:64)>(used+prefix);
-            std::memcpy(literals.data()+used,p+base,prefix);
+            if constexpr(!defer)std::memcpy(literals.data()+used,p+base,prefix);
             used+=prefix;
             put(refs.data()+meta,prefix);
             put(refs.data()+meta+3,from-left);
@@ -249,12 +403,15 @@ private:
             base=pos=k+right;
         }
         if(!meta)return {n,0};
-        std::memcpy(literals.data()+used,p+base,n-base);
+        if constexpr(!defer)std::memcpy(literals.data()+used,p+base,n-base);
         return {used+n-base,meta};
     }
 
 public:
-    static bool join(Bytes history,Bytes literals,Bytes refs,Output out) noexcept {
+    template<Size unit=0>
+    static bool join(Bytes history,Bytes literals,Bytes refs,Output out,
+                     std::span<const Bytes> pages={}) noexcept {
+        if constexpr(unit)if(history.size()%unit || pages.size()!=history.size()/unit)return false;
         if(refs.empty() || refs.size()%entry)return false;
         const Output block=out;
         while(!refs.empty()) {
@@ -266,8 +423,20 @@ public:
             const Size available=local?block.size()-out.size()+prefix:history.size();
             if(index>available || len>available-index || (local && len<localMinimum))return false;
             if(prefix)std::memcpy(out.data(),literals.data(),prefix);
-            const Byte* source=local?block.data():history.data();
-            std::memcpy(out.data()+prefix,source+index,len);
+            auto dst=out.data()+prefix;
+            if(local)std::memcpy(dst,block.data()+index,len);
+            else if constexpr(!unit)std::memcpy(dst,history.data()+index,len);
+            else {
+                // An exact match may span both borrowed and decoded blocks.
+                for(Size copied=0;copied<len;) {
+                    const auto at=index+copied;
+                    const auto page=pages[at/unit];
+                    if(page.size()!=unit)return false;
+                    const auto n=std::min(len-copied,unit-at%unit);
+                    std::memcpy(dst+copied,page.data()+at%unit,n);
+                    copied+=n;
+                }
+            }
             out=out.subspan(prefix+len);
             literals=literals.subspan(prefix);
             refs=refs.subspan(entry);

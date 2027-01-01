@@ -115,7 +115,7 @@ static bool replaceShell(const std::wstring& dir) {
     return false;
 }
 static int run(bool verifyOnly){
- const wchar_t* names[]={L"fw3.exe",L"FW3Compress.exe",L"FW3ContextMenu.msix",L"FW3-local-dev.cer",L"zip.ico",L"7z.ico",L"FW3Shell.dll",L"7z.dll",L"7-Zip-LICENSE.txt",L"rar.ico",L"AST-LICENSE.txt"};
+ const wchar_t* names[]={L"fw3.exe",L"FW3Compress.exe",L"FW3ContextMenu.msix",L"FW3-local-dev.cer",L"zip.ico",L"7z.ico",L"FW3Shell.dll",L"7z.dll",L"7-Zip-LICENSE.txt",L"rar.ico",L"AST-LICENSE.txt",L"FW3Ast.dll"};
  if(verifyOnly){for(int i=1;i<=_countof(names);i++){auto r=FindResourceW(nullptr,MAKEINTRESOURCEW(i),RT_RCDATA);if(!r||!SizeofResource(nullptr,r))return 10+i;}return 0;}
  PWSTR local=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,0,nullptr,&local)))return 1;std::wstring dir=std::wstring(local)+L"\\FW3 Compress";CoTaskMemFree(local);DWORD attr=GetFileAttributesW(dir.c_str());if(attr!=INVALID_FILE_ATTRIBUTES){wchar_t installed[32768];DWORD n=sizeof(installed);bool known=RegGetValueW(HKEY_CURRENT_USER,L"Software\\FW3Compress",L"InstallDir",RRF_RT_REG_SZ,nullptr,installed,&n)==ERROR_SUCCESS&&_wcsicmp(installed,dir.c_str())==0;if(!known||!(attr&FILE_ATTRIBUTE_DIRECTORY)||(attr&FILE_ATTRIBUTE_REPARSE_POINT)){MessageBoxW(nullptr,L"기존 설치 폴더를 확인할 수 없어 파일을 보호하기 위해 중단합니다.",L"FW3 Compress 설치",MB_OK|MB_ICONERROR);return 1;}}else if(SHCreateDirectoryExW(nullptr,dir.c_str(),nullptr)!=ERROR_SUCCESS){MessageBoxW(nullptr,L"설치 폴더를 만들 수 없습니다.",L"FW3 Compress 설치",MB_OK|MB_ICONERROR);return 1;}
  constexpr int shellIndex=6;

@@ -6,23 +6,33 @@
 
 namespace fw3::archive {
 static void validate(const Tree& t) {
-    std::set<std::wstring,volumes::PathLess> names;
+    auto less=[](const fs::path& a,const fs::path& b) {
+        return volumes::PathLess{}(a.native(),b.native());
+    };
+    std::set<fs::path,decltype(less)> names(less);
+    auto hint=names.end();
     for(auto& entry:t.entries) {
         auto name=checked_archive_path(entry.relative.native());
-        require(name==entry.relative && names.insert(name.native()).second);
+        require(name==entry.relative);
+        // NTFS usually enumerates siblings in order. The set still checks
+        // the entire tree when the next name falls outside this interval.
+        const auto count=names.size();
+        hint=names.emplace_hint(hint,std::move(name));
+        require(names.size()!=count);
+        ++hint;
     }
 }
-void pack(const Catalog& rows,void* handle,unsigned workers,
-          const std::function<fs::path(std::size_t)>& source,
+void pack(Catalog rows,void* handle,unsigned workers,
+          const Source& source,
           const std::function<void(std::uint64_t)>& progress) {
     Tree t;
     t.entries.reserve(rows.size());
     for(auto& r:rows) {
         require(r.modified<=INT64_MAX);
-        t.entries.push_back({r.name,r.size,io::Modified(io::Modified::duration(r.modified)),r.directory});
+        t.entries.push_back({std::move(r.name),r.size,io::Modified(io::Modified::duration(r.modified)),r.directory});
     }
     validate(t);
-    io::DirectoryPlan plan(t.entries);
+    io::DirectoryPlan{t.entries}; // Validate parents before writing any data.
     io::File out(handle);
     auto length=t.encode(out,workers,source,progress);
     require(out.size()==length);
@@ -30,10 +40,10 @@ void pack(const Catalog& rows,void* handle,unsigned workers,
 }
 
 void read(const fs::path& path,unsigned workers,
-          const std::function<void(const Catalog&)>& prepare,const Sink& sink) {
+          const std::function<void(const Catalog&)>& prepare,const Sink& sink,const Extraction* extraction) {
     Tree t;
-    io::File input(path,workers>1?io::File::Mode::parallel_read:io::File::Mode::read);
-    t.read(input);
+    io::File input(path,sink && workers>1?io::File::Mode::parallel_read:io::File::Mode::read);
+    t.read(input,workers);
     validate(t);
     io::DirectoryPlan plan(t.entries);
     Catalog rows;
@@ -49,8 +59,35 @@ void read(const fs::path& path,unsigned workers,
     require(k==t.index.size());
     prepare(rows);
     if(!sink)return;
-    io::restore(input,t.payload,t.index,limits,workers,nullptr,[]{return std::make_unique<TreeDecoder>();},
+    std::vector<std::uint8_t> selected;
+    if(extraction && !extraction->selected.empty()) {
+        require(extraction->selected.size()==rows.size());
+        selected.reserve(t.files.size());
+        for(auto id:t.files)selected.push_back(extraction->selected[id]);
+    }
+    // Limit competing CREATE_NEW calls for dense NTFS directories. Count
+    // only parents receiving files, without allocating for large trees.
+    if(extraction && extraction->freshLocalNtfs && workers>4 && t.files.size()>=512 && t.large.empty()) {
+        std::size_t parents[8],count=0;
+        for(auto id:t.files) {
+            if(rows[id].size>4096) {count=0;break;}
+            const auto parent=plan.parentId(id);
+            if(std::find(parents,parents+count,parent)!=parents+count)continue;
+            if(count==std::size(parents)) {count=0;break;}
+            parents[count++]=parent;
+        }
+        if(count)workers=(std::min)(workers,count<=2?4u:12u);
+    }
+    io::restore(input,t.payload,t.index,limits,workers,nullptr,[&]{
+        auto decoder=std::make_unique<TreeDecoder>();
+#ifdef FW3_AST_DUO
+        decoder->allowDuo=t.allowDuo;
+#endif
+        return decoder;
+    },
         nullptr,t.large,[&](auto i){return plan.parentId(t.files[i]);},t.ends,
-        [&](auto i,U pos,io::View data,bool last){sink(t.files[i],pos,data,last);});
+        [&](auto i,U pos,io::View data,bool last){sink(t.files[i],pos,data,last,plan);},
+        extraction!=nullptr,selected);
+    if(extraction && extraction->finish)extraction->finish(plan);
 }
 }

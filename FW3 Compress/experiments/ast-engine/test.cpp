@@ -73,7 +73,35 @@ static void repeatTests() {
     CHECK(encoder.encode(Recipe::fast_code,raw,frame,nullptr,many).error==Error::invalid);
 }
 
+static void deferredStoreTests() {
+    Engine engine;
+    Buffer data(limit+3);
+    std::mt19937 rng(843);
+    for(auto& b:data)b=Byte(rng());
+    for(std::size_t n:{0u,1u,262143u,262144u,262145u,786432u,1048575u,1048576u}) {
+        auto input=Input(data).subspan(1,n);
+        Buffer reference(n+header),packed(n+header+65,0xa5),out(n);
+        CHECK(engine.encode(Recipe::store,input,reference));
+        RecordDigest record(input);
+        auto frame=Output(packed).subspan(17,n+header);
+        CHECK(!Engine::prepareStored(input,frame.first(header-1),record));
+        auto r=Engine::prepareStored(input,frame,record);
+        CHECK(r && r.bytes==frame.size());
+        CHECK(!Engine::finishStored(frame.first(frame.size()-1),input));
+        frame[5]^=1;
+        CHECK(!Engine::finishStored(frame,input));
+        frame[5]^=1;
+        if(n)CHECK(!Engine::finishStored(frame,frame.subspan(header)));
+        CHECK(Engine::finishStored(frame,input));
+        CHECK(std::equal(frame.begin(),frame.end(),reference.begin()));
+        CHECK(packed[16]==0xa5 && packed[17+frame.size()]==0xa5);
+        CHECK(engine.decode(frame,out));
+        CHECK(std::equal(input.begin(),input.end(),out.begin()));
+    }
+}
+
 int main(int argc,char** argv) {
+    deferredStoreTests();
 #ifdef AST_MATCH_LAB
     if(argc>=2 && std::string_view(argv[1]).starts_with("--finder=")) {
         auto arg=std::string_view(argv[1]).substr(9);
@@ -115,6 +143,31 @@ int main(int argc,char** argv) {
                 target[pos]^=1;
             }
             ++cases;
+        }
+        // Check each integrity layer independently on a complete stored record.
+        Buffer record(2*limit);
+        for(auto& x:record)x=Byte(rng());
+        CHECK(encoder.encode(Recipe::store,Input(record).first(limit),frame));
+        for(unsigned tail:{1,1023,1024,1025,1087,1088,1089,2047,2048,2049,
+                           3072,3073,4095,4096,4097,1048575,1048576}) {
+            Buffer last(1+header+tail);
+            auto target=Output(last).subspan(1);
+            auto input=Input(record).subspan(limit,tail);
+            CHECK(encoder.encode(Recipe::store,input,target));
+            Input frames[]={Input(frame).first(header+limit),target};
+            const auto digest=XXH3_64bits(record.data(),limit+tail);
+            CHECK(Engine::verifyStored(frames,digest));
+            CHECK(!Engine::verifyStored(frames,digest^1));
+            for(auto p:{size_t(16),header,header+tail-1}) {
+                target[p]^=1;
+                CHECK(!Engine::verifyStored(frames,digest));
+                target[p]^=1;
+            }
+            // A valid tag over a wrong declared frame checksum must still fail.
+            target[8]^=1;
+            auto tag=XXH3_64bits_withSeed(input.data(),tail,XXH3_64bits(target.data(),16));
+            for(unsigned i=0;i<8;++i)target[16+i]=Byte(tag>>(8*i));
+            CHECK(!Engine::verifyStored(frames,digest));
         }
         std::printf("%u frame tags matched\n",cases);
         return 0;

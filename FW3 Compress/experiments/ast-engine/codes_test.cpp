@@ -66,7 +66,53 @@ int main(int argc,char**) {
             if(ref!=got){std::printf("mismatch batch %u\n",batch);return 1;}
         }
     }
-    std::puts("240 code batches matched");
+    // Keep all lanes inside the short-code ranges, including plateaus
+    // just before the powers of two. A mixed wide batch can mask errors
+    // in a short-vector shortcut. Exercise every overlapping tail length.
+    for(unsigned i=0;i<count;++i) {
+        seq[i].litLength=U16(i/128);
+        seq[i].mlBase=U16(i%128);
+        seq[i].offBase=1+(i*193u)%1048576;
+    }
+    for(unsigned tail=0;tail<16;++tail) {
+        const auto n=count-tail;
+        s.sequences=seq.data()+n;
+        for(auto kind:{ZSTD_llt_none,ZSTD_llt_literalLength,ZSTD_llt_matchLength}) {
+            s.longLengthType=kind;
+            s.longLengthPos=n-16;
+            ref={};got={};
+            bind(ref);ZSTD_seqToCodes(&s);
+            bind(got);ast_vector_codes(&s);
+            if(ref!=got){std::fprintf(stderr,"short batch tail=%u\n",tail);return 1;}
+        }
+    }
+    // Cover every byte pair without a wide neighbor forcing fallback.
+    // Then put a single 256 in each field and lane of a short batch.
+    auto compare=[&](unsigned n) {
+        s.longLengthType=ZSTD_llt_none;
+        s.sequences=seq.data()+n;
+        ref={};got={};
+        bind(ref);ZSTD_seqToCodes(&s);
+        bind(got);ast_vector_codes(&s);
+        return ref==got;
+    };
+    for(unsigned batch=0;batch<8;++batch) {
+        for(unsigned i=0;i<count;++i) {
+            seq[i].litLength=U16((batch*count+i)>>8);
+            seq[i].mlBase=U16(i&255);
+        }
+        if(!compare(count))return 1;
+    }
+    for(unsigned i=0;i<16;++i) {
+        for(auto field:{&SeqDef::litLength,&SeqDef::mlBase}) {
+            auto& length=seq[i].*field;
+            const auto saved=length;
+            length=256;
+            if(!compare(31))return 1;
+            length=saved;
+        }
+    }
+    std::puts("328 code batches matched");
     if(argc<2)return 0;
     s.longLengthType=ZSTD_llt_none;
     s.sequences=seq.data()+count;

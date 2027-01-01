@@ -1,6 +1,7 @@
 // Diagnostic only. Run the pinned matcher on a snapshot of each live prefix
 // before letting the normal encoder consume the same bytes and history.
 #include "../../src/ast/codec.hpp"
+#include "../ast-engine/prefix_profile.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -26,9 +27,8 @@ struct Replay {
     size_t compare(ZSTD_MatchState_t* live,SeqStore_t* out,U32* rep,const void* src,size_t n) {
         const auto& p=live->cParams;
         const auto candidate=dual?ast_replay_compact:ast_candidate;
-        const bool eligible=dual?(p.minMatch==6 && p.hashLog==15 && p.chainLog==13):
-                                 (p.minMatch==6 && p.hashLog==15 && !p.targetLength);
-        if(!eligible || n<16)return candidate(live,out,rep,src,n);
+        const bool eligible=dual?eng::detail::compactProfile(p,n):eng::detail::pairedProfile(p,n);
+        if(!eligible)return candidate(live,out,rep,src,n);
         auto ms=*live;
         const auto slots=size_t(1)<<p.hashLog;
         std::copy_n(live->hashTable,slots,table.data());

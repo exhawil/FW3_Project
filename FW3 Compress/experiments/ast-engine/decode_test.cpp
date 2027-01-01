@@ -108,7 +108,7 @@ int main() {
     // Negative profiles produce literal-heavy frames with varying code lengths.
     for(auto distance:{1,2,7,8,15,16,17,31,32,33,47,63,64,65,251,4097,32767,
                        -16,-32,-33,-47,-48,-63,-64,-65,-80,-95,-96,-110,-128,-192,0,
-                       -15,-17,-31,-127,-129,-256,-257}) {
+                       -15,-17,-31,-127,-129,-256,-257,-44,-52,-58,-62,-66,-72}) {
         for(unsigned n:{63,96,127,255,4096,8192,10924,16384,65535,65536,131071,131072,131073,262147}) {
             Buffer raw(n),packed(ZSTD_compressBound(n));
             for(unsigned i=0;i<n;++i) {

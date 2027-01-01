@@ -1,5 +1,7 @@
 #include "huffman_tree.h"
+#include <bit>
 #include <cstring>
+#include <emmintrin.h>
 extern "C" {
 #include "common/huf.h"
 #include "common/error_private.h"
@@ -7,8 +9,51 @@ extern "C" {
 static_assert(HUF_TABLELOG_MAX==12 && HUF_SYMBOLVALUE_MAX==255);
 namespace {
 
-// The existing compact buckets work well for tiny counts and sparse
-// alphabets. Avoid a second histogram in those cases.
+// Text often uses a small subset of a wide alphabet. Keep active symbols
+// in byte order for both stable sorting and canonical code assignment.
+unsigned sparse_sort(nodeElt* sorted,const unsigned* freq,unsigned maxSymbol,uint8_t* ids) {
+    // Above 164 the pinned sort may reorder ties. A frequent space
+    // can rule out this path before scanning the rest of the alphabet.
+    constexpr unsigned limit=164;
+    if(freq[32]>limit)return 0;
+    unsigned used=0,peak=0,i=0;
+    for(;i+15<=maxSymbol;i+=16) {
+        auto load=[&](unsigned j) {
+            return _mm_loadu_si128(reinterpret_cast<const __m128i*>(freq+i+j));
+        };
+        // Signed saturation preserves zero vs nonzero even for large counts.
+        auto ab=_mm_packs_epi32(load(0),load(4));
+        auto cd=_mm_packs_epi32(load(8),load(12));
+        auto zero=_mm_cmpeq_epi8(_mm_packs_epi16(ab,cd),_mm_setzero_si128());
+        unsigned mask=unsigned(_mm_movemask_epi8(zero))^65535u;
+        while(mask) {
+            const unsigned j=i+std::countr_zero(mask);
+            ids[used++]=uint8_t(j);
+            if(peak<freq[j])peak=freq[j];
+            mask&=mask-1;
+        }
+    }
+    for(;i<=maxSymbol;++i)if(freq[i]) {
+        ids[used++]=uint8_t(i);
+        if(peak<freq[i])peak=freq[i];
+    }
+    if(peak>limit)return 0;
+    uint16_t start[limit+1]{};
+    for(unsigned k=0;k<used;++k)++start[freq[ids[k]]];
+    unsigned next=0;
+    for(unsigned k=peak;k;--k) {
+        auto count=start[k];
+        start[k]=uint16_t(next);
+        next+=count;
+    }
+    for(unsigned k=0;k<used;++k) {
+        auto id=ids[k];
+        auto weight=freq[id];
+        sorted[start[weight]++]={weight,0,id,0};
+    }
+    return used;
+}
+
 int ast_count_sort(nodeElt* sorted,const unsigned* freq,unsigned maxSymbol) {
     if(maxSymbol>=3 && !(freq[1]|freq[2]|freq[3]))return 0;
     unsigned peak=0;
@@ -80,7 +125,7 @@ int ast_tree_lengths(nodeElt* sorted,unsigned maxSymbol) {
 // Derive the population of each rank from its boundaries. Zero lengths
 // share an inert code, so gaps in the alphabet need no conditional store.
 void ast_assign_codes(size_t* table,const nodeElt* sorted,int last,
-                                  unsigned maxSymbol,unsigned maxBits) {
+                      unsigned maxSymbol,unsigned maxBits,const uint8_t* ids,unsigned used) {
     uint8_t lengths[256]{};
     size_t code[13],step[13];
     code[0]=step[0]=0;
@@ -95,6 +140,16 @@ void ast_assign_codes(size_t* table,const nodeElt* sorted,int last,
         base=(base+unsigned(end-last))>>1;
     }
     table[0]=maxBits|(maxSymbol<<8);
+    if(used) {
+        std::memset(table+1,0,(maxSymbol+1)*sizeof(size_t));
+        for(unsigned i=0;i<used;++i) {
+            const unsigned j=ids[i];
+            const unsigned len=lengths[j];
+            table[j+1]=code[len];
+            code[len]+=step[len];
+        }
+        return;
+    }
     for(unsigned i=0;i<=maxSymbol;++i) {
         const unsigned len=lengths[i];
         table[i+1]=code[len];
@@ -111,15 +166,18 @@ extern "C" size_t ast_build_table(HUF_CElt* table,const unsigned* freq,unsigned 
     if(maxSymbol>255 || !limit || limit>12 || bytes<HUF_CTABLE_WORKSPACE_SIZE ||
        reinterpret_cast<uintptr_t>(scratch)%alignof(nodeElt))return original();
     auto nodes=ast_tree_nodes(scratch);
-    const bool direct=ast_count_sort(nodes,freq,maxSymbol)!=0;
+    uint8_t ids[256];
+    const unsigned used=maxSymbol>=96 && !(freq[1]|freq[2]|freq[3]) ?
+        sparse_sort(nodes,freq,maxSymbol,ids) : 0;
+    const bool direct=used || ast_count_sort(nodes,freq,maxSymbol)!=0;
     if(!direct) {
         std::memset(nodes,0,(maxSymbol+1)*sizeof(*nodes));
         ast_sort_nodes(nodes,freq,maxSymbol,scratch);
     }
-    const int last=ast_tree_lengths(nodes,maxSymbol);
+    const int last=ast_tree_lengths(nodes,used?used-1:maxSymbol);
     if(last<0)return ERROR(GENERIC);
     const auto depth=ast_limit_tree(nodes,unsigned(last),limit);
     if(depth>12 || (direct && ast_split_tie(nodes,last)))return original();
-    ast_assign_codes(table,nodes,last,maxSymbol,depth);
+    ast_assign_codes(table,nodes,last,maxSymbol,depth,ids,used);
     return depth;
 }

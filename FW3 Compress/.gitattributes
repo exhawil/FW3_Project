@@ -1,0 +1,3 @@
+# The Duo generator checks the exact bytes of its source inputs.
+/vendor/ast1989/** -text
+/experiments/ast-research/** -text

@@ -97,6 +97,67 @@ int main() {
     ms.window.lowLimit=ms.window.dictLimit=32;
     Output ref,test;
     unsigned checked=0;
+#ifndef AST_COMPACT_TEST
+    // Replay the same input stream with each table width.
+    for(unsigned bits : {15u,13u,14u}) {
+        rng.seed(209);
+        ms.cParams.hashLog=bits;
+        ref.table=std::vector<U32>(1u<<bits);
+        test.table=std::vector<U32>(1u<<bits);
+        // Isolate the three exits that retain a lookahead key. End the
+        // match with exactly eight bytes left so the final two dictionary
+        // writes are visible without any later probe overwriting them.
+        for(unsigned which=0;which<3;++which) {
+            std::array<BYTE,256> bytes{};
+            for(unsigned i=0;i<bytes.size();++i)bytes[i]=BYTE(i);
+            auto p=bytes.data()+128;
+            const unsigned source=which==2?98:48;
+            std::memcpy(p+which,bytes.data()+source,10);
+            ms.window.base=bytes.data();
+            ms.window.nextSrc=p+which+18;
+            ms.cParams.windowLog=17;
+            std::fill(ref.table.begin(),ref.table.end(),0);
+            if(which!=2)ref.table[ZSTD_hash6Ptr(p+which,bits)]=source;
+            test.table=ref.table;
+            ref.rep=test.rep={32,4,8};
+            ref.run(ms,p,which+18,false);
+            test.run(ms,p,which+18,true);
+            if(ref.s.sequences!=ref.s.sequencesStart+1 || ref.commands[0].litLength!=which ||
+               ref.commands[0].mlBase!=7 || !ref.same(test)) {
+                std::fprintf(stderr,"lookahead mismatch bits=%u probe=%u\n",bits,which);
+                return 1;
+            }
+            ++checked;
+        }
+        // Force left extension at the second hash probe and at the repeat
+        // probe. The right match ends exactly at the source limit.
+        for(unsigned which:{1u,2u})for(unsigned n:{16u,17u,20u,21u,22u,37u,64u}) {
+            std::array<BYTE,192> bytes{};
+            for(unsigned i=0;i<bytes.size();++i)bytes[i]=BYTE(i);
+            auto p=bytes.data()+128;
+            const unsigned source=which==2?98:48;
+            // Longer repeats overlap their own source at distance 32.
+            const unsigned distance=128+which-source;
+            for(unsigned j=0;j<n-which+1;++j)p[which-1+j]=BYTE(source-1+j%distance);
+            ms.window.base=bytes.data();
+            ms.window.nextSrc=p+n;
+            std::fill(ref.table.begin(),ref.table.end(),0);
+            if(which==1)ref.table[ZSTD_hash6Ptr(p+1,bits)]=source;
+            test.table=ref.table;
+            ref.rep=test.rep={32,4,8};
+            ref.run(ms,p,n,false);
+            test.run(ms,p,n,true);
+            if(ref.s.sequences!=ref.s.sequencesStart+1 || ref.tail ||
+               ref.commands[0].litLength!=which-1 || !ref.same(test)) {
+                std::fprintf(stderr,"extension mismatch bits=%u probe=%u n=%u\n",bits,which,n);
+                for(auto* o:{&ref,&test})std::fprintf(stderr,"seq=%td lit=%u len=%u tail=%zu rep=%u,%u\n",
+                    o->s.sequences-o->s.sequencesStart,o->commands[0].litLength,
+                    o->commands[0].mlBase+3,o->tail,o->rep[0],o->rep[1]);
+                return 1;
+            }
+            ++checked;
+        }
+#endif
     for(unsigned t=0;t<trials;++t) {
         ms.cParams.windowLog=17+t%4;
         unsigned size=t>=2048?8192+t-2304:t<512?t+16:t%4==0?131072:16+rng()%131057;
@@ -200,6 +261,9 @@ int main() {
             ++checked;
         }
     }
+#ifndef AST_COMPACT_TEST
+    }
+#endif
 #ifdef AST_COMPACT_TEST
     if(firstHits<96)return 3;
     std::printf("%u first-position matches\n",firstHits);

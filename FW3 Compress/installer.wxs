@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.76" Scope="perMachine"
+  <Package Name="FW3 Compress" Manufacturer="FW3" Version="1.1.77" Scope="perMachine"
            UpgradeCode="BEE3D140-68CD-49F6-ABDE-BD9A0D564114">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="이미 더 최신 버전의 FW3 Compress가 설치되어 있습니다." />
     <MediaTemplate EmbedCab="yes" />
@@ -24,6 +24,7 @@
           <File Source="$(var.Payload)\fw3.exe" KeyPath="yes" />
           <RemoveFile Id="ReplaceEngine" Name="fw3.exe" On="install" />
         </Component>
+        <Component Id="AstDuo" Guid="*"><File Source="$(var.Payload)\FW3Ast.dll" KeyPath="yes" /></Component>
         <Component Id="ShellDll" Guid="*">
           <File Source="$(var.Payload)\FW3Shell.dll" KeyPath="yes" />
           <RemoveFile Id="RemoveOldShellDll" Name="FW3Shell.dll" On="both" />
@@ -41,7 +42,7 @@
     <StandardDirectory Id="ProgramMenuFolder" />
 
     <Feature Id="Main" Title="FW3 Compress">
-      <ComponentRef Id="Viewer" /><ComponentRef Id="Engine" /><ComponentRef Id="ShellDll" />
+      <ComponentRef Id="Viewer" /><ComponentRef Id="Engine" /><ComponentRef Id="AstDuo" /><ComponentRef Id="ShellDll" />
       <ComponentRef Id="SevenZip" /><ComponentRef Id="SevenZipLicense" /><ComponentRef Id="AstLicense" /><ComponentRef Id="MenuPackage" />
       <ComponentRef Id="MenuCertificate" />
       <ComponentRef Id="ZipIcon" /><ComponentRef Id="SevenZipIcon" /><ComponentRef Id="RarIcon" />

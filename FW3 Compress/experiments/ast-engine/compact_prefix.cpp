@@ -2,6 +2,7 @@
 extern "C" {
 #include "compress/zstd_double_fast.h"
 }
+#include "prefix_profile.hpp"
 #ifndef AST_COMPACT_SIMD_COUNT
 #define AST_COMPACT_COUNT ZSTD_count
 #else
@@ -13,8 +14,7 @@ extern "C" {
 
 extern "C" size_t ast_compact_prefix(ZSTD_MatchState_t* ms,SeqStore_t* seq,U32* rep,
                                      const void* src,size_t n) {
-    const auto& p=ms->cParams;
-    if(n<16 || p.minMatch!=6 || p.hashLog!=15 || p.chainLog!=13)
+    if(!fw3::ast::engine::detail::compactProfile(ms->cParams,n))
         return ZSTD_compressBlock_doubleFast(ms,seq,rep,src,n);
     return ZSTD_compressBlock_doubleFast_noDict_generic(ms,seq,rep,src,n,6);
 }

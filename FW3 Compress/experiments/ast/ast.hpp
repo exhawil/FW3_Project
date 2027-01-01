@@ -7,6 +7,8 @@ namespace fw3::ast {
 using Byte = std::uint8_t;
 using Bytes = std::span<const Byte>;
 using Output = std::span<Byte>;
+inline constexpr std::size_t referenceMinimum=160;
+inline constexpr Byte defaultAnchor=0x5d;
 
 enum class Format { unknown, zip, png, jpeg, gzip, zstd, pdf, pe, elf, bmp, wave, sqlite, utf16, compound, gif, webp, icon, psd, sgi, pcm16, stereo16, palette8, tiff, gray16, gray16be, bitmap32, bitmap24, icu, rgb8, planar8 };
 enum class Kind { tiny, text, wide_text, dense, mixed, repetitive, code, numeric, pixels, binary, audio };
@@ -16,6 +18,7 @@ struct Plan {
     Kind kind;
     Filter filter;
     unsigned sampled;
+    Byte referenceAnchor=defaultAnchor;
 
     // Only the planner chooses a backend. The engine executes this directive.
     constexpr Recipe recipe() const noexcept {

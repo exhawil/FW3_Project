@@ -22,8 +22,8 @@ extern "C" void ast_elapsed(unsigned k,unsigned long long start) {astprobe::add(
 #define AST_END(k,t,n)
 #endif
 
-#if defined(FW3_XXH_AVX2) && defined(_MSC_VER)
-#include <intrin.h>
+#ifdef FW3_XXH_AVX2
+#include "../ast-contract/avx2.hpp"
 #endif
 namespace fw3::ast::engine {
 namespace detail {
@@ -31,7 +31,10 @@ size_t compressGaps(ZSTD_CCtx*,void*,size_t,const void*,size_t,const Repeat*,siz
 }
 #ifdef FW3_XXH_AVX2
 std::uint64_t hash256(const void*,std::size_t,std::uint64_t) noexcept;
+bool verifyStored256(std::uint64_t*,const Byte*,std::size_t,bool,bool,std::uint64_t,
+                     std::uint64_t,std::uint64_t) noexcept;
 std::uint64_t storeFrame256(Byte*,const Byte*,std::size_t,std::uint64_t) noexcept;
+std::uint64_t parts256(std::span<const Input>,Byte*,std::uint64_t) noexcept;
 void digestUnits256(std::uint64_t*,const Byte*,std::size_t,bool) noexcept;
 std::uint64_t digestPair256(std::uint64_t*,const Byte*,std::size_t,bool,bool,Byte*,bool) noexcept;
 std::uint64_t digestTail256(const std::uint64_t*,const Byte*,std::size_t,std::size_t) noexcept;
@@ -58,20 +61,7 @@ bool overlap(Input a, Output b) noexcept {
         && less(b.data(),a.data()+a.size());
 }
 #ifdef FW3_XXH_AVX2
-bool supportsAVX2() noexcept {
-#ifdef _MSC_VER
-    int r[4];
-    __cpuid(r,0);
-    if(r[0]<7)return false;
-    __cpuidex(r,1,0);
-    constexpr int required=(1<<27)|(1<<28);
-    if((r[2]&required)!=required || (_xgetbv(0)&6)!=6)return false;
-    __cpuidex(r,7,0);
-    return (r[1]&(1<<5))!=0;
-#else
-    return __builtin_cpu_supports("avx2");
-#endif
-}
+using cpu::supportsAVX2;
 #endif
 #ifdef FW3_XXH_AVX2
 Size storeChunk(Size n,bool decode) noexcept {
@@ -146,6 +136,10 @@ Engine::Engine(unsigned parallelGroups) : state(new State) {
 }
 Engine::~Engine() = default;
 
+bool Engine::prefersDirectStore(Size blockSize) const noexcept {
+    return blockSize<state->streamFrom;
+}
+
 bool RecordDigest::accepts(Input block) const noexcept {
 #ifdef FW3_XXH_AVX2
     static const bool enabled=supportsAVX2();
@@ -156,6 +150,10 @@ bool RecordDigest::accepts(Input block) const noexcept {
 #else
     return false;
 #endif
+}
+bool RecordDigest::supportsViews() const noexcept {
+    const auto tail=record.size()%limit;
+    return (!tail || tail>=1024) && record.size()>limit && accepts(record.first(limit));
 }
 void RecordDigest::includeCompleted(Input block) noexcept {
 #ifdef FW3_XXH_AVX2
@@ -375,7 +373,130 @@ Result Engine::encode(Recipe recipe, Input src, Output dst,const MatchSeed* seed
     return {Error::none,header+n,method,digest};
 }
 
+Result Engine::prepareStored(Input input,Output prefix,RecordDigest& record) noexcept {
+    if(input.size()>limit)return {Error::too_large};
+    if(prefix.size()<header)return {Error::buffer};
+    prefix=prefix.first(header);
+    if(overlap(input,prefix))return {Error::overlap};
+    const U digest=record.accepts(input)?record.append(input):checksum(input);
+    std::copy_n(magic,4,prefix.data());
+    prefix[4]=Byte(Method::store);
+    put(prefix.data()+5,input.size(),3);
+    put(prefix.data()+8,digest,8);
+    put(prefix.data()+16,0,8);
+    return {Error::none,header+input.size(),Method::store,digest};
+}
+
+bool Engine::finishStored(Output frame,Input input) noexcept {
+    if(input.size()>limit || frame.size()!=header+input.size() || overlap(input,frame) ||
+       !std::equal(std::begin(magic),std::end(magic),frame.begin()) ||
+       frame[4]!=Byte(Method::store) || get(frame.data()+5,3)!=input.size())return false;
+    auto payload=frame.subspan(header);
+    const auto seed=checksum(frame.first(16));
+#ifdef FW3_XXH_AVX2
+    static const bool enabled=supportsAVX2();
+    if(enabled && input.size()>=256*1024) {
+        put(frame.data()+16,storeFrame256(payload.data(),input.data(),input.size(),seed),8);
+        return true;
+    }
+#endif
+    if(!input.empty())std::memcpy(payload.data(),input.data(),input.size());
+    put(frame.data()+16,checksum(input,seed),8);
+    return true;
+}
+
+Result Engine::sealStored(Output frame,std::span<const Input> parts) noexcept {
+    if(frame.size()<header)return {Error::buffer};
+    const auto payload=frame.subspan(header);
+    if(payload.size()>limit)return {Error::too_large};
+    bool stream=false;
+    if(!parts.empty()) {
+        if(overlap({reinterpret_cast<const Byte*>(parts.data()),parts.size_bytes()},frame))
+            return {Error::overlap};
+        Size left=payload.size();
+        for(auto part:parts) {
+            if(part.size()>left)return {Error::buffer};
+            if(overlap(part,frame))return {Error::overlap};
+            left-=part.size();
+        }
+        if(left)return {Error::buffer};
+#ifdef FW3_XXH_AVX2
+        static const bool enabled=supportsAVX2();
+        stream=enabled && payload.size()>=256*1024;
+#endif
+        if(!stream) {
+            auto dst=payload.data();
+            for(auto part:parts)if(!part.empty()) {
+                std::memcpy(dst,part.data(),part.size());
+                dst+=part.size();
+            }
+        }
+    }
+#ifdef FW3_XXH_AVX2
+    const U digest=stream?parts256(parts,nullptr,0):checksum(payload);
+#else
+    const U digest=checksum(payload);
+#endif
+    std::copy_n(magic,4,frame.data());
+    frame[4]=Byte(Method::store);
+    put(frame.data()+5,payload.size(),3);
+    put(frame.data()+8,digest,8);
+#ifdef FW3_XXH_AVX2
+    if(stream)put(frame.data()+16,parts256(parts,payload.data(),checksum(frame.first(16))),8);
+    else
+#endif
+        put(frame.data()+16,frameTag(frame),8);
+    return {Error::none,frame.size(),Method::store,digest};
+}
+
+bool Engine::verifyStored(std::span<const Input> frames,U expected) noexcept {
+    if(frames.empty() || frames.size()>SIZE_MAX/limit)return false;
+#ifdef FW3_XXH_AVX2
+    static const bool enabled=supportsAVX2();
+    const bool paired=enabled && frames.size()>1 && frames.back().size()>=header+1024;
+    U state[8];
+    Size total=0;
+#endif
+    XXH3_state_t stream;
+    XXH3_INITSTATE(&stream);
+    XXH3_64bits_reset(&stream);
+    for(const auto& frame:frames) {
+        const bool last=&frame==&frames.back();
+        if(frame.size()<=header || frame.size()>header+limit ||
+           (!last && frame.size()!=header+limit) ||
+           std::memcmp(frame.data(),magic,4)!=0 || frame[4]!=Byte(Method::store) ||
+           get(frame.data()+5,3)!=frame.size()-header)return false;
+        auto bytes=frame.subspan(header);
+#ifdef FW3_XXH_AVX2
+        if(paired) {
+            if(!verifyStored256(state,bytes.data(),bytes.size(),!total,last,
+                    checksum(frame.first(16)),get(frame.data()+16,8),get(frame.data()+8,8)))return false;
+            total+=bytes.size();
+            continue;
+        }
+#endif
+        if(frameTag(frame)!=get(frame.data()+16,8))return false;
+        const auto hash=checksum(bytes);
+        if(hash!=get(frame.data()+8,8))return false;
+        if(frames.size()==1)return hash==expected;
+        XXH3_64bits_update(&stream,bytes.data(),bytes.size());
+    }
+#ifdef FW3_XXH_AVX2
+    if(paired)return digestTail256(state,nullptr,total,total)==expected;
+#endif
+    return XXH3_64bits_digest(&stream)==expected;
+}
+
 Result Engine::decode(Input frame, Output dst,RecordDigest* record) noexcept {
+    return decodeImpl(frame,dst,record,nullptr);
+}
+
+Result Engine::decodeView(Input frame,Output scratch,Input& view,RecordDigest* record) noexcept {
+    view={};
+    return decodeImpl(frame,scratch,record,&view);
+}
+
+Result Engine::decodeImpl(Input frame,Output dst,RecordDigest* record,Input* view) noexcept {
     AST_START(beginEngine);
     if (frame.size()<header || frame.size()>header+limit ||
         std::memcmp(frame.data(),magic,4)!=0 || frame[4]>Byte(Method::lz4))
@@ -395,8 +516,15 @@ Result Engine::decode(Input frame, Output dst,RecordDigest* record) noexcept {
     U digest=0;
     bool digested=false;
     const bool share=record && record->accepts(dst);
+    if(view && record && (!share || (!record->done && !record->supportsViews())))
+        return {Error::invalid};
     switch (method) {
     case Method::store:
+        if(view) {
+            digest=share?record->append(payload):checksum(payload);
+            digested=true;
+            break;
+        }
 #ifdef FW3_XXH_AVX2
         if(share) {
             digest=record->append(payload,dst,true);
@@ -443,6 +571,7 @@ Result Engine::decode(Input frame, Output dst,RecordDigest* record) noexcept {
     }
     AST_END(digest,hashStart,n);
     AST_END(engine,beginEngine,n);
+    if(view)*view=method==Method::store?payload:Input(dst);
     return {Error::none,n,method,digest};
 }
 } // namespace fw3::ast::engine

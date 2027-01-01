@@ -20,6 +20,7 @@ struct Row { U calls{},bytes{},ns{},output{}; };
 struct alignas(64) Data {
     std::array<Row,total> rows{};
     U start{},end{},cycles{},jobs{},longest{},lastStart{},lastSize{},id{};
+    U cpuNs{},firstCpu{},lastCpu{},cpuSamples{};
 };
 inline thread_local Data* current=nullptr;
 inline void add(unsigned k,U start,U bytes,U out=0) noexcept {

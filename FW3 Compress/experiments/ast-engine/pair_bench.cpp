@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "prefix_profile.hpp"
 #include <algorithm>
 #include <atomic>
 #include <barrier>
@@ -34,14 +35,14 @@ static std::atomic<unsigned> hits{};
 #ifdef AST_COMPACT_TEST
 extern "C" size_t ast_compact_prefix(ZSTD_MatchState_t* ms,SeqStore_t* seq,U32* rep,
                                      const void* src,size_t n) {
-    if(warmup && n>=16 && ms->cParams.hashLog==15 && ms->cParams.minMatch==6 && ms->cParams.chainLog==13)
+    if(warmup && fw3::ast::engine::detail::compactProfile(ms->cParams,n))
         ++hits;
     return (selected?ast_candidate:ast_control)(ms,seq,rep,src,n);
 }
 #else
 extern "C" size_t ast_prefix_pair(ZSTD_MatchState_t *ms, SeqStore_t *seq, U32 *rep,
                                   const void *src, size_t n) {
-    if (warmup && ms->cParams.hashLog == 14 && ms->cParams.minMatch == 5 && !ms->cParams.targetLength)
+    if (warmup && fw3::ast::engine::detail::pairedProfile(ms->cParams,n))
         ++hits;
     return (selected ? ast_candidate : ZSTD_compressBlock_fast)(ms, seq, rep, src, n);
 }
@@ -105,6 +106,8 @@ int main() {
             const unsigned jobs = count * passes;
             std::fprintf(stderr,"pattern=%u workers=%u jobs=%u bytes=%zu control=%d\n",
                          pattern,w,jobs,size_t(jobs)*n,int(controlOnly));
+#elif !defined(AST_MATCH_LAB)
+            const unsigned jobs = count * (w > 1 ? 6 : 1);
 #else
             const unsigned jobs = count;
 #endif
@@ -151,8 +154,10 @@ int main() {
                                   .count();
                     unsigned bytes = 0;
 #ifndef AST_MATCH_LAB
-                    if (!t && !hits)
+                    if (!t && !hits) {
+                        std::fprintf(stderr,"No eligible prefix blocks for pattern=%u workers=%u\n",pattern,w);
                         std::abort();
+                    }
 #endif
                     for (unsigned job = 0; job < jobs; ++job) {
                         const unsigned i = job % count;

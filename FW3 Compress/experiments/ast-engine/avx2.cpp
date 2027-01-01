@@ -2,10 +2,51 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <span>
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
 namespace fw3::ast::engine {
+// The tag seed needs the complete content digest. Make two passes over
+// the original views, copying only during the second one. Never stream
+// across a view boundary or mix cached and streaming stores on one line.
+std::uint64_t parts256(std::span<const std::span<const unsigned char>> parts,
+                       unsigned char* dst,std::uint64_t seed) noexcept {
+    XXH3_state_t state;
+    XXH3_INITSTATE(&state);
+    XXH3_64bits_reset_withSeed(&state,seed);
+    for(auto part:parts) {
+        if(part.empty())continue;
+        if(!dst) {
+            XXH3_64bits_update(&state,part.data(),part.size());
+            continue;
+        }
+        const size_t skew=(-reinterpret_cast<std::uintptr_t>(dst))&63;
+        const size_t lead=part.size()<skew?part.size():skew;
+        std::memcpy(dst,part.data(),lead);
+        auto src=part.data()+lead;
+        dst+=lead;
+        size_t left=part.size()-lead,pending=lead;
+        while(left>=64) {
+            const size_t tile=left>=8192?8192:left&~size_t(63);
+            XXH3_64bits_update(&state,src-pending,tile+pending);
+            pending=0;
+            for(size_t i=0;i<tile;i+=32) {
+                auto v=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src+i));
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(dst+i),v);
+            }
+            src+=tile;
+            dst+=tile;
+            left-=tile;
+        }
+        if(left+pending)XXH3_64bits_update(&state,src-pending,left+pending);
+        if(left)std::memcpy(dst,src,left);
+        dst+=left;
+    }
+    if(dst)_mm_sfence();
+    return XXH3_64bits_digest(&state);
+}
+
 // Keep the original checksum domains: input on encode, restored bytes on
 // decode. Both buffers are disjoint and the frame tag is checked separately.
 template<bool decode>
@@ -112,6 +153,24 @@ struct alignas(64) Acc {
         XXH3_accumulate_512(v,p,XXH3_kSecret+secretEnd-XXH_SECRET_LASTACC_START);
     }
 };
+std::uint64_t finishPair(Acc& whole,Acc& frame,std::uint64_t* state,const unsigned char* stop,
+                         const unsigned char* end,size_t size,bool final) noexcept {
+    Acc tail;
+    std::memset(tail.v,0,sizeof tail.v);
+    XXH3_accumulate(tail.v,stop,XXH3_kSecret,(end-stop-1)/stripe);
+    whole.add(tail);
+    frame.add(tail);
+    frame.last(end-stripe);
+    if(final) {
+        whole.last(end-stripe);
+    } else {
+        // A full internal unit uses the regular key for its last stripe.
+        XXH3_accumulate_512(whole.v,end-stripe,XXH3_kSecret+(stripes-1)*XXH_SECRET_CONSUME_RATE);
+        whole.scramble();
+    }
+    std::memcpy(state,whole.v,sizeof whole.v);
+    return XXH3_finalizeLong_64b(frame.v,XXH3_kSecret,size);
+}
 template<bool restore,bool copy>
 std::uint64_t digestPair(std::uint64_t* state,const unsigned char* input,size_t size,
                          bool first,bool final,unsigned char* dst) noexcept {
@@ -144,22 +203,38 @@ std::uint64_t digestPair(std::uint64_t* state,const unsigned char* input,size_t 
         }
         if(length==left)break;
     }
-    Acc tail;
-    std::memset(tail.v,0,sizeof tail.v);
-    XXH3_accumulate(tail.v,stop,XXH3_kSecret,(end-stop-1)/stripe);
-    whole.add(tail);
-    frame.add(tail);
-    frame.last(end-stripe);
-    if(final) {
-        whole.last(end-stripe);
-    } else {
-        // A full internal unit uses the regular key for its last stripe.
-        XXH3_accumulate_512(whole.v,end-stripe,XXH3_kSecret+(stripes-1)*XXH_SECRET_CONSUME_RATE);
-        whole.scramble();
-    }
-    std::memcpy(state,whole.v,sizeof whole.v);
-    return XXH3_finalizeLong_64b(frame.v,XXH3_kSecret,size);
+    return finishPair(whole,frame,state,stop,end,size,final);
 }
+}
+// Stored frames expose the same bytes to all three checks. Keep the seeded
+// tag independent, but feed it from the same cache lines as the other two.
+bool verifyStored256(std::uint64_t* state,const unsigned char* input,size_t size,
+                     bool first,bool final,std::uint64_t seed,std::uint64_t expectedTag,
+                     std::uint64_t expectedFrame) noexcept {
+    Acc whole,frame,tag;
+    if(!first)std::memcpy(whole.v,state,sizeof whole.v);
+    XXH_ALIGN(XXH_SEC_ALIGN) xxh_u8 key[XXH_SECRET_DEFAULT_SIZE];
+    XXH3_initCustomSecret(key,seed);
+    const auto end=input+size;
+    const auto stop=input+((size-1)/unit)*unit;
+    for(auto src=input;src<stop;src+=unit) {
+        if(stop-src>2*unit)for(size_t i=0;i<unit;i+=stripe)
+            _mm_prefetch(reinterpret_cast<const char*>(src+2*unit+i),_MM_HINT_T0);
+        Acc part;
+        std::memset(part.v,0,sizeof part.v);
+        for(size_t i=0;i<stripes;++i) {
+            XXH3_accumulate_512(part.v,src+i*stripe,XXH3_kSecret+i*XXH_SECRET_CONSUME_RATE);
+            XXH3_accumulate_512(tag.v,src+i*stripe,key+i*XXH_SECRET_CONSUME_RATE);
+        }
+        whole.add(part);
+        frame.add(part);
+        whole.scramble();
+        frame.scramble();
+        XXH3_scrambleAcc(tag.v,key+secretEnd);
+    }
+    XXH3_hashLong_internal_loop(tag.v,stop,end-stop,key,sizeof(key),XXH3_accumulate,XXH3_scrambleAcc);
+    return XXH3_finalizeLong_64b(tag.v,key,size)==expectedTag &&
+           finishPair(whole,frame,state,stop,end,size,final)==expectedFrame;
 }
 // A non-final block contributes only regular units. The final stripe is
 // handled once by digestPair or digestTail256 at the end of the record.
