@@ -1,0 +1,6 @@
+kill observed=True temporaryBeforeRestart=1 verifiedLargeAfterRestart=0 single=1000
+selection=1 conflict=preserved archive=unchanged
+group=1 packets=20 payload=27664274 blocked=27664429 stage=complete rejected=yes remaining=0
+group=2 packets=20 payload=27943002 blocked=55607523 stage=complete rejected=yes remaining=0
+read_lock_released=1000 archive=unchanged
+corruption=rejected verifiedLarge=9

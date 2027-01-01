@@ -1815,3 +1815,13 @@ Avoid staging copies by using direct I/O only on eligible aligned large
 file streams in new local NTFS destinations. R181 won 12/16 pairs over
 R169 and reduced total restore time by 4.44%. Medium was inconclusive.
 All 32,000 files matched. No codec, format or installer changes.
+
+## R182-183. Include the first use of a restored file
+
+[Desktop measurements](results/desktop-r182/README.md) found R181 faster
+on the median restore but slower in all 20 pairs through the first full
+200 MB read. Retain R169 as general reference. R183 keeps cached writes
+and overlaps compressed packet reads. Its initial win did not repeat.
+The 1.1.80 CLI took 2.45-2.72 times as long to repack freshly extracted
+trees as to repeat the same work. All 24 archives matched byte-for-byte.
+Measure first opens in native pack next. Shipping files remain unchanged.
