@@ -528,7 +528,12 @@ struct libdeflate_compressor {
 		/* Data for fastest parsing */
 		struct {
 			/* Hash table matchfinder */
-			struct ht_matchfinder ht_mf;
+			union {
+				struct ht_matchfinder ht_mf;
+#if defined(_M_X64) && !defined(__clang__)
+				u64 tags[32768];
+#endif
+			};
 
 			/* Matches and literals chosen for the current block */
 			struct deflate_sequence sequences[
@@ -1958,6 +1963,15 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	{
 		/* Output the literals and matches from the sequences list. */
 		const struct deflate_sequence *seq;
+		u32 packed[256];
+		/* One lookup per literal, two independent pairs per flush. */
+		STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN <= 16);
+		if (CAN_BUFFER(4 * MAX_LITLEN_CODEWORD_LEN)) {
+			for (unsigned i = 0; i < 256; ++i) {
+				u32 n = codes->lens.litlen[i];
+				packed[i] = n ? codes->codewords.litlen[i] | (n << 16) : 0;
+			}
+		}
 
 		for (seq = sequences; ; seq++) {
 			u32 litrunlen = seq->litrunlen_and_length &
@@ -1969,34 +1983,22 @@ deflate_flush_block(struct libdeflate_compressor *c,
 			/* Output a run of literals. */
 			if (CAN_BUFFER(4 * MAX_LITLEN_CODEWORD_LEN)) {
 				for (; litrunlen >= 4; litrunlen -= 4) {
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
+					u32 a = packed[in_next[0]], b = packed[in_next[1]];
+					u32 d = packed[in_next[2]], e = packed[in_next[3]];
+					u32 na = a >> 16, nb = b >> 16;
+					u32 nd = d >> 16, ne = e >> 16;
+					u32 x = (u16)a | ((u32)(u16)b << na);
+					u32 y = (u16)d | ((u32)(u16)e << nd);
+					in_next += 4;
+					ADD_BITS(x, na + nb);
+					ADD_BITS(y, nd + ne);
 					FLUSH_BITS();
 				}
-				if (litrunlen-- != 0) {
-					lit = *in_next++;
-					ADD_BITS(codes->codewords.litlen[lit],
-						 codes->lens.litlen[lit]);
-					if (litrunlen-- != 0) {
-						lit = *in_next++;
-						ADD_BITS(codes->codewords.litlen[lit],
-							 codes->lens.litlen[lit]);
-						if (litrunlen-- != 0) {
-							lit = *in_next++;
-							ADD_BITS(codes->codewords.litlen[lit],
-								 codes->lens.litlen[lit]);
-						}
-					}
+				if (litrunlen) {
+					do {
+						u32 h = packed[*in_next++];
+						ADD_BITS((u16)h, h >> 16);
+					} while (--litrunlen);
 					FLUSH_BITS();
 				}
 			} else {
@@ -2450,6 +2452,10 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
  * splitting algorithm and just uses fixed length blocks.  c->max_search_depth
  * has no effect with this algorithm, as it is hardcoded in ht_matchfinder.h.
  */
+#if defined(_M_X64) && !defined(__clang__)
+#include "fw3_tagged.h"
+#endif
+
 static void
 deflate_compress_fastest_range(struct libdeflate_compressor * restrict c,
 			 const u8 *in, size_t in_nbytes,
@@ -2462,6 +2468,13 @@ deflate_compress_fastest_range(struct libdeflate_compressor * restrict c,
 	u32 nice_len = MIN(c->nice_match_length, max_len);
 	u32 next_hash = 0;
 
+#if defined(_M_X64) && !defined(__clang__)
+	if (in_nbytes >= 65536 && in_nbytes < 0xffffff - history &&
+	    HAVE_AVX2(get_x86_cpu_features())) {
+		fw3_tagged(c, in, in_nbytes, os, history);
+		return;
+	}
+#endif
 	ht_matchfinder_init(&c->p.f.ht_mf);
     if (history)
         ht_matchfinder_skip_bytes(&c->p.f.ht_mf, &in_cur_base, in - history, in_end, (u32)history, &next_hash);
