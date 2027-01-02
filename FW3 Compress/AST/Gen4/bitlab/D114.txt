@@ -1,0 +1,9 @@
+origin, bad padding ignored, same index+model+file: 416
+discovered 9 bytes 256 -> 229
+discovered 15 bytes 65536 -> 18807
+unaligned cross-frame cases=11
+threads=1 archive=3984162 crc=34507d46
+threads=20 archive=3984162 crc=34507d46
+1GiB high address hits=41423 8 shifts OK
+device remaining=0 peak=2688679952
+PASS

@@ -1,5 +1,5 @@
 #include "synthetic.hpp"
-#include <cuda_runtime.h>
+#include "gpu_buffer.cuh"
 #include <string>
 namespace g4 {
 namespace {
@@ -79,20 +79,15 @@ void pairSearch(std::span<const Tape> src,PairRank *dst) {
             for(u32 k=0;k<3;++k) input[i].w[t][k]=src[i].at(start+64*k);
         }
     }
-    History *samples=nullptr;
-    Candidates *matrix=nullptr;
-    PairLaw *all=nullptr;
-    PairRank *ranking=nullptr;
-    check(cudaMalloc(&samples,n*sizeof(History)));
-    check(cudaMalloc(&matrix,n*sizeof(Candidates)));
-    check(cudaMalloc(&all,n*tapCount*tapCount*sizeof(PairLaw)));
-    check(cudaMalloc(&ranking,n*sizeof(PairRank)));
+    Device<History> buf_samples(n);auto *samples=buf_samples.get();
+    Device<Candidates> buf_matrix(n);auto *matrix=buf_matrix.get();
+    Device<PairLaw> buf_all(n*tapCount*tapCount);auto *all=buf_all.get();
+    Device<PairRank> buf_ranking(n);auto *ranking=buf_ranking.get();
     check(cudaMemcpy(samples,input.data(),n*sizeof(History),cudaMemcpyHostToDevice));
     gather<<<dim3(tapCount+1,n),wordsPer>>>(samples,matrix);
     pairs<<<dim3(tapCount*tapCount/4,n),128>>>(matrix,all);
     choose<<<n,tapCount>>>(all,ranking);
     check(cudaGetLastError());
     check(cudaMemcpy(dst,ranking,n*sizeof(PairRank),cudaMemcpyDeviceToHost));
-    check(cudaFree(ranking));check(cudaFree(all));check(cudaFree(matrix));check(cudaFree(samples));
 }
 } // namespace g4

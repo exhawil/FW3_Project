@@ -1,0 +1,35 @@
+empty 0 32 OK
+jpeg 1602752 1499251 OK
+edited 8388608 5058910 OK
+zip9 24906039 24552655 OK
+race 1 created 3 refused 0 partial files
+PASS
+workers=20 init=83.80 min=96
+01-easy 33554432 537052 crc=d602f903
+ ms 103.155 39.842 rate 325.28 842.19
+ time 0.0 23.3 5.1 23.3 50.9 0.2
+ levels 51 268 193 raw 0 removed 217159488
+ phrases 35397 steps 16106
+02-medium 33554432 6916115 crc=a7cdd0cd
+ ms 221.874 95.755 rate 151.23 350.42
+ time 0.1 16.7 6.9 31.8 162.0 1.8
+ levels 94 176 242 raw 0 removed 147235405
+ phrases 151120 steps 346923
+03-hard 33554432 32033832 crc=e6502813
+ ms 183.869 56.239 rate 182.49 596.64
+ time 0.1 13.5 5.1 39.0 115.2 7.8
+ levels 330 90 92 raw 159 removed 5005613
+ phrases 112233 steps 71612
+04-random 33554432 33562656 crc=4c71b804
+ ms 87.243 9.032 rate 384.61 3715.14
+ time 0.1 11.4 5.6 42.4 15.7 9.6
+ levels 512 0 0 raw 512 removed 0
+ phrases 4794 steps 7
+peakWS=297275392 peakCommit=1664139264
+gpuBytes=994182672 peak=1045042704
+PASS
+537052 -> 33554432 exact, stored CRC=d602f903
+6916115 -> 33554432 exact, stored CRC=a7cdd0cd
+32033832 -> 33554432 exact, stored CRC=e6502813
+33562656 -> 33554432 exact, stored CRC=4c71b804
+PASS

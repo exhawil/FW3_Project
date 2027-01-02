@@ -8,21 +8,35 @@ if "%1"=="read" (
   echo READER
   exit /b 0
 )
-if "%1"=="reader" (
-  cl /nologo /std:c++20 /O2 /EHsc /W4 /utf-8 /MT /DG4_REFERENCE /DG4_WINDOW=12 read.cpp /Fe:g4read.exe >read.log 2>&1
+set "readWindow=12"
+if "%1"=="reader14" set "readWindow=14"
+if "%1"=="reader" goto reader
+if "%1"=="reader14" goto reader
+goto research
+:reader
+(
+  cl /nologo /std:c++20 /O2 /EHsc /W4 /utf-8 /MT /DG4_REFERENCE /DG4_WINDOW=%readWindow% read.cpp /Fe:g4read.exe >read.log 2>&1
   if errorlevel 1 (type read.log & exit /b 2)
   echo READER
   exit /b 0
 )
+:research
 set "program="
 for %%i in ("" lab cpu) do if "%~1"=="%%~i" set "program=lab"
-if "%1"=="verify" (
-  cl /nologo /std:c++20 /O2 /EHsc /W4 /utf-8 /MD /fsanitize=address /DG4_RECIP /DG4_WINDOW=12 verify.cpp /Fe:verify.exe /link /STACK:8388608 >verify.log 2>&1
+set "verifyWindow=12"
+if "%1"=="verify14" set "verifyWindow=14"
+if "%1"=="verify" goto verify
+if "%1"=="verify14" goto verify
+goto configure
+:verify
+(
+  cl /nologo /std:c++20 /O2 /EHsc /W4 /utf-8 /MD /fsanitize=address /DG4_RECIP /DG4_WINDOW=%verifyWindow% verify.cpp /Fe:verify.exe /link /STACK:8388608 >verify.log 2>&1
   if errorlevel 1 (type verify.log & exit /b 2)
   verify.exe
   if errorlevel 1 exit /b 4
   exit /b 0
 )
+:configure
 set "sources=finder.cu bench.cpp"
 if "%1"=="phase" (set "program=phase"& set "sources=finder.cu clock.cu measure.cpp")
 if "%1"=="book" (set "program=book"& set "sources=finder.cu lags.cu book.cpp")
@@ -42,6 +56,41 @@ set "d70=%d62% -DG4_RECHECK -DG4_DUAL -DG4_FIRST"
 set "d74=%d70% -DG4_TRUST=7"
 if "%1"=="route" (set "program=route"& set "sources=%common% vault.cpp")
 if "%1"=="bundle" (set "program=bundle"& set "sources=%common% bundle.cpp")
+if "%1"=="mapfull" (set "program=mapfull"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_FITTED -DG4_RECIP -DG4_ROBUST -DG4_WINDOW=14 -DG4_FLAT -DG4_ROUTE -Xcompiler /arch:AVX2 scout.cu flat.cu pairs.cu lift.cu mirror.cu bundle.cpp")
+if "%1"=="gputest" (set "program=gputest"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_FITTED -DG4_RECIP -DG4_ROBUST -DG4_WINDOW=14 -DG4_FLAT -DG4_ROUTE -Xcompiler /arch:AVX2 scout.cu flat.cu pairs.cu lift.cu mirror.cu invariants.cpp")
+if "%1"=="map" (set "program=map"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_FITTED -DG4_RECIP -DG4_ROBUST -DG4_WINDOW=14 -DG4_FLAT -DG4_ROUTE -Xcompiler /arch:AVX2 scout.cu flat.cu pairs.cu lift.cu mirror.cu vault.cpp")
+if "%1"=="fitted" (set "program=fitted"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_FITTED -DG4_PROFILE -DG4_RECIP -DG4_ROBUST -DG4_WINDOW=14 -DG4_FLAT -DG4_ROUTE -Xcompiler /arch:AVX2 scout.cu flat.cu pairs.cu lift.cu mirror.cu opaque.cpp")
+if "%1"=="gigabit" (set "program=gigabit"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_RECIP -DG4_ROBUST -DG4_WINDOW=14 -DG4_FLAT -DG4_ROUTE -Xcompiler /arch:AVX2 scout.cu flat.cu pairs.cu lift.cu mirror.cu bundle.cpp")
+if "%1"=="bearingfull" (set "program=bearingfull"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 %common% lift.cu mirror.cu bundle.cpp")
+if "%1"=="broader" (set "program=broader"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_RECIP -DG4_ROBUST -DG4_WINDOW=13 -DG4_FLAT -DG4_ROUTE -Xcompiler /arch:AVX2 scout.cu flat.cu pairs.cu lift.cu mirror.cu bundle.cpp")
+if "%1"=="bearing" (set "program=bearing"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_SAMPLE_TURN=4 -DG4_PROFILE %common% lift.cu mirror.cu opaque.cpp")
+if "%1"=="direction" (set "program=direction"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_MIRROR -DG4_PROFILE %common% lift.cu mirror.cu opaque.cpp")
+if "%1"=="turn" (set "program=turn"& set "sources=-DG4_RECIP -Xcompiler /arch:AVX2 mirror.cu turn_test.cpp")
+if "%1"=="mirror" (set "program=mirror"& set "sources=-DG4_RECIP -Xcompiler /arch:AVX2 mirror_test.cpp")
+if "%1"=="holes" (set "program=holes"& set "sources=-DG4_RECIP -Xcompiler /arch:AVX2 holes_test.cpp")
+if "%1"=="mass" (set "program=mass"& set "sources=-DG4_RECIP -Xcompiler /arch:AVX2 population_test.cpp")
+if "%1"=="isolated" (set "program=isolated"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_INDEPENDENT %common% lift.cu opaque.cpp")
+if "%1"=="levelcheck" (set "program=levelcheck"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED -DG4_PROFILE %common% lift.cu opaque.cpp")
+if "%1"=="levelfull" (set "program=levelfull"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED %common% lift.cu bundle.cpp")
+if "%1"=="levels" (set "program=levels"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_LIFTED %common% lift.cu vault.cpp")
+if "%1"=="lift" (set "program=lift"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS %common% lift.cu lift_test.cpp")
+if "%1"=="hidden" (set "program=hidden"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS %common% vault.cpp")
+if "%1"=="islands" (set "program=islands"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_ISLANDS -DG4_PROFILE %common% opaque.cpp")
+if "%1"=="weak" (set "program=weak"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_BOTH=2 -DG4_PROFILE %common% opaque.cpp")
+if "%1"=="compete" (set "program=compete"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_PROFILE -DG4_BOTH %common% opaque.cpp")
+if "%1"=="graded" (set "program=graded"& set "sources=%d74% -DG4_SELECTIVE -DG4_MESH -DG4_CORRELATE -DG4_PROFILE %common% opaque.cpp")
+if "%1"=="corr" (set "program=corr"& set "sources=-DG4_RECIP -DG4_COMPACT -DG4_LANES=4 -DG4_CORRELATE -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="mesh" (set "program=mesh"& set "sources=%d74% -DG4_PROFILE -DG4_SELECTIVE -DG4_MESH %common% opaque.cpp")
+if "%1"=="packed" (set "program=packed"& set "sources=-DG4_RECIP -DG4_COMPACT -DG4_LANES=4 -DG4_DIRECT -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="four" (set "program=four"& set "sources=-DG4_RECIP -DG4_COMPACT -DG4_LANES=4 -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="lanes" (set "program=lanes"& set "sources=-DG4_RECIP -DG4_COMPACT -DG4_LANES=2 -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="ahead" (set "program=ahead"& set "sources=-DG4_RECIP -DG4_COMPACT -DG4_LOOK=6 -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="tiny" (set "program=tiny"& set "sources=-DG4_RECIP -DG4_COMPACT -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="wider" (set "program=wider"& set "sources=-DG4_RECIP -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="priors" (set "program=priors"& set "sources=-DG4_RECIP -Xcompiler /arch:AVX2 prior_test.cpp")
+if "%1"=="selective" (set "program=selective"& set "sources=%d74% -DG4_PROFILE -DG4_SELECTIVE %common% opaque.cpp")
+if "%1"=="profile" (set "program=profile"& set "sources=%d74% -DG4_PROFILE %common% opaque.cpp")
+if "%1"=="opaque" (set "program=opaque"& set "sources=%d74% %common% opaque.cpp")
 if "%1"=="histcheck" (set "program=histcheck"& set "sources=%d74% %common% invariants.cpp")
 if "%1"=="histfull" (set "program=histfull"& set "sources=%d74% %common% bundle.cpp")
 if "%1"=="hist" (set "program=hist"& set "sources=%d74% %common% vault.cpp")

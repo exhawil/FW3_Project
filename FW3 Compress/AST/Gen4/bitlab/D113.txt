@@ -1,0 +1,2 @@
+valid=35659 refused=8122 divisions=2096128
+PASS

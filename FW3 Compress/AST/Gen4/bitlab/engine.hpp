@@ -2,11 +2,21 @@
 #include "archive.hpp"
 #include "selection.hpp"
 #include "team.hpp"
+#include "gpu_usage.hpp"
 #include "routing.hpp"
+#if defined(G4_MIRROR)
+#include "orientation.hpp"
+#endif
 #include <chrono>
 namespace g4 {
 inline double ticks() {return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 struct Report {
+#if defined(G4_PROFILE)
+    double stages[6]{};
+    u32 attempts[6]{},spend[6]{};
+    u32 paths[32]{};
+    u64 lengths[32]{};
+#endif
 #if defined(G4_ABLATE)
     EditSet policy=Joint;
     u64 changes=0,signs=0,exchange=0,adjust=0,spent=0,saved=0;
@@ -18,6 +28,17 @@ struct Report {
     GpuTimes gpu;
 };
 struct Work {
+#if defined(G4_MIRROR)
+    Bearing orientation;
+#endif
+#if defined(G4_LIFTED)
+    LiftRank lift{};
+    bool explore=false;
+#endif
+#if defined(G4_PROFILE)
+    double stages[6]{};
+    u32 spend[6]{};
+#endif
 #if defined(G4_ABLATE)
     EditSet policy=Joint;
     u32 changes=0,signs=0,exchange=0,adjust=0,spent=0,saved=0;
@@ -35,16 +56,48 @@ struct Engine {
     Across across;
     explicit Engine(u32 threads):cpu(threads),finder(microBatch),across(groupCap){}
     static Packet commit(const Tape &base,const Tape &x,Tape b,u32 mode,Work &job) {
+#if defined(G4_LIFTED)
+        const u32 size=mode==Raw?x.n:b.n;
+        if(job.lift.rule.valid() && job.lift.cost<1.08f*size) {
+            auto trial=encodeLift(x,job.lift.rule);
+            if(byteCount(trial.n)<byteCount(size)) {
+                b=std::move(trial);mode=Lifted;
+            }
+        }
+#endif
         job.model=mode;
         if(job.cut.tier) {
             bool ledger=false;
             b=wrap(job.cut,mode,mode==Raw?x:b,&ledger);
             mode=ledger?Ledger:External;
         }
+#if defined(G4_MIRROR)
+        if(job.orientation.rule.valid() && (mode==Raw || b.n*5>base.n*4)) {
+            auto alt=turned(base,job.orientation.rule);
+            if(byteCount(alt.n)<byteCount(mode==Raw?base.n:std::min(b.n,base.n))) {
+                job.model=Mirrored;
+                return seal(base,alt,Mirrored);
+            }
+        }
+#endif
         if(mode==Raw || byteCount(b.n)>=byteCount(base.n)) return seal(base,base,Raw);
         return seal(base,b,mode);
     }
     static Packet compress(const Tape &base,const Tape &x,const Hits &h,Work &job) {
+#if defined(G4_SAMPLE_TURN)
+        if(job.orientation.strong) {
+            auto b=turned(base,job.orientation.rule);
+            if(b.n*256<base.n*255) {
+                job.model=Mirrored;
+                return seal(base,b,Mirrored);
+            }
+            job.orientation={};
+        }
+#endif
+#if defined(G4_PROFILE)
+        double start=ticks();
+        const auto stage=[&](u32 k){const double now=ticks();job.stages[k]=now-start;start=now;};
+#endif
 #if defined(G4_FIRST)
         const u32 width=x.n>=1024?cadence(x,h):0;
 #if defined(G4_TRUST)
@@ -59,9 +112,16 @@ struct Engine {
 #else
             initial=echo(x,rhythm(x,width),62);
 #endif
-            if(initial.n>x.n/64 && initial.n*5<x.n*4 && x.n>=16384)
+            if(initial.n>x.n/64 && initial.n*5<x.n*4 && x.n>=16384) {
+#if defined(G4_PROFILE)
+                stage(0);
+#endif
                 return commit(base,x,std::move(initial),preferred,job);
+            }
         }
+#endif
+#if defined(G4_PROFILE)
+        stage(0);
 #endif
         Plan p;
 #if defined(G4_ABLATE)
@@ -70,6 +130,9 @@ struct Engine {
         makePlan(x,h,p);
 #endif
         job.steps=p.steps.size();job.entries=p.phrases.size();
+#if defined(G4_PROFILE)
+        stage(1);
+#endif
 #if defined(G4_ROUTE)
         const bool skip=quiet(x,p);
         const u32 law=skip?0:chooseLaw(x,p);
@@ -78,12 +141,47 @@ struct Engine {
         const u32 law=chooseLaw(x,p);
 #endif
         job.law=law;
+#if defined(G4_PROFILE)
+        stage(2);
+#endif
         Tape b;
         u32 mode=Raw;
+#if defined(G4_MESH)
+        u32 literalBits=0;
+        for(auto &m:p.phrases) literalBits+=m.literal;
+        if(!skip && law && x.n>65536 && literalBits>x.n*2/3) {
+#if defined(G4_CORRELATE)
+            const int score=correlation(x);
+            const u32 id=score>=64?10:score>=12?5:12;
+#else
+            const u32 id=law>=16?10:5;
+#endif
+#if defined(G4_ISLANDS)
+            b=patchMesh(x,p,id,mode);
+            if(byteCount(b.n)>=byteCount(x.n)) mode=Raw;
+#else
+            b=mesh(x,id);
+            if(byteCount(b.n)<byteCount(x.n)) mode=Mesh;
+#endif
+#if defined(G4_BOTH)
+            if(G4_BOTH==1 || law<16) {
+                const auto refSize=byteCount(mode==Raw?x.n:b.n);
+                auto ref=weave(x,p,7,false,15,nullptr,law);
+                if(byteCount(ref.n)<refSize) {
+                    b=std::move(ref);
+                    mode=law>=16?Blended:Joined;
+                }
+            }
+#endif
+        } else
+#endif
         if(!skip && (law || (!p.phrases.empty() && p.phrases[0].distance))) {
             b=weave(x,p,7,false,15,nullptr,law);
             if(byteCount(b.n)<byteCount(x.n)) mode=law>=16?Blended:law?Joined:Script;
         }
+#if defined(G4_PROFILE)
+        stage(3);
+#endif
 #if defined(G4_ROUTE)
         auto accept=[&](Tape trial,u32 tag) {
             if(byteCount(trial.n)<byteCount(mode==Raw?x.n:b.n)) {
@@ -117,22 +215,39 @@ struct Engine {
         }
 #endif
 #endif
+#if defined(G4_PROFILE)
+        stage(4);
+#endif
 #if defined(G4_RECHECK)
         // Keep the joint parse as a candidate. A cheaper asymmetric step
         // can still spoil a better path several operations further ahead.
         if(mode<Echo && p.steps.size()>=8) {
             u32 unstable=0;
             for(auto s:p.steps) unstable+=s.a && s.b && s.a!=s.b;
-            if(unstable>=3) {
+#if defined(G4_SELECTIVE)
+            const u32 cost=mode==Raw?x.n:b.n;
+            // Rebuilding the literal model to reconsider just a few steps
+            // is expensive. Spend this pass where decisions are dense.
+            const bool retry=unstable>=3 && (cost<x.n*3/4 || unstable*4096>x.n);
+#else
+            const bool retry=unstable>=3;
+#endif
+            if(retry) {
                 Plan other;
                 makePlan(x,h,other,true,Separate);
                 const auto alt=chooseLaw(x,other);
                 auto trial=weave(x,other,7,false,15,nullptr,alt);
                 if(byteCount(trial.n)<byteCount(mode==Raw?x.n:b.n)) {
+#if defined(G4_PROFILE)
+                    job.spend[5]=byteCount(mode==Raw?x.n:b.n)-byteCount(trial.n);
+#endif
                     b=std::move(trial);p=std::move(other);
                     job.law=alt;job.steps=p.steps.size();job.entries=p.phrases.size();
                     mode=alt>=16?Blended:alt?Joined:Script;
                 }
+#if defined(G4_PROFILE)
+                stage(5);
+#endif
             }
         }
 #endif
@@ -209,6 +324,9 @@ struct Engine {
                     x[i]=std::move(r.rest);
                     r.rest.n=x[i].n;
                 } else x[i]=std::move(base[i]);
+#if defined(G4_LIFTED)
+                tasks[i].explore=suitableLift(x[i]);
+#endif
             };
 #if !defined(G4_FLAT)
             cpu.work(n,prepare);
@@ -223,6 +341,13 @@ struct Engine {
 #endif
                 const double t4=ticks();
                 const auto hits=finder.run(std::span(x).subspan(first,m),{32,1,0},stats.gpu);
+#if defined(G4_MIRROR)
+                directions(std::span(base).subspan(first,m),std::span(x).subspan(first,m),
+                           std::span(tasks).subspan(first,m),hits);
+#endif
+#if defined(G4_LIFTED)
+                learnLifts(std::span(x).subspan(first,m),std::span(tasks).subspan(first,m));
+#endif
 #if defined(G4_ROUTE)
                 std::vector<Hint> hints(m);
                 learnPairs(std::span(x).subspan(first,m),hits,hints);
@@ -247,6 +372,13 @@ struct Engine {
                 const auto &w=tasks[i];
                 const auto &f=frames[at+i];
                 const bool shared=f.mode==External || f.mode==Ledger;
+#if defined(G4_PROFILE)
+                const u32 who=f.mode==Raw?Raw:w.model;
+                ++stats.paths[who];stats.lengths[who]+=f.data.size();
+                for(int j=0;j<6;++j) {
+                    stats.stages[j]+=w.stages[j];stats.attempts[j]+=w.stages[j]>0;stats.spend[j]+=w.spend[j];
+                }
+#endif
 #if defined(G4_ABLATE)
                 stats.attempts+=w.attempt;
                 if(f.mode!=Raw) {

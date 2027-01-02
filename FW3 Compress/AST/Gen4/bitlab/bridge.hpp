@@ -7,6 +7,9 @@
 #include "alphabet.hpp"
 #include "synthetic.hpp"
 #include "echo.hpp"
+#include "meshcut.hpp"
+#include "lift.hpp"
+#include "mirror.hpp"
 
 namespace g4 {
 struct Trace {
@@ -161,6 +164,10 @@ inline Tape decode(View b) {
     case Cursors: out=undoEcho(e,true);break;
     case Trust: out=undoTrusted<3>(e);break;
     case HistTrust: out=undoTrusted<7>(e);break;
+    case Mesh: out=undoMesh(e);break;
+    case PatchMesh: out=undoPatchMesh(e);break;
+    case Lifted: out=undoLift(e);break;
+    case Mirrored: out=undoMirrorMesh(e);break;
     case Exact:case Delta:case Bridge: out=decodeLinks(e);break;
     default: throw std::runtime_error("unknown G4 mode");
     }

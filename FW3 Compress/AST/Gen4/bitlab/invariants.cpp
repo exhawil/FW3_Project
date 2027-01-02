@@ -17,6 +17,15 @@ void packed(Engine &e) {
         for(u32 j=0;j<16;++j) v.push_back(shifted(x,j&7,j>=8));
         GpuTimes ms;
         auto h=e.finder.run(v,{32,1,0},ms);
+        std::vector<Work> jobs(v.size());
+#if defined(G4_LIFTED)
+        for(u32 i=0;i<v.size();++i) jobs[i].explore=suitableLift(v[i]);
+        learnLifts(std::span(v),std::span(jobs));
+#endif
+#if defined(G4_MIRROR)
+        std::vector<Tape> originals(v.size());
+        directions(std::span(originals),std::span(v),std::span(jobs),h);
+#endif
         std::vector<Hint> hint(v.size());
         learnPairs(v,h,hint);
         Bytes first;
@@ -24,7 +33,7 @@ void packed(Engine &e) {
             require(v[i]==x && std::memcmp(h+i,h,sizeof(Hits))==0);
             require(hint[i].pair.a==hint[0].pair.a && hint[i].pair.b==hint[0].pair.b &&
                     hint[i].pair.truth==hint[0].pair.truth && hint[i].pair.gain==hint[0].pair.gain);
-            Work w;
+            Work &w=jobs[i];
             w.hint=hint[i];
             const auto p=e.compress(v[i],v[i],h[i],w);
             if(i==0) first=p.data;
@@ -83,6 +92,46 @@ Bytes deterministic(u32 threads,const Bytes &src) {
     std::printf("threads=%u archive=%zu crc=%08x\n",threads,b.size(),crc32c(b));
     return b;
 }
+#if G4_WINDOW==14 && defined(G4_FLAT)
+void testTop() {
+    const u32 cap=groupCap,last=cap-1;
+    const u32 root=last-9;
+    Bytes data(size_t(cap)*blockBytes);
+    const auto source=noise(frameBits,2218637);
+    auto write=[&](u32 i,const Tape &x) {
+        auto b=x.bytes();require(b.size()==blockBytes);
+        std::memcpy(data.data()+size_t(i)*blockBytes,b.data(),blockBytes);
+    };
+    write(root,source);
+    for(u32 j=0;j<8;++j) {
+        Tape variant(frameBits);variant.put(0,j);
+        variant.append(source,0,frameBits-j);
+        write(last-7+j,variant);
+    }
+    std::vector<Borrowed> parts(cap);
+    for(u32 i=0;i<cap;++i) parts[i]=Borrowed(View(data).subspan(size_t(i)*blockBytes,blockBytes));
+    Across across(groupCap);
+    across.begin(data);
+    const auto hits=across.batch(last-7,8);
+    u32 high=0;
+    for(u32 j=0;j<8;++j) {
+        OutsidePlan p;
+        const u32 i=last-7+j;
+        stripPlan(parts[i],std::span(parts).first(i),hits[j],p);
+        require(!p.path.empty() && p.path.front().source==Address(root)*frameBits);
+        require(p.path.front().pos==j && p.path.front().len==frameBits-j);
+        for(u32 k=0;k<words;++k) {
+            const auto a=hits[j].at(k);
+            if(a) {
+                require(a>UINT32_MAX && a-1==Address(root)*frameBits+k*64+63-j);
+                ++high;
+            }
+        }
+    }
+    require(high>8000);
+    std::printf("1GiB high address hits=%u 8 shifts OK\n",high);
+}
+#endif
 }
 int main() try {
     using namespace g4;
@@ -91,5 +140,10 @@ int main() try {
     auto x=load(file(1,0),0,blockBytes*257+357);
     auto a=deterministic(1,x),b=deterministic(20,x);
     require(a==b);
+#if G4_WINDOW==14 && defined(G4_FLAT)
+    testTop();
+#endif
+    std::printf("device remaining=%zu peak=%zu\n",gpuUsage.live.load(),gpuUsage.peak.load());
+    require(!gpuUsage.live.load());
     std::puts("PASS");
 } catch(const std::exception &e) {std::fprintf(stderr,"FAILED %s\n",e.what());return 1;}

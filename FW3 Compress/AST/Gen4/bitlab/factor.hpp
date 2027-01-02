@@ -16,7 +16,7 @@ inline std::vector<u32> assign(std::span<const OutsidePlan> graph,u32 threshold)
         level[i]=(maxLevel+1)*i/n;
         const u32 minimum=std::max(threshold,graph[i].limit);
         for(const auto &s:graph[i].path) if(s.len>=minimum) {
-            const u32 j=s.source/frameBits;
+            const u32 j=u32(s.source/frameBits);
             require(j<i);
             if(!weight[j]) touched.push_back(j);
             weight[j]+=s.len-minimum*2/3;
@@ -120,11 +120,13 @@ template<class Source> inline Tape uncut(Envelope &e,u32 index,std::span<Source>
     u32 end=0,missing=0;
     for(u32 j=0;j<count;++j) {
         if(e.mode!=Ledger) {
-            const u32 gap=r.gamma()-1,source=r.get(extBits),len=95+r.gamma();
+            const u32 gap=r.gamma()-1;
+            const auto source=readAddress(r);
+            const u32 len=95+r.gamma();
             v[j]={end+gap,source,len};
         }
         const auto [position,source,len]=v[j];
-        const u32 base=source/frameBits,pos=source%frameBits;
+        const u32 base=u32(source/frameBits),pos=u32(source%frameBits);
         require(base<index && base<earlier.size() && levels[base]<tier);
         require(pos+len<=earlier[base].n && end<=position && position+len<=e.n);
         end=position+len;missing+=len;
@@ -139,6 +141,9 @@ template<class Source> inline Tape uncut(Envelope &e,u32 index,std::span<Source>
     else if(mode==Cursors) rest=undoEcho(inner,true);
     else if(mode==Trust) rest=undoTrusted<3>(inner);
     else if(mode==HistTrust) rest=undoTrusted<7>(inner);
+    else if(mode==Mesh) rest=undoMesh(inner);
+    else if(mode==PatchMesh) rest=undoPatchMesh(inner);
+    else if(mode==Lifted) rest=undoLift(inner);
     else if(mode==Vocab) rest=decodeAlphabet(inner);
     else {
         require(mode==Weave || mode==ScoutWeave || mode==Script || mode==Joined || mode==Blended);
@@ -150,7 +155,7 @@ template<class Source> inline Tape uncut(Envelope &e,u32 index,std::span<Source>
         const u32 gap=s.pos-x.n;
         x.append(rest,pos,gap);
         pos+=gap;
-        x.append(earlier[s.source/frameBits],s.source%frameBits,s.len);
+        x.append(earlier[s.source/frameBits],u32(s.source%frameBits),s.len);
     }
     x.append(rest,pos,size-pos);
     require(x.n==e.n && x.crc()==e.crc);

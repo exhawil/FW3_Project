@@ -4,15 +4,31 @@ namespace g4 {
 #ifndef G4_WINDOW
 #define G4_WINDOW 7
 #endif
-static_assert(G4_WINDOW>=7 && G4_WINDOW<=12);
+static_assert(G4_WINDOW>=7 && G4_WINDOW<=14);
+using Address=std::conditional_t<(G4_WINDOW>13),u64,u32>;
 constexpr u32 groupCap=1u<<G4_WINDOW, microBatch=128;
 #if defined(G4_FLAT)
-using Mark=u32;
+using Mark=Address;
 #else
 using Mark=std::conditional_t<(G4_WINDOW>7),u64,u32>;
 #endif
-struct Outside {Mark loc[words];};
-constexpr u32 extBits=19+G4_WINDOW, extMask=(1u<<extBits)-1;
+#if G4_WINDOW>13 && defined(G4_FLAT)
+struct Outside {
+    u32 loc[words],high[words/32];
+    Mark at(u32 k) const {return loc[k]|(u64((high[k>>5]>>(k&31))&1)<<32);}
+};
+#else
+struct Outside {Mark loc[words];Mark at(u32 k) const {return loc[k];}};
+#endif
+constexpr u32 extBits=19+G4_WINDOW;
+constexpr Address extMask=Address(lo(extBits));
+inline Address readAddress(Reader &r) {
+    if constexpr(extBits<=32) return r.get(extBits);
+    else {
+        const auto low=r.get(32);
+        return Address(low|(u64(r.get(extBits-32))<<32));
+    }
+}
 struct Across {
     u32 capacity;
     void *samples=nullptr,*pack=nullptr,*index=nullptr,*marks=nullptr,*host=nullptr;
@@ -22,6 +38,8 @@ struct Across {
     Across(const Across&)=delete;
 #if defined(G4_FLAT)
     u32 frames=0,last=0;
+    size_t inputBytes=0,slotBytes=0;
+    u32 activeBits=0;
     void begin(View data);
     const Outside *batch(u32 first,u32 count);
 #else
@@ -29,7 +47,7 @@ struct Across {
 #endif
 #endif
 };
-struct Strip { u32 pos,source,len; };
+struct Strip { u32 pos;Address source;u32 len; };
 struct OutsidePlan {
     std::vector<Strip> path;
     u32 total=0,stamp=0,depth=0,limit=0;
@@ -87,12 +105,13 @@ template<class Source> inline void stripPlan(const Source &x,std::span<Source> f
     u32 end=0;
     plan={};
     for(u32 k=0;k<wordCount(x.n);++k) {
-        const Mark token=h.loc[k];
+        const Mark token=h.at(k);
         if(!token) continue;
 #if defined(G4_FLAT)
         const u32 p=64*k+63;
         if(p<end) continue;
-        const u32 q=token-1,ref=q/frameBits,src=q%frameBits;
+        const Address q=token-1;
+        const u32 ref=u32(q/frameBits),src=u32(q%frameBits);
         require(ref<frames.size() && src<frames[ref].n && p<x.n);
         const auto &base=frames[ref];
         require(!((x.at(p)^base.at(src))&1));

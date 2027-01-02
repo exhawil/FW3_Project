@@ -12,6 +12,7 @@ struct Scout {
 #if defined(G4_GPU)
     explicit Scout(u32 n);
     ~Scout();
+    void release() noexcept;
     Scout(const Scout&)=delete;
     const Hits *run(std::span<const Tape> x,Policy rule,GpuTimes &tm);
 #endif

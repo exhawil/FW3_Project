@@ -30,14 +30,19 @@ void memory() {
 #endif
 }
 }
-int main(int argc,char **argv) try {
+#include "publish.hpp"
+#ifdef _WIN32
+int wmain(int argc,g4::Arg **argv) try {
+#else
+int main(int argc,g4::Arg **argv) try {
+#endif
     using namespace g4;
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    if(argc<2) {
+    if(argc<2 || fs::path(argv[1])=="--help") {
         std::puts("vault bench [bytes] [id] [minbits] [save] [first] [count]\nvault pack <input> <output>");
         return 0;
     }
-    const std::string cmd=argv[1];
+    const auto cmd=fs::path(argv[1]).string();
     const double t=now();
     Engine engine(20);
     if(cmd=="pack" && argc==4) {
@@ -48,7 +53,7 @@ int main(int argc,char **argv) try {
         Report stats;
         const auto b=engine.pack(x,stats);
         require(restore(b,20)==x);
-        writeBytes(output,b);
+        publish(output,b);
         std::printf("%zu -> %zu\n",x.size(),b.size());
         return 0;
     }
@@ -66,5 +71,6 @@ int main(int argc,char **argv) try {
         profile(engine,i,src,minimum,save?"group"+std::to_string(i)+".g4b":"");
     }
     memory();
+    std::printf("gpuBytes=%zu peak=%zu\n",gpuUsage.live.load(),gpuUsage.peak.load());
     std::puts("PASS");
 } catch(const std::exception &e) {std::fprintf(stderr,"FAILED %s\n",e.what());return 1;}

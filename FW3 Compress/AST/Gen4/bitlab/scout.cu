@@ -1,5 +1,5 @@
 #include "scout.hpp"
-#include <cuda_runtime.h>
+#include "gpu_buffer.cuh"
 #include <string>
 namespace g4 {
 namespace {
@@ -50,19 +50,26 @@ __global__ void scan(const Row *rows,u32 *tables,Hits *result,Policy policy) {
 Scout::Scout(u32 n) {
     require(n && n<=256);
     capacity=n;
-    check(cudaMallocHost(&packed,n*sizeof(Row)));
-    check(cudaMallocHost(&delivery,n*sizeof(Hits)));
-    check(cudaMalloc(&input,n*sizeof(Row)));
-    check(cudaMalloc(&tables,n*slotCount*sizeof(u32)));
-    check(cudaMalloc(&output,n*sizeof(Hits)));
-    for(auto &v:clock) {
-        cudaEvent_t e;check(cudaEventCreate(&e));v=e;
-    }
+    try {
+        check(cudaMallocHost(&packed,n*sizeof(Row)));
+        check(cudaMallocHost(&delivery,n*sizeof(Hits)));
+        input=allocateDevice(n*sizeof(Row));
+        tables=allocateDevice(n*slotCount*sizeof(u32));
+        output=allocateDevice(n*sizeof(Hits));
+        for(auto &v:clock) {
+            cudaEvent_t e;check(cudaEventCreate(&e));v=e;
+        }
+    } catch(...) {release();throw;}
 }
-Scout::~Scout() {
-    cudaFreeHost(packed);cudaFreeHost(delivery);cudaFree(input);cudaFree(tables);cudaFree(output);
-    for(auto e:clock) cudaEventDestroy(static_cast<cudaEvent_t>(e));
+void Scout::release() noexcept {
+    if(packed) cudaFreeHost(packed);
+    if(delivery) cudaFreeHost(delivery);
+    freeDevice(input,capacity*sizeof(Row));
+    freeDevice(tables,capacity*slotCount*sizeof(u32));
+    freeDevice(output,capacity*sizeof(Hits));
+    for(auto e:clock) if(e) cudaEventDestroy(static_cast<cudaEvent_t>(e));
 }
+Scout::~Scout() {release();}
 const Hits *Scout::run(std::span<const Tape> x,Policy rule,GpuTimes &tm) {
     require(rule.width>=24 && rule.width<=32 && rule.level<=4 && rule.hole<=24);
     const u32 n=u32(x.size());

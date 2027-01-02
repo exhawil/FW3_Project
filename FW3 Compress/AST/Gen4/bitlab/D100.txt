@@ -1,0 +1,49 @@
+controls=8
+headers 13688889 1773308 crc=61aa8e08
+ ms 79.587 40.583 rate 172.00 337.30
+ raw 0 gain 209/209 shared 0 cut 0
+headers1 3076303 2831116 crc=6ad20517
+ ms 28.572 16.023 rate 107.67 191.99
+ raw 0 gain 47/47 shared 0 cut 0
+headers9 1889621 1841804 crc=26d5806d
+ ms 14.749 3.742 rate 128.12 504.92
+ raw 0 gain 29/29 shared 0 cut 0
+jpeg 1602752 1586184 crc=828998a3
+ ms 14.523 5.431 rate 110.36 295.12
+ raw 0 gain 25/25 shared 0 cut 0
+libs 47997402 10610328 crc=d6435fff
+ ms 370.405 145.771 rate 129.58 329.26
+ raw 0 gain 733/733 shared 0 cut 0
+libs1 14864747 13152503 crc=70ce3506
+ ms 122.866 62.898 rate 120.98 236.33
+ raw 0 gain 227/227 shared 0 cut 0
+libs9 10440984 10135401 crc=e6a8625d
+ ms 68.321 20.532 rate 152.82 508.52
+ raw 0 gain 160/160 shared 0 cut 0
+photos 23558223 22902801 crc=a0636194
+ ms 193.422 70.990 rate 121.80 331.85
+ raw 17 gain 342/360 shared 0 cut 0
+PASS
+controls=7
+edited 8388608 5058910 crc=c89ae5d2
+ ms 31.303 5.659 rate 267.98 1482.40
+ raw 0 gain 128/128 shared 0 cut 0
+noise 16777216 16781344 crc=f580d19d
+ ms 29.914 4.833 rate 560.85 3471.46
+ raw 256 gain 0/256 shared 0 cut 0
+plain 67108864 24535980 crc=39a179c5
+ ms 600.569 259.680 rate 111.74 258.43
+ raw 0 gain 1024/1024 shared 0 cut 0
+stream 32968975 29587899 crc=3ea1acaa
+ ms 268.775 139.768 rate 122.66 235.88
+ raw 0 gain 504/504 shared 0 cut 0
+zip1 32969080 29588540 crc=c1fb7455
+ ms 262.810 160.181 rate 125.45 205.82
+ raw 0 gain 504/504 shared 0 cut 0
+zip6 25300993 24936094 crc=554657eb
+ ms 200.999 72.614 rate 125.88 348.43
+ raw 106 gain 279/387 shared 0 cut 0
+zip9 24906039 24569378 crc=8f74c3a2
+ ms 183.273 64.983 rate 135.90 383.27
+ raw 106 gain 270/381 shared 0 cut 0
+PASS

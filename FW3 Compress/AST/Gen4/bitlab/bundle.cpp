@@ -124,6 +124,7 @@ int main(int argc,char **argv) try {
     require(restore(engine.pack(warm,tmp),1)==warm);
     std::printf("workers=20 init=%.2f catalog=G4C1\n",now()-t);
     for(u32 i=first;i<first+count;++i) panel(engine,i,save);
+    std::printf("gpuBytes=%zu peak=%zu\n",gpuUsage.live.load(),gpuUsage.peak.load());
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS p{};
     require(K32GetProcessMemoryInfo(GetCurrentProcess(),&p,sizeof(p))!=0);

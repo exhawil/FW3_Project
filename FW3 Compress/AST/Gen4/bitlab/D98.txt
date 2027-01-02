@@ -1,0 +1,27 @@
+workers=20 init=168.59 catalog=G4C1
+01-easy files=1000 src=610000000 meta=26016
+ bytes=43290136 crc=2cdc2d2d source=ea9ff783
+ ms 2318.598 1075.186 rate 263.09 567.34
+ time 1.2 267.2 74.0 735.5 1204.5 11.8
+ levels 2125 3760 3424 raw 0 removed 1284415982
+ phrases 40002 steps 22436
+02-medium files=1000 src=610000000 meta=26016
+ bytes=175108454 crc=c95bec35 source=8c88b2c7
+ ms 4090.411 2112.973 rate 149.13 288.69
+ time 1.2 296.3 100.8 650.0 2926.4 50.0
+ levels 1241 3344 4724 raw 0 removed 2042705188
+ phrases 2460329 steps 4322409
+03-hard files=1000 src=610000000 meta=26016
+ bytes=557956552 crc=e46f33fc source=d6068b21
+ ms 3198.051 606.774 rate 190.74 1005.32
+ time 1.0 392.5 64.6 526.4 1951.9 187.7
+ levels 4380 2522 2407 raw 1403 removed 294422311
+ phrases 2593793 steps 1542690
+04-random files=1000 src=610000000 meta=26016
+ bytes=610149854 crc=838dc5ab source=5532b804
+ ms 1476.602 182.294 rate 413.11 3346.24
+ time 1.0 222.3 145.0 548.2 319.6 169.9
+ levels 9309 0 0 raw 9307 removed 0
+ phrases 87880 steps 530
+peakWS=2028470272 peakCommit=4382437376
+PASS
