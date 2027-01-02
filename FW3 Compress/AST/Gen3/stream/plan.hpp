@@ -23,7 +23,8 @@ template<class T> inline T get(const B* s){T v;std::memcpy(&v,s,sizeof v);return
 template<class T> inline void put(B* s,T v){std::memcpy(s,&v,sizeof v);}
 inline U load(const B* s){return get<U>(s);}
 inline uint64_t key(const B* p){return get<uint64_t>(p);}
-enum Kind:B {Duo,Raw,Cycle,Linear,Pages,Repair,Direct,Linked,Bundle,Short};
+enum Kind:B {Duo,Raw,Cycle,Linear,Pages,Repair,Direct,Linked,Bundle,Short,DiffMap=12,Shrink=14,Past=15,PastMany=16,Strata=17};
+inline bool pastKind(B kind){return kind==Past || kind==PastMany;}
 inline bool linkedKind(B kind){return kind==Linked || kind==Bundle;}
 struct Plan {
     Kind kind=Duo;

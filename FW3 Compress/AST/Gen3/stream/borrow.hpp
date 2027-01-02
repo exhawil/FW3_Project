@@ -75,28 +75,79 @@ struct Scout {
         return k;
 #endif
     }
+    // Immutable observed seeds use 17 table bits, 8 tag bits and 5 offset bits.
+    // Replace each seed in order with its exact preceding record (or zero)
+    // and its own offset. Extension and span selection can then run per job.
+    static constexpr U cap=frame/509;
+    static_assert(cap<(1u<<14) && cohort<32);
+    static void commit(auto jobs){
+        // Match the sequential early stop. Without an early hit, discard
+        // speculative later spans. An empty cohort cannot export its table.
+        bool found=false;size_t examined=0;
+        for(auto& j:jobs)if(structured(j.raw)){
+            if(!found && examined>=std::max<size_t>(3,(jobs.size()+2)/3))j.borrow={};
+            ++examined;
+            if(j.borrow.length)found=true;
+        }
+    }
+    void resolve(auto jobs,U* rows){
+        need(jobs.size()<=cohort && rows);
+        slots=std::make_unique<U[]>(1u<<17);
+        for(U id=0;id<jobs.size();++id){
+            auto x=jobs[id].raw;
+            need(x.size()<=frame);
+            if(!structured(x))continue;
+            auto row=rows+id*cap;
+            for(U k=0;(k+1)*509+46<=x.size();++k){
+                U code=row[k],dx=code&31,tag=(code<<19)&0xff000000u;
+                auto& cell=slots[code>>13];
+                U old=cell;
+                cell=tag|((id+1)<<19)|(k<<5)|dx;
+                row[k]=((old^tag)>>24 || !old || ((old>>19)&31)>id)?0:((old&0xffffffu)|(dx<<24));
+            }
+        }
+    }
+    static void prime(View x,U lane,U* row){
+        need(lane<cohort && x.size()<=frame && row);
+        constexpr U step=509,jump=step*40503u>>16;
+        U slope=(lane+1)*jump%step;
+        auto at=[&](U k){return k*step+k*slope%step;};
+        auto p=x.data();
+        for(U k=0;(k+1)*step+46<=x.size();++k){
+            constexpr U d=8;
+            if((k+d+1)*step+64<=x.size()){
+                auto q=(const char*)p+at(k+d);
+                _mm_prefetch(q,_MM_HINT_T0);
+                _mm_prefetch(q+64,_MM_HINT_T0);
+            }
+            U i=at(k),dx=landmark(p+i);
+            auto h=key(p+i+dx)*0x9e3779b185ebca87ULL;
+            row[k]=U(h>>47)<<13 | ((U(h)>>19)&0x1fe0) | dx;
+        }
+    }
     template<U step,bool selective=false,bool witness=false,bool multi=false,bool local=false,
-             U capacity=4,U minimum=16384> void scan(auto jobs,auto publish){
+             U capacity=4,U minimum=16384,bool cached=false> void scan(auto jobs,auto publish,const U* rows=nullptr,U single=0){
         constexpr U shift=local?5:0,cells=1u<<17,div=1u<<14,mask=(1u<<(19+shift))-1;
         static_assert(frame/step<div);
         need(jobs.size()<=cohort);
+        if constexpr(cached)need(rows && single<jobs.size() && jobs[single].raw.size()<=frame);
         bool ready=false;
         bool found=false;
         size_t examined=0;
-        for(U id=0;id<jobs.size();++id){
+        for(U id=cached?single:0;id<(cached?single+1:jobs.size());++id){
             if(id)publish(id);
             auto& job=jobs[id];
             job.borrow={};
             auto x=job.raw;
             if(!structured(x))continue;
-            if constexpr(selective){
+            if constexpr(selective && !cached){
                 // Stop spending a full dictionary pass on a cohort with
                 // no useful hits in its first third. Remaining decisions
                 // were initialized to "independent" before dispatch.
                 if(!found && examined>=std::max<size_t>(3,(jobs.size()+2)/3))break;
                 ++examined;
             }
-            if(!ready){
+            if constexpr(!cached)if(!ready){
                 if(!slots)slots=std::make_unique_for_overwrite<U[]>(cells);
                 std::fill_n(slots.get(),cells,0u);
                 ready=true;
@@ -110,18 +161,26 @@ struct Scout {
             auto p=x.data();
             U end=0,attempts=0,waste=0,compared=0;
             for(U k=0;(k+1)*step+(local?46:15)<=x.size();++k){
-#if defined(__AVX2__) || defined(_M_AVX2)
-                if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
-#endif
-                U i=at(k,id),dx=0;
-                if constexpr(local){dx=landmark(p+i);i+=dx;}
-                auto bits=key(p+i);
-                auto hash=bits*0x9e3779b185ebca87ULL;
-                auto& slot=slots[hash>>47];
-                U old=slot,tag=U(hash)&~mask;
-                slot=tag|(((id+1)*div+k)<<shift)|dx;
-                if(((old^tag)&~mask) || !old || i<end ||
-                   (local && (waste>=524288 || compared>=2*x.size())))continue;
+                U i=0,old=0;uint64_t bits;
+                if constexpr(cached){
+                    static_assert(local && step==509);
+                    old=rows[id*cap+k];
+                    if(!old)continue;
+                    i=at(k,id)+(old>>24);
+                    if(i<end)continue;
+                    if(waste>=524288 || compared>=2*x.size())break;
+                    bits=key(p+i);
+                }else{
+                    if((k+17)*step<=x.size())_mm_prefetch((const char*)(p+at(k+16,id)),_MM_HINT_T0);
+                    i=at(k,id);U dx=0;
+                    if constexpr(local){dx=landmark(p+i);i+=dx;}
+                    bits=key(p+i);auto h=bits*0x9e3779b185ebca87ULL;
+                    auto& slot=slots[h>>47];old=slot;
+                    U tag=U(h)&~mask;
+                    slot=tag|(((id+1)*div+k)<<shift)|dx;
+                    if(((old^tag)&~mask) || !old || i<end ||
+                       (local && (waste>=524288 || compared>=2*x.size())))continue;
+                }
                 U lane=((old&mask)>>shift)/div-1;
                 if(lane>=id)continue;
                 auto y=jobs[lane].raw;

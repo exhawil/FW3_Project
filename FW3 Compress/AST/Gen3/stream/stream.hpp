@@ -82,27 +82,45 @@ struct Packets {
         previous=jobs.size();
     }
 };
+inline size_t quota(View x,fringe::Budget budget){
+    if(budget.width<2 || x.size()<frame || !words::choose(x))return frame;
+    constexpr size_t unit=128u<<10;
+    auto cap=[&](size_t width){
+        size_t target=std::min<size_t>({width,x.size()/(1u<<20),slots});
+        return std::min(frame,((x.size()-1)/target/unit+1)*unit);
+    };
+    size_t lanes=2*size_t(budget.width);
+    auto standard=cap(lanes);
+    // Never remove jobs if all workers have a second job.
+    // Coarsen only queues that already have an incomplete wave.
+    if(!budget.adaptive || lanes>slots || x.size()>(lanes-1)*standard || !fringe::repeated(x))
+        return standard;
+    return cap((budget.width*9+2)/5);
+}
 struct Batch {
+    Prefix prefix;
     std::vector<Job> jobs;
     std::array<U,slots> codes{};
     size_t count=0;
     // The region experiment is instantiated only by parcel and its checks.
     template<bool regions=false,class T>
-    void plan(std::span<T> data,Counts& stats){
+    void plan(std::span<T> data,Counts& stats,fringe::Budget width={}){
         std::array<uint64_t,slots> anchors{};
         jobs.clear();count=0;
+        auto maximum=quota(data,width);
+        prefix=Prefix{};
         size_t parent=0,forced=0;
         while(!data.empty()){
             need(count<slots);
             bool fresh=!parent;
-            if(fresh)parent=std::min(data.size(),frame);
+            if(fresh)parent=std::min(data.size(),maximum);
             size_t n=parent;
             if(forced){
                 n=forced;forced=0;
-            }else if(count+1+(data.size()-parent+frame-1)/frame<slots){
+            }else if(count+1+(data.size()-parent+maximum-1)/maximum<slots){
                 n=boundary(data.first(parent));
                 // Reserve both optional cuts and all still-unseen frames.
-                if constexpr(regions)if(fresh && count+3+(data.size()-parent+frame-1)/frame<=slots){
+                if constexpr(regions)if(fresh && count+3+(data.size()-parent+maximum-1)/maximum<=slots){
                     auto region=regionalCut(data.first(parent));
                     if(region.end){
                         need(region.begin<region.end && region.end<=parent);
@@ -179,7 +197,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
         }
         readDone.store(true,std::memory_order_relaxed);
         g->local={};
-        g->batch.template plan<regions>(data,g->local);
+        g->batch.template plan<regions>(data,g->local,pool.wordWidth());
         if(!prepare)return;
         auto jobs=std::span<Job>(g->batch.jobs);
         while(!jobs.empty()){
@@ -248,7 +266,7 @@ inline Counts pack(auto& src,auto& dst,auto& pool){
             if(total>=n*3/4 && moved>=4*frame)pool.realign({shifts.data(),index});
         }
         first=false;
-        for(auto& j:batch.jobs)if(linkedKind(j.wire()[11])){
+        for(auto& j:batch.jobs)if(linkedKind(j.wire()[11]) || pastKind(j.wire()[11])){
             ++stats.links;stats.omitted+=j.borrow.length;
         }
         std::array<B,12+4*slots> info;
@@ -336,6 +354,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
     need(left==dst.expected);
     constexpr size_t extra=2*frame,split=groupBytes-extra;
     std::unique_ptr<B[]> buffer,spare;
+    View prior;
     bool lastSpare=false;
     B* buf=nullptr;
     WriteFence fence;
@@ -402,6 +421,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
                 need(len && len<=frame && len<=n-pos);
                 auto& job=batch.jobs.emplace_back();
                 job.restored={buf+pos,len};
+                job.prior=prior;
                 job.encoded=packet;
                 job.length=code;
                 pos+=len;
@@ -426,7 +446,11 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
         }
         lastSpare=tail!=nullptr;
         stats.jobs+=batch.jobs.size();
-        pool.run(batch.jobs,Islands,false,pending.valid()?&fence:nullptr);
+        if constexpr(borrow && directOut && requires{pool.submit(batch,offsets,buf);}){
+            static_assert(requires{dst.keepsPrior();});
+            pool.submit(batch,offsets,buf);
+            left-=n;prior={buf,n};continue;
+        }else pool.run(batch.jobs,Islands,false,pending.valid()?&fence:nullptr);
         // Aliases may occupy ranges that no decode job has claimed.
         if(pending.valid())pending.get();
         for(size_t i=0;i<batch.count;++i)if(batch.codes[i]&alias){
@@ -436,6 +460,7 @@ inline Counts unpack(auto& src,auto& dst,auto& pool){
         }
         left-=n;
         if constexpr(directOut){
+            if constexpr(requires{dst.keepsPrior();})prior={buf,n};
             // No background writer can hold this output. All dependent
             // jobs and aliases are finished before reserving the next range.
             continue;

@@ -54,6 +54,7 @@ std::filesystem::path library(){
 }
 U encode(ast::io::File& file,U start,U raw,unsigned workers,const Gather& gather,const Charge& charge){
     ast3::RouteApi api(raw>=131072?library().c_str():nullptr,true,workers>1);
+    api.predict=api.word=api.fringe=api.history=true;
     ast3::Pool<ast3::RouteBase> pool(workers,api);
     SourceStream in{raw,gather};
     PacketWriter out{file,start,charge};
@@ -80,6 +81,7 @@ U encode(ast::io::File& file,U start,U raw,unsigned workers,const Gather& gather
 }
 void decode(ast::io::File& file,U start,U end,U raw,unsigned workers,const Scatter& scatter){
     ast3::RouteApi api(raw>=131072?library().c_str():nullptr,false,workers>1);
+    api.predict=api.word=api.fringe=api.history=true;
     ast3::Pool<ast3::RouteBase> pool(workers,api);
     PacketStream in{file,start,end};
     if(raw>=ast3::frame && raw<=ast3::groupBytes && end>=start && end-start<=ast3::groupBytes*2){

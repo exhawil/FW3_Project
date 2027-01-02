@@ -53,9 +53,9 @@ static size_t pack(unsigned mode,ZSTD_CCtx* enc,std::vector<uint32_t>& positions
     return bytes+9+extra;
 }
 static void unpack(unsigned tune,ZSTD_DCtx* dec,Output scratch,Input s,Output d){
-    expect(s.size()>10 && s[0]>=224 && s[0]<=249 && scratch.size()>=d.size());
+    expect(s.size()>10 && ((s[0]>=224 && s[0]<=249) || s[0]==130) && scratch.size()>=d.size());
     expect(d.size()<=limit);
-    const unsigned id=447+s[0]-224;
+    const unsigned id=s[0]<224?466:447+s[0]-224;
     const size_t extra=id>=461?targets::mapBytes(id,d.size()):0;
     expect(s.size()>10+extra && s[9+extra]==175);
     if(tune>=545 && tune<=603)tune=534;

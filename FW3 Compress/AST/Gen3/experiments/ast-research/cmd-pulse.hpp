@@ -371,6 +371,21 @@ struct Pulse{
                 if constexpr(opt&512)std::swap(lane[0],lane[1]);
             }
             if constexpr(opt&512)if(j&1)std::swap(lane[0],lane[1]);
+        }else if constexpr(requires {emit.batch;}){
+            static_assert((opt&4) && !(opt&256));
+            while(j+4<=n){
+                const U end=std::min(emit.batch,(n-j-2)&~1u);
+                for(U i=0;i<end;i+=2){
+                    auto a=plan<opt>(lane[0],false),b=plan<opt>(lane[1],false);
+                    U need=a.total+b.total;
+                    if(need>bits.bits)return ~0u;
+                    issue<opt>(i,lane[0],bits,a,emit);
+                    issue<opt>(i+1,lane[1],Source{bits.data,bits.bits-a.total},b,emit);
+                    bits.bits-=need;
+                }
+                if(!emit.drain(end))return ~0u;
+                j+=end;
+            }
         }else
         for(;j+4<=n;j+=2){
             if constexpr(opt&4){
@@ -390,18 +405,21 @@ struct Pulse{
                 }
             }
         }
+        U tail=j;
         for(;j<n;++j){
             Lane& s=lane[j&1];bool last=j+2>=n;
             if(last && s.a)return ~0u;
             auto a=plan<opt>(s,last);
             if(a.total>bits.bits)return ~0u;
-            issue<opt>(j,s,bits,a,emit);
+            if constexpr(requires {emit.batch;})issue<opt>(j-tail,s,bits,a,emit);
+            else issue<opt>(j,s,bits,a,emit);
             bits.bits-=a.total;
         }
         for(auto& s:lane)if(s.a|s.b|s.c)return ~0u;
 #ifdef CMD_METER
         CMD_MARK(8);
 #endif
+        if constexpr(requires {emit.batch;})if(!emit.drain(n-tail))return ~0u;
         return bits.bits?~0u:n;
     }
 };

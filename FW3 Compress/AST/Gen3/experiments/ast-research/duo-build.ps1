@@ -44,6 +44,16 @@ try{
     /* Build Decoding Tables */
 '@
     }
+    $needle='    /* Decode literals section */'
+    $pre=@"
+    if(duoMode==4 && srcSize>=3 && MEM_readLE24(src)==0xfffffcu){
+        extern size_t decode976(BYTE*,size_t,const BYTE*,size_t);
+        size_t const n=decode976((BYTE*)dst,MIN(dstCapacity,ZSTD_blockSizeMax(dctx)),ip,srcSize);
+        RETURN_ERROR_IF(!n,corruption_detected,"bit lanes");
+        return n;
+    }
+"@
+    $s=Edit-BorderText $s $needle ($pre+[char]10+$needle)
     Save-BorderFile duo-dec.c $s
     $c=Read-BorderText $enc
     $k='/* ZSTD_entropyCompressSeqStore_internal():'

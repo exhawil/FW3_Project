@@ -49,6 +49,11 @@ inline U chooseProfile(View x,U arm){
     return mode;
 }
 struct RouteApi {
+    bool predict=false;
+    bool word=false;
+    bool fringe=false;
+    bool history=false;
+    bool strata=true;
     Api active;
     using Mutable=size_t(*)(char*,B*,size_t,B*,size_t);
     Mutable owned=nullptr;
@@ -57,6 +62,10 @@ struct RouteApi {
     RouteApi(const wchar_t* file,bool pack,bool multi):active(file),
         select(file && pack?(void(*)(U))GetProcAddress(active.mod,"AstRoute"):nullptr),parallel(multi){
         if(!file)return;
+        if(!pack && multi){
+            active.unpack=(Api::Fn)GetProcAddress(active.mod,"AstUnpackParallel");
+            need(active.unpack);
+        }
         if(pack)owned=(Mutable)GetProcAddress(active.mod,"AstPackOwned");
         need(!pack || (select && owned));
     }

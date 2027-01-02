@@ -148,6 +148,7 @@ struct Scope{
     ~Scope(){duoMode=0;}
 };
 }
+#include "islands976.hpp"
 #include "yield-compact.hpp"
 extern "C" size_t wideWrite(Byte* out,size_t cap,const Byte* in,size_t n){
     return pending::stage(out,cap,in,n);
@@ -167,7 +168,7 @@ FWEXPORT int64_t ac(char* in,size_t n,char* out,size_t cap,codec_options_t* opt)
     if(at==9 && p[0]==151 && p[at]==244)return bytes;
 #endif
     if(p[at]!=175)return 0;
-    auto z=pending::compact(p+at+1,bytes-at-1,WIDE_FIXED);
+    auto z=pending::compact(p+at+1,bytes-at-1,WIDE_FIXED,reinterpret_cast<Context*>(opt->work_mem)->scratch.get());
     if(!z)return 0;
     bytes=at+1+z;
     if(!duo::book.ready){
@@ -193,7 +194,7 @@ FWEXPORT int64_t ac(char* in,size_t n,char* out,size_t cap,codec_options_t* opt)
 FWEXPORT int64_t ad(char* in,size_t n,char* out,size_t cap,codec_options_t* opt){
     if(n<=10 || cap>limit || !opt || !opt->work_mem || !in || !out)return 0;
     Input s{reinterpret_cast<Byte*>(in),n};
-    auto mapped=s[0]==243;
+    auto mapped=(s[0]==243 || s[0]==130);
     auto at=mapped?9+targets::mapBytes(466,cap):9;
     if(at>=n)return 0;
     size_t trailer=128;

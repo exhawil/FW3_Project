@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | Gen1 | 1.1.76 | fw3_ast_gen1 |
 | Gen2 | 1.1.77 | fw3_ast_gen2 |
-| Gen3 | R148, 1.1.80 | fw3_ast_gen3 |
+| Gen3 | R1005, 1.1.81 | fw3_ast_gen3 |
 
 The app adds only Gen3 and links its static library. Gen3 loads its own adjacent FW3Ast.dll. Both directions use this DLL. It includes the R127 state permutation, routed parser and owned-input path. The application never searches for a research DLL or another installation. The generations share pinned third-party dependencies where appropriate. The original experiments and results remain outside the shipping build.
 
@@ -22,6 +22,14 @@ Run the following from FW3 Compress in an x64 Visual Studio environment. Gen1 an
 The 48-byte little-endian header contains six 64-bit fields. They are FW3AST with version 3, original byte count, catalog offset, raw and stored catalog lengths, and a checksum over header fields and stored catalog. The intervening Gen3 stream concatenates regular files in catalog order. It uses bounded 80 MiB groups, adaptive packet cuts, aliases, inter-packet references, and independent frame checks. File I/O can run concurrently within a group. A spanning input keeps its read handle until the final slice. Restore scatters verified ranges into the existing staged-output and conflict handling code.
 
 The catalog stores file size (all bits set for directories), Windows modification time, attributed packet bytes, a 32-bit path length and a UTF-8 relative path with slash separators. The three leading fields are 64 bits. A shorter stored length indicates raw DEFLATE. Checksums detect corruption and provide no authentication. Gen1 and Gen2 readers are absent. Selection still decodes the full shared stream.
+
+## 1.1.81 release evidence, 2027-01-02
+
+Gen3 adopts R1005 including sparse delta and bit-plane coding and the R811 shared command decoder. The app retains bounded 80 MiB groups and native file I/O. New packets may be unreadable by earlier releases. Older archives were not tested. Use commit 013789f as the base for historical research patches.
+
+The Release CLI round-tripped 02-medium before installation and the installed CLI round-tripped 01-easy after installation. Each set contained 1,000 files. Paths, bytes and modification times matched after 20-thread compression and extraction. Integrity checks passed with one and 20 threads. A separate two-file archive packed with 20 threads and restored with one matched both original file hashes.
+
+Windows listed one installation at 1.1.81. The MSI was 3,170,304 bytes and installed files totaled 7,605,028 bytes.
 
 ## 1.1.80 release evidence, 2027-01-01
 

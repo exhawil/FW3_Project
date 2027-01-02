@@ -1,4 +1,4 @@
-# FW3 Compress 1.1.80
+# FW3 Compress 1.1.81
 
 Windows x64 CLI and Win32 archive viewer. ZIP remains the default for ordinary compression. Choose **FW3 AST로 압축하기** in the FW3 Compress Explorer menu or **FW3 AST** in the existing format dialog. The AST encoder automatically selects the handling of each block.
 
@@ -15,7 +15,7 @@ With `--changed-only`, FW3 compares verified AST data directly with existing fil
 .\fw3.exe extract "C:\Data\photos.ast" --output "D:\Restore" --on-conflict fail
 ```
 
-FW3 Compress 1.1.80 reads and writes only FW3AST version 3. Archives containing new short packets require the 1.1.80 reader. Compression, integrity checks and extraction require x86-64-v3 (including AVX2 and BMI2). Keep 1.1.77 available separately if you need to read Gen1 or Gen2 archives. See [generation builds and release verification](AST/README.md).
+FW3 Compress 1.1.81 reads and writes only FW3AST version 3. Archives containing R1005 packets require the 1.1.81 reader. Compression, integrity checks and extraction require x86-64-v3 (including AVX2 and BMI2). Keep 1.1.77 available separately if you need to read Gen1 or Gen2 archives. See [generation builds and release verification](AST/README.md).
 
 AST stores relative paths, ordinary file contents, empty directories and modification times. It rejects links and device inputs. Alternate streams and ACLs are outside this format. The reader checks metadata, record ranges and decoded contents. Checksums do not authenticate the creator. As with ZIP, a failed job may leave independent files that completed successfully.
 

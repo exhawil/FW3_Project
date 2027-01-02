@@ -125,7 +125,7 @@ FWEXPORT int64_t ad(char* in,size_t n,char* out,size_t cap,codec_options_t* opt)
     try{
         Input s{(Byte*)in,n};Output dst{(Byte*)out,cap};
 #ifdef FILTERED_GATE
-        if(s[0]==243){
+        if((s[0]==243 || s[0]==130)){
             filtered::unpack(SHORT_PARSER,c->dec,{c->scratch.get(),limit},s,dst);
             return cap;
         }

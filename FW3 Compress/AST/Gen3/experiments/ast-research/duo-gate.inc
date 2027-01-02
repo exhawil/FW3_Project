@@ -295,7 +295,7 @@ FWEXPORT int64_t ac(char* in,size_t n,char* out,size_t cap,codec_options_t* opt)
 FWEXPORT int64_t ad(char* in,size_t n,char* out,size_t cap,codec_options_t* opt){
     if(n<=10 || cap>limit || !opt || !opt->work_mem || !in || !out)return 0;
     Input s{reinterpret_cast<Byte*>(in),n};
-    auto mapped=s[0]==243;
+    auto mapped=(s[0]==243 || s[0]==130);
     auto at=mapped?9+targets::mapBytes(466,cap):9;
     if(at>=n)return 0;
 #ifdef DUO_WIDE

@@ -160,10 +160,60 @@ template<U id>__declspec(noinline) static U readOnly(Open& w,const B* p,U n){
     return w.model.read<3694724u|(id<<25)>(p,n,[&](U i,U l,U m,U r){w.cmds[i]={l,m,r};});
 }
 #endif
+static thread_local bool grouped;
+extern "C" bool commandGrouping(bool enabled){
+    bool old=grouped;grouped=enabled;return old;
+}
+struct Carry{
+    spanrun::Recent<3> history;
+    B* dst;size_t cap,prior;const B* lit;size_t len;Cmd* cmds;
+    size_t pos=0,read=0;
+    void put(U i,U l,U m,U r){cmds[i]={l,m,r};}
+    template<U width>__declspec(noinline) bool flush(U count){
+        size_t x=pos,y=read;
+        auto win=history;
+        for(auto p=cmds;p!=cmds+count;++p){
+            auto [l,m,r]=*p;
+            U d=win.next(r);
+            auto out=dst+x;
+            size_t at=x+l,after=at+m;
+            if(d-1>=prior+at)return false;
+            if((after+width-1<=cap)&(y+l+32<=len)&(d>=m)){
+                std::memcpy(out,lit+y,32);
+                for(U j=32;j<l;j+=32)std::memcpy(out+j,lit+y+j,32);
+                auto q=out+l;
+                for(U j=0;j<width;j+=32)std::memmove(q+j,q+j-d,32);
+                for(U j=width;j<m;j+=32)std::memcpy(q+j,q+j-d,32);
+            }else{
+                if(y+l>len || after>cap)return false;
+                if(l)std::memcpy(out,lit+y,l);
+                runner::scatter(out+l,d,m);
+            }
+            x=after;y+=l;
+        }
+        pos=x;read=y;history=win;
+        return true;
+    }
+};
+struct Emitter{
+    Carry& ctx;U batch;bool large;
+    void operator()(U i,U l,U m,U r){ctx.put(i,l,m,r);}
+    bool drain(U n){return large?ctx.flush<64>(n):ctx.flush<32>(n);}
+};
+static size_t streamRead(Open& w,B* dst,size_t cap,size_t prior,const B* src,U n,const B* lit,size_t len,U batch){
+    if(len>cap||n<2)return runner::bad;
+    Carry ctx{{},dst,cap,prior,lit,len,w.cmds};
+    U expected=src[0]+256*src[1];
+    U count=w.model.read<CMD_PULSE>(src,n,Emitter{ctx,batch,(cap-len)>W(expected)*21});
+    if(count>maxCmd || count!=expected || ctx.pos+len-ctx.read>cap)return runner::bad;
+    if(ctx.read<len)std::memcpy(dst+ctx.pos,lit+ctx.read,len-ctx.read);
+    return ctx.pos+len-ctx.read;
+}
 extern "C" size_t commandRead(B* dst,size_t cap,size_t prior,const B* src,size_t size,
                               const B* lit,size_t len)try{
     if(size>maxWire || len>131072 || prior>4194304 || !dst || !lit)return size_t(-1);
     auto& w=*::new(static_cast<void*>(scratch+prefix)) Open;
+    if(grouped)return streamRead(w,dst,cap,prior,src,U(size),lit,len,32);
     CMD_START;
     auto save=[&](U i,U l,U m,U d){w.cmds[i]={l,m,d};};
 #ifdef CMD_ECHO_GATE
