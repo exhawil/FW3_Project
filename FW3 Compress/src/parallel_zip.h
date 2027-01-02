@@ -120,7 +120,8 @@ static bool store_chunk(size_t bytes,libdeflate_compressor* probe,Sample sample)
     unsigned char packed[chunkProbeBytes-chunkProbeBytes/100-1];
     for(unsigned point=0;point<3;++point) {
         if(cancelled())fail("Cancelled");
-        if(libdeflate_deflate_compress(probe,sample((bytes-chunkProbeBytes)*point/2),
+        const auto* p=sample((bytes-chunkProbeBytes)*point/2);
+        if(!fw3_literal_sample(probe,p,chunkProbeBytes) && libdeflate_deflate_compress(probe,p,
                                       chunkProbeBytes,packed,sizeof(packed)))return false;
     }
     return true;
@@ -169,7 +170,7 @@ static Payload encode(mz_zip_archive& zip,const Input& input,HANDLE file,unsigne
         const auto packedCapacity=libdeflate_deflate_compress_bound(nullptr,inputCapacity)+8;
         const size_t laneBytes=inputCapacity+historyBytes+packedCapacity;
         const auto storedLanes=input.size>=(32ull<<20)?2u:1u;
-        const size_t lanes=min<size_t>({count,threads,allStored?storedLanes:8u,
+        const size_t lanes=min<size_t>({count,threads,allStored?storedLanes:(compressionLevel==1?32u:8u),
             static_cast<size_t>(budget/(allStored?inputCapacity:laneBytes))});
         vector<Chunk> batch(lanes);
 

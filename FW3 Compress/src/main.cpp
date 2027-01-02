@@ -970,6 +970,7 @@ struct ZipOutput {
     }
 };
 constexpr size_t probeBytes=32*1024;
+extern "C" int LIBDEFLATEAPI fw3_literal_sample(libdeflate_compressor*,const unsigned char*,size_t);
 constexpr uint64_t probeMinimum=1024*1024;
 
 template<class BlockAt>
@@ -982,7 +983,9 @@ static bool prefer_store(uint64_t size,libdeflate_compressor* compressor,BlockAt
         if(cancelled())fail("Cancelled");
         uint64_t span=size-probeBytes;
         uint64_t offset=span/intervals*i+(span%intervals)*i/intervals;
-        if(libdeflate_deflate_compress(compressor,blockAt(offset),probeBytes,sampleOutput,sizeof(sampleOutput)))
+        const auto* sample=blockAt(offset);
+        if(!fw3_literal_sample(compressor,sample,probeBytes) &&
+           libdeflate_deflate_compress(compressor,sample,probeBytes,sampleOutput,sizeof(sampleOutput)))
             return false;
     }
     return true;

@@ -2501,13 +2501,26 @@ deflate_compress_fastest_range(struct libdeflate_compressor * restrict c,
 							      &offset);
 			if (length) {
 				/* Match found */
+				u32 skip = length - 1;
 				deflate_choose_match(c, length, offset, false,
 						     &seq);
+				/* A verified match repeats every offset bytes. Each
+				 * omitted four-byte key occurs twice later, within
+				 * this match, replacing both bucket slots. Keep the
+				 * final three cross-boundary keys as well. */
+#if HT_MATCHFINDER_BUCKET_SIZE == 2
+				if (skip > 2 * offset + 3 &&
+				    remaining >= length + HT_MATCHFINDER_REQUIRED_NBYTES) {
+					skip = 2 * offset + 3;
+					next_hash = lz_hash(get_unaligned_le32(in_next + length - skip),
+							    HT_MATCHFINDER_HASH_ORDER);
+				}
+#endif
 				ht_matchfinder_skip_bytes(&c->p.f.ht_mf,
 							  &in_cur_base,
-							  in_next + 1,
+							  in_next + length - skip,
 							  in_end,
-							  length - 1,
+							  skip,
 							  &next_hash);
 				in_next += length;
 			} else {
@@ -2526,9 +2539,49 @@ deflate_compress_fastest_range(struct libdeflate_compressor * restrict c,
 	} while (in_next != in_end && !os->overflow);
 }
 
-/*
- * This is the "greedy" DEFLATE compressor. It always chooses the longest match.
- */
+static void deflate_compress_fastest(struct libdeflate_compressor *, const u8 *,
+				     size_t, struct deflate_output_bitstream *);
+/* FW3 ZIP sample gate. Only bypass the real trial for a literal-only
+ * level-1 block whose best prefix code cannot fit the trial buffer. */
+LIBDEFLATEAPI int
+fw3_literal_sample(struct libdeflate_compressor *c, const u8 *p, size_t n)
+{
+	if (c->impl != deflate_compress_fastest || (n != 16384 && n != 32768))
+		return 0;
+	STATIC_ASSERT(HT_MATCHFINDER_BUCKET_SIZE == 2);
+	STATIC_ASSERT(HT_MATCHFINDER_REQUIRED_NBYTES == 5);
+	STATIC_ASSERT(FAST_SOFT_MAX_BLOCK_LENGTH >= 32768);
+	struct ht_matchfinder *mf = &c->p.f.ht_mf;
+	u32 freq[256] = {0};
+	/* The first position in fastest_range is seeded into bucket zero.
+	 * Empty slots pointing to p may cause extra trials, never missed hits. */
+	memset(mf, 0, sizeof(*mf));
+	for (u32 i = 1; i + 5 <= n; ++i) {
+		u32 v = get_unaligned_le32(p+i);
+		mf_pos_t *pair = mf->hash_tab[lz_hash(v, HT_MATCHFINDER_HASH_ORDER)];
+		u32 a = pair[0], b = pair[1];
+		pair[1] = a;
+		pair[0] = i;
+		if (get_unaligned_le32(p+a) == v || get_unaligned_le32(p+b) == v)
+			return 0;
+		++freq[p[i]];
+	}
+	++freq[p[0]];
+	for (size_t i = n-4; i < n; ++i)
+		++freq[p[i]];
+	/* Kraft bound: sum(2^(8-len)-1) <= 0. With this frequency
+	 * range, f*(8-len)-lambda*(2^(8-len)-1) peaks at 7, 8 or 9. */
+	u32 lambda = (u32)n / 256 * 5 / 4, gain = 0;
+	for (unsigned i = 0; i < 256; ++i) {
+		u32 f = freq[i];
+		if (f < lambda/4 || f > 2*lambda)
+			return 0;
+		if (f > lambda) gain += f - lambda;
+		if (f < lambda/2) gain += lambda/2 - f;
+	}
+	return gain <= 8 * (n / 100);
+}
+
 static void
 deflate_compress_fastest(struct libdeflate_compressor * restrict c, const u8 *in,
                          size_t len, struct deflate_output_bitstream *os)
