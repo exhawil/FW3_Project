@@ -1,0 +1,7 @@
+65536 -> 4992
+PASS
+파일을 비교합니다: fixture.bin - TRIAL.BIN
+FC: 다른 점이 없습니다.
+
+4992 -> 65536 exact, stored CRC=48674bc7
+PASS

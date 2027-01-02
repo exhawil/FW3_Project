@@ -1,0 +1,35 @@
+origin, bad padding ignored, same index+model+file: 416
+discovered 9 bytes 256 -> 229
+discovered 15 bytes 65536 -> 18807
+unaligned cross-frame cases=11
+threads=1 archive=4043231 crc=57c70c18
+threads=20 archive=4043231 crc=57c70c18
+PASS
+workers=20 init=95.25 min=96
+01-easy 33554432 578745 crc=9896e489
+ ms 78.509 42.617 rate 427.40 787.34
+ time 0.0 16.7 4.9 8.2 48.4 0.2
+ levels 51 268 193 raw 0 removed 217159488
+ phrases 35542 steps 15920
+02-medium 33554432 7047014 crc=2c07d47b
+ ms 196.274 98.312 rate 170.96 341.31
+ time 0.1 15.9 6.2 10.8 159.6 1.8
+ levels 94 176 242 raw 0 removed 147242828
+ phrases 149885 steps 343449
+03-hard 33554432 32089748 crc=2bb923cc
+ ms 186.876 56.194 rate 179.55 597.12
+ time 0.1 15.0 4.9 29.0 126.7 8.4
+ levels 325 94 93 raw 160 removed 5025659
+ phrases 118123 steps 72615
+04-random 33554432 33562656 crc=4c71b804
+ ms 76.482 8.814 rate 438.72 3806.86
+ time 0.1 12.7 4.6 32.3 14.7 9.1
+ levels 512 0 0 raw 512 removed 0
+ phrases 4794 steps 7
+peakWS=285016064 peakCommit=2725736448
+PASS
+578745 -> 33554432 exact, stored CRC=9896e489
+7047014 -> 33554432 exact, stored CRC=2c07d47b
+32089748 -> 33554432 exact, stored CRC=2bb923cc
+33562656 -> 33554432 exact, stored CRC=4c71b804
+PASS

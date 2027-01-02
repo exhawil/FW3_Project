@@ -1,0 +1,23 @@
+case0 194 bits 25B -> 36B via 4.2 k1
+case1 483 bits 61B -> 63B via 5.3 k1
+case2 2693 bits 337B -> 289B via 7.5 k1
+case3 2048 bits 256B -> 230B via 8.0 k1
+case4 13831 bits 1729B -> 1483B via 9.7 k1
+case5 67593 bits 8450B -> 7409B via 11.9 k1
+case6 319499 bits 39938B -> 35709B via 13.11 k1
+case7 2048 bits 256B -> 232B via 8.0 k1
+case8 2048 bits 256B -> 234B via 8.0 k1
+case9 2048 bits 256B -> 237B via 8.0 k1
+case10 2048 bits 256B -> 243B via 8.0 k1
+case11 2048 bits 256B -> 246B via 8.0 k1
+case12 2048 bits 256B -> 249B via 8.0 k1
+case13 2048 bits 256B -> 259B via 8.0 k1
+case14 2048 bits 256B -> 272B via 0.0 k0
+case15 2048 bits 256B -> 272B via 0.0 k0
+case16 2048 bits 256B -> 272B via 0.0 k0
+case17 2048 bits 256B -> 272B via 0.0 k0
+01-easy 4164545 saves=0 wins=0 scan=7.126
+02-medium 5369026 saves=0 wins=0 scan=6.459
+03-hard 6244626 saves=292 wins=1 scan=7.033
+04-random 6292992 saves=0 wins=0 scan=5.797
+PASS

@@ -1,0 +1,5 @@
+1006071 -> 33554432 exact, stored CRC=68bc1e93
+12048103 -> 33554432 exact, stored CRC=22614707
+32192585 -> 33554432 exact, stored CRC=07a84bd1
+33562656 -> 33554432 exact, stored CRC=4c71b804
+PASS

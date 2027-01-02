@@ -1,0 +1,86 @@
+01-easy 200000000
+ 0 13370748 13370748 crc=6f928402
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 2460/2468 saved 8687057
+ 9 13278422 13271746 crc=5b2da5ea
+ mixed 9551 signs 0 net0 0
+ same-step 273312 unequal 24003
+ implicit 2393/2472 saved 8076975
+ 11 13255590 13237792 crc=042eb258
+ mixed 12739 signs 786 net0 305
+ same-step 224128 unequal 0
+ implicit 2388/2466 saved 7980544
+ 4 13208921 13190822 crc=13082bf3
+ mixed 7332 signs 1123 net0 478
+ same-step 290391 unequal 22771
+ implicit 2388/2469 saved 8074982
+02-medium 200000000
+ 0 33028686 33028686 crc=09c08fd9
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 2117/2180 saved 2793494
+ 9 32515214 32430666 crc=0de7a691
+ mixed 305952 signs 0 net0 0
+ same-step 1434739 unequal 144566
+ implicit 2040/2180 saved 2154371
+ 11 32127149 32100915 crc=8937625e
+ mixed 269469 signs 52622 net0 27348
+ same-step 1266371 unequal 0
+ implicit 2038/2180 saved 2054761
+ 4 32313191 32076576 crc=846fc60c
+ mixed 239933 signs 71040 net0 30387
+ same-step 1378809 unequal 266420
+ implicit 2052/2180 saved 2166630
+03-hard 200000000
+ 0 179307020 179307020 crc=f6fcab07
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 41/222 saved 103993
+ 9 179054877 179036443 crc=54b63f2b
+ mixed 163395 signs 0 net0 0
+ same-step 400889 unequal 57882
+ implicit 40/222 saved 80638
+ 11 179077088 179014512 crc=4223e194
+ mixed 144494 signs 11857 net0 8938
+ same-step 333720 unequal 0
+ implicit 41/222 saved 79322
+ 4 179041154 178995658 crc=bdaad755
+ mixed 158563 signs 17944 net0 9067
+ same-step 397689 unequal 68910
+ implicit 40/222 saved 81567
+04-random 200000000
+ 0 200048864 200048864 crc=fb8cd48b
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 0/0 saved 0
+ 9 200048864 200048864 crc=fb8cd48b
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 0/0 saved 0
+ 11 200048864 200048864 crc=fb8cd48b
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 0/0 saved 0
+ 4 200048864 200048864 crc=fb8cd48b
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 0/0 saved 0
+silesia 211947520
+ 0 71613405 71613405 crc=4ff50aa8
+ mixed 0 signs 0 net0 0
+ same-step 0 unequal 0
+ implicit 2312/2755 saved 10232021
+ 9 70523975 70339899 crc=751bbee5
+ mixed 904706 signs 0 net0 0
+ same-step 2880168 unequal 142307
+ implicit 2165/2755 saved 9602191
+ 11 70483065 70255911 crc=10ec5819
+ mixed 887248 signs 123143 net0 70684
+ same-step 2675522 unequal 0
+ implicit 2163/2755 saved 9214648
+ 4 70510214 70190797 crc=be7be7e8
+ mixed 860808 signs 133117 net0 63602
+ same-step 2752382 unequal 213330
+ implicit 2168/2755 saved 9626717
+PASS

@@ -1,0 +1,13 @@
+01-easy bits=1158634821 two=518687449 cost=152109180
+ paths=3266459 hit=3002 big=2884 full=328 depth=125
+ scan=38.92 plan=36.96 ms
+02-medium bits=654851734 two=101589554 cost=90025550
+ paths=1793009 hit=3027 big=1654 full=67 depth=96
+ scan=27.86 plan=30.39 ms
+03-hard bits=45557303 two=20109493 cost=6503778
+ paths=124776 hit=1421 big=51 full=8 depth=48
+ scan=30.61 plan=22.81 ms
+04-random bits=0 two=0 cost=0
+ paths=0 hit=0 big=0 full=0 depth=0
+ scan=27.34 plan=19.31 ms
+PASS

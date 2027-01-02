@@ -1,0 +1,8 @@
+workers=20 init=98.69 min=96
+silesia 211947520 70510214 crc=be7be7e8
+ ms 1726.466 616.127 rate 122.76 344.00
+ time 0.4 111.2 44.8 109.0 1419.6 20.5
+ levels 807 1048 1380 raw 0 removed 230548270
+ phrases 10053500 steps 6500266
+peakWS=722792448 peakCommit=2988032000
+PASS

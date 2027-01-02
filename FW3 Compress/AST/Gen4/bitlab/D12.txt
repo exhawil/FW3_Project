@@ -1,0 +1,27 @@
+READY
+gpu=NVIDIA GeForce RTX 5070 Ti capacity=96 deviceBytes=37750272
+rank 13 5 +1 found 13 5 +1
+planted 65536 L=64627 H=41103 P=49449 E=32850
+  old=41103 new=32850 saved=8253 wins=1/1 added=104457
+  best=0:8253 rule=13,5,+1 k0 scan=0.195 test=190.6
+rank 17 18 +2 found 17 18 +2
+planted 65536 L=62616 H=44793 P=53279 E=32797
+  old=44793 new=32797 saved=11996 wins=1/1 added=15974
+  best=0:11996 rule=17,18,+2 k0 scan=0.199 test=185.6
+rank 37 25 +36 found 37 25 +36
+planted 65536 L=63890 H=47645 P=60184 E=32701
+  old=47645 new=32701 saved=14944 wins=1/1 added=1067580
+  best=0:14944 rule=37,25,+36 k0 scan=0.200 test=185.1
+01-easy 6291456 L=1451073 H=2799237 P=3216336 E=4632645
+  old=1415356 new=1415356 saved=0 wins=0/2 added=0
+  best=0:0 rule=34,18,+2 k5 scan=7.035 test=1023.3
+02-medium 6291456 L=4599904 H=4530499 P=4500110 E=5345209
+  old=4302153 new=4302153 saved=0 wins=0/0 added=0
+  best=0:0 rule=51,4,+50 k5 scan=6.538 test=1056.1
+03-hard 6291456 L=6060701 H=6195256 P=6214746 E=6237590
+  old=6047386 new=6047386 saved=0 wins=0/0 added=0
+  best=0:0 rule=6,21,+5 k5 scan=6.562 test=614.5
+04-random 6291456 L=6292992 H=6292992 P=6292992 E=6292992
+  old=6292992 new=6292992 saved=0 wins=0/0 added=0
+  best=0:0 rule=1,0,+0 k0 scan=8.372 test=268.3
+PASS
