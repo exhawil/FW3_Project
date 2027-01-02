@@ -1,0 +1,45 @@
+p268320 d264059 w6 n252366 keyf bit356119
+direct 80
+PASS
+READY
+input 5242880
+ 64 0 2963731 155017 154905 0
+ rate 204.1 1035.1 steps 366494 raw 0
+ tracked 0 masked 0 find 3.2 encode 11.0
+ 32 0 3167640 307512 307598 0
+ rate 232.1 749.3 steps 666067 raw 0
+ tracked 0 masked 0 find 3.2 encode 15.6
+ 16 0 3662145 606069 605517 0
+ rate 116.8 180.0 steps 0 raw 0
+ tracked 80 masked 0 find 14.4 encode 26.7
+ 12 0 3854674 800242 799041 0
+ rate 123.5 173.7 steps 0 raw 0
+ tracked 80 masked 0 find 13.3 encode 25.3
+ 8 0 4187936 1176906 1174867 0
+ rate 122.9 177.8 steps 0 raw 0
+ tracked 80 masked 0 find 13.3 encode 25.4
+ 5 0 4616481 1817502 1817211 0
+ rate 127.6 181.9 steps 0 raw 2
+ tracked 78 masked 0 find 12.5 encode 24.2
+ 12 1 4137969 2221782 2220664 1480816
+ rate 124.4 168.9 steps 0 raw 0
+ tracked 80 masked 0 find 13.5 encode 24.6
+ 8 1 4570598 3157452 3155258 2104237
+ rate 133.1 201.2 steps 0 raw 11
+ tracked 69 masked 0 find 12.8 encode 22.0
+ 12 2 4271503 2855465 2854990 1428081
+ rate 124.6 189.1 steps 0 raw 0
+ tracked 80 masked 0 find 12.8 encode 25.1
+ 8 2 4618922 3997197 3997304 1999418
+ rate 125.0 178.4 steps 0 raw 0
+ tracked 80 masked 0 find 12.9 encode 24.6
+ 12 3 3317068 1537857 1537857 1537857
+ rate 110.1 268.8 steps 539132 raw 0
+ tracked 0 masked 0 find 3.6 encode 39.7
+ 4 4 3578924 6664143 6664156 3332078
+ rate 266.5 1661.8 steps 0 raw 0
+ tracked 0 masked 80 find 12.8 encode 2.3
+ 0 5 5244192 0 0 0
+ rate 274.1 2298.8 steps 1 raw 80
+ tracked 0 masked 0 find 12.2 encode 2.6
+PASS

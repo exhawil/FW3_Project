@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "samples.hpp"
+#include "duet.hpp"
 #include <numeric>
 namespace g4 {
 void packed(Engine &e) {
@@ -92,6 +93,39 @@ Bytes deterministic(u32 threads,const Bytes &src) {
     std::printf("threads=%u archive=%zu crc=%08x\n",threads,b.size(),crc32c(b));
     return b;
 }
+#if defined(G4_CONCURRENT) && defined(G4_SECTORS)
+void verifyPipeline(bool save) {
+    Bytes all;
+    auto append=[&](const Tape &t) {
+        const auto b=t.bytes();
+        all.insert(all.end(),b.begin(),b.end());
+    };
+    for(u32 i=0;i<2*microBatch+1;++i) {
+        if(i%21<5) append(noise(frameBits,58123921+i));
+        else if(i%21==18) append(repeats(35,frameBits,3377+i));
+        else if(i%21==19) append(duet(428393,{8,2}).data);
+        else if(i%21==20) append(duet(428393,{8,2}).data);
+        else append(duet(561233+i,cases[i%std::size(cases)]).data);
+    }
+    append(noise(72,52384));
+    const auto a=deterministic(1,all);
+    require(a==deterministic(20,all));
+    std::vector<View> frames;
+    std::vector<Sector> groups;
+    require(inspect(a,frames,&groups)==all.size());
+    u32 tracked=0,masks=0,across=0;
+    for(auto f:frames) if(!f.empty()) {
+        tracked+=f[2]==Tracked;masks+=f[2]==Masked;
+        across+=f[2]==External || f[2]==Ledger;
+    }
+    require(tracked && masks && across && !groups.empty());
+    std::printf("tracked=%u masks=%u refs=%u groups=%zu\n",tracked,masks,across,groups.size());
+    if(save) {
+        require(!fs::exists("twins.bin") && !fs::exists("twins.g4b"));
+        writeBytes("twins.bin",all);writeBytes("twins.g4b",a);
+    }
+}
+#endif
 #if G4_WINDOW==14 && defined(G4_FLAT)
 void testTop() {
     const u32 cap=groupCap,last=cap-1;
@@ -133,13 +167,16 @@ void testTop() {
 }
 #endif
 }
-int main() try {
+int main(int argc,char **argv) try {
     using namespace g4;
     std::setvbuf(stdout,nullptr,_IONBF,0);
     {Engine e(20);packed(e);challenge(e);}
     auto x=load(file(1,0),0,blockBytes*257+357);
     auto a=deterministic(1,x),b=deterministic(20,x);
     require(a==b);
+#if defined(G4_CONCURRENT) && defined(G4_SECTORS)
+    verifyPipeline(argc==2 && std::string(argv[1])=="save");
+#endif
 #if G4_WINDOW==14 && defined(G4_FLAT)
     testTop();
 #endif

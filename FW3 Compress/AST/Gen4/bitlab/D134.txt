@@ -1,0 +1,36 @@
+input 7864320
+ mean 7 bias 0 size 7866262 raw 115 crc=c3f5c76f
+ rate 223.8 2716.7 tracked 0 mask 0
+ mean 11 bias 0 size 7797883 raw 0 crc=1b6a6cfc
+ rate 326.4 1947.6 tracked 0 mask 0
+ mean 17 bias 0 size 7362587 raw 0 crc=18a96028
+ rate 196.9 1212.8 tracked 0 mask 0
+ mean 23 bias 0 size 6586601 raw 0 crc=c64a5456
+ rate 172.4 887.8 tracked 0 mask 0
+ mean 13 bias 3 size 7569840 raw 0 crc=778a663d
+ rate 272.4 1418.7 tracked 0 mask 0
+ mean 13 bias 10 size 7591736 raw 0 crc=e4c2893c
+ rate 300.2 1484.4 tracked 0 mask 0
+ mean 13 bias 25 size 7627826 raw 0 crc=9b91fd71
+ rate 298.0 1568.0 tracked 0 mask 0
+ mean 13 bias 50 size 7669115 raw 0 crc=d9a2069a
+ rate 300.6 1529.4 tracked 0 mask 0
+PASS
+input 7864320
+ mean 7 bias 0 size 7163761 raw 0 crc=c3f5c76f
+ rate 125.8 234.4 tracked 120 mask 0
+ mean 11 bias 0 size 6965486 raw 0 crc=1b6a6cfc
+ rate 125.9 245.7 tracked 119 mask 0
+ mean 17 bias 0 size 6759322 raw 0 crc=18a96028
+ rate 104.9 234.5 tracked 117 mask 0
+ mean 23 bias 0 size 6555973 raw 0 crc=c64a5456
+ rate 110.5 454.6 tracked 42 mask 0
+ mean 13 bias 3 size 6571400 raw 0 crc=778a663d
+ rate 117.8 239.9 tracked 120 mask 0
+ mean 13 bias 10 size 7066478 raw 0 crc=e4c2893c
+ rate 134.4 340.3 tracked 119 mask 0
+ mean 13 bias 25 size 7549710 raw 0 crc=9b91fd71
+ rate 160.0 713.5 tracked 96 mask 0
+ mean 13 bias 50 size 7669084 raw 0 crc=d9a2069a
+ rate 186.8 1439.8 tracked 1 mask 0
+PASS

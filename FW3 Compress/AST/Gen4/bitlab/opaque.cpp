@@ -17,9 +17,10 @@ void probe(Engine &engine,const fs::path &path) {
     const double t2=now();
     require(x==y);
     std::vector<View> frames;
-    inspect(b,frames);
+    std::vector<Sector> sectors;
+    inspect(b,frames,&sectors);
     u32 positive=0;
-    for(auto f:frames) positive+=(f.size()<((loadLE(f,0,8)>>24)&0xfffff)/8);
+    for(auto f:frames) positive+=!f.empty() && (f.size()<((loadLE(f,0,8)>>24)&0xfffff)/8);
     std::printf("%s %zu %zu crc=%08x\n",path.stem().string().c_str(),x.size(),b.size(),crc32c(b));
     std::printf(" ms %.3f %.3f rate %.2f %.2f\n",t1-t,t2-t1,x.size()*.001/(t1-t),x.size()*.001/(t2-t1));
     std::printf(" raw %u gain %u/%zu shared %u cut %llu\n",st.plain,positive,frames.size(),st.linked,st.dictionary);
@@ -39,8 +40,15 @@ int main(int argc,char **argv) try {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     const fs::path dir=argc>1?argv[1]:"inputs";
     std::vector<fs::path> paths;
-    for(const auto &f:fs::directory_iterator(dir))
-        if(f.is_regular_file() && !f.is_symlink()) paths.push_back(f.path());
+    if(argc>1 && fs::is_regular_file(dir)) {
+        for(int i=1;i<argc;++i) {
+            require(fs::is_regular_file(argv[i]));
+            paths.emplace_back(argv[i]);
+        }
+    } else {
+        for(const auto &f:fs::directory_iterator(dir))
+            if(f.is_regular_file() && !f.is_symlink()) paths.push_back(f.path());
+    }
     std::sort(paths.begin(),paths.end());
     require(!paths.empty());
     Engine engine(20);Report st;

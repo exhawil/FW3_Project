@@ -2,6 +2,7 @@
 #include "outside.hpp"
 #include "ledger.hpp"
 #include "bridge.hpp"
+#include <atomic>
 namespace g4 {
 constexpr u32 maxLevel=2;
 // Select dictionary roots for the whole group. Each saved strip contributes
@@ -79,7 +80,7 @@ inline Removal removeStrips(const Tape &x,const OutsidePlan &p,
     return r;
 }
 inline Tape wrap(const Removal &r,u32 mode,const Tape &inner,bool *ledger=nullptr) {
-    require(r.tier>=1 && r.tier<=maxLevel && !r.pieces.empty() && mode<MaxMode && mode!=External && mode!=Ledger);
+    require(r.tier>=1 && r.tier<=maxLevel && !r.pieces.empty() && mode<Mirrored && mode!=External && mode!=Ledger);
     Tape b(inner.n+64+u32(r.pieces.size())*48);
     b.put(r.tier-1,1);
     b.put(mode>=16?u32(External):mode,4);
@@ -107,7 +108,8 @@ inline Tape wrap(const Removal &r,u32 mode,const Tape &inner,bool *ledger=nullpt
     b.append(inner,0,inner.n);
     return b;
 }
-template<class Source> inline Tape uncut(Envelope &e,u32 index,std::span<Source> earlier,std::span<const u32> levels) {
+template<class Source> inline Tape uncut(Envelope &e,u32 index,std::span<Source> earlier,std::span<const u32> levels,
+                                        const std::atomic<u32> *ready=nullptr) {
     Reader r{e.body};
     const u32 tier=1+r.get(1),tag=r.get(4);
     const u32 mode=tag==External?16+r.get(3):tag,size=r.get(20);
@@ -155,6 +157,17 @@ template<class Source> inline Tape uncut(Envelope &e,u32 index,std::span<Source>
         const u32 gap=s.pos-x.n;
         x.append(rest,pos,gap);
         pos+=gap;
+#if defined(G4_READY)
+        if(ready) {
+            const auto &signal=ready[s.source/frameBits];
+            if(signal.load(std::memory_order_acquire)!=1) {
+                signal.wait(0,std::memory_order_acquire);
+                require(signal.load(std::memory_order_acquire)==1);
+            }
+        }
+#else
+        (void)ready;
+#endif
         x.append(earlier[s.source/frameBits],u32(s.source%frameBits),s.len);
     }
     x.append(rest,pos,size-pos);

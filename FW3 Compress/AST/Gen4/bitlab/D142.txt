@@ -1,0 +1,41 @@
+input 5242880
+ 64 0 2963731 155017 154905 0
+ rate 196.8 1096.2 steps 366494 raw 0
+ tracked 0 masked 0 find 3.1 encode 11.8
+ 32 0 3167640 307512 307598 0
+ rate 238.8 766.8 steps 666067 raw 0
+ tracked 0 masked 0 find 3.5 encode 14.4
+ 16 0 3662145 606069 605517 0
+ rate 127.8 180.4 steps 58049 raw 0
+ tracked 80 masked 0 find 9.3 encode 27.8
+ 12 0 3854501 800242 799041 0
+ rate 123.7 182.2 steps 2786 raw 0
+ tracked 80 masked 0 find 9.7 encode 28.3
+ 8 0 4187936 1176906 1174867 0
+ rate 123.6 172.2 steps 2 raw 0
+ tracked 80 masked 0 find 9.3 encode 29.0
+ 5 0 4603029 1817502 1817211 0
+ rate 120.0 182.2 steps 1 raw 0
+ tracked 80 masked 0 find 9.3 encode 29.9
+ 12 1 4137896 2221782 2220664 1480816
+ rate 126.6 174.1 steps 93 raw 0
+ tracked 80 masked 0 find 9.7 encode 27.2
+ 8 1 4474780 3157452 3155258 2104237
+ rate 115.6 176.4 steps 9 raw 1
+ tracked 79 masked 0 find 10.4 encode 30.4
+ 12 2 4271503 2855465 2854990 1428081
+ rate 113.1 179.9 steps 32871 raw 0
+ tracked 80 masked 0 find 10.0 encode 32.1
+ 8 2 4618916 3997197 3997304 1999418
+ rate 119.3 179.8 steps 994 raw 0
+ tracked 80 masked 0 find 9.2 encode 30.1
+ 12 3 3317068 1537857 1537857 1537857
+ rate 109.3 264.4 steps 539132 raw 0
+ tracked 0 masked 0 find 3.8 encode 39.9
+ 4 4 3578924 6664143 6664156 3332078
+ rate 98.2 1795.0 steps 1691 raw 0
+ tracked 0 masked 80 find 9.5 encode 39.5
+ 0 5 5244192 0 0 0
+ rate 271.4 2197.4 steps 1 raw 80
+ tracked 0 masked 0 find 9.5 encode 5.2
+PASS

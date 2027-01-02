@@ -53,6 +53,9 @@ Scout::Scout(u32 n) {
     try {
         check(cudaMallocHost(&packed,n*sizeof(Row)));
         check(cudaMallocHost(&delivery,n*sizeof(Hits)));
+#if defined(G4_PIPE)
+        check(cudaMallocHost(&other,n*sizeof(Hits)));
+#endif
         input=allocateDevice(n*sizeof(Row));
         tables=allocateDevice(n*slotCount*sizeof(u32));
         output=allocateDevice(n*sizeof(Hits));
@@ -64,6 +67,9 @@ Scout::Scout(u32 n) {
 void Scout::release() noexcept {
     if(packed) cudaFreeHost(packed);
     if(delivery) cudaFreeHost(delivery);
+#if defined(G4_PIPE)
+    if(other) cudaFreeHost(other);
+#endif
     freeDevice(input,capacity*sizeof(Row));
     freeDevice(tables,capacity*slotCount*sizeof(u32));
     freeDevice(output,capacity*sizeof(Hits));
@@ -75,6 +81,9 @@ const Hits *Scout::run(std::span<const Tape> x,Policy rule,GpuTimes &tm) {
     const u32 n=u32(x.size());
     require(n>0 && n<=capacity);
     auto *rows=static_cast<Row*>(packed);
+#if defined(G4_PIPE)
+    std::swap(delivery,other);
+#endif
     for(u32 i=0;i<n;++i) {
         rows[i].n=x[i].n;
         std::memcpy(rows[i].data,x[i].w.data(),byteCount(x[i].n));

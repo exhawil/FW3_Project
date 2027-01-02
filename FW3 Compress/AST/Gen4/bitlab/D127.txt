@@ -1,0 +1,35 @@
+input 5242880
+ 64 0 2963731 155017 154905 0
+ rate 198.9 998.3 steps 366494 raw 0
+ tracked 0 masked 0 find 3.3 encode 11.6
+ 32 0 3167640 307512 307598 0
+ rate 224.1 792.1 steps 666067 raw 0
+ tracked 0 masked 0 find 4.4 encode 15.4
+ 16 0 3662145 606069 605517 0
+ rate 123.2 183.4 steps 0 raw 0
+ tracked 80 masked 0 find 14.3 encode 24.2
+ 12 0 3854674 800242 799041 0
+ rate 124.7 175.4 steps 0 raw 0
+ tracked 80 masked 0 find 13.9 encode 24.1
+ 8 0 4187936 1176906 1174867 0
+ rate 123.8 177.6 steps 0 raw 0
+ tracked 80 masked 0 find 13.6 encode 24.3
+ 5 0 4616481 1817502 1817211 0
+ rate 118.6 179.7 steps 0 raw 2
+ tracked 78 masked 0 find 14.5 encode 25.6
+ 12 1 4137969 2221782 2220664 1480816
+ rate 122.5 178.8 steps 0 raw 0
+ tracked 80 masked 0 find 13.1 encode 25.2
+ 8 1 4570598 3157452 3155258 2104237
+ rate 124.8 192.4 steps 0 raw 11
+ tracked 69 masked 0 find 13.2 encode 24.1
+ 12 2 4271503 2855465 2854990 1428081
+ rate 128.7 178.0 steps 0 raw 0
+ tracked 80 masked 0 find 13.2 encode 23.1
+ 8 2 4618922 3997197 3997304 1999418
+ rate 123.7 182.4 steps 0 raw 0
+ tracked 80 masked 0 find 13.4 encode 24.4
+ 12 3 3317068 1537857 1537857 1537857
+ rate 104.9 276.1 steps 539132 raw 0
+ tracked 0 masked 0 find 4.2 encode 41.8
+FAILED invalid G4 bit frame

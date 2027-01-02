@@ -7,12 +7,25 @@ constexpr Tier tiers[]{
     {4,9,15,8,3,0},{4,9,15,8,2,2},{3,6,9,20,0,0},{4,8,12,12,0,0},
     {3,7,15,8,0,3},{3,7,15,12,1,1},{4,9,15,1,0,0},{6,12,18,5,0,0}
 };
+#if defined(G4_MINIDIV)
+// With numerator <= 2048*d+d/2 and d < 2048, a ceiling multiplier at 34
+// bits overestimates by less than the distance to the next integer.
+inline constexpr auto miniRecip=[] {
+    std::array<u64,scale> table{};
+    for(u32 i=1;i<table.size();++i) table[i]=((u64(1)<<34)+i-1)/i;
+    return table;
+}();
+#endif
 struct Vote {
     u16 z=0,n=0;
     u32 adjust(u32 prior,u32 weight) const {
         if(!n) return prior;
         const u32 d=n+weight;
+#if defined(G4_MINIDIV)
+        return u32((miniRecip[d]*(z*scale+prior*weight+d/2))>>34);
+#else
         return quotient(z*scale+prior*weight+d/2,d);
+#endif
     }
     void add(u32 b) {
         z+=u16(!b);

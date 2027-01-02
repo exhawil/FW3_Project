@@ -1,0 +1,28 @@
+trials 80
+ 64 0 hit 80 tiles 19520 19473 19519 1 ms 118.68
+ correct 19519 strength 6864 other 138/983
+ 32 0 hit 80 tiles 19520 18923 19505 1 ms 6.82
+ correct 19519 strength 6310 other 137/983
+ 16 0 hit 80 tiles 19518 17127 19300 1 ms 5.67
+ correct 19516 strength 5596 other 138/984
+ 12 0 hit 80 tiles 19519 16061 18964 19 ms 5.82
+ correct 19488 strength 5255 other 139/982
+ 8 0 hit 70 tiles 19519 14333 18153 86 ms 6.10
+ correct 19406 strength 4749 other 132/981
+ 5 0 hit 58 tiles 19517 11856 16021 1143 ms 5.89
+ correct 18263 strength 3937 other 118/929
+ 12 1 hit 80 tiles 19519 16298 19003 82 ms 5.84
+ correct 19437 strength 4938 other 128/983
+ 8 1 hit 46 tiles 19518 11059 13777 4949 ms 6.54
+ correct 14495 strength 3283 other 98/807
+ 12 2 hit 80 tiles 19520 15300 18595 16 ms 5.67
+ correct 19438 strength 4561 other 122/981
+ 8 2 hit 80 tiles 19520 13748 17806 75 ms 5.70
+ correct 19246 strength 3959 other 118/980
+ 12 3 hit 80 tiles 19521 19520 19520 1 ms 6.48
+ correct 19520 strength 7551 other 139/981
+ 4 4 hit 80 tiles 19521 19504 19504 17 ms 5.67
+ correct 19506 strength 5450 other 130/981
+ 0 5 hit 0 tiles 0 0 0 0 ms 4.91
+ correct 0 strength 0 other 329/2732
+PASS

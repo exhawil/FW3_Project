@@ -7,6 +7,10 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#if defined(G4_DEBUG_LOC) && !defined(__CUDACC__)
+#include <source_location>
+#include <string>
+#endif
 #include <vector>
 #if defined(_M_X64)
 #include <intrin.h>
@@ -25,7 +29,13 @@ constexpr u32 frameBits = 1u << 19;
 constexpr u32 byteCount(u32 n) { return (n+7)/8; }
 constexpr u32 wordCount(u32 n) { return (n+63)/64; }
 constexpr u64 lo(u32 n) { return n == 64 ? ~0ull : (1ull<<n)-1; }
+#if defined(G4_DEBUG_LOC) && !defined(__CUDACC__)
+inline void require(bool ok,std::source_location loc=std::source_location::current()) {
+    if(!ok) throw std::runtime_error(std::string(loc.file_name())+" "+std::to_string(loc.line()));
+}
+#else
 inline void require(bool ok) { if (!ok) throw std::runtime_error("invalid G4 bit frame"); }
+#endif
 
 inline u32 crc32c(View s) {
     u32 r = ~0u;
@@ -192,7 +202,7 @@ inline u64 loadLE(View b,u32 p,u32 len) {
     return v;
 }
 constexpr u32 overhead=16;
-enum Mode : u32 { Raw, Exact, Bridge, Delta, Phase, Predict, Layers, Weave, ScoutWeave, Vocab, Script, Joined, Blended, External, Ledger, Synthetic, Echo, Cursors, Trust, HistTrust, Mesh, PatchMesh, Lifted, Mirrored, MaxMode };
+enum Mode : u32 { Raw, Exact, Bridge, Delta, Phase, Predict, Layers, Weave, ScoutWeave, Vocab, Script, Joined, Blended, External, Ledger, Synthetic, Echo, Cursors, Trust, HistTrust, Mesh, PatchMesh, Lifted, Mirrored, Tracked, Masked, MaxMode };
 struct Packet {
     u32 mode;
     u32 bits;

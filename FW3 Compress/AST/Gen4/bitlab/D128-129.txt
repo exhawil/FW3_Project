@@ -1,0 +1,8 @@
+D128: source location trace shortened to the source basename
+p268320 d264059 w6 n252366 keyf bit356119
+FAILED stencil.hpp 91
+
+D129: same trial with failing request length logged
+p268320 d264059 w6 n252366 keyf bit356119
+rejected k252366 at63 body356119
+FAILED stencil.hpp 94

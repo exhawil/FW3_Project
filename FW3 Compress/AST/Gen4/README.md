@@ -59,3 +59,5 @@ G4-01은 필드를 바이트 경계까지 채우고 zlib과 XZ로 결과를 비�
 5. 개발용과 검증용 입력을 분리하고 최종 출력 크기, 메모리, 처리량과 실패 사례를 기록한다. 실제 측정에 근거해 채택하고 세대별로 커밋한다.
 
 초기 토론에서 살펴본 포맷별 재압축 사례로 [Precomp](https://github.com/schnaader/precomp-cpp), [preflate-rs](https://github.com/microsoft/preflate-rs), [Brunsli](https://github.com/google/brunsli)가 있다. 이들의 포맷별 역변환은 Gen4 연구 범위에서 제외한다.
+
+Gen4 D152는 삽입과 삭제가 촘촘히 섞여 원래 사전 위치가 여러 개로 보일 때 가능한 경로들을 함께 추적한다. 한 비트가 확정되면 그 비트를 설명한 여러 경로를 같은 답으로 처리한다. 사전과 복원 규칙, 정렬을 고치는 정보까지 모두 저장한 결과와 실패한 후보는 [D152 실험 기록](bitlab/README.md#gen4-d152--양방향-편집-추적을-연구용-기준으로-채택)에 있다.

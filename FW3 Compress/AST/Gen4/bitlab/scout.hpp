@@ -9,6 +9,9 @@ struct Scout {
     u32 capacity=0;
     void *packed=nullptr,*input=nullptr,*tables=nullptr,*output=nullptr,*delivery=nullptr;
     void *clock[4]{};
+#if defined(G4_PIPE)
+    void *other=nullptr;
+#endif
 #if defined(G4_GPU)
     explicit Scout(u32 n);
     ~Scout();

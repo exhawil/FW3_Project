@@ -10,6 +10,8 @@
 #include "meshcut.hpp"
 #include "lift.hpp"
 #include "mirror.hpp"
+#include "corridor.hpp"
+#include "stencil.hpp"
 
 namespace g4 {
 struct Trace {
@@ -168,6 +170,8 @@ inline Tape decode(View b) {
     case PatchMesh: out=undoPatchMesh(e);break;
     case Lifted: out=undoLift(e);break;
     case Mirrored: out=undoMirrorMesh(e);break;
+    case Tracked: out=undoRoute<16>(e);break;
+    case Masked: out=undoStencil(e);break;
     case Exact:case Delta:case Bridge: out=decodeLinks(e);break;
     default: throw std::runtime_error("unknown G4 mode");
     }

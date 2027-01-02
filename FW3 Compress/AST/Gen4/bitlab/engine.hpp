@@ -3,6 +3,9 @@
 #include "selection.hpp"
 #include "team.hpp"
 #include "gpu_usage.hpp"
+#if defined(G4_DRIFT)
+#include "learn_drift.hpp"
+#endif
 #include "routing.hpp"
 #if defined(G4_MIRROR)
 #include "orientation.hpp"
@@ -28,6 +31,13 @@ struct Report {
     GpuTimes gpu;
 };
 struct Work {
+#if defined(G4_DETAIL)
+    double elapsed=0;
+    u32 found=0,originalSize=0;
+#endif
+#if defined(G4_DRIFT)
+    std::unique_ptr<Corridor> drift;
+#endif
 #if defined(G4_MIRROR)
     Bearing orientation;
 #endif
@@ -80,10 +90,39 @@ struct Engine {
             }
         }
 #endif
+#if defined(G4_DRIFT) && !defined(G4_CONCURRENT)
+        if(job.drift && (mode==Raw || b.n*3>base.n*2)) {
+            const auto &c=*job.drift;
+#if defined(G4_STENCIL)
+            const auto s=discoverStencil(base,c);
+            auto alt=s.valid(base.n)?applyStencil(base,s):routeCode<16>(base,c,learnRoute(base,c));
+            const u32 tag=s.valid(base.n)?Masked:Tracked;
+#else
+            auto alt=routeCode<16>(base,c,learnRoute(base,c));
+            const u32 tag=Tracked;
+#endif
+            if(byteCount(alt.n)<byteCount(mode==Raw?base.n:std::min(b.n,base.n))) {
+                job.model=tag;
+                return seal(base,alt,tag);
+            }
+        }
+#endif
         if(mode==Raw || byteCount(b.n)>=byteCount(base.n)) return seal(base,base,Raw);
         return seal(base,b,mode);
     }
     static Packet compress(const Tape &base,const Tape &x,const Hits &h,Work &job) {
+#if defined(G4_EARLY_DRIFT)
+        if(job.drift) {
+            const auto &c=*job.drift;
+            const auto s=discoverStencil(base,c);
+            auto trial=s.valid(base.n)?applyStencil(base,s):routeCode<16>(base,c,learnRoute(base,c));
+            if(trial.n*128<base.n*127) {
+                job.model=s.valid(base.n)?Masked:Tracked;
+                return seal(base,trial,job.model);
+            }
+            job.drift.reset();
+        }
+#endif
 #if defined(G4_SAMPLE_TURN)
         if(job.orientation.strong) {
             auto b=turned(base,job.orientation.rule);
@@ -98,8 +137,15 @@ struct Engine {
         double start=ticks();
         const auto stage=[&](u32 k){const double now=ticks();job.stages[k]=now-start;start=now;};
 #endif
+#if defined(G4_BUDGET)
+        u32 density=0;
+        for(u32 j=0;j<(x.n+31)/32;++j) density+=h.v[j]!=0;
+#endif
 #if defined(G4_FIRST)
-        const u32 width=x.n>=1024?cadence(x,h):0;
+        u32 width=x.n>=1024?cadence(x,h):0;
+#if defined(G4_BUDGET)
+        if(x.n>=65536 && density*128<x.n) width=0;
+#endif
 #if defined(G4_TRUST)
         constexpr u32 preferred=G4_TRUST==7?HistTrust:Trust;
 #else
@@ -156,12 +202,18 @@ struct Engine {
 #else
             const u32 id=law>=16?10:5;
 #endif
+#if defined(G4_BUDGET)
+            if(law>=16 || density*1024>x.n || score>=12) {
+#endif
 #if defined(G4_ISLANDS)
             b=patchMesh(x,p,id,mode);
             if(byteCount(b.n)>=byteCount(x.n)) mode=Raw;
 #else
             b=mesh(x,id);
             if(byteCount(b.n)<byteCount(x.n)) mode=Mesh;
+#endif
+#if defined(G4_BUDGET)
+            }
 #endif
 #if defined(G4_BOTH)
             if(G4_BOTH==1 || law<16) {
@@ -228,7 +280,11 @@ struct Engine {
             const u32 cost=mode==Raw?x.n:b.n;
             // Rebuilding the literal model to reconsider just a few steps
             // is expensive. Spend this pass where decisions are dense.
+#if defined(G4_BUDGET)
+            const bool retry=unstable>=3 && cost<x.n*3/4;
+#else
             const bool retry=unstable>=3 && (cost<x.n*3/4 || unstable*4096>x.n);
+#endif
 #else
             const bool retry=unstable>=3;
 #endif
@@ -332,17 +388,39 @@ struct Engine {
             cpu.work(n,prepare);
 #endif
             const double t3=ticks();
-            for(u32 first=0;first<n;first+=microBatch) {
-                const u32 m=std::min(microBatch,n-first);
+            struct Group {
+                u32 first=0,n=0;
+                const Hits *hits=nullptr;
+#if defined(G4_CONCURRENT)
+                std::vector<u32> rows;
+                std::vector<PathMap> map;
+                std::unique_ptr<DriftBatch> pending;
+                void receive() {
+                    if(!pending) return;
+                    map.resize(rows.size());
+                    pending->finish(map);
+                    pending.reset();
+                }
+#endif
+            };
+            auto gather=[&](Group &g,u32 first) {
+                g.first=first;
+                g.n=std::min(microBatch,n-first);
 #if defined(G4_FLAT)
                 const double prep=ticks();
-                cpu.work(m,[&](u32 j){prepare(first+j);});
+                cpu.work(g.n,[&](u32 j){prepare(first+j);});
                 stats.cull+=ticks()-prep;
 #endif
-                const double t4=ticks();
-                const auto hits=finder.run(std::span(x).subspan(first,m),{32,1,0},stats.gpu);
+            };
+            auto scan=[&](Group &g) {
+                const auto first=g.first,m=g.n;
+                const auto hits=g.hits=finder.run(std::span(x).subspan(first,m),{32,1,0},stats.gpu);
 #if defined(G4_MIRROR)
                 directions(std::span(base).subspan(first,m),std::span(x).subspan(first,m),
+                           std::span(tasks).subspan(first,m),hits);
+#endif
+#if defined(G4_DRIFT) && !defined(G4_CONCURRENT)
+                learnDrift(std::span(base).subspan(first,m),std::span(x).subspan(first,m),
                            std::span(tasks).subspan(first,m),hits);
 #endif
 #if defined(G4_LIFTED)
@@ -353,20 +431,95 @@ struct Engine {
                 learnPairs(std::span(x).subspan(first,m),hits,hints);
                 for(u32 j=0;j<m;++j) tasks[first+j].hint=hints[j];
 #endif
+#if defined(G4_CONCURRENT)
+                BatchSelection batch(std::span(base).subspan(first,m),std::span(x).subspan(first,m),
+                                     std::span(tasks).subspan(first,m),hits);
+                g.rows=std::move(batch.rows);
+                if(!g.rows.empty()) g.pending=std::make_unique<DriftBatch>(batch.candidates);
+#endif
+            };
+            Group current;
+            for(u32 first=0;first<n;first+=microBatch) {
+                const u32 m=std::min(microBatch,n-first);
+                if(!current.hits) {
+                    gather(current,first);
+                    const double started=ticks();
+                    scan(current);
+                    stats.find+=ticks()-started;
+                }
+                const auto hits=current.hits;
+#if defined(G4_PIPE)
+                Group next;
+                if(first+m<n) gather(next,first+m);
+                const u32 additional=(next.n || current.pending)?1:0;
+#else
+                constexpr u32 additional=0;
+#endif
                 const double t5=ticks();
-                cpu.work(m,[&](u32 j) {
+                cpu.work(m+additional,[&](u32 k) {
+#if defined(G4_PIPE)
+                    if(k<additional) {
+                        current.receive();
+                        if(next.n) scan(next);
+                        return;
+                    }
+#endif
+                    const u32 j=k-additional;
                     const u32 i=first+j;
                     const auto &original=tasks[i].cut.tier?base[i]:x[i];
+#if defined(G4_DETAIL)
+                    auto &w=tasks[i];
+                    for(u32 k=0;k<(x[i].n+31)/32;++k) w.found+=hits[j].v[k]!=0;
+                    w.originalSize=x[i].n;
+                    const double startCost=ticks();
+#endif
 #if defined(G4_ABLATE)
                     tasks[i].policy=stats.policy;
 #endif
                     frames[at+i]=compress(original,x[i],hits[j],tasks[i]);
+#if defined(G4_DETAIL)
+                    w.elapsed=ticks()-startCost;
+#endif
 #if defined(G4_FLAT)
                     std::vector<u64>().swap(x[i].w);
                     std::vector<u64>().swap(base[i].w);
 #endif
                 });
-                stats.find+=t5-t4;stats.encode+=ticks()-t5;
+#if defined(G4_CONCURRENT)
+                if(!current.rows.empty()) {
+                    current.receive();
+                    const auto &map=current.map;
+                    std::vector<u32> live;
+                    for(u32 j=0;j<map.size();++j) {
+                        const auto i=first+current.rows[j];
+                        if(frames[at+i].bits*3<=input[i].n*2) continue;
+                        const auto path=corridor(map[j],input[i].n);
+                        if(!path.count) continue;
+                        tasks[i].drift=std::make_unique<Corridor>(path);
+                        live.push_back(i);
+                    }
+                    cpu.work(u32(live.size()),[&](u32 j) {
+                        const auto i=live[j];
+                        const auto original=Tape::read(input[i].v,0,input[i].n);
+                        const auto &c=*tasks[i].drift;
+                        const auto s=discoverStencil(original,c);
+                        const bool mask=s.valid(original.n);
+                        const auto alt=mask?applyStencil(original,s):routeCode<16>(original,c,learnRoute(original,c));
+                        auto &frame=frames[at+i];
+                        if(byteCount(alt.n)<byteCount(frame.bits)) {
+                            tasks[i].model=mask?Masked:Tracked;
+                            frame=seal(original,alt,tasks[i].model);
+                        }
+                        tasks[i].drift.reset();
+                    });
+                }
+#endif
+                stats.encode+=ticks()-t5;
+#if defined(G4_PIPE)
+                current=std::move(next);
+#else
+                current=Group{};
+#endif
             }
             for(u32 i=0;i<n;++i) {
                 const auto &w=tasks[i];
@@ -374,6 +527,12 @@ struct Engine {
                 const bool shared=f.mode==External || f.mode==Ledger;
 #if defined(G4_PROFILE)
                 const u32 who=f.mode==Raw?Raw:w.model;
+#if defined(G4_DETAIL)
+                if(n<=64 || w.elapsed>10) {
+                    std::printf("row %u %u %u %u m%u l%u t%.2f\n",i,w.originalSize,w.found,f.bits,who,w.law,w.elapsed);
+                    std::printf(" item %.1f %.1f %.1f %.1f %.1f %.1f\n",w.stages[0],w.stages[1],w.stages[2],w.stages[3],w.stages[4],w.stages[5]);
+                }
+#endif
                 ++stats.paths[who];stats.lengths[who]+=f.data.size();
                 for(int j=0;j<6;++j) {
                     stats.stages[j]+=w.stages[j];stats.attempts[j]+=w.stages[j]>0;stats.spend[j]+=w.spend[j];
