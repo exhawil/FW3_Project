@@ -171,11 +171,13 @@ void templates() {
 }
 #include "verify_extended.hpp"
 #include "verify_lattice.hpp"
+#include "verify_motion.hpp"
 int main() try {
     using namespace g4;
     checks();frameErrors();shared();templates();rhythms();
     verifyTurns();verifyWide();
     verifyCloud();verifyMasks();verifySectors();
+    verifyMotion();
     std::printf("valid=%llu refused=%llu divisions=%llu\n",good,rejected,arithmetic);
     std::puts("PASS");
 } catch(const std::exception &e) {std::fprintf(stderr,"FAILED %s\n",e.what());return 1;}

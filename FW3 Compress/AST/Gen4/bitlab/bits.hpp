@@ -202,7 +202,7 @@ inline u64 loadLE(View b,u32 p,u32 len) {
     return v;
 }
 constexpr u32 overhead=16;
-enum Mode : u32 { Raw, Exact, Bridge, Delta, Phase, Predict, Layers, Weave, ScoutWeave, Vocab, Script, Joined, Blended, External, Ledger, Synthetic, Echo, Cursors, Trust, HistTrust, Mesh, PatchMesh, Lifted, Mirrored, Tracked, Masked, MaxMode };
+enum Mode : u32 { Raw, Exact, Bridge, Delta, Phase, Predict, Layers, Weave, ScoutWeave, Vocab, Script, Joined, Blended, External, Ledger, Synthetic, Echo, Cursors, Trust, HistTrust, Mesh, PatchMesh, Lifted, Mirrored, Tracked, Masked, Foreign, Guided, Spanning, SpanningGuide, MaxMode };
 struct Packet {
     u32 mode;
     u32 bits;

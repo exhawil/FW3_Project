@@ -25,6 +25,13 @@ void probe(Engine &engine,const fs::path &path) {
     std::printf(" ms %.3f %.3f rate %.2f %.2f\n",t1-t,t2-t1,x.size()*.001/(t1-t),x.size()*.001/(t2-t1));
     std::printf(" raw %u gain %u/%zu shared %u cut %llu\n",st.plain,positive,frames.size(),st.linked,st.dictionary);
     std::printf(" gpu %zu peak %zu\n",gpuUsage.live.load(),gpuUsage.peak.load());
+#if defined(G4_BEYOND)
+#if defined(G4_AHEAD)
+    std::printf(" early %u (saved counts late only)\n",st.early);
+#endif
+    std::printf(" paired %u tracked %u saved %llu ms %.2f %.2f %.2f\n",
+        st.paired,st.foreign,st.shrink,st.query,st.local,st.foreignTime);
+#endif
 #if defined(G4_PROFILE)
     std::printf(" wall %.1f %.1f %.1f %.1f %.1f\n",st.cross,st.cull,st.find,st.encode,st.finalize);
     std::printf(" cpu");

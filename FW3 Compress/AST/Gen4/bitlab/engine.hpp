@@ -14,6 +14,22 @@
 namespace g4 {
 inline double ticks() {return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 struct Report {
+#if defined(G4_AUDIT)
+    struct Original {
+        Trail prior;
+        std::array<bool,tracks> refined{};
+        Packet ordinary{};
+    };
+    std::vector<Original> control;
+#endif
+#if defined(G4_BEYOND)
+    u32 paired=0,foreign=0;
+#if defined(G4_AHEAD)
+    u32 early=0;
+#endif
+    u64 shrink=0;
+    double query=0,local=0,foreignTime=0;
+#endif
 #if defined(G4_PROFILE)
     double stages[6]{};
     u32 attempts[6]{},spend[6]{};
@@ -31,6 +47,11 @@ struct Report {
     GpuTimes gpu;
 };
 struct Work {
+#if defined(G4_AHEAD)
+    std::unique_ptr<Packet> offer;
+    u32 limit=0;
+    bool early=false;
+#endif
 #if defined(G4_DETAIL)
     double elapsed=0;
     u32 found=0,originalSize=0;
@@ -111,6 +132,16 @@ struct Engine {
         return seal(base,b,mode);
     }
     static Packet compress(const Tape &base,const Tape &x,const Hits &h,Work &job) {
+#if defined(G4_AHEAD) && !defined(G4_AUDIT)
+        if(job.offer && job.offer->bits*100<x.n*G4_AHEAD) {
+            u32 total=0;
+            for(u32 k=0;k<(x.n+31)/32;++k) total+=h.v[k]!=0;
+            if(total*192<x.n) {
+                job.early=true;
+                return std::move(*job.offer);
+            }
+        }
+#endif
 #if defined(G4_EARLY_DRIFT)
         if(job.drift) {
             const auto &c=*job.drift;
@@ -137,7 +168,7 @@ struct Engine {
         double start=ticks();
         const auto stage=[&](u32 k){const double now=ticks();job.stages[k]=now-start;start=now;};
 #endif
-#if defined(G4_BUDGET)
+#if defined(G4_BUDGET) || defined(G4_THINMESH)
         u32 density=0;
         for(u32 j=0;j<(x.n+31)/32;++j) density+=h.v[j]!=0;
 #endif
@@ -202,7 +233,9 @@ struct Engine {
 #else
             const u32 id=law>=16?10:5;
 #endif
-#if defined(G4_BUDGET)
+#if defined(G4_THINMESH)
+            if(law>=16 || density*G4_THINMESH>x.n || score>=12) {
+#elif defined(G4_BUDGET)
             if(law>=16 || density*1024>x.n || score>=12) {
 #endif
 #if defined(G4_ISLANDS)
@@ -212,7 +245,7 @@ struct Engine {
             b=mesh(x,id);
             if(byteCount(b.n)<byteCount(x.n)) mode=Mesh;
 #endif
-#if defined(G4_BUDGET)
+#if defined(G4_BUDGET) || defined(G4_THINMESH)
             }
 #endif
 #if defined(G4_BOTH)
@@ -329,6 +362,189 @@ struct Engine {
 #endif
         return commit(base,x,std::move(b),mode,job);
     }
+#if defined(G4_BEYOND)
+#if defined(G4_COVER)
+    static bool broadSupport(const Borrowed &v) {
+        // Restrict approximate matching to frames with a broad observed
+        // alphabet. The step cycles through all physical bit alignments.
+        std::array<u64,16> seen{};
+        for(u32 i=0;i<1024;++i) {
+            const u32 key=u32(v.at(509*i))&1023;
+            seen[key>>6]|=1ull<<(key&63);
+        }
+        u32 count=0;
+        for(auto word:seen) count+=std::popcount(word);
+        return count>=G4_COVER;
+    }
+#endif
+    void reach(std::span<const Borrowed> input,std::span<Work> tasks,std::span<Packet> frames,Report &stats
+#if defined(G4_AHEAD)
+               ,std::span<const OutsidePlan> graph,std::span<const u32> depths,u32 threshold
+#endif
+    ) {
+        const auto n=u32(input.size());
+        const double start=ticks();
+        std::vector<Horizon> rank(n);
+        std::vector<u32> ceiling(n,maxLevel),level(n);
+#if defined(G4_AHEAD)
+        for(u32 i=0;i<n;++i) {
+            auto &e=tasks[i];
+            e.limit=input[i].n;
+            if(!depths[i]) continue;
+            for(auto &s:graph[i].path) {
+                const auto ref=u32(s.source/frameBits);
+                if(s.len<std::max(graph[i].limit,threshold) || depths[ref]>=depths[i]) continue;
+                const auto length=graph[i].pitch?s.len-s.len%graph[i].pitch:s.len;
+                if(length<96) continue;
+                level[i]=depths[i];
+                e.limit-=length;
+                ceiling[ref]=std::min(ceiling[ref],level[i]-1);
+            }
+        }
+        const auto limit=[&](u32 i){return tasks[i].limit;};
+#else
+        for(u32 i=0;i<n;++i) if(dependent(frames[i].mode)) {
+            level[i]=tasks[i].cut.tier;
+            require(level[i]>0 && level[i]<=maxLevel);
+            for(auto &s:tasks[i].cut.pieces) {
+                auto &limit=ceiling[s.source/frameBits];
+                limit=std::min(limit,level[i]-1);
+            }
+        }
+        const auto limit=[&](u32 i){return frames[i].bits;};
+#endif
+#if defined(G4_SLICES)
+        std::vector<u8> eligible(n);
+#if defined(G4_COVER)
+        cpu.work(n,[&](u32 i){
+            eligible[i]=i && ceiling[i] && input[i].n==frameBits && limit(i)*4>=frameBits*3 && broadSupport(input[i]);
+        });
+#else
+        for(u32 i=1;i<n;++i)
+            eligible[i]=ceiling[i] && input[i].n==frameBits && limit(i)*4>=frameBits*3;
+#endif
+        if(std::none_of(eligible.begin(),eligible.end(),[](u8 b){return b!=0;})) return;
+        horizons(across,rank,eligible);
+#else
+        horizons(across,rank);
+#endif
+        std::vector<Alignment> probesFound;
+        for(u32 i=1;i<n;++i) {
+#if defined(G4_COVER)
+            if(!eligible[i]) continue;
+#endif
+            if(!ceiling[i] || input[i].n<frameBits || limit(i)*4<frameBits*3) continue;
+            u32 score=326;
+            Alignment winner{};
+            for(u32 k=0;k<probes;++k) {
+                const auto [ref,q,s]=rank[i].hit[k];
+                if(s>score && ref<i && level[ref]<ceiling[i]) {
+                    score=s;winner={i,ref,originProbe(k),q,slope(k)};
+                }
+            }
+            if(winner.current) {
+#if defined(G4_SPAN)
+                winner=recenter(winner,level,ceiling[i]);
+                if(winner.shift) level[i]=std::max(level[i],level[winner.ref+1]+1);
+#endif
+                probesFound.push_back(winner);
+                // Reserve a tier for the trial even if it loses. A later
+                // trial can only depend on a strictly lower reserved tier.
+                level[i]=std::max(level[i],level[winner.ref]+1);
+            }
+        }
+        const double t=ticks();
+        stats.query+=t-start;
+        if(probesFound.empty()) return;
+        stats.paired+=u32(probesFound.size());
+#if defined(G4_AUDIT)
+        stats.control.resize(n);
+#endif
+        constexpr size_t batch=256;
+        auto apply=[&](std::span<const Alignment> chosen) {
+            const auto startRefine=ticks();
+            std::vector<SideMap> maps(chosen.size());
+            refine(across,chosen,maps);
+            const auto mid=ticks();stats.local+=mid-startRefine;
+            std::vector<u32> gain(maps.size());
+#if defined(G4_MATCHLOG)
+            std::vector< std::array<u32,9> > note(maps.size());
+#endif
+            cpu.work(u32(maps.size()),[&](u32 z){
+                const auto &a=chosen[z];
+                const auto i=a.current;
+                const auto trail=trajectory(maps[z]);
+#if defined(G4_MATCHLOG)
+                u32 score=0,move=0,reverse=0,still=0;
+                for(auto hit:rank[i].hit) if(hit.ref==a.ref) score=std::max(score,hit.score);
+                for(u32 j=1;j<trail.count;++j) {
+                    move+=trail.q[j]>trail.q[j-1]+1024;
+                    reverse+=trail.q[j]<trail.q[j-1]+1024;
+                    still+=trail.q[j]==trail.q[j-1]+1024;
+                }
+                note[z]={score,trail.first,trail.count,move,reverse,still,0,0,0};
+#endif
+                if(!trail.count) return;
+#if defined(G4_AUDIT)
+                stats.control[i].prior=trail;
+                for(u32 j=0;j<trail.count;++j) {
+                    const auto &cell=maps[z].tile[trail.first+j];
+                    stats.control[i].refined[j]=cell.score && cell.q==trail.q[j];
+                }
+#endif
+                const auto x=Tape::read(input[i].v,0,input[i].n);
+                Bytes scratch;
+                const auto ref=borrowWindow(input,a.ref,a.shift,scratch);
+                const u32 choice=chooseOther(x,ref,trail);
+                Tape b;
+                u32 selected=a.shift?Spanning:Foreign;
+#if defined(G4_GUIDED)
+#if defined(G4_PILOT)
+                auto y=Tape::read(ref.v,0,frameBits);
+                if(choice>=7 && preferWalk(x,ref,y,trail,choice)) {
+#else
+                if(G4_GUIDED==2 || (choice>=7 && choice<=11)) {
+                    auto y=Tape::read(ref.v,0,frameBits);
+#endif
+#if defined(G4_DPATH)
+                    auto path=readDevicePath(maps[z],trail);
+#else
+                    auto path=traceWalk(x,y,trail,16);
+#endif
+                    b=guidedCode(x,y,path,6,a.ref,level[i],a.shift);selected=a.shift?SpanningGuide:Guided;
+                } else
+#endif
+                b=foreignCode(x,ref,a.ref,level[i],trail,choice,a.shift);
+#if defined(G4_MATCHLOG)
+                note[z][6]=choice;note[z][7]=frames[i].bits;note[z][8]=b.n;
+#endif
+#if defined(G4_AHEAD)
+                if(byteCount(b.n)+16<blockBytes) {
+                    tasks[i].offer=std::make_unique<Packet>(seal(x,b,selected));
+                }
+#else
+                if(byteCount(b.n)+16<byteCount(frames[i].bits)) {
+                    gain[z]=byteCount(frames[i].bits)-byteCount(b.n);
+                    frames[i]=seal(x,b,selected);
+                    tasks[i].cut.tier=level[i];tasks[i].model=selected;
+                }
+#endif
+            });
+#if defined(G4_MATCHLOG)
+            for(u32 j=0;j<gain.size();++j) {
+                const auto &a=chosen[j];
+                std::printf(" alignment %u %u %d %u",a.current,a.ref,a.step,gain[j]);
+                for(auto k:note[j]) std::printf(" %u",k);
+                std::printf(" %d\n",int(a.p)-int(a.q));
+            }
+#endif
+            for(auto g:gain) {stats.foreign+=g!=0;stats.shrink+=g;}
+            stats.foreignTime+=ticks()-mid;
+        };
+        for(size_t i=0;i<probesFound.size();i+=batch)
+            apply(std::span(probesFound).subspan(i,std::min(batch,probesFound.size()-i)));
+    }
+#endif
     Bytes pack(View src,Report &stats,u32 threshold=96) {
         const u32 count=framesFor(src.size());
         std::vector<Packet> frames(count);
@@ -370,6 +586,13 @@ struct Engine {
             }
             const double t2=ticks();
             const auto depths=threshold?assign(graph,threshold):std::vector<u32>(n);
+#if defined(G4_AHEAD)
+            if(threshold && n>1) {
+                const auto t=ticks();
+                reach(input,tasks,std::span(frames).subspan(at,n),stats,graph,depths,threshold);
+                stats.cull-=ticks()-t;
+            }
+#endif
             auto prepare=[&](u32 i) {
 #if defined(G4_FLAT)
                 base[i]=Tape::read(input[i].v,0,input[i].n);
@@ -521,6 +744,26 @@ struct Engine {
                 current=Group{};
 #endif
             }
+#if defined(G4_AHEAD)
+            for(u32 i=0;i<n;++i) {
+                auto &w=tasks[i];
+                if(!w.offer) continue;
+                auto &f=frames[at+i];
+                if(!w.early && byteCount(w.offer->bits)+16<byteCount(f.bits)) {
+#if defined(G4_AUDIT)
+                    stats.control[i].ordinary=f;
+#endif
+                    stats.shrink+=byteCount(f.bits)-byteCount(w.offer->bits);
+                    f=std::move(*w.offer);
+                }
+                if(adaptiveRef(f.mode)) {
+                    w.model=f.mode;w.cut.tier=1+(f.data[12]&1);
+                    ++stats.foreign;stats.early+=w.early;
+                }
+            }
+#elif defined(G4_BEYOND)
+            if(threshold && n>1) reach(input,tasks,std::span(frames).subspan(at,n),stats);
+#endif
             for(u32 i=0;i<n;++i) {
                 const auto &w=tasks[i];
                 const auto &f=frames[at+i];
@@ -547,7 +790,7 @@ struct Engine {
                 }
 #endif
                 if(shared) stats.dictionary+=base[i].n-x[i].n;
-                ++stats.tiers[shared?w.cut.tier:0];++stats.models[w.law];
+                ++stats.tiers[dependent(f.mode)?w.cut.tier:0];++stats.models[w.law];
                 stats.linked+=shared;
                 stats.plain+=f.mode==Raw;
                 stats.edits+=w.steps;stats.entries+=w.entries;

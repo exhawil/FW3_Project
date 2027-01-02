@@ -1,0 +1,365 @@
+controls=12
+bz 2784195 2773658 crc=16e07706
+ ms 43.187 5.822 rate 64.47 478.18
+ raw 4 gain 34/43 shared 13 cut 4192
+ gpu 260179472 peak 286088348
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 10.29 0.00 0.00
+ wall 8.1 0.5 5.8 17.4 0.7
+ cpu 0.2 3.3 16.1 187.3 12.9 0.0
+ retry 0 0
+ mode 0 4 262208
+ mode 10 16 1012796
+ mode 11 20 1302693
+ mode 20 1 65443
+ mode 21 2 130486
+fonts 31996798 12641931 crc=abcaec18
+ ms 276.051 159.477 rate 115.91 200.64
+ raw 0 gain 489/489 shared 316 cut 43541295
+ gpu 994182672 peak 1018793488
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.00 0.00 0.00
+ wall 25.8 8.9 17.5 216.3 3.8
+ cpu 3280.7 72.7 7.1 135.1 0.0 168.1
+ retry 36 2632
+ mode 0 3 111
+ mode 10 2 229
+ mode 12 31 909088
+ mode 19 386 10669294
+ mode 22 67 1063177
+fonts1 18920008 15111369 crc=833569f1
+ ms 192.295 76.055 rate 98.39 248.77
+ raw 0 gain 289/289 shared 218 cut 15409031
+ gpu 994182672 peak 1033347252
+ early 0 (saved counts late only)
+ paired 30 tracked 0 saved 0 ms 5.26 1.45 7.09
+ wall 8.9 4.3 12.0 146.1 4.7
+ cpu 3.5 77.1 41.5 1712.3 363.3 120.5
+ retry 41 984
+ mode 11 20 938002
+ mode 12 31 722691
+ mode 20 56 3050475
+ mode 21 180 10283582
+ mode 24 2 116587
+fonts9 15057491 13866192 crc=3729e78d
+ ms 81.546 11.500 rate 184.65 1309.35
+ raw 36 gain 191/230 shared 61 cut 319331
+ gpu 994182672 peak 1065281448
+ early 2 (saved counts late only)
+ paired 35 tracked 4 saved 3505 ms 4.05 1.17 3.98
+ wall 5.1 2.6 14.5 44.9 3.6
+ cpu 2.2 24.8 34.8 346.2 62.3 67.4
+ retry 36 810
+ mode 0 36 2359872
+ mode 10 134 8503482
+ mode 11 47 2464761
+ mode 12 6 106899
+ mode 24 3 196144
+ mode 27 4 235086
+library 31999466 5402771 crc=33bdcad2
+ ms 176.582 72.258 rate 181.22 442.85
+ raw 0 gain 489/489 shared 380 cut 77206747
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.00 0.00 0.00
+ wall 14.3 7.0 10.1 140.3 1.3
+ cpu 1217.6 343.5 23.1 180.0 0.0 442.5
+ retry 143 42992
+ mode 0 3 207
+ mode 10 7 61370
+ mode 11 5 89134
+ mode 12 136 1673835
+ mode 19 333 3531027
+ mode 22 5 47166
+library1 10015791 7713701 crc=3a15824c
+ ms 84.957 38.033 rate 117.89 263.35
+ raw 0 gain 153/153 shared 128 cut 12591748
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 19 tracked 0 saved 0 ms 2.41 1.10 2.76
+ wall 4.5 1.8 6.2 63.7 2.1
+ cpu 2.3 47.7 22.4 831.7 37.3 70.7
+ retry 21 692
+ mode 11 10 420716
+ mode 12 13 566684
+ mode 20 20 1120948
+ mode 21 110 5605321
+library9 7317311 7035747 crc=df44ca40
+ ms 48.127 10.117 rate 152.04 723.28
+ raw 3 gain 107/112 shared 41 cut 180036
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 3 tracked 0 saved 0 ms 1.60 0.61 2.06
+ wall 2.5 0.5 10.7 28.2 1.8
+ cpu 1.1 16.9 15.6 308.5 28.5 11.7
+ retry 10 0
+ mode 0 3 196656
+ mode 10 71 4491639
+ mode 11 28 1720919
+ mode 15 1 63394
+ mode 20 8 497774
+ mode 21 1 65375
+newphotos 3084752 2785604 crc=cbf83a33
+ ms 34.374 15.319 rate 89.74 201.37
+ raw 0 gain 48/48 shared 15 cut 546274
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 8 tracked 0 saved 0 ms 1.56 0.65 0.97
+ wall 1.3 0.3 4.8 24.0 0.8
+ cpu 29.9 8.2 2.6 95.3 0.9 0.6
+ retry 1 7
+ mode 11 1 61589
+ mode 12 2 55526
+ mode 19 1 38301
+ mode 20 1 58763
+ mode 21 13 689599
+ mode 23 30 1881794
+source 31999954 3508723 crc=fd2bc546
+ ms 113.290 76.544 rate 282.46 418.06
+ raw 0 gain 489/489 shared 386 cut 41695768
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.00 0.00 0.00
+ wall 16.7 2.6 11.5 79.9 0.9
+ cpu 1371.6 0.0 0.1 0.0 0.0 0.0
+ retry 0 0
+ mode 19 489 3508691
+source1 5946192 5495423 crc=8d603f2e
+ ms 59.279 25.080 rate 100.31 237.09
+ raw 0 gain 91/91 shared 79 cut 1134862
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 1 tracked 0 saved 0 ms 1.54 0.33 1.86
+ wall 2.6 1.2 8.2 42.0 1.4
+ cpu 1.2 22.7 13.2 610.9 32.0 34.1
+ retry 9 0
+ mode 11 19 1099648
+ mode 12 3 146655
+ mode 20 3 188195
+ mode 21 66 4060893
+source9 3738620 3637043 crc=0e3e71be
+ ms 14.766 2.992 rate 253.19 1249.71
+ raw 0 gain 57/58 shared 12 cut 42353
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 1.09 0.00 0.00
+ wall 1.3 0.3 6.3 4.7 0.9
+ cpu 0.5 5.6 7.8 11.5 12.9 3.1
+ retry 4 0
+ mode 0 1 3070
+ mode 10 56 3569143
+ mode 24 1 64798
+xz 2969944 2969994 crc=392c2526
+ ms 10.965 1.030 rate 270.85 2884.84
+ raw 46 gain 0/46 shared 0 cut 0
+ gpu 994182672 peak 1065281448
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.98 0.00 0.00
+ wall 1.0 0.2 5.5 2.5 0.8
+ cpu 0.2 1.0 0.1 0.0 11.5 0.0
+ retry 0 0
+ mode 0 46 2970680
+PASS
+controls=8
+headers 13688889 1724500 crc=728f0bb1
+ ms 81.458 40.247 rate 168.05 340.12
+ raw 0 gain 209/209 shared 132 cut 7629832
+ gpu 574752272 peak 599363088
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.00 0.00 0.00
+ wall 15.0 4.6 13.5 46.5 0.4
+ cpu 830.6 0.0 0.0 0.0 0.0 0.0
+ retry 0 0
+ mode 19 209 1724468
+headers1 3076303 2804702 crc=24a4461b
+ ms 32.922 14.969 rate 93.44 205.51
+ raw 0 gain 47/47 shared 37 cut 731238
+ gpu 574752272 peak 599363088
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 2.00 0.00 0.00
+ wall 1.7 0.6 5.0 22.5 0.7
+ cpu 0.5 16.7 9.0 309.7 12.3 8.0
+ retry 2 0
+ mode 11 2 108545
+ mode 21 45 2696125
+headers9 1889621 1838843 crc=1aaca046
+ ms 11.117 2.148 rate 169.98 879.59
+ raw 0 gain 29/29 shared 24 cut 77859
+ gpu 574752272 peak 599363088
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 1.16 0.00 0.00
+ wall 0.9 0.4 3.6 4.2 0.6
+ cpu 0.2 3.3 3.9 9.3 6.4 4.2
+ retry 4 0
+ mode 10 29 1838811
+jpeg 1602752 1499251 crc=a211c27e
+ ms 15.036 9.355 rate 106.59 171.32
+ raw 0 gain 25/25 shared 0 cut 0
+ gpu 574752272 peak 599363088
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.93 0.00 0.00
+ wall 0.5 0.2 2.6 10.4 0.4
+ cpu 0.0 0.0 0.0 0.0 0.0 0.0
+ retry 0 0
+ mode 23 25 1499219
+libs 47997402 5179142 crc=f9eb2d8e
+ ms 222.802 72.956 rate 215.43 657.90
+ raw 0 gain 733/733 shared 584 cut 226988194
+ gpu 1833043472 peak 1857654288
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 0.00 0.00 0.00
+ wall 40.2 8.6 13.5 156.1 1.3
+ cpu 1025.4 458.1 21.8 238.6 0.0 621.6
+ retry 128 42156
+ mode 0 336 12615
+ mode 10 2 21074
+ mode 11 6 147272
+ mode 12 122 2134262
+ mode 19 267 2863887
+libs1 14864747 6611607 crc=36f22035
+ ms 73.690 31.598 rate 201.72 470.44
+ raw 0 gain 227/227 shared 177 cut 60889332
+ gpu 1833043472 peak 1857654288
+ early 0 (saved counts late only)
+ paired 1 tracked 0 saved 0 ms 2.04 0.40 1.87
+ wall 6.4 2.7 6.2 50.8 1.9
+ cpu 1.9 63.1 19.6 651.6 15.1 34.8
+ retry 8 701
+ mode 0 100 15944
+ mode 10 1 227
+ mode 11 4 63581
+ mode 12 7 323229
+ mode 20 4 193098
+ mode 21 111 6015496
+libs9 10440984 9205016 crc=472f424c
+ ms 95.165 28.263 rate 109.71 369.43
+ raw 0 gain 160/160 shared 28 cut 373180
+ gpu 1833043472 peak 1905949844
+ early 52 (saved counts late only)
+ paired 65 tracked 58 saved 11968 ms 2.45 2.35 20.78
+ wall 4.0 2.0 13.2 46.4 2.4
+ cpu 1.0 23.4 14.7 462.3 24.5 13.0
+ retry 6 0
+ mode 10 47 2882721
+ mode 11 47 2993197
+ mode 20 1 61648
+ mode 21 6 366399
+ mode 24 1 63269
+ mode 27 58 2837750
+photos 23558223 22025738 crc=e9916107
+ ms 174.245 87.466 rate 135.20 269.34
+ raw 0 gain 360/360 shared 22 cut 327295
+ gpu 1833043472 peak 1905949844
+ early 0 (saved counts late only)
+ paired 27 tracked 0 saved 0 ms 7.62 1.54 0.07
+ wall 9.0 4.1 10.5 130.2 8.5
+ cpu 12.7 21.6 6.0 226.7 6.4 26.4
+ retry 8 2359
+ mode 10 1 61231
+ mode 11 8 418001
+ mode 12 1 42096
+ mode 19 2 56188
+ mode 20 11 649982
+ mode 21 18 1063668
+ mode 23 319 19734540
+PASS
+controls=7
+edited 8388608 5058910 crc=c89ae5d2
+ ms 38.807 5.432 rate 216.16 1544.32
+ raw 0 gain 128/128 shared 0 cut 0
+ gpu 365037072 peak 371596944
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 2.45 0.00 0.00
+ wall 5.0 1.7 5.0 22.9 1.3
+ cpu 3.1 59.9 26.6 128.3 0.0 202.9
+ retry 128 0
+ mode 10 128 5058878
+noise 16777216 16777344 crc=578b34d8
+ ms 63.634 4.355 rate 263.65 3852.49
+ raw 256 gain 0/256 shared 0 cut 0
+ gpu 574752272 peak 651876368
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0 ms 4.95 0.00 0.00
+ wall 10.5 2.9 14.4 24.8 4.8
+ cpu 1.4 9.1 1.8 0.5 93.0 0.0
+ retry 0 0
+ mode 0 256 16781312
+plain 67108864 24528574 crc=7fdbb73d
+ ms 586.985 247.193 rate 114.33 271.48
+ raw 0 gain 1024/1024 shared 779 cut 55351135
+ gpu 1833043472 peak 1857654288
+ early 0 (saved counts late only)
+ paired 3 tracked 0 saved 0 ms 6.37 0.53 1.35
+ wall 55.3 19.8 14.2 474.5 7.2
+ cpu 4775.3 934.0 55.1 751.9 19.3 1479.7
+ retry 247 61904
+ mode 10 53 3047900
+ mode 11 2 76824
+ mode 12 170 3357392
+ mode 19 700 16135850
+ mode 21 2 97772
+ mode 22 97 1812804
+stream 32968975 29207861 crc=1e82e594
+ ms 297.649 136.525 rate 110.76 241.49
+ raw 0 gain 504/504 shared 354 cut 5569591
+ gpu 1833043472 peak 1908962504
+ early 0 (saved counts late only)
+ paired 4 tracked 0 saved 0 ms 10.73 0.45 2.35
+ wall 15.0 7.1 14.9 233.9 8.8
+ cpu 7.1 188.7 79.3 3455.0 312.4 63.5
+ retry 11 469
+ mode 10 1 63964
+ mode 11 16 1023331
+ mode 12 20 940575
+ mode 15 1 59389
+ mode 20 241 14317503
+ mode 21 225 12803067
+zip1 32969080 29207398 crc=565a54f4
+ ms 301.917 145.086 rate 109.20 227.24
+ raw 0 gain 504/504 shared 349 cut 5576057
+ gpu 1833043472 peak 1908962504
+ early 0 (saved counts late only)
+ paired 3 tracked 0 saved 0 ms 11.13 0.44 2.24
+ wall 16.1 6.0 16.2 236.2 8.8
+ cpu 7.4 212.1 78.8 3465.5 314.0 74.3
+ retry 11 391
+ mode 10 1 63966
+ mode 11 15 958846
+ mode 12 20 941035
+ mode 15 1 59624
+ mode 20 242 14381000
+ mode 21 225 12802895
+zip6 25300993 24917899 crc=e763731d
+ ms 224.841 71.344 rate 112.53 354.63
+ raw 97 gain 280/387 shared 59 cut 182905
+ gpu 1833043472 peak 1910167568
+ early 0 (saved counts late only)
+ paired 9 tracked 0 saved 0 ms 8.59 0.66 2.15
+ wall 8.9 4.2 15.5 177.0 7.4
+ cpu 3.3 41.9 57.1 2422.5 153.5 21.7
+ retry 8 0
+ mode 0 106 6937576
+ mode 10 18 1170271
+ mode 11 75 4717053
+ mode 15 2 129429
+ mode 20 94 6076120
+ mode 21 91 5824043
+ mode 24 1 64775
+zip9 24906039 24550128 crc=856f77e1
+ ms 204.943 59.238 rate 121.53 420.44
+ raw 101 gain 271/381 shared 55 cut 72305
+ gpu 1833043472 peak 1910167568
+ early 0 (saved counts late only)
+ paired 3 tracked 1 saved 972 ms 8.34 0.43 2.39
+ wall 9.6 2.6 14.9 158.4 7.8
+ cpu 3.4 32.5 63.0 2364.5 170.6 5.0
+ retry 2 0
+ mode 0 106 6885302
+ mode 10 14 913736
+ mode 11 125 8006612
+ mode 15 3 194470
+ mode 20 83 5382343
+ mode 21 47 2989010
+ mode 24 2 130586
+ mode 27 1 49507
+PASS

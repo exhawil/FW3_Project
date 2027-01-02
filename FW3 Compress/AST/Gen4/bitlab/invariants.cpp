@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "samples.hpp"
 #include "duet.hpp"
+#include "remote_set.hpp"
 #include <numeric>
 namespace g4 {
 void packed(Engine &e) {
@@ -107,6 +108,12 @@ void verifyPipeline(bool save) {
         else if(i%21==20) append(duet(428393,{8,2}).data);
         else append(duet(561233+i,cases[i%std::size(cases)]).data);
     }
+#if defined(G4_BEYOND)
+    for(u32 k=0;k<6;++k) {
+        const auto part=remoteTrial(48,k%2?Density{4,4}:Density{8,2},34990121+k);
+        all.insert(all.end(),part.bytes.begin(),part.bytes.end());
+    }
+#endif
     append(noise(72,52384));
     const auto a=deterministic(1,all);
     require(a==deterministic(20,all));
@@ -119,6 +126,19 @@ void verifyPipeline(bool save) {
         across+=f[2]==External || f[2]==Ledger;
     }
     require(tracked && masks && across && !groups.empty());
+#if defined(G4_BEYOND)
+    u32 clouds=0,paths=0,multi=0;
+    for(auto f:frames) if(!f.empty()) {
+        clouds+=f[2]==Foreign || f[2]==Spanning;
+        paths+=f[2]==Guided || f[2]==SpanningGuide;
+        multi+=f[2]==Spanning || f[2]==SpanningGuide;
+    }
+    std::printf("posterior=%u paths=%u spanning=%u\n",clouds,paths,multi);
+    require(clouds && paths);
+#if defined(G4_SPAN)
+    require(multi);
+#endif
+#endif
     std::printf("tracked=%u masks=%u refs=%u groups=%zu\n",tracked,masks,across,groups.size());
     if(save) {
         require(!fs::exists("twins.bin") && !fs::exists("twins.g4b"));

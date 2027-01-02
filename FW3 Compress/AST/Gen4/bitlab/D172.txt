@@ -1,0 +1,29 @@
+targets 64 extra 0 bytes 8388608
+ 32 0 5736223 crc=58c4e43c raw 64 exact 0
+ rate 103.8 195.8 ms 80.850 42.843
+ paired 64 tracked 64 saved 2653465 ms 12.12 1.39 32.35
+ 12 1 6945493 crc=b0f14809 raw 64 exact 0
+ rate 121.2 190.6 ms 69.227 44.012
+ paired 64 tracked 64 saved 1444195 ms 5.94 1.14 35.47
+ 8 1 7787197 crc=249ae39a raw 64 exact 0
+ rate 108.0 255.5 ms 77.698 32.832
+ paired 64 tracked 64 saved 602491 ms 6.64 1.17 42.62
+ 8 2 7906169 crc=7c62962f raw 64 exact 0
+ rate 103.3 306.2 ms 81.233 27.392
+ paired 64 tracked 64 saved 483519 ms 6.04 1.19 44.87
+ 4 4 6647888 crc=41707a94 raw 64 exact 0
+ rate 117.9 344.9 ms 71.143 24.322
+ paired 64 tracked 64 saved 1741800 ms 5.85 1.23 35.94
+ 9 6 7713693 crc=ac5d84b0 raw 64 exact 0
+ rate 108.9 275.0 ms 77.035 30.505
+ paired 64 tracked 64 saved 675995 ms 6.31 1.11 42.39
+ 13 7 8030128 crc=92133c4e raw 65 exact 0
+ rate 131.0 393.3 ms 64.034 21.331
+ paired 63 tracked 63 saved 359560 ms 5.93 1.03 28.06
+ 17 8 7574831 crc=a64656fb raw 64 exact 0
+ rate 116.5 261.6 ms 72.032 32.069
+ paired 64 tracked 64 saved 814855 ms 5.74 1.05 38.14
+ 0 5 8388688 crc=b56cb7e2 raw 128 exact 0
+ rate 242.2 3529.7 ms 34.634 2.377
+ paired 1 tracked 0 saved 0 ms 5.77 0.39 0.00
+PASS

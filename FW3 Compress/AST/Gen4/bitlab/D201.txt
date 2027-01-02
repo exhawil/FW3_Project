@@ -1,0 +1,40 @@
+workers=20 init=144.52 catalog=G4C1
+01-easy files=1000 src=610000000 meta=26016
+ bytes=42828201 crc=e56ee7f9 source=ea9ff783
+ ms 1679.841 1064.080 rate 363.13 573.27
+ time 1.2 297.3 82.0 10.6 1228.9 11.5
+ levels 1976 3763 3570 raw 0 removed 1354479423
+ phrases 40122 steps 22467
+ early 0 (saved counts late only)
+ paired 0 tracked 0 saved 0
+ compare 0.0 0.0 0.0
+02-medium files=1000 src=610000000 meta=26016
+ bytes=172126216 crc=2b645ccb source=8c88b2c7
+ ms 3537.364 1987.700 rate 172.44 306.89
+ time 1.6 297.6 118.7 10.7 2875.2 46.9
+ levels 1189 3228 4892 raw 0 removed 2112570215
+ phrases 2402221 steps 4293478
+ early 0 (saved counts late only)
+ paired 12 tracked 0 saved 0
+ compare 41.8 0.8 1.9
+03-hard files=1000 src=610000000 meta=26016
+ bytes=550350123 crc=704beaf0 source=d6068b21
+ ms 3160.900 627.118 rate 192.98 972.70
+ time 1.1 265.1 63.0 13.0 2108.2 163.5
+ levels 4036 2609 2664 raw 1250 removed 329173624
+ phrases 2498719 steps 1504138
+ early 197 (saved counts late only)
+ paired 962 tracked 425 saved 479232
+ compare 252.5 29.6 160.6
+04-random files=1000 src=610000000 meta=26016
+ bytes=610004434 crc=6e97867f source=5532b804
+ ms 2286.331 147.641 rate 266.80 4131.64
+ time 1.1 236.4 188.1 13.6 1279.6 158.7
+ levels 9309 0 0 raw 9307 removed 0
+ phrases 87880 steps 530
+ early 0 (saved counts late only)
+ paired 13 tracked 0 saved 0
+ compare 321.6 1.1 0.1
+gpuBytes=2839676432 peak=2916800528
+peakWS=2037596160 peakCommit=5332652032
+PASS

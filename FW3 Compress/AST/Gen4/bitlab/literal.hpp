@@ -27,6 +27,26 @@ struct VirtualPrefix {
         return (v<<rule.right)|other(x,p,next,rule.right);
     }
     void send(Decisions &io,const Tape &x,u32 p,u32 size,u32 next) {
+#if defined(G4_PREFIX_FAST)
+        if(!rule.left && !rule.right && size>=16) {
+            const u32 width=rule.nearBits;
+            const u32 mask=(1u<<width)-1;
+            const size_t at=io.events.size();
+            io.events.resize(at+size);
+            auto *events=io.events.data()+at;
+            for(u32 j=0;j<size;j+=32) {
+                const u32 count=std::min(size-j,32u);
+                u64 combined=(x.at(p+j)<<width)|previous(x,p+j,width);
+                for(u32 i=0;i<count;++i) {
+                    const u32 value=u32(combined),bit=(value>>width)&1;
+                    auto &a=dict[value&mask];
+                    events[j+i]=u16(a.freq()+(bit<<probBits));
+                    a.add(bit);combined>>=1;
+                }
+            }
+            return;
+        }
+#endif
         for(u32 end=p+size;p<end;++p) {
             const u32 b=u32(x.w[p>>6]>>(p&63))&1;
             auto &a=dict[key(x,p,next)];
@@ -35,6 +55,24 @@ struct VirtualPrefix {
         }
     }
     void receive(Restore &io,Tape &x,u32 size,u32 next) {
+#if defined(G4_PREFIX_FAST)
+        if(!rule.left && !rule.right && size>=16) {
+            const auto width=rule.nearBits;
+            u32 state=previous(x,x.n,width);
+            for(u32 j=0;j<size;j+=32) {
+                const auto n=std::min(size-j,32u);
+                u32 value=0;
+                for(u32 i=0;i<n;++i) {
+                    auto &a=dict[state];
+                    const auto bit=io.ans.pop(a.freq(),io.r);
+                    a.add(bit);value|=bit<<i;
+                    state=(state>>1)|(bit<<(width-1));
+                }
+                x.put(value,n);
+            }
+            return;
+        }
+#endif
         for(u32 i=0;i<size;++i) {
             auto &a=dict[key(x,x.n,next)];
             const u32 b=io.ans.pop(a.freq(),io.r);

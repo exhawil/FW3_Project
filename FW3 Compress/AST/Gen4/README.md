@@ -61,3 +61,5 @@ G4-01은 필드를 바이트 경계까지 채우고 zlib과 XZ로 결과를 비�
 초기 토론에서 살펴본 포맷별 재압축 사례로 [Precomp](https://github.com/schnaader/precomp-cpp), [preflate-rs](https://github.com/microsoft/preflate-rs), [Brunsli](https://github.com/google/brunsli)가 있다. 이들의 포맷별 역변환은 Gen4 연구 범위에서 제외한다.
 
 Gen4 D152는 삽입과 삭제가 촘촘히 섞여 원래 사전 위치가 여러 개로 보일 때 가능한 경로들을 함께 추적한다. 한 비트가 확정되면 그 비트를 설명한 여러 경로를 같은 답으로 처리한다. 사전과 복원 규칙, 정렬을 고치는 정보까지 모두 저장한 결과와 실패한 후보는 [D152 실험 기록](bitlab/README.md#gen4-d152--양방향-편집-추적을-연구용-기준으로-채택)에 있다.
+
+Gen4 D201은 경계가 다른 두 사전 프레임을 이어 읽으며, 사전 위치를 보낼지 가능한 위치의 확률을 함께 갱신할지 고른다. [D188](bitlab/D188.txt)에서 한 구간 안에 두 이동 방향을 함께 쓰는 효과를 분리했고 [D201](bitlab/README.md#gen4-d201--프레임을-넘는-비트-사전-탐색-채택)에서 비용과 원문 전체 일치를 확인했다.

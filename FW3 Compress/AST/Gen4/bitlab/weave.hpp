@@ -25,7 +25,11 @@ inline Tape weave(const Tape &x,const Plan &plan,u32 options,bool shortHeads=fal
     if(mask) dict=std::make_unique<ScriptBook>();
     State state;
     Tape raw(x.n);
+#if defined(G4_PREFIX_FAST)
+    io.events.reserve(law?x.n+512:x.n/2);
+#else
     io.events.reserve(x.n/2);
+#endif
     u32 p=0,j=0;
     for(const Phrase &m:plan.phrases) {
         number(io,17,m.literal);

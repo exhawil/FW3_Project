@@ -1,0 +1,44 @@
+empty 0 32 OK
+jpeg 1602752 1499251 OK
+edited 8388608 5058910 OK
+zip9 24906039 24550130 OK
+race 1 created 3 refused 0 partial files
+PASS
+workers=20 init=87.33 min=96
+01-easy 33554432 537052 crc=d602f903
+ ms 83.688 32.492 rate 400.95 1032.71
+ time 0.1 22.8 6.1 7.1 46.8 0.3
+ levels 51 268 193 raw 0 removed 217159488
+ phrases 35397 steps 16106
+02-medium 33554432 6916115 crc=a7cdd0cd
+ ms 197.871 89.546 rate 169.58 374.72
+ time 0.1 16.2 7.3 10.3 157.7 2.3
+ levels 94 176 242 raw 0 removed 147235405
+ phrases 151120 steps 346923
+03-hard 33554432 31757856 crc=d460af12
+ ms 206.464 47.762 rate 162.52 702.53
+ time 0.1 13.5 5.3 13.9 120.0 9.3
+ levels 309 104 99 raw 136 removed 4691940
+ phrases 111733 steps 71522
+04-random 33554432 33554656 crc=325552bb
+ ms 120.507 8.380 rate 278.44 4004.16
+ time 0.1 11.1 5.9 15.3 61.3 9.7
+ levels 512 0 0 raw 512 removed 0
+ phrases 4794 steps 7
+peakWS=318619648 peakCommit=1757396992
+gpuBytes=994182672 peak=1071306768
+PASS
+537052 -> 33554432 exact, stored CRC=d602f903
+6916115 -> 33554432 exact, stored CRC=a7cdd0cd
+31757856 -> 33554432 exact, stored CRC=d460af12
+33554656 -> 33554432 exact, stored CRC=325552bb
+PASS
+workers=20 init=83.42 min=96
+silesia 211947520 64372580 crc=ad77c22d
+ ms 1528.569 755.195 rate 138.66 280.65
+ time 0.4 128.7 47.8 13.5 1272.8 16.6
+ levels 807 1048 1380 raw 0 removed 230548270
+ phrases 1842148 steps 1976945
+peakWS=717496320 peakCommit=2998243328
+gpuBytes=2034370064 peak=2060026130
+PASS

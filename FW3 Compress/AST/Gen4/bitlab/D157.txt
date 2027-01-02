@@ -1,0 +1,18 @@
+targets 64 extra 0
+ 32 0 full 1705 ok 462 any 64 two 64 ms 17.05
+ min 398 false 358 noise 323 above 2
+ 12 1 full 1702 ok 426 any 64 two 64 ms 11.59
+ min 369 false 341 noise 323 above 1
+ 8 1 full 1701 ok 403 any 64 two 64 ms 11.89
+ min 360 false 351 noise 323 above 2
+ 8 2 full 1712 ok 399 any 64 two 64 ms 11.60
+ min 354 false 323 noise 323 above 0
+ 4 4 full 1697 ok 306 any 64 two 64 ms 11.85
+ min 339 false 323 noise 323 above 0
+ 9 6 full 1701 ok 388 any 64 two 64 ms 11.43
+ min 355 false 324 noise 323 above 0
+ 13 7 full 1696 ok 257 any 64 two 64 ms 11.48
+ min 352 false 325 noise 323 above 0
+ 0 5 full 0 ok 0 any 0 two 0 ms 11.57
+ min 0 false 324 noise 324 above 0
+PASS

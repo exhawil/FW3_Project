@@ -2,7 +2,12 @@
 #include "bridge.hpp"
 #include "parallel.hpp"
 #include "factor.hpp"
+#include "guided.hpp"
 namespace g4 {
+inline bool adaptiveRef(u32 mode) {
+    return mode==Foreign || mode==Guided || mode==Spanning || mode==SpanningGuide;
+}
+inline bool dependent(u32 mode) {return mode==External || mode==Ledger || adaptiveRef(mode);}
 constexpr u32 archiveHeader=32, blockBytes=byteCount(frameBits);
 constexpr u64 streamLimit=1ull<<30;
 constexpr u32 signature=0x31425747+((G4_WINDOW-7u)<<24); // research window variant
@@ -115,7 +120,7 @@ inline u64 inspect(View b,std::vector<View> &frames,std::vector<Sector> *sectors
     if(b.size()>=overhead && loadLE(b,0,2)==0xb4d2) {
         const u32 bits=u32((loadLE(b,0,8)>>24)&0xfffff);
         require(bits && bits<=frameBits && !(bits&7) && packetSize(b)==b.size() &&
-                b[2]!=External && b[2]!=Ledger);
+                !dependent(b[2]));
         frames.assign(1,b);
         return bits/8;
     }
@@ -177,13 +182,13 @@ inline Bytes restore(View b,u32 threads) {
         });
         if(std::all_of(frames.begin(),frames.end(),[](View p){return p.empty();})) return out;
     }
-    if(std::any_of(frames.begin(),frames.end(),[](View p){return !p.empty() && (p[2]==External || p[2]==Ledger);})){
+    if(std::any_of(frames.begin(),frames.end(),[](View p){return !p.empty() && dependent(p[2]);})){
         const u32 n=u32(frames.size());
         std::vector<u32> levels(n);
         std::vector<Borrowed> decoded(n);
         std::array<std::vector<u32>,maxLevel+1> waves;
         for(u32 i=0;i<n;++i) {
-            const u32 level=!frames[i].empty() && (frames[i][2]==External || frames[i][2]==Ledger)?1+(frames[i][12]&1):0;
+            const u32 level=!frames[i].empty() && dependent(frames[i][2])?1+(frames[i][12]&1):0;
             levels[i]=level;waves[level].push_back(i);
             decoded[i]=Borrowed(View(out).subspan(size_t(i)*blockBytes,std::min<size_t>(blockBytes,length-size_t(i)*blockBytes)));
         }
@@ -194,8 +199,11 @@ inline Bytes restore(View b,u32 threads) {
             if(!levels[i]) x=decode(frames[i]);
             else {
                 auto e=open(frames[i]);
-                x=uncut(e,i-base,std::span(decoded).subspan(base,i-base),std::span(levels).subspan(base,i-base+1),
-                        ready?ready+base:nullptr);
+                const auto refs=std::span(decoded).subspan(base,i-base);
+                const auto order=std::span(levels).subspan(base,i-base+1);
+                if(e.mode==Foreign || e.mode==Spanning) x=undoForeign(e,i-base,refs,order,ready?ready+base:nullptr);
+                else if(e.mode==Guided || e.mode==SpanningGuide) x=undoGuided(e,i-base,refs,order,ready?ready+base:nullptr);
+                else x=uncut(e,i-base,refs,order,ready?ready+base:nullptr);
             }
             if constexpr(std::endian::native==std::endian::little)
                 std::memcpy(out.data()+size_t(i)*blockBytes,x.w.data(),x.n/8);

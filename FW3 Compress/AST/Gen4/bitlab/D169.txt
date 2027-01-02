@@ -1,0 +1,52 @@
+files 2
+libs9 frames 70 prev 3861133
+ w1024 h126535 changed 36.96% ms 1.36
+  id3 4129312 save 1020 ms 50.23
+ best additional 1020
+ w512 h210685 changed 33.33% ms 1.34
+  id3 4000109 save 2216 ms 49.03
+ best additional 2216
+ w256 h344275 changed 29.45% ms 1.75
+  id3 3869664 save 18480 ms 48.70
+ best additional 18480
+ w128 h538780 changed 25.81% ms 2.43
+  id3 3754817 save 107627 ms 46.75
+ best additional 107627
+ w64 h786820 changed 22.83% ms 3.55
+  id3 3666140 save 195246 ms 48.29
+ best additional 195246
+ w32 h1059070 changed 20.66% ms 7.85
+  id3 3604590 save 256710 ms 49.55
+ best additional 256710
+ w16 h1333570 changed 19.28% ms 15.57
+  id3 3574018 save 287272 ms 49.61
+ best additional 287272
+ w8 h1613740 changed 18.44% ms 29.49
+  id3 3570334 save 290970 ms 48.17
+ best additional 290970
+fonts9 frames 8 prev 499579
+ w1024 h4241 changed 32.84% ms 0.38
+  id3 503770 save 2466 ms 6.98
+ best additional 2466
+ w512 h6476 changed 29.26% ms 0.31
+  id3 499822 save 2901 ms 7.54
+ best additional 2901
+ w256 h9851 changed 25.82% ms 0.30
+  id3 495860 save 4319 ms 6.17
+ best additional 4319
+ w128 h14756 changed 22.73% ms 0.40
+  id3 492416 save 7163 ms 6.37
+ best additional 7163
+ w64 h20876 changed 20.24% ms 0.88
+  id3 489678 save 9901 ms 6.60
+ best additional 9901
+ w32 h27251 changed 18.55% ms 1.16
+  id3 488004 save 11575 ms 6.66
+ best additional 11575
+ w16 h33641 changed 17.39% ms 2.21
+  id3 486930 save 12649 ms 6.48
+ best additional 12649
+ w8 h40556 changed 16.69% ms 4.22
+  id3 486653 save 12926 ms 6.53
+ best additional 12926
+PASS

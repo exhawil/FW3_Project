@@ -1,6 +1,7 @@
 #pragma once
 #include "phase.hpp"
 #include "edits.hpp"
+#include <memory>
 
 namespace g4 {
 struct Counter {
@@ -25,6 +26,35 @@ struct Decisions {
         a.add(b);return b;
     }
     void finish(Tape &dst) {
+#if defined(G4_FASTANS) && defined(G4_RECIP)
+        if(events.size()>=4096) {
+            // A backwards array avoids two arbitrary-bit operations per
+            // normalization. The emitted states and digits are identical.
+            constexpr u32 mask=scale-1;
+            static_assert(digit==15 && scale==2048);
+            const auto n=u32(events.size());
+            auto d=std::make_unique_for_overwrite<u16[]>(n+1);
+            u32 j=n,x=floorState;
+            for(auto i=n;i;) {
+                const u32 symbol=events[--i];
+                const auto b=symbol>>probBits,z=symbol&mask;
+                const auto f=b?scale-z:z;
+                const auto r=reciprocals[f];
+                const u32 normalize=x>=f*((floorState>>probBits)<<digit);
+#if G4_FASTANS==2
+                d[j]=u16(x&32767);j-=normalize;x>>=15*normalize;
+#else
+                if(normalize) {d[j--]=u16(x&32767);x>>=15;}
+#endif
+                x+=u32((r.factor*x)>>r.shift)*(scale-f)+(b?z:0);
+            }
+            dst.put(x,31);
+            ++j;
+            for(;j+3<=n;j+=4) dst.put(d[j]|(u64(d[j+1])<<15)|(u64(d[j+2])<<30)|(u64(d[j+3])<<45),60);
+            for(;j<=n;++j) dst.put(d[j],15);
+            return;
+        }
+#endif
         WriterANS w(u32(events.size()));
         for(size_t i=events.size();i;) {
             const auto e=events[--i];

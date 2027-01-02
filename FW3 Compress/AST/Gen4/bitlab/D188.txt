@@ -1,0 +1,32 @@
+files 3
+libs9 10440984 touched 58
+ units 20626 mixed 16155 return 1416
+ skip 76699 repeat 78578 turns 48771 backward 769
+ fixed 9713637 crc=047d09ea
+ skip 9607408 crc=2b19b258
+ repeat 9595556 crc=f455b776
+ one-way 9394175 crc=11a620f8
+ forward 9207631 crc=b26f213a
+ free 9208201 crc=fe8ece36
+ ordinary 10055363 crc=d41b966f
+fonts9 15057491 touched 4
+ units 484 mixed 374 return 53
+ skip 1614 repeat 1614 turns 1086 backward 12
+ fixed 13880151 crc=aeb2b6c0
+ skip 13876195 crc=67921247
+ repeat 13876599 crc=e7d192ba
+ one-way 13871019 crc=71642ee5
+ forward 13866216 crc=f003c3eb
+ free 13866222 crc=7de1c3ca
+ ordinary 13890716 crc=307c72c1
+zip9 24906039 touched 1
+ units 180 mixed 51 return 7
+ skip 198 repeat 160 turns 154 backward 3
+ fixed 24550794 crc=2d3dd610
+ skip 24550509 crc=650a5610
+ repeat 24550805 crc=90802ad5
+ one-way 24550275 crc=aa3e1057
+ forward 24550096 crc=c1de31c7
+ free 24550098 crc=86165329
+ ordinary 24551100 crc=f65fc1fa
+PASS

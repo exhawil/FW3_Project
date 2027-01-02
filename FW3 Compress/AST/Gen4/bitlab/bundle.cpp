@@ -105,6 +105,13 @@ void panel(Engine &engine,u32 group,bool save) {
     std::printf(" time %.1f %.1f %.1f %.1f %.1f %.1f\n",stats.read,stats.cross,stats.cull,stats.find,stats.encode,stats.finalize);
     std::printf(" levels %u %u %u raw %u removed %llu\n",stats.tiers[0],stats.tiers[1],stats.tiers[2],stats.plain,stats.dictionary);
     std::printf(" phrases %llu steps %llu\n",stats.entries,stats.edits);
+#if defined(G4_BEYOND)
+#if defined(G4_AHEAD)
+    std::printf(" early %u (saved counts late only)\n",stats.early);
+#endif
+    std::printf(" paired %u tracked %u saved %llu\n",stats.paired,stats.foreign,stats.shrink);
+    std::printf(" compare %.1f %.1f %.1f\n",stats.query,stats.local,stats.foreignTime);
+#endif
 }
 }
 int main(int argc,char **argv) try {
