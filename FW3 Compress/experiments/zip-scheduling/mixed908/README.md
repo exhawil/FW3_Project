@@ -1,0 +1,9 @@
+# Mixed ZIP I/O on NL Desktop, 2027-01-02
+
+Core Ultra 7 265K, local NTFS, 20 requested workers. Compare the Release CLI at 49df98a with small-file direct publication in mixed archives and bounded NTFS lookahead during indexed extraction (Zip908). Zip909 adds a per-worker small input and Deflate buffer cache after scheduling larger buffered inputs first. No Deflate or ZIP format changes.
+
+Each panel has 1,000 files and 610,000,000 bytes. One pass per arm, alternating order by panel, normal Windows cache. Zip908 created one archive per panel using the baseline and extracted it twice to fresh destinations. Zip909 warmed each panel before timing compression and extracted both archives with the candidate. All 16 restores matched relative paths, timestamps and every byte using ../../ast-gen3/results/desktop-r155/compare.cpp. The two writers produced equal archive sizes per panel. Timing includes CLI startup but excludes comparison and cleanup.
+
+Extraction fell from 2184.7845 to 1334.0190 ms. This measures the combined changes. Files without a restart index can benefit from direct publication alone. Pack time went from 1678.0219 to 1634.9267 ms with a 7.3119 ms regression on hard. The small pack differences need more runs to establish significance.
+
+For replay stage base.exe, new.exe, 7z.dll, compare.exe and the matching script in a fresh Transfer receiver directory Zip908 or Zip909 beside AST948Bench1231/Baseline. Run from that directory. The final CLI can run both tests. Run python check.py PATH_TO_CLI for a separate Windows functional test in a writable scratch folder. Python verified both single and parallel archives. Corrupt large and small members failed without publishing bad data. A forced stop while reserved names existed left no final files after one second and one temporary file, cleared on restart. An immediate read during OS handle cleanup had returned access denied.

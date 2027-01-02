@@ -433,6 +433,7 @@ static wstring change_summary(size_t added,size_t different,size_t same) {
 struct ZipNeedsAdvancedReader {};
 struct Entry {
     fs::path path;
+    unique_ptr<Handle> reserved;
     unique_ptr<unsigned char[]> compared;
     uint64_t packedSize=0, size=0;
     uint64_t centralOffset=0;
@@ -577,7 +578,8 @@ static void extract_buffered(const Entry& entry,const unsigned char* input,const
     if(cancelled())fail("Cancelled");
     const bool checked=size<=smallZipEntry;
     if(checked && libdeflate_crc32(0,data,size)!=entry.crc)fail("ZIP CRC mismatch");
-    if(checked && entry.freshOutput && directOutput && publish_new_small_file(entry,dest,{data,size},*directOutput))return;
+    if(checked && entry.freshOutput && directOutput &&
+       publish_new_small_file(entry,dest,{data,size},*directOutput,entry.reserved.get()))return;
     Handle f;
     TemporaryOutput tmp(dest,&f);
     uint32_t crc=0;
@@ -736,7 +738,7 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
  ExtractionDirectories directories;
  directories.ensure(output);
  const bool allowNewOutputs=entries.size()>=512 && !previewChanges && !changedOnly && !stagedSelection &&
-    all_of(entries.begin(),entries.end(),[](const Entry& entry){return entry.directory || entry.size<=smallZipEntry;}) &&
+    count_if(entries.begin(),entries.end(),[](const Entry& e){return !e.directory && e.size<=smallZipEntry;})>=64 &&
     local_ntfs(output);
  atomic<bool> directOutput{allowNewOutputs};
  set<fs::path> freshParents;
@@ -801,15 +803,33 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
  sort(pending.begin(),pending.end(),[](const Entry* a,const Entry* b){return a->size>b->size;});
  if(threads>1) {
     atomic<bool> stopCopy{false};
-    future<void> copy;
+    future<void> copy,ahead;
+    // Only an indexed decode guarantees a separate large-file phase.
+    // Join before handing any reserved handles to the regular workers.
+    const bool prepare=threads>=6 && freshFiles>=64 && total>=(64ull<<20);
     auto startCopy=[&] {
+        if(prepare && !ahead.valid()) {
+            try {
+                ahead=async(launch::async,[&] {
+                    size_t left=1024;
+                    for(auto* e:pending) {
+                        if(stopCopy || cancelled() || !left)break;
+                        if(!e->freshOutput)continue;
+                        auto file=make_unique<Handle>();
+                        file->h=create_reserved_output(output/e->path);
+                        if(file->h!=INVALID_HANDLE_VALUE)e->reserved=move(file);
+                        --left;
+                    }
+                });
+            }catch(const system_error&){}
+        }
         if(threads<3 || copy.valid() || none_of(pending.begin(),pending.end(),
             [](const Entry* e){return e->method==0;}))return;
         try {
             copy=async(launch::async,[&] {
                 for(auto* e:pending) {
                     if(stopCopy || cancelled())break;
-                    if(e->method!=0)continue;
+                    if(e->method!=0 || (prepare && e->freshOutput))continue;
                     const auto dest=output/e->path;
                     if(windowed_store(*e))extract_windowed_store(m,*e,dest);
                     else extract_buffered(*e,m.data+e->offset,dest,nullptr);
@@ -829,6 +849,7 @@ static void extract(const fs::path& zip, fs::path output, unsigned threads,const
         throw; // The future joins before pending or the archive mapping goes out of scope.
     }
     stopCopy=true;
+    if(ahead.valid())ahead.get();
     if(copy.valid())copy.get();
     pending.erase(remove_if(pending.begin(),pending.end(),[](const Entry* e){return e->completed;}),pending.end());
  }
@@ -992,8 +1013,19 @@ static void write_zip_files(vector<parallel_zip::Input>& files,mz_zip_archive& z
  const auto budget=zip_buffer_budget(448ull*1024*1024);
  parallel_zip::process(files,z,writer,threads,budget);
  atomic<size_t> next{0}; atomic<bool> bad{false}; mutex lock, budgetLock; condition_variable cv; uint64_t used=0; string error;fs::path failedInput;
- const bool reuse=!files.empty() && budget/64>=parallel_zip::buffered_bytes(smallZipEntry) &&
-     all_of(files.begin(),files.end(),[](const auto& file){return file.size<=smallZipEntry;});
+ // Keep a small-file buffer pair per worker, even when a few larger files
+ // share the queue. Leave room for the largest single job to avoid a stall.
+ const auto cacheCost=parallel_zip::buffered_bytes(smallZipEntry)*min<size_t>({threads,64,files.size()});
+ size_t smallCount=0,largest=0;
+ for(const auto& f:files){
+    smallCount+=f.size<=smallZipEntry;
+    largest=max(largest,static_cast<size_t>(f.size));
+ }
+ const bool cache=cacheCost<=budget && (smallCount==files.size() ||
+    (smallCount>=64 && parallel_zip::buffered_bytes(largest)<=budget-cacheCost));
+ const auto capacityBudget=cache?budget-cacheCost:budget;
+ if(cache && smallCount!=files.size())
+    stable_partition(files.begin(),files.end(),[](const auto& f){return f.size>smallZipEntry;});
  auto worker=[&](){
     unique_ptr<unsigned char[]> data,packed;
     unique_ptr<libdeflate_compressor,decltype(&libdeflate_free_compressor)> codec(
@@ -1003,6 +1035,7 @@ static void write_zip_files(vector<parallel_zip::Input>& files,mz_zip_archive& z
     while(!bad && !cancelled()) {
         const size_t i=next.fetch_add(1,memory_order_relaxed);
         if(i>=files.size())break;
+        const bool reuse=cache && files[i].size<=smallZipEntry;
         uint64_t reserved=0;
         try {
             const auto& input=files[i];
@@ -1012,7 +1045,7 @@ static void write_zip_files(vector<parallel_zip::Input>& files,mz_zip_archive& z
             if(!reuse) {
                 const auto need=parallel_zip::buffered_bytes(static_cast<size_t>(size));
                 unique_lock<mutex> guard(budgetLock);
-                while(!bad && !cancelled() && used+need>budget)cv.wait_for(guard,chrono::milliseconds(100));
+                while(!bad && !cancelled() && used+need>capacityBudget)cv.wait_for(guard,chrono::milliseconds(100));
                 if(bad || cancelled())break;
                 used+=need;
                 reserved=need;
